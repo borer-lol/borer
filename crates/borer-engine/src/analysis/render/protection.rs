@@ -1280,14 +1280,56 @@ fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
     (read, cuts)
 }
 
+/// Longest name a resolver is read to pass, in characters.
+const NAME_MAX: usize = 256;
+
+/// Reads the name a resolver is passed at `va`, in its spelling.
+///
+/// Every character is printable ASCII and a zero unit ends the name within
+/// [`NAME_MAX`] characters: bytes with no terminator in reach, as an
+/// encrypted name gives, read as no name.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `va` - Where the name starts.
+/// * `spelling` - How the resolver encodes it.
+///
+/// # Returns
+///
+/// The name, or `None` when the bytes are not one.
+fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
+    let unit = match spelling {
+        Spelling::Ansi => 1,
+        Spelling::Wide => 2,
+    };
+    let raw = p.read_va_upto(va, (NAME_MAX + 1) * unit)?;
+    let mut name = String::new();
+    for c in raw.chunks_exact(unit) {
+        let code = match *c {
+            [b] => u16::from(b),
+            [lo, hi] => u16::from_le_bytes([lo, hi]),
+            _ => return None,
+        };
+        if code == 0 {
+            return Some(name);
+        }
+        let b = u8::try_from(code)
+            .ok()
+            .filter(|b| b.is_ascii_graphic() || *b == b' ')?;
+        name.push(char::from(b));
+    }
+    None
+}
+
 /// Reads the name one resolver call passes.
 ///
 /// The name is the resolver's name argument: its string literal, else the
-/// string at its constant value in the resolver's spelling (one kept in a
-/// code section prints as its address, one the overlay names as that name),
-/// kept when it reads as the kind of name the resolver looks up
-/// ([`library_name`], [`function_name`]). Else a function lookup passing
-/// a value below `0x10000` passes an ordinal.
+/// name at its constant value in the resolver's spelling ([`spelled`]: one
+/// kept in a code section prints as its address, one the overlay names as
+/// that name), kept when it reads as the kind of name the resolver looks up
+/// ([`library_name`], [`function_name`]). Else a function lookup passing a
+/// value below `0x10000` that is no address in the image passes an ordinal.
 ///
 /// msvcrt's `rename` calls `GetProcAddress(hModule, 0x10003ecc)` for
 /// `"MoveFileA"`, and triage called all 19 of its lookups unreadable.
@@ -1300,25 +1342,21 @@ fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
 fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
     /// Values below this passed as a function's name are ordinals.
     const ORDINAL_END: u64 = 0x1_0000;
-    /// Longest name read.
-    const NAME_MAX: usize = 256;
     let Some(arg) = args.get(resolver.name_at) else {
         return Passed::Unread;
     };
-    let text = arg.string.clone().or_else(|| {
-        let va = arg.value?;
-        let read = match resolver.spelling {
-            Spelling::Ansi => cstr_at(p, va, 2, NAME_MAX),
-            Spelling::Wide => wstr_at(p, va, 2, NAME_MAX),
-        };
-        read.map(|(_, text)| text)
-    });
+    let text = arg
+        .string
+        .clone()
+        .or_else(|| spelled(p, arg.value?, resolver.spelling));
     let kept = |name: &str| match resolver.looks {
         Looks::Function => function_name(name),
         Looks::Library => library_name(name),
     };
     let ordinal = match resolver.looks {
-        Looks::Function => arg.value.is_some_and(|v| v < ORDINAL_END),
+        Looks::Function => arg
+            .value
+            .is_some_and(|v| v < ORDINAL_END && p.section_at(v).is_none()),
         Looks::Library => false,
     };
     match text {
@@ -1506,6 +1544,29 @@ mod tests {
         );
         let whole = resolver_calls(&p, &a, &o, 0x1000, &reach);
         assert_eq!(whole.map(|sites| sites.len()), Some(1));
+    }
+
+    /// Bytes a name is read from must end within 256 printable characters:
+    /// a run past that, or one broken by a byte no name holds, is no name.
+    ///
+    /// # Panics
+    ///
+    /// When either run is read as a name, or a whole name is not.
+    #[test]
+    fn a_name_must_end_within_its_bound() {
+        let mut code = vec![0xc3u8; 0x10];
+        code.extend([0x4b, 0x7a, 0x91, 0x00]);
+        code.extend([b'A'; 257]);
+        code.push(0);
+        code.extend(*b"MoveFileA\0");
+        let p = Program::raw_x64(&code);
+        let at = |off: u64| [(None, None), (Some(0x1000 + off), None)];
+        assert_eq!(read(&p, "GetProcAddress", &at(0x10)), Some(Passed::Unread));
+        assert_eq!(read(&p, "GetProcAddress", &at(0x14)), Some(Passed::Unread));
+        assert_eq!(
+            read(&p, "GetProcAddress", &at(0x116)),
+            Some(Passed::Named("MoveFileA".to_owned()))
+        );
     }
 
     /// A caller that did not decompile is counted under that cause in the

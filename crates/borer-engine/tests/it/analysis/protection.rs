@@ -421,6 +421,30 @@ fn a_named_resolver_argument_still_names_its_api() {
     );
 }
 
+/// An encrypted name the overlay names lists no function: its bytes end
+/// in no terminator within a name's reach, so the lookup is counted as one
+/// the decompiler cannot read.
+#[test]
+fn an_encrypted_name_is_no_function() {
+    let p = resolver_image(
+        &[(0x1040, lookup_at_1040())],
+        &[(0x2000, [0x4bu8, 0x7a, 0x91, 0x00].as_slice())],
+        0x2800,
+    );
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    o.names.insert(0x2000, "enc".to_owned());
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
+    );
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    assert!(
+        triage.contains("\n# blind spot: 1 of 1 function lookup (GetProcAddress) passes a name"),
+        "{triage}"
+    );
+}
+
 /// A library load reads its name from its first argument.
 ///
 /// `LoadLibraryExW` takes the library's name first and its flags last: a
