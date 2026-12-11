@@ -491,6 +491,34 @@ fn a_counted_name_is_read_from_its_buffer() {
     assert!(!triage.contains("(GetProcAddress)"), "{triage}");
 }
 
+/// A slot two resolvers share, as import descriptors sharing a table give,
+/// is read as each: the name is found though the resolver named first
+/// takes a counted string.
+#[test]
+fn a_slot_shared_by_two_resolvers_is_read_as_each() {
+    let mut p = resolver_image(
+        &[(0x1040, lookup_at_1040())],
+        &[(0x2000, b"WriteProcessMemory\0".as_slice())],
+        0x2800,
+    );
+    p.symbols = [
+        "ntdll.dll!LdrGetProcedureAddress",
+        "KERNEL32.dll!GetProcAddress",
+    ]
+    .map(|name| Symbol {
+        name: name.to_owned(),
+        addr: 0x2800,
+        kind: SymbolKind::Import,
+    })
+    .to_vec();
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &Overlay::default()),
+        "# 1 function resolved at runtime, 0 libraries loaded, from 1 caller\n\
+         # resolved functions:\n  WriteProcessMemory\n"
+    );
+}
+
 /// A library load reads its name from its first argument.
 ///
 /// `LoadLibraryExW` takes the library's name first and its flags last: a

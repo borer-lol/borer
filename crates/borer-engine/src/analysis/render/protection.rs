@@ -1007,19 +1007,29 @@ pub(super) const DYNIMPORTS_MAX: usize = 400;
 pub fn dynamic_imports_tsv(p: &Program, a: &Analysis, o: &Overlay) -> String {
     let found = resolved(p, a, o);
     let mut out = format!("# {}\n", found.summary().headline);
-    if !found.dlls.is_empty() {
+    if !found.passes.dlls.is_empty() {
         out.push_str("# loaded libraries:\n");
-        for d in found.dlls.iter().take(DYNIMPORTS_MAX) {
+        for d in found.passes.dlls.iter().take(DYNIMPORTS_MAX) {
             let _ = writeln!(out, "  {d}");
         }
-        elided_line(&mut out, found.dlls.len(), DYNIMPORTS_MAX, " libraries");
+        elided_line(
+            &mut out,
+            found.passes.dlls.len(),
+            DYNIMPORTS_MAX,
+            " libraries",
+        );
     }
-    if !found.apis.is_empty() {
+    if !found.passes.apis.is_empty() {
         out.push_str("# resolved functions:\n");
-        for f in found.apis.iter().take(DYNIMPORTS_MAX) {
+        for f in found.passes.apis.iter().take(DYNIMPORTS_MAX) {
             let _ = writeln!(out, "  {f}");
         }
-        elided_line(&mut out, found.apis.len(), DYNIMPORTS_MAX, " functions");
+        elided_line(
+            &mut out,
+            found.passes.apis.len(),
+            DYNIMPORTS_MAX,
+            " functions",
+        );
     }
     out
 }
@@ -1040,12 +1050,67 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
     resolved(p, a, o).summary()
 }
 
-/// What the resolver callers of a program pass by name.
-pub(super) struct Resolved {
+/// What the read resolver calls pass, tallied.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Passes {
     /// Functions resolved by name.
     apis: BTreeSet<String>,
     /// Libraries loaded by name.
     dlls: BTreeSet<String>,
+    /// The function lookups made.
+    lookups: usize,
+    /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
+    unread_lookups: usize,
+}
+
+impl Passes {
+    /// Adds what one call passes, read under each resolver at its slot.
+    ///
+    /// Two import descriptors sharing a table name one slot for several
+    /// resolvers, so the call is read as each. It is a function lookup when
+    /// a lookup resolver is among them and no library load read a name from
+    /// it, and an unread one when no lookup resolver read a name or an
+    /// ordinal.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The loaded image, read where a name is an address.
+    /// * `resolvers` - The resolvers at the call's slot.
+    /// * `args` - The call's arguments by position.
+    fn add(&mut self, p: &Program, resolvers: &[&Resolver], args: &[CallArg]) {
+        let read: Vec<(Looks, Passed)> = resolvers
+            .iter()
+            .map(|r| (r.looks, passed(p, r, args)))
+            .collect();
+        let loaded = read
+            .iter()
+            .any(|(looks, w)| *looks == Looks::Library && matches!(w, Passed::Named(_)));
+        let lookup = !loaded && read.iter().any(|(looks, _)| *looks == Looks::Function);
+        let spelled = read
+            .iter()
+            .any(|(looks, w)| *looks == Looks::Function && *w != Passed::Unread);
+        for (looks, w) in read {
+            match (looks, w) {
+                (Looks::Function, Passed::Named(name)) => {
+                    self.apis.insert(name);
+                }
+                (Looks::Library, Passed::Named(name)) => {
+                    self.dlls.insert(name);
+                }
+                (Looks::Function | Looks::Library, Passed::Ordinal | Passed::Unread) => {}
+            }
+        }
+        if lookup {
+            self.lookups += 1;
+            self.unread_lookups += usize::from(!spelled);
+        }
+    }
+}
+
+/// What the resolver callers of a program pass by name.
+pub(super) struct Resolved {
+    /// What the read calls pass.
+    passes: Passes,
     /// Entries of the functions calling a resolver, ascending.
     callers: Vec<u64>,
     /// How many of them were read, and what each bound left.
@@ -1053,10 +1118,6 @@ pub(super) struct Resolved {
     /// The function lookup APIs the program imports, in [`RESOLVERS`]
     /// order.
     lookup_apis: Vec<&'static str>,
-    /// The function lookups the read callers make.
-    lookups: usize,
-    /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
-    unread_lookups: usize,
 }
 
 impl Resolved {
@@ -1066,16 +1127,24 @@ impl Resolved {
         let total = self.callers.len();
         let mut headline = format!(
             "{} function{} resolved at runtime, {} librar{} loaded, from {total} caller{}",
-            self.apis.len(),
-            plural(self.apis.len()),
-            self.dlls.len(),
-            if self.dlls.len() == 1 { "y" } else { "ies" },
+            self.passes.apis.len(),
+            plural(self.passes.apis.len()),
+            self.passes.dlls.len(),
+            if self.passes.dlls.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
             plural(total)
         );
         if self.coverage.read() < total {
             let _ = write!(headline, "; {}", self.coverage.summary("caller"));
         }
-        Summary::new(headline, self.apis.len(), self.callers.iter().copied())
+        Summary::new(
+            headline,
+            self.passes.apis.len(),
+            self.callers.iter().copied(),
+        )
     }
 
     /// Returns the triage's blind spots of the runtime imports: the function
@@ -1087,7 +1156,7 @@ impl Resolved {
     /// The lines, none when every lookup and caller was read.
     pub(super) fn blind_spots(&self) -> Vec<String> {
         let mut spots = Vec::new();
-        let (unread, total) = (self.unread_lookups, self.lookups);
+        let (unread, total) = (self.passes.unread_lookups, self.passes.lookups);
         if unread > 0 {
             spots.push(format!(
                 "{unread} of {total} function lookup{} ({}) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
@@ -1138,7 +1207,7 @@ pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> 
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
 fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
-    let mut slots: BTreeMap<u64, &Resolver> = BTreeMap::new();
+    let mut slots: BTreeMap<u64, Vec<&Resolver>> = BTreeMap::new();
     for s in p
         .symbols
         .iter()
@@ -1147,7 +1216,10 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     {
         let bare = bare_name(&s.name);
         if let Some(resolver) = RESOLVERS.iter().find(|r| r.api == bare) {
-            slots.entry(s.addr).or_insert(resolver);
+            let at = slots.entry(s.addr).or_default();
+            if !at.contains(&resolver) {
+                at.push(resolver);
+            }
         }
     }
     let reach = calls::Reach::imports(p, a, slots.keys().copied(), "resolvers".to_owned());
@@ -1164,40 +1236,22 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         "caller",
         "not decompiled".to_owned(),
     );
-    let mut apis: BTreeSet<String> = BTreeSet::new();
-    let mut dlls: BTreeSet<String> = BTreeSet::new();
-    let (mut lookups, mut unread_lookups) = (0, 0);
+    let mut passes = Passes::default();
     for site in sites
         .iter()
         .flatten()
         .flatten()
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
-        let Some(resolver) = reach
+        if let Some(resolvers) = reach
             .slot_of(a, site.target)
             .and_then(|slot| slots.get(&slot))
-        else {
-            continue;
-        };
-        match (resolver.looks, passed(p, resolver, &site.args)) {
-            (Looks::Function, Passed::Named(name)) => {
-                lookups += 1;
-                apis.insert(name);
-            }
-            (Looks::Function, Passed::Ordinal) => lookups += 1,
-            (Looks::Function, Passed::Unread) => {
-                lookups += 1;
-                unread_lookups += 1;
-            }
-            (Looks::Library, Passed::Named(name)) => {
-                dlls.insert(name);
-            }
-            (Looks::Library, Passed::Ordinal | Passed::Unread) => {}
+        {
+            passes.add(p, resolvers, &site.args);
         }
     }
     Resolved {
-        apis,
-        dlls,
+        passes,
         coverage: Coverage {
             total: callers.len(),
             cuts,
@@ -1205,11 +1259,11 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         callers,
         lookup_apis: RESOLVERS
             .iter()
-            .filter(|r| r.looks == Looks::Function && slots.values().any(|s| s.api == r.api))
+            .filter(|r| {
+                r.looks == Looks::Function && slots.values().flatten().any(|s| s.api == r.api)
+            })
             .map(|r| r.api)
             .collect(),
-        lookups,
-        unread_lookups,
     }
 }
 
@@ -1431,12 +1485,13 @@ pub(super) fn function_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::calls::Reach;
-    use super::{Coverage, Cuts, Passed, RESOLVERS, Resolved, passed, resolver_calls, says_phrase};
+    use super::{
+        Coverage, Cuts, Passed, Passes, RESOLVERS, Resolved, passed, resolver_calls, says_phrase,
+    };
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
     use crate::cancel::Cancel;
     use crate::program::{Symbol, SymbolKind};
-    use std::collections::BTreeSet;
 
     /// Returns a call's arguments, each a constant or the literal it points
     /// at.
@@ -1612,13 +1667,10 @@ mod tests {
         let mut cuts = Cuts::default();
         cuts.add(1, "caller", "not decompiled".to_owned());
         let found = Resolved {
-            apis: BTreeSet::new(),
-            dlls: BTreeSet::new(),
+            passes: Passes::default(),
             callers: vec![0x1000, 0x2000],
             coverage: Coverage { total: 2, cuts },
             lookup_apis: Vec::new(),
-            lookups: 0,
-            unread_lookups: 0,
         };
         assert_eq!(
             found.summary().headline,
