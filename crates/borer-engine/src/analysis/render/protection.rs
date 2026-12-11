@@ -1194,6 +1194,10 @@ impl Resolved {
 /// * `p` - The loaded image.
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
+///
+/// # Returns
+///
+/// The shared read: names passed, callers, and what each bound left unread.
 pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> {
     a.derived
         .get_or_build_named("dynamic_imports", o.fingerprint(), (), || resolve(p, a, o))
@@ -1206,6 +1210,11 @@ pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> 
 /// * `p` - The loaded image.
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
+///
+/// # Returns
+///
+/// The read; with no resolver imported, or a cancel raised first, one with
+/// no caller.
 fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     let mut slots: BTreeMap<u64, Vec<&Resolver>> = BTreeMap::new();
     for s in p
@@ -1424,6 +1433,11 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
 /// * `p` - The loaded image, read where the name is an address.
 /// * `resolver` - The resolver called.
 /// * `args` - The call's arguments by position.
+///
+/// # Returns
+///
+/// The name, an ordinal, or [`Passed::Unread`] when the argument is missing
+/// or reads as neither.
 fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
     /// Values below this passed as a function's name are ordinals.
     const ORDINAL_END: u64 = 0x1_0000;

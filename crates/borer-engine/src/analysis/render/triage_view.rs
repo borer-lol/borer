@@ -626,8 +626,9 @@ const SPOT_SECTION_MIN: u64 = 0x200;
 /// image already unpacked the stub's few imports: [`stub_spot`]), sections at
 /// packed entropy (read as neither code nor text), executable sections with
 /// no function found in them, an import table too thin to run a program (or
-/// none, for a static image), `GetProcAddress` calls whose name argument
-/// the decompiler cannot read (the imports they resolve stay unseen), TLS
+/// none, for a static image), function lookups (`GetProcAddress` and
+/// `LdrGetProcedureAddress`) whose name argument the decompiler cannot read
+/// and resolver callers left unread (the imports they resolve stay unseen), TLS
 /// callbacks (they run before the entry point, which emulation starts
 /// from) and .NET metadata (managed code is not machine code).
 ///
