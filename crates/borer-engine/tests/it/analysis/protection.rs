@@ -550,8 +550,33 @@ fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
     assert_eq!(
         resolver_line(&over_budget_caller(), LONG_SLOT),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 caller; 0 \
-         of 1 caller read (1 caller over 32768 instructions)"
+         of 1 caller read (1 caller over 32768 instructions or 4096 blocks)"
     );
+}
+
+/// A branchy resolver caller of more than 4096 blocks goes unread though it
+/// holds few instructions: none of the triage's reads decompiles it, and
+/// its readable name is not listed.
+#[test]
+fn a_resolver_caller_over_the_block_budget_is_counted_unread() {
+    let mut body = [0x85u8, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0].repeat(2049); // ASM: test eax, eax; je +2; inc ecx; inc eax
+    body.extend(named_call(0x1000 + body.len(), LONG_SLOT));
+    let p = resolver_image(
+        &[(0x1000, body)],
+        &[(LONG_SLOT - 0x800, CAPPED_NAME)],
+        LONG_SLOT,
+    );
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    assert!(
+        triage.contains(
+            "\n# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 \
+             caller; 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks)\n"
+        ),
+        "{triage}"
+    );
+    assert_eq!(a.derived.held("plain_text"), 0);
 }
 
 /// Callers that hold more than 262,144 instructions together are read up
@@ -565,7 +590,7 @@ fn resolver_callers_past_the_total_budget_are_counted_unread() {
     assert_eq!(
         resolver_line(&callers, 0xa_0800),
         "# dynamic imports: 1 function resolved at runtime, 0 libraries loaded, from 9 callers; 8 \
-         of 9 callers read (1 caller past 262144 instructions in all)"
+         of 9 callers read (1 caller past 262144 instructions or 131072 blocks in all)"
     );
 }
 
@@ -581,13 +606,13 @@ fn the_triage_reads_the_resolver_callers_once() {
     let o = Overlay::default();
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(
-        triage.contains("\n# blind spot: 0 of 1 resolver caller read (1 caller over 32768 instructions): the imports"),
+        triage.contains("\n# blind spot: 0 of 1 resolver caller read (1 caller over 32768 instructions or 4096 blocks): the imports"),
         "{triage}"
     );
     assert_eq!(a.derived.held("plain_text"), 0);
     let imports = borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o);
     assert!(
-        imports.contains("1 caller over 32768 instructions"),
+        imports.contains("1 caller over 32768 instructions or 4096 blocks"),
         "{imports}"
     );
     assert_eq!(a.derived.held("dynamic_imports"), 1);

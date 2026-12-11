@@ -2,6 +2,7 @@
 //! decompiler resolves at each.
 
 use super::*;
+use crate::analysis::decompile::export::BUDGET_BLOCKS;
 use crate::analysis::decompile::lift::stated::ImportsStated;
 use crate::analysis::decompile::lift::{ImportNames, import_tables, prototype_at};
 use crate::analysis::decompile::{CallArg, CallSite, call_sites};
@@ -11,6 +12,63 @@ pub const CALLS_PAGE: usize = 200;
 
 /// Most calling functions decompiled for one read; the rest are counted.
 pub const CALLERS_MAX: usize = 500;
+
+/// Most instructions a caller may hold to be decompiled for its calls.
+///
+/// A straight run of 64,000 instructions decompiles in under half a
+/// second, so the bound halves that; blocks are bounded apart
+/// ([`BUDGET_BLOCKS`]), since a branchy function costs far more.
+pub(super) const CALLER_INSTRUCTIONS_MAX: usize = 32_768;
+
+/// A function's size as discovery measured it, which bounds the cost of
+/// decompiling it without timing anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Size {
+    /// Its instructions.
+    pub(super) instructions: usize,
+    /// Its basic blocks.
+    pub(super) blocks: usize,
+}
+
+impl Size {
+    /// Returns the size of the function at `entry`, zero when there is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The analysis.
+    /// * `entry` - The function's entry.
+    pub(super) fn of(a: &Analysis, entry: u64) -> Size {
+        a.function(entry).map_or_else(Size::default, |f| Size {
+            instructions: f.instr_count,
+            blocks: f.blocks.len(),
+        })
+    }
+
+    /// Tells whether a caller this size is too large to decompile for its
+    /// calls: over [`CALLER_INSTRUCTIONS_MAX`] instructions or
+    /// [`BUDGET_BLOCKS`] blocks.
+    pub(super) fn too_large(self) -> bool {
+        self.instructions > CALLER_INSTRUCTIONS_MAX || self.blocks > BUDGET_BLOCKS
+    }
+
+    /// Returns the two sizes together.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The size added.
+    #[must_use]
+    pub(super) fn plus(self, other: Size) -> Size {
+        Size {
+            instructions: self.instructions.saturating_add(other.instructions),
+            blocks: self.blocks.saturating_add(other.blocks),
+        }
+    }
+}
+
+/// Returns the cause a caller [`Size::too_large`] is left under.
+pub(super) fn too_large() -> String {
+    format!("over {CALLER_INSTRUCTIONS_MAX} instructions or {BUDGET_BLOCKS} blocks")
+}
 
 /// What a callee is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]

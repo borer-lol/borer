@@ -960,17 +960,19 @@ const RESOLVER_PAR_MIN: usize = 8;
 /// counted, so thousands of callers cannot hold the triage that reads them.
 const RESOLVER_CALLERS_MAX: usize = 256;
 
-/// Most instructions a resolver caller may hold to be read.
-///
-/// One huge function costs seconds to minutes to decompile. Counted from
-/// discovery's instructions, never time, so the answer is the same at any
-/// thread count.
-const RESOLVER_INSTRUCTIONS_MAX: usize = 32_768;
-
 /// Most instructions the read resolver callers hold together, the lowest
 /// addresses first; the callers past it are counted, so many mid-sized
 /// callers cannot hold the triage either.
 const RESOLVER_INSTRUCTIONS_TOTAL: usize = 262_144;
+
+/// Most basic blocks the read resolver callers hold together.
+///
+/// Bounded apart from their instructions, since a branchy caller costs far
+/// more: 32 callers at
+/// [`BUDGET_BLOCKS`](crate::analysis::decompile::export::BUDGET_BLOCKS).
+/// shell32's 130 resolver callers hold 37,903 blocks, so the bound has
+/// over three times that in hand.
+const RESOLVER_BLOCKS_TOTAL: usize = 131_072;
 
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
@@ -983,9 +985,9 @@ pub(super) const DYNIMPORTS_MAX: usize = 400;
 /// callers of the resolver APIs are decompiled and the string each passes is
 /// collected, so the hidden imports are named. Only the functions that call
 /// a resolver are decompiled, across the cores, within the bounds
-/// [`RESOLVER_INSTRUCTIONS_MAX`], [`RESOLVER_CALLERS_MAX`] and
-/// [`RESOLVER_INSTRUCTIONS_TOTAL`], so this stays cheap; the first line
-/// counts the callers each bound left unread.
+/// [`calls::Size::too_large`], [`RESOLVER_CALLERS_MAX`],
+/// [`RESOLVER_INSTRUCTIONS_TOTAL`] and [`RESOLVER_BLOCKS_TOTAL`], so this
+/// stays cheap; the first line counts the callers each bound left unread.
 ///
 /// # Arguments
 ///
@@ -1228,13 +1230,14 @@ fn resolver_calls(
 
 /// Picks the resolver callers to read, in address order.
 ///
-/// None is over [`RESOLVER_INSTRUCTIONS_MAX`] instructions, at most
-/// [`RESOLVER_CALLERS_MAX`], and no more than
-/// [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions together.
+/// None is too large on its own ([`calls::Size::too_large`]), at most
+/// [`RESOLVER_CALLERS_MAX`] are read, and together they hold no more than
+/// [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions and
+/// [`RESOLVER_BLOCKS_TOTAL`] blocks.
 ///
 /// # Arguments
 ///
-/// * `a` - The analysis, for each caller's instruction count.
+/// * `a` - The analysis, for each caller's size.
 /// * `callers` - The callers' entries, ascending.
 ///
 /// # Returns
@@ -1243,26 +1246,25 @@ fn resolver_calls(
 fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
     let mut read = Vec::new();
     let (mut large, mut past_count, mut past_total) = (0, 0, 0);
-    let mut spent = 0usize;
+    let mut spent = Size::default();
     for &caller in callers {
-        let size = a.function(caller).map_or(0, |f| f.instr_count);
-        if size > RESOLVER_INSTRUCTIONS_MAX {
+        let size = Size::of(a, caller);
+        let after = spent.plus(size);
+        if size.too_large() {
             large += 1;
         } else if read.len() == RESOLVER_CALLERS_MAX {
             past_count += 1;
-        } else if spent.saturating_add(size) > RESOLVER_INSTRUCTIONS_TOTAL {
+        } else if after.instructions > RESOLVER_INSTRUCTIONS_TOTAL
+            || after.blocks > RESOLVER_BLOCKS_TOTAL
+        {
             past_total += 1;
         } else {
-            spent += size;
+            spent = after;
             read.push(caller);
         }
     }
     let mut cuts = Cuts::default();
-    cuts.add(
-        large,
-        "caller",
-        format!("over {RESOLVER_INSTRUCTIONS_MAX} instructions"),
-    );
+    cuts.add(large, "caller", too_large());
     cuts.add(
         past_count,
         "caller",
@@ -1271,7 +1273,9 @@ fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
     cuts.add(
         past_total,
         "caller",
-        format!("past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all"),
+        format!(
+            "past {RESOLVER_INSTRUCTIONS_TOTAL} instructions or {RESOLVER_BLOCKS_TOTAL} blocks in all"
+        ),
     );
     (read, cuts)
 }
@@ -1465,8 +1469,10 @@ mod tests {
     fn the_catalog_states_the_resolver_bounds() {
         let bounds = [
             super::RESOLVER_CALLERS_MAX,
-            super::RESOLVER_INSTRUCTIONS_MAX,
+            super::calls::CALLER_INSTRUCTIONS_MAX,
+            crate::analysis::decompile::export::BUDGET_BLOCKS,
             super::RESOLVER_INSTRUCTIONS_TOTAL,
+            super::RESOLVER_BLOCKS_TOTAL,
         ];
         assert!(crate::answer::catalog::states_bounds(
             "borer://dynimports",
