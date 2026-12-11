@@ -24,6 +24,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
     let mut arrays: Vec<(String, u64)> = Vec::new();
     let mut bools: Vec<String> = Vec::new();
     let index = LocalLines::of(lines);
+    let sources = Sources::of(lines);
     for line in lines.iter() {
         if line.contains("//") {
             continue;
@@ -36,7 +37,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             for name in names.split(", ").map(str::trim) {
                 if name.starts_with("local_") {
                     let at = index.on(lines, name);
-                    if let Some(ty) = local_api_pointer(lines, &at, name) {
+                    if let Some(ty) = local_api_pointer(lines, &sources, &at, name) {
                         ptrs.push((name.to_owned(), ty));
                     } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
                         arrays.push((name.to_owned(), span));
@@ -55,6 +56,11 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
         }
     }
     let sig_changed = propagate_char_ptr_params(lines, &ptrs);
+    let sources = if sig_changed {
+        Sources::of(lines)
+    } else {
+        sources
+    };
     for line in lines.iter() {
         if line.contains("//") {
             continue;
@@ -72,9 +78,9 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
                 && !arrays.iter().any(|(n, _)| n == name)
                 && let Some(ty) = {
                     let at = index.on(lines, name);
-                    local_copy_pointer(lines, &at, name, &ptrs).or_else(|| {
+                    local_copy_pointer(lines, &sources, &at, name, &ptrs).or_else(|| {
                         sig_changed
-                            .then(|| local_api_pointer(lines, &at, name))
+                            .then(|| local_api_pointer(lines, &sources, &at, name))
                             .flatten()
                     })
                 }
@@ -177,6 +183,67 @@ impl LocalLines {
     }
 }
 
+/// What [`classify_ident_rhs`] reads of a text to find what declares or
+/// defines a name, read once for every name rather than once per name.
+///
+/// It describes the text as it was when read, so a change to the text
+/// needs a new one.
+#[derive(Debug)]
+struct Sources {
+    /// Each word with the lines it is on ([`word_lines`]): the only lines
+    /// that assign, locate or mention it.
+    words: BTreeMap<String, Vec<usize>>,
+    /// The globals a located declaration (`char *optarg; // @...`) types
+    /// `char *`.
+    char_globals: BTreeSet<String>,
+    /// The text after `// signature: ` of each signature line, in order.
+    signatures: Vec<String>,
+}
+
+impl Sources {
+    /// Indexes a text.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function, header lines included.
+    fn of(lines: &[String]) -> Self {
+        let char_globals = lines
+            .iter()
+            .filter_map(|l| {
+                let (code, note) = l.split_once(" //")?;
+                let code: String = code
+                    .trim()
+                    .trim_start_matches("extern ")
+                    .split_whitespace()
+                    .collect();
+                let name = code.strip_prefix("char*")?.strip_suffix(';')?;
+                note.trim_start().starts_with('@').then(|| name.to_owned())
+            })
+            .collect();
+        Self {
+            words: word_lines(lines)
+                .into_iter()
+                .map(|(w, at)| (w.to_owned(), at))
+                .collect(),
+            char_globals,
+            signatures: lines
+                .iter()
+                .filter_map(|l| l.strip_prefix("// signature: "))
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// The indices of the lines that mention `name` as a word, ascending.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - An identifier.
+    fn on(&self, name: &str) -> &[usize] {
+        self.words.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Replaces refined local variable names in declaration lines and splices their
 /// new declarations directly after the last modified declaration line.
 fn rewrite_local_declarations(
@@ -252,7 +319,7 @@ fn propagate_char_ptr_params(lines: &mut [String], ptrs: &[(String, &'static str
         }) else {
             continue;
         };
-        if assigned_values(lines, &param) > 0 {
+        if assigned_values(&*lines, &param) > 0 {
             continue;
         }
         let copy_stmt = format!("{local} = {param};");
@@ -340,9 +407,15 @@ fn byte_buffer_local_span(
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
+/// * `sources` - What declares or defines each name of `lines`.
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
-fn local_api_pointer(lines: &[String], at: &[usize], name: &str) -> Option<&'static str> {
+fn local_api_pointer(
+    lines: &[String],
+    sources: &Sources,
+    at: &[usize],
+    name: &str,
+) -> Option<&'static str> {
     let mut found: Option<&'static str> = None;
     let mut byte_step = false;
     let amp = format!("&{name}");
@@ -361,6 +434,7 @@ fn local_api_pointer(lines: &[String], at: &[usize], name: &str) -> Option<&'sta
         if is_chain_write
             && !check_chain_write(
                 lines,
+                sources,
                 name,
                 parts[parts.len() - 1].trim(),
                 before,
@@ -373,7 +447,15 @@ fn local_api_pointer(lines: &[String], at: &[usize], name: &str) -> Option<&'sta
         for part in header_parts(line.trim()) {
             if let Some((lhs, rhs)) = part.split_once(" = ")
                 && lhs.trim() == name
-                && !check_chain_write(lines, name, rhs.trim(), before, &mut found, &mut byte_step)
+                && !check_chain_write(
+                    lines,
+                    sources,
+                    name,
+                    rhs.trim(),
+                    before,
+                    &mut found,
+                    &mut byte_step,
+                )
             {
                 return None;
             }
@@ -517,6 +599,7 @@ fn check_pointer_read(
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
+/// * `sources` - What declares or defines each name of `lines`.
 /// * `name` - The stack local's name.
 /// * `rhs` - The right-hand side of the assignment.
 /// * `before` - The line index of the assignment.
@@ -524,6 +607,7 @@ fn check_pointer_read(
 /// * `byte_step` - Set when `rhs` steps from `name`.
 fn check_chain_write(
     lines: &[String],
+    sources: &Sources,
     name: &str,
     rhs: &str,
     before: usize,
@@ -538,7 +622,7 @@ fn check_chain_write(
         *byte_step = true;
         return true;
     }
-    match classify_rhs(lines, rhs, 0, before) {
+    match classify_rhs(lines, sources, rhs, 0, before) {
         RhsType::Known(ty) => {
             if found.is_some_and(|f| f != ty) {
                 return false;
@@ -567,10 +651,17 @@ enum RhsType {
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
+/// * `sources` - What declares or defines each name of `lines`.
 /// * `rhs` - The right-hand side of an assignment.
 /// * `depth` - Assignments already followed. Stops at 4.
 /// * `before` - The line index of the assignment.
-fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsType {
+fn classify_rhs(
+    lines: &[String],
+    sources: &Sources,
+    rhs: &str,
+    depth: u8,
+    before: usize,
+) -> RhsType {
     if depth == 4 {
         return RhsType::NonPointer;
     }
@@ -590,18 +681,16 @@ fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsTyp
         return RhsType::Known("char*");
     }
     if is_ident(rhs) {
-        return classify_ident_rhs(lines, rhs, depth, before);
+        return classify_ident_rhs(lines, sources, rhs, depth, before);
     }
     if let Some(param) = rhs
         .strip_suffix("->field_0x0")
         .or_else(|| rhs.strip_prefix('*'))
         .filter(|p| is_ident(p))
-        && lines.iter().any(|l| {
-            l.strip_prefix("// signature: ").is_some_and(|sig| {
-                sig.split(['(', ',', ')'])
-                    .map(str::trim)
-                    .any(|p| p == format!("char **{param}") || p == format!("const char **{param}"))
-            })
+        && sources.signatures.iter().any(|sig| {
+            sig.split(['(', ',', ')'])
+                .map(str::trim)
+                .any(|p| p == format!("char **{param}") || p == format!("const char **{param}"))
         })
     {
         return RhsType::Known("char*");
@@ -612,7 +701,7 @@ fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsTyp
         .map(|(b, _)| b)
         .filter(|b| is_ident(b) && rhs.ends_with(']'))
         && matches!(
-            classify_ident_rhs(lines, base, depth + 1, before),
+            classify_ident_rhs(lines, sources, base, depth + 1, before),
             RhsType::Known("char**")
         )
     {
@@ -635,8 +724,8 @@ fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsTyp
     }
     if let Some((a, b)) = ternary_arms(&l) {
         return match (
-            classify_rhs(lines, a, depth + 1, before),
-            classify_rhs(lines, b, depth + 1, before),
+            classify_rhs(lines, sources, a, depth + 1, before),
+            classify_rhs(lines, sources, b, depth + 1, before),
         ) {
             (RhsType::NonPointer, _) | (_, RhsType::NonPointer) => RhsType::NonPointer,
             (RhsType::Known(t1), RhsType::Known(t2)) if t1 != t2 => RhsType::NonPointer,
@@ -648,10 +737,10 @@ fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsTyp
         && !a.contains('(')
         && !b.contains(')')
         && (matches!(
-            classify_rhs(lines, a, depth + 1, before),
+            classify_rhs(lines, sources, a, depth + 1, before),
             RhsType::Known("char*")
         ) || matches!(
-            classify_rhs(lines, b, depth + 1, before),
+            classify_rhs(lines, sources, b, depth + 1, before),
             RhsType::Known("char*")
         ))
     {
@@ -666,48 +755,46 @@ fn classify_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsTyp
 /// (the C library's `optarg`, which the declaration states only when the
 /// binary's format exports it, [`typelib::data_type`]) and a
 /// single-assignment definition each say what it is.
-fn classify_ident_rhs(lines: &[String], rhs: &str, depth: u8, before: usize) -> RhsType {
-    let located_char_pointer = |l: &String| {
-        let (code, note) = l.split_once(" //").unwrap_or((l, ""));
-        let code: String = code
-            .trim()
-            .trim_start_matches("extern ")
-            .split_whitespace()
-            .collect();
-        note.trim_start().starts_with('@') && code == format!("char*{rhs};")
-    };
-    if lines.iter().any(located_char_pointer) {
+fn classify_ident_rhs(
+    lines: &[String],
+    sources: &Sources,
+    rhs: &str,
+    depth: u8,
+    before: usize,
+) -> RhsType {
+    if sources.char_globals.contains(rhs) {
         return RhsType::Known("char*");
     }
-    for line in lines {
-        if let Some(sig) = line.strip_prefix("// signature: ") {
-            for p in sig.split(['(', ',', ')']).map(str::trim) {
-                if ["char *", "const char *", "uint8_t *", "int8_t *"]
-                    .iter()
-                    .any(|t| p == format!("{t}{rhs}"))
-                {
-                    return RhsType::Known("char*");
-                }
-                if p == format!("void **{rhs}") {
-                    return RhsType::Known("void**");
-                }
-                if p == format!("char **{rhs}") || p == format!("const char **{rhs}") {
-                    return RhsType::Known("char**");
-                }
-                if p == format!("FILE *{rhs}") {
-                    return RhsType::Known("FILE*");
-                }
-                if let Some((ty, n)) = p.rsplit_once(' ')
-                    && n == rhs
-                    && narrow_type(ty.trim()).is_some()
-                {
-                    return RhsType::NonPointer;
-                }
-            }
+    let params = sources
+        .signatures
+        .iter()
+        .flat_map(|sig| sig.split(['(', ',', ')']))
+        .map(str::trim);
+    for p in params {
+        if ["char *", "const char *", "uint8_t *", "int8_t *"]
+            .iter()
+            .any(|t| p == format!("{t}{rhs}"))
+        {
+            return RhsType::Known("char*");
+        }
+        if p == format!("void **{rhs}") {
+            return RhsType::Known("void**");
+        }
+        if p == format!("char **{rhs}") || p == format!("const char **{rhs}") {
+            return RhsType::Known("char**");
+        }
+        if p == format!("FILE *{rhs}") {
+            return RhsType::Known("FILE*");
+        }
+        if let Some((ty, n)) = p.rsplit_once(' ')
+            && n == rhs
+            && narrow_type(ty.trim()).is_some()
+        {
+            return RhsType::NonPointer;
         }
     }
-    if let Some(src) = sole_rhs(lines, rhs, before) {
-        return classify_rhs(lines, src, depth + 1, before);
+    if let Some(src) = sole_rhs(lines, sources.on(rhs), rhs, before) {
+        return classify_rhs(lines, sources, src, depth + 1, before);
     }
     RhsType::Neutral
 }
@@ -854,10 +941,13 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
+/// * `sources` - What declares or defines each name of `lines`.
+/// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
 fn local_copy_pointer(
     lines: &[String],
+    sources: &Sources,
     at: &[usize],
     name: &str,
     ptrs: &[(String, &'static str)],
@@ -907,7 +997,10 @@ fn local_copy_pointer(
                     found = Some(*ty);
                     byte_step |= stepped;
                 } else if !matches!(rhs, "0" | "NULL" | "nullptr")
-                    && !matches!(classify_rhs(lines, rhs, 0, before), RhsType::Neutral)
+                    && !matches!(
+                        classify_rhs(lines, sources, rhs, 0, before),
+                        RhsType::Neutral
+                    )
                 {
                     return None;
                 }

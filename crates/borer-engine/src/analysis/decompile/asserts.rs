@@ -355,16 +355,19 @@ pub(super) fn assert_names(lines: &[String]) -> Vec<Rename> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The decompiled lines.
+/// * `lines` - The decompiled lines, or at least each that mentions `var`.
 /// * `var` - The variable.
-pub(super) fn assigned_values(lines: &[String], var: &str) -> usize {
+pub(super) fn assigned_values<'a>(lines: impl IntoIterator<Item = &'a String>, var: &str) -> usize {
     /// Operators that write their left side from its old value.
     const UPDATES: [&str; 12] = [
         "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
     ];
     let mut constants: BTreeSet<u64> = BTreeSet::new();
     let mut others = 0usize;
-    for line in lines.iter().filter(|l| !l.trim_start().starts_with("//")) {
+    for line in lines
+        .into_iter()
+        .filter(|l| !l.trim_start().starts_with("//"))
+    {
         let code = without_literals(line);
         for (w, start, end) in words(&code) {
             if w != var {

@@ -1095,16 +1095,25 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
-/// * `name` - The variable.
+/// * `holding` - The indices of the lines that mention `name` as a word
+///   ([`word_lines`]), ascending: the only ones that assign or locate it.
+/// * `name` - The variable, an identifier.
 /// * `before` - The line index of the use. Earlier lines are the only ones read.
 ///
 /// # Returns
 ///
 /// The right-hand side, or `None` when `name` is a global, is written
 /// more than once before the use, or is not assigned before it.
-fn sole_rhs<'a>(lines: &'a [String], name: &str, before: usize) -> Option<&'a str> {
+fn sole_rhs<'a>(
+    lines: &'a [String],
+    holding: &[usize],
+    name: &str,
+    before: usize,
+) -> Option<&'a str> {
+    let held = |k: &usize| lines.get(*k);
+    let earlier = || holding.iter().take_while(|&&k| k < before).filter_map(held);
     let mut found = None;
-    for line in lines.iter().take(before).filter(|l| !l.starts_with("//")) {
+    for line in earlier().filter(|l| !l.starts_with("//")) {
         let code = line.split("//").next().unwrap_or("").trim();
         let Some(stmt) = code.strip_suffix(';') else {
             continue;
@@ -1120,23 +1129,23 @@ fn sole_rhs<'a>(lines: &'a [String], name: &str, before: usize) -> Option<&'a st
         }
         found = Some(rhs.trim());
     }
-    found.filter(|_| !global_name(lines, name) && assigned_values(&lines[..before], name) == 1)
+    found.filter(|_| {
+        !global_name(holding.iter().filter_map(held), name) && assigned_values(earlier(), name) == 1
+    })
 }
 
 /// Tells whether `name` is a global the text locates with `// @`.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `lines` - Lines of the function, at least each that mentions `name`.
 /// * `name` - The variable.
 ///
 /// # Returns
 ///
 /// Whether a declaration of `name` carries an address comment.
-fn global_name(lines: &[String], name: &str) -> bool {
-    lines
-        .iter()
-        .any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
+fn global_name<'a>(mut lines: impl Iterator<Item = &'a String>, name: &str) -> bool {
+    lines.any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
 }
 
 /// The words before a line's `// @` address comment, `None` when it has
@@ -1177,7 +1186,15 @@ fn resolved_format(lines: &[String], expr: &str, depth: u8, before: usize) -> Op
     if !is_ident(expr) {
         return None;
     }
-    resolved_format(lines, sole_rhs(lines, expr, before)?, depth + 1, before)
+    let holding: Vec<usize> = (0..lines.len())
+        .filter(|&k| lines.get(k).is_some_and(|l| mentions_ident(l, expr)))
+        .collect();
+    resolved_format(
+        lines,
+        sole_rhs(lines, &holding, expr, before)?,
+        depth + 1,
+        before,
+    )
 }
 
 /// What a variadic format argument is, when the format is not itself a
