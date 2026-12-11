@@ -606,3 +606,18 @@ pub fn resource_name(uri: &str) -> &str {
     let path = uri.strip_prefix("borer://").unwrap_or(uri);
     path.split_once('/').map_or(path, |(name, _)| name)
 }
+
+/// Tells whether a resource's description states each of `bounds`, so a
+/// bound changed in code cannot leave the catalog behind.
+///
+/// # Arguments
+///
+/// * `uri` - The resource, as [`RESOURCES`] lists it.
+/// * `bounds` - The numbers its description must state.
+#[cfg(test)]
+pub(crate) fn states_bounds(uri: &str, bounds: &[usize]) -> bool {
+    RESOURCES
+        .iter()
+        .find(|(listed, _)| *listed == uri)
+        .is_some_and(|(_, text)| bounds.iter().all(|b| text.contains(&b.to_string())))
+}

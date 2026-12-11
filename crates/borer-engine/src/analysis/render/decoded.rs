@@ -475,3 +475,22 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
+
+    /// The catalog's description of `borer://decoded` states the caps the
+    /// read uses.
+    ///
+    /// # Panics
+    ///
+    /// When a cap is missing from the description.
+    #[test]
+    fn the_catalog_states_the_decoded_caps() {
+        assert!(crate::answer::catalog::states_bounds(
+            "borer://decoded",
+            &[CANDIDATES_MAX, SITES_MAX, SITE_RUNS_MAX]
+        ));
+    }
+}

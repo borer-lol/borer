@@ -1449,6 +1449,24 @@ mod tests {
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
     }
 
+    /// The catalog's description of `borer://dynimports` states the bounds
+    /// the read uses.
+    ///
+    /// # Panics
+    ///
+    /// When a bound is missing from the description.
+    #[test]
+    fn the_catalog_states_the_resolver_bounds() {
+        let bounds = [
+            super::RESOLVER_CALLERS_MAX,
+            super::RESOLVER_INSTRUCTIONS_MAX,
+            super::RESOLVER_INSTRUCTIONS_TOTAL,
+        ];
+        assert!(crate::answer::catalog::states_bounds(
+            "borer://dynimports",
+            &bounds
+        ));
+    }
     /// A resolver caller whose decompile is cancelled gives no calls, so it
     /// counts as unread; read whole it gives its one call.
     ///
