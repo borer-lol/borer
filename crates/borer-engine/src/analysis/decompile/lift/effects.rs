@@ -132,7 +132,7 @@ pub(crate) struct ImportNames {
     /// The entries of the thunks jumping through each slot, in address
     /// order, so a prototype stated at any of them is found per import
     /// ([`stated_import`]).
-    pub(in crate::analysis::decompile) thunks: BTreeMap<u64, Vec<u64>>,
+    pub(crate) thunks: BTreeMap<u64, Vec<u64>>,
 }
 
 /// Returns the import name tables of the program, built the first time.

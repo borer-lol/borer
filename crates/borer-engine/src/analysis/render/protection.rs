@@ -993,8 +993,10 @@ impl Resolved {
 /// Reads the names the callers of the resolver APIs pass
 /// ([`dynamic_imports_tsv`]).
 ///
-/// The callers are those of each resolver's import slot and of the thunks
-/// jumping through it ([`callers_of`]). A caller over
+/// Each resolver slot is one entry however many import symbols name it,
+/// and the callers are those of every such slot and of the thunks jumping
+/// through it ([`callers_of`]); a call is matched to its slot by one
+/// lookup. A raised cancel flag reads no further symbol, caller or call. A caller over
 /// [`RESOLVER_BLOCKS_MAX`] blocks is not read, nor any past the first
 /// [`RESOLVER_CALLERS_MAX`]; both are counted. Each other is read once from
 /// its structured decompile ([`call_sites`]), with no layout or polish, and
@@ -1007,21 +1009,37 @@ impl Resolved {
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
 fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
-    let reaches: Vec<(Reach, bool)> = p
+    let mut slots: BTreeMap<u64, (&str, bool)> = BTreeMap::new();
+    for s in p
         .symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
-        .filter_map(|s| {
-            let bare = bare_name(&s.name);
-            let &(_, is_lib) = RESOLVERS.iter().find(|(r, _)| *r == bare)?;
-            Some((Reach::import(a, s.addr, &s.name), is_lib))
-        })
-        .collect();
-    let callers: BTreeSet<u64> = reaches
-        .iter()
-        .flat_map(|(r, _)| callers_of(a, r).0)
-        .collect();
-    let callers: Vec<u64> = callers.into_iter().collect();
+        .take_while(|_| !crate::cancel::Cancel::raised())
+    {
+        let bare = bare_name(&s.name);
+        if let Some(&(api, is_lib)) = RESOLVERS.iter().find(|(r, _)| *r == bare) {
+            slots.entry(s.addr).or_insert((api, is_lib));
+        }
+    }
+    let imports = crate::analysis::decompile::lift::import_tables(p, a);
+    let mut slot_of: BTreeMap<u64, u64> = BTreeMap::new();
+    for &slot in slots.keys() {
+        slot_of.insert(slot, slot);
+        for &thunk in imports.thunks.get(&slot).into_iter().flatten() {
+            slot_of.insert(thunk, slot);
+        }
+    }
+    let reach = Reach {
+        name: String::new(),
+        entries: slot_of
+            .iter()
+            .filter(|(target, slot)| target != slot)
+            .map(|(&target, _)| target)
+            .collect(),
+        slots: slots.keys().copied().collect(),
+        import: None,
+    };
+    let callers: Vec<u64> = callers_of(a, &reach).0.into_iter().collect();
     let (large, small): (Vec<u64>, Vec<u64>) = callers.iter().copied().partition(|&c| {
         a.function(c)
             .is_some_and(|f| f.blocks.len() > RESOLVER_BLOCKS_MAX)
@@ -1031,19 +1049,31 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         &read,
         RESOLVER_PAR_MIN,
         || (),
-        |(), &entry| call_sites(p, a, o, entry).unwrap_or_default(),
+        |(), &entry| {
+            if crate::cancel::Cancel::raised() {
+                Vec::new()
+            } else {
+                call_sites(p, a, o, entry).unwrap_or_default()
+            }
+        },
     );
     let mut apis: BTreeSet<String> = BTreeSet::new();
     let mut dlls: BTreeSet<String> = BTreeSet::new();
-    for site in sites.iter().flatten() {
-        let Some(target) = site.target else {
+    for site in sites
+        .iter()
+        .flatten()
+        .take_while(|_| !crate::cancel::Cancel::raised())
+    {
+        let Some(&(api, is_lib)) = site
+            .target
+            .and_then(|t| slot_of.get(&t))
+            .and_then(|slot| slots.get(slot))
+        else {
             continue;
         };
-        for (reach, is_lib) in reaches.iter().filter(|(r, _)| r.reaches(target)) {
-            if let Some(name) = resolver_name(p, &reach.name, *is_lib, &site.args) {
-                let into = if *is_lib { &mut dlls } else { &mut apis };
-                into.insert(name);
-            }
+        if let Some(name) = resolver_name(p, api, is_lib, &site.args) {
+            let into = if is_lib { &mut dlls } else { &mut apis };
+            into.insert(name);
         }
     }
     Resolved {

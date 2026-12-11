@@ -478,7 +478,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         else {
             continue;
         };
-        let reach = Reach::import(a, sym.addr, &sym.name);
+        let reach = Reach::import(p, a, sym.addr, &sym.name);
         let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX.saturating_sub(read));
         callers += gathered.callers;
         read += gathered.read;

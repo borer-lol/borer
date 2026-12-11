@@ -60,6 +60,8 @@ mod pdb;
 mod projects;
 #[path = "hostile/records.rs"]
 mod records;
+#[path = "hostile/resolvers.rs"]
+mod resolvers;
 #[path = "hostile/rsrc.rs"]
 mod rsrc;
 #[path = "hostile/search.rs"]

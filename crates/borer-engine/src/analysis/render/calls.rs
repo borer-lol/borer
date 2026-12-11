@@ -32,14 +32,15 @@ impl Reach {
     ///
     /// # Arguments
     ///
+    /// * `p` - The loaded image, for the thunks.
     /// * `a` - The analysis, for the thunks.
     /// * `slot` - The import's slot.
     /// * `name` - The import's name as the symbol table spells it.
-    pub(super) fn import(a: &Analysis, slot: u64, name: &str) -> Reach {
+    pub(super) fn import(p: &Program, a: &Analysis, slot: u64, name: &str) -> Reach {
         let bare = bare_name(name).to_owned();
         Reach {
             name: bare.clone(),
-            entries: thunks(a, slot),
+            entries: thunks(p, a, slot),
             slots: BTreeSet::from([slot]),
             import: Some(bare),
         }
@@ -50,7 +51,7 @@ impl Reach {
     /// # Arguments
     ///
     /// * `target` - The call's entry or the constant address it reads.
-    pub(super) fn reaches(&self, target: u64) -> bool {
+    fn reaches(&self, target: u64) -> bool {
         self.entries.contains(&target) || self.slots.contains(&target)
     }
 
@@ -68,17 +69,21 @@ impl Reach {
     }
 }
 
-/// The entries of the functions that are one jump through `slot`.
+/// The entries of the functions that are one jump through `slot`, read
+/// from the memoized import tables ([`import_tables`]).
 ///
 /// # Arguments
 ///
+/// * `p` - The loaded image.
 /// * `a` - The analysis.
 /// * `slot` - The slot.
-fn thunks(a: &Analysis, slot: u64) -> BTreeSet<u64> {
-    a.functions
-        .iter()
-        .filter(|f| f.thunk == Some(slot))
-        .map(|f| f.entry)
+fn thunks(p: &Program, a: &Analysis, slot: u64) -> BTreeSet<u64> {
+    import_tables(p, a)
+        .thunks
+        .get(&slot)
+        .into_iter()
+        .flatten()
+        .copied()
         .collect()
 }
 
@@ -100,14 +105,14 @@ pub(super) fn reach_of(p: &Program, a: &Analysis, o: &Overlay, va: u64) -> Resul
         .iter()
         .find(|s| s.kind == SymbolKind::Import && s.addr == va && va != 0)
     {
-        return Ok(Reach::import(a, va, &s.name));
+        return Ok(Reach::import(p, a, va, &s.name));
     }
     let mut reach = if let Some(f) = a.function(va) {
         let mut entries = BTreeSet::from([va]);
         let mut slots = BTreeSet::new();
         let mut import = None;
         if let Some(slot) = f.thunk {
-            entries.extend(thunks(a, slot));
+            entries.extend(thunks(p, a, slot));
             slots.insert(slot);
             import = p
                 .symbols
@@ -198,6 +203,7 @@ pub(super) fn callers_of(a: &Analysis, reach: &Reach) -> (BTreeSet<u64>, BTreeMa
         .iter()
         .map(|e| (*e, false))
         .chain(reach.slots.iter().map(|s| (*s, true)))
+        .take_while(|_| !crate::cancel::Cancel::raised())
     {
         for s in a.xrefs_to(target) {
             let Some(from) = s.from_entry.filter(|f| !reach.is_thunk(a, *f)) else {

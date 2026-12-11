@@ -756,7 +756,7 @@ fn unread_lookups(p: &Program, a: &Analysis, o: &Overlay) -> Option<(usize, usiz
     let sym = p.symbols.iter().find(|s| {
         s.kind == SymbolKind::Import && s.addr != 0 && bare_name(&s.name) == "GetProcAddress"
     })?;
-    let reach = Reach::import(a, sym.addr, &sym.name);
+    let reach = Reach::import(p, a, sym.addr, &sym.name);
     let found = gather(p, a, o, &reach, CALLERS).found;
     let unread = found
         .iter()
