@@ -876,6 +876,20 @@ pub(super) const RESOLVERS: [(&str, bool); 8] = [
 /// Fewest resolver callers worth decompiling across the cores.
 const RESOLVER_PAR_MIN: usize = 8;
 
+/// Most resolver callers read, the lowest addresses first; the rest are
+/// counted, so thousands of callers cannot hold the triage that reads them.
+const RESOLVER_CALLERS_MAX: usize = 256;
+
+/// Most basic blocks a resolver caller may hold to be read.
+///
+/// It is the export's bound
+/// ([`crate::analysis::decompile::export::BUDGET_BLOCKS`]), about
+/// twice the largest resolver caller measured (2,894 blocks, `shell32.dll`),
+/// since one huge function costs seconds to minutes. Counted from
+/// discovery's blocks, never time, so the answer is the same at any thread
+/// count.
+const RESOLVER_BLOCKS_MAX: usize = 4096;
+
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
 
@@ -886,7 +900,9 @@ pub(super) const DYNIMPORTS_MAX: usize = 400;
 /// malware keeps its real capability off the list a quick look reads. The
 /// callers of the resolver APIs are decompiled and the string each passes is
 /// collected, so the hidden imports are named. Only the functions that call
-/// a resolver are decompiled, across the cores, so this stays cheap.
+/// a resolver are decompiled, across the cores, at most 256 of them and
+/// none over 4096 blocks (`RESOLVER_CALLERS_MAX`, `RESOLVER_BLOCKS_MAX`),
+/// so this stays cheap; the first line counts the callers left unread.
 ///
 /// # Arguments
 ///
@@ -941,24 +957,36 @@ struct Resolved {
     dlls: BTreeSet<String>,
     /// Entries of the functions calling a resolver, ascending.
     callers: Vec<u64>,
+    /// Of those, the ones read.
+    read: usize,
+    /// Of those, the ones not read for holding more than
+    /// [`RESOLVER_BLOCKS_MAX`] blocks.
+    large: usize,
 }
 
 impl Resolved {
-    /// Returns the counts line [`dynamic_imports_tsv`] starts with.
+    /// Returns the counts line [`dynamic_imports_tsv`] starts with, which
+    /// says how many callers went unread when a bound left any.
     fn summary(&self) -> Summary {
-        Summary::new(
-            format!(
-                "{} function{} resolved at runtime, {} librar{} loaded, from {} call site group{}",
-                self.apis.len(),
-                plural(self.apis.len()),
-                self.dlls.len(),
-                if self.dlls.len() == 1 { "y" } else { "ies" },
-                self.callers.len(),
-                plural(self.callers.len())
-            ),
+        let total = self.callers.len();
+        let mut headline = format!(
+            "{} function{} resolved at runtime, {} librar{} loaded, from {total} call site group{}",
             self.apis.len(),
-            self.callers.iter().copied(),
-        )
+            plural(self.apis.len()),
+            self.dlls.len(),
+            if self.dlls.len() == 1 { "y" } else { "ies" },
+            plural(total)
+        );
+        if self.read < total {
+            let _ = write!(
+                headline,
+                "; names read in {} of {total} callers ({} over {RESOLVER_BLOCKS_MAX} blocks, {} past the first {RESOLVER_CALLERS_MAX})",
+                self.read,
+                self.large,
+                total.saturating_sub(self.large).saturating_sub(self.read)
+            );
+        }
+        Summary::new(headline, self.apis.len(), self.callers.iter().copied())
     }
 }
 
@@ -966,8 +994,10 @@ impl Resolved {
 /// ([`dynamic_imports_tsv`]).
 ///
 /// The callers are those of each resolver's import slot and of the thunks
-/// jumping through it ([`callers_of`]). Each is read once from its
-/// structured decompile ([`call_sites`]), with no layout or polish, and
+/// jumping through it ([`callers_of`]). A caller over
+/// [`RESOLVER_BLOCKS_MAX`] blocks is not read, nor any past the first
+/// [`RESOLVER_CALLERS_MAX`]; both are counted. Each other is read once from
+/// its structured decompile ([`call_sites`]), with no layout or polish, and
 /// every call reaching a resolver gives the name it passes
 /// ([`resolver_name`]).
 ///
@@ -992,8 +1022,13 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         .flat_map(|(r, _)| callers_of(a, r).0)
         .collect();
     let callers: Vec<u64> = callers.into_iter().collect();
+    let (large, small): (Vec<u64>, Vec<u64>) = callers.iter().copied().partition(|&c| {
+        a.function(c)
+            .is_some_and(|f| f.blocks.len() > RESOLVER_BLOCKS_MAX)
+    });
+    let read: Vec<u64> = small.into_iter().take(RESOLVER_CALLERS_MAX).collect();
     let sites = crate::analysis::striped_with(
-        &callers,
+        &read,
         RESOLVER_PAR_MIN,
         || (),
         |(), &entry| call_sites(p, a, o, entry).unwrap_or_default(),
@@ -1014,6 +1049,8 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     Resolved {
         apis,
         dlls,
+        read: read.len(),
+        large: large.len(),
         callers,
     }
 }

@@ -56,7 +56,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://dynimports",
-        "The APIs and DLLs the program resolves at runtime via GetProcAddress/LoadLibrary, the imports a thin table hides",
+        "The APIs and DLLs the program resolves at runtime via GetProcAddress/LoadLibrary, the imports a thin table hides; reads at most 256 calling functions, none over 4096 blocks, and its first line counts those left unread",
     ),
     (
         "borer://checks",

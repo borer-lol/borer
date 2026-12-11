@@ -1,7 +1,7 @@
 //! Protection, capabilities, checks and anti-analysis reports.
 
 use super::*;
-use borer_engine::num::from_usize;
+use borer_engine::num::{from_usize, lo32};
 
 /// The protection profile says whether reading the text is worth anything.
 ///
@@ -394,5 +394,68 @@ fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
         borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
         "# 2 functions resolved at runtime, 0 libraries loaded, from 2 call site groups\n\
          # resolved functions:\n  VirtualAllocEx\n  WriteProcessMemory\n"
+    );
+}
+
+/// Returns the triage's dynamic-imports line of [`resolver_image`] with no
+/// data.
+///
+/// # Arguments
+///
+/// * `functions` - Each function's entry and body.
+/// * `slot` - The import slot, page-aligned plus `0x800`.
+fn resolver_line(functions: &[(usize, Vec<u8>)], slot: usize) -> String {
+    let p = resolver_image(functions, &[], slot);
+    let a = Analysis::compute(&p);
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &Overlay::default());
+    triage
+        .lines()
+        .find(|l| l.starts_with("# dynamic imports:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Returns `call [rip+disp]` reaching `slot` from `at`, then `ret`.
+///
+/// # Arguments
+///
+/// * `at` - Where the call is placed, below `slot`.
+/// * `slot` - The slot it calls through.
+fn call_slot(at: usize, slot: usize) -> Vec<u8> {
+    let disp = lo32(from_usize(slot - (at + 6)));
+    let mut code = vec![0xff, 0x15]; // ASM: call [rip+disp]
+    code.extend(disp.to_le_bytes());
+    code.push(0xc3); // ASM: ret
+    code
+}
+
+/// Past the first 256 resolver callers the rest go unread, and
+/// the triage's line says how many.
+#[test]
+fn resolver_callers_past_the_cap_are_counted_unread() {
+    let callers: Vec<(usize, Vec<u8>)> = (0..257)
+        .map(|i| 0x1000 + i * 0x10)
+        .map(|at| (at, call_slot(at, 0x3800)))
+        .collect();
+    assert_eq!(
+        resolver_line(&callers, 0x3800),
+        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 call \
+         site groups; names read in 256 of 257 callers (0 over 4096 blocks, 1 past the first 256)"
+    );
+}
+
+/// A resolver caller of more than 4096 blocks goes unread, and the triage's
+/// line says so.
+#[test]
+fn a_resolver_caller_over_the_block_budget_is_counted_unread() {
+    let mut body = Vec::new();
+    for _ in 0..2049 {
+        body.extend([0x85, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0]); // ASM: test eax, eax; je +2; inc ecx; inc eax
+    }
+    body.extend(call_slot(0x1000 + body.len(), 0x6800));
+    assert_eq!(
+        resolver_line(&[(0x1000, body)], 0x6800),
+        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 call site \
+         group; names read in 0 of 1 callers (1 over 4096 blocks, 0 past the first 256)"
     );
 }
