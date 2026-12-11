@@ -69,3 +69,12 @@ fn a_chain_of_widened_inits_is_decided_quickly() {
         .collect();
     assert!(polished_quickly(&guarded(&chain, "var15")).contains("do {"));
 }
+
+/// A local whose only assignment indexes itself polishes without the
+/// follow of its assignments overflowing.
+#[test]
+fn a_self_indexed_local_polishes() {
+    let _serial = serial();
+    let text = "// signature: void f(uint64_t a1)\nuint64_t local_10, local_20, local_28;\n\nlocal_20 = ((uint64_t*)local_20)[local_28];\nlocal_10 = local_20;\ng(local_10);\n";
+    assert!(polished_quickly(text).contains("g(local_10);"));
+}

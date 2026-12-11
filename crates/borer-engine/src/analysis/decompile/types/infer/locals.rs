@@ -653,7 +653,8 @@ enum RhsType {
 /// * `lines` - The function, header lines included.
 /// * `sources` - What declares or defines each name of `lines`.
 /// * `rhs` - The right-hand side of an assignment.
-/// * `depth` - Assignments already followed. Stops at 4.
+/// * `depth` - Assignments already followed. Stops from 4 on: an indexed
+///   base steps 2 at once.
 /// * `before` - The line index of the assignment.
 fn classify_rhs(
     lines: &[String],
@@ -662,7 +663,7 @@ fn classify_rhs(
     depth: u8,
     before: usize,
 ) -> RhsType {
-    if depth == 4 {
+    if depth >= 4 {
         return RhsType::NonPointer;
     }
     let rhs = rhs.trim();
@@ -1234,6 +1235,28 @@ mod tests {
         );
         assert!(joined.contains("char* local_18;"), "{joined}");
         assert!(joined.contains("char* local_20;"), "{joined}");
+    }
+
+    /// A local whose only assignment indexes itself is followed a bounded
+    /// number of times, not until the depth overflows.
+    #[test]
+    fn a_self_indexed_local_is_followed_a_bounded_time() {
+        let mut lines: Vec<String> = [
+            "// signature: void f(uint64_t a1)",
+            "uint64_t local_10, local_20, local_28;",
+            "",
+            "local_20 = ((uint64_t*)local_20)[local_28];",
+            "local_10 = local_20;",
+            "g(local_10);",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        refine_locals(&mut lines);
+        assert!(
+            lines.contains(&"uint64_t local_10, local_20, local_28;".to_owned()),
+            "{lines:?}"
+        );
     }
 
     /// A stack local holding only a library's struct pointer, handed on
