@@ -859,19 +859,99 @@ pub(super) fn telling_constant(v: u64) -> bool {
     power_of_ten != v && v.count_ones() != 1 && (v >= 0x1000 || v & 0xf != 0)
 }
 
-/// The resolver APIs whose string argument names a runtime import or DLL.
-///
-/// `(bare API name, is it a library load rather than a function lookup)`.
-pub(super) const RESOLVERS: [(&str, bool); 8] = [
-    ("GetProcAddress", false),
-    ("LdrGetProcedureAddress", false),
-    ("LoadLibraryA", true),
-    ("LoadLibraryW", true),
-    ("LoadLibraryExA", true),
-    ("LoadLibraryExW", true),
-    ("GetModuleHandleA", true),
-    ("LdrLoadDll", true),
+/// What a resolver looks up by the name it is passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Looks {
+    /// An exported function, by name or ordinal.
+    Function,
+    /// A library, by its file name.
+    Library,
+}
+
+/// How a resolver's name argument encodes its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    /// One byte a character, zero-terminated.
+    Ansi,
+    /// UTF-16, zero-terminated.
+    Wide,
+}
+
+/// A resolver API and the argument it takes the name in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Resolver {
+    /// The bare API name.
+    api: &'static str,
+    /// What it looks up.
+    looks: Looks,
+    /// The name argument's position, the first `0`.
+    name_at: usize,
+    /// How the name is encoded.
+    spelling: Spelling,
+}
+
+/// The resolver APIs whose name argument names a runtime import or DLL.
+const RESOLVERS: [Resolver; 8] = [
+    Resolver {
+        api: "GetProcAddress",
+        looks: Looks::Function,
+        name_at: 1,
+        spelling: Spelling::Ansi,
+    },
+    Resolver {
+        api: "LdrGetProcedureAddress",
+        looks: Looks::Function,
+        name_at: 1,
+        spelling: Spelling::Ansi,
+    },
+    Resolver {
+        api: "LoadLibraryA",
+        looks: Looks::Library,
+        name_at: 0,
+        spelling: Spelling::Ansi,
+    },
+    Resolver {
+        api: "LoadLibraryW",
+        looks: Looks::Library,
+        name_at: 0,
+        spelling: Spelling::Wide,
+    },
+    Resolver {
+        api: "LoadLibraryExA",
+        looks: Looks::Library,
+        name_at: 0,
+        spelling: Spelling::Ansi,
+    },
+    Resolver {
+        api: "LoadLibraryExW",
+        looks: Looks::Library,
+        name_at: 0,
+        spelling: Spelling::Wide,
+    },
+    Resolver {
+        api: "GetModuleHandleA",
+        looks: Looks::Library,
+        name_at: 0,
+        spelling: Spelling::Ansi,
+    },
+    Resolver {
+        api: "LdrLoadDll",
+        looks: Looks::Library,
+        name_at: 2,
+        spelling: Spelling::Wide,
+    },
 ];
+
+/// What one resolver call passes as the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Passed {
+    /// A name of the kind the resolver looks up.
+    Named(String),
+    /// An export's ordinal.
+    Ordinal,
+    /// Nothing the reader spells: computed, hashed or decrypted.
+    Unread,
+}
 
 /// Fewest resolver callers worth decompiling across the cores.
 const RESOLVER_PAR_MIN: usize = 8;
@@ -962,9 +1042,10 @@ pub(super) struct Resolved {
     /// Of those, the ones not read for holding more than
     /// [`RESOLVER_BLOCKS_MAX`] blocks.
     large: usize,
-    /// The `GetProcAddress` calls the read callers make.
+    /// The function lookups (`GetProcAddress`, `LdrGetProcedureAddress`)
+    /// the read callers make.
     pub(super) lookups: usize,
-    /// Of those, the ones passing a name no reader spells.
+    /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
     pub(super) unread_lookups: usize,
 }
 
@@ -1007,7 +1088,7 @@ impl Resolved {
 /// [`RESOLVER_CALLERS_MAX`]; both are counted. Each other is read once from
 /// its structured decompile ([`call_sites`]), with no layout or polish, and
 /// every call reaching a resolver gives the name it passes
-/// ([`resolver_name`]).
+/// ([`passed`]).
 ///
 /// # Arguments
 ///
@@ -1027,7 +1108,7 @@ pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> 
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
 fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
-    let mut slots: BTreeMap<u64, (&str, bool)> = BTreeMap::new();
+    let mut slots: BTreeMap<u64, &Resolver> = BTreeMap::new();
     for s in p
         .symbols
         .iter()
@@ -1035,8 +1116,8 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
         let bare = bare_name(&s.name);
-        if let Some(&(api, is_lib)) = RESOLVERS.iter().find(|(r, _)| *r == bare) {
-            slots.entry(s.addr).or_insert((api, is_lib));
+        if let Some(resolver) = RESOLVERS.iter().find(|r| r.api == bare) {
+            slots.entry(s.addr).or_insert(resolver);
         }
     }
     let imports = crate::analysis::decompile::lift::import_tables(p, a);
@@ -1083,20 +1164,27 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         .flatten()
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
-        let Some(&(api, is_lib)) = site
+        let Some(resolver) = site
             .target
             .and_then(|t| slot_of.get(&t))
             .and_then(|slot| slots.get(slot))
         else {
             continue;
         };
-        if api == "GetProcAddress" {
-            lookups += 1;
-            unread_lookups += usize::from(lookup_unread(p, &site.args));
-        }
-        if let Some(name) = resolver_name(p, api, is_lib, &site.args) {
-            let into = if is_lib { &mut dlls } else { &mut apis };
-            into.insert(name);
+        match (resolver.looks, passed(p, resolver, &site.args)) {
+            (Looks::Function, Passed::Named(name)) => {
+                lookups += 1;
+                apis.insert(name);
+            }
+            (Looks::Function, Passed::Ordinal) => lookups += 1,
+            (Looks::Function, Passed::Unread) => {
+                lookups += 1;
+                unread_lookups += 1;
+            }
+            (Looks::Library, Passed::Named(name)) => {
+                dlls.insert(name);
+            }
+            (Looks::Library, Passed::Ordinal | Passed::Unread) => {}
         }
     }
     Resolved {
@@ -1110,112 +1198,53 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     }
 }
 
-/// Tells whether a `GetProcAddress` call passes a name the decompiler
-/// cannot read: not a string literal, not the address of a string (one in
-/// a code section prints as its address), and not an ordinal.
-///
-/// # Arguments
-///
-/// * `p` - The loaded image, read where the name is an address.
-/// * `args` - The call's arguments by position.
-fn lookup_unread(p: &Program, args: &[CallArg]) -> bool {
-    /// Values below this passed as the name are ordinals.
-    const ORDINAL_END: u64 = 0x1_0000;
-    args.get(1).is_none_or(|n| {
-        n.string.is_none()
-            && n.value
-                .is_none_or(|v| v >= ORDINAL_END && cstr_at(p, v, 2, 256).is_none())
-    })
-}
-
 /// Reads the name one resolver call passes.
 ///
-/// The name is the last quoted literal among the arguments as the text
-/// writes them, else the string at the address the last argument spells
-/// ([`addressed_name`]), kept when it reads as a library's name
-/// ([`library_name`]) or an exported function's ([`function_name`]).
-///
-/// # Arguments
-///
-/// * `p` - The loaded image, read where a name is spelled as its address.
-/// * `api` - The resolver's bare name; a `W` one reads UTF-16.
-/// * `is_lib` - Whether it loads a library rather than resolving a function.
-/// * `args` - The call's arguments by position.
-///
-/// # Returns
-///
-/// The name, or `None` when no argument spells one of the kind the
-/// resolver takes.
-fn resolver_name(p: &Program, api: &str, is_lib: bool, args: &[CallArg]) -> Option<String> {
-    let text = args
-        .iter()
-        .map(|arg| arg.text.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let name = last_quoted(&text).or_else(|| addressed_name(p, api, &text))?;
-    let kept = if is_lib {
-        library_name(&name)
-    } else {
-        function_name(&name)
-    };
-    kept.then_some(name)
-}
-
-/// Reads the name a resolver call's last argument points at, when the text
-/// spells it as an address.
-///
-/// A string kept in a code section (a DLL that merges its read-only data
-/// into `.text`) is printed as its address, not as a literal.
+/// The name is the resolver's name argument: its string literal, else the
+/// string at its constant value in the resolver's spelling (one kept in a
+/// code section prints as its address, one the overlay names as that name),
+/// kept when it reads as the kind of name the resolver looks up
+/// ([`library_name`], [`function_name`]). Else a function lookup passing
+/// a value below `0x10000` passes an ordinal.
 ///
 /// msvcrt's `rename` calls `GetProcAddress(hModule, 0x10003ecc)` for
 /// `"MoveFileA"`, and triage called all 19 of its lookups unreadable.
 ///
 /// # Arguments
 ///
-/// * `p` - The loaded image.
-/// * `api` - The resolver; a `W` one reads UTF-16.
-/// * `args` - The call's argument text.
-///
-/// # Returns
-///
-/// The text at that address, or `None` when the last argument is no
-/// address or no string is there.
-pub(super) fn addressed_name(p: &Program, api: &str, args: &str) -> Option<String> {
+/// * `p` - The loaded image, read where the name is an address.
+/// * `resolver` - The resolver called.
+/// * `args` - The call's arguments by position.
+fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
+    /// Values below this passed as a function's name are ordinals.
+    const ORDINAL_END: u64 = 0x1_0000;
     /// Longest name read.
     const NAME_MAX: usize = 256;
-    let last = args.rsplit(',').next()?.trim();
-    let va = u64::from_str_radix(last.strip_prefix("0x")?, 16).ok()?;
-    let read = if api.ends_with('W') {
-        wstr_at(p, va, 2, NAME_MAX)
-    } else {
-        cstr_at(p, va, 2, NAME_MAX)
+    let Some(arg) = args.get(resolver.name_at) else {
+        return Passed::Unread;
     };
-    read.map(|(_, text)| text)
-}
-
-/// The content of the last double-quoted literal in `s`, if any.
-///
-/// # Arguments
-///
-/// * `s` - The call's argument text.
-pub(super) fn last_quoted(s: &str) -> Option<String> {
-    let mut last = None;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if let Some(rel) = s[i + 1..].find('"') {
-                last = Some(s[i + 1..i + 1 + rel].to_owned());
-                i += rel + 2;
-                continue;
-            }
-            break;
-        }
-        i += 1;
+    let text = arg.string.clone().or_else(|| {
+        let va = arg.value?;
+        let read = match resolver.spelling {
+            Spelling::Ansi => cstr_at(p, va, 2, NAME_MAX),
+            Spelling::Wide => wstr_at(p, va, 2, NAME_MAX),
+        };
+        read.map(|(_, text)| text)
+    });
+    let kept = |name: &str| match resolver.looks {
+        Looks::Function => function_name(name),
+        Looks::Library => library_name(name),
+    };
+    let ordinal = match resolver.looks {
+        Looks::Function => arg.value.is_some_and(|v| v < ORDINAL_END),
+        Looks::Library => false,
+    };
+    match text {
+        Some(name) if kept(&name) => Passed::Named(name),
+        Some(_) | None if ordinal => Passed::Ordinal,
+        Some(_) | None => Passed::Unread,
     }
-    last.filter(|t| !t.is_empty())
 }
-
 /// Whether a string looks like a library name, not a stray literal.
 ///
 /// # Arguments
@@ -1249,23 +1278,36 @@ pub(super) fn function_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolver_name, says_phrase};
+    use super::{Passed, RESOLVERS, passed, says_phrase};
     use crate::analysis::decompile::CallArg;
 
-    /// Returns a call's arguments as the text writes them, with no values.
+    /// Returns a call's arguments, each a constant or the literal it points
+    /// at.
     ///
     /// # Arguments
     ///
-    /// * `texts` - Each argument's text, the first one `a1`.
-    fn args(texts: &[&str]) -> Vec<CallArg> {
-        texts
+    /// * `given` - Each argument's value and literal, the first one `a1`.
+    fn args(given: &[(Option<u64>, Option<&str>)]) -> Vec<CallArg> {
+        given
             .iter()
-            .map(|t| CallArg {
-                text: (*t).to_owned(),
-                value: None,
-                string: None,
+            .map(|(value, string)| CallArg {
+                text: String::new(),
+                value: *value,
+                string: string.map(str::to_owned),
             })
             .collect()
+    }
+
+    /// Reads what a call to the resolver named `api` passes.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The image the names are read from.
+    /// * `api` - The resolver's bare name, one of [`RESOLVERS`].
+    /// * `given` - The call's arguments ([`args`]).
+    fn read(p: &Program, api: &str, given: &[(Option<u64>, Option<&str>)]) -> Option<Passed> {
+        let resolver = RESOLVERS.iter().find(|r| r.api == api)?;
+        Some(passed(p, resolver, &args(given)))
     }
 
     /// A phrase counts as a word or its plural, not inside another word.
@@ -1299,24 +1341,35 @@ mod tests {
     fn a_structure_printed_as_a_literal_names_no_function() {
         let p = Program::raw_x64(&[0xc3]);
         assert_eq!(
-            resolver_name(
+            read(
                 &p,
                 "LdrGetProcedureAddress",
-                false,
-                &args(&["h", "L\"%&\"", "0", "&p"])
+                &[(None, None), (Some(0x1_7000), Some("%&")), (Some(0), None)]
             ),
-            None
+            Some(Passed::Unread)
         );
         assert_eq!(
-            resolver_name(
+            read(
                 &p,
                 "GetProcAddress",
-                false,
-                &args(&["h", "\"?Run@@YAXXZ\""])
-            )
-            .as_deref(),
-            Some("?Run@@YAXXZ")
+                &[(None, None), (Some(0x1_7000), Some("?Run@@YAXXZ"))]
+            ),
+            Some(Passed::Named("?Run@@YAXXZ".to_owned()))
         );
+    }
+
+    /// A function lookup passing a value below `0x10000` passes an ordinal,
+    /// and a library load passing one passes nothing it reads.
+    ///
+    /// # Panics
+    ///
+    /// When either is read otherwise.
+    #[test]
+    fn a_small_value_is_an_ordinal_only_to_a_function_lookup() {
+        let p = Program::raw_x64(&[0xc3]);
+        let small = [(Some(0x12), None), (Some(0x12), None)];
+        assert_eq!(read(&p, "GetProcAddress", &small), Some(Passed::Ordinal));
+        assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
     }
 
     /// A name the text spells as the address of a string in a code section
@@ -1331,8 +1384,8 @@ mod tests {
         code[0x10..0x1a].copy_from_slice(b"MoveFileA\0");
         let p = Program::raw_x64(&code);
         assert_eq!(
-            resolver_name(&p, "GetProcAddress", false, &args(&["hModule", "0x1010"])).as_deref(),
-            Some("MoveFileA")
+            read(&p, "GetProcAddress", &[(None, None), (Some(0x1010), None)]),
+            Some(Passed::Named("MoveFileA".to_owned()))
         );
     }
 }

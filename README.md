@@ -107,7 +107,7 @@ $ borer triage notepad.exe
 #   filesystem                CreateFileW, DeleteFileW, FindFirstFileW, ReadFile, WriteFile
 #   persistence               RegCreateKeyExW, RegCreateKeyW, RegSetKeyValueW, RegSetValueExW
 ...
-# blind spot: 4 of 18 GetProcAddress calls pass a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen
+# blind spot: 4 of 18 function lookups (GetProcAddress) pass a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen
 # read first: no protection signal fired, so the ranking is by the strings and imports each function references
 0x140013150  sub_140013150                references 13 strings and 47 imports
 0x140012a28  sub_140012a28                references 38 strings and 3 imports

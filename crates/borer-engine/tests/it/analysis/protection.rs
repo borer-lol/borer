@@ -338,6 +338,17 @@ fn resolver_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])], slot:
     p
 }
 
+/// Returns a function at `0x1040` calling `GetProcAddress(0, 0x2000)`
+/// through the slot at `0x2800`.
+fn lookup_at_1040() -> Vec<u8> {
+    vec![
+        0x31u8, 0xc9, // ASM: xor ecx, ecx
+        0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfb7] (0x2000)
+        0xff, 0x15, 0xb1, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b1] (0x2800)
+        0xc3, // ASM: ret
+    ]
+}
+
 /// Dynamic-import recovery names an API resolved through `GetProcAddress`.
 ///
 /// A function that calls `GetProcAddress(h, "WriteProcessMemory")` imports
@@ -345,12 +356,8 @@ fn resolver_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])], slot:
 /// caller and lists the resolved name.
 #[test]
 fn dynamic_imports_name_a_resolved_api() {
-    let code = vec![
-        0x31u8, 0xc9, 0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, 0xff, 0x15, 0xb1, 0x17, 0x00, 0x00,
-        0xc3,
-    ];
     let p = resolver_image(
-        &[(0x1040, code)],
+        &[(0x1040, lookup_at_1040())],
         &[(0x2000, b"WriteProcessMemory\0".as_slice())],
         0x2800,
     );
@@ -367,12 +374,6 @@ fn dynamic_imports_name_a_resolved_api() {
 /// as one called through the slot does, and the thunk is no caller.
 #[test]
 fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
-    let direct = vec![
-        0x31u8, 0xc9, // ASM: xor ecx, ecx
-        0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfb7] (0x2000)
-        0xff, 0x15, 0xb1, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b1] (0x2800)
-        0xc3, // ASM: ret
-    ];
     let through = vec![
         0x31u8, 0xc9, // ASM: xor ecx, ecx
         0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfb7] (0x2020)
@@ -381,7 +382,11 @@ fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
     ];
     let thunk = vec![0xffu8, 0x25, 0x7a, 0x17, 0x00, 0x00]; // ASM: jmp [rip+0x177a] (0x2800)
     let p = resolver_image(
-        &[(0x1040, direct), (0x1060, through), (0x1080, thunk)],
+        &[
+            (0x1040, lookup_at_1040()),
+            (0x1060, through),
+            (0x1080, thunk),
+        ],
         &[
             (0x2000, b"WriteProcessMemory\0".as_slice()),
             (0x2020, b"VirtualAllocEx\0".as_slice()),
@@ -394,6 +399,57 @@ fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
         borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
         "# 2 functions resolved at runtime, 0 libraries loaded, from 2 call site groups\n\
          # resolved functions:\n  VirtualAllocEx\n  WriteProcessMemory\n"
+    );
+}
+
+/// A name the overlay gives the string a resolver is passed still reads as
+/// that string: the reader takes the argument's value, not its text.
+#[test]
+fn a_named_resolver_argument_still_names_its_api() {
+    let p = resolver_image(
+        &[(0x1040, lookup_at_1040())],
+        &[(0x2000, b"WriteProcessMemory\0".as_slice())],
+        0x2800,
+    );
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    o.names.insert(0x2000, "api_name".to_owned());
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        "# 1 function resolved at runtime, 0 libraries loaded, from 1 call site group\n\
+         # resolved functions:\n  WriteProcessMemory\n"
+    );
+}
+
+/// A library load reads its name from its first argument.
+///
+/// `LoadLibraryExW` takes the library's name first and its flags last: a
+/// call passing a wide name kept in a code section, which the text prints
+/// as its address, and the flags `0x800` reads the name, not the flags.
+#[test]
+fn a_library_load_reads_its_first_argument() {
+    let code = vec![
+        0x48u8, 0x8d, 0x0d, 0x39, 0x00, 0x00, 0x00, // ASM: lea rcx, [rip+0x39] (0x1080)
+        0x31, 0xd2, // ASM: xor edx, edx
+        0x41, 0xb8, 0x00, 0x08, 0x00, 0x00, // ASM: mov r8d, 0x800
+        0xff, 0x15, 0xab, 0x17, 0x00, 0x00, // ASM: call [rip+0x17ab] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let name: Vec<u8> = "kernel32.dll\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut p = resolver_image(&[(0x1040, code)], &[(0x1080, name.as_slice())], 0x2800);
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!LoadLibraryExW".to_owned(),
+        addr: 0x2800,
+        kind: SymbolKind::Import,
+    }];
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &Overlay::default()),
+        "# 0 functions resolved at runtime, 1 library loaded, from 1 call site group\n\
+         # loaded libraries:\n  kernel32.dll\n"
     );
 }
 

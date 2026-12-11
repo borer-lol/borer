@@ -722,7 +722,7 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
     spots
 }
 
-/// Returns the blind spots of the runtime imports: `GetProcAddress` calls
+/// Returns the blind spots of the runtime imports: function lookups
 /// whose name the decompiler cannot read, and resolver callers left unread.
 ///
 /// Both come from the dynamic imports' one read ([`resolved`]).
@@ -746,7 +746,7 @@ fn lookup_spots(p: &Program, a: &Analysis, o: &Overlay) -> Vec<String> {
     let (unread, total) = (found.unread_lookups, found.lookups);
     if unread > 0 {
         spots.push(format!(
-            "{unread} of {total} GetProcAddress call{} {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
+            "{unread} of {total} function lookup{} (GetProcAddress) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
             plural(total),
             if unread == 1 { "passes" } else { "pass" }
         ));
