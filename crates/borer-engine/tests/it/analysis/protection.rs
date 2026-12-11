@@ -445,6 +445,52 @@ fn an_encrypted_name_is_no_function() {
     );
 }
 
+/// `LdrGetProcedureAddress` reads its name from the `ANSI_STRING` it is
+/// passed, and its unreadable lookups are named after it, not after
+/// `GetProcAddress`.
+///
+/// One caller passes a static `ANSI_STRING` for `WriteProcessMemory`, the
+/// other one whose length is no name's.
+#[test]
+fn a_counted_name_is_read_from_its_buffer() {
+    let unreadable = vec![
+        0x31u8, 0xc9, // ASM: xor ecx, ecx
+        0x48, 0x8d, 0x15, 0xd7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfd7] (0x2040)
+        0xff, 0x15, 0x91, 0x17, 0x00, 0x00, // ASM: call [rip+0x1791] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let mut counted = vec![18u8, 0, 19, 0, 0, 0, 0, 0];
+    counted.extend(0x2020u64.to_le_bytes());
+    let mut p = resolver_image(
+        &[(0x1040, lookup_at_1040()), (0x1060, unreadable)],
+        &[
+            (0x2000, counted.as_slice()),
+            (0x2020, b"WriteProcessMemory\0".as_slice()),
+        ],
+        0x2800,
+    );
+    p.symbols = vec![Symbol {
+        name: "ntdll.dll!LdrGetProcedureAddress".to_owned(),
+        addr: 0x2800,
+        kind: SymbolKind::Import,
+    }];
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        "# 1 function resolved at runtime, 0 libraries loaded, from 2 callers\n\
+         # resolved functions:\n  WriteProcessMemory\n"
+    );
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    assert!(
+        triage.contains(
+            "\n# blind spot: 1 of 2 function lookups (LdrGetProcedureAddress) passes a name"
+        ),
+        "{triage}"
+    );
+    assert!(!triage.contains("(GetProcAddress)"), "{triage}");
+}
+
 /// A library load reads its name from its first argument.
 ///
 /// `LoadLibraryExW` takes the library's name first and its flags last: a

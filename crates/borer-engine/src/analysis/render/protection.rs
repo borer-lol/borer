@@ -875,6 +875,12 @@ enum Spelling {
     Ansi,
     /// UTF-16, zero-terminated.
     Wide,
+    /// An `ANSI_STRING`: a byte length, then a pointer-aligned pointer to
+    /// one byte a character.
+    AnsiString,
+    /// A `UNICODE_STRING`: a byte length, then a pointer-aligned pointer to
+    /// UTF-16.
+    UnicodeString,
 }
 
 /// A resolver API and the argument it takes the name in.
@@ -902,7 +908,7 @@ const RESOLVERS: [Resolver; 8] = [
         api: "LdrGetProcedureAddress",
         looks: Looks::Function,
         name_at: 1,
-        spelling: Spelling::Ansi,
+        spelling: Spelling::AnsiString,
     },
     Resolver {
         api: "LoadLibraryA",
@@ -938,7 +944,7 @@ const RESOLVERS: [Resolver; 8] = [
         api: "LdrLoadDll",
         looks: Looks::Library,
         name_at: 2,
-        spelling: Spelling::Wide,
+        spelling: Spelling::UnicodeString,
     },
 ];
 
@@ -1044,8 +1050,10 @@ pub(super) struct Resolved {
     callers: Vec<u64>,
     /// How many of them were read, and what each bound left.
     coverage: Coverage,
-    /// The function lookups (`GetProcAddress`, `LdrGetProcedureAddress`)
-    /// the read callers make.
+    /// The function lookup APIs the program imports, in [`RESOLVERS`]
+    /// order.
+    lookup_apis: Vec<&'static str>,
+    /// The function lookups the read callers make.
     lookups: usize,
     /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
     unread_lookups: usize,
@@ -1082,8 +1090,9 @@ impl Resolved {
         let (unread, total) = (self.unread_lookups, self.lookups);
         if unread > 0 {
             spots.push(format!(
-                "{unread} of {total} function lookup{} (GetProcAddress) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
+                "{unread} of {total} function lookup{} ({}) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
                 plural(total),
+                self.lookup_apis.join(", "),
                 if unread == 1 { "passes" } else { "pass" }
             ));
         }
@@ -1194,6 +1203,11 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             cuts,
         },
         callers,
+        lookup_apis: RESOLVERS
+            .iter()
+            .filter(|r| r.looks == Looks::Function && slots.values().any(|s| s.api == r.api))
+            .map(|r| r.api)
+            .collect(),
         lookups,
         unread_lookups,
     }
@@ -1285,25 +1299,41 @@ const NAME_MAX: usize = 256;
 
 /// Reads the name a resolver is passed at `va`, in its spelling.
 ///
-/// Every character is printable ASCII and a zero unit ends the name within
-/// [`NAME_MAX`] characters: bytes with no terminator in reach, as an
-/// encrypted name gives, read as no name.
+/// Every character is printable ASCII, and the name fits [`NAME_MAX`]
+/// characters: a zero-terminated one ends with a zero unit within them, so
+/// bytes with no terminator in reach, as an encrypted name gives, read as
+/// no name; a counted one (`ANSI_STRING`, `UNICODE_STRING`) is read from
+/// its buffer for its stated length.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
-/// * `va` - Where the name starts.
+/// * `va` - Where the name, or the counted string, starts.
 /// * `spelling` - How the resolver encodes it.
 ///
 /// # Returns
 ///
 /// The name, or `None` when the bytes are not one.
 fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
-    let unit = match spelling {
-        Spelling::Ansi => 1,
-        Spelling::Wide => 2,
+    let (unit, counted) = match spelling {
+        Spelling::Ansi => (1, false),
+        Spelling::Wide => (2, false),
+        Spelling::AnsiString => (1, true),
+        Spelling::UnicodeString => (2, true),
     };
-    let raw = p.read_va_upto(va, (NAME_MAX + 1) * unit)?;
+    let raw = if counted {
+        let len = match *p.read_va(va, 2)? {
+            [lo, hi] => usize::from(u16::from_le_bytes([lo, hi])),
+            _ => return None,
+        };
+        if len % unit != 0 || len > NAME_MAX * unit {
+            return None;
+        }
+        let buffer = va.checked_add(crate::analysis::pointer_size(p))?;
+        p.read_va(crate::analysis::read_word(p, buffer)?, len)?
+    } else {
+        p.read_va_upto(va, (NAME_MAX + 1) * unit)?
+    };
     let mut name = String::new();
     for c in raw.chunks_exact(unit) {
         let code = match *c {
@@ -1312,19 +1342,20 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
             _ => return None,
         };
         if code == 0 {
-            return Some(name);
+            return (!counted).then_some(name);
         }
         let b = u8::try_from(code)
             .ok()
             .filter(|b| b.is_ascii_graphic() || *b == b' ')?;
         name.push(char::from(b));
     }
-    None
+    counted.then_some(name)
 }
 
 /// Reads the name one resolver call passes.
 ///
-/// The name is the resolver's name argument: its string literal, else the
+/// The name is the resolver's name argument: its string literal (none for
+/// a counted string, whose literal is the structure's bytes), else the
 /// name at its constant value in the resolver's spelling ([`spelled`]: one
 /// kept in a code section prints as its address, one the overlay names as
 /// that name), kept when it reads as the kind of name the resolver looks up
@@ -1345,10 +1376,11 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
     let Some(arg) = args.get(resolver.name_at) else {
         return Passed::Unread;
     };
-    let text = arg
-        .string
-        .clone()
-        .or_else(|| spelled(p, arg.value?, resolver.spelling));
+    let literal = match resolver.spelling {
+        Spelling::Ansi | Spelling::Wide => arg.string.clone(),
+        Spelling::AnsiString | Spelling::UnicodeString => None,
+    };
+    let text = literal.or_else(|| spelled(p, arg.value?, resolver.spelling));
     let kept = |name: &str| match resolver.looks {
         Looks::Function => function_name(name),
         Looks::Library => library_name(name),
@@ -1584,6 +1616,7 @@ mod tests {
             dlls: BTreeSet::new(),
             callers: vec![0x1000, 0x2000],
             coverage: Coverage { total: 2, cuts },
+            lookup_apis: Vec::new(),
             lookups: 0,
             unread_lookups: 0,
         };
