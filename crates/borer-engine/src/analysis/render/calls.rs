@@ -178,6 +178,17 @@ pub(super) struct Gathered {
     pub(super) read: usize,
 }
 
+/// The functions that may call a callee, read from the cross-references
+/// alone ([`xref_callers`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct XrefCallers {
+    /// The calling functions' entries.
+    pub(super) functions: BTreeSet<u64>,
+    /// Each call or jump instruction with the entry of the function making
+    /// it.
+    pub(super) branches: BTreeMap<u64, u64>,
+}
+
 /// Returns the functions that may call a callee, read from the
 /// cross-references alone.
 ///
@@ -193,9 +204,8 @@ pub(super) struct Gathered {
 ///
 /// # Returns
 ///
-/// The calling functions' entries, and each call or jump instruction with
-/// the entry of the function making it.
-pub(super) fn callers_of(a: &Analysis, reach: &Reach) -> (BTreeSet<u64>, BTreeMap<u64, u64>) {
+/// The calling functions and their call or jump instructions.
+pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
     let mut callers: BTreeSet<u64> = BTreeSet::new();
     let mut branches: BTreeMap<u64, u64> = BTreeMap::new();
     for (target, slot) in reach
@@ -221,13 +231,16 @@ pub(super) fn callers_of(a: &Analysis, reach: &Reach) -> (BTreeSet<u64>, BTreeMa
             }
         }
     }
-    (callers, branches)
+    XrefCallers {
+        functions: callers,
+        branches,
+    }
 }
 
 /// Finds every call site of a callee from the decompiled text of its
 /// callers.
 ///
-/// The candidates are the functions [`callers_of`] lists. Each is decompiled once, through
+/// The candidates are the functions [`xref_callers`] lists. Each is decompiled once, through
 /// the memo and across the cores, and its recorded calls ([`call_sites`]) that reach the callee
 /// are the sites: a call through a register loaded from the slot is found
 /// that way too. A call or jump the cross-references list but no text makes
@@ -248,7 +261,10 @@ pub(super) fn gather(
     reach: &Reach,
     cap: usize,
 ) -> Gathered {
-    let (callers, mut branches) = callers_of(a, reach);
+    let XrefCallers {
+        functions: callers,
+        mut branches,
+    } = xref_callers(a, reach);
     let read_list: Vec<u64> = callers.iter().take(cap).copied().collect();
     let read = read_list.len();
     let decompiled = crate::analysis::striped_with(

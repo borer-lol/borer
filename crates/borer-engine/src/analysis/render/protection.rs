@@ -1,9 +1,8 @@
 //! Protection signals: anti-analysis sites, license checks, dynamically
 //! resolved imports and packer evidence.
 
-use super::calls::{Reach, callers_of};
 use super::*;
-use crate::analysis::decompile::{CallArg, CallSite, call_sites};
+use crate::analysis::decompile::{CallArg, CallSite};
 
 /// Most sites listed per anti-analysis technique.
 pub(super) const ANTI_SITES_MAX: usize = 12;
@@ -1099,12 +1098,12 @@ impl Resolved {
 ///
 /// Each resolver slot is one entry however many import symbols name it,
 /// and the callers are those of every such slot and of the thunks jumping
-/// through it ([`callers_of`]); a call is matched to its slot by one
+/// through it ([`xref_callers`]); a call is matched to its slot by one
 /// lookup. Built once per set of names and kept in the memo, since the
 /// triage reads it twice (its count and its blind spots). A raised cancel
 /// flag reads no further symbol, caller or call. The callers within the
 /// bounds are read ([`within_bounds`]) and the rest counted. Each is read once from
-/// its structured decompile ([`call_sites`]), with no layout or polish, and
+/// its structured decompile ([`crate::analysis::decompile::call_sites`]), with no layout or polish, and
 /// every call reaching a resolver gives the name it passes
 /// ([`passed`]).
 ///
@@ -1146,7 +1145,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             slot_of.insert(thunk, slot);
         }
     }
-    let reach = Reach {
+    let reach = calls::Reach {
         name: String::new(),
         entries: slot_of
             .iter()
@@ -1156,7 +1155,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         slots: slots.keys().copied().collect(),
         import: None,
     };
-    let callers: Vec<u64> = callers_of(a, &reach).0.into_iter().collect();
+    let callers: Vec<u64> = xref_callers(a, &reach).functions.into_iter().collect();
     let (chosen, mut left) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
         &chosen,
@@ -1209,7 +1208,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
 }
 
 /// Returns the calls one resolver caller makes to a resolver, read from its
-/// structured decompile ([`call_sites`]).
+/// structured decompile ([`crate::analysis::decompile::call_sites`]).
 ///
 /// # Arguments
 ///
@@ -1232,7 +1231,9 @@ fn resolver_calls(
 ) -> Option<Vec<CallSite>> {
     let raised = crate::cancel::Cancel::raised;
     let sites = (!raised())
-        .then(|| call_sites(p, a, o, entry, |t| slot_of.contains_key(&t)))
+        .then(|| {
+            crate::analysis::decompile::call_sites(p, a, o, entry, |t| slot_of.contains_key(&t))
+        })
         .flatten();
     sites.filter(|_| !raised())
 }
