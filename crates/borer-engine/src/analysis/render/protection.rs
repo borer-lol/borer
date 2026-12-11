@@ -960,15 +960,17 @@ const RESOLVER_PAR_MIN: usize = 8;
 /// counted, so thousands of callers cannot hold the triage that reads them.
 const RESOLVER_CALLERS_MAX: usize = 256;
 
-/// Most basic blocks a resolver caller may hold to be read.
+/// Most instructions a resolver caller may hold to be read.
 ///
-/// It is the export's bound
-/// ([`crate::analysis::decompile::export::BUDGET_BLOCKS`]), about
-/// twice the largest resolver caller measured (2,894 blocks, `shell32.dll`),
-/// since one huge function costs seconds to minutes. Counted from
-/// discovery's blocks, never time, so the answer is the same at any thread
-/// count.
-const RESOLVER_BLOCKS_MAX: usize = 4096;
+/// One huge function costs seconds to minutes to decompile. Counted from
+/// discovery's instructions, never time, so the answer is the same at any
+/// thread count.
+const RESOLVER_INSTRUCTIONS_MAX: usize = 32_768;
+
+/// Most instructions the read resolver callers hold together, the lowest
+/// addresses first; the callers past it are counted, so many mid-sized
+/// callers cannot hold the triage either.
+const RESOLVER_INSTRUCTIONS_TOTAL: usize = 262_144;
 
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
@@ -980,9 +982,10 @@ pub(super) const DYNIMPORTS_MAX: usize = 400;
 /// malware keeps its real capability off the list a quick look reads. The
 /// callers of the resolver APIs are decompiled and the string each passes is
 /// collected, so the hidden imports are named. Only the functions that call
-/// a resolver are decompiled, across the cores, at most 256 of them and
-/// none over 4096 blocks (`RESOLVER_CALLERS_MAX`, `RESOLVER_BLOCKS_MAX`),
-/// so this stays cheap; the first line counts the callers left unread.
+/// a resolver are decompiled, across the cores, within the bounds
+/// [`RESOLVER_INSTRUCTIONS_MAX`], [`RESOLVER_CALLERS_MAX`] and
+/// [`RESOLVER_INSTRUCTIONS_TOTAL`], so this stays cheap; the first line
+/// counts the callers each bound left unread.
 ///
 /// # Arguments
 ///
@@ -1029,6 +1032,17 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
     resolved(p, a, o).summary()
 }
 
+/// The resolver callers left unread, under the bound that left each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Left {
+    /// Callers over [`RESOLVER_INSTRUCTIONS_MAX`] instructions.
+    large: usize,
+    /// Callers past the first [`RESOLVER_CALLERS_MAX`].
+    past_count: usize,
+    /// Callers past [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions in all.
+    past_total: usize,
+}
+
 /// What the resolver callers of a program pass by name.
 pub(super) struct Resolved {
     /// Functions resolved by name.
@@ -1039,9 +1053,8 @@ pub(super) struct Resolved {
     pub(super) callers: Vec<u64>,
     /// Of those, the ones read.
     pub(super) read: usize,
-    /// Of those, the ones not read for holding more than
-    /// [`RESOLVER_BLOCKS_MAX`] blocks.
-    large: usize,
+    /// Of those, the ones not read, under the bound that left each.
+    left: Left,
     /// The function lookups (`GetProcAddress`, `LdrGetProcedureAddress`)
     /// the read callers make.
     pub(super) lookups: usize,
@@ -1063,12 +1076,15 @@ impl Resolved {
             plural(total)
         );
         if self.read < total {
+            let Left {
+                large,
+                past_count,
+                past_total,
+            } = self.left;
             let _ = write!(
                 headline,
-                "; names read in {} of {total} callers ({} over {RESOLVER_BLOCKS_MAX} blocks, {} past the first {RESOLVER_CALLERS_MAX})",
+                "; names read in {} of {total} callers ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all)",
                 self.read,
-                self.large,
-                total.saturating_sub(self.large).saturating_sub(self.read)
             );
         }
         Summary::new(headline, self.apis.len(), self.callers.iter().copied())
@@ -1083,9 +1099,8 @@ impl Resolved {
 /// through it ([`callers_of`]); a call is matched to its slot by one
 /// lookup. Built once per set of names and kept in the memo, since the
 /// triage reads it twice (its count and its blind spots). A raised cancel
-/// flag reads no further symbol, caller or call. A caller over
-/// [`RESOLVER_BLOCKS_MAX`] blocks is not read, nor any past the first
-/// [`RESOLVER_CALLERS_MAX`]; both are counted. Each other is read once from
+/// flag reads no further symbol, caller or call. The callers within the
+/// bounds are read ([`within_bounds`]) and the rest counted. Each is read once from
 /// its structured decompile ([`call_sites`]), with no layout or polish, and
 /// every call reaching a resolver gives the name it passes
 /// ([`passed`]).
@@ -1139,11 +1154,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         import: None,
     };
     let callers: Vec<u64> = callers_of(a, &reach).0.into_iter().collect();
-    let (large, small): (Vec<u64>, Vec<u64>) = callers.iter().copied().partition(|&c| {
-        a.function(c)
-            .is_some_and(|f| f.blocks.len() > RESOLVER_BLOCKS_MAX)
-    });
-    let read: Vec<u64> = small.into_iter().take(RESOLVER_CALLERS_MAX).collect();
+    let (read, left) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
         &read,
         RESOLVER_PAR_MIN,
@@ -1191,11 +1202,45 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         apis,
         dlls,
         read: read.len(),
-        large: large.len(),
+        left,
         callers,
         lookups,
         unread_lookups,
     }
+}
+
+/// Picks the resolver callers to read, in address order.
+///
+/// None is over [`RESOLVER_INSTRUCTIONS_MAX`] instructions, at most
+/// [`RESOLVER_CALLERS_MAX`], and no more than
+/// [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions together.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, for each caller's instruction count.
+/// * `callers` - The callers' entries, ascending.
+///
+/// # Returns
+///
+/// The callers to read, and how many each bound left.
+fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Left) {
+    let mut read = Vec::new();
+    let mut left = Left::default();
+    let mut spent = 0usize;
+    for &caller in callers {
+        let size = a.function(caller).map_or(0, |f| f.instr_count);
+        if size > RESOLVER_INSTRUCTIONS_MAX {
+            left.large += 1;
+        } else if read.len() == RESOLVER_CALLERS_MAX {
+            left.past_count += 1;
+        } else if spent.saturating_add(size) > RESOLVER_INSTRUCTIONS_TOTAL {
+            left.past_total += 1;
+        } else {
+            spent += size;
+            read.push(caller);
+        }
+    }
+    (read, left)
 }
 
 /// Reads the name one resolver call passes.

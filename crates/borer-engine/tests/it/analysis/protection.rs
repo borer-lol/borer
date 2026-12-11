@@ -496,40 +496,69 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
     assert_eq!(
         resolver_line(&callers, 0x3800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 call \
-         site groups; names read in 256 of 257 callers (0 over 4096 blocks, 1 past the first 256)"
+         site groups; names read in 256 of 257 callers (0 over 32768 instructions, 1 past the first 256, 0 past 262144 \
+         instructions in all)"
     );
 }
 
-/// Returns one resolver caller at `0x1000` of 4,098 blocks calling through
-/// `0x6800`.
-fn over_budget_caller() -> Vec<(usize, Vec<u8>)> {
-    let mut body = Vec::new();
-    for _ in 0..2049 {
-        body.extend([0x85, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0]); // ASM: test eax, eax; je +2; inc ecx; inc eax
-    }
-    body.extend(call_slot(0x1000 + body.len(), 0x6800));
-    vec![(0x1000, body)]
+/// Returns a straight-line resolver caller at `at`: `count` times `inc eax`,
+/// then a call through `slot`.
+///
+/// # Arguments
+///
+/// * `at` - Where the caller is placed, below `slot`.
+/// * `count` - How many `inc eax` it runs first.
+/// * `slot` - The slot it calls through.
+fn long_caller(at: usize, count: usize, slot: usize) -> (usize, Vec<u8>) {
+    let mut body = [0xffu8, 0xc0].repeat(count); // ASM: inc eax
+    body.extend(call_slot(at + body.len(), slot));
+    (at, body)
 }
 
-/// A resolver caller of more than 4096 blocks goes unread, and the triage's
-/// line says so.
+/// The slot [`over_budget_caller`] calls through.
+const LONG_SLOT: usize = 0x1_2800;
+
+/// Returns one straight-line resolver caller at `0x1000` of 32,770
+/// instructions, calling through [`LONG_SLOT`].
+fn over_budget_caller() -> Vec<(usize, Vec<u8>)> {
+    vec![long_caller(0x1000, 32_768, LONG_SLOT)]
+}
+
+/// A straight-line resolver caller of more than 32,768 instructions goes
+/// unread, and the triage's line says so.
 #[test]
-fn a_resolver_caller_over_the_block_budget_is_counted_unread() {
+fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
     assert_eq!(
-        resolver_line(&over_budget_caller(), 0x6800),
+        resolver_line(&over_budget_caller(), LONG_SLOT),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 call site \
-         group; names read in 0 of 1 callers (1 over 4096 blocks, 0 past the first 256)"
+         group; names read in 0 of 1 callers (1 over 32768 instructions, 0 past the first 256, 0 \
+         past 262144 instructions in all)"
+    );
+}
+
+/// Callers that hold more than 262,144 instructions together are read up
+/// to that total, and the triage's line counts the rest.
+#[test]
+fn resolver_callers_past_the_total_budget_are_counted_unread() {
+    let callers: Vec<(usize, Vec<u8>)> = (0..9)
+        .map(|i| long_caller(0x1000 + i * 0x1_0000, 30_000, 0xa_0800))
+        .collect();
+    assert_eq!(
+        resolver_line(&callers, 0xa_0800),
+        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 9 call site \
+         groups; names read in 8 of 9 callers (0 over 32768 instructions, 0 past the first 256, 1 \
+         past 262144 instructions in all)"
     );
 }
 
 /// The triage reads its dynamic-imports count and its blind spots from one
 /// memoized read.
 ///
-/// A caller over the block budget is decompiled by neither, and a blind spot
+/// A caller over the instruction budget is decompiled by neither, and a blind spot
 /// says it went unread; the dynamic imports then answer from the same read.
 #[test]
 fn the_triage_reads_the_resolver_callers_once() {
-    let p = resolver_image(&over_budget_caller(), &[], 0x6800);
+    let p = resolver_image(&over_budget_caller(), &[], LONG_SLOT);
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
@@ -539,6 +568,6 @@ fn the_triage_reads_the_resolver_callers_once() {
     );
     assert_eq!(a.derived.held("plain_text"), 0);
     let imports = borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o);
-    assert!(imports.contains("1 over 4096 blocks"), "{imports}");
+    assert!(imports.contains("1 over 32768 instructions"), "{imports}");
     assert_eq!(a.derived.held("dynamic_imports"), 1);
 }
