@@ -1,7 +1,9 @@
 //! Protection signals: anti-analysis sites, license checks, dynamically
 //! resolved imports and packer evidence.
 
+use super::calls::{Reach, callers_of};
 use super::*;
+use crate::analysis::decompile::{CallArg, call_sites};
 
 /// Most sites listed per anti-analysis technique.
 pub(super) const ANTI_SITES_MAX: usize = 12;
@@ -960,8 +962,14 @@ impl Resolved {
     }
 }
 
-/// Decompiles the callers of the resolver APIs and collects the names they
-/// pass ([`dynamic_imports_tsv`]).
+/// Reads the names the callers of the resolver APIs pass
+/// ([`dynamic_imports_tsv`]).
+///
+/// The callers are those of each resolver's import slot and of the thunks
+/// jumping through it ([`callers_of`]). Each is read once from its
+/// structured decompile ([`call_sites`]), with no layout or polish, and
+/// every call reaching a resolver gives the name it passes
+/// ([`resolver_name`]).
 ///
 /// # Arguments
 ///
@@ -969,33 +977,37 @@ impl Resolved {
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
 fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
-    let mut callers: BTreeSet<u64> = BTreeSet::new();
-    for sym in &p.symbols {
-        if !matches!(sym.kind, SymbolKind::Import) || sym.addr == 0 {
-            continue;
-        }
-        let bare = sym.name.rsplit('!').next().unwrap_or(&sym.name);
-        if RESOLVERS.iter().any(|(r, _)| *r == bare) {
-            for site in a.xrefs_to(sym.addr) {
-                if let Some(e) = site.from_entry {
-                    callers.insert(e);
-                }
-            }
-        }
-    }
-    let mut apis: BTreeSet<String> = BTreeSet::new();
-    let mut dlls: BTreeSet<String> = BTreeSet::new();
+    let reaches: Vec<(Reach, bool)> = p
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
+        .filter_map(|s| {
+            let bare = bare_name(&s.name);
+            let &(_, is_lib) = RESOLVERS.iter().find(|(r, _)| *r == bare)?;
+            Some((Reach::import(a, s.addr, &s.name), is_lib))
+        })
+        .collect();
+    let callers: BTreeSet<u64> = reaches
+        .iter()
+        .flat_map(|(r, _)| callers_of(a, r).0)
+        .collect();
     let callers: Vec<u64> = callers.into_iter().collect();
-    let texts = crate::analysis::striped_with(
+    let sites = crate::analysis::striped_with(
         &callers,
         RESOLVER_PAR_MIN,
         || (),
-        |(), &entry| crate::analysis::decompile::decompile(p, a, o, entry),
+        |(), &entry| call_sites(p, a, o, entry).unwrap_or_default(),
     );
-    for text in texts.into_iter().flatten() {
-        for line in text.lines() {
-            for (api, is_lib) in RESOLVERS {
-                collect_resolved(p, line, api, is_lib, &mut apis, &mut dlls);
+    let mut apis: BTreeSet<String> = BTreeSet::new();
+    let mut dlls: BTreeSet<String> = BTreeSet::new();
+    for site in sites.iter().flatten() {
+        let Some(target) = site.target else {
+            continue;
+        };
+        for (reach, is_lib) in reaches.iter().filter(|(r, _)| r.reaches(target)) {
+            if let Some(name) = resolver_name(p, &reach.name, *is_lib, &site.args) {
+                let into = if *is_lib { &mut dlls } else { &mut apis };
+                into.insert(name);
             }
         }
     }
@@ -1006,43 +1018,37 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     }
 }
 
-/// Pulls the string argument out of a resolver call on one line.
+/// Reads the name one resolver call passes.
 ///
-/// The string is the last quoted literal before the matching `)`.
+/// The name is the last quoted literal among the arguments as the text
+/// writes them, else the string at the address the last argument spells
+/// ([`addressed_name`]), kept when it reads as a library's name
+/// ([`library_name`]) or an exported function's ([`function_name`]).
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image, read where a name is spelled as its address.
-/// * `line` - A decompiled line.
-/// * `api` - The resolver's name.
-/// * `is_lib` - Whether it loads a library (vs. resolving a function).
-/// * `apis` - Receives resolved function names.
-/// * `dlls` - Receives loaded library names.
-pub(super) fn collect_resolved(
-    p: &Program,
-    line: &str,
-    api: &str,
-    is_lib: bool,
-    apis: &mut BTreeSet<String>,
-    dlls: &mut BTreeSet<String>,
-) {
-    let call = format!("{api}(");
-    let mut rest = line;
-    while let Some(pos) = rest.find(&call) {
-        let after = &rest[pos + call.len()..];
-        rest = after;
-        let end = matching_call_end(after);
-        let args = &after[..end.min(after.len())];
-        if let Some(name) = last_quoted(args).or_else(|| addressed_name(p, api, args)) {
-            if is_lib {
-                if library_name(&name) {
-                    dlls.insert(name);
-                }
-            } else if function_name(&name) {
-                apis.insert(name);
-            }
-        }
-    }
+/// * `api` - The resolver's bare name; a `W` one reads UTF-16.
+/// * `is_lib` - Whether it loads a library rather than resolving a function.
+/// * `args` - The call's arguments by position.
+///
+/// # Returns
+///
+/// The name, or `None` when no argument spells one of the kind the
+/// resolver takes.
+fn resolver_name(p: &Program, api: &str, is_lib: bool, args: &[CallArg]) -> Option<String> {
+    let text = args
+        .iter()
+        .map(|arg| arg.text.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let name = last_quoted(&text).or_else(|| addressed_name(p, api, &text))?;
+    let kept = if is_lib {
+        library_name(&name)
+    } else {
+        function_name(&name)
+    };
+    kept.then_some(name)
 }
 
 /// Reads the name a resolver call's last argument points at, when the text
@@ -1075,28 +1081,6 @@ pub(super) fn addressed_name(p: &Program, api: &str, args: &str) -> Option<Strin
         cstr_at(p, va, 2, NAME_MAX)
     };
     read.map(|(_, text)| text)
-}
-
-/// The offset of the `)` that closes the call opened at the start of `s`.
-///
-/// # Arguments
-///
-/// * `s` - Text just after a call's `(`.
-pub(super) fn matching_call_end(s: &str) -> usize {
-    let mut depth = 1i32;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i;
-                }
-            }
-            _ => {}
-        }
-    }
-    s.len()
 }
 
 /// The content of the last double-quoted literal in `s`, if any.
@@ -1155,9 +1139,24 @@ pub(super) fn function_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use super::{resolver_name, says_phrase};
+    use crate::analysis::decompile::CallArg;
 
-    use super::{collect_resolved, says_phrase};
+    /// Returns a call's arguments as the text writes them, with no values.
+    ///
+    /// # Arguments
+    ///
+    /// * `texts` - Each argument's text, the first one `a1`.
+    fn args(texts: &[&str]) -> Vec<CallArg> {
+        texts
+            .iter()
+            .map(|t| CallArg {
+                text: (*t).to_owned(),
+                value: None,
+                string: None,
+            })
+            .collect()
+    }
 
     /// A phrase counts as a word or its plural, not inside another word.
     ///
@@ -1189,18 +1188,25 @@ mod tests {
     #[test]
     fn a_structure_printed_as_a_literal_names_no_function() {
         let p = Program::raw_x64(&[0xc3]);
-        let (mut apis, mut dlls) = (BTreeSet::new(), BTreeSet::new());
-        for (line, api) in [
-            (
-                "s = LdrGetProcedureAddress(h, L\"%&\", 0, &p);",
+        assert_eq!(
+            resolver_name(
+                &p,
                 "LdrGetProcedureAddress",
+                false,
+                &args(&["h", "L\"%&\"", "0", "&p"])
             ),
-            ("p = GetProcAddress(h, \"?Run@@YAXXZ\");", "GetProcAddress"),
-        ] {
-            collect_resolved(&p, line, api, false, &mut apis, &mut dlls);
-        }
-        assert_eq!(apis.into_iter().collect::<Vec<_>>(), ["?Run@@YAXXZ"]);
-        assert!(dlls.is_empty());
+            None
+        );
+        assert_eq!(
+            resolver_name(
+                &p,
+                "GetProcAddress",
+                false,
+                &args(&["h", "\"?Run@@YAXXZ\""])
+            )
+            .as_deref(),
+            Some("?Run@@YAXXZ")
+        );
     }
 
     /// A name the text spells as the address of a string in a code section
@@ -1214,16 +1220,10 @@ mod tests {
         let mut code = vec![0xc3u8; 0x20];
         code[0x10..0x1a].copy_from_slice(b"MoveFileA\0");
         let p = Program::raw_x64(&code);
-        let (mut apis, mut dlls) = (BTreeSet::new(), BTreeSet::new());
-        collect_resolved(
-            &p,
-            "var10 = GetProcAddress(hModule, 0x1010);",
-            "GetProcAddress",
-            false,
-            &mut apis,
-            &mut dlls,
+        assert_eq!(
+            resolver_name(&p, "GetProcAddress", false, &args(&["hModule", "0x1010"])).as_deref(),
+            Some("MoveFileA")
         );
-        assert_eq!(apis.into_iter().collect::<Vec<_>>(), ["MoveFileA"]);
     }
 }
 

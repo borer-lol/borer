@@ -1,6 +1,7 @@
 //! Protection, capabilities, checks and anti-analysis reports.
 
 use super::*;
+use borer_engine::num::from_usize;
 
 /// The protection profile says whether reading the text is worth anything.
 ///
@@ -293,6 +294,50 @@ fn the_check_finder_pins_a_serial_routine() {
     );
 }
 
+/// Returns an image whose functions call `GetProcAddress` through one slot.
+///
+/// Each function and each datum is placed at its address, `.text` spans
+/// everything from `0x1000` below the slot's page and `.rdata` that page;
+/// the first function is the entry.
+///
+/// # Arguments
+///
+/// * `functions` - Each function's entry and body.
+/// * `data` - Bytes placed in `.rdata`, each at its address.
+/// * `slot` - The import slot, page-aligned plus `0x800`.
+fn resolver_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])], slot: usize) -> Program {
+    let page = slot - 0x800;
+    let mut bytes = vec![0xccu8; page + 0x1000];
+    for (at, body) in functions
+        .iter()
+        .map(|(at, b)| (at, b.as_slice()))
+        .chain(data.iter().map(|(at, d)| (at, *d)))
+    {
+        bytes[*at..*at + body.len()].copy_from_slice(body);
+    }
+    let (page, slot) = (from_usize(page), from_usize(slot));
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        functions.first().map(|(at, _)| from_usize(*at)),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, page - 0x1000, false, true),
+            Section::mapped(".rdata", page, page, 0x1000, false, false),
+        ],
+    );
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!GetProcAddress".to_owned(),
+        addr: slot,
+        kind: SymbolKind::Import,
+    }];
+    p.function_ranges = functions
+        .iter()
+        .map(|(at, body)| (from_usize(*at), from_usize(*at + body.len())))
+        .collect();
+    p
+}
+
 /// Dynamic-import recovery names an API resolved through `GetProcAddress`.
 ///
 /// A function that calls `GetProcAddress(h, "WriteProcessMemory")` imports
@@ -300,34 +345,54 @@ fn the_check_finder_pins_a_serial_routine() {
 /// caller and lists the resolved name.
 #[test]
 fn dynamic_imports_name_a_resolved_api() {
-    let mut bytes = vec![0xccu8; 0x3000];
-    let code = [
+    let code = vec![
         0x31u8, 0xc9, 0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, 0xff, 0x15, 0xb1, 0x17, 0x00, 0x00,
         0xc3,
     ];
-    bytes[0x1040..0x1040 + code.len()].copy_from_slice(&code);
-    bytes[0x2000..0x2013].copy_from_slice(b"WriteProcessMemory\0");
-    let mut p = Program::raw(
-        bytes,
-        Arch::X86_64,
-        0,
-        Some(0x1040),
-        vec![
-            Section::mapped(".text", 0x1000, 0x1000, 0x1000, false, true),
-            Section::mapped(".rdata", 0x2000, 0x2000, 0x1000, false, false),
-        ],
+    let p = resolver_image(
+        &[(0x1040, code)],
+        &[(0x2000, b"WriteProcessMemory\0".as_slice())],
+        0x2800,
     );
-    p.symbols = vec![Symbol {
-        name: "KERNEL32.dll!GetProcAddress".to_owned(),
-        addr: 0x2800,
-        kind: SymbolKind::Import,
-    }];
-    p.function_ranges = vec![(0x1040, 0x1050)];
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let text = borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o);
     assert!(
         text.contains("WriteProcessMemory"),
         "the resolved API is not recovered: {text}"
+    );
+}
+
+/// A resolver called through a `jmp [slot]` thunk names what it resolves,
+/// as one called through the slot does, and the thunk is no caller.
+#[test]
+fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
+    let direct = vec![
+        0x31u8, 0xc9, // ASM: xor ecx, ecx
+        0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfb7] (0x2000)
+        0xff, 0x15, 0xb1, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b1] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let through = vec![
+        0x31u8, 0xc9, // ASM: xor ecx, ecx
+        0x48, 0x8d, 0x15, 0xb7, 0x0f, 0x00, 0x00, // ASM: lea rdx, [rip+0xfb7] (0x2020)
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x1080
+        0xc3, // ASM: ret
+    ];
+    let thunk = vec![0xffu8, 0x25, 0x7a, 0x17, 0x00, 0x00]; // ASM: jmp [rip+0x177a] (0x2800)
+    let p = resolver_image(
+        &[(0x1040, direct), (0x1060, through), (0x1080, thunk)],
+        &[
+            (0x2000, b"WriteProcessMemory\0".as_slice()),
+            (0x2020, b"VirtualAllocEx\0".as_slice()),
+        ],
+        0x2800,
+    );
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        "# 2 functions resolved at runtime, 0 libraries loaded, from 2 call site groups\n\
+         # resolved functions:\n  VirtualAllocEx\n  WriteProcessMemory\n"
     );
 }

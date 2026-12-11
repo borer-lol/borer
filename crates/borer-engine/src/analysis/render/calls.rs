@@ -50,7 +50,7 @@ impl Reach {
     /// # Arguments
     ///
     /// * `target` - The call's entry or the constant address it reads.
-    fn reaches(&self, target: u64) -> bool {
+    pub(super) fn reaches(&self, target: u64) -> bool {
         self.entries.contains(&target) || self.slots.contains(&target)
     }
 
@@ -173,32 +173,24 @@ pub(super) struct Gathered {
     pub(super) read: usize,
 }
 
-/// Finds every call site of a callee from the decompiled text of its
-/// callers.
+/// Returns the functions that may call a callee, read from the
+/// cross-references alone.
 ///
-/// The candidates are the functions with a call or a jump to one of the
-/// callee's entries or slots, and those reading a slot as data (`mov rsi,
-/// [VirtualProtect]` before `call rsi`). Each is decompiled once, through
-/// the memo and across the cores, and its recorded calls ([`call_sites`]) that reach the callee
-/// are the sites: a call through a register loaded from the slot is found
-/// that way too. A call or jump the cross-references list but no text makes
-/// (the function does not decompile, or the block was cut) is kept without
-/// arguments. The thunks' own jumps are not call sites.
+/// They are those with a call or a jump to one of its
+/// entries or slots, and those reading a slot as data (`mov rsi,
+/// [VirtualProtect]` before `call rsi`). The thunks' own jumps are left out:
+/// a thunk is a way to the callee, not a caller of it.
 ///
 /// # Arguments
 ///
-/// * `p` - The loaded image.
 /// * `a` - The analysis.
-/// * `o` - User names.
 /// * `reach` - What the callee is reached through.
-/// * `cap` - Most callers decompiled; the rest are counted.
-pub(super) fn gather(
-    p: &Program,
-    a: &Analysis,
-    o: &Overlay,
-    reach: &Reach,
-    cap: usize,
-) -> Gathered {
+///
+/// # Returns
+///
+/// The calling functions' entries, and each call or jump instruction with
+/// the entry of the function making it.
+pub(super) fn callers_of(a: &Analysis, reach: &Reach) -> (BTreeSet<u64>, BTreeMap<u64, u64>) {
     let mut callers: BTreeSet<u64> = BTreeSet::new();
     let mut branches: BTreeMap<u64, u64> = BTreeMap::new();
     for (target, slot) in reach
@@ -223,6 +215,34 @@ pub(super) fn gather(
             }
         }
     }
+    (callers, branches)
+}
+
+/// Finds every call site of a callee from the decompiled text of its
+/// callers.
+///
+/// The candidates are the functions [`callers_of`] lists. Each is decompiled once, through
+/// the memo and across the cores, and its recorded calls ([`call_sites`]) that reach the callee
+/// are the sites: a call through a register loaded from the slot is found
+/// that way too. A call or jump the cross-references list but no text makes
+/// (the function does not decompile, or the block was cut) is kept without
+/// arguments. The thunks' own jumps are not call sites.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `reach` - What the callee is reached through.
+/// * `cap` - Most callers decompiled; the rest are counted.
+pub(super) fn gather(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    reach: &Reach,
+    cap: usize,
+) -> Gathered {
+    let (callers, mut branches) = callers_of(a, reach);
     let read_list: Vec<u64> = callers.iter().take(cap).copied().collect();
     let read = read_list.len();
     let decompiled = crate::analysis::striped_with(
