@@ -5,7 +5,8 @@
 //! indicator no code references is listed low and counted apart from the
 //! ones the program uses.
 
-use super::calls::{Reach, gather, listed_args};
+use super::calls::{Reach, caller_coverage, gather, listed_args};
+use super::coverage::Coverage;
 use super::triage::call_sites;
 use super::*;
 use crate::analysis::decompile::CallArg;
@@ -228,10 +229,9 @@ struct Collected {
     rows: Vec<Row>,
     /// The collection stopped at [`IOCS_MAX`].
     full: bool,
-    /// Functions calling a naming API.
-    callers: usize,
-    /// Of those, the ones decompiled.
-    read: usize,
+    /// Of the functions calling a naming API, how many were decompiled and
+    /// what each bound left.
+    callers: Coverage,
 }
 
 /// Collects every indicator of a program, once per set of names.
@@ -420,10 +420,10 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
             });
         }
     }
-    let (callers, read) = if p.refuses(Feature::Decompile).is_none() {
+    let callers = if p.refuses(Feature::Decompile).is_none() {
         call_arguments(p, a, o, &mut rows)
     } else {
-        (0, 0)
+        Coverage::default()
     };
     let full = rows.len() >= IOCS_MAX;
     rows.truncate(IOCS_MAX);
@@ -448,7 +448,6 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
         rows,
         full,
         callers,
-        read,
     }
 }
 
@@ -464,12 +463,11 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
 ///
 /// # Returns
 ///
-/// The functions calling a naming API, and how many of them were
-/// decompiled ([`IOC_CALLERS_MAX`] in all); a raised cancel flag
-/// ([`Cancel`]) reads no further API.
-fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -> (usize, usize) {
-    let mut callers = 0usize;
-    let mut read = 0usize;
+/// The functions calling a naming API: how many were decompiled, and how
+/// many were too large or past [`IOC_CALLERS_MAX`] in all; a raised cancel
+/// flag ([`Cancel`]) reads no further API.
+fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -> Coverage {
+    let (mut callers, mut large, mut read) = (0usize, 0usize, 0usize);
     for &(api, pos, kind) in NAMING_APIS.iter().take_while(|_| !Cancel::raised()) {
         let Some(sym) = p
             .symbols
@@ -481,7 +479,8 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         let reach = Reach::import(p, a, sym.addr, &sym.name);
         let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX.saturating_sub(read));
         callers += gathered.callers;
-        read += gathered.read;
+        large += gathered.large;
+        read += gathered.callers - gathered.large - gathered.past_cap;
         for f in &gathered.found {
             let Some(site) = &f.site else {
                 continue;
@@ -516,7 +515,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
             }
         }
     }
-    (callers, read)
+    caller_coverage(callers, large, callers - large - read, IOC_CALLERS_MAX)
 }
 
 /// The text a naming API's argument names, read the way the API reads it.
@@ -805,11 +804,11 @@ pub fn iocs_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
             "# the collection stopped at {IOCS_MAX} indicators; a filter narrows what is read"
         );
     }
-    if all.read < all.callers {
+    if all.callers.read() < all.callers.total {
         let _ = writeln!(
             out,
-            "# API arguments read in {} of the {} functions calling a naming API",
-            all.read, all.callers
+            "# naming API callers: {}",
+            all.callers.summary("caller")
         );
     }
     let start = filter.offset.min(total);

@@ -1,6 +1,7 @@
 //! Every call site of one function or import, with the arguments the
 //! decompiler resolves at each.
 
+use super::coverage::{Coverage, Cuts};
 use super::*;
 use crate::analysis::decompile::export::BUDGET_BLOCKS;
 use crate::analysis::decompile::lift::stated::ImportsStated;
@@ -271,8 +272,38 @@ pub(super) struct Gathered {
     pub(super) found: Vec<Found>,
     /// Functions calling the callee or reading its slot.
     pub(super) callers: usize,
-    /// Of those, the ones decompiled; the rest are counted, not read.
-    pub(super) read: usize,
+    /// Of those, the ones too large to decompile ([`Size::too_large`]).
+    pub(super) large: usize,
+    /// Of those, the ones past the cap; the rest were decompiled.
+    pub(super) past_cap: usize,
+}
+
+impl Gathered {
+    /// Returns how many callers the read covered and what it left
+    /// ([`caller_coverage`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `cap` - The cap the read was made under.
+    pub(super) fn coverage(&self, cap: usize) -> Coverage {
+        caller_coverage(self.callers, self.large, self.past_cap, cap)
+    }
+}
+
+/// Returns how many callers a read covered and what it left: those too
+/// large to decompile, and those past its cap.
+///
+/// # Arguments
+///
+/// * `total` - Callers found.
+/// * `large` - Callers too large ([`Size::too_large`]).
+/// * `past_cap` - Callers past the cap.
+/// * `cap` - The cap: most callers decompiled.
+pub(super) fn caller_coverage(total: usize, large: usize, past_cap: usize, cap: usize) -> Coverage {
+    let mut cuts = Cuts::default();
+    cuts.add(large, "caller", too_large());
+    cuts.add(past_cap, "caller", format!("past the first {cap}"));
+    Coverage { total, cuts }
 }
 
 /// The functions that may call a callee, read from the cross-references
@@ -337,7 +368,8 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// Finds every call site of a callee from the decompiled text of its
 /// callers.
 ///
-/// The candidates are the functions [`xref_callers`] lists. Each is decompiled once, through
+/// The candidates are the functions [`xref_callers`] lists, less those too
+/// large to decompile ([`Size::too_large`]). Each is decompiled once, through
 /// the memo and across the cores, and its recorded calls ([`call_sites`]) that reach the callee
 /// are the sites: a call through a register loaded from the slot is found
 /// that way too. A call or jump the cross-references list but no text makes
@@ -362,8 +394,12 @@ pub(super) fn gather(
         functions: callers,
         mut branches,
     } = xref_callers(a, reach);
-    let read_list: Vec<u64> = callers.iter().take(cap).copied().collect();
-    let read = read_list.len();
+    let fits: Vec<u64> = callers
+        .iter()
+        .copied()
+        .filter(|&c| !Size::of(a, c).too_large())
+        .collect();
+    let read_list: Vec<u64> = fits.iter().take(cap).copied().collect();
     let decompiled = crate::analysis::striped_with(
         &read_list,
         DECOMPILE_PAR_MIN,
@@ -397,7 +433,8 @@ pub(super) fn gather(
     Gathered {
         found,
         callers: callers.len(),
-        read,
+        large: callers.len() - fits.len(),
+        past_cap: fits.len() - read_set.len(),
     }
 }
 
@@ -696,13 +733,13 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
         functions.len(),
         plural(functions.len())
     );
-    if gathered.read < gathered.callers {
+    let coverage = gathered.coverage(CALLERS_MAX);
+
+    if coverage.read() < coverage.total {
         let _ = writeln!(
             out,
-            "# {} functions reach it; the first {} by address were decompiled, the other {} are not read",
-            gathered.callers,
-            gathered.read,
-            gathered.callers - gathered.read
+            "# {}, the lowest addresses first",
+            coverage.summary("caller")
         );
     }
     if !filters.is_empty() {

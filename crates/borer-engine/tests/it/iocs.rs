@@ -12,7 +12,7 @@
 use borer_engine::analysis::render::iocs_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::ioc::{Kind, classify};
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 /// A raw x64 image whose read-only data holds planted strings: real
 /// indicators of several kinds, and negatives a matcher must reject.
@@ -317,4 +317,44 @@ fn a_literal_walk_stays_inside_its_section() {
         ["url", "low", "static", "off=0x47", "unmapped"],
         "{out}"
     );
+}
+
+/// A branchy caller of a naming API, over 4096 blocks, is not decompiled
+/// for its arguments, and the listing says it was left and why.
+#[test]
+fn a_caller_too_large_to_decompile_is_counted_unread() {
+    const SLOT: u64 = 0x1_2800;
+    let mut code = [0x85u8, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0].repeat(2049); // ASM: test eax, eax; je +2; inc ecx; inc eax
+    let at = 0x1000 + u64::try_from(code.len()).expect("small");
+    code.extend([0xff, 0x15]); // ASM: call [rip+disp]
+    code.extend(u32::try_from(SLOT - (at + 6)).expect("near").to_le_bytes());
+    code.push(0xc3); // ASM: ret
+    let end = 0x1000 + u64::try_from(code.len()).expect("small");
+    let mut bytes = vec![0xccu8; 0x1_3000];
+    bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x1_1000, false, true),
+            Section::mapped(".rdata", 0x1_2000, 0x1_2000, 0x1000, false, false),
+        ],
+    );
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!CreateFileW".to_owned(),
+        addr: SLOT,
+        kind: SymbolKind::Import,
+    }];
+    p.function_ranges = vec![(0x1000, end)];
+    let a = Analysis::compute(&p);
+    let out = iocs_tsv(&p, &a, &Overlay::default(), "").expect("iocs");
+    assert!(
+        out.contains(
+            "\n# naming API callers: 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks)\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(a.derived.held("plain_text"), 0, "{out}");
 }
