@@ -12,9 +12,11 @@ use super::{measured, serial};
 /// 1 `MiB`.
 ///
 /// Two thousand `GetProcAddress` symbols at one slot, as import descriptors
-/// sharing their tables give, and 1,024 `jmp [slot]` thunks: the read keeps
-/// one entry for the slot and its thunks, not a copy per symbol, so its peak
-/// heap stays under 1 `MiB`.
+/// sharing their tables give, 1,024 `jmp [slot]` thunks, and 16 callers
+/// passing one name, half through the slot and half through a thunk: the
+/// read keeps one entry for the slot and its thunks, not a copy per
+/// symbol, and matches each call to its slot once, so its peak heap stays
+/// under 1 `MiB`.
 #[test]
 fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     let _serial = serial();
@@ -24,6 +26,24 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     for &at in &thunks {
         bytes[at..at + 2].copy_from_slice(&[0xff, 0x25]); // ASM: jmp [rip+disp]
         bytes[at + 2..at + 6].copy_from_slice(&lo32(from_usize(slot - (at + 6))).to_le_bytes());
+    }
+    let name: usize = 0x4100;
+    bytes[name..name + 19].copy_from_slice(b"WriteProcessMemory\0");
+    let callers: Vec<usize> = (0..16).map(|i| 0x3000 + i * 0x10).collect();
+    for (i, &at) in callers.iter().enumerate() {
+        let mut code = vec![0x31, 0xc9, 0x48, 0x8d, 0x15]; // ASM: xor ecx, ecx; lea rdx, [rip+disp]
+        code.extend(lo32(from_usize(name - (at + 9))).to_le_bytes());
+        if i % 2 == 0 {
+            code.extend([0xff, 0x15]); // ASM: call [rip+disp]
+            code.extend(lo32(from_usize(slot - (at + 15))).to_le_bytes());
+        } else {
+            code.push(0xe8); // ASM: call rel32
+            code.extend(
+                lo32(from_usize(thunks[i]).wrapping_sub(from_usize(at + 14))).to_le_bytes(),
+            );
+        }
+        code.push(0xc3); // ASM: ret
+        bytes[at..at + code.len()].copy_from_slice(&code);
     }
     let mut p = Program::raw(
         bytes,
@@ -45,13 +65,19 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     p.function_ranges = thunks
         .iter()
         .map(|&at| (from_usize(at), from_usize(at + 6)))
+        .chain(
+            callers
+                .iter()
+                .map(|&at| (from_usize(at), from_usize(at + 0x10))),
+        )
         .collect();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let (text, peak) = measured(|| dynamic_imports_tsv(&p, &a, &o));
     assert_eq!(
         text,
-        "# 0 functions resolved at runtime, 0 libraries loaded, from 0 callers\n"
+        "# 1 function resolved at runtime, 0 libraries loaded, from 16 callers\n\
+         # resolved functions:\n  WriteProcessMemory\n"
     );
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
 }
