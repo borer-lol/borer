@@ -183,9 +183,8 @@ fn declared(line: &str, ty: &str) -> Option<Vec<String>> {
 struct Scan<'a> {
     /// Each line.
     lines: Vec<ScanLine<'a>>,
-    /// Each word with the lines it is on ([`word_lines`]): the only lines
-    /// that mention it.
-    uses: BTreeMap<&'a str, Vec<usize>>,
+    /// Each word with the lines it is on: the only lines that mention it.
+    uses: WordLines<'a>,
 }
 
 /// One line of a [`Scan`].
@@ -209,13 +208,11 @@ impl<'a> Scan<'a> {
     ///   ([`declared()`]).
     /// * `floats` - The float and 128-bit variables.
     fn of(lines: &'a [&'a str], decls: &[Option<Vec<String>>], floats: &[String]) -> Self {
-        let uses = word_lines(lines);
+        let uses = WordLines::of(lines);
         let mut wide = vec![false; lines.len()];
-        for at in floats.iter().filter_map(|f| uses.get(f.as_str())) {
-            for &k in at {
-                if let Some(w) = wide.get_mut(k) {
-                    *w = true;
-                }
+        for &k in floats.iter().flat_map(|f| uses.on(f)) {
+            if let Some(w) = wide.get_mut(k) {
+                *w = true;
             }
         }
         let lines = lines
@@ -237,7 +234,7 @@ impl<'a> Scan<'a> {
     ///
     /// * `name` - A variable.
     fn on(&self, name: &str) -> &[usize] {
-        self.uses.get(name).map_or(&[], Vec::as_slice)
+        self.uses.on(name)
     }
 }
 

@@ -1355,13 +1355,12 @@ pub(super) fn callable_pointers(text: &str, word: &str) -> String {
             }
         }
     }
-    let uses = word_lines(&lines);
+    let uses = WordLines::of(&lines);
     let called: BTreeMap<String, usize> = arity
         .into_iter()
         .filter_map(|(name, count)| count.map(|c| (name, c)))
         .filter(|(name, _)| {
-            uses.get(name.as_str())
-                .map_or(&[][..], Vec::as_slice)
+            uses.on(name)
                 .iter()
                 .filter_map(|k| lines.get(*k))
                 .filter(|l| !l.starts_with("//") && !is_declaration(uncommented(l)))
@@ -1717,7 +1716,7 @@ pub(super) fn type_locals(text: &str) -> String {
         .filter(|l| !is_declaration(l))
         .cloned()
         .collect();
-    let uses = word_lines(&body);
+    let uses = WordLines::of(&body);
     let casts = Casts::of(&body);
     let mut narrowed: Vec<(String, &'static str)> = Vec::new();
     for line in &lines {
@@ -1735,8 +1734,7 @@ pub(super) fn type_locals(text: &str) -> String {
             continue;
         };
         for name in names {
-            let rows = uses.get(name.as_str()).map_or(&[][..], Vec::as_slice);
-            let on = rows.iter().filter_map(|k| body.get(*k));
+            let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
             if let Some(ty) = inferred_type_on(&body, &casts, on, &name) {
                 narrowed.push((name, ty));
             }
@@ -1802,7 +1800,7 @@ pub(super) fn type_locals(text: &str) -> String {
 /// address, a partial read, an unsigned operation) keeps its type.
 ///
 /// PERF: each local's occurrences are read on the lines that hold it as a
-/// word ([`word_lines`]), not on every line: a function of thousands of
+/// word ([`WordLines`]), not on every line: a function of thousands of
 /// lines declares hundreds of these locals, and the scan of every line for
 /// each was a sixth of its decompile.
 ///
@@ -1822,10 +1820,7 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
     let uses = std::cell::OnceCell::new();
     let signed_only = |name: &str| {
         let mut read = false;
-        let rows = uses
-            .get_or_init(|| word_lines(lines))
-            .get(name)
-            .map_or(&[][..], Vec::as_slice);
+        let rows = uses.get_or_init(|| WordLines::of(lines)).on(name);
         for line in rows
             .iter()
             .filter_map(|&k| lines.get(k))

@@ -5,9 +5,10 @@
 use super::super::super::evidence::whole_read;
 use super::super::super::lexer::{Lex, Line, lex};
 use super::super::*;
-use super::{Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
+use super::{IndexedLines, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
 use crate::analysis::typelib;
 use crate::program::BinaryFormat;
+use std::cell::OnceCell;
 
 /// Retypes stack locals whose uses prove them `bool` or a library pointer
 /// (`char*`, `FILE*`, `struct group*`, `struct passwd*`).
@@ -24,7 +25,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
     let mut arrays: Vec<(String, u64)> = Vec::new();
     let mut bools: Vec<String> = Vec::new();
     let index = LocalLines::of(lines);
-    let sources = Sources::of(lines);
+    let definers = Definers::new(lines);
     for line in lines.iter() {
         if line.contains("//") {
             continue;
@@ -37,7 +38,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             for name in names.split(", ").map(str::trim) {
                 if name.starts_with("local_") {
                     let at = index.on(lines, name);
-                    if let Some(ty) = local_api_pointer(lines, &sources, &at, name) {
+                    if let Some(ty) = local_api_pointer(&definers, &at, name) {
                         ptrs.push((name.to_owned(), ty));
                     } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
                         arrays.push((name.to_owned(), span));
@@ -56,11 +57,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
         }
     }
     let sig_changed = propagate_char_ptr_params(lines, &ptrs);
-    let sources = if sig_changed {
-        Sources::of(lines)
-    } else {
-        sources
-    };
+    let definers = Definers::new(lines);
     for line in lines.iter() {
         if line.contains("//") {
             continue;
@@ -78,9 +75,9 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
                 && !arrays.iter().any(|(n, _)| n == name)
                 && let Some(ty) = {
                     let at = index.on(lines, name);
-                    local_copy_pointer(lines, &sources, &at, name, &ptrs).or_else(|| {
+                    local_copy_pointer(&definers, &at, name, &ptrs).or_else(|| {
                         sig_changed
-                            .then(|| local_api_pointer(lines, &sources, &at, name))
+                            .then(|| local_api_pointer(&definers, &at, name))
                             .flatten()
                     })
                 }
@@ -183,64 +180,88 @@ impl LocalLines {
     }
 }
 
-/// What [`classify_ident_rhs`] reads of a text to find what declares or
-/// defines a name, read once for every name rather than once per name.
+/// What declares or defines the names of a function's lines, read the
+/// first time a reader asks, once for every name rather than once per
+/// name.
 ///
-/// It describes the text as it was when read, so a change to the text
-/// needs a new one.
+/// Its readers are [`classify_rhs`] and [`classify_ident_rhs`], which
+/// follow an assigned value to what declares it, and [`known_slot`],
+/// which follows a format argument. It borrows the lines, so they cannot
+/// change while it is alive.
 #[derive(Debug)]
-struct Sources {
-    /// Each word with the lines it is on ([`word_lines`]): the only lines
-    /// that assign, locate or mention it.
-    words: BTreeMap<String, Vec<usize>>,
-    /// The globals a located declaration (`char *optarg; // @...`) types
-    /// `char *`.
-    char_globals: BTreeSet<String>,
-    /// The text after `// signature: ` of each signature line, in order.
-    signatures: Vec<String>,
+struct Definers<'a> {
+    /// The lines, with the lines each word is on.
+    text: IndexedLines<'a>,
+    /// The identifiers a located declaration (`char *optarg; // @...`)
+    /// types `char *`, once read.
+    char_globals: OnceCell<BTreeSet<String>>,
+    /// The text after `// signature: ` of each signature line, in order,
+    /// once read.
+    signatures: OnceCell<Vec<&'a str>>,
 }
 
-impl Sources {
-    /// Indexes a text.
+impl<'a> Definers<'a> {
+    /// Returns a function's definers, none read yet.
     ///
     /// # Arguments
     ///
     /// * `lines` - The function, header lines included.
-    fn of(lines: &[String]) -> Self {
-        let char_globals = lines
-            .iter()
-            .filter_map(|l| {
-                let (code, note) = l.split_once(" //")?;
-                let code: String = code
-                    .trim()
-                    .trim_start_matches("extern ")
-                    .split_whitespace()
-                    .collect();
-                let name = code.strip_prefix("char*")?.strip_suffix(';')?;
-                note.trim_start().starts_with('@').then(|| name.to_owned())
-            })
-            .collect();
+    fn new(lines: &'a [String]) -> Self {
         Self {
-            words: word_lines(lines)
-                .into_iter()
-                .map(|(w, at)| (w.to_owned(), at))
-                .collect(),
-            char_globals,
-            signatures: lines
-                .iter()
-                .filter_map(|l| l.strip_prefix("// signature: "))
-                .map(str::to_owned)
-                .collect(),
+            text: IndexedLines::new(lines),
+            char_globals: OnceCell::new(),
+            signatures: OnceCell::new(),
         }
     }
 
-    /// The indices of the lines that mention `name` as a word, ascending.
+    /// Returns the function's lines.
+    ///
+    /// # Returns
+    ///
+    /// The lines, header lines included.
+    fn lines(&self) -> &'a [String] {
+        self.text.lines
+    }
+
+    /// Tells whether a located declaration types `name` `char *`.
     ///
     /// # Arguments
     ///
     /// * `name` - An identifier.
-    fn on(&self, name: &str) -> &[usize] {
-        self.words.get(name).map_or(&[], Vec::as_slice)
+    fn char_global(&self, name: &str) -> bool {
+        self.char_globals
+            .get_or_init(|| {
+                self.lines()
+                    .iter()
+                    .filter_map(|l| {
+                        let (code, note) = l.split_once(" //")?;
+                        let code: String = code
+                            .trim()
+                            .trim_start_matches("extern ")
+                            .split_whitespace()
+                            .collect();
+                        let name = code.strip_prefix("char*")?.strip_suffix(';')?;
+                        (is_ident(name) && note.trim_start().starts_with('@'))
+                            .then(|| name.to_owned())
+                    })
+                    .collect()
+            })
+            .contains(name)
+    }
+
+    /// Returns the text after `// signature: ` of each signature line, in
+    /// order.
+    ///
+    /// # Returns
+    ///
+    /// The signatures, read the first time.
+    fn signatures(&self) -> &[&'a str] {
+        self.signatures.get_or_init(|| {
+            self.lines()
+                .iter()
+                .filter_map(|l| l.strip_prefix("// signature: "))
+                .collect()
+        })
     }
 }
 
@@ -406,16 +427,12 @@ fn byte_buffer_local_span(
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `sources` - What declares or defines each name of `lines`.
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
-fn local_api_pointer(
-    lines: &[String],
-    sources: &Sources,
-    at: &[usize],
-    name: &str,
-) -> Option<&'static str> {
+fn local_api_pointer(definers: &Definers<'_>, at: &[usize], name: &str) -> Option<&'static str> {
+    let lines = definers.lines();
     let mut found: Option<&'static str> = None;
     let mut byte_step = false;
     let amp = format!("&{name}");
@@ -433,8 +450,7 @@ fn local_api_pointer(
             && parts[..parts.len() - 1].contains(&name);
         if is_chain_write
             && !check_chain_write(
-                lines,
-                sources,
+                definers,
                 name,
                 parts[parts.len() - 1].trim(),
                 before,
@@ -448,8 +464,7 @@ fn local_api_pointer(
             if let Some((lhs, rhs)) = part.split_once(" = ")
                 && lhs.trim() == name
                 && !check_chain_write(
-                    lines,
-                    sources,
+                    definers,
                     name,
                     rhs.trim(),
                     before,
@@ -472,7 +487,7 @@ fn local_api_pointer(
                 continue;
             }
             if !check_pointer_read(
-                lines,
+                definers,
                 line,
                 at,
                 before,
@@ -503,7 +518,8 @@ fn local_api_pointer(
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
 /// * `line` - The line containing the occurrence.
 /// * `at` - Byte offset of `name` in `line`.
 /// * `before` - Line index of `line`.
@@ -516,7 +532,7 @@ fn local_api_pointer(
     reason = "borrows the scan state of the enclosing line loop"
 )]
 fn check_pointer_read(
-    lines: &[String],
+    definers: &Definers<'_>,
     line: &str,
     at: usize,
     before: usize,
@@ -566,7 +582,7 @@ fn check_pointer_read(
     {
         return false;
     }
-    match known_slot(lines, line, at, before) {
+    match known_slot(&definers.text, line, at, before) {
         Some(Slot::Narrow(_)) => false,
         Some(Slot::Pointer(t)) => {
             let mapped = match t.as_str() {
@@ -598,16 +614,15 @@ fn check_pointer_read(
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `sources` - What declares or defines each name of `lines`.
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
 /// * `name` - The stack local's name.
 /// * `rhs` - The right-hand side of the assignment.
 /// * `before` - The line index of the assignment.
 /// * `found` - The pointer type found so far.
 /// * `byte_step` - Set when `rhs` steps from `name`.
 fn check_chain_write(
-    lines: &[String],
-    sources: &Sources,
+    definers: &Definers<'_>,
     name: &str,
     rhs: &str,
     before: usize,
@@ -622,7 +637,7 @@ fn check_chain_write(
         *byte_step = true;
         return true;
     }
-    match classify_rhs(lines, sources, rhs, 0, before) {
+    match classify_rhs(definers, rhs, 0, before) {
         RhsType::Known(ty) => {
             if found.is_some_and(|f| f != ty) {
                 return false;
@@ -650,19 +665,13 @@ enum RhsType {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `sources` - What declares or defines each name of `lines`.
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
 /// * `rhs` - The right-hand side of an assignment.
 /// * `depth` - Assignments already followed. Stops from 4 on: an indexed
 ///   base steps 2 at once.
 /// * `before` - The line index of the assignment.
-fn classify_rhs(
-    lines: &[String],
-    sources: &Sources,
-    rhs: &str,
-    depth: u8,
-    before: usize,
-) -> RhsType {
+fn classify_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usize) -> RhsType {
     if depth >= 4 {
         return RhsType::NonPointer;
     }
@@ -682,13 +691,13 @@ fn classify_rhs(
         return RhsType::Known("char*");
     }
     if is_ident(rhs) {
-        return classify_ident_rhs(lines, sources, rhs, depth, before);
+        return classify_ident_rhs(definers, rhs, depth, before);
     }
     if let Some(param) = rhs
         .strip_suffix("->field_0x0")
         .or_else(|| rhs.strip_prefix('*'))
         .filter(|p| is_ident(p))
-        && sources.signatures.iter().any(|sig| {
+        && definers.signatures().iter().any(|sig| {
             sig.split(['(', ',', ')'])
                 .map(str::trim)
                 .any(|p| p == format!("char **{param}") || p == format!("const char **{param}"))
@@ -702,7 +711,7 @@ fn classify_rhs(
         .map(|(b, _)| b)
         .filter(|b| is_ident(b) && rhs.ends_with(']'))
         && matches!(
-            classify_ident_rhs(lines, sources, base, depth + 1, before),
+            classify_ident_rhs(definers, base, depth + 1, before),
             RhsType::Known("char**")
         )
     {
@@ -725,8 +734,8 @@ fn classify_rhs(
     }
     if let Some((a, b)) = ternary_arms(&l) {
         return match (
-            classify_rhs(lines, sources, a, depth + 1, before),
-            classify_rhs(lines, sources, b, depth + 1, before),
+            classify_rhs(definers, a, depth + 1, before),
+            classify_rhs(definers, b, depth + 1, before),
         ) {
             (RhsType::NonPointer, _) | (_, RhsType::NonPointer) => RhsType::NonPointer,
             (RhsType::Known(t1), RhsType::Known(t2)) if t1 != t2 => RhsType::NonPointer,
@@ -738,10 +747,10 @@ fn classify_rhs(
         && !a.contains('(')
         && !b.contains(')')
         && (matches!(
-            classify_rhs(lines, sources, a, depth + 1, before),
+            classify_rhs(definers, a, depth + 1, before),
             RhsType::Known("char*")
         ) || matches!(
-            classify_rhs(lines, sources, b, depth + 1, before),
+            classify_rhs(definers, b, depth + 1, before),
             RhsType::Known("char*")
         ))
     {
@@ -756,18 +765,12 @@ fn classify_rhs(
 /// (the C library's `optarg`, which the declaration states only when the
 /// binary's format exports it, [`typelib::data_type`]) and a
 /// single-assignment definition each say what it is.
-fn classify_ident_rhs(
-    lines: &[String],
-    sources: &Sources,
-    rhs: &str,
-    depth: u8,
-    before: usize,
-) -> RhsType {
-    if sources.char_globals.contains(rhs) {
+fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usize) -> RhsType {
+    if definers.char_global(rhs) {
         return RhsType::Known("char*");
     }
-    let params = sources
-        .signatures
+    let params = definers
+        .signatures()
         .iter()
         .flat_map(|sig| sig.split(['(', ',', ')']))
         .map(str::trim);
@@ -794,8 +797,8 @@ fn classify_ident_rhs(
             return RhsType::NonPointer;
         }
     }
-    if let Some(src) = sole_rhs(lines, sources.on(rhs), rhs, before) {
-        return classify_rhs(lines, sources, src, depth + 1, before);
+    if let Some(src) = sole_rhs(&definers.text, rhs, before) {
+        return classify_rhs(definers, src, depth + 1, before);
     }
     RhsType::Neutral
 }
@@ -941,18 +944,18 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `sources` - What declares or defines each name of `lines`.
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
 fn local_copy_pointer(
-    lines: &[String],
-    sources: &Sources,
+    definers: &Definers<'_>,
     at: &[usize],
     name: &str,
     ptrs: &[(String, &'static str)],
 ) -> Option<&'static str> {
+    let lines = definers.lines();
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
     if on().any(|(_, l)| !l.starts_with("//") && l.contains(&format!("&{name}"))) {
         return None;
@@ -998,10 +1001,7 @@ fn local_copy_pointer(
                     found = Some(*ty);
                     byte_step |= stepped;
                 } else if !matches!(rhs, "0" | "NULL" | "nullptr")
-                    && !matches!(
-                        classify_rhs(lines, sources, rhs, 0, before),
-                        RhsType::Neutral
-                    )
+                    && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
                 {
                     return None;
                 }
@@ -1025,7 +1025,7 @@ fn local_copy_pointer(
                 continue;
             }
             if !check_pointer_read(
-                lines,
+                definers,
                 line,
                 at,
                 before,

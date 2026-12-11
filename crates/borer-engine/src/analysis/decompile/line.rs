@@ -37,6 +37,47 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
+/// Each word of a text's lines ([`tokens`]), with the lines it is on.
+///
+/// A whole-word search for an identifier ([`word_positions`]) finds it
+/// only on these lines, so a scan over them reads what one over every
+/// line reads.
+#[derive(Debug, Default)]
+pub(super) struct WordLines<'a>(BTreeMap<&'a str, Vec<usize>>);
+
+impl<'a> WordLines<'a> {
+    /// Indexes a text's lines.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The text's lines.
+    pub(super) fn of<S: AsRef<str>>(lines: &'a [S]) -> Self {
+        let mut uses: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (k, l) in lines.iter().enumerate() {
+            for tok in tokens(l.as_ref()) {
+                let at = uses.entry(tok).or_default();
+                if at.last() != Some(&k) {
+                    at.push(k);
+                }
+            }
+        }
+        Self(uses)
+    }
+
+    /// Returns the lines `word` is on.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - A word; one that is no identifier is on no line.
+    ///
+    /// # Returns
+    ///
+    /// Their indices, ascending and without repeats.
+    pub(super) fn on(&self, word: &str) -> &[usize] {
+        self.0.get(word).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Tells whether a word is `prefix` followed by one or more decimal digits.
 ///
 /// # Arguments

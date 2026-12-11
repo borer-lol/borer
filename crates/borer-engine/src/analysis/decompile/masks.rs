@@ -37,7 +37,7 @@ use super::*;
 pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let declared = uint64_names(&lines);
-    let uses = word_lines(&lines);
+    let uses = WordLines::of(&lines);
     let narrow = narrow_declarations(&lines);
     let low = low_demand(&lines, &uses, &declared, &narrow);
     let mut sinks: BTreeSet<&str> = low.iter().map(String::as_str).collect();
@@ -58,7 +58,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     let typed: Vec<(String, &'static str)> = declared
         .into_iter()
         .filter_map(|name| {
-            let at = uses.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+            let at = uses.on(&name);
             let reads = at
                 .iter()
                 .filter_map(|&k| lines.get(k))
@@ -106,32 +106,6 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     let mut out = lines.join("\n");
     out.push('\n');
     out
-}
-
-/// Each word of `lines` ([`tokens`]), with the lines it is on, in order.
-///
-/// A whole-word search for an identifier ([`word_positions`]) finds it
-/// only on these lines, so a scan over them reads what one over every
-/// line reads.
-///
-/// # Arguments
-///
-/// * `lines` - The text's lines.
-///
-/// # Returns
-///
-/// Per word, the indices of its lines, ascending and without repeats.
-pub(super) fn word_lines<S: AsRef<str>>(lines: &[S]) -> BTreeMap<&str, Vec<usize>> {
-    let mut uses: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (k, l) in lines.iter().enumerate() {
-        for tok in tokens(l.as_ref()) {
-            let at = uses.entry(tok).or_default();
-            if at.last() != Some(&k) {
-                at.push(k);
-            }
-        }
-    }
-    uses
 }
 
 /// Strips each typed variable's redundant casts and masks
@@ -640,7 +614,7 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 /// # Arguments
 ///
 /// * `lines` - The function.
-/// * `uses` - Each word's lines ([`word_lines`]).
+/// * `uses` - Each word's lines.
 /// * `declared` - The `uint64_t` locals.
 /// * `narrow` - The locals declared at a narrow integer type, sinks
 ///   already.
@@ -650,7 +624,7 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 /// The locals whose reads need only their low 32 bits.
 fn low_demand(
     lines: &[String],
-    uses: &BTreeMap<&str, Vec<usize>>,
+    uses: &WordLines<'_>,
     declared: &[String],
     narrow: &[(String, &'static str)],
 ) -> BTreeSet<String> {
@@ -671,14 +645,17 @@ fn low_demand(
             .iter()
             .copied()
             .filter(|name| {
-                let at = uses.get(name).map_or(&[][..], Vec::as_slice);
-                !at.iter().filter_map(|&k| lines.get(k)).all(|line| {
-                    line.starts_with("//")
-                        || is_declaration(line)
-                        || word_positions(line, name)
-                            .into_iter()
-                            .all(|p| low_read(line, p, name, &sinks))
-                })
+                !uses
+                    .on(name)
+                    .iter()
+                    .filter_map(|&k| lines.get(k))
+                    .all(|line| {
+                        line.starts_with("//")
+                            || is_declaration(line)
+                            || word_positions(line, name)
+                                .into_iter()
+                                .all(|p| low_read(line, p, name, &sinks))
+                    })
             })
             .collect();
         if gone.is_empty() {

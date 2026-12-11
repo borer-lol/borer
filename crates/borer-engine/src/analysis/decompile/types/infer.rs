@@ -2,6 +2,8 @@
 //! the text applies to it, the stores and returns it fills, and the
 //! declared parameters of the calls it is passed to whole.
 
+use std::cell::OnceCell;
+
 use super::super::evidence::{argument_of, whole_read};
 use super::super::lexer::{Lex, Line, lex};
 use super::*;
@@ -1094,9 +1096,12 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `holding` - The indices of the lines that mention `name` as a word
-///   ([`word_lines`]), ascending: the only ones that assign or locate it.
+/// Only the lines that mention `name` as a word can assign or locate it,
+/// so only those are read.
+///
+/// # Arguments
+///
+/// * `text` - The function, header lines included.
 /// * `name` - The variable, an identifier.
 /// * `before` - The line index of the use. Earlier lines are the only ones read.
 ///
@@ -1104,12 +1109,9 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 ///
 /// The right-hand side, or `None` when `name` is a global, is written
 /// more than once before the use, or is not assigned before it.
-fn sole_rhs<'a>(
-    lines: &'a [String],
-    holding: &[usize],
-    name: &str,
-    before: usize,
-) -> Option<&'a str> {
+fn sole_rhs<'a>(text: &IndexedLines<'a>, name: &str, before: usize) -> Option<&'a str> {
+    let lines = text.lines;
+    let holding = text.words().on(name);
     let held = |k: &usize| lines.get(*k);
     let earlier = || holding.iter().take_while(|&&k| k < before).filter_map(held);
     let mut found = None;
@@ -1144,8 +1146,44 @@ fn sole_rhs<'a>(
 /// # Returns
 ///
 /// Whether a declaration of `name` carries an address comment.
-fn global_name<'a>(mut lines: impl Iterator<Item = &'a String>, name: &str) -> bool {
-    lines.any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
+fn global_name<'a>(lines: impl IntoIterator<Item = &'a String>, name: &str) -> bool {
+    lines
+        .into_iter()
+        .any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
+}
+
+/// A function's lines, with the lines each word is on read the first time
+/// a reader asks for them.
+#[derive(Debug)]
+pub(in crate::analysis::decompile) struct IndexedLines<'a> {
+    /// The function, header lines included.
+    pub(in crate::analysis::decompile) lines: &'a [String],
+    /// Each word with the lines it is on, once read.
+    words: OnceCell<WordLines<'a>>,
+}
+
+impl<'a> IndexedLines<'a> {
+    /// Returns a function's lines, not yet indexed.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function, header lines included.
+    pub(in crate::analysis::decompile) fn new(lines: &'a [String]) -> Self {
+        Self {
+            lines,
+            words: OnceCell::new(),
+        }
+    }
+
+    /// Returns each word with the lines it is on, reading them the first
+    /// time.
+    ///
+    /// # Returns
+    ///
+    /// The index of [`Self::lines`].
+    pub(in crate::analysis::decompile) fn words(&self) -> &WordLines<'a> {
+        self.words.get_or_init(|| WordLines::of(self.lines))
+    }
 }
 
 /// The words before a line's `// @` address comment, `None` when it has
@@ -1164,7 +1202,7 @@ fn global_words(line: &str) -> Option<impl Iterator<Item = &str>> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `expr` - A format argument: a literal, a `gettext` call, or a name.
 /// * `depth` - Assignments already followed. Stops at 4.
 /// * `before` - The line index of the use. Only an earlier assignment counts.
@@ -1172,7 +1210,12 @@ fn global_words(line: &str) -> Option<impl Iterator<Item = &str>> {
 /// # Returns
 ///
 /// The format, or `None` when `expr` is not one of those.
-fn resolved_format(lines: &[String], expr: &str, depth: u8, before: usize) -> Option<Resolved> {
+fn resolved_format(
+    text: &IndexedLines<'_>,
+    expr: &str,
+    depth: u8,
+    before: usize,
+) -> Option<Resolved> {
     if depth == 4 {
         return None;
     }
@@ -1186,15 +1229,7 @@ fn resolved_format(lines: &[String], expr: &str, depth: u8, before: usize) -> Op
     if !is_ident(expr) {
         return None;
     }
-    let holding: Vec<usize> = (0..lines.len())
-        .filter(|&k| lines.get(k).is_some_and(|l| mentions_ident(l, expr)))
-        .collect();
-    resolved_format(
-        lines,
-        sole_rhs(lines, &holding, expr, before)?,
-        depth + 1,
-        before,
-    )
+    resolved_format(text, sole_rhs(text, expr, before)?, depth + 1, before)
 }
 
 /// What a variadic format argument is, when the format is not itself a
@@ -1208,7 +1243,7 @@ fn resolved_format(lines: &[String], expr: &str, depth: u8, before: usize) -> Op
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `line` - The line.
 /// * `at` - The byte the operand starts at.
 /// * `before` - The index of `line`. Only an earlier assignment of the format counts.
@@ -1216,7 +1251,7 @@ fn resolved_format(lines: &[String], expr: &str, depth: u8, before: usize) -> Op
 /// # Returns
 ///
 /// The slot, or `None` when the call shows none.
-fn format_slot(lines: &[String], line: &str, at: usize, before: usize) -> Option<Slot> {
+fn format_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) -> Option<Slot> {
     let l = Line {
         text: line,
         toks: lex(line),
@@ -1241,9 +1276,9 @@ fn format_slot(lines: &[String], line: &str, at: usize, before: usize) -> Option
     }
     let expr = argument_text(&l, open, format)?;
     let variadic = index - decl.params.len();
-    match resolved_format(lines, expr, 0, before)? {
+    match resolved_format(text, expr, 0, before)? {
         Resolved::Literal(lit) => conversion_slot(&lit, variadic),
-        Resolved::Message(msgid) => agreed_slot(lines, msgid.trim(), variadic),
+        Resolved::Message(msgid) => agreed_slot(text.lines, msgid.trim(), variadic),
     }
 }
 
@@ -1392,7 +1427,7 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `line` - The line.
 /// * `at` - The byte the name starts at.
 /// * `before` - The index of `line`.
@@ -1401,10 +1436,10 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
 ///
 /// The slot, or `None` when the name is not a whole argument of a
 /// declared call.
-fn known_slot(lines: &[String], line: &str, at: usize, before: usize) -> Option<Slot> {
+fn known_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) -> Option<Slot> {
     slot_at(line, at)
-        .or_else(|| callee_slot(lines, line, at))
-        .or_else(|| format_slot(lines, line, at, before))
+        .or_else(|| callee_slot(text.lines, line, at))
+        .or_else(|| format_slot(text, line, at, before))
 }
 
 /// Returns what a `// callee` note says of the name at byte `at` of
@@ -1461,6 +1496,7 @@ pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str)
     if assigned_values(lines, param) > 0 {
         return None;
     }
+    let text = IndexedLines::new(lines);
     let mut found: Option<String> = None;
     let mut whole = true;
     for (before, line) in lines
@@ -1485,7 +1521,7 @@ pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str)
                 s
             });
             let slot_line = stripped.as_deref().unwrap_or(line);
-            match known_slot(lines, slot_line, at, before) {
+            match known_slot(&text, slot_line, at, before) {
                 Some(Slot::Narrow(_)) => return None,
                 Some(Slot::Pointer(mut t)) => {
                     if elem_deref && t == "char *" {
@@ -1520,7 +1556,7 @@ pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str)
                 let elem_deref = line
                     .get(..at)
                     .is_some_and(|h| h.ends_with("*(uint64_t*)") || h.ends_with("((uint64_t*)"));
-                match known_slot(lines, line, at, before) {
+                match known_slot(&text, line, at, before) {
                     Some(Slot::Narrow(_)) => return None,
                     Some(Slot::Pointer(mut t)) => {
                         if elem_deref && t == "char *" {
