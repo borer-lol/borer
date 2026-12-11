@@ -102,7 +102,7 @@ $ borer triage notepad.exe
 # PE x86-64, 360448 bytes, entry 0x1400019c0, 8 sections, 340 imports, 0 exports, 523 functions
 # built: MSVC, cl 19.38 build 33145, Visual Studio 2022 17.8 (high: Rich header linker entry 0x102.33145; ...)
 # protection: plain: no packer marks
-# dynamic imports: 13 functions resolved at runtime, 1 library loaded, from 16 call site groups
+# dynamic imports: 13 functions resolved at runtime, 1 library loaded, from 16 callers
 # capabilities: 6 of 16 capabilities present across 340 imports
 #   filesystem                CreateFileW, DeleteFileW, FindFirstFileW, ReadFile, WriteFile
 #   persistence               RegCreateKeyExW, RegCreateKeyW, RegSetKeyValueW, RegSetValueExW

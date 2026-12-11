@@ -397,7 +397,7 @@ fn dynamic_imports_name_a_resolver_called_through_a_thunk() {
     let o = Overlay::default();
     assert_eq!(
         borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
-        "# 2 functions resolved at runtime, 0 libraries loaded, from 2 call site groups\n\
+        "# 2 functions resolved at runtime, 0 libraries loaded, from 2 callers\n\
          # resolved functions:\n  VirtualAllocEx\n  WriteProcessMemory\n"
     );
 }
@@ -416,7 +416,7 @@ fn a_named_resolver_argument_still_names_its_api() {
     o.names.insert(0x2000, "api_name".to_owned());
     assert_eq!(
         borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
-        "# 1 function resolved at runtime, 0 libraries loaded, from 1 call site group\n\
+        "# 1 function resolved at runtime, 0 libraries loaded, from 1 caller\n\
          # resolved functions:\n  WriteProcessMemory\n"
     );
 }
@@ -448,7 +448,7 @@ fn a_library_load_reads_its_first_argument() {
     let a = Analysis::compute(&p);
     assert_eq!(
         borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &Overlay::default()),
-        "# 0 functions resolved at runtime, 1 library loaded, from 1 call site group\n\
+        "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
          # loaded libraries:\n  kernel32.dll\n"
     );
 }
@@ -515,9 +515,9 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
     callers.push((0x2000, named_call(0x2000, 0x3800)));
     assert_eq!(
         resolver_line(&callers, 0x3800),
-        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 call \
-         site groups; names read in 256 of 257 callers (0 over 32768 instructions, 1 past the first 256, 0 past 262144 \
-         instructions in all, 0 not decompiled)"
+        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 callers; \
+         256 read (0 over 32768 instructions, 1 past the first 256, 0 past 262144 instructions in \
+         all, 0 not decompiled)"
     );
 }
 
@@ -550,9 +550,9 @@ fn over_budget_caller() -> Vec<(usize, Vec<u8>)> {
 fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
     assert_eq!(
         resolver_line(&over_budget_caller(), LONG_SLOT),
-        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 call site \
-         group; names read in 0 of 1 callers (1 over 32768 instructions, 0 past the first 256, 0 \
-         past 262144 instructions in all, 0 not decompiled)"
+        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 caller; 0 \
+         read (1 over 32768 instructions, 0 past the first 256, 0 past 262144 instructions in all, \
+         0 not decompiled)"
     );
 }
 
@@ -566,9 +566,9 @@ fn resolver_callers_past_the_total_budget_are_counted_unread() {
         .collect();
     assert_eq!(
         resolver_line(&callers, 0xa_0800),
-        "# dynamic imports: 1 function resolved at runtime, 0 libraries loaded, from 9 call site \
-         groups; names read in 8 of 9 callers (0 over 32768 instructions, 0 past the first 256, 1 \
-         past 262144 instructions in all, 0 not decompiled)"
+        "# dynamic imports: 1 function resolved at runtime, 0 libraries loaded, from 9 callers; 8 \
+         read (0 over 32768 instructions, 0 past the first 256, 1 past 262144 instructions in all, \
+         0 not decompiled)"
     );
 }
 

@@ -1070,7 +1070,7 @@ impl Resolved {
     fn summary(&self) -> Summary {
         let total = self.callers.len();
         let mut headline = format!(
-            "{} function{} resolved at runtime, {} librar{} loaded, from {total} call site group{}",
+            "{} function{} resolved at runtime, {} librar{} loaded, from {total} caller{}",
             self.apis.len(),
             plural(self.apis.len()),
             self.dlls.len(),
@@ -1086,7 +1086,7 @@ impl Resolved {
             } = self.left;
             let _ = write!(
                 headline,
-                "; names read in {} of {total} callers ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all, {failed} not decompiled)",
+                "; {} read ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all, {failed} not decompiled)",
                 self.read,
             );
         }

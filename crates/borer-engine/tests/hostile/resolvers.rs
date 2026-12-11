@@ -51,7 +51,7 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     let (text, peak) = measured(|| dynamic_imports_tsv(&p, &a, &o));
     assert_eq!(
         text,
-        "# 0 functions resolved at runtime, 0 libraries loaded, from 0 call site groups\n"
+        "# 0 functions resolved at runtime, 0 libraries loaded, from 0 callers\n"
     );
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
 }
