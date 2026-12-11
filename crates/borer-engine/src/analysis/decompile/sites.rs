@@ -131,6 +131,8 @@ pub(super) fn standalone_names<'a>(
 /// * `analysis` - Discovery results, holding the memoized decompilations.
 /// * `overlay` - Names in force.
 /// * `caller` - The function's entry.
+/// * `wanted` - Which targets to list; a call to any other, or to a target
+///   computed at run time, is left out before its arguments are rendered.
 ///
 /// # Returns
 ///
@@ -141,6 +143,7 @@ pub(crate) fn call_sites(
     analysis: &Analysis,
     overlay: &Overlay,
     caller: u64,
+    wanted: impl Fn(u64) -> bool,
 ) -> Option<Vec<CallSite>> {
     let bitness = match program.arch.isa()? {
         crate::isa::Isa::X86 { bits } => bits,
@@ -169,6 +172,9 @@ pub(crate) fn call_sites(
                 Callee::Through(_) => None,
                 Callee::Builtin(..) => continue,
             };
+            if !target.is_some_and(&wanted) {
+                continue;
+            }
             let mut args = positioned(&c, conv, bitness, &names);
             let decl =
                 target.and_then(|t| declared_at(program, analysis, overlay, &imports, &stated, t));

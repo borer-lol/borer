@@ -1163,7 +1163,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             if crate::cancel::Cancel::raised() {
                 Vec::new()
             } else {
-                call_sites(p, a, o, entry).unwrap_or_default()
+                call_sites(p, a, o, entry, |t| slot_of.contains_key(&t)).unwrap_or_default()
             }
         },
     );

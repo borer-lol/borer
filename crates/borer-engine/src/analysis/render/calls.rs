@@ -255,19 +255,17 @@ pub(super) fn gather(
         &read_list,
         DECOMPILE_PAR_MIN,
         || (),
-        |(), &c| call_sites(p, a, o, c).unwrap_or_default(),
+        |(), &c| call_sites(p, a, o, c, |t| reach.reaches(t)).unwrap_or_default(),
     );
     let mut found: Vec<Found> = Vec::new();
     for (&caller, sites) in read_list.iter().zip(decompiled) {
         for site in sites {
-            if site.target.is_some_and(|t| reach.reaches(t)) {
-                branches.remove(&site.at);
-                found.push(Found {
-                    caller,
-                    at: site.at,
-                    site: Some(site),
-                });
-            }
+            branches.remove(&site.at);
+            found.push(Found {
+                caller,
+                at: site.at,
+                site: Some(site),
+            });
         }
     }
     let read_set: BTreeSet<u64> = read_list.into_iter().collect();
