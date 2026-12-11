@@ -44,7 +44,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://decoded",
-        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; runs at most 24 candidates, 32 call sites each and 160 in all, and its first line names each cap that ended the read with what it left; borer://decoded/<filter> narrows by text",
+        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; examines at most 24 candidates, decompiling 200 callers and running 32 call sites of each and 160 in all, and its first line names each cap that ended the read with what it left; borer://decoded/<filter> narrows by text",
     ),
     (
         "borer://stackstrings",

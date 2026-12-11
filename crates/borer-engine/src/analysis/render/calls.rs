@@ -276,6 +276,9 @@ pub(super) struct Gathered {
     pub(super) large: usize,
     /// Of those, the ones past the cap; the rest were decompiled.
     pub(super) past_cap: usize,
+    /// The calls and jumps the cross-references list in the callers not
+    /// decompiled.
+    pub(super) left_sites: usize,
 }
 
 impl Gathered {
@@ -418,6 +421,10 @@ pub(super) fn gather(
         }
     }
     let read_set: BTreeSet<u64> = read_list.into_iter().collect();
+    let left_sites = branches
+        .values()
+        .filter(|caller| !read_set.contains(caller))
+        .count();
     found.extend(
         branches
             .into_iter()
@@ -435,6 +442,7 @@ pub(super) fn gather(
         callers: callers.len(),
         large: callers.len() - fits.len(),
         past_cap: fits.len() - read_set.len(),
+        left_sites,
     }
 }
 

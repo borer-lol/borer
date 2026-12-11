@@ -347,11 +347,52 @@ fn a_spent_budget_decompiles_no_further_caller() {
     let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
     assert!(
         out.starts_with(
-            "# 0 decoded strings from 5 decoders run at 160 call sites; 1 candidate left once 160 runs were spent\n"
+            "# 0 decoded strings from 5 decoders run at 160 call sites; left unread: 1 candidate once 160 runs were spent\n"
         ),
         "{out}"
     );
     assert_eq!(a.derived.held("plain_text"), 1, "{out}");
+}
+
+/// Past the first 200 callers of a decoder the rest are not decompiled, and
+/// the header counts them and the call sites they hold.
+///
+/// One XOR decoder called once from each of 250 functions: 200 are read,
+/// 32 of their sites run, and the 50 callers left are named with their 50
+/// sites.
+#[test]
+fn callers_past_the_cap_are_counted_with_their_sites() {
+    let mut bytes = vec![0xccu8; 0x4000];
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    place(&mut bytes, &mut ranges, 0x1000, XOR_DECODE);
+    data(&mut bytes, 0x3000, &b"hello".map(|b| b ^ 0x5a));
+    for i in 0..250u64 {
+        let at = 0x1100 + i * 0x10;
+        let mut caller = Vec::new();
+        site2(&mut caller, at, 0x3000, 5, 0x1000);
+        caller.push(0xc3);
+        place(&mut bytes, &mut ranges, at, &caller);
+    }
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x2000, false, true),
+            Section::mapped(".data", 0x3000, 0x3000, 0x1000, true, false),
+        ],
+    );
+    p.function_ranges = ranges;
+    let a = Analysis::compute(&p);
+    let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
+    assert!(
+        out.lines().next().is_some_and(|l| l.ends_with(
+            " run at 32 call sites; left unread: 50 callers past the first 200 of a decoder, \
+             50 call sites in callers not read, 168 call sites past the first 32 of a decoder"
+        )),
+        "{out}"
+    );
 }
 
 /// A read whose request's deadline has passed runs no decoder and keeps

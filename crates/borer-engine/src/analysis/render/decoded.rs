@@ -11,7 +11,7 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{gather, listed_args, reach_of};
+use super::calls::{gather, listed_args, reach_of, too_large};
 use super::coverage::Cuts;
 use super::literals::written_text;
 use super::*;
@@ -35,7 +35,7 @@ const SITES_MAX: usize = 32;
 /// the triage that reads this on thousands of decoder runs.
 const SITE_RUNS_MAX: usize = 160;
 
-/// Callers decompiled to find one decoder's sites.
+/// Callers decompiled to find one decoder's sites; the rest are counted.
 const CALLERS_MAX: usize = 200;
 
 /// Steps each call-site run is given, so a decoder fed a runaway length
@@ -78,7 +78,7 @@ pub(super) struct Decoded {
 /// Returns the cause a candidate or call site is left under once
 /// [`SITE_RUNS_MAX`] runs are spent.
 fn spent() -> String {
-    format!("left once {SITE_RUNS_MAX} runs were spent")
+    format!("once {SITE_RUNS_MAX} runs were spent")
 }
 
 /// Collects the decoded strings of a program, once per set of names.
@@ -240,7 +240,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     cut.add(
         candidates.len().saturating_sub(CANDIDATES_MAX),
         "candidate",
-        format!("left past the first {CANDIDATES_MAX}"),
+        format!("past the first {CANDIDATES_MAX}"),
     );
     candidates.truncate(CANDIDATES_MAX);
     let mut rows: Vec<DecodedRow> = Vec::new();
@@ -261,6 +261,17 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             continue;
         };
         let gathered = gather(p, a, o, &reach, CALLERS_MAX);
+        cut.add(
+            gathered.past_cap,
+            "caller",
+            format!("past the first {CALLERS_MAX} of a decoder"),
+        );
+        cut.add(gathered.large, "caller", too_large());
+        cut.add(
+            gathered.left_sites,
+            "call site",
+            "in callers not read".to_owned(),
+        );
         let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
             .found
             .iter()
@@ -283,7 +294,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         cut.add(
             past,
             "call site",
-            format!("left past the first {SITES_MAX} of a decoder"),
+            format!("past the first {SITES_MAX} of a decoder"),
         );
         cut.add(
             sites.len().saturating_sub(past).saturating_sub(run),
@@ -406,7 +417,11 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         plural(all.candidates),
         all.sites,
         plural(all.sites),
-        if left.is_empty() { "" } else { "; " },
+        if left.is_empty() {
+            ""
+        } else {
+            "; left unread: "
+        },
     );
     let start = filter.offset.min(total);
     let size = filter.limit.map_or(DECODED_PAGE, |n| n.min(DECODED_PAGE));
@@ -454,7 +469,7 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
+    use super::{CALLERS_MAX, CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
 
     /// The catalog's description of `borer://decoded` states the caps the
     /// read uses.
@@ -466,7 +481,7 @@ mod tests {
     fn the_catalog_states_the_decoded_caps() {
         assert!(crate::answer::catalog::states_bounds(
             "borer://decoded",
-            &[CANDIDATES_MAX, SITES_MAX, SITE_RUNS_MAX]
+            &[CANDIDATES_MAX, CALLERS_MAX, SITES_MAX, SITE_RUNS_MAX]
         ));
     }
 }
