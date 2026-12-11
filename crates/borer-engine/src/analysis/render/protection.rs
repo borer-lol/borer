@@ -1137,31 +1137,14 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             slots.entry(s.addr).or_insert(resolver);
         }
     }
-    let imports = crate::analysis::decompile::lift::import_tables(p, a);
-    let mut slot_of: BTreeMap<u64, u64> = BTreeMap::new();
-    for &slot in slots.keys() {
-        slot_of.insert(slot, slot);
-        for &thunk in imports.thunks.get(&slot).into_iter().flatten() {
-            slot_of.insert(thunk, slot);
-        }
-    }
-    let reach = calls::Reach {
-        name: String::new(),
-        entries: slot_of
-            .iter()
-            .filter(|(target, slot)| target != slot)
-            .map(|(&target, _)| target)
-            .collect(),
-        slots: slots.keys().copied().collect(),
-        import: None,
-    };
+    let reach = calls::Reach::imports(p, a, slots.keys().copied(), "resolvers".to_owned());
     let callers: Vec<u64> = xref_callers(a, &reach).functions.into_iter().collect();
     let (chosen, mut left) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
         &chosen,
         RESOLVER_PAR_MIN,
         || (),
-        |(), &entry| resolver_calls(p, a, o, entry, &slot_of),
+        |(), &entry| resolver_calls(p, a, o, entry, &reach),
     );
     left.failed = sites.iter().filter(|s| s.is_none()).count();
     let mut apis: BTreeSet<String> = BTreeSet::new();
@@ -1173,7 +1156,10 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         .flatten()
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
-        let Some(resolver) = slot_of.get(&site.target).and_then(|slot| slots.get(slot)) else {
+        let Some(resolver) = reach
+            .slot_of(a, site.target)
+            .and_then(|slot| slots.get(&slot))
+        else {
             continue;
         };
         match (resolver.looks, passed(p, resolver, &site.args)) {
@@ -1212,7 +1198,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
 /// * `a` - The analysis.
 /// * `o` - User names.
 /// * `entry` - The caller's entry.
-/// * `slot_of` - The resolver slots and the thunks jumping through them.
+/// * `reach` - The resolver slots and the thunks jumping through them.
 ///
 /// # Returns
 ///
@@ -1223,13 +1209,11 @@ fn resolver_calls(
     a: &Analysis,
     o: &Overlay,
     entry: u64,
-    slot_of: &BTreeMap<u64, u64>,
+    reach: &calls::Reach,
 ) -> Option<Vec<CallSite>> {
     let raised = crate::cancel::Cancel::raised;
     let sites = (!raised())
-        .then(|| {
-            crate::analysis::decompile::call_sites(p, a, o, entry, |t| slot_of.contains_key(&t))
-        })
+        .then(|| crate::analysis::decompile::call_sites(p, a, o, entry, |t| reach.reaches(t)))
         .flatten();
     sites.filter(|_| !raised())
 }
@@ -1348,12 +1332,12 @@ pub(super) fn function_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::calls::Reach;
     use super::{Passed, RESOLVERS, passed, resolver_calls, says_phrase};
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
     use crate::cancel::Cancel;
     use crate::program::{Symbol, SymbolKind};
-    use std::collections::BTreeMap;
 
     /// Returns a call's arguments, each a constant or the literal it points
     /// at.
@@ -1482,14 +1466,14 @@ mod tests {
         }];
         let a = Analysis::compute(&p);
         let o = Overlay::default();
-        let slot_of = BTreeMap::from([(0x1020, 0x1020)]);
+        let reach = Reach::imports(&p, &a, [0x1020], String::new());
         let cancel = Cancel::new();
         cancel.raise();
         assert_eq!(
-            cancel.within(|| resolver_calls(&p, &a, &o, 0x1000, &slot_of)),
+            cancel.within(|| resolver_calls(&p, &a, &o, 0x1000, &reach)),
             None
         );
-        let whole = resolver_calls(&p, &a, &o, 0x1000, &slot_of);
+        let whole = resolver_calls(&p, &a, &o, 0x1000, &reach);
         assert_eq!(whole.map(|sites| sites.len()), Some(1));
     }
 

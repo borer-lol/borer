@@ -39,11 +39,50 @@ impl Reach {
     pub(super) fn import(p: &Program, a: &Analysis, slot: u64, name: &str) -> Reach {
         let bare = bare_name(name).to_owned();
         Reach {
-            name: bare.clone(),
-            entries: thunks(p, a, slot),
-            slots: BTreeSet::from([slot]),
-            import: Some(bare),
+            import: Some(bare.clone()),
+            ..Reach::imports(p, a, [slot], bare)
         }
+    }
+
+    /// The ways to reach any of several imports: their slots, and every
+    /// thunk jumping through one of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The loaded image, for the thunks.
+    /// * `a` - The analysis, for the thunks.
+    /// * `slots` - The imports' slots.
+    /// * `name` - What the imports are called together, as a row writes
+    ///   their calls.
+    pub(super) fn imports(
+        p: &Program,
+        a: &Analysis,
+        slots: impl IntoIterator<Item = u64>,
+        name: String,
+    ) -> Reach {
+        let slots: BTreeSet<u64> = slots.into_iter().collect();
+        Reach {
+            name,
+            entries: slots.iter().flat_map(|&slot| thunks(p, a, slot)).collect(),
+            slots,
+            import: None,
+        }
+    }
+
+    /// Returns the slot a call reaching `target` goes through: `target`
+    /// itself, or the slot of the thunk it enters.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The analysis, for the thunks.
+    /// * `target` - The call's entry or the constant address it reads.
+    pub(super) fn slot_of(&self, a: &Analysis, target: u64) -> Option<u64> {
+        if self.slots.contains(&target) {
+            return Some(target);
+        }
+        a.function(target)
+            .and_then(|f| f.thunk)
+            .filter(|s| self.slots.contains(s))
     }
 
     /// Tells whether a call reaching `target` reaches the callee.
@@ -51,7 +90,7 @@ impl Reach {
     /// # Arguments
     ///
     /// * `target` - The call's entry or the constant address it reads.
-    fn reaches(&self, target: u64) -> bool {
+    pub(super) fn reaches(&self, target: u64) -> bool {
         self.entries.contains(&target) || self.slots.contains(&target)
     }
 
