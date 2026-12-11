@@ -607,8 +607,9 @@ pub fn resource_name(uri: &str) -> &str {
     path.split_once('/').map_or(path, |(name, _)| name)
 }
 
-/// Tells whether a resource's description states each of `bounds`, so a
-/// bound changed in code cannot leave the catalog behind.
+/// Tells whether a resource's description states each of `bounds` as a
+/// whole number, so a bound changed in code cannot leave the catalog
+/// behind.
 ///
 /// # Arguments
 ///
@@ -619,5 +620,27 @@ pub(crate) fn states_bounds(uri: &str, bounds: &[usize]) -> bool {
     RESOURCES
         .iter()
         .find(|(listed, _)| *listed == uri)
-        .is_some_and(|(_, text)| bounds.iter().all(|b| text.contains(&b.to_string())))
+        .is_some_and(|(_, text)| {
+            let numbers: Vec<&str> = text.split(|c: char| !c.is_ascii_digit()).collect();
+            bounds
+                .iter()
+                .all(|b| numbers.contains(&b.to_string().as_str()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::states_bounds;
+
+    /// A bound counts as stated only as a whole number, not as the digits
+    /// of a larger one.
+    ///
+    /// # Panics
+    ///
+    /// When a part of a number counts, or a whole one does not.
+    #[test]
+    fn a_bound_is_stated_only_as_a_whole_number() {
+        assert!(!states_bounds("borer://dynimports", &[26]));
+        assert!(states_bounds("borer://dynimports", &[256]));
+    }
 }
