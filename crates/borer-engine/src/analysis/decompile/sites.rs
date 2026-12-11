@@ -56,8 +56,8 @@ pub(crate) struct CallSite {
     pub(crate) at: u64,
     /// What it reaches: the callee's entry when the call is direct, or the
     /// constant address it reads its target from (an import slot, a
-    /// function pointer in data); `None` for a target computed at run time.
-    pub(crate) target: Option<u64>,
+    /// function pointer in data).
+    pub(crate) target: u64,
     /// The call is a tail call, `return f(...)`.
     pub(crate) tail: bool,
     /// The text passes fewer stack words than the callee is stated to read.
@@ -172,12 +172,11 @@ pub(crate) fn call_sites(
                 Callee::Through(_) => None,
                 Callee::Builtin(..) => continue,
             };
-            if !target.is_some_and(&wanted) {
+            let Some(target) = target.filter(|&t| wanted(t)) else {
                 continue;
-            }
+            };
             let mut args = positioned(&c, conv, bitness, &names);
-            let decl =
-                target.and_then(|t| declared_at(program, analysis, overlay, &imports, &stated, t));
+            let decl = declared_at(program, analysis, overlay, &imports, &stated, target);
             spell_guids(program, analysis, overlay, (decl, bitness), &mut args);
             out.push(CallSite {
                 at: e.at,

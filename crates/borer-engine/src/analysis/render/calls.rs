@@ -557,9 +557,8 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     let reach = reach_of(p, a, o, va)?;
     let gathered = gather(p, a, o, &reach, CALLERS_MAX);
     let imports = (import_tables(p, a), ImportsStated::default());
-    let slot = reach.import.as_ref().and(reach.slots.first().copied());
-    let declared =
-        |s: &CallSite| slot.and_then(|t| declared_params(p, a, o, &imports, s.target.unwrap_or(t)));
+    let named = reach.import.is_some();
+    let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;
     let rows: Vec<(&Found, Vec<CallArg>)> = gathered
         .found
         .iter()

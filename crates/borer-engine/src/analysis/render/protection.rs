@@ -1173,11 +1173,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         .flatten()
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
-        let Some(resolver) = site
-            .target
-            .and_then(|t| slot_of.get(&t))
-            .and_then(|slot| slots.get(slot))
-        else {
+        let Some(resolver) = slot_of.get(&site.target).and_then(|slot| slots.get(slot)) else {
             continue;
         };
         match (resolver.looks, passed(p, resolver, &site.args)) {
