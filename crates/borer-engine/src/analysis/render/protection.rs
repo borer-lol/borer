@@ -3,7 +3,7 @@
 
 use super::calls::{Reach, callers_of};
 use super::*;
-use crate::analysis::decompile::{CallArg, call_sites};
+use crate::analysis::decompile::{CallArg, CallSite, call_sites};
 
 /// Most sites listed per anti-analysis technique.
 pub(super) const ANTI_SITES_MAX: usize = 12;
@@ -1041,6 +1041,8 @@ struct Left {
     past_count: usize,
     /// Callers past [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions in all.
     past_total: usize,
+    /// Callers within the bounds whose decompile failed or was cancelled.
+    failed: usize,
 }
 
 /// What the resolver callers of a program pass by name.
@@ -1080,10 +1082,11 @@ impl Resolved {
                 large,
                 past_count,
                 past_total,
+                failed,
             } = self.left;
             let _ = write!(
                 headline,
-                "; names read in {} of {total} callers ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all)",
+                "; names read in {} of {total} callers ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all, {failed} not decompiled)",
                 self.read,
             );
         }
@@ -1154,24 +1157,20 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         import: None,
     };
     let callers: Vec<u64> = callers_of(a, &reach).0.into_iter().collect();
-    let (read, left) = within_bounds(a, &callers);
+    let (chosen, mut left) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
-        &read,
+        &chosen,
         RESOLVER_PAR_MIN,
         || (),
-        |(), &entry| {
-            if crate::cancel::Cancel::raised() {
-                Vec::new()
-            } else {
-                call_sites(p, a, o, entry, |t| slot_of.contains_key(&t)).unwrap_or_default()
-            }
-        },
+        |(), &entry| resolver_calls(p, a, o, entry, &slot_of),
     );
+    left.failed = sites.iter().filter(|s| s.is_none()).count();
     let mut apis: BTreeSet<String> = BTreeSet::new();
     let mut dlls: BTreeSet<String> = BTreeSet::new();
     let (mut lookups, mut unread_lookups) = (0, 0);
     for site in sites
         .iter()
+        .flatten()
         .flatten()
         .take_while(|_| !crate::cancel::Cancel::raised())
     {
@@ -1201,12 +1200,41 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     Resolved {
         apis,
         dlls,
-        read: read.len(),
+        read: chosen.len() - left.failed,
         left,
         callers,
         lookups,
         unread_lookups,
     }
+}
+
+/// Returns the calls one resolver caller makes to a resolver, read from its
+/// structured decompile ([`call_sites`]).
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `entry` - The caller's entry.
+/// * `slot_of` - The resolver slots and the thunks jumping through them.
+///
+/// # Returns
+///
+/// The calls, or `None` when the function does not decompile or the cancel
+/// flag was raised before or while it did, so the caller counts as unread.
+fn resolver_calls(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    entry: u64,
+    slot_of: &BTreeMap<u64, u64>,
+) -> Option<Vec<CallSite>> {
+    let raised = crate::cancel::Cancel::raised;
+    let sites = (!raised())
+        .then(|| call_sites(p, a, o, entry, |t| slot_of.contains_key(&t)))
+        .flatten();
+    sites.filter(|_| !raised())
 }
 
 /// Picks the resolver callers to read, in address order.
@@ -1323,8 +1351,12 @@ pub(super) fn function_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Passed, RESOLVERS, passed, says_phrase};
+    use super::{Passed, RESOLVERS, passed, resolver_calls, says_phrase};
     use crate::analysis::decompile::CallArg;
+    use crate::analysis::{Analysis, Overlay};
+    use crate::cancel::Cancel;
+    use crate::program::{Symbol, SymbolKind};
+    use std::collections::BTreeMap;
 
     /// Returns a call's arguments, each a constant or the literal it points
     /// at.
@@ -1415,6 +1447,35 @@ mod tests {
         let small = [(Some(0x12), None), (Some(0x12), None)];
         assert_eq!(read(&p, "GetProcAddress", &small), Some(Passed::Ordinal));
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
+    }
+
+    /// A resolver caller whose decompile is cancelled gives no calls, so it
+    /// counts as unread; read whole it gives its one call.
+    ///
+    /// # Panics
+    ///
+    /// When the cancelled read gives calls, or the whole one does not.
+    #[test]
+    fn a_cancelled_caller_gives_no_calls() {
+        let mut code = vec![0u8; 0x28];
+        code[..7].copy_from_slice(&[0xff, 0x15, 0x1a, 0x00, 0x00, 0x00, 0xc3]);
+        let mut p = Program::raw_x64(&code);
+        p.symbols = vec![Symbol {
+            name: "KERNEL32.dll!GetProcAddress".to_owned(),
+            addr: 0x1020,
+            kind: SymbolKind::Import,
+        }];
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let slot_of = BTreeMap::from([(0x1020, 0x1020)]);
+        let cancel = Cancel::new();
+        cancel.raise();
+        assert_eq!(
+            cancel.within(|| resolver_calls(&p, &a, &o, 0x1000, &slot_of)),
+            None
+        );
+        let whole = resolver_calls(&p, &a, &o, 0x1000, &slot_of);
+        assert_eq!(whole.map(|sites| sites.len()), Some(1));
     }
 
     /// A name the text spells as the address of a string in a code section

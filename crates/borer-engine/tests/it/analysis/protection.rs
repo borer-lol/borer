@@ -497,7 +497,7 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
         resolver_line(&callers, 0x3800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 call \
          site groups; names read in 256 of 257 callers (0 over 32768 instructions, 1 past the first 256, 0 past 262144 \
-         instructions in all)"
+         instructions in all, 0 not decompiled)"
     );
 }
 
@@ -532,7 +532,7 @@ fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
         resolver_line(&over_budget_caller(), LONG_SLOT),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 call site \
          group; names read in 0 of 1 callers (1 over 32768 instructions, 0 past the first 256, 0 \
-         past 262144 instructions in all)"
+         past 262144 instructions in all, 0 not decompiled)"
     );
 }
 
@@ -547,7 +547,7 @@ fn resolver_callers_past_the_total_budget_are_counted_unread() {
         resolver_line(&callers, 0xa_0800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 9 call site \
          groups; names read in 8 of 9 callers (0 over 32768 instructions, 0 past the first 256, 1 \
-         past 262144 instructions in all)"
+         past 262144 instructions in all, 0 not decompiled)"
     );
 }
 
