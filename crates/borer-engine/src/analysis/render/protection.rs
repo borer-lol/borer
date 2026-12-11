@@ -1598,6 +1598,50 @@ mod tests {
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
     }
 
+    /// Callers are read in address order until the next would carry the
+    /// total past 262,144 instructions or 131,072 blocks, and the rest are
+    /// counted under that cause.
+    ///
+    /// Nine callers of 30,000 instructions read eight, and 33 of 4,000
+    /// blocks read 32.
+    ///
+    /// # Panics
+    ///
+    /// When a caller past either total is read, or one within it is not.
+    #[test]
+    fn callers_are_read_up_to_the_totals() {
+        let block = crate::analysis::BasicBlock {
+            start: 0,
+            end: 0,
+            term: crate::analysis::BlockTerm::Ret,
+            successors: smallvec::SmallVec::new(),
+        };
+        let sized = |entry: u64, instructions: usize, blocks: usize| {
+            let mut f = super::super::listing::tests::bare(entry, None);
+            f.instr_count = instructions;
+            f.blocks = vec![block.clone(); blocks];
+            f
+        };
+        let past = "1 caller past 262144 instructions or 131072 blocks in all";
+        let long: Vec<u64> = (0..9).map(|i| 0x1000 + i * 0x10).collect();
+        let short: Vec<u64> = (0..33).map(|i| 0x2000 + i * 0x10).collect();
+        let mut a = Analysis {
+            functions: long
+                .iter()
+                .map(|&e| sized(e, 30_000, 1))
+                .chain(short.iter().map(|&e| sized(e, 1, 4_000)))
+                .collect(),
+            ..Analysis::default()
+        };
+        a.index_functions();
+        let (read, cuts) = super::within_bounds(&a, &long);
+        assert_eq!(read, long[..8]);
+        assert_eq!(cuts.note(), past);
+        let (read, cuts) = super::within_bounds(&a, &short);
+        assert_eq!(read, short[..32]);
+        assert_eq!(cuts.note(), past);
+    }
+
     /// The catalog's description of `borer://dynimports` states the bounds
     /// the read uses.
     ///
