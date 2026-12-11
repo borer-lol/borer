@@ -78,37 +78,39 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     if word != "uint64_t" && text.contains("int64_t") {
         return text.to_owned();
     }
+    if !text.contains(&format!("({int})")) {
+        return text.to_owned();
+    }
     let decl = format!("{word} ");
     let lines: Vec<&str> = text.lines().collect();
-    let decls: Vec<Option<Vec<String>>> = lines.iter().map(|l| declared(l, &decl)).collect();
     let all = signature_params(text);
-    let params: Vec<String> = all
+    let params: Vec<&str> = all
         .iter()
         .filter(|(_, ty)| !stated.params && ty == word)
-        .map(|(name, _)| name.clone())
+        .map(|(name, _)| name.as_str())
         .collect();
-    let locals: Vec<String> = decls
-        .iter()
-        .filter(|_| !stated.locals)
-        .flatten()
-        .flatten()
-        .cloned()
-        .collect();
-    let floats: Vec<String> = lines
+    let declares: Vec<Option<Vec<String>>> = lines.iter().map(|l| declared(l, &decl)).collect();
+    if params.is_empty() && (stated.locals || declares.iter().all(Option::is_none)) {
+        return text.to_owned();
+    }
+    let floats: BTreeSet<&str> = lines
         .iter()
         .filter_map(|l| {
             let (ty, names) = l.trim().strip_suffix(';')?.split_once(' ')?;
-            let names: Vec<String> = names
+            if !wide_type(ty) {
+                return None;
+            }
+            let names: Vec<&str> = names
                 .split(", ")
-                .map(|n| n.trim_start_matches('*').to_owned())
+                .map(|n| n.trim_start_matches('*'))
                 .collect();
-            (wide_type(ty) && names.iter().all(|n| is_ident(n))).then_some(names)
+            names.iter().all(|n| is_ident(n)).then_some(names)
         })
         .flatten()
         .chain(
             all.iter()
                 .filter(|(_, ty)| wide_type(ty))
-                .map(|(name, _)| name.clone()),
+                .map(|(name, _)| name.as_str()),
         )
         .collect();
     let header: Vec<String> = lines
@@ -117,37 +119,39 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
         .map(|l| (*l).to_owned())
         .collect();
     let float_result = signature_result(&header).is_some_and(wide_type);
-    let reads = Reads::of(&lines, &decls, &floats);
-    let signed: Vec<&String> = params
+    let reads = Reads::of(&lines, declares, &floats);
+    let locals = reads
+        .lines
         .iter()
-        .chain(&locals)
+        .filter(|_| !stated.locals)
+        .filter_map(|l| l.declares.as_ref())
+        .flatten()
+        .map(String::as_str);
+    let signed: Vec<&str> = params
+        .iter()
+        .copied()
+        .chain(locals)
         .filter(|n| reads_signed(&reads, n, int, float_result))
         .collect();
     if signed.is_empty() {
         return text.to_owned();
     }
-    let is_signed: BTreeSet<&str> = signed.iter().map(|n| n.as_str()).collect();
-    let mut held: Vec<Vec<&str>> = vec![Vec::new(); lines.len()];
-    for name in &signed {
-        for &k in reads.on(name) {
-            if let Some(names) = held.get_mut(k) {
-                names.push(name.as_str());
-            }
-        }
-    }
+    let is_signed: BTreeSet<&str> = signed.iter().copied().collect();
+    let held = reads.names_on(signed.iter().copied());
     let mut out = String::with_capacity(text.len());
-    for ((line, declares), holds) in lines.iter().zip(decls).zip(held) {
-        let mut line = (*line).to_owned();
+    for (read, holds) in reads.lines.iter().zip(held) {
+        let mut line = read.line.to_owned();
         if line.starts_with("// signature: ") {
             for name in &signed {
                 line = line
                     .replace(&format!("{word} {name},"), &format!("{int} {name},"))
                     .replace(&format!("{word} {name})"), &format!("{int} {name})"));
             }
-        } else if let Some(names) = declares {
-            let (moved, kept): (Vec<String>, Vec<String>) = names
-                .into_iter()
-                .partition(|n| is_signed.contains(n.as_str()));
+        } else if let Some(names) = &read.declares {
+            let (moved, kept): (Vec<&str>, Vec<&str>) = names
+                .iter()
+                .map(String::as_str)
+                .partition(|n| is_signed.contains(n));
             let pad = pad_of(&line).to_owned();
             line = [(word, kept), (int, moved)]
                 .into_iter()
@@ -184,16 +188,16 @@ struct Reads<'a> {
     /// Each line.
     lines: Vec<ReadLine<'a>>,
     /// Each word with the lines it is on: the only lines that mention it.
-    uses: WordLines<'a>,
+    words: WordLines<'a>,
 }
 
-/// One line of a [`Reads`].
+/// One line of [`Reads`].
 struct ReadLine<'a> {
-    /// The line, trimmed.
-    text: &'a str,
-    /// Whether the line is code: neither a comment nor a declaration of
-    /// the machine word.
-    code: bool,
+    /// The line.
+    line: &'a str,
+    /// The names the line declares of the machine word ([`declared()`]),
+    /// `None` when it declares none.
+    declares: Option<Vec<String>>,
     /// Whether the line names one of [`WIDE_TYPES`] or a variable of one.
     wide: bool,
 }
@@ -204,37 +208,52 @@ impl<'a> Reads<'a> {
     /// # Arguments
     ///
     /// * `lines` - The function.
-    /// * `decls` - Per line, the names it declares of the machine word
+    /// * `declares` - Per line, the names it declares of the machine word
     ///   ([`declared()`]).
     /// * `floats` - The float and 128-bit variables.
-    fn of(lines: &'a [&'a str], decls: &[Option<Vec<String>>], floats: &[String]) -> Self {
-        let uses = WordLines::of(lines);
-        let mut wide = vec![false; lines.len()];
-        for &k in floats.iter().flat_map(|f| uses.on(f)) {
-            if let Some(w) = wide.get_mut(k) {
-                *w = true;
-            }
+    fn of(
+        lines: &'a [&'a str],
+        declares: Vec<Option<Vec<String>>>,
+        floats: &BTreeSet<&str>,
+    ) -> Self {
+        let mut reads = Self {
+            lines: lines
+                .iter()
+                .zip(declares)
+                .map(|(&line, declares)| ReadLine {
+                    line,
+                    declares,
+                    wide: wide_type(line),
+                })
+                .collect(),
+            words: WordLines::of(lines),
+        };
+        let named = reads.names_on(floats.iter().copied());
+        for (line, floats) in reads.lines.iter_mut().zip(named) {
+            line.wide |= !floats.is_empty();
         }
-        let lines = lines
-            .iter()
-            .zip(decls)
-            .zip(wide)
-            .map(|((l, names), w)| ReadLine {
-                text: l.trim(),
-                code: !l.starts_with("//") && names.is_none(),
-                wide: w || wide_type(l),
-            })
-            .collect();
-        Self { lines, uses }
+        reads
     }
 
-    /// The indices of the lines that mention `name`, ascending.
+    /// Returns, per line, the names of `names` it mentions.
     ///
     /// # Arguments
     ///
-    /// * `name` - A variable.
-    fn on(&self, name: &str) -> &[usize] {
-        self.uses.on(name)
+    /// * `names` - The names, in the order each line's are given.
+    ///
+    /// # Returns
+    ///
+    /// One list per line, in line order.
+    fn names_on<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<Vec<&'n str>> {
+        let mut on: Vec<Vec<&'n str>> = vec![Vec::new(); self.lines.len()];
+        for name in names {
+            for &k in self.words.on(name) {
+                if let Some(held) = on.get_mut(k) {
+                    held.push(name);
+                }
+            }
+        }
+        on
     }
 }
 
@@ -251,12 +270,13 @@ fn reads_signed(reads: &Reads<'_>, name: &str, int: &str, float_result: bool) ->
     let cast = format!("({int}){name}");
     let mut cast_seen = false;
     for line in reads
+        .words
         .on(name)
         .iter()
         .filter_map(|&k| reads.lines.get(k))
-        .filter(|l| l.code)
+        .filter(|l| !l.line.starts_with("//") && l.declares.is_none())
     {
-        let t = line.text;
+        let t = line.line.trim();
         if t.contains(['"', '\'']) || t.contains("/*") {
             return false;
         }
