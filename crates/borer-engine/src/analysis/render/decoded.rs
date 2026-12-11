@@ -190,7 +190,9 @@ fn run_sites(
 /// read through [`gather`] for its sites and their arguments; a candidate
 /// no site passes a data pointer to is not a decoder and is skipped. The
 /// rest are run at each site ([`run_sites`]) and the recovered strings
-/// sorted by text so the listing is deterministic. A raised cancel flag
+/// sorted by text so the listing is deterministic. Once [`SITE_RUNS_MAX`]
+/// runs are spent no further candidate's callers are decompiled, since no
+/// site of theirs could run. A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.
 ///
@@ -229,6 +231,10 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     let mut examined = 0usize;
     let mut sites_run = 0usize;
     for (_, decoder) in candidates.into_iter().take_while(|_| !Cancel::raised()) {
+        let left = SITE_RUNS_MAX.saturating_sub(sites_run);
+        if left == 0 {
+            break;
+        }
         let Ok(reach) = reach_of(p, a, o, decoder) else {
             continue;
         };
@@ -247,10 +253,6 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
         if sites.len() < MIN_SITES || !passes_pointer {
             continue;
-        }
-        let left = SITE_RUNS_MAX.saturating_sub(sites_run);
-        if left == 0 {
-            break;
         }
         examined += 1;
         sites_run += run_sites(p, decoder, &sites, left, &mut rows);

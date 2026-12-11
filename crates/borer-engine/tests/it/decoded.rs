@@ -107,6 +107,23 @@ fn data(bytes: &mut [u8], va: u64, payload: &[u8]) {
     bytes[off..off + payload.len()].copy_from_slice(payload);
 }
 
+/// Returns an image of `bytes` with `.text` at `0x1000` and writable
+/// `.data` at `0x2000`, a page each, its functions at `ranges`.
+fn image(bytes: Vec<u8>, ranges: Vec<(u64, u64)>) -> Program {
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x1000, false, true),
+            Section::mapped(".data", 0x2000, 0x2000, 0x1000, true, false),
+        ],
+    );
+    p.function_ranges = ranges;
+    p
+}
+
 /// The five plaintexts a decoder of `tag` hides.
 fn plaintexts(tag: &str) -> Vec<String> {
     (1..=5)
@@ -184,18 +201,7 @@ fn decoders_image() -> Program {
     caller.push(0xc3);
     place(&mut bytes, &mut ranges, 0x1700, &caller);
 
-    let mut p = Program::raw(
-        bytes,
-        Arch::X86_64,
-        0,
-        Some(0x1000),
-        vec![
-            Section::mapped(".text", 0x1000, 0x1000, 0x1000, false, true),
-            Section::mapped(".data", 0x2000, 0x2000, 0x1000, true, false),
-        ],
-    );
-    p.function_ranges = ranges;
-    p
+    image(bytes, ranges)
 }
 
 /// Both decoders recover all ten strings with their call sites, and the
@@ -300,6 +306,49 @@ fn a_runaway_length_is_bounded_by_the_budget() {
     let o = Overlay::default();
     let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
     assert!(out.contains("# 0 decoded strings"), "{out}");
+}
+
+/// Once the site runs are spent, no later candidate's callers are
+/// decompiled.
+///
+/// Five XOR decoders called 32 times each from one function,
+/// every call passing a data pointer, spend all 160 runs, and a sixth
+/// candidate called three times from a function of its own leaves that
+/// function undecompiled.
+#[test]
+fn a_spent_budget_decompiles_no_further_caller() {
+    let mut bytes = vec![0xccu8; 0x3000];
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for d in 0..6u64 {
+        place(&mut bytes, &mut ranges, 0x1000 + d * 0x20, XOR_DECODE);
+    }
+    let mut busy = Vec::new();
+    for d in 0..5u64 {
+        for _ in 0..32 {
+            busy.push(0xb9);
+            busy.extend(u32::try_from(DATA).expect("fits").to_le_bytes());
+            emit_call(&mut busy, 0x1100, 0x1000 + d * 0x20);
+        }
+    }
+    busy.push(0xc3);
+    place(&mut bytes, &mut ranges, 0x1100, &busy);
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        late.push(0xb9);
+        late.extend(u32::try_from(DATA).expect("fits").to_le_bytes());
+        emit_call(&mut late, 0x1a00, 0x10a0);
+    }
+    late.push(0xc3);
+    place(&mut bytes, &mut ranges, 0x1a00, &late);
+    let p = image(bytes, ranges);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
+    assert!(
+        out.starts_with("# 0 decoded strings from 5 decoders run at 160 call sites\n"),
+        "{out}"
+    );
+    assert_eq!(a.derived.held("plain_text"), 1, "{out}");
 }
 
 /// A read whose request's deadline has passed runs no decoder and keeps
