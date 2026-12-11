@@ -50,7 +50,8 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             .and_then(|r| r.strip_suffix(';'))
         {
             for name in names.split(", ").map(str::trim) {
-                if is_bool_local(lines, &index.on(lines, name), name) {
+                if name.starts_with("local_") && is_bool_local(lines, &index.on(lines, name), name)
+                {
                     bools.push(name.to_owned());
                 }
             }
