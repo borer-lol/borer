@@ -12,6 +12,7 @@
 //! `memcpy`, not a decoder).
 
 use super::calls::{gather, listed_args, reach_of};
+use super::coverage::Cuts;
 use super::literals::written_text;
 use super::*;
 use crate::analysis::decompile::CallArg;
@@ -70,50 +71,14 @@ pub(super) struct Decoded {
     pub(super) candidates: usize,
     /// Call sites run across all candidates.
     pub(super) sites: usize,
-    /// What the caps left unread.
-    left: Left,
+    /// What each cap left unread.
+    left: Cuts,
 }
 
-/// What the caps of a decoded read left unread, each under the cap that
-/// ended it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Left {
-    /// Candidates past the first [`CANDIDATES_MAX`].
-    past_candidates: usize,
-    /// Candidates not examined once [`SITE_RUNS_MAX`] runs were spent.
-    spent_candidates: usize,
-    /// Call sites not run once [`SITE_RUNS_MAX`] runs were spent.
-    spent_sites: usize,
-    /// Call sites past the first [`SITES_MAX`] of a decoder.
-    past_sites: usize,
-}
-
-impl Left {
-    /// Returns the header's note on what was left, empty when nothing was.
-    fn note(self) -> String {
-        let counted = |n: usize, noun: &str| (n > 0).then(|| format!("{n} {noun}{}", plural(n)));
-        let mut parts: Vec<String> = Vec::new();
-        let spent: Vec<String> = [
-            counted(self.spent_candidates, "candidate"),
-            counted(self.spent_sites, "call site"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if !spent.is_empty() {
-            parts.push(format!(
-                "{SITE_RUNS_MAX} runs spent with {} left",
-                spent.join(" and ")
-            ));
-        }
-        if let Some(n) = counted(self.past_candidates, "candidate") {
-            parts.push(format!("{n} past the first {CANDIDATES_MAX} left"));
-        }
-        if let Some(n) = counted(self.past_sites, "call site") {
-            parts.push(format!("{n} past {SITES_MAX} a decoder left"));
-        }
-        parts.iter().map(|p| format!("; {p}")).collect()
-    }
+/// Returns the cause a candidate or call site is left under once
+/// [`SITE_RUNS_MAX`] runs are spent.
+fn spent() -> String {
+    format!("left once {SITE_RUNS_MAX} runs were spent")
 }
 
 /// Collects the decoded strings of a program, once per set of names.
@@ -237,7 +202,7 @@ fn run_sites(
 /// sorted by text so the listing is deterministic. Once [`SITE_RUNS_MAX`]
 /// runs are spent no further candidate's callers are decompiled, since no
 /// site of theirs could run. What each cap left is counted under it
-/// ([`Left`]). A raised cancel flag
+/// ([`Cuts`]). A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.
 ///
@@ -271,10 +236,12 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         })
         .collect();
     candidates.sort_by(|l, r| r.0.cmp(&l.0).then(l.1.cmp(&r.1)));
-    let mut cut = Left {
-        past_candidates: candidates.len().saturating_sub(CANDIDATES_MAX),
-        ..Left::default()
-    };
+    let mut cut = Cuts::default();
+    cut.add(
+        candidates.len().saturating_sub(CANDIDATES_MAX),
+        "candidate",
+        format!("left past the first {CANDIDATES_MAX}"),
+    );
     candidates.truncate(CANDIDATES_MAX);
     let mut rows: Vec<DecodedRow> = Vec::new();
     let mut examined = 0usize;
@@ -287,7 +254,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     {
         let left = SITE_RUNS_MAX.saturating_sub(sites_run);
         if left == 0 {
-            cut.spent_candidates = total - i;
+            cut.add(total - i, "candidate", spent());
             break;
         }
         let Ok(reach) = reach_of(p, a, o, decoder) else {
@@ -313,8 +280,16 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         let run = run_sites(p, decoder, &sites, left, &mut rows);
         sites_run += run;
         let past = sites.len().saturating_sub(SITES_MAX);
-        cut.past_sites += past;
-        cut.spent_sites += sites.len().saturating_sub(past).saturating_sub(run);
+        cut.add(
+            past,
+            "call site",
+            format!("left past the first {SITES_MAX} of a decoder"),
+        );
+        cut.add(
+            sites.len().saturating_sub(past).saturating_sub(run),
+            "call site",
+            spent(),
+        );
     }
     rows.sort_by(|l, r| (&l.text, l.decoder, l.at).cmp(&(&r.text, r.decoder, r.at)));
     rows.dedup();
@@ -423,14 +398,15 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         .filter(|r| filter.text.is_empty() || r.text.to_lowercase().contains(&filter.text))
         .collect();
     let total = rows.len();
+    let left = all.left.note();
     let mut out = format!(
-        "# {total} decoded string{} from {} decoder{} run at {} call site{}{}\n",
+        "# {total} decoded string{} from {} decoder{} run at {} call site{}{}{left}\n",
         plural(total),
         all.candidates,
         plural(all.candidates),
         all.sites,
         plural(all.sites),
-        all.left.note()
+        if left.is_empty() { "" } else { "; " },
     );
     let start = filter.offset.min(total);
     let size = filter.limit.map_or(DECODED_PAGE, |n| n.min(DECODED_PAGE));

@@ -10,6 +10,7 @@ mod catalog;
 mod cfg;
 mod compares;
 pub(crate) use compares::reg_touch;
+mod coverage;
 mod dataflow;
 mod decoded;
 mod diff;

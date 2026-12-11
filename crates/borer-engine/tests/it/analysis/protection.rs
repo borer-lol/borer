@@ -516,8 +516,7 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
     assert_eq!(
         resolver_line(&callers, 0x3800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 callers; \
-         256 read (0 over 32768 instructions, 1 past the first 256, 0 past 262144 instructions in \
-         all, 0 not decompiled)"
+         256 of 257 callers read (1 caller past the first 256)"
     );
 }
 
@@ -551,8 +550,7 @@ fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
     assert_eq!(
         resolver_line(&over_budget_caller(), LONG_SLOT),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 caller; 0 \
-         read (1 over 32768 instructions, 0 past the first 256, 0 past 262144 instructions in all, \
-         0 not decompiled)"
+         of 1 caller read (1 caller over 32768 instructions)"
     );
 }
 
@@ -567,8 +565,7 @@ fn resolver_callers_past_the_total_budget_are_counted_unread() {
     assert_eq!(
         resolver_line(&callers, 0xa_0800),
         "# dynamic imports: 1 function resolved at runtime, 0 libraries loaded, from 9 callers; 8 \
-         read (0 over 32768 instructions, 0 past the first 256, 1 past 262144 instructions in all, \
-         0 not decompiled)"
+         of 9 callers read (1 caller past 262144 instructions in all)"
     );
 }
 
@@ -584,11 +581,14 @@ fn the_triage_reads_the_resolver_callers_once() {
     let o = Overlay::default();
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(
-        triage.contains("\n# blind spot: 1 of 1 resolver caller not read"),
+        triage.contains("\n# blind spot: 0 of 1 resolver caller read (1 caller over 32768 instructions): the imports"),
         "{triage}"
     );
     assert_eq!(a.derived.held("plain_text"), 0);
     let imports = borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o);
-    assert!(imports.contains("1 over 32768 instructions"), "{imports}");
+    assert!(
+        imports.contains("1 caller over 32768 instructions"),
+        "{imports}"
+    );
     assert_eq!(a.derived.held("dynamic_imports"), 1);
 }

@@ -722,10 +722,8 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
     spots
 }
 
-/// Returns the blind spots of the runtime imports: function lookups
-/// whose name the decompiler cannot read, and resolver callers left unread.
-///
-/// Both come from the dynamic imports' one read ([`resolved`]).
+/// Returns the blind spots of the runtime imports, from the dynamic
+/// imports' one read ([`resolved`]).
 ///
 /// # Arguments
 ///
@@ -741,23 +739,5 @@ fn lookup_spots(p: &Program, a: &Analysis, o: &Overlay) -> Vec<String> {
     if p.refuses(Feature::Decompile).is_some() {
         return Vec::new();
     }
-    let found = resolved(p, a, o);
-    let mut spots = Vec::new();
-    let (unread, total) = (found.unread_lookups, found.lookups);
-    if unread > 0 {
-        spots.push(format!(
-            "{unread} of {total} function lookup{} (GetProcAddress) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
-            plural(total),
-            if unread == 1 { "passes" } else { "pass" }
-        ));
-    }
-    let callers = found.callers.len();
-    let left = callers.saturating_sub(found.read);
-    if left > 0 {
-        spots.push(format!(
-            "{left} of {callers} resolver caller{} not read (too large, or past the cap): the imports resolved there stay unseen",
-            plural(callers)
-        ));
-    }
-    spots
+    resolved(p, a, o).blind_spots()
 }

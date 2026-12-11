@@ -347,7 +347,7 @@ fn a_spent_budget_decompiles_no_further_caller() {
     let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
     assert!(
         out.starts_with(
-            "# 0 decoded strings from 5 decoders run at 160 call sites; 160 runs spent with 1 candidate left\n"
+            "# 0 decoded strings from 5 decoders run at 160 call sites; 1 candidate left once 160 runs were spent\n"
         ),
         "{out}"
     );

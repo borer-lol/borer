@@ -1,6 +1,7 @@
 //! Protection signals: anti-analysis sites, license checks, dynamically
 //! resolved imports and packer evidence.
 
+use super::coverage::{Coverage, Cuts};
 use super::*;
 use crate::analysis::decompile::{CallArg, CallSite};
 
@@ -1031,19 +1032,6 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
     resolved(p, a, o).summary()
 }
 
-/// The resolver callers left unread, under the bound that left each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Left {
-    /// Callers over [`RESOLVER_INSTRUCTIONS_MAX`] instructions.
-    large: usize,
-    /// Callers past the first [`RESOLVER_CALLERS_MAX`].
-    past_count: usize,
-    /// Callers past [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions in all.
-    past_total: usize,
-    /// Callers within the bounds whose decompile failed or was cancelled.
-    failed: usize,
-}
-
 /// What the resolver callers of a program pass by name.
 pub(super) struct Resolved {
     /// Functions resolved by name.
@@ -1051,16 +1039,14 @@ pub(super) struct Resolved {
     /// Libraries loaded by name.
     dlls: BTreeSet<String>,
     /// Entries of the functions calling a resolver, ascending.
-    pub(super) callers: Vec<u64>,
-    /// Of those, the ones read.
-    pub(super) read: usize,
-    /// Of those, the ones not read, under the bound that left each.
-    left: Left,
+    callers: Vec<u64>,
+    /// How many of them were read, and what each bound left.
+    coverage: Coverage,
     /// The function lookups (`GetProcAddress`, `LdrGetProcedureAddress`)
     /// the read callers make.
-    pub(super) lookups: usize,
+    lookups: usize,
     /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
-    pub(super) unread_lookups: usize,
+    unread_lookups: usize,
 }
 
 impl Resolved {
@@ -1076,20 +1062,36 @@ impl Resolved {
             if self.dlls.len() == 1 { "y" } else { "ies" },
             plural(total)
         );
-        if self.read < total {
-            let Left {
-                large,
-                past_count,
-                past_total,
-                failed,
-            } = self.left;
-            let _ = write!(
-                headline,
-                "; {} read ({large} over {RESOLVER_INSTRUCTIONS_MAX} instructions, {past_count} past the first {RESOLVER_CALLERS_MAX}, {past_total} past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all, {failed} not decompiled)",
-                self.read,
-            );
+        if self.coverage.read() < total {
+            let _ = write!(headline, "; {}", self.coverage.summary("caller"));
         }
         Summary::new(headline, self.apis.len(), self.callers.iter().copied())
+    }
+
+    /// Returns the triage's blind spots of the runtime imports: the function
+    /// lookups whose name the decompiler cannot read, and the resolver
+    /// callers left unread.
+    ///
+    /// # Returns
+    ///
+    /// The lines, none when every lookup and caller was read.
+    pub(super) fn blind_spots(&self) -> Vec<String> {
+        let mut spots = Vec::new();
+        let (unread, total) = (self.unread_lookups, self.lookups);
+        if unread > 0 {
+            spots.push(format!(
+                "{unread} of {total} function lookup{} (GetProcAddress) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
+                plural(total),
+                if unread == 1 { "passes" } else { "pass" }
+            ));
+        }
+        if self.coverage.read() < self.coverage.total {
+            spots.push(format!(
+                "{}: the imports resolved in the callers not read stay unseen",
+                self.coverage.summary("resolver caller")
+            ));
+        }
+        spots
     }
 }
 
@@ -1139,14 +1141,18 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     }
     let reach = calls::Reach::imports(p, a, slots.keys().copied(), "resolvers".to_owned());
     let callers: Vec<u64> = xref_callers(a, &reach).functions.into_iter().collect();
-    let (chosen, mut left) = within_bounds(a, &callers);
+    let (chosen, mut cuts) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
         &chosen,
         RESOLVER_PAR_MIN,
         || (),
         |(), &entry| resolver_calls(p, a, o, entry, &reach),
     );
-    left.failed = sites.iter().filter(|s| s.is_none()).count();
+    cuts.add(
+        sites.iter().filter(|s| s.is_none()).count(),
+        "caller",
+        "not decompiled".to_owned(),
+    );
     let mut apis: BTreeSet<String> = BTreeSet::new();
     let mut dlls: BTreeSet<String> = BTreeSet::new();
     let (mut lookups, mut unread_lookups) = (0, 0);
@@ -1181,8 +1187,10 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     Resolved {
         apis,
         dlls,
-        read: chosen.len() - left.failed,
-        left,
+        coverage: Coverage {
+            total: callers.len(),
+            cuts,
+        },
         callers,
         lookups,
         unread_lookups,
@@ -1232,24 +1240,40 @@ fn resolver_calls(
 /// # Returns
 ///
 /// The callers to read, and how many each bound left.
-fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Left) {
+fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
     let mut read = Vec::new();
-    let mut left = Left::default();
+    let (mut large, mut past_count, mut past_total) = (0, 0, 0);
     let mut spent = 0usize;
     for &caller in callers {
         let size = a.function(caller).map_or(0, |f| f.instr_count);
         if size > RESOLVER_INSTRUCTIONS_MAX {
-            left.large += 1;
+            large += 1;
         } else if read.len() == RESOLVER_CALLERS_MAX {
-            left.past_count += 1;
+            past_count += 1;
         } else if spent.saturating_add(size) > RESOLVER_INSTRUCTIONS_TOTAL {
-            left.past_total += 1;
+            past_total += 1;
         } else {
             spent += size;
             read.push(caller);
         }
     }
-    (read, left)
+    let mut cuts = Cuts::default();
+    cuts.add(
+        large,
+        "caller",
+        format!("over {RESOLVER_INSTRUCTIONS_MAX} instructions"),
+    );
+    cuts.add(
+        past_count,
+        "caller",
+        format!("past the first {RESOLVER_CALLERS_MAX}"),
+    );
+    cuts.add(
+        past_total,
+        "caller",
+        format!("past {RESOLVER_INSTRUCTIONS_TOTAL} instructions in all"),
+    );
+    (read, cuts)
 }
 
 /// Reads the name one resolver call passes.
@@ -1333,11 +1357,12 @@ pub(super) fn function_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::calls::Reach;
-    use super::{Passed, RESOLVERS, passed, resolver_calls, says_phrase};
+    use super::{Coverage, Cuts, Passed, RESOLVERS, Resolved, passed, resolver_calls, says_phrase};
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
     use crate::cancel::Cancel;
     use crate::program::{Symbol, SymbolKind};
+    use std::collections::BTreeSet;
 
     /// Returns a call's arguments, each a constant or the literal it points
     /// at.
@@ -1475,6 +1500,36 @@ mod tests {
         );
         let whole = resolver_calls(&p, &a, &o, 0x1000, &reach);
         assert_eq!(whole.map(|sites| sites.len()), Some(1));
+    }
+
+    /// A caller that did not decompile is counted under that cause in the
+    /// headline and the blind spot alike, not as too large or past a cap.
+    ///
+    /// # Panics
+    ///
+    /// When either line names another cause.
+    #[test]
+    fn a_caller_not_decompiled_is_named_so() {
+        let mut cuts = Cuts::default();
+        cuts.add(1, "caller", "not decompiled".to_owned());
+        let found = Resolved {
+            apis: BTreeSet::new(),
+            dlls: BTreeSet::new(),
+            callers: vec![0x1000, 0x2000],
+            coverage: Coverage { total: 2, cuts },
+            lookups: 0,
+            unread_lookups: 0,
+        };
+        assert_eq!(
+            found.summary().headline,
+            "0 functions resolved at runtime, 0 libraries loaded, from 2 callers; 1 of 2 callers read (1 caller not decompiled)"
+        );
+        assert_eq!(
+            found.blind_spots(),
+            [
+                "1 of 2 resolver callers read (1 caller not decompiled): the imports resolved in the callers not read stay unseen"
+            ]
+        );
     }
 
     /// A name the text spells as the address of a string in a code section
