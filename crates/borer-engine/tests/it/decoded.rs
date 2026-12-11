@@ -314,7 +314,8 @@ fn a_runaway_length_is_bounded_by_the_budget() {
 /// Five XOR decoders called 32 times each from one function,
 /// every call passing a data pointer, spend all 160 runs, and a sixth
 /// candidate called three times from a function of its own leaves that
-/// function undecompiled.
+/// function undecompiled. The header says the runs were spent and the
+/// candidate left.
 #[test]
 fn a_spent_budget_decompiles_no_further_caller() {
     let mut bytes = vec![0xccu8; 0x3000];
@@ -345,7 +346,9 @@ fn a_spent_budget_decompiles_no_further_caller() {
     let o = Overlay::default();
     let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
     assert!(
-        out.starts_with("# 0 decoded strings from 5 decoders run at 160 call sites\n"),
+        out.starts_with(
+            "# 0 decoded strings from 5 decoders run at 160 call sites; 160 runs spent with 1 candidate left\n"
+        ),
         "{out}"
     );
     assert_eq!(a.derived.held("plain_text"), 1, "{out}");
