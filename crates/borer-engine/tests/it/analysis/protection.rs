@@ -453,15 +453,18 @@ fn a_library_load_reads_its_first_argument() {
     );
 }
 
-/// Returns the triage's dynamic-imports line of [`resolver_image`] with no
-/// data.
+/// The name a capped caller passes ([`named_call`]), readable were it read.
+const CAPPED_NAME: &[u8] = b"VirtualAllocEx\0";
+
+/// Returns the triage's dynamic-imports line of [`resolver_image`] with
+/// [`CAPPED_NAME`] at the start of the slot's page.
 ///
 /// # Arguments
 ///
 /// * `functions` - Each function's entry and body.
 /// * `slot` - The import slot, page-aligned plus `0x800`.
 fn resolver_line(functions: &[(usize, Vec<u8>)], slot: usize) -> String {
-    let p = resolver_image(functions, &[], slot);
+    let p = resolver_image(functions, &[(slot - 0x800, CAPPED_NAME)], slot);
     let a = Analysis::compute(&p);
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &Overlay::default());
     triage
@@ -485,14 +488,31 @@ fn call_slot(at: usize, slot: usize) -> Vec<u8> {
     code
 }
 
+/// Returns `lea rdx, [CAPPED_NAME]` and a call through `slot` from `at`,
+/// the name at the start of the slot's page.
+///
+/// # Arguments
+///
+/// * `at` - Where the code is placed, below `slot`.
+/// * `slot` - The slot it calls through.
+fn named_call(at: usize, slot: usize) -> Vec<u8> {
+    let disp = lo32(from_usize(slot - 0x800 - (at + 7)));
+    let mut code = vec![0x48, 0x8d, 0x15]; // ASM: lea rdx, [rip+disp]
+    code.extend(disp.to_le_bytes());
+    code.extend(call_slot(at + 7, slot));
+    code
+}
+
 /// Past the first 256 resolver callers the rest go unread, and
-/// the triage's line says how many.
+/// the triage's line says how many: the last caller's readable name is not
+/// listed.
 #[test]
 fn resolver_callers_past_the_cap_are_counted_unread() {
-    let callers: Vec<(usize, Vec<u8>)> = (0..257)
+    let mut callers: Vec<(usize, Vec<u8>)> = (0..256)
         .map(|i| 0x1000 + i * 0x10)
         .map(|at| (at, call_slot(at, 0x3800)))
         .collect();
+    callers.push((0x2000, named_call(0x2000, 0x3800)));
     assert_eq!(
         resolver_line(&callers, 0x3800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 257 call \
@@ -502,7 +522,7 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
 }
 
 /// Returns a straight-line resolver caller at `at`: `count` times `inc eax`,
-/// then a call through `slot`.
+/// then a call through `slot` passing [`CAPPED_NAME`] ([`named_call`]).
 ///
 /// # Arguments
 ///
@@ -511,21 +531,21 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
 /// * `slot` - The slot it calls through.
 fn long_caller(at: usize, count: usize, slot: usize) -> (usize, Vec<u8>) {
     let mut body = [0xffu8, 0xc0].repeat(count); // ASM: inc eax
-    body.extend(call_slot(at + body.len(), slot));
+    body.extend(named_call(at + body.len(), slot));
     (at, body)
 }
 
 /// The slot [`over_budget_caller`] calls through.
 const LONG_SLOT: usize = 0x1_2800;
 
-/// Returns one straight-line resolver caller at `0x1000` of 32,770
+/// Returns one straight-line resolver caller at `0x1000` of 32,771
 /// instructions, calling through [`LONG_SLOT`].
 fn over_budget_caller() -> Vec<(usize, Vec<u8>)> {
     vec![long_caller(0x1000, 32_768, LONG_SLOT)]
 }
 
 /// A straight-line resolver caller of more than 32,768 instructions goes
-/// unread, and the triage's line says so.
+/// unread, and the triage's line says so: its readable name is not listed.
 #[test]
 fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
     assert_eq!(
@@ -537,7 +557,8 @@ fn a_resolver_caller_over_the_instruction_budget_is_counted_unread() {
 }
 
 /// Callers that hold more than 262,144 instructions together are read up
-/// to that total, and the triage's line counts the rest.
+/// to that total, and the triage's line counts the rest; the name the read
+/// ones pass is listed.
 #[test]
 fn resolver_callers_past_the_total_budget_are_counted_unread() {
     let callers: Vec<(usize, Vec<u8>)> = (0..9)
@@ -545,7 +566,7 @@ fn resolver_callers_past_the_total_budget_are_counted_unread() {
         .collect();
     assert_eq!(
         resolver_line(&callers, 0xa_0800),
-        "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 9 call site \
+        "# dynamic imports: 1 function resolved at runtime, 0 libraries loaded, from 9 call site \
          groups; names read in 8 of 9 callers (0 over 32768 instructions, 0 past the first 256, 1 \
          past 262144 instructions in all, 0 not decompiled)"
     );
