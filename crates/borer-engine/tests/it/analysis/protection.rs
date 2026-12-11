@@ -444,18 +444,45 @@ fn resolver_callers_past_the_cap_are_counted_unread() {
     );
 }
 
-/// A resolver caller of more than 4096 blocks goes unread, and the triage's
-/// line says so.
-#[test]
-fn a_resolver_caller_over_the_block_budget_is_counted_unread() {
+/// Returns one resolver caller at `0x1000` of 4,098 blocks calling through
+/// `0x6800`.
+fn over_budget_caller() -> Vec<(usize, Vec<u8>)> {
     let mut body = Vec::new();
     for _ in 0..2049 {
         body.extend([0x85, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0]); // ASM: test eax, eax; je +2; inc ecx; inc eax
     }
     body.extend(call_slot(0x1000 + body.len(), 0x6800));
+    vec![(0x1000, body)]
+}
+
+/// A resolver caller of more than 4096 blocks goes unread, and the triage's
+/// line says so.
+#[test]
+fn a_resolver_caller_over_the_block_budget_is_counted_unread() {
     assert_eq!(
-        resolver_line(&[(0x1000, body)], 0x6800),
+        resolver_line(&over_budget_caller(), 0x6800),
         "# dynamic imports: 0 functions resolved at runtime, 0 libraries loaded, from 1 call site \
          group; names read in 0 of 1 callers (1 over 4096 blocks, 0 past the first 256)"
     );
+}
+
+/// The triage reads its dynamic-imports count and its blind spots from one
+/// memoized read.
+///
+/// A caller over the block budget is decompiled by neither, and a blind spot
+/// says it went unread; the dynamic imports then answer from the same read.
+#[test]
+fn the_triage_reads_the_resolver_callers_once() {
+    let p = resolver_image(&over_budget_caller(), &[], 0x6800);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    assert!(
+        triage.contains("\n# blind spot: 1 of 1 resolver caller not read"),
+        "{triage}"
+    );
+    assert_eq!(a.derived.held("plain_text"), 0);
+    let imports = borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o);
+    assert!(imports.contains("1 over 4096 blocks"), "{imports}");
+    assert_eq!(a.derived.held("dynamic_imports"), 1);
 }

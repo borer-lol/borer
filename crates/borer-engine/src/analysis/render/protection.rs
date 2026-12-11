@@ -950,18 +950,22 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
 }
 
 /// What the resolver callers of a program pass by name.
-struct Resolved {
+pub(super) struct Resolved {
     /// Functions resolved by name.
     apis: BTreeSet<String>,
     /// Libraries loaded by name.
     dlls: BTreeSet<String>,
     /// Entries of the functions calling a resolver, ascending.
-    callers: Vec<u64>,
+    pub(super) callers: Vec<u64>,
     /// Of those, the ones read.
-    read: usize,
+    pub(super) read: usize,
     /// Of those, the ones not read for holding more than
     /// [`RESOLVER_BLOCKS_MAX`] blocks.
     large: usize,
+    /// The `GetProcAddress` calls the read callers make.
+    pub(super) lookups: usize,
+    /// Of those, the ones passing a name no reader spells.
+    pub(super) unread_lookups: usize,
 }
 
 impl Resolved {
@@ -996,7 +1000,9 @@ impl Resolved {
 /// Each resolver slot is one entry however many import symbols name it,
 /// and the callers are those of every such slot and of the thunks jumping
 /// through it ([`callers_of`]); a call is matched to its slot by one
-/// lookup. A raised cancel flag reads no further symbol, caller or call. A caller over
+/// lookup. Built once per set of names and kept in the memo, since the
+/// triage reads it twice (its count and its blind spots). A raised cancel
+/// flag reads no further symbol, caller or call. A caller over
 /// [`RESOLVER_BLOCKS_MAX`] blocks is not read, nor any past the first
 /// [`RESOLVER_CALLERS_MAX`]; both are counted. Each other is read once from
 /// its structured decompile ([`call_sites`]), with no layout or polish, and
@@ -1008,7 +1014,19 @@ impl Resolved {
 /// * `p` - The loaded image.
 /// * `a` - The analysis: symbols and cross-references.
 /// * `o` - User names.
-fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
+pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> {
+    a.derived
+        .get_or_build_named("dynamic_imports", o.fingerprint(), (), || resolve(p, a, o))
+}
+
+/// Builds what [`resolved`] keeps.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis: symbols and cross-references.
+/// * `o` - User names.
+fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     let mut slots: BTreeMap<u64, (&str, bool)> = BTreeMap::new();
     for s in p
         .symbols
@@ -1059,6 +1077,7 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     );
     let mut apis: BTreeSet<String> = BTreeSet::new();
     let mut dlls: BTreeSet<String> = BTreeSet::new();
+    let (mut lookups, mut unread_lookups) = (0, 0);
     for site in sites
         .iter()
         .flatten()
@@ -1071,6 +1090,10 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         else {
             continue;
         };
+        if api == "GetProcAddress" {
+            lookups += 1;
+            unread_lookups += usize::from(lookup_unread(p, &site.args));
+        }
         if let Some(name) = resolver_name(p, api, is_lib, &site.args) {
             let into = if is_lib { &mut dlls } else { &mut apis };
             into.insert(name);
@@ -1082,7 +1105,27 @@ fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         read: read.len(),
         large: large.len(),
         callers,
+        lookups,
+        unread_lookups,
     }
+}
+
+/// Tells whether a `GetProcAddress` call passes a name the decompiler
+/// cannot read: not a string literal, not the address of a string (one in
+/// a code section prints as its address), and not an ordinal.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image, read where the name is an address.
+/// * `args` - The call's arguments by position.
+fn lookup_unread(p: &Program, args: &[CallArg]) -> bool {
+    /// Values below this passed as the name are ordinals.
+    const ORDINAL_END: u64 = 0x1_0000;
+    args.get(1).is_none_or(|n| {
+        n.string.is_none()
+            && n.value
+                .is_none_or(|v| v >= ORDINAL_END && cstr_at(p, v, 2, 256).is_none())
+    })
 }
 
 /// Reads the name one resolver call passes.

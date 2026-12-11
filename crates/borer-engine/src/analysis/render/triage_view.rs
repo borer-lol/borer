@@ -1,7 +1,6 @@
 //! The one-call triage: what the file is, how it is protected, what it
 //! can do, what the report could not see and the functions to read first.
 
-use super::calls::{Reach, gather};
 use super::*;
 
 /// Most addresses a [`Summary`] keeps.
@@ -705,15 +704,7 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
         }
         BinaryFormat::Pe | BinaryFormat::Elf | BinaryFormat::MachO => {}
     }
-    if let Some((unread, total)) = unread_lookups(p, a, o)
-        && unread > 0
-    {
-        spots.push(format!(
-            "{unread} of {total} GetProcAddress call{} {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
-            plural(total),
-            if unread == 1 { "passes" } else { "pass" }
-        ));
-    }
+    spots.extend(lookup_spots(p, a, o));
     let tls = p.headers.tls_callbacks.len();
     if tls > 0 {
         spots.push(format!(
@@ -731,9 +722,10 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
     spots
 }
 
-/// Counts the `GetProcAddress` calls whose name argument the decompiler
-/// cannot read: not a string literal, not the address of a string (one in
-/// a code section prints as its address), and not an ordinal.
+/// Returns the blind spots of the runtime imports: `GetProcAddress` calls
+/// whose name the decompiler cannot read, and resolver callers left unread.
+///
+/// Both come from the dynamic imports' one read ([`resolved`]).
 ///
 /// # Arguments
 ///
@@ -743,32 +735,29 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
 ///
 /// # Returns
 ///
-/// `(unread, total)` call sites, or `None` when the program does not
-/// import `GetProcAddress` or does not decompile.
-fn unread_lookups(p: &Program, a: &Analysis, o: &Overlay) -> Option<(usize, usize)> {
-    /// Most callers decompiled for the count.
-    const CALLERS: usize = 100;
-    /// Values below this passed as the name are ordinals.
-    const ORDINAL_END: u64 = 0x1_0000;
+/// The lines, none when the program does not decompile or every call and
+/// caller was read.
+fn lookup_spots(p: &Program, a: &Analysis, o: &Overlay) -> Vec<String> {
     if p.refuses(Feature::Decompile).is_some() {
-        return None;
+        return Vec::new();
     }
-    let sym = p.symbols.iter().find(|s| {
-        s.kind == SymbolKind::Import && s.addr != 0 && bare_name(&s.name) == "GetProcAddress"
-    })?;
-    let reach = Reach::import(p, a, sym.addr, &sym.name);
-    let found = gather(p, a, o, &reach, CALLERS).found;
-    let unread = found
-        .iter()
-        .filter(|f| {
-            f.site.as_ref().is_none_or(|s| {
-                s.args.get(1).is_none_or(|n| {
-                    n.string.is_none()
-                        && n.value
-                            .is_none_or(|v| v >= ORDINAL_END && cstr_at(p, v, 2, 256).is_none())
-                })
-            })
-        })
-        .count();
-    Some((unread, found.len()))
+    let found = resolved(p, a, o);
+    let mut spots = Vec::new();
+    let (unread, total) = (found.unread_lookups, found.lookups);
+    if unread > 0 {
+        spots.push(format!(
+            "{unread} of {total} GetProcAddress call{} {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
+            plural(total),
+            if unread == 1 { "passes" } else { "pass" }
+        ));
+    }
+    let callers = found.callers.len();
+    let left = callers.saturating_sub(found.read);
+    if left > 0 {
+        spots.push(format!(
+            "{left} of {callers} resolver caller{} not read (too large, or past the cap): the imports resolved there stay unseen",
+            plural(callers)
+        ));
+    }
+    spots
 }
