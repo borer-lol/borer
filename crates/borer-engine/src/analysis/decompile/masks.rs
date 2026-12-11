@@ -121,10 +121,10 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
 /// # Returns
 ///
 /// Per word, the indices of its lines, ascending and without repeats.
-pub(super) fn word_lines(lines: &[String]) -> BTreeMap<&str, Vec<usize>> {
+pub(super) fn word_lines<S: AsRef<str>>(lines: &[S]) -> BTreeMap<&str, Vec<usize>> {
     let mut uses: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (k, l) in lines.iter().enumerate() {
-        for tok in tokens(l) {
+        for tok in tokens(l.as_ref()) {
             let at = uses.entry(tok).or_default();
             if at.last() != Some(&k) {
                 at.push(k);

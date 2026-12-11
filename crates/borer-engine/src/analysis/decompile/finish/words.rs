@@ -80,17 +80,19 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     }
     let decl = format!("{word} ");
     let lines: Vec<&str> = text.lines().collect();
+    let decls: Vec<Option<Vec<String>>> = lines.iter().map(|l| declared(l, &decl)).collect();
     let all = signature_params(text);
     let params: Vec<String> = all
         .iter()
         .filter(|(_, ty)| !stated.params && ty == word)
         .map(|(name, _)| name.clone())
         .collect();
-    let locals: Vec<String> = lines
+    let locals: Vec<String> = decls
         .iter()
         .filter(|_| !stated.locals)
-        .filter_map(|l| declared(l, &decl))
         .flatten()
+        .flatten()
+        .cloned()
         .collect();
     let floats: Vec<String> = lines
         .iter()
@@ -115,16 +117,26 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
         .map(|l| (*l).to_owned())
         .collect();
     let float_result = signature_result(&header).is_some_and(wide_type);
+    let scan = Scan::of(&lines, &decls, &floats);
     let signed: Vec<&String> = params
         .iter()
         .chain(&locals)
-        .filter(|n| reads_signed(&lines, n, (&decl, int), &floats, float_result))
+        .filter(|n| reads_signed(&scan, n, int, float_result))
         .collect();
     if signed.is_empty() {
         return text.to_owned();
     }
+    let is_signed: BTreeSet<&str> = signed.iter().map(|n| n.as_str()).collect();
+    let mut held: Vec<Vec<&str>> = vec![Vec::new(); lines.len()];
+    for name in &signed {
+        for &k in scan.on(name) {
+            if let Some(names) = held.get_mut(k) {
+                names.push(name.as_str());
+            }
+        }
+    }
     let mut out = String::with_capacity(text.len());
-    for line in &lines {
+    for ((line, declares), holds) in lines.iter().zip(decls).zip(held) {
         let mut line = (*line).to_owned();
         if line.starts_with("// signature: ") {
             for name in &signed {
@@ -132,9 +144,10 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
                     .replace(&format!("{word} {name},"), &format!("{int} {name},"))
                     .replace(&format!("{word} {name})"), &format!("{int} {name})"));
             }
-        } else if let Some(names) = declared(&line, &decl) {
-            let (moved, kept): (Vec<String>, Vec<String>) =
-                names.into_iter().partition(|n| signed.contains(&n));
+        } else if let Some(names) = declares {
+            let (moved, kept): (Vec<String>, Vec<String>) = names
+                .into_iter()
+                .partition(|n| is_signed.contains(n.as_str()));
             let pad = pad_of(&line).to_owned();
             line = [(word, kept), (int, moved)]
                 .into_iter()
@@ -143,7 +156,7 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("\n");
         } else if !line.starts_with("//") {
-            for name in &signed {
+            for name in holds {
                 line = uncast(&line, name, int);
             }
         }
@@ -165,36 +178,94 @@ fn declared(line: &str, ty: &str) -> Option<Vec<String>> {
     names.iter().all(|n| is_ident(n)).then_some(names)
 }
 
+/// The lines of a function as [`reads_signed`] reads them, read once for
+/// every variable rather than once per variable.
+struct Scan<'a> {
+    /// Each line.
+    lines: Vec<ScanLine<'a>>,
+    /// Each word with the lines it is on ([`word_lines`]): the only lines
+    /// that mention it.
+    uses: BTreeMap<&'a str, Vec<usize>>,
+}
+
+/// One line of a [`Scan`].
+struct ScanLine<'a> {
+    /// The line, trimmed.
+    text: &'a str,
+    /// Whether the line is code: neither a comment nor a declaration of
+    /// the machine word.
+    code: bool,
+    /// Whether the line names one of [`WIDE_TYPES`] or a variable of one.
+    wide: bool,
+}
+
+impl<'a> Scan<'a> {
+    /// Reads a function's lines.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function.
+    /// * `decls` - Per line, the names it declares of the machine word
+    ///   ([`declared()`]).
+    /// * `floats` - The float and 128-bit variables.
+    fn of(lines: &'a [&'a str], decls: &[Option<Vec<String>>], floats: &[String]) -> Self {
+        let uses = word_lines(lines);
+        let mut wide = vec![false; lines.len()];
+        for at in floats.iter().filter_map(|f| uses.get(f.as_str())) {
+            for &k in at {
+                if let Some(w) = wide.get_mut(k) {
+                    *w = true;
+                }
+            }
+        }
+        let lines = lines
+            .iter()
+            .zip(decls)
+            .zip(wide)
+            .map(|((l, names), w)| ScanLine {
+                text: l.trim(),
+                code: !l.starts_with("//") && names.is_none(),
+                wide: w || wide_type(l),
+            })
+            .collect();
+        Self { lines, uses }
+    }
+
+    /// The indices of the lines that mention `name`, ascending.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - A variable.
+    fn on(&self, name: &str) -> &[usize] {
+        self.uses.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Tells whether `name` is read through `(int64_t)` at least once and in
 /// no way its sign changes.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function.
+/// * `scan` - The function.
 /// * `name` - The variable.
-/// * `floats` - The float and 128-bit variables.
+/// * `int` - The signed machine word, `int64_t` or `int32_t`.
 /// * `float_result` - Whether the function returns a float or 128 bits.
-fn reads_signed(
-    lines: &[&str],
-    name: &str,
-    (decl, int): (&str, &str),
-    floats: &[String],
-    float_result: bool,
-) -> bool {
+fn reads_signed(scan: &Scan<'_>, name: &str, int: &str, float_result: bool) -> bool {
     let cast = format!("({int}){name}");
     let mut cast_seen = false;
-    for line in lines
+    for line in scan
+        .on(name)
         .iter()
-        .filter(|l| !l.starts_with("//") && declared(l, decl).is_none() && mentions_ident(l, name))
+        .filter_map(|&k| scan.lines.get(k))
+        .filter(|l| l.code)
     {
-        let t = line.trim();
+        let t = line.text;
         if t.contains(['"', '\'']) || t.contains("/*") {
             return false;
         }
         cast_seen |= cast_reads(t, &cast).next().is_some();
         let rest = without_casts(t, &cast);
-        let float_line =
-            floats.iter().any(|f| mentions_ident(t, f)) || wide_type(t) || float_literal(&rest);
+        let float_line = line.wide || float_literal(&rest);
         let mut read = false;
         for at in word_positions(&rest, name) {
             let head = rest.get(..at).unwrap_or("").trim_end();
@@ -225,10 +296,9 @@ fn reads_signed(
         if !read {
             continue;
         }
-        let with_float = floats.iter().any(|f| mentions_ident(t, f)) || wide_type(t);
         let returned = float_result && starts_with_keyword(t, "return");
         let arith = ARITH_OPS.iter().any(|op| rest.contains(op)) || negates(&rest);
-        if with_float
+        if line.wide
             || returned
             || arith
             || float_literal(&rest)
