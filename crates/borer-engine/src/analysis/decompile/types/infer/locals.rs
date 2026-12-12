@@ -59,32 +59,38 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
     }
     let sig_changed = propagate_char_ptr_params(lines, &ptrs);
     let definers = Definers::new(lines);
-    for line in lines.iter() {
-        if line.contains("//") {
-            continue;
-        }
-        let Some(names) = line
-            .strip_prefix("uint64_t ")
-            .or_else(|| line.strip_prefix("uint32_t "))
-            .and_then(|r| r.strip_suffix(';'))
-        else {
-            continue;
-        };
-        for name in names.split(", ").map(str::trim) {
-            if name.starts_with("local_")
-                && !ptrs.iter().any(|(n, _)| n == name)
-                && !arrays.iter().any(|(n, _)| n == name)
-                && let Some(ty) = {
-                    let at = index.on(lines, name);
-                    local_copy_pointer(&definers, &at, name, &ptrs).or_else(|| {
-                        sig_changed
-                            .then(|| local_api_pointer(&definers, &at, name))
-                            .flatten()
-                    })
-                }
-            {
-                ptrs.push((name.to_owned(), ty));
+    loop {
+        let known = ptrs.len();
+        for line in lines.iter() {
+            if line.contains("//") {
+                continue;
             }
+            let Some(names) = line
+                .strip_prefix("uint64_t ")
+                .or_else(|| line.strip_prefix("uint32_t "))
+                .and_then(|r| r.strip_suffix(';'))
+            else {
+                continue;
+            };
+            for name in names.split(", ").map(str::trim) {
+                if name.starts_with("local_")
+                    && !ptrs.iter().any(|(n, _)| n == name)
+                    && !arrays.iter().any(|(n, _)| n == name)
+                    && let Some(ty) = {
+                        let at = index.on(lines, name);
+                        local_copy_pointer(&definers, &at, name, &ptrs).or_else(|| {
+                            sig_changed
+                                .then(|| local_api_pointer(&definers, &at, name))
+                                .flatten()
+                        })
+                    }
+                {
+                    ptrs.push((name.to_owned(), ty));
+                }
+            }
+        }
+        if ptrs.len() == known {
+            break;
         }
     }
     if ptrs.is_empty() && arrays.is_empty() && bools.is_empty() {
@@ -1277,6 +1283,23 @@ mod tests {
             lines.contains(&"uint64_t local_10;".to_owned()),
             "{lines:?}"
         );
+    }
+
+    /// A chain of copies longer than one assignment's follow cap types each
+    /// local from the one it copies, whatever order they are declared in.
+    #[test]
+    fn a_long_copy_chain_types_its_last_local() {
+        let lines = refined(&[
+            "// signature: void f(char **a1)",
+            "uint64_t local_10, local_18, local_20, local_28, local_30;",
+            "",
+            "local_30 = a1;",
+            "local_28 = ((uint64_t*)local_30)[1];",
+            "local_20 = local_28;",
+            "local_18 = local_20;",
+            "local_10 = local_18;",
+        ]);
+        assert!(lines.contains(&"char* local_10;".to_owned()), "{lines:?}");
     }
 
     /// A local whose only assignment indexes itself is followed a bounded
