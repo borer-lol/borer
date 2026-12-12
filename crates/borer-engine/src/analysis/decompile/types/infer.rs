@@ -577,7 +577,7 @@ fn assigned_width(
     }
     if vars::is_var_name(dest)
         && is_offset_stmt_tail(tail, paren)
-        && (var_reads_are_byte(lines, dest, 1) || is_byte_xor_accum(lines, dest))
+        && (var_reads_are_byte(lines, dest, BYTE_COPY_HOPS) || is_byte_xor_accum(lines, dest))
     {
         return Some("uint8_t");
     }
@@ -627,6 +627,10 @@ fn is_byte_xor_accum(lines: &[String], dest: &str) -> bool {
     }
     has_xor && has_ret
 }
+
+/// The copies [`var_reads_are_byte`] follows from a variable to the
+/// variables it is stored into.
+const BYTE_COPY_HOPS: u8 = 1;
 
 /// Tells whether `dest` is read at least once and every read of `dest`
 /// uses only its low 8 bits.
