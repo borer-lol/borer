@@ -142,7 +142,7 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     for (read, holds) in reads.lines.iter().zip(held) {
         let mut line = read.line.to_owned();
         if line.starts_with("// signature: ") {
-            for name in &signed {
+            for name in signed.iter().filter(|n| params.contains(n)) {
                 line = line
                     .replace(&format!("{word} {name},"), &format!("{int} {name},"))
                     .replace(&format!("{word} {name})"), &format!("{int} {name})"));
@@ -566,6 +566,23 @@ mod tests {
         let out = signed_words(text, locals, "uint64_t");
         assert!(out.contains("void f(int64_t a1)"), "{out}");
         assert!(out.contains("uint64_t local_8;"), "{out}");
+    }
+
+    /// A stated parameter keeps its type when a local of the same name is
+    /// declared signed.
+    ///
+    /// # Panics
+    ///
+    /// When the local's new type reaches the stated signature.
+    #[test]
+    fn a_stated_parameter_keeps_its_type_beside_a_signed_local() {
+        let text = "// signature: void f(uint64_t n)\nuint64_t n;\n\nif ((int64_t)n > 3) {\n  return;\n}\n";
+        let stated = Stated {
+            params: true,
+            locals: false,
+        };
+        let out = signed_words(text, stated, "uint64_t");
+        assert!(out.contains("void f(uint64_t n)"), "{out}");
     }
 
     /// A read whose meaning its sign changes, or whose arithmetic would
