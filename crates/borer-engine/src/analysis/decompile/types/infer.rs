@@ -1111,7 +1111,7 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// The right-hand side, or `None` when `name` is a global, is written
 /// more than once before the use, or is not assigned before it.
 fn sole_rhs<'a>(text: &IndexedLines<'a>, name: &str, before: usize) -> Option<&'a str> {
-    let lines = text.lines;
+    let lines = text.lines();
     let holding = text.words().on(name);
     let held = |k: &usize| lines.get(*k);
     let earlier = || holding.iter().take_while(|&&k| k < before).filter_map(held);
@@ -1158,7 +1158,7 @@ fn global_name<'a>(lines: impl IntoIterator<Item = &'a String>, name: &str) -> b
 #[derive(Debug)]
 pub(in crate::analysis::decompile) struct IndexedLines<'a> {
     /// The function, header lines included.
-    pub(in crate::analysis::decompile) lines: &'a [String],
+    lines: &'a [String],
     /// Each word with the lines it is on, once read.
     words: OnceCell<WordLines<'a>>,
 }
@@ -1176,12 +1176,21 @@ impl<'a> IndexedLines<'a> {
         }
     }
 
+    /// Returns the function's lines.
+    ///
+    /// # Returns
+    ///
+    /// The lines, header lines included.
+    pub(in crate::analysis::decompile) fn lines(&self) -> &'a [String] {
+        self.lines
+    }
+
     /// Returns each word with the lines it is on, reading them the first
     /// time.
     ///
     /// # Returns
     ///
-    /// The index of [`Self::lines`].
+    /// The index of [`Self::lines()`].
     pub(in crate::analysis::decompile) fn words(&self) -> &WordLines<'a> {
         self.words.get_or_init(|| WordLines::of(self.lines))
     }
@@ -1279,7 +1288,7 @@ fn format_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) ->
     let variadic = index - decl.params.len();
     match resolved_format(text, expr, 0, before)? {
         Resolved::Literal(lit) => conversion_slot(&lit, variadic),
-        Resolved::Message(msgid) => agreed_slot(text.lines, msgid.trim(), variadic),
+        Resolved::Message(msgid) => agreed_slot(text.lines(), msgid.trim(), variadic),
     }
 }
 
@@ -1439,7 +1448,7 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
 /// declared call.
 fn known_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) -> Option<Slot> {
     slot_at(line, at)
-        .or_else(|| callee_slot(text.lines, line, at))
+        .or_else(|| callee_slot(text.lines(), line, at))
         .or_else(|| format_slot(text, line, at, before))
 }
 

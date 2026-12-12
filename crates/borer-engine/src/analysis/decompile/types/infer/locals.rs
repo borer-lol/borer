@@ -229,7 +229,7 @@ impl<'a> Definers<'a> {
     ///
     /// The lines, header lines included.
     fn lines(&self) -> &'a [String] {
-        self.text.lines
+        self.text.lines()
     }
 
     /// Tells whether a located declaration types `name` `char *`.

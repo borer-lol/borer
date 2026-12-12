@@ -1800,7 +1800,7 @@ pub(super) fn type_locals(text: &str) -> String {
 /// address, a partial read, an unsigned operation) keeps its type.
 ///
 /// PERF: each local's occurrences are read on the lines that hold it as a
-/// word ([`WordLines`]), not on every line: a function of thousands of
+/// word ([`infer::IndexedLines::words`]), not on every line: a function of thousands of
 /// lines declares hundreds of these locals, and the scan of every line for
 /// each was a sixth of its decompile.
 ///
@@ -1817,10 +1817,10 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
     let returns32 = signature_result(lines)
         .and_then(scalar_width)
         .is_some_and(|w| matches!(w, "int32_t" | "uint32_t"));
-    let uses = std::cell::OnceCell::new();
+    let text = infer::IndexedLines::new(lines);
     let signed_only = |name: &str| {
         let mut read = false;
-        let rows = uses.get_or_init(|| WordLines::of(lines)).on(name);
+        let rows = text.words().on(name);
         for line in rows
             .iter()
             .filter_map(|&k| lines.get(k))
