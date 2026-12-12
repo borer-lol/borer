@@ -1051,6 +1051,24 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
     resolved(p, a, o).summary()
 }
 
+/// What the resolvers of one kind at a call's slot read from it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Reading {
+    /// A resolver of the kind is at the slot.
+    offered: bool,
+    /// The names they read.
+    names: Vec<String>,
+    /// One read an ordinal.
+    ordinal: bool,
+}
+
+impl Reading {
+    /// Tells whether a resolver of the kind read a name or an ordinal.
+    fn spelled(&self) -> bool {
+        self.ordinal || !self.names.is_empty()
+    }
+}
+
 /// What the read resolver calls pass, tallied.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Passes {
@@ -1068,10 +1086,12 @@ impl Passes {
     /// Adds what one call passes, read under each resolver at its slot.
     ///
     /// Two import descriptors sharing a table name one slot for several
-    /// resolvers, so the call is read as each. It is a function lookup when
-    /// a lookup resolver is among them and no library load read a name from
-    /// it, and an unread one when no lookup resolver read a name or an
-    /// ordinal.
+    /// resolvers, so the call is read as each. A library resolver that read
+    /// a name makes it a load. Else it is a function lookup when a lookup
+    /// resolver is among them and read a name or an ordinal, or when no
+    /// library resolver is, and an unread one when it read neither: a call
+    /// at a slot shared with a library load that reads nothing is not
+    /// counted, since it may be a load.
     ///
     /// # Arguments
     ///
@@ -1079,32 +1099,29 @@ impl Passes {
     /// * `resolvers` - The resolvers at the call's slot.
     /// * `args` - The call's arguments by position.
     fn add(&mut self, p: &Program, resolvers: &[&Resolver], args: &[CallArg]) {
-        let read: Vec<(Looks, Passed)> = resolvers
-            .iter()
-            .map(|r| (r.looks, passed(p, r, args)))
-            .collect();
-        let loaded = read
-            .iter()
-            .any(|(looks, w)| *looks == Looks::Library && matches!(w, Passed::Named(_)));
-        let lookup = !loaded && read.iter().any(|(looks, _)| *looks == Looks::Function);
-        let spelled = read
-            .iter()
-            .any(|(looks, w)| *looks == Looks::Function && *w != Passed::Unread);
-        for (looks, w) in read {
-            match (looks, w) {
-                (Looks::Function, Passed::Named(name)) => {
-                    self.apis.insert(name);
-                }
-                (Looks::Library, Passed::Named(name)) => {
-                    self.dlls.insert(name);
-                }
-                (Looks::Function | Looks::Library, Passed::Ordinal | Passed::Unread) => {}
+        let (mut functions, mut libraries) = (Reading::default(), Reading::default());
+        for r in resolvers {
+            let side = match r.looks {
+                Looks::Function => &mut functions,
+                Looks::Library => &mut libraries,
+            };
+            side.offered = true;
+            match passed(p, r, args) {
+                Passed::Named(name) => side.names.push(name),
+                Passed::Ordinal => side.ordinal = true,
+                Passed::Unread => {}
             }
         }
-        if lookup {
-            self.lookups += 1;
-            self.unread_lookups += usize::from(!spelled);
+        if !libraries.names.is_empty() {
+            self.dlls.extend(libraries.names);
+            return;
         }
+        if !functions.offered || (libraries.offered && !functions.spelled()) {
+            return;
+        }
+        self.lookups += 1;
+        self.unread_lookups += usize::from(!functions.spelled());
+        self.apis.extend(functions.names);
     }
 }
 
@@ -1265,8 +1282,9 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         callers,
         lookup_apis: RESOLVERS
             .iter()
-            .filter(|r| {
-                r.looks == Looks::Function && slots.values().flatten().any(|s| s.api == r.api)
+            .filter(|r| match r.looks {
+                Looks::Function => slots.values().flatten().any(|s| s.api == r.api),
+                Looks::Library => false,
             })
             .map(|r| r.api)
             .collect(),
@@ -1449,7 +1467,7 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
     let ordinal = match resolver.looks {
         Looks::Function => arg
             .value
-            .is_some_and(|v| v < ORDINAL_END && p.section_at(v).is_none()),
+            .is_some_and(|v| v != 0 && v < ORDINAL_END && p.section_at(v).is_none()),
         Looks::Library => false,
     };
     match text {
@@ -1577,18 +1595,24 @@ mod tests {
         );
     }
 
-    /// A function lookup passing a value below `0x10000` passes an ordinal,
-    /// and a library load passing one passes nothing it reads.
+    /// Only a function lookup passing a value from 1 to `0xffff` passes an
+    /// ordinal.
+    ///
+    /// A library load passing one, or a lookup passing zero (the flags
+    /// `LoadLibraryExA` takes second, at a shared slot), passes nothing it
+    /// reads.
     ///
     /// # Panics
     ///
-    /// When either is read otherwise.
+    /// When any is read otherwise.
     #[test]
     fn a_small_value_is_an_ordinal_only_to_a_function_lookup() {
         let p = Program::raw_x64(&[0xc3]);
         let small = [(Some(0x12), None), (Some(0x12), None)];
         assert_eq!(read(&p, "GetProcAddress", &small), Some(Passed::Ordinal));
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
+        let zero = [(Some(0x12), None), (Some(0), None)];
+        assert_eq!(read(&p, "GetProcAddress", &zero), Some(Passed::Unread));
     }
 
     /// Callers are read in address order until the next would carry the

@@ -551,6 +551,28 @@ fn a_library_load_reads_its_first_argument() {
     );
 }
 
+/// A call at a slot `GetProcAddress` shares with `LoadLibraryA` that reads
+/// no name is no function lookup: it may be the load.
+#[test]
+fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
+    let mut p = resolver_image(&[(0x1040, call_slot(0x1040, 0x2800))], &[], 0x2800);
+    p.symbols = ["KERNEL32.dll!LoadLibraryA", "KERNEL32.dll!GetProcAddress"]
+        .map(|name| Symbol {
+            name: name.to_owned(),
+            addr: 0x2800,
+            kind: SymbolKind::Import,
+        })
+        .to_vec();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    assert_eq!(
+        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
+    );
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    assert!(!triage.contains("function lookup"), "{triage}");
+}
+
 /// The name a capped caller passes ([`named_call`]), readable were it read.
 const CAPPED_NAME: &[u8] = b"VirtualAllocEx\0";
 
