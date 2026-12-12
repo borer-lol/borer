@@ -2,8 +2,6 @@
 //! the text applies to it, the stores and returns it fills, and the
 //! declared parameters of the calls it is passed to whole.
 
-use std::cell::OnceCell;
-
 use super::super::evidence::{argument_of, whole_read};
 use super::super::lexer::{Lex, Line, lex};
 use super::*;
@@ -1151,49 +1149,6 @@ fn global_name<'a>(lines: impl IntoIterator<Item = &'a String>, name: &str) -> b
     lines
         .into_iter()
         .any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
-}
-
-/// A function's lines, with the lines each word is on read the first time
-/// a reader asks for them.
-#[derive(Debug)]
-pub(in crate::analysis::decompile) struct IndexedLines<'a> {
-    /// The function, header lines included.
-    lines: &'a [String],
-    /// Each word with the lines it is on, once read.
-    words: OnceCell<WordLines<'a>>,
-}
-
-impl<'a> IndexedLines<'a> {
-    /// Returns a function's lines, not yet indexed.
-    ///
-    /// # Arguments
-    ///
-    /// * `lines` - The function, header lines included.
-    pub(in crate::analysis::decompile) fn new(lines: &'a [String]) -> Self {
-        Self {
-            lines,
-            words: OnceCell::new(),
-        }
-    }
-
-    /// Returns the function's lines.
-    ///
-    /// # Returns
-    ///
-    /// The lines, header lines included.
-    pub(in crate::analysis::decompile) fn lines(&self) -> &'a [String] {
-        self.lines
-    }
-
-    /// Returns each word with the lines it is on, reading them the first
-    /// time.
-    ///
-    /// # Returns
-    ///
-    /// The index of [`Self::lines()`].
-    pub(in crate::analysis::decompile) fn words(&self) -> &WordLines<'a> {
-        self.words.get_or_init(|| WordLines::of(self.lines))
-    }
 }
 
 /// The words before a line's `// @` address comment, `None` when it has

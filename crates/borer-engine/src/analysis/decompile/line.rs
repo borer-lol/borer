@@ -6,6 +6,7 @@
 //! shape is recognized or built here, once, so a pass never re-derives what
 //! a `goto` looks like or where a line's indentation ends.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 /// Tells whether a character can be part of an identifier.
@@ -75,6 +76,49 @@ impl<'a> WordLines<'a> {
     /// Their indices, ascending and without repeats.
     pub(super) fn on(&self, word: &str) -> &[usize] {
         self.0.get(word).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A function's lines, with the lines each word is on read the first time
+/// a reader asks for them.
+#[derive(Debug)]
+pub(super) struct IndexedLines<'a> {
+    /// The function, header lines included.
+    lines: &'a [String],
+    /// Each word with the lines it is on, once read.
+    words: OnceCell<WordLines<'a>>,
+}
+
+impl<'a> IndexedLines<'a> {
+    /// Returns a function's lines, not yet indexed.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function, header lines included.
+    pub(super) fn new(lines: &'a [String]) -> Self {
+        Self {
+            lines,
+            words: OnceCell::new(),
+        }
+    }
+
+    /// Returns the function's lines.
+    ///
+    /// # Returns
+    ///
+    /// The lines, header lines included.
+    pub(super) fn lines(&self) -> &'a [String] {
+        self.lines
+    }
+
+    /// Returns each word with the lines it is on, reading them the first
+    /// time.
+    ///
+    /// # Returns
+    ///
+    /// The index of [`Self::lines()`].
+    pub(super) fn words(&self) -> &WordLines<'a> {
+        self.words.get_or_init(|| WordLines::of(self.lines))
     }
 }
 

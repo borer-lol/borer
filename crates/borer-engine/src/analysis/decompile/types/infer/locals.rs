@@ -5,9 +5,7 @@
 use super::super::super::evidence::whole_read;
 use super::super::super::lexer::{Lex, Line, lex};
 use super::super::*;
-use super::{
-    FOLLOW_MAX, IndexedLines, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs,
-};
+use super::{FOLLOW_MAX, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
 use crate::analysis::typelib;
 use crate::program::BinaryFormat;
 use std::cell::OnceCell;
