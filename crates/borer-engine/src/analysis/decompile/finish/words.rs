@@ -228,9 +228,10 @@ impl<'a> Reads<'a> {
                 .collect(),
             words: WordLines::of(lines),
         };
-        let named = reads.names_on(floats.iter().copied());
-        for (line, floats) in reads.lines.iter_mut().zip(named) {
-            line.wide |= !floats.is_empty();
+        for &k in floats.iter().flat_map(|name| reads.words.on(name)) {
+            if let Some(line) = reads.lines.get_mut(k) {
+                line.wide = true;
+            }
         }
         reads
     }
