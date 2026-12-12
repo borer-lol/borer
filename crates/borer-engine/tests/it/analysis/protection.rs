@@ -306,6 +306,23 @@ fn the_check_finder_pins_a_serial_routine() {
 /// * `data` - Bytes placed in `.rdata`, each at its address.
 /// * `slot` - The import slot, page-aligned plus `0x800`.
 fn resolver_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])], slot: usize) -> Program {
+    resolver_image_on(Arch::X86_64, functions, data, slot)
+}
+
+/// Returns [`resolver_image`] for `arch`.
+///
+/// # Arguments
+///
+/// * `arch` - The machine the functions run on.
+/// * `functions` - Each function's entry and body.
+/// * `data` - Bytes placed in `.rdata`, each at its address.
+/// * `slot` - The import slot, page-aligned plus `0x800`.
+fn resolver_image_on(
+    arch: Arch,
+    functions: &[(usize, Vec<u8>)],
+    data: &[(usize, &[u8])],
+    slot: usize,
+) -> Program {
     let page = slot - 0x800;
     let mut bytes = vec![0xccu8; page + 0x1000];
     for (at, body) in functions
@@ -318,7 +335,7 @@ fn resolver_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])], slot:
     let (page, slot) = (from_usize(page), from_usize(slot));
     let mut p = Program::raw(
         bytes,
-        Arch::X86_64,
+        arch,
         0,
         functions.first().map(|(at, _)| from_usize(*at)),
         vec![
@@ -549,6 +566,72 @@ fn a_library_load_reads_its_first_argument() {
         "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
          # loaded libraries:\n  kernel32.dll\n"
     );
+}
+
+/// Returns the dynamic imports of one `ntdll.dll!LdrLoadDll` caller at
+/// `0x1040` passing the `UNICODE_STRING` `{20, 22, L"user32.dll"}` at
+/// `0x2000` as its third argument, its buffer at `0x2020`.
+///
+/// # Arguments
+///
+/// * `arch` - The machine the caller runs on.
+/// * `code` - The caller's body.
+/// * `buffer_at` - Where the structure keeps its buffer pointer: the
+///   pointer size.
+fn library_by_counted_name(arch: Arch, code: Vec<u8>, buffer_at: usize) -> String {
+    let mut counted = vec![0u8; buffer_at + 8];
+    counted[..4].copy_from_slice(&[20, 0, 22, 0]);
+    counted[buffer_at..buffer_at + 8].copy_from_slice(&0x2020u64.to_le_bytes());
+    let name: Vec<u8> = "user32.dll\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut p = resolver_image_on(
+        arch,
+        &[(0x1040, code)],
+        &[(0x2000, counted.as_slice()), (0x2020, name.as_slice())],
+        0x2800,
+    );
+    p.symbols = vec![Symbol {
+        name: "ntdll.dll!LdrLoadDll".to_owned(),
+        addr: 0x2800,
+        kind: SymbolKind::Import,
+    }];
+    let a = Analysis::compute(&p);
+    borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &Overlay::default())
+}
+
+/// What [`library_by_counted_name`] answers when the name is read.
+const USER32_LOADED: &str = "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
+                             # loaded libraries:\n  user32.dll\n";
+
+/// `LdrLoadDll` reads the library's name from the `UNICODE_STRING` it is
+/// passed third, its buffer pointer eight bytes in on x64.
+#[test]
+fn a_counted_library_name_is_read_on_x64() {
+    let mut code = vec![0x31u8, 0xc9, 0x31, 0xd2, 0x4c, 0x8d, 0x05]; // ASM: xor ecx, ecx; xor edx, edx; lea r8, [rip+disp]
+    code.extend(lo32(from_usize(0x2000 - (0x1040 + 11))).to_le_bytes());
+    code.extend([0x45, 0x31, 0xc9, 0xff, 0x15]); // ASM: xor r9d, r9d; call [rip+disp]
+    code.extend(lo32(from_usize(0x2800 - (0x1040 + 20))).to_le_bytes());
+    code.push(0xc3); // ASM: ret
+    assert_eq!(
+        library_by_counted_name(Arch::X86_64, code, 8),
+        USER32_LOADED
+    );
+}
+
+/// On 32-bit x86 the `UNICODE_STRING`'s buffer pointer is four bytes in.
+#[test]
+fn a_counted_library_name_is_read_on_x86() {
+    let code = vec![
+        0x6a, 0x00, // ASM: push 0
+        0x68, 0x00, 0x20, 0x00, 0x00, // ASM: push 0x2000
+        0x6a, 0x00, // ASM: push 0
+        0x6a, 0x00, // ASM: push 0
+        0xff, 0x15, 0x00, 0x28, 0x00, 0x00, // ASM: call [0x2800]
+        0xc3, // ASM: ret
+    ];
+    assert_eq!(library_by_counted_name(Arch::X86, code, 4), USER32_LOADED);
 }
 
 /// A call at a slot `GetProcAddress` shares with `LoadLibraryA` that reads
