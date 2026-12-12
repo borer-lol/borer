@@ -63,7 +63,8 @@ const SIGNED_OPS: [&str; 10] = [
 /// literal, keeps
 /// its type, as does one a function returning a float or 128 bits returns.
 /// A line holding a string, a character or a comment decides nothing, so
-/// a variable it names keeps its type too.
+/// a variable it names keeps its type too, as does a parameter a stated
+/// local shares its name with.
 ///
 /// # Arguments
 ///
@@ -84,12 +85,21 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     let decl = format!("{word} ");
     let lines: Vec<&str> = text.lines().collect();
     let all = signature_params(text);
-    let params: Vec<&str> = all
+    let declares: Vec<Option<Vec<String>>> = lines.iter().map(|l| declared(l, &decl)).collect();
+    let mut params: Vec<&str> = all
         .iter()
         .filter(|(_, ty)| !stated.params && ty == word)
         .map(|(name, _)| name.as_str())
         .collect();
-    let declares: Vec<Option<Vec<String>>> = lines.iter().map(|l| declared(l, &decl)).collect();
+    if stated.locals && !params.is_empty() {
+        let stated_locals: BTreeSet<&str> = declares
+            .iter()
+            .flatten()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        params.retain(|name| !stated_locals.contains(name));
+    }
     if params.is_empty() && (stated.locals || declares.iter().all(Option::is_none)) {
         return text.to_owned();
     }
@@ -600,6 +610,24 @@ mod tests {
         };
         let out = signed_words(text, stated, "uint64_t");
         assert!(out.contains("void f(uint64_t n)"), "{out}");
+    }
+
+    /// A stated local keeps its type and its casts when a parameter of the
+    /// same name is read signed.
+    ///
+    /// # Panics
+    ///
+    /// When the stated local is retyped or loses its cast.
+    #[test]
+    fn a_stated_local_keeps_its_type_beside_a_signed_parameter() {
+        let text = "// signature: void f(uint64_t n)\nuint64_t n;\n\nif ((int64_t)n > 3) {\n  return;\n}\n";
+        let stated = Stated {
+            params: false,
+            locals: true,
+        };
+        let out = signed_words(text, stated, "uint64_t");
+        assert!(out.contains("uint64_t n;"), "{out}");
+        assert!(out.contains("(int64_t)n > 3"), "{out}");
     }
 
     /// A read whose meaning its sign changes, or whose arithmetic would
