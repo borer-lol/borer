@@ -1096,12 +1096,9 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// An assignment after the call does not reach it. A global (`// @`)
 /// can change between the assignment and the call, so it is not followed.
 /// A compound assignment or an increment before the use (`format += 3`)
-/// moves the text, so that name is not followed either.
-///
-/// # Arguments
-///
-/// Only the lines that mention `name` as a word can assign or locate it,
-/// so only those are read.
+/// moves the text, so that name is not followed either. Only the lines
+/// that mention `name` as a word can assign or locate it, so only those
+/// are read.
 ///
 /// # Arguments
 ///
