@@ -1473,7 +1473,8 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
 /// Reads the name one resolver call passes.
 ///
 /// The name is the resolver's name argument: its string literal (none for
-/// a counted string, whose literal is the structure's bytes), else the
+/// a counted string, whose literal is the structure's bytes), no name when
+/// longer than [`NAME_MAX`] characters, else the
 /// name at its constant value in the resolver's spelling ([`spelled`]: one
 /// kept in a code section prints as its address, one the overlay names as
 /// that name), kept when it reads as the kind of name the resolver looks up
@@ -1503,7 +1504,10 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
         Spelling::Ansi | Spelling::Wide => arg.string.clone(),
         Spelling::AnsiString | Spelling::UnicodeString => None,
     };
-    let text = literal.or_else(|| spelled(p, arg.value?, resolver.spelling));
+    let text = match literal {
+        Some(name) => (name.chars().count() <= NAME_MAX).then_some(name),
+        None => arg.value.and_then(|va| spelled(p, va, resolver.spelling)),
+    };
     let kept = |name: &str| match resolver.looks {
         Looks::Function => function_name(name),
         Looks::Library => library_name(name),
@@ -1679,6 +1683,27 @@ mod tests {
         assert_eq!(
             passes.names().summary(),
             "1601 of 1602 names read (1 name past the first 1600)"
+        );
+    }
+
+    /// A name the decompiler spells as a literal longer than
+    /// [`NAME_MAX`](super::NAME_MAX)
+    /// characters is no name, as the same bytes read at its address are not.
+    ///
+    /// # Panics
+    ///
+    /// When the long literal is read as a name.
+    #[test]
+    fn a_literal_past_the_name_bound_is_no_name() {
+        let p = Program::raw_x64(&[0xc3]);
+        let long = "A".repeat(300);
+        assert_eq!(
+            read(
+                &p,
+                "GetProcAddress",
+                &[(None, None), (Some(0x1_7000), Some(&long))]
+            ),
+            Some(Passed::Unread)
         );
     }
 
