@@ -5,7 +5,9 @@
 use super::super::super::evidence::whole_read;
 use super::super::super::lexer::{Lex, Line, lex};
 use super::super::*;
-use super::{IndexedLines, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
+use super::{
+    FOLLOW_MAX, IndexedLines, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs,
+};
 use crate::analysis::typelib;
 use crate::program::BinaryFormat;
 use std::cell::OnceCell;
@@ -675,11 +677,11 @@ enum RhsType {
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
 /// * `rhs` - The right-hand side of an assignment.
-/// * `depth` - Assignments already followed. Stops from 4 on: an indexed
-///   base steps 2 at once.
+/// * `depth` - Assignments already followed. Stops at [`FOLLOW_MAX`]: an
+///   indexed base steps 2 at once.
 /// * `before` - The line index of the assignment.
 fn classify_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usize) -> RhsType {
-    if depth >= 4 {
+    if depth >= FOLLOW_MAX {
         return RhsType::NonPointer;
     }
     let rhs = rhs.trim();

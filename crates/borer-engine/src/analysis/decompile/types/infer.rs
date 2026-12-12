@@ -18,6 +18,10 @@ use pointers::{copies, for_init_copies, pointed_at};
 
 pub(in crate::analysis::decompile) use locals::refine_locals;
 
+/// The assignments a reader follows from a use to the value it holds. A
+/// step may count 2, so a reader stops at the cap or past it.
+const FOLLOW_MAX: u8 = 4;
+
 /// Types a parameter by how the body uses it, and drops the casts a
 /// declared type makes redundant.
 ///
@@ -1204,7 +1208,7 @@ fn global_words(line: &str) -> Option<impl Iterator<Item = &str>> {
 ///
 /// * `text` - The function, header lines included.
 /// * `expr` - A format argument: a literal, a `gettext` call, or a name.
-/// * `depth` - Assignments already followed. Stops at 4.
+/// * `depth` - Assignments already followed. Stops at [`FOLLOW_MAX`].
 /// * `before` - The line index of the use. Only an earlier assignment counts.
 ///
 /// # Returns
@@ -1216,7 +1220,7 @@ fn resolved_format(
     depth: u8,
     before: usize,
 ) -> Option<Resolved> {
-    if depth == 4 {
+    if depth >= FOLLOW_MAX {
         return None;
     }
     let expr = expr.trim();
