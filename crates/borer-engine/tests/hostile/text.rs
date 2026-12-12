@@ -78,3 +78,26 @@ fn a_self_indexed_local_polishes() {
     let text = "// signature: void f(uint64_t a1)\nuint64_t local_10, local_20, local_28;\n\nlocal_20 = ((uint64_t*)local_20)[local_28];\nlocal_10 = local_20;\ng(local_10);\n";
     assert!(polished_quickly(text).contains("g(local_10);"));
 }
+
+/// A chain of 1500 local copies written against the order the locals
+/// are declared in types each local once, not once per link.
+#[test]
+fn a_long_reverse_copy_chain_polishes() {
+    const LINKS: u64 = 1500;
+    let _serial = serial();
+    let name = |k: u64| format!("local_{:x}", 8 * (k + 1));
+    let declared: Vec<String> = (0..LINKS).map(name).collect();
+    let copies: Vec<String> = (0..LINKS - 1)
+        .rev()
+        .map(|k| format!("{} = {};\n", name(k), name(k + 1)))
+        .collect();
+    let text = format!(
+        "// signature: void f(char *a1)\nuint64_t {};\n\n{} = strdup(a1);\n{}g({});\n",
+        declared.join(", "),
+        name(LINKS - 1),
+        copies.concat(),
+        name(0)
+    );
+    let out = polished_quickly(&text);
+    assert!(out.contains(&format!("char* {};", name(0))), "{out}");
+}

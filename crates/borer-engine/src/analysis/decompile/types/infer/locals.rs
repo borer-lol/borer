@@ -23,7 +23,7 @@ use std::cell::OnceCell;
 ///
 /// Whether any local declaration changed.
 pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> bool {
-    let mut ptrs: Vec<(String, &'static str)> = Vec::new();
+    let mut ptrs = Pointers::default();
     let mut arrays: Vec<(String, u64)> = Vec::new();
     let mut bools: Vec<String> = Vec::new();
     let index = LocalLines::of(lines);
@@ -41,7 +41,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
                 if name.starts_with("local_") {
                     let at = index.on(lines, name);
                     if let Some(ty) = local_api_pointer(&definers, &at, name) {
-                        ptrs.push((name.to_owned(), ty));
+                        ptrs.push(name, ty);
                     } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
                         arrays.push((name.to_owned(), span));
                     }
@@ -59,47 +59,139 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             }
         }
     }
-    let sig_changed = propagate_char_ptr_params(lines, &ptrs);
+    let sig_changed = propagate_char_ptr_params(lines, &ptrs.found);
+    copied_pointers(lines, &index, &mut ptrs, &arrays, sig_changed);
+    if ptrs.found.is_empty() && arrays.is_empty() && bools.is_empty() {
+        return sig_changed;
+    }
+    rewrite_local_declarations(lines, &ptrs.found, &arrays, &bools);
+    true
+}
+
+/// Stack locals resolved to library pointer types.
+#[derive(Debug, Default)]
+struct Pointers {
+    /// Each local with its type, in the order found, which is the order
+    /// their new declarations are written in.
+    found: Vec<(String, &'static str)>,
+    /// The type each local was first found to have.
+    by_name: BTreeMap<String, &'static str>,
+}
+
+impl Pointers {
+    /// Adds a local of a library pointer type.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The local.
+    /// * `ty` - Its type.
+    fn push(&mut self, name: &str, ty: &'static str) {
+        self.found.push((name.to_owned(), ty));
+        self.by_name.entry(name.to_owned()).or_insert(ty);
+    }
+
+    /// Returns the type a local was found to have.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - A variable.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` when `name` was not found a pointer.
+    fn get(&self, name: &str) -> Option<&'static str> {
+        self.by_name.get(name).copied()
+    }
+}
+
+/// Types the stack word locals a copy of a typed local gives a library
+/// pointer type, until no local takes a new type.
+///
+/// A local is read again only once a name its last reading looked up
+/// ([`local_copy_pointer`]'s `reads`) is typed, in declaration order, so
+/// a chain of copies costs a reading per link, in any order.
+///
+/// # Arguments
+///
+/// * `lines` - The function, its signature already retyped.
+/// * `index` - Where each local appears in `lines`.
+/// * `ptrs` - The locals typed so far, extended in place.
+/// * `arrays` - The locals typed as byte buffers, which keep that type.
+/// * `sig_changed` - Whether the signature was retyped, so a library
+///   call's result may type a local it did not before.
+fn copied_pointers(
+    lines: &[String],
+    index: &LocalLines,
+    ptrs: &mut Pointers,
+    arrays: &[(String, u64)],
+    sig_changed: bool,
+) {
     let definers = Definers::new(lines);
-    loop {
-        let known = ptrs.len();
-        for line in lines.iter() {
-            if line.contains("//") {
-                continue;
-            }
-            let Some(names) = line
-                .strip_prefix("uint64_t ")
-                .or_else(|| line.strip_prefix("uint32_t "))
-                .and_then(|r| r.strip_suffix(';'))
-            else {
+    let buffers: BTreeSet<&str> = arrays.iter().map(|(n, _)| n.as_str()).collect();
+    let mut words: Vec<WordLocal<'_>> = lines
+        .iter()
+        .filter(|l| !l.contains("//"))
+        .filter_map(|l| {
+            l.strip_prefix("uint64_t ")
+                .or_else(|| l.strip_prefix("uint32_t "))?
+                .strip_suffix(';')
+        })
+        .flat_map(|names| names.split(", ").map(str::trim))
+        .filter(|n| n.starts_with("local_") && !buffers.contains(n))
+        .map(|name| WordLocal {
+            name,
+            at: index.on(lines, name),
+            api: None,
+            stale: true,
+        })
+        .collect();
+    let mut readers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    while words.iter().any(|w| w.stale) {
+        for k in 0..words.len() {
+            let Some(word) = words.get_mut(k).filter(|w| w.stale) else {
                 continue;
             };
-            for name in names.split(", ").map(str::trim) {
-                if name.starts_with("local_")
-                    && !ptrs.iter().any(|(n, _)| n == name)
-                    && !arrays.iter().any(|(n, _)| n == name)
-                    && let Some(ty) = {
-                        let at = index.on(lines, name);
-                        local_copy_pointer(&definers, &at, name, &ptrs).or_else(|| {
-                            sig_changed
-                                .then(|| local_api_pointer(&definers, &at, name))
-                                .flatten()
-                        })
+            word.stale = false;
+            if ptrs.get(word.name).is_some() {
+                continue;
+            }
+            let mut reads = Vec::new();
+            let ty = local_copy_pointer(&definers, &word.at, word.name, ptrs, &mut reads).or_else(
+                || {
+                    *word.api.get_or_insert_with(|| {
+                        sig_changed
+                            .then(|| local_api_pointer(&definers, &word.at, word.name))
+                            .flatten()
+                    })
+                },
+            );
+            let name = word.name;
+            for read in reads {
+                readers.entry(read).or_default().push(k);
+            }
+            if let Some(ty) = ty {
+                ptrs.push(name, ty);
+                for &reader in readers.get(name).into_iter().flatten() {
+                    if let Some(w) = words.get_mut(reader) {
+                        w.stale = true;
                     }
-                {
-                    ptrs.push((name.to_owned(), ty));
                 }
             }
         }
-        if ptrs.len() == known {
-            break;
-        }
     }
-    if ptrs.is_empty() && arrays.is_empty() && bools.is_empty() {
-        return sig_changed;
-    }
-    rewrite_local_declarations(lines, &ptrs, &arrays, &bools);
-    true
+}
+
+/// A stack word local [`copied_pointers`] may type.
+struct WordLocal<'a> {
+    /// The local's name.
+    name: &'a str,
+    /// The lines that hold it ([`LocalLines::on`]).
+    at: Vec<usize>,
+    /// The type a library call's use gives it, once read.
+    api: Option<Option<&'static str>>,
+    /// Whether a name its last reading looked up was typed since, or it
+    /// was never read.
+    stale: bool,
 }
 
 /// Where the stack locals of a text appear, read once for all of them.
@@ -958,13 +1050,20 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
-fn local_copy_pointer(
-    definers: &Definers<'_>,
+/// * `reads` - Takes each name looked up in `ptrs`: the answer changes
+///   only when one of them is resolved.
+fn local_copy_pointer<'a>(
+    definers: &Definers<'a>,
     at: &[usize],
     name: &str,
-    ptrs: &[(String, &'static str)],
+    ptrs: &Pointers,
+    reads: &mut Vec<&'a str>,
 ) -> Option<&'static str> {
     let lines = definers.lines();
+    let mut typed = |local: &'a str| {
+        reads.push(local);
+        ptrs.get(local)
+    };
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
     if on().any(|(_, l)| !l.starts_with("//") && l.contains(&format!("&{name}"))) {
         return None;
@@ -980,15 +1079,15 @@ fn local_copy_pointer(
         if is_chain_write {
             let rhs = parts[parts.len() - 1].trim();
             let constant = parse_const(rhs).is_some() || matches!(rhs, "NULL" | "nullptr");
-            if let Some((_, ty)) = parts[..parts.len() - 1]
+            if let Some(ty) = parts[..parts.len() - 1]
                 .iter()
                 .filter(|_| !constant)
-                .find_map(|&lhs| ptrs.iter().find(|(n, _)| n == lhs))
+                .find_map(|&lhs| typed(lhs))
             {
-                if found.is_some_and(|f| f != *ty) {
+                if found.is_some_and(|f| f != ty) {
                     return None;
                 }
-                found = Some(*ty);
+                found = Some(ty);
             } else {
                 let (base, stepped) = match rhs.split_once(" + ") {
                     Some((b, step)) => {
@@ -1003,11 +1102,11 @@ fn local_copy_pointer(
                     }
                     None => (rhs, false),
                 };
-                if let Some((_, ty)) = ptrs.iter().find(|(n, _)| n == base) {
-                    if found.is_some_and(|f| f != *ty) {
+                if let Some(ty) = typed(base) {
+                    if found.is_some_and(|f| f != ty) {
                         return None;
                     }
-                    found = Some(*ty);
+                    found = Some(ty);
                     byte_step |= stepped;
                 } else if !matches!(rhs, "0" | "NULL" | "nullptr")
                     && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
@@ -1020,12 +1119,12 @@ fn local_copy_pointer(
                 .next()
                 .and_then(|init| init.split_once(" = "))
         }) && rhs.split(" + ").next().unwrap_or("") == name
-            && let Some((_, ty)) = ptrs.iter().find(|(n, _)| n == lhs)
+            && let Some(ty) = typed(lhs)
         {
-            if found.is_some_and(|f| f != *ty) {
+            if found.is_some_and(|f| f != ty) {
                 return None;
             }
-            found = Some(*ty);
+            found = Some(ty);
         }
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
