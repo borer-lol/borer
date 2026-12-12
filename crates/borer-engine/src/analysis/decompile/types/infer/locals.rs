@@ -1246,7 +1246,15 @@ mod tests {
         assert!(joined.contains("char* local_20;"), "{joined}");
     }
 
-    /// Runs [`refine_locals`] on `text`'s lines.
+    /// Returns `text`'s lines as [`refine_locals`] leaves them.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - A function, one line per entry, header lines included.
+    ///
+    /// # Returns
+    ///
+    /// The lines after the pass, changed or not.
     fn refined(text: &[&str]) -> Vec<String> {
         let mut lines: Vec<String> = text.iter().map(|l| (*l).to_owned()).collect();
         refine_locals(&mut lines);
@@ -1308,18 +1316,14 @@ mod tests {
     /// number of times, not until the depth overflows.
     #[test]
     fn a_self_indexed_local_is_followed_a_bounded_time() {
-        let mut lines: Vec<String> = [
+        let lines = refined(&[
             "// signature: void f(uint64_t a1)",
             "uint64_t local_10, local_20, local_28;",
             "",
             "local_20 = ((uint64_t*)local_20)[local_28];",
             "local_10 = local_20;",
             "g(local_10);",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        refine_locals(&mut lines);
+        ]);
         assert!(
             lines.contains(&"uint64_t local_10, local_20, local_28;".to_owned()),
             "{lines:?}"
