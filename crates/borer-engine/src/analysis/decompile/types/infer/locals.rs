@@ -1238,6 +1238,47 @@ mod tests {
         assert!(joined.contains("char* local_20;"), "{joined}");
     }
 
+    /// Runs [`refine_locals`] on `text`'s lines.
+    fn refined(text: &[&str]) -> Vec<String> {
+        let mut lines: Vec<String> = text.iter().map(|l| (*l).to_owned()).collect();
+        refine_locals(&mut lines);
+        lines
+    }
+
+    /// A local stepping from a parameter the first pass retyped `char *`
+    /// is read against the retyped signature, not the one before.
+    #[test]
+    fn a_local_reads_the_signature_its_pass_retyped() {
+        let lines = refined(&[
+            "// signature: void f(uint64_t a1)",
+            "uint64_t local_18, local_10;",
+            "",
+            "local_10 = a1;",
+            "local_18 = a1 + 1;",
+            "puts(local_10);",
+            "puts(local_18);",
+        ]);
+        assert!(lines.contains(&"char* local_18;".to_owned()), "{lines:?}");
+    }
+
+    /// A local copied from a variable assigned once is typed by that one
+    /// assignment, found through the lines that name the variable.
+    #[test]
+    fn a_local_copied_from_an_integer_keeps_its_word() {
+        let lines = refined(&[
+            "// signature: void f(char *a1)",
+            "uint64_t local_10;",
+            "",
+            "var1 = strlen(a1);",
+            "local_10 = var1;",
+            "puts(local_10);",
+        ]);
+        assert!(
+            lines.contains(&"uint64_t local_10;".to_owned()),
+            "{lines:?}"
+        );
+    }
+
     /// A local whose only assignment indexes itself is followed a bounded
     /// number of times, not until the depth overflows.
     #[test]
