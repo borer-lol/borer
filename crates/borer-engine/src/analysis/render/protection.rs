@@ -2,7 +2,7 @@
 //! resolved imports and packer evidence.
 
 use super::calls::TOO_LARGE;
-use super::coverage::{Caller, Cause, Coverage};
+use super::coverage::{Caller, Cause, Coverage, Name};
 use super::*;
 use crate::analysis::decompile::{CallArg, CallSite};
 
@@ -984,6 +984,10 @@ const RESOLVER_BLOCKS_TOTAL: usize = 32 * crate::analysis::decompile::export::BU
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
 
+/// Most distinct names one read of the resolver callers keeps, functions
+/// and libraries together; the names passed past it are counted.
+const NAMES_MAX: usize = 4 * DYNIMPORTS_MAX;
+
 /// Recovers the APIs and DLLs a program resolves at runtime.
 ///
 /// A program that calls `GetProcAddress(h, "WriteProcessMemory")` imports
@@ -1080,6 +1084,10 @@ struct Passes {
     lookups: usize,
     /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
     unread_lookups: usize,
+    /// Names passed, a name passed again counted again.
+    names_passed: usize,
+    /// Of those, the new names past [`NAMES_MAX`], not kept.
+    names_dropped: usize,
 }
 
 impl Passes {
@@ -1113,7 +1121,9 @@ impl Passes {
             }
         }
         if !libraries.names.is_empty() {
-            self.dlls.extend(libraries.names);
+            for name in libraries.names {
+                self.keep(name, Looks::Library);
+            }
             return;
         }
         if !functions.offered || (libraries.offered && !functions.spelled()) {
@@ -1121,7 +1131,37 @@ impl Passes {
         }
         self.lookups += 1;
         self.unread_lookups += usize::from(!functions.spelled());
-        self.apis.extend(functions.names);
+        for name in functions.names {
+            self.keep(name, Looks::Function);
+        }
+    }
+
+    /// Keeps one name passed, unless it is new and [`NAMES_MAX`] are kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    /// * `looks` - What it names.
+    fn keep(&mut self, name: String, looks: Looks) {
+        self.names_passed += 1;
+        let full = self.apis.len() + self.dlls.len() >= NAMES_MAX;
+        let kept = match looks {
+            Looks::Function => &mut self.apis,
+            Looks::Library => &mut self.dlls,
+        };
+        if full && !kept.contains(&name) {
+            self.names_dropped += 1;
+        } else {
+            kept.insert(name);
+        }
+    }
+
+    /// Returns how many of the names passed were kept, and how many
+    /// [`NAMES_MAX`] left.
+    fn names(&self) -> Coverage<Name> {
+        let mut names = Coverage::new(self.names_passed);
+        names.cut(Cause::PastFirst(NAMES_MAX), self.names_dropped);
+        names
     }
 }
 
@@ -1157,6 +1197,10 @@ impl Resolved {
         );
         if !self.coverage.complete() {
             let _ = write!(headline, "; {}", self.coverage.summary());
+        }
+        let names = self.passes.names();
+        if !names.complete() {
+            let _ = write!(headline, "; {}", names.summary());
         }
         Summary::new(
             headline,
@@ -1511,7 +1555,8 @@ pub(super) fn function_name(name: &str) -> bool {
 mod tests {
     use super::calls::Reach;
     use super::{
-        Cause, Coverage, Passed, Passes, RESOLVERS, Resolved, passed, resolver_calls, says_phrase,
+        Cause, Coverage, Looks, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, passed,
+        resolver_calls, says_phrase,
     };
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
@@ -1613,6 +1658,28 @@ mod tests {
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
         let zero = [(Some(0x12), None), (Some(0), None)];
         assert_eq!(read(&p, "GetProcAddress", &zero), Some(Passed::Unread));
+    }
+
+    /// Past [`NAMES_MAX`] distinct names a new one is counted, not kept,
+    /// and a name already kept is still taken.
+    ///
+    /// # Panics
+    ///
+    /// When more are kept, or the count line differs.
+    #[test]
+    fn names_past_the_bound_are_counted() {
+        let mut passes = Passes::default();
+        for i in 0..NAMES_MAX {
+            passes.keep(format!("F{i}"), Looks::Function);
+        }
+        passes.keep("user32.dll".to_owned(), Looks::Library);
+        passes.keep("F0".to_owned(), Looks::Function);
+        assert_eq!(passes.apis.len(), NAMES_MAX);
+        assert!(passes.dlls.is_empty());
+        assert_eq!(
+            passes.names().summary(),
+            "1601 of 1602 names read (1 name past the first 1600)"
+        );
     }
 
     /// Callers are read in address order until the next would carry the

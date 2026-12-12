@@ -38,6 +38,14 @@ impl Noun for Candidate {
     const ONE: &'static str = "candidate";
 }
 
+/// Names a call passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Name {}
+
+impl Noun for Name {
+    const ONE: &'static str = "name";
+}
+
 /// Why a capped read left some unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cause {
