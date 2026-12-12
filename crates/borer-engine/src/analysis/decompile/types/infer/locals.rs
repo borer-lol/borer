@@ -107,9 +107,18 @@ impl Pointers {
 /// Types the stack word locals a copy of a typed local gives a library
 /// pointer type, until no local takes a new type.
 ///
+/// A local copied from a local not typed yet waits. Once every answer
+/// that waits for nothing is in, the waiting locals are decided together,
+/// each copy from a local still untyped read as no type, and what they
+/// type wakes the locals that read it. A local a round decides no
+/// longer waits, so a later round decides only the locals a typed name
+/// woke and that wait again: each round costs what it changes. So the
+/// types never depend on the order the locals are declared in, and a
+/// local copied from two locals of different types stays a word.
+///
 /// A local is read again only once a name its last reading looked up
-/// ([`local_copy_pointer`]'s `reads`) is typed, in declaration order, so
-/// a chain of copies costs a reading per link, in any order.
+/// ([`local_copy_pointer`]'s `reads`) is typed, so a chain of copies
+/// costs a reading per link, in any order.
 ///
 /// # Arguments
 ///
@@ -128,7 +137,7 @@ fn copied_pointers(
 ) {
     let definers = Definers::new(lines);
     let buffers: BTreeSet<&str> = arrays.iter().map(|(n, _)| n.as_str()).collect();
-    let mut words: Vec<WordLocal<'_>> = lines
+    let words: Vec<WordLocal<'_>> = lines
         .iter()
         .filter(|l| !l.contains("//"))
         .filter_map(|l| {
@@ -143,39 +152,112 @@ fn copied_pointers(
             at: index.on(lines, name),
             api: None,
             stale: true,
+            waits: false,
         })
         .collect();
-    let mut readers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    while words.iter().any(|w| w.stale) {
-        for k in 0..words.len() {
-            let Some(word) = words.get_mut(k).filter(|w| w.stale) else {
-                continue;
-            };
-            word.stale = false;
-            if ptrs.get(word.name).is_some() {
-                continue;
-            }
-            let mut reads = Vec::new();
-            let ty = local_copy_pointer(&definers, &word.at, word.name, ptrs, &mut reads).or_else(
-                || {
-                    *word.api.get_or_insert_with(|| {
-                        sig_changed
-                            .then(|| local_api_pointer(&definers, &word.at, word.name))
-                            .flatten()
-                    })
-                },
-            );
-            let name = word.name;
-            for read in reads {
-                readers.entry(read).or_default().push(k);
-            }
-            if let Some(ty) = ty {
-                ptrs.push(name, ty);
-                for &reader in readers.get(name).into_iter().flatten() {
-                    if let Some(w) = words.get_mut(reader) {
-                        w.stale = true;
-                    }
+    let candidates: BTreeSet<&str> = words.iter().map(|w| w.name).collect();
+    let mut list = Worklist {
+        definers: &definers,
+        words,
+        readers: BTreeMap::new(),
+        sig_changed,
+    };
+    loop {
+        while list.words.iter().any(|w| w.stale) {
+            for k in 0..list.words.len() {
+                let Some(word) = list.words.get_mut(k).filter(|w| w.stale) else {
+                    continue;
+                };
+                word.stale = false;
+                let name = word.name;
+                if ptrs.get(name).is_none()
+                    && let Some(ty) = list.read(k, ptrs, &candidates)
+                {
+                    list.type_word(ptrs, name, ty);
                 }
+            }
+        }
+        let waiting: Vec<(usize, &str)> = (list.words.iter().enumerate())
+            .filter(|(_, w)| w.waits && ptrs.get(w.name).is_none())
+            .map(|(k, w)| (k, w.name))
+            .collect();
+        let decided: Vec<(&str, &'static str)> = waiting
+            .into_iter()
+            .filter_map(|(k, name)| Some((name, list.read(k, ptrs, &BTreeSet::new())?)))
+            .collect();
+        if decided.is_empty() {
+            break;
+        }
+        for (name, ty) in decided {
+            if ptrs.get(name).is_none() {
+                list.type_word(ptrs, name, ty);
+            }
+        }
+    }
+}
+
+/// The stack word locals [`copied_pointers`] reads, with who reads whom.
+struct Worklist<'d, 'a> {
+    /// The function, with what declares or defines each name.
+    definers: &'d Definers<'a>,
+    /// Each local in declaration order.
+    words: Vec<WordLocal<'a>>,
+    /// Each name with the locals whose last reading looked it up, by
+    /// index into `words`.
+    readers: BTreeMap<&'a str, Vec<usize>>,
+    /// Whether the signature was retyped.
+    sig_changed: bool,
+}
+
+impl Worklist<'_, '_> {
+    /// Returns the type a local's copies give it, or its library call
+    /// use when they give none.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The local, by index into `words`.
+    /// * `ptrs` - The locals typed so far.
+    /// * `waiting` - The locals a copy waits for while untyped.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` when it has none or waits.
+    fn read(
+        &mut self,
+        k: usize,
+        ptrs: &Pointers,
+        waiting: &BTreeSet<&str>,
+    ) -> Option<&'static str> {
+        let definers = self.definers;
+        let sig_changed = self.sig_changed;
+        let word = self.words.get_mut(k)?;
+        let mut reads = Vec::new();
+        let copied = local_copy_pointer(definers, &word.at, word.name, ptrs, waiting, &mut reads);
+        for read in reads {
+            self.readers.entry(read).or_default().push(k);
+        }
+        word.waits = copied.is_err();
+        copied.ok()?.or_else(|| {
+            *word.api.get_or_insert_with(|| {
+                sig_changed
+                    .then(|| local_api_pointer(definers, &word.at, word.name))
+                    .flatten()
+            })
+        })
+    }
+
+    /// Types a local and marks the locals that read it to be read again.
+    ///
+    /// # Arguments
+    ///
+    /// * `ptrs` - The locals typed so far, extended in place.
+    /// * `name` - The local.
+    /// * `ty` - Its type.
+    fn type_word(&mut self, ptrs: &mut Pointers, name: &str, ty: &'static str) {
+        ptrs.push(name, ty);
+        for &reader in self.readers.get(name).into_iter().flatten() {
+            if let Some(w) = self.words.get_mut(reader) {
+                w.stale = true;
             }
         }
     }
@@ -192,7 +274,23 @@ struct WordLocal<'a> {
     /// Whether a name its last reading looked up was typed since, or it
     /// was never read.
     stale: bool,
+    /// Whether its last reading waited for a local not typed yet.
+    waits: bool,
 }
+
+/// How a local looked up by [`local_copy_pointer`] relates to the local
+/// it reads.
+#[derive(Debug, Clone, Copy)]
+enum Link {
+    /// The local is copied from it.
+    Source,
+    /// It is copied from the local, or written in the same chain.
+    Target,
+}
+
+/// A copy's source that may yet be typed, which the copy waits for.
+#[derive(Debug)]
+struct Waits;
 
 /// Where the stack locals of a text appear, read once for all of them.
 ///
@@ -1050,23 +1148,39 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
+/// * `waiting` - The locals that may yet be typed: a copy from one still
+///   untyped waits for it. A local copied into, or written beside, is
+///   read as it is: it takes its type from its own sources, not this one.
 /// * `reads` - Takes each name looked up in `ptrs`: the answer changes
 ///   only when one of them is resolved.
+///
+/// # Returns
+///
+/// The type, or `None` when the copies give none or disagree.
+///
+/// # Errors
+///
+/// [`Waits`] when a local of `waiting` it looks up is not typed yet.
 fn local_copy_pointer<'a>(
     definers: &Definers<'a>,
     at: &[usize],
     name: &str,
     ptrs: &Pointers,
+    waiting: &BTreeSet<&str>,
     reads: &mut Vec<&'a str>,
-) -> Option<&'static str> {
+) -> Result<Option<&'static str>, Waits> {
     let lines = definers.lines();
-    let mut typed = |local: &'a str| {
+    let mut typed = |local: &'a str, link: Link| {
         reads.push(local);
-        ptrs.get(local)
+        match (ptrs.get(local), link) {
+            (Some(ty), _) => Ok(Some(ty)),
+            (None, Link::Source) if waiting.contains(local) => Err(Waits),
+            (None, Link::Source | Link::Target) => Ok(None),
+        }
     };
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
     if on().any(|(_, l)| !l.starts_with("//") && l.contains(&format!("&{name}"))) {
-        return None;
+        return Ok(None);
     }
     let mut found: Option<&'static str> = None;
     let mut byte_step = false;
@@ -1079,13 +1193,16 @@ fn local_copy_pointer<'a>(
         if is_chain_write {
             let rhs = parts[parts.len() - 1].trim();
             let constant = parse_const(rhs).is_some() || matches!(rhs, "NULL" | "nullptr");
-            if let Some(ty) = parts[..parts.len() - 1]
-                .iter()
-                .filter(|_| !constant)
-                .find_map(|&lhs| typed(lhs))
-            {
+            let mut target = None;
+            for &lhs in parts[..parts.len() - 1].iter().filter(|_| !constant) {
+                target = typed(lhs, Link::Target)?;
+                if target.is_some() {
+                    break;
+                }
+            }
+            if let Some(ty) = target {
                 if found.is_some_and(|f| f != ty) {
-                    return None;
+                    return Ok(None);
                 }
                 found = Some(ty);
             } else {
@@ -1096,22 +1213,22 @@ fn local_copy_pointer<'a>(
                             || is_ident(step)
                             || step.starts_with("*(uint8_t*)"))
                         {
-                            return None;
+                            return Ok(None);
                         }
                         (b.trim(), true)
                     }
                     None => (rhs, false),
                 };
-                if let Some(ty) = typed(base) {
+                if let Some(ty) = typed(base, Link::Source)? {
                     if found.is_some_and(|f| f != ty) {
-                        return None;
+                        return Ok(None);
                     }
                     found = Some(ty);
                     byte_step |= stepped;
                 } else if !matches!(rhs, "0" | "NULL" | "nullptr")
                     && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
                 {
-                    return None;
+                    return Ok(None);
                 }
             }
         } else if let Some((lhs, rhs)) = stmt.split_once(" = ").or_else(|| {
@@ -1119,10 +1236,10 @@ fn local_copy_pointer<'a>(
                 .next()
                 .and_then(|init| init.split_once(" = "))
         }) && rhs.split(" + ").next().unwrap_or("") == name
-            && let Some(ty) = typed(lhs)
+            && let Some(ty) = typed(lhs, Link::Target)?
         {
             if found.is_some_and(|f| f != ty) {
-                return None;
+                return Ok(None);
             }
             found = Some(ty);
         }
@@ -1142,11 +1259,11 @@ fn local_copy_pointer<'a>(
                 &mut found,
                 &mut byte_step,
             ) {
-                return None;
+                return Ok(None);
             }
         }
     }
-    found.filter(|&f| !byte_step || f == "char*")
+    Ok(found.filter(|&f| !byte_step || f == "char*"))
 }
 
 /// Tells whether a `uint8_t` stack local is used only as a `bool`.
@@ -1407,6 +1524,37 @@ mod tests {
             "local_10 = local_18;",
         ]);
         assert!(lines.contains(&"char* local_10;".to_owned()), "{lines:?}");
+    }
+
+    /// A local copied from a `char*` and from a `FILE*` local stays a
+    /// word, whichever of its sources is declared first.
+    #[test]
+    fn a_local_copied_from_two_types_stays_a_word_in_any_order() {
+        let body = [
+            "",
+            "local_20 = g();",
+            "local_28 = h();",
+            "puts(local_20);",
+            "fclose(local_28);",
+            "while (a1 != 0) {",
+            "  local_10 = local_20;",
+            "  local_10 = local_18;",
+            "  local_18 = local_28;",
+            "}",
+        ];
+        let [first, second] = [
+            "uint64_t local_10, local_18, local_20, local_28;",
+            "uint64_t local_18, local_10, local_20, local_28;",
+        ]
+        .map(|declared| {
+            let text: Vec<&str> = ["// signature: void f(uint64_t a1)", declared]
+                .into_iter()
+                .chain(body)
+                .collect();
+            refined(&text)
+        });
+        assert_eq!(first, second);
+        assert!(!first.contains(&"char* local_10;".to_owned()), "{first:?}");
     }
 
     /// A local whose only assignment indexes itself is followed a bounded

@@ -101,3 +101,36 @@ fn a_long_reverse_copy_chain_polishes() {
     let out = polished_quickly(&text);
     assert!(out.contains(&format!("char* {};", name(0))), "{out}");
 }
+
+/// A chain decided a link per round of waiting locals polishes in time.
+///
+/// Each of 1500 locals is also copied from a local whose address is
+/// taken, so no copy types it, and each round reads only the link the
+/// one before typed.
+#[test]
+fn a_chain_decided_a_link_per_round_polishes() {
+    const LINKS: u64 = 1500;
+    let _serial = serial();
+    let name = |k: u64| format!("local_{:x}", 8 * (k + 2));
+    let untyped = "local_8";
+    let declared: Vec<String> = (0..LINKS).map(name).collect();
+    let copies: Vec<String> = (0..LINKS - 1)
+        .map(|k| {
+            format!(
+                "  {} = {};\n  {} = {untyped};\n",
+                name(k),
+                name(k + 1),
+                name(k)
+            )
+        })
+        .collect();
+    let text = format!(
+        "// signature: void f(char *a1)\nuint64_t {untyped}, {};\n\n{untyped} = g();\nh(&{untyped});\n{} = strdup(a1);\nwhile (a1 != 0) {{\n  {untyped} = g();\n{}}}\ng({});\n",
+        declared.join(", "),
+        name(LINKS - 1),
+        copies.concat(),
+        name(0)
+    );
+    let out = polished_quickly(&text);
+    assert!(out.contains(&format!("char* {};", name(0))), "{out}");
+}
