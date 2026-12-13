@@ -1134,23 +1134,16 @@ impl Passes {
                 Passed::Unread => {}
             }
         }
-        let Some(functions) = functions else {
+        let loads = libraries.as_ref().is_some_and(|l| !l.names.is_empty());
+        let Some(functions) = functions.filter(|_| !loads) else {
             for name in libraries.into_iter().flat_map(|l| l.names) {
                 self.keep_library(name);
             }
             return;
         };
-        if let Some(libraries) = libraries {
-            if !libraries.names.is_empty() {
-                for name in libraries.names {
-                    self.keep_library(name);
-                }
-                return;
-            }
-            if functions.names.is_empty() {
-                self.unread_shared += 1;
-                return;
-            }
+        if libraries.is_some() && functions.names.is_empty() {
+            self.unread_shared += 1;
+            return;
         }
         self.lookups += 1;
         self.unread_lookups += usize::from(!functions.spelled());
