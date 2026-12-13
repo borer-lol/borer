@@ -75,7 +75,7 @@ ways, each with the same facts:
 | Decompile check | `certify` runs the text as C beside the binary and grades it (x86, x86-64) | on ntdll's `sub_180102184`: grade `agrees`, 20 of 64 inputs agree, 44 unchecked and named, 0 differ ([below](#the-decompiler-checks-its-own-work)) |
 | Emulator | x86, x86-64, arm64; runs one function on typed inputs, never the file; on x86 and x86-64 it also drives solving, unpacking, devirtualization, taint and struct recovery | ntdll's CRC-32 answers the published check value `0xcbf43926` ([below](#it-runs-code-without-running-the-file)) |
 | Live process | read-only attach, objects by class, value and pointer-chain scans (Windows) | |
-| MCP server | 42 tools and the `borer://` resources | notepad.exe triage in 2,408 bytes, ending with what to call next |
+| MCP server | 42 tools and the `borer://` resources | notepad.exe triage in 2,452 bytes (the CLI answer plus its `since` and `evidence` lines), ending with what to call next |
 | Command line | the same binary; `borer help` lists every command | notepad.exe triage, 523 functions, in about 2.3 s |
 | Desktop app | Zed's workspace, function list, decompile tabs, command palette (measured on Windows) | frame, input, startup, open and memory bars met ([table below](#a-desktop-app-held-to-the-same-bars)) |
 
@@ -89,7 +89,8 @@ limits are listed in [docs/limits.md](https://github.com/imjustprism/borer/blob/
 Everything below is real output of borer 0.2.12 (release build, commit
 `7d9bb42c`) on two files of Windows 11: `notepad.exe` (sha256
 `2d0b3948...2efb158f`) and `ntdll.dll` (sha256 `b072efae...ce5aed21`). Lines
-cut for length are marked `...`. Addresses differ on another build:
+cut for length are marked `...`. The notepad.exe triage was regenerated with
+borer 0.3.3-dev at commit `c42fb3e7`. Addresses differ on another build:
 `borer symbols ntdll.dll RtlComputeCrc32` finds the export, and its decompile
 names the two functions it forwards to.
 
@@ -115,7 +116,7 @@ $ borer triage notepad.exe
 # next: function_summary(addr), then decompile(addr); emulate/<addr> runs one
 ```
 
-The whole answer is 2,408 bytes. It ends with what to call next, and it names
+The whole answer is 2,412 bytes. It ends with what to call next, and it names
 its own blind spot instead of hiding it.
 
 ### The decompiler checks its own work
