@@ -209,8 +209,8 @@ fn run_sites(
 /// site of theirs could run. What each bound left is counted under it
 /// ([`Coverage`]), the callers and sites of every candidate examined,
 /// since a caller not read may pass the data pointer that makes one a
-/// decoder; a caller of several candidates counts once, read when any read
-/// it ([`distinct_callers`]). A raised cancel flag
+/// decoder; a caller of several candidates counts once, read only when each
+/// read it ([`distinct_callers`]). A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.
 ///
@@ -283,9 +283,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
         for (&caller, &outcome) in &gathered.outcomes {
             let seen = callers.entry(caller).or_insert(outcome);
-            if outcome == Outcome::Read {
-                *seen = Outcome::Read;
-            }
+            *seen = (*seen).max(outcome);
         }
         let mut read = gathered.sites;
         if sites.len() >= MIN_SITES && passes_pointer {
@@ -308,12 +306,13 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
 /// Returns the coverage of the callers of every candidate examined, each
 /// counted once.
 ///
-/// A caller is read when any candidate's read decompiled it.
+/// A caller is read only when every candidate's read decompiled it, so a
+/// caller whose call sites one candidate left unread is unread here too.
 ///
 /// # Arguments
 ///
-/// * `callers` - Each caller with its [`Outcome`]: read when some
-///   candidate read it, else the first candidate's.
+/// * `callers` - Each caller with its most lasting [`Outcome`] over the
+///   candidates.
 fn distinct_callers(callers: &BTreeMap<u64, Outcome>) -> Coverage<Caller> {
     let mut coverage = Coverage::new(callers.len());
     for cause in callers.values().filter_map(|o| o.cause()) {

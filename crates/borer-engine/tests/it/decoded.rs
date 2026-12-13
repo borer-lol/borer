@@ -362,13 +362,17 @@ fn a_spent_budget_decompiles_no_further_caller() {
 ///
 /// * `first` - The buffer the first 200 callers pass.
 /// * `rest` - The buffer the last 50 pass.
-fn called_from_250(first: u32, rest: u32) -> Program {
+/// * `also` - A function the last 50 call as well, a `ret` placed at it.
+fn called_from_250(first: u32, rest: u32, also: Option<u64>) -> Program {
     let mut bytes = vec![0xccu8; 0x4000];
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     place(&mut bytes, &mut ranges, 0x1000, XOR_DECODE);
     data(&mut bytes, 0x3000, &b"hello".map(|b| b ^ 0x5a));
+    if let Some(at) = also {
+        place(&mut bytes, &mut ranges, at, &[0xc3]); // ASM: ret
+    }
     for i in 0..250u64 {
-        let at = 0x1100 + i * 0x10;
+        let at = 0x1100 + i * 0x18;
         let mut caller = Vec::new();
         site2(
             &mut caller,
@@ -377,6 +381,9 @@ fn called_from_250(first: u32, rest: u32) -> Program {
             5,
             0x1000,
         );
+        if let Some(target) = also.filter(|_| i >= 200) {
+            emit_call(&mut caller, at, target);
+        }
         caller.push(0xc3);
         place(&mut bytes, &mut ranges, at, &caller);
     }
@@ -402,7 +409,7 @@ fn called_from_250(first: u32, rest: u32) -> Program {
 /// sites.
 #[test]
 fn callers_past_the_cap_are_counted_with_their_sites() {
-    let p = called_from_250(0x3000, 0x3000);
+    let p = called_from_250(0x3000, 0x3000, None);
     let a = Analysis::compute(&p);
     let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
     assert!(
@@ -424,7 +431,7 @@ fn callers_past_the_cap_are_counted_with_their_sites() {
 /// with their 50 call sites.
 #[test]
 fn a_candidate_dropped_counts_the_callers_left_unread() {
-    let p = called_from_250(5, 0x3000);
+    let p = called_from_250(5, 0x3000, None);
     let a = Analysis::compute(&p);
     let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
     let first = out.lines().next().unwrap_or_default();
@@ -433,6 +440,25 @@ fn a_candidate_dropped_counts_the_callers_left_unread() {
         "{out}"
     );
     assert!(first.contains("50 callers past the first 200"), "{out}");
+    assert!(first.contains("50 call sites in callers not read"), "{out}");
+}
+
+/// A caller one candidate's cap leaves unread is counted unread though
+/// another candidate reads it, so the callers line agrees with the call
+/// sites line.
+///
+/// The decoder's last 50 callers, past its cap of 200, also call a `ret`
+/// at `0x1080`, whose read decompiles them.
+#[test]
+fn a_caller_one_cap_leaves_is_unread_though_another_reads_it() {
+    let p = called_from_250(0x3000, 0x3000, Some(0x1080));
+    let a = Analysis::compute(&p);
+    let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("; 200 of 250 callers read (50 callers past the first 200 of each);"),
+        "{out}"
+    );
     assert!(first.contains("50 call sites in callers not read"), "{out}");
 }
 
