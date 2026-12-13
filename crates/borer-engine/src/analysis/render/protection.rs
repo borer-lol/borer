@@ -1085,10 +1085,10 @@ struct Passes {
     /// Calls at a slot a library load shares with a function lookup that pass
     /// a name the reader cannot spell.
     unread_shared: usize,
-    /// Names passed, a name passed again counted again.
-    names_passed: usize,
-    /// Of those, the new names past [`NAMES_MAX`], not kept.
-    names_dropped: usize,
+    /// Functions passed past [`NAMES_MAX`], not kept.
+    apis_dropped: BTreeSet<String>,
+    /// Libraries passed past [`NAMES_MAX`], not kept.
+    dlls_dropped: BTreeSet<String>,
 }
 
 impl Passes {
@@ -1146,31 +1146,32 @@ impl Passes {
         }
     }
 
-    /// Keeps one name passed, unless it is new and [`NAMES_MAX`] are kept.
+    /// Keeps one name passed, unless it is new and [`NAMES_MAX`] are kept,
+    /// when it is counted.
     ///
     /// # Arguments
     ///
     /// * `name` - The name.
     /// * `looks` - What it names.
     fn keep(&mut self, name: String, looks: Looks) {
-        self.names_passed += 1;
         let full = self.apis.len() + self.dlls.len() >= NAMES_MAX;
-        let kept = match looks {
-            Looks::Function => &mut self.apis,
-            Looks::Library => &mut self.dlls,
+        let (kept, dropped) = match looks {
+            Looks::Function => (&mut self.apis, &mut self.apis_dropped),
+            Looks::Library => (&mut self.dlls, &mut self.dlls_dropped),
         };
         if full && !kept.contains(&name) {
-            self.names_dropped += 1;
+            dropped.insert(name);
         } else {
             kept.insert(name);
         }
     }
 
-    /// Returns how many of the names passed were kept, and how many
+    /// Returns how many distinct names were passed, and how many of them
     /// [`NAMES_MAX`] left.
     fn names(&self) -> Coverage<Name> {
-        let mut names = Coverage::new(self.names_passed);
-        names.cut(Cause::PastFirst(NAMES_MAX), self.names_dropped);
+        let dropped = self.apis_dropped.len() + self.dlls_dropped.len();
+        let mut names = Coverage::new(self.apis.len() + self.dlls.len() + dropped);
+        names.cut(Cause::PastFirst(NAMES_MAX), dropped);
         names
     }
 }
@@ -1296,21 +1297,7 @@ pub(super) fn resolved(p: &Program, a: &Analysis, o: &Overlay) -> Arc<Resolved> 
 /// The read; with no resolver imported, or a cancel raised first, one with
 /// no caller.
 fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
-    let mut slots: BTreeMap<u64, Vec<&Resolver>> = BTreeMap::new();
-    for s in p
-        .symbols
-        .iter()
-        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
-        .take_while(|_| !crate::cancel::Cancel::raised())
-    {
-        let bare = bare_name(&s.name);
-        if let Some(resolver) = RESOLVERS.iter().find(|r| r.api == bare) {
-            let at = slots.entry(s.addr).or_default();
-            if !at.contains(&resolver) {
-                at.push(resolver);
-            }
-        }
-    }
+    let slots = resolver_slots(p);
     let reach = calls::Reach::imports(p, a, slots.keys().copied(), "resolvers".to_owned());
     let callers: Vec<u64> = xref_callers(a, &reach).functions.into_iter().collect();
     let (chosen, mut coverage) = within_bounds(a, &callers);
@@ -1351,6 +1338,36 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             .map(|r| r.api)
             .collect(),
     }
+}
+
+/// Returns the resolvers each import slot holds, each once however many
+/// import symbols name it there.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image, for its import symbols.
+///
+/// # Returns
+///
+/// Each slot's resolvers in symbol order; with a cancel raised, the slots
+/// read before it.
+fn resolver_slots(p: &Program) -> BTreeMap<u64, Vec<&'static Resolver>> {
+    let mut slots: BTreeMap<u64, Vec<&'static Resolver>> = BTreeMap::new();
+    for s in p
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
+        .take_while(|_| !crate::cancel::Cancel::raised())
+    {
+        let bare = bare_name(&s.name);
+        if let Some(resolver) = RESOLVERS.iter().find(|r| r.api == bare) {
+            let at = slots.entry(s.addr).or_default();
+            if !at.contains(&resolver) {
+                at.push(resolver);
+            }
+        }
+    }
+    slots
 }
 
 /// Returns the calls one resolver caller makes to a resolver, read from its
@@ -1577,8 +1594,8 @@ pub(super) fn function_name(name: &str) -> bool {
 mod tests {
     use super::calls::Reach;
     use super::{
-        Cause, Coverage, Looks, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, passed,
-        resolver_calls, says_phrase,
+        Cause, Coverage, Looks, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, Resolver, passed,
+        resolver_calls, resolver_slots, says_phrase,
     };
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
@@ -1683,7 +1700,7 @@ mod tests {
     }
 
     /// Past [`NAMES_MAX`] distinct names a new one is counted, not kept,
-    /// and a name already kept is still taken.
+    /// and a name already kept is still taken; each name counts once.
     ///
     /// # Panics
     ///
@@ -1695,13 +1712,66 @@ mod tests {
             passes.keep(format!("F{i}"), Looks::Function);
         }
         passes.keep("user32.dll".to_owned(), Looks::Library);
+        passes.keep("user32.dll".to_owned(), Looks::Library);
         passes.keep("F0".to_owned(), Looks::Function);
         assert_eq!(passes.apis.len(), NAMES_MAX);
         assert!(passes.dlls.is_empty());
         assert_eq!(
             passes.names().note().as_deref(),
-            Some("1601 of 1602 names read (1 name past the first 1600)")
+            Some("1600 of 1601 names read (1 name past the first 1600)")
         );
+    }
+
+    /// One call read under three library resolvers at one slot passes its
+    /// name once.
+    ///
+    /// # Panics
+    ///
+    /// When the name counts more than once, or is not loaded.
+    #[test]
+    fn a_call_read_under_three_resolvers_counts_its_name_once() {
+        let p = Program::raw_x64(&[0xc3]);
+        let resolvers: Vec<&Resolver> = ["LoadLibraryA", "LoadLibraryExA", "GetModuleHandleA"]
+            .iter()
+            .filter_map(|api| RESOLVERS.iter().find(|r| r.api == *api))
+            .collect();
+        assert_eq!(resolvers.len(), 3);
+        let mut passes = Passes::default();
+        passes.add(
+            &p,
+            &resolvers,
+            &args(&[(Some(0x1_7000), Some("user32.dll"))]),
+        );
+        assert_eq!(passes.dlls.len(), 1);
+        assert_eq!(passes.names(), Coverage::new(1));
+    }
+
+    /// Two import symbols naming one resolver at one slot hold it there
+    /// once, so each call through the slot is read under it once.
+    ///
+    /// # Panics
+    ///
+    /// When the slot holds the resolver twice, or holds another.
+    #[test]
+    fn a_resolver_named_twice_at_a_slot_is_held_once() {
+        let mut p = Program::raw_x64(&[0xc3]);
+        p.symbols = [
+            "KERNEL32.dll!GetProcAddress",
+            "api-ms-win-core-libraryloader-l1-1-0.dll!GetProcAddress",
+            "KERNEL32.dll!LoadLibraryA",
+        ]
+        .map(|name| Symbol {
+            name: name.to_owned(),
+            addr: 0x1020,
+            kind: SymbolKind::Import,
+        })
+        .to_vec();
+        let slots = resolver_slots(&p);
+        let apis: Vec<&str> = slots
+            .get(&0x1020)
+            .map(|at| at.iter().map(|r| r.api).collect())
+            .unwrap_or_default();
+        assert_eq!(apis, ["GetProcAddress", "LoadLibraryA"]);
     }
 
     /// A name the decompiler spells as a literal longer than
