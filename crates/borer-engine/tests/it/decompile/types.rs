@@ -437,6 +437,39 @@ fn two_locals_copied_from_each_other_stay_words() {
     assert!(!declares_a_pointer(&out, "local_18"), "{out}");
 }
 
+/// Polishes `f(char *a1)` stepping `local_10` by `step` and handing it
+/// to `puts`.
+///
+/// # Arguments
+///
+/// * `step` - The operand added to `local_10`.
+fn polished_byte_step(step: &str) -> String {
+    let raw = [
+        "// signature: void f(char *a1)",
+        "uint64_t local_10, local_18, local_20;",
+        "",
+        &format!("local_10 = local_10 + {step};"),
+        "puts(local_10);",
+    ]
+    .join("\n");
+    polish(&raw, 64, &Packs::default())
+}
+
+/// A local stepped by a byte it reads is a `char*`.
+#[test]
+fn a_local_stepped_by_a_byte_read_is_a_char_pointer() {
+    let out = polished_byte_step("*(uint8_t*)local_18");
+    assert!(out.contains("char* local_10;"), "{out}");
+}
+
+/// A local added to an expression that only starts with a byte read
+/// is no pointer step: it stays a word.
+#[test]
+fn a_sum_starting_with_a_byte_read_is_no_step() {
+    let out = polished_byte_step("*(uint8_t*)local_18 == local_20");
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+}
+
 /// A scenario's text keeps the wide parameter the plain decompile keeps:
 /// it is polished from the same decompilation, machine facts included.
 #[test]

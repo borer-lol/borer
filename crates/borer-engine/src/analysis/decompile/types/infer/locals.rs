@@ -891,7 +891,7 @@ fn check_chain_write(
     if let Some(rest) = rhs
         .strip_prefix(&format!("{name} + "))
         .or_else(|| rhs.strip_prefix(&format!("{name} - ")))
-        && (parse_const(rest.trim()).is_some() || is_ident(rest.trim()))
+        && is_step(rest.trim())
     {
         *byte_step = true;
         return true;
@@ -1391,13 +1391,20 @@ fn chain_write<'l>(line: &'l str, name: &str) -> Option<(&'l str, Vec<&'l str>)>
 }
 
 /// Tells whether a pointer may step by an operand: a constant, a
-/// variable or a byte read.
+/// variable, or a byte read of a variable or of one parenthesized
+/// address.
 ///
 /// # Arguments
 ///
 /// * `operand` - The operand, trimmed.
 fn is_step(operand: &str) -> bool {
-    parse_const(operand).is_some() || is_ident(operand) || operand.starts_with("*(uint8_t*)")
+    match operand.strip_prefix("*(uint8_t*)") {
+        Some(read) => {
+            is_ident(read)
+                || (read.starts_with('(') && matching_paren(read, 0) == Some(read.len() - 1))
+        }
+        None => parse_const(operand).is_some() || is_ident(operand),
+    }
 }
 
 /// Tells whether a `uint8_t` stack local is used only as a `bool`.
