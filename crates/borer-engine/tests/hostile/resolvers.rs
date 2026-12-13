@@ -1,27 +1,63 @@
 //! The dynamic-imports read stays small on an import table that names one
 //! resolver slot thousands of times.
 
+use std::num::NonZeroUsize;
+
 use borer_engine::analysis::render::dynamic_imports_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+use borer_engine::progress::Workers;
 
 use super::{measured, serial};
 
 /// The dynamic imports of 2,000 resolver symbols at one slot peak under
-/// 1 `MiB`.
+/// 1 `MiB` when its 6 callers are read on the calling thread, below the
+/// count the read spreads over the cores.
 ///
-/// Two thousand `GetProcAddress` symbols at one slot, as import descriptors
-/// sharing their tables give, 1,024 `jmp [slot]` thunks, and 6 callers
-/// passing one name, half through the slot and half through a thunk. The
-/// heap counter is process-wide, so it counts any worker thread the read
-/// starts, and the serial lock keeps other tests' heap out of it. The read
-/// keeps one entry for the slot and its thunks, not a copy per symbol, and
-/// matches each call to its slot once, so its peak heap stays under 1
-/// `MiB`.
+/// The read keeps one entry for the slot and its thunks, not a copy per
+/// symbol, and matches each call to its slot once. The heap counter is
+/// process-wide, and the serial lock keeps other tests' heap out of it.
 #[test]
 fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     let _serial = serial();
+    let (text, peak) = read_shared_slot(6);
+    assert_eq!(
+        text,
+        "# 1 function resolved at runtime, 0 libraries loaded, from 6 callers\n\
+         # resolved functions:\n  WriteProcessMemory\n"
+    );
+    assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
+}
+
+/// The same read of 16 callers, spread over two worker threads, peaks
+/// under 1 `MiB` too: the process-wide heap counter counts the workers'
+/// heap with the calling thread's.
+#[test]
+fn the_parallel_resolver_read_stays_small() {
+    let _serial = serial();
+    let two = Workers(NonZeroUsize::MIN.saturating_add(1));
+    let (text, peak) = two.within(|| read_shared_slot(16));
+    assert_eq!(
+        text,
+        "# 1 function resolved at runtime, 0 libraries loaded, from 16 callers\n\
+         # resolved functions:\n  WriteProcessMemory\n"
+    );
+    assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
+}
+
+/// Returns the dynamic imports of an image naming one resolver slot 2,000
+/// times, with the heap the read peaked at.
+///
+/// The image holds 2,000 `GetProcAddress` symbols at one slot, as import
+/// descriptors sharing their tables give, 1,024 `jmp [slot]` thunks, and
+/// `count` callers passing one name, half through the slot and half
+/// through a thunk.
+///
+/// # Arguments
+///
+/// * `count` - How many callers, at most 256.
+fn read_shared_slot(count: usize) -> (String, usize) {
     let slot: usize = 0x4800;
     let mut bytes = vec![0xccu8; 0x5000];
     let thunks: Vec<usize> = (0..1024).map(|i| 0x1000 + i * 8).collect();
@@ -31,7 +67,7 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     }
     let name: usize = 0x4100;
     bytes[name..name + 19].copy_from_slice(b"WriteProcessMemory\0");
-    let callers: Vec<usize> = (0..6).map(|i| 0x3000 + i * 0x10).collect();
+    let callers: Vec<usize> = (0..count).map(|i| 0x3000 + i * 0x10).collect();
     for (i, &at) in callers.iter().enumerate() {
         let mut code = vec![0x31, 0xc9, 0x48, 0x8d, 0x15]; // ASM: xor ecx, ecx; lea rdx, [rip+disp]
         code.extend(lo32(from_usize(name - (at + 9))).to_le_bytes());
@@ -75,11 +111,5 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
         .collect();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
-    let (text, peak) = measured(|| dynamic_imports_tsv(&p, &a, &o));
-    assert_eq!(
-        text,
-        "# 1 function resolved at runtime, 0 libraries loaded, from 6 callers\n\
-         # resolved functions:\n  WriteProcessMemory\n"
-    );
-    assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
+    measured(|| dynamic_imports_tsv(&p, &a, &o))
 }
