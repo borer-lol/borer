@@ -444,8 +444,11 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         .copied()
         .partition(|&c| Size::of(a, c).too_large());
     coverage.cut(TOO_LARGE, too_large.len());
-    let past_cap = fits.split_off(cap.left.min(fits.len()));
-    coverage.cut(Cause::PastFirst(cap.stated), past_cap.len());
+    coverage.cut(
+        Cause::PastFirst(cap.stated),
+        fits.len().saturating_sub(cap.left),
+    );
+    fits.truncate(cap.left);
     let read_list = fits;
     let decompiled = crate::analysis::striped_with(
         &read_list,
