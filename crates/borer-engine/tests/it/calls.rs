@@ -11,7 +11,7 @@
 )]
 
 use borer_engine::analysis::render::{calls_tsv, function_summary};
-use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::analysis::{Analysis, Overlay, RefKind, RefSite};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
@@ -754,4 +754,26 @@ fn a_caller_too_large_to_decompile_lists_its_call_site() {
         "{out}"
     );
     assert!(!out.contains("does not decompile"), "{out}");
+}
+
+/// A caller the decompiler gives no text for is counted unread, and its
+/// call site is listed on a row saying so.
+///
+/// The cross-references name a call at `0x1800` from a function starting
+/// there, which the analysis does not hold, so it does not decompile.
+#[test]
+fn a_caller_that_does_not_decompile_lists_its_call_site() {
+    let p = four_calls();
+    let mut a = Analysis::compute(&p);
+    a.xrefs.entry(0x2100).or_default().push(RefSite {
+        va: 0x1800,
+        kind: RefKind::Call,
+        from_entry: Some(0x1800),
+    });
+    let out = calls_tsv(&p, &a, &Overlay::default(), "VirtualProtect").expect("calls");
+    assert!(out.contains("1 caller not decompiled"), "{out}");
+    assert!(
+        out.contains("(not in the decompiled text: the caller does not decompile)"),
+        "{out}"
+    );
 }
