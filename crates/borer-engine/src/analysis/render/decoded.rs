@@ -152,6 +152,7 @@ fn already_stored(p: &Program, text: &str) -> bool {
 /// * `p` - The loaded image.
 /// * `decoder` - The candidate's entry.
 /// * `sites` - Its call sites, with the arguments each passes.
+/// * `budget` - Most sites run: what is left of [`SITE_RUNS_MAX`].
 /// * `rows` - Where the recovered strings go.
 ///
 /// # Returns
