@@ -113,9 +113,10 @@ impl Pointers {
 /// locals that read it; a local it leaves untyped frees those waiting
 /// for it alone. A round reads only the locals that were woken or freed
 /// since the last, so each round costs what it changes, and locals that
-/// wait for each other stay words. So a local copied from two locals of
-/// different types stays a word, however its copies pass through other
-/// waiting locals.
+/// wait for each other stay words. So the types never depend on the
+/// order the locals are declared in, and a local copied from two locals
+/// of different types stays a word, however its copies pass through
+/// other waiting locals.
 ///
 /// A local is read again only once a name one of its readings looked up
 /// ([`local_copy_pointer`]'s `reads`) is typed, and one that waits only
@@ -350,9 +351,9 @@ enum Round<'r, 'a> {
 /// it reads.
 #[derive(Debug, Clone, Copy)]
 enum Link {
-    /// The local is copied from it.
+    /// The local is copied from it, or written in the same chain.
     Source,
-    /// It is copied from the local, or written in the same chain.
+    /// It is copied from the local.
     Target,
 }
 
@@ -1207,8 +1208,9 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
 /// * `waiting` - The locals that may yet be typed: a copy from one still
-///   untyped waits for it. A local copied into, or written beside, is
-///   read as it is: it takes its type from its own sources, not this one.
+///   untyped, or a chain write beside one, waits for it. A local copied
+///   into is read as it is: it takes its type from its own sources, not
+///   this one.
 /// * `reads` - Takes each name looked up in `ptrs`, with how it relates
 ///   to `name`: the answer changes only when one of them is resolved.
 ///
@@ -1257,8 +1259,15 @@ fn local_copy_pointer<'a>(
             let rhs = parts[parts.len() - 1].trim();
             let constant = parse_const(rhs).is_some() || matches!(rhs, "NULL" | "nullptr");
             let mut target = None;
-            for &lhs in parts[..parts.len() - 1].iter().filter(|_| !constant) {
-                target = typed(lhs, Link::Target)?;
+            for &lhs in parts[..parts.len() - 1]
+                .iter()
+                .filter(|&&lhs| !constant && lhs != name)
+            {
+                let Ok(ty) = typed(lhs, Link::Source) else {
+                    waits = true;
+                    continue 'lines;
+                };
+                target = ty;
                 if target.is_some() {
                     break;
                 }

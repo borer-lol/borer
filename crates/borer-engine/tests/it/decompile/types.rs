@@ -386,6 +386,32 @@ fn a_copy_from_a_local_waiting_beside_it_waits_for_it() {
     assert!(!declares_a_pointer(&out, "local_18"), "{out}");
 }
 
+/// Two locals a chain write fills together, one later a `char*` and the
+/// other a `FILE*`, both stay words, whichever is declared first.
+#[test]
+fn locals_a_chain_write_fills_together_stay_words_in_any_order() {
+    let [first, second] = ["local_10, local_18", "local_18, local_10"].map(|order| {
+        let raw = [
+            "// signature: void f(uint64_t a1)",
+            &format!("uint64_t {order}, local_20, local_28;"),
+            "",
+            "local_20 = g();",
+            "local_28 = g();",
+            "puts(local_20);",
+            "fclose(local_28);",
+            "local_10 = local_18 = k();",
+            "local_10 = local_20;",
+            "local_18 = local_28;",
+        ]
+        .join("\n");
+        polish(&raw, 64, &Packs::default())
+    });
+    for out in [&first, &second] {
+        assert!(!declares_a_pointer(out, "local_10"), "{out}");
+        assert!(!declares_a_pointer(out, "local_18"), "{out}");
+    }
+}
+
 /// Two locals copied from each other in a loop, one also from a `char*`
 /// and the other from a `FILE*`, both stay words.
 #[test]
