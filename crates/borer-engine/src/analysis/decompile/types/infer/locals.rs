@@ -717,20 +717,9 @@ fn local_api_pointer(definers: &Definers<'_>, at: &[usize], name: &str) -> Optio
         }
     }
     for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
-        let stmt = line.trim().strip_suffix(';').unwrap_or("");
-        let parts: Vec<&str> = stmt.split(" = ").collect();
-        let is_chain_write = parts.len() >= 2
-            && parts[..parts.len() - 1].iter().all(|p| is_ident(p))
-            && parts[..parts.len() - 1].contains(&name);
-        if is_chain_write
-            && !check_chain_write(
-                definers,
-                name,
-                parts[parts.len() - 1].trim(),
-                before,
-                &mut found,
-                &mut byte_step,
-            )
+        let chain = chain_write(line, name);
+        if let Some((value, _)) = chain
+            && !check_chain_write(definers, name, value, before, &mut found, &mut byte_step)
         {
             return None;
         }
@@ -752,7 +741,7 @@ fn local_api_pointer(definers: &Definers<'_>, at: &[usize], name: &str) -> Optio
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
-            if is_chain_write && (tail.starts_with(" = ") || head.ends_with(" = ")) {
+            if chain.is_some() && (tail.starts_with(" = ") || head.ends_with(" = ")) {
                 continue;
             }
             if (head.trim_end().ends_with("for (") || head.ends_with("; "))
@@ -828,7 +817,7 @@ fn check_pointer_read(
     if head.trim().is_empty()
         && let Some(rest) = tail.strip_prefix(" += ")
         && let Some(rhs) = rest.trim().strip_suffix(';')
-        && (parse_const(rhs).is_some() || is_ident(rhs) || rhs.starts_with("*(uint8_t*)"))
+        && is_step(rhs)
     {
         *byte_step = true;
         return true;
@@ -1256,18 +1245,12 @@ fn local_copy_pointer<'a>(
     let mut byte_step = false;
     let mut waits = false;
     'lines: for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
-        let stmt = line.trim().strip_suffix(';').unwrap_or("");
-        let parts: Vec<&str> = stmt.split(" = ").collect();
-        let is_chain_write = parts.len() >= 2
-            && parts[..parts.len() - 1].iter().all(|p| is_ident(p))
-            && parts[..parts.len() - 1].contains(&name);
-        if is_chain_write {
-            let rhs = parts[parts.len() - 1].trim();
+        let chain = chain_write(line, name);
+        if let Some((rhs, targets)) = &chain {
+            let rhs = *rhs;
             let constant = parse_const(rhs).is_some() || matches!(rhs, "NULL" | "nullptr");
             let mut target = None;
-            for &lhs in parts[..parts.len() - 1]
-                .iter()
-                .filter(|&&lhs| !constant && lhs != name)
+            for &lhs in targets.iter().filter(|&&lhs| !constant && lhs != name)
             {
                 let Ok(ty) = typed(lhs, Link::Source) else {
                     waits = true;
@@ -1301,11 +1284,13 @@ fn local_copy_pointer<'a>(
                     return Ok(None);
                 }
             }
-        } else if let Some((lhs, rhs)) = stmt.split_once(" = ").or_else(|| {
-            header_parts(line.trim())
-                .next()
-                .and_then(|init| init.split_once(" = "))
-        }) && rhs.split(" + ").next().unwrap_or("") == name
+        } else if let Some((lhs, rhs)) = (statement(line).and_then(|s| s.split_once(" = ")))
+            .or_else(|| {
+                header_parts(line.trim())
+                    .next()
+                    .and_then(|init| init.split_once(" = "))
+            })
+            && rhs.split(" + ").next().unwrap_or("") == name
             && let Some(ty) = typed(lhs, Link::Target)?
             && !agrees(&mut found, ty)
         {
@@ -1314,7 +1299,7 @@ fn local_copy_pointer<'a>(
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
-            if is_chain_write && (tail.starts_with(" = ") || head.ends_with(" = ")) {
+            if chain.is_some() && (tail.starts_with(" = ") || head.ends_with(" = ")) {
                 continue;
             }
             if !check_pointer_read(
@@ -1370,9 +1355,49 @@ fn stepped_base(rhs: &str) -> Option<(&str, bool)> {
     let Some((base, step)) = rhs.split_once(" + ") else {
         return Some((rhs, false));
     };
-    let step = step.trim();
-    (parse_const(step).is_some() || is_ident(step) || step.starts_with("*(uint8_t*)"))
-        .then_some((base.trim(), true))
+    is_step(step.trim()).then_some((base.trim(), true))
+}
+
+/// Returns a line's statement, without its `;`.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+///
+/// # Returns
+///
+/// The statement, or `None` when the line ends in no `;`.
+fn statement(line: &str) -> Option<&str> {
+    line.trim().strip_suffix(';')
+}
+
+/// Splits a chain write (`a = b = v;`) of identifiers that writes `name`
+/// at its ` = ` signs.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `name` - The variable.
+///
+/// # Returns
+///
+/// The value written, trimmed, and the identifiers written in order, or
+/// `None` when the line is no such write.
+fn chain_write<'l>(line: &'l str, name: &str) -> Option<(&'l str, Vec<&'l str>)> {
+    let parts: Vec<&str> = statement(line)?.split(" = ").collect();
+    let (value, targets) = parts.split_last()?;
+    (!targets.is_empty() && targets.iter().all(|p| is_ident(p)) && targets.contains(&name))
+        .then(|| (value.trim(), targets.to_vec()))
+}
+
+/// Tells whether a pointer may step by an operand: a constant, a
+/// variable or a byte read.
+///
+/// # Arguments
+///
+/// * `operand` - The operand, trimmed.
+fn is_step(operand: &str) -> bool {
+    parse_const(operand).is_some() || is_ident(operand) || operand.starts_with("*(uint8_t*)")
 }
 
 /// Tells whether a `uint8_t` stack local is used only as a `bool`.
@@ -1394,16 +1419,11 @@ fn is_bool_local(lines: &[String], at: &[usize], name: &str) -> bool {
         if positions.is_empty() {
             continue;
         }
-        let stmt = line.trim().strip_suffix(';').unwrap_or("");
-        let parts: Vec<&str> = stmt.split(" = ").collect();
-        let is_chain_write = parts.len() >= 2
-            && parts[..parts.len() - 1].iter().all(|p| is_ident(p))
-            && parts[..parts.len() - 1].contains(&name);
-        if is_chain_write {
-            let rhs = parts[parts.len() - 1].trim();
-            if matches!(rhs, "0" | "false") {
+        let chain = chain_write(line, name);
+        if let Some((rhs, _)) = &chain {
+            if matches!(*rhs, "0" | "false") {
                 zero = true;
-            } else if matches!(rhs, "1" | "true") {
+            } else if matches!(*rhs, "1" | "true") {
                 one = true;
             } else if is_bool_expr(rhs) {
                 rel_write = true;
@@ -1414,7 +1434,7 @@ fn is_bool_local(lines: &[String], at: &[usize], name: &str) -> bool {
         for at in positions {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
-            if is_chain_write && tail.starts_with(" = ") {
+            if chain.is_some() && tail.starts_with(" = ") {
                 continue;
             }
             if head.ends_with(['&', '*'])
