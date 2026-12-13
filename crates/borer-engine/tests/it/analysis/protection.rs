@@ -704,7 +704,7 @@ fn the_triage_reads_the_resolver_callers_once() {
     let o = Overlay::default();
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(
-        triage.contains("\n# blind spot: 0 of 1 resolver caller read (1 caller over 32768 instructions or 4096 blocks): the imports"),
+        triage.contains("\n# blind spot: resolvers: 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks), so the imports"),
         "{triage}"
     );
     assert_eq!(a.derived.held("plain_text"), 0);

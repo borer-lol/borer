@@ -1168,10 +1168,8 @@ impl Resolved {
         }
         if !self.coverage.complete() {
             spots.push(format!(
-                "{}: the imports resolved in the callers not read stay unseen",
-                self.coverage
-                    .summary()
-                    .replacen(" caller", " resolver caller", 1)
+                "resolvers: {}, so the imports resolved in the callers not read stay unseen",
+                self.coverage.summary()
             ));
         }
         spots
@@ -1732,7 +1730,7 @@ mod tests {
         assert_eq!(
             found.blind_spots(),
             [
-                "1 of 2 resolver callers read (1 caller not decompiled): the imports resolved in the callers not read stay unseen"
+                "resolvers: 1 of 2 callers read (1 caller not decompiled), so the imports resolved in the callers not read stay unseen"
             ]
         );
     }
