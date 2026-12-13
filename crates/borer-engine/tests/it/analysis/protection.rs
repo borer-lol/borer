@@ -561,8 +561,12 @@ fn a_library_load_reads_its_first_argument() {
 }
 
 /// Returns the dynamic imports of one `ntdll.dll!LdrLoadDll` caller at
-/// `0x1040` passing the `UNICODE_STRING` `{20, 22, L"user32.dll"}` at
-/// `0x2000` as its third argument, its buffer at `0x2020`.
+/// `0x1040` passing the `UNICODE_STRING` at `0x2000` as its third argument,
+/// `L"user32.dll"` at `0x2020`.
+///
+/// The structure's buffer pointer is `buffer_at` bytes wide and followed by
+/// four `0xcc` bytes, so a pointer read wider than the machine's is no
+/// address.
 ///
 /// # Arguments
 ///
@@ -570,10 +574,20 @@ fn a_library_load_reads_its_first_argument() {
 /// * `code` - The caller's body.
 /// * `buffer_at` - Where the structure keeps its buffer pointer: the
 ///   pointer size.
-fn library_by_counted_name(arch: Arch, code: Vec<u8>, buffer_at: usize) -> String {
-    let mut counted = vec![0u8; buffer_at + 8];
-    counted[..4].copy_from_slice(&[20, 0, 22, 0]);
-    counted[buffer_at..buffer_at + 8].copy_from_slice(&0x2020u64.to_le_bytes());
+/// * `length` - The byte length the structure states.
+/// * `buffer` - The buffer pointer it holds.
+fn library_by_counted_name(
+    arch: Arch,
+    code: Vec<u8>,
+    buffer_at: usize,
+    length: u16,
+    buffer: u64,
+) -> String {
+    let mut counted = vec![0u8; buffer_at];
+    counted[..2].copy_from_slice(&length.to_le_bytes());
+    counted[2..4].copy_from_slice(&22u16.to_le_bytes());
+    counted.extend(&buffer.to_le_bytes()[..buffer_at]);
+    counted.extend([0xcc; 4]);
     let name: Vec<u8> = "user32.dll\0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
@@ -597,19 +611,38 @@ fn library_by_counted_name(arch: Arch, code: Vec<u8>, buffer_at: usize) -> Strin
 const USER32_LOADED: &str = "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
                              # loaded libraries:\n  user32.dll\n";
 
-/// `LdrLoadDll` reads the library's name from the `UNICODE_STRING` it is
-/// passed third, its buffer pointer eight bytes in on x64.
-#[test]
-fn a_counted_library_name_is_read_on_x64() {
+/// Returns an x64 caller at `0x1040` of `LdrLoadDll(0, 0, &0x2000, 0)`
+/// through the slot at `0x2800`.
+fn load_dll_x64() -> Vec<u8> {
     let mut code = vec![0x31u8, 0xc9, 0x31, 0xd2, 0x4c, 0x8d, 0x05]; // ASM: xor ecx, ecx; xor edx, edx; lea r8, [rip+disp]
     code.extend(lo32(from_usize(0x2000 - (0x1040 + 11))).to_le_bytes());
     code.extend([0x45, 0x31, 0xc9, 0xff, 0x15]); // ASM: xor r9d, r9d; call [rip+disp]
     code.extend(lo32(from_usize(0x2800 - (0x1040 + 20))).to_le_bytes());
     code.push(0xc3); // ASM: ret
+    code
+}
+
+/// `LdrLoadDll` reads the library's name from the `UNICODE_STRING` it is
+/// passed third, its buffer pointer eight bytes in on x64.
+#[test]
+fn a_counted_library_name_is_read_on_x64() {
     assert_eq!(
-        library_by_counted_name(Arch::X86_64, code, 8),
+        library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, 20, 0x2020),
         USER32_LOADED
     );
+}
+
+/// A `UNICODE_STRING` whose length is odd, zero or past 256 characters, or
+/// whose buffer lies in no section, names no library.
+#[test]
+fn a_counted_name_out_of_shape_names_no_library() {
+    for (length, buffer) in [(21, 0x2020), (0, 0x2020), (0x202, 0x2020), (20, 0x9000)] {
+        assert_eq!(
+            library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, length, buffer),
+            "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n",
+            "length {length}, buffer {buffer:#x}"
+        );
+    }
 }
 
 /// `LdrGetProcedureAddress` passed a null name and the ordinal 5 looks the
@@ -668,7 +701,10 @@ fn a_counted_library_name_is_read_on_x86() {
         0xff, 0x15, 0x00, 0x28, 0x00, 0x00, // ASM: call [0x2800]
         0xc3, // ASM: ret
     ];
-    assert_eq!(library_by_counted_name(Arch::X86, code, 4), USER32_LOADED);
+    assert_eq!(
+        library_by_counted_name(Arch::X86, code, 4, 20, 0x2020),
+        USER32_LOADED
+    );
 }
 
 /// A call at a slot `GetProcAddress` shares with `LoadLibraryA` that reads
