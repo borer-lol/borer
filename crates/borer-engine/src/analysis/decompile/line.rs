@@ -42,7 +42,7 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
 /// A whole-word search for an identifier ([`word_positions`]) finds it
 /// only on these lines, so a scan over them reads what one over every
 /// line reads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct WordLines<'a>(BTreeMap<&'a str, Vec<usize>>);
 
 impl<'a> WordLines<'a> {
