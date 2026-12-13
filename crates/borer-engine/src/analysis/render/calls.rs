@@ -858,3 +858,26 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{BUDGET_BLOCKS, CALLER_INSTRUCTIONS_MAX, CALLERS_MAX};
+
+    /// The catalog's description of `borer://calls` states the bounds the
+    /// read uses.
+    ///
+    /// # Panics
+    ///
+    /// When a bound is missing from the description.
+    #[test]
+    fn the_catalog_states_the_calls_bounds() {
+        assert!(crate::answer::catalog::states_bounds(
+            "borer://calls/{callee}",
+            &[
+                (CALLERS_MAX, "callers"),
+                (CALLER_INSTRUCTIONS_MAX, "instructions"),
+                (BUDGET_BLOCKS, "blocks"),
+            ]
+        ));
+    }
+}

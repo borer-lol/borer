@@ -44,7 +44,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://decoded",
-        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; examines at most 24 candidates, decompiling 200 callers and running 32 call sites of each and 160 in all, and its first line names each cap that ended the read with what it left; borer://decoded/<filter> narrows by text",
+        "Strings a decoder function produces, recovered by running it at each of its call sites with that site's arguments (ciphertext pointer, length): a row per recovered string with its decoder and call site; a function that only copies yields nothing; examines at most 24 candidates, decompiling 200 callers of each, none over 32768 instructions or 4096 blocks, and running 32 call sites of each and 160 in all, and its first line counts what each bound left unread; borer://decoded/<filter> narrows by text",
     ),
     (
         "borer://stackstrings",
@@ -281,7 +281,7 @@ pub const RESOURCE_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
     (
         "borer://calls/{callee}",
-        "Every call site of a function or import (direct, through its slot or a thunk) with the arguments the decompiler resolves at each: a constant in hex, a string quoted, a global by name, else the expression, ? where the lifter saw none (an import is padded to its declared parameters). <callee>[,aN=<value>]...: aN=0x40 keeps the calls whose argument aN is that number, aN=text the ones whose argument or string contains it, aN=? the unseen ones; aN!=, aN> and aN< too; offset=<n> for the next page (200 rows a page, 500 callers decompiled at most)",
+        "Every call site of a function or import (direct, through its slot or a thunk) with the arguments the decompiler resolves at each: a constant in hex, a string quoted, a global by name, else the expression, ? where the lifter saw none (an import is padded to its declared parameters). <callee>[,aN=<value>]...: aN=0x40 keeps the calls whose argument aN is that number, aN=text the ones whose argument or string contains it, aN=? the unseen ones; aN!=, aN> and aN< too; offset=<n> for the next page (200 rows a page, 500 callers decompiled at most, none over 32768 instructions or 4096 blocks)",
         "borer://calls/{entry}",
     ),
     (
@@ -608,39 +608,60 @@ pub fn resource_name(uri: &str) -> &str {
 }
 
 /// Tells whether a resource's description states each of `bounds` as a
-/// whole number, so a bound changed in code cannot leave the catalog
-/// behind.
+/// whole number followed by its unit, so a bound changed in code, or two
+/// swapped, cannot leave the catalog behind.
 ///
 /// # Arguments
 ///
-/// * `uri` - The resource, as [`RESOURCES`] lists it.
-/// * `bounds` - The numbers its description must state.
+/// * `uri` - The resource or template, as [`RESOURCES`] or
+///   [`RESOURCE_TEMPLATES`] lists it.
+/// * `bounds` - Each number its description must state, and the words
+///   that follow it there.
 #[cfg(test)]
-pub(crate) fn states_bounds(uri: &str, bounds: &[usize]) -> bool {
-    RESOURCES
+pub(crate) fn states_bounds(uri: &str, bounds: &[(usize, &str)]) -> bool {
+    let text = RESOURCES
         .iter()
         .find(|(listed, _)| *listed == uri)
-        .is_some_and(|(_, text)| {
-            let numbers: Vec<&str> = text.split(|c: char| !c.is_ascii_digit()).collect();
-            bounds
+        .map(|(_, text)| *text)
+        .or_else(|| {
+            RESOURCE_TEMPLATES
                 .iter()
-                .all(|b| numbers.contains(&b.to_string().as_str()))
+                .find(|(listed, _, _)| *listed == uri)
+                .map(|(_, text, _)| *text)
+        });
+    text.is_some_and(|text| {
+        bounds.iter().all(|(bound, unit)| {
+            text.match_indices(&format!("{bound} {unit}"))
+                .any(|(at, _)| !text[..at].ends_with(|c: char| c.is_ascii_digit()))
         })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::states_bounds;
 
-    /// A bound counts as stated only as a whole number, not as the digits
-    /// of a larger one.
+    /// A bound counts as stated only as a whole number before its unit,
+    /// not as the digits of a larger one or before another unit.
     ///
     /// # Panics
     ///
-    /// When a part of a number counts, or a whole one does not.
+    /// When a part of a number or a swapped unit counts, or a whole one
+    /// does not.
     #[test]
-    fn a_bound_is_stated_only_as_a_whole_number() {
-        assert!(!states_bounds("borer://dynimports", &[26]));
-        assert!(states_bounds("borer://dynimports", &[256]));
+    fn a_bound_is_stated_only_as_a_whole_number_before_its_unit() {
+        assert!(!states_bounds(
+            "borer://dynimports",
+            &[(56, "calling functions")]
+        ));
+        assert!(!states_bounds(
+            "borer://dynimports",
+            &[(4096, "instructions")]
+        ));
+        assert!(!states_bounds("borer://dynimports", &[(32768, "blocks")]));
+        assert!(states_bounds(
+            "borer://dynimports",
+            &[(256, "calling functions")]
+        ));
     }
 }

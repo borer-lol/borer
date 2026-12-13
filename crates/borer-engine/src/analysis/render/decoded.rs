@@ -459,6 +459,8 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::{CALLERS_MAX, CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
+    use crate::analysis::decompile::export::BUDGET_BLOCKS;
+    use crate::analysis::render::calls::CALLER_INSTRUCTIONS_MAX;
 
     /// The catalog's description of `borer://decoded` states the caps the
     /// read uses.
@@ -470,7 +472,14 @@ mod tests {
     fn the_catalog_states_the_decoded_caps() {
         assert!(crate::answer::catalog::states_bounds(
             "borer://decoded",
-            &[CANDIDATES_MAX, CALLERS_MAX, SITES_MAX, SITE_RUNS_MAX]
+            &[
+                (CANDIDATES_MAX, "candidates"),
+                (CALLERS_MAX, "callers"),
+                (CALLER_INSTRUCTIONS_MAX, "instructions"),
+                (BUDGET_BLOCKS, "blocks"),
+                (SITES_MAX, "call sites"),
+                (SITE_RUNS_MAX, "in all"),
+            ]
         ));
     }
 }
