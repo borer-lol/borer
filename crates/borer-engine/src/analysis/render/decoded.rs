@@ -401,15 +401,11 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         all.run,
         plural(all.run),
     );
-    for summary in [
-        (!all.candidates.complete()).then(|| all.candidates.summary()),
-        (!all.callers.complete()).then(|| all.callers.summary()),
-        (!all.sites.complete()).then(|| all.sites.summary()),
-    ]
-    .into_iter()
-    .flatten()
+    for note in [all.candidates.note(), all.callers.note(), all.sites.note()]
+        .into_iter()
+        .flatten()
     {
-        let _ = write!(out, "; {summary}");
+        let _ = write!(out, "; {note}");
     }
     out.push('\n');
     let start = filter.offset.min(total);

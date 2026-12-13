@@ -804,8 +804,8 @@ pub fn iocs_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
             "# the collection stopped at {IOCS_MAX} indicators; a filter narrows what is read"
         );
     }
-    if !all.callers.complete() {
-        let _ = writeln!(out, "# naming API callers: {}", all.callers.summary());
+    if let Some(note) = all.callers.note() {
+        let _ = writeln!(out, "# naming API callers: {note}");
     }
     let start = filter.offset.min(total);
     let size = filter.limit.map_or(IOCS_PAGE, |n| n.min(IOCS_PAGE));

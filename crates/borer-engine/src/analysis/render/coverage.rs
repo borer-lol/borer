@@ -185,12 +185,6 @@ impl<N> Coverage<N> {
         self.total.saturating_sub(left)
     }
 
-    /// Tells whether every one offered was read.
-    #[must_use]
-    pub(super) fn complete(&self) -> bool {
-        self.cuts.is_empty()
-    }
-
     /// Tells whether a count cap left some, so what was read is the first
     /// ones in the read's order.
     #[must_use]
@@ -209,31 +203,30 @@ impl<N> Coverage<N> {
 }
 
 impl<N: Noun> Coverage<N> {
-    /// Returns the read's coverage as one phrase,
+    /// Returns what the read left unread as one phrase,
     /// `256 of 257 callers read (1 caller past the first 256)`.
     ///
     /// # Returns
     ///
-    /// The phrase, the causes in parentheses when any left something.
+    /// The phrase, or `None` when every one offered was read.
     #[must_use]
-    pub(super) fn summary(&self) -> String {
+    pub(super) fn note(&self) -> Option<String> {
+        if self.cuts.is_empty() {
+            return None;
+        }
         let causes: Vec<String> = self
             .cuts
             .iter()
             .map(|(cause, n)| format!("{n} {}{} {cause}", N::ONE, plural(*n)))
             .collect();
-        format!(
-            "{} of {} {}{} read{}",
+        Some(format!(
+            "{} of {} {}{} read ({})",
             self.read(),
             self.total,
             N::ONE,
             plural(self.total),
-            if causes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", causes.join(", "))
-            }
-        )
+            causes.join(", ")
+        ))
     }
 }
 
@@ -243,7 +236,7 @@ mod tests {
 
     /// The causes are written in the order first cut, a repeated cause
     /// summed, a zero one left out, a merged read added, and the read
-    /// derived from the rest.
+    /// derived from the rest; a read that left none has no note.
     ///
     /// # Panics
     ///
@@ -265,10 +258,10 @@ mod tests {
         coverage.merge(&other);
         assert_eq!(coverage.read(), 8);
         assert_eq!(
-            coverage.summary(),
-            "8 of 12 callers read (3 callers past the first 256, 1 caller not decompiled)"
+            coverage.note().as_deref(),
+            Some("8 of 12 callers read (3 callers past the first 256, 1 caller not decompiled)")
         );
         assert!(coverage.capped());
-        assert_eq!(Coverage::<Caller>::new(1).summary(), "1 of 1 caller read");
+        assert_eq!(Coverage::<Caller>::new(1).note(), None);
     }
 }

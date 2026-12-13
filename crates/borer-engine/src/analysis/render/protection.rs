@@ -1195,12 +1195,11 @@ impl Resolved {
             },
             plural(total)
         );
-        if !self.coverage.complete() {
-            let _ = write!(headline, "; {}", self.coverage.summary());
-        }
-        let names = self.passes.names();
-        if !names.complete() {
-            let _ = write!(headline, "; {}", names.summary());
+        for note in [self.coverage.note(), self.passes.names().note()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = write!(headline, "; {note}");
         }
         Summary::new(
             headline,
@@ -1227,10 +1226,9 @@ impl Resolved {
                 if unread == 1 { "passes" } else { "pass" }
             ));
         }
-        if !self.coverage.complete() {
+        if let Some(note) = self.coverage.note() {
             spots.push(format!(
-                "resolvers: {}, so the imports resolved in the callers not read stay unseen",
-                self.coverage.summary()
+                "resolvers: {note}, so the imports resolved in the callers not read stay unseen"
             ));
         }
         spots
@@ -1681,8 +1679,8 @@ mod tests {
         assert_eq!(passes.apis.len(), NAMES_MAX);
         assert!(passes.dlls.is_empty());
         assert_eq!(
-            passes.names().summary(),
-            "1601 of 1602 names read (1 name past the first 1600)"
+            passes.names().note().as_deref(),
+            Some("1601 of 1602 names read (1 name past the first 1600)")
         );
     }
 
@@ -1745,10 +1743,13 @@ mod tests {
         a.index_functions();
         let (read, coverage) = super::within_bounds(&a, &long);
         assert_eq!(read, long[..8]);
-        assert_eq!(coverage.summary(), format!("8 of 9 callers read {past}"));
+        assert_eq!(coverage.note(), Some(format!("8 of 9 callers read {past}")));
         let (read, coverage) = super::within_bounds(&a, &short);
         assert_eq!(read, short[..32]);
-        assert_eq!(coverage.summary(), format!("32 of 33 callers read {past}"));
+        assert_eq!(
+            coverage.note(),
+            Some(format!("32 of 33 callers read {past}"))
+        );
     }
 
     /// The catalog's description of `borer://dynimports` states the bounds
