@@ -560,7 +560,7 @@ fn argument_text(p: &Program, api: &str, arg: &CallArg) -> Option<String> {
 /// # Arguments
 ///
 /// * `text` - The text between the quotes.
-fn unescaped(text: &str) -> String {
+pub(super) fn unescaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

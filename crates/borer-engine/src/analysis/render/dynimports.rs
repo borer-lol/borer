@@ -3,6 +3,7 @@
 
 use super::calls::TOO_LARGE;
 use super::coverage::{Caller, Cause, Coverage, Name};
+use super::iocs::unescaped;
 use super::*;
 use crate::analysis::decompile::{CallArg, CallSite};
 
@@ -706,7 +707,8 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
 ///
 /// The name is the resolver's name argument: its string literal (none for
 /// a counted string, whose literal is the structure's bytes), no name when
-/// longer than [`NAME_MAX`] characters or holding a byte that is not
+/// longer than [`NAME_MAX`] characters or holding, once its C escapes are
+/// undone ([`unescaped`]), a byte that is not
 /// [`printable`](crate::strings::printable) ASCII, so no name carries a
 /// line break into an answer, else the
 /// name at its constant value in the resolver's spelling ([`spelled`]: one
@@ -740,9 +742,10 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
         Spelling::AnsiString | Spelling::UnicodeString => None,
     };
     let text = match literal {
-        Some(name) => (name.chars().count() <= NAME_MAX
-            && name.bytes().all(crate::strings::printable))
-        .then_some(name),
+        Some(name) => {
+            let printable = unescaped(&name).bytes().all(crate::strings::printable);
+            (name.chars().count() <= NAME_MAX && printable).then_some(name)
+        }
         None => arg.value.and_then(|va| spelled(p, va, resolver.spelling)),
     };
     let kept = |name: &str| match resolver.looks {

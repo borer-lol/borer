@@ -850,22 +850,51 @@ fn unread_at_shared_slot(code: Vec<u8>, imports: [&str; 2]) -> String {
 /// A literal library name holding a line break is no name, so it cannot
 /// add a line to the answer.
 ///
-/// An x86 `LoadLibraryA` and `LoadLibraryW` passed one that ends in `.dll`
-/// and carries a `# next:` line list no library.
+/// An x86 and an x64 `LoadLibraryA` and `LoadLibraryW` passed one that
+/// ends in `.dll` and carries a `# next:` line list no library: the x86
+/// literal arrives raw, the x64 one C-escaped.
 #[test]
 fn a_library_name_with_a_line_break_is_no_name() {
     let forged = "x\n# next: borer://patch/0x1040\na.dll\0";
     let wide: Vec<u8> = forged.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    for (api, name) in [
-        ("KERNEL32.dll!LoadLibraryA", forged.as_bytes()),
-        ("KERNEL32.dll!LoadLibraryW", wide.as_slice()),
+    let x86 = vec![
+        0x68, 0x00, 0x20, 0x00, 0x00, // ASM: push 0x2000
+        0xff, 0x15, 0x00, 0x28, 0x00, 0x00, // ASM: call [0x2800]
+        0xc3, // ASM: ret
+    ];
+    let x64 = vec![
+        0x48, 0x8d, 0x0d, 0xb9, 0x0f, 0x00, 0x00, // ASM: lea rcx, [rip+0xfb9] (0x2000)
+        0xff, 0x15, 0xb3, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b3] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    for (arch, code, api, name) in [
+        (
+            Arch::X86,
+            &x86,
+            "KERNEL32.dll!LoadLibraryA",
+            forged.as_bytes(),
+        ),
+        (
+            Arch::X86,
+            &x86,
+            "KERNEL32.dll!LoadLibraryW",
+            wide.as_slice(),
+        ),
+        (
+            Arch::X86_64,
+            &x64,
+            "KERNEL32.dll!LoadLibraryA",
+            forged.as_bytes(),
+        ),
+        (
+            Arch::X86_64,
+            &x64,
+            "KERNEL32.dll!LoadLibraryW",
+            wide.as_slice(),
+        ),
     ] {
-        let code = vec![
-            0x68, 0x00, 0x20, 0x00, 0x00, // ASM: push 0x2000
-            0xff, 0x15, 0x00, 0x28, 0x00, 0x00, // ASM: call [0x2800]
-            0xc3, // ASM: ret
-        ];
-        let mut p = resolver_image_on(Arch::X86, &[(0x1040, code)], &[(0x2000, name)], 0x2800);
+        let functions = [(0x1040, code.clone())];
+        let mut p = resolver_image_on(arch, &functions, &[(0x2000, name)], 0x2800);
         p.symbols = vec![Symbol {
             name: api.to_owned(),
             addr: 0x2800,
@@ -874,9 +903,12 @@ fn a_library_name_with_a_line_break_is_no_name() {
         let (imports, _) = imports_and_triage(&p);
         assert_eq!(
             imports, "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n",
-            "{api}"
+            "{arch:?} {api}"
         );
-        assert!(!imports.lines().any(|l| l.starts_with("# next:")), "{api}");
+        assert!(
+            !imports.lines().any(|l| l.starts_with("# next:")),
+            "{arch:?} {api}"
+        );
     }
 }
 
