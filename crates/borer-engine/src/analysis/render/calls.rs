@@ -874,9 +874,9 @@ mod tests {
         assert!(crate::answer::catalog::states_bounds(
             "borer://calls/{callee}",
             &[
-                (CALLERS_MAX, "callers"),
-                (CALLER_INSTRUCTIONS_MAX, "instructions"),
-                (BUDGET_BLOCKS, "blocks"),
+                (",", CALLERS_MAX, "callers decompiled at most"),
+                ("none over", CALLER_INSTRUCTIONS_MAX, "instructions"),
+                ("or", BUDGET_BLOCKS, "blocks)"),
             ]
         ));
     }

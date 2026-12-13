@@ -1886,11 +1886,20 @@ mod tests {
     #[test]
     fn the_catalog_states_the_resolver_bounds() {
         let bounds = [
-            (super::RESOLVER_CALLERS_MAX, "calling functions"),
-            (super::calls::CALLER_INSTRUCTIONS_MAX, "instructions"),
-            (crate::analysis::decompile::export::BUDGET_BLOCKS, "blocks"),
-            (super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
-            (super::RESOLVER_BLOCKS_TOTAL, "blocks"),
+            ("at most", super::RESOLVER_CALLERS_MAX, "calling functions"),
+            (
+                "none over",
+                super::calls::CALLER_INSTRUCTIONS_MAX,
+                "instructions",
+            ),
+            (
+                "or",
+                crate::analysis::decompile::export::BUDGET_BLOCKS,
+                "blocks and",
+            ),
+            ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
+            ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
+            ("at most", NAMES_MAX, "names"),
         ];
         assert!(crate::answer::catalog::states_bounds(
             "borer://dynimports",

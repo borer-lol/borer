@@ -56,7 +56,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://dynimports",
-        "The APIs and DLLs the program resolves at runtime via GetProcAddress/LoadLibrary, the imports a thin table hides; reads at most 256 calling functions, none over 32768 instructions or 4096 blocks and 262144 instructions or 131072 blocks in all, and its first line counts those each bound left unread",
+        "The APIs and DLLs the program resolves at runtime via GetProcAddress/LoadLibrary, the imports a thin table hides; reads at most 256 calling functions, none over 32768 instructions or 4096 blocks and 262144 instructions or 131072 blocks in all, keeps at most 1600 names, and its first line counts what each bound left unread",
     ),
     (
         "borer://checks",
@@ -116,7 +116,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://iocs",
-        "Indicators to block or hunt: URLs, domains, IP and e-mail addresses, registry keys, file paths, pipe, mutex and kernel object names, user agents, each with where it came from (a stored string's address, a stack string, a generated string, decoded base64, an emulated API or syscall argument, an API call's argument), the function using it, the region its bytes sit in (referenced, unreferenced, unmapped, appended, or code for a string code builds or passes) and a confidence, an indicator no code references reading low and counted apart, benign-common marking what every program carries; 200 rows a page, borer://iocs/<filter> narrows by type or text",
+        "Indicators to block or hunt: URLs, domains, IP and e-mail addresses, registry keys, file paths, pipe, mutex and kernel object names, user agents, each with where it came from (a stored string's address, a stack string, a generated string, decoded base64, an emulated API or syscall argument, an API call's argument), the function using it, the region its bytes sit in (referenced, unreferenced, unmapped, appended, or code for a string code builds or passes) and a confidence, an indicator no code references reading low and counted apart, benign-common marking what every program carries; the API call arguments are read from at most 100 calling functions in all, none over 32768 instructions or 4096 blocks, and the first line counts the callers left unread; 200 rows a page, borer://iocs/<filter> narrows by type or text",
     ),
     (
         "borer://fingerprint",
@@ -608,17 +608,17 @@ pub fn resource_name(uri: &str) -> &str {
 }
 
 /// Tells whether a resource's description states each of `bounds` as a
-/// whole number followed by its unit, so a bound changed in code, or two
-/// swapped, cannot leave the catalog behind.
+/// whole number between the words that give its scope, so a bound changed
+/// in code, or two swapped, cannot leave the catalog behind.
 ///
 /// # Arguments
 ///
 /// * `uri` - The resource or template, as [`RESOURCES`] or
 ///   [`RESOURCE_TEMPLATES`] lists it.
-/// * `bounds` - Each number its description must state, and the words
-///   that follow it there.
+/// * `bounds` - Each number its description must state, with the words
+///   just before it and its unit and the words after it.
 #[cfg(test)]
-pub(crate) fn states_bounds(uri: &str, bounds: &[(usize, &str)]) -> bool {
+pub(crate) fn states_bounds(uri: &str, bounds: &[(&str, usize, &str)]) -> bool {
     let text = RESOURCES
         .iter()
         .find(|(listed, _)| *listed == uri)
@@ -630,10 +630,9 @@ pub(crate) fn states_bounds(uri: &str, bounds: &[(usize, &str)]) -> bool {
                 .map(|(_, text, _)| *text)
         });
     text.is_some_and(|text| {
-        bounds.iter().all(|(bound, unit)| {
-            text.match_indices(&format!("{bound} {unit}"))
-                .any(|(at, _)| !text[..at].ends_with(|c: char| c.is_ascii_digit()))
-        })
+        bounds
+            .iter()
+            .all(|(scope, bound, unit)| text.contains(&format!("{scope} {bound} {unit}")))
     })
 }
 
@@ -641,27 +640,23 @@ pub(crate) fn states_bounds(uri: &str, bounds: &[(usize, &str)]) -> bool {
 mod tests {
     use super::states_bounds;
 
-    /// A bound counts as stated only as a whole number before its unit,
-    /// not as the digits of a larger one or before another unit.
+    /// A bound counts as stated only as a whole number between its scope
+    /// words, not as the digits of a larger one, before another unit, or
+    /// in another bound's place.
     ///
     /// # Panics
     ///
-    /// When a part of a number or a swapped unit counts, or a whole one
-    /// does not.
+    /// When a part of a number, a swapped unit or a swapped scope counts,
+    /// or a whole one does not.
     #[test]
-    fn a_bound_is_stated_only_as_a_whole_number_before_its_unit() {
-        assert!(!states_bounds(
-            "borer://dynimports",
-            &[(56, "calling functions")]
-        ));
-        assert!(!states_bounds(
-            "borer://dynimports",
-            &[(4096, "instructions")]
-        ));
-        assert!(!states_bounds("borer://dynimports", &[(32768, "blocks")]));
-        assert!(states_bounds(
-            "borer://dynimports",
-            &[(256, "calling functions")]
-        ));
+    fn a_bound_is_stated_only_as_a_whole_number_in_its_scope() {
+        let dynimports = |bound| states_bounds("borer://dynimports", &[bound]);
+        assert!(!dynimports(("most", 56, "calling functions")));
+        assert!(!dynimports(("over", 4096, "instructions")));
+        assert!(!dynimports(("over", 32768, "blocks")));
+        assert!(!dynimports(("over", 262_144, "instructions")));
+        assert!(!dynimports(("and", 32768, "instructions")));
+        assert!(dynimports(("most", 256, "calling functions")));
+        assert!(dynimports(("and", 262_144, "instructions")));
     }
 }

@@ -933,9 +933,36 @@ fn program_strings(p: &Program) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{argument_text, unescaped};
+    use super::{IOC_CALLERS_MAX, argument_text, unescaped};
     use crate::analysis::decompile::CallArg;
     use crate::program::{Arch, Program, Section};
+
+    /// The catalog's description of `borer://iocs` states the bounds the
+    /// API call arguments are read under: the callers in all, and each
+    /// one's size.
+    ///
+    /// # Panics
+    ///
+    /// When a bound is missing from the description.
+    #[test]
+    fn the_catalog_states_the_iocs_caller_bounds() {
+        assert!(crate::answer::catalog::states_bounds(
+            "borer://iocs",
+            &[
+                ("at most", IOC_CALLERS_MAX, "calling functions in all"),
+                (
+                    "none over",
+                    crate::analysis::render::calls::CALLER_INSTRUCTIONS_MAX,
+                    "instructions"
+                ),
+                (
+                    "or",
+                    crate::analysis::decompile::export::BUDGET_BLOCKS,
+                    "blocks"
+                ),
+            ]
+        ));
+    }
 
     /// A wide string handed to a `W` API reads whole, though the text
     /// spelled it by its first byte, and an escaped literal reads as the

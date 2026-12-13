@@ -469,12 +469,12 @@ mod tests {
         assert!(crate::answer::catalog::states_bounds(
             "borer://decoded",
             &[
-                (CANDIDATES_MAX, "candidates"),
-                (CALLERS_MAX, "callers"),
-                (CALLER_INSTRUCTIONS_MAX, "instructions"),
-                (BUDGET_BLOCKS, "blocks"),
-                (SITES_MAX, "call sites"),
-                (SITE_RUNS_MAX, "in all"),
+                ("at most", CANDIDATES_MAX, "candidates"),
+                ("decompiling", CALLERS_MAX, "callers of each"),
+                ("none over", CALLER_INSTRUCTIONS_MAX, "instructions"),
+                ("or", BUDGET_BLOCKS, "blocks"),
+                ("running", SITES_MAX, "call sites of each"),
+                ("and", SITE_RUNS_MAX, "in all"),
             ]
         ));
     }
