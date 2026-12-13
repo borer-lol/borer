@@ -434,6 +434,48 @@ fn a_candidate_dropped_counts_the_callers_left_unread() {
     assert!(first.contains("50 callers past the first 200"), "{out}");
 }
 
+/// A caller of several candidates counts once among their callers.
+///
+/// One function of 4,098 blocks, too large to decompile, calls each of
+/// three candidates three times: the first line counts one caller unread,
+/// not three.
+#[test]
+fn a_caller_of_three_candidates_counts_once() {
+    let mut bytes = vec![0xccu8; 0x8000];
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let candidates = [0x1000u64, 0x1010, 0x1020];
+    for &at in &candidates {
+        place(&mut bytes, &mut ranges, at, &[0xc3]); // ASM: ret
+    }
+    let caller = 0x1100;
+    let mut body = [0x85u8, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0].repeat(2049); // ASM: test eax, eax; je +2; inc ecx; inc eax
+    for _ in 0..3 {
+        for &at in &candidates {
+            emit_call(&mut body, caller, at);
+        }
+    }
+    body.push(0xc3); // ASM: ret
+    place(&mut bytes, &mut ranges, caller, &body);
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x6000, false, true),
+            Section::mapped(".data", 0x7000, 0x7000, 0x1000, true, false),
+        ],
+    );
+    p.function_ranges = ranges;
+    let a = Analysis::compute(&p);
+    let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("; 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks);"),
+        "{out}"
+    );
+}
+
 /// Two decoders each called from 40 sites run 32 sites of each, and the
 /// first line states the per-decoder cap as such: 64 sites read is not
 /// past a cap of 32.

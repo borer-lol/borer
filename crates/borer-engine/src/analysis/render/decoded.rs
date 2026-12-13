@@ -73,8 +73,8 @@ pub(super) struct Decoded {
     run: usize,
     /// The candidates: how many were examined, and what each bound left.
     candidates: Coverage<Candidate>,
-    /// The candidates' callers: how many were decompiled, and what each bound
-    /// left.
+    /// The candidates' callers, each counted once however many candidates
+    /// it calls: how many were decompiled, and what each bound left.
     callers: Coverage<Caller>,
     /// The candidates' call sites: how many were read, and what each bound
     /// left.
@@ -208,7 +208,8 @@ fn run_sites(
 /// site of theirs could run. What each bound left is counted under it
 /// ([`Coverage`]), the callers and sites of every candidate examined,
 /// since a caller not read may pass the data pointer that makes one a
-/// decoder. A raised cancel flag
+/// decoder; a caller of several candidates counts once, read when any read
+/// it ([`distinct_callers`]). A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.
 ///
@@ -252,6 +253,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     );
     candidates.truncate(CANDIDATES_MAX);
     let total = candidates.len();
+    let mut callers: BTreeMap<u64, Option<Cause>> = BTreeMap::new();
     for (i, &(_, decoder)) in candidates
         .iter()
         .enumerate()
@@ -278,7 +280,12 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .iter()
             .flat_map(|(_, _, args)| args.iter())
             .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
-        out.callers.merge(&gathered.callers.of_each());
+        for (&caller, &outcome) in &gathered.each {
+            let seen = callers.entry(caller).or_insert(outcome);
+            if outcome.is_none() {
+                *seen = None;
+            }
+        }
         let mut read = gathered.sites;
         if sites.len() >= MIN_SITES && passes_pointer {
             out.decoders += 1;
@@ -290,10 +297,26 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         }
         out.sites.merge(&read);
     }
+    out.callers = distinct_callers(&callers);
     out.rows
         .sort_by(|l, r| (&l.text, l.decoder, l.at).cmp(&(&r.text, r.decoder, r.at)));
     out.rows.dedup();
     out
+}
+
+/// Returns the coverage of the callers of every candidate examined, each
+/// counted once: read, or left under the cause one candidate's read gave.
+///
+/// # Arguments
+///
+/// * `callers` - Each caller, with the cause that left it unread, or
+///   `None` when some candidate's read decompiled it.
+fn distinct_callers(callers: &BTreeMap<u64, Option<Cause>>) -> Coverage<Caller> {
+    let mut coverage = Coverage::new(callers.len());
+    for &cause in callers.values().flatten() {
+        coverage.cut(cause, 1);
+    }
+    coverage.of_each()
 }
 
 /// The decoded strings a program holds, for the IOC collector to tag

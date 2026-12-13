@@ -347,6 +347,9 @@ pub(super) struct Gathered {
     /// The functions calling the callee or reading its slot: how many were
     /// decompiled, and what each bound left.
     pub(super) callers: Coverage<Caller>,
+    /// Each of those functions, with the cause that left it unread, or
+    /// `None` when it was read.
+    pub(super) each: BTreeMap<u64, Option<Cause>>,
     /// The callers the read tried to decompile, read or not: what it spent
     /// of its cap.
     pub(super) attempted: usize,
@@ -448,6 +451,13 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         Cause::PastFirst(cap.stated),
         fits.len().saturating_sub(cap.left),
     );
+    let mut each: BTreeMap<u64, Option<Cause>> =
+        too_large.iter().map(|&c| (c, Some(TOO_LARGE))).collect();
+    each.extend(
+        fits.iter()
+            .skip(cap.left)
+            .map(|&c| (c, Some(Cause::PastFirst(cap.stated)))),
+    );
     fits.truncate(cap.left);
     let read_list = fits;
     let decompiled = crate::analysis::striped_with(
@@ -457,12 +467,14 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         |(), &c| call_sites(p, a, o, c, |t| reach.reaches(t)),
     );
     let mut found: Vec<Found> = Vec::new();
-    let mut failed: BTreeSet<u64> = BTreeSet::new();
+    let mut failed = 0usize;
     for (&caller, sites) in read_list.iter().zip(decompiled) {
         let Some(sites) = sites else {
-            failed.insert(caller);
+            failed += 1;
+            each.insert(caller, Some(Cause::NotDecompiled));
             continue;
         };
+        each.insert(caller, None);
         for site in sites {
             branches.remove(&site.at);
             found.push(Found {
@@ -472,18 +484,25 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
             });
         }
     }
-    coverage.cut(Cause::NotDecompiled, failed.len());
+    coverage.cut(Cause::NotDecompiled, failed);
     let (mut past_cap_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
     for (at, caller) in branches {
-        let missing = if too_large.binary_search(&caller).is_ok() {
-            Missing::TooLarge
-        } else if failed.contains(&caller) {
-            Missing::NotDecompiled
-        } else if read_list.binary_search(&caller).is_ok() {
-            Missing::Cut
-        } else {
-            past_cap_sites += 1;
-            continue;
+        let missing = match each.get(&caller) {
+            Some(None) => Missing::Cut,
+            Some(Some(Cause::TooLarge { .. })) => Missing::TooLarge,
+            Some(Some(Cause::NotDecompiled)) => Missing::NotDecompiled,
+            None
+            | Some(Some(
+                Cause::PastFirst(_)
+                | Cause::PastFirstOfEach(_)
+                | Cause::PastTotal { .. }
+                | Cause::RunsSpent(_)
+                | Cause::InCallersNotRead
+                | Cause::NotInText,
+            )) => {
+                past_cap_sites += 1;
+                continue;
+            }
         };
         match missing {
             Missing::TooLarge | Missing::NotDecompiled => in_unread += 1,
@@ -506,6 +525,7 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
     Gathered {
         found,
         callers: coverage,
+        each,
         attempted: read_list.len(),
         sites,
     }
