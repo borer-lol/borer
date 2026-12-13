@@ -562,7 +562,7 @@ fn a_library_load_reads_its_first_argument() {
 
 /// Returns the dynamic imports of one `ntdll.dll!LdrLoadDll` caller at
 /// `0x1040` passing the `UNICODE_STRING` at `0x2000` as its third argument,
-/// `L"user32.dll"` at `0x2020`.
+/// with `name` in UTF-16 at `0x2020`.
 ///
 /// The structure's buffer pointer is `buffer_at` bytes wide and followed by
 /// four `0xcc` bytes, so a pointer read wider than the machine's is no
@@ -576,22 +576,21 @@ fn a_library_load_reads_its_first_argument() {
 ///   pointer size.
 /// * `length` - The byte length the structure states.
 /// * `buffer` - The buffer pointer it holds.
+/// * `name` - The text at `0x2020`, its terminator included if any.
 fn library_by_counted_name(
     arch: Arch,
     code: Vec<u8>,
     buffer_at: usize,
     length: u16,
     buffer: u64,
+    name: &str,
 ) -> String {
     let mut counted = vec![0u8; buffer_at];
     counted[..2].copy_from_slice(&length.to_le_bytes());
     counted[2..4].copy_from_slice(&22u16.to_le_bytes());
     counted.extend(&buffer.to_le_bytes()[..buffer_at]);
     counted.extend([0xcc; 4]);
-    let name: Vec<u8> = "user32.dll\0"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut p = resolver_image_on(
         arch,
         &[(0x1040, code)],
@@ -607,7 +606,10 @@ fn library_by_counted_name(
     borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &Overlay::default())
 }
 
-/// What [`library_by_counted_name`] answers when the name is read.
+/// The name [`library_by_counted_name`] places to be read.
+const USER32: &str = "user32.dll\0";
+
+/// What [`library_by_counted_name`] answers when [`USER32`] is read.
 const USER32_LOADED: &str = "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
                              # loaded libraries:\n  user32.dll\n";
 
@@ -627,22 +629,44 @@ fn load_dll_x64() -> Vec<u8> {
 #[test]
 fn a_counted_library_name_is_read_on_x64() {
     assert_eq!(
-        library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, 20, 0x2020),
+        library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, 20, 0x2020, USER32),
         USER32_LOADED
     );
 }
 
-/// A `UNICODE_STRING` whose length is odd, zero or past 256 characters, or
-/// whose buffer lies in no section, names no library.
+/// A `UNICODE_STRING` whose length is odd or zero, or whose buffer lies in
+/// no section, names no library.
 #[test]
 fn a_counted_name_out_of_shape_names_no_library() {
-    for (length, buffer) in [(21, 0x2020), (0, 0x2020), (0x202, 0x2020), (20, 0x9000)] {
+    for (length, buffer) in [(21, 0x2020), (0, 0x2020), (20, 0x9000)] {
         assert_eq!(
-            library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, length, buffer),
+            library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, length, buffer, USER32),
             "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n",
             "length {length}, buffer {buffer:#x}"
         );
     }
+}
+
+/// A `UNICODE_STRING` stating 257 characters names no library, though its
+/// buffer holds 257 printable ones with no terminator; stating 256 of
+/// them, it names one.
+#[test]
+fn a_counted_name_past_256_characters_names_no_library() {
+    let long = "a".repeat(257);
+    let read =
+        |length| library_by_counted_name(Arch::X86_64, load_dll_x64(), 8, length, 0x2020, &long);
+    assert_eq!(
+        read(0x202),
+        "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
+    );
+    assert_eq!(
+        read(0x200),
+        format!(
+            "# 0 functions resolved at runtime, 1 library loaded, from 1 caller\n\
+             # loaded libraries:\n  {}\n",
+            "a".repeat(256)
+        )
+    );
 }
 
 /// `LdrGetProcedureAddress` passed a null name and the ordinal 5 looks the
@@ -702,7 +726,7 @@ fn a_counted_library_name_is_read_on_x86() {
         0xc3, // ASM: ret
     ];
     assert_eq!(
-        library_by_counted_name(Arch::X86, code, 4, 20, 0x2020),
+        library_by_counted_name(Arch::X86, code, 4, 20, 0x2020, USER32),
         USER32_LOADED
     );
 }
