@@ -805,8 +805,8 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     );
     let callers = &gathered.callers;
     if !callers.complete() {
-        let summary = callers.summary();
-        let _ = writeln!(out, "# {summary}, the lowest addresses first");
+        let order = callers.capped().then_some(", the lowest addresses first");
+        let _ = writeln!(out, "# {}{}", callers.summary(), order.unwrap_or_default());
     }
     if !filters.is_empty() {
         let shown: Vec<&str> = filters.iter().map(|w| w.shown.as_str()).collect();

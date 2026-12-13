@@ -704,8 +704,10 @@ fn a_thunk_into_the_function_passes_no_agreed_constant() {
 }
 
 /// A caller too large to decompile still lists its call site, on a row
-/// naming the size bound, and the header counts the caller unread by its
-/// size.
+/// naming the size bound.
+///
+/// The header counts the caller unread by its size alone, with no claim of
+/// an address order.
 ///
 /// The caller holds 4,098 blocks, two for each of 2,049 `test; je; inc;
 /// inc`, then calls `VirtualProtect` through its slot.
@@ -737,7 +739,7 @@ fn a_caller_too_large_to_decompile_lists_its_call_site() {
     let a = Analysis::compute(&p);
     let out = calls_tsv(&p, &a, &Overlay::default(), "VirtualProtect").expect("calls");
     assert!(
-        out.contains("\n# 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks), the lowest addresses first\n"),
+        out.contains("\n# 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks)\n"),
         "{out}"
     );
     assert_eq!(

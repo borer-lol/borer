@@ -182,6 +182,22 @@ impl<N> Coverage<N> {
     pub(super) fn complete(&self) -> bool {
         self.cuts.is_empty()
     }
+
+    /// Tells whether a count cap left some, so what was read is the first
+    /// ones in the read's order.
+    #[must_use]
+    pub(super) fn capped(&self) -> bool {
+        self.cuts.iter().any(|(cause, _)| match cause {
+            Cause::PastFirst(_)
+            | Cause::PastFirstOfEach(_)
+            | Cause::PastTotal { .. }
+            | Cause::RunsSpent(_) => true,
+            Cause::TooLarge { .. }
+            | Cause::NotDecompiled
+            | Cause::InCallersNotRead
+            | Cause::NotInText => false,
+        })
+    }
 }
 
 impl<N: Noun> Coverage<N> {
@@ -244,6 +260,7 @@ mod tests {
             coverage.summary(),
             "8 of 12 callers read (3 callers past the first 256, 1 caller not decompiled)"
         );
+        assert!(coverage.capped());
         assert_eq!(Coverage::<Caller>::new(1).summary(), "1 of 1 caller read");
     }
 }
