@@ -168,9 +168,16 @@ impl<N> Coverage<N> {
     #[must_use]
     pub(super) fn of_each(mut self) -> Self {
         for (cause, _) in &mut self.cuts {
-            if let Cause::PastFirst(n) = *cause {
-                *cause = Cause::PastFirstOfEach(n);
-            }
+            *cause = match *cause {
+                Cause::PastFirst(n) => Cause::PastFirstOfEach(n),
+                same @ (Cause::PastFirstOfEach(_)
+                | Cause::TooLarge { .. }
+                | Cause::NotDecompiled
+                | Cause::PastTotal { .. }
+                | Cause::RunsSpent(_)
+                | Cause::InCallersNotRead
+                | Cause::NotInText) => same,
+            };
         }
         self
     }
