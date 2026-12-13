@@ -347,15 +347,44 @@ pub(super) struct Gathered {
     /// The functions calling the callee or reading its slot: how many were
     /// decompiled, and what each bound left.
     pub(super) callers: Coverage<Caller>,
-    /// Each of those functions, with the cause that left it unread, or
-    /// `None` when it was read.
-    pub(super) each: BTreeMap<u64, Option<Cause>>,
+    /// What became of each of those functions.
+    pub(super) outcomes: BTreeMap<u64, Outcome>,
     /// The callers the read tried to decompile, read or not: what it spent
     /// of its cap.
     pub(super) attempted: usize,
     /// The call sites: how many the decompiled text records, and why the
     /// rest are not.
     pub(super) sites: Coverage<Site>,
+}
+
+/// What became of one function calling a callee, the variants ordered
+/// from read to the most lasting reason it was not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Outcome {
+    /// It was decompiled.
+    Read,
+    /// It was past the cap, this many read before it.
+    PastCap(usize),
+    /// It gave no decompiled text.
+    NotDecompiled,
+    /// It is too large to decompile ([`Size::too_large`]).
+    TooLarge,
+}
+
+impl Outcome {
+    /// Returns the cause that left the function unread.
+    ///
+    /// # Returns
+    ///
+    /// The cause, or `None` when it was read.
+    pub(super) fn cause(self) -> Option<Cause> {
+        match self {
+            Outcome::Read => None,
+            Outcome::PastCap(n) => Some(Cause::PastFirst(n)),
+            Outcome::NotDecompiled => Some(Cause::NotDecompiled),
+            Outcome::TooLarge => Some(TOO_LARGE),
+        }
+    }
 }
 
 /// The functions that may call a callee, read from the cross-references
@@ -451,12 +480,12 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         Cause::PastFirst(cap.stated),
         fits.len().saturating_sub(cap.left),
     );
-    let mut each: BTreeMap<u64, Option<Cause>> =
-        too_large.iter().map(|&c| (c, Some(TOO_LARGE))).collect();
-    each.extend(
+    let mut outcomes: BTreeMap<u64, Outcome> =
+        too_large.iter().map(|&c| (c, Outcome::TooLarge)).collect();
+    outcomes.extend(
         fits.iter()
             .skip(cap.left)
-            .map(|&c| (c, Some(Cause::PastFirst(cap.stated)))),
+            .map(|&c| (c, Outcome::PastCap(cap.stated))),
     );
     fits.truncate(cap.left);
     let read_list = fits;
@@ -471,10 +500,10 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
     for (&caller, sites) in read_list.iter().zip(decompiled) {
         let Some(sites) = sites else {
             failed += 1;
-            each.insert(caller, Some(Cause::NotDecompiled));
+            outcomes.insert(caller, Outcome::NotDecompiled);
             continue;
         };
-        each.insert(caller, None);
+        outcomes.insert(caller, Outcome::Read);
         for site in sites {
             branches.remove(&site.at);
             found.push(Found {
@@ -487,19 +516,11 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
     coverage.cut(Cause::NotDecompiled, failed);
     let (mut past_cap_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
     for (at, caller) in branches {
-        let missing = match each.get(&caller) {
-            Some(None) => Missing::Cut,
-            Some(Some(Cause::TooLarge { .. })) => Missing::TooLarge,
-            Some(Some(Cause::NotDecompiled)) => Missing::NotDecompiled,
-            None
-            | Some(Some(
-                Cause::PastFirst(_)
-                | Cause::PastFirstOfEach(_)
-                | Cause::PastTotal { .. }
-                | Cause::RunsSpent(_)
-                | Cause::InCallersNotRead
-                | Cause::NotInText,
-            )) => {
+        let missing = match outcomes.get(&caller) {
+            Some(Outcome::Read) => Missing::Cut,
+            Some(Outcome::TooLarge) => Missing::TooLarge,
+            Some(Outcome::NotDecompiled) => Missing::NotDecompiled,
+            Some(Outcome::PastCap(_)) | None => {
                 past_cap_sites += 1;
                 continue;
             }
@@ -525,7 +546,7 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
     Gathered {
         found,
         callers: coverage,
-        each,
+        outcomes,
         attempted: read_list.len(),
         sites,
     }

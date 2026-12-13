@@ -11,7 +11,7 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{Cap, gather, listed_args, reach_of};
+use super::calls::{Cap, Outcome, gather, listed_args, reach_of};
 use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
 use super::literals::written_text;
 use super::*;
@@ -254,7 +254,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     );
     candidates.truncate(CANDIDATES_MAX);
     let total = candidates.len();
-    let mut callers: BTreeMap<u64, Option<Cause>> = BTreeMap::new();
+    let mut callers: BTreeMap<u64, Outcome> = BTreeMap::new();
     for (i, &(_, decoder)) in candidates
         .iter()
         .enumerate()
@@ -281,10 +281,10 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .iter()
             .flat_map(|(_, _, args)| args.iter())
             .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
-        for (&caller, &outcome) in &gathered.each {
+        for (&caller, &outcome) in &gathered.outcomes {
             let seen = callers.entry(caller).or_insert(outcome);
-            if outcome.is_none() {
-                *seen = None;
+            if outcome == Outcome::Read {
+                *seen = Outcome::Read;
             }
         }
         let mut read = gathered.sites;
@@ -306,15 +306,17 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
 }
 
 /// Returns the coverage of the callers of every candidate examined, each
-/// counted once: read, or left under the cause one candidate's read gave.
+/// counted once.
+///
+/// A caller is read when any candidate's read decompiled it.
 ///
 /// # Arguments
 ///
-/// * `callers` - Each caller, with the cause that left it unread, or
-///   `None` when some candidate's read decompiled it.
-fn distinct_callers(callers: &BTreeMap<u64, Option<Cause>>) -> Coverage<Caller> {
+/// * `callers` - Each caller with its [`Outcome`]: read when some
+///   candidate read it, else the first candidate's.
+fn distinct_callers(callers: &BTreeMap<u64, Outcome>) -> Coverage<Caller> {
     let mut coverage = Coverage::new(callers.len());
-    for &cause in callers.values().flatten() {
+    for cause in callers.values().filter_map(|o| o.cause()) {
         coverage.cut(cause, 1);
     }
     coverage.of_each()
