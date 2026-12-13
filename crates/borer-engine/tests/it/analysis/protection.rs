@@ -712,8 +712,58 @@ fn a_counted_library_name_is_read_on_x86() {
 /// as one call whose name goes unread.
 #[test]
 fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
-    let mut p = resolver_image(&[(0x1040, call_slot(0x1040, 0x2800))], &[], 0x2800);
-    p.symbols = ["KERNEL32.dll!LoadLibraryA", "KERNEL32.dll!GetProcAddress"]
+    let triage = unread_at_shared_slot(
+        call_slot(0x1040, 0x2800),
+        ["KERNEL32.dll!LoadLibraryA", "KERNEL32.dll!GetProcAddress"],
+    );
+    assert!(
+        triage.contains(
+            "\n# blind spot: 1 resolver call at a slot a library load shares with a lookup passes \
+             a name the decompiler cannot read"
+        ),
+        "{triage}"
+    );
+}
+
+/// A load with flags at a slot it shares with an ordinal lookup is no
+/// ordinal lookup, but one call whose name goes unread.
+///
+/// `LoadLibraryExW(name, NULL, flags)` reads, as `LdrGetProcedureAddress`,
+/// as a null name beside a nonzero ordinal, and it may be the load.
+#[test]
+fn a_load_with_flags_at_a_shared_slot_is_no_ordinal_lookup() {
+    let code = vec![
+        0x31, 0xd2, // ASM: xor edx, edx
+        0x41, 0xb8, 0x00, 0x08, 0x00, 0x00, // ASM: mov r8d, 0x800
+        0xff, 0x15, 0xb2, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b2] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let triage = unread_at_shared_slot(
+        code,
+        [
+            "KERNEL32.dll!LoadLibraryExW",
+            "ntdll.dll!LdrGetProcedureAddress",
+        ],
+    );
+    assert!(
+        triage.contains(
+            "\n# blind spot: 1 resolver call at a slot a library load shares with a lookup"
+        ),
+        "{triage}"
+    );
+}
+
+/// Returns the triage of one call at `0x1040` through the slot at `0x2800`
+/// that `imports` share, once it is checked to resolve nothing and to make
+/// no function lookup.
+///
+/// # Arguments
+///
+/// * `code` - The caller's body.
+/// * `imports` - The two import symbols at the slot, `dll!name`.
+fn unread_at_shared_slot(code: Vec<u8>, imports: [&str; 2]) -> String {
+    let mut p = resolver_image(&[(0x1040, code)], &[], 0x2800);
+    p.symbols = imports
         .map(|name| Symbol {
             name: name.to_owned(),
             addr: 0x2800,
@@ -726,13 +776,7 @@ fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
         "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
     );
     assert!(!triage.contains("function lookup"), "{triage}");
-    assert!(
-        triage.contains(
-            "\n# blind spot: 1 resolver call at a slot a library load shares with a lookup passes \
-             a name the decompiler cannot read"
-        ),
-        "{triage}"
-    );
+    triage
 }
 
 /// The name a capped caller passes ([`named_call`]), readable were it read.

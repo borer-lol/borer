@@ -1108,10 +1108,12 @@ impl Passes {
     /// Two import descriptors sharing a table name one slot for several
     /// resolvers, so the call is read as each. A library resolver that read
     /// a name makes it a load. Else it is a function lookup when a lookup
-    /// resolver is among them and read a name or an ordinal, or when no
-    /// library resolver is, and an unread one when it read neither: a call
-    /// at a slot shared with a library load that reads nothing is counted
-    /// apart, since it may be a load.
+    /// resolver among them read a name, or when no library resolver is
+    /// there, and an unread one when it read neither a name nor an ordinal.
+    /// A call at a slot shared with a library load that reads no name is
+    /// counted apart, since it may be a load: its arguments may read as an
+    /// ordinal lookup's, as `LoadLibraryExW(name, NULL, flags)` does as
+    /// `LdrGetProcedureAddress`'s.
     ///
     /// # Arguments
     ///
@@ -1145,7 +1147,7 @@ impl Passes {
                 }
                 return;
             }
-            if !functions.spelled() {
+            if functions.names.is_empty() {
                 self.unread_shared += 1;
                 return;
             }
