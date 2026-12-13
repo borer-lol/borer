@@ -106,13 +106,16 @@ impl Pointers {
 /// pointer type, until no local takes a new type.
 ///
 /// A local copied from a local not typed yet waits. Once every answer
-/// that waits for nothing is in, the waiting locals are decided together,
-/// each copy from a local still untyped read as no type, and what they
-/// type wakes the locals that read it. A local a round decides no
-/// longer waits, so a later round decides only the locals a typed name
-/// woke and that wait again: each round costs what it changes. So the
-/// types never depend on the order the locals are declared in, and a
-/// local copied from two locals of different types stays a word.
+/// that waits for nothing is in, a round decides the waiting locals
+/// together, against what is typed when it starts: a copy from a local
+/// that does not wait reads as no type, and a copy from a local that
+/// still waits keeps the local waiting. What a round types wakes the
+/// locals that read it; a local it leaves untyped frees those waiting
+/// for it alone. A round reads only the locals that were woken or freed
+/// since the last, so each round costs what it changes, and locals that
+/// wait for each other stay words. So a local copied from two locals of
+/// different types stays a word, however its copies pass through other
+/// waiting locals.
 ///
 /// A local is read again only once a name one of its readings looked up
 /// ([`local_copy_pointer`]'s `reads`) is typed, and one that waits only
@@ -154,6 +157,7 @@ fn copied_pointers(
             stale: true,
             waits: false,
             waits_on: BTreeSet::new(),
+            blocked: false,
         })
         .collect();
     let mut list = Worklist {
@@ -170,31 +174,40 @@ fn copied_pointers(
                     continue;
                 };
                 word.stale = false;
-                let name = word.name;
-                if ptrs.get(name).is_none()
-                    && let Some(ty) = list.read(k, ptrs, Round::Strict)
-                {
-                    list.type_word(ptrs, name, ty);
+                word.blocked = false;
+                let (name, waited) = (word.name, word.waits);
+                if ptrs.get(name).is_none() {
+                    let ty = list.read(k, ptrs, Round::Strict);
+                    let left = waited && list.words.get(k).is_some_and(|w| !w.waits);
+                    if ty.is_some() || left {
+                        list.settle(ptrs, k, ty);
+                    }
                 }
             }
         }
-        let waiting: Vec<(usize, &str)> = (list.words.iter().enumerate())
-            .filter(|(_, w)| w.waits && ptrs.get(w.name).is_none())
-            .map(|(k, w)| (k, w.name))
+        let waiting: BTreeSet<&str> = (list.words.iter())
+            .filter(|w| w.waits && ptrs.get(w.name).is_none())
+            .map(|w| w.name)
             .collect();
-        let decided: Vec<(&str, &'static str)> = waiting
-            .into_iter()
-            .filter_map(|(k, name)| {
-                Some((name, list.read(k, ptrs, Round::Decide(&BTreeSet::new()))?))
-            })
+        let fresh: Vec<usize> = (list.words.iter().enumerate())
+            .filter(|(_, w)| !w.blocked && waiting.contains(w.name))
+            .map(|(k, _)| k)
             .collect();
+        let mut decided = Vec::new();
+        for k in fresh {
+            let ty = list.read(k, ptrs, Round::Decide(&waiting));
+            if let Some(w) = list.words.get_mut(k) {
+                w.blocked = w.waits;
+                if !w.waits {
+                    decided.push((k, ty));
+                }
+            }
+        }
         if decided.is_empty() {
             break;
         }
-        for (name, ty) in decided {
-            if ptrs.get(name).is_none() {
-                list.type_word(ptrs, name, ty);
-            }
+        for (k, ty) in decided {
+            list.settle(ptrs, k, ty);
         }
     }
 }
@@ -257,6 +270,34 @@ impl Worklist<'_, '_> {
         })
     }
 
+    /// Settles a local that stopped waiting: types it, or frees the
+    /// locals a round found waiting for it alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `ptrs` - The locals typed so far, extended in place.
+    /// * `k` - The local, by index into `words`.
+    /// * `ty` - The type its reading gave it, if any.
+    fn settle(&mut self, ptrs: &mut Pointers, k: usize, ty: Option<&'static str>) {
+        let Some(name) = self.words.get(k).map(|w| w.name) else {
+            return;
+        };
+        match ty {
+            Some(ty) if ptrs.get(name).is_none() => self.type_word(ptrs, name, ty),
+            Some(_) => {}
+            None => {
+                for &reader in self.readers.get(name).into_iter().flatten() {
+                    if let Some(w) = self.words.get_mut(reader)
+                        && w.blocked
+                        && w.waits_on.remove(name)
+                    {
+                        w.blocked = !w.waits_on.is_empty();
+                    }
+                }
+            }
+        }
+    }
+
     /// Types a local and marks the locals that read it to be read again,
     /// save one still waiting for another local.
     ///
@@ -291,6 +332,9 @@ struct WordLocal<'a> {
     waits: bool,
     /// The locals its last reading waited for that are not typed yet.
     waits_on: BTreeSet<&'a str>,
+    /// Whether a round read it waiting for a local that round left
+    /// waiting, so it is not read again until that local is settled.
+    blocked: bool,
 }
 
 /// Which untyped locals a reading by [`Worklist::read`] waits for.

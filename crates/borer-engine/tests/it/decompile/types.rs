@@ -350,6 +350,67 @@ fn a_copy_of_a_char_pointer_global_types_the_slot() {
     assert!(!untyped.contains("char* local_8"), "{untyped}");
 }
 
+/// Tells whether a polished text declares `name` a pointer.
+///
+/// # Arguments
+///
+/// * `text` - The polished text.
+/// * `name` - A local.
+fn declares_a_pointer(text: &str, name: &str) -> bool {
+    let declared = format!("* {name};");
+    text.lines().any(|l| l.ends_with(&declared))
+}
+
+/// A local copied from a `FILE*` local and from a local waiting beside
+/// it stays a word once that local turns out a `char*`: a copy from a
+/// local waiting in the same round waits too.
+#[test]
+fn a_copy_from_a_local_waiting_beside_it_waits_for_it() {
+    let raw = [
+        "// signature: void f(uint64_t a1)",
+        "uint64_t local_8, local_10, local_18, local_20, local_28;",
+        "",
+        "local_8 = g();",
+        "h(&local_8);",
+        "local_20 = g();",
+        "local_28 = g();",
+        "puts(local_20);",
+        "fclose(local_28);",
+        "local_10 = local_20;",
+        "local_10 = local_8;",
+        "local_18 = local_28;",
+        "local_18 = local_10;",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(!declares_a_pointer(&out, "local_18"), "{out}");
+}
+
+/// Two locals copied from each other in a loop, one also from a `char*`
+/// and the other from a `FILE*`, both stay words.
+#[test]
+fn two_locals_copied_from_each_other_stay_words() {
+    let raw = [
+        "// signature: void f(uint64_t a1)",
+        "uint64_t local_10, local_18, local_20, local_28;",
+        "",
+        "local_20 = g();",
+        "local_28 = g();",
+        "puts(local_20);",
+        "fclose(local_28);",
+        "while (a1 != 0) {",
+        "  local_10 = local_20;",
+        "  local_10 = local_18;",
+        "  local_18 = local_28;",
+        "  local_18 = local_10;",
+        "}",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+    assert!(!declares_a_pointer(&out, "local_18"), "{out}");
+}
+
 /// A scenario's text keeps the wide parameter the plain decompile keeps:
 /// it is polished from the same decompilation, machine facts included.
 #[test]
