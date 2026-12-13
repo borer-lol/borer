@@ -1,7 +1,8 @@
 //! Protection signals: anti-analysis sites, license checks, dynamically
 //! resolved imports and packer evidence.
 
-use super::coverage::{Coverage, Cuts};
+use super::calls::TOO_LARGE;
+use super::coverage::{Caller, Cause, Coverage};
 use super::*;
 use crate::analysis::decompile::{CallArg, CallSite};
 
@@ -1114,7 +1115,7 @@ pub(super) struct Resolved {
     /// Entries of the functions calling a resolver, ascending.
     callers: Vec<u64>,
     /// How many of them were read, and what each bound left.
-    coverage: Coverage,
+    coverage: Coverage<Caller>,
     /// The function lookup APIs the program imports, in [`RESOLVERS`]
     /// order.
     lookup_apis: Vec<&'static str>,
@@ -1137,8 +1138,8 @@ impl Resolved {
             },
             plural(total)
         );
-        if self.coverage.read() < total {
-            let _ = write!(headline, "; {}", self.coverage.summary("caller"));
+        if !self.coverage.complete() {
+            let _ = write!(headline, "; {}", self.coverage.summary());
         }
         Summary::new(
             headline,
@@ -1165,10 +1166,12 @@ impl Resolved {
                 if unread == 1 { "passes" } else { "pass" }
             ));
         }
-        if self.coverage.read() < self.coverage.total {
+        if !self.coverage.complete() {
             spots.push(format!(
                 "{}: the imports resolved in the callers not read stay unseen",
-                self.coverage.summary("resolver caller")
+                self.coverage
+                    .summary()
+                    .replacen(" caller", " resolver caller", 1)
             ));
         }
         spots
@@ -1233,17 +1236,16 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     }
     let reach = calls::Reach::imports(p, a, slots.keys().copied(), "resolvers".to_owned());
     let callers: Vec<u64> = xref_callers(a, &reach).functions.into_iter().collect();
-    let (chosen, mut cuts) = within_bounds(a, &callers);
+    let (chosen, mut coverage) = within_bounds(a, &callers);
     let sites = crate::analysis::striped_with(
         &chosen,
         RESOLVER_PAR_MIN,
         || (),
         |(), &entry| resolver_calls(p, a, o, entry, &reach),
     );
-    cuts.add(
+    coverage.cut(
+        Cause::NotDecompiled,
         sites.iter().filter(|s| s.is_none()).count(),
-        "caller",
-        "not decompiled".to_owned(),
     );
     let mut passes = Passes::default();
     for site in sites
@@ -1261,10 +1263,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
     }
     Resolved {
         passes,
-        coverage: Coverage {
-            total: callers.len(),
-            cuts,
-        },
+        coverage,
         callers,
         lookup_apis: RESOLVERS
             .iter()
@@ -1319,8 +1318,8 @@ fn resolver_calls(
 ///
 /// # Returns
 ///
-/// The callers to read, and how many each bound left.
-fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
+/// The callers to read, and how many of all were read and each bound left.
+fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
     let mut read = Vec::new();
     let (mut large, mut past_count, mut past_total) = (0, 0, 0);
     let mut spent = Size::default();
@@ -1340,21 +1339,17 @@ fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Cuts) {
             read.push(caller);
         }
     }
-    let mut cuts = Cuts::default();
-    cuts.add(large, "caller", too_large());
-    cuts.add(
-        past_count,
-        "caller",
-        format!("past the first {RESOLVER_CALLERS_MAX}"),
-    );
-    cuts.add(
+    let mut coverage = Coverage::new(callers.len());
+    coverage.cut(TOO_LARGE, large);
+    coverage.cut(Cause::PastFirst(RESOLVER_CALLERS_MAX), past_count);
+    coverage.cut(
+        Cause::PastTotal {
+            instructions: RESOLVER_INSTRUCTIONS_TOTAL,
+            blocks: RESOLVER_BLOCKS_TOTAL,
+        },
         past_total,
-        "caller",
-        format!(
-            "past {RESOLVER_INSTRUCTIONS_TOTAL} instructions or {RESOLVER_BLOCKS_TOTAL} blocks in all"
-        ),
     );
-    (read, cuts)
+    (read, coverage)
 }
 
 /// Longest name a resolver is read to pass, in characters.
@@ -1500,7 +1495,7 @@ pub(super) fn function_name(name: &str) -> bool {
 mod tests {
     use super::calls::Reach;
     use super::{
-        Coverage, Cuts, Passed, Passes, RESOLVERS, Resolved, passed, resolver_calls, says_phrase,
+        Cause, Coverage, Passed, Passes, RESOLVERS, Resolved, passed, resolver_calls, says_phrase,
     };
     use crate::analysis::decompile::CallArg;
     use crate::analysis::{Analysis, Overlay};
@@ -1622,7 +1617,7 @@ mod tests {
             f.blocks = vec![block.clone(); blocks];
             f
         };
-        let past = "1 caller past 262144 instructions or 131072 blocks in all";
+        let past = "(1 caller past 262144 instructions or 131072 blocks in all)";
         let long: Vec<u64> = (0..9).map(|i| 0x1000 + i * 0x10).collect();
         let short: Vec<u64> = (0..33).map(|i| 0x2000 + i * 0x10).collect();
         let mut a = Analysis {
@@ -1634,12 +1629,12 @@ mod tests {
             ..Analysis::default()
         };
         a.index_functions();
-        let (read, cuts) = super::within_bounds(&a, &long);
+        let (read, coverage) = super::within_bounds(&a, &long);
         assert_eq!(read, long[..8]);
-        assert_eq!(cuts.note(), past);
-        let (read, cuts) = super::within_bounds(&a, &short);
+        assert_eq!(coverage.summary(), format!("8 of 9 callers read {past}"));
+        let (read, coverage) = super::within_bounds(&a, &short);
         assert_eq!(read, short[..32]);
-        assert_eq!(cuts.note(), past);
+        assert_eq!(coverage.summary(), format!("32 of 33 callers read {past}"));
     }
 
     /// The catalog's description of `borer://dynimports` states the bounds
@@ -1722,12 +1717,12 @@ mod tests {
     /// When either line names another cause.
     #[test]
     fn a_caller_not_decompiled_is_named_so() {
-        let mut cuts = Cuts::default();
-        cuts.add(1, "caller", "not decompiled".to_owned());
+        let mut coverage = Coverage::new(2);
+        coverage.cut(Cause::NotDecompiled, 1);
         let found = Resolved {
             passes: Passes::default(),
             callers: vec![0x1000, 0x2000],
-            coverage: Coverage { total: 2, cuts },
+            coverage,
             lookup_apis: Vec::new(),
         };
         assert_eq!(

@@ -11,8 +11,8 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{gather, listed_args, reach_of, too_large};
-use super::coverage::Cuts;
+use super::calls::{Cap, gather, listed_args, reach_of};
+use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
 use super::literals::written_text;
 use super::*;
 use crate::analysis::decompile::CallArg;
@@ -67,19 +67,23 @@ pub(super) struct DecodedRow {
 pub(super) struct Decoded {
     /// The recovered strings, in listing order.
     pub(super) rows: Vec<DecodedRow>,
-    /// Decoder candidates examined.
-    pub(super) candidates: usize,
-    /// Call sites run across all candidates.
-    pub(super) sites: usize,
-    /// What each cap left unread.
-    left: Cuts,
+    /// Decoders run: candidates some site passes a data pointer to.
+    pub(super) decoders: usize,
+    /// Call sites the decoders were run at.
+    run: usize,
+    /// The candidates: how many were examined, and what each bound left.
+    candidates: Coverage<Candidate>,
+    /// The candidates' callers: how many were decompiled, and what each bound
+    /// left.
+    callers: Coverage<Caller>,
+    /// The candidates' call sites: how many were read, and what each bound
+    /// left.
+    sites: Coverage<Site>,
 }
 
-/// Returns the cause a candidate or call site is left under once
-/// [`SITE_RUNS_MAX`] runs are spent.
-fn spent() -> String {
-    format!("once {SITE_RUNS_MAX} runs were spent")
-}
+/// The cause a candidate or call site is left under once [`SITE_RUNS_MAX`]
+/// runs are spent.
+const SPENT: Cause = Cause::RunsSpent(SITE_RUNS_MAX);
 
 /// Collects the decoded strings of a program, once per set of names.
 ///
@@ -201,8 +205,10 @@ fn run_sites(
 /// rest are run at each site ([`run_sites`]) and the recovered strings
 /// sorted by text so the listing is deterministic. Once [`SITE_RUNS_MAX`]
 /// runs are spent no further candidate's callers are decompiled, since no
-/// site of theirs could run. What each cap left is counted under it
-/// ([`Cuts`]). A raised cancel flag
+/// site of theirs could run. What each bound left is counted under it
+/// ([`Coverage`]), the callers and sites of every candidate examined,
+/// since a caller not read may pass the data pointer that makes one a
+/// decoder. A raised cancel flag
 /// ([`Cancel`]) examines no further candidate; the request's answer then
 /// says it stopped, and the memo does not keep what was found.
 ///
@@ -214,8 +220,8 @@ fn run_sites(
 ///
 /// # Returns
 ///
-/// Every decoder's recovered strings, the candidates examined and the call
-/// sites run.
+/// Every decoder's recovered strings, the decoders run, and what was read
+/// of the candidates, their callers and their call sites.
 fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
     if p.refuses(Feature::Decompile).is_some() || x86_only(p, "decoded").is_err() {
         return Decoded::default();
@@ -236,42 +242,30 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         })
         .collect();
     candidates.sort_by(|l, r| r.0.cmp(&l.0).then(l.1.cmp(&r.1)));
-    let mut cut = Cuts::default();
-    cut.add(
+    let mut out = Decoded {
+        candidates: Coverage::new(candidates.len()),
+        ..Decoded::default()
+    };
+    out.candidates.cut(
+        Cause::PastFirst(CANDIDATES_MAX),
         candidates.len().saturating_sub(CANDIDATES_MAX),
-        "candidate",
-        format!("past the first {CANDIDATES_MAX}"),
     );
     candidates.truncate(CANDIDATES_MAX);
-    let mut rows: Vec<DecodedRow> = Vec::new();
-    let mut examined = 0usize;
-    let mut sites_run = 0usize;
     let total = candidates.len();
     for (i, &(_, decoder)) in candidates
         .iter()
         .enumerate()
         .take_while(|_| !Cancel::raised())
     {
-        let left = SITE_RUNS_MAX.saturating_sub(sites_run);
+        let left = SITE_RUNS_MAX.saturating_sub(out.run);
         if left == 0 {
-            cut.add(total - i, "candidate", spent());
+            out.candidates.cut(SPENT, total - i);
             break;
         }
         let Ok(reach) = reach_of(p, a, o, decoder) else {
             continue;
         };
-        let gathered = gather(p, a, o, &reach, CALLERS_MAX);
-        cut.add(
-            gathered.past_cap,
-            "caller",
-            format!("past the first {CALLERS_MAX} of a decoder"),
-        );
-        cut.add(gathered.large, "caller", too_large());
-        cut.add(
-            gathered.left_sites,
-            "call site",
-            "in callers not read".to_owned(),
-        );
+        let gathered = gather(p, a, o, &reach, Cap::whole(CALLERS_MAX));
         let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
             .found
             .iter()
@@ -284,32 +278,22 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .iter()
             .flat_map(|(_, _, args)| args.iter())
             .any(|arg| arg.value.is_some_and(|v| in_data(p, v)));
-        if sites.len() < MIN_SITES || !passes_pointer {
-            continue;
+        out.callers.merge(&gathered.callers.of_each());
+        let mut read = gathered.sites;
+        if sites.len() >= MIN_SITES && passes_pointer {
+            out.decoders += 1;
+            let run = run_sites(p, decoder, &sites, left, &mut out.rows);
+            out.run += run;
+            let past = sites.len().saturating_sub(SITES_MAX);
+            read.cut(Cause::PastFirstOfEach(SITES_MAX), past);
+            read.cut(SPENT, sites.len().saturating_sub(past).saturating_sub(run));
         }
-        examined += 1;
-        let run = run_sites(p, decoder, &sites, left, &mut rows);
-        sites_run += run;
-        let past = sites.len().saturating_sub(SITES_MAX);
-        cut.add(
-            past,
-            "call site",
-            format!("past the first {SITES_MAX} of a decoder"),
-        );
-        cut.add(
-            sites.len().saturating_sub(past).saturating_sub(run),
-            "call site",
-            spent(),
-        );
+        out.sites.merge(&read);
     }
-    rows.sort_by(|l, r| (&l.text, l.decoder, l.at).cmp(&(&r.text, r.decoder, r.at)));
-    rows.dedup();
-    Decoded {
-        rows,
-        candidates: examined,
-        sites: sites_run,
-        left: cut,
-    }
+    out.rows
+        .sort_by(|l, r| (&l.text, l.decoder, l.at).cmp(&(&r.text, r.decoder, r.at)));
+    out.rows.dedup();
+    out
 }
 
 /// The decoded strings a program holds, for the IOC collector to tag
@@ -409,20 +393,25 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         .filter(|r| filter.text.is_empty() || r.text.to_lowercase().contains(&filter.text))
         .collect();
     let total = rows.len();
-    let left = all.left.note();
     let mut out = format!(
-        "# {total} decoded string{} from {} decoder{} run at {} call site{}{}{left}\n",
+        "# {total} decoded string{} from {} decoder{} run at {} call site{}",
         plural(total),
-        all.candidates,
-        plural(all.candidates),
-        all.sites,
-        plural(all.sites),
-        if left.is_empty() {
-            ""
-        } else {
-            "; left unread: "
-        },
+        all.decoders,
+        plural(all.decoders),
+        all.run,
+        plural(all.run),
     );
+    for summary in [
+        (!all.candidates.complete()).then(|| all.candidates.summary()),
+        (!all.callers.complete()).then(|| all.callers.summary()),
+        (!all.sites.complete()).then(|| all.sites.summary()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = write!(out, "; {summary}");
+    }
+    out.push('\n');
     let start = filter.offset.min(total);
     let size = filter.limit.map_or(DECODED_PAGE, |n| n.min(DECODED_PAGE));
     let page = &rows[start..total.min(start.saturating_add(size))];

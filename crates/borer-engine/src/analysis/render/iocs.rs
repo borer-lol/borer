@@ -5,8 +5,8 @@
 //! indicator no code references is listed low and counted apart from the
 //! ones the program uses.
 
-use super::calls::{Reach, caller_coverage, gather, listed_args};
-use super::coverage::Coverage;
+use super::calls::{Cap, Reach, gather, listed_args};
+use super::coverage::{Caller, Coverage};
 use super::triage::call_sites;
 use super::*;
 use crate::analysis::decompile::CallArg;
@@ -231,7 +231,7 @@ struct Collected {
     full: bool,
     /// Of the functions calling a naming API, how many were decompiled and
     /// what each bound left.
-    callers: Coverage,
+    callers: Coverage<Caller>,
 }
 
 /// Collects every indicator of a program, once per set of names.
@@ -466,8 +466,9 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
 /// The functions calling a naming API: how many were decompiled, and how
 /// many were too large or past [`IOC_CALLERS_MAX`] in all; a raised cancel
 /// flag ([`Cancel`]) reads no further API.
-fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -> Coverage {
-    let (mut callers, mut large, mut read) = (0usize, 0usize, 0usize);
+fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -> Coverage<Caller> {
+    let mut callers: Coverage<Caller> = Coverage::default();
+    let mut attempted = 0usize;
     for &(api, pos, kind) in NAMING_APIS.iter().take_while(|_| !Cancel::raised()) {
         let Some(sym) = p
             .symbols
@@ -477,10 +478,9 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
             continue;
         };
         let reach = Reach::import(p, a, sym.addr, &sym.name);
-        let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX.saturating_sub(read));
-        callers += gathered.callers;
-        large += gathered.large;
-        read += gathered.callers - gathered.large - gathered.past_cap;
+        let gathered = gather(p, a, o, &reach, Cap::shared(IOC_CALLERS_MAX, attempted));
+        callers.merge(&gathered.callers);
+        attempted += gathered.attempted;
         for f in &gathered.found {
             let Some(site) = &f.site else {
                 continue;
@@ -515,7 +515,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
             }
         }
     }
-    caller_coverage(callers, large, callers - large - read, IOC_CALLERS_MAX)
+    callers
 }
 
 /// The text a naming API's argument names, read the way the API reads it.
@@ -804,12 +804,8 @@ pub fn iocs_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
             "# the collection stopped at {IOCS_MAX} indicators; a filter narrows what is read"
         );
     }
-    if all.callers.read() < all.callers.total {
-        let _ = writeln!(
-            out,
-            "# naming API callers: {}",
-            all.callers.summary("caller")
-        );
+    if !all.callers.complete() {
+        let _ = writeln!(out, "# naming API callers: {}", all.callers.summary());
     }
     let start = filter.offset.min(total);
     let size = filter.limit.map_or(IOCS_PAGE, |n| n.min(IOCS_PAGE));

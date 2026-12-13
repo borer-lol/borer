@@ -347,21 +347,22 @@ fn a_spent_budget_decompiles_no_further_caller() {
     let out = decoded_tsv(&p, &a, &o, "").expect("decoded");
     assert!(
         out.starts_with(
-            "# 0 decoded strings from 5 decoders run at 160 call sites; left unread: 1 candidate once 160 runs were spent\n"
+            "# 0 decoded strings from 5 decoders run at 160 call sites; 5 of 6 candidates read (1 candidate once 160 runs were spent)\n"
         ),
         "{out}"
     );
     assert_eq!(a.derived.held("plain_text"), 1, "{out}");
 }
 
-/// Past the first 200 callers of a decoder the rest are not decompiled, and
-/// the header counts them and the call sites they hold.
+/// Returns an image whose XOR decoder at `0x1000` is called once from each
+/// of 250 functions, each passing a buffer and the length 5, with `hello`
+/// encrypted at `0x3000`.
 ///
-/// One XOR decoder called once from each of 250 functions: 200 are read,
-/// 32 of their sites run, and the 50 callers left are named with their 50
-/// sites.
-#[test]
-fn callers_past_the_cap_are_counted_with_their_sites() {
+/// # Arguments
+///
+/// * `first` - The buffer the first 200 callers pass.
+/// * `rest` - The buffer the last 50 pass.
+fn called_from_250(first: u32, rest: u32) -> Program {
     let mut bytes = vec![0xccu8; 0x4000];
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     place(&mut bytes, &mut ranges, 0x1000, XOR_DECODE);
@@ -369,7 +370,13 @@ fn callers_past_the_cap_are_counted_with_their_sites() {
     for i in 0..250u64 {
         let at = 0x1100 + i * 0x10;
         let mut caller = Vec::new();
-        site2(&mut caller, at, 0x3000, 5, 0x1000);
+        site2(
+            &mut caller,
+            at,
+            if i < 200 { first } else { rest },
+            5,
+            0x1000,
+        );
         caller.push(0xc3);
         place(&mut bytes, &mut ranges, at, &caller);
     }
@@ -384,12 +391,78 @@ fn callers_past_the_cap_are_counted_with_their_sites() {
         ],
     );
     p.function_ranges = ranges;
+    p
+}
+
+/// Past the first 200 callers of a decoder the rest are not decompiled, and
+/// the header counts them and the call sites they hold.
+///
+/// One XOR decoder called once from each of 250 functions: 200 are read,
+/// 32 of their sites run, and the 50 callers left are named with their 50
+/// sites.
+#[test]
+fn callers_past_the_cap_are_counted_with_their_sites() {
+    let p = called_from_250(0x3000, 0x3000);
     let a = Analysis::compute(&p);
     let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
     assert!(
         out.lines().next().is_some_and(|l| l.ends_with(
-            " run at 32 call sites; left unread: 50 callers past the first 200 of a decoder, \
-             50 call sites in callers not read, 168 call sites past the first 32 of a decoder"
+            " run at 32 call sites; 200 of 250 callers read (50 callers past the first 200 of \
+             each); 32 of 250 call sites read (50 call sites in callers not read, 168 call \
+             sites past the first 32 of each)"
+        )),
+        "{out}"
+    );
+}
+
+/// A candidate dropped as no decoder still counts the callers each bound
+/// left unread, since a caller not read may pass the data pointer.
+///
+/// The first 200 callers of [`called_from_250`] pass the length 5 for
+/// their buffer and the last 50, past the cap, a `.data` pointer: the
+/// candidate is dropped, and the first line says 50 callers went unread.
+#[test]
+fn a_candidate_dropped_counts_the_callers_left_unread() {
+    let p = called_from_250(5, 0x3000);
+    let a = Analysis::compute(&p);
+    let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
+    let first = out.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("# 0 decoded strings from 0 decoders run at 0 call sites;"),
+        "{out}"
+    );
+    assert!(first.contains("50 callers past the first 200"), "{out}");
+}
+
+/// Two decoders each called from 40 sites run 32 sites of each, and the
+/// first line states the per-decoder cap as such: 64 sites read is not
+/// past a cap of 32.
+#[test]
+fn a_per_decoder_cap_is_stated_per_decoder() {
+    let mut bytes = vec![0xccu8; 0x3000];
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (decoder, caller) in [(0x1000u64, 0x1100u64), (0x1020, 0x1400)] {
+        place(&mut bytes, &mut ranges, decoder, XOR_DECODE);
+        let mut body = Vec::new();
+        for _ in 0..40 {
+            site2(
+                &mut body,
+                caller,
+                u32::try_from(DATA).expect("fits"),
+                5,
+                decoder,
+            );
+        }
+        body.push(0xc3);
+        place(&mut bytes, &mut ranges, caller, &body);
+    }
+    let p = image(bytes, ranges);
+    let a = Analysis::compute(&p);
+    let out = decoded_tsv(&p, &a, &Overlay::default(), "").expect("decoded");
+    assert!(
+        out.lines().next().is_some_and(|l| l.ends_with(
+            " from 2 decoders run at 64 call sites; 64 of 80 call sites read (16 call sites past \
+             the first 32 of each)"
         )),
         "{out}"
     );

@@ -1,106 +1,213 @@
-//! What a capped read left unread, each count under the cause that left it,
-//! written one way by every reader that caps its work.
+//! How much of a capped read was done: what it was offered, and how many
+//! each bound left unread, written one way by every reader that caps its
+//! work.
+
+use std::fmt;
+use std::marker::PhantomData;
 
 use crate::text::plural;
 
-/// One cause a capped read stopped at, and how much it left.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Cut {
-    /// How many it left.
-    count: usize,
-    /// What it counts, singular (`caller`, `call site`).
-    noun: &'static str,
-    /// The cause, written after the counted noun (`past the first 256`).
-    cause: String,
+/// What a [`Coverage`] counts, so a count of one thing cannot be added to
+/// a coverage of another.
+pub(super) trait Noun {
+    /// The noun, singular.
+    const ONE: &'static str;
 }
 
-/// What a capped read left unread, by cause, in the order the causes were
-/// first added.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct Cuts(Vec<Cut>);
+/// Functions calling a callee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Caller {}
 
-impl Cuts {
-    /// Adds what one cause left, to the count already under the same noun
-    /// and cause.
+impl Noun for Caller {
+    const ONE: &'static str = "caller";
+}
+
+/// Call instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Site {}
+
+impl Noun for Site {
+    const ONE: &'static str = "call site";
+}
+
+/// Functions examined as a decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Candidate {}
+
+impl Noun for Candidate {
+    const ONE: &'static str = "candidate";
+}
+
+/// Why a capped read left some unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cause {
+    /// Past the first this many, in the read's order.
+    PastFirst(usize),
+    /// Past the first this many of each of several reads merged into one.
+    PastFirstOfEach(usize),
+    /// Each over this many instructions or blocks.
+    TooLarge {
+        /// Most instructions one may hold.
+        instructions: usize,
+        /// Most basic blocks one may hold.
+        blocks: usize,
+    },
+    /// The decompiler gave no text for it.
+    NotDecompiled,
+    /// Past this many instructions or blocks summed over those read.
+    PastTotal {
+        /// Most instructions the read ones hold together.
+        instructions: usize,
+        /// Most basic blocks the read ones hold together.
+        blocks: usize,
+    },
+    /// Once this many emulator runs were spent.
+    RunsSpent(usize),
+    /// In a function that was not read.
+    InCallersNotRead,
+    /// Listed by the cross-references but missing from the decompiled text.
+    NotInText,
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cause::PastFirst(n) => write!(f, "past the first {n}"),
+            Cause::PastFirstOfEach(n) => write!(f, "past the first {n} of each"),
+            Cause::TooLarge {
+                instructions,
+                blocks,
+            } => write!(f, "over {instructions} instructions or {blocks} blocks"),
+            Cause::NotDecompiled => f.write_str("not decompiled"),
+            Cause::PastTotal {
+                instructions,
+                blocks,
+            } => write!(
+                f,
+                "past {instructions} instructions or {blocks} blocks in all"
+            ),
+            Cause::RunsSpent(n) => write!(f, "once {n} runs were spent"),
+            Cause::InCallersNotRead => f.write_str("in callers not read"),
+            Cause::NotInText => f.write_str("not in the decompiled text"),
+        }
+    }
+}
+
+/// How much of a capped read of one kind of thing was done: how many it was
+/// offered, and how many each cause left; the rest were read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Coverage<N> {
+    /// How many the read was offered.
+    total: usize,
+    /// How many each cause left, in the order the causes were first cut,
+    /// none zero.
+    cuts: Vec<(Cause, usize)>,
+    /// What is counted.
+    noun: PhantomData<N>,
+}
+
+impl<N> Default for Coverage<N> {
+    fn default() -> Self {
+        Coverage::new(0)
+    }
+}
+
+impl<N> Coverage<N> {
+    /// Returns the coverage of a read offered `total`, nothing left yet.
     ///
     /// # Arguments
     ///
-    /// * `count` - How many it left; zero is kept off the note.
-    /// * `noun` - What it counts, singular.
-    /// * `cause` - The cause, written after the counted noun.
-    pub(super) fn add(&mut self, count: usize, noun: &'static str, cause: String) {
-        match self
-            .0
-            .iter_mut()
-            .find(|c| c.noun == noun && c.cause == cause)
-        {
-            Some(cut) => cut.count = cut.count.saturating_add(count),
-            None => self.0.push(Cut { count, noun, cause }),
+    /// * `total` - How many the read is offered.
+    #[must_use]
+    pub(super) fn new(total: usize) -> Self {
+        Coverage {
+            total,
+            cuts: Vec::new(),
+            noun: PhantomData,
         }
     }
 
-    /// Returns how many the causes left in all.
-    #[must_use]
-    pub(super) fn count(&self) -> usize {
-        self.0.iter().fold(0, |sum, c| sum.saturating_add(c.count))
-    }
-
-    /// Returns the causes that left any as one phrase,
-    /// `3 callers over 32768 instructions, 1 caller not decompiled`.
-    ///
-    /// # Returns
-    ///
-    /// The phrase, empty when no cause left anything.
-    #[must_use]
-    pub(super) fn note(&self) -> String {
-        self.0
-            .iter()
-            .filter(|c| c.count > 0)
-            .map(|c| format!("{} {}{} {}", c.count, c.noun, plural(c.count), c.cause))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-/// How much of a capped read was done: how many it was offered, and what
-/// each cause left of them; the rest were read.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct Coverage {
-    /// How many the read was offered.
-    pub(super) total: usize,
-    /// What each cause left of them.
-    pub(super) cuts: Cuts,
-}
-
-impl Coverage {
-    /// Returns how many were read: those no cause left.
-    #[must_use]
-    pub(super) fn read(&self) -> usize {
-        self.total.saturating_sub(self.cuts.count())
-    }
-
-    /// Returns the read's coverage as one phrase,
-    /// `256 of 257 callers read (1 caller past the first 256)`.
+    /// Counts `count` more left under `cause`.
     ///
     /// # Arguments
     ///
-    /// * `noun` - What was offered, singular.
+    /// * `cause` - Why they were left.
+    /// * `count` - How many; zero changes nothing.
+    pub(super) fn cut(&mut self, cause: Cause, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match self.cuts.iter_mut().find(|(c, _)| *c == cause) {
+            Some((_, n)) => *n = n.saturating_add(count),
+            None => self.cuts.push((cause, count)),
+        }
+    }
+
+    /// Adds another read of the same kind: its offer and what it left.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other read.
+    pub(super) fn merge(&mut self, other: &Coverage<N>) {
+        self.total = self.total.saturating_add(other.total);
+        for &(cause, count) in &other.cuts {
+            self.cut(cause, count);
+        }
+    }
+
+    /// Returns the coverage with each count cap stated per read, for a read
+    /// merged with others of its kind that each had a cap of their own.
+    #[must_use]
+    pub(super) fn of_each(mut self) -> Self {
+        for (cause, _) in &mut self.cuts {
+            if let Cause::PastFirst(n) = *cause {
+                *cause = Cause::PastFirstOfEach(n);
+            }
+        }
+        self
+    }
+
+    /// Returns how many were read: those no cause left.
+    #[must_use]
+    pub(super) fn read(&self) -> usize {
+        let left = self
+            .cuts
+            .iter()
+            .fold(0usize, |sum, (_, n)| sum.saturating_add(*n));
+        self.total.saturating_sub(left)
+    }
+
+    /// Tells whether every one offered was read.
+    #[must_use]
+    pub(super) fn complete(&self) -> bool {
+        self.cuts.is_empty()
+    }
+}
+
+impl<N: Noun> Coverage<N> {
+    /// Returns the read's coverage as one phrase,
+    /// `256 of 257 callers read (1 caller past the first 256)`.
     ///
     /// # Returns
     ///
     /// The phrase, the causes in parentheses when any left something.
     #[must_use]
-    pub(super) fn summary(&self, noun: &str) -> String {
-        let note = self.cuts.note();
+    pub(super) fn summary(&self) -> String {
+        let causes: Vec<String> = self
+            .cuts
+            .iter()
+            .map(|(cause, n)| format!("{n} {}{} {cause}", N::ONE, plural(*n)))
+            .collect();
         format!(
-            "{} of {} {noun}{} read{}",
+            "{} of {} {}{} read{}",
             self.read(),
             self.total,
+            N::ONE,
             plural(self.total),
-            if note.is_empty() {
+            if causes.is_empty() {
                 String::new()
             } else {
-                format!(" ({note})")
+                format!(" ({})", causes.join(", "))
             }
         )
     }
@@ -108,34 +215,35 @@ impl Coverage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Coverage, Cuts};
+    use super::{Caller, Cause, Coverage};
 
-    /// The causes are written in the order first added, a repeated cause
-    /// summed, a zero one left out, and the read derived from the rest.
+    /// The causes are written in the order first cut, a repeated cause
+    /// summed, a zero one left out, a merged read added, and the read
+    /// derived from the rest.
     ///
     /// # Panics
     ///
     /// When the phrase or the read count differ.
     #[test]
     fn the_coverage_names_each_cause_that_left_some() {
-        let mut cuts = Cuts::default();
-        cuts.add(1, "caller", "past the first 256".to_owned());
-        cuts.add(0, "caller", "over 32768 instructions".to_owned());
-        cuts.add(2, "caller", "past the first 256".to_owned());
-        cuts.add(1, "caller", "not decompiled".to_owned());
-        let coverage = Coverage { total: 10, cuts };
-        assert_eq!(coverage.read(), 6);
-        assert_eq!(
-            coverage.summary("caller"),
-            "6 of 10 callers read (3 callers past the first 256, 1 caller not decompiled)"
+        let mut coverage: Coverage<Caller> = Coverage::new(10);
+        coverage.cut(Cause::PastFirst(256), 1);
+        coverage.cut(
+            Cause::TooLarge {
+                instructions: 32_768,
+                blocks: 4096,
+            },
+            0,
         );
+        coverage.cut(Cause::PastFirst(256), 2);
+        let mut other: Coverage<Caller> = Coverage::new(2);
+        other.cut(Cause::NotDecompiled, 1);
+        coverage.merge(&other);
+        assert_eq!(coverage.read(), 8);
         assert_eq!(
-            Coverage {
-                total: 1,
-                cuts: Cuts::default()
-            }
-            .summary("caller"),
-            "1 of 1 caller read"
+            coverage.summary(),
+            "8 of 12 callers read (3 callers past the first 256, 1 caller not decompiled)"
         );
+        assert_eq!(Coverage::<Caller>::new(1).summary(), "1 of 1 caller read");
     }
 }
