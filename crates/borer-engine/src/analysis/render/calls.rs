@@ -319,18 +319,18 @@ pub(super) struct Found {
 pub(super) enum Missing {
     /// Its caller is too large to decompile ([`Size::too_large`]).
     TooLarge,
-    /// Its caller was read, but the function does not decompile or the
-    /// text cut the call's block.
-    NotInText,
+    /// Its caller gave no decompiled text.
+    NotDecompiled,
+    /// Its caller decompiled, but the text cut the call's block.
+    Cut,
 }
 
 impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Missing::TooLarge => write!(f, "the caller is {TOO_LARGE}"),
-            Missing::NotInText => {
-                f.write_str("the function does not decompile or the block is cut")
-            }
+            Missing::NotDecompiled => f.write_str("the caller does not decompile"),
+            Missing::Cut => f.write_str("the text cut its block"),
         }
     }
 }
@@ -422,10 +422,9 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// decompiled once, through the memo and across the cores, and its recorded
 /// calls ([`call_sites`]) that reach the callee are the sites: a call
 /// through a register loaded from the slot is found that way too. A call or
-/// jump the cross-references list in a caller too large, or in a caller
-/// read but no text makes (the function does not decompile, or the block
-/// was cut), is kept without arguments; one in a caller past the cap is
-/// only counted. The thunks' own jumps are not call sites.
+/// jump the cross-references list in a caller too large or not decompiled,
+/// or in a block the text cut, is kept without arguments; one in a caller
+/// past the cap is only counted. The thunks' own jumps are not call sites.
 ///
 /// # Arguments
 ///
@@ -452,10 +451,15 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         &read_list,
         DECOMPILE_PAR_MIN,
         || (),
-        |(), &c| call_sites(p, a, o, c, |t| reach.reaches(t)).unwrap_or_default(),
+        |(), &c| call_sites(p, a, o, c, |t| reach.reaches(t)),
     );
     let mut found: Vec<Found> = Vec::new();
+    let mut failed: BTreeSet<u64> = BTreeSet::new();
     for (&caller, sites) in read_list.iter().zip(decompiled) {
+        let Some(sites) = sites else {
+            failed.insert(caller);
+            continue;
+        };
         for site in sites {
             branches.remove(&site.at);
             found.push(Found {
@@ -465,19 +469,22 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
             });
         }
     }
+    coverage.cut(Cause::NotDecompiled, failed.len());
     let (mut past_cap_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
     for (at, caller) in branches {
         let missing = if too_large.binary_search(&caller).is_ok() {
             Missing::TooLarge
+        } else if failed.contains(&caller) {
+            Missing::NotDecompiled
         } else if read_list.binary_search(&caller).is_ok() {
-            Missing::NotInText
+            Missing::Cut
         } else {
             past_cap_sites += 1;
             continue;
         };
         match missing {
-            Missing::TooLarge => in_unread += 1,
-            Missing::NotInText => not_in_text += 1,
+            Missing::TooLarge | Missing::NotDecompiled => in_unread += 1,
+            Missing::Cut => not_in_text += 1,
         }
         found.push(Found {
             caller,
