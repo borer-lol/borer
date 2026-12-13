@@ -13,11 +13,12 @@ use super::{measured, serial};
 ///
 /// Two thousand `GetProcAddress` symbols at one slot, as import descriptors
 /// sharing their tables give, 1,024 `jmp [slot]` thunks, and 6 callers
-/// passing one name, half through the slot and half through a thunk, few
-/// enough that the read runs on the measured thread on any core count: the
-/// read keeps one entry for the slot and its thunks, not a copy per
-/// symbol, and matches each call to its slot once, so its peak heap stays
-/// under 1 `MiB`.
+/// passing one name, half through the slot and half through a thunk. The
+/// heap counter is process-wide, so it counts any worker thread the read
+/// starts, and the serial lock keeps other tests' heap out of it. The read
+/// keeps one entry for the slot and its thunks, not a copy per symbol, and
+/// matches each call to its slot once, so its peak heap stays under 1
+/// `MiB`.
 #[test]
 fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     let _serial = serial();
