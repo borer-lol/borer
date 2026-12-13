@@ -420,7 +420,8 @@ fn callers_past_the_cap_are_counted_with_their_sites() {
 ///
 /// The first 200 callers of [`called_from_250`] pass the length 5 for
 /// their buffer and the last 50, past the cap, a `.data` pointer: the
-/// candidate is dropped, and the first line says 50 callers went unread.
+/// candidate is dropped, and the first line says 50 callers went unread
+/// with their 50 call sites.
 #[test]
 fn a_candidate_dropped_counts_the_callers_left_unread() {
     let p = called_from_250(5, 0x3000);
@@ -432,6 +433,7 @@ fn a_candidate_dropped_counts_the_callers_left_unread() {
         "{out}"
     );
     assert!(first.contains("50 callers past the first 200"), "{out}");
+    assert!(first.contains("50 call sites in callers not read"), "{out}");
 }
 
 /// A caller of several candidates counts once among their callers.
