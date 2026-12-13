@@ -134,3 +134,45 @@ fn a_chain_decided_a_link_per_round_polishes() {
     let out = polished_quickly(&text);
     assert!(out.contains(&format!("char* {};", name(0))), "{out}");
 }
+
+/// Returns a chain of `links` local copies written against the order
+/// the locals are declared in, plus a local declared first that is
+/// copied from every link, head first.
+///
+/// # Arguments
+///
+/// * `links` - The locals in the chain.
+fn a_chain_with_a_local_copied_from_each_link(links: u64) -> String {
+    let name = |k: u64| format!("local_{:x}", 8 * (k + 2));
+    let declared: Vec<String> = (0..links).map(name).collect();
+    let copies: String = (0..links - 1)
+        .rev()
+        .map(|k| format!("{} = {};\n", name(k), name(k + 1)))
+        .collect();
+    let gathered: String = (0..links)
+        .rev()
+        .map(|k| format!("local_8 = {};\n", name(k)))
+        .collect();
+    format!(
+        "// signature: void f(char *a1)\nuint64_t local_8, {};\n\n{} = strdup(a1);\n{copies}{gathered}g(local_8);\ng({});\n",
+        declared.join(", "),
+        name(links - 1),
+        name(0)
+    )
+}
+
+/// A local copied from every link of a chain the locals type one by one
+/// holds the polish's heap to the size of the text: who reads a local is
+/// kept once, not once per reading.
+#[test]
+fn a_local_copied_from_each_link_of_a_chain_holds_little_heap() {
+    let _serial = serial();
+    let [short, long] = [1500, 3000].map(|links| {
+        let text = a_chain_with_a_local_copied_from_each_link(links);
+        super::measured(|| polished_quickly(&text)).1
+    });
+    assert!(
+        long < 3 * short,
+        "{short} bytes at 1500 links, {long} at 3000"
+    );
+}

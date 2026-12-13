@@ -114,9 +114,11 @@ impl Pointers {
 /// types never depend on the order the locals are declared in, and a
 /// local copied from two locals of different types stays a word.
 ///
-/// A local is read again only once a name its last reading looked up
-/// ([`local_copy_pointer`]'s `reads`) is typed, so a chain of copies
-/// costs a reading per link, in any order.
+/// A local is read again only once a name one of its readings looked up
+/// ([`local_copy_pointer`]'s `reads`) is typed, and one that waits only
+/// once every local it waits for is, so a chain of copies costs a
+/// reading per link, in any order, and a local copied from every link
+/// two in all.
 ///
 /// # Arguments
 ///
@@ -151,11 +153,12 @@ fn copied_pointers(
             api: None,
             stale: true,
             waits: false,
+            waits_on: BTreeSet::new(),
         })
         .collect();
-    let candidates: BTreeSet<&str> = words.iter().map(|w| w.name).collect();
     let mut list = Worklist {
         definers: &definers,
+        candidates: words.iter().map(|w| w.name).collect(),
         words,
         readers: BTreeMap::new(),
         sig_changed,
@@ -169,7 +172,7 @@ fn copied_pointers(
                 word.stale = false;
                 let name = word.name;
                 if ptrs.get(name).is_none()
-                    && let Some(ty) = list.read(k, ptrs, &candidates)
+                    && let Some(ty) = list.read(k, ptrs, Round::Strict)
                 {
                     list.type_word(ptrs, name, ty);
                 }
@@ -181,7 +184,9 @@ fn copied_pointers(
             .collect();
         let decided: Vec<(&str, &'static str)> = waiting
             .into_iter()
-            .filter_map(|(k, name)| Some((name, list.read(k, ptrs, &BTreeSet::new())?)))
+            .filter_map(|(k, name)| {
+                Some((name, list.read(k, ptrs, Round::Decide(&BTreeSet::new()))?))
+            })
             .collect();
         if decided.is_empty() {
             break;
@@ -198,11 +203,13 @@ fn copied_pointers(
 struct Worklist<'d, 'a> {
     /// The function, with what declares or defines each name.
     definers: &'d Definers<'a>,
+    /// The names of `words`, which a copy may wait for.
+    candidates: BTreeSet<&'a str>,
     /// Each local in declaration order.
     words: Vec<WordLocal<'a>>,
-    /// Each name with the locals whose last reading looked it up, by
-    /// index into `words`.
-    readers: BTreeMap<&'a str, Vec<usize>>,
+    /// Each local of `candidates` with the locals whose readings looked it
+    /// up while it was untyped, by index into `words`.
+    readers: BTreeMap<&'a str, BTreeSet<usize>>,
     /// Whether the signature was retyped.
     sig_changed: bool,
 }
@@ -215,26 +222,32 @@ impl Worklist<'_, '_> {
     ///
     /// * `k` - The local, by index into `words`.
     /// * `ptrs` - The locals typed so far.
-    /// * `waiting` - The locals a copy waits for while untyped.
+    /// * `round` - The locals a copy waits for while untyped.
     ///
     /// # Returns
     ///
     /// The type, or `None` when it has none or waits.
-    fn read(
-        &mut self,
-        k: usize,
-        ptrs: &Pointers,
-        waiting: &BTreeSet<&str>,
-    ) -> Option<&'static str> {
+    fn read(&mut self, k: usize, ptrs: &Pointers, round: Round<'_, '_>) -> Option<&'static str> {
         let definers = self.definers;
         let sig_changed = self.sig_changed;
+        let waiting = match round {
+            Round::Strict => &self.candidates,
+            Round::Decide(waiting) => waiting,
+        };
         let word = self.words.get_mut(k)?;
         let mut reads = Vec::new();
         let copied = local_copy_pointer(definers, &word.at, word.name, ptrs, waiting, &mut reads);
-        for read in reads {
-            self.readers.entry(read).or_default().push(k);
-        }
         word.waits = copied.is_err();
+        word.waits_on.clear();
+        for (read, link) in reads {
+            if ptrs.get(read).is_some() || !self.candidates.contains(read) {
+                continue;
+            }
+            self.readers.entry(read).or_default().insert(k);
+            if word.waits && matches!(link, Link::Source) && waiting.contains(read) {
+                word.waits_on.insert(read);
+            }
+        }
         copied.ok()?.or_else(|| {
             *word.api.get_or_insert_with(|| {
                 sig_changed
@@ -244,7 +257,8 @@ impl Worklist<'_, '_> {
         })
     }
 
-    /// Types a local and marks the locals that read it to be read again.
+    /// Types a local and marks the locals that read it to be read again,
+    /// save one still waiting for another local.
     ///
     /// # Arguments
     ///
@@ -255,7 +269,8 @@ impl Worklist<'_, '_> {
         ptrs.push(name, ty);
         for &reader in self.readers.get(name).into_iter().flatten() {
             if let Some(w) = self.words.get_mut(reader) {
-                w.stale = true;
+                let still_waits = w.waits_on.remove(name) && !w.waits_on.is_empty();
+                w.stale |= !still_waits;
             }
         }
     }
@@ -269,11 +284,22 @@ struct WordLocal<'a> {
     at: Vec<usize>,
     /// The type a library call's use gives it, once read.
     api: Option<Option<&'static str>>,
-    /// Whether a name its last reading looked up was typed since, or it
-    /// was never read.
+    /// Whether a name one of its readings looked up was typed since, or
+    /// it was never read.
     stale: bool,
     /// Whether its last reading waited for a local not typed yet.
     waits: bool,
+    /// The locals its last reading waited for that are not typed yet.
+    waits_on: BTreeSet<&'a str>,
+}
+
+/// Which untyped locals a reading by [`Worklist::read`] waits for.
+#[derive(Debug, Clone, Copy)]
+enum Round<'r, 'a> {
+    /// Every candidate, while answers that wait for nothing come in.
+    Strict,
+    /// Only these, once no answer that waits for nothing is left.
+    Decide(&'r BTreeSet<&'a str>),
 }
 
 /// How a local looked up by [`local_copy_pointer`] relates to the local
@@ -1139,40 +1165,45 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `waiting` - The locals that may yet be typed: a copy from one still
 ///   untyped waits for it. A local copied into, or written beside, is
 ///   read as it is: it takes its type from its own sources, not this one.
-/// * `reads` - Takes each name looked up in `ptrs`: the answer changes
-///   only when one of them is resolved.
+/// * `reads` - Takes each name looked up in `ptrs`, with how it relates
+///   to `name`: the answer changes only when one of them is resolved.
 ///
 /// # Returns
 ///
-/// The type, or `None` when the copies give none or disagree.
+/// The type, or `None` when the copies give none or disagree. A line
+/// that waits decides nothing, but the lines after it are still read,
+/// so `reads` holds every local it waits for.
 ///
 /// # Errors
 ///
-/// [`Waits`] when a local of `waiting` it looks up is not typed yet.
+/// [`Waits`] when a local of `waiting` it looks up is not typed yet and
+/// no other line rules a type out.
 fn local_copy_pointer<'a>(
     definers: &Definers<'a>,
     at: &[usize],
     name: &str,
     ptrs: &Pointers,
     waiting: &BTreeSet<&str>,
-    reads: &mut Vec<&'a str>,
+    reads: &mut Vec<(&'a str, Link)>,
 ) -> Result<Option<&'static str>, Waits> {
     let lines = definers.lines();
     let mut typed = |local: &'a str, link: Link| {
-        reads.push(local);
+        reads.push((local, link));
         match (ptrs.get(local), link) {
-            (Some(ty), _) => Ok(Some(ty)),
+            (Some(ty), Link::Source | Link::Target) => Ok(Some(ty)),
             (None, Link::Source) if waiting.contains(local) => Err(Waits),
             (None, Link::Source | Link::Target) => Ok(None),
         }
     };
+    let address = format!("&{name}");
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
-    if on().any(|(_, l)| !l.starts_with("//") && l.contains(&format!("&{name}"))) {
+    if on().any(|(_, l)| !l.starts_with("//") && l.contains(&address)) {
         return Ok(None);
     }
     let mut found: Option<&'static str> = None;
     let mut byte_step = false;
-    for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
+    let mut waits = false;
+    'lines: for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
         let stmt = line.trim().strip_suffix(';').unwrap_or("");
         let parts: Vec<&str> = stmt.split(" = ").collect();
         let is_chain_write = parts.len() >= 2
@@ -1196,7 +1227,11 @@ fn local_copy_pointer<'a>(
                 let Some((base, stepped)) = stepped_base(rhs) else {
                     return Ok(None);
                 };
-                if let Some(ty) = typed(base, Link::Source)? {
+                let Ok(source) = typed(base, Link::Source) else {
+                    waits = true;
+                    continue 'lines;
+                };
+                if let Some(ty) = source {
                     if !agrees(&mut found, ty) {
                         return Ok(None);
                     }
@@ -1236,6 +1271,9 @@ fn local_copy_pointer<'a>(
                 return Ok(None);
             }
         }
+    }
+    if waits {
+        return Err(Waits);
     }
     Ok(found.filter(|&f| !byte_step || f == "char*"))
 }
