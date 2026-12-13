@@ -252,8 +252,17 @@ struct Passes {
 /// names past [`NAMES_MAX`] are held only to count each once.
 #[derive(Debug, Default)]
 struct Tally {
-    /// What the read keeps.
-    passes: Passes,
+    /// Functions resolved by name, the first [`NAMES_MAX`] names kept.
+    apis: BTreeSet<String>,
+    /// Libraries loaded by name, the first [`NAMES_MAX`] names kept.
+    dlls: BTreeSet<String>,
+    /// The function lookups made.
+    lookups: usize,
+    /// Of those, the ones passing a name the reader cannot spell.
+    unread_lookups: usize,
+    /// Calls at a slot a library load shares with a function lookup that
+    /// pass no name the reader spells.
+    unread_shared: usize,
     /// Functions passed past [`NAMES_MAX`], not kept.
     apis_dropped: BTreeSet<String>,
     /// Libraries passed past [`NAMES_MAX`], not kept.
@@ -300,11 +309,11 @@ impl Tally {
             return;
         };
         if libraries.is_some() && functions.names.is_empty() {
-            self.passes.unread_shared += 1;
+            self.unread_shared += 1;
             return;
         }
-        self.passes.lookups += 1;
-        self.passes.unread_lookups += usize::from(!functions.spelled());
+        self.lookups += 1;
+        self.unread_lookups += usize::from(!functions.spelled());
         for name in functions.names {
             self.keep_function(name);
         }
@@ -317,7 +326,7 @@ impl Tally {
     /// * `name` - The function's name.
     fn keep_function(&mut self, name: String) {
         let full = self.full();
-        keep(name, full, &mut self.passes.apis, &mut self.apis_dropped);
+        keep(name, full, &mut self.apis, &mut self.apis_dropped);
     }
 
     /// Keeps one library name passed ([`keep`]).
@@ -327,23 +336,29 @@ impl Tally {
     /// * `name` - The library's name.
     fn keep_library(&mut self, name: String) {
         let full = self.full();
-        keep(name, full, &mut self.passes.dlls, &mut self.dlls_dropped);
+        keep(name, full, &mut self.dlls, &mut self.dlls_dropped);
     }
 
     /// Tells whether [`NAMES_MAX`] names are kept, functions and libraries
     /// together.
     fn full(&self) -> bool {
-        self.passes.apis.len() + self.passes.dlls.len() >= NAMES_MAX
+        self.apis.len() + self.dlls.len() >= NAMES_MAX
     }
 
     /// Returns what the read keeps: the names kept, and the count of every
     /// distinct name passed and of those [`NAMES_MAX`] left.
-    fn finish(mut self) -> Passes {
+    fn finish(self) -> Passes {
         let dropped = self.apis_dropped.len() + self.dlls_dropped.len();
-        let kept = self.passes.apis.len() + self.passes.dlls.len();
-        self.passes.names = Coverage::new(kept + dropped);
-        self.passes.names.cut(Cause::PastFirst(NAMES_MAX), dropped);
-        self.passes
+        let mut names = Coverage::new(self.apis.len() + self.dlls.len() + dropped);
+        names.cut(Cause::PastFirst(NAMES_MAX), dropped);
+        Passes {
+            apis: self.apis,
+            dlls: self.dlls,
+            lookups: self.lookups,
+            unread_lookups: self.unread_lookups,
+            unread_shared: self.unread_shared,
+            names,
+        }
     }
 }
 
