@@ -478,27 +478,19 @@ fn a_counted_name_is_read_from_its_buffer() {
     ];
     let mut counted = vec![18u8, 0, 19, 0, 0, 0, 0, 0];
     counted.extend(0x2020u64.to_le_bytes());
-    let mut p = resolver_image(
+    let p = ldr_lookup_image(
         &[(0x1040, lookup_at_1040()), (0x1060, unreadable)],
         &[
             (0x2000, counted.as_slice()),
             (0x2020, b"WriteProcessMemory\0".as_slice()),
         ],
-        0x2800,
     );
-    p.symbols = vec![Symbol {
-        name: "ntdll.dll!LdrGetProcedureAddress".to_owned(),
-        addr: 0x2800,
-        kind: SymbolKind::Import,
-    }];
-    let a = Analysis::compute(&p);
-    let o = Overlay::default();
+    let (imports, triage) = imports_and_triage(&p);
     assert_eq!(
-        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        imports,
         "# 1 function resolved at runtime, 0 libraries loaded, from 2 callers\n\
          # resolved functions:\n  WriteProcessMemory\n"
     );
-    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(
         triage.contains(
             "\n# blind spot: 1 of 2 function lookups (LdrGetProcedureAddress) passes a name"
@@ -620,6 +612,51 @@ fn a_counted_library_name_is_read_on_x64() {
     );
 }
 
+/// `LdrGetProcedureAddress` passed a null name and the ordinal 5 looks the
+/// function up by ordinal: no name goes unread.
+#[test]
+fn an_ordinal_lookup_by_ldr_get_procedure_address_is_read() {
+    let mut code = vec![0x31u8, 0xc9, 0x31, 0xd2]; // ASM: xor ecx, ecx; xor edx, edx
+    code.extend([0x41, 0xb8, 0x05, 0x00, 0x00, 0x00]); // ASM: mov r8d, 5
+    code.extend([0x45, 0x31, 0xc9, 0xff, 0x15]); // ASM: xor r9d, r9d; call [rip+disp]
+    code.extend(lo32(from_usize(0x2800 - (0x1040 + 19))).to_le_bytes());
+    code.push(0xc3); // ASM: ret
+    let (imports, triage) = imports_and_triage(&ldr_lookup_image(&[(0x1040, code)], &[]));
+    assert_eq!(
+        imports,
+        "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
+    );
+    assert!(!triage.contains("function lookup"), "{triage}");
+}
+
+/// Returns [`resolver_image`] with `ntdll.dll!LdrGetProcedureAddress`
+/// imported at the slot `0x2800`.
+///
+/// # Arguments
+///
+/// * `functions` - Each function's entry and body.
+/// * `data` - Bytes placed in `.rdata`, each at its address.
+fn ldr_lookup_image(functions: &[(usize, Vec<u8>)], data: &[(usize, &[u8])]) -> Program {
+    let mut p = resolver_image(functions, data, 0x2800);
+    p.symbols = vec![Symbol {
+        name: "ntdll.dll!LdrGetProcedureAddress".to_owned(),
+        addr: 0x2800,
+        kind: SymbolKind::Import,
+    }];
+    p
+}
+
+/// Returns the dynamic imports answer and the triage of `p` under an empty
+/// overlay.
+fn imports_and_triage(p: &Program) -> (String, String) {
+    let a = Analysis::compute(p);
+    let o = Overlay::default();
+    (
+        borer_engine::analysis::render::dynamic_imports_tsv(p, &a, &o),
+        borer_engine::analysis::render::triage_tsv(p, &a, &o),
+    )
+}
+
 /// On 32-bit x86 the `UNICODE_STRING`'s buffer pointer is four bytes in.
 #[test]
 fn a_counted_library_name_is_read_on_x86() {
@@ -647,13 +684,11 @@ fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
             kind: SymbolKind::Import,
         })
         .to_vec();
-    let a = Analysis::compute(&p);
-    let o = Overlay::default();
+    let (imports, triage) = imports_and_triage(&p);
     assert_eq!(
-        borer_engine::analysis::render::dynamic_imports_tsv(&p, &a, &o),
+        imports,
         "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n"
     );
-    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(!triage.contains("function lookup"), "{triage}");
     assert!(
         triage.contains(

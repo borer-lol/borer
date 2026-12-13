@@ -869,6 +869,17 @@ enum Looks {
     Library,
 }
 
+/// Where a function lookup takes an export's ordinal instead of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ordinal {
+    /// In the name argument, as a value below `0x10000`
+    /// (`GetProcAddress`).
+    InName,
+    /// In the argument at this position, the first `0`, when the name is
+    /// null (`LdrGetProcedureAddress`).
+    At(usize),
+}
+
 /// How a resolver's name argument encodes its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spelling {
@@ -891,6 +902,8 @@ struct Resolver {
     api: &'static str,
     /// What it looks up.
     looks: Looks,
+    /// Where it takes an ordinal; `None` for a library load.
+    ordinal: Option<Ordinal>,
     /// The name argument's position, the first `0`.
     name_at: usize,
     /// How the name is encoded.
@@ -902,48 +915,56 @@ const RESOLVERS: [Resolver; 8] = [
     Resolver {
         api: "GetProcAddress",
         looks: Looks::Function,
+        ordinal: Some(Ordinal::InName),
         name_at: 1,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LdrGetProcedureAddress",
         looks: Looks::Function,
+        ordinal: Some(Ordinal::At(2)),
         name_at: 1,
         spelling: Spelling::AnsiString,
     },
     Resolver {
         api: "LoadLibraryA",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LoadLibraryW",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 0,
         spelling: Spelling::Wide,
     },
     Resolver {
         api: "LoadLibraryExA",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LoadLibraryExW",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 0,
         spelling: Spelling::Wide,
     },
     Resolver {
         api: "GetModuleHandleA",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LdrLoadDll",
         looks: Looks::Library,
+        ordinal: None,
         name_at: 2,
         spelling: Spelling::UnicodeString,
     },
@@ -1513,8 +1534,9 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
 /// name at its constant value in the resolver's spelling ([`spelled`]: one
 /// kept in a code section prints as its address, one the overlay names as
 /// that name), kept when it reads as the kind of name the resolver looks up
-/// ([`library_name`], [`function_name`]). Else a function lookup passing a
-/// value below `0x10000` that is no address in the image passes an ordinal.
+/// ([`library_name`], [`function_name`]). Else a function lookup passes an
+/// ordinal where it takes one ([`Ordinal`]): a name below `0x10000` that is
+/// no address in the image, or a nonzero ordinal beside a null name.
 ///
 /// msvcrt's `rename` calls `GetProcAddress(hModule, 0x10003ecc)` for
 /// `"MoveFileA"`, and triage called all 19 of its lookups unreadable.
@@ -1547,11 +1569,14 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
         Looks::Function => function_name(name),
         Looks::Library => library_name(name),
     };
-    let ordinal = match resolver.looks {
-        Looks::Function => arg
+    let ordinal = match resolver.ordinal {
+        Some(Ordinal::InName) => arg
             .value
             .is_some_and(|v| v != 0 && v < ORDINAL_END && p.section_at(v).is_none()),
-        Looks::Library => false,
+        Some(Ordinal::At(at)) => {
+            arg.value == Some(0) && args.get(at).and_then(|o| o.value).is_some_and(|v| v != 0)
+        }
+        None => false,
     };
     match text {
         Some(name) if kept(&name) => Passed::Named(name),
@@ -1679,12 +1704,13 @@ mod tests {
         );
     }
 
-    /// Only a function lookup passing a value from 1 to `0xffff` passes an
-    /// ordinal.
+    /// Only a function lookup passing a value from 1 to `0xffff` as its
+    /// name, or a nonzero ordinal beside a null name where it takes one,
+    /// passes an ordinal.
     ///
-    /// A library load passing one, or a lookup passing zero (the flags
-    /// `LoadLibraryExA` takes second, at a shared slot), passes nothing it
-    /// reads.
+    /// A library load passing one, a lookup passing zero (the flags
+    /// `LoadLibraryExA` takes second, at a shared slot), or a null name
+    /// beside a zero ordinal passes nothing it reads.
     ///
     /// # Panics
     ///
@@ -1697,6 +1723,15 @@ mod tests {
         assert_eq!(read(&p, "LoadLibraryA", &small), Some(Passed::Unread));
         let zero = [(Some(0x12), None), (Some(0), None)];
         assert_eq!(read(&p, "GetProcAddress", &zero), Some(Passed::Unread));
+        let null = |ordinal: u64| [(Some(0x12), None), (Some(0), None), (Some(ordinal), None)];
+        assert_eq!(
+            read(&p, "LdrGetProcedureAddress", &null(5)),
+            Some(Passed::Ordinal)
+        );
+        assert_eq!(
+            read(&p, "LdrGetProcedureAddress", &null(0)),
+            Some(Passed::Unread)
+        );
     }
 
     /// Past [`NAMES_MAX`] distinct names a new one is counted, not kept,
