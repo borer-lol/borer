@@ -1082,7 +1082,7 @@ impl Reading {
     }
 }
 
-/// What the read resolver calls pass, tallied.
+/// What the read resolver calls pass, as the read keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Passes {
     /// Functions resolved by name.
@@ -1096,13 +1096,24 @@ struct Passes {
     /// Calls at a slot a library load shares with a function lookup that pass
     /// a name the reader cannot spell.
     unread_shared: usize,
+    /// How many distinct names were passed, and how many of them
+    /// [`NAMES_MAX`] left.
+    names: Coverage<Name>,
+}
+
+/// What the read resolver calls pass, tallied while they are read: the
+/// names past [`NAMES_MAX`] are held only to count each once.
+#[derive(Debug, Default)]
+struct Tally {
+    /// What the read keeps.
+    passes: Passes,
     /// Functions passed past [`NAMES_MAX`], not kept.
     apis_dropped: BTreeSet<String>,
     /// Libraries passed past [`NAMES_MAX`], not kept.
     dlls_dropped: BTreeSet<String>,
 }
 
-impl Passes {
+impl Tally {
     /// Adds what one call passes, read under each resolver at its slot.
     ///
     /// Two import descriptors sharing a table name one slot for several
@@ -1142,11 +1153,11 @@ impl Passes {
             return;
         };
         if libraries.is_some() && functions.names.is_empty() {
-            self.unread_shared += 1;
+            self.passes.unread_shared += 1;
             return;
         }
-        self.lookups += 1;
-        self.unread_lookups += usize::from(!functions.spelled());
+        self.passes.lookups += 1;
+        self.passes.unread_lookups += usize::from(!functions.spelled());
         for name in functions.names {
             self.keep_function(name);
         }
@@ -1159,7 +1170,7 @@ impl Passes {
     /// * `name` - The function's name.
     fn keep_function(&mut self, name: String) {
         let full = self.full();
-        keep(name, full, &mut self.apis, &mut self.apis_dropped);
+        keep(name, full, &mut self.passes.apis, &mut self.apis_dropped);
     }
 
     /// Keeps one library name passed ([`keep`]).
@@ -1169,22 +1180,23 @@ impl Passes {
     /// * `name` - The library's name.
     fn keep_library(&mut self, name: String) {
         let full = self.full();
-        keep(name, full, &mut self.dlls, &mut self.dlls_dropped);
+        keep(name, full, &mut self.passes.dlls, &mut self.dlls_dropped);
     }
 
     /// Tells whether [`NAMES_MAX`] names are kept, functions and libraries
     /// together.
     fn full(&self) -> bool {
-        self.apis.len() + self.dlls.len() >= NAMES_MAX
+        self.passes.apis.len() + self.passes.dlls.len() >= NAMES_MAX
     }
 
-    /// Returns how many distinct names were passed, and how many of them
-    /// [`NAMES_MAX`] left.
-    fn names(&self) -> Coverage<Name> {
+    /// Returns what the read keeps: the names kept, and the count of every
+    /// distinct name passed and of those [`NAMES_MAX`] left.
+    fn finish(mut self) -> Passes {
         let dropped = self.apis_dropped.len() + self.dlls_dropped.len();
-        let mut names = Coverage::new(self.apis.len() + self.dlls.len() + dropped);
-        names.cut(Cause::PastFirst(NAMES_MAX), dropped);
-        names
+        let kept = self.passes.apis.len() + self.passes.dlls.len();
+        self.passes.names = Coverage::new(kept + dropped);
+        self.passes.names.cut(Cause::PastFirst(NAMES_MAX), dropped);
+        self.passes
     }
 }
 
@@ -1235,7 +1247,7 @@ impl Resolved {
             },
             plural(total)
         );
-        for note in [self.coverage.note(), self.passes.names().note()]
+        for note in [self.coverage.note(), self.passes.names.note()]
             .into_iter()
             .flatten()
         {
@@ -1340,7 +1352,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         Cause::NotDecompiled,
         sites.iter().filter(|s| s.is_none()).count(),
     );
-    let mut passes = Passes::default();
+    let mut tally = Tally::default();
     for site in sites
         .iter()
         .flatten()
@@ -1351,11 +1363,11 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
             .slot_of(a, site.target)
             .and_then(|slot| slots.get(&slot))
         {
-            passes.add(p, resolvers, &site.args);
+            tally.add(p, resolvers, &site.args);
         }
     }
     Resolved {
-        passes,
+        passes: tally.finish(),
         coverage,
         callers,
         lookup_apis: RESOLVERS
@@ -1641,7 +1653,7 @@ pub(super) fn function_name(name: &str) -> bool {
 mod tests {
     use super::calls::Reach;
     use super::{
-        Cause, Coverage, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, Resolver, passed,
+        Cause, Coverage, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, Resolver, Tally, passed,
         resolver_calls, resolver_slots, says_phrase,
     };
     use crate::analysis::decompile::CallArg;
@@ -1764,17 +1776,18 @@ mod tests {
     /// When more are kept, or the count line differs.
     #[test]
     fn names_past_the_bound_are_counted() {
-        let mut passes = Passes::default();
+        let mut tally = Tally::default();
         for i in 0..NAMES_MAX {
-            passes.keep_function(format!("F{i}"));
+            tally.keep_function(format!("F{i}"));
         }
-        passes.keep_library("user32.dll".to_owned());
-        passes.keep_library("user32.dll".to_owned());
-        passes.keep_function("F0".to_owned());
+        tally.keep_library("user32.dll".to_owned());
+        tally.keep_library("user32.dll".to_owned());
+        tally.keep_function("F0".to_owned());
+        let passes = tally.finish();
         assert_eq!(passes.apis.len(), NAMES_MAX);
         assert!(passes.dlls.is_empty());
         assert_eq!(
-            passes.names().note().as_deref(),
+            passes.names.note().as_deref(),
             Some("1600 of 1601 names read (1 name past the first 1600)")
         );
     }
@@ -1793,14 +1806,15 @@ mod tests {
             .filter_map(|api| RESOLVERS.iter().find(|r| r.api == *api))
             .collect();
         assert_eq!(resolvers.len(), 3);
-        let mut passes = Passes::default();
-        passes.add(
+        let mut tally = Tally::default();
+        tally.add(
             &p,
             &resolvers,
             &args(&[(Some(0x1_7000), Some("user32.dll"))]),
         );
+        let passes = tally.finish();
         assert_eq!(passes.dlls.len(), 1);
-        assert_eq!(passes.names(), Coverage::new(1));
+        assert_eq!(passes.names, Coverage::new(1));
     }
 
     /// Two import symbols naming one resolver at one slot hold it there
@@ -1921,7 +1935,7 @@ mod tests {
             ),
             ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
             ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
-            ("at most", NAMES_MAX, "names"),
+            ("the first", NAMES_MAX, "distinct names"),
         ];
         assert!(crate::answer::catalog::states_bounds(
             "borer://dynimports",
