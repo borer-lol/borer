@@ -1058,8 +1058,6 @@ pub fn dynamic_imports_summary(p: &Program, a: &Analysis, o: &Overlay) -> Summar
 /// What the resolvers of one kind at a call's slot read from it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Reading {
-    /// A resolver of the kind is at the slot.
-    offered: bool,
     /// The names they read.
     names: Vec<String>,
     /// One read an ordinal.
@@ -1107,27 +1105,35 @@ impl Passes {
     /// * `resolvers` - The resolvers at the call's slot.
     /// * `args` - The call's arguments by position.
     fn add(&mut self, p: &Program, resolvers: &[&Resolver], args: &[CallArg]) {
-        let (mut functions, mut libraries) = (Reading::default(), Reading::default());
+        let (mut functions, mut libraries): (Option<Reading>, Option<Reading>) = (None, None);
         for r in resolvers {
             let side = match r.looks {
                 Looks::Function => &mut functions,
                 Looks::Library => &mut libraries,
-            };
-            side.offered = true;
+            }
+            .get_or_insert_default();
             match passed(p, r, args) {
                 Passed::Named(name) => side.names.push(name),
                 Passed::Ordinal => side.ordinal = true,
                 Passed::Unread => {}
             }
         }
-        if !libraries.names.is_empty() {
-            for name in libraries.names {
+        let Some(functions) = functions else {
+            for name in libraries.into_iter().flat_map(|l| l.names) {
                 self.keep(name, Looks::Library);
             }
             return;
-        }
-        if !functions.offered || (libraries.offered && !functions.spelled()) {
-            return;
+        };
+        if let Some(libraries) = libraries {
+            if !libraries.names.is_empty() {
+                for name in libraries.names {
+                    self.keep(name, Looks::Library);
+                }
+                return;
+            }
+            if !functions.spelled() {
+                return;
+            }
         }
         self.lookups += 1;
         self.unread_lookups += usize::from(!functions.spelled());
