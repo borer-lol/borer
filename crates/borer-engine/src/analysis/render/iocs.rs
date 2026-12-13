@@ -799,10 +799,7 @@ pub fn iocs_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<St
         )
     };
     if all.full {
-        let _ = writeln!(
-            out,
-            "# the collection stopped at {IOCS_MAX} indicators; a filter narrows what is read"
-        );
+        let _ = writeln!(out, "# the collection stopped at {IOCS_MAX} indicators");
     }
     if let Some(note) = all.callers.note() {
         let _ = writeln!(out, "# naming API callers: {note}");
@@ -933,13 +930,13 @@ fn program_strings(p: &Program) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IOC_CALLERS_MAX, argument_text, unescaped};
+    use super::{IOC_CALLERS_MAX, IOCS_MAX, argument_text, unescaped};
     use crate::analysis::decompile::CallArg;
     use crate::program::{Arch, Program, Section};
 
     /// The catalog's description of `borer://iocs` states the bounds the
-    /// API call arguments are read under: the callers in all, and each
-    /// one's size.
+    /// API call arguments are read under (the callers in all, and each
+    /// one's size) and the indicators kept.
     ///
     /// # Panics
     ///
@@ -960,6 +957,7 @@ mod tests {
                     crate::analysis::decompile::export::BUDGET_BLOCKS,
                     "blocks"
                 ),
+                ("at most", IOCS_MAX, "indicators"),
             ]
         ));
     }
