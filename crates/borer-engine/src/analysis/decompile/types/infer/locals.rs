@@ -23,47 +23,59 @@ use std::cell::OnceCell;
 pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> bool {
     let mut ptrs = Pointers::default();
     let mut arrays: Vec<(String, u64)> = Vec::new();
-    let mut bools: Vec<String> = Vec::new();
     let index = LocalLines::of(lines);
     let definers = Definers::new(lines);
-    for line in lines.iter() {
-        if line.contains("//") {
-            continue;
-        }
-        if let Some(names) = line
-            .strip_prefix("uint64_t ")
-            .or_else(|| line.strip_prefix("uint32_t "))
-            .and_then(|r| r.strip_suffix(';'))
-        {
-            for name in names.split(", ").map(str::trim) {
-                if name.starts_with("local_") {
-                    let at = index.on(lines, name);
-                    if let Some(ty) = local_api_pointer(&definers, &at, name) {
-                        ptrs.push(name, ty);
-                    } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
-                        arrays.push((name.to_owned(), span));
-                    }
-                }
+    let word_lines: Vec<Vec<usize>> = declared_locals(lines, WORD_TYPES)
+        .map(|name| {
+            let at = index.on(lines, name);
+            if let Some(ty) = local_api_pointer(&definers, &at, name) {
+                ptrs.push(name, ty);
+            } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
+                arrays.push((name.to_owned(), span));
             }
-        } else if let Some(names) = line
-            .strip_prefix("uint8_t ")
-            .and_then(|r| r.strip_suffix(';'))
-        {
-            for name in names.split(", ").map(str::trim) {
-                if name.starts_with("local_") && is_bool_local(lines, &index.on(lines, name), name)
-                {
-                    bools.push(name.to_owned());
-                }
-            }
-        }
-    }
+            at
+        })
+        .collect();
+    let bools: Vec<String> = declared_locals(lines, FLAG_TYPES)
+        .filter(|name| is_bool_local(lines, &index.on(lines, name), name))
+        .map(str::to_owned)
+        .collect();
     let sig_changed = propagate_char_ptr_params(lines, &ptrs.found);
-    copied_pointers(lines, &index, &mut ptrs, &arrays, sig_changed);
+    copied_pointers(lines, word_lines, &mut ptrs, &arrays, sig_changed);
     if ptrs.found.is_empty() && arrays.is_empty() && bools.is_empty() {
         return sig_changed;
     }
     rewrite_local_declarations(lines, &ptrs.found, &arrays, &bools);
     true
+}
+
+/// The declared types of the stack word locals [`refine_locals`] may give
+/// a pointer type, each with the space before the names.
+const WORD_TYPES: &[&str] = &["uint64_t ", "uint32_t "];
+
+/// The declared type of the stack locals [`refine_locals`] may find a
+/// `bool`, with the space before the names.
+const FLAG_TYPES: &[&str] = &["uint8_t "];
+
+/// Returns the stack locals the declarations of `lines` give one of
+/// `types`, in the order declared.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines.
+/// * `types` - The declared types, each with the space before the names.
+fn declared_locals<'a>(lines: &'a [String], types: &'a [&str]) -> impl Iterator<Item = &'a str> {
+    lines
+        .iter()
+        .filter(|l| !l.contains("//"))
+        .filter_map(|l| {
+            types
+                .iter()
+                .find_map(|ty| l.strip_prefix(ty))?
+                .strip_suffix(';')
+        })
+        .flat_map(|names| names.split(", ").map(str::trim))
+        .filter(|name| name.starts_with("local_"))
 }
 
 /// Stack locals resolved to library pointer types.
@@ -127,33 +139,27 @@ impl Pointers {
 /// # Arguments
 ///
 /// * `lines` - The function, its signature already retyped.
-/// * `index` - Where each local appears in `lines`.
+/// * `word_lines` - The lines that hold each local of [`WORD_TYPES`]
+///   ([`LocalLines::on`]), in the order declared.
 /// * `ptrs` - The locals typed so far, extended in place.
 /// * `arrays` - The locals typed as byte buffers, which keep that type.
 /// * `sig_changed` - Whether the signature was retyped, so a library
 ///   call's result may type a local it did not before.
 fn copied_pointers(
     lines: &[String],
-    index: &LocalLines,
+    word_lines: Vec<Vec<usize>>,
     ptrs: &mut Pointers,
     arrays: &[(String, u64)],
     sig_changed: bool,
 ) {
     let definers = Definers::new(lines);
     let buffers: BTreeSet<&str> = arrays.iter().map(|(n, _)| n.as_str()).collect();
-    let words: Vec<WordLocal<'_>> = lines
-        .iter()
-        .filter(|l| !l.contains("//"))
-        .filter_map(|l| {
-            l.strip_prefix("uint64_t ")
-                .or_else(|| l.strip_prefix("uint32_t "))?
-                .strip_suffix(';')
-        })
-        .flat_map(|names| names.split(", ").map(str::trim))
-        .filter(|n| n.starts_with("local_") && !buffers.contains(n))
-        .map(|name| WordLocal {
+    let words: Vec<WordLocal<'_>> = declared_locals(lines, WORD_TYPES)
+        .zip(word_lines)
+        .filter(|(name, _)| !buffers.contains(name))
+        .map(|(name, at)| WordLocal {
             name,
-            at: index.on(lines, name),
+            at,
             api: None,
             stale: true,
             waits: false,
