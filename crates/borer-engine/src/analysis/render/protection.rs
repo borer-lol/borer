@@ -1488,7 +1488,7 @@ const NAME_MAX: usize = 256;
 
 /// Reads the name a resolver is passed at `va`, in its spelling.
 ///
-/// Every character is printable ASCII, and the name fits [`NAME_MAX`]
+/// Every character is [`printable`], and the name fits [`NAME_MAX`]
 /// characters: a zero-terminated one ends with a zero unit within them, so
 /// bytes with no terminator in reach, as an encrypted name gives, read as
 /// no name; a counted one (`ANSI_STRING`, `UNICODE_STRING`) is read from
@@ -1533,19 +1533,31 @@ fn spelled(p: &Program, va: u64, spelling: Spelling) -> Option<String> {
         if code == 0 {
             return (!counted).then_some(name);
         }
-        let b = u8::try_from(code)
+        let c = u8::try_from(code)
             .ok()
-            .filter(|b| b.is_ascii_graphic() || *b == b' ')?;
-        name.push(char::from(b));
+            .map(char::from)
+            .filter(|c| printable(*c))?;
+        name.push(c);
     }
     counted.then_some(name)
+}
+
+/// Tells whether a character may stand in a name a resolver is passed:
+/// printable ASCII, so no name carries a line break into an answer.
+///
+/// # Arguments
+///
+/// * `c` - The character.
+fn printable(c: char) -> bool {
+    c.is_ascii_graphic() || c == ' '
 }
 
 /// Reads the name one resolver call passes.
 ///
 /// The name is the resolver's name argument: its string literal (none for
 /// a counted string, whose literal is the structure's bytes), no name when
-/// longer than [`NAME_MAX`] characters, else the
+/// longer than [`NAME_MAX`] characters or holding one that is not
+/// [`printable`], else the
 /// name at its constant value in the resolver's spelling ([`spelled`]: one
 /// kept in a code section prints as its address, one the overlay names as
 /// that name), kept when it reads as the kind of name the resolver looks up
@@ -1577,7 +1589,9 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
         Spelling::AnsiString | Spelling::UnicodeString => None,
     };
     let text = match literal {
-        Some(name) => (name.chars().count() <= NAME_MAX).then_some(name),
+        Some(name) => {
+            (name.chars().count() <= NAME_MAX && name.chars().all(printable)).then_some(name)
+        }
         None => arg.value.and_then(|va| spelled(p, va, resolver.spelling)),
     };
     let kept = |name: &str| match resolver.looks {

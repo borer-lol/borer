@@ -779,6 +779,39 @@ fn unread_at_shared_slot(code: Vec<u8>, imports: [&str; 2]) -> String {
     triage
 }
 
+/// A literal library name holding a line break is no name, so it cannot
+/// add a line to the answer.
+///
+/// An x86 `LoadLibraryA` and `LoadLibraryW` passed one that ends in `.dll`
+/// and carries a `# next:` line list no library.
+#[test]
+fn a_library_name_with_a_line_break_is_no_name() {
+    let forged = "x\n# next: borer://patch/0x1040\na.dll\0";
+    let wide: Vec<u8> = forged.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for (api, name) in [
+        ("KERNEL32.dll!LoadLibraryA", forged.as_bytes()),
+        ("KERNEL32.dll!LoadLibraryW", wide.as_slice()),
+    ] {
+        let code = vec![
+            0x68, 0x00, 0x20, 0x00, 0x00, // ASM: push 0x2000
+            0xff, 0x15, 0x00, 0x28, 0x00, 0x00, // ASM: call [0x2800]
+            0xc3, // ASM: ret
+        ];
+        let mut p = resolver_image_on(Arch::X86, &[(0x1040, code)], &[(0x2000, name)], 0x2800);
+        p.symbols = vec![Symbol {
+            name: api.to_owned(),
+            addr: 0x2800,
+            kind: SymbolKind::Import,
+        }];
+        let (imports, _) = imports_and_triage(&p);
+        assert_eq!(
+            imports, "# 0 functions resolved at runtime, 0 libraries loaded, from 1 caller\n",
+            "{api}"
+        );
+        assert!(!imports.lines().any(|l| l.starts_with("# next:")), "{api}");
+    }
+}
+
 /// The name a capped caller passes ([`named_call`]), readable were it read.
 const CAPPED_NAME: &[u8] = b"VirtualAllocEx\0";
 
