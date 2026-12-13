@@ -21,14 +21,26 @@ fn polished_quickly(text: &str) -> String {
         reason = "the test bounds the time a hostile text takes"
     )]
     let started = std::time::Instant::now();
-    let out =
-        borer_engine::analysis::decompile::polish(text, 64, &borer_engine::pack::Packs::default());
+    let out = polished(text);
     let took = started.elapsed();
     assert!(
         took < std::time::Duration::from_secs(2),
         "the polish took {took:?}"
     );
     out
+}
+
+/// Polishes a function's text.
+///
+/// # Arguments
+///
+/// * `text` - The function's text.
+///
+/// # Returns
+///
+/// The polished text.
+fn polished(text: &str) -> String {
+    borer_engine::analysis::decompile::polish(text, 64, &borer_engine::pack::Packs::default())
 }
 
 /// Returns a guarded loop whose inits after `var1 = a1;` are `chain`,
@@ -102,11 +114,8 @@ fn a_long_reverse_copy_chain_polishes() {
     assert!(out.contains(&format!("char* {};", name(0))), "{out}");
 }
 
-/// A chain decided a link per round of waiting locals polishes in time.
-///
-/// Each of 1500 locals is also copied from a local whose address is
-/// taken, so no copy types it, and each round reads only the link the
-/// one before typed.
+/// A chain of 1500 copies polishes in time when each link is also copied
+/// from a local whose address is taken, which holds no type to pass on.
 #[test]
 fn a_chain_decided_a_link_per_round_polishes() {
     const LINKS: u64 = 1500;
@@ -142,7 +151,8 @@ fn a_chain_decided_a_link_per_round_polishes() {
 /// # Arguments
 ///
 /// * `links` - The locals in the chain.
-fn a_chain_with_a_local_copied_from_each_link(links: u64) -> String {
+/// * `tail` - Lines after the copies.
+fn a_chain_with_a_local_copied_from_each_link(links: u64, tail: &str) -> String {
     let name = |k: u64| format!("local_{:x}", 8 * (k + 2));
     let declared: Vec<String> = (0..links).map(name).collect();
     let copies: String = (0..links - 1)
@@ -154,25 +164,104 @@ fn a_chain_with_a_local_copied_from_each_link(links: u64) -> String {
         .map(|k| format!("local_8 = {};\n", name(k)))
         .collect();
     format!(
-        "// signature: void f(char *a1)\nuint64_t local_8, {};\n\n{} = strdup(a1);\n{copies}{gathered}g(local_8);\ng({});\n",
+        "// signature: void f(char *a1)\nuint64_t local_8, {};\n\n{} = strdup(a1);\n{copies}{gathered}{tail}g(local_8);\ng({});\n",
         declared.join(", "),
         name(links - 1),
         name(0)
     )
 }
 
-/// A local copied from every link of a chain the locals type one by one
-/// holds the polish's heap to the size of the text: who reads a local is
-/// kept once, not once per reading.
+/// A local copied from every link of a chain holds the polish's heap to
+/// the size of the text: each copy is one edge of the copy graph.
 #[test]
 fn a_local_copied_from_each_link_of_a_chain_holds_little_heap() {
     let _serial = serial();
-    let [short, long] = [1500, 3000].map(|links| {
-        let text = a_chain_with_a_local_copied_from_each_link(links);
-        super::measured(|| polished_quickly(&text)).1
+    polish_grows_linearly(1500, polished_quickly, |links| {
+        a_chain_with_a_local_copied_from_each_link(links, "")
+    });
+}
+
+/// Polishes a text built at `size` and at twice that, requiring the
+/// polish's peak heap to grow at most threefold.
+///
+/// # Arguments
+///
+/// * `size` - The smaller size.
+/// * `polish` - Polishes a text: [`polished_quickly`], or [`polished`]
+///   where a pass outside the one tested is slow on the text.
+/// * `build` - Builds the text of a size.
+///
+/// # Panics
+///
+/// When the heap grows more, or `polish` panics.
+fn polish_grows_linearly(size: u64, polish: fn(&str) -> String, build: impl Fn(u64) -> String) {
+    let [short, long] = [size, 2 * size].map(|n| {
+        let text = build(n);
+        super::measured(|| polish(&text)).1
     });
     assert!(
         long < 3 * short,
-        "{short} bytes at 1500 links, {long} at 3000"
+        "{short} bytes at {size}, {long} at twice that"
     );
+}
+
+/// A local copied from every link of a chain but ruled out by a later
+/// line holds the polish's heap to the size of the text.
+#[test]
+fn a_ruled_out_local_copied_from_each_link_holds_little_heap() {
+    let _serial = serial();
+    polish_grows_linearly(1500, polished_quickly, |links| {
+        a_chain_with_a_local_copied_from_each_link(links, "local_8 = strlen(a1);\n")
+    });
+}
+
+/// One chain write naming 2m locals, half of them with their address
+/// taken, records a link per local, not one per pair.
+///
+/// Other passes read the long line once per local, so the polish is
+/// not timed.
+#[test]
+fn a_long_chain_write_holds_little_heap() {
+    let _serial = serial();
+    polish_grows_linearly(1000, polished, |m| {
+        let names: Vec<String> = (0..2 * m).map(stack_local).collect();
+        let taken: String = (0..m)
+            .map(|k| format!("h(&{});\n", stack_local(k)))
+            .collect();
+        let read: String = (m..2 * m)
+            .map(|k| format!("g({});\n", stack_local(k)))
+            .collect();
+        format!(
+            "// signature: void f(uint64_t a1)\nuint64_t {};\n\n{} = a1;\n{taken}{read}",
+            names.join(", "),
+            names.join(" = ")
+        )
+    });
+}
+
+/// A chain of untyped copies from an unknown call is grouped once, not
+/// decided a link per round.
+#[test]
+fn a_long_untyped_chain_holds_little_heap() {
+    let _serial = serial();
+    polish_grows_linearly(5000, polished_quickly, |links| {
+        let names: Vec<String> = (0..links).map(stack_local).collect();
+        let copies: String = (names.windows(2))
+            .map(|pair| format!("{} = {};\n", pair[0], pair[1]))
+            .collect();
+        format!(
+            "// signature: void f(uint64_t a1)\nuint64_t {};\n\n{} = g();\n{copies}g(local_8);\n",
+            names.join(", "),
+            stack_local(links - 1)
+        )
+    });
+}
+
+/// Returns the name of the `k`th stack local, eight bytes apart.
+///
+/// # Arguments
+///
+/// * `k` - The local's index, from 0.
+fn stack_local(k: u64) -> String {
+    format!("local_{:x}", 8 * (k + 1))
 }

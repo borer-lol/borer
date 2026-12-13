@@ -23,30 +23,32 @@ use std::cell::OnceCell;
 pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> bool {
     let mut ptrs = Pointers::default();
     let mut arrays: Vec<(String, u64)> = Vec::new();
-    let mut word_lines: Vec<Vec<usize>> = Vec::new();
+    let mut words: Vec<(String, Vec<usize>)> = Vec::new();
     let mut bools: Vec<String> = Vec::new();
     let index = LocalLines::of(lines);
     let definers = Definers::new(lines);
+    let chains = ChainWrites::of(lines);
     for (kind, name) in declared_locals(lines) {
         let at = index.on(lines, name);
         match kind {
             Declared::Word => {
-                if let Some(ty) = local_api_pointer(&definers, &at, name) {
+                if let Some(ty) = local_api_pointer(&definers, &chains, &at, name) {
                     ptrs.push(name, ty);
                 } else if let Some(span) = byte_buffer_local_span(lines, &index, &at, name) {
                     arrays.push((name.to_owned(), span));
+                } else {
+                    words.push((name.to_owned(), at));
                 }
-                word_lines.push(at);
             }
             Declared::Flag => {
-                if is_bool_local(lines, &at, name) {
+                if is_bool_local(lines, &chains, &at, name) {
                     bools.push(name.to_owned());
                 }
             }
         }
     }
     let sig_changed = propagate_char_ptr_params(lines, &ptrs.found);
-    copied_pointers(lines, word_lines, &mut ptrs, &arrays, sig_changed);
+    copied_pointers(lines, &words, &mut ptrs, sig_changed);
     if ptrs.found.is_empty() && arrays.is_empty() && bools.is_empty() {
         return sig_changed;
     }
@@ -126,262 +128,537 @@ impl Pointers {
     }
 }
 
-/// Types the stack word locals a copy of a typed local gives a library
-/// pointer type, until no local takes a new type.
+/// Types the stack word locals copies give a library pointer type.
 ///
-/// A local copied from a local not typed yet waits. Once every answer
-/// that waits for nothing is in, a round decides the waiting locals
-/// together, against what is typed when it starts: a copy from a local
-/// that does not wait reads as no type, and a copy from a local that
-/// still waits keeps the local waiting. What a round types wakes the
-/// locals that read it; a local it leaves untyped frees those waiting
-/// for it alone. A round reads only the locals that were woken or freed
-/// since the last, so each round costs what it changes, and locals that
-/// wait for each other stay words. So the types never depend on the
-/// order the locals are declared in, and a local copied from two locals
-/// of different types stays a word, however its copies pass through
-/// other waiting locals.
+/// A copy (`a = b;`, `a = b + 1;`) feeds the source's value to its target,
+/// and the targets of one chain write `a = b = v;` of no constant `v`
+/// feed each other, as they hold one value. Locals that feed each other
+/// round a cycle form one group ([`groups`]), typed as [`flow`] says. A
+/// local whose own uses rule a pointer out ([`local_copies`]), or that
+/// copies such a local holding no pointer ([`rule_out_copies`]), is no
+/// part of the graph, so the value it holds types no one.
 ///
-/// A local is read again only once a name one of its readings looked up
-/// ([`local_copy_pointer`]'s `reads`) is typed, and one that waits only
-/// once every local it waits for is, so a chain of copies costs a
-/// reading per link, in any order, and a local copied from every link
-/// two in all.
+/// Each chain write is parsed once ([`ChainWrites`]) and each edge is
+/// followed once, so the graph costs what the text does, and no type
+/// depends on the order the locals are declared in. Each local still
+/// scans every line that names it, so a line naming m locals is read m
+/// times.
+///
+/// Once the signature was retyped, a local's library call uses
+/// ([`local_api_pointer`]) speak for it when its own copies say nothing,
+/// and one so typed whose uses rule a copy out passes its type on as a
+/// typed local.
 ///
 /// # Arguments
 ///
 /// * `lines` - The function, its signature already retyped.
-/// * `word_lines` - The lines that hold each [`Declared::Word`] local
-///   ([`LocalLines::on`]), in the order declared.
+/// * `words` - The stack word locals still untyped and no byte buffer,
+///   each with the lines that hold it ([`LocalLines::on`]), in the order
+///   declared.
 /// * `ptrs` - The locals typed so far, extended in place.
-/// * `arrays` - The locals typed as byte buffers, which keep that type.
-/// * `sig_changed` - Whether the signature was retyped, so a library
-///   call's result may type a local it did not before.
+/// * `sig_changed` - Whether the signature was retyped.
 fn copied_pointers(
     lines: &[String],
-    word_lines: Vec<Vec<usize>>,
+    words: &[(String, Vec<usize>)],
     ptrs: &mut Pointers,
-    arrays: &[(String, u64)],
     sig_changed: bool,
 ) {
     let definers = Definers::new(lines);
-    let buffers: BTreeSet<&str> = arrays.iter().map(|(n, _)| n.as_str()).collect();
-    let words: Vec<WordLocal<'_>> = declared_locals(lines)
-        .filter_map(|(kind, name)| match kind {
-            Declared::Word => Some(name),
-            Declared::Flag => None,
-        })
-        .zip(word_lines)
-        .filter(|(name, _)| !buffers.contains(name))
-        .map(|(name, at)| WordLocal {
-            name,
-            at,
-            api: None,
-            stale: true,
-            waits: false,
-            waits_on: BTreeSet::new(),
-            blocked: false,
+    let chains = ChainWrites::of(lines);
+    let index: BTreeMap<&str, Local> = (words.iter().enumerate().rev())
+        .map(|(k, (name, _))| (name.as_str(), Local(k)))
+        .collect();
+    let api = |Local(k): Local| {
+        let (name, at) = words.get(k)?;
+        sig_changed
+            .then(|| local_api_pointer(&definers, &chains, at, name))
+            .flatten()
+    };
+    let shared = chains.shared(ptrs);
+    let mut state: Vec<Word> = (words.iter().enumerate())
+        .map(|(k, (name, at))| {
+            local_copies(&definers, &chains, &shared, at, name, ptrs, &index)
+                .map_or_else(|| Word::RuledOut(api(Local(k))), Word::Member)
         })
         .collect();
-    let mut list = Worklist {
-        definers: &definers,
-        candidates: words.iter().map(|w| w.name).collect(),
-        words,
-        readers: BTreeMap::new(),
-        sig_changed,
-    };
-    loop {
-        while list.words.iter().any(|w| w.stale) {
-            for k in 0..list.words.len() {
-                let Some(word) = list.words.get_mut(k).filter(|w| w.stale) else {
-                    continue;
-                };
-                word.stale = false;
-                word.blocked = false;
-                let (name, waited) = (word.name, word.waits);
-                if ptrs.get(name).is_none() {
-                    let ty = list.read(k, ptrs, Round::Strict);
-                    let left = waited && list.words.get(k).is_some_and(|w| !w.waits);
-                    if ty.is_some() || left {
-                        list.settle(ptrs, k, ty);
-                    }
-                }
-            }
+    rule_out_copies(&definers, words, &mut state, api);
+    let siblings = chains.siblings(&index);
+    let feeds = copy_graph(&state, &siblings);
+    let group = groups(&feeds);
+    let mut agreed = vec![Agreed::default(); state.len()];
+    for (k, (word, &Group(g))) in state.iter().zip(&group).enumerate() {
+        let Some(copies) = word.copies() else {
+            continue;
+        };
+        agreed[g].step |= copies.byte_step;
+        let linked = (copies.sources.iter().map(|&(j, _)| j))
+            .chain(copies.targets.iter().copied())
+            .filter_map(|Local(j)| state[j].typed());
+        (copies.found.or_else(|| api(Local(k))).into_iter())
+            .chain(linked)
+            .for_each(|ty| agreed[g].take(ty));
+    }
+    for line in &siblings {
+        let mut typed = Agreed::default();
+        (line.iter())
+            .filter_map(|&Local(j)| state[j].typed())
+            .for_each(|ty| typed.take(ty));
+        for &Local(j) in line.iter().filter(|&&j| is_member(&state, j)) {
+            agreed[group[j].0].meet(typed.ty);
         }
-        let waiting: BTreeSet<&str> = (list.words.iter())
-            .filter(|w| w.waits && ptrs.get(w.name).is_none())
-            .map(|w| w.name)
-            .collect();
-        let fresh: Vec<usize> = (list.words.iter().enumerate())
-            .filter(|(_, w)| !w.blocked && waiting.contains(w.name))
-            .map(|(k, _)| k)
-            .collect();
-        let mut decided = Vec::new();
-        for k in fresh {
-            let ty = list.read(k, ptrs, Round::Decide(&waiting));
-            if let Some(w) = list.words.get_mut(k) {
-                w.blocked = w.waits;
-                if !w.waits {
-                    decided.push((k, ty));
-                }
-            }
-        }
-        if decided.is_empty() {
-            break;
-        }
-        for (k, ty) in decided {
-            list.settle(ptrs, k, ty);
+    }
+    flow(&mut agreed, &feeds, &group);
+    for (((name, _), word), &Group(g)) in words.iter().zip(&state).zip(&group) {
+        let ty = match word {
+            Word::Member(_) => agreed[g].ty(),
+            Word::RuledOut(ty) => *ty,
+        };
+        if let Some(ty) = ty {
+            ptrs.push(name, ty);
         }
     }
 }
 
-/// The stack word locals [`copied_pointers`] reads, with who reads whom.
-struct Worklist<'d, 'a> {
-    /// The function, with what declares or defines each name.
-    definers: &'d Definers<'a>,
-    /// The names of `words`, which a copy may wait for.
-    candidates: BTreeSet<&'a str>,
-    /// Each local in declaration order.
-    words: Vec<WordLocal<'a>>,
-    /// Each local of `candidates` with the locals whose readings looked it
-    /// up while it was untyped, by index into `words`.
-    readers: BTreeMap<&'a str, BTreeSet<usize>>,
-    /// Whether the signature was retyped.
-    sig_changed: bool,
+/// A stack word local [`copied_pointers`] may type, by its place among
+/// the word locals in the order declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Local(usize);
+
+/// A group of locals that feed each other round a cycle ([`groups`]),
+/// numbered so that a group feeds only groups of lower numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Group(usize);
+
+/// What a stack word local's own lines make of it.
+#[derive(Debug)]
+enum Word {
+    /// A local of the copy graph, with what its own lines say.
+    Member(Copies),
+    /// A local a use rules a pointer out for, with the library pointer
+    /// type its call uses give once the signature was retyped.
+    RuledOut(Option<&'static str>),
 }
 
-impl Worklist<'_, '_> {
-    /// Returns the type a local's copies give it, or its library call
-    /// use when they give none.
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - The local, by index into `words`.
-    /// * `ptrs` - The locals typed so far.
-    /// * `round` - The locals a copy waits for while untyped.
+impl Word {
+    /// Returns what a member's lines say.
     ///
     /// # Returns
     ///
-    /// The type, or `None` when it has none or waits.
-    fn read(&mut self, k: usize, ptrs: &Pointers, round: Round<'_, '_>) -> Option<&'static str> {
-        let definers = self.definers;
-        let sig_changed = self.sig_changed;
-        let waiting = match round {
-            Round::Strict => &self.candidates,
-            Round::Decide(waiting) => waiting,
-        };
-        let word = self.words.get_mut(k)?;
-        let mut reads = Vec::new();
-        let copied = local_copy_pointer(definers, &word.at, word.name, ptrs, waiting, &mut reads);
-        word.waits = copied.is_err();
-        word.waits_on.clear();
-        for (read, link) in reads {
-            if ptrs.get(read).is_some() || !self.candidates.contains(read) {
-                continue;
-            }
-            self.readers.entry(read).or_default().insert(k);
-            if word.waits && matches!(link, Link::Source) && waiting.contains(read) {
-                word.waits_on.insert(read);
+    /// The copies, or `None` for a local ruled out.
+    fn copies(&self) -> Option<&Copies> {
+        match self {
+            Self::Member(copies) => Some(copies),
+            Self::RuledOut(_) => None,
+        }
+    }
+
+    /// Returns the type a ruled out local passes on as a typed local.
+    ///
+    /// # Returns
+    ///
+    /// The type its call uses give, or `None` for a member or a local
+    /// they give none.
+    fn typed(&self) -> Option<&'static str> {
+        match self {
+            Self::Member(_) => None,
+            Self::RuledOut(ty) => *ty,
+        }
+    }
+}
+
+/// Tells whether a local is part of the copy graph.
+///
+/// # Arguments
+///
+/// * `state` - What each word local's lines make of it.
+/// * `local` - The local.
+fn is_member(state: &[Word], local: Local) -> bool {
+    state[local.0].copies().is_some()
+}
+
+/// Rules out each member copying a ruled out local whose value is no
+/// pointer, or a pointer of another type than the member's uses give,
+/// until no member is ruled out.
+///
+/// A ruled out local is read through the assignments it is given
+/// ([`classify_rhs`]), at the line of each copy from it. A member it
+/// rules out is read again for the members copying it, so each copy is
+/// read at most once.
+///
+/// # Arguments
+///
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
+/// * `words` - The stack word locals, each with the lines that hold it.
+/// * `state` - What each local's lines make of it, updated in place.
+/// * `api` - The type a local's library call uses give, once the
+///   signature was retyped.
+fn rule_out_copies(
+    definers: &Definers<'_>,
+    words: &[(String, Vec<usize>)],
+    state: &mut [Word],
+    api: impl Fn(Local) -> Option<&'static str>,
+) {
+    let mut read_by: Vec<Vec<(Local, usize)>> = vec![Vec::new(); state.len()];
+    for (k, word) in state.iter().enumerate() {
+        for &(Local(j), before) in word.copies().map_or(&[][..], |c| &c.sources) {
+            read_by[j].push((Local(k), before));
+        }
+    }
+    let mut out: Vec<Local> = (0..state.len())
+        .map(Local)
+        .filter(|&j| !is_member(state, j))
+        .collect();
+    while let Some(Local(j)) = out.pop() {
+        for &(reader, before) in &read_by[j] {
+            let keeps = match &mut state[reader.0] {
+                Word::Member(copies) => {
+                    rhs_agrees(definers, &words[j].0, before, &mut copies.found)
+                }
+                Word::RuledOut(_) => continue,
+            };
+            if !keeps {
+                state[reader.0] = Word::RuledOut(api(reader));
+                out.push(reader);
             }
         }
-        copied.ok()?.or_else(|| {
-            *word.api.get_or_insert_with(|| {
-                sig_changed
-                    .then(|| local_api_pointer(definers, &word.at, word.name))
-                    .flatten()
+    }
+}
+
+/// Returns the copy graph of the members: the locals each local feeds.
+///
+/// A copy feeds its source to its target, and the members a chain write
+/// of no constant fills feed each other, as a path both ways.
+///
+/// # Arguments
+///
+/// * `state` - What each word local's lines make of it.
+/// * `siblings` - The word locals each chain write of no constant
+///   fills ([`ChainWrites::siblings`]).
+fn copy_graph(state: &[Word], siblings: &[Vec<Local>]) -> Vec<Vec<Local>> {
+    let mut feeds: Vec<Vec<Local>> = vec![Vec::new(); state.len()];
+    for (k, copies) in (state.iter().enumerate()).filter_map(|(k, w)| Some((k, w.copies()?))) {
+        for &(Local(j), _) in copies.sources.iter().filter(|&&(j, _)| is_member(state, j)) {
+            feeds[j].push(Local(k));
+        }
+        feeds[k].extend(copies.targets.iter().filter(|&&j| is_member(state, j)));
+    }
+    for line in siblings {
+        let mut members = line.iter().copied().filter(|&j| is_member(state, j));
+        let Some(mut last) = members.next() else {
+            continue;
+        };
+        for next in members {
+            feeds[last.0].push(next);
+            feeds[next.0].push(last);
+            last = next;
+        }
+    }
+    feeds
+}
+
+/// Types each group of the copy graph from what its members agree on.
+///
+/// The groups are walked sources first: each takes the one type its
+/// members' own uses, the typed locals they are copied to or from, and
+/// the groups feeding it agree on. A group that takes no type feeds
+/// nothing; one whose uses disagree, or that steps by bytes through
+/// anything but a `char*`, makes every group it feeds a word too. Then,
+/// sinks first, a group nothing types takes what the groups it feeds
+/// pass on, as a local copied into a typed local holds its type.
+///
+/// # Arguments
+///
+/// * `agreed` - What each group's members agree on, by group, updated
+///   in place.
+/// * `feeds` - The locals each local feeds ([`copy_graph`]).
+/// * `group` - The group of each local ([`groups`]).
+fn flow(agreed: &mut [Agreed], feeds: &[Vec<Local>], group: &[Group]) {
+    let mut order: Vec<usize> = (0..feeds.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(group[k]));
+    let between = |k: usize| {
+        let Group(from) = group[k];
+        (feeds[k].iter())
+            .map(|j| group[j.0].0)
+            .filter(move |&to| to != from)
+            .map(move |to| (from, to))
+    };
+    for &k in &order {
+        for (from, to) in between(k) {
+            let passed = agreed[from].passes();
+            agreed[to].meet(passed);
+        }
+    }
+    let open: Vec<bool> = agreed.iter().map(Agreed::is_open).collect();
+    for &k in order.iter().rev() {
+        for (from, to) in between(k).filter(|&(from, _)| open[from]) {
+            let passed = agreed[to].passes();
+            agreed[from].meet(passed);
+        }
+    }
+}
+
+/// Returns the group of each local of a copy graph: the cycles of locals
+/// that feed each other, numbered so that a group feeds only groups of
+/// lower numbers.
+///
+/// Tarjan's search, run on an explicit stack so a long chain of copies
+/// cannot overflow the call stack, started from each local in order and
+/// following each local's edges in order.
+///
+/// # Arguments
+///
+/// * `feeds` - The locals each local feeds, by local.
+fn groups(feeds: &[Vec<Local>]) -> Vec<Group> {
+    /// Marks a local the search has not reached.
+    const UNSEEN: usize = usize::MAX;
+    let count = feeds.len();
+    let (mut seen_at, mut low, mut group) =
+        (vec![UNSEEN; count], vec![0; count], vec![UNSEEN; count]);
+    let (mut open, mut work, mut seen, mut found) = (Vec::new(), Vec::new(), 0, 0);
+    for start in 0..count {
+        if seen_at[start] == UNSEEN {
+            work.push((start, 0));
+        }
+        while let Some((v, edge)) = work.pop() {
+            if edge == 0 {
+                (seen_at[v], low[v]) = (seen, seen);
+                seen += 1;
+                open.push(v);
+            }
+            if let Some(&Local(w)) = feeds[v].get(edge) {
+                work.push((v, edge + 1));
+                if seen_at[w] == UNSEEN {
+                    work.push((w, 0));
+                } else if group[w] == UNSEEN {
+                    low[v] = low[v].min(seen_at[w]);
+                }
+                continue;
+            }
+            if low[v] == seen_at[v] {
+                while let Some(w) = open.pop() {
+                    group[w] = found;
+                    if w == v {
+                        break;
+                    }
+                }
+                found += 1;
+            }
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+        }
+    }
+    group.into_iter().map(Group).collect()
+}
+
+/// What the members of a group of copy-linked locals agree on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Agreed {
+    /// The type their uses give.
+    ty: Evidence,
+    /// Whether a member steps by bytes.
+    step: bool,
+}
+
+impl Agreed {
+    /// Takes a type a member's use gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type.
+    fn take(&mut self, ty: &'static str) {
+        self.meet(Evidence::One(ty));
+    }
+
+    /// Takes what another group or a set of uses gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `given` - What they give.
+    fn meet(&mut self, given: Evidence) {
+        self.ty = match (self.ty, given) {
+            (held, Evidence::Nothing) => held,
+            (Evidence::Nothing, given) => given,
+            (Evidence::One(held), Evidence::One(ty)) if held == ty => Evidence::One(held),
+            (Evidence::One(_) | Evidence::Conflict, Evidence::One(_) | Evidence::Conflict) => {
+                Evidence::Conflict
+            }
+        };
+    }
+
+    /// Returns what the group passes on to the groups it feeds.
+    ///
+    /// # Returns
+    ///
+    /// Its one type, nothing when it has none, or a conflict when its uses
+    /// disagree or it steps by bytes through anything but a `char*`.
+    fn passes(&self) -> Evidence {
+        match self.ty {
+            Evidence::One(ty) if !self.step || ty == "char*" => Evidence::One(ty),
+            Evidence::One(_) | Evidence::Conflict => Evidence::Conflict,
+            Evidence::Nothing => Evidence::Nothing,
+        }
+    }
+
+    /// Returns the type the group takes.
+    ///
+    /// # Returns
+    ///
+    /// The one type its uses agree on, or `None` when they give none or
+    /// two, or step by bytes through anything but a `char*`.
+    fn ty(&self) -> Option<&'static str> {
+        match self.passes() {
+            Evidence::One(ty) => Some(ty),
+            Evidence::Nothing | Evidence::Conflict => None,
+        }
+    }
+
+    /// Tells whether nothing types the group.
+    fn is_open(&self) -> bool {
+        match self.ty {
+            Evidence::Nothing => true,
+            Evidence::One(_) | Evidence::Conflict => false,
+        }
+    }
+}
+
+/// The types the uses of a group give.
+#[derive(Debug, Clone, Copy, Default)]
+enum Evidence {
+    /// No use gives a type.
+    #[default]
+    Nothing,
+    /// Every use that gives a type gives this one.
+    One(&'static str),
+    /// Two uses give different types.
+    Conflict,
+}
+
+/// What a stack word local's own lines say of its type.
+#[derive(Debug, Default)]
+struct Copies {
+    /// The type its uses, and the typed locals copied to or from it,
+    /// agree on.
+    found: Option<&'static str>,
+    /// Whether a use steps it by bytes.
+    byte_step: bool,
+    /// The word locals it is copied from, each with the line of the copy.
+    sources: Vec<(Local, usize)>,
+    /// The word locals it is copied into.
+    targets: Vec<Local>,
+}
+
+/// The chain writes `a = b = v;` of identifiers in a function's lines,
+/// each line parsed once.
+#[derive(Debug, Default)]
+struct ChainWrites<'l> {
+    /// Each chain write, by the index of its line.
+    by_line: BTreeMap<usize, ChainWrite<'l>>,
+}
+
+/// One chain write `a = b = v;`, a plain copy `a = v;` included.
+#[derive(Debug)]
+struct ChainWrite<'l> {
+    /// The identifiers written, sorted, each with its place among them.
+    targets: Vec<(&'l str, usize)>,
+    /// The value written, trimmed.
+    value: &'l str,
+}
+
+impl<'l> ChainWrites<'l> {
+    /// Returns the chain writes of `lines`, comment lines skipped.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function's lines.
+    fn of(lines: &'l [String]) -> Self {
+        let by_line = (lines.iter().enumerate())
+            .filter(|(_, l)| !l.starts_with("//"))
+            .filter_map(|(k, l)| Some((k, ChainWrite::parse(l)?)))
+            .collect();
+        Self { by_line }
+    }
+
+    /// Returns the chain write of a line when it writes `name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line's index.
+    /// * `name` - The variable.
+    fn writing(&self, line: usize, name: &str) -> Option<&ChainWrite<'l>> {
+        (self.by_line.get(&line))
+            .filter(|w| (w.targets.binary_search_by(|&(t, _)| t.cmp(name))).is_ok())
+    }
+
+    /// Returns the chain writes of no constant, which link their targets.
+    fn linking(&self) -> impl Iterator<Item = (&usize, &ChainWrite<'l>)> {
+        self.by_line.iter().filter(|(_, w)| !w.constant())
+    }
+
+    /// Returns the type of the first target `ptrs` types of each chain
+    /// write of no constant, by the index of its line.
+    ///
+    /// # Arguments
+    ///
+    /// * `ptrs` - Stack locals already resolved to library pointer types.
+    fn shared(&self, ptrs: &Pointers) -> BTreeMap<usize, &'static str> {
+        (self.linking())
+            .filter_map(|(&k, w)| {
+                let typed = w
+                    .targets
+                    .iter()
+                    .filter_map(|&(t, at)| Some((at, ptrs.get(t)?)));
+                Some((k, typed.min_by_key(|&(at, _)| at)?.1))
             })
+            .collect()
+    }
+
+    /// Returns the word locals each chain write of no constant fills,
+    /// for each that fills two or more.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Each word local by name.
+    fn siblings(&self, index: &BTreeMap<&str, Local>) -> Vec<Vec<Local>> {
+        (self.linking())
+            .map(|(_, w)| (w.targets.iter()).filter_map(|(t, _)| index.get(t).copied()))
+            .map(Iterator::collect::<Vec<Local>>)
+            .filter(|line| line.len() > 1)
+            .collect()
+    }
+}
+
+impl<'l> ChainWrite<'l> {
+    /// Parses a line as a chain write of identifiers.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line.
+    ///
+    /// # Returns
+    ///
+    /// The write, or `None` when the line is no such write.
+    fn parse(line: &'l str) -> Option<Self> {
+        let parts: Vec<&str> = statement(line)?.split(" = ").collect();
+        let (value, written) = parts.split_last()?;
+        if written.is_empty() || !written.iter().all(|t| is_ident(t)) {
+            return None;
+        }
+        let mut targets: Vec<(&str, usize)> = written.iter().copied().zip(0..).collect();
+        targets.sort_unstable();
+        Some(Self {
+            targets,
+            value: value.trim(),
         })
     }
 
-    /// Settles a local that stopped waiting: types it, or frees the
-    /// locals a round found waiting for it alone.
-    ///
-    /// # Arguments
-    ///
-    /// * `ptrs` - The locals typed so far, extended in place.
-    /// * `k` - The local, by index into `words`.
-    /// * `ty` - The type its reading gave it, if any.
-    fn settle(&mut self, ptrs: &mut Pointers, k: usize, ty: Option<&'static str>) {
-        let Some(name) = self.words.get(k).map(|w| w.name) else {
-            return;
-        };
-        match ty {
-            Some(ty) if ptrs.get(name).is_none() => self.type_word(ptrs, name, ty),
-            Some(_) => {}
-            None => {
-                for &reader in self.readers.get(name).into_iter().flatten() {
-                    if let Some(w) = self.words.get_mut(reader)
-                        && w.blocked
-                        && w.waits_on.remove(name)
-                    {
-                        w.blocked = !w.waits_on.is_empty();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Types a local and marks the locals that read it to be read again,
-    /// save one still waiting for another local.
-    ///
-    /// # Arguments
-    ///
-    /// * `ptrs` - The locals typed so far, extended in place.
-    /// * `name` - The local.
-    /// * `ty` - Its type.
-    fn type_word(&mut self, ptrs: &mut Pointers, name: &str, ty: &'static str) {
-        ptrs.push(name, ty);
-        for &reader in self.readers.get(name).into_iter().flatten() {
-            if let Some(w) = self.words.get_mut(reader) {
-                let still_waits = w.waits_on.remove(name) && !w.waits_on.is_empty();
-                w.stale |= !still_waits;
-            }
-        }
+    /// Tells whether the value written is a constant: slots zeroed
+    /// together share the zero, not what each holds later.
+    fn constant(&self) -> bool {
+        parse_const(self.value).is_some() || matches!(self.value, "NULL" | "nullptr")
     }
 }
-
-/// A stack word local [`copied_pointers`] may type.
-struct WordLocal<'a> {
-    /// The local's name.
-    name: &'a str,
-    /// The lines that hold it ([`LocalLines::on`]).
-    at: Vec<usize>,
-    /// The type a library call's use gives it, once read.
-    api: Option<Option<&'static str>>,
-    /// Whether a name one of its readings looked up was typed since, or
-    /// it was never read.
-    stale: bool,
-    /// Whether its last reading waited for a local not typed yet.
-    waits: bool,
-    /// The locals its last reading waited for that are not typed yet.
-    waits_on: BTreeSet<&'a str>,
-    /// Whether a round read it waiting for a local that round left
-    /// waiting, so it is not read again until that local is settled.
-    blocked: bool,
-}
-
-/// Which untyped locals a reading by [`Worklist::read`] waits for.
-#[derive(Debug, Clone, Copy)]
-enum Round<'r, 'a> {
-    /// Every candidate, while answers that wait for nothing come in.
-    Strict,
-    /// Only these, once no answer that waits for nothing is left.
-    Decide(&'r BTreeSet<&'a str>),
-}
-
-/// How a local looked up by [`local_copy_pointer`] relates to the local
-/// it reads.
-#[derive(Debug, Clone, Copy)]
-enum Link {
-    /// The local is copied from it, or written in the same chain.
-    Source,
-    /// It is copied from the local.
-    Target,
-}
-
-/// A copy's source that may yet be typed, which the copy waits for.
-#[derive(Debug)]
-struct Waits;
 
 /// Where the stack locals of a text appear, read once for all of them.
 ///
@@ -719,9 +996,15 @@ fn byte_buffer_local_span(
 ///
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
+/// * `chains` - The function's chain writes.
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
-fn local_api_pointer(definers: &Definers<'_>, at: &[usize], name: &str) -> Option<&'static str> {
+fn local_api_pointer(
+    definers: &Definers<'_>,
+    chains: &ChainWrites<'_>,
+    at: &[usize],
+    name: &str,
+) -> Option<&'static str> {
     let lines = definers.lines();
     let mut found: Option<&'static str> = None;
     let mut byte_step = false;
@@ -733,9 +1016,16 @@ fn local_api_pointer(definers: &Definers<'_>, at: &[usize], name: &str) -> Optio
         }
     }
     for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
-        let chain = chain_write(line, name);
-        if let Some((value, _)) = chain
-            && !check_chain_write(definers, name, value, before, &mut found, &mut byte_step)
+        let chain = chains.writing(before, name);
+        if let Some(chain) = chain
+            && !check_chain_write(
+                definers,
+                name,
+                chain.value,
+                before,
+                &mut found,
+                &mut byte_step,
+            )
         {
             return None;
         }
@@ -912,6 +1202,25 @@ fn check_chain_write(
         *byte_step = true;
         return true;
     }
+    rhs_agrees(definers, rhs, before, found)
+}
+
+/// Tells whether an assigned value may be a pointer of the type found,
+/// taking its type when it is a known one.
+///
+/// # Arguments
+///
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
+/// * `rhs` - The value assigned.
+/// * `before` - The line index of the assignment.
+/// * `found` - The pointer type found so far.
+fn rhs_agrees(
+    definers: &Definers<'_>,
+    rhs: &str,
+    before: usize,
+    found: &mut Option<&'static str>,
+) -> bool {
     match classify_rhs(definers, rhs, 0, before) {
         RhsType::Known(ty) => agrees(found, ty),
         RhsType::Neutral => true,
@@ -1203,115 +1512,49 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
     Some((l.text.get(q.end..c.at)?.trim(), l.text.get(c.end..)?.trim()))
 }
 
-/// The library pointer type (`char*` or `FILE*`) a stack slot takes from a
-/// copy of another typed stack slot.
+/// Returns what a stack word local's own lines say of its type, and the
+/// word locals a copy links it to.
 ///
-/// The slot may only step by bytes or compare with the source slot. The
-/// other targets of a chain write (`a = b = v;`) pass their type on only
-/// when `v` is no constant: slots zeroed together share the zero, not
-/// what each holds later.
+/// The local may only step by bytes or compare with what it copies. A
+/// chain write (`a = b = v;`) whose other targets a typed local is among
+/// gives that type, and its value is not read; the targets it links are
+/// [`ChainWrites::siblings`].
 ///
 /// # Arguments
 ///
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
+/// * `chains` - The function's chain writes.
+/// * `shared` - The type a typed target of each chain write of no
+///   constant gives, by line ([`ChainWrites::shared`]).
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
-/// * `waiting` - The locals that may yet be typed: a copy from one still
-///   untyped, or a chain write beside one, waits for it. A local copied
-///   into is read as it is: it takes its type from its own sources, not
-///   this one.
-/// * `reads` - Takes each name looked up in `ptrs`, with how it relates
-///   to `name`: the answer changes only when one of them is resolved.
+/// * `words` - The untyped stack word locals a copy may link to.
 ///
 /// # Returns
 ///
-/// The type, or `None` when the copies give none or disagree. A line
-/// that waits decides nothing, but the lines after it are still read,
-/// so `reads` holds every local it waits for.
-///
-/// # Errors
-///
-/// [`Waits`] when a local of `waiting` it looks up is not typed yet and
-/// no other line rules a type out.
-fn local_copy_pointer<'a>(
-    definers: &Definers<'a>,
+/// What its lines say, or `None` when a use rules a pointer out: its
+/// address is taken, a use or a value written to it is no pointer, or
+/// two uses give different types.
+fn local_copies(
+    definers: &Definers<'_>,
+    chains: &ChainWrites<'_>,
+    shared: &BTreeMap<usize, &'static str>,
     at: &[usize],
     name: &str,
     ptrs: &Pointers,
-    waiting: &BTreeSet<&str>,
-    reads: &mut Vec<(&'a str, Link)>,
-) -> Result<Option<&'static str>, Waits> {
+    words: &BTreeMap<&str, Local>,
+) -> Option<Copies> {
     let lines = definers.lines();
-    let mut typed = |local: &'a str, link: Link| {
-        reads.push((local, link));
-        match (ptrs.get(local), link) {
-            (Some(ty), Link::Source | Link::Target) => Ok(Some(ty)),
-            (None, Link::Source) if waiting.contains(local) => Err(Waits),
-            (None, Link::Source | Link::Target) => Ok(None),
-        }
-    };
     let address = format!("&{name}");
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
     if on().any(|(_, l)| !l.starts_with("//") && l.contains(&address)) {
-        return Ok(None);
+        return None;
     }
-    let mut found: Option<&'static str> = None;
-    let mut byte_step = false;
-    let mut waits = false;
-    'lines: for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
-        let chain = chain_write(line, name);
-        if let Some((rhs, targets)) = &chain {
-            let rhs = *rhs;
-            let constant = parse_const(rhs).is_some() || matches!(rhs, "NULL" | "nullptr");
-            let mut target = None;
-            for &lhs in targets.iter().filter(|&&lhs| !constant && lhs != name)
-            {
-                let Ok(ty) = typed(lhs, Link::Source) else {
-                    waits = true;
-                    continue 'lines;
-                };
-                target = ty;
-                if target.is_some() {
-                    break;
-                }
-            }
-            if let Some(ty) = target {
-                if !agrees(&mut found, ty) {
-                    return Ok(None);
-                }
-            } else {
-                let Some((base, stepped)) = stepped_base(rhs) else {
-                    return Ok(None);
-                };
-                let Ok(source) = typed(base, Link::Source) else {
-                    waits = true;
-                    continue 'lines;
-                };
-                if let Some(ty) = source {
-                    if !agrees(&mut found, ty) {
-                        return Ok(None);
-                    }
-                    byte_step |= stepped;
-                } else if !matches!(rhs, "0" | "NULL" | "nullptr")
-                    && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
-                {
-                    return Ok(None);
-                }
-            }
-        } else if let Some((lhs, rhs)) = (statement(line).and_then(|s| s.split_once(" = ")))
-            .or_else(|| {
-                header_parts(line.trim())
-                    .next()
-                    .and_then(|init| init.split_once(" = "))
-            })
-            && rhs.split(" + ").next().unwrap_or("") == name
-            && let Some(ty) = typed(lhs, Link::Target)?
-            && !agrees(&mut found, ty)
-        {
-            return Ok(None);
-        }
+    let mut copies = Copies::default();
+    for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
+        let chain = chains.writing(before, name);
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
@@ -1325,17 +1568,52 @@ fn local_copy_pointer<'a>(
                 before,
                 head,
                 tail,
-                &mut found,
-                &mut byte_step,
+                &mut copies.found,
+                &mut copies.byte_step,
             ) {
-                return Ok(None);
+                return None;
+            }
+        }
+        if let Some(chain) = chain {
+            let rhs = chain.value;
+            if let Some(&ty) = shared.get(&before) {
+                if !agrees(&mut copies.found, ty) {
+                    return None;
+                }
+                continue;
+            }
+            let (base, stepped) = stepped_base(rhs)?;
+            if let Some(ty) = ptrs.get(base) {
+                if !agrees(&mut copies.found, ty) {
+                    return None;
+                }
+                copies.byte_step |= stepped;
+            } else if let Some(&j) = words.get(base) {
+                copies.sources.push((j, before));
+                copies.byte_step |= stepped;
+            } else if !matches!(rhs, "0" | "NULL" | "nullptr")
+                && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
+            {
+                return None;
+            }
+        } else if let Some((lhs, rhs)) = (statement(line).and_then(|s| s.split_once(" = ")))
+            .or_else(|| {
+                header_parts(line.trim())
+                    .next()
+                    .and_then(|init| init.split_once(" = "))
+            })
+            && rhs.split(" + ").next().unwrap_or("") == name
+        {
+            if let Some(ty) = ptrs.get(lhs) {
+                if !agrees(&mut copies.found, ty) {
+                    return None;
+                }
+            } else if let Some(&j) = words.get(lhs) {
+                copies.targets.push(j);
             }
         }
     }
-    if waits {
-        return Err(Waits);
-    }
-    Ok(found.filter(|&f| !byte_step || f == "char*"))
+    Some(copies)
 }
 
 /// Takes `ty` as the type found unless another was found before.
@@ -1387,25 +1665,6 @@ fn statement(line: &str) -> Option<&str> {
     line.trim().strip_suffix(';')
 }
 
-/// Splits a chain write (`a = b = v;`) of identifiers that writes `name`
-/// at its ` = ` signs.
-///
-/// # Arguments
-///
-/// * `line` - The line.
-/// * `name` - The variable.
-///
-/// # Returns
-///
-/// The value written, trimmed, and the identifiers written in order, or
-/// `None` when the line is no such write.
-fn chain_write<'l>(line: &'l str, name: &str) -> Option<(&'l str, Vec<&'l str>)> {
-    let parts: Vec<&str> = statement(line)?.split(" = ").collect();
-    let (value, targets) = parts.split_last()?;
-    (!targets.is_empty() && targets.iter().all(|p| is_ident(p)) && targets.contains(&name))
-        .then(|| (value.trim(), targets.to_vec()))
-}
-
 /// Tells whether a pointer may step by an operand: a constant, a
 /// variable, or a byte read of a variable or of one parenthesized
 /// address.
@@ -1428,25 +1687,25 @@ fn is_step(operand: &str) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
+/// * `chains` - The function's chain writes.
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The local's name, a `local_` one.
-fn is_bool_local(lines: &[String], at: &[usize], name: &str) -> bool {
+fn is_bool_local(lines: &[String], chains: &ChainWrites<'_>, at: &[usize], name: &str) -> bool {
     let (mut zero, mut one, mut rel_write, mut reads) = (false, false, false, 0usize);
     let mut all_reads_zero_test = true;
-    for line in at
-        .iter()
-        .filter_map(|&k| lines.get(k))
-        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+    for (k, line) in (at.iter())
+        .filter_map(|&k| Some((k, lines.get(k)?)))
+        .filter(|(_, l)| !l.starts_with("//") && !is_declaration(l))
     {
         let positions = word_positions(line, name);
         if positions.is_empty() {
             continue;
         }
-        let chain = chain_write(line, name);
-        if let Some((rhs, _)) = &chain {
-            if matches!(*rhs, "0" | "false") {
+        let chain = chains.writing(k, name);
+        if let Some(&ChainWrite { value: rhs, .. }) = chain {
+            if matches!(rhs, "0" | "false") {
                 zero = true;
-            } else if matches!(*rhs, "1" | "true") {
+            } else if matches!(rhs, "1" | "true") {
                 one = true;
             } else if is_bool_expr(rhs) {
                 rel_write = true;
@@ -1534,7 +1793,19 @@ fn is_bool_expr(rhs: &str) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{LocalLines, refine_locals};
+    use super::{Group, Local, LocalLines, groups, refine_locals};
+
+    /// A forward path of a million locals gives each its own group, each
+    /// numbered above the one it feeds, without recursing once per local.
+    #[test]
+    fn a_long_copy_path_is_grouped_without_recursion() {
+        const LOCALS: usize = 1_000_000;
+        let feeds: Vec<Vec<Local>> = (1..=LOCALS)
+            .map(|next| (next < LOCALS).then_some(Local(next)).into_iter().collect())
+            .collect();
+        let expected: Vec<Group> = (0..LOCALS).rev().map(Group).collect();
+        assert_eq!(groups(&feeds), expected);
+    }
 
     /// A stack local is indexed on every line that holds its name.
     ///

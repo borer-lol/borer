@@ -361,9 +361,8 @@ fn declares_a_pointer(text: &str, name: &str) -> bool {
     text.lines().any(|l| l.ends_with(&declared))
 }
 
-/// A local copied from a `FILE*` local and from a local waiting beside
-/// it stays a word once that local turns out a `char*`: a copy from a
-/// local waiting in the same round waits too.
+/// A local copied from a `FILE*` local and from a local that takes
+/// `char*` from another copy stays a word.
 #[test]
 fn a_copy_from_a_local_waiting_beside_it_waits_for_it() {
     let raw = [
@@ -412,13 +411,87 @@ fn locals_a_chain_write_fills_together_stay_words_in_any_order() {
     }
 }
 
-/// Two locals copied from each other in a loop, one also from a `char*`
-/// and the other from a `FILE*`, both stay words.
-#[test]
-fn two_locals_copied_from_each_other_stay_words() {
-    let raw = [
+/// Polishes a function of `f(uint64_t a1)` that declares `declared`,
+/// types `local_20` a `char*` through `puts`, then runs `body`.
+///
+/// # Arguments
+///
+/// * `declared` - The word locals, comma separated.
+/// * `body` - The lines after.
+fn polished_after_a_char_pointer(declared: &str, body: &[&str]) -> String {
+    let head = [
         "// signature: void f(uint64_t a1)",
-        "uint64_t local_10, local_18, local_20, local_28;",
+        &format!("uint64_t {declared};"),
+        "",
+        "local_20 = g();",
+        "puts(local_20);",
+    ];
+    let raw: Vec<&str> = head.into_iter().chain(body.iter().copied()).collect();
+    polish(&raw.join("\n"), 64, &Packs::default())
+}
+
+/// Two locals a chain write copies a `char*` into both take `char*`.
+#[test]
+fn locals_a_chain_write_copies_a_char_pointer_into_take_it() {
+    let out = polished_after_a_char_pointer(
+        "local_10, local_18, local_20",
+        &[
+            "local_10 = local_18 = local_20;",
+            "g(local_10);",
+            "g(local_18);",
+        ],
+    );
+    assert!(out.contains("char* local_10;"), "{out}");
+    assert!(out.contains("char* local_18;"), "{out}");
+}
+
+/// A local stepping a byte from a `char*` copy passes the `char*` on to
+/// the local copied from it and from the source.
+#[test]
+fn a_stepped_copy_passes_its_char_pointer_on() {
+    let out = polished_after_a_char_pointer(
+        "local_10, local_18, local_20",
+        &[
+            "local_10 = local_20;",
+            "local_10 = local_10 + 1;",
+            "local_18 = local_10;",
+            "local_18 = local_20;",
+            "g(local_18);",
+        ],
+    );
+    assert!(out.contains("char* local_18;"), "{out}");
+}
+
+/// Locals copied from each other and from one `char*` all take `char*`.
+#[test]
+fn locals_copied_in_a_cycle_from_one_char_pointer_take_it() {
+    let out = polished_after_a_char_pointer(
+        "local_10, local_18, local_20, local_30",
+        &[
+            "local_10 = local_20;",
+            "local_10 = local_18;",
+            "local_18 = local_10;",
+            "local_30 = local_10;",
+        ],
+    );
+    for name in ["local_10", "local_18", "local_30"] {
+        assert!(out.contains(&format!("char* {name};")), "{out}");
+    }
+}
+
+/// Polishes a function in which `local_10` and `local_18` are copied
+/// from each other in a loop, one also from the `char*` `local_20` and
+/// the other from the `FILE*` `local_28`.
+///
+/// # Arguments
+///
+/// * `declared` - The word locals after those four, comma separated.
+/// * `tail` - The lines after the loop.
+fn polished_copies_of_each_other(declared: &str, tail: &[&str]) -> String {
+    let declared = format!("uint64_t local_10, local_18, local_20, local_28{declared};");
+    let head = [
+        "// signature: void f(uint64_t a1)",
+        &declared,
         "",
         "local_20 = g();",
         "local_28 = g();",
@@ -430,11 +503,96 @@ fn two_locals_copied_from_each_other_stay_words() {
         "  local_18 = local_28;",
         "  local_18 = local_10;",
         "}",
+    ];
+    let raw: Vec<&str> = head.into_iter().chain(tail.iter().copied()).collect();
+    polish(&raw.join("\n"), 64, &Packs::default())
+}
+
+/// Two locals copied from each other in a loop, one also from a `char*`
+/// and the other from a `FILE*`, both stay words.
+#[test]
+fn two_locals_copied_from_each_other_stay_words() {
+    let out = polished_copies_of_each_other("", &[]);
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+    assert!(!declares_a_pointer(&out, "local_18"), "{out}");
+}
+
+/// A local copied from locals whose copies disagree on their type, and
+/// from a `char*`, stays a word: the disagreement passes on.
+#[test]
+fn a_copy_of_locals_that_disagree_stays_a_word() {
+    let out = polished_copies_of_each_other(
+        ", local_30",
+        &[
+            "local_30 = local_10;",
+            "local_30 = local_20;",
+            "g(local_30);",
+        ],
+    );
+    assert!(!declares_a_pointer(&out, "local_30"), "{out}");
+}
+
+/// Locals a chain write fills together beside a local whose address is
+/// taken, one later a `char*` and the other a `FILE*`, both stay words,
+/// in whatever order the chain names them.
+#[test]
+fn locals_a_chain_write_fills_beside_a_ruled_out_local_stay_words() {
+    for chain in [
+        "local_8 = local_10 = local_18 = k();",
+        "local_10 = local_8 = local_18 = k();",
+        "local_18 = local_10 = local_8 = k();",
+    ] {
+        let raw = [
+            "// signature: void f(uint64_t a1)",
+            "uint64_t local_8, local_10, local_18, local_20, local_28;",
+            "",
+            "local_20 = g();",
+            "local_28 = g();",
+            "puts(local_20);",
+            "fclose(local_28);",
+            chain,
+            "h(&local_8);",
+            "local_10 = local_20;",
+            "local_18 = local_28;",
+        ]
+        .join("\n");
+        let out = polish(&raw, 64, &Packs::default());
+        assert!(!declares_a_pointer(&out, "local_10"), "{chain}\n{out}");
+        assert!(!declares_a_pointer(&out, "local_18"), "{chain}\n{out}");
+    }
+}
+
+/// A local copied from a local that holds an integer stays a word, though
+/// its own use reads a `char*`.
+#[test]
+fn a_copy_of_an_integer_local_stays_a_word() {
+    let raw = [
+        "// signature: void f(char *a1)",
+        "uint64_t local_18, local_10;",
+        "",
+        "local_18 = strlen(a1);",
+        "local_10 = local_18;",
+        "puts(local_10);",
     ]
     .join("\n");
     let out = polish(&raw, 64, &Packs::default());
     assert!(!declares_a_pointer(&out, "local_10"), "{out}");
-    assert!(!declares_a_pointer(&out, "local_18"), "{out}");
+}
+
+/// A local copied into a local that takes `char*` from another copy
+/// takes `char*` too.
+#[test]
+fn a_local_copied_into_a_char_pointer_copy_takes_it() {
+    let out = polished_after_a_char_pointer(
+        "local_10, local_18, local_20",
+        &[
+            "local_18 = local_20;",
+            "local_18 = local_10;",
+            "local_10 = k();",
+            "g(local_10);",
+        ],
+    );
+    assert!(out.contains("char* local_10;"), "{out}");
 }
 
 /// Polishes `f(char *a1)` stepping `local_10` by `step` and handing it
