@@ -28,6 +28,7 @@ mod float;
 mod homes;
 mod interfaces;
 mod kernel;
+mod memo;
 mod pack;
 mod record;
 mod shared;
@@ -44,6 +45,7 @@ pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
+pub(in crate::analysis::decompile) use memo::*;
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use shared::*;
@@ -873,8 +875,8 @@ pub(super) struct Exec<'c, 'a> {
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<FxHashMap<Key, u8>>,
     /// For the current instruction, how many later instructions of the
-    /// block read each register it writes ([`read_counts`]).
-    reads_ahead: FxHashMap<Key, u32>,
+    /// block read each register it writes ([`Ahead`]).
+    ahead: Ahead,
     /// Instructions of this block without a model that wrote a register
     /// ([`Exec::unmodeled`]).
     pub(super) unmodeled: usize,
@@ -971,7 +973,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_flags: false,
             status_ah: None,
             regs_needed: None,
-            reads_ahead: FxHashMap::default(),
+            ahead: Ahead::default(),
             unmodeled: 0,
         }
     }
@@ -1132,9 +1134,10 @@ pub(super) fn exec_block(
     let mut out = BlockOut::default();
     let mut jcc: Option<(Cc, u64, u64)> = None;
     let mut go_folded = false;
-    let reads_ahead = read_counts(&*ex.ctx, &mut ex.info, instrs);
+    ex.ahead.counts = block_read_counts(ex.ctx, &mut ex.info, instrs);
     for (idx, instr) in instrs.iter().enumerate() {
         ex.at = instr.ip();
+        ex.ahead.step = idx;
         if let Some(c) = ex.ctx.overlay.comments.get(&instr.ip()) {
             ex.lines.push(format!("// {c}"));
         }
@@ -1143,11 +1146,6 @@ pub(super) fn exec_block(
             ex.regs_needed.get_or_insert_default().clone_from(src);
         } else {
             ex.regs_needed = None;
-        }
-        if let Some(src) = reads_ahead.get(idx) {
-            ex.reads_ahead.clone_from(src);
-        } else {
-            ex.reads_ahead.clear();
         }
         let next = instrs.get(idx + 1);
         match instr.flow_control() {

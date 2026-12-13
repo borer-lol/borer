@@ -359,9 +359,9 @@ struct Ctx<'a> {
     /// callee's text (emission pass): what [`apply_results`] names the
     /// constants a comparison with the result holds by.
     result_groups: BTreeMap<String, (&'static str, u8)>,
-    /// Register-argument count of each callee looked at so far (see
-    /// [`lift::Exec::callee_reg_params`]).
-    callee_arity: BTreeMap<u64, (usize, u8, bool)>,
+    /// What the lift learns once per decompile and keeps for its later
+    /// passes ([`lift::Memo`]).
+    memo: lift::Memo,
     /// Stack-passed arguments this function reads, which continue the
     /// numbering the register arguments start.
     stack_params: u32,
@@ -859,7 +859,7 @@ fn new_ctx<'a>(
         reg_ty: BTreeMap::new(),
         result_types: BTreeMap::new(),
         result_groups: BTreeMap::new(),
-        callee_arity: BTreeMap::new(),
+        memo: lift::Memo::default(),
         stack_params: f.stack_args,
         funclet: f.funclet,
         entry_block: f

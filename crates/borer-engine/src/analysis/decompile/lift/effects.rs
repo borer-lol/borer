@@ -41,6 +41,13 @@ pub(in crate::analysis::decompile) type Lanes = Vec<(Key, u8)>;
 /// One instruction's register reads and writes for liveness.
 pub(in crate::analysis::decompile) type Effects = (Lanes, Lanes);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`read_counts`] ran on this thread: a test's evidence
+    /// that a block's counts are taken once per decompile.
+    pub(super) static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Per instruction, how many later instructions of the block read each
 /// register it writes before the register is written again.
 ///
@@ -59,6 +66,8 @@ pub(super) fn read_counts(
     factory: &mut InstructionInfoFactory,
     instrs: &[Instruction],
 ) -> Vec<FxHashMap<Key, u32>> {
+    #[cfg(test)]
+    COUNTED.with(|c| c.set(c.get() + 1));
     let mut pending: FxHashMap<Key, u32> = FxHashMap::default();
     let mut out: Vec<FxHashMap<Key, u32>> = vec![FxHashMap::default(); instrs.len()];
     for (idx, instr) in instrs.iter().enumerate().rev() {
@@ -1188,7 +1197,7 @@ pub(super) fn reg_effects(
                 let sse = sse_callee(ctx, x87::named_target(instr));
                 reads.extend(sse_args(sse).map(|r| (Key::Reg(r), 64u8)));
                 let n = near_target(instr)
-                    .and_then(|t| ctx.callee_arity.get(&t))
+                    .and_then(|t| ctx.memo.callee_arity.get(&t))
                     .map_or(2, |(n, _, _)| *n);
                 reads.extend(
                     [Register::RCX, Register::RDX]
@@ -1624,7 +1633,7 @@ impl Exec<'_, '_> {
     /// * `r` - `eax`, `edx`, or `ecx` from [`Exec::timestamp`].
     fn share_timestamp(&mut self, r: Register) {
         let key = self.canon(r);
-        if self.reads_ahead.get(&key).copied().unwrap_or(0) < 2 {
+        if self.ahead.reads(key) < 2 {
             return;
         }
         match self.deferred.as_mut() {

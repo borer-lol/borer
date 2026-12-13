@@ -670,14 +670,13 @@ impl Exec<'_, '_> {
                 usize::from(p.params)
             });
         }
-        if let Some((n, _, _)) = self.ctx.callee_arity.get(&t) {
+        if let Some((n, _, _)) = self.ctx.memo.callee_arity.get(&t) {
             return Some((*n).max(self.arity_floor));
         }
         let shape = callee_shape(self.ctx, t)?;
         let n = shape.regs();
-        self.ctx
-            .callee_arity
-            .insert(t, (n, shape.floats(), shape.variadic));
+        let arity = (n, shape.floats(), shape.variadic);
+        self.ctx.memo.callee_arity.insert(t, arity);
         Some(n.max(self.arity_floor))
     }
 
@@ -743,7 +742,7 @@ impl Exec<'_, '_> {
         }
         let _ = self.callee_reg_params(target);
         target
-            .and_then(|t| self.ctx.callee_arity.get(&t))
+            .and_then(|t| self.ctx.memo.callee_arity.get(&t))
             .is_some_and(|(_, _, v)| *v)
     }
 
@@ -765,7 +764,7 @@ impl Exec<'_, '_> {
         }
         let _ = self.callee_reg_params(target);
         target
-            .and_then(|t| self.ctx.callee_arity.get(&t))
+            .and_then(|t| self.ctx.memo.callee_arity.get(&t))
             .map_or(0, |(_, f, _)| *f)
     }
 

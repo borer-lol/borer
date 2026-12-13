@@ -1,0 +1,180 @@
+//! What one decompile's lift learns once and keeps for its later passes:
+//! each callee's register arguments and each straight line's later reads.
+//!
+//! Every dataflow pass, the emission and each prove lift run a block again
+//! over the same instructions, so what depends only on them and on the
+//! function is worked out at the first run.
+
+use super::*;
+
+/// Per instruction of a straight line, how many later instructions read
+/// each register it writes ([`read_counts`]).
+pub(super) type ReadCounts = std::sync::Arc<[FxHashMap<Key, u32>]>;
+
+/// What the lift learns once per decompile ([`Ctx::memo`]).
+#[derive(Clone, Default)]
+pub(in crate::analysis::decompile) struct Memo {
+    /// Register-argument count of each callee looked at so far (see
+    /// [`Exec::callee_reg_params`]); entries are only added.
+    pub(super) callee_arity: BTreeMap<u64, (usize, u8, bool)>,
+    /// The [`ReadCounts`] of each straight line lifted so far, by its first
+    /// address and its length, with the [`Memo::callee_arity`] length they
+    /// were counted under ([`block_read_counts`]).
+    read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
+}
+
+/// The later reads of the instruction a block's lift is at.
+#[derive(Default)]
+pub(super) struct Ahead {
+    /// The block's [`ReadCounts`]; empty before its instructions run.
+    pub(super) counts: ReadCounts,
+    /// Index in the block of the instruction being lifted.
+    pub(super) step: usize,
+}
+
+impl Ahead {
+    /// Returns how many later instructions of the block read `key` as the
+    /// current instruction writes it.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - A register the current instruction writes.
+    pub(super) fn reads(&self, key: Key) -> u32 {
+        self.counts
+            .get(self.step)
+            .and_then(|counts| counts.get(&key))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Returns [`read_counts`] of `instrs`, counted once per decompile.
+///
+/// The counts depend only on the instructions and the function's facts,
+/// except that a 32-bit call reads as many register arguments as
+/// [`Memo::callee_arity`] knows its callee takes. That map only grows, so
+/// its length tells counts taken before a callee's arity was learnt, which
+/// are counted again.
+///
+/// # Arguments
+///
+/// * `ctx` - Convention, block starts and what the lift learnt so far.
+/// * `factory` - Register-access facts.
+/// * `instrs` - A straight line of instructions: a block, or the start of
+///   one.
+pub(super) fn block_read_counts(
+    ctx: &mut Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    instrs: &[Instruction],
+) -> ReadCounts {
+    let line = (instrs.first().map_or(0, Instruction::ip), instrs.len());
+    let arities = if ctx.bitness == 32 {
+        ctx.memo.callee_arity.len()
+    } else {
+        0
+    };
+    if let Some((known, counts)) = ctx.memo.read_counts.get(&line)
+        && *known == arities
+    {
+        return std::sync::Arc::clone(counts);
+    }
+    let counts = ReadCounts::from(read_counts(ctx, factory, instrs));
+    ctx.memo
+        .read_counts
+        .insert(line, (arities, std::sync::Arc::clone(&counts)));
+    counts
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::super::effects::COUNTED;
+    use super::{InstructionInfoFactory, Key, Register, block_read_counts, read_counts};
+    use crate::analysis::decompile::stack::worker;
+    use crate::analysis::decompile::{decompile, new_ctx};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::program::{Arch, Program};
+
+    /// Runs `f` on a sweep's worker, which runs a decompile in place, so
+    /// a thread-local count `f` reads is the decompile's.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The work.
+    fn on_a_worker<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            worker(scope, f)
+                .expect("a worker thread")
+                .join()
+                .expect("the worker ends")
+        })
+    }
+
+    /// A block's later reads are counted once per decompile, however often
+    /// the dataflow passes and the emission run it.
+    ///
+    /// The loop's body is run by both dataflows, at least twice each for
+    /// its back edge, and by the emission.
+    #[test]
+    fn a_block_counts_its_later_reads_once_per_decompile() {
+        let code = [
+            0x31, 0xc0, // ASM: xor eax, eax
+            0x01, 0xc8, // ASM: add eax, ecx
+            0xff, 0xc9, // ASM: dec ecx
+            0x75, 0xfa, // ASM: jnz 0x1002
+            0xc3, // ASM: ret
+        ];
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let (counted, text) = on_a_worker(|| {
+            COUNTED.with(|c| c.set(0));
+            let text = decompile(&p, &a, &Overlay::default(), 0x1000);
+            (COUNTED.with(std::cell::Cell::get), text)
+        });
+        let text = text.expect("decompiles");
+        assert_eq!(counted, 3, "{text}");
+    }
+
+    /// A 32-bit block's counts taken before a callee's arity was learnt are
+    /// counted again, as a fresh count gives them.
+    ///
+    /// Unknown, the callee reads `ecx` and `edx`, so `mov ecx, 1` has one
+    /// later read; known to take nothing in registers, it has none.
+    #[test]
+    fn counts_taken_before_a_callee_arity_was_learnt_are_counted_again() {
+        let mut code = vec![
+            0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx, 1
+            0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx, 2
+            0xe8, 0xf1, 0x00, 0x00, 0x00, // ASM: call 0x1100
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x100, 0xcc);
+        code.extend([
+            0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+            0xc3, // ASM: ret
+        ]);
+        let mut p = Program::raw_x64(&code);
+        p.arch = Arch::X86;
+        p.is_64 = false;
+        let a = Analysis::compute(&p);
+        let overlay = Overlay::default();
+        let f = a.function(0x1000).expect("the entry is a function");
+        let starts = f.blocks.iter().map(|b| b.start).collect();
+        let mut ctx = new_ctx(&p, &a, &overlay, f, 32, starts, &[]);
+        let instrs: Vec<_> = [0x1000, 0x1005, 0x100a, 0x100f]
+            .into_iter()
+            .filter_map(|va| ctx.decode(va))
+            .collect();
+        let mut factory = InstructionInfoFactory::new();
+        let ecx = Key::Reg(Register::ECX);
+        let before = block_read_counts(&mut ctx, &mut factory, &instrs);
+        assert_eq!(before[0].get(&ecx), Some(&1));
+        ctx.memo.callee_arity.insert(0x1100, (0, 0, false));
+        let after = block_read_counts(&mut ctx, &mut factory, &instrs);
+        assert_eq!(after[0].get(&ecx), Some(&0));
+        assert_eq!(*after, *read_counts(&ctx, &mut factory, &instrs));
+    }
+}

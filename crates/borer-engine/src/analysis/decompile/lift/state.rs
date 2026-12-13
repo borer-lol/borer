@@ -858,7 +858,7 @@ impl<'a> Exec<'_, 'a> {
         if let Some(c) = self.class_of_expr(&v) {
             self.env.classes.insert(key, c);
         }
-        let reads = self.reads_ahead.get(&key).copied().unwrap_or(0);
+        let reads = self.ahead.reads(key);
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
         let timed = scalar && reads >= 2 && !v.partial_idiom() && Self::saved_time(&v);
