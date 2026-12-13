@@ -787,11 +787,7 @@ fn check_pointer_read(
                 "FILE *" => "FILE*",
                 _ => return false,
             };
-            if found.is_some_and(|f| f != mapped) {
-                return false;
-            }
-            *found = Some(mapped);
-            true
+            agrees(found, mapped)
         }
         Some(Slot::Other) | None => {
             let l = Line {
@@ -835,13 +831,7 @@ fn check_chain_write(
         return true;
     }
     match classify_rhs(definers, rhs, 0, before) {
-        RhsType::Known(ty) => {
-            if found.is_some_and(|f| f != ty) {
-                return false;
-            }
-            *found = Some(ty);
-            true
-        }
+        RhsType::Known(ty) => agrees(found, ty),
         RhsType::Neutral => true,
         RhsType::NonPointer => false,
     }
@@ -1199,29 +1189,17 @@ fn local_copy_pointer<'a>(
                 }
             }
             if let Some(ty) = target {
-                if found.is_some_and(|f| f != ty) {
+                if !agrees(&mut found, ty) {
                     return Ok(None);
                 }
-                found = Some(ty);
             } else {
-                let (base, stepped) = match rhs.split_once(" + ") {
-                    Some((b, step)) => {
-                        let step = step.trim();
-                        if !(parse_const(step).is_some()
-                            || is_ident(step)
-                            || step.starts_with("*(uint8_t*)"))
-                        {
-                            return Ok(None);
-                        }
-                        (b.trim(), true)
-                    }
-                    None => (rhs, false),
+                let Some((base, stepped)) = stepped_base(rhs) else {
+                    return Ok(None);
                 };
                 if let Some(ty) = typed(base, Link::Source)? {
-                    if found.is_some_and(|f| f != ty) {
+                    if !agrees(&mut found, ty) {
                         return Ok(None);
                     }
-                    found = Some(ty);
                     byte_step |= stepped;
                 } else if !matches!(rhs, "0" | "NULL" | "nullptr")
                     && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
@@ -1235,11 +1213,9 @@ fn local_copy_pointer<'a>(
                 .and_then(|init| init.split_once(" = "))
         }) && rhs.split(" + ").next().unwrap_or("") == name
             && let Some(ty) = typed(lhs, Link::Target)?
+            && !agrees(&mut found, ty)
         {
-            if found.is_some_and(|f| f != ty) {
-                return Ok(None);
-            }
-            found = Some(ty);
+            return Ok(None);
         }
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
@@ -1262,6 +1238,44 @@ fn local_copy_pointer<'a>(
         }
     }
     Ok(found.filter(|&f| !byte_step || f == "char*"))
+}
+
+/// Takes `ty` as the type found unless another was found before.
+///
+/// # Arguments
+///
+/// * `found` - The type found so far, set to `ty` when it agrees.
+/// * `ty` - The type a use gives.
+///
+/// # Returns
+///
+/// Whether `ty` agrees with the type found before, if any.
+fn agrees(found: &mut Option<&'static str>, ty: &'static str) -> bool {
+    if found.is_some_and(|f| f != ty) {
+        return false;
+    }
+    *found = Some(ty);
+    true
+}
+
+/// Returns the local a chain write's right-hand side copies, and whether
+/// it steps from it.
+///
+/// # Arguments
+///
+/// * `rhs` - The right-hand side, `base` or `base + step`.
+///
+/// # Returns
+///
+/// The base and whether it steps, or `None` when the step is no
+/// constant, identifier or byte read.
+fn stepped_base(rhs: &str) -> Option<(&str, bool)> {
+    let Some((base, step)) = rhs.split_once(" + ") else {
+        return Some((rhs, false));
+    };
+    let step = step.trim();
+    (parse_const(step).is_some() || is_ident(step) || step.starts_with("*(uint8_t*)"))
+        .then_some((base.trim(), true))
 }
 
 /// Tells whether a `uint8_t` stack local is used only as a `bool`.
