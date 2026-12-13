@@ -408,8 +408,8 @@ impl Resolved {
 
     /// Returns the triage's blind spots of the runtime imports: the function
     /// lookups whose name the decompiler cannot read, the calls at a slot a
-    /// load shares with a lookup that read none, and the resolver callers
-    /// left unread.
+    /// load shares with a lookup that read no name (an ordinal there may be
+    /// a load's flags), and the resolver callers left unread.
     ///
     /// # Returns
     ///
@@ -419,18 +419,18 @@ impl Resolved {
         let (unread, total) = (self.passes.unread_lookups, self.passes.lookups);
         if unread > 0 {
             spots.push(format!(
-                "{unread} of {total} function lookup{} ({}) {}: the imports resolved there stay unseen",
+                "{unread} of {total} function lookup{} ({}) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
                 plural(total),
                 self.lookup_apis.join(", "),
-                unread_name(unread)
+                passes(unread)
             ));
         }
         let shared = self.passes.unread_shared;
         if shared > 0 {
             spots.push(format!(
-                "{shared} resolver call{} at a slot a library load shares with a lookup {}: what {} stays unseen",
+                "{shared} resolver call{} at a slot a library load shares with a lookup {} no name the decompiler reads, only a computed, hashed or decrypted one, or an ordinal a load's flags can mimic: what {} stays unseen",
                 plural(shared),
-                unread_name(shared),
+                passes(shared),
                 if shared == 1 { "it resolves" } else { "they resolve" }
             ));
         }
@@ -443,17 +443,13 @@ impl Resolved {
     }
 }
 
-/// Returns the clause saying that `count` calls pass a name the decompiler
-/// cannot read, its verb agreeing with the count.
+/// Returns `passes` or `pass`, agreeing with `count` calls.
 ///
 /// # Arguments
 ///
 /// * `count` - How many calls.
-fn unread_name(count: usize) -> String {
-    format!(
-        "{} a name the decompiler cannot read (computed, hashed or decrypted)",
-        if count == 1 { "passes" } else { "pass" }
-    )
+fn passes(count: usize) -> &'static str {
+    if count == 1 { "passes" } else { "pass" }
 }
 
 /// Reads the names the callers of the resolver APIs pass

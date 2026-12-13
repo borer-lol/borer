@@ -743,7 +743,7 @@ fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
     assert!(
         triage.contains(
             "\n# blind spot: 1 resolver call at a slot a library load shares with a lookup passes \
-             a name the decompiler cannot read"
+             no name the decompiler reads"
         ),
         "{triage}"
     );
@@ -765,9 +765,30 @@ fn two_unread_calls_at_a_shared_slot_agree_in_number() {
     assert!(
         triage.contains(
             "\n# blind spot: 2 resolver calls at a slot a library load shares with a lookup pass \
-             a name the decompiler cannot read (computed, hashed or decrypted): what they resolve \
-             stays unseen\n"
+             no name the decompiler reads, only a computed, hashed or decrypted one, or an \
+             ordinal a load's flags can mimic: what they resolve stays unseen\n"
         ),
+        "{triage}"
+    );
+}
+
+/// An ordinal lookup at a slot a load shares is not told as a computed
+/// name: the blind spot says an ordinal there may be a load's flags.
+///
+/// `GetProcAddress(h, 5)` at a slot it shares with `LoadLibraryA`.
+#[test]
+fn an_ordinal_at_a_shared_slot_is_told_as_one() {
+    let code = vec![
+        0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov edx, 5
+        0xff, 0x15, 0xb5, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b5] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let triage = unread_at_shared_slot(
+        code,
+        ["KERNEL32.dll!LoadLibraryA", "KERNEL32.dll!GetProcAddress"],
+    );
+    assert!(
+        triage.contains("or an ordinal a load's flags can mimic: what it resolves stays unseen\n"),
         "{triage}"
     );
 }
