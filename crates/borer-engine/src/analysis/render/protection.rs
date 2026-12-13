@@ -863,8 +863,8 @@ pub(super) fn telling_constant(v: u64) -> bool {
 /// What a resolver looks up by the name it is passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Looks {
-    /// An exported function, by name or ordinal.
-    Function,
+    /// An exported function, by name or by an ordinal taken where it says.
+    Function(Ordinal),
     /// A library, by its file name.
     Library,
 }
@@ -902,8 +902,6 @@ struct Resolver {
     api: &'static str,
     /// What it looks up.
     looks: Looks,
-    /// Where it takes an ordinal; `None` for a library load.
-    ordinal: Option<Ordinal>,
     /// The name argument's position, the first `0`.
     name_at: usize,
     /// How the name is encoded.
@@ -914,57 +912,49 @@ struct Resolver {
 const RESOLVERS: [Resolver; 8] = [
     Resolver {
         api: "GetProcAddress",
-        looks: Looks::Function,
-        ordinal: Some(Ordinal::InName),
+        looks: Looks::Function(Ordinal::InName),
         name_at: 1,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LdrGetProcedureAddress",
-        looks: Looks::Function,
-        ordinal: Some(Ordinal::At(2)),
+        looks: Looks::Function(Ordinal::At(2)),
         name_at: 1,
         spelling: Spelling::AnsiString,
     },
     Resolver {
         api: "LoadLibraryA",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LoadLibraryW",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 0,
         spelling: Spelling::Wide,
     },
     Resolver {
         api: "LoadLibraryExA",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LoadLibraryExW",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 0,
         spelling: Spelling::Wide,
     },
     Resolver {
         api: "GetModuleHandleA",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 0,
         spelling: Spelling::Ansi,
     },
     Resolver {
         api: "LdrLoadDll",
         looks: Looks::Library,
-        ordinal: None,
         name_at: 2,
         spelling: Spelling::UnicodeString,
     },
@@ -1132,7 +1122,7 @@ impl Passes {
         let (mut functions, mut libraries): (Option<Reading>, Option<Reading>) = (None, None);
         for r in resolvers {
             let side = match r.looks {
-                Looks::Function => &mut functions,
+                Looks::Function(_) => &mut functions,
                 Looks::Library => &mut libraries,
             }
             .get_or_insert_default();
@@ -1144,14 +1134,14 @@ impl Passes {
         }
         let Some(functions) = functions else {
             for name in libraries.into_iter().flat_map(|l| l.names) {
-                self.keep(name, Looks::Library);
+                self.keep_library(name);
             }
             return;
         };
         if let Some(libraries) = libraries {
             if !libraries.names.is_empty() {
                 for name in libraries.names {
-                    self.keep(name, Looks::Library);
+                    self.keep_library(name);
                 }
                 return;
             }
@@ -1163,28 +1153,34 @@ impl Passes {
         self.lookups += 1;
         self.unread_lookups += usize::from(!functions.spelled());
         for name in functions.names {
-            self.keep(name, Looks::Function);
+            self.keep_function(name);
         }
     }
 
-    /// Keeps one name passed, unless it is new and [`NAMES_MAX`] are kept,
-    /// when it is counted.
+    /// Keeps one function name passed ([`keep`]).
     ///
     /// # Arguments
     ///
-    /// * `name` - The name.
-    /// * `looks` - What it names.
-    fn keep(&mut self, name: String, looks: Looks) {
-        let full = self.apis.len() + self.dlls.len() >= NAMES_MAX;
-        let (kept, dropped) = match looks {
-            Looks::Function => (&mut self.apis, &mut self.apis_dropped),
-            Looks::Library => (&mut self.dlls, &mut self.dlls_dropped),
-        };
-        if full && !kept.contains(&name) {
-            dropped.insert(name);
-        } else {
-            kept.insert(name);
-        }
+    /// * `name` - The function's name.
+    fn keep_function(&mut self, name: String) {
+        let full = self.full();
+        keep(name, full, &mut self.apis, &mut self.apis_dropped);
+    }
+
+    /// Keeps one library name passed ([`keep`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The library's name.
+    fn keep_library(&mut self, name: String) {
+        let full = self.full();
+        keep(name, full, &mut self.dlls, &mut self.dlls_dropped);
+    }
+
+    /// Tells whether [`NAMES_MAX`] names are kept, functions and libraries
+    /// together.
+    fn full(&self) -> bool {
+        self.apis.len() + self.dlls.len() >= NAMES_MAX
     }
 
     /// Returns how many distinct names were passed, and how many of them
@@ -1194,6 +1190,23 @@ impl Passes {
         let mut names = Coverage::new(self.apis.len() + self.dlls.len() + dropped);
         names.cut(Cause::PastFirst(NAMES_MAX), dropped);
         names
+    }
+}
+
+/// Keeps one name passed, unless it is new and the names kept are full,
+/// when it is counted.
+///
+/// # Arguments
+///
+/// * `name` - The name.
+/// * `full` - Whether [`NAMES_MAX`] names are kept.
+/// * `kept` - The names of its kind kept.
+/// * `dropped` - The names of its kind counted, not kept.
+fn keep(name: String, full: bool, kept: &mut BTreeSet<String>, dropped: &mut BTreeSet<String>) {
+    if full && !kept.contains(&name) {
+        dropped.insert(name);
+    } else {
+        kept.insert(name);
     }
 }
 
@@ -1353,7 +1366,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
         lookup_apis: RESOLVERS
             .iter()
             .filter(|r| match r.looks {
-                Looks::Function => slots.values().flatten().any(|s| s.api == r.api),
+                Looks::Function(_) => slots.values().flatten().any(|s| s.api == r.api),
                 Looks::Library => false,
             })
             .map(|r| r.api)
@@ -1566,17 +1579,17 @@ fn passed(p: &Program, resolver: &Resolver, args: &[CallArg]) -> Passed {
         None => arg.value.and_then(|va| spelled(p, va, resolver.spelling)),
     };
     let kept = |name: &str| match resolver.looks {
-        Looks::Function => function_name(name),
+        Looks::Function(_) => function_name(name),
         Looks::Library => library_name(name),
     };
-    let ordinal = match resolver.ordinal {
-        Some(Ordinal::InName) => arg
+    let ordinal = match resolver.looks {
+        Looks::Function(Ordinal::InName) => arg
             .value
             .is_some_and(|v| v != 0 && v < ORDINAL_END && p.section_at(v).is_none()),
-        Some(Ordinal::At(at)) => {
+        Looks::Function(Ordinal::At(at)) => {
             arg.value == Some(0) && args.get(at).and_then(|o| o.value).is_some_and(|v| v != 0)
         }
-        None => false,
+        Looks::Library => false,
     };
     match text {
         Some(name) if kept(&name) => Passed::Named(name),
@@ -1619,7 +1632,7 @@ pub(super) fn function_name(name: &str) -> bool {
 mod tests {
     use super::calls::Reach;
     use super::{
-        Cause, Coverage, Looks, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, Resolver, passed,
+        Cause, Coverage, NAMES_MAX, Passed, Passes, RESOLVERS, Resolved, Resolver, passed,
         resolver_calls, resolver_slots, says_phrase,
     };
     use crate::analysis::decompile::CallArg;
@@ -1744,11 +1757,11 @@ mod tests {
     fn names_past_the_bound_are_counted() {
         let mut passes = Passes::default();
         for i in 0..NAMES_MAX {
-            passes.keep(format!("F{i}"), Looks::Function);
+            passes.keep_function(format!("F{i}"));
         }
-        passes.keep("user32.dll".to_owned(), Looks::Library);
-        passes.keep("user32.dll".to_owned(), Looks::Library);
-        passes.keep("F0".to_owned(), Looks::Function);
+        passes.keep_library("user32.dll".to_owned());
+        passes.keep_library("user32.dll".to_owned());
+        passes.keep_function("F0".to_owned());
         assert_eq!(passes.apis.len(), NAMES_MAX);
         assert!(passes.dlls.is_empty());
         assert_eq!(
