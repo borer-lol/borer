@@ -117,11 +117,11 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
         .map(|l| (*l).to_owned())
         .collect();
     let float_result = signature_result(&header).is_some_and(wide_type);
-    let scan = Scan::of(&lines, &decls, &floats);
+    let reads = Reads::of(&lines, &decls, &floats);
     let signed: Vec<&String> = params
         .iter()
         .chain(&locals)
-        .filter(|n| reads_signed(&scan, n, int, float_result))
+        .filter(|n| reads_signed(&reads, n, int, float_result))
         .collect();
     if signed.is_empty() {
         return text.to_owned();
@@ -129,7 +129,7 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     let is_signed: BTreeSet<&str> = signed.iter().map(|n| n.as_str()).collect();
     let mut held: Vec<Vec<&str>> = vec![Vec::new(); lines.len()];
     for name in &signed {
-        for &k in scan.on(name) {
+        for &k in reads.on(name) {
             if let Some(names) = held.get_mut(k) {
                 names.push(name.as_str());
             }
@@ -180,15 +180,15 @@ fn declared(line: &str, ty: &str) -> Option<Vec<String>> {
 
 /// The lines of a function as [`reads_signed`] reads them, read once for
 /// every variable rather than once per variable.
-struct Scan<'a> {
+struct Reads<'a> {
     /// Each line.
-    lines: Vec<ScanLine<'a>>,
+    lines: Vec<ReadLine<'a>>,
     /// Each word with the lines it is on: the only lines that mention it.
     uses: WordLines<'a>,
 }
 
-/// One line of a [`Scan`].
-struct ScanLine<'a> {
+/// One line of a [`Reads`].
+struct ReadLine<'a> {
     /// The line, trimmed.
     text: &'a str,
     /// Whether the line is code: neither a comment nor a declaration of
@@ -198,7 +198,7 @@ struct ScanLine<'a> {
     wide: bool,
 }
 
-impl<'a> Scan<'a> {
+impl<'a> Reads<'a> {
     /// Reads a function's lines.
     ///
     /// # Arguments
@@ -219,7 +219,7 @@ impl<'a> Scan<'a> {
             .iter()
             .zip(decls)
             .zip(wide)
-            .map(|((l, names), w)| ScanLine {
+            .map(|((l, names), w)| ReadLine {
                 text: l.trim(),
                 code: !l.starts_with("//") && names.is_none(),
                 wide: w || wide_type(l),
@@ -243,17 +243,17 @@ impl<'a> Scan<'a> {
 ///
 /// # Arguments
 ///
-/// * `scan` - The function.
+/// * `reads` - The function.
 /// * `name` - The variable.
 /// * `int` - The signed machine word, `int64_t` or `int32_t`.
 /// * `float_result` - Whether the function returns a float or 128 bits.
-fn reads_signed(scan: &Scan<'_>, name: &str, int: &str, float_result: bool) -> bool {
+fn reads_signed(reads: &Reads<'_>, name: &str, int: &str, float_result: bool) -> bool {
     let cast = format!("({int}){name}");
     let mut cast_seen = false;
-    for line in scan
+    for line in reads
         .on(name)
         .iter()
-        .filter_map(|&k| scan.lines.get(k))
+        .filter_map(|&k| reads.lines.get(k))
         .filter(|l| l.code)
     {
         let t = line.text;
