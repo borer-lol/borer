@@ -30,12 +30,25 @@ fn duplicate_resolver_symbols_at_one_slot_stay_small() {
     assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
 }
 
-/// The same read of 16 callers, spread over two worker threads, peaks
-/// under 1 `MiB` too: the process-wide heap counter counts the workers'
-/// heap with the calling thread's.
+/// Heap two workers may hold beyond one, in bytes: the second worker's
+/// decompile of one small caller at a time, measured at about 11 `KiB`
+/// over a 77 `KiB` serial peak.
+const SECOND_WORKER_BYTES: usize = 32 << 10;
+
+/// Two workers reading 16 callers peak at most [`SECOND_WORKER_BYTES`]
+/// above one.
+///
+/// The process-wide heap counter counts the workers' heap with the calling
+/// thread's, so a copy per worker of what the read shares would show.
+///
+/// A first read, not measured against, pays the decompiler's one-time
+/// setup. A one-core host runs both reads inline, and they peak alike.
 #[test]
 fn the_parallel_resolver_read_stays_small() {
     let _serial = serial();
+    let one = Workers(NonZeroUsize::MIN);
+    one.within(|| read_shared_slot(16));
+    let (serial_text, serial_peak) = one.within(|| read_shared_slot(16));
     let two = Workers(NonZeroUsize::MIN.saturating_add(1));
     let (text, peak) = two.within(|| read_shared_slot(16));
     assert_eq!(
@@ -43,7 +56,11 @@ fn the_parallel_resolver_read_stays_small() {
         "# 1 function resolved at runtime, 0 libraries loaded, from 16 callers\n\
          # resolved functions:\n  WriteProcessMemory\n"
     );
-    assert!(peak < 1 << 20, "the read peaked at {peak} bytes");
+    assert_eq!(text, serial_text);
+    assert!(
+        peak <= serial_peak + SECOND_WORKER_BYTES,
+        "two workers peaked at {peak} bytes, one at {serial_peak}"
+    );
 }
 
 /// Returns the dynamic imports of an image naming one resolver slot 2,000
