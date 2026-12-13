@@ -979,7 +979,7 @@ const RESOLVER_INSTRUCTIONS_TOTAL: usize = 262_144;
 /// [`BUDGET_BLOCKS`](crate::analysis::decompile::export::BUDGET_BLOCKS).
 /// shell32's 130 resolver callers hold 37,903 blocks, so the bound has
 /// over three times that in hand.
-const RESOLVER_BLOCKS_TOTAL: usize = 131_072;
+const RESOLVER_BLOCKS_TOTAL: usize = 32 * crate::analysis::decompile::export::BUDGET_BLOCKS;
 
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
