@@ -1273,19 +1273,19 @@ impl Resolved {
         let (unread, total) = (self.passes.unread_lookups, self.passes.lookups);
         if unread > 0 {
             spots.push(format!(
-                "{unread} of {total} function lookup{} ({}) {} a name the decompiler cannot read (computed, hashed or decrypted): the imports resolved there stay unseen",
+                "{unread} of {total} function lookup{} ({}) {}: the imports resolved there stay unseen",
                 plural(total),
                 self.lookup_apis.join(", "),
-                if unread == 1 { "passes" } else { "pass" }
+                unread_name(unread)
             ));
         }
         let shared = self.passes.unread_shared;
         if shared > 0 {
             spots.push(format!(
-                "{shared} resolver call{} at a slot a library load shares with a lookup {} a name the decompiler cannot read (computed, hashed or decrypted): what {} resolves stays unseen",
+                "{shared} resolver call{} at a slot a library load shares with a lookup {}: what {} stays unseen",
                 plural(shared),
-                if shared == 1 { "passes" } else { "pass" },
-                if shared == 1 { "it" } else { "they" }
+                unread_name(shared),
+                if shared == 1 { "it resolves" } else { "they resolve" }
             ));
         }
         if let Some(note) = self.coverage.note() {
@@ -1295,6 +1295,19 @@ impl Resolved {
         }
         spots
     }
+}
+
+/// Returns the clause saying that `count` calls pass a name the decompiler
+/// cannot read, its verb agreeing with the count.
+///
+/// # Arguments
+///
+/// * `count` - How many calls.
+fn unread_name(count: usize) -> String {
+    format!(
+        "{} a name the decompiler cannot read (computed, hashed or decrypted)",
+        if count == 1 { "passes" } else { "pass" }
+    )
 }
 
 /// Reads the names the callers of the resolver APIs pass

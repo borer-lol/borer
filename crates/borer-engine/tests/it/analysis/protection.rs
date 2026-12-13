@@ -749,6 +749,29 @@ fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
     );
 }
 
+/// Two calls at a slot a library load shares with a lookup that read no
+/// name are counted together, the blind spot's verbs agreeing with two.
+#[test]
+fn two_unread_calls_at_a_shared_slot_agree_in_number() {
+    let code = vec![
+        0xff, 0x15, 0xba, 0x17, 0x00, 0x00, // ASM: call [rip+0x17ba] (0x2800)
+        0xff, 0x15, 0xb4, 0x17, 0x00, 0x00, // ASM: call [rip+0x17b4] (0x2800)
+        0xc3, // ASM: ret
+    ];
+    let triage = unread_at_shared_slot(
+        code,
+        ["KERNEL32.dll!LoadLibraryA", "KERNEL32.dll!GetProcAddress"],
+    );
+    assert!(
+        triage.contains(
+            "\n# blind spot: 2 resolver calls at a slot a library load shares with a lookup pass \
+             a name the decompiler cannot read (computed, hashed or decrypted): what they resolve \
+             stays unseen\n"
+        ),
+        "{triage}"
+    );
+}
+
 /// A load with flags at a slot it shares with an ordinal lookup is no
 /// ordinal lookup, but one call whose name goes unread.
 ///
