@@ -1082,6 +1082,9 @@ struct Passes {
     lookups: usize,
     /// Of those, the ones passing a name the reader cannot spell ([`passed`]).
     unread_lookups: usize,
+    /// Calls at a slot a library load shares with a function lookup that pass
+    /// a name the reader cannot spell.
+    unread_shared: usize,
     /// Names passed, a name passed again counted again.
     names_passed: usize,
     /// Of those, the new names past [`NAMES_MAX`], not kept.
@@ -1096,8 +1099,8 @@ impl Passes {
     /// a name makes it a load. Else it is a function lookup when a lookup
     /// resolver is among them and read a name or an ordinal, or when no
     /// library resolver is, and an unread one when it read neither: a call
-    /// at a slot shared with a library load that reads nothing is not
-    /// counted, since it may be a load.
+    /// at a slot shared with a library load that reads nothing is counted
+    /// apart, since it may be a load.
     ///
     /// # Arguments
     ///
@@ -1132,6 +1135,7 @@ impl Passes {
                 return;
             }
             if !functions.spelled() {
+                self.unread_shared += 1;
                 return;
             }
         }
@@ -1215,12 +1219,13 @@ impl Resolved {
     }
 
     /// Returns the triage's blind spots of the runtime imports: the function
-    /// lookups whose name the decompiler cannot read, and the resolver
-    /// callers left unread.
+    /// lookups whose name the decompiler cannot read, the calls at a slot a
+    /// load shares with a lookup that read none, and the resolver callers
+    /// left unread.
     ///
     /// # Returns
     ///
-    /// The lines, none when every lookup and caller was read.
+    /// The lines, none when every call and caller was read.
     pub(super) fn blind_spots(&self) -> Vec<String> {
         let mut spots = Vec::new();
         let (unread, total) = (self.passes.unread_lookups, self.passes.lookups);
@@ -1230,6 +1235,15 @@ impl Resolved {
                 plural(total),
                 self.lookup_apis.join(", "),
                 if unread == 1 { "passes" } else { "pass" }
+            ));
+        }
+        let shared = self.passes.unread_shared;
+        if shared > 0 {
+            spots.push(format!(
+                "{shared} resolver call{} at a slot a library load shares with a lookup {} a name the decompiler cannot read (computed, hashed or decrypted): what {} resolves stays unseen",
+                plural(shared),
+                if shared == 1 { "passes" } else { "pass" },
+                if shared == 1 { "it" } else { "they" }
             ));
         }
         if let Some(note) = self.coverage.note() {

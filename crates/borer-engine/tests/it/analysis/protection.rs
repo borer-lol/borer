@@ -635,7 +635,8 @@ fn a_counted_library_name_is_read_on_x86() {
 }
 
 /// A call at a slot `GetProcAddress` shares with `LoadLibraryA` that reads
-/// no name is no function lookup: it may be the load.
+/// no name is no function lookup, since it may be the load, but is counted
+/// as one call whose name goes unread.
 #[test]
 fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
     let mut p = resolver_image(&[(0x1040, call_slot(0x1040, 0x2800))], &[], 0x2800);
@@ -654,6 +655,13 @@ fn an_unread_load_at_a_shared_slot_is_no_function_lookup() {
     );
     let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
     assert!(!triage.contains("function lookup"), "{triage}");
+    assert!(
+        triage.contains(
+            "\n# blind spot: 1 resolver call at a slot a library load shares with a lookup passes \
+             a name the decompiler cannot read"
+        ),
+        "{triage}"
+    );
 }
 
 /// The name a capped caller passes ([`named_call`]), readable were it read.
