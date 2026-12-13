@@ -1100,7 +1100,8 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// A compound assignment or an increment before the use (`format += 3`)
 /// moves the text, so that name is not followed either. Only the lines
 /// that mention `name` as a word can assign or locate it, so only those
-/// are read.
+/// are read, and of those no declaration, which assigns nothing: a line
+/// declaring every local would cost each name the length of the line.
 ///
 /// # Arguments
 ///
@@ -1116,7 +1117,11 @@ fn sole_rhs<'a>(text: &IndexedLines<'a>, name: &str, before: usize) -> Option<&'
     let lines = text.lines();
     let holding = text.words().on(name);
     let held = |k: &usize| lines.get(*k);
-    let earlier = || holding.iter().take_while(|&&k| k < before).filter_map(held);
+    let earlier = || {
+        (holding.iter().take_while(|&&k| k < before))
+            .filter_map(held)
+            .filter(|l| !is_declaration(l))
+    };
     let mut found = None;
     for line in earlier().filter(|l| !l.starts_with("//")) {
         let code = line.split("//").next().unwrap_or("").trim();
