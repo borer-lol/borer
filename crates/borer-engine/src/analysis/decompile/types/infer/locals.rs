@@ -1055,11 +1055,9 @@ fn local_copy_pointer(
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included.
-/// * `name` - The local's name.
+/// * `at` - The lines that hold `name` ([`LocalLines::on`]).
+/// * `name` - The local's name, a `local_` one.
 fn is_bool_local(lines: &[String], at: &[usize], name: &str) -> bool {
-    if !name.starts_with("local_") {
-        return false;
-    }
     let (mut zero, mut one, mut rel_write, mut reads) = (false, false, false, 0usize);
     let mut all_reads_zero_test = true;
     for line in at
