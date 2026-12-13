@@ -12,7 +12,7 @@
 
 use borer_engine::analysis::render::{calls_tsv, function_summary};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::num::from_usize;
+use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 /// A raw x64 image whose one function calls an import four times.
@@ -701,4 +701,55 @@ fn a_thunk_into_the_function_passes_no_agreed_constant() {
     thunk.extend_from_slice(&[0xeb, 0x00]); // ASM: jmp 0x401080
     let text = callee_text(&two_callers(&thunk, 0x40_107e, &[]));
     assert!(!text.contains("callers pass"), "{text}");
+}
+
+/// A caller too large to decompile still lists its call site, on a row
+/// naming the size bound, and the header counts the caller unread by its
+/// size.
+///
+/// The caller holds 4,098 blocks, two for each of 2,049 `test; je; inc;
+/// inc`, then calls `VirtualProtect` through its slot.
+#[test]
+fn a_caller_too_large_to_decompile_lists_its_call_site() {
+    let mut code = [0x85u8, 0xc0, 0x74, 0x02, 0xff, 0xc1, 0xff, 0xc0].repeat(2049); // ASM: test eax, eax; je +2; inc ecx; inc eax
+    let (slot, call) = (0x6100usize, 0x1000 + code.len());
+    code.extend([0xff, 0x15]); // ASM: call [rip+disp]
+    code.extend(lo32(from_usize(slot - (call + 6))).to_le_bytes());
+    code.push(0xc3); // ASM: ret
+    let mut bytes = vec![0xccu8; 0x7000];
+    bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x5000, false, true),
+            Section::mapped(".data", 0x6000, 0x6000, 0x1000, true, false),
+        ],
+    );
+    p.symbols = vec![Symbol {
+        name: "KERNEL32.dll!VirtualProtect".to_owned(),
+        addr: from_usize(slot),
+        kind: SymbolKind::Import,
+    }];
+    p.function_ranges = vec![(0x1000, from_usize(0x1000 + code.len()))];
+    let a = Analysis::compute(&p);
+    let out = calls_tsv(&p, &a, &Overlay::default(), "VirtualProtect").expect("calls");
+    assert!(
+        out.contains("\n# 0 of 1 caller read (1 caller over 32768 instructions or 4096 blocks), the lowest addresses first\n"),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("(not in the decompiled text").count(),
+        1,
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "(not in the decompiled text: the caller is over 32768 instructions or 4096 blocks)\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("does not decompile"), "{out}");
 }

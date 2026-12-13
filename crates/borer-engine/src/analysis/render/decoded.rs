@@ -270,7 +270,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
             .found
             .iter()
             .filter_map(|f| {
-                let args = listed_args(f.site.as_ref()?, None);
+                let args = listed_args(f.site.as_ref().ok()?, None);
                 Some((f.at, f.caller, args))
             })
             .collect();

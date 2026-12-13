@@ -482,7 +482,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         callers.merge(&gathered.callers);
         attempted += gathered.attempted;
         for f in &gathered.found {
-            let Some(site) = &f.site else {
+            let Ok(site) = &f.site else {
                 continue;
             };
             let args = listed_args(site, None);

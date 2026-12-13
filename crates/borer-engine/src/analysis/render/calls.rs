@@ -7,6 +7,7 @@ use crate::analysis::decompile::export::BUDGET_BLOCKS;
 use crate::analysis::decompile::lift::stated::ImportsStated;
 use crate::analysis::decompile::lift::{ImportNames, import_tables, prototype_at};
 use crate::analysis::decompile::{CallArg, CallSite, call_sites};
+use std::fmt;
 
 /// Most rows one read lists; the rest page with `offset=`.
 pub const CALLS_PAGE: usize = 200;
@@ -308,9 +309,30 @@ pub(super) struct Found {
     pub(super) caller: u64,
     /// The call instruction.
     pub(super) at: u64,
-    /// The call as the decompiler recorded it; `None` for a call the
-    /// cross-references list but no decompiled text makes.
-    pub(super) site: Option<CallSite>,
+    /// The call as the decompiler recorded it, or why a call the
+    /// cross-references list is not in the decompiled text.
+    pub(super) site: Result<CallSite, Missing>,
+}
+
+/// Why a call the cross-references list is not in the decompiled text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Missing {
+    /// Its caller is too large to decompile ([`Size::too_large`]).
+    TooLarge,
+    /// Its caller was read, but the function does not decompile or the
+    /// text cut the call's block.
+    NotInText,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Missing::TooLarge => write!(f, "the caller is {TOO_LARGE}"),
+            Missing::NotInText => {
+                f.write_str("the function does not decompile or the block is cut")
+            }
+        }
+    }
 }
 
 /// Fewest callers worth decompiling across the cores: one large caller
@@ -400,10 +422,10 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// decompiled once, through the memo and across the cores, and its recorded
 /// calls ([`call_sites`]) that reach the callee are the sites: a call
 /// through a register loaded from the slot is found that way too. A call or
-/// jump the cross-references list in a caller read but no text makes (the
-/// function does not decompile, or the block was cut) is kept without
-/// arguments; one in a caller not read is only counted. The thunks' own
-/// jumps are not call sites.
+/// jump the cross-references list in a caller too large, or in a caller
+/// read but no text makes (the function does not decompile, or the block
+/// was cut), is kept without arguments; one in a caller past the cap is
+/// only counted. The thunks' own jumps are not call sites.
 ///
 /// # Arguments
 ///
@@ -439,27 +461,37 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
             found.push(Found {
                 caller,
                 at: site.at,
-                site: Some(site),
+                site: Ok(site),
             });
         }
     }
-    let (mut unread_sites, mut not_in_text) = (0usize, 0usize);
+    let (mut past_cap_sites, mut in_unread, mut not_in_text) = (0usize, 0usize, 0usize);
     for (at, caller) in branches {
-        if read_list.binary_search(&caller).is_err() {
-            unread_sites += 1;
+        let missing = if too_large.binary_search(&caller).is_ok() {
+            Missing::TooLarge
+        } else if read_list.binary_search(&caller).is_ok() {
+            Missing::NotInText
+        } else {
+            past_cap_sites += 1;
             continue;
+        };
+        match missing {
+            Missing::TooLarge => in_unread += 1,
+            Missing::NotInText => not_in_text += 1,
         }
-        not_in_text += 1;
         found.push(Found {
             caller,
             at,
-            site: None,
+            site: Err(missing),
         });
     }
     found.sort_by_key(|f| (f.at, f.caller));
     found.dedup_by_key(|f| (f.at, f.caller));
-    let mut sites = Coverage::new(found.len().saturating_add(unread_sites));
-    sites.cut(Cause::InCallersNotRead, unread_sites);
+    let mut sites = Coverage::new(found.len().saturating_add(past_cap_sites));
+    sites.cut(
+        Cause::InCallersNotRead,
+        in_unread.saturating_add(past_cap_sites),
+    );
     sites.cut(Cause::NotInText, not_in_text);
     Gathered {
         found,
@@ -731,11 +763,11 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
             let args = f
                 .site
                 .as_ref()
-                .map_or_else(Vec::new, |s| listed_args(s, declared(s)));
+                .map_or_else(|_| Vec::new(), |s| listed_args(s, declared(s)));
             (f, args)
         })
         .filter(|(f, args)| {
-            filters.is_empty() || (f.site.is_some() && filters.iter().all(|w| w.keeps(args)))
+            filters.is_empty() || (f.site.is_ok() && filters.iter().all(|w| w.keeps(args)))
         })
         .collect();
     let functions: BTreeSet<u64> = gathered.found.iter().map(|f| f.caller).collect();
@@ -791,7 +823,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     for (f, args) in page {
         let caller = short_name(a, o, f.caller);
         let call = match &f.site {
-            Some(site) => {
+            Ok(site) => {
                 let texts: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
                 format!(
                     "{}{}({})",
@@ -800,10 +832,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
                     texts.join(", ")
                 )
             }
-            None => {
-                "(not in the decompiled text: the function does not decompile or the block is cut)"
-                    .to_owned()
-            }
+            Err(missing) => format!("(not in the decompiled text: {missing})"),
         };
         let _ = writeln!(out, "{:<#15x} {caller:<29} {call}", f.at);
     }
