@@ -1074,7 +1074,9 @@ mod tests {
             ),
             ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
             ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
-            ("the first", NAMES_MAX, "distinct names"),
+            ("keeps the first", NAMES_MAX, "distinct names"),
+            ("at most", super::DYNIMPORTS_MAX, "functions"),
+            ("and", super::DYNIMPORTS_MAX, "libraries"),
         ];
         assert!(crate::answer::catalog::states_bounds(
             "borer://dynimports",
