@@ -93,26 +93,7 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
     if params.is_empty() && (stated.locals || declares.iter().all(Option::is_none)) {
         return text.to_owned();
     }
-    let floats: BTreeSet<&str> = lines
-        .iter()
-        .filter_map(|l| {
-            let (ty, names) = l.trim().strip_suffix(';')?.split_once(' ')?;
-            if !wide_type(ty) {
-                return None;
-            }
-            let names: Vec<&str> = names
-                .split(", ")
-                .map(|n| n.trim_start_matches('*'))
-                .collect();
-            names.iter().all(|n| is_ident(n)).then_some(names)
-        })
-        .flatten()
-        .chain(
-            all.iter()
-                .filter(|(_, ty)| wide_type(ty))
-                .map(|(name, _)| name.as_str()),
-        )
-        .collect();
+    let floats = wide_names(&lines, &all);
     let header: Vec<String> = lines
         .iter()
         .filter(|l| l.starts_with("// signature: "))
@@ -168,6 +149,41 @@ pub(super) fn signed_words(text: &str, stated: Stated, word: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Returns the float and 128-bit variables: those a line declares of
+/// one of [`WIDE_TYPES`], and the parameters of one.
+///
+/// # Arguments
+///
+/// * `lines` - The function.
+/// * `params` - The signature's parameters, each name with its type.
+///
+/// # Returns
+///
+/// Their names.
+fn wide_names<'a>(lines: &[&'a str], params: &'a [(String, String)]) -> BTreeSet<&'a str> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let (ty, names) = l.trim().strip_suffix(';')?.split_once(' ')?;
+            if !wide_type(ty) {
+                return None;
+            }
+            let names: Vec<&str> = names
+                .split(", ")
+                .map(|n| n.trim_start_matches('*'))
+                .collect();
+            names.iter().all(|n| is_ident(n)).then_some(names)
+        })
+        .flatten()
+        .chain(
+            params
+                .iter()
+                .filter(|(_, ty)| wide_type(ty))
+                .map(|(name, _)| name.as_str()),
+        )
+        .collect()
 }
 
 /// The names a declaration line of `ty` declares, without initializers.
