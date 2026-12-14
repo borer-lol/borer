@@ -163,6 +163,9 @@ fn copied_pointers(
     ptrs: &mut Pointers,
     sig_changed: bool,
 ) {
+    if words.is_empty() {
+        return;
+    }
     let definers = Definers::new(lines);
     let chains = ChainWrites::of(lines);
     let index: BTreeMap<&str, Local> = (words.iter().enumerate().rev())
