@@ -66,10 +66,9 @@ pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> 
     let mut walk =
         accesses(lines, param, &mut widths, &mut offsets, &mut types)?.then_some(Witness::Walk);
     let mut unshown = false;
-    for copy in copies(lines, param)
-        .into_iter()
-        .chain(for_init_copies(lines, param))
-    {
+    let copied = copies(lines, param);
+    let has_copy = !copied.is_empty();
+    for copy in copied.into_iter().chain(for_init_copies(lines, param)) {
         let (mut own, mut moved) = (BTreeSet::new(), BTreeSet::new());
         let indexed = accesses(lines, &copy, &mut own, &mut moved, &mut types)?;
         widths.extend(own.iter().copied());
@@ -98,7 +97,6 @@ pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> 
     if unshown {
         return Some("void *");
     }
-    let has_copy = !copies(lines, param).is_empty();
     let ty = if has_copy
         && widths == BTreeSet::from([4])
         && types.contains("float")
@@ -318,12 +316,13 @@ pub(super) fn copies(lines: &[String], param: &str) -> Vec<String> {
             if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
                 continue;
             }
+            let chained = format!(" = {dest} = ");
             let writes = lines
                 .iter()
                 .filter(|l| {
                     let t = l.trim();
                     t.strip_prefix(dest).is_some_and(|r| r.starts_with(" = "))
-                        || t.contains(&format!(" = {dest} = "))
+                        || t.contains(&chained)
                 })
                 .count();
             if writes == 1 {
@@ -354,13 +353,14 @@ pub(super) fn for_init_copies(lines: &[String], param: &str) -> Vec<String> {
         if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
             continue;
         }
+        let chained = format!(" = {dest} = ");
         let other_writes = lines
             .iter()
             .filter(|l| {
                 let t = l.trim();
                 !t.starts_with("for (")
                     && (t.strip_prefix(dest).is_some_and(|r| r.starts_with(" = "))
-                        || t.contains(&format!(" = {dest} = ")))
+                        || t.contains(&chained))
             })
             .count();
         if other_writes == 0 {
