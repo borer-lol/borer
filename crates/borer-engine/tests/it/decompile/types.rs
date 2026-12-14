@@ -641,6 +641,20 @@ fn a_local_stepped_by_a_byte_read_is_a_char_pointer() {
     assert!(out.contains("char* local_10;"), "{out}");
 }
 
+/// A comparison whose left side steps a `char*` by a byte read is no
+/// copy of the `char*`: the local it is written to stays a word.
+#[test]
+fn a_comparison_of_a_stepped_char_pointer_is_no_copy() {
+    let out = polished_after_a_char_pointer(
+        "local_10, local_18, local_20, local_28",
+        &[
+            "local_10 = local_20 + *(uint8_t*)local_18 == local_28;",
+            "g(local_10);",
+        ],
+    );
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+}
+
 /// A local added to an expression that only starts with a byte read
 /// is no pointer step: it stays a word.
 #[test]
