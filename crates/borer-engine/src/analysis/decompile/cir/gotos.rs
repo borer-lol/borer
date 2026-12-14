@@ -510,8 +510,7 @@ fn level(list: &[Stmt], switches: bool, f: &mut dyn FnMut(&Stmt)) {
 ///
 /// * `list` - The statements.
 fn loose(list: &[Stmt]) -> bool {
-    let mut found = false;
-    level(list, true, &mut |s| found |= says(s, &StmtKind::Break));
+    let mut found = breaks(list);
     level(list, false, &mut |s| found |= says(s, &StmtKind::Continue));
     found
 }
@@ -596,20 +595,10 @@ fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
                 }
         }
         StmtKind::Block(b) => ends(b, f),
-        StmtKind::While { body, .. } => {
-            let mut breaks = false;
-            level(body, true, &mut |x| breaks |= says(x, &StmtKind::Break));
-            forever(s) && !breaks
-        }
+        StmtKind::While { body, .. } => forever(s) && !breaks(body),
         StmtKind::Switch { arms, .. } => {
-            let mut breaks = false;
-            for a in arms {
-                level(arm_body(a), true, &mut |x| {
-                    breaks |= says(x, &StmtKind::Break);
-                });
-            }
-            !breaks
-                && arms.iter().any(|a| a.labels.contains(&CaseLabel::Default))
+            arms.iter().any(|a| a.labels.contains(&CaseLabel::Default))
+                && !arms.iter().any(|a| breaks(arm_body(a)))
                 && arms.last().is_some_and(|a| ends(arm_body(a), f))
         }
         StmtKind::Expr(e) => {
@@ -636,6 +625,18 @@ fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
         | StmtKind::Blank
         | StmtKind::Raw(_) => false,
     }
+}
+
+/// Tells whether a run breaks at its own level, a raw line whose text may
+/// break included.
+///
+/// # Arguments
+///
+/// * `list` - The statements.
+fn breaks(list: &[Stmt]) -> bool {
+    let mut found = false;
+    level(list, true, &mut |x| found |= says(x, &StmtKind::Break));
+    found
 }
 
 /// Tells whether an expression statement is a call, its result assigned or
@@ -1525,12 +1526,7 @@ fn append(s: &mut Stmt, run: &[Stmt], f: &Facts<'_>) {
 fn breaks_in_try(list: &[Stmt]) -> bool {
     list.iter().any(|s| match &s.kind {
         StmtKind::Try { body, handlers, .. } => {
-            let mut found = false;
-            level(body, true, &mut |x| found |= says(x, &StmtKind::Break));
-            for h in handlers {
-                level(&h.body, true, &mut |x| found |= says(x, &StmtKind::Break));
-            }
-            found
+            breaks(body) || handlers.iter().any(|h| breaks(&h.body))
         }
         StmtKind::If { then, other, .. } => {
             breaks_in_try(then)
