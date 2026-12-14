@@ -301,7 +301,7 @@ fn a_chain_of_switches_is_read_once_per_structure() {
     TAKES.with(|n| n.set(0));
     let mut waits = false;
     super::walk(&mut body.stmts, &mut |list, cx| {
-        super::sinks(list, cx, &facts, false, &mut waits)
+        super::sinks(list, cx, &facts, &mut super::Sink::Whole(&mut waits))
     });
     let reads = TAKES.with(Cell::get);
     assert!(reads <= DEPTH * DEPTH, "{reads} reads");

@@ -63,6 +63,13 @@ const RUN_MAX: usize = 400;
 /// the request is cancelled ([`crate::cancel::Cancel::raised`]), leaving
 /// the jumps folded so far.
 ///
+/// A rule that changes the tree says so, and the round ends there, so a
+/// rule that runs sees the tree the round began with: the two relocating
+/// rules share one survey of it ([`moves::Survey`]), the copying sink runs
+/// only when the moving one left a run for it ([`Sink::Whole`]), and the
+/// names taken by address are read only when [`hoist::lifts`] runs
+/// ([`hoist::taken`]).
+///
 /// # Arguments
 ///
 /// * `body` - The structured body, rewritten in place.
@@ -115,12 +122,12 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             || thread(stmts)
             || relocate(stmts, &facts, None, &mut valued, &mut surveyed)
             || walk(stmts, &mut |list, cx| {
-                sinks(list, cx, &facts, false, &mut copies_wait)
+                sinks(list, cx, &facts, &mut Sink::Whole(&mut copies_wait))
             })
             || relocate(stmts, &facts, Some(tails), &mut valued, &mut surveyed)
             || copies_wait
                 && walk(stmts, &mut |list, cx| {
-                    sinks(list, cx, &facts, true, &mut copies_wait)
+                    sinks(list, cx, &facts, &mut Sink::Copied)
                 })
             || {
                 let taken = hoist::taken(stmts);
@@ -1753,16 +1760,12 @@ fn before_breaks(list: &mut Vec<Stmt>, run: &[Stmt]) {
 /// * `list` - The statements, rewritten in place.
 /// * `cx` - What surrounds them.
 /// * `f` - The facts.
-/// * `copy` - Whether a run may be copied into several arms; else only one
-///   arm takes it.
-/// * `copies_wait` - Set when a run stayed only because it would be copied
-///   into several arms and `copy` is off, so a call with `copy` on the
-///   same tree may move one.
+/// * `mode` - Whether a run may be copied into several arms.
 ///
 /// # Returns
 ///
 /// Whether a run moved.
-fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: &mut bool) -> bool {
+fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, mode: &mut Sink<'_>) -> bool {
     let mut met = None;
     for k in 0..list.len() {
         let looped = forever(&list[k]);
@@ -1790,9 +1793,15 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: 
             if n == 0 || n > RUN_MAX || !reached.reach(l, run) || labelled(run) {
                 continue;
             }
-            if copies > 1 && (!copy || n > SINK_MAX) {
-                *copies_wait |= n <= SINK_MAX;
-                continue;
+            if copies > 1 {
+                match mode {
+                    Sink::Whole(waits) => {
+                        **waits |= n <= SINK_MAX;
+                        continue;
+                    }
+                    Sink::Copied if n > SINK_MAX => continue,
+                    Sink::Copied => {}
+                }
             }
             let run: Vec<Stmt> = list.drain(k + 1..end).collect();
             append(&mut list[k], &run, f);
@@ -1800,6 +1809,18 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: 
         }
     }
     false
+}
+
+/// Whether [`sinks`] copies a run into several arms.
+#[derive(Debug)]
+enum Sink<'w> {
+    /// Moves a run only into the one arm that takes it. The flag is set
+    /// when a run stays only because several arms would take it, so
+    /// [`Sink::Copied`] on the same tree may move one.
+    Whole(&'w mut bool),
+    /// Copies a run of at most [`SINK_MAX`] statements into every arm that
+    /// takes it.
+    Copied,
 }
 
 /// Drops the labels of a list that no jump names.
