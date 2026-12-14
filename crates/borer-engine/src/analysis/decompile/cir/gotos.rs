@@ -256,9 +256,6 @@ fn walk(list: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>, &Cx) -> bool) ->
 fn each_list(list: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>) -> bool) -> bool {
     let mut changed = false;
     for s in list.iter_mut() {
-        if matches!(s.kind, StmtKind::Guard { .. }) {
-            continue;
-        }
         for body in lists(s) {
             changed |= each_list(body, f);
         }
