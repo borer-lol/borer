@@ -1046,7 +1046,8 @@ mod tests {
     }
 
     /// A word inside a longer one is passed over, and the search goes on
-    /// after it, so a match straddling it is not found.
+    /// after each match, so a match overlapping an earlier one (`a.a` at 2
+    /// in `a.a.a`) is not found.
     #[test]
     #[expect(
         clippy::missing_panics_doc,
@@ -1056,6 +1057,7 @@ mod tests {
         assert_eq!(word_positions("aaa aa", "aa"), [4]);
         assert_eq!(word_positions("aa_aa (aa)aa", "aa"), [7, 10]);
         assert!(word_positions("aaaa", "aa").is_empty());
+        assert_eq!(word_positions("a.a.a", "a.a"), [0]);
     }
 
     /// A call to an operator is impure, whatever symbol ends its name.
