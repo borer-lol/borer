@@ -1367,9 +1367,12 @@ pub(crate) fn decompile_with(
     assume: &[(u8, u64)],
     kept: Kept,
 ) -> Option<Decompiled> {
-    let run = (program, analysis, overlay, entry);
-    stack::roomy(|| decompile_in_run(run, cleanup, assume, kept))
+    stack::roomy(|| decompile_in_run((program, analysis, overlay, entry), cleanup, assume, kept))
 }
+
+/// A function and what it is decompiled under: the loaded image, its
+/// analysis, the names in force and the function's entry.
+type Subject<'a> = (&'a Program, &'a Analysis, &'a Overlay, u64);
 
 /// [`decompile_with`] past the stack choice: pick the instruction set's
 /// lifter.
@@ -1389,7 +1392,7 @@ pub(crate) fn decompile_with(
 /// flag was raised before or while it was built, or `None` when there is
 /// no such function or no lifter.
 fn decompile_in_run(
-    run: (&Program, &Analysis, &Overlay, u64),
+    run: Subject<'_>,
     cleanup: bool,
     assume: &[(u8, u64)],
     kept: Kept,
@@ -1429,7 +1432,7 @@ fn decompile_in_run(
 /// stops rather than spend the rest of the work on a text
 /// [`decompile_in_run`] answers as stopped.
 fn decompile_in<L: Lifter>(
-    run: (&Program, &Analysis, &Overlay, u64),
+    run: Subject<'_>,
     bitness: u32,
     cleanup: bool,
     assume: &[(u8, u64)],

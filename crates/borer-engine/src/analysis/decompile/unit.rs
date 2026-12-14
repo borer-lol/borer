@@ -255,11 +255,7 @@ struct Declared {
 /// * `text` - The finished function.
 /// * `scope` - The image, the analysis, the names in force and the
 ///   function.
-fn retype_callees(
-    decls: &mut BTreeMap<String, Declared>,
-    text: &str,
-    scope: (&Program, &Analysis, &Overlay, u64),
-) {
+fn retype_callees(decls: &mut BTreeMap<String, Declared>, text: &str, scope: Subject<'_>) {
     for (name, slots) in agreed_params(text, scope) {
         let Some(d) = decls.get_mut(&name).filter(|d| d.body.is_none()) else {
             continue;

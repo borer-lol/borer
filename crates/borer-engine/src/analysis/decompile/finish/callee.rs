@@ -48,7 +48,7 @@ const TYPES_WEIGHT: usize = 256;
 /// # Returns
 ///
 /// The text with one note per callee that types a parameter.
-pub(super) fn noted(text: &str, word: &str, callers: Option<Scope<'_>>) -> String {
+pub(super) fn noted(text: &str, word: &str, callers: Option<Subject<'_>>) -> String {
     let Some(scope) = callers else {
         return text.to_owned();
     };
@@ -72,10 +72,6 @@ pub(super) fn noted(text: &str, word: &str, callers: Option<Scope<'_>>) -> Strin
     if placed { out } else { text.to_owned() }
 }
 
-/// What a callee note is built from: the image, the analysis, the names
-/// in force and the function's entry.
-pub(super) type Scope<'a> = (&'a Program, &'a Analysis, &'a Overlay, u64);
-
 /// The callee notes of a text ([`noted`]).
 ///
 /// # Arguments
@@ -88,7 +84,7 @@ pub(super) type Scope<'a> = (&'a Program, &'a Analysis, &'a Overlay, u64);
 ///
 /// The notes, in the order the text first passes a parameter to each
 /// callee.
-fn callee_lines(text: &str, word: &str, scope: Scope<'_>) -> Vec<String> {
+fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
     let (program, analysis, overlay, entry) = scope;
     let untyped: Vec<String> = signature_params(text)
         .into_iter()
@@ -170,7 +166,7 @@ fn callee_lines(text: &str, word: &str, scope: Scope<'_>) -> Vec<String> {
 /// runtime helper and not the function itself.
 pub(in crate::analysis::decompile) fn agreed_params(
     text: &str,
-    scope: Scope<'_>,
+    scope: Subject<'_>,
 ) -> BTreeMap<String, BTreeMap<usize, String>> {
     let (program, analysis, overlay, entry) = scope;
     let typed: Vec<(String, String)> = signature_params(text)

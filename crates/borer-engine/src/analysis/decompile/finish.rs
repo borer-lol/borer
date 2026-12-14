@@ -141,7 +141,7 @@ pub(super) fn polish_skipping(
     bitness: u32,
     packs: &crate::pack::Packs,
     skip: Passes,
-    callers: Option<callee::Scope<'_>>,
+    callers: Option<Subject<'_>>,
     shown: &Shown,
 ) -> Traced {
     let streams = packs.list("types", "stream");
@@ -248,7 +248,7 @@ pub(super) fn polish_skipping(
 ///
 /// * `callers` - The image, the analysis, the names in force and the
 ///   function.
-fn helper_names_taken(callers: Option<callee::Scope<'_>>) -> Vec<&'static str> {
+fn helper_names_taken(callers: Option<Subject<'_>>) -> Vec<&'static str> {
     const HELPERS: [&str; 4] = ["umax", "umin", "max", "min"];
     let Some((program, analysis, _, _)) = callers else {
         return HELPERS.to_vec();
@@ -283,7 +283,7 @@ fn helper_names_taken(callers: Option<callee::Scope<'_>>) -> Vec<&'static str> {
 ///
 /// * `callers` - The image, the analysis, the names in force and the
 ///   function.
-fn stated_types(callers: Option<callee::Scope<'_>>) -> words::Stated {
+fn stated_types(callers: Option<Subject<'_>>) -> words::Stated {
     use crate::analysis::protos::VarKey;
     let Some((program, analysis, overlay, entry)) = callers else {
         return words::Stated {
