@@ -73,12 +73,15 @@ const _: () = assert!(BODY_INSTRUCTIONS_MAX <= CALLEE_INSTRUCTIONS_MAX);
 /// Returns whether a caller's text may read a callee's own decompile.
 ///
 /// A caller defines a callee of at most [`BODY_INSTRUCTIONS_MAX`]
-/// instructions in its unit ([`definition`]), and reads the parameter
-/// types of one of at most [`CALLEE_INSTRUCTIONS_MAX`] it passes its own
-/// parameters to, which one that takes no argument by its ABI facts is
-/// not passed. Those facts are lifted from the callee, so a sweep asks
-/// only once the callee's own decompile has lifted them; a callee this
-/// misses is read through the memo instead, to the same bytes.
+/// instructions in its unit ([`definition`]). It also reads the parameter
+/// types of a callee of at most [`CALLEE_INSTRUCTIONS_MAX`] instructions
+/// when it passes that callee one of its own parameters. A callee whose
+/// ABI facts list no argument is passed none, except a cdecl one, which a
+/// caller that cleans the stack after the call passes the words it pushed
+/// ([`abi::function::Target::takes_unlisted_words`]). The ABI facts come
+/// from the callee's shape memo, built on demand; a sweep asks once the
+/// callee's own decompile has built it. A callee this misses is read
+/// through the memo instead, to the same bytes.
 ///
 /// # Arguments
 ///
@@ -86,7 +89,10 @@ const _: () = assert!(BODY_INSTRUCTIONS_MAX <= CALLEE_INSTRUCTIONS_MAX);
 pub(super) fn read_by_callers(callee: Subject<'_>) -> bool {
     let (program, analysis, overlay, entry) = callee;
     let takes_arguments = |abi: abi::function::FunctionAbi| {
-        !abi.params.is_empty() || abi.indirect_result.is_some() || abi.variadic
+        abi.target.takes_unlisted_words()
+            || !abi.params.is_empty()
+            || abi.indirect_result.is_some()
+            || abi.variadic
     };
     fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
         || (fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX)

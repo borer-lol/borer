@@ -267,6 +267,26 @@ pub(crate) fn of(
 }
 
 impl Target {
+    /// Returns whether callers may pass stack words the ABI facts do not list.
+    ///
+    /// A cdecl function pops nothing and takes no register argument, so a
+    /// caller that cleans the stack after the call passes whatever words it
+    /// pushed, whether or not the function reads them.
+    pub(crate) fn takes_unlisted_words(self) -> bool {
+        match self {
+            Target::X86Cdecl => true,
+            Target::SysvX64
+            | Target::Win64
+            | Target::GoX64
+            | Target::Aapcs64
+            | Target::Aapcs32
+            | Target::RiscV
+            | Target::X86Stdcall
+            | Target::X86Fastcall
+            | Target::X86Thiscall => false,
+        }
+    }
+
     /// Returns where a float result of `bits` comes back.
     ///
     /// # Arguments

@@ -9,7 +9,7 @@
 use crate::decompiled;
 use borer_engine::analysis::decompile::{decompile, decompile_all};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::program::{Program, Symbol, SymbolKind};
+use borer_engine::program::{Arch, Program, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
 use decompiled::{program64, program64_with_data, replays_clean};
 use std::collections::BTreeMap;
@@ -638,7 +638,7 @@ fn a_register_handed_to_a_32_bit_import_is_no_parameter() {
         0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
         0xc3, // ASM: ret
     ];
-    let mut p = crate::raw::image(borer_engine::program::Arch::X86, &code, &[0u8; 8]);
+    let mut p = crate::raw::image(Arch::X86, &code, &[0u8; 8]);
     p.symbols = vec![Symbol {
         name: "nolib.dll!UndeclaredApi".to_owned(),
         addr: 0x40_2000,
@@ -652,4 +652,35 @@ fn a_register_handed_to_a_32_bit_import_is_no_parameter() {
         .unwrap_or_default();
     assert!(sig.starts_with("// signature: "), "{text}");
     assert!(!sig.contains("this") && !sig.contains("a1"), "{text}");
+}
+
+/// Checks a 32-bit sweep decompiles a callee pushed a word once.
+///
+/// `f` is `mov eax,[esp+4]; push eax; call g; add esp,4; ret`: it passes
+/// `g` its first parameter on the stack and cleans it up, though `g`, 39
+/// `mov eax,1` and a `ret`, reads no argument, so its ABI facts list none.
+/// `f`'s text still reads `g`'s parameter types, once, so the sweep files
+/// `g` for it.
+#[test]
+fn a_callee_pushed_a_word_it_does_not_read_is_decompiled_once() {
+    let mut code = vec![
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x50, // ASM: push eax
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x401010
+        0x83, 0xc4, 0x04, // ASM: add esp, 4
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    for _ in 0..39 {
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // ASM: mov eax, 1
+    }
+    code.push(0xc3); // ASM: ret
+    let p = crate::raw::image(Arch::X86, &code, &[]);
+    let (a, _) = swept_on_one_worker(&p, &[0x40_1000, 0x40_1010]);
+    assert_eq!(a.derived.held("plain_text"), 0, "g was decompiled twice");
+    assert_eq!(
+        a.derived.held("callee_pointers"),
+        1,
+        "f did not read g's types"
+    );
 }
