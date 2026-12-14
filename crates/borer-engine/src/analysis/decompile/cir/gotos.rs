@@ -1389,43 +1389,44 @@ fn takes(s: &Stmt, f: &Facts<'_>) -> Option<Hold> {
     plain.then_some(Hold::Plain)
 }
 
-/// The labels the jumps that leave a structure go to, where control would
-/// otherwise fall out of it ([`ways`]).
-#[derive(Debug, Default)]
-struct Ways {
-    /// Those some such jump reaches past no `switch` or `while (1)` that
-    /// takes a run only when it neither breaks nor continues.
-    firm: BTreeSet<Label>,
-    /// Those some such jump reaches past one ([`Hold::Plain`]).
-    plain: BTreeSet<Label>,
+/// How the jumps that leave a structure reach a label ([`ways`]), the
+/// firmer first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// Some jump reaches it past no `switch` or `while (1)` that takes a
+    /// run only when it neither breaks nor continues.
+    Firm,
+    /// Every jump reaches it past one ([`Hold::Plain`]).
+    Plain,
 }
 
-impl Ways {
-    /// Records the label a jump goes to, if any.
+impl Reach {
+    /// Tells whether moving a run after the structure into its arms leaves
+    /// some jump to the label where control goes anyway.
     ///
     /// # Arguments
     ///
-    /// * `l` - The label.
-    /// * `plain` - Whether the jump sits past a [`Hold::Plain`] structure.
-    fn add(&mut self, l: Option<Label>, plain: bool) {
-        if let Some(l) = l {
-            if plain {
-                self.plain.insert(l);
-            } else {
-                self.firm.insert(l);
-            }
+    /// * `run` - The statements between the structure and the label.
+    fn allows(self, run: &[Stmt]) -> bool {
+        match self {
+            Self::Firm => true,
+            Self::Plain => !loose(run),
         }
     }
+}
 
-    /// Tells whether moving a run after the structure into its arms leaves
-    /// some jump to a label where control goes anyway.
-    ///
-    /// # Arguments
-    ///
-    /// * `l` - The label.
-    /// * `run` - The statements between the structure and the label.
-    fn reach(&self, l: Label, run: &[Stmt]) -> bool {
-        self.firm.contains(&l) || (self.plain.contains(&l) && !loose(run))
+/// Records the label a jump goes to, if any, keeping its firmer reach.
+///
+/// # Arguments
+///
+/// * `out` - The labels, each with its reach.
+/// * `l` - The label.
+/// * `reach` - How this jump reaches it.
+fn add(out: &mut BTreeMap<Label, Reach>, l: Option<Label>, reach: Reach) {
+    if let Some(l) = l {
+        out.entry(l)
+            .and_modify(|r| *r = (*r).min(reach))
+            .or_insert(reach);
     }
 }
 
@@ -1443,12 +1444,12 @@ impl Ways {
 ///
 /// * `s` - The structure.
 /// * `f` - The facts.
-/// * `plain` - Whether `s` sits past a [`Hold::Plain`] structure.
-/// * `out` - Receives the labels.
-fn ways(s: &Stmt, f: &Facts<'_>, plain: bool, out: &mut Ways) {
+/// * `reach` - How the jumps in `s` reach past what holds `s`.
+/// * `out` - Receives the labels, each with its reach.
+fn ways(s: &Stmt, f: &Facts<'_>, reach: Reach, out: &mut BTreeMap<Label, Reach>) {
     let held = || match takes(s, f)? {
-        Hold::Stops => Some(plain),
-        Hold::Plain => Some(true),
+        Hold::Stops => Some(reach),
+        Hold::Plain => Some(Reach::Plain),
     };
     match &s.kind {
         StmtKind::If { then, other, .. } => {
@@ -1458,27 +1459,27 @@ fn ways(s: &Stmt, f: &Facts<'_>, plain: bool, out: &mut Ways) {
                 Some(Else::If(next)) => Some(&**next),
             };
             for x in closing(then).into_iter().chain(other) {
-                ways(x, f, plain, out);
+                ways(x, f, reach, out);
             }
         }
         StmtKind::Block(b) => {
             if let Some(x) = closing(b) {
-                ways(x, f, plain, out);
+                ways(x, f, reach, out);
             }
         }
         StmtKind::Switch { arms, .. } => {
-            let Some(plain) = held() else {
+            let Some(reach) = held() else {
                 return;
             };
             for x in arms.iter().filter_map(|a| closing(arm_body(a))) {
-                ways(x, f, plain, out);
+                ways(x, f, reach, out);
             }
         }
         StmtKind::While { body, .. } if forever(s) => {
-            let Some(plain) = held() else {
+            let Some(reach) = held() else {
                 return;
             };
-            level(body, true, &mut |x| out.add(target(x), plain));
+            level(body, true, &mut |x| add(out, target(x), reach));
         }
         StmtKind::Goto(_)
         | StmtKind::Guard { .. }
@@ -1494,7 +1495,7 @@ fn ways(s: &Stmt, f: &Facts<'_>, plain: bool, out: &mut Ways) {
         | StmtKind::Comment(_)
         | StmtKind::Asm(_)
         | StmtKind::Blank
-        | StmtKind::Raw(_) => out.add(target(s), plain),
+        | StmtKind::Raw(_) => add(out, target(s), reach),
     }
 }
 
@@ -1780,9 +1781,9 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, mode: &mut Sink<'_>) -> b
         if copies == 0 {
             continue;
         }
-        let mut reached = Ways::default();
-        ways(&list[k], f, false, &mut reached);
-        for l in reached.firm.union(&reached.plain).copied() {
+        let mut reached = BTreeMap::new();
+        ways(&list[k], f, Reach::Firm, &mut reached);
+        for (&l, &reach) in &reached {
             let met = met.get_or_insert_with(|| meetings(list));
             let Some(end) = run_to(list, met, k + 1, l, &cx.after) else {
                 continue;
@@ -1792,7 +1793,7 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, mode: &mut Sink<'_>) -> b
                 continue;
             }
             let n = size(run);
-            if n == 0 || !reached.reach(l, run) || labelled(run) {
+            if n == 0 || !reach.allows(run) || labelled(run) {
                 continue;
             }
             if copies > 1 {
