@@ -1714,6 +1714,9 @@ fn thread(list: &mut Vec<Stmt>) -> bool {
         }
         false
     });
+    if next.is_empty() {
+        return false;
+    }
     let resolve = |start: Label| {
         let mut at = *next.get(&start)?;
         for _ in 0..next.len() {
