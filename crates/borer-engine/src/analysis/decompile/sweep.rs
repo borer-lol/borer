@@ -31,9 +31,14 @@ struct Filed {
 ///
 /// The workers take the functions from one ready list ([`Ready`]), callees
 /// before their callers and otherwise by the longest chain of callers a
-/// function holds up. A caller's text reads its callees' own texts; a
-/// callee rendered first files its raw decompile for its callers in the
-/// sweep ([`raw`]), so each is decompiled once. A binary's few largest
+/// function holds up. A caller's text reads its callees' own texts. A
+/// callee of the sweep that a caller waits for (one in a lower strongly
+/// connected component, within the size cap) and whose text a caller
+/// reads files its raw decompile for its callers ([`raw`]), so it is
+/// decompiled once unless the memo's budget lets the filing go first. A
+/// callee in the caller's own component, one outside the sweep, and a
+/// function the caller's unit reads that it does not call directly are
+/// read through the memo instead ([`read_callee`]). A binary's few largest
 /// functions take seconds each where the rest take milliseconds, so a
 /// sweep lasts as long as its largest function from the moment a worker
 /// starts it, and the small callees it waits for go first. A worker that
