@@ -670,13 +670,13 @@ impl Exec<'_, '_> {
                 usize::from(p.params)
             });
         }
-        if let Some((n, _, _)) = self.ctx.memo.callee_arity.get(&t) {
-            return Some((*n).max(self.arity_floor));
+        if let Some((n, _, _)) = self.ctx.memo.arity(t) {
+            return Some(n.max(self.arity_floor));
         }
         let shape = callee_shape(self.ctx, t)?;
         let n = shape.regs();
         let arity = (n, shape.floats(), shape.variadic);
-        self.ctx.memo.callee_arity.insert(t, arity);
+        self.ctx.memo.learn_arity(t, arity);
         Some(n.max(self.arity_floor))
     }
 
@@ -742,8 +742,8 @@ impl Exec<'_, '_> {
         }
         let _ = self.callee_reg_params(target);
         target
-            .and_then(|t| self.ctx.memo.callee_arity.get(&t))
-            .is_some_and(|(_, _, v)| *v)
+            .and_then(|t| self.ctx.memo.arity(t))
+            .is_some_and(|(_, _, v)| v)
     }
 
     /// The argument slots a known callee reads as floating point.
@@ -764,8 +764,8 @@ impl Exec<'_, '_> {
         }
         let _ = self.callee_reg_params(target);
         target
-            .and_then(|t| self.ctx.memo.callee_arity.get(&t))
-            .map_or(0, |(_, f, _)| *f)
+            .and_then(|t| self.ctx.memo.arity(t))
+            .map_or(0, |(_, f, _)| f)
     }
 
     /// Tells whether nothing says how many arguments the callee takes but

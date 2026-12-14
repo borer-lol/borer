@@ -1221,16 +1221,13 @@ pub(super) fn reg_effects(
             if ctx.bitness == 32 {
                 let sse = sse_callee(ctx, x87::named_target(instr));
                 reads.extend(sse_args(sse).map(|r| (Key::Reg(r), 64u8)));
-                let n = near_target(instr)
-                    .and_then(|t| ctx.memo.callee_arity.get(&t))
-                    .map_or(2, |(n, _, _)| *n);
-                reads.extend(
-                    [Register::RCX, Register::RDX]
-                        .into_iter()
-                        .take(n)
-                        .map(|r| (Key::Reg(canon(r, 32)), 64u8)),
-                );
             }
+            reads.extend(
+                [Register::RCX, Register::RDX]
+                    .into_iter()
+                    .take(arity_registers(ctx, instr))
+                    .map(|r| (Key::Reg(canon(r, 32)), 64u8)),
+            );
             let rax = canon(Register::RAX, ctx.bitness);
             let keeps_rax = instr.flow_control() == FlowControl::Call
                 && ctx

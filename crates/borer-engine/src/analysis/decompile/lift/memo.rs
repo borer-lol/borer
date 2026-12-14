@@ -15,16 +15,44 @@ pub(super) type ReadCounts = std::sync::Arc<[FxHashMap<Key, u32>]>;
 /// What the lift learns once per decompile ([`Ctx::memo`]).
 #[derive(Default)]
 pub(in crate::analysis::decompile) struct Memo {
-    /// Register-argument count of each callee looked at so far (see
-    /// [`Exec::callee_reg_params`]); entries are only added.
-    pub(super) callee_arity: BTreeMap<u64, (usize, u8, bool)>,
+    /// What each callee looked at so far takes (see
+    /// [`Exec::callee_reg_params`]), set once ([`Memo::learn_arity`]).
+    callee_arity: BTreeMap<u64, (usize, u8, bool)>,
     /// The [`ReadCounts`] of each straight line lifted so far, by its first
-    /// address and its length, with the [`Memo::callee_arity`] length they
-    /// were counted under ([`block_read_counts`]).
+    /// address and its length, with the number of arities learnt they were
+    /// counted under ([`block_read_counts`]).
     read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
     /// What each direct callee asked about so far may write, as the store
     /// answered ([`call_writes`](super::effects::call_writes)).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
+}
+
+impl Memo {
+    /// Returns what the lift learnt `target` takes: its register-argument
+    /// count, the argument slots it reads as floating point, one bit each,
+    /// and whether it is variadic.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry.
+    ///
+    /// # Returns
+    ///
+    /// `None` before the lift looked at the callee.
+    pub(super) fn arity(&self, target: u64) -> Option<(usize, u8, bool)> {
+        self.callee_arity.get(&target).copied()
+    }
+
+    /// Notes what `target` takes, unless the lift already learnt it: an
+    /// arity never changes once learnt ([`block_read_counts`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry.
+    /// * `arity` - As [`Memo::arity`] returns it.
+    pub(super) fn learn_arity(&mut self, target: u64, arity: (usize, u8, bool)) {
+        self.callee_arity.entry(target).or_insert(arity);
+    }
 }
 
 /// Copies the callees' arities and starts both caches empty: a copy is
@@ -68,10 +96,13 @@ impl Ahead {
 /// Returns [`read_counts`] of `instrs`, counted once per decompile.
 ///
 /// The counts depend only on the instructions and the function's facts,
-/// except that a 32-bit call reads as many register arguments as
-/// [`Memo::callee_arity`] knows its callee takes. That map only grows, so
-/// its length tells counts taken before a callee's arity was learnt, which
-/// are counted again.
+/// except that in 32-bit code ([`reads_by_arity`]) a call reads as many
+/// register arguments as [`Memo::arity`] knows its callee takes. A memo
+/// never drops or changes an arity it learnt, so the number it learnt
+/// tells counts taken before a callee's arity was learnt, which are counted
+/// again. The replay's undo puts back a copy with fewer arities, but a
+/// copy starts with no counts, so no count outlives the arities it was
+/// taken under.
 ///
 /// # Arguments
 ///
@@ -85,7 +116,7 @@ pub(super) fn block_read_counts(
     instrs: &[Instruction],
 ) -> ReadCounts {
     let line = (instrs.first().map_or(0, Instruction::ip), instrs.len());
-    let arities = if ctx.bitness == 32 {
+    let arities = if reads_by_arity(ctx) {
         ctx.memo.callee_arity.len()
     } else {
         0
@@ -100,6 +131,36 @@ pub(super) fn block_read_counts(
         .read_counts
         .insert(line, (arities, std::sync::Arc::clone(&counts)));
     counts
+}
+
+/// Tells whether a call in `ctx`'s code reads `ecx` and `edx` only as far
+/// as its callee takes them ([`arity_registers`]): 32-bit code does, other
+/// code reads its convention's argument registers whatever the callee.
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context, for its bitness.
+fn reads_by_arity(ctx: &Ctx<'_>) -> bool {
+    ctx.bitness == 32
+}
+
+/// Returns how many of `ecx` and `edx`, in that order, a call reads beyond
+/// its convention's argument registers.
+///
+/// In 32-bit code ([`reads_by_arity`]) that is as many as [`Memo::arity`]
+/// knows the direct callee takes, else both; other code reads none.
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context and what it learnt so far.
+/// * `instr` - The call.
+pub(super) fn arity_registers(ctx: &Ctx<'_>, instr: &Instruction) -> usize {
+    if !reads_by_arity(ctx) {
+        return 0;
+    }
+    near_target(instr)
+        .and_then(|t| ctx.memo.arity(t))
+        .map_or(2, |(n, _, _)| n)
 }
 
 #[cfg(test)]
@@ -139,7 +200,7 @@ mod tests {
     #[test]
     fn a_copied_memo_keeps_no_counts() {
         let mut m = Memo::default();
-        m.callee_arity.insert(0x1100, (0, 0, false));
+        m.learn_arity(0x1100, (0, 0, false));
         m.read_counts
             .insert((0x1000, 1), (1, ReadCounts::from(Vec::new())));
         let copy = m.clone();
@@ -216,7 +277,7 @@ mod tests {
             let ecx = Key::Reg(Register::ECX);
             let before = block_read_counts(ctx, factory, instrs);
             assert_eq!(before[0].get(&ecx), Some(&1));
-            ctx.memo.callee_arity.insert(0x1100, (0, 0, false));
+            ctx.memo.learn_arity(0x1100, (0, 0, false));
             let after = block_read_counts(ctx, factory, instrs);
             assert_eq!(after[0].get(&ecx), Some(&0));
             assert_eq!(*after, *read_counts(ctx, factory, instrs));
