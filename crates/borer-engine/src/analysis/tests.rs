@@ -2,11 +2,12 @@
 //! thread counts the tests choose: the order of its results, and what a
 //! panic on one item costs.
 //!
-//! Also what [`Derived`] keeps for a cut request.
+//! Also what [`Derived`] keeps for a cut request, and what an [`ItemKind`]
+//! lets go of.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{Derived, striped_on};
+use super::{Derived, ItemKind, striped_on};
 
 /// Maps 300 items on `threads` threads, each item to itself, with `bad`
 /// panicking.
@@ -599,4 +600,34 @@ fn workers_of_a_caller_that_saw_the_cut_keep_nothing() {
     assert_eq!(derived.held("w"), 0, "a worker kept a build after the cut");
     assert_eq!(*derived.get_or_build("w", 0_u64, || "whole"), "whole");
     assert_eq!(derived.held("w"), 1);
+}
+
+/// An item kind of weighed numbers, for the peek and let-go tests.
+const NUMBERS: ItemKind<u64, u64> = ItemKind::new("numbers");
+
+/// Bytes each item of [`NUMBERS`] is weighed at beyond its own size.
+const NUMBER_WEIGHT: usize = 100;
+
+/// Letting go of an item frees the bytes it held, and only when the
+/// caller holds the result built there.
+///
+/// # Panics
+///
+/// When the bytes stay, the item stays, or another result is let go.
+#[test]
+fn letting_go_of_an_item_frees_its_bytes() {
+    let derived = Derived::default();
+    let held = NUMBERS.get_or_build(&derived, 0, 1, || 1, |_| NUMBER_WEIGHT);
+    assert!(
+        derived.item_bytes() > NUMBER_WEIGHT,
+        "{}",
+        derived.item_bytes()
+    );
+    NUMBERS.let_go(&derived, 0, 1, &std::sync::Arc::new(1));
+    assert_eq!(NUMBERS.peek(&derived, 0, 1).as_deref(), Some(&1));
+    NUMBERS.let_go(&derived, 0, 1, &held);
+    assert_eq!(
+        (derived.item_bytes(), NUMBERS.peek(&derived, 0, 1)),
+        (0, None)
+    );
 }

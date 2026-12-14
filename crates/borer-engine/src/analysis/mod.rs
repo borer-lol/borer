@@ -591,7 +591,11 @@ const ITEMS_KEPT: (usize, usize) = (3, 4);
 ///   are in force ([`Derived::forget_names_but`]);
 /// * one item's result read under names ([`Derived::get_or_build_item`]) is
 ///   kept while those names are in force and the items' results fit the
-///   budget ([`ITEMS_BUDGET`]), the least recently asked for let go first.
+///   budget ([`ITEMS_BUDGET`]), the least recently asked for let go first;
+///   an item kind named through an [`ItemKind`] may also be let go by the
+///   caller that built it, once it knows no reader is left
+///   ([`ItemKind::let_go`]), as a sweep does with the decompile a callee
+///   files for its callers.
 ///
 /// Every result is a function of the program, the names and its key alone,
 /// so one let go is built again, byte for byte, when it is asked for again:
@@ -1331,14 +1335,16 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
     }
 
     /// Lets go of the result for `key` read under `names`, and of the bytes
-    /// it held; one still being built stays.
+    /// it held, when it is still `held`; another result built there since
+    /// stays.
     ///
     /// # Arguments
     ///
     /// * `derived` - The store.
     /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
     /// * `key` - The item.
-    pub(crate) fn let_go(&self, derived: &Derived, names: u64, key: K) {
+    /// * `held` - The result the caller holds.
+    pub(crate) fn let_go(&self, derived: &Derived, names: u64, key: K, held: &Arc<T>) {
         let Some(cells) = derived.cells::<K, T>(self.name, Find::Held) else {
             return;
         };
@@ -1346,9 +1352,11 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
             return;
         };
         let at = (Scope::Item(names), key);
-        if cells
-            .get(&at)
-            .is_some_and(|cell| cell.value.get().is_some())
+        let same = |cell: &Arc<Cell<T>>| {
+            let built = cell.value.get().and_then(Option::as_ref);
+            built.is_some_and(|(value, _)| Arc::ptr_eq(value, held))
+        };
+        if cells.get(&at).is_some_and(same)
             && let Some(cell) = cells.remove(&at)
         {
             derived

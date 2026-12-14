@@ -184,6 +184,8 @@ struct Ready<'a> {
     overlay: &'a Overlay,
     /// The sweep's function entries.
     entries: &'a [u64],
+    /// [`Overlay::fingerprint`] of `overlay`, which filings are read under.
+    names: u64,
     /// What the workers take and release.
     queue: Mutex<Queue>,
     /// Woken when a turn releases its callers.
@@ -226,6 +228,8 @@ struct Queue {
     readers: Vec<usize>,
     /// Per position, whether a worker took it.
     taken: Vec<bool>,
+    /// Per position, what it filed for its callers and has not let go of.
+    filed: Vec<Option<Arc<Option<Decompiled>>>>,
 }
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
@@ -304,6 +308,7 @@ impl<'a> Ready<'a> {
             analysis,
             overlay,
             entries,
+            names: overlay.fingerprint(),
             queue: Mutex::new(Queue {
                 ready,
                 started: BinaryHeap::new(),
@@ -311,6 +316,7 @@ impl<'a> Ready<'a> {
                 waits,
                 readers: waiters.iter().map(Vec::len).collect(),
                 taken: vec![false; entries.len()],
+                filed: vec![None; entries.len()],
             }),
             releases: Condvar::new(),
             waiters,
@@ -361,18 +367,22 @@ impl<'a> Ready<'a> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lets go of the decompiles the functions at `positions` filed for
-    /// their callers.
+    /// Lets go of what the functions at `positions` filed for their
+    /// callers; a position that filed nothing is passed over.
     ///
     /// # Arguments
     ///
     /// * `positions` - Positions in the sweep's entries.
     fn let_go(&self, positions: impl IntoIterator<Item = usize>) {
-        let names = self.overlay.fingerprint();
-        for j in positions {
-            if let Some(&entry) = self.entries.get(j) {
-                FILINGS.let_go(&self.analysis.derived, names, entry);
-            }
+        let held: Vec<(u64, Arc<Option<Decompiled>>)> = {
+            let mut queue = self.lock();
+            positions
+                .into_iter()
+                .filter_map(|j| Some((*self.entries.get(j)?, queue.filed.get_mut(j)?.take()?)))
+                .collect()
+        };
+        for (entry, filing) in held {
+            FILINGS.let_go(&self.analysis.derived, self.names, entry, &filing);
         }
     }
 }
@@ -405,6 +415,17 @@ impl Turn<'_> {
             ready.overlay,
             ready.entries[self.at],
         )
+    }
+
+    /// Keeps what this function filed for its callers until they are done.
+    ///
+    /// # Arguments
+    ///
+    /// * `filing` - The filing.
+    fn file(&self, filing: Arc<Option<Decompiled>>) {
+        if let Some(slot) = self.ready.lock().filed.get_mut(self.at) {
+            *slot = Some(filing);
+        }
     }
 
     /// Returns whether a caller in the sweep waits for this function.
@@ -514,7 +535,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
         && turn.waited_for()
         && !crate::cancel::Cancel::seen()
     {
-        let filed = || {
+        let make = || {
             reads::absorb(&read);
             Some(Decompiled {
                 text: d.text.clone(),
@@ -523,13 +544,8 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
             })
         };
         let weigh = |d: &Option<Decompiled>| d.as_ref().map_or(0, Decompiled::bytes);
-        FILINGS.get_or_build(
-            &analysis.derived,
-            overlay.fingerprint(),
-            entry,
-            filed,
-            weigh,
-        );
+        let filing = FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
+        turn.file(filing);
     }
     turn.wait();
     turn.release();
@@ -538,7 +554,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Turn, render_all};
+    use super::{Kept, Turn, callee_decompile, raw, render_all};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
@@ -565,6 +581,69 @@ mod tests {
         let a = Analysis::compute(&p);
         let entries = (0..links).map(|i| 0x1000 + 0x10 * crate::num::from_usize(i));
         (p, a, entries.collect())
+    }
+
+    /// Decompiles a function in its turn, rendering it as its entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn raw_only(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        raw(turn, Kept::NOTHING)?;
+        Some(entry)
+    }
+
+    /// Decompiles a function of [`chain`]`(2)` and renders it as its entry.
+    ///
+    /// The callee then sweeps itself alone, and the caller reads the
+    /// callee as a caller's text does.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - The names in force.
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn sweeps_the_callee_again(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        raw(turn, Kept::NOTHING)?;
+        if entry == 0x1010 {
+            render_all(program, analysis, overlay, &[0x1010], raw_only);
+        } else {
+            callee_decompile((program, analysis, overlay, 0x1010));
+        }
+        Some(entry)
+    }
+
+    /// Checks a sweep inside a render lets go of no filing it did not make.
+    ///
+    /// The outer caller still reads its callee's filing, and decompiles it
+    /// no second time.
+    ///
+    /// # Panics
+    ///
+    /// When a function lacks its text or the callee was decompiled again.
+    #[test]
+    fn a_sweep_inside_a_render_keeps_the_outer_filing() {
+        let (p, a, entries) = chain(2);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let render = sweeps_the_callee_again;
+        let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, render));
+        assert_eq!(got, vec![Some(0x1000), Some(0x1010)]);
+        assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
     }
 
     /// Renders an entry as itself, except the chain's callee at `0x1010`,
