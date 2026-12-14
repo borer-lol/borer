@@ -1,7 +1,13 @@
 //! Tests of the jump folding.
 
 use super::super::{build, print};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+thread_local! {
+    /// How many times [`super::takes`] ran on this thread.
+    pub(super) static TAKES: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Folds a body's text and prints it back.
 ///
@@ -204,21 +210,35 @@ fn a_jump_back_is_a_loop() {
     assert_eq!(got, "do {\n  a1 += 1;\n} while (a1 < 10);\nreturn a1;\n");
 }
 
+/// Checks a body folds to itself, alone and after an `if` the fold first
+/// writes as a ladder.
+///
+/// The ladder takes one round, so a fold that never settles, two rules
+/// undoing each other until the rounds run out, ends on the other text in
+/// one of the two.
+///
+/// # Arguments
+///
+/// * `text` - The structurer's text, already folded.
+fn settled(text: &str) {
+    assert_eq!(folded(text), text);
+    let got = folded(&format!(
+        "if (a8 != 0) {{\n  if (a9 != 0) {{\n    z9();\n  }}\n}} else {{\n  w9();\n}}\n{text}"
+    ));
+    let ladder = "if (a8 == 0) {\n  w9();\n} else if (a9 != 0) {\n  z9();\n}\n";
+    assert_eq!(got, format!("{ladder}{text}"));
+}
+
 /// Checks a run after an `if` stays when a jump past it sits in a `switch`.
 ///
-/// The `switch` has no `default`, so it has no place for a copy:
-/// copied into both arms it would leave the jump, and the statement both
-/// arms end with would move back out, a round each, until the rounds
-/// ran out and their count picked the text. The `if` first written as
-/// a ladder takes one round, so the count would end on the copy.
+/// The `switch` has no `default`, so it has no place for a copy: copied
+/// into both arms the run would leave the jump, and the statement both
+/// arms end with would move back out.
 #[test]
 fn a_run_stays_after_a_switch_that_cannot_hold_it() {
-    let arms = "if (a1 != 0) {\n  f();\n  switch (a2) {\n  case 1: {\n    g();\n    goto L_10;\n  }\n  case 2: {\n    h();\n    break;\n  }\n  }\n} else {\n  k();\n}\ns();\nL_10:\nt();\n";
-    let got = folded(&format!(
-        "if (a3 != 0) {{\n  if (a4 != 0) {{\n    x();\n  }}\n}} else {{\n  y();\n}}\n{arms}"
-    ));
-    let ladder = "if (a3 == 0) {\n  y();\n} else if (a4 != 0) {\n  x();\n}\n";
-    assert_eq!(got, format!("{ladder}{arms}"));
+    settled(
+        "if (a1 != 0) {\n  f();\n  switch (a2) {\n  case 1: {\n    g();\n    goto L_10;\n  }\n  case 2: {\n    h();\n    break;\n  }\n  }\n} else {\n  k();\n}\ns();\nL_10:\nt();\n",
+    );
 }
 
 /// Checks a lone `break` after an `if` stays when a jump past it sits in a
@@ -226,17 +246,65 @@ fn a_run_stays_after_a_switch_that_cannot_hold_it() {
 ///
 /// The run breaks, so the loop cannot take it in front of its own `break`:
 /// copied into both arms it would leave the jump, and the `break` both arms
-/// end with would move back out, a round each, until the rounds ran out.
-/// The ladder before it takes one round, so the count would end on the
-/// copy.
+/// end with would move back out.
 #[test]
 fn a_break_stays_after_a_loop_that_cannot_hold_it() {
-    let rest = "while (1) {\n  if (a1 != 0) {\n    f();\n    while (1) {\n      if (a2 == 0) goto L_10;\n      g();\n      if (a3 != 0) break;\n    }\n  } else {\n    k();\n  }\n  break;\n  L_10:\n  x();\n}\n";
-    let got = folded(&format!(
-        "if (a5 != 0) {{\n  if (a6 != 0) {{\n    z();\n  }}\n}} else {{\n  w();\n}}\n{rest}"
-    ));
-    let ladder = "if (a5 == 0) {\n  w();\n} else if (a6 != 0) {\n  z();\n}\n";
-    assert_eq!(got, format!("{ladder}{rest}"));
+    settled(
+        "while (1) {\n  if (a1 != 0) {\n    f();\n    while (1) {\n      if (a2 == 0) goto L_10;\n      g();\n      if (a3 != 0) break;\n    }\n  } else {\n    k();\n  }\n  break;\n  L_10:\n  x();\n}\n",
+    );
+    settled(
+        "while (a0 != 0) {\n  if (a1 != 0) {\n    f();\n    while (1) {\n      if (a2 != 0) goto L_10;\n      if (a3 != 0) break;\n      g();\n    }\n  } else {\n    k();\n  }\n  break;\n  L_10:\n  t();\n}\n",
+    );
+}
+
+/// Checks a run after an `if` stays when a jump past it sits in a loop
+/// that breaks from inside a guarded region.
+///
+/// In front of that `break` the run would run under the region's handler,
+/// so the loop takes no run: copied into both arms it would leave the
+/// jump, and the statement both arms end with would move back out.
+#[test]
+fn a_run_stays_after_a_loop_that_breaks_from_a_try() {
+    settled(
+        "while (a0 != 0) {\n  if (a1 != 0) {\n    f();\n    while (1) {\n      __try {\n        if (a3 != 0) break;\n      } __finally {\n        z();\n      }\n      if (a2 != 0) goto L_10;\n      g();\n    }\n  } else {\n    k();\n  }\n  x();\n  L_10:\n  t();\n}\n",
+    );
+    settled(
+        "if (a5 != 0) {\n  while (1) {\n    __try {\n      if (a1 == 0) break;\n      if (a2 == 0) goto L_10;\n    } __finally {\n      z();\n    }\n  }\n} else {\n  w();\n}\nv();\nL_10:\nreturn 0;\n",
+    );
+}
+
+/// Checks the moving rule reads each `switch` of a chain once for each
+/// structure holding it, not once for each label the chain jumps to.
+///
+/// Every `switch` sits in the first arm of the one before and jumps to its
+/// own label, so reading the chain once per label would read it as many
+/// times as it is deep.
+#[test]
+fn a_chain_of_switches_is_read_once_per_structure() {
+    const DEPTH: usize = 190;
+    let mut text = format!("{}f();\n", "  ".repeat(DEPTH));
+    for j in (0..DEPTH).rev() {
+        let pad = "  ".repeat(j);
+        text = format!(
+            "{pad}switch (a1) {{\n{pad}case 1: {{\n{text}{pad}}}\n{pad}case 2: break;\n{pad}default: goto L_{:x};\n{pad}}}\n",
+            j + 0x100
+        );
+    }
+    let mut body = build(&text);
+    assert_eq!(super::goto_count(&body), DEPTH);
+    let ends = BTreeSet::new();
+    let facts = super::Facts {
+        refs: BTreeMap::new(),
+        ends: &ends,
+        sets: &body.prov,
+    };
+    TAKES.with(|n| n.set(0));
+    let mut waits = false;
+    super::walk(&mut body.stmts, &mut |list, cx| {
+        super::sinks(list, cx, &facts, false, &mut waits)
+    });
+    let reads = TAKES.with(Cell::get);
+    assert!(reads <= DEPTH * DEPTH, "{reads} reads");
 }
 
 /// A cancelled request folds no jump.

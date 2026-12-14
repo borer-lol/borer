@@ -365,6 +365,15 @@ fn idle(s: &Stmt) -> bool {
     matches!(s.kind, StmtKind::Blank | StmtKind::Comment(_))
 }
 
+/// Returns the last statement of a list that runs something.
+///
+/// # Arguments
+///
+/// * `list` - The statements.
+fn closing(list: &[Stmt]) -> Option<&Stmt> {
+    list.iter().rfind(|x| !idle(x))
+}
+
 /// Returns where control goes from position `k` of a list before running
 /// anything.
 ///
@@ -1330,55 +1339,134 @@ fn skips(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
     false
 }
 
-/// Counts the jumps to `l` that leave a structure where control would
-/// otherwise fall out of it: those that end an arm of an `if`, a `switch`
-/// or a block, or any at the level of a `while (1)`.
+/// How a `switch` or `while (1)` takes a run moved after it into its arms
+/// ([`takes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Control never falls out of it, so a run moved after it is no arm's.
+    Stops,
+    /// It takes any run that neither breaks nor continues, which would
+    /// then break or continue it.
+    Plain,
+}
+
+/// Tells how a `switch` or `while (1)` takes a run moved after it into the
+/// arms control falls out of it by: the refusals [`sinks`] keeps.
 ///
-/// A `switch` or `while (1)` that control falls out of but that cannot
-/// take the run counts none: one with no place to hold it ([`fallouts`] is
-/// `0`), a run that breaks or continues, or a `break` inside a guarded
-/// region. A run copied after it leaves its jumps as they were, and moving
-/// one statement both arms then end with back out ([`hoists`]) would undo
-/// the copy, a round each, until the rounds run out.
+/// # Arguments
+///
+/// * `s` - The `switch` or `while (1)`.
+/// * `f` - The facts.
+///
+/// # Returns
+///
+/// How it takes one, or `None` when it takes none: control falls out of
+/// it with no place to hold a copy ([`fallouts`] is `0`), or by a `break`
+/// inside a guarded region, in front of which the run would run under the
+/// region's handler.
+fn takes(s: &Stmt, f: &Facts<'_>) -> Option<Hold> {
+    #[cfg(test)]
+    tests::TAKES.with(|n| n.set(n.get() + 1));
+    if stops(std::slice::from_ref(s), 0, f) {
+        return Some(Hold::Stops);
+    }
+    (fallouts(s, f) > 0 && !breaks_in_try(loop_body(s)) && !arms_break_in_try(s))
+        .then_some(Hold::Plain)
+}
+
+/// The labels the jumps that leave a structure go to, where control would
+/// otherwise fall out of it ([`ways`]).
+#[derive(Debug, Default)]
+struct Ways {
+    /// Those some such jump reaches past no `switch` or `while (1)` that
+    /// takes a run only when it neither breaks nor continues.
+    firm: BTreeSet<Label>,
+    /// Those some such jump reaches past one ([`Hold::Plain`]).
+    plain: BTreeSet<Label>,
+}
+
+impl Ways {
+    /// Records the label a jump goes to, if any.
+    ///
+    /// # Arguments
+    ///
+    /// * `l` - The label.
+    /// * `plain` - Whether the jump sits past a [`Hold::Plain`] structure.
+    fn add(&mut self, l: Option<Label>, plain: bool) {
+        if let Some(l) = l {
+            if plain {
+                self.plain.insert(l);
+            } else {
+                self.firm.insert(l);
+            }
+        }
+    }
+
+    /// Tells whether moving a run after the structure into its arms leaves
+    /// some jump to a label where control goes anyway.
+    ///
+    /// # Arguments
+    ///
+    /// * `l` - The label.
+    /// * `run` - The statements between the structure and the label.
+    fn reach(&self, l: Label, run: &[Stmt]) -> bool {
+        self.firm.contains(&l) || (self.plain.contains(&l) && !loose(run))
+    }
+}
+
+/// Records the jumps that leave a structure where control would otherwise
+/// fall out of it: those that end an arm of an `if`, a `switch` or a
+/// block, or any at the level of a `while (1)`.
+///
+/// A `switch` or `while (1)` that takes no run ([`takes`]) leaves none: a
+/// run moved after it would leave its jumps as they were, and moving one
+/// statement both arms then end with back out ([`hoists`]) would undo the
+/// copy, a round each, until the rounds run out. Each structure is read
+/// once for every label, so a chain of them costs its length.
 ///
 /// # Arguments
 ///
 /// * `s` - The structure.
-/// * `l` - The label.
 /// * `f` - The facts.
-/// * `run` - The statements between the structure and the label.
-fn tails(s: &Stmt, l: Label, f: &Facts<'_>, run: &[Stmt]) -> usize {
-    let last = |list: &[Stmt]| {
-        list.iter()
-            .rfind(|x| !idle(x))
-            .map_or(0, |x| tails(x, l, f, run))
-    };
-    let held = || {
-        stops(std::slice::from_ref(s), 0, f)
-            || (fallouts(s, f) > 0
-                && !loose(run)
-                && !breaks_in_try(loop_body(s))
-                && !arms_break_in_try(s))
+/// * `plain` - Whether `s` sits past a [`Hold::Plain`] structure.
+/// * `out` - Receives the labels.
+fn ways(s: &Stmt, f: &Facts<'_>, plain: bool, out: &mut Ways) {
+    let held = || match takes(s, f)? {
+        Hold::Stops => Some(plain),
+        Hold::Plain => Some(true),
     };
     match &s.kind {
         StmtKind::If { then, other, .. } => {
-            last(then)
-                + match other {
-                    None => 0,
-                    Some(Else::Block(b)) => last(b),
-                    Some(Else::If(next)) => tails(next, l, f, run),
-                }
+            let other = match other {
+                None => None,
+                Some(Else::Block(b)) => closing(b),
+                Some(Else::If(next)) => Some(&**next),
+            };
+            for x in closing(then).into_iter().chain(other) {
+                ways(x, f, plain, out);
+            }
         }
-        StmtKind::Block(b) => last(b),
-        StmtKind::Switch { arms, .. } if held() => arms.iter().map(|a| last(arm_body(a))).sum(),
-        StmtKind::While { body, .. } if forever(s) && held() => {
-            let mut n = 0;
-            level(body, true, &mut |x| n += usize::from(target(x) == Some(l)));
-            n
+        StmtKind::Block(b) => {
+            if let Some(x) = closing(b) {
+                ways(x, f, plain, out);
+            }
+        }
+        StmtKind::Switch { arms, .. } => {
+            let Some(plain) = held() else {
+                return;
+            };
+            for x in arms.iter().filter_map(|a| closing(arm_body(a))) {
+                ways(x, f, plain, out);
+            }
+        }
+        StmtKind::While { body, .. } if forever(s) => {
+            let Some(plain) = held() else {
+                return;
+            };
+            level(body, true, &mut |x| out.add(target(x), plain));
         }
         StmtKind::Goto(_)
         | StmtKind::Guard { .. }
-        | StmtKind::Switch { .. }
         | StmtKind::Expr(_)
         | StmtKind::Return(_)
         | StmtKind::Label(_)
@@ -1391,7 +1479,7 @@ fn tails(s: &Stmt, l: Label, f: &Facts<'_>, run: &[Stmt]) -> usize {
         | StmtKind::Comment(_)
         | StmtKind::Asm(_)
         | StmtKind::Blank
-        | StmtKind::Raw(_) => usize::from(target(s) == Some(l)),
+        | StmtKind::Raw(_) => out.add(target(s), plain),
     }
 }
 
@@ -1683,22 +1771,23 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: 
         {
             continue;
         }
-        let mut wanted = BTreeSet::new();
-        each(&list[k], &mut |x| wanted.extend(target(x)));
-        for l in wanted {
+        let mut reached = Ways::default();
+        ways(&list[k], f, false, &mut reached);
+        if reached.firm.is_empty() && reached.plain.is_empty() {
+            continue;
+        }
+        let copies = fallouts(&list[k], f);
+        if copies == 0 {
+            continue;
+        }
+        for l in reached.firm.union(&reached.plain).copied() {
             let met = met.get_or_insert_with(|| meetings(list));
             let Some(end) = run_to(list, met, k + 1, l, &cx.after) else {
                 continue;
             };
             let run = &list[k + 1..end];
             let n = size(run);
-            let copies = fallouts(&list[k], f);
-            if tails(&list[k], l, f, run) == 0
-                || n == 0
-                || n > RUN_MAX
-                || copies == 0
-                || labelled(run)
-            {
+            if n == 0 || n > RUN_MAX || !reached.reach(l, run) || labelled(run) {
                 continue;
             }
             if copies > 1 && (!copy || n > SINK_MAX) {
