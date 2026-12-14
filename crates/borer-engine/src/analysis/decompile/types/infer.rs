@@ -283,17 +283,27 @@ impl<'a> Casts<'a> {
     /// * `lines` - The function, header lines included.
     pub(in crate::analysis::decompile) fn of(lines: &'a [String]) -> Self {
         let mut casts = Self::default();
-        let words = |line: &'a str, cast: &'static str| {
-            line.match_indices(cast).filter_map(move |(at, _)| {
-                let rest = line.get(at + cast.len()..)?;
-                let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
-                rest.get(..end).filter(|w| !w.is_empty())
-            })
-        };
         for line in lines.iter().filter(|l| !l.starts_with("//")) {
-            casts.widened.extend(words(line, "(int64_t)(int32_t)"));
-            casts.narrowed.extend(words(line, "(int32_t)"));
-            casts.narrowed.extend(words(line, "(uint32_t)"));
+            for (close, _) in line.match_indices(')') {
+                let (Some(head), Some(rest)) = (line.get(..close), line.get(close + 1..)) else {
+                    continue;
+                };
+                let Some(open) = head.strip_suffix("int32_t") else {
+                    continue;
+                };
+                let end = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
+                let Some(word) = rest.get(..end).filter(|w| !w.is_empty()) else {
+                    continue;
+                };
+                if let Some(before) = open.strip_suffix('(') {
+                    casts.narrowed.insert(word);
+                    if before.ends_with("(int64_t)") {
+                        casts.widened.insert(word);
+                    }
+                } else if open.ends_with("(u") {
+                    casts.narrowed.insert(word);
+                }
+            }
         }
         for line in lines {
             if let Some((ty, names)) = declaration(line)
@@ -1582,6 +1592,21 @@ fn agreed(found: Option<&str>, t: String) -> Option<String> {
 mod tests {
     use super::{Casts, Slot, api_pointer, inferred_type, pointed_at, slot_at};
 
+    /// Returns what a search of every line not a comment says of `name`:
+    /// cast to 32 bits and never sign extended back.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The lines.
+    /// * `name` - The text searched for right after each cast.
+    fn searched(text: &[String], name: &str) -> bool {
+        let on = |cast: &str| {
+            let t = format!("{cast}{name}");
+            text.iter().any(|l| !l.starts_with("//") && l.contains(&t))
+        };
+        !on("(int64_t)(int32_t)") && (on("(int32_t)") || on("(uint32_t)"))
+    }
+
     /// The casts read once say of each name what a search of every line
     /// for it says: the text right after a cast, a longer name's included,
     /// comment lines left out.
@@ -1602,19 +1627,41 @@ mod tests {
         .map(str::to_owned)
         .into();
         let casts = Casts::of(&text);
-        let searched = |name: &str| {
-            let on = |cast: &str| {
-                let t = format!("{cast}{name}");
-                text.iter().any(|l| !l.starts_with("//") && l.contains(&t))
-            };
-            !on("(int64_t)(int32_t)") && (on("(int32_t)") || on("(uint32_t)"))
-        };
         for name in [
             "var1", "var10", "var2", "var20", "var3", "var", "v", "va r", "",
         ] {
-            assert_eq!(casts.cast32(&text, name), searched(name), "{name}");
+            assert_eq!(casts.cast32(&text, name), searched(&text, name), "{name}");
         }
         assert!(casts.cast32(&text, "var1") && !casts.cast32(&text, "var2"));
+    }
+
+    /// The casts read off each closing parenthesis say what a search does.
+    ///
+    /// A longer type with the same ending (`sint32_t`, `xuint32_t`) is no
+    /// cast, and only `(int64_t)` right before `(int32_t)` sign extends.
+    ///
+    /// # Panics
+    ///
+    /// When the casts disagree with a search of every line for a name.
+    #[test]
+    fn casts_read_once_tell_a_cast_from_a_longer_type() {
+        let text: Vec<String> = [
+            "a = (sint32_t)var4 + (xuint32_t)var7;",
+            "b = (int64_t)(uint32_t)var5 + (uint64_t)(int32_t)var8;",
+            "c = f(int32_t)var6 + (int32_t)) + (int32_t)var9(int64_t)(int32_t)var9;",
+            "d = (int64_t) (int32_t)var11 + (uint32_t)var12;",
+        ]
+        .map(str::to_owned)
+        .into();
+        let casts = Casts::of(&text);
+        for name in [
+            "var4", "var5", "var6", "var7", "var8", "var9", "var11", "var12",
+        ] {
+            assert_eq!(casts.cast32(&text, name), searched(&text, name), "{name}");
+        }
+        assert!(!casts.cast32(&text, "var4") && !casts.cast32(&text, "var7"));
+        assert!(casts.cast32(&text, "var5") && casts.cast32(&text, "var8"));
+        assert!(!casts.cast32(&text, "var9") && casts.cast32(&text, "var11"));
     }
 
     /// Splits a text into owned lines.
