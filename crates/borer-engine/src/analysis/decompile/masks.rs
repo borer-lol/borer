@@ -37,7 +37,13 @@ use super::*;
 pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let declared = uint64_names(&lines);
-    let uses = WordLines::of(&lines);
+    if declared.is_empty() {
+        return text.to_owned();
+    }
+    let uses = {
+        let wanted: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
+        WordLines::of_only(&lines, |w| wanted.contains(w))
+    };
     let narrow = narrow_declarations(&lines);
     let low = low_demand(&lines, &uses, &declared, &narrow);
     let mut sinks: BTreeSet<&str> = low.iter().map(String::as_str).collect();
