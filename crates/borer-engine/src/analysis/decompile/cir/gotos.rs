@@ -1590,11 +1590,7 @@ fn append(s: &mut Stmt, run: &[Stmt], f: &Facts<'_>) {
         StmtKind::While { body, .. } => before_breaks(body, run),
         StmtKind::Switch { arms, .. } => {
             for a in arms.iter_mut() {
-                let mut breaking = false;
-                level(arm_body(a), true, &mut |x| {
-                    breaking |= word(x) == Some(&StmtKind::Break);
-                });
-                if breaking {
+                if breaks(arm_body(a)) {
                     let mut body = match std::mem::replace(&mut a.body, ArmBody::Block(Vec::new()))
                     {
                         ArmBody::Inline(x) => vec![*x],
