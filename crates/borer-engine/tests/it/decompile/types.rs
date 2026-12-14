@@ -532,7 +532,7 @@ fn a_copy_of_locals_that_disagree_stays_a_word() {
     assert!(!declares_a_pointer(&out, "local_30"), "{out}");
 }
 
-/// Locals a chain write fills together beside a local whose address is
+/// Locals a chain write fills together with a local whose address is
 /// taken, one later a `char*` and the other a `FILE*`, both stay words,
 /// in whatever order the chain names them.
 #[test]
@@ -551,14 +551,14 @@ fn locals_a_chain_write_fills_beside_a_ruled_out_local_stay_words() {
             "puts(local_20);",
             "fclose(local_28);",
             chain,
-            "h(&local_8);",
+            "h(&local_18);",
             "local_10 = local_20;",
-            "local_18 = local_28;",
+            "local_8 = local_28;",
         ]
         .join("\n");
         let out = polish(&raw, 64, &Packs::default());
         assert!(!declares_a_pointer(&out, "local_10"), "{chain}\n{out}");
-        assert!(!declares_a_pointer(&out, "local_18"), "{chain}\n{out}");
+        assert!(!declares_a_pointer(&out, "local_8"), "{chain}\n{out}");
     }
 }
 
