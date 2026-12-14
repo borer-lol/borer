@@ -150,10 +150,8 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
     let mut jcc = None;
     for (idx, i) in instrs.iter().enumerate() {
         lift.ex.at = i.va & !SKIP;
-        if i.va & SKIP == 0
-            && let Some(c) = lift.ex.ctx.overlay.comments.get(&i.va)
-        {
-            lift.ex.lines.push(format!("// {c}"));
+        if i.va & SKIP == 0 {
+            lift.ex.comment(i.va);
         }
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
         match facts.need.and_then(|n| n.get(idx)) {

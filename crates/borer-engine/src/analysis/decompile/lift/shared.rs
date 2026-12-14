@@ -1,6 +1,8 @@
-//! What the arm and RISC-V lifters share with the executor beyond what
-//! the x86 lifter uses: a function's edges, the registers each
-//! instruction needs, a call's slot uses, and a tail call's line.
+//! What the lifters share with the executor.
+//!
+//! The arm and RISC-V lifters take, beyond what the x86 lifter uses, a
+//! function's edges, the registers each instruction needs, a call's slot
+//! uses and a tail call's line; every lifter takes the comment line.
 
 use super::*;
 use crate::analysis::Function;
@@ -71,6 +73,21 @@ const FN_TABLE_MIN: usize = 2;
 const FN_TABLE_MAX: u64 = 64;
 
 impl Exec<'_, '_> {
+    /// Writes the comment the overlay holds at `va` as a line, in the
+    /// emission only: the dataflow writes no text, so it neither reads
+    /// nor formats one.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - The instruction's address.
+    pub(in crate::analysis::decompile) fn comment(&mut self, va: u64) {
+        if self.emit
+            && let Some(c) = self.ctx.overlay.comments.get(&va)
+        {
+            self.lines.push(format!("// {c}"));
+        }
+    }
+
     /// Records the stack slots a call's callee may read, for slot
     /// liveness: a window from the lowest escaped slot up while the stack
     /// pointer is a tracked offset, every slot when it is not.
@@ -266,5 +283,54 @@ impl Exec<'_, '_> {
                 (ArgAt::Stack(word * n, bits), self.assumed(v, bits))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{BlockFacts, Env, Pass, exec_block};
+    use crate::analysis::decompile::new_ctx;
+    use crate::analysis::reads::{Edit, recording};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::program::Program;
+
+    /// A comment is a line of the emission only: the dataflow, which
+    /// writes no text, neither reads it nor writes it, so a comment edit
+    /// touches nothing the dataflow read.
+    #[test]
+    fn only_the_emission_reads_a_comment() {
+        let code = [
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+            0xc3, // ASM: ret
+        ];
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let mut overlay = Overlay::default();
+        overlay.comments.insert(0x1000, "the one".to_owned());
+        let f = a.function(0x1000).expect("the entry is a function");
+        let lift = |pass| {
+            let starts = f.blocks.iter().map(|b| b.start).collect();
+            let mut ctx = new_ctx(&p, &a, &overlay, f, 64, starts, &[]);
+            let instrs: Vec<_> = [0x1000, 0x1005]
+                .into_iter()
+                .filter_map(|va| ctx.decode(va))
+                .collect();
+            let mut env = Env::entry();
+            let facts = BlockFacts::default();
+            recording(|| exec_block(&mut ctx, &instrs, None, &mut env, pass, None, facts).lines)
+        };
+        let mut after = overlay.clone();
+        after.comments.insert(0x1000, "another".to_owned());
+        let edit = Edit::between(&a, &overlay, &after).expect("an edit of comments");
+        let (lines, read) = lift(Pass::Dataflow);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(!edit.touches(&read));
+        let (lines, read) = lift(Pass::Emission);
+        assert!(lines.contains(&"// the one".to_owned()), "{lines:?}");
+        assert!(edit.touches(&read));
     }
 }

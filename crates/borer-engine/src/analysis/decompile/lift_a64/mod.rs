@@ -123,9 +123,7 @@ pub(in crate::analysis::decompile) fn exec_block_a64(
     let mut jcc = None;
     for (idx, i) in instrs.iter().enumerate() {
         lift.ex.at = i.va;
-        if let Some(c) = lift.ex.ctx.overlay.comments.get(&i.va) {
-            lift.ex.lines.push(format!("// {c}"));
-        }
+        lift.ex.comment(i.va);
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
         lift.ex.regs_needed = facts
             .need

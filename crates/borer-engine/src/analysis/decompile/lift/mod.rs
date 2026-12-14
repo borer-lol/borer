@@ -1138,9 +1138,7 @@ pub(super) fn exec_block(
     for (idx, instr) in instrs.iter().enumerate() {
         ex.at = instr.ip();
         ex.ahead.step = idx;
-        if let Some(c) = ex.ctx.overlay.comments.get(&instr.ip()) {
-            ex.lines.push(format!("// {c}"));
-        }
+        ex.comment(instr.ip());
         ex.flags_needed = flags_live_after[idx];
         if let Some(src) = facts.need.and_then(|n| n.get(idx)) {
             ex.regs_needed.get_or_insert_default().clone_from(src);
