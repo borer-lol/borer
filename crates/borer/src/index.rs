@@ -394,10 +394,10 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 
 /// Decompiles every function of `program` into an index, across the cores.
 ///
-/// The sweep's workers take the functions from one queue, largest first,
-/// and render each function's stored form whole ([`decompile_shown_all`]);
-/// this thread renders what no worker took, when none could be made, and
-/// files the forms in address order.
+/// The sweep's workers take the functions from one ready list, callees
+/// before their callers, and render each function's stored form whole
+/// ([`decompile_shown_all`]); this thread renders what no worker took,
+/// when none could be made, and files the forms in address order.
 ///
 /// # Arguments
 ///

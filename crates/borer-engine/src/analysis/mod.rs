@@ -888,6 +888,60 @@ impl Derived {
         self.fetch(kind, Scope::Item(names), key, make, weigh)
     }
 
+    /// Returns an item's result when a whole build published it, without
+    /// building it or making a cell; what the build read of the overlay
+    /// counts as read here too.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - What the result is, as a fixed name.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
+    /// * `key` - The item.
+    ///
+    /// # Returns
+    ///
+    /// The shared result; `None` when it is not built, still being built,
+    /// or was let go.
+    pub(crate) fn peek_item<K, T>(&self, kind: &'static str, names: u64, key: K) -> Option<Arc<T>>
+    where
+        K: Hash + Eq + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        let (value, read) = self.built(kind, Scope::Item(names), key)?;
+        reads::absorb(&read);
+        Some(value)
+    }
+
+    /// Lets go of an item's result and of the bytes it held; one still
+    /// being built stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - What the result is, as a fixed name.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
+    /// * `key` - The item.
+    pub(crate) fn drop_item<K, T>(&self, kind: &'static str, names: u64, key: K)
+    where
+        K: Hash + Eq + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        let Some(cells) = self.cells::<K, T>(kind, Find::Held) else {
+            return;
+        };
+        let Ok(mut cells) = cells.lock() else {
+            return;
+        };
+        let at = (Scope::Item(names), key);
+        if cells
+            .get(&at)
+            .is_some_and(|cell| cell.value.get().is_some())
+            && let Some(cell) = cells.remove(&at)
+        {
+            self.item_bytes
+                .fetch_sub(cell.weight.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
     /// Lets go of every result read under names other than those in force
     /// for a caller holding `overlay`: an overlay the session has moved
     /// past is asked for again only if the same names come back, and then

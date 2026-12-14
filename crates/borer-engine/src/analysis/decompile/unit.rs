@@ -61,6 +61,15 @@ const BODIES_MAX: usize = 8;
 /// Most instructions a function may have for a unit to try defining it.
 const BODY_INSTRUCTIONS_MAX: usize = 32;
 
+/// Holds a unit's definition cap within what a sweep files for callers.
+///
+/// A function a unit may define is one a caller's text may read: a sweep
+/// files the decompile of each callee of at most
+/// [`CALLEE_INSTRUCTIONS_MAX`] instructions for its callers and makes
+/// them wait for it ([`super::sweep::raw`]), so the definitions a caller
+/// builds read what its callees filed.
+const _: () = assert!(BODY_INSTRUCTIONS_MAX <= CALLEE_INSTRUCTIONS_MAX);
+
 /// The C keywords and constants a defined body may use besides its types.
 pub(super) const C_WORDS: [&str; 16] = [
     "if", "else", "while", "for", "do", "switch", "case", "default", "break", "continue", "return",
@@ -917,7 +926,7 @@ fn defined_body(
     entry: u64,
     name: &str,
 ) -> Option<Declared> {
-    let d = decompiled_cached(program, analysis, overlay, overlay.fingerprint(), entry);
+    let d = callee_decompile((program, analysis, overlay, entry));
     let d = d.as_ref().as_ref()?;
     let text = tables::inline_tables(
         &polish_at(

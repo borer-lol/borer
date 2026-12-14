@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use super::replay::TextCheck;
 use super::{
-    Kept, Origins, checked_header, decompile_named, decompile_witnessed, finished, name_fields,
-    origin, render_all, replay, skeleton, stack, unless_cut, warn,
+    Kept, Origins, Turn, checked_header, decompile_named, finished, name_fields, origin,
+    render_all, replay, skeleton, stack, sweep, unless_cut, warn,
 };
 use crate::analysis::{
     Analysis, NameSource, Overlay, decompiled_kept, name_of, referenced_signatures, render,
@@ -422,6 +422,8 @@ pub fn decompile_shown_all(
 /// * `analysis` - Discovery results the function comes from.
 /// * `overlay` - User names and comments.
 /// * `entry` - The function's entry address.
+/// * `turn` - Its turn in the index, which its raw decompile ends for
+///   its callers.
 ///
 /// # Returns
 ///
@@ -432,8 +434,9 @@ fn decompile_shown_afresh(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
+    turn: &Turn<'_>,
 ) -> Option<String> {
-    let d = decompile_witnessed(program, analysis, overlay, entry)?;
+    let d = sweep::raw(turn, Kept::WITNESS)?;
     unless_cut(entry, || {
         let check = d.take_witness().and_then(|w| {
             crate::timing::timed(crate::timing::Step::Replay, || {

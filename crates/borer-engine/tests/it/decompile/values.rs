@@ -621,9 +621,9 @@ fn locked_logic_reads_as_the_same_atomic_statement() {
 
 /// Decompiling every fixture function at once matches doing it one by one.
 ///
-/// The parallel path takes the entries from one queue, largest function
-/// first, and must return the same text in the order of the entries as
-/// the sequential call, whatever that order is.
+/// The parallel path takes the entries from one ready list, callees
+/// before their callers, and must return the same text in the order of
+/// the entries as the sequential call, whatever that order is.
 #[test]
 fn parallel_decompile_matches_sequential() {
     let p = fixture();

@@ -88,6 +88,7 @@ pub(super) fn worker<'scope, T: Send + 'scope>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Turn;
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -101,7 +102,7 @@ mod tests {
     /// # Panics
     ///
     /// For entry 7.
-    fn render(_: &Program, _: &Analysis, _: &Overlay, entry: u64) -> Option<u64> {
+    fn render(_: &Program, _: &Analysis, _: &Overlay, entry: u64, _: &Turn<'_>) -> Option<u64> {
         assert_ne!(entry, 7, "function 7 does not render");
         (!entry.is_multiple_of(5)).then_some(entry)
     }
@@ -135,7 +136,7 @@ mod tests {
 
     /// Renders an entry as whether it ran on a thread with a decompile's
     /// stack to lend ([`super::ROOMY`]).
-    fn on_a_worker(_: &Program, _: &Analysis, _: &Overlay, _: u64) -> Option<bool> {
+    fn on_a_worker(_: &Program, _: &Analysis, _: &Overlay, _: u64, _: &Turn<'_>) -> Option<bool> {
         Some(super::ROOMY.get())
     }
 
@@ -172,7 +173,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `entry` - The function's entry.
-    fn counted(_: &Program, _: &Analysis, _: &Overlay, entry: u64) -> Option<u64> {
+    fn counted(_: &Program, _: &Analysis, _: &Overlay, entry: u64, _: &Turn<'_>) -> Option<u64> {
         RENDERED_FROM_START.fetch_add(1, Ordering::SeqCst);
         Some(entry)
     }
@@ -184,7 +185,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `entry` - The function's entry.
-    fn cut_midway(_: &Program, _: &Analysis, _: &Overlay, entry: u64) -> Option<u64> {
+    fn cut_midway(_: &Program, _: &Analysis, _: &Overlay, entry: u64, _: &Turn<'_>) -> Option<u64> {
         RENDERED_MIDWAY.fetch_add(1, Ordering::SeqCst);
         if entry == CUT_AT
             && let Some(flag) = crate::cancel::Cancel::current()

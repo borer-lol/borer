@@ -7,10 +7,13 @@
 )]
 
 use crate::decompiled;
-use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::decompile::{decompile, decompile_all};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Program, Symbol, SymbolKind};
+use borer_engine::progress::Workers;
 use decompiled::{program64, program64_with_data, replays_clean};
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 /// The caller of [`passes_to_strlen`] that hands its `rcx` to `g`:
 /// `sub rsp,0x28; mov rax,rcx; mov rcx,rax; call g; add rsp,0x28; ret`.
@@ -26,27 +29,350 @@ const PASSES_A1: [u8; 20] = [
 /// Returns the image of a caller and a callee.
 ///
 /// The caller `f` at `0x1_4000_1000` calls `g` at `0x1_4000_1020`, which
-/// hands its `rcx` to `strlen`.
+/// runs `nops` no-ops and hands its `rcx` to `strlen`.
 ///
 /// # Arguments
 ///
 /// * `caller` - The bytes of `f`, at most `0x20`.
-fn passes_to_strlen(caller: &[u8]) -> Program {
+/// * `nops` - The no-ops `g` runs first, which make it larger.
+fn passes_to_strlen(caller: &[u8], nops: u8) -> Program {
     let mut code = caller.to_vec();
     code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // ASM: sub rsp, 0x28
+    code.resize(code.len() + usize::from(nops), 0x90); // ASM: nop
+    call_strlen(&mut code);
     code.extend_from_slice(&[
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
-        0xff, 0x15, 0xd6, 0x0f, 0x00, 0x00, // ASM: call [rip+0xfd6]
         0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
         0xc3, // ASM: ret
     ]);
-    let mut p = program64_with_data(&code, &[0u8; 8]);
+    with_strlen(&code)
+}
+
+/// Appends a call of `strlen` through its import slot at `0x1_4000_2000`
+/// ([`with_strlen`]) to code placed at `0x1_4000_1000`.
+///
+/// # Arguments
+///
+/// * `code` - The code so far.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a fixture builder: the code stays within its page"
+)]
+fn call_strlen(code: &mut Vec<u8>) {
+    let disp = u32::try_from(0x1000 - (code.len() + 6)).unwrap();
+    code.extend_from_slice(&[0xff, 0x15]); // ASM: call [rip+disp]
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Returns the image of `code` at `0x1_4000_1000` with the import slot of
+/// `strlen` at `0x1_4000_2000`.
+///
+/// # Arguments
+///
+/// * `code` - The bytes of `.text`, at most a page.
+fn with_strlen(code: &[u8]) -> Program {
+    let mut p = program64_with_data(code, &[0u8; 8]);
     p.symbols = vec![Symbol {
         name: "msvcrt.dll!strlen".to_owned(),
         addr: 0x1_4000_2000,
         kind: SymbolKind::Import,
     }];
     p
+}
+
+/// What one function of [`calling`] does.
+#[derive(Debug, Clone, Copy)]
+enum Body {
+    /// Stores its first parameter, then calls each function named, by
+    /// position, with it in turn.
+    Calls(&'static [usize]),
+    /// Stores its first parameter, then hands it to `strlen`.
+    Strlen,
+    /// Returns its first parameter plus one, `lea eax, [rcx+1]; ret`: a
+    /// body a caller's unit defines.
+    Closed,
+}
+
+/// Returns the image of functions `0x40` bytes apart from `0x1_4000_1000`,
+/// function `i` doing what `bodies[i]` says.
+///
+/// # Arguments
+///
+/// * `bodies` - Per function, what it does.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a fixture builder: every offset fits in its page"
+)]
+fn calling(bodies: &[Body]) -> Program {
+    let mut code = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        code.resize(0x40 * i, 0xcc);
+        let callees = match body {
+            Body::Closed => {
+                code.extend_from_slice(&[
+                    0x8d, 0x41, 0x01, // ASM: lea eax, [rcx+1]
+                    0xc3, // ASM: ret
+                ]);
+                continue;
+            }
+            Body::Calls(callees) => callees,
+            Body::Strlen => &[][..],
+        };
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+            0x48, 0x89, 0x4c, 0x24, 0x30, // ASM: mov [rsp+0x30], rcx
+        ]);
+        for &c in callees {
+            code.extend_from_slice(&[0x48, 0x8b, 0x4c, 0x24, 0x30]); // ASM: mov rcx, [rsp+0x30]
+            let rel = i32::try_from(0x40 * c).unwrap() - i32::try_from(code.len() + 5).unwrap();
+            code.push(0xe8); // ASM: call rel32
+            code.extend_from_slice(&rel.to_le_bytes());
+        }
+        if callees.is_empty() {
+            call_strlen(&mut code);
+        }
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+            0xc3, // ASM: ret
+        ]);
+    }
+    with_strlen(&code)
+}
+
+/// Sweeps the functions at `entries` on one worker.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+/// * `entries` - The functions' entries.
+///
+/// # Returns
+///
+/// The analysis the sweep ran on, with what it left in the memo, and the
+/// texts in the order of `entries`, each one checked to be there.
+fn swept_on_one_worker(p: &Program, entries: &[u64]) -> (Analysis, Vec<String>) {
+    let a = Analysis::compute(p);
+    let one = Workers(NonZeroUsize::MIN);
+    let texts = one.within(|| decompile_all(p, &a, &Overlay::default(), entries));
+    assert!(texts.iter().all(Option::is_some), "{texts:?}");
+    (a, texts.into_iter().flatten().collect())
+}
+
+/// Sweeps [`PASSES_A1`] and a `g` running `nops` no-ops, larger than its
+/// caller, on one worker, so the sweep decompiles `g` first.
+///
+/// # Arguments
+///
+/// * `nops` - The no-ops `g` runs first.
+///
+/// # Returns
+///
+/// The plain decompiles the sweep left in the memo, the caller's swept
+/// text and its text decompiled alone.
+fn swept_after_a_larger_callee(nops: u8) -> (usize, String, String) {
+    let p = passes_to_strlen(&PASSES_A1, nops);
+    let entries = [0x1_4000_1000, 0x1_4000_1020];
+    let (a, swept) = swept_on_one_worker(&p, &entries);
+    let caller = swept.into_iter().next().unwrap_or_default();
+    let alone = decompile(&p, &Analysis::compute(&p), &Overlay::default(), entries[0]);
+    (
+        a.derived.held("plain_text"),
+        caller,
+        alone.unwrap_or_default(),
+    )
+}
+
+/// A swept caller reads a callee's parameter types from the decompile the
+/// callee filed and decompiles it no second time.
+///
+/// `g` runs 30 no-ops: larger than its caller, so the sweep takes it
+/// first, and too large for the unit to define, so only its parameter
+/// types are read.
+#[test]
+fn a_caller_reads_a_swept_callees_pointer_types() {
+    let (plain, caller, alone) = swept_after_a_larger_callee(30);
+    assert!(caller.contains("(char *a1)"), "{caller}");
+    assert_eq!(caller, alone);
+    assert_eq!(plain, 0, "the callee was decompiled again for its caller");
+}
+
+/// A swept caller builds a small callee's definition in its unit from the
+/// decompile the callee filed, as it reads its parameter types.
+///
+/// `g` runs 8 no-ops: larger than its caller, so the sweep takes it
+/// first, and small enough for the caller's unit to ask for its
+/// definition.
+#[test]
+fn a_caller_defines_a_swept_callee_from_its_filed_decompile() {
+    let (plain, caller, alone) = swept_after_a_larger_callee(8);
+    assert!(caller.contains("sub_140001020(char *)"), "{caller}");
+    assert_eq!(caller, alone);
+    assert_eq!(plain, 0, "the callee was decompiled again for its caller");
+}
+
+/// Checks a sweep decompiles a callee whose types its caller reads once.
+///
+/// The sweep renders the callee first, and the caller reads the decompile
+/// the callee filed, which the sweep lets go of once the caller is done.
+///
+/// The image of [`a_parameter_passed_to_a_typed_callee_takes_its_type`],
+/// whose caller is the larger function, which a sweep taking the largest
+/// first rendered before its callee.
+#[test]
+fn a_sweep_decompiles_a_called_leaf_once() {
+    let p = passes_to_strlen(&PASSES_A1, 0);
+    let (a, _) = swept_on_one_worker(&p, &[0x1_4000_1000, 0x1_4000_1020]);
+    assert_eq!(
+        a.derived.held("plain_text"),
+        0,
+        "the leaf was decompiled again"
+    );
+    assert_eq!(a.derived.held("callee_pointers"), 1);
+    assert_eq!(
+        a.derived.held("swept_text"),
+        0,
+        "the filed decompile was kept"
+    );
+}
+
+/// A sweep's texts do not depend on the order it takes its functions in:
+/// on one worker and on four, over its entries in either order, each
+/// function comes out as it decompiles alone.
+///
+/// Seven functions, each passing its first parameter on: the first calls
+/// the second and third, which call the fourth, the third calls the fifth
+/// too, the fourth calls the sixth, which hands it to `strlen`, and the
+/// fifth calls the sixth and the seventh, whose closed body the fifth's
+/// unit defines. On one worker the sweep decompiles no function twice.
+#[test]
+fn sweep_order_does_not_change_text() {
+    use Body::{Calls, Closed, Strlen};
+    let p = calling(&[
+        Calls(&[1, 2]),
+        Calls(&[3]),
+        Calls(&[3, 4]),
+        Calls(&[5]),
+        Calls(&[5, 6]),
+        Strlen,
+        Closed,
+    ]);
+    let o = Overlay::default();
+    let forward: Vec<u64> = (0..7).map(|i| 0x1_4000_1000 + 0x40 * i).collect();
+    let backward: Vec<u64> = forward.iter().rev().copied().collect();
+    let alone: BTreeMap<u64, Option<String>> = forward
+        .iter()
+        .map(|&e| (e, decompile(&p, &Analysis::compute(&p), &o, e)))
+        .collect();
+    assert!(alone.values().all(Option::is_some), "{alone:?}");
+    let fifth = alone
+        .get(&forward[4])
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    let declared = |l: &str| l.starts_with("extern ") && l.contains("sub_140001180(");
+    assert!(fifth.contains("sub_140001180(a1)"), "{fifth}");
+    assert!(!fifth.lines().any(declared), "not defined: {fifth}");
+    for workers in [1, 4] {
+        for entries in [&forward, &backward] {
+            let a = Analysis::compute(&p);
+            let cap = Workers(NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN));
+            let texts = cap.within(|| decompile_all(&p, &a, &o, entries));
+            let swept: BTreeMap<u64, Option<String>> = entries.iter().copied().zip(texts).collect();
+            assert_eq!(swept, alone, "{workers} workers");
+            if workers == 1 {
+                assert_eq!(a.derived.held("plain_text"), 0, "decompiled twice");
+            }
+        }
+    }
+}
+
+/// A swept callee passed no parameter gets no parameter types: no caller
+/// reads them.
+///
+/// `f` is `sub rsp,0x28; call g; add rsp,0x28; ret` and `g` is `mov
+/// eax,1; ret`, which takes no parameter.
+#[test]
+fn a_callee_passed_no_parameter_gets_no_types() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let a = Analysis::compute(&p);
+    let entries = [0x1_4000_1000, 0x1_4000_1020];
+    let texts = decompile_all(&p, &a, &Overlay::default(), &entries);
+    assert!(texts.iter().all(Option::is_some), "{texts:?}");
+    assert_eq!(a.derived.held("callee_pointers"), 0);
+}
+
+/// A swept callee whose caller passes it a constant gets no parameter
+/// types, though its own text types its parameter: the caller passes it
+/// none of its own parameters, so it reads none.
+///
+/// `f` is `sub rsp,0x28; mov ecx,5; call g; add rsp,0x28; ret` and `g`
+/// hands its `rcx` to `strlen`.
+#[test]
+fn a_callee_passed_a_constant_gets_no_types() {
+    const PASSES_5: [u8; 19] = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov ecx, 5
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+        0xc3, // ASM: ret
+    ];
+    let p = passes_to_strlen(&PASSES_5, 0);
+    let (a, texts) = swept_on_one_worker(&p, &[0x1_4000_1000, 0x1_4000_1020]);
+    assert!(texts[1].contains("(char *a1)"), "{texts:?}");
+    assert_eq!(a.derived.held("callee_pointers"), 0);
+}
+
+/// A swept leaf the binary exports gets no definition: its caller's unit
+/// declares it from its ABI facts, so it reads none.
+///
+/// The image of [`sweep_order_does_not_change_text`]'s closed leaf, called
+/// by one function and exported as `leaf`.
+#[test]
+fn an_exported_swept_leaf_gets_no_definition() {
+    let mut p = calling(&[Body::Calls(&[1]), Body::Closed]);
+    p.symbols.push(Symbol {
+        name: "leaf".to_owned(),
+        addr: 0x1_4000_1040,
+        kind: SymbolKind::Export,
+    });
+    let (a, texts) = swept_on_one_worker(&p, &[0x1_4000_1000, 0x1_4000_1040]);
+    assert!(texts[0].contains("leaf(a1)"), "{texts:?}");
+    assert_eq!(a.derived.held("unit_definition"), 0);
+}
+
+/// Two functions that call each other, each passing the other its first
+/// parameter, sweep to the texts each decompiles to alone.
+///
+/// A callee's parameter types are built from its own text with the callee
+/// notes left out; built with them, each function's item would wait on
+/// the other's.
+#[test]
+fn mutual_callers_both_finish() {
+    let mut code = PASSES_A1.to_vec();
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&PASSES_A1[..10]);
+    code.extend_from_slice(&[0xe8, 0xd1, 0xff, 0xff, 0xff]); // ASM: call 0x140001000
+    code.extend_from_slice(&PASSES_A1[15..]);
+    let (p, o) = (program64(&code), Overlay::default());
+    let entries = [0x1_4000_1000, 0x1_4000_1020];
+    let swept = decompile_all(&p, &Analysis::compute(&p), &o, &entries);
+    let alone: Vec<Option<String>> = entries
+        .iter()
+        .map(|&e| decompile(&p, &Analysis::compute(&p), &o, e))
+        .collect();
+    assert!(alone.iter().all(Option::is_some), "{alone:?}");
+    assert_eq!(swept, alone);
 }
 
 /// A parameter a call clobbers is no pointer through what the call hands
@@ -85,7 +411,7 @@ fn a_load_through_a_call_result_types_no_parameter() {
 /// `char *`, and so does the caller's `a1`, where it read `uint64_t`.
 #[test]
 fn a_parameter_passed_to_a_typed_callee_takes_its_type() {
-    let p = passes_to_strlen(&PASSES_A1);
+    let p = passes_to_strlen(&PASSES_A1, 0);
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let callee = decompile(&p, &a, &o, 0x1_4000_1020).unwrap_or_default();
@@ -106,7 +432,7 @@ fn a_parameter_passed_to_a_typed_callee_takes_its_type() {
 /// `uint64_t`, and the call reads as C that compiles cleanly.
 #[test]
 fn a_callee_is_declared_with_the_type_both_texts_agree_on() {
-    let p = passes_to_strlen(&PASSES_A1);
+    let p = passes_to_strlen(&PASSES_A1, 0);
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default();
     assert!(text.contains("(char *a1)"), "{text}");
@@ -125,16 +451,19 @@ fn a_callee_is_declared_with_the_type_both_texts_agree_on() {
 /// the second call, so `g` stays declared as taking a `uint64_t`.
 #[test]
 fn a_callee_passed_an_integer_keeps_its_abi_declaration() {
-    let p = passes_to_strlen(&[
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
-        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
-        0x48, 0x89, 0xc1, // ASM: mov rcx, rax
-        0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x140001020
-        0xb9, 0x10, 0x00, 0x00, 0x00, // ASM: mov ecx, 0x10
-        0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call 0x140001020
-        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
-        0xc3, // ASM: ret
-    ]);
+    let p = passes_to_strlen(
+        &[
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+            0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+            0x48, 0x89, 0xc1, // ASM: mov rcx, rax
+            0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+            0xb9, 0x10, 0x00, 0x00, 0x00, // ASM: mov ecx, 0x10
+            0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+            0xc3, // ASM: ret
+        ],
+        0,
+    );
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default();
     assert!(text.contains("(char *a1)"), "{text}");

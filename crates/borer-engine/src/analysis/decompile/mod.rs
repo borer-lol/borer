@@ -85,6 +85,7 @@ mod stack;
 mod stores;
 mod strlen;
 mod structure;
+mod sweep;
 mod tables;
 mod tidy;
 pub mod traces;
@@ -131,6 +132,7 @@ pub(crate) use sites::{CallArg, CallSite, call_sites};
 use stores::*;
 use strlen::*;
 use structure::*;
+use sweep::{Turn, callee_decompile, render_all};
 pub use tidy::*;
 use types::*;
 pub use virtuals::{VirtualCall, virtual_callees, virtual_calls};
@@ -462,12 +464,14 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Decompiles many functions at once, one stripe of them per core.
+/// Decompiles many functions at once across the cores.
 ///
 /// Each function comes out exactly as [`decompile`] renders it alone: the
-/// workers share nothing but the read-only program, analysis and overlay,
-/// and the results come back in the order of `entries`. A function whose
-/// decompile panics comes out `None` and costs no other function its text.
+/// workers share the read-only program, analysis and overlay, and the raw
+/// decompile a callee files for its callers, which is the one each would
+/// build; the results come back in the order of `entries`. A function
+/// whose decompile panics comes out `None` and costs no other function its
+/// text.
 ///
 /// # Arguments
 ///
@@ -537,8 +541,8 @@ pub fn decompile_swept_all(
     overlay: &Overlay,
     entries: &[u64],
 ) -> Vec<Option<Swept>> {
-    render_all(program, analysis, overlay, entries, |p, a, o, e| {
-        let d = decompile_with(p, a, o, e, true, &[], Kept::ORIGINS.and(Kept::SPELLED))?;
+    render_all(program, analysis, overlay, entries, |p, a, o, e, turn| {
+        let d = sweep::raw(turn, Kept::ORIGINS.and(Kept::SPELLED))?;
         let text = finished_traced(d.traced(), p, a, o, e, &d.shown);
         let laid = || Some(text.clone());
         let named = named_from(p, a, o, e, (&d.text, d.origins.as_ref()), laid, &d.shown);
@@ -554,9 +558,9 @@ pub fn decompile_swept_all(
     })
 }
 
-/// Decompiles many functions at once as [`decompile_named`] renders each,
-/// one stripe of them per core: the text the `decompile` tool shows, with
-/// fields named through their class.
+/// Decompiles many functions at once across the cores as
+/// [`decompile_named`] renders each: the text the `decompile` tool shows,
+/// with fields named through their class.
 ///
 /// # Arguments
 ///
@@ -576,91 +580,6 @@ pub fn decompile_named_all(
     entries: &[u64],
 ) -> Vec<Option<String>> {
     render_all(program, analysis, overlay, entries, decompile_named_afresh)
-}
-
-/// Renders many functions with `render` across the cores, the results in
-/// the order of `entries`.
-///
-/// The workers take the functions from one queue, largest first. A
-/// binary's few largest functions take seconds each where the rest take
-/// milliseconds, so a sweep lasts as long as its largest function from the
-/// moment a worker starts it; striped by position, one could start last in
-/// its stripe, and the sweep waited the whole stripe longer.
-///
-/// Each worker has a decompile's stack and runs the decompile it renders
-/// and that function's warning line in place ([`stack::worker`]), one
-/// even with one core, so neither starts a thread of its own; work a
-/// render fans out further (a class's methods, voted on in stripes) may
-/// still. What no worker took is rendered on this thread: all of it when
-/// no thread is to be had.
-///
-/// A sweep outlives one bad function: a render that panics leaves that
-/// function without a text, as one that does not decompile does, and
-/// costs no other function its own, on this thread or on many workers.
-///
-/// Once the request's cancel flag is raised ([`crate::cancel::Cancel`]) no
-/// worker takes another function: each finishes the one it holds, and the
-/// functions not taken come back `None`.
-///
-/// The renderers a batch takes build their text afresh instead of through
-/// the memo of [`Analysis::derived`]: a sweep over a binary would fill it
-/// with every function's text, which the caller holds already, and a
-/// sweep's overlay (the plain one, before the name tables) is not the one
-/// the tools decompile under.
-///
-/// # Arguments
-///
-/// * `program` - The loaded binary.
-/// * `analysis` - Its analysis.
-/// * `overlay` - Names and comments to apply.
-/// * `entries` - Function entries, in any order.
-/// * `render` - The entry point that renders one function.
-///
-/// # Returns
-///
-/// One result per entry, in the order of `entries`; `None` where `render`
-/// returned none, panicked, or the sweep was cut before taking the entry.
-fn render_all<T: Send + Clone>(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
-    entries: &[u64],
-    render: fn(&Program, &Analysis, &Overlay, u64) -> Option<T>,
-) -> Vec<Option<T>> {
-    let workers = crate::progress::cores().min(entries.len());
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|&i| {
-        std::cmp::Reverse(analysis.function(entries[i]).map_or(0, Function::size))
-    });
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let sweep = crate::progress::Sweep::start(entries.len());
-    let take = || {
-        let (mut done, mut tally) = (Vec::new(), sweep.tally());
-        while let Some(&i) = crate::cancel::Cancel::next_item(&next).and_then(|k| order.get(k)) {
-            let one = || render(program, analysis, overlay, entries[i]);
-            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(one));
-            done.push((i, text.ok().flatten()));
-            tally.one();
-        }
-        done
-    };
-    let mut stripes: Vec<Vec<(usize, Option<T>)>> = super::reads::Handle::scope(|here| {
-        std::thread::scope(|scope| {
-            let made = (0..workers).filter_map(|_| {
-                let (here, take) = (here.clone(), &take);
-                stack::worker(scope, move || here.enter(take))
-            });
-            super::joined(made.collect())
-        })
-    });
-    stripes.push(take());
-    let mut out: Vec<Option<T>> = vec![None; entries.len()];
-    for (i, text) in stripes.into_iter().flatten() {
-        if let Some(slot) = out.get_mut(i) {
-            *slot = text;
-        }
-    }
-    out
 }
 
 /// Decompiles the function whose entry is `entry` into pseudo-C.
@@ -724,6 +643,8 @@ pub fn decompile(
 /// * `analysis` - Discovery results the function comes from.
 /// * `overlay` - User names and comments, applied to the output.
 /// * `entry` - The function's entry address.
+/// * `turn` - Its turn in the batch, which its raw decompile ends for
+///   its callers.
 ///
 /// # Returns
 ///
@@ -733,8 +654,9 @@ fn decompile_afresh(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
+    turn: &Turn<'_>,
 ) -> Option<String> {
-    decompile_plain_full(program, analysis, overlay, entry)
+    sweep::raw(turn, Kept::NOTHING)
         .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.shown))
 }
 
@@ -938,24 +860,6 @@ pub(crate) fn decompile_plain_full(
     decompile_with(program, analysis, overlay, entry, true, &[], Kept::NOTHING)
 }
 
-/// [`decompile_plain_full`] with the lifter's witness kept, for the check
-/// of an answer ([`crate::analysis::decompiled_kept`]).
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `analysis` - Discovery results the function comes from.
-/// * `overlay` - User names and comments.
-/// * `entry` - The function's entry address.
-pub(crate) fn decompile_witnessed(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
-    entry: u64,
-) -> Option<Decompiled> {
-    decompile_with(program, analysis, overlay, entry, true, &[], Kept::WITNESS)
-}
-
 /// Decompiles like [`decompile`] and renders the fields of class-typed
 /// objects by the names their class's asserts give them.
 ///
@@ -1069,6 +973,8 @@ pub fn unset_reads(
 /// * `analysis` - Discovery results the function comes from.
 /// * `overlay` - User names and comments.
 /// * `entry` - The function's entry address.
+/// * `turn` - Its turn in the batch, which its raw decompile ends for
+///   its callers.
 ///
 /// # Returns
 ///
@@ -1078,8 +984,9 @@ fn decompile_named_afresh(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
+    turn: &Turn<'_>,
 ) -> Option<String> {
-    let d = decompile_plain_full(program, analysis, overlay, entry)?;
+    let d = sweep::raw(turn, Kept::NOTHING)?;
     name_fields(program, analysis, overlay, entry, &d.text)
         .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
 }

@@ -273,7 +273,7 @@ fn pointer_params(
             if !fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX) {
                 return Vec::new();
             }
-            let d = decompiled_cached(program, analysis, overlay, overlay.fingerprint(), entry);
+            let d = callee_decompile((program, analysis, overlay, entry));
             let Some(d) = d.as_ref().as_ref() else {
                 return Vec::new();
             };
