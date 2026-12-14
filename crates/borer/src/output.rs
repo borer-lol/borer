@@ -7,7 +7,7 @@
 //! the borer data directory (`%LOCALAPPDATA%\borer\projects\<name>-<hash>`,
 //! `$XDG_DATA_HOME/borer/projects/...`, `~/.local/share/borer/projects/...`).
 //! A relative path is taken under the root and an absolute one must already
-//! be under it; `..`, a directory link that leads out of the root, a link
+//! be under it; `..`, a directory link below the root, a link
 //! at the file itself, a file without the expected extension and an
 //! existing file (unless the call says to replace it) are all refused. The
 //! command line writes where its user says and does not go through here.
@@ -89,10 +89,13 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
 
 /// Resolves a requested output path to the file a write may create.
 ///
-/// The root is made if it is missing and canonicalized, a relative path is
-/// joined to it, and the destination's directory is made and canonicalized
-/// in turn, so a directory link that leads out of the root is caught by
-/// what the directory really is, not by how the path spells it.
+/// The root is made if it is missing and canonicalized, and a relative path
+/// is taken under it. Each directory below the root is made when missing
+/// and refused when it is a link (a junction included) or not a directory,
+/// so no write leaves the root through a link. Directories are compared
+/// by what they are, not by their canonical spelling, which a file-system
+/// redirect (a packaged app's virtualized `%LOCALAPPDATA%`) can change for
+/// a new directory alone.
 ///
 /// # Arguments
 ///
@@ -104,8 +107,8 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
 ///
 /// # Returns
 ///
-/// The absolute destination: the canonical directory joined to the file
-/// name.
+/// The absolute destination: the canonical root joined to the requested
+/// directories and the file name.
 ///
 /// # Errors
 ///
@@ -148,48 +151,49 @@ pub fn confine(
     #[expect(clippy::disallowed_methods, reason = "unusable_path cleared root")]
     let base = std::fs::canonicalize(root)
         .map_err(|e| format!("reading the output root {}: {e}", root.display()))?;
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
     let outside = || {
         format!(
             "{shown} is outside the output root {}; give a path under it, or set {OUTPUT_ENV}",
             base.display()
         )
     };
-    let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&base)
+            .or_else(|_| path.strip_prefix(root))
+            .map_err(|_| outside())?
+    } else {
+        path
+    };
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
         return Err(outside());
     };
-    let mut made = parent;
-    while {
+    let mut dir = base.clone();
+    for part in parent.components() {
+        match part {
+            Component::Normal(part) => dir.push(part),
+            Component::CurDir => continue,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(outside());
+            }
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "unusable_path cleared root and path"
         )]
-        let absent = !made.exists();
-        absent
-    } {
-        made = made.parent().ok_or_else(outside)?;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unusable_path cleared root and path"
-    )]
-    let under_base = std::fs::canonicalize(made).is_ok_and(|p| p.starts_with(&base));
-    if !under_base {
-        return Err(outside());
-    }
-    std::fs::create_dir_all(parent).map_err(|e| format!("making {}: {e}", parent.display()))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unusable_path cleared root and path"
-    )]
-    let dir =
-        std::fs::canonicalize(parent).map_err(|e| format!("reading {}: {e}", parent.display()))?;
-    if !dir.starts_with(&base) {
-        return Err(outside());
+        let meta = std::fs::symlink_metadata(&dir);
+        match meta {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+            }
+            Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(format!(
+                    "{} is a link or not a directory; nothing was written",
+                    dir.display()
+                ));
+            }
+            Ok(_) => {}
+        }
     }
     let dest = dir.join(name);
     #[expect(
@@ -432,5 +436,31 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&away).ok();
         assert!(!Path::new(&root).exists());
+    }
+
+    /// Nested directories are made under the root, and a directory link is
+    /// refused even when it leads back into the root; skipped where links
+    /// cannot be made.
+    ///
+    /// # Panics
+    ///
+    /// When a nested path is refused or a link inside the root is followed.
+    #[test]
+    fn nested_directories_are_made_and_links_inside_the_root_refused() {
+        let root = scratch("nested");
+        let base = std::fs::canonicalize(&root).expect("canonical");
+        let dest = confine(&root, "./a/b/c.c", &["c"], Existing::Keep).expect("nested");
+        assert_eq!(dest, base.join("a").join("b").join("c.c"));
+        assert!(base.join("a").join("b").is_dir());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(base.join("a"), root.join("loop")).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(base.join("a"), root.join("loop")).is_ok();
+        if made {
+            let why = confine(&root, "loop/b/d.c", &["c"], Existing::Replace)
+                .expect_err("a link inside the root");
+            assert!(why.contains("is a link"), "{why}");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }
