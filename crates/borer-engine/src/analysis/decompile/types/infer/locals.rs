@@ -179,13 +179,13 @@ fn copied_pointers(
             .flatten()
     };
     let shared = chains.shared(ptrs);
-    let mut state: Vec<Word<'_>> = (words.iter().enumerate())
+    let mut state: Vec<Word> = (words.iter().enumerate())
         .map(|(k, (name, at))| {
             local_copies(&definers, &chains, &shared, at, name, ptrs, &index)
                 .map_or_else(|| Word::RuledOut(api(Local(k))), Word::Member)
         })
         .collect();
-    rule_out_copies(&definers, &mut state, api);
+    rule_out_copies(&definers, words, &mut state, api);
     let siblings = chains.siblings(&index);
     let feeds = copy_graph(&state, &siblings);
     let group = groups(&feeds);
@@ -195,7 +195,7 @@ fn copied_pointers(
             continue;
         };
         agreed[g].step |= copies.byte_step;
-        let linked = (copies.sources.iter().map(|&(j, _, _)| j))
+        let linked = (copies.sources.iter().map(|&(j, _)| j))
             .chain(copies.targets.iter().copied())
             .filter_map(|Local(j)| state[j].typed());
         (copies.found.or_else(|| api(Local(k))).into_iter())
@@ -235,22 +235,22 @@ struct Group(usize);
 
 /// What a stack word local's own lines make of it.
 #[derive(Debug)]
-enum Word<'l> {
+enum Word {
     /// A local of the copy graph, with what its own lines say.
-    Member(Copies<'l>),
+    Member(Copies),
     /// A local outside the copy graph, ruled out by its own uses or by
     /// copying a value that is no pointer, with the library pointer type
     /// its call uses give once the signature was retyped.
     RuledOut(Option<&'static str>),
 }
 
-impl<'l> Word<'l> {
+impl Word {
     /// Returns what a member's lines say.
     ///
     /// # Returns
     ///
     /// The copies, or `None` for a local ruled out.
-    fn copies(&self) -> Option<&Copies<'l>> {
+    fn copies(&self) -> Option<&Copies> {
         match self {
             Self::Member(copies) => Some(copies),
             Self::RuledOut(_) => None,
@@ -277,7 +277,7 @@ impl<'l> Word<'l> {
 ///
 /// * `state` - What each word local's lines make of it.
 /// * `local` - The local.
-fn is_member(state: &[Word<'_>], local: Local) -> bool {
+fn is_member(state: &[Word], local: Local) -> bool {
     state[local.0].copies().is_some()
 }
 
@@ -285,27 +285,29 @@ fn is_member(state: &[Word<'_>], local: Local) -> bool {
 /// pointer, or a pointer of another type than the member's uses give,
 /// until no member is ruled out.
 ///
-/// The whole value each copy from a ruled out local writes, the local
-/// or a step from it, is read as an assigned value ([`classify_rhs`]) at
-/// the line of the copy. A member it rules out is read again for the
-/// members copying it, so each copy is read at most once.
+/// A ruled out local is read through the assignments it is given
+/// ([`classify_rhs`]), at the line of each copy from it. A member it
+/// rules out is read again for the members copying it, so each copy is
+/// read at most once.
 ///
 /// # Arguments
 ///
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
+/// * `words` - The stack word locals, each with the lines that hold it.
 /// * `state` - What each local's lines make of it, updated in place.
 /// * `api` - The type a local's library call uses give, once the
 ///   signature was retyped.
 fn rule_out_copies(
     definers: &Definers<'_>,
-    state: &mut [Word<'_>],
+    words: &[(String, Vec<usize>)],
+    state: &mut [Word],
     api: impl Fn(Local) -> Option<&'static str>,
 ) {
-    let mut read_by: Vec<Vec<(Local, usize, &str)>> = vec![Vec::new(); state.len()];
+    let mut read_by: Vec<Vec<(Local, usize)>> = vec![Vec::new(); state.len()];
     for (k, word) in state.iter().enumerate() {
-        for &(Local(j), before, value) in word.copies().map_or(&[][..], |c| &c.sources) {
-            read_by[j].push((Local(k), before, value));
+        for &(Local(j), before) in word.copies().map_or(&[][..], |c| &c.sources) {
+            read_by[j].push((Local(k), before));
         }
     }
     let mut out: Vec<Local> = (0..state.len())
@@ -313,9 +315,11 @@ fn rule_out_copies(
         .filter(|&j| !is_member(state, j))
         .collect();
     while let Some(Local(j)) = out.pop() {
-        for &(reader, before, value) in &read_by[j] {
+        for &(reader, before) in &read_by[j] {
             let keeps = match &mut state[reader.0] {
-                Word::Member(copies) => rhs_agrees(definers, value, before, &mut copies.found),
+                Word::Member(copies) => {
+                    rhs_agrees(definers, &words[j].0, before, &mut copies.found)
+                }
                 Word::RuledOut(_) => continue,
             };
             if !keeps {
@@ -336,10 +340,10 @@ fn rule_out_copies(
 /// * `state` - What each word local's lines make of it.
 /// * `siblings` - The word locals each chain write of no constant
 ///   fills ([`ChainWrites::siblings`]).
-fn copy_graph(state: &[Word<'_>], siblings: &[Vec<Local>]) -> Vec<Vec<Local>> {
+fn copy_graph(state: &[Word], siblings: &[Vec<Local>]) -> Vec<Vec<Local>> {
     let mut feeds: Vec<Vec<Local>> = vec![Vec::new(); state.len()];
     for (k, copies) in (state.iter().enumerate()).filter_map(|(k, w)| Some((k, w.copies()?))) {
-        for &(Local(j), _, _) in (copies.sources.iter()).filter(|&&(j, _, _)| is_member(state, j)) {
+        for &(Local(j), _) in copies.sources.iter().filter(|&&(j, _)| is_member(state, j)) {
             feeds[j].push(Local(k));
         }
         feeds[k].extend(copies.targets.iter().filter(|&&j| is_member(state, j)));
@@ -538,15 +542,14 @@ enum Evidence {
 
 /// What a stack word local's own lines say of its type.
 #[derive(Debug, Default)]
-struct Copies<'l> {
+struct Copies {
     /// The type its uses, and the typed locals copied to or from it,
     /// agree on.
     found: Option<&'static str>,
     /// Whether a use steps it by bytes.
     byte_step: bool,
-    /// The word locals it is copied from, each with the line of the copy
-    /// and the value it writes, the local or a step from it.
-    sources: Vec<(Local, usize, &'l str)>,
+    /// The word locals it is copied from, each with the line of the copy.
+    sources: Vec<(Local, usize)>,
     /// The word locals it is copied into.
     targets: Vec<Local>,
 }
@@ -1541,15 +1544,15 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// What its lines say, or `None` when a use rules a pointer out: its
 /// address is taken, a use or a value written to it is no pointer, or
 /// two uses give different types.
-fn local_copies<'l>(
+fn local_copies(
     definers: &Definers<'_>,
-    chains: &ChainWrites<'l>,
+    chains: &ChainWrites<'_>,
     shared: &BTreeMap<usize, &'static str>,
     at: &[usize],
     name: &str,
     ptrs: &Pointers,
     words: &BTreeMap<&str, Local>,
-) -> Option<Copies<'l>> {
+) -> Option<Copies> {
     let lines = definers.lines();
     let address = format!("&{name}");
     let on = || at.iter().filter_map(|&k| Some((k, lines.get(k)?)));
@@ -1593,7 +1596,7 @@ fn local_copies<'l>(
                 }
                 copies.byte_step |= stepped;
             } else if let Some(&j) = words.get(base) {
-                copies.sources.push((j, before, rhs));
+                copies.sources.push((j, before));
                 copies.byte_step |= stepped;
             } else if !matches!(rhs, "0" | "NULL" | "nullptr")
                 && !matches!(classify_rhs(definers, rhs, 0, before), RhsType::Neutral)
