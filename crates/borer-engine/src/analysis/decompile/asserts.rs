@@ -366,7 +366,7 @@ pub(super) fn assigned_values<'a>(lines: impl IntoIterator<Item = &'a String>, v
     let mut others = 0usize;
     for line in lines
         .into_iter()
-        .filter(|l| !l.trim_start().starts_with("//"))
+        .filter(|l| l.contains(var) && !l.trim_start().starts_with("//"))
     {
         let code = without_literals(line);
         for (w, start, end) in words(&code) {
@@ -642,7 +642,36 @@ fn without_literals(line: &str) -> String {
 
 #[cfg(test)]
 mod naming_tests {
-    use super::{Rename, assert_names, guarded_variable, is_source_path, subject_of};
+    use super::{
+        Rename, assert_names, assigned_values, guarded_variable, is_source_path, subject_of,
+    };
+
+    /// The values assigned a variable count its own writes only: a literal
+    /// that spells the assignment, a longer name holding it and a read
+    /// write nothing.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn assigned_values_count_the_variables_own_writes() {
+        let lines: Vec<String> = [
+            "a1 = 0;",
+            "f(\"a1 = 5\");",
+            "a10 = 7;",
+            "if (x) a1 = 0;",
+            "x\"q\"a1 = 3;",
+            "a1 += 2;",
+            "b = a1;",
+            "// a1 = 9;",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert_eq!(assigned_values(&lines, "a1"), 2);
+        assert_eq!(assigned_values(&lines, "a10"), 1);
+        assert_eq!(assigned_values(&lines, "a"), 0);
+        assert_eq!(assigned_values(&lines, "b"), 1);
+    }
 
     /// A cited source file has a C or C++ extension and no space, quoted
     /// or not.
