@@ -239,6 +239,15 @@ fn a_break_stays_after_a_loop_that_cannot_hold_it() {
     assert_eq!(got, format!("{ladder}{rest}"));
 }
 
+/// A cancelled request folds no jump.
+#[test]
+fn a_cancelled_fold_leaves_the_jumps() {
+    let text = "if (a1 == 0) goto L_10;\na2 = 1;\nL_10:\nreturn a2;\n";
+    let cut = crate::cancel::Cancel::new();
+    cut.raise();
+    assert_eq!(cut.within(|| folded(text)), text);
+}
+
 /// A run a jump from outside enters past its start keeps its label.
 #[test]
 fn a_run_entered_from_outside_stays() {

@@ -59,7 +59,9 @@ const RUN_MAX: usize = 400;
 /// several arms, then lifting a jump an arm ends with past the run it
 /// skips, then returning from a loop where it breaks to a `return`,
 /// then moving a statement both arms of an `if` end with after it, then
-/// writing a loop, then flipping a loop's last test.
+/// writing a loop, then flipping a loop's last test. The rounds stop when
+/// the request is cancelled ([`crate::cancel::Cancel::raised`]), leaving
+/// the jumps folded so far.
 ///
 /// # Arguments
 ///
@@ -79,6 +81,9 @@ pub(in crate::analysis::decompile) fn fold_jumps(
 ) -> bool {
     let mut valued = false;
     for _ in 0..ROUNDS {
+        if crate::cancel::Cancel::raised() {
+            break;
+        }
         let mut refs = BTreeMap::new();
         let mut notes = Vec::new();
         for s in &body.stmts {
