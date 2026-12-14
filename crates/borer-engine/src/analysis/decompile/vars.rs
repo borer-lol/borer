@@ -1109,7 +1109,7 @@ fn fold(text: &str) -> Option<String> {
 ///
 /// The text renumbered.
 fn renumber(text: &str, before: &str) -> String {
-    let theirs = names_in(before.lines());
+    let theirs = names_in(before.lines(), is_var_name);
     let Some(p) = parts(text) else {
         return text.to_owned();
     };
@@ -1614,17 +1614,13 @@ impl<'t> Text<'t> {
     /// The new text, or `None` when nothing changes.
     fn rename(&self, newline: bool) -> Option<String> {
         let seen = self.seen();
-        let mut taken: BTreeSet<&str> = BTreeSet::new();
-        for l in &self.lines {
-            for (k, t) in l.toks.iter().enumerate() {
-                if t.lex == Lex::Name {
-                    taken.insert(l.word(k));
-                }
-            }
-        }
-        for h in &self.parts.head {
-            taken.extend(tokens(h));
-        }
+        let taken: BTreeSet<&str> = self
+            .lines
+            .iter()
+            .flat_map(Line::names)
+            .chain(self.parts.head.iter().flat_map(|h| tokens(h)))
+            .filter(|n| is_var_name(n))
+            .collect();
         let mut named: BTreeMap<(usize, usize), (usize, String)> = BTreeMap::new();
         let mut next = 1usize;
         for s in &seen {
@@ -1736,6 +1732,7 @@ impl<'t> Text<'t> {
             respelled
                 .iter()
                 .filter_map(|k| body.get(*k).map(String::as_str)),
+            |_| true,
         ));
         let gone_name = |n: &str| before.contains(n) && !after.contains(n);
         let mut out: Vec<String> = self
@@ -2470,17 +2467,19 @@ fn span_text<'t>(l: &Line<'t>, span: (usize, usize)) -> &'t str {
     l.text.get(a.at..z.end).unwrap_or("")
 }
 
-/// The identifiers a run of lines names outside strings and comments.
+/// The identifiers a run of lines names outside strings and comments
+/// that `keep` asks for.
 ///
 /// # Arguments
 ///
 /// * `lines` - The lines.
-fn names_in<'t>(lines: impl Iterator<Item = &'t str>) -> BTreeSet<&'t str> {
+/// * `keep` - Whether an identifier is collected.
+fn names_in<'t>(lines: impl Iterator<Item = &'t str>, keep: fn(&str) -> bool) -> BTreeSet<&'t str> {
     let mut out = BTreeSet::new();
     for l in lines {
         for t in lex(l) {
             if t.lex == Lex::Name
-                && let Some(w) = l.get(t.at..t.end)
+                && let Some(w) = l.get(t.at..t.end).filter(|w| keep(w))
             {
                 out.insert(w);
             }
