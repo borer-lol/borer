@@ -23,7 +23,7 @@ pub(in crate::analysis::decompile) struct Memo {
     /// were counted under ([`block_read_counts`]).
     read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
     /// What each direct callee asked about so far may write, as the store
-    /// answered ([`call_writes`]).
+    /// answered ([`call_writes`](super::effects::call_writes)).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
 }
 
@@ -76,8 +76,8 @@ impl Ahead {
 ///
 /// * `ctx` - Convention, block starts and what the lift learnt so far.
 /// * `factory` - Register-access facts.
-/// * `instrs` - A straight line of instructions: a block, or the start of
-///   one.
+/// * `instrs` - A straight line of instructions: a block, the start of
+///   one, or a single instruction.
 pub(super) fn block_read_counts(
     ctx: &mut Ctx<'_>,
     factory: &mut InstructionInfoFactory,
