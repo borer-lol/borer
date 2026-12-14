@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use super::unit::read_by_callers;
 use super::{
     CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, decompile_with, fits, stack,
 };
@@ -182,7 +183,10 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 /// to read ([`CALLEE_INSTRUCTIONS_MAX`]), except a callee in its own
 /// strongly connected component of the direct call graph
 /// ([`components`]), so functions that call each other are taken by rank
-/// and read each other through the memo. A callee's turn releases its
+/// and read each other through the memo. Whether a caller reads the
+/// callee at all ([`read_by_callers`]) waits on the callee's ABI facts,
+/// which only its own decompile lifts; a callee it does not read files
+/// nothing, and its callers' wait is its decompile's length. A callee's turn releases its
 /// callers once its raw decompile is filed and its own callees released
 /// it ([`raw`]), and at the latest when its render ends, however it ends.
 ///
@@ -533,7 +537,8 @@ impl Drop for Turn<'_> {
 /// Only the text and what the code shows are filed, which is all a
 /// caller reads, under what the decompile read of the overlay, as a build
 /// through the memo would be. A decompile cut by the request's cancel
-/// flag files nothing. A function started before its callees released it
+/// flag files nothing, nor one no caller's text reads
+/// ([`read_by_callers`]). A function started before its callees released it
 /// ([`Ready`]) waits for them here, after its decompile and before its
 /// render reads them; a caller's text reads its callees' callees through
 /// their definitions, so its callers are released only after that wait.
@@ -549,25 +554,32 @@ impl Drop for Turn<'_> {
 ///
 /// The decompilation, or `None` as for [`decompile_with`].
 pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
-    let (program, analysis, overlay, entry) = turn.subject();
-    let (d, read) =
-        reads::recording(|| decompile_with(program, analysis, overlay, entry, true, &[], kept));
-    reads::absorb(&read);
-    if let Some(d) = &d
-        && turn.waited_for()
-        && !crate::cancel::Cancel::seen()
-    {
-        let make = || {
-            reads::absorb(&read);
-            Filed {
-                text: d.text.clone(),
-                shown: d.shown.clone(),
-            }
-        };
-        let weigh = |filed: &Filed| filed.text.capacity();
-        let filing = FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
-        turn.file(filing);
-    }
+    let subject = turn.subject();
+    let (program, analysis, overlay, entry) = subject;
+    let decompile = || decompile_with(program, analysis, overlay, entry, true, &[], kept);
+    let d = if turn.waited_for() {
+        let (d, read) = reads::recording(decompile);
+        reads::absorb(&read);
+        if let Some(d) = &d
+            && !crate::cancel::Cancel::seen()
+            && read_by_callers(subject)
+        {
+            let make = || {
+                reads::absorb(&read);
+                Filed {
+                    text: d.text.clone(),
+                    shown: d.shown.clone(),
+                }
+            };
+            let weigh = |filed: &Filed| filed.text.capacity();
+            let filing =
+                FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
+            turn.file(filing);
+        }
+        d
+    } else {
+        decompile()
+    };
     turn.wait();
     turn.release();
     d
@@ -665,6 +677,55 @@ mod tests {
         let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, render));
         assert_eq!(got, vec![Some(0x1000), Some(0x1010)]);
         assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
+    }
+
+    /// Decompiles a function in its turn, rendering it as the count of
+    /// filings held after.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The analysis the filings are held in.
+    /// * `turn` - The function's turn.
+    fn filings_after_raw(
+        _: &Program,
+        analysis: &Analysis,
+        _: &Overlay,
+        _: u64,
+        turn: &Turn<'_>,
+    ) -> Option<usize> {
+        raw(turn, Kept::NOTHING)?;
+        Some(analysis.derived.held("swept_text"))
+    }
+
+    /// Checks a callee no caller's text reads files nothing for its caller.
+    ///
+    /// `g` takes no argument and has 40 instructions, too many for a unit
+    /// to define, so `f` reads nothing of it.
+    ///
+    /// # Panics
+    ///
+    /// When `f`'s render finds `g`'s decompile filed.
+    #[test]
+    fn a_callee_passed_nothing_files_nothing() {
+        let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]; // ASM: call g; ret
+        code.resize(0x10, 0xcc);
+        for _ in 0..39 {
+            code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // ASM: mov eax, 1
+        }
+        code.push(0xc3); // ASM: ret
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || {
+            render_all(
+                &p,
+                &a,
+                &Overlay::default(),
+                &[0x1000, 0x1010],
+                filings_after_raw,
+            )
+        };
+        assert_eq!(one.within(sweep), vec![Some(0), Some(0)]);
     }
 
     /// Renders an entry as itself, except the chain's callee at `0x1010`,
