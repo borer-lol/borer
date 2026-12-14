@@ -23,7 +23,7 @@ pub(in crate::analysis::decompile) struct Memo {
     /// counted under ([`block_read_counts`]).
     read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
     /// What each direct callee asked about so far may write, as the store
-    /// answered ([`call_writes`](super::effects::call_writes)).
+    /// answered (`effects::call_writes`).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
 }
 
@@ -134,8 +134,10 @@ pub(super) fn block_read_counts(
 }
 
 /// Tells whether a call in `ctx`'s code reads `ecx` and `edx` only as far
-/// as its callee takes them ([`arity_registers`]): 32-bit code does, other
-/// code reads its convention's argument registers whatever the callee.
+/// as its callee takes them ([`arity_registers`]).
+///
+/// 32-bit code does, other code reads its convention's argument registers
+/// whatever the callee.
 ///
 /// # Arguments
 ///
@@ -340,10 +342,11 @@ mod tests {
         assert_eq!(asked, 1, "{text}");
     }
 
-    /// Runs `check` over the lift's context of the entry at 0x1000, which
-    /// calls 0x1040, which calls 0x1080, which clears `r8`, and the edit
-    /// renaming 0x1080 to the stack probe `__chkstk`, which changes what
-    /// 0x1040 may write.
+    /// Runs `check` over the lift's context of the entry at 0x1000 and an
+    /// edit that changes what its callee may write.
+    ///
+    /// 0x1000 calls 0x1040, which calls 0x1080, which clears `r8`. The edit
+    /// renames 0x1080 to the stack probe `__chkstk`.
     ///
     /// # Arguments
     ///
