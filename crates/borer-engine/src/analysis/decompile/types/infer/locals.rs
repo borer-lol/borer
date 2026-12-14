@@ -134,16 +134,17 @@ impl Pointers {
 /// and the targets of one chain write `a = b = v;` of no constant `v`
 /// feed each other, as they hold one value. Locals that feed each other
 /// round a cycle form one group ([`groups`]), typed as [`flow`] says. A
-/// local whose own uses rule a pointer out ([`local_copies`]), or that
-/// copies such a local holding no pointer ([`rule_out_copies`]), is no
-/// part of the graph, so the value it holds types no one.
+/// local is ruled out of the graph by its own uses ([`local_copies`]),
+/// or by copying a ruled out local whose assignment reads as no pointer
+/// or as another pointer type than its uses give ([`rule_out_copies`]).
+/// No copy passes a ruled out local's value on, whatever it holds.
 ///
 /// Each edge of the graph is followed once and no type depends on the
 /// order the locals are declared in. The chain writes are parsed twice,
 /// once for [`refine_locals`]'s first pass and once here ([`ChainWrites`]).
 /// Each local scans every line that names it, so a line naming m locals
-/// is read m times, and each copy from a ruled out local reads that
-/// local's assignments again ([`rule_out_copies`]).
+/// is read m times, and each copy from a ruled out local looks up that
+/// local's sole assignment ([`rule_out_copies`]).
 ///
 /// Once the signature was retyped, a local's library call uses
 /// ([`local_api_pointer`]) speak for it when its own copies say nothing,
@@ -238,9 +239,10 @@ struct Group(usize);
 enum Word {
     /// A local of the copy graph, with what its own lines say.
     Member(Copies),
-    /// A local outside the copy graph, ruled out by its own uses or by
-    /// copying a value that is no pointer, with the library pointer type
-    /// its call uses give once the signature was retyped.
+    /// A local outside the copy graph, ruled out by its own uses, or by
+    /// copying a local whose assignment reads as no pointer or as another
+    /// pointer type, with the library pointer type its call uses give
+    /// once the signature was retyped.
     RuledOut(Option<&'static str>),
 }
 
@@ -281,9 +283,9 @@ fn is_member(state: &[Word], local: Local) -> bool {
     state[local.0].copies().is_some()
 }
 
-/// Rules out each member copying a ruled out local whose value is no
-/// pointer, or a pointer of another type than the member's uses give,
-/// until no member is ruled out.
+/// Rules out each member copying a ruled out local whose assignment
+/// reads as no pointer, or as a pointer of another type than the
+/// member's uses give, until no member is ruled out.
 ///
 /// A ruled out local is read through the assignments it is given
 /// ([`classify_rhs`]), at the line of each copy from it. A member it
