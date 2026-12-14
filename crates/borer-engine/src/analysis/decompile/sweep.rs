@@ -596,8 +596,10 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
 
     /// Returns the image of `links` functions `0x10` bytes apart from
     /// `0x1000`, each calling the next (`call next; ret`), the last a bare
@@ -731,41 +733,6 @@ mod tests {
             )
         };
         assert_eq!(one.within(sweep), vec![Some(0), Some(0)]);
-    }
-
-    /// Renders an entry as itself, except the chain's callee at `0x1010`,
-    /// whose render panics.
-    ///
-    /// # Arguments
-    ///
-    /// * `entry` - The function's entry.
-    ///
-    /// # Panics
-    ///
-    /// For the callee.
-    fn callee_panics(
-        _: &Program,
-        _: &Analysis,
-        _: &Overlay,
-        entry: u64,
-        _: &Turn<'_>,
-    ) -> Option<u64> {
-        assert_ne!(entry, 0x1010, "the callee does not render");
-        Some(entry)
-    }
-
-    /// A callee whose render panics still releases its caller, which
-    /// renders.
-    ///
-    /// # Panics
-    ///
-    /// When the caller lacks its text or the callee has one.
-    #[test]
-    fn a_callee_that_panics_leaves_its_caller_rendered() {
-        let (p, a, entries) = chain(2);
-        let one = crate::progress::Workers(NonZeroUsize::MIN);
-        let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, callee_panics));
-        assert_eq!(got, vec![Some(0x1000), None]);
     }
 
     /// Checks a callee's filing goes once its last caller's turn ends.
@@ -1045,5 +1012,164 @@ mod tests {
         let (a, got) = ranked_with_a_cut(h_files_then_cuts);
         assert_eq!(got, vec![None, None, Some(H)]);
         assert_eq!(a.derived.held("swept_text"), 0, "the filing stayed");
+    }
+
+    /// Yields a callee holds out for its caller to reach its wait.
+    const SETTLE_SPINS: usize = 1000;
+
+    /// Most a two-worker wait test waits for its sweep to end.
+    const SWEEP_TIMEOUT: Duration = Duration::from_mins(1);
+
+    /// Returns what `sweep` returns, run on a thread of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `sweep` - The sweep.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep panicked, or did not end within [`SWEEP_TIMEOUT`].
+    fn ended<R: Send + 'static>(sweep: impl FnOnce() -> R + Send + 'static) -> R {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(sweep()));
+        match receive.recv_timeout(SWEEP_TIMEOUT) {
+            Ok(got) => got,
+            Err(RecvTimeoutError::Disconnected) => panic!("the sweep panicked"),
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("the sweep did not end within {SWEEP_TIMEOUT:?}")
+            }
+        }
+    }
+
+    /// Decompiles [`chain`]`(2)`'s caller in its turn after it notes in
+    /// `started` that it began, or holds its callee until then.
+    ///
+    /// On two cores or more the callee yields until `started` is set, with
+    /// no cap ([`ended`] fails a sweep that never ends), then
+    /// [`SETTLE_SPINS`] more, so the caller most likely waits for it; on
+    /// one, no caller can start beside it.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    /// * `started` - Set once the caller began.
+    ///
+    /// # Returns
+    ///
+    /// The caller's render, its entry or `None`; `None` for the callee.
+    fn caller_or_held(entry: u64, turn: &Turn<'_>, started: &AtomicBool) -> Option<Option<u64>> {
+        if entry == 0x1000 {
+            started.store(true, Ordering::SeqCst);
+            return Some(raw(turn, Kept::NOTHING).map(|_| entry));
+        }
+        if crate::progress::cores() >= 2 {
+            while !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            (0..SETTLE_SPINS).for_each(|_| std::thread::yield_now());
+        }
+        None
+    }
+
+    /// Set once [`callee_panics_while_waited`]'s caller began.
+    static BEFORE_A_PANIC: AtomicBool = AtomicBool::new(false);
+
+    /// Renders [`chain`]`(2)`'s caller as itself; the callee's render
+    /// panics once the caller most likely waits for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    ///
+    /// # Panics
+    ///
+    /// For the callee.
+    fn callee_panics_while_waited(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        let caller = caller_or_held(entry, turn, &BEFORE_A_PANIC);
+        assert!(caller.is_some(), "the callee does not render");
+        caller.flatten()
+    }
+
+    /// A caller started beside its callee waits for it, and the wait ends
+    /// when the callee's render panics.
+    ///
+    /// # Panics
+    ///
+    /// When the caller lacks its text, the callee has one, or a turn that
+    /// did not release its caller as it unwound left the sweep hung.
+    #[test]
+    fn a_wait_ends_when_the_callee_panics() {
+        let got = ended(|| {
+            let (p, a, entries) = chain(2);
+            let two = crate::progress::Workers(NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN));
+            let render = callee_panics_while_waited;
+            two.within(|| render_all(&p, &a, &Overlay::default(), &entries, render))
+        });
+        assert_eq!(got, vec![Some(0x1000), None]);
+    }
+
+    /// Set once [`callee_cuts_while_waited`]'s caller began.
+    static BEFORE_A_CUT: AtomicBool = AtomicBool::new(false);
+
+    /// Renders [`chain`]`(2)`'s caller as itself; the callee raises the
+    /// cancel flag in force once the caller most likely waits for it, and
+    /// renders as itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn callee_cuts_while_waited(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        if let Some(caller) = caller_or_held(entry, turn, &BEFORE_A_CUT) {
+            return caller;
+        }
+        if let Some(flag) = crate::cancel::Cancel::current() {
+            flag.raise();
+        }
+        Some(entry)
+    }
+
+    /// A caller started beside its callee waits for it, and the wait ends
+    /// when the callee's turn ends, though the callee cut the sweep.
+    ///
+    /// On two cores or more the callee holds until the caller started, so
+    /// the caller is taken before the cut and renders, its decompile cut or
+    /// not; on one, the caller is not taken and has no text.
+    ///
+    /// # Panics
+    ///
+    /// When the callee lacks its text, the caller's text does not match
+    /// the cores, or a wait the cut did not end left the sweep hung.
+    #[test]
+    fn a_wait_ends_when_the_callee_cuts_the_sweep() {
+        let (got, cores) = ended(|| {
+            let (p, a, entries) = chain(2);
+            let (two, cut) = (
+                crate::progress::Workers(NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN)),
+                crate::cancel::Cancel::new(),
+            );
+            let sweep = || {
+                let render = callee_cuts_while_waited;
+                let got = render_all(&p, &a, &Overlay::default(), &entries, render);
+                (got, crate::progress::cores())
+            };
+            cut.within(|| two.within(sweep))
+        });
+        let caller = (cores >= 2).then_some(0x1000);
+        assert_eq!(got, vec![caller, Some(0x1010)], "on {cores} cores");
     }
 }
