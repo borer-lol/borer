@@ -1777,10 +1777,7 @@ fn narrowed_words(lines: &[String]) -> Vec<(String, &'static str)> {
         .filter(|l| !is_declaration(l))
         .cloned()
         .collect();
-    let uses = {
-        let wanted: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-        WordLines::of_only(&body, |w| wanted.contains(w))
-    };
+    let uses = WordLines::of_words(&body, &names);
     let casts = Casts::of(&body);
     names
         .into_iter()

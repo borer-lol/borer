@@ -7,7 +7,7 @@
 //! a `goto` looks like or where a line's indentation ends.
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tells whether a character can be part of an identifier.
 ///
@@ -38,11 +38,13 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
-/// Each word of a text's lines ([`tokens`]), with the lines it is on.
+/// Each word of a text's lines ([`tokens`]), or of a list of words, with
+/// the lines it is on.
 ///
-/// A whole-word search for an identifier ([`word_positions`]) finds it
-/// only on these lines, so a scan over them reads what one over every
-/// line reads.
+/// A whole-word search for an indexed identifier ([`word_positions`])
+/// finds it only on these lines, so a scan over them reads what one over
+/// every line reads. An index of a list ([`WordLines::of_words`]) answers
+/// only for the words in that list.
 #[derive(Debug)]
 pub(super) struct WordLines<'a>(BTreeMap<&'a str, Vec<usize>>);
 
@@ -53,7 +55,22 @@ impl<'a> WordLines<'a> {
     ///
     /// * `lines` - The text's lines.
     pub(super) fn of<S: AsRef<str>>(lines: &'a [S]) -> Self {
-        Self::of_only(lines, |_| true)
+        Self::indexed(lines, |_| true)
+    }
+
+    /// Indexes the lines of a text that `words` are on.
+    ///
+    /// The index answers only for these words: asked for another, it says
+    /// that word is on no line, so the caller asks only for words in the
+    /// list it passed.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The text's lines.
+    /// * `words` - The words indexed.
+    pub(super) fn of_words<S: AsRef<str>>(lines: &'a [S], words: &[String]) -> Self {
+        let wanted: BTreeSet<&str> = words.iter().map(String::as_str).collect();
+        Self::indexed(lines, |w| wanted.contains(w))
     }
 
     /// Indexes the words of a text's lines that `keep` asks for.
@@ -62,7 +79,7 @@ impl<'a> WordLines<'a> {
     ///
     /// * `lines` - The text's lines.
     /// * `keep` - Whether a word is indexed; one left out is on no line.
-    pub(super) fn of_only<S: AsRef<str>>(lines: &'a [S], keep: impl Fn(&str) -> bool) -> Self {
+    fn indexed<S: AsRef<str>>(lines: &'a [S], keep: impl Fn(&str) -> bool) -> Self {
         let mut uses: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
         for (k, l) in lines.iter().enumerate() {
             for tok in tokens(l.as_ref()).filter(|t| keep(t)) {

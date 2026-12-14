@@ -40,10 +40,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     if declared.is_empty() {
         return text.to_owned();
     }
-    let uses = {
-        let wanted: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
-        WordLines::of_only(&lines, |w| wanted.contains(w))
-    };
+    let uses = WordLines::of_words(&lines, &declared);
     let narrow = narrow_declarations(&lines);
     let low = low_demand(&lines, &uses, &declared, &narrow);
     let mut sinks: BTreeSet<&str> = low.iter().map(String::as_str).collect();
@@ -620,7 +617,8 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 /// # Arguments
 ///
 /// * `lines` - The function.
-/// * `uses` - Each word's lines.
+/// * `uses` - The lines each of `declared` is on; a word it does not
+///   index reads as on no line.
 /// * `declared` - The `uint64_t` locals.
 /// * `narrow` - The locals declared at a narrow integer type, sinks
 ///   already.
