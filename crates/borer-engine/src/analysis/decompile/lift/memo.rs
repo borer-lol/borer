@@ -110,8 +110,8 @@ pub(super) fn block_read_counts(
 mod tests {
     use super::super::effects::{ASKED, COUNTED};
     use super::{
-        InstructionInfoFactory, Key, Memo, ReadCounts, Register, block_read_counts,
-        preserved_volatiles, read_counts,
+        Ctx, Instruction, InstructionInfoFactory, Key, Memo, ReadCounts, Register,
+        block_read_counts, preserved_volatiles, read_counts,
     };
     use crate::analysis::decompile::stack::worker;
     use crate::analysis::decompile::{decompile, new_ctx};
@@ -172,13 +172,13 @@ mod tests {
         assert_eq!(counted, 3, "{text}");
     }
 
-    /// A 32-bit block's counts taken before a callee's arity was learnt are
-    /// counted again, as a fresh count gives them.
+    /// Runs `f` over a 32-bit straight line, `mov ecx, 1; mov edx, 2; call
+    /// 0x1100; ret`, whose callee reads its argument off the stack.
     ///
-    /// Unknown, the callee reads `ecx` and `edx`, so `mov ecx, 1` has one
-    /// later read; known to take nothing in registers, it has none.
-    #[test]
-    fn counts_taken_before_a_callee_arity_was_learnt_are_counted_again() {
+    /// # Arguments
+    ///
+    /// * `f` - The check, given the lift's context, a factory and the line.
+    fn on_a_call_line(f: impl FnOnce(&mut Ctx<'_>, &mut InstructionInfoFactory, &[Instruction])) {
         let mut code = vec![
             0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx, 1
             0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx, 2
@@ -195,21 +195,48 @@ mod tests {
         p.is_64 = false;
         let a = Analysis::compute(&p);
         let overlay = Overlay::default();
-        let f = a.function(0x1000).expect("the entry is a function");
-        let starts = f.blocks.iter().map(|b| b.start).collect();
-        let mut ctx = new_ctx(&p, &a, &overlay, f, 32, starts, &[]);
+        let entry = a.function(0x1000).expect("the entry is a function");
+        let starts = entry.blocks.iter().map(|b| b.start).collect();
+        let mut ctx = new_ctx(&p, &a, &overlay, entry, 32, starts, &[]);
         let instrs: Vec<_> = [0x1000, 0x1005, 0x100a, 0x100f]
             .into_iter()
             .filter_map(|va| ctx.decode(va))
             .collect();
-        let mut factory = InstructionInfoFactory::new();
-        let ecx = Key::Reg(Register::ECX);
-        let before = block_read_counts(&mut ctx, &mut factory, &instrs);
-        assert_eq!(before[0].get(&ecx), Some(&1));
-        ctx.memo.callee_arity.insert(0x1100, (0, 0, false));
-        let after = block_read_counts(&mut ctx, &mut factory, &instrs);
-        assert_eq!(after[0].get(&ecx), Some(&0));
-        assert_eq!(*after, *read_counts(&ctx, &mut factory, &instrs));
+        f(&mut ctx, &mut InstructionInfoFactory::new(), &instrs);
+    }
+
+    /// A 32-bit block's counts taken before a callee's arity was learnt are
+    /// counted again, as a fresh count gives them.
+    ///
+    /// Unknown, the callee reads `ecx` and `edx`, so `mov ecx, 1` has one
+    /// later read; known to take nothing in registers, it has none.
+    #[test]
+    fn counts_taken_before_a_callee_arity_was_learnt_are_counted_again() {
+        on_a_call_line(|ctx, factory, instrs| {
+            let ecx = Key::Reg(Register::ECX);
+            let before = block_read_counts(ctx, factory, instrs);
+            assert_eq!(before[0].get(&ecx), Some(&1));
+            ctx.memo.callee_arity.insert(0x1100, (0, 0, false));
+            let after = block_read_counts(ctx, factory, instrs);
+            assert_eq!(after[0].get(&ecx), Some(&0));
+            assert_eq!(*after, *read_counts(ctx, factory, instrs));
+        });
+    }
+
+    /// A line's start is counted apart from the whole line it starts, as
+    /// a fresh count gives it: `mov ecx, 1` alone has no later read of
+    /// `ecx`, where the whole line has the call's.
+    #[test]
+    fn a_line_and_its_start_are_counted_apart() {
+        on_a_call_line(|ctx, factory, instrs| {
+            let ecx = Key::Reg(Register::ECX);
+            let whole = block_read_counts(ctx, factory, instrs);
+            assert_eq!(whole[0].get(&ecx), Some(&1));
+            let start = &instrs[..1];
+            let counts = block_read_counts(ctx, factory, start);
+            assert_eq!(*counts, *read_counts(ctx, factory, start));
+            assert_eq!(counts[0].get(&ecx), Some(&0));
+        });
     }
 
     /// Three calls to one callee ask the store once what it may write, over
