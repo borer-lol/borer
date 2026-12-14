@@ -265,7 +265,8 @@ fn a_caller_started_beside_its_callee_waits_for_it() {
 /// the second and third, which call the fourth, the third calls the fifth
 /// too, the fourth calls the sixth, which hands it to `strlen`, and the
 /// fifth calls the sixth and the seventh, whose closed body the fifth's
-/// unit defines. On one worker the sweep decompiles no function twice.
+/// unit defines. On either count of workers the sweep decompiles no
+/// function twice.
 #[test]
 fn sweep_order_does_not_change_text() {
     use Body::{Calls, Closed, Strlen};
@@ -301,9 +302,8 @@ fn sweep_order_does_not_change_text() {
             let texts = cap.within(|| decompile_all(&p, &a, &o, entries));
             let swept: BTreeMap<u64, Option<String>> = entries.iter().copied().zip(texts).collect();
             assert_eq!(swept, alone, "{workers} workers");
-            if workers == 1 {
-                assert_eq!(a.derived.held("plain_text"), 0, "decompiled twice");
-            }
+            let twice = a.derived.held("plain_text");
+            assert_eq!(twice, 0, "decompiled twice on {workers} workers");
         }
     }
 }
