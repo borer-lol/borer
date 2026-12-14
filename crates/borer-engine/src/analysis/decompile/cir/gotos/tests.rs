@@ -268,6 +268,33 @@ fn a_run_stays_after_a_loop_that_breaks_from_a_try() {
     );
 }
 
+/// Checks a run that breaks or continues stays after an `if` when the
+/// jump past it sits in a `switch` that breaks.
+///
+/// In front of the `switch`'s `break`s the run's own `break` or `continue`
+/// would leave the `switch` instead of the loop.
+#[test]
+fn a_loose_run_stays_after_a_switch_that_breaks() {
+    settled(
+        "while (a0 != 0) {\n  if (a1 != 0) {\n    f();\n    switch (a2) {\n    case 1: {\n      g();\n      goto L_10;\n    }\n    case 2: {\n      h();\n      break;\n    }\n    default: {\n      m();\n      break;\n    }\n    }\n  } else {\n    k();\n  }\n  break;\n  L_10:\n  t();\n}\n",
+    );
+    settled(
+        "while (a0 != 0) {\n  if (a1 != 0) {\n    f();\n    switch (a2) {\n    case 1: {\n      g();\n      goto L_10;\n    }\n    case 2: {\n      h();\n      break;\n    }\n    default: {\n      m();\n      break;\n    }\n    }\n  } else {\n    k();\n  }\n  continue;\n  L_10:\n  t();\n}\n",
+    );
+}
+
+/// Checks a run after an `if` stays when a jump past it sits in a
+/// `switch` an arm of which breaks from inside a guarded region.
+///
+/// In front of that `break` the run would run under the region's handler,
+/// so the `switch` takes no run.
+#[test]
+fn a_run_stays_after_a_switch_that_breaks_from_a_try() {
+    settled(
+        "while (a0 != 0) {\n  if (a1 != 0) {\n    f();\n    switch (a2) {\n    case 1: {\n      g();\n      goto L_10;\n    }\n    default: {\n      __try {\n        if (a3 != 0) break;\n      } __finally {\n        z();\n      }\n      h();\n      break;\n    }\n    }\n  } else {\n    k();\n  }\n  x();\n  L_10:\n  t();\n}\n",
+    );
+}
+
 /// Builds a chain of nested `switch`es, each jumping to its own label,
 /// followed by a run to each label that the moving rule refuses.
 ///
