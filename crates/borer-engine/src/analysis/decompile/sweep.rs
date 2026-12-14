@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::unit::read_by_callers;
 use super::{
@@ -270,8 +270,9 @@ struct Queue {
     readers: Vec<usize>,
     /// Per position, whether a worker took it.
     taken: Vec<bool>,
-    /// Per position, what it filed for its callers and has not let go of.
-    filed: Vec<Option<Arc<Filed>>>,
+    /// Per position, what it filed for its callers and has not let go of;
+    /// the memo's budget may let go of it first.
+    filed: Vec<Option<Weak<Filed>>>,
 }
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
@@ -416,14 +417,44 @@ impl<'a> Ready<'a> {
     ///
     /// * `positions` - Positions in the sweep's entries.
     fn let_go(&self, positions: impl IntoIterator<Item = usize>) {
-        let held: Vec<(u64, Arc<Filed>)> = {
-            let mut queue = self.lock();
-            positions
-                .into_iter()
-                .filter_map(|j| Some((*self.entries.get(j)?, queue.filed.get_mut(j)?.take()?)))
-                .collect()
-        };
+        let held = self.take_filed(&mut self.lock(), positions);
+        self.give_up(held);
+    }
+
+    /// Takes the holds of the functions at `positions` that filed.
+    ///
+    /// # Arguments
+    ///
+    /// * `queue` - The queue, locked.
+    /// * `positions` - Positions in the sweep's entries.
+    ///
+    /// # Returns
+    ///
+    /// Each hold with the entry its filing is kept under.
+    fn take_filed(
+        &self,
+        queue: &mut Queue,
+        positions: impl IntoIterator<Item = usize>,
+    ) -> Vec<(u64, Weak<Filed>)> {
+        positions
+            .into_iter()
+            .filter_map(|j| Some((*self.entries.get(j)?, queue.filed.get_mut(j)?.take()?)))
+            .collect()
+    }
+
+    /// Gives up holds on filings, the queue unlocked.
+    ///
+    /// The last holder of a filing lets it go from the memo; one the
+    /// memo's budget let go of first needs nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - Each hold with the entry its filing is kept under.
+    fn give_up(&self, held: impl IntoIterator<Item = (u64, Weak<Filed>)>) {
         for (entry, filing) in held {
+            let Some(filing) = filing.upgrade() else {
+                continue;
+            };
             if filing.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
                 FILINGS.let_go(&self.analysis.derived, self.names, entry, &filing);
             }
@@ -466,10 +497,10 @@ impl Turn<'_> {
     /// # Arguments
     ///
     /// * `filing` - The filing, maybe one another sweep holds too.
-    fn file(&self, filing: Arc<Filed>) {
+    fn file(&self, filing: &Arc<Filed>) {
         if let Some(slot) = self.ready.lock().filed.get_mut(self.at) {
             filing.holders.fetch_add(1, Ordering::AcqRel);
-            *slot = Some(filing);
+            *slot = Some(Arc::downgrade(filing));
         }
     }
 
@@ -594,7 +625,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
             let weigh = |filed: &Filed| filed.text.capacity();
             let filing =
                 FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
-            turn.file(filing);
+            turn.file(&filing);
         }
         d
     } else {
@@ -768,6 +799,54 @@ mod tests {
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, filings_after_raw);
         assert_eq!(one.within(sweep), vec![Some(1), Some(0), Some(1)]);
+    }
+
+    /// Decompiles a function in its turn, rendering it as the count of
+    /// filings held after and whether its sweep still keeps one alive.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The analysis the filings are held in.
+    /// * `turn` - The function's turn.
+    fn filings_alive_after_raw(
+        _: &Program,
+        analysis: &Analysis,
+        _: &Overlay,
+        _: u64,
+        turn: &Turn<'_>,
+    ) -> Option<(usize, bool)> {
+        raw(turn, Kept::NOTHING)?;
+        let alive = {
+            let queue = turn.ready.lock();
+            let mut holds = queue.filed.iter().flatten();
+            holds.any(|held| held.upgrade().is_some())
+        };
+        Some((analysis.derived.held("swept_text"), alive))
+    }
+
+    /// Checks a sweep keeps no filing alive the memo's budget let go of.
+    ///
+    /// Under a budget of nothing, `H`'s filing goes as soon as it is built,
+    /// and `X` reads its callee through the memo.
+    ///
+    /// # Panics
+    ///
+    /// When `X`'s render finds a filing held or alive.
+    #[test]
+    fn a_filing_the_budget_let_go_is_not_kept_alive() {
+        let (p, a, entries) = ranked();
+        a.derived.set_budget(0);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || {
+            render_all(
+                &p,
+                &a,
+                &Overlay::default(),
+                &entries,
+                filings_alive_after_raw,
+            )
+        };
+        assert_eq!(one.within(sweep).first(), Some(&Some((0, false))));
     }
 
     /// The entry of [`ranked`]'s small callee `H`.
