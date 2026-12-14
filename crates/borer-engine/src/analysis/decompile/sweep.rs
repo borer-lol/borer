@@ -25,7 +25,10 @@ const SWEPT: &str = "swept_text";
 /// sweep ([`raw`]), so each is decompiled once. A binary's few largest
 /// functions take seconds each where the rest take milliseconds, so a
 /// sweep lasts as long as its largest function from the moment a worker
-/// starts it, and the small callees it waits for go first.
+/// starts it, and the small callees it waits for go first. A worker that
+/// finds no function ready starts one whose callees are all taken: its
+/// raw decompile overlaps theirs, and it waits for them before it reads
+/// them.
 ///
 /// Each worker has a decompile's stack and runs the decompile it renders
 /// and that function's warning line in place ([`stack::worker`]), one
@@ -159,12 +162,19 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 /// strongly connected component of the direct call graph
 /// ([`components`]), so functions that call each other are taken by rank
 /// and read each other through the memo. A callee's turn releases its
-/// callers once its raw decompile is filed ([`Turn::release`]), and at the
-/// latest when its render ends, however it ends. The ready function of
-/// the highest [`Rank`] goes first; a worker that finds none ready waits
-/// while a turn that may release one runs. The waits follow the condensed
-/// graph, which has no cycle, so while a function is left one is ready or
-/// running.
+/// callers once its raw decompile is filed and its own callees released
+/// it ([`raw`]), and at the latest when its render ends, however it ends.
+///
+/// The ready function of the highest [`Rank`] goes first. When none is
+/// ready, the started one of the highest rank does: one whose every callee
+/// is taken but not every callee released. Its raw decompile runs beside
+/// theirs, and then it waits for them ([`Turn::wait`]) before its text
+/// reads them; reading earlier would decompile them a second time. A
+/// function is started only once its callees are all taken, so a turn
+/// waits only on running turns, and those wait only on their own callees,
+/// lower in the condensed call graph, which has no cycle: the lowest runs
+/// on, and every wait ends. The same order makes the minimal function not
+/// taken ready or started, so no worker leaves while one is left.
 #[derive(Debug)]
 struct Ready<'a> {
     /// The loaded binary.
@@ -177,8 +187,8 @@ struct Ready<'a> {
     entries: &'a [u64],
     /// What the workers take and release.
     queue: Mutex<Queue>,
-    /// Woken when a turn releases its callers or ends.
-    moved: Condvar,
+    /// Woken when a turn releases its callers.
+    releases: Condvar,
     /// Per position, the positions of the callers waiting for it.
     waiters: Vec<Vec<usize>>,
     /// Per position, the positions of the callees it waits for.
@@ -203,15 +213,20 @@ struct Rank {
 /// The part of [`Ready`] the workers change.
 #[derive(Debug)]
 struct Queue {
-    /// The ranks of the functions ready and not taken.
+    /// The ranks of the functions no callee holds up, maybe taken.
     ready: BinaryHeap<Rank>,
-    /// Per position, the callees it still waits for.
+    /// The ranks of the functions whose every callee is taken, maybe
+    /// ready or taken since.
+    started: BinaryHeap<Rank>,
+    /// Per position, the callees that have not released it.
     waits: Vec<usize>,
+    /// Per position, the callees it waits for that no worker took.
+    untaken: Vec<usize>,
     /// Per position, the callers waiting for it whose turns have not
     /// ended: its filed decompile is let go when none is left.
     readers: Vec<usize>,
-    /// Turns taken and not ended.
-    running: usize,
+    /// Per position, whether a worker took it.
+    taken: Vec<bool>,
 }
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
@@ -292,46 +307,53 @@ impl<'a> Ready<'a> {
             entries,
             queue: Mutex::new(Queue {
                 ready,
+                started: BinaryHeap::new(),
+                untaken: waits.clone(),
                 waits,
                 readers: waiters.iter().map(Vec::len).collect(),
-                running: 0,
+                taken: vec![false; entries.len()],
             }),
-            moved: Condvar::new(),
+            releases: Condvar::new(),
             waiters,
             awaited,
             ranks,
         }
     }
 
-    /// Takes the ready function of the highest rank, waiting while none is
-    /// ready and a turn that may release one runs.
+    /// Takes the ready function of the highest rank, or the started one of
+    /// the highest rank when none is ready; a caller whose last untaken
+    /// callee this is becomes started.
     ///
     /// # Returns
     ///
     /// The function's turn; `None` once the request's cancel flag is
-    /// raised, or when none is ready and none runs.
+    /// raised, or when every function was taken.
     fn take(&self) -> Option<Turn<'_>> {
-        let mut queue = self.lock();
-        loop {
-            if crate::cancel::Cancel::raised() {
-                return None;
-            }
-            if let Some(rank) = queue.ready.pop() {
-                queue.running += 1;
-                return Some(Turn {
-                    ready: self,
-                    at: rank.at.0,
-                    released: Cell::new(false),
-                });
-            }
-            if queue.running == 0 {
-                return None;
-            }
-            queue = self
-                .moved
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lock();
+        if crate::cancel::Cancel::raised() {
+            return None;
         }
+        let queue = &mut *guard;
+        let at = untaken(&mut queue.ready, &queue.taken)
+            .or_else(|| untaken(&mut queue.started, &queue.taken))?;
+        queue.taken[at] = true;
+        for &i in self.waiters.get(at).into_iter().flatten() {
+            let Some(left) = queue.untaken.get_mut(i) else {
+                continue;
+            };
+            *left = left.saturating_sub(1);
+            if *left == 0
+                && queue.waits.get(i).is_some_and(|&w| w > 0)
+                && let Some(&rank) = self.ranks.get(i)
+            {
+                queue.started.push(rank);
+            }
+        }
+        Some(Turn {
+            ready: self,
+            at,
+            released: Cell::new(false),
+        })
     }
 
     /// Returns the queue, also when a worker panicked holding it: no
@@ -358,6 +380,23 @@ impl<'a> Ready<'a> {
     }
 }
 
+/// Pops the highest rank of a heap whose function no worker took.
+///
+/// # Arguments
+///
+/// * `heap` - The ranks; those of functions taken are dropped on the way.
+/// * `taken` - Per position, whether a worker took it.
+///
+/// # Returns
+///
+/// The function's position, or `None` when every function in the heap
+/// was taken.
+fn untaken(heap: &mut BinaryHeap<Rank>, taken: &[bool]) -> Option<usize> {
+    std::iter::from_fn(|| heap.pop())
+        .map(|r| r.at.0)
+        .find(|&at| !taken.get(at).copied().unwrap_or(true))
+}
+
 impl Turn<'_> {
     /// Returns the function the turn is for and what it is decompiled
     /// under.
@@ -379,9 +418,23 @@ impl Turn<'_> {
             .is_some_and(|w| !w.is_empty())
     }
 
+    /// Waits until every callee this function waits for released it.
+    ///
+    /// Each is taken already ([`Ready`]), so the wait ends.
+    fn wait(&self) {
+        let ready = self.ready;
+        let mut queue = ready.lock();
+        while queue.waits.get(self.at).is_some_and(|&w| w > 0) {
+            queue = ready
+                .releases
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// Releases the callers this function held up, once: each is one
-    /// callee nearer to ready, and one no callee holds up any longer is
-    /// ready.
+    /// callee nearer to ready, and one no callee holds up any longer and
+    /// no worker took is ready.
     fn release(&self) {
         if self.released.replace(true) {
             return;
@@ -395,13 +448,14 @@ impl Turn<'_> {
             };
             *left = left.saturating_sub(1);
             if *left == 0
+                && !queue.taken.get(i).copied().unwrap_or(true)
                 && let Some(&rank) = ready.ranks.get(i)
             {
                 queue.ready.push(rank);
             }
         }
         drop(guard);
-        ready.moved.notify_all();
+        ready.releases.notify_all();
     }
 }
 
@@ -414,7 +468,6 @@ impl Drop for Turn<'_> {
         let ready = self.ready;
         let mut done = Vec::new();
         let mut queue = ready.lock();
-        queue.running = queue.running.saturating_sub(1);
         for &j in ready.awaited.get(self.at).into_iter().flatten() {
             if let Some(left) = queue.readers.get_mut(j) {
                 *left = left.saturating_sub(1);
@@ -424,13 +477,13 @@ impl Drop for Turn<'_> {
             }
         }
         drop(queue);
-        ready.moved.notify_all();
         ready.let_go(done);
     }
 }
 
 /// Returns a sweep's raw decompile of one function, filing it for the
-/// callers in the sweep that wait for it, then releasing them.
+/// callers in the sweep that wait for it, waiting for its own callees,
+/// then releasing its callers.
 ///
 /// A caller's text reads its callees' own texts: their parameter types
 /// and, for a small one, its definition in the caller's unit. What it
@@ -440,8 +493,12 @@ impl Drop for Turn<'_> {
 /// Only the text and what the code shows are filed, which is all a
 /// caller reads, under what the decompile read of the overlay, as a build
 /// through the memo would be. A decompile cut by the request's cancel
-/// flag files nothing. The callers read nothing else of the function, so
-/// they are released before its render goes on.
+/// flag files nothing. A function started before its callees released it
+/// ([`Ready`]) waits for them here, after its decompile and before its
+/// render reads them; a caller's text reads its callees' callees through
+/// their definitions, so its callers are released only after that wait.
+/// They read nothing else of the function, so they are released before
+/// its render goes on.
 ///
 /// # Arguments
 ///
@@ -473,6 +530,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
             .derived
             .get_or_build_item(SWEPT, overlay.fingerprint(), entry, filed, weigh);
     }
+    turn.wait();
     turn.release();
     d
 }
@@ -483,6 +541,7 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
 
     /// Returns the image of `links` functions `0x10` bytes apart from
@@ -662,5 +721,94 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(*taken, vec![H, X, Y]);
+    }
+
+    /// Renders running now in [`in_flight`].
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+    /// The most renders [`in_flight`] saw running at once.
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    /// Most times a render of [`in_flight`] yields waiting for another to
+    /// start.
+    const SPINS: usize = 100_000;
+
+    /// Renders an entry as itself, counting the renders running beside
+    /// it, and yields until another one starts or [`SPINS`] run out.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn in_flight(_: &Program, _: &Analysis, _: &Overlay, entry: u64, _: &Turn<'_>) -> Option<u64> {
+        let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+        PEAK.fetch_max(now, Ordering::SeqCst);
+        for _ in 0..SPINS {
+            if PEAK.load(Ordering::SeqCst) > 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        Some(entry)
+    }
+
+    /// A chain of small callees sweeps on more than one worker: one that
+    /// finds no function ready starts one whose callees are all taken.
+    ///
+    /// A ready list that took only ready functions swept a chain one
+    /// function at a time however many cores the sweep had.
+    ///
+    /// # Panics
+    ///
+    /// When a function lacks its text, or no two renders ran at once on a
+    /// host of two cores or more.
+    #[test]
+    fn a_chain_of_small_callees_sweeps_on_many_workers() {
+        let (p, a, entries) = chain(60);
+        let eight = crate::progress::Workers(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN));
+        let (got, cores) = eight.within(|| {
+            let got = render_all(&p, &a, &Overlay::default(), &entries, in_flight);
+            (got, crate::progress::cores())
+        });
+        assert_eq!(got, entries.iter().copied().map(Some).collect::<Vec<_>>());
+        let peak = PEAK.load(Ordering::SeqCst);
+        assert!(
+            peak > 1 || cores < 2,
+            "{peak} renders at once on {cores} cores"
+        );
+    }
+
+    /// Renders an entry as itself; [`ranked`]'s callee `H` raises the
+    /// cancel flag in force.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn h_cuts(_: &Program, _: &Analysis, _: &Overlay, entry: u64, _: &Turn<'_>) -> Option<u64> {
+        if entry == H
+            && let Some(flag) = crate::cancel::Cancel::current()
+        {
+            flag.raise();
+        }
+        Some(entry)
+    }
+
+    /// A cut raised while `X` still waits for its callee `H` and `Y` is
+    /// ready ends the sweep: neither is taken, though `H`'s turn releases
+    /// `X` as it ends.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep rendered `X` or `Y`, or lost `H`'s text.
+    #[test]
+    fn a_cut_raised_while_a_caller_waits_leaves_it_unrendered() {
+        let (p, a, entries) = ranked();
+        let (one, cut) = (
+            crate::progress::Workers(NonZeroUsize::MIN),
+            crate::cancel::Cancel::new(),
+        );
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, h_cuts);
+        let got = cut.within(|| one.within(sweep));
+        assert_eq!(got, vec![None, None, Some(H)]);
     }
 }

@@ -235,6 +235,28 @@ fn a_sweep_decompiles_a_called_leaf_once() {
     );
 }
 
+/// Checks a two-worker sweep decompiles a callee its caller reads once.
+///
+/// This holds though the second worker starts the caller while the
+/// callee runs: the caller waits for the decompile the callee files before
+/// it reads it.
+///
+/// `g` runs 255 no-ops, so the sweep takes it first and it runs long.
+/// Twenty sweeps, each on a fresh analysis; on a host of one core the
+/// sweep has one worker and the callee always ends first.
+#[test]
+fn a_caller_started_beside_its_callee_waits_for_it() {
+    let p = passes_to_strlen(&PASSES_A1, 255);
+    let entries = [0x1_4000_1000, 0x1_4000_1020];
+    let two = Workers(NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN));
+    for _ in 0..20 {
+        let a = Analysis::compute(&p);
+        let texts = two.within(|| decompile_all(&p, &a, &Overlay::default(), &entries));
+        assert!(texts.iter().all(Option::is_some), "{texts:?}");
+        assert_eq!(a.derived.held("plain_text"), 0, "decompiled twice");
+    }
+}
+
 /// A sweep's texts do not depend on the order it takes its functions in:
 /// on one worker and on four, over its entries in either order, each
 /// function comes out as it decompiles alone.
