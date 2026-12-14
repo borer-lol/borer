@@ -1,5 +1,6 @@
 //! What one decompile's lift learns once and keeps for its later passes:
-//! each callee's register arguments and each straight line's later reads.
+//! each callee's register arguments and writes, and each straight line's
+//! later reads.
 //!
 //! Every dataflow pass, the emission and each prove lift run a block again
 //! over the same instructions, so what depends only on them and on the
@@ -21,6 +22,9 @@ pub(in crate::analysis::decompile) struct Memo {
     /// address and its length, with the [`Memo::callee_arity`] length they
     /// were counted under ([`block_read_counts`]).
     read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
+    /// What each direct callee asked about so far may write, as the store
+    /// answered ([`call_writes`]).
+    pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
 }
 
 /// The later reads of the instruction a block's lift is at.
@@ -91,10 +95,13 @@ pub(super) fn block_read_counts(
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::super::effects::COUNTED;
-    use super::{InstructionInfoFactory, Key, Register, block_read_counts, read_counts};
+    use super::super::effects::{ASKED, COUNTED};
+    use super::{
+        InstructionInfoFactory, Key, Register, block_read_counts, preserved_volatiles, read_counts,
+    };
     use crate::analysis::decompile::stack::worker;
     use crate::analysis::decompile::{decompile, new_ctx};
+    use crate::analysis::reads::{Edit, recording};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program};
 
@@ -176,5 +183,73 @@ mod tests {
         let after = block_read_counts(&mut ctx, &mut factory, &instrs);
         assert_eq!(after[0].get(&ecx), Some(&0));
         assert_eq!(*after, *read_counts(&ctx, &mut factory, &instrs));
+    }
+
+    /// Three calls to one callee ask the store once what it may write, over
+    /// every pass of the decompile.
+    #[test]
+    fn calls_to_one_callee_ask_the_store_once() {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+            0xe8, 0x37, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0xe8, 0x2d, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x40, 0xcc);
+        code.extend([
+            0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax, 2
+            0xc3, // ASM: ret
+        ]);
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let (asked, text) = on_a_worker(|| {
+            ASKED.with(|c| c.set(0));
+            let text = decompile(&p, &a, &Overlay::default(), 0x1000);
+            (ASKED.with(std::cell::Cell::get), text)
+        });
+        let text = text.expect("decompiles");
+        assert_eq!(text.matches("sub_1040()").count(), 3, "{text}");
+        assert_eq!(asked, 1, "{text}");
+    }
+
+    /// The one ask of what a callee may write notes what the answer read,
+    /// and a later ask in the same decompile notes nothing more.
+    ///
+    /// The callee at 0x1040 calls 0x1080, which clears `r8`; renaming
+    /// 0x1080 to the stack probe `__chkstk` changes what the callee may
+    /// write, so the rename must touch the first ask's read-set.
+    #[test]
+    fn the_one_ask_of_a_callees_writes_notes_what_it_read() {
+        let mut code = vec![
+            0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x40, 0xcc);
+        code.extend([
+            0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x1080
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x80, 0xcc);
+        code.extend([
+            0x45, 0x31, 0xc0, // ASM: xor r8d, r8d
+            0xc3, // ASM: ret
+        ]);
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let before = Overlay::default();
+        let f = a.function(0x1000).expect("the entry is a function");
+        let starts = f.blocks.iter().map(|b| b.start).collect();
+        let ctx = new_ctx(&p, &a, &before, f, 64, starts, &[]);
+        let (first, read) = recording(|| preserved_volatiles(&ctx, 0x1040));
+        let (again, read_again) = recording(|| preserved_volatiles(&ctx, 0x1040));
+        let mut after = before.clone();
+        after.names.insert(0x1080, "__chkstk".to_owned());
+        let edit = Edit::between(&a, &before, &after).expect("an edit of names");
+        assert!(edit.touches(&read));
+        assert!(read_again.is_empty());
+        assert_eq!(first, again);
+        assert!(!first.contains(&Key::Reg(Register::R8)), "{first:?}");
     }
 }

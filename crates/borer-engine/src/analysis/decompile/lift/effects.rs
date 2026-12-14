@@ -843,7 +843,22 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
     )
 }
 
+/// What a call to a direct callee may write ([`call_writes`]).
+pub(super) type CallWrites = std::sync::Arc<(Option<BTreeSet<Key>>, bool)>;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`call_writes`] asked the store on this thread: a
+    /// test's evidence that a callee is asked about once per decompile.
+    pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns what a call to a direct callee may write, whoever makes it.
+///
+/// The store is asked once per callee and decompile ([`Memo`]): every
+/// pass runs each call again, and the asks of many threads at once queued
+/// on the store. The first ask notes what the answer read into the
+/// decompile's read-set, which a later one would only note again.
 ///
 /// The callee is read with every function it calls or tail-jumps to, each
 /// once ([`own_writes`]), up to [`PRESERVED_REACH`] of them. Nothing here
@@ -864,8 +879,13 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
 /// probe or a cookie check) or jump to no function of the image, a jump
 /// through a register that is no jump table, or a trap among the functions
 /// read; or more of them than the reach.
-fn call_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<(Option<BTreeSet<Key>>, bool)> {
-    ctx.analysis.derived.get_or_build_item(
+fn call_writes(ctx: &Ctx<'_>, target: u64) -> CallWrites {
+    if let Some(known) = ctx.memo.call_writes.borrow().get(&target) {
+        return std::sync::Arc::clone(known);
+    }
+    #[cfg(test)]
+    ASKED.with(|c| c.set(c.get() + 1));
+    let writes = ctx.analysis.derived.get_or_build_item(
         "call_writes",
         ctx.overlay_key,
         target,
@@ -899,7 +919,12 @@ fn call_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<(Option<BTreeSet<Ke
             (Some(written), float)
         },
         |(written, _)| written.as_ref().map_or(0, |w| w.len() * size_of::<Key>()),
-    )
+    );
+    ctx.memo
+        .call_writes
+        .borrow_mut()
+        .insert(target, std::sync::Arc::clone(&writes));
+    writes
 }
 
 /// Returns the volatile registers of the caller's convention a direct
