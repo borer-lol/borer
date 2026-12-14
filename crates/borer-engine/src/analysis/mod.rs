@@ -592,16 +592,17 @@ const ITEMS_KEPT: (usize, usize) = (3, 4);
 /// * one item's result read under names ([`Derived::get_or_build_item`]) is
 ///   kept while those names are in force and the items' results fit the
 ///   budget ([`ITEMS_BUDGET`]), the least recently asked for let go first;
-///   an item kind named through an [`ItemKind`] may also be let go by the
-///   caller that built it, once it knows no reader is left
-///   ([`ItemKind::let_go`]), as a sweep does with the decompile a callee
-///   files for its callers.
+///   an item kind named through an [`ItemKind`] may also be let go by a
+///   caller holding the result, once it knows no reader is left
+///   ([`ItemKind::let_go`]), as the last sweep holding a callee's filing
+///   does.
 ///
 /// Every result is a function of the program, the names and its key alone,
 /// so one let go is built again, byte for byte, when it is asked for again:
-/// letting go costs time, never a different answer, and no caller compares
-/// two results by address. How recently a result was asked for is a count
-/// of the asks, not a clock.
+/// letting go costs time, never a different answer, and no answer depends
+/// on comparing two results by address; only a caller letting go of the
+/// result it holds checks it by address ([`ItemKind::let_go`]). How
+/// recently a result was asked for is a count of the asks, not a clock.
 ///
 /// Each result keeps what it read of the overlay ([`reads::Reads`]), so an
 /// edit ([`Derived::moved`]) carries every result that read none of the

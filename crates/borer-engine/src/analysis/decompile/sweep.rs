@@ -77,7 +77,8 @@ struct Filed {
 /// with every function's text, which the caller holds already, and a
 /// sweep's overlay (the plain one, before the name tables) is not the one
 /// the tools decompile under. A callee's raw decompile filed for its
-/// callers is the exception, and it is let go once they are done.
+/// callers is the exception: the sweep lets go of it once they are done,
+/// unless another sweep still holds it ([`Filed`]).
 ///
 /// # Arguments
 ///
@@ -201,11 +202,16 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 /// strongly connected component of the direct call graph
 /// ([`components`]), so functions that call each other are taken by rank
 /// and read each other through the memo. Whether a caller reads the
-/// callee at all ([`read_by_callers`]) waits on the callee's ABI facts,
-/// which only its own decompile lifts; a callee it does not read files
-/// nothing, and its callers' wait is its decompile's length. A callee's turn releases its
-/// callers once its raw decompile is filed and its own callees released
-/// it ([`raw`]), and at the latest when its render ends, however it ends.
+/// callee at all ([`read_by_callers`]) depends, for a callee too large to
+/// define, on the callee's ABI facts, which come from its shape memo;
+/// building every callee's shape here would lift them one after another
+/// before any worker starts, so the callee's turn asks once its own
+/// decompile has built it. A callee within the definition cap is read
+/// without asking for its facts. A callee no caller reads files nothing,
+/// and its callers wait only as long as its decompile. A callee's turn
+/// releases its callers once its raw decompile is filed and its own
+/// callees released it ([`raw`]), and at the latest when its render ends,
+/// however it ends.
 ///
 /// The ready function of the highest [`Rank`] goes first. When none is
 /// ready, the started one of the highest rank does: one whose every callee
@@ -266,8 +272,7 @@ struct Queue {
     waits: Vec<usize>,
     /// Per position, the callees it waits for that no worker took.
     untaken: Vec<usize>,
-    /// Per position, the callers waiting for it whose turns have not
-    /// ended: its filed decompile is let go when none is left.
+    /// Per position, the callers whose turns have not ended reading its filing.
     readers: Vec<usize>,
     /// Per position, whether a worker took it.
     taken: Vec<bool>,

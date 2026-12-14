@@ -61,13 +61,13 @@ const BODIES_MAX: usize = 8;
 /// Most instructions a function may have for a unit to try defining it.
 const BODY_INSTRUCTIONS_MAX: usize = 32;
 
-/// Holds a unit's definition cap within what a sweep files for callers.
+/// Holds a unit's definition cap within the callees a sweep waits for.
 ///
-/// A function a unit may define is one a caller's text may read: a sweep
-/// files the decompile of each callee of at most
-/// [`CALLEE_INSTRUCTIONS_MAX`] instructions for its callers and makes
-/// them wait for it ([`super::sweep::raw`]), so the definitions a caller
-/// builds read what its callees filed.
+/// A sweep makes a caller wait for each callee of at most
+/// [`CALLEE_INSTRUCTIONS_MAX`] instructions, and every callee small
+/// enough to define is one a caller reads ([`read_by_callers`]), so its
+/// decompile is filed for the caller ([`super::sweep::raw`]) and the
+/// definitions a caller builds read what its callees filed.
 const _: () = assert!(BODY_INSTRUCTIONS_MAX <= CALLEE_INSTRUCTIONS_MAX);
 
 /// Returns whether a caller's text may read a callee's own decompile.
