@@ -591,13 +591,15 @@ impl<'l> ChainWrites<'l> {
             .filter(|w| (w.targets.binary_search_by(|&(t, _)| t.cmp(name))).is_ok())
     }
 
-    /// Returns the chain writes of no constant, which link their targets.
+    /// Returns the chain writes of two or more targets and no constant,
+    /// which link their targets.
     fn linking(&self) -> impl Iterator<Item = (&usize, &ChainWrite<'l>)> {
-        self.by_line.iter().filter(|(_, w)| !w.constant())
+        (self.by_line.iter()).filter(|(_, w)| w.targets.len() > 1 && !w.constant())
     }
 
     /// Returns the type of the first target `ptrs` types of each chain
-    /// write of no constant, by the index of its line.
+    /// write that links its targets ([`Self::linking`]), by the index of
+    /// its line.
     ///
     /// # Arguments
     ///
@@ -1525,8 +1527,8 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
 /// * `chains` - The function's chain writes.
-/// * `shared` - The type a typed target of each chain write of no
-///   constant gives, by line ([`ChainWrites::shared`]).
+/// * `shared` - The type a typed target of each chain write that links
+///   its targets gives, by line ([`ChainWrites::shared`]).
 /// * `at` - The lines that hold `name` ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
