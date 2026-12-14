@@ -285,21 +285,17 @@ pub(super) fn header_parts(t: &str) -> impl Iterator<Item = &str> {
 /// * `line` - The text.
 /// * `word` - The identifier; an empty one occurs nowhere.
 pub(super) fn word_positions(line: &str, word: &str) -> Vec<usize> {
-    let mut out = Vec::new();
     if word.is_empty() {
-        return out;
+        return Vec::new();
     }
-    let mut from = 0;
-    while let Some(i) = line.get(from..).and_then(|t| t.find(word)) {
-        let at = from + i;
-        from = at + word.len();
-        let before = line.get(..at).and_then(|h| h.chars().next_back());
-        let after = line.get(at + word.len()..).and_then(|t| t.chars().next());
-        if !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char) {
-            out.push(at);
-        }
-    }
-    out
+    line.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let before = line.get(..at).and_then(|h| h.chars().next_back());
+            let after = line.get(at + word.len()..).and_then(|t| t.chars().next());
+            !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+        })
+        .collect()
 }
 
 /// Rewrites every whole-word `old` in a line as `new`.
@@ -1020,6 +1016,19 @@ mod tests {
     fn an_empty_word_occurs_nowhere() {
         assert!(word_positions("#define FILE struct _IO_FILE", "").is_empty());
         assert_eq!(word_positions("a ab a", "a"), [0, 5]);
+    }
+
+    /// A word inside a longer one is passed over, and the search goes on
+    /// after it, so a match straddling it is not found.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_word_inside_a_longer_one_is_passed_over() {
+        assert_eq!(word_positions("aaa aa", "aa"), [4]);
+        assert_eq!(word_positions("aa_aa (aa)aa", "aa"), [7, 10]);
+        assert!(word_positions("aaaa", "aa").is_empty());
     }
 
     /// A call to an operator is impure, whatever symbol ends its name.
