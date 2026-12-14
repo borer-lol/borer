@@ -19,13 +19,13 @@ const SWEPT: &str = "swept_text";
 /// the order of `entries`.
 ///
 /// The workers take the functions from one ready list ([`Ready`]), callees
-/// before their callers and otherwise largest first. A caller's text reads
-/// its callees' own texts; a callee rendered first files its raw decompile
-/// for its callers in the sweep ([`raw`]), so each is decompiled once. A
-/// binary's few largest functions take seconds each where the rest take
-/// milliseconds, so a sweep lasts as long as its largest function from the
-/// moment a worker starts it; striped by position, one could start last in
-/// its stripe, and the sweep waited the whole stripe longer.
+/// before their callers and otherwise by the longest chain of callers a
+/// function holds up. A caller's text reads its callees' own texts; a
+/// callee rendered first files its raw decompile for its callers in the
+/// sweep ([`raw`]), so each is decompiled once. A binary's few largest
+/// functions take seconds each where the rest take milliseconds, so a
+/// sweep lasts as long as its largest function from the moment a worker
+/// starts it, and the small callees it waits for go first.
 ///
 /// Each worker has a decompile's stack and runs the decompile it renders
 /// and that function's warning line in place ([`stack::worker`]), one
@@ -191,7 +191,8 @@ struct Ready<'a> {
 /// field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
-    /// The function's size in bytes.
+    /// Bytes on the heaviest chain from the function through the callers
+    /// it holds up, its own included: the work its turn stands before.
     work: u64,
     /// The function's entry, the lower first.
     entry: Reverse<u64>,
@@ -262,11 +263,18 @@ impl<'a> Ready<'a> {
                 }
             }
         }
+        let mut work = vec![0u64; calls.len()];
+        let mut order: Vec<usize> = (0..calls.len()).collect();
+        order.sort_unstable_by_key(|&i| Reverse(component[i]));
+        for i in order {
+            let held = waiters[i].iter().map(|&w| work[w]).max().unwrap_or(0);
+            work[i] = function(i).map_or(0, Function::size).saturating_add(held);
+        }
         let ranks: Vec<Rank> = entries
             .iter()
             .enumerate()
             .map(|(i, &e)| Rank {
-                work: function(i).map_or(0, Function::size),
+                work: work[i],
                 entry: Reverse(e),
                 at: Reverse(i),
             })
@@ -475,6 +483,7 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
+    use std::sync::{Mutex, PoisonError};
 
     /// Returns the image of `links` functions `0x10` bytes apart from
     /// `0x1000`, each calling the next (`call next; ret`), the last a bare
@@ -531,5 +540,127 @@ mod tests {
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, callee_panics));
         assert_eq!(got, vec![Some(0x1000), None]);
+    }
+
+    /// The entry of [`ranked`]'s small callee `H`.
+    const H: u64 = 0x1060;
+
+    /// The entry of [`ranked`]'s large caller `X`.
+    const X: u64 = 0x1020;
+
+    /// The entry of [`ranked`]'s mid-sized function `Y`, which no function
+    /// of the sweep calls.
+    const Y: u64 = 0x1080;
+
+    /// Returns the image of a large `X` calling a small `H`, and a `Y`
+    /// between them in size that no function of the sweep calls, each
+    /// reached from the entry at `0x1000`, and their entries.
+    ///
+    /// `X` is `call H` and 16 no-ops (22 bytes), `H` a bare `ret`, `Y` 8
+    /// no-ops (9 bytes).
+    fn ranked() -> (Program, Analysis, Vec<u64>) {
+        let mut code = vec![
+            0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x1020
+            0xe8, 0x76, 0x00, 0x00, 0x00, // ASM: call 0x1080
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x20, 0xcc);
+        code.extend_from_slice(&[0xe8, 0x3b, 0x00, 0x00, 0x00]); // ASM: call 0x1060
+        code.resize(0x35, 0x90); // ASM: nop
+        code.push(0xc3); // ASM: ret
+        code.resize(0x60, 0xcc);
+        code.push(0xc3); // ASM: ret
+        code.resize(0x80, 0xcc);
+        code.resize(0x88, 0x90); // ASM: nop
+        code.push(0xc3); // ASM: ret
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        (p, a, vec![X, Y, H])
+    }
+
+    /// The entries [`taken_in_order`] rendered, in the order rendered.
+    static TAKEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    /// Renders an entry as itself, noting it in [`TAKEN`].
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn taken_in_order(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        _: &Turn<'_>,
+    ) -> Option<u64> {
+        TAKEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+        Some(entry)
+    }
+
+    /// A small callee goes before a larger function no one calls when the
+    /// callee holds up a caller larger still: the rank is the chain a
+    /// function holds up, not its own size, which took `Y` first.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep took the functions in another order.
+    #[test]
+    fn a_callee_holding_up_a_large_caller_goes_first() {
+        let (p, a, entries) = ranked();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, taken_in_order));
+        assert_eq!(got, vec![Some(X), Some(Y), Some(H)]);
+        let taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*taken, vec![H, X, Y]);
+    }
+
+    /// The entries [`taken_till_h_panics`] rendered, in the order rendered.
+    static TAKEN_PAST_A_PANIC: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    /// Renders an entry as itself, noting it in [`TAKEN_PAST_A_PANIC`],
+    /// except `H`, whose render panics once noted.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    ///
+    /// # Panics
+    ///
+    /// For `H`.
+    fn taken_till_h_panics(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        _: &Turn<'_>,
+    ) -> Option<u64> {
+        TAKEN_PAST_A_PANIC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+        assert_ne!(entry, H, "the callee does not render");
+        Some(entry)
+    }
+
+    /// A callee whose render panics releases its caller as it unwinds, so
+    /// the caller still goes before `Y`, as it would have.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep took the functions in another order.
+    #[test]
+    fn a_panicking_callee_releases_its_caller_at_once() {
+        let (p, a, entries) = ranked();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let render = taken_till_h_panics;
+        let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, render));
+        assert_eq!(got, vec![Some(X), Some(Y), None]);
+        let taken = TAKEN_PAST_A_PANIC
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(*taken, vec![H, X, Y]);
     }
 }
