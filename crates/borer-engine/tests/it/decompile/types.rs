@@ -364,7 +364,7 @@ fn declares_a_pointer(text: &str, name: &str) -> bool {
 /// A local copied from a `FILE*` local and from a local that takes
 /// `char*` from another copy stays a word.
 #[test]
-fn a_copy_from_a_local_waiting_beside_it_waits_for_it() {
+fn a_copy_of_a_char_pointer_copy_and_a_file_pointer_stays_a_word() {
     let raw = [
         "// signature: void f(uint64_t a1)",
         "uint64_t local_8, local_10, local_18, local_20, local_28;",

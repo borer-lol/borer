@@ -117,7 +117,7 @@ fn a_long_reverse_copy_chain_polishes() {
 /// A chain of 1500 copies polishes in time when each link is also copied
 /// from a local whose address is taken, which holds no type to pass on.
 #[test]
-fn a_chain_decided_a_link_per_round_polishes() {
+fn a_chain_also_copied_from_a_ruled_out_local_polishes() {
     const LINKS: u64 = 1500;
     let _serial = serial();
     let name = |k: u64| format!("local_{:x}", 8 * (k + 2));
@@ -239,8 +239,7 @@ fn a_long_chain_write_holds_little_heap() {
     });
 }
 
-/// A chain of untyped copies from an unknown call is grouped once, not
-/// decided a link per round.
+/// A chain of untyped copies from an unknown call is grouped once.
 #[test]
 fn a_long_untyped_chain_holds_little_heap() {
     let _serial = serial();
