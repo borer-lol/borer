@@ -640,9 +640,26 @@ fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
 ///
 /// * `list` - The statements.
 fn breaks(list: &[Stmt]) -> bool {
-    let mut found = false;
-    level(list, true, &mut |x| found |= says(x, &StmtKind::Break));
-    found
+    own_breaks(list) != Some(0)
+}
+
+/// Counts the `break`s of a run at its own level, guarded ones included.
+///
+/// # Arguments
+///
+/// * `list` - The statements.
+///
+/// # Returns
+///
+/// The count, or `None` when a line the tree could not read may break too,
+/// which no count can hold.
+fn own_breaks(list: &[Stmt]) -> Option<usize> {
+    let (mut n, mut hidden) = (0, false);
+    level(list, true, &mut |x| {
+        n += usize::from(word(x) == Some(&StmtKind::Break));
+        hidden |= matches!(x.kind, StmtKind::Raw(_)) && says(x, &StmtKind::Break);
+    });
+    (!hidden).then_some(n)
 }
 
 /// Tells whether an expression statement is a call, its result assigned or
@@ -823,19 +840,11 @@ fn leaves(list: &mut [Stmt]) -> bool {
         if let StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
         | StmtKind::For { body, .. } = &mut list[k].kind
+            && own_breaks(body).is_some_and(|n| n > 0)
+            && !breaks_in_try(body)
         {
-            let mut breaks = 0;
-            level(body, true, &mut |x| {
-                breaks += usize::from(says(x, &StmtKind::Break));
-            });
-            let mut hidden = false;
-            level(body, true, &mut |x| {
-                hidden |= matches!(x.kind, StmtKind::Raw(_)) && says(x, &StmtKind::Break);
-            });
-            if breaks > 0 && !hidden && !breaks_in_try(body) {
-                before_breaks(body, std::slice::from_ref(&ret));
-                changed = true;
-            }
+            before_breaks(body, std::slice::from_ref(&ret));
+            changed = true;
         }
     }
     changed
@@ -1405,27 +1414,18 @@ fn fallouts(s: &Stmt, f: &Facts<'_>) -> usize {
     if forever(s)
         && let StmtKind::While { body, .. } = &s.kind
     {
-        let (mut n, mut hidden) = (0, false);
-        level(body, true, &mut |x| {
-            n += usize::from(word(x) == Some(&StmtKind::Break));
-            hidden |= matches!(x.kind, StmtKind::Raw(_)) && says(x, &StmtKind::Break);
-        });
-        return if hidden { 0 } else { n };
+        return own_breaks(body).unwrap_or(0);
     }
     if let StmtKind::Switch { arms, .. } = &s.kind {
-        let (mut n, mut hidden) = (0, false);
-        for a in arms {
-            level(arm_body(a), true, &mut |x| {
-                n += usize::from(word(x) == Some(&StmtKind::Break));
-                hidden |= matches!(x.kind, StmtKind::Raw(_)) && says(x, &StmtKind::Break);
-            });
-        }
         let default = arms.iter().any(|a| a.labels.contains(&CaseLabel::Default));
         let off = arms.last().is_some_and(|a| !ends(arm_body(a), f));
-        return if hidden || !default {
-            0
-        } else {
-            n + usize::from(off)
+        return match arms
+            .iter()
+            .map(|a| own_breaks(arm_body(a)))
+            .sum::<Option<usize>>()
+        {
+            Some(n) if default => n + usize::from(off),
+            Some(_) | None => 0,
         };
     }
     let open = |list: &[Stmt]| usize::from(!ends(list, f));
@@ -1488,11 +1488,11 @@ fn append(s: &mut Stmt, run: &[Stmt], f: &Facts<'_>) {
         StmtKind::While { body, .. } => before_breaks(body, run),
         StmtKind::Switch { arms, .. } => {
             for a in arms.iter_mut() {
-                let mut breaks = false;
+                let mut breaking = false;
                 level(arm_body(a), true, &mut |x| {
-                    breaks |= word(x) == Some(&StmtKind::Break);
+                    breaking |= word(x) == Some(&StmtKind::Break);
                 });
-                if breaks {
+                if breaking {
                     let mut body = match std::mem::replace(&mut a.body, ArmBody::Block(Vec::new()))
                     {
                         ArmBody::Inline(x) => vec![*x],
