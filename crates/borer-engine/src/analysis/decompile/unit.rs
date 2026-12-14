@@ -884,9 +884,9 @@ fn definition(
     entry: u64,
     name: &str,
 ) -> Option<Declared> {
-    analysis
-        .function(entry)
-        .filter(|f| f.entry == entry && f.instr_count <= BODY_INSTRUCTIONS_MAX)?;
+    if !fits(analysis, entry, BODY_INSTRUCTIONS_MAX) {
+        return None;
+    }
     analysis
         .derived
         .get_or_build_item(

@@ -270,10 +270,7 @@ fn pointer_params(
         overlay.fingerprint(),
         entry,
         || {
-            if analysis
-                .function(entry)
-                .is_none_or(|f| f.entry != entry || f.instr_count > CALLEE_INSTRUCTIONS_MAX)
-            {
+            if !fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX) {
                 return Vec::new();
             }
             let d = decompiled_cached(program, analysis, overlay, overlay.fingerprint(), entry);
@@ -295,6 +292,24 @@ fn pointer_params(
         },
         |_| TYPES_WEIGHT,
     )
+}
+
+/// Returns whether a function starts at `entry` and has at most
+/// `instructions_max` instructions.
+///
+/// # Arguments
+///
+/// * `analysis` - Its functions.
+/// * `entry` - The function's entry.
+/// * `instructions_max` - The most instructions it may have.
+pub(in crate::analysis::decompile) fn fits(
+    analysis: &Analysis,
+    entry: u64,
+    instructions_max: usize,
+) -> bool {
+    analysis
+        .function(entry)
+        .is_some_and(|f| f.instr_count <= instructions_max)
 }
 
 /// The type a signature gives a parameter, when it is a pointer to a

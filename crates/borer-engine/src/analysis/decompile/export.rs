@@ -885,7 +885,7 @@ fn traced_text(
     overlay: &Overlay,
     entry: u64,
 ) -> Option<(String, Option<Origins>, BTreeSet<i64>)> {
-    let small = analysis.function(entry)?.instr_count <= super::finish::CALLEE_INSTRUCTIONS_MAX;
+    let small = super::fits(analysis, entry, super::finish::CALLEE_INSTRUCTIONS_MAX);
     let (traced, realigned) = super::origin::traced(program, analysis, overlay, entry, small)?;
     let (text, origins) = traced.into_parts();
     Some((text, origins, realigned))
@@ -1089,7 +1089,7 @@ fn export_with(
 ///
 /// The text, `None` when the function does not decompile.
 fn named(program: &Program, analysis: &Analysis, overlay: &Overlay, entry: u64) -> Option<String> {
-    let read = analysis.function(entry)?.instr_count <= super::finish::CALLEE_INSTRUCTIONS_MAX;
+    let read = super::fits(analysis, entry, super::finish::CALLEE_INSTRUCTIONS_MAX);
     let (text, shown) = if read {
         let key = overlay.fingerprint();
         let d = crate::analysis::decompiled_cached(program, analysis, overlay, key, entry);
@@ -1243,9 +1243,9 @@ fn own_signature(
         overlay.fingerprint(),
         entry,
         || {
-            analysis.function(entry).filter(|f| {
-                f.entry == entry && f.instr_count <= super::finish::CALLEE_INSTRUCTIONS_MAX
-            })?;
+            if !super::fits(analysis, entry, super::finish::CALLEE_INSTRUCTIONS_MAX) {
+                return None;
+            }
             let text = named(program, analysis, overlay, entry)?;
             text.lines()
                 .take_while(|l| l.starts_with("//"))

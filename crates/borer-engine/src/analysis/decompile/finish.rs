@@ -11,7 +11,7 @@ use crate::program::{BinaryFormat, Program};
 pub use crate::timing::step_times;
 
 mod callee;
-pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, agreed_params};
+pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, agreed_params, fits};
 mod callfmt;
 mod selects;
 pub(super) use selects::{decl_type, declares};
