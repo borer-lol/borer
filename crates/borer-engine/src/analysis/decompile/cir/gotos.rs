@@ -596,6 +596,13 @@ fn target(s: &Stmt) -> Option<Label> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`stops`] ran on this thread: a test's evidence that
+    /// a walk reads each statement a bounded number of times.
+    static STOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Tells whether control never runs past statement `k` of a list.
 ///
 /// It jumps, returns, loops forever, calls what never comes back, or is a
@@ -607,6 +614,8 @@ fn target(s: &Stmt) -> Option<Label> {
 /// * `k` - The statement's position.
 /// * `f` - The facts: which blocks end in a call that never returns.
 fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
+    #[cfg(test)]
+    STOPS.with(|n| n.set(n.get() + 1));
     let Some(s) = list.get(k) else {
         return false;
     };
@@ -626,9 +635,7 @@ fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
         StmtKind::Block(b) => ends(b, f),
         StmtKind::While { body, .. } => forever(s) && !breaks(body),
         StmtKind::Switch { arms, .. } => {
-            arms.iter().any(|a| a.labels.contains(&CaseLabel::Default))
-                && !arms.iter().any(|a| breaks(arm_body(a)))
-                && arms.last().is_some_and(|a| ends(arm_body(a), f))
+            switch_stops(arms, || arms.last().is_some_and(|a| ends(arm_body(a), f)))
         }
         StmtKind::Expr(e) => {
             let block = usize::try_from(s.prov.0)
@@ -653,6 +660,38 @@ fn stops(list: &[Stmt], k: usize, f: &Facts<'_>) -> bool {
         | StmtKind::Asm(_)
         | StmtKind::Blank
         | StmtKind::Raw(_) => false,
+    }
+}
+
+/// Tells whether control never runs past a `switch`: it has a `default`,
+/// no arm breaks out of it, and its last arm ends.
+///
+/// # Arguments
+///
+/// * `arms` - The `switch`'s arms.
+/// * `last` - Tells whether control never falls off the end of the last
+///   arm, asked only when the rest holds.
+fn switch_stops(arms: &[Arm], last: impl FnOnce() -> bool) -> bool {
+    arms.iter().any(|a| a.labels.contains(&CaseLabel::Default))
+        && !arms.iter().any(|a| breaks(arm_body(a)))
+        && last()
+}
+
+/// Counts the places control falls out of a `switch` ([`fallouts`]).
+///
+/// # Arguments
+///
+/// * `arms` - The `switch`'s arms.
+/// * `last` - Whether control never falls off the end of the last arm.
+fn switch_fallouts(arms: &[Arm], last: bool) -> usize {
+    let default = arms.iter().any(|a| a.labels.contains(&CaseLabel::Default));
+    match arms
+        .iter()
+        .map(|a| own_breaks(arm_body(a)))
+        .sum::<Option<usize>>()
+    {
+        Some(n) if default => n + usize::from(!last),
+        Some(_) | None => 0,
     }
 }
 
@@ -1361,32 +1400,45 @@ enum Hold {
     Plain,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`takes`] ran on this thread: a test's evidence that
+    /// a walk reads each structure a bounded number of times.
+    static TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Tells how a `switch` or `while (1)` takes a run moved after it into the
-/// arms control falls out of it by: the refusals [`sinks`] keeps.
+/// arms control falls out of it by: the refusals [`ways`] applies.
 ///
 /// # Arguments
 ///
 /// * `s` - The `switch` or `while (1)`.
-/// * `f` - The facts.
+/// * `last` - Whether control never falls off the end of the `switch`'s
+///   last arm ([`ends`]); unread for a loop.
 ///
 /// # Returns
 ///
-/// How it takes one, or `None` when it takes none: control falls out of
-/// it with no place to hold a copy ([`fallouts`] is `0`), or by a `break`
-/// inside a guarded region, in front of which the run would run under the
-/// region's handler.
-fn takes(s: &Stmt, f: &Facts<'_>) -> Option<Hold> {
+/// How it takes one, [`Hold::Stops`] when control never falls out of it,
+/// or `None` when it takes none: control falls out of it with no place to
+/// hold a copy ([`fallouts`] is `0`), or by a `break` inside a guarded
+/// region, in front of which the run would run under the region's handler.
+fn takes(s: &Stmt, last: bool) -> Option<Hold> {
     #[cfg(test)]
-    tests::TAKES.with(|n| n.set(n.get() + 1));
-    if stops(std::slice::from_ref(s), 0, f) {
+    TAKES.with(|n| n.set(n.get() + 1));
+    if let StmtKind::Switch { arms, .. } = &s.kind {
+        if switch_stops(arms, || last) {
+            return Some(Hold::Stops);
+        }
+        let caught = arms.iter().any(|a| breaks_in_try(arm_body(a)));
+        return (switch_fallouts(arms, last) > 0 && !caught).then_some(Hold::Plain);
+    }
+    let StmtKind::While { body, .. } = &s.kind else {
+        return None;
+    };
+    if !breaks(body) {
         return Some(Hold::Stops);
     }
-    let plain = if let StmtKind::While { body, .. } = &s.kind {
-        breaks_cleanly(body)
-    } else {
-        fallouts(s, f) > 0 && !arms_break_in_try(s)
-    };
-    plain.then_some(Hold::Plain)
+    breaks_cleanly(body).then_some(Hold::Plain)
 }
 
 /// How the jumps that leave a structure reach a label ([`ways`]), the
@@ -1415,72 +1467,128 @@ impl Reach {
     }
 }
 
-/// Records the label a jump goes to, if any, keeping its firmer reach.
-///
-/// # Arguments
-///
-/// * `out` - The labels, each with its reach.
-/// * `l` - The label.
-/// * `reach` - How this jump reaches it.
-fn add(out: &mut BTreeMap<Label, Reach>, l: Option<Label>, reach: Reach) {
-    if let Some(l) = l {
-        out.entry(l)
-            .and_modify(|r| *r = (*r).min(reach))
-            .or_insert(reach);
+/// The labels [`gather`] has read so far, by how the jumps reach them.
+#[derive(Debug, Default)]
+struct Gather {
+    /// Those read as [`Reach::Firm`], until a structure holding the jump
+    /// says otherwise.
+    firm: Vec<Label>,
+    /// Those read as [`Reach::Plain`].
+    plain: Vec<Label>,
+}
+
+impl Gather {
+    /// Records the label a jump goes to, if any, as firm.
+    ///
+    /// # Arguments
+    ///
+    /// * `l` - The label.
+    fn add(&mut self, l: Option<Label>) {
+        self.firm.extend(l);
+    }
+
+    /// Reads the jumps of a `switch` or `while (1)` and keeps them as the
+    /// structure takes a run.
+    ///
+    /// A [`Hold::Stops`] keeps them as they are, a [`Hold::Plain`] makes
+    /// each plain, and `None` drops them. A label turns plain at most once,
+    /// so a chain of structures costs its length.
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - Records the structure's jumps and tells how it takes a
+    ///   run ([`takes`]).
+    ///
+    /// # Returns
+    ///
+    /// Whether control never falls out of the structure.
+    fn hold(&mut self, inner: impl FnOnce(&mut Self) -> Option<Hold>) -> bool {
+        let (firm, plain) = (self.firm.len(), self.plain.len());
+        let held = inner(self);
+        match held {
+            Some(Hold::Stops) => {}
+            Some(Hold::Plain) => self.plain.extend(self.firm.drain(firm..)),
+            None => {
+                self.firm.truncate(firm);
+                self.plain.truncate(plain);
+            }
+        }
+        held == Some(Hold::Stops)
     }
 }
 
-/// Records the jumps that leave a structure where control would otherwise
-/// fall out of it: those that end an arm of an `if`, a `switch` or a
-/// block, or any at the level of a `while (1)`.
+/// Returns the labels the jumps that leave a structure go to, where control
+/// would otherwise fall out of it, each with how the jumps reach it.
 ///
-/// A `switch` or `while (1)` that takes no run ([`takes`]) leaves none: a
-/// run moved after it would leave its jumps as they were, and moving one
-/// statement both arms then end with back out ([`hoists`]) would undo the
-/// copy, a round each, until the rounds run out. Each structure is read
-/// once for every label, so a chain of them costs its length.
+/// Those jumps end an arm of an `if`, a `switch` or a block, or sit at the
+/// level of a `while (1)`. A `switch` or `while (1)` that takes no run
+/// ([`takes`]) leaves none: a run moved after it would leave its jumps as
+/// they were, and moving one statement both arms then end with back out
+/// ([`hoists`]) would undo the copy, a round each, until the rounds run
+/// out. The jumps of a `while (1)` that closes an arm of a nested
+/// structure count too, though a copy lands after that loop and not in
+/// front of its jumps, so they may stay: `switch (a1) { case 1: { f();
+/// break; } default: { while (1) { if (a2 != 0) goto L_10; if (a3 != 0)
+/// break; } } } g(); L_10: t();` copies `g()` and keeps the `goto`.
 ///
 /// # Arguments
 ///
 /// * `s` - The structure.
 /// * `f` - The facts.
-/// * `reach` - How the jumps in `s` reach past what holds `s`.
-/// * `out` - Receives the labels, each with its reach.
-fn ways(s: &Stmt, f: &Facts<'_>, reach: Reach, out: &mut BTreeMap<Label, Reach>) {
-    let held = || match takes(s, f)? {
-        Hold::Stops => Some(reach),
-        Hold::Plain => Some(Reach::Plain),
-    };
+fn ways(s: &Stmt, f: &Facts<'_>) -> BTreeMap<Label, Reach> {
+    let mut read = Gather::default();
+    gather(s, f, &mut read);
+    let mut out: BTreeMap<Label, Reach> = BTreeMap::new();
+    for (labels, reach) in [(read.firm, Reach::Firm), (read.plain, Reach::Plain)] {
+        for l in labels {
+            out.entry(l)
+                .and_modify(|r| *r = (*r).min(reach))
+                .or_insert(reach);
+        }
+    }
+    out
+}
+
+/// Records the jumps that leave a statement where control would otherwise
+/// fall out of it ([`ways`]) and tells whether control never runs past it.
+///
+/// PERF: each structure is read after those it holds, and whether a held
+/// one stops comes up from it, so no chain is read twice: read from the
+/// top, every `switch` of a chain nested in last arms read the rest of the
+/// chain again.
+///
+/// # Arguments
+///
+/// * `s` - The structure, or the statement that closes one of its arms.
+/// * `f` - The facts.
+/// * `out` - Receives the labels.
+///
+/// # Returns
+///
+/// Whether control never runs past `s` when it closes a list ([`stops`]).
+fn gather(s: &Stmt, f: &Facts<'_>, out: &mut Gather) -> bool {
     match &s.kind {
         StmtKind::If { then, other, .. } => {
+            let then = closing(then).is_some_and(|x| gather(x, f, out));
             let other = match other {
-                None => None,
-                Some(Else::Block(b)) => closing(b),
-                Some(Else::If(next)) => Some(&**next),
+                None => false,
+                Some(Else::Block(b)) => closing(b).is_some_and(|x| gather(x, f, out)),
+                Some(Else::If(next)) => gather(next, f, out),
             };
-            for x in closing(then).into_iter().chain(other) {
-                ways(x, f, reach, out);
+            then && other
+        }
+        StmtKind::Block(b) => closing(b).is_some_and(|x| gather(x, f, out)),
+        StmtKind::Switch { arms, .. } => out.hold(|out| {
+            let mut last = false;
+            for a in arms {
+                last = closing(arm_body(a)).is_some_and(|x| gather(x, f, out));
             }
-        }
-        StmtKind::Block(b) => {
-            if let Some(x) = closing(b) {
-                ways(x, f, reach, out);
-            }
-        }
-        StmtKind::Switch { arms, .. } => {
-            let Some(reach) = held() else {
-                return;
-            };
-            for x in arms.iter().filter_map(|a| closing(arm_body(a))) {
-                ways(x, f, reach, out);
-            }
-        }
-        StmtKind::While { body, .. } if forever(s) => {
-            let Some(reach) = held() else {
-                return;
-            };
-            level(body, true, &mut |x| add(out, target(x), reach));
-        }
+            takes(s, last)
+        }),
+        StmtKind::While { body, .. } if forever(s) => out.hold(|out| {
+            level(body, true, &mut |x| out.add(target(x)));
+            takes(s, false)
+        }),
         StmtKind::Goto(_)
         | StmtKind::Guard { .. }
         | StmtKind::Expr(_)
@@ -1495,7 +1603,10 @@ fn ways(s: &Stmt, f: &Facts<'_>, reach: Reach, out: &mut BTreeMap<Label, Reach>)
         | StmtKind::Comment(_)
         | StmtKind::Asm(_)
         | StmtKind::Blank
-        | StmtKind::Raw(_) => add(out, target(s), reach),
+        | StmtKind::Raw(_) => {
+            out.add(target(s));
+            stops(std::slice::from_ref(s), 0, f)
+        }
     }
 }
 
@@ -1523,16 +1634,7 @@ fn fallouts(s: &Stmt, f: &Facts<'_>) -> usize {
         return own_breaks(body).unwrap_or(0);
     }
     if let StmtKind::Switch { arms, .. } = &s.kind {
-        let default = arms.iter().any(|a| a.labels.contains(&CaseLabel::Default));
-        let off = arms.last().is_some_and(|a| !ends(arm_body(a), f));
-        return match arms
-            .iter()
-            .map(|a| own_breaks(arm_body(a)))
-            .sum::<Option<usize>>()
-        {
-            Some(n) if default => n + usize::from(off),
-            Some(_) | None => 0,
-        };
+        return switch_fallouts(arms, arms.last().is_some_and(|a| ends(arm_body(a), f)));
     }
     let open = |list: &[Stmt]| usize::from(!ends(list, f));
     match &s.kind {
@@ -1682,16 +1784,6 @@ fn breaks_cleanly(body: &[Stmt]) -> bool {
     own_breaks(body).is_some_and(|n| n > 0) && !breaks_in_try(body)
 }
 
-/// Tells whether an arm of a `switch` breaks out from inside a guarded
-/// region ([`breaks_in_try`]); `false` for any other statement.
-///
-/// # Arguments
-///
-/// * `s` - The statement.
-fn arms_break_in_try(s: &Stmt) -> bool {
-    matches!(&s.kind, StmtKind::Switch { arms, .. } if arms.iter().any(|a| breaks_in_try(arm_body(a))))
-}
-
 /// Returns the statements a `switch` arm runs.
 ///
 /// # Arguments
@@ -1781,9 +1873,7 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, mode: &mut Sink<'_>) -> b
         if copies == 0 {
             continue;
         }
-        let mut reached = BTreeMap::new();
-        ways(&list[k], f, Reach::Firm, &mut reached);
-        for (&l, &reach) in &reached {
+        for (l, reach) in ways(&list[k], f) {
             let met = met.get_or_insert_with(|| meetings(list));
             let Some(end) = run_to(list, met, k + 1, l, &cx.after) else {
                 continue;

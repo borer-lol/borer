@@ -1,13 +1,8 @@
 //! Tests of the jump folding.
 
-use super::super::{build, print};
+use super::super::{StmtKind, build, print};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-
-thread_local! {
-    /// How many times [`super::takes`] ran on this thread.
-    pub(super) static TAKES: Cell<usize> = const { Cell::new(0) };
-}
 
 /// Folds a body's text and prints it back.
 ///
@@ -273,38 +268,110 @@ fn a_run_stays_after_a_loop_that_breaks_from_a_try() {
     );
 }
 
-/// Checks the moving rule reads each `switch` of a chain once for each
-/// structure holding it, not once for each label the chain jumps to.
+/// Builds a chain of nested `switch`es, each jumping to its own label,
+/// followed by a run to each label that the moving rule refuses.
 ///
-/// Every `switch` sits in the first arm of the one before and jumps to its
-/// own label, so reading the chain once per label would read it as many
-/// times as it is deep.
-#[test]
-fn a_chain_of_switches_is_read_once_per_structure() {
-    const DEPTH: usize = 190;
-    let mut text = format!("{}f();\n", "  ".repeat(DEPTH));
-    for j in (0..DEPTH).rev() {
+/// The run to the first label is empty and every later one holds the
+/// label before it.
+///
+/// # Arguments
+///
+/// * `depth` - How many `switch`es.
+/// * `arms` - Writes the arms of one `switch`, given its indent, the text
+///   of the next `switch` and its own label.
+fn chain(depth: usize, arms: &dyn Fn(&str, &str, &str) -> String) -> String {
+    let mut text = format!("{}f();\n", "  ".repeat(depth));
+    for j in (0..depth).rev() {
         let pad = "  ".repeat(j);
+        let label = format!("L_{:x}", j + 0x100);
         text = format!(
-            "{pad}switch (a1) {{\n{pad}case 1: {{\n{text}{pad}}}\n{pad}case 2: break;\n{pad}default: goto L_{:x};\n{pad}}}\n",
-            j + 0x100
+            "{pad}switch (a1) {{\n{}{pad}}}\n",
+            arms(&pad, &text, &label)
         );
     }
-    let mut body = build(&text);
-    assert_eq!(super::goto_count(&body), DEPTH);
+    let tail: String = (0..depth)
+        .map(|j| format!("L_{:x}:\nx();\n", j + 0x100))
+        .collect();
+    text + tail.as_str()
+}
+
+/// Runs the moving rule once over every list of a chain of `switch`es.
+///
+/// Checks the outer `switch` reaches every label past a structure that
+/// takes only a plain run, and that every run stays.
+///
+/// # Arguments
+///
+/// * `text` - The chain ([`chain`]).
+/// * `depth` - How many `switch`es it holds.
+///
+/// # Returns
+///
+/// How many times a structure was read ([`super::takes`]) and how many
+/// times a statement was ([`super::stops`]).
+fn read_chain(text: &str, depth: usize) -> (usize, usize) {
+    let mut body = build(text);
+    assert_eq!(super::goto_count(&body), depth, "{text}");
     let ends = BTreeSet::new();
     let facts = super::Facts {
         refs: BTreeMap::new(),
         ends: &ends,
         sets: &body.prov,
     };
-    TAKES.with(|n| n.set(0));
+    let labels: BTreeMap<_, _> = body
+        .stmts
+        .iter()
+        .filter_map(|s| {
+            if let StmtKind::Label(l) = s.kind {
+                Some((l, super::Reach::Plain))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(labels.len(), depth, "{text}");
+    let outer = body
+        .stmts
+        .iter()
+        .find(|s| matches!(s.kind, StmtKind::Switch { .. }));
+    assert_eq!(outer.map(|s| super::ways(s, &facts)), Some(labels));
+    super::TAKES.with(|n| n.set(0));
+    super::STOPS.with(|n| n.set(0));
     let mut waits = false;
-    super::walk(&mut body.stmts, &mut |list, cx| {
+    let moved = super::walk(&mut body.stmts, &mut |list, cx| {
         super::sinks(list, cx, &facts, &mut super::Sink::Whole(&mut waits))
     });
-    let reads = TAKES.with(Cell::get);
-    assert!(reads <= DEPTH * DEPTH, "{reads} reads");
+    assert!(!moved, "{}", print(&body));
+    (super::TAKES.with(Cell::get), super::STOPS.with(Cell::get))
+}
+
+/// Checks the moving rule reads each `switch` of a chain once for each
+/// structure holding it, not once for each label the chain jumps to, and
+/// each statement once for each such structure.
+///
+/// In one chain every `switch` sits in the first arm of the one before,
+/// in the other in the last arm, where whether it stops tells whether the
+/// one before does: read from the top, each `switch` read the rest of the
+/// chain again.
+#[test]
+fn a_chain_of_switches_is_read_once_per_structure() {
+    const DEPTH: usize = 190;
+    let first = chain(DEPTH, &|pad, inner, label| {
+        format!(
+            "{pad}case 1: {{\n{inner}{pad}}}\n{pad}case 2: break;\n{pad}default: goto {label};\n"
+        )
+    });
+    let last = chain(DEPTH, &|pad, inner, label| {
+        format!("{pad}case 1: goto {label};\n{pad}default: {{\n{inner}{pad}}}\n")
+    });
+    for text in [first, last] {
+        let (structures, statements) = read_chain(&text, DEPTH);
+        assert!(structures <= DEPTH * DEPTH, "{structures} structure reads");
+        assert!(
+            statements <= 3 * DEPTH * DEPTH,
+            "{statements} statement reads"
+        );
+    }
 }
 
 /// A cancelled request folds no jump.
