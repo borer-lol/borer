@@ -1294,30 +1294,43 @@ fn skips(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
 /// otherwise fall out of it: those that end an arm of an `if`, a `switch`
 /// or a block, or any at the level of a `while (1)`.
 ///
+/// A `switch` or `while (1)` that control falls out of with no place to
+/// hold a run ([`fallouts`] is `0`) counts none: a run copied after it
+/// leaves its jumps as they were, and moving one statement both arms then
+/// end with back out ([`hoists`]) would undo the copy, a round each, until
+/// the rounds run out.
+///
 /// # Arguments
 ///
 /// * `s` - The structure.
 /// * `l` - The label.
-fn tails(s: &Stmt, l: Label) -> usize {
-    let last = |list: &[Stmt]| list.iter().rfind(|x| !idle(x)).map_or(0, |x| tails(x, l));
+/// * `f` - The facts.
+fn tails(s: &Stmt, l: Label, f: &Facts<'_>) -> usize {
+    let last = |list: &[Stmt]| {
+        list.iter()
+            .rfind(|x| !idle(x))
+            .map_or(0, |x| tails(x, l, f))
+    };
+    let held = || fallouts(s, f) > 0 || stops(std::slice::from_ref(s), 0, f);
     match &s.kind {
         StmtKind::If { then, other, .. } => {
             last(then)
                 + match other {
                     None => 0,
                     Some(Else::Block(b)) => last(b),
-                    Some(Else::If(next)) => tails(next, l),
+                    Some(Else::If(next)) => tails(next, l, f),
                 }
         }
         StmtKind::Block(b) => last(b),
-        StmtKind::Switch { arms, .. } => arms.iter().map(|a| last(arm_body(a))).sum(),
-        StmtKind::While { body, .. } if forever(s) => {
+        StmtKind::Switch { arms, .. } if held() => arms.iter().map(|a| last(arm_body(a))).sum(),
+        StmtKind::While { body, .. } if forever(s) && held() => {
             let mut n = 0;
             level(body, true, &mut |x| n += usize::from(target(x) == Some(l)));
             n
         }
         StmtKind::Goto(_)
         | StmtKind::Guard { .. }
+        | StmtKind::Switch { .. }
         | StmtKind::Expr(_)
         | StmtKind::Return(_)
         | StmtKind::Label(_)
@@ -1636,7 +1649,7 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool) -> bool {
         let mut wanted = BTreeSet::new();
         each(&list[k], &mut |x| wanted.extend(target(x)));
         for l in wanted {
-            if tails(&list[k], l) == 0 {
+            if tails(&list[k], l, f) == 0 {
                 continue;
             }
             let met = met.get_or_insert_with(|| meetings(list));
@@ -2088,6 +2101,23 @@ return a2;
     fn a_jump_back_is_a_loop() {
         let got = folded("L_10:\na1 += 1;\nif (a1 < 10) goto L_10;\nreturn a1;\n");
         assert_eq!(got, "do {\n  a1 += 1;\n} while (a1 < 10);\nreturn a1;\n");
+    }
+
+    /// Checks a run after an `if` stays when a jump past it sits in a `switch`.
+    ///
+    /// The `switch` has no `default`, so it has no place for a copy:
+    /// copied into both arms it would leave the jump, and the statement both
+    /// arms end with would move back out, a round each, until the rounds
+    /// ran out and their count picked the text. The `if` first written as
+    /// a ladder takes one round, so the count would end on the copy.
+    #[test]
+    fn a_run_stays_after_a_switch_that_cannot_hold_it() {
+        let arms = "if (a1 != 0) {\n  f();\n  switch (a2) {\n  case 1: {\n    g();\n    goto L_10;\n  }\n  case 2: {\n    h();\n    break;\n  }\n  }\n} else {\n  k();\n}\ns();\nL_10:\nt();\n";
+        let got = folded(&format!(
+            "if (a3 != 0) {{\n  if (a4 != 0) {{\n    x();\n  }}\n}} else {{\n  y();\n}}\n{arms}"
+        ));
+        let ladder = "if (a3 == 0) {\n  y();\n} else if (a4 != 0) {\n  x();\n}\n";
+        assert_eq!(got, format!("{ladder}{arms}"));
     }
 
     /// A run a jump from outside enters past its start keeps its label.
