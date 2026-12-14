@@ -53,9 +53,19 @@ impl<'a> WordLines<'a> {
     ///
     /// * `lines` - The text's lines.
     pub(super) fn of<S: AsRef<str>>(lines: &'a [S]) -> Self {
+        Self::of_only(lines, |_| true)
+    }
+
+    /// Indexes the words of a text's lines that `keep` asks for.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The text's lines.
+    /// * `keep` - Whether a word is indexed; one left out is on no line.
+    pub(super) fn of_only<S: AsRef<str>>(lines: &'a [S], keep: impl Fn(&str) -> bool) -> Self {
         let mut uses: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
         for (k, l) in lines.iter().enumerate() {
-            for tok in tokens(l.as_ref()) {
+            for tok in tokens(l.as_ref()).filter(|t| keep(t)) {
                 let at = uses.entry(tok).or_default();
                 if at.last() != Some(&k) {
                     at.push(k);

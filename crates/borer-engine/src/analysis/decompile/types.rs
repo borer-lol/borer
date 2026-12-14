@@ -1711,36 +1711,7 @@ const MASK32: &str = " & 0xffffffff";
 /// The text with the locals typed.
 pub(super) fn type_locals(text: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let body: Vec<String> = lines
-        .iter()
-        .filter(|l| !is_declaration(l))
-        .cloned()
-        .collect();
-    let uses = WordLines::of(&body);
-    let casts = Casts::of(&body);
-    let mut narrowed: Vec<(String, &'static str)> = Vec::new();
-    for line in &lines {
-        let Some(names) = line
-            .strip_prefix("uint64_t ")
-            .and_then(|r| r.strip_suffix(';'))
-            .map(|r| {
-                r.split(", ")
-                    .map(str::trim)
-                    .filter(|n| is_register_name(n) || vars::is_var_name(n))
-                    .map(str::to_owned)
-                    .collect::<Vec<String>>()
-            })
-        else {
-            continue;
-        };
-        for name in names {
-            let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
-            if let Some(ty) = inferred_type_on(&body, &casts, on, &name) {
-                narrowed.push((name, ty));
-            }
-        }
-    }
-    drop(uses);
+    let narrowed = narrowed_words(&lines);
     let signed = sign_signed_reads(&mut lines);
     let declared_narrow = narrow_declarations(&lines);
     if narrowed.is_empty() && declared_narrow.is_empty() && !signed {
@@ -1784,6 +1755,40 @@ pub(super) fn type_locals(text: &str) -> String {
     }
     infer::refine_locals(&mut lines);
     lines.join("\n") + "\n"
+}
+
+/// Returns the `uint64_t` registers and variables whose uses agree on a
+/// narrower type ([`inferred_type_on`]), with that type.
+///
+/// # Arguments
+///
+/// * `lines` - A decompiled function, headers and declarations included.
+///
+/// # Returns
+///
+/// Each such name in the order the declarations list it.
+fn narrowed_words(lines: &[String]) -> Vec<(String, &'static str)> {
+    let names = uint64_names(lines);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let body: Vec<String> = lines
+        .iter()
+        .filter(|l| !is_declaration(l))
+        .cloned()
+        .collect();
+    let uses = {
+        let wanted: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        WordLines::of_only(&body, |w| wanted.contains(w))
+    };
+    let casts = Casts::of(&body);
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
+            inferred_type_on(&body, &casts, on, &name).map(|ty| (name, ty))
+        })
+        .collect()
 }
 
 /// Declares a `uint32_t` local or global `int32_t` when the text reads it
