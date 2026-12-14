@@ -101,7 +101,7 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
 ///
 /// * `root` - The output root ([`root`]).
 /// * `requested` - The path the call named, relative to the root or
-///   absolute under it.
+///   absolute under it and spelled as the root or its canonical form is.
 /// * `extensions` - The extensions accepted, lowercase without the dot.
 /// * `existing` - Whether a file already there may be replaced.
 ///
@@ -112,7 +112,8 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
 ///
 /// # Errors
 ///
-/// When the path is empty, a device or a share, holds `..`, lacks an
+/// When the path is empty, a device or a share, holds `..` (or, on
+/// Windows, `:`), lacks an
 /// accepted extension, leads outside the root, names a link or something
 /// other than a regular file, or names an existing file and `existing` is
 /// [`Existing::Keep`]; also when a directory cannot be made. Each message
@@ -167,35 +168,20 @@ pub fn confine(
     let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
         return Err(outside());
     };
-    let mut dir = base.clone();
-    for part in parent.components() {
-        match part {
-            Component::Normal(part) => dir.push(part),
-            Component::CurDir => continue,
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
-                return Err(outside());
-            }
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "unusable_path cleared root and path"
-        )]
-        let meta = std::fs::symlink_metadata(&dir);
-        match meta {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
-            }
-            Err(e) => return Err(format!("reading {}: {e}", dir.display())),
-            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-                return Err(format!(
-                    "{} is a link or not a directory; nothing was written",
-                    dir.display()
-                ));
-            }
-            Ok(_) => {}
-        }
+    if cfg!(windows) && relative.to_string_lossy().contains(':') {
+        return Err(format!(
+            "{shown} holds `:`, a drive or a stream; name a file under the output root {}",
+            base.display()
+        ));
     }
+    let dir = make_dirs_under(&base, parent).map_err(|refusal| match refusal {
+        Refusal::Outside => outside(),
+        Refusal::Failed(why) => why,
+    })?;
     let dest = dir.join(name);
+    if !dest.starts_with(&base) {
+        return Err(outside());
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "dest is inside the canonical output root"
@@ -216,6 +202,72 @@ pub fn confine(
             Existing::Replace => Ok(dest),
         },
     }
+}
+
+/// Why [`make_dirs_under`] stopped.
+enum Refusal {
+    /// A component leads out of the base.
+    Outside,
+    /// A directory could not be made, could not be read, or is a link or
+    /// not a directory; the message says which.
+    Failed(String),
+}
+
+/// Returns `base` joined to `parent`, making each missing directory and
+/// refusing any that is a link (a junction included) or not a directory.
+///
+/// # Arguments
+///
+/// * `base` - The canonical output root.
+/// * `parent` - The directories under it, relative.
+///
+/// # Errors
+///
+/// [`Refusal::Outside`] for a root, prefix or `..` component, else
+/// [`Refusal::Failed`] naming the directory.
+fn make_dirs_under(base: &Path, parent: &Path) -> Result<PathBuf, Refusal> {
+    let mut dir = base.to_path_buf();
+    for part in parent.components() {
+        match part {
+            Component::Normal(part) => dir.push(part),
+            Component::CurDir => continue,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(Refusal::Outside);
+            }
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unusable_path cleared root and path"
+        )]
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        return Err(Refusal::Failed(format!("making {}: {e}", dir.display())));
+                    }
+                    _ => {}
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "unusable_path cleared root and path"
+                )]
+                let made = std::fs::symlink_metadata(&dir);
+                made
+            }
+            read => read,
+        };
+        match meta {
+            Err(e) => return Err(Refusal::Failed(format!("reading {}: {e}", dir.display()))),
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(Refusal::Failed(format!(
+                    "{} is a link or not a directory; nothing was written",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(dir)
 }
 
 /// Resolves a requested output path under a loaded program's output root.
@@ -462,5 +514,47 @@ mod tests {
             assert!(why.contains("is a link"), "{why}");
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A component that names a drive or a stream is refused on Windows,
+    /// and nothing is made outside the root.
+    ///
+    /// # Panics
+    ///
+    /// When such a path is accepted.
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_or_stream_component_is_refused() {
+        let root = scratch("colon");
+        for bad in ["a/C:/y.c", "a/C:y/z.c", "./C:y.c", "a/b.c:stream.c"] {
+            let why =
+                confine(&root, bad, &["c"], Existing::Replace).expect_err("a drive or a stream");
+            assert!(why.contains("holds `:`"), "{bad}: {why}");
+        }
+        assert!(!root.join("a").exists(), "nothing was made");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A dangling directory link in the walk is refused and its missing
+    /// target is not made.
+    ///
+    /// # Panics
+    ///
+    /// When the call is accepted or the target outside the root is made.
+    #[test]
+    fn a_dangling_link_is_refused_and_its_target_not_made() {
+        let root = scratch("dangling");
+        let away = scratch("dangling_away");
+        let target = away.join("missing");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, root.join("l")).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&target, root.join("l")).is_ok();
+        if made {
+            assert!(confine(&root, "l/x.c", &["c"], Existing::Replace).is_err());
+            assert!(!target.exists(), "the link's target was made");
+        }
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&away).ok();
     }
 }
