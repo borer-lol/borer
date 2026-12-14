@@ -1703,13 +1703,15 @@ impl<'t> Text<'t> {
     ) -> String {
         let mut body: Vec<String> = Vec::with_capacity(self.lines.len());
         let mut respelled: Vec<usize> = Vec::new();
-        let mut after: BTreeSet<&str> = BTreeSet::new();
+        let (mut before, mut after): (BTreeSet<&str>, BTreeSet<&str>) = Default::default();
         for (i, l) in self.lines.iter().enumerate() {
             if gone.contains(&i) {
+                before.extend(l.names());
                 continue;
             }
             let mut text = l.text.to_owned();
             if let Some(es) = edits.get_mut(&i) {
+                before.extend(l.names());
                 es.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
                 for (at, end, with) in es.iter() {
                     if text.get(*at..*end).is_some() {
@@ -1722,10 +1724,6 @@ impl<'t> Text<'t> {
             }
             body.push(text);
         }
-        let before: BTreeSet<&str> = (self.lines.iter().enumerate())
-            .filter(|(i, _)| gone.contains(i) || edits.contains_key(i))
-            .flat_map(|(_, l)| l.names())
-            .collect();
         after.extend(names_in(
             respelled
                 .iter()
