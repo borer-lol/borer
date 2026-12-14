@@ -221,6 +221,24 @@ fn a_run_stays_after_a_switch_that_cannot_hold_it() {
     assert_eq!(got, format!("{ladder}{arms}"));
 }
 
+/// Checks a lone `break` after an `if` stays when a jump past it sits in a
+/// loop.
+///
+/// The run breaks, so the loop cannot take it in front of its own `break`:
+/// copied into both arms it would leave the jump, and the `break` both arms
+/// end with would move back out, a round each, until the rounds ran out.
+/// The ladder before it takes one round, so the count would end on the
+/// copy.
+#[test]
+fn a_break_stays_after_a_loop_that_cannot_hold_it() {
+    let rest = "while (1) {\n  if (a1 != 0) {\n    f();\n    while (1) {\n      if (a2 == 0) goto L_10;\n      g();\n      if (a3 != 0) break;\n    }\n  } else {\n    k();\n  }\n  break;\n  L_10:\n  x();\n}\n";
+    let got = folded(&format!(
+        "if (a5 != 0) {{\n  if (a6 != 0) {{\n    z();\n  }}\n}} else {{\n  w();\n}}\n{rest}"
+    ));
+    let ladder = "if (a5 == 0) {\n  w();\n} else if (a6 != 0) {\n  z();\n}\n";
+    assert_eq!(got, format!("{ladder}{rest}"));
+}
+
 /// A run a jump from outside enters past its start keeps its label.
 #[test]
 fn a_run_entered_from_outside_stays() {

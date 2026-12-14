@@ -1323,31 +1323,39 @@ fn skips(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
 /// otherwise fall out of it: those that end an arm of an `if`, a `switch`
 /// or a block, or any at the level of a `while (1)`.
 ///
-/// A `switch` or `while (1)` that control falls out of with no place to
-/// hold a run ([`fallouts`] is `0`) counts none: a run copied after it
-/// leaves its jumps as they were, and moving one statement both arms then
-/// end with back out ([`hoists`]) would undo the copy, a round each, until
-/// the rounds run out.
+/// A `switch` or `while (1)` that control falls out of but that cannot
+/// take the run counts none: one with no place to hold it ([`fallouts`] is
+/// `0`), a run that breaks or continues, or a `break` inside a guarded
+/// region. A run copied after it leaves its jumps as they were, and moving
+/// one statement both arms then end with back out ([`hoists`]) would undo
+/// the copy, a round each, until the rounds run out.
 ///
 /// # Arguments
 ///
 /// * `s` - The structure.
 /// * `l` - The label.
 /// * `f` - The facts.
-fn tails(s: &Stmt, l: Label, f: &Facts<'_>) -> usize {
+/// * `run` - The statements between the structure and the label.
+fn tails(s: &Stmt, l: Label, f: &Facts<'_>, run: &[Stmt]) -> usize {
     let last = |list: &[Stmt]| {
         list.iter()
             .rfind(|x| !idle(x))
-            .map_or(0, |x| tails(x, l, f))
+            .map_or(0, |x| tails(x, l, f, run))
     };
-    let held = || fallouts(s, f) > 0 || stops(std::slice::from_ref(s), 0, f);
+    let held = || {
+        stops(std::slice::from_ref(s), 0, f)
+            || (fallouts(s, f) > 0
+                && !loose(run)
+                && !breaks_in_try(loop_body(s))
+                && !arms_break_in_try(s))
+    };
     match &s.kind {
         StmtKind::If { then, other, .. } => {
             last(then)
                 + match other {
                     None => 0,
                     Some(Else::Block(b)) => last(b),
-                    Some(Else::If(next)) => tails(next, l, f),
+                    Some(Else::If(next)) => tails(next, l, f, run),
                 }
         }
         StmtKind::Block(b) => last(b),
@@ -1676,9 +1684,6 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: 
         let mut wanted = BTreeSet::new();
         each(&list[k], &mut |x| wanted.extend(target(x)));
         for l in wanted {
-            if tails(&list[k], l, f) == 0 {
-                continue;
-            }
             let met = met.get_or_insert_with(|| meetings(list));
             let Some(end) = run_to(list, met, k + 1, l, &cx.after) else {
                 continue;
@@ -1686,12 +1691,11 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: 
             let run = &list[k + 1..end];
             let n = size(run);
             let copies = fallouts(&list[k], f);
-            if n == 0
+            if tails(&list[k], l, f, run) == 0
+                || n == 0
                 || n > RUN_MAX
                 || copies == 0
                 || labelled(run)
-                || (looped && (loose(run) || breaks_in_try(loop_body(&list[k]))))
-                || (switched && (loose(run) || arms_break_in_try(&list[k])))
             {
                 continue;
             }
