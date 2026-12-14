@@ -84,6 +84,7 @@ mod x87;
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -888,60 +889,6 @@ impl Derived {
         self.fetch(kind, Scope::Item(names), key, make, weigh)
     }
 
-    /// Returns an item's result when a whole build published it, without
-    /// building it or making a cell; what the build read of the overlay
-    /// counts as read here too.
-    ///
-    /// # Arguments
-    ///
-    /// * `kind` - What the result is, as a fixed name.
-    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
-    /// * `key` - The item.
-    ///
-    /// # Returns
-    ///
-    /// The shared result; `None` when it is not built, still being built,
-    /// or was let go.
-    pub(crate) fn peek_item<K, T>(&self, kind: &'static str, names: u64, key: K) -> Option<Arc<T>>
-    where
-        K: Hash + Eq + Send + 'static,
-        T: Send + Sync + 'static,
-    {
-        let (value, read) = self.built(kind, Scope::Item(names), key)?;
-        reads::absorb(&read);
-        Some(value)
-    }
-
-    /// Lets go of an item's result and of the bytes it held; one still
-    /// being built stays.
-    ///
-    /// # Arguments
-    ///
-    /// * `kind` - What the result is, as a fixed name.
-    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
-    /// * `key` - The item.
-    pub(crate) fn drop_item<K, T>(&self, kind: &'static str, names: u64, key: K)
-    where
-        K: Hash + Eq + Send + 'static,
-        T: Send + Sync + 'static,
-    {
-        let Some(cells) = self.cells::<K, T>(kind, Find::Held) else {
-            return;
-        };
-        let Ok(mut cells) = cells.lock() else {
-            return;
-        };
-        let at = (Scope::Item(names), key);
-        if cells
-            .get(&at)
-            .is_some_and(|cell| cell.value.get().is_some())
-            && let Some(cell) = cells.remove(&at)
-        {
-            self.item_bytes
-                .fetch_sub(cell.weight.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-    }
-
     /// Lets go of every result read under names other than those in force
     /// for a caller holding `overlay`: an overlay the session has moved
     /// past is asked for again only if the same names come back, and then
@@ -1311,6 +1258,103 @@ impl Derived {
             kinds.values().map(|cells| cells.sweep(pick)).sum()
         });
         self.item_bytes.fetch_sub(freed, Ordering::Relaxed);
+    }
+}
+
+/// An item kind of [`Derived`] with its key and result types fixed.
+///
+/// Every use of a kind named through one goes through it, so none reaches
+/// the kind's cells with other types and finds them missing.
+pub(crate) struct ItemKind<K, T> {
+    /// The kind's name.
+    name: &'static str,
+    /// The key and result types.
+    types: PhantomData<fn(K) -> T>,
+}
+
+impl<K, T> ItemKind<K, T> {
+    /// Returns the kind named `name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The kind's name, used by no other kind.
+    pub(crate) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
+    /// Returns the result for `key` read under `names`, built by `make` the
+    /// first time ([`Derived::get_or_build_item`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `derived` - The store.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay `make` reads.
+    /// * `key` - The item.
+    /// * `make` - Builds the result.
+    /// * `weigh` - The bytes the result holds beyond its own size.
+    pub(crate) fn get_or_build(
+        &self,
+        derived: &Derived,
+        names: u64,
+        key: K,
+        make: impl FnOnce() -> T,
+        weigh: impl FnOnce(&T) -> usize,
+    ) -> Arc<T> {
+        derived.get_or_build_item(self.name, names, key, make, weigh)
+    }
+
+    /// Returns the result for `key` read under `names` when a whole build
+    /// published it, without building it or making a cell.
+    ///
+    /// What the build read of the overlay counts as read here too.
+    ///
+    /// # Arguments
+    ///
+    /// * `derived` - The store.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
+    /// * `key` - The item.
+    ///
+    /// # Returns
+    ///
+    /// The shared result; `None` when it is not built, still being built,
+    /// or was let go.
+    pub(crate) fn peek(&self, derived: &Derived, names: u64, key: K) -> Option<Arc<T>> {
+        let cell = derived.cell::<K, T>(self.name, Scope::Item(names), key, Find::Held)?;
+        let (value, read) = cell.value.get()?.clone()?;
+        reads::absorb(&read);
+        Some(value)
+    }
+
+    /// Lets go of the result for `key` read under `names`, and of the bytes
+    /// it held; one still being built stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `derived` - The store.
+    /// * `names` - [`Overlay::fingerprint`] of the overlay it was read under.
+    /// * `key` - The item.
+    pub(crate) fn let_go(&self, derived: &Derived, names: u64, key: K) {
+        let Some(cells) = derived.cells::<K, T>(self.name, Find::Held) else {
+            return;
+        };
+        let Ok(mut cells) = cells.lock() else {
+            return;
+        };
+        let at = (Scope::Item(names), key);
+        if cells
+            .get(&at)
+            .is_some_and(|cell| cell.value.get().is_some())
+            && let Some(cell) = cells.remove(&at)
+        {
+            derived
+                .item_bytes
+                .fetch_sub(cell.weight.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 

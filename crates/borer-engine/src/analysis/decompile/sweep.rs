@@ -8,12 +8,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::{CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Subject, decompile_with, fits, stack};
 use crate::analysis::reads;
-use crate::analysis::{Analysis, Function, Overlay, components, decompiled_cached};
+use crate::analysis::{Analysis, Function, ItemKind, Overlay, components, decompiled_cached};
 use crate::program::Program;
 
 /// The memo kind a swept callee's own decompile is filed under for its
-/// callers ([`raw`]).
-const SWEPT: &str = "swept_text";
+/// callers ([`raw`]), by entry.
+const FILINGS: ItemKind<u64, Option<Decompiled>> = ItemKind::new("swept_text");
 
 /// Renders many functions with `render` across the cores, the results in
 /// the order of `entries`.
@@ -115,9 +115,8 @@ pub(super) fn render_all<T: Send + Clone>(
 pub(super) fn callee_decompile(callee: Subject<'_>) -> Arc<Option<Decompiled>> {
     let (program, analysis, overlay, entry) = callee;
     let names = overlay.fingerprint();
-    analysis
-        .derived
-        .peek_item(SWEPT, names, entry)
+    FILINGS
+        .peek(&analysis.derived, names, entry)
         .unwrap_or_else(|| decompiled_cached(program, analysis, overlay, names, entry))
 }
 
@@ -372,9 +371,7 @@ impl<'a> Ready<'a> {
         let names = self.overlay.fingerprint();
         for j in positions {
             if let Some(&entry) = self.entries.get(j) {
-                self.analysis
-                    .derived
-                    .drop_item::<u64, Option<Decompiled>>(SWEPT, names, entry);
+                FILINGS.let_go(&self.analysis.derived, names, entry);
             }
         }
     }
@@ -526,9 +523,13 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
             })
         };
         let weigh = |d: &Option<Decompiled>| d.as_ref().map_or(0, Decompiled::bytes);
-        analysis
-            .derived
-            .get_or_build_item(SWEPT, overlay.fingerprint(), entry, filed, weigh);
+        FILINGS.get_or_build(
+            &analysis.derived,
+            overlay.fingerprint(),
+            entry,
+            filed,
+            weigh,
+        );
     }
     turn.wait();
     turn.release();
