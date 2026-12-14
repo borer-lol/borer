@@ -133,7 +133,7 @@ impl Pointers {
 /// A copy (`a = b;`, `a = b + 1;`) feeds the source's value to its target,
 /// and the targets of one chain write `a = b = v;` of no constant `v`
 /// feed each other, as they hold one value. Locals that feed each other
-/// round a cycle form one group ([`components`]), typed as [`flow`] says. A
+/// round a cycle form one group ([`components()`]), typed as [`flow`] says. A
 /// local is ruled out of the graph by its own uses ([`local_copies`]),
 /// or by copying a ruled out local whose assignment reads as no pointer
 /// or as another pointer type than its uses give ([`rule_out_copies`]).
@@ -236,7 +236,7 @@ impl From<Local> for usize {
     }
 }
 
-/// A group of locals that feed each other round a cycle ([`components`]),
+/// A group of locals that feed each other round a cycle ([`components()`]),
 /// numbered so that a group feeds only groups of lower numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Group(usize);
@@ -386,7 +386,7 @@ fn copy_graph(state: &[Word], siblings: &[Vec<Local>]) -> Vec<Vec<Local>> {
 /// * `agreed` - What each group's members agree on, by group, updated
 ///   in place.
 /// * `feeds` - The locals each local feeds ([`copy_graph`]).
-/// * `group` - The group of each local ([`components`]).
+/// * `group` - The group of each local ([`components()`]).
 fn flow(agreed: &mut [Agreed], feeds: &[Vec<Local>], group: &[Group]) {
     let mut order: Vec<usize> = (0..feeds.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(group[k]));

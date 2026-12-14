@@ -200,7 +200,7 @@ fn calls(analysis: &Analysis, entries: &[u64]) -> Vec<Vec<usize>> {
 /// A function waits for each callee of the sweep small enough for its text
 /// to read ([`CALLEE_INSTRUCTIONS_MAX`]), except a callee in its own
 /// strongly connected component of the direct call graph
-/// ([`components`]), so functions that call each other are taken by rank
+/// ([`components()`]), so functions that call each other are taken by rank
 /// and read each other through the memo. Whether a caller reads the
 /// callee at all ([`read_by_callers`]) depends, for a callee too large to
 /// define, on the callee's ABI facts, which come from its shape memo;
