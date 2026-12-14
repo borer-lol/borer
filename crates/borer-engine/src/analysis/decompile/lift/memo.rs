@@ -329,15 +329,15 @@ mod tests {
         assert_eq!(asked, 1, "{text}");
     }
 
-    /// The one ask of what a callee may write notes what the answer read,
-    /// and a later ask in the same decompile notes nothing more.
+    /// Runs `check` over the lift's context of the entry at 0x1000, which
+    /// calls 0x1040, which calls 0x1080, which clears `r8`, and the edit
+    /// renaming 0x1080 to the stack probe `__chkstk`, which changes what
+    /// 0x1040 may write.
     ///
-    /// The callee at 0x1040 calls 0x1080, which clears `r8`; renaming
-    /// 0x1080 to the stack probe `__chkstk` changes what the callee may
-    /// write, so the rename must touch the first ask's read-set, and the
-    /// read-set of a whole decompile of the caller on a fresh analysis.
-    #[test]
-    fn the_one_ask_of_a_callees_writes_notes_what_it_read() {
+    /// # Arguments
+    ///
+    /// * `check` - The check, given the program, the context and the edit.
+    fn on_a_callee_chain(check: impl FnOnce(&Program, Ctx<'_>, &Edit)) {
         let mut code = vec![
             0xe8, 0x3b, 0x00, 0x00, 0x00, // ASM: call 0x1040
             0xc3, // ASM: ret
@@ -355,20 +355,48 @@ mod tests {
         let p = Program::raw_x64(&code);
         let a = Analysis::compute(&p);
         let before = Overlay::default();
-        let f = a.function(0x1000).expect("the entry is a function");
-        let starts = f.blocks.iter().map(|b| b.start).collect();
-        let ctx = new_ctx(&p, &a, &before, f, 64, starts, &[]);
-        let (first, read) = recording(|| preserved_volatiles(&ctx, 0x1040));
-        let (again, read_again) = recording(|| preserved_volatiles(&ctx, 0x1040));
         let mut after = before.clone();
         after.names.insert(0x1080, "__chkstk".to_owned());
         let edit = Edit::between(&a, &before, &after).expect("an edit of names");
-        assert!(edit.touches(&read));
-        assert!(read_again.is_empty());
-        assert_eq!(first, again);
-        assert!(!first.contains(&Key::Reg(Register::R8)), "{first:?}");
-        let fresh = Analysis::compute(&p);
-        let (text, whole) = recording(|| decompile(&p, &fresh, &before, 0x1000));
-        assert!(edit.touches(&whole), "{text:?}");
+        let entry = a.function(0x1000).expect("the entry is a function");
+        let starts = entry.blocks.iter().map(|b| b.start).collect();
+        check(&p, new_ctx(&p, &a, &before, entry, 64, starts, &[]), &edit);
+    }
+
+    /// The one ask of what a callee may write notes what the answer read,
+    /// and a later ask in the same decompile notes nothing more.
+    ///
+    /// The rename must touch the first ask's read-set, and the read-set of
+    /// a whole decompile of the caller on a fresh analysis.
+    #[test]
+    fn the_one_ask_of_a_callees_writes_notes_what_it_read() {
+        on_a_callee_chain(|p, ctx, edit| {
+            let (first, read) = recording(|| preserved_volatiles(&ctx, 0x1040));
+            let (again, read_again) = recording(|| preserved_volatiles(&ctx, 0x1040));
+            assert!(edit.touches(&read));
+            assert!(read_again.is_empty());
+            assert_eq!(first, again);
+            assert!(!first.contains(&Key::Reg(Register::R8)), "{first:?}");
+            let fresh = Analysis::compute(p);
+            let overlay = Overlay::default();
+            let (text, whole) = recording(|| decompile(p, &fresh, &overlay, 0x1000));
+            assert!(edit.touches(&whole), "{text:?}");
+        });
+    }
+
+    /// A copy of the lift's context, a structure probe's or the replay's
+    /// undo snapshot, keeps the arities learnt and asks the store again
+    /// what a callee may write, noting what the answer read.
+    #[test]
+    fn a_copied_context_notes_a_callees_writes_again() {
+        on_a_callee_chain(|_, mut ctx, edit| {
+            ctx.memo.learn_arity(0x1040, (0, 0, false));
+            let first = preserved_volatiles(&ctx, 0x1040);
+            let copy = ctx.clone();
+            let (again, read) = recording(|| preserved_volatiles(&copy, 0x1040));
+            assert!(edit.touches(&read));
+            assert_eq!(first, again);
+            assert_eq!(copy.memo.arity(0x1040), Some((0, 0, false)));
+        });
     }
 }
