@@ -3,7 +3,7 @@
 
 use super::super::wrap::weighs;
 use super::super::{Else, Stmt, StmtKind};
-use super::{Facts, calls_out, ends, idle, negate, stops};
+use super::{Facts, calls_out, closing, ends, idle, negate, stops};
 
 /// Shortest `if` body, in printed lines, worth turning into an early exit.
 const EARLY_EXIT_MIN: usize = 4;
@@ -94,12 +94,12 @@ pub(super) fn flattens(list: &mut Vec<Stmt>, f: &Facts<'_>) -> bool {
             continue;
         };
         let fatal = matches!(last.kind, StmtKind::Expr(_));
-        let closing = then.iter().rfind(|s| !idle(s)).map(|s| &s.kind);
+        let ending = closing(then).map(|s| &s.kind);
         let copied = !matches!(
-            closing,
+            ending,
             Some(StmtKind::Return(_) | StmtKind::Goto(_) | StmtKind::Break | StmtKind::Continue)
         );
-        let called = matches!(closing, Some(StmtKind::Expr(e)) if calls_out(e));
+        let called = matches!(ending, Some(StmtKind::Expr(e)) if calls_out(e));
         if copied && (!fatal || called || !completes(then) || ends(then, f)) {
             continue;
         }
@@ -132,7 +132,7 @@ pub(super) fn flattens(list: &mut Vec<Stmt>, f: &Facts<'_>) -> bool {
 ///
 /// * `list` - The statements.
 fn completes(list: &[Stmt]) -> bool {
-    let Some(s) = list.iter().rfind(|s| !idle(s)) else {
+    let Some(s) = closing(list) else {
         return true;
     };
     if let StmtKind::Block(b) = &s.kind {

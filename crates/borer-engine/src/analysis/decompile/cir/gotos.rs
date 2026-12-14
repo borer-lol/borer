@@ -377,6 +377,11 @@ fn idle(s: &Stmt) -> bool {
 /// # Arguments
 ///
 /// * `list` - The statements.
+///
+/// # Returns
+///
+/// The statement, or `None` when nothing in the list runs: it is empty or
+/// holds only blank lines and comments.
 fn closing(list: &[Stmt]) -> Option<&Stmt> {
     list.iter().rfind(|x| !idle(x))
 }

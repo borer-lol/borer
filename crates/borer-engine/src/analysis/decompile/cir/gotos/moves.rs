@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::wrap::{each, jumps, lists, weighs};
 use super::super::{ArmBody, Label, Stmt, StmtKind};
 use super::{
-    Facts, Kind, TAIL_MAX, Tails, ends, idle, labelled, larger, loose, stops, target, walk, word,
+    Facts, Kind, TAIL_MAX, Tails, closing, ends, idle, labelled, larger, loose, stops, target,
+    walk, word,
 };
 
 /// The frames around a place: each one's id and kind, innermost last.
@@ -70,9 +71,7 @@ fn survey(list: &mut Vec<Stmt>, f: &Facts<'_>) -> Survey {
                 let prev = inner[..k].iter().rposition(|x| !idle(x));
                 let block = &inner[k + 1..end];
                 let back = weighs(block, 1, &|x| usize::from(target(x) == Some(l)));
-                let returns = block
-                    .iter()
-                    .rfind(|x| !idle(x))
+                let returns = closing(block)
                     .is_some_and(|x| matches!(x.kind, StmtKind::Return(_) | StmtKind::Expr(_)));
                 let loose = loose(block);
                 let mut to = BTreeMap::new();
@@ -199,10 +198,7 @@ pub(super) fn relocate(
             held.extend(spot.jumps.iter().copied());
             continue;
         }
-        let value = block
-            .iter()
-            .rfind(|x| !idle(x))
-            .is_some_and(|x| matches!(x.kind, StmtKind::Return(Some(_))));
+        let value = closing(&block).is_some_and(|x| matches!(x.kind, StmtKind::Return(Some(_))));
         if value && copy == Some(Tails::Once) {
             continue;
         }
