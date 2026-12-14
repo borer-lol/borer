@@ -316,21 +316,25 @@ pub(super) fn copies(lines: &[String], param: &str) -> Vec<String> {
             if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
                 continue;
             }
-            let chained = format!(" = {dest} = ");
-            let writes = lines
-                .iter()
-                .filter(|l| {
-                    let t = l.trim();
-                    t.strip_prefix(dest).is_some_and(|r| r.starts_with(" = "))
-                        || t.contains(&chained)
-                })
-                .count();
+            let writes_dest = writes_whole(dest);
+            let writes = lines.iter().filter(|l| writes_dest(l.trim())).count();
             if writes == 1 {
                 out.push(dest.to_owned());
             }
         }
     }
     out
+}
+
+/// Returns a test of whether a trimmed line assigns `dest` whole, plainly
+/// (`dest = x;`) or in a chain (`a = dest = x;`).
+///
+/// # Arguments
+///
+/// * `dest` - The variable.
+fn writes_whole(dest: &str) -> impl Fn(&str) -> bool {
+    let chained = format!(" = {dest} = ");
+    move |t| t.strip_prefix(dest).is_some_and(|r| r.starts_with(" = ")) || t.contains(&chained)
 }
 
 /// The loop variables a `for` header initializes whole from `param` and
@@ -353,14 +357,12 @@ pub(super) fn for_init_copies(lines: &[String], param: &str) -> Vec<String> {
         if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
             continue;
         }
-        let chained = format!(" = {dest} = ");
+        let writes_dest = writes_whole(dest);
         let other_writes = lines
             .iter()
             .filter(|l| {
                 let t = l.trim();
-                !t.starts_with("for (")
-                    && (t.strip_prefix(dest).is_some_and(|r| r.starts_with(" = "))
-                        || t.contains(&chained))
+                !t.starts_with("for (") && writes_dest(t)
             })
             .count();
         if other_writes == 0 {
