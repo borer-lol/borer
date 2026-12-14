@@ -579,6 +579,27 @@ fn a_copy_of_an_integer_local_stays_a_word() {
     assert!(!declares_a_pointer(&out, "local_10"), "{out}");
 }
 
+/// A local copied one byte past an integer written on two paths stays a
+/// word, though its own use reads a `char*`.
+#[test]
+fn a_stepped_copy_of_an_integer_written_twice_stays_a_word() {
+    let raw = [
+        "// signature: void f(char *a1, char *a2)",
+        "uint64_t local_18, local_10;",
+        "",
+        "if (a2 != 0) {",
+        "  local_18 = strlen(a1);",
+        "} else {",
+        "  local_18 = strlen(a2);",
+        "}",
+        "local_10 = local_18 + 1;",
+        "puts(local_10);",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+}
+
 /// A local copied into a local that takes `char*` from another copy
 /// takes `char*` too.
 #[test]
