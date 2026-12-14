@@ -138,11 +138,12 @@ impl Pointers {
 /// copies such a local holding no pointer ([`rule_out_copies`]), is no
 /// part of the graph, so the value it holds types no one.
 ///
-/// Each chain write is parsed once ([`ChainWrites`]) and each edge is
-/// followed once, so the graph costs what the text does, and no type
-/// depends on the order the locals are declared in. Each local still
-/// scans every line that names it, so a line naming m locals is read m
-/// times.
+/// Each edge of the graph is followed once and no type depends on the
+/// order the locals are declared in. The chain writes are parsed twice,
+/// once for [`refine_locals`]'s first pass and once here ([`ChainWrites`]).
+/// Each local scans every line that names it, so a line naming m locals
+/// is read m times, and each copy from a ruled out local reads that
+/// local's assignments again ([`rule_out_copies`]).
 ///
 /// Once the signature was retyped, a local's library call uses
 /// ([`local_api_pointer`]) speak for it when its own copies say nothing,
@@ -237,8 +238,9 @@ struct Group(usize);
 enum Word<'l> {
     /// A local of the copy graph, with what its own lines say.
     Member(Copies<'l>),
-    /// A local a use rules a pointer out for, with the library pointer
-    /// type its call uses give once the signature was retyped.
+    /// A local outside the copy graph, ruled out by its own uses or by
+    /// copying a value that is no pointer, with the library pointer type
+    /// its call uses give once the signature was retyped.
     RuledOut(Option<&'static str>),
 }
 

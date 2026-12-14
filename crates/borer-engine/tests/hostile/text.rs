@@ -218,8 +218,8 @@ fn a_ruled_out_local_copied_from_each_link_holds_little_heap() {
 /// One chain write naming 2m locals, half of them with their address
 /// taken, records a link per local, not one per pair.
 ///
-/// Other passes read the long line once per local, so the polish is
-/// not timed.
+/// This pass and others read the long line once per local, so the
+/// polish is not timed.
 #[test]
 fn a_long_chain_write_holds_little_heap() {
     let _serial = serial();
