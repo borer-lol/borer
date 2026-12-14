@@ -1315,7 +1315,9 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
     /// Returns the result for `key` read under `names` when a whole build
     /// published it, without building it or making a cell.
     ///
-    /// What the build read of the overlay counts as read here too.
+    /// It counts as an ask, as a lookup that finds the result built does,
+    /// so the budget lets go of it after results asked for less recently;
+    /// what the build read of the overlay counts as read here too.
     ///
     /// # Arguments
     ///
@@ -1330,6 +1332,10 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
     pub(crate) fn peek(&self, derived: &Derived, names: u64, key: K) -> Option<Arc<T>> {
         let cell = derived.cell::<K, T>(self.name, Scope::Item(names), key, Find::Held)?;
         let (value, read) = cell.value.get()?.clone()?;
+        cell.asked.store(
+            derived.asks.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         reads::absorb(&read);
         Some(value)
     }

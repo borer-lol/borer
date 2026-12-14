@@ -3,7 +3,7 @@
 //! panic on one item costs.
 //!
 //! Also what [`Derived`] keeps for a cut request, and what an [`ItemKind`]
-//! lets go of.
+//! peeks at and lets go of.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -607,6 +607,25 @@ const NUMBERS: ItemKind<u64, u64> = ItemKind::new("numbers");
 
 /// Bytes each item of [`NUMBERS`] is weighed at beyond its own size.
 const NUMBER_WEIGHT: usize = 100;
+
+/// A peek counts as an ask: under a budget too small for two items, the
+/// item peeked at last stays and the other goes, though it was built
+/// first.
+///
+/// # Panics
+///
+/// When the budget let go of the item peeked at.
+#[test]
+fn a_peek_keeps_an_item_from_the_budget() {
+    let derived = Derived::default();
+    for item in [1, 2] {
+        NUMBERS.get_or_build(&derived, 0, item, || item, |_| NUMBER_WEIGHT);
+    }
+    assert_eq!(NUMBERS.peek(&derived, 0, 1).as_deref(), Some(&1));
+    derived.set_budget(derived.item_bytes() - 1);
+    assert_eq!(NUMBERS.peek(&derived, 0, 1).as_deref(), Some(&1));
+    assert_eq!(NUMBERS.peek(&derived, 0, 2), None);
+}
 
 /// Letting go of an item frees the bytes it held, and only when the
 /// caller holds the result built there.
