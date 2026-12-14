@@ -926,18 +926,20 @@ fn defined_body(
     entry: u64,
     name: &str,
 ) -> Option<Declared> {
-    let d = callee_decompile((program, analysis, overlay, entry));
-    let d = d.as_ref().as_ref()?;
-    let text = tables::inline_tables(
-        &polish_at(
-            Traced::new(d.text.clone(), None),
+    let polished = |text: &str, shown: &Shown| {
+        let text = Traced::new(text.to_owned(), None);
+        polish_at(
+            text,
             overlay.passes,
             program,
             analysis,
             overlay,
             entry,
-            &d.shown,
-        ),
+            shown,
+        )
+    };
+    let text = tables::inline_tables(
+        &read_callee((program, analysis, overlay, entry), polished)?,
         program,
     );
     let notes_global = |l: &str| l.contains("// @ ") || l.contains("// TLS slot");

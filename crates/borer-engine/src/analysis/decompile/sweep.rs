@@ -6,14 +6,24 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::{CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Subject, decompile_with, fits, stack};
+use super::{
+    CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, decompile_with, fits, stack,
+};
 use crate::analysis::reads;
 use crate::analysis::{Analysis, Function, ItemKind, Overlay, components, decompiled_cached};
 use crate::program::Program;
 
-/// The memo kind a swept callee's own decompile is filed under for its
-/// callers ([`raw`]), by entry.
-const FILINGS: ItemKind<u64, Option<Decompiled>> = ItemKind::new("swept_text");
+/// The memo kind a swept callee's filing is kept under, by entry ([`raw`]).
+const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
+
+/// What a swept callee files for its callers: all a caller's text reads.
+#[derive(Debug)]
+struct Filed {
+    /// Its raw decompile's text.
+    text: String,
+    /// What its code shows that the text alone does not say.
+    shown: Shown,
+}
 
 /// Renders many functions with `render` across the cores, the results in
 /// the order of `entries`.
@@ -105,19 +115,31 @@ pub(super) fn render_all<T: Send + Clone>(
     out
 }
 
-/// Returns a callee's raw decompile for a caller's text to read: the one
-/// a sweep filed for its callers ([`raw`]), or else the memoized one
-/// ([`decompiled_cached`]).
+/// Returns what `read` makes of a callee's raw text and what its code shows.
+///
+/// They come from the filing a sweep made for the callee's callers
+/// ([`raw`]), or else from the memoized decompile ([`decompiled_cached`]);
+/// either way they are the same bytes.
 ///
 /// # Arguments
 ///
 /// * `callee` - The callee and what it is decompiled under.
-pub(super) fn callee_decompile(callee: Subject<'_>) -> Arc<Option<Decompiled>> {
+/// * `read` - Reads the text and what the code shows.
+///
+/// # Returns
+///
+/// What `read` returns, or `None` when the callee does not decompile.
+pub(super) fn read_callee<R>(
+    callee: Subject<'_>,
+    read: impl FnOnce(&str, &Shown) -> R,
+) -> Option<R> {
     let (program, analysis, overlay, entry) = callee;
     let names = overlay.fingerprint();
-    FILINGS
-        .peek(&analysis.derived, names, entry)
-        .unwrap_or_else(|| decompiled_cached(program, analysis, overlay, names, entry))
+    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry) {
+        return Some(read(&filed.text, &filed.shown));
+    }
+    let d = decompiled_cached(program, analysis, overlay, names, entry);
+    d.as_ref().as_ref().map(|d| read(&d.text, &d.shown))
 }
 
 /// Returns the direct calls between the functions of a sweep.
@@ -229,7 +251,7 @@ struct Queue {
     /// Per position, whether a worker took it.
     taken: Vec<bool>,
     /// Per position, what it filed for its callers and has not let go of.
-    filed: Vec<Option<Arc<Option<Decompiled>>>>,
+    filed: Vec<Option<Arc<Filed>>>,
 }
 
 /// One function's turn in a sweep, which a worker took from [`Ready`].
@@ -374,7 +396,7 @@ impl<'a> Ready<'a> {
     ///
     /// * `positions` - Positions in the sweep's entries.
     fn let_go(&self, positions: impl IntoIterator<Item = usize>) {
-        let held: Vec<(u64, Arc<Option<Decompiled>>)> = {
+        let held: Vec<(u64, Arc<Filed>)> = {
             let mut queue = self.lock();
             positions
                 .into_iter()
@@ -422,7 +444,7 @@ impl Turn<'_> {
     /// # Arguments
     ///
     /// * `filing` - The filing.
-    fn file(&self, filing: Arc<Option<Decompiled>>) {
+    fn file(&self, filing: Arc<Filed>) {
         if let Some(slot) = self.ready.lock().filed.get_mut(self.at) {
             *slot = Some(filing);
         }
@@ -506,7 +528,7 @@ impl Drop for Turn<'_> {
 /// A caller's text reads its callees' own texts: their parameter types
 /// and, for a small one, its definition in the caller's unit. What it
 /// reads is built when it reads it, from the decompile filed here
-/// ([`callee_decompile`]): the same bytes the memoized decompile would
+/// ([`read_callee`]): the same bytes the memoized decompile would
 /// give, since the text does not depend on what `kept` keeps beside it.
 /// Only the text and what the code shows are filed, which is all a
 /// caller reads, under what the decompile read of the overlay, as a build
@@ -537,13 +559,12 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
     {
         let make = || {
             reads::absorb(&read);
-            Some(Decompiled {
+            Filed {
                 text: d.text.clone(),
                 shown: d.shown.clone(),
-                ..Decompiled::default()
-            })
+            }
         };
-        let weigh = |d: &Option<Decompiled>| d.as_ref().map_or(0, Decompiled::bytes);
+        let weigh = |filed: &Filed| filed.text.capacity();
         let filing = FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
         turn.file(filing);
     }
@@ -554,7 +575,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, Turn, callee_decompile, raw, render_all};
+    use super::{Kept, Turn, raw, read_callee, render_all};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
     use std::num::NonZeroUsize;
@@ -623,7 +644,7 @@ mod tests {
         if entry == 0x1010 {
             render_all(program, analysis, overlay, &[0x1010], raw_only);
         } else {
-            callee_decompile((program, analysis, overlay, 0x1010));
+            read_callee((program, analysis, overlay, 0x1010), |_, _| ());
         }
         Some(entry)
     }

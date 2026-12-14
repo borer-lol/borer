@@ -273,22 +273,21 @@ fn pointer_params(
             if !fits(analysis, entry, CALLEE_INSTRUCTIONS_MAX) {
                 return Vec::new();
             }
-            let d = callee_decompile((program, analysis, overlay, entry));
-            let Some(d) = d.as_ref().as_ref() else {
-                return Vec::new();
-            };
             let skip = Pass::ALL
                 .iter()
                 .skip_while(|p| **p != Pass::TypeLocals)
                 .fold(overlay.passes.without(Pass::CalleeTypes), |s, p| {
                     s.without(*p)
                 });
-            let text = Traced::new(d.text.clone(), None);
-            let own = polish_at(text, skip, program, analysis, overlay, entry, &d.shown);
-            signature_params(&own)
-                .into_iter()
-                .map(|(_, ty)| named_pointer(&ty))
-                .collect()
+            let types = |text: &str, shown: &Shown| -> Vec<Option<String>> {
+                let text = Traced::new(text.to_owned(), None);
+                let own = polish_at(text, skip, program, analysis, overlay, entry, shown);
+                signature_params(&own)
+                    .into_iter()
+                    .map(|(_, ty)| named_pointer(&ty))
+                    .collect()
+            };
+            read_callee((program, analysis, overlay, entry), types).unwrap_or_default()
         },
         |_| TYPES_WEIGHT,
     )
