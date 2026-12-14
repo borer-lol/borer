@@ -768,6 +768,22 @@ mod tests {
         assert_eq!(got, vec![Some(0x1000), None]);
     }
 
+    /// Checks a callee's filing goes once its last caller's turn ends.
+    ///
+    /// `H` files for `X`, and `Y`, rendered after `X`, finds the filing
+    /// gone though the sweep has not ended.
+    ///
+    /// # Panics
+    ///
+    /// When `Y`'s render finds a filing held, or `H` filed nothing.
+    #[test]
+    fn a_filing_goes_when_its_last_caller_is_done() {
+        let (p, a, entries) = ranked();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, filings_after_raw);
+        assert_eq!(one.within(sweep), vec![Some(1), Some(0), Some(1)]);
+    }
+
     /// The entry of [`ranked`]'s small callee `H`.
     const H: u64 = 0x1060;
 
@@ -969,13 +985,65 @@ mod tests {
     /// When the sweep rendered `X` or `Y`, or lost `H`'s text.
     #[test]
     fn a_cut_raised_while_a_caller_waits_leaves_it_unrendered() {
+        let (_, got) = ranked_with_a_cut(h_cuts);
+        assert_eq!(got, vec![None, None, Some(H)]);
+    }
+
+    /// Sweeps [`ranked`] with `render` on one worker under a cancel flag.
+    ///
+    /// # Arguments
+    ///
+    /// * `render` - Renders each function; it may raise the flag.
+    ///
+    /// # Returns
+    ///
+    /// The analysis swept and the sweep's results.
+    fn ranked_with_a_cut(
+        render: fn(&Program, &Analysis, &Overlay, u64, &Turn<'_>) -> Option<u64>,
+    ) -> (Analysis, Vec<Option<u64>>) {
         let (p, a, entries) = ranked();
         let (one, cut) = (
             crate::progress::Workers(NonZeroUsize::MIN),
             crate::cancel::Cancel::new(),
         );
-        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, h_cuts);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, render);
         let got = cut.within(|| one.within(sweep));
+        (a, got)
+    }
+
+    /// Decompiles an entry in its turn, then renders it as [`h_cuts`] does.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - The names in force.
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn h_files_then_cuts(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        raw(turn, Kept::NOTHING)?;
+        h_cuts(program, analysis, overlay, entry, turn)
+    }
+
+    /// Checks a filing no caller's turn read goes as the sweep ends.
+    ///
+    /// `H` files for `X` and then cuts the sweep, so no turn of `X` lets
+    /// go of the filing.
+    ///
+    /// # Panics
+    ///
+    /// When the sweep rendered `X` or `Y`, lost `H`'s text or kept its
+    /// filing.
+    #[test]
+    fn a_filing_no_caller_read_goes_as_the_sweep_ends() {
+        let (a, got) = ranked_with_a_cut(h_files_then_cuts);
         assert_eq!(got, vec![None, None, Some(H)]);
+        assert_eq!(a.derived.held("swept_text"), 0, "the filing stayed");
     }
 }
