@@ -104,13 +104,19 @@ pub(in crate::analysis::decompile) fn fold_jumps(
         };
         let stmts = &mut body.stmts;
         let mut surveyed = None;
+        let mut copies_wait = false;
         let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
             || each_list(stmts, &mut |list| drop_labels(list, &facts.refs))
             || thread(stmts)
             || relocate(stmts, &facts, None, &mut valued, &mut surveyed)
-            || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, false))
+            || walk(stmts, &mut |list, cx| {
+                sinks(list, cx, &facts, false, &mut copies_wait)
+            })
             || relocate(stmts, &facts, Some(tails), &mut valued, &mut surveyed)
-            || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, true))
+            || copies_wait
+                && walk(stmts, &mut |list, cx| {
+                    sinks(list, cx, &facts, true, &mut copies_wait)
+                })
             || {
                 let taken = hoist::taken(stmts);
                 walk(stmts, &mut |list, cx| lifts(list, cx, &facts, &taken))
@@ -1651,11 +1657,14 @@ fn before_breaks(list: &mut Vec<Stmt>, run: &[Stmt]) {
 /// * `f` - The facts.
 /// * `copy` - Whether a run may be copied into several arms; else only one
 ///   arm takes it.
+/// * `copies_wait` - Set when a run stayed only because it would be copied
+///   into several arms and `copy` is off, so a call with `copy` on the
+///   same tree may move one.
 ///
 /// # Returns
 ///
 /// Whether a run moved.
-fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool) -> bool {
+fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool, copies_wait: &mut bool) -> bool {
     let mut met = None;
     for k in 0..list.len() {
         let looped = forever(&list[k]);
@@ -1683,8 +1692,11 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, copy: bool) -> bool {
                 || labelled(run)
                 || (looped && (loose(run) || breaks_in_try(loop_body(&list[k]))))
                 || (switched && (loose(run) || arms_break_in_try(&list[k])))
-                || (copies > 1 && (!copy || n > SINK_MAX))
             {
+                continue;
+            }
+            if copies > 1 && (!copy || n > SINK_MAX) {
+                *copies_wait |= n <= SINK_MAX;
                 continue;
             }
             let run: Vec<Stmt> = list.drain(k + 1..end).collect();
