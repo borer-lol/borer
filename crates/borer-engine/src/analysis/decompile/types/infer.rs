@@ -143,18 +143,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
         let Some((casts, mask)) = narrow_type(ty) else {
             continue;
         };
-        for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
-            for _ in 0..casts.len() {
-                let stripped = unwrap_parens(
-                    &strip_casts(line, &param, casts, mask, word == "uint64_t"),
-                    &param,
-                );
-                if stripped == *line {
-                    break;
-                }
-                *line = stripped;
-            }
-        }
+        strip_redundant(&mut lines, &param, casts, mask, word == "uint64_t");
         if declared == word || narrow_copy.is_some() || signed_word.is_some() || ty != declared {
             retype(&mut lines[sig], &declared, &param, ty);
         }
@@ -163,6 +152,39 @@ pub(in crate::analysis::decompile) fn type_parameters(
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Drops the casts and masks of a parameter its declared type makes
+/// redundant, and the parentheses they leave, a stack of them too.
+///
+/// A line that does not name the parameter has none of them.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines included.
+/// * `param` - The parameter name.
+/// * `casts` - Cast prefixes the declared type makes redundant.
+/// * `mask` - Mask width the declared type makes redundant.
+/// * `wide` - The machine's word is 64 bits.
+fn strip_redundant(
+    lines: &mut [String],
+    param: &str,
+    casts: &[&str],
+    mask: Option<u8>,
+    wide: bool,
+) {
+    for line in lines
+        .iter_mut()
+        .filter(|l| !l.starts_with("//") && l.contains(param))
+    {
+        for _ in 0..casts.len() {
+            let stripped = unwrap_parens(&strip_casts(line, param, casts, mask, wide), param);
+            if stripped == *line {
+                break;
+            }
+            *line = stripped;
+        }
+    }
 }
 
 /// Checks whether a `void *` or stack-copied word parameter can be refined to
@@ -463,7 +485,7 @@ fn drop_word_casts(lines: &mut [String], param: &str, word: &str) {
     }
     for line in lines
         .iter_mut()
-        .filter(|l| !l.starts_with("//") && l.contains("(uint64_t)"))
+        .filter(|l| !l.starts_with("//") && l.contains("(uint64_t)") && l.contains(param))
     {
         *line = strip_casts(line, param, &["(uint64_t)"], None, true);
     }
