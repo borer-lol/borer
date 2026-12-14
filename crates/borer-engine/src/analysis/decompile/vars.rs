@@ -1109,7 +1109,9 @@ fn fold(text: &str) -> Option<String> {
 ///
 /// The text renumbered.
 fn renumber(text: &str, before: &str) -> String {
-    let theirs = names_in(before.lines(), is_var_name);
+    let theirs: BTreeSet<&str> = names_in_order(before.lines())
+        .filter(|w| is_var_name(w))
+        .collect();
     let Some(p) = parts(text) else {
         return text.to_owned();
     };
@@ -1181,7 +1183,8 @@ fn renumber(text: &str, before: &str) -> String {
     rejoin(&out, text)
 }
 
-/// The identifiers of some lines in the order they first appear.
+/// The identifiers some lines name outside strings and comments, each
+/// occurrence in the order they appear.
 ///
 /// # Arguments
 ///
@@ -1724,11 +1727,10 @@ impl<'t> Text<'t> {
             }
             body.push(text);
         }
-        after.extend(names_in(
+        after.extend(names_in_order(
             respelled
                 .iter()
                 .filter_map(|k| body.get(*k).map(String::as_str)),
-            |_| true,
         ));
         let gone_name = |n: &str| before.contains(n) && !after.contains(n);
         let mut out: Vec<String> = self
@@ -2461,17 +2463,6 @@ fn span_text<'t>(l: &Line<'t>, span: (usize, usize)) -> &'t str {
         return "";
     };
     l.text.get(a.at..z.end).unwrap_or("")
-}
-
-/// The identifiers a run of lines names outside strings and comments
-/// that `keep` asks for.
-///
-/// # Arguments
-///
-/// * `lines` - The lines.
-/// * `keep` - Whether an identifier is collected.
-fn names_in<'t>(lines: impl Iterator<Item = &'t str>, keep: fn(&str) -> bool) -> BTreeSet<&'t str> {
-    names_in_order(lines).filter(|w| keep(w)).collect()
 }
 
 #[cfg(test)]
