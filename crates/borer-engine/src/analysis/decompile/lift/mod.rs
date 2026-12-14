@@ -1134,7 +1134,7 @@ pub(super) fn exec_block(
     let mut out = BlockOut::default();
     let mut jcc: Option<(Cc, u64, u64)> = None;
     let mut go_folded = false;
-    ex.ahead.counts = block_read_counts(ex.ctx, &mut ex.info, instrs);
+    ex.ahead.counts = Some(block_read_counts(ex.ctx, &mut ex.info, instrs));
     for (idx, instr) in instrs.iter().enumerate() {
         ex.at = instr.ip();
         ex.ahead.step = idx;

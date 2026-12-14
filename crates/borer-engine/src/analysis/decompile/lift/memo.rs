@@ -42,8 +42,8 @@ impl Clone for Memo {
 /// The later reads of the instruction a block's lift is at.
 #[derive(Default)]
 pub(super) struct Ahead {
-    /// The block's [`ReadCounts`]; empty before its instructions run.
-    pub(super) counts: ReadCounts,
+    /// The block's [`ReadCounts`]; `None` before its instructions run.
+    pub(super) counts: Option<ReadCounts>,
     /// Index in the block of the instruction being lifted.
     pub(super) step: usize,
 }
@@ -57,7 +57,8 @@ impl Ahead {
     /// * `key` - A register the current instruction writes.
     pub(super) fn reads(&self, key: Key) -> u32 {
         self.counts
-            .get(self.step)
+            .as_deref()
+            .and_then(|counts| counts.get(self.step))
             .and_then(|counts| counts.get(&key))
             .copied()
             .unwrap_or(0)
