@@ -108,8 +108,8 @@ impl Ahead {
 ///
 /// * `ctx` - Convention, block starts and what the lift learnt so far.
 /// * `factory` - Register-access facts.
-/// * `instrs` - A straight line of instructions: a block, the start of
-///   one, or a single instruction.
+/// * `instrs` - A straight line of instructions: a block, or any run of
+///   its instructions.
 pub(super) fn block_read_counts(
     ctx: &mut Ctx<'_>,
     factory: &mut InstructionInfoFactory,
