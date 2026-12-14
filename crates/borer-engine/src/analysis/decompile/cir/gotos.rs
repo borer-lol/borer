@@ -863,8 +863,7 @@ fn leaves(list: &mut [Stmt]) -> bool {
         if let StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
         | StmtKind::For { body, .. } = &mut list[k].kind
-            && own_breaks(body).is_some_and(|n| n > 0)
-            && !breaks_in_try(body)
+            && breaks_cleanly(body)
         {
             before_breaks(body, std::slice::from_ref(&ret));
             changed = true;
@@ -1382,8 +1381,12 @@ fn takes(s: &Stmt, f: &Facts<'_>) -> Option<Hold> {
     if stops(std::slice::from_ref(s), 0, f) {
         return Some(Hold::Stops);
     }
-    (fallouts(s, f) > 0 && !breaks_in_try(loop_body(s)) && !arms_break_in_try(s))
-        .then_some(Hold::Plain)
+    let plain = if let StmtKind::While { body, .. } = &s.kind {
+        breaks_cleanly(body)
+    } else {
+        fallouts(s, f) > 0 && !arms_break_in_try(s)
+    };
+    plain.then_some(Hold::Plain)
 }
 
 /// The labels the jumps that leave a structure go to, where control would
@@ -1667,6 +1670,17 @@ fn breaks_in_try(list: &[Stmt]) -> bool {
     })
 }
 
+/// Tells whether a loop body breaks at its own level and no `break` sits
+/// inside a guarded region, so a run put in front of each `break` runs
+/// once on every way out of the loop.
+///
+/// # Arguments
+///
+/// * `body` - The loop's statements.
+fn breaks_cleanly(body: &[Stmt]) -> bool {
+    own_breaks(body).is_some_and(|n| n > 0) && !breaks_in_try(body)
+}
+
 /// Tells whether an arm of a `switch` breaks out from inside a guarded
 /// region ([`breaks_in_try`]); `false` for any other statement.
 ///
@@ -1686,19 +1700,6 @@ fn arm_body(a: &Arm) -> &[Stmt] {
     match &a.body {
         ArmBody::Inline(x) => std::slice::from_ref(x.as_ref()),
         ArmBody::Block(b) => b,
-    }
-}
-
-/// Returns a `while` loop's body, and nothing for any other statement.
-///
-/// # Arguments
-///
-/// * `s` - The statement.
-fn loop_body(s: &Stmt) -> &[Stmt] {
-    if let StmtKind::While { body, .. } = &s.kind {
-        body
-    } else {
-        &[]
     }
 }
 
