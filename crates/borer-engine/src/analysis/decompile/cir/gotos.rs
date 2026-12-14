@@ -105,7 +105,7 @@ pub(in crate::analysis::decompile) fn fold_jumps(
         let stmts = &mut body.stmts;
         let mut surveyed = None;
         let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
-            || walk(stmts, &mut |list, _| drop_labels(list, &facts.refs))
+            || each_list(stmts, &mut |list| drop_labels(list, &facts.refs))
             || thread(stmts)
             || relocate(stmts, &facts, None, &mut valued, &mut surveyed)
             || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, false))
@@ -115,9 +115,9 @@ pub(in crate::analysis::decompile) fn fold_jumps(
                 let taken = hoist::taken(stmts);
                 walk(stmts, &mut |list, cx| lifts(list, cx, &facts, &taken))
             }
-            || walk(stmts, &mut |list, _| leaves(list))
-            || walk(stmts, &mut |list, _| hoists(list))
-            || walk(stmts, &mut |list, _| loops(list, &facts))
+            || each_list(stmts, &mut |list| leaves(list))
+            || each_list(stmts, &mut hoists)
+            || each_list(stmts, &mut |list| loops(list, &facts))
             || walk(stmts, &mut |list, cx| flips(list, cx));
         if !changed {
             break;
@@ -234,6 +234,30 @@ enum Kind {
 /// Whether any call changed its list.
 fn walk(list: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>, &Cx) -> bool) -> bool {
     visit(list, &Cx::default(), &mut 0, f)
+}
+
+/// Calls `f` on every statement list of the tree in [`walk`]'s order,
+/// innermost first, for the rules that do not read what surrounds a list.
+///
+/// # Arguments
+///
+/// * `list` - The statements.
+/// * `f` - The rule run on each list, telling whether it changed it.
+///
+/// # Returns
+///
+/// Whether any call changed its list.
+fn each_list(list: &mut Vec<Stmt>, f: &mut dyn FnMut(&mut Vec<Stmt>) -> bool) -> bool {
+    let mut changed = false;
+    for s in list.iter_mut() {
+        if matches!(s.kind, StmtKind::Guard { .. }) {
+            continue;
+        }
+        for body in lists(s) {
+            changed |= each_list(body, f);
+        }
+    }
+    changed | f(list)
 }
 
 /// [`walk`] from one list, with what surrounds it and the frames numbered
@@ -1728,7 +1752,7 @@ fn thread(list: &mut Vec<Stmt>) -> bool {
         }
         None
     };
-    walk(list, &mut |inner, _| {
+    each_list(list, &mut |inner| {
         let mut any = false;
         for s in inner.iter_mut() {
             if let StmtKind::Switch { arms, .. } = &mut s.kind {
