@@ -1115,7 +1115,7 @@ fn renumber(text: &str, before: &str) -> String {
     };
     let mut order: Vec<&str> = Vec::new();
     let mut placed: BTreeSet<&str> = BTreeSet::new();
-    for w in names_in_order(&p.body) {
+    for w in names_in_order(p.body.iter().copied()) {
         if is_var_name(w) && !theirs.contains(w) && placed.insert(w) {
             order.push(w);
         }
@@ -1186,18 +1186,13 @@ fn renumber(text: &str, before: &str) -> String {
 /// # Arguments
 ///
 /// * `lines` - The lines.
-fn names_in_order<'t>(lines: &[&'t str]) -> Vec<&'t str> {
-    let mut out = Vec::new();
-    for l in lines {
-        for t in lex(l) {
-            if t.lex == Lex::Name
-                && let Some(w) = l.get(t.at..t.end)
-            {
-                out.push(w);
-            }
-        }
-    }
-    out
+fn names_in_order<'t>(lines: impl IntoIterator<Item = &'t str>) -> impl Iterator<Item = &'t str> {
+    lines.into_iter().flat_map(|l| {
+        lex(l)
+            .into_iter()
+            .filter(|t| t.lex == Lex::Name)
+            .filter_map(move |t| l.get(t.at..t.end))
+    })
 }
 
 /// A fold: what of the definition's line goes and each use's new spelling.
@@ -1727,7 +1722,10 @@ impl<'t> Text<'t> {
             }
             body.push(text);
         }
-        let before: BTreeSet<&str> = self.lines.iter().flat_map(Line::names).collect();
+        let before: BTreeSet<&str> = (self.lines.iter().enumerate())
+            .filter(|(i, _)| gone.contains(i) || edits.contains_key(i))
+            .flat_map(|(_, l)| l.names())
+            .collect();
         after.extend(names_in(
             respelled
                 .iter()
@@ -2475,17 +2473,7 @@ fn span_text<'t>(l: &Line<'t>, span: (usize, usize)) -> &'t str {
 /// * `lines` - The lines.
 /// * `keep` - Whether an identifier is collected.
 fn names_in<'t>(lines: impl Iterator<Item = &'t str>, keep: fn(&str) -> bool) -> BTreeSet<&'t str> {
-    let mut out = BTreeSet::new();
-    for l in lines {
-        for t in lex(l) {
-            if t.lex == Lex::Name
-                && let Some(w) = l.get(t.at..t.end).filter(|w| keep(w))
-            {
-                out.insert(w);
-            }
-        }
-    }
-    out
+    names_in_order(lines).filter(|w| keep(w)).collect()
 }
 
 #[cfg(test)]
