@@ -208,6 +208,17 @@ mod tests {
         assert_eq!(copy.callee_arity, m.callee_arity);
     }
 
+    /// A callee's arity, once learnt, keeps its first value, and the
+    /// number learnt that counts are stamped with stays the same.
+    #[test]
+    fn a_learnt_arity_never_changes() {
+        let mut m = Memo::default();
+        m.learn_arity(0x1100, (1, 0, false));
+        m.learn_arity(0x1100, (2, 1, true));
+        assert_eq!(m.arity(0x1100), Some((1, 0, false)));
+        assert_eq!(m.callee_arity.len(), 1);
+    }
+
     /// A block's later reads are counted once per decompile, however often
     /// the dataflow passes and the emission run it.
     ///
