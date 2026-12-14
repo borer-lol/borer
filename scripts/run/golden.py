@@ -75,6 +75,9 @@ MAGIC = b"BORERIDX"
 FORMAT = 4
 """The index file layout this reader knows."""
 
+INDEX_TIMEOUT_SECS = 20 * 60
+"""How long one `borer index` run may take before it is stopped and failed."""
+
 SKIPPED = 3
 """The exit status of a `check` that found no difference but skipped at
 least one binary (0 is every binary compared, 1 a difference or a failure,
@@ -172,7 +175,18 @@ def index(exe: str, target: Target) -> list[tuple[int, str, str]]:
     flags = [] if target.pdb else ["--no-pdb"]
     with tempfile.TemporaryDirectory(prefix="borer-golden-") as cache:
         argv = [exe, *flags, "index", str(target.binary)]
-        proc = subprocess.run(argv, env=borer_env(cache), capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                argv,
+                env=borer_env(cache),
+                capture_output=True,
+                text=True,
+                timeout=INDEX_TIMEOUT_SECS,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(
+                f"index {target.binary} ran past {INDEX_TIMEOUT_SECS} s and was stopped"
+            ) from None
         if proc.returncode != 0:
             raise SystemExit(
                 f"index {target.binary} exited {proc.returncode}: {proc.stderr[-400:]}"

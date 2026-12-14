@@ -107,7 +107,7 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-latest
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,15 +121,24 @@ jobs:
         shell: bash
         run: git fetch --no-tags --depth=1 origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
 
-      # rust-toolchain.toml pins the channel; the target is added to it.
+      # rust-toolchain.toml pins the channel; the target is added to it, and
+      # llvm-tools, whose llvm-profdata merges the PGO profiles.
       - name: toolchain
         shell: bash
         run: |
           rustup toolchain install --no-self-update
           rustup target add ${{ matrix.target }}
+          rustup component add llvm-tools
 
+      # Profile-guided: an instrumented build indexes system binaries of this
+      # runner, its profile builds the shipped binary, and the step fails unless
+      # that binary indexes them exactly as an untrained build does. A target
+      # the runner cannot run ships untrained (scripts/dev/pgo.py).
       - name: build
-        run: cargo build --locked --profile dist -p borer --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/dev/pgo.py --target ${{ matrix.target }}
 
       # A release must say its own version. The x86_64 macOS binary is
       # cross-built and is not run here.
