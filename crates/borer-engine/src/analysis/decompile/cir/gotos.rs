@@ -1776,23 +1776,23 @@ fn sinks(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>, mode: &mut Sink<'_>) -> b
         {
             continue;
         }
-        let mut reached = Ways::default();
-        ways(&list[k], f, false, &mut reached);
-        if reached.firm.is_empty() && reached.plain.is_empty() {
-            continue;
-        }
         let copies = fallouts(&list[k], f);
         if copies == 0 {
             continue;
         }
+        let mut reached = Ways::default();
+        ways(&list[k], f, false, &mut reached);
         for l in reached.firm.union(&reached.plain).copied() {
             let met = met.get_or_insert_with(|| meetings(list));
             let Some(end) = run_to(list, met, k + 1, l, &cx.after) else {
                 continue;
             };
             let run = &list[k + 1..end];
+            if larger(run, RUN_MAX) {
+                continue;
+            }
             let n = size(run);
-            if n == 0 || n > RUN_MAX || !reached.reach(l, run) || labelled(run) {
+            if n == 0 || !reached.reach(l, run) || labelled(run) {
                 continue;
             }
             if copies > 1 {
