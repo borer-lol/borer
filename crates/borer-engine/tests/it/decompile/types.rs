@@ -579,6 +579,24 @@ fn a_copy_of_an_integer_local_stays_a_word() {
     assert!(!declares_a_pointer(&out, "local_10"), "{out}");
 }
 
+/// A local stepped by a byte read from a `char*` whose address is taken
+/// takes `char*`.
+#[test]
+fn a_stepped_copy_of_a_char_pointer_whose_address_is_taken_takes_it() {
+    let raw = [
+        "// signature: void f(char *a1)",
+        "uint64_t local_8, local_10, local_18;",
+        "",
+        "local_8 = strdup(a1);",
+        "h(&local_8);",
+        "local_10 = local_8 + *(uint8_t*)local_18;",
+        "puts(local_10);",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(out.contains("char* local_10;"), "{out}");
+}
+
 /// A local copied into a local that takes `char*` from another copy
 /// takes `char*` too.
 #[test]
