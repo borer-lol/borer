@@ -494,14 +494,25 @@ impl Turn<'_> {
 
     /// Holds what this function filed for its callers until they are done.
     ///
+    /// A hold the function took before is given up. No render in the
+    /// engine files twice in one turn, so this guards a latent leak: a
+    /// render that called [`raw`] twice would otherwise hold its filing
+    /// past the sweep.
+    ///
     /// # Arguments
     ///
     /// * `filing` - The filing, maybe one another sweep holds too.
     fn file(&self, filing: &Arc<Filed>) {
-        if let Some(slot) = self.ready.lock().filed.get_mut(self.at) {
+        let ready = self.ready;
+        let before = {
+            let mut queue = ready.lock();
+            let Some(slot) = queue.filed.get_mut(self.at) else {
+                return;
+            };
             filing.holders.fetch_add(1, Ordering::AcqRel);
-            *slot = Some(Arc::downgrade(filing));
-        }
+            slot.replace(Arc::downgrade(filing))
+        };
+        ready.give_up(before.map(|held| (ready.entries[self.at], held)));
     }
 
     /// Returns whether a caller in the sweep waits for this function.
@@ -847,6 +858,38 @@ mod tests {
             )
         };
         assert_eq!(one.within(sweep).first(), Some(&Some((0, false))));
+    }
+
+    /// Decompiles a function twice in its turn, rendering it as its entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn raw_twice(
+        _: &Program,
+        _: &Analysis,
+        _: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<u64> {
+        raw(turn, Kept::NOTHING)?;
+        raw(turn, Kept::NOTHING)?;
+        Some(entry)
+    }
+
+    /// Checks a callee that files twice leaves no filing once swept.
+    ///
+    /// # Panics
+    ///
+    /// When a function lacks its text or `H`'s filing stayed.
+    #[test]
+    fn a_callee_filing_twice_leaves_nothing_held() {
+        let (p, a, entries) = ranked();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let got = one.within(|| render_all(&p, &a, &Overlay::default(), &entries, raw_twice));
+        assert_eq!(got, vec![Some(X), Some(Y), Some(H)]);
+        assert_eq!(a.derived.held("swept_text"), 0, "the filing stayed");
     }
 
     /// The entry of [`ranked`]'s small callee `H`.
