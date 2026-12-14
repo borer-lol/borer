@@ -122,7 +122,8 @@ pub(super) fn render_all<T: Send + Clone>(
         })
     });
     stripes.push(take());
-    ready.let_go(0..entries.len());
+    let held = ready.take_filed(&mut ready.lock(), 0..entries.len());
+    ready.give_up(held);
     let mut out: Vec<Option<T>> = vec![None; entries.len()];
     for (i, text) in stripes.into_iter().flatten() {
         if let Some(slot) = out.get_mut(i) {
@@ -410,17 +411,6 @@ impl<'a> Ready<'a> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lets go of what the functions at `positions` filed for their
-    /// callers; a position that filed nothing is passed over.
-    ///
-    /// # Arguments
-    ///
-    /// * `positions` - Positions in the sweep's entries.
-    fn let_go(&self, positions: impl IntoIterator<Item = usize>) {
-        let held = self.take_filed(&mut self.lock(), positions);
-        self.give_up(held);
-    }
-
     /// Takes the holds of the functions at `positions` that filed.
     ///
     /// # Arguments
@@ -571,18 +561,20 @@ impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.release();
         let ready = self.ready;
-        let mut done = Vec::new();
-        let mut queue = ready.lock();
-        for &j in ready.awaited.get(self.at).into_iter().flatten() {
-            if let Some(left) = queue.readers.get_mut(j) {
-                *left = left.saturating_sub(1);
-                if *left == 0 {
-                    done.push(j);
+        let held = {
+            let mut queue = ready.lock();
+            let mut done = Vec::new();
+            for &j in ready.awaited.get(self.at).into_iter().flatten() {
+                if let Some(left) = queue.readers.get_mut(j) {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        done.push(j);
+                    }
                 }
             }
-        }
-        drop(queue);
-        ready.let_go(done);
+            ready.take_filed(&mut queue, done)
+        };
+        ready.give_up(held);
     }
 }
 
