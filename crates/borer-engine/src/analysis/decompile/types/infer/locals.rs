@@ -6,7 +6,7 @@ use super::super::super::evidence::whole_read;
 use super::super::super::lexer::{Lex, Line, lex};
 use super::super::*;
 use super::{FOLLOW_MAX, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
-use crate::analysis::typelib;
+use crate::analysis::{components, typelib};
 use crate::program::BinaryFormat;
 use std::cell::OnceCell;
 
@@ -133,7 +133,7 @@ impl Pointers {
 /// A copy (`a = b;`, `a = b + 1;`) feeds the source's value to its target,
 /// and the targets of one chain write `a = b = v;` of no constant `v`
 /// feed each other, as they hold one value. Locals that feed each other
-/// round a cycle form one group ([`groups`]), typed as [`flow`] says. A
+/// round a cycle form one group ([`components`]), typed as [`flow`] says. A
 /// local is ruled out of the graph by its own uses ([`local_copies`]),
 /// or by copying a ruled out local whose assignment reads as no pointer
 /// or as another pointer type than its uses give ([`rule_out_copies`]).
@@ -189,7 +189,7 @@ fn copied_pointers(
     rule_out_copies(&definers, words, &mut state, api);
     let siblings = chains.siblings(&index);
     let feeds = copy_graph(&state, &siblings);
-    let group = groups(&feeds);
+    let group: Vec<Group> = components(&feeds).into_iter().map(Group).collect();
     let mut agreed = vec![Agreed::default(); state.len()];
     for (k, (word, &Group(g))) in state.iter().zip(&group).enumerate() {
         let Some(copies) = word.copies() else {
@@ -229,7 +229,14 @@ fn copied_pointers(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Local(usize);
 
-/// A group of locals that feed each other round a cycle ([`groups`]),
+impl From<Local> for usize {
+    /// Returns the local's place among the word locals.
+    fn from(Local(k): Local) -> Self {
+        k
+    }
+}
+
+/// A group of locals that feed each other round a cycle ([`components`]),
 /// numbered so that a group feeds only groups of lower numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Group(usize);
@@ -379,7 +386,7 @@ fn copy_graph(state: &[Word], siblings: &[Vec<Local>]) -> Vec<Vec<Local>> {
 /// * `agreed` - What each group's members agree on, by group, updated
 ///   in place.
 /// * `feeds` - The locals each local feeds ([`copy_graph`]).
-/// * `group` - The group of each local ([`groups`]).
+/// * `group` - The group of each local ([`components`]).
 fn flow(agreed: &mut [Agreed], feeds: &[Vec<Local>], group: &[Group]) {
     let mut order: Vec<usize> = (0..feeds.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(group[k]));
@@ -403,60 +410,6 @@ fn flow(agreed: &mut [Agreed], feeds: &[Vec<Local>], group: &[Group]) {
             agreed[from].meet(passed);
         }
     }
-}
-
-/// Returns the group of each local of a copy graph: the cycles of locals
-/// that feed each other, numbered so that a group feeds only groups of
-/// lower numbers.
-///
-/// Tarjan's search, run on an explicit stack so a long chain of copies
-/// cannot overflow the call stack, started from each local in order and
-/// following each local's edges in order.
-///
-/// # Arguments
-///
-/// * `feeds` - The locals each local feeds, by local.
-fn groups(feeds: &[Vec<Local>]) -> Vec<Group> {
-    /// Marks a local the search has not reached.
-    const UNSEEN: usize = usize::MAX;
-    let count = feeds.len();
-    let (mut seen_at, mut low, mut group) =
-        (vec![UNSEEN; count], vec![0; count], vec![UNSEEN; count]);
-    let (mut open, mut work, mut seen, mut found) = (Vec::new(), Vec::new(), 0, 0);
-    for start in 0..count {
-        if seen_at[start] == UNSEEN {
-            work.push((start, 0));
-        }
-        while let Some((v, edge)) = work.pop() {
-            if edge == 0 {
-                (seen_at[v], low[v]) = (seen, seen);
-                seen += 1;
-                open.push(v);
-            }
-            if let Some(&Local(w)) = feeds[v].get(edge) {
-                work.push((v, edge + 1));
-                if seen_at[w] == UNSEEN {
-                    work.push((w, 0));
-                } else if group[w] == UNSEEN {
-                    low[v] = low[v].min(seen_at[w]);
-                }
-                continue;
-            }
-            if low[v] == seen_at[v] {
-                while let Some(w) = open.pop() {
-                    group[w] = found;
-                    if w == v {
-                        break;
-                    }
-                }
-                found += 1;
-            }
-            if let Some(&(parent, _)) = work.last() {
-                low[parent] = low[parent].min(low[v]);
-            }
-        }
-    }
-    group.into_iter().map(Group).collect()
 }
 
 /// What the members of a group of copy-linked locals agree on.
@@ -1802,19 +1755,7 @@ fn is_bool_expr(rhs: &str) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Group, Local, LocalLines, groups, refine_locals};
-
-    /// A forward path of a million locals gives each its own group, each
-    /// numbered above the one it feeds, without recursing once per local.
-    #[test]
-    fn a_long_copy_path_is_grouped_without_recursion() {
-        const LOCALS: usize = 1_000_000;
-        let feeds: Vec<Vec<Local>> = (1..=LOCALS)
-            .map(|next| (next < LOCALS).then_some(Local(next)).into_iter().collect())
-            .collect();
-        let expected: Vec<Group> = (0..LOCALS).rev().map(Group).collect();
-        assert_eq!(groups(&feeds), expected);
-    }
+    use super::{LocalLines, refine_locals};
 
     /// A stack local is indexed on every line that holds its name.
     ///

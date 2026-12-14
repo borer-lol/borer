@@ -27,6 +27,8 @@ pub(crate) mod call_returns;
 pub mod cdecl;
 mod cell;
 pub mod classes;
+mod components;
+pub(crate) use components::components;
 pub mod decompile;
 mod descriptors;
 mod discover;
