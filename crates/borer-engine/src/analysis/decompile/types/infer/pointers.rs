@@ -163,16 +163,19 @@ fn accesses(
                 return None;
             }
             for (ty, width) in LOAD_TYPES {
-                let field = head.strip_suffix(&format!("*({ty}*)(")).and_then(|_| {
-                    let (sign, rest) = if let Some(r) = tail.strip_prefix(" + ") {
-                        (1, r)
-                    } else {
-                        (-1, tail.strip_prefix(" - ")?)
-                    };
-                    let k = parse_const(rest.get(..rest.find(')')?)?)?;
-                    (k < FIELD_OFFSET_MAX).then(|| sign * i64::try_from(k).unwrap_or(i64::MAX))
-                });
-                if head.ends_with(&format!("*({ty}*)")) {
+                let into_sum = ends_with_cast(head, "*(", ty, "(");
+                let field = into_sum
+                    .then(|| {
+                        let (sign, rest) = if let Some(r) = tail.strip_prefix(" + ") {
+                            (1, r)
+                        } else {
+                            (-1, tail.strip_prefix(" - ")?)
+                        };
+                        let k = parse_const(rest.get(..rest.find(')')?)?)?;
+                        (k < FIELD_OFFSET_MAX).then(|| sign * i64::try_from(k).unwrap_or(i64::MAX))
+                    })
+                    .flatten();
+                if ends_with_cast(head, "*(", ty, "") {
                     widths.insert(width);
                     types.insert(ty);
                     offsets.insert(0);
@@ -180,9 +183,9 @@ fn accesses(
                     widths.insert(width);
                     types.insert(ty);
                     offsets.insert(k);
-                } else if (head.ends_with(&format!("(({ty}*)")) && tail.starts_with(")["))
-                    || (head.ends_with(&format!("*({ty}*)(")) && indexed_by_int(lines, tail))
-                    || (head.ends_with(&format!("(({ty}*)(")) && indexed_cast(tail))
+                } else if (ends_with_cast(head, "((", ty, "") && tail.starts_with(")["))
+                    || (into_sum && indexed_by_int(lines, tail))
+                    || (ends_with_cast(head, "((", ty, "(") && indexed_cast(tail))
                     || commuted_index(lines, head, tail, ty)
                 {
                     widths.insert(width);
@@ -194,6 +197,22 @@ fn accesses(
         }
     }
     Some(walked)
+}
+
+/// Tells whether `head` ends with a cast to a pointer to `ty`, spelled
+/// `{lead}{ty}*){trail}`, without building that text.
+///
+/// # Arguments
+///
+/// * `head` - The text before a name.
+/// * `lead` - What opens the cast: `*(` for a load, `((` for an indexed one.
+/// * `ty` - The pointee type's name.
+/// * `trail` - What follows the cast: empty, or `(` before a sum.
+fn ends_with_cast(head: &str, lead: &str, ty: &str, trail: &str) -> bool {
+    head.strip_suffix(trail)
+        .and_then(|h| h.strip_suffix("*)"))
+        .and_then(|h| h.strip_suffix(ty))
+        .is_some_and(|h| h.ends_with(lead))
 }
 
 /// Tells whether `tail` closes a pointer cast over a sum that is then
@@ -388,4 +407,28 @@ fn steps(lines: &[String], copy: &str) -> Vec<Option<i64>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ends_with_cast;
+
+    /// A cast is read off the end of the text as the spelled cast would be
+    /// found there, and a longer type name with the same ending is another
+    /// type.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_cast_is_read_off_the_end_as_spelled() {
+        assert!(ends_with_cast("x = *(uint8_t*)(", "*(", "uint8_t", "("));
+        assert!(ends_with_cast("x = *(uint8_t*)", "*(", "uint8_t", ""));
+        assert!(ends_with_cast("x = ((int32_t*)(", "((", "int32_t", "("));
+        assert!(!ends_with_cast("x = *(uint8_t*)(", "*(", "int8_t", "("));
+        assert!(!ends_with_cast("x = *(uint8_t*)(", "((", "uint8_t", "("));
+        assert!(!ends_with_cast("x = *(uint8_t*)", "*(", "uint8_t", "("));
+        assert!(!ends_with_cast("*)(", "*(", "", "("));
+        assert!(ends_with_cast("*(*)(", "*(", "", "("));
+    }
 }
