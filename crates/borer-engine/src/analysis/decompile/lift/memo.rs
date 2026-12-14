@@ -246,7 +246,8 @@ mod tests {
     ///
     /// The callee at 0x1040 calls 0x1080, which clears `r8`; renaming
     /// 0x1080 to the stack probe `__chkstk` changes what the callee may
-    /// write, so the rename must touch the first ask's read-set.
+    /// write, so the rename must touch the first ask's read-set, and the
+    /// read-set of a whole decompile of the caller on a fresh analysis.
     #[test]
     fn the_one_ask_of_a_callees_writes_notes_what_it_read() {
         let mut code = vec![
@@ -278,5 +279,8 @@ mod tests {
         assert!(read_again.is_empty());
         assert_eq!(first, again);
         assert!(!first.contains(&Key::Reg(Register::R8)), "{first:?}");
+        let fresh = Analysis::compute(&p);
+        let (text, whole) = recording(|| decompile(&p, &fresh, &before, 0x1000));
+        assert!(edit.touches(&whole), "{text:?}");
     }
 }
