@@ -81,11 +81,9 @@ pub(in crate::analysis::decompile) fn fold_jumps(
     for _ in 0..ROUNDS {
         let mut refs = BTreeMap::new();
         let mut notes = Vec::new();
-        let mut taken = BTreeSet::new();
         for s in &body.stmts {
             each(s, &mut |x| {
                 jumps(x, &mut refs);
-                hoist::taken(x, &mut taken);
                 if let StmtKind::Comment(text) = &x.kind {
                     notes.push(format!("//{text}"));
                 }
@@ -103,7 +101,6 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             refs,
             ends,
             sets: &body.prov,
-            taken,
         };
         let stmts = &mut body.stmts;
         let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
@@ -113,7 +110,10 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, false))
             || relocate(stmts, &facts, Some(tails), &mut valued)
             || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, true))
-            || walk(stmts, &mut |list, cx| lifts(list, cx, &facts))
+            || {
+                let taken = hoist::taken(stmts);
+                walk(stmts, &mut |list, cx| lifts(list, cx, &facts, &taken))
+            }
             || walk(stmts, &mut |list, _| leaves(list))
             || walk(stmts, &mut |list, _| hoists(list))
             || walk(stmts, &mut |list, _| loops(list, &facts))
@@ -156,9 +156,6 @@ struct Facts<'f> {
     ends: &'f BTreeSet<u64>,
     /// The addresses each provenance id stands for.
     sets: &'f [Vec<u64>],
-    /// The names some statement takes the address of ([`hoist::taken`]),
-    /// which a store or a call may change.
-    taken: BTreeSet<String>,
 }
 
 /// What surrounds a statement list.

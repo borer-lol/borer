@@ -26,11 +26,18 @@ use super::{Cx, Facts, RUN_MAX, idle, labelled, larger, meetings, negate, run_to
 /// * `list` - The statements, rewritten in place.
 /// * `cx` - What surrounds them.
 /// * `f` - The facts.
+/// * `taken` - The names some statement of the function takes the address
+///   of ([`taken`]).
 ///
 /// # Returns
 ///
 /// Whether a jump was lifted.
-pub(super) fn lifts(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
+pub(super) fn lifts(
+    list: &mut Vec<Stmt>,
+    cx: &Cx,
+    f: &Facts<'_>,
+    taken: &BTreeSet<String>,
+) -> bool {
     let mut met = None;
     for k in 0..list.len() {
         let StmtKind::If {
@@ -70,7 +77,7 @@ pub(super) fn lifts(list: &mut Vec<Stmt>, cx: &Cx, f: &Facts<'_>) -> bool {
         if !pure(p)
             || !pure(q)
             || !names.iter().all(register)
-            || names.iter().any(|n| f.taken.contains(n))
+            || names.iter().any(|n| taken.contains(n))
             || arms.into_iter().any(|s| touches(s, &names))
         {
             continue;
@@ -175,6 +182,24 @@ fn touches(s: &Stmt, names: &BTreeSet<String>) -> bool {
     hit
 }
 
+/// Returns the names the statements of a body take the address of, nested
+/// ones included ([`taken_by`]).
+///
+/// Only [`lifts`] reads them, so the fold reads them only in a round that
+/// gets that far: the rules before it changed nothing, and the names are
+/// those of the body the round began with.
+///
+/// # Arguments
+///
+/// * `list` - The body's statements.
+pub(super) fn taken(list: &[Stmt]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in list {
+        each(s, &mut |x| taken_by(x, &mut out));
+    }
+    out
+}
+
 /// Adds to `out` the names a statement takes the address of: `&name` in
 /// its tree, and every word a lone `&` is followed by in a line the tree
 /// could not read ([`raw_taken`]).
@@ -183,7 +208,7 @@ fn touches(s: &Stmt, names: &BTreeSet<String>) -> bool {
 ///
 /// * `x` - The statement; the statements inside it are not read.
 /// * `out` - The names.
-pub(super) fn taken(x: &Stmt, out: &mut BTreeSet<String>) {
+fn taken_by(x: &Stmt, out: &mut BTreeSet<String>) {
     if let StmtKind::Raw(text) = &x.kind {
         raw_taken(text, out);
     }
