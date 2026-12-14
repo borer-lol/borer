@@ -103,12 +103,13 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             sets: &body.prov,
         };
         let stmts = &mut body.stmts;
+        let mut surveyed = None;
         let changed = walk(stmts, &mut |list, cx| local(list, cx, &facts))
             || walk(stmts, &mut |list, _| drop_labels(list, &facts.refs))
             || thread(stmts)
-            || relocate(stmts, &facts, None, &mut valued)
+            || relocate(stmts, &facts, None, &mut valued, &mut surveyed)
             || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, false))
-            || relocate(stmts, &facts, Some(tails), &mut valued)
+            || relocate(stmts, &facts, Some(tails), &mut valued, &mut surveyed)
             || walk(stmts, &mut |list, cx| sinks(list, cx, &facts, true))
             || {
                 let taken = hoist::taken(stmts);

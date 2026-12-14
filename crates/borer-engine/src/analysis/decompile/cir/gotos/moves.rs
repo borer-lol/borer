@@ -36,6 +36,15 @@ struct Spot {
     jumps: BTreeSet<Label>,
 }
 
+/// Where every label and every jump of a body stands ([`survey`]).
+#[derive(Debug)]
+pub(super) struct Survey {
+    /// Each label's spot.
+    spots: BTreeMap<Label, Spot>,
+    /// The frames around each jump to each label.
+    sites: BTreeMap<Label, Vec<Frames>>,
+}
+
 /// Records where every label and every jump stands.
 ///
 /// # Arguments
@@ -46,10 +55,7 @@ struct Spot {
 /// # Returns
 ///
 /// Each label's spot, and the frames around each jump to each label.
-fn survey(
-    list: &mut Vec<Stmt>,
-    f: &Facts<'_>,
-) -> (BTreeMap<Label, Spot>, BTreeMap<Label, Vec<Frames>>) {
+fn survey(list: &mut Vec<Stmt>, f: &Facts<'_>) -> Survey {
     let mut spots = BTreeMap::new();
     let mut sites: BTreeMap<Label, Vec<Frames>> = BTreeMap::new();
     walk(list, &mut |inner, cx| {
@@ -101,7 +107,7 @@ fn survey(
         }
         false
     });
-    (spots, sites)
+    Survey { spots, sites }
 }
 
 /// Tells whether code may move between two places: the same guarded
@@ -144,6 +150,8 @@ fn same_guards(a: &[(usize, Kind)], b: &[(usize, Kind)]) -> bool {
 /// * `copy` - Whether tails are copied, and a tail ending in `return
 ///   <expr>` among them ([`Tails`]); with `None` blocks only move.
 /// * `valued` - Set when a tail ending in `return <expr>` was copied.
+/// * `surveyed` - The body's survey, taken here when `None`: one round's
+///   two calls share it, since the rules between them changed nothing.
 ///
 /// # Returns
 ///
@@ -153,11 +161,12 @@ pub(super) fn relocate(
     f: &Facts<'_>,
     copy: Option<Tails>,
     valued: &mut bool,
+    surveyed: &mut Option<Survey>,
 ) -> bool {
-    let (spots, sites) = survey(list, f);
+    let Survey { spots, sites } = &*surveyed.get_or_insert_with(|| survey(list, f));
     let mut moved = BTreeSet::new();
     let mut held = BTreeSet::new();
-    for (l, spot) in &spots {
+    for (l, spot) in spots {
         let Some(at) = sites.get(l) else {
             continue;
         };
