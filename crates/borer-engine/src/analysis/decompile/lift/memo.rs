@@ -13,7 +13,7 @@ use super::*;
 pub(super) type ReadCounts = std::sync::Arc<[FxHashMap<Key, u32>]>;
 
 /// What the lift learns once per decompile ([`Ctx::memo`]).
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(in crate::analysis::decompile) struct Memo {
     /// Register-argument count of each callee looked at so far (see
     /// [`Exec::callee_reg_params`]); entries are only added.
@@ -25,6 +25,18 @@ pub(in crate::analysis::decompile) struct Memo {
     /// What each direct callee asked about so far may write, as the store
     /// answered ([`call_writes`]).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
+}
+
+/// Copies the callees' arities and starts both caches empty: a copy is
+/// the replay's snapshot to undo a failed proof with, and the caches it
+/// would carry are only rebuilt from the arities it keeps.
+impl Clone for Memo {
+    fn clone(&self) -> Self {
+        Self {
+            callee_arity: self.callee_arity.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// The later reads of the instruction a block's lift is at.
@@ -97,7 +109,8 @@ pub(super) fn block_read_counts(
 mod tests {
     use super::super::effects::{ASKED, COUNTED};
     use super::{
-        InstructionInfoFactory, Key, Register, block_read_counts, preserved_volatiles, read_counts,
+        InstructionInfoFactory, Key, Memo, ReadCounts, Register, block_read_counts,
+        preserved_volatiles, read_counts,
     };
     use crate::analysis::decompile::stack::worker;
     use crate::analysis::decompile::{decompile, new_ctx};
@@ -118,6 +131,19 @@ mod tests {
                 .join()
                 .expect("the worker ends")
         })
+    }
+
+    /// A copy of the memo, the replay's undo snapshot, keeps the arities
+    /// and none of the counts.
+    #[test]
+    fn a_copied_memo_keeps_no_counts() {
+        let mut m = Memo::default();
+        m.callee_arity.insert(0x1100, (0, 0, false));
+        m.read_counts
+            .insert((0x1000, 1), (1, ReadCounts::from(Vec::new())));
+        let copy = m.clone();
+        assert!(copy.read_counts.is_empty());
+        assert_eq!(copy.callee_arity, m.callee_arity);
     }
 
     /// A block's later reads are counted once per decompile, however often
