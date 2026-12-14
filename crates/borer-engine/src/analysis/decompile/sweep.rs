@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::unit::read_by_callers;
@@ -18,12 +19,19 @@ use crate::program::Program;
 const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
 
 /// What a swept callee files for its callers: all a caller's text reads.
+///
+/// Sweeps on one analysis under one overlay share a callee's filing, so it
+/// counts the sweeps holding it and goes when the last lets go. A sweep
+/// that takes it up as another lets go of the last hold finds it gone,
+/// which costs its callers a decompile through the memo, never a text.
 #[derive(Debug)]
 struct Filed {
     /// Its raw decompile's text.
     text: String,
     /// What its code shows that the text alone does not say.
     shown: Shown,
+    /// Sweeps holding it.
+    holders: AtomicUsize,
 }
 
 /// Renders many functions with `render` across the cores, the results in
@@ -35,7 +43,10 @@ struct Filed {
 /// callee of the sweep that a caller waits for (one in a lower strongly
 /// connected component, within the size cap) and whose text a caller
 /// reads files its raw decompile for its callers ([`raw`]), so it is
-/// decompiled once unless the memo's budget lets the filing go first. A
+/// decompiled once unless the filing goes first: the memo's budget may
+/// let go of it, or one sweep giving up its last hold as another files the
+/// same callee may drop it ([`Filed`]), which costs that sweep's callers a
+/// decompile through the memo. A
 /// callee in the caller's own component, one outside the sweep, and a
 /// function the caller's unit reads that it does not call directly are
 /// read through the memo instead ([`read_callee`]). A binary's few largest
@@ -413,7 +424,9 @@ impl<'a> Ready<'a> {
                 .collect()
         };
         for (entry, filing) in held {
-            FILINGS.let_go(&self.analysis.derived, self.names, entry, &filing);
+            if filing.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
+                FILINGS.let_go(&self.analysis.derived, self.names, entry, &filing);
+            }
         }
     }
 }
@@ -448,13 +461,14 @@ impl Turn<'_> {
         )
     }
 
-    /// Keeps what this function filed for its callers until they are done.
+    /// Holds what this function filed for its callers until they are done.
     ///
     /// # Arguments
     ///
-    /// * `filing` - The filing.
+    /// * `filing` - The filing, maybe one another sweep holds too.
     fn file(&self, filing: Arc<Filed>) {
         if let Some(slot) = self.ready.lock().filed.get_mut(self.at) {
+            filing.holders.fetch_add(1, Ordering::AcqRel);
             *slot = Some(filing);
         }
     }
@@ -574,6 +588,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
                 Filed {
                     text: d.text.clone(),
                     shown: d.shown.clone(),
+                    holders: AtomicUsize::new(0),
                 }
             };
             let weigh = |filed: &Filed| filed.text.capacity();
@@ -642,7 +657,8 @@ mod tests {
 
     /// Decompiles a function of [`chain`]`(2)` and renders it as its entry.
     ///
-    /// The callee then sweeps itself alone, and the caller reads the
+    /// The callee then sweeps itself alone, which files nothing, and then
+    /// the whole chain, which files the callee again; the caller reads the
     /// callee as a caller's text does.
     ///
     /// # Arguments
@@ -661,17 +677,20 @@ mod tests {
     ) -> Option<u64> {
         raw(turn, Kept::NOTHING)?;
         if entry == 0x1010 {
-            render_all(program, analysis, overlay, &[0x1010], raw_only);
+            for inner in [&[0x1010][..], &[0x1000, 0x1010]] {
+                render_all(program, analysis, overlay, inner, raw_only);
+            }
         } else {
             read_callee((program, analysis, overlay, 0x1010), |_, _| ());
         }
         Some(entry)
     }
 
-    /// Checks a sweep inside a render lets go of no filing it did not make.
+    /// Checks a sweep inside a render keeps a filing the outer sweep holds.
     ///
-    /// The outer caller still reads its callee's filing, and decompiles it
-    /// no second time.
+    /// Neither the inner sweep that files nothing nor the one that files
+    /// the same callee lets go of the outer sweep's filing, so the outer
+    /// caller reads it and decompiles the callee no second time.
     ///
     /// # Panics
     ///
