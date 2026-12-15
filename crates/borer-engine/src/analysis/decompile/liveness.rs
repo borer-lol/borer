@@ -329,7 +329,7 @@ fn held_fact<L: Lifter>(
 /// it anywhere in the function.
 ///
 /// PERF: what the stores cover is found once per block, store by store
-/// ([`first_covered`]), and each call reads it by its count of stores
+/// ([`lift::FrameReads::cover`]), and each call reads it by its count of stores
 /// before it, so no call holds or scans a set of the frame.
 ///
 /// # Arguments
@@ -374,8 +374,7 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
         if r.frame_reads.reads().is_empty() {
             continue;
         }
-        let covered = first_covered(r.frame_reads.stores(), &span, reach);
-        r.frame_reads.set_covered(covered);
+        r.frame_reads.cover(&span, reach);
         let covered = r.frame_reads.covered();
         for (seen, before) in r.frame_reads.reads() {
             if let SlotUse::Window(lo, _) = *seen {
@@ -389,58 +388,6 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
             }
         }
     }
-}
-
-/// Finds after how many of a block's stores each slot is first covered
-/// whole.
-///
-/// The bytes written grow store by store, kept as merged runs. A slot the
-/// runs hold whole after a store but not before overlaps that store, so
-/// only the slots near each store are looked at. A slot at `i64::MAX`
-/// spans no byte an offset names, so it is covered before any store.
-///
-/// # Arguments
-///
-/// * `stores` - The block's stores in order: offset and width in bits.
-/// * `span` - Every slot of the function with its length in bytes.
-/// * `reach` - The longest length in `span`.
-///
-/// # Returns
-///
-/// Each slot the stores cover whole, with how many of them first do.
-fn first_covered(
-    stores: &[(i64, u8)],
-    span: &BTreeMap<i64, i64>,
-    reach: i64,
-) -> BTreeMap<i64, lift::StoreCount> {
-    let mut covered: BTreeMap<i64, lift::StoreCount> = span
-        .range(i64::MAX..)
-        .map(|(&o, _)| (o, lift::StoreCount(0)))
-        .collect();
-    let mut runs: BTreeMap<i64, i64> = BTreeMap::new();
-    for (n, &(o, bits)) in stores.iter().enumerate() {
-        let end = o.saturating_add(i64::from(bits / 8).max(1));
-        if end <= o {
-            continue;
-        }
-        let (mut lo, mut hi) = (o, end);
-        if let Some((&s, &e)) = runs.range(..=lo).next_back()
-            && e >= lo
-        {
-            lo = s;
-        }
-        while let Some((&s, &e)) = runs.range(lo..=hi).next() {
-            runs.remove(&s);
-            hi = hi.max(e);
-        }
-        runs.insert(lo, hi);
-        for (&s, &len) in span.range(o.saturating_sub(reach - 1)..end) {
-            if s >= lo && s.saturating_add(len) <= hi {
-                covered.entry(s).or_insert(lift::StoreCount(n + 1));
-            }
-        }
-    }
-    covered
 }
 
 /// Computes backward liveness over slot offsets.
@@ -1345,7 +1292,7 @@ mod tests {
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX, StoreCount};
+    use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX};
     use crate::analysis::decompile::verify::Rng;
     use crate::isa::x86::ConditionCode;
 
@@ -1419,20 +1366,23 @@ mod tests {
         }
     }
 
-    /// Returns reads that each see a window after one store, with
-    /// `covered` the slots it covers whole, as [`widen_slots`] leaves them.
+    /// Returns reads that each see a window after a one-byte store to each
+    /// slot of `covered`, which they then cover whole, as [`widen_slots`]
+    /// leaves them.
     ///
     /// # Arguments
     ///
     /// * `reads` - What each read sees.
-    /// * `covered` - The slots the store covers whole.
+    /// * `covered` - The slots the stores cover whole.
     fn frame(reads: &[SlotUse], covered: &[i64]) -> FrameReads {
         let mut frame = FrameReads::default();
-        frame.push_store(0, 8);
+        for &o in covered {
+            frame.push_store(o, 8);
+        }
         for seen in reads {
             frame.push_read(seen.clone());
         }
-        frame.set_covered(covered.iter().map(|&o| (o, StoreCount(1))).collect());
+        frame.cover(&covered.iter().map(|&o| (o, 1)).collect(), 1);
         frame
     }
 
@@ -1503,7 +1453,7 @@ mod tests {
             let mut seen_by_reads = BTreeSet::new();
             for (seen, n) in r.frame_reads.reads() {
                 let mut written = BTreeSet::new();
-                for &(o, bits) in &r.frame_reads.stores()[..n.0] {
+                for &(o, bits) in r.frame_reads.first_stores(*n) {
                     written.extend(o..o.saturating_add(width(bits)));
                 }
                 let whole =
