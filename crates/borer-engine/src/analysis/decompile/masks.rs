@@ -119,7 +119,9 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
 /// line is read for the variables it names, in their order, rather than
 /// every variable being looked for in every line: a function of thousands
 /// of lines declares hundreds of narrow locals. A name that is no
-/// identifier is looked for as text, as before.
+/// identifier is looked for as text, as before. A line's variables are
+/// listed once, and again only after a strip changed the line: a
+/// declaration naming thousands of them is read once, not once per name.
 ///
 /// # Arguments
 ///
@@ -140,9 +142,8 @@ pub(super) fn strip_widths(
             loose.push(k);
         }
     }
-    for line in lines {
-        let mut from = 0;
-        while let Some(k) = tokens(line)
+    let named = |line: &str, from: usize| {
+        let mut ks: Vec<usize> = tokens(line)
             .filter_map(|w| at.get(w))
             .flatten()
             .copied()
@@ -153,16 +154,25 @@ pub(super) fn strip_widths(
                     .filter(|&k| typed.get(k).is_some_and(|(n, _)| line.contains(n.as_str()))),
             )
             .filter(|&k| k >= from)
-            .min()
-        {
-            from = k + 1;
+            .collect();
+        ks.sort_unstable();
+        ks.dedup();
+        ks.into_iter()
+    };
+    for line in lines {
+        let mut ahead = named(line.as_str(), 0);
+        while let Some(k) = ahead.next() {
             let Some((name, ty)) = typed.get(k) else {
                 break;
             };
             if let Some((casts, mask)) = narrow_type(ty)
                 && keep(line)
             {
-                *line = strip_width(line, name, casts, mask);
+                let stripped = strip_width(line, name, casts, mask);
+                if stripped != *line {
+                    *line = stripped;
+                    ahead = named(line.as_str(), k + 1);
+                }
             }
         }
     }
@@ -1215,6 +1225,105 @@ fn top_op(expr: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((left, op, right))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod width_tests {
+    //! [`strip_widths`] against the scan it replaced, on drawn lines.
+
+    use super::{is_declaration, is_ident, narrow_type, strip_width, strip_widths, tokens};
+    use crate::analysis::decompile::tests::Draw;
+
+    /// Strips widths variable by variable, each looked for in every line
+    /// as it stands: what [`strip_widths`] must agree with.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The lines, rewritten in place.
+    /// * `typed` - The variables with their declared types.
+    /// * `keep` - Whether a line, as it stands, may change.
+    fn strip_widths_plain(
+        lines: &mut [String],
+        typed: &[(String, &'static str)],
+        keep: impl Fn(&str) -> bool,
+    ) {
+        for line in lines {
+            for (name, ty) in typed {
+                let named = if is_ident(name) {
+                    tokens(line).any(|w| w == name.as_str())
+                } else {
+                    line.contains(name.as_str())
+                };
+                if named
+                    && let Some((casts, mask)) = narrow_type(ty)
+                    && keep(line)
+                {
+                    *line = strip_width(line, name, casts, mask);
+                }
+            }
+        }
+    }
+
+    /// Listing a line's variables once strips what a read per variable did.
+    ///
+    /// The lines are drawn: casts, masks, declarations and a name that is no
+    /// identifier, with one variable typed twice.
+    #[test]
+    fn strip_widths_agrees_with_reading_each_line_per_variable() {
+        const FRAGMENTS: [&str; 18] = [
+            "var1",
+            "(uint32_t)var1",
+            "(var1 & 0xffffffff)",
+            "var2 & 0xffff",
+            "(uint16_t)var2",
+            "(int32_t)var3",
+            "(int64_t)(int32_t)var3",
+            "rax & 0xff",
+            "(uint8_t)rax",
+            "(a->b & 0xffffffff)",
+            "var4",
+            "sub_1(",
+            ")",
+            " + ",
+            " = ",
+            " << 0xa",
+            " == 5",
+            ";",
+        ];
+        let typed: Vec<(String, &'static str)> = [
+            ("var1", "uint32_t"),
+            ("var2", "uint16_t"),
+            ("rax", "uint8_t"),
+            ("var3", "int32_t"),
+            ("var4", "uint64_t"),
+            ("a->b", "uint32_t"),
+            ("var1", "uint16_t"),
+        ]
+        .map(|(n, ty)| (n.to_owned(), ty))
+        .into();
+        let keep = |l: &str| !l.starts_with("//") && !is_declaration(l);
+        let mut draw = Draw {
+            state: 0xda94_2042_e4dd_58b5,
+        };
+        for _ in 0..2000 {
+            let lines: Vec<String> = (0..draw.below(6))
+                .map(|_| match draw.below(8) {
+                    0 => "uint32_t var1, var2, var3;".to_owned(),
+                    _ => (0..1 + draw.below(8))
+                        .map(|_| draw.pick(&FRAGMENTS))
+                        .collect(),
+                })
+                .collect();
+            let (mut new, mut plain) = (lines.clone(), lines);
+            strip_widths(&mut new, &typed, keep);
+            strip_widths_plain(&mut plain, &typed, keep);
+            assert_eq!(new, plain);
+        }
+    }
 }
 
 #[cfg(test)]
