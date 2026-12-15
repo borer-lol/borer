@@ -3,6 +3,7 @@
 //! decompiles.
 
 use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::render::next_steps_for;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
@@ -137,36 +138,66 @@ fn a_thread_local_slot_past_the_top_decompiles() {
     assert!(decompile(&p, &a, &Overlay::default(), 0x1000).is_some());
 }
 
-/// A 32-bit function of 20 000 jumps back to its entry decompiles.
+/// A 32-bit function of many jumps back to its entry decompiles, with
+/// its next steps, in time linear in the jumps.
 ///
-/// Each jump is a block. Reading the convention asks nothing of a
-/// conditional jump, and a scan of a function's head stops at its cap of
-/// instructions rather than stepping through every block after it.
-///
-/// `F: mov eax, [ecx]`, then 20 000 times `jnz F`, then `ret`. Each jump's
-/// target is a function entry, so a convention read that scanned every
-/// jump's target to its last block took the square of the block count.
-/// No counter of that work is exposed, so the test asserts only that the
-/// decompile returns.
+/// `F: mov eax, [ecx]`, then the jumps, each `jnz F`, then `ret`. Each
+/// jump is a block. Reading the convention asks nothing of a conditional
+/// jump, and a scan of a function's head stops at its cap of instructions
+/// rather than stepping through every block after it. Three readings took
+/// the square of the jumps: each jump's test was compared with every
+/// earlier one's for a twin, each guard merge copied the entry's whole
+/// predecessor list for every jump it took in, and the next steps' loop
+/// rule read every block for each jump back. Eight times the jumps now
+/// take about eight times the time, where those took sixty-four. The
+/// bound, thirty-two, holds while the gate runs heavy steps beside it.
 #[test]
 fn a_ladder_of_jumps_to_the_entry_decompiles() {
-    /// The jumps back to the entry.
-    const RUNGS: usize = 20_000;
+    /// The jumps back to the entry in the shorter ladder.
+    const RUNGS: usize = 4000;
     let _serial = super::serial();
-    let mut code = vec![0x8b, 0x01]; // ASM: mov eax, [ecx]
-    for _ in 0..RUNGS {
-        let back = i32::try_from(code.len() + 6).unwrap();
-        code.extend([0x0f, 0x85]); // ASM: jnz 0x401000
-        code.extend((-back).to_le_bytes());
-    }
-    code.push(0xc3); // ASM: ret
-    let size = u64::try_from(code.len()).unwrap();
-    let text = Section::mapped(".text", 0x40_1000, 0, size, false, true);
-    let mut p = Program::raw(code, Arch::X86, 0x40_0000, Some(0x40_1000), vec![text]);
-    p.format = BinaryFormat::Pe;
-    let a = Analysis::compute(&p);
-    let text = decompile(&p, &a, &Overlay::default(), 0x40_1000);
-    assert!(text.is_none_or(|t| !t.is_empty()));
+    let timed = |rungs: usize| {
+        let mut code = vec![0x8b, 0x01]; // ASM: mov eax, [ecx]
+        for _ in 0..rungs {
+            let back = i32::try_from(code.len() + 6).unwrap();
+            code.extend([0x0f, 0x85]); // ASM: jnz 0x401000
+            code.extend((-back).to_le_bytes());
+        }
+        code.push(0xc3); // ASM: ret
+        let size = u64::try_from(code.len()).unwrap();
+        let text = Section::mapped(".text", 0x40_1000, 0, size, false, true);
+        let mut p = Program::raw(code, Arch::X86, 0x40_0000, Some(0x40_1000), vec![text]);
+        p.format = BinaryFormat::Pe;
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test bounds the time a hostile image takes"
+        )]
+        let started = std::time::Instant::now();
+        let text = decompile(&p, &a, &o, 0x40_1000);
+        std::hint::black_box(next_steps_for(
+            &p,
+            &a,
+            &o,
+            0x40_1000,
+            text.as_deref().unwrap_or_default(),
+        ));
+        let took = started.elapsed();
+        assert!(text.is_none_or(|t| !t.is_empty()));
+        took
+    };
+    let short = timed(RUNGS);
+    let long = timed(8 * RUNGS);
+    println!(
+        "ladder: {RUNGS} jumps in {short:?}, {} in {long:?}",
+        8 * RUNGS
+    );
+    assert!(
+        long <= short * 32 + std::time::Duration::from_millis(100),
+        "{} jumps took {long:?}, {RUNGS} took {short:?}",
+        8 * RUNGS
+    );
 }
 
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.
