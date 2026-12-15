@@ -1,68 +1,36 @@
 //! The rewrites on hand-written text, each beside a case that keeps its
 //! form.
 
-use super::{
-    and_chain, choices, clamp_hoist, complement_bits, dup_merge, hoist_break_copy, kept,
-    kept_select, may_start, merge_shared_return, or_default, preassigned_if_else,
-    redundant_if_return, select_statements, truth_diamond, truths,
-};
+use super::{RULES, Rule, select_statements};
 
-/// One rule of the loop in [`select_statements`], run alone at a line.
-type Rule = fn(&mut Vec<String>, usize) -> bool;
-
-/// Every rule of the loop, by name, with no gate in front.
-const RULES: [(&str, Rule); 15] = [
-    ("unspell", |l, k| {
-        kept::unspell(l, k, "uint64_t", &[]).is_some()
-    }),
-    ("kept_select", |l, k| {
-        l.get(k).and_then(|t| kept_select(t)).is_some()
-    }),
-    ("clamp_hoist", clamp_hoist),
-    ("hoist_break_copy", hoist_break_copy),
-    ("and_chain", and_chain),
-    ("redundant_if_return", redundant_if_return),
-    ("merge_shared_return", merge_shared_return),
-    ("preassigned_if_else", preassigned_if_else),
-    ("or_default", or_default),
-    ("named_choice", choices::named_choice),
-    ("complement_bits", complement_bits),
-    ("dup_merge", dup_merge),
-    ("truth_diamond", truth_diamond),
-    ("return_chain", truths::return_chain),
-    ("register_choice", choices::register_choice),
-];
-
-/// Returns the names of the rules that rewrite line `k` of `text`, each
-/// run alone on its own copy.
+/// Tells whether `rule`, run alone with no gate in front, rewrites line
+/// `k` of `text`.
 ///
 /// # Arguments
 ///
+/// * `rule` - The rule.
 /// * `text` - A function.
 /// * `k` - The line.
-fn firing(text: &str, k: usize) -> Vec<&'static str> {
-    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    RULES
-        .iter()
-        .filter(|(_, rule)| rule(&mut lines.clone(), k))
-        .map(|(name, _)| *name)
-        .collect()
+fn fires(rule: &Rule, text: &str, k: usize) -> bool {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    (rule.apply)(&mut lines, k, "uint64_t", &[]).is_some()
 }
 
-/// Tells whether the gate lets line `k` of `text` through.
+/// Tells whether line `k` of `text` meets what `rule` needs to start.
 ///
 /// # Arguments
 ///
+/// * `rule` - The rule.
 /// * `text` - A function.
 /// * `k` - The line.
-fn gated(text: &str, k: usize) -> bool {
+fn starts(rule: &Rule, text: &str, k: usize) -> bool {
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    may_start(&lines, k)
+    rule.start.holds(&lines, k)
 }
 
-/// Each rule fires on its own text at a line the gate lets through, and
-/// on no line of any of these texts does a rule fire where the gate
-/// says none can.
+/// Each rule of the table fires on its own text at a line that meets its
+/// start, and on no line of any of these texts does a rule fire where its
+/// start fails.
 #[test]
 fn the_gate_lets_every_rule_through() {
     let cases = [
@@ -138,17 +106,26 @@ fn the_gate_lets_every_rule_through() {
             "void *var3;\nuint32_t local_18;\n\nif (a2 == 0) {\n  var3 = nullptr;\n} else {\n  var3 = a2 + 8;\n}\n",
         ),
     ];
-    for (rule, k, text) in cases {
-        assert!(firing(text, k).contains(&rule), "{rule} on {text:?}");
-        assert!(gated(text, k), "{rule} gated out on {text:?}");
-        for at in 0..text.lines().count() {
-            assert!(
-                gated(text, at) || firing(text, at).is_empty(),
-                "line {at} of {text:?}"
-            );
+    for (name, k, text) in cases {
+        let rule = RULES.iter().find(|r| r.name == name);
+        assert!(
+            rule.is_some_and(|r| fires(r, text, k) && starts(r, text, k)),
+            "{name} on {text:?}"
+        );
+    }
+    for rule in &RULES {
+        let case = cases.iter().find(|(name, ..)| *name == rule.name);
+        assert!(case.is_some(), "no case for {}", rule.name);
+        for (_, _, text) in cases {
+            for at in 0..text.lines().count() {
+                assert!(
+                    starts(rule, text, at) || !fires(rule, text, at),
+                    "{} at line {at} of {text:?}",
+                    rule.name
+                );
+            }
         }
     }
-    assert_eq!(RULES.len(), cases.len());
 }
 
 /// A function the gate rejects at every line comes back unchanged.
@@ -168,8 +145,10 @@ fn a_function_the_gate_rejects_is_unchanged() {
     for text in texts {
         assert_eq!(select_statements(text, "uint64_t", &[]), text);
         for at in 0..text.lines().count() {
-            assert!(!gated(text, at), "line {at} of {text:?}");
-            assert!(firing(text, at).is_empty(), "line {at} of {text:?}");
+            for rule in &RULES {
+                assert!(!starts(rule, text, at), "line {at} of {text:?}");
+                assert!(!fires(rule, text, at), "line {at} of {text:?}");
+            }
         }
     }
 }

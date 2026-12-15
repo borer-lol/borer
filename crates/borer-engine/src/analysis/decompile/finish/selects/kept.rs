@@ -5,7 +5,7 @@ use super::*;
 
 /// The extremum helpers: each name, the compare under which it takes its
 /// other operand over the kept one, and whether it compares unsigned.
-const SPELLED: [(&str, &str, bool); 4] = [
+pub(super) const SPELLED: [(&str, &str, bool); 4] = [
     ("umax", "<", true),
     ("umin", ">", true),
     ("max", "<", false),

@@ -46,48 +46,20 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
     let mut changed = false;
     let mut k = 0;
     while k < lines.len() {
-        if !may_start(&lines, k) {
-            k += 1;
-            continue;
-        }
-        if let Some(n) = kept::unspell(&mut lines, k, word, taken) {
-            changed = true;
-            k += n;
-            continue;
-        }
-        if let Some(rewritten) = lines.get(k).and_then(|l| kept_select(l)) {
-            let n = rewritten.len();
-            lines.splice(k..=k, rewritten);
-            changed = true;
-            k += n;
-            continue;
-        }
-        if clamp_hoist(&mut lines, k) {
-            changed = true;
-            k += 3;
-            continue;
-        }
-        if hoist_break_copy(&mut lines, k)
-            || and_chain(&mut lines, k)
-            || redundant_if_return(&mut lines, k)
-            || merge_shared_return(&mut lines, k)
-            || preassigned_if_else(&mut lines, k)
-            || or_default(&mut lines, k)
-            || choices::named_choice(&mut lines, k)
-            || complement_bits(&mut lines, k)
-        {
-            changed = true;
-            continue;
-        }
-        if dup_merge(&mut lines, k) {
-            changed = true;
-            k = k.saturating_sub(1);
-            continue;
-        }
-        changed |= truth_diamond(&mut lines, k)
-            || truths::return_chain(&mut lines, k)
-            || choices::register_choice(&mut lines, k);
-        k += 1;
+        let step = RULES.iter().find_map(|rule| {
+            if rule.start.holds(&lines, k) {
+                (rule.apply)(&mut lines, k, word, taken)
+            } else {
+                None
+            }
+        });
+        changed |= step.is_some();
+        k = match step {
+            Some(Step::By(n)) => k + n,
+            Some(Step::Stay) => k,
+            Some(Step::Back) => k.saturating_sub(1),
+            Some(Step::Next) | None => k + 1,
+        };
     }
     let flags = byte_names(&lines);
     for line in lines
@@ -107,28 +79,157 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
     out
 }
 
-/// Tells whether a rule of [`select_statements`] can start at line `k`.
+/// What a rule of [`select_statements`] needs at the line it starts at.
 ///
-/// Each rule needs an `if (` opening line `k` or the next, a `?` on line
-/// `k`, or a helper's name there (`min`, `max`, which `umin` and `umax`
-/// hold): a line without any matches no rule, so the pass steps over it.
-///
-/// # Arguments
-///
-/// * `lines` - The body lines.
-/// * `k` - The line.
-fn may_start(lines: &[String], k: usize) -> bool {
-    let opens = |j: usize| {
-        lines
-            .get(j)
-            .is_some_and(|l| l.trim_start().starts_with("if ("))
-    };
-    opens(k)
-        || opens(k + 1)
-        || lines
-            .get(k)
-            .is_some_and(|l| l.contains('?') || l.contains("max") || l.contains("min"))
+/// Each rule's first check is one of these, and a rule returns before it
+/// edits anything when its check fails, so the pass runs only the rules
+/// whose need a line meets.
+#[derive(Debug, Clone, Copy)]
+enum Start {
+    /// An `if (` opens line `k`.
+    Opens,
+    /// An `if (` opens line `k + 1`.
+    OpensNext,
+    /// Line `k` holds a `?`.
+    Choice,
+    /// Line `k` holds a helper's name ([`kept::SPELLED`]).
+    Helper,
 }
+
+impl Start {
+    /// Tells whether line `k` meets the need.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `k` - The line.
+    fn holds(self, lines: &[String], k: usize) -> bool {
+        let opens = |j: usize| {
+            lines
+                .get(j)
+                .is_some_and(|l| l.trim_start().starts_with("if ("))
+        };
+        let line = lines.get(k).map_or("", String::as_str);
+        match self {
+            Self::Opens => opens(k),
+            Self::OpensNext => opens(k + 1),
+            Self::Choice => line.contains('?'),
+            Self::Helper => kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
+        }
+    }
+}
+
+/// Where [`select_statements`] goes on once a rule rewrote line `k`.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// On past the lines the rewrite wrote.
+    By(usize),
+    /// To line `k` again.
+    Stay,
+    /// To the line before `k`.
+    Back,
+    /// To the line after `k`.
+    Next,
+}
+
+/// One rule of [`select_statements`].
+struct Rule {
+    /// The rule's name.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the tests name the rule a case is for")
+    )]
+    name: &'static str,
+    /// What the rule needs at line `k`.
+    start: Start,
+    /// Rewrites at line `k`, given the word type and the helpers' names
+    /// the image holds, and says where the pass goes on, or `None`.
+    apply: fn(&mut Vec<String>, usize, &str, &[&str]) -> Option<Step>,
+}
+
+/// The rules of [`select_statements`], in the order they are tried.
+const RULES: [Rule; 15] = [
+    Rule {
+        name: "unspell",
+        start: Start::Helper,
+        apply: |l, k, word, taken| kept::unspell(l, k, word, taken).map(Step::By),
+    },
+    Rule {
+        name: "kept_select",
+        start: Start::Choice,
+        apply: |l, k, _, _| {
+            let rewritten = l.get(k).and_then(|t| kept_select(t))?;
+            let n = rewritten.len();
+            l.splice(k..=k, rewritten);
+            Some(Step::By(n))
+        },
+    },
+    Rule {
+        name: "clamp_hoist",
+        start: Start::Choice,
+        apply: |l, k, _, _| clamp_hoist(l, k).then_some(Step::By(3)),
+    },
+    Rule {
+        name: "hoist_break_copy",
+        start: Start::Opens,
+        apply: |l, k, _, _| hoist_break_copy(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "and_chain",
+        start: Start::Opens,
+        apply: |l, k, _, _| and_chain(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "redundant_if_return",
+        start: Start::Opens,
+        apply: |l, k, _, _| redundant_if_return(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "merge_shared_return",
+        start: Start::Opens,
+        apply: |l, k, _, _| merge_shared_return(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "preassigned_if_else",
+        start: Start::OpensNext,
+        apply: |l, k, _, _| preassigned_if_else(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "or_default",
+        start: Start::Opens,
+        apply: |l, k, _, _| or_default(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "named_choice",
+        start: Start::Opens,
+        apply: |l, k, _, _| choices::named_choice(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "complement_bits",
+        start: Start::Choice,
+        apply: |l, k, _, _| complement_bits(l, k).then_some(Step::Stay),
+    },
+    Rule {
+        name: "dup_merge",
+        start: Start::Opens,
+        apply: |l, k, _, _| dup_merge(l, k).then_some(Step::Back),
+    },
+    Rule {
+        name: "truth_diamond",
+        start: Start::Opens,
+        apply: |l, k, _, _| truth_diamond(l, k).then_some(Step::Next),
+    },
+    Rule {
+        name: "return_chain",
+        start: Start::Opens,
+        apply: |l, k, _, _| truths::return_chain(l, k).then_some(Step::Next),
+    },
+    Rule {
+        name: "register_choice",
+        start: Start::Opens,
+        apply: |l, k, _, _| choices::register_choice(l, k).then_some(Step::Next),
+    },
+];
 
 /// The names the function declares a byte wide: `uint8_t` and `bool`
 /// locals and parameters, and the `g8_` globals.
