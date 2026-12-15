@@ -137,6 +137,41 @@ pub(crate) const KEYWORDS: [&str; 32] = [
     "volatile", "while",
 ];
 
+/// The name the decompiled text gives Windows' fast fail, `int 0x29`,
+/// which ends the process with the code it is passed.
+pub(crate) const FAST_FAIL: &str = "__fastfail";
+
+/// The name the decompiled text gives a trap, which ends the program where
+/// it stands.
+pub(crate) const TRAP: &str = "__builtin_trap";
+
+/// The words no name the decompiled text prints may open with.
+///
+/// The text's passes read a line that starts with one as a statement's
+/// control: C's statement keywords, the heads and handlers of `try` and
+/// `__try`, and the calls that end a path ([`FAST_FAIL`], [`TRAP`]).
+pub(crate) const CONTROL_WORDS: [&str; 19] = [
+    "if",
+    "else",
+    "while",
+    "for",
+    "do",
+    "switch",
+    "case",
+    "default",
+    "return",
+    "goto",
+    "break",
+    "continue",
+    "try",
+    "catch",
+    "__try",
+    "__except",
+    "__finally",
+    FAST_FAIL,
+    TRAP,
+];
+
 /// Tells whether `text` is an identifier a name may take: a letter or `_`
 /// first, then letters, digits or `_`, at most [`crate::text::OUTSIDE_MAX`]
 /// of them.

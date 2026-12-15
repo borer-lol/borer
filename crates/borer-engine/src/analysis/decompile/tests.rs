@@ -649,7 +649,7 @@ fn repeated_statements_fold() {
 
 use super::{
     LIFT_TMP_BASE, SKELETON_LINE_MAX, clip_statement, fold_guarded_runs, impure, normalize_temps,
-    opening_control_word, transfers, unreserved,
+    opening_control_word, transfers, traps, unreserved,
 };
 
 /// Builds the three lines of one guarded call over `local`.
@@ -794,12 +794,11 @@ fn normalize_temps_leaves_clean_text_alone() {
 
 /// A line ends its path only at a trap or a fast fail.
 ///
-/// The fast fail is any line that opens `__fastfail(` and closes `);`,
-/// whatever it is passed, quotes and parentheses included, since no name
-/// spells it; the trap only as the whole statement. Neither ends a path
-/// as another interrupt, a call whose name only contains the fast fail's,
-/// a literal or comment that spells it, an assignment, or a statement
-/// under a condition or a label.
+/// The fast fail counts whatever it is passed, a parenthesis in a literal
+/// included, and only as the whole statement the lifter writes: not at
+/// another interrupt, a call whose name only contains the fast fail's, a
+/// literal or comment that spells it, an assignment, a store to a name
+/// spelled like a call to it, or a fast fail under a condition or a label.
 #[test]
 fn only_a_trap_or_a_fast_fail_ends_a_line() {
     for line in [
@@ -807,8 +806,6 @@ fn only_a_trap_or_a_fast_fail_ends_a_line() {
         "__fastfail(7);",
         "  __fastfail(var1 + 2);",
         "__fastfail(f(\"a)b\"));",
-        "__fastfail(a'b);",
-        "__fastfail(`anonymous namespace'::g);",
     ] {
         assert!(transfers(line), "{line}");
     }
@@ -824,8 +821,23 @@ fn only_a_trap_or_a_fast_fail_ends_a_line() {
         "case 3: __fastfail(7);",
         "if (c) __builtin_trap();",
         "x = __builtin_trap();",
+        "__fastfail(0) = rand();",
+        "__fastfail(x) = g();",
     ] {
         assert!(!transfers(line), "{line}");
+    }
+}
+
+/// A fast fail passed a name holding a quote is missed, a known miss
+/// rather than a right answer.
+///
+/// The quote opens a literal the lexer never closes, so the call's `(`
+/// has no `)`. The rule errs toward missing a fast fail, which costs a
+/// structure check, over a false one, which deletes the text after it.
+#[test]
+fn a_fast_fail_passed_a_quoted_name_is_missed() {
+    for line in ["__fastfail(a'b);", "__fastfail(`anonymous namespace'::g);"] {
+        assert!(!traps(line), "{line}");
     }
 }
 
@@ -866,6 +878,10 @@ fn a_control_word_prints_renamed() {
     );
     assert_eq!(opening_control_word("return::x"), Some(("return", "::x")));
     assert_eq!(opening_control_word("goto L"), Some(("goto", " L")));
+    assert_eq!(
+        opening_control_word(" __fastfail"),
+        Some(("__fastfail", ""))
+    );
     for name in [
         "__fastfail_",
         "fastfail",
@@ -882,5 +898,6 @@ fn a_control_word_prints_renamed() {
     assert_eq!(unreserved("__fastfail".into()), "__fastfail_");
     assert_eq!(unreserved("__fastfail(x".into()), "__fastfail_(x");
     assert_eq!(unreserved("return::x".into()), "return_::x");
+    assert_eq!(unreserved(" __fastfail".into()), " __fastfail_");
     assert_eq!(unreserved("returns".into()), "returns");
 }

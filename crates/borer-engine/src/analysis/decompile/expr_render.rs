@@ -73,28 +73,41 @@ pub(super) struct Names<'a> {
     pub float_params: std::sync::Arc<std::collections::BTreeMap<u8, Ty>>,
 }
 
-/// A data symbol's name as C can spell it.
+/// A data symbol's name as C can spell it ([`c_spelling`]).
 ///
 /// Compilers name a function's static local `func.name` (clang) or
 /// `name.0` (gcc), and some toolchains use `$` or `@`; none of those is a
-/// C identifier, and `h.ops` reads as a member access. Each such character
-/// becomes `_`. A demangled C++ name (`ns::Class::member`) keeps its
-/// spelling: it is read as the qualified name it is. A control word
-/// (`return`) takes a trailing `_` ([`super::unreserved`]).
+/// C identifier, and `h.ops` reads as a member access.
 ///
 /// # Arguments
 ///
 /// * `raw` - The symbol's name.
 pub(super) fn data_name(raw: &str) -> String {
-    let name = crate::search::demangled_name(raw);
-    if name.contains("::") || name.contains('(') {
-        return name;
-    }
-    let name: String = name
-        .chars()
-        .map(|c| if matches!(c, '.' | '$' | '@') { '_' } else { c })
-        .collect();
-    super::unreserved(std::borrow::Cow::Owned(name)).into_owned()
+    c_spelling(&crate::search::demangled_name(raw)).into_owned()
+}
+
+/// Returns a symbol's name as the text spells it.
+///
+/// Each `.`, `$` and `@` becomes `_`, unless the name is a qualified C++
+/// name (`ns::Class::member`) or holds a parenthesis, which keep their
+/// spelling. Either way a name that opens with a control word takes `_`
+/// after it ([`super::unreserved`]), so no name reads as a line the lifter
+/// writes.
+///
+/// # Arguments
+///
+/// * `name` - The name, demangled and without its module.
+///
+/// # Returns
+///
+/// The name, borrowed where nothing in it changes.
+fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
+    let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
+    super::unreserved(if kept {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
+    })
 }
 
 impl Names<'_> {
@@ -288,8 +301,20 @@ impl Names<'_> {
     /// data-symbol name of a global, `@selector(sel)` or the class for an
     /// Objective-C reference, `Class::Id` for the id a registered
     /// message class hands out, `Class::RTTI` for a class's type descriptor
-    /// (else `g{bits}_{addr}`), `tmp_N`, or `aN` for an incoming argument.
+    /// (else `g{bits}_{addr}`), `tmp_N`, or `aN` for an incoming argument;
+    /// a name that opens with a control word takes `_` after it
+    /// ([`super::unreserved`]), whoever named it.
     pub(super) fn key(&self, k: Key) -> String {
+        super::unreserved(std::borrow::Cow::Owned(self.named_key(k))).into_owned()
+    }
+
+    /// Renders the text name of a variable as its source names it
+    /// ([`Names::key`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    fn named_key(&self, k: Key) -> String {
         match k {
             Key::Reg(r) => format!("{r:?}").to_lowercase(),
             Key::Slot(off) => self.slot(off),
@@ -332,7 +357,7 @@ impl Names<'_> {
             Key::Param(i) => self
                 .debug_params
                 .get(usize::from(i))
-                .map(|p| super::unreserved(std::borrow::Cow::Borrowed(&p.name)).into_owned())
+                .map(|p| p.name.clone())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("a{}", u32::from(i) + 1)),
         }
@@ -441,10 +466,7 @@ pub(super) fn import_spelling(raw: &str) -> String {
 ///
 /// An import's `dll!` prefix goes, and the `.`, `$` and `@` a compiler's
 /// clone (`mallocFail.constprop.0`, `f.isra.0`, `g.part.1`, `h.cold`) or
-/// a versioned symbol puts in a C name turn to `_`. A qualified C++ name
-/// is read as the name it is and kept whole. A control word (`return`,
-/// `__fastfail`) takes a trailing `_` ([`super::unreserved`]), so no name
-/// reads as a line the lifter writes.
+/// a versioned symbol puts in a C name turn to `_` ([`c_spelling`]).
 ///
 /// # Arguments
 ///
@@ -454,13 +476,7 @@ pub(super) fn import_spelling(raw: &str) -> String {
 ///
 /// The name, borrowed where nothing in it changes.
 pub(crate) fn bare(name: &str) -> std::borrow::Cow<'_, str> {
-    let name = crate::analysis::bare_name(name);
-    let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
-    super::unreserved(if kept {
-        std::borrow::Cow::Borrowed(name)
-    } else {
-        std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
-    })
+    c_spelling(crate::analysis::bare_name(name))
 }
 
 /// Renders the text name of a stack slot.
@@ -504,7 +520,9 @@ impl Names<'_> {
     /// information states for the slot is the compiler's own name for it,
     /// so it beats the synthesis the way any debug name does; it names the
     /// slot alone, never its width, which the lifting's own declaration
-    /// keeps stating.
+    /// keeps stating. Callers reach it outside [`Names::key`], so it renames
+    /// a debug name that opens with a control word itself
+    /// ([`super::unreserved`]).
     ///
     /// # Arguments
     ///
@@ -514,7 +532,7 @@ impl Names<'_> {
             return self.key(Key::Param(i));
         }
         if let Some(name) = self.debug_locals.get(&off) {
-            return name.clone();
+            return super::unreserved(name.as_str().into()).into_owned();
         }
         if self.first_stack == 0 && off >= 0 {
             return format!("arg_{off:x}");
@@ -2399,5 +2417,7 @@ mod data_name_tests {
         assert_eq!(data_name("counter.0"), "counter_0");
         assert_eq!(data_name("plain"), "plain");
         assert_eq!(data_name("ns::Thing::table"), "ns::Thing::table");
+        assert_eq!(data_name("__fastfail(0)"), "__fastfail_(0)");
+        assert_eq!(data_name("return::x"), "return_::x");
     }
 }

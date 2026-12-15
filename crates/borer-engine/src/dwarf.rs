@@ -19,8 +19,8 @@
 //! ([`crate::headers::sniff_section`]) rather than by name.
 
 use crate::analysis::utypes::{
-    ARRAY_LEN_MAX, ENUM_VALUES_MAX, FIELDS_MAX, TypeExpr, UserField, UserStruct, UserType,
-    build_enum, check_type_name, is_ident,
+    ARRAY_LEN_MAX, CONTROL_WORDS, ENUM_VALUES_MAX, FIELDS_MAX, TypeExpr, UserField, UserStruct,
+    UserType, build_enum, check_type_name, is_ident,
 };
 use crate::num::from_usize;
 use crate::program::Section;
@@ -224,8 +224,9 @@ pub struct Subprogram {
 ///
 /// The name renders verbatim where `local_N` otherwise would, so one that
 /// is not a bare identifier, that spells a word the text's own grammar
-/// reads, or that collides with a name the text synthesizes for a slot,
-/// a temporary, a parameter or a global (`local_8`, `tmp_1`, `a3`,
+/// reads ([`CONTROL_WORDS`], `sizeof`, `true`, `false`, `retaddr`), or
+/// that collides with a name the text synthesizes for a slot, a
+/// temporary, a parameter or a global (`local_8`, `tmp_1`, `a3`,
 /// `g64_...`) would make the text say or mean something else than the
 /// variable it names. Both debug readers hold their names to this.
 ///
@@ -238,25 +239,8 @@ pub(crate) fn local_name_ok(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !matches!(
-            name,
-            "retaddr"
-                | "if"
-                | "else"
-                | "while"
-                | "for"
-                | "return"
-                | "do"
-                | "switch"
-                | "case"
-                | "break"
-                | "continue"
-                | "goto"
-                | "default"
-                | "true"
-                | "false"
-                | "sizeof"
-        )
+        && !CONTROL_WORDS.contains(&name)
+        && !matches!(name, "retaddr" | "true" | "false" | "sizeof")
         && !name.starts_with("local_")
         && !name.starts_with("home_")
         && !name.starts_with("arg_")

@@ -10,6 +10,9 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::lexer;
+use crate::analysis::utypes::{CONTROL_WORDS, FAST_FAIL, TRAP};
+
 /// Tells whether a character can be part of an identifier.
 ///
 /// # Arguments
@@ -620,46 +623,15 @@ pub(super) fn transfers(line: &str) -> bool {
     is_goto(t) || is_return(t) || t == "break;" || t == "continue;" || traps(t)
 }
 
-/// The name the text gives Windows' fast fail, `int 0x29`, which ends the
-/// process with the code it is passed.
-pub(super) const FAST_FAIL: &str = "__fastfail";
-
-/// The name the text gives a trap, which ends the program where it stands.
-const TRAP: &str = "__builtin_trap";
-
-/// The words the text's passes read as a statement's control where a line
-/// starts with one: C's statement keywords, the heads and handlers of
-/// `try` and `__try`, and the calls that end a path ([`traps`]).
-const CONTROL_WORDS: [&str; 19] = [
-    "if",
-    "else",
-    "while",
-    "for",
-    "do",
-    "switch",
-    "case",
-    "default",
-    "return",
-    "goto",
-    "break",
-    "continue",
-    "try",
-    "catch",
-    "__try",
-    "__except",
-    "__finally",
-    FAST_FAIL,
-    TRAP,
-];
-
 /// Returns the control word ([`CONTROL_WORDS`]) a name opens with as a
-/// whole word, as [`starts_with_keyword`] reads a line, and the rest of
-/// the name.
+/// whole word, and the rest of the name.
 ///
-/// A name so spelled would make the line that starts with it read as a
-/// statement that leaves or branches: `return`, `__fastfail(` (a name
-/// from the binary may hold a parenthesis), `return::x` and `goto L` all
-/// open with one, `returns`, `goto_end` and `Return` do not.
+/// The name is read as [`transfers`] reads a line, trimmed and through
+/// [`starts_with_keyword`]: a name so spelled would make the line that
+/// starts with it read as a statement that leaves or branches. `return`,
+/// ` __fastfail`, `__fastfail(` (a name from the binary may hold a
+/// parenthesis), `return::x` and `goto L` all open with one, `returns`,
+/// `goto_end` and `Return` do not.
 ///
 /// # Arguments
 ///
@@ -670,52 +642,72 @@ const CONTROL_WORDS: [&str; 19] = [
 /// The word and what follows it, or `None` for a name that opens with
 /// none.
 pub(crate) fn opening_control_word(name: &str) -> Option<(&'static str, &str)> {
+    let body = name.trim_start();
     CONTROL_WORDS
         .iter()
-        .find(|w| starts_with_keyword(name, w))
-        .map(|w| (*w, name.get(w.len()..).unwrap_or("")))
+        .find(|w| starts_with_keyword(body, w))
+        .map(|w| (*w, body.get(w.len()..).unwrap_or("")))
 }
 
 /// Returns a name as the text prints it, clear of control words.
 ///
 /// One that opens with a control word ([`opening_control_word`]) takes
-/// `_` after the word, as a generated SDK header renames a C keyword; any
-/// other name is unchanged. A name from the binary (an import, an export, a symbol, debug
-/// information) is the binary's to choose, so `__fastfail` or `return`
-/// spelled as a callee or a variable would read as the lifter's own line.
+/// `_` after the word and keeps whatever leads it, as a generated SDK
+/// header renames a C keyword; any other name is unchanged. A name from
+/// the binary (an import, an export, a symbol, debug information) is the
+/// binary's to choose, so `__fastfail` or `return` spelled as a callee or
+/// a variable would read as the lifter's own line.
 ///
 /// # Arguments
 ///
 /// * `name` - The name as the text would otherwise print it.
 pub(super) fn unreserved(name: Cow<'_, str>) -> Cow<'_, str> {
     match opening_control_word(&name) {
-        Some((word, rest)) => Cow::Owned(format!("{word}_{rest}")),
+        Some((word, rest)) => {
+            let lead = name
+                .get(..name.len() - name.trim_start().len())
+                .unwrap_or("");
+            Cow::Owned(format!("{lead}{word}_{rest}"))
+        }
         None => name,
     }
 }
 
 /// Tells whether a trimmed line ends the program where it stands.
 ///
-/// It is the whole statement `__builtin_trap();`, or it starts with
-/// `__fastfail(` and ends with `);`, as the lifter writes a fast fail on a
-/// line of its own.
+/// It is the whole statement `__builtin_trap();`, or a whole [`FAST_FAIL`]
+/// call statement: the line starts with `__fastfail(` and the `)` that
+/// closes that `(`, read by the lexer ([`lexer::lex`]), is followed only by
+/// the final `;`. A store to a name spelled so (`__fastfail(0) = f();`),
+/// an assignment (`x = __fastfail(1);`), a qualified or longer name
+/// (`ns::__fastfail(1);`, `__fastfail_count(7);`), a literal or comment
+/// that spells it, and a statement under a condition or a label
+/// (`if (c) __fastfail(7);`, `case 3: __fastfail(7);`) all run on.
 ///
-/// No function, import, symbol or debug name the text prints opens with a
-/// control word ([`unreserved`]), and `set_name` refuses one, so a line
-/// that opens so is the lifter's own and its argument is not read: a quote
-/// or a parenthesis in it counts for nothing. An assignment
-/// (`x = __fastfail(1);`), a qualified or longer name
-/// (`ns::__fastfail(1);`, `__fastfail_count(7);`) and a statement under a
-/// condition or a label (`if (c) __fastfail(7);`, `case 3: __fastfail(7);`)
-/// run on.
+/// A missed fast fail costs a structure check, a false one deletes the
+/// text after it, so the rule errs toward missing: an argument holding a
+/// name with a quote (`` `anonymous namespace'::g ``) opens a literal the
+/// lexer never closes, and that line is no fast fail.
 ///
 /// # Arguments
 ///
 /// * `t` - The line without indentation.
 pub(super) fn traps(t: &str) -> bool {
-    t.strip_suffix("();") == Some(TRAP)
-        || t.strip_prefix(FAST_FAIL)
-            .is_some_and(|call| call.starts_with('(') && call.ends_with(");"))
+    if t.strip_suffix("();") == Some(TRAP) {
+        return true;
+    }
+    let opens = t
+        .strip_prefix(FAST_FAIL)
+        .is_some_and(|call| call.starts_with('('));
+    if !opens || !t.ends_with(");") {
+        return false;
+    }
+    let line = lexer::Line {
+        text: t,
+        toks: lexer::lex(t),
+    };
+    line.closing(1)
+        .is_some_and(|close| close + 2 == line.toks.len() && line.is(close + 1, ";"))
 }
 
 /// Tells whether a trimmed line breaks out, bare or under a condition or a

@@ -151,7 +151,7 @@ fn param_list(
             let unread = || {
                 ctx.debug_params
                     .get(i)
-                    .map(|p| p.name.clone())
+                    .map(|p| unreserved(p.name.as_str().into()).into_owned())
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| format!("a{}", i + 1))
             };
