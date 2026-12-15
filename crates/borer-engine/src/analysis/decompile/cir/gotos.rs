@@ -1166,7 +1166,9 @@ fn leave(s: &mut Stmt, frames: &[Frame]) -> bool {
 ///
 /// The jump is alone or guarded by a condition with no effect: a
 /// `goto` to the label it reaches running nothing, or a `continue` where
-/// the loop's next round starts.
+/// the loop's next round starts. Whether a jump goes depends only on the
+/// statements after it, which dropping it leaves as they were, so the kept
+/// statements move down over the dropped ones in one pass.
 ///
 /// # Arguments
 ///
@@ -1177,9 +1179,8 @@ fn leave(s: &mut Stmt, frames: &[Frame]) -> bool {
 ///
 /// Whether any jump went.
 fn falls(list: &mut Vec<Stmt>, cx: &Cx) -> bool {
-    let mut changed = false;
-    let mut k = 0;
-    while k < list.len() {
+    let mut kept = 0;
+    for k in 0..list.len() {
         let quiet = || {
             if let StmtKind::Guard { cond, .. } = &list[k].kind {
                 !has_effect(cond)
@@ -1192,13 +1193,13 @@ fn falls(list: &mut Vec<Stmt>, cx: &Cx) -> bool {
             Some(StmtKind::Continue) => lead(list, k + 1, &cx.after).round,
             Some(_) | None => false,
         };
-        if fall && quiet() {
-            list.remove(k);
-            changed = true;
-        } else {
-            k += 1;
+        if !(fall && quiet()) {
+            list.swap(kept, k);
+            kept += 1;
         }
     }
+    let changed = kept < list.len();
+    list.truncate(kept);
     changed
 }
 

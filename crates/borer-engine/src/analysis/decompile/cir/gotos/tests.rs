@@ -544,3 +544,128 @@ return 1;
         calls
     );
 }
+
+/// Drops the jumps to where control goes anyway the way [`super::falls`]
+/// did before it moved the kept statements down in one pass: one removal
+/// at a time.
+///
+/// # Arguments
+///
+/// * `list` - The statements, rewritten in place.
+/// * `cx` - What surrounds them.
+fn falls_by_removal(list: &mut Vec<super::Stmt>, cx: &super::Cx) -> bool {
+    let mut changed = false;
+    let mut k = 0;
+    while k < list.len() {
+        let quiet = || {
+            if let StmtKind::Guard { cond, .. } = &list[k].kind {
+                !super::has_effect(cond)
+            } else {
+                true
+            }
+        };
+        let fall = match super::word(&list[k]) {
+            Some(StmtKind::Goto(l)) => super::lead(list, k + 1, &cx.after).reaches(*l),
+            Some(StmtKind::Continue) => super::lead(list, k + 1, &cx.after).round,
+            Some(_) | None => false,
+        };
+        if fall && quiet() {
+            list.remove(k);
+            changed = true;
+        } else {
+            k += 1;
+        }
+    }
+    changed
+}
+
+/// One pass drops the jumps that removing them one at a time dropped.
+///
+/// The lists are seeded: jumps, guarded jumps, labels and statements, under
+/// ends that go nowhere, to a label, or to a jump and the next round.
+#[test]
+fn one_pass_drops_the_jumps_removal_dropped() {
+    use crate::analysis::decompile::expr::fold_tests::pick;
+    const LINES: [&str; 11] = [
+        "goto L_10;",
+        "goto L_20;",
+        "L_10:",
+        "L_20:",
+        "if (a1 != 0) goto L_10;",
+        "if (f() != 0) goto L_20;",
+        "continue;",
+        "if (a1 == 0) continue;",
+        "a2 = 1;",
+        "// note",
+        "return a2;",
+    ];
+    let ends = [
+        super::Lead::default(),
+        super::Lead {
+            labels: vec![super::Label(0x10)],
+            jump: None,
+            round: false,
+        },
+        super::Lead {
+            labels: Vec::new(),
+            jump: Some(super::Label(0x20)),
+            round: true,
+        },
+    ];
+    let mut seed = 0x6661_6c6c;
+    let mut dropped = 0;
+    for _ in 0..2000 {
+        let text: String = (0..pick(&mut seed, 12))
+            .map(|_| format!("{}\n", LINES[pick(&mut seed, LINES.len())]))
+            .collect();
+        let cx = super::Cx {
+            after: ends[pick(&mut seed, ends.len())].clone(),
+            frames: Vec::new(),
+        };
+        let mut one_pass = build(&text).stmts;
+        let mut removed = one_pass.clone();
+        let changed = super::falls(&mut one_pass, &cx);
+        assert_eq!(changed, falls_by_removal(&mut removed, &cx), "{text}");
+        assert_eq!(one_pass, removed, "{text}");
+        dropped += usize::from(changed);
+    }
+    assert!(
+        dropped > 200,
+        "{dropped} lists lost a jump: the inputs test too little"
+    );
+}
+
+/// Dropping the jumps to where control goes anyway takes time linear in
+/// the statements.
+///
+/// Each jump went by a removal that moved every statement after it, so a
+/// list of many such jumps took the square of its length. Eight times the
+/// statements now take about eight times the time, where the removals
+/// took sixty-four. The bound, thirty-two, leaves room for a busy machine.
+#[test]
+fn dropping_many_jumps_takes_linear_time() {
+    /// Jumps in the shorter list.
+    const JUMPS: usize = 4000;
+    let timed = |n: usize| {
+        let text: String = (0..n)
+            .map(|k| format!("goto L_{k:x};\nL_{k:x}:\n"))
+            .collect();
+        let mut list = build(&text).stmts;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test bounds the time a long list takes"
+        )]
+        let started = std::time::Instant::now();
+        assert!(super::falls(&mut list, &super::Cx::default()));
+        let took = started.elapsed();
+        assert_eq!(list.len(), n, "every jump goes, every label stays");
+        took
+    };
+    let short = timed(JUMPS);
+    let long = timed(8 * JUMPS);
+    assert!(
+        long <= short * 32 + std::time::Duration::from_millis(100),
+        "{} jumps took {long:?}, {JUMPS} took {short:?}",
+        8 * JUMPS
+    );
+}
