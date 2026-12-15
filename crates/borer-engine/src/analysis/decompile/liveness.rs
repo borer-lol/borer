@@ -699,6 +699,11 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
 ///
 /// Every variable the predecessor assigns at its end: the phis and the
 /// values of its own it writes out before them.
+///
+/// PERF: each environment's values are indexed once by what they may read
+/// ([`Readers`]), so a variable written out costs its readers, not a scan
+/// of every known value. Both closures are least fixpoints, the same
+/// whatever order the worklist takes.
 fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     for &k in &phis {
         let v = out.vals.get(&k);
@@ -707,33 +712,91 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
             drop_key(m, k);
         }
     }
+    if phis.is_empty() {
+        return BTreeSet::new();
+    }
     let mut written = phis;
     let mut marked: BTreeSet<Key> = written.iter().copied().collect();
+    let readers = Readers::of(&out.vals);
     let mut at = 0;
     while let Some(&k) = written.get(at) {
         at += 1;
-        let readers: Vec<Key> = out
-            .vals
-            .iter()
-            .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k))
-            .map(|(x, _)| *x)
-            .collect();
-        marked.extend(readers.iter().copied());
-        written.extend(readers);
+        for x in readers.of_key(k) {
+            if marked.insert(x) {
+                written.push(x);
+            }
+        }
     }
+    let readers = Readers::of(&m.vals);
     while let Some(k) = written.pop() {
-        let readers: Vec<Key> = m
-            .vals
-            .iter()
-            .filter(|(x, e)| **x != k && e.may_read(k))
-            .map(|(x, _)| *x)
-            .collect();
-        for x in readers {
-            drop_key(m, x);
-            written.push(x);
+        for x in readers.of_key(k) {
+            if m.vals.contains_key(&x) {
+                drop_key(m, x);
+                written.push(x);
+            }
         }
     }
     marked
+}
+
+/// The known values of an environment, indexed by the variables each may
+/// read ([`Expr::may_read`]).
+struct Readers {
+    /// Per variable, the variables whose values mention it.
+    mentions: BTreeMap<Key, Vec<Key>>,
+    /// The variables whose values read through a computed frame address,
+    /// each with the lowest slot that read reaches, ascending.
+    based: Vec<(i64, Key)>,
+}
+
+impl Readers {
+    /// Indexes an environment's known values.
+    ///
+    /// # Arguments
+    ///
+    /// * `vals` - The values, by variable.
+    fn of(vals: &BTreeMap<Key, Expr>) -> Self {
+        let mut mentions: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        let mut based = Vec::new();
+        for (&x, e) in vals {
+            let read = std::cell::RefCell::new(Vec::new());
+            e.any_var(&|v| {
+                read.borrow_mut().push(v);
+                false
+            });
+            let mut read = read.into_inner();
+            read.sort_unstable();
+            read.dedup();
+            for v in read {
+                mentions.entry(v).or_default().push(x);
+            }
+            if let Some(b) = e.frame_read_base() {
+                based.push((b, x));
+            }
+        }
+        based.sort_unstable();
+        Self { mentions, based }
+    }
+
+    /// Lists the variables other than `k` whose values may read `k`.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable read.
+    fn of_key(&self, k: Key) -> impl Iterator<Item = Key> + '_ {
+        let reach = if let Key::Slot(o) = k {
+            self.based.partition_point(|&(b, _)| b <= o)
+        } else {
+            0
+        };
+        self.mentions
+            .get(&k)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.based.iter().take(reach).map(|&(_, x)| x))
+            .filter(move |&x| x != k)
+    }
 }
 
 /// Folds `v = X;` directly followed by `return v;` into `return X;` when
@@ -1225,7 +1288,11 @@ pub(super) fn dataflow<L: Lifter>(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{SlotLive, SlotRec, SlotUse, slot_liveness, widen_slots};
+    use super::{
+        Env, Expr, Flags, Key, SlotLive, SlotRec, SlotUse, Ty, drop_key, forget_assigned,
+        slot_liveness, widen_slots,
+    };
+    use crate::analysis::decompile::expr::Op;
     use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX};
     use crate::analysis::decompile::tests::Draw;
 
@@ -1515,6 +1582,160 @@ mod tests {
                 slot_liveness(&recorded, &succs).sets(n),
                 reference(&recorded, &succs)
             );
+        }
+    }
+
+    /// Forgets what a predecessor assigns the plain way, every known
+    /// value scanned for each variable written out: what
+    /// [`forget_assigned`] must agree with.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - The block's IN as met so far.
+    /// * `out` - The predecessor's OUT environment.
+    /// * `phis` - The variables the predecessor writes out.
+    fn forget_assigned_plain(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
+        let changed: Vec<Key> = phis
+            .iter()
+            .copied()
+            .filter(|k| {
+                let kept = out.vals.get(k).filter(|v| !v.any_var(&|_| true));
+                kept.is_none() || m.vals.get(k) != kept
+            })
+            .collect();
+        for k in changed {
+            drop_key(m, k);
+        }
+        let mut marked: BTreeSet<Key> = phis.iter().copied().collect();
+        let mut written = phis;
+        for at in 0.. {
+            let Some(&k) = written.get(at) else {
+                break;
+            };
+            let readers: Vec<Key> = out
+                .vals
+                .iter()
+                .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k))
+                .map(|(x, _)| *x)
+                .collect();
+            marked.extend(readers.iter().copied());
+            written.extend(readers);
+        }
+        while let Some(k) = written.pop() {
+            let readers: Vec<Key> = m
+                .vals
+                .iter()
+                .filter(|(x, e)| **x != k && e.may_read(k))
+                .map(|(x, _)| *x)
+                .collect();
+            for x in readers {
+                drop_key(m, x);
+                written.push(x);
+            }
+        }
+        marked
+    }
+
+    /// The variables the drawn environments name: slots, temporaries and
+    /// parameters.
+    const KEYS: [Key; 12] = [
+        Key::Slot(-48),
+        Key::Slot(-40),
+        Key::Slot(-32),
+        Key::Slot(-24),
+        Key::Slot(-16),
+        Key::Slot(-8),
+        Key::Tmp(1),
+        Key::Tmp(2),
+        Key::Tmp(3),
+        Key::Param(0),
+        Key::Param(1),
+        Key::Slot(8),
+    ];
+
+    /// Draws a value: a constant, a variable, a sum, a slot read whole, or
+    /// a read through a computed frame address that may or may not reach
+    /// below its base.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    /// * `depth` - How many more levels a sum may nest.
+    fn drawn_value(draw: &mut Draw, depth: u8) -> Expr {
+        let base = Box::new(Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
+        match draw.below(if depth == 0 { 2 } else { 6 }) {
+            0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
+            1 => Expr::Var(draw.pick(&KEYS)),
+            2 => Expr::Bin(
+                Op::Add,
+                Box::new(drawn_value(draw, depth - 1)),
+                Box::new(drawn_value(draw, depth - 1)),
+            ),
+            3 => Expr::Deref(base, Ty::U64),
+            4 => {
+                let index = Expr::Bin(
+                    Op::And,
+                    Box::new(Expr::Var(draw.pick(&KEYS))),
+                    Box::new(Expr::Const(0xff)),
+                );
+                Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
+            }
+            _ => {
+                let index = Expr::Var(draw.pick(&KEYS));
+                Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
+            }
+        }
+    }
+
+    /// Draws an environment of known values, with slot widths and, at
+    /// times, flags that read a variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    fn drawn_env(draw: &mut Draw) -> Env {
+        let mut env = Env::unknown();
+        for _ in 0..draw.below(10) {
+            let k = draw.pick(&KEYS);
+            env.vals.insert(k, drawn_value(draw, 2));
+            if let Key::Slot(o) = k {
+                env.slot_bits.insert(o, 64);
+            }
+        }
+        if draw.below(2) == 0 {
+            env.flags = Flags::Cmp(Expr::Var(draw.pick(&KEYS)), Expr::Const(0), 32);
+        }
+        env
+    }
+
+    /// Forgetting through the index of readers agrees with the plain scans.
+    ///
+    /// The environments are drawn: chains of readers, slots read through
+    /// computed addresses, constants written out that the block carries too,
+    /// and flags that read what is forgotten.
+    #[test]
+    fn forget_assigned_agrees_with_the_plain_scans() {
+        let mut draw = Draw {
+            state: 0x2545_f491_4f6c_dd1d,
+        };
+        for _ in 0..2000 {
+            let out = drawn_env(&mut draw);
+            let mut m = drawn_env(&mut draw);
+            for (k, v) in &out.vals {
+                if draw.below(3) == 0 {
+                    m.vals.insert(*k, v.clone());
+                }
+            }
+            let phis: Vec<Key> = out
+                .vals
+                .keys()
+                .copied()
+                .filter(|_| draw.below(3) == 0)
+                .collect();
+            let mut plain = m.clone();
+            let marked = forget_assigned_plain(&mut plain, &out, phis.clone());
+            assert_eq!(forget_assigned(&mut m, &out, phis), marked);
+            assert_eq!(m, plain);
         }
     }
 

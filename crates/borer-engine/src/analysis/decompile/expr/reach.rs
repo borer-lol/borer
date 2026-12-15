@@ -21,7 +21,7 @@ impl Expr {
     /// address from: `k` for `*(&local + x)`, any offset when `x` may
     /// reach below it ([`Expr::reaches_below`]), never for a slot read
     /// whole.
-    pub(super) fn frame_read_base(&self) -> Option<i64> {
+    pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,
