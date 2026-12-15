@@ -1254,11 +1254,9 @@ pub(super) fn follow_trampoline<L: Lifter>(
     {
         return b;
     }
-    journal.emitted(st, b);
-    st.emitted[b] = true;
+    journal.emit(&mut st.emitted, b);
     journal.repoint(&mut st.preds, target, b, header);
-    journal.succs(st, header);
-    for s in &mut st.succs[header] {
+    for s in journal.succs(&mut st.succs, header) {
         if *s == b {
             *s = target;
         }

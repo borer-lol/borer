@@ -1183,24 +1183,26 @@ impl Journal {
         self.0.len()
     }
 
-    /// Records block `b`'s emitted flag before it changes.
+    /// Marks block `b` emitted, recording the flag it had.
     ///
     /// # Arguments
     ///
-    /// * `st` - Emission state.
+    /// * `emitted` - Each block's emitted flag.
     /// * `b` - Block index.
-    pub(super) fn emitted<L: Lifter>(&mut self, st: &Emit<'_, L>, b: usize) {
-        self.0.push(Undo::Emitted(b, st.emitted[b]));
+    pub(super) fn emit(&mut self, emitted: &mut [bool], b: usize) {
+        self.0.push(Undo::Emitted(b, emitted[b]));
+        emitted[b] = true;
     }
 
-    /// Records block `b`'s successors before they change.
+    /// Returns block `b`'s successors to change, recording them first.
     ///
     /// # Arguments
     ///
-    /// * `st` - Emission state.
+    /// * `all` - Each block's successors.
     /// * `b` - Block index.
-    pub(super) fn succs<L: Lifter>(&mut self, st: &Emit<'_, L>, b: usize) {
-        self.0.push(Undo::Succs(b, st.succs[b].clone()));
+    pub(super) fn succs<'s>(&mut self, all: &'s mut [Vec<usize>], b: usize) -> &'s mut Vec<usize> {
+        self.0.push(Undo::Succs(b, all[b].clone()));
+        &mut all[b]
     }
 
     /// Makes `to` a predecessor of block `b` wherever `from` was one,
@@ -1396,17 +1398,16 @@ pub(super) fn consume<L: Lifter>(
     b: usize,
     journal: &mut Journal,
 ) {
-    journal.emitted(st, b);
-    st.emitted[b] = true;
+    journal.emit(&mut st.emitted, b);
     let succs: Vec<usize> = st.succs[b].clone();
-    journal.succs(st, header);
+    let header_succs = journal.succs(&mut st.succs, header);
     for s in &succs {
         journal.repoint(&mut st.preds, *s, b, header);
-        if !st.succs[header].contains(s) {
-            st.succs[header].push(*s);
+        if !header_succs.contains(s) {
+            header_succs.push(*s);
         }
     }
-    st.succs[header].retain(|s| *s != b);
+    header_succs.retain(|s| *s != b);
 }
 
 /// A structured region.
