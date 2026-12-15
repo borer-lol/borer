@@ -273,14 +273,12 @@ fn reading_the_index_writes_its_cache_and_nothing_else() {
     let session = read(&mut client, "borer://session").expect("answers");
     client.finish();
     let names = |at: &std::path::Path| -> Vec<String> {
-        std::fs::read_dir(at)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
+        std::fs::read_dir(at).map_or_default(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
     };
     let (cached, written) = (names(&cache), names(&out));
     std::fs::remove_dir_all(&dir).ok();

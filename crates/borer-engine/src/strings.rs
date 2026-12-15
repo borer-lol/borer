@@ -126,7 +126,9 @@ impl RawStringSpan {
             Encoding::DotnetUs => {
                 let raw = self.raw(bytes, 2);
                 let text: String = char::decode_utf16(
-                    raw.chunks_exact(2)
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
                         .filter_map(|c| c.first_chunk::<2>().map(|b| u16::from_le_bytes(*b))),
                 )
                 .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -292,7 +294,9 @@ impl StringHit {
         match (run, self.encoding) {
             (Some(raw), Encoding::DotnetUs) => std::borrow::Cow::Owned(
                 char::decode_utf16(
-                    raw.chunks_exact(2)
+                    raw.as_chunks::<2>()
+                        .0
+                        .iter()
                         .filter_map(|c| c.first_chunk::<2>().map(|b| u16::from_le_bytes(*b))),
                 )
                 .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -1112,7 +1116,9 @@ pub fn wstr_text_at(program: &Program, va: u64, min: usize, cap: usize) -> Optio
 /// the run is shorter than `min`.
 pub(crate) fn wstr_text_in(raw: &[u8], min: usize, cap: usize) -> Option<(usize, String)> {
     let len = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .position(|u| u.get(1) != Some(&0) || u.first().is_none_or(|b| !literal_byte(*b)))
         .unwrap_or(raw.len() / 2);
     if len < min {

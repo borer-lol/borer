@@ -371,7 +371,7 @@ fn words(p: &Program, name: &str) -> Vec<(u64, u64)> {
         let Some(bytes) = p.section_bytes(s) else {
             continue;
         };
-        for (k, w) in bytes.chunks_exact(8).enumerate().take(LIST_MAX) {
+        for (k, w) in bytes.as_chunks::<8>().0.iter().enumerate().take(LIST_MAX) {
             let mut le = [0u8; 8];
             le.copy_from_slice(w);
             let at = crate::num::from_usize(k * 8);

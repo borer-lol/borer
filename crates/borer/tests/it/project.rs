@@ -730,8 +730,7 @@ fn a_type_past_its_entries_is_refused_as_the_file_is_read() {
             serde_json::json!({"program": "b", "names": {}, "comments": {}, "types": {"T": ty}});
         let refused = serde_json::from_str::<ProjectFile>(&file.to_string())
             .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            .map_or_default(|e| e.to_string());
         assert!(refused.contains(says), "{refused}");
     }
 }

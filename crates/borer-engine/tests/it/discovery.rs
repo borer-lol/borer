@@ -109,8 +109,7 @@ fn a_helper_in_the_entry_section_is_reached() {
             .iter()
             .find(|f| f.entry == entry)
             .and_then(|f| f.blocks.iter().find(|b| b.start == entry))
-            .map(|b| b.successors.iter().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|b| b.successors.iter().copied().collect());
         assert!(edge.contains(&(entry + 6)), "{arch:?} {edge:?}");
         assert!(!edge.contains(&(entry + 5)), "{arch:?} {edge:?}");
         let skipped = analysis
@@ -143,8 +142,7 @@ fn call_successors(arch: Arch, code: &[u8], entry: u64, call: u64) -> Vec<u64> {
         .iter()
         .find(|f| f.entry == entry)
         .and_then(|f| f.blocks.iter().find(|b| b.start == call))
-        .map(|b| b.successors.iter().copied().collect())
-        .unwrap_or_default()
+        .map_or_default(|b| b.successors.iter().copied().collect())
 }
 
 /// Little-endian rel32 from the instruction after `at` to `target`.

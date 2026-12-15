@@ -28,11 +28,9 @@ stream Network::
 ///
 /// When the pack parses with warnings.
 pub(crate) fn fixture_pack() -> Arc<Packs> {
-    let packs = Pack::parse(PACK, "fixture.borer")
-        .map(|(pack, warnings)| {
-            assert!(warnings.is_empty(), "{warnings:?}");
-            vec![pack]
-        })
-        .unwrap_or_default();
+    let packs = Pack::parse(PACK, "fixture.borer").map_or_default(|(pack, warnings)| {
+        assert!(warnings.is_empty(), "{warnings:?}");
+        vec![pack]
+    });
     Arc::new(Packs { packs })
 }

@@ -984,8 +984,7 @@ mod tests {
         let slots = resolver_slots(&p);
         let apis: Vec<&str> = slots
             .get(&0x1020)
-            .map(|at| at.iter().map(|r| r.api).collect())
-            .unwrap_or_default();
+            .map_or_default(|at| at.iter().map(|r| r.api).collect());
         assert_eq!(apis, ["GetProcAddress", "LoadLibraryA"]);
     }
 

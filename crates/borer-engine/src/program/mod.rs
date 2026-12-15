@@ -1664,7 +1664,7 @@ impl Program {
             base_reloc_blocks(table)
                 .flat_map(move |(page, entries)| {
                     let page = rva_to_va(self.image_base, page);
-                    entries.chunks_exact(2).filter_map(move |e| {
+                    entries.as_chunks::<2>().0.iter().filter_map(move |e| {
                         let entry = u16::from_le_bytes([e[0], e[1]]);
                         (entry >> 12 == wanted)
                             .then(|| page?.checked_add(u64::from(entry & 0xfff)))

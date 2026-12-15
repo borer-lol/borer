@@ -169,13 +169,11 @@ pub(super) fn strlen_operand(cond: &str, var: &str) -> Option<(String, CharWidth
                 .or_else(|| addr.strip_prefix(&format!("{var} + ")))?,
             CharWidth::Narrow,
         )
-    } else if let Some(addr) = cond
-        .strip_prefix("((uint16_t*)")
-        .and_then(|r| r.strip_suffix(&format!(")[{var}]")))
-    {
-        (addr, CharWidth::Wide)
     } else {
-        return None;
+        let addr = cond
+            .strip_prefix("((uint16_t*)")
+            .and_then(|r| r.strip_suffix(&format!(")[{var}]")))?;
+        (addr, CharWidth::Wide)
     };
     let mut depth = 0i32;
     for c in base.chars() {

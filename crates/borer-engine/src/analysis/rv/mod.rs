@@ -464,7 +464,7 @@ fn shape(h: u64, i: &Insn) -> u64 {
     let mnemonic = text.split(' ').next().unwrap_or_default();
     mnemonic
         .bytes()
-        .chain([b' '])
+        .chain(*b" ")
         .fold(h, |h, b| mix(h, u64::from(b)))
 }
 

@@ -144,10 +144,8 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
 #[must_use]
 pub fn md5(data: &[u8]) -> [u8; 16] {
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in data.chunks_exact(64) {
-        if let Ok(block) = <&[u8; 64]>::try_from(block) {
-            md5_compress(&mut state, block);
-        }
+    for block in data.as_chunks::<64>().0 {
+        md5_compress(&mut state, block);
     }
     let rem = data.len() % 64;
     let mut tail = [0u8; 128];
@@ -165,7 +163,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         md5_compress(&mut state, tail.last_chunk::<64>().unwrap_or(&[0; 64]));
     }
     let mut out = [0u8; 16];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     out
@@ -281,10 +279,8 @@ impl Sha256 {
         }
         self.held = 0;
         let rest = &data[fill..];
-        for block in rest.chunks_exact(64) {
-            if let Ok(block) = <&[u8; 64]>::try_from(block) {
-                sha256_block(&mut self.h, block);
-            }
+        for block in rest.as_chunks::<64>().0 {
+            sha256_block(&mut self.h, block);
         }
         let rem = rest.len() % 64;
         self.pending[..rem].copy_from_slice(&rest[rest.len() - rem..]);
@@ -316,7 +312,7 @@ impl Sha256 {
             sha256_block(&mut self.h, &last);
         }
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.h) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out

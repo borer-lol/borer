@@ -766,8 +766,7 @@ impl Render for ChatPanel {
         }
         let file = binary
             .loaded()
-            .map(|l| crate::recent::file_name(&l.program.path))
-            .unwrap_or_default();
+            .map_or_default(|l| crate::recent::file_name(&l.program.path));
         let body = if self.thread.read(cx).entries().is_empty() {
             self.empty_state(&file, cx).into_any_element()
         } else {

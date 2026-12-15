@@ -260,8 +260,7 @@ fn a_room_making_push_keeps_its_place_among_the_arguments() {
     let args = call
         .split_once("sub_401040(")
         .and_then(|(_, rest)| rest.split_once(')'))
-        .map(|(args, _)| args.split(", ").collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|(args, _)| args.split(", ").collect::<Vec<_>>());
     assert_eq!(args.len(), 3, "{text}");
     assert_eq!(args.get(1), Some(&"5"), "{text}");
 }

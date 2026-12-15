@@ -257,16 +257,11 @@ impl Layout {
         let sections = regions
             .iter()
             .enumerate()
-            .map(|(i, r)| {
-                let name = Some(format!("region{i}"))
-                    .filter(|_| !self.regions.is_empty())
-                    .unwrap_or_else(|| "raw".to_owned());
-                Section {
-                    readable: r.readable,
-                    writable: r.writable,
-                    executable: r.executable,
-                    ..Section::backed(name, Va(r.va), FileOff(r.off), r.len)
-                }
+            .map(|(i, r)| Section {
+                readable: r.readable,
+                writable: r.writable,
+                executable: r.executable,
+                ..Section::backed(self.section_name(i), Va(r.va), FileOff(r.off), r.len)
             })
             .collect();
         let image_base = regions.iter().map(|r| r.va).min().unwrap_or(self.base);
@@ -280,6 +275,16 @@ impl Layout {
             ));
         }
         Ok(program)
+    }
+
+    /// Returns the name of the section mapped from the region at `i`:
+    /// `raw` when no region is stated, else `regionN`.
+    fn section_name(&self, i: usize) -> String {
+        if self.regions.is_empty() {
+            "raw".to_owned()
+        } else {
+            format!("region{i}")
+        }
     }
 }
 

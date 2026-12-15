@@ -67,10 +67,10 @@ pub const SETS: &[Set] = &[
         bytes: include_bytes!("libsets/msvc-stl-14.44-x64.bsig"),
     },
     Set {
-        name: "rust-1.96-x64-msvc",
+        name: "rust-1.100-x64-msvc",
         format: BinaryFormat::Pe,
         arch: Arch::X86_64,
-        bytes: include_bytes!("libsets/rust-1.96-x64-msvc.bsig"),
+        bytes: include_bytes!("libsets/rust-1.100-x64-msvc.bsig"),
     },
 ];
 

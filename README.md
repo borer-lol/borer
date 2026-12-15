@@ -11,7 +11,7 @@
   <a href="https://github.com/imjustprism/borer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imjustprism/borer?style=flat-square&labelColor=0b0c0e&color=26272b&label=release&logo=github&logoColor=EEEDE8"></a>
   <a href="https://github.com/imjustprism/borer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imjustprism/borer/ci.yml?branch=main&style=flat-square&labelColor=0b0c0e&color=26272b&label=ci&logo=githubactions&logoColor=EEEDE8"></a>
   <a href="LICENSE"><img alt="AGPL-3.0 license" src="https://img.shields.io/badge/license-AGPL--3.0-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=gnu&logoColor=EEEDE8"></a>
-  <a href="rust-toolchain.toml"><img alt="Rust 1.96.1" src="https://img.shields.io/badge/rust-1.96.1-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=rust&logoColor=EEEDE8"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=rust&logoColor=EEEDE8"></a>
   <a href="#a-desktop-app-held-to-the-same-bars"><img alt="Desktop app" src="https://img.shields.io/badge/desktop-app-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjQgMiA0MCA0NCI%2BPHBhdGggZD0iTTkuNSA0VjMwQTE0IDE0IDAgMCAwIDM3LjUgMzBBMTEuNyAxMS43IDAgMCAwIDE0LjEgMzBBOS40IDkuNCAwIDAgMCAzMi45IDMwQTcuMSA3LjEgMCAwIDAgMTguNyAzMEE0LjggNC44IDAgMCAwIDI4LjMgMzAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0VFRURFOCIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8%2BPC9zdmc%2B"></a>
   <a href="#command-line-and-mcp-server"><img alt="MCP server" src="https://img.shields.io/badge/MCP-server-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=modelcontextprotocol&logoColor=EEEDE8"></a>
 </p>
@@ -377,7 +377,7 @@ In the desktop app, open a file (drop it on the window, or Ctrl+O) and the
 function list fills; the command palette (Ctrl+Shift+P, Cmd+Shift+P on macOS)
 lists every action. To build it from source, in its own cargo workspace under
 `app/`: on Windows it needs the MSVC C++ x64 build tools, the Windows 10/11
-SDK 10.0.20348 or newer, Rust 1.98.1, `git` and about 0.6 GB in Cargo's git
+SDK 10.0.20348 or newer, Rust 1.100.1, `git` and about 0.6 GB in Cargo's git
 cache for the pinned Zed checkout (`app/Cargo.toml`); a clean release build
 takes about 11 minutes:
 

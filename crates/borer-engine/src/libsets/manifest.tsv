@@ -1,7 +1,7 @@
 # library signature sets borer ships; scripts/dev/libsets.py writes this
-# not shipped: libcmt.lib, libvcruntime.lib: Visual Studio license terms: not redistributable
-# not shipped: libucrt.lib: Windows SDK license terms: not redistributable
+# not shipped: libcmt.lib, libvcruntime.lib: Visual Studio license terms: their code, and signatures of it, are not redistributable
+# not shipped: libucrt.lib: Windows SDK license terms: its code, and signatures of it, are not redistributable
 set	functions	bytes	license	version	libraries (sha256)
 compiler-rt-22-x64-coff	129	15459	Apache-2.0 WITH LLVM-exception	LLVM 22.1.8	clang_rt.builtins-x86_64.lib (783d92a30f5cedb40060b09c2e63bddc5b98ef93323962a1bb5921464f5215ea)
 msvc-stl-14.44-x64	3723	669664	Apache-2.0 WITH LLVM-exception	MSVC 14.44.35207	libcpmt.lib (da86944db1497552c378e6252a7177fbefbdaeba4e69a6457de4db7fb2d235de)
-rust-1.96-x64-msvc	2365	368652	MIT OR Apache-2.0	rustc 1.96.1	liballoc-40b69bac6acefee6.rlib (15768cf395ce21c55a7e240229982ab158cb6c41585c2004718c8948921b93aa), libcompiler_builtins-4b04731e8ef482ad.rlib (10eed7e37b6d06922be0df29e5ce31a52992601a46f5c564eabcf32e51d06d47), libcore-53e71b1db4932556.rlib (2071cdfbdd202f10d3dc2083b92f1bb62e07075a0321169485a1790b623c6853), libstd-b821e8e7d5c9d821.rlib (70ba489fb8afd0f80a2c1511653acb1c180987dab1d6b24c2947c6a6d2aca7d0)
+rust-1.100-x64-msvc	2565	400600	MIT OR Apache-2.0	rustc 1.100.1	liballoc-7ab2e46ca103edec.rlib (e686b2b3e2e18b945d2c0a5c13c4c72108d0b3cc303a84dfa74f9d63b7e8fed1), libcompiler_builtins-381506dbab81a555.rlib (1a583c3e960f8d3e164ceb47c4471d8661cc89c992d8dc4f9647c326eee06fe0), libcore-3136d82448fb29c6.rlib (af9785251ded335cd8d8857fcb98c6046afdcf22fc65249bfadcf7aec8fc2d28), libstd-1f187c4060916d30.rlib (508ce284672c8c3836f5376f0c6957abefe0c3fe454503dde1c7daae2d2253e5)

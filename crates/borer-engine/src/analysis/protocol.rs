@@ -115,15 +115,15 @@ pub fn protocol_tsv(
             .collect();
         sent += usize::from(!names.is_empty());
         let short = r.class.rsplit("::").next().unwrap_or(&r.class);
-        let handler: Vec<String> = handlers
-            .get(&format!("Handle{short}"))
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|&e| name_of(analysis, overlay, e))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let handler: Vec<String> =
+            handlers
+                .get(&format!("Handle{short}"))
+                .map_or_default(|entries| {
+                    entries
+                        .iter()
+                        .map(|&e| name_of(analysis, overlay, e))
+                        .collect()
+                });
         handled += usize::from(!handler.is_empty());
         encoded += usize::from(encodes != "-");
         decoded += usize::from(decodes != "-");

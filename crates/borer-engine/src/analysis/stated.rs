@@ -711,8 +711,7 @@ pub fn plan_class(
         let width = recovered
             .filter(|_| field.ty.is_none())
             .and_then(accessed)
-            .map(|wide| format!(" (accessed {wide})"))
-            .unwrap_or_default();
+            .map_or_default(|wide| format!(" (accessed {wide})"));
         tally.changed += 1;
         tally
             .lines

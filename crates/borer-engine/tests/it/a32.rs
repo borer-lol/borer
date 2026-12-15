@@ -1441,7 +1441,7 @@ fn random_bytes_decode_without_a_panic() {
         let bytes = x.to_le_bytes();
         for mode in [Mode::Arm, Mode::Thumb] {
             if let Some(i) = decode(&bytes, 0x1_0000, mode, &mut ItState::default()) {
-                assert!(!text(&i).is_empty());
+                assert_ne!(text(&i), "");
                 assert!(i.registers().writes.len() <= 32);
             }
         }

@@ -177,8 +177,7 @@ pub fn record(
         .collect();
     let ends: BTreeMap<u64, u64> = analysis
         .function(w.entry)
-        .map(|f| f.blocks.iter().map(|b| (b.start, b.end)).collect())
-        .unwrap_or_default();
+        .map_or_default(|f| f.blocks.iter().map(|b| (b.start, b.end)).collect());
     let mut left = RECORD_STARTS_MAX.min(*budget);
     let mut blocks = BTreeMap::new();
     for &start in lines.values() {
@@ -359,8 +358,7 @@ fn local_homes<'o>(
     let stated: BTreeMap<&'o str, VarKey> = overlay
         .vars
         .get(&entry)
-        .map(|vars| vars.iter().map(|(k, v)| (v.name.as_str(), *k)).collect())
-        .unwrap_or_default();
+        .map_or_default(|vars| vars.iter().map(|(k, v)| (v.name.as_str(), *k)).collect());
     let isa = program.arch.isa();
     move |name: &str| {
         let renamed = |k: &VarKey| stated.values().any(|s| s == k);

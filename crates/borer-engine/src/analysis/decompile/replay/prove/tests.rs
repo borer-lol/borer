@@ -78,10 +78,10 @@ fn a_condition_holds_where_the_lifter_s_logic_says() {
                             Flagged::Shift(x.clone(), w, y.clone()),
                         ),
                         (
-                            Flags::Add(ca.clone(), cb.clone(), w),
+                            Flags::Add(ca.clone(), cb, w),
                             Flagged::Add(x.clone(), y.clone(), w),
                         ),
-                        (Flags::Carry(ca.clone()), Flagged::Carry(x.clone())),
+                        (Flags::Carry(ca), Flagged::Carry(x.clone())),
                     ];
                     for (flags, flagged) in kinds {
                         let want = Cond { cc: Cc(cc), flags }.eval();

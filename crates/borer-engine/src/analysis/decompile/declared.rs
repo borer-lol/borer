@@ -78,7 +78,7 @@ pub(super) fn params(
                 type_name: Some(q.ty.spell()),
             })
             .collect(),
-        None => debug.map(|d| d.parameters.clone()).unwrap_or_default(),
+        None => debug.map_or_default(|d| d.parameters.clone()),
     };
     for (key, var) in vars.into_iter().flatten() {
         let VarKey::Param(i) = *key else {
@@ -115,7 +115,7 @@ pub(super) fn locals(
     debug: Option<&crate::dwarf::Subprogram>,
     vars: Option<&BTreeMap<VarKey, Var>>,
 ) -> BTreeMap<i64, String> {
-    let mut out = debug.map(|d| d.locals.clone()).unwrap_or_default();
+    let mut out = debug.map_or_default(|d| d.locals.clone());
     for (key, var) in vars.into_iter().flatten() {
         if let VarKey::Slot(off) = *key {
             out.retain(|_, n| *n != var.name);

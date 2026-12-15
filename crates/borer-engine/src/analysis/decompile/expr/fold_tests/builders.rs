@@ -599,8 +599,8 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
                     ("x + c == e", Flags::Cmp(more.clone(), k(e), w)),
                     ("test x - c", Flags::Test(less.clone(), less.clone(), w)),
                     ("test x + c", Flags::Test(more.clone(), more.clone(), w)),
-                    ("x - c sets zf", Flags::Result(less.clone(), w)),
-                    ("x + c sets zf", Flags::Result(more.clone(), w)),
+                    ("x - c sets zf", Flags::Result(less, w)),
+                    ("x + c sets zf", Flags::Result(more, w)),
                     ("add x, c", Flags::Add(X, k(c), w)),
                 ] {
                     let c0 = cond(cc, flags);

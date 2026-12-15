@@ -271,7 +271,7 @@ fn an_inferred_prototype_is_offered_as_one_that_states() {
     use borer_engine::analysis::protos::Proto;
     let (p, a, o) = fixture();
     let shown = offer(&p, &a, &o, &Ref::Function(TEXT), Kind::Retype).expect("a prototype");
-    assert!(!shown.now.is_empty());
+    assert_ne!(shown.now, "");
     let parsed = Proto::parse(&shown.now);
     assert!(parsed.is_ok(), "{}: {parsed:?}", shown.now);
 }

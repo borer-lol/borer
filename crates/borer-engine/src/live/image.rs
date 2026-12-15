@@ -628,8 +628,7 @@ impl Rebase {
         let file = program
             .path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         let want = PeStamp::of(&program.bytes).ok_or_else(|| {
             format!("{file} is not a PE image, so no module can be checked to be it")
         })?;

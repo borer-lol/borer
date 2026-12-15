@@ -929,7 +929,9 @@ fn user_strings(heap: &[u8], file_off: u64) -> (Vec<UserString>, bool) {
             && token_off < 1 << 24
         {
             let text: String = char::decode_utf16(
-                body.chunks_exact(2)
+                body.as_chunks::<2>()
+                    .0
+                    .iter()
                     .take(STRING_UNITS_MAX)
                     .filter_map(|c| c.first_chunk::<2>().map(|b| u16::from_le_bytes(*b))),
             )

@@ -597,14 +597,10 @@ impl Exec<'_, '_> {
                     return None;
                 };
                 Some(if lit.starts_with('L') {
-                    char::decode_utf16(
-                        bytes
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]])),
-                    )
-                    .map(|c| c.unwrap_or('?'))
-                    .take_while(|c| u32::from(*c) != 0)
-                    .collect()
+                    char::decode_utf16(bytes.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)))
+                        .map(|c| c.unwrap_or('?'))
+                        .take_while(|c| u32::from(*c) != 0)
+                        .collect()
                 } else {
                     bytes
                         .iter()

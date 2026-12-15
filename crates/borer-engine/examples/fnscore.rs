@@ -547,9 +547,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (class, v) in &misses {
         println!("  MISS {class}: {}", v.len());
         for va in v.iter().take(opts.samples) {
-            let into = owner(*va)
-                .map(|e| format!(" in {e:#x}"))
-                .unwrap_or_default();
+            let into = owner(*va).map_or_default(|e| format!(" in {e:#x}"));
             println!(
                 "      {va:#x} +{} {}{into}",
                 extent(*va) - va,
@@ -580,8 +578,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("  EXTRA {class}: {}", v.len());
         for va in v.iter().take(opts.samples) {
             let inside = truth_owner(*va)
-                .map(|s| format!(" in {s:#x} {}", short(&truth[&s].name, 50)))
-                .unwrap_or_default();
+                .map_or_default(|s| format!(" in {s:#x} {}", short(&truth[&s].name, 50)));
             println!("      {va:#x}{inside}");
         }
     }
@@ -618,8 +615,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let got = plain_name(f.name.as_deref().unwrap_or(""));
             let aliases: Vec<&String> = truth
                 .get(&f.entry)
-                .map(|t| t.aliases.iter().collect())
-                .unwrap_or_default();
+                .map_or_default(|t| t.aliases.iter().collect());
             if aliases.iter().any(|w| plain_name(w) == got) {
                 right += 1;
             } else if aliases.iter().any(|w| same_function(&plain_name(w), &got)) {

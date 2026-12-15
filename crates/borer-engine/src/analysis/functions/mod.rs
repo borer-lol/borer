@@ -1661,7 +1661,9 @@ pub(crate) fn string_at(program: &Program, va: u64) -> bool {
         return true;
     }
     let wide = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take_while(|c| printable(c[0]) && c[1] == 0)
         .count();
     wide >= 4 && bytes.get(2 * wide..2 * wide + 2) == Some(&[0, 0][..])

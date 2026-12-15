@@ -691,8 +691,8 @@ fn literals(program: &Program) -> FxHashMap<Vec<u8>, u64> {
             let wide_starts = at % 2 == 0 && (at == 0 || bytes.get(at - 2..at) == Some(&[0, 0]));
             if wide_starts && crate::strings::literal_byte(b) && bytes.get(at + 1) == Some(&0) {
                 let run = bytes.get(at..).unwrap_or(&[]);
-                let units = run.chunks_exact(2).take(LITERAL_MAX / 2);
-                if let Some(end) = units.clone().position(|u| u == [0, 0])
+                let units = run.as_chunks::<2>().0.iter().take(LITERAL_MAX / 2);
+                if let Some(end) = units.clone().position(|u| *u == [0, 0])
                     && let Some(key) = run.get(..end * 2 + 2)
                     && units.take(end).all(|u| {
                         u.get(1) == Some(&0)
@@ -874,8 +874,7 @@ impl<'p> Script<'p> {
         }
         let values = |n: &str| vars.contains_key(n) || is_param_name(n);
         let enumerators: FxHashMap<String, u64> = super::listed_enum(text)
-            .map(|e| e.members.into_iter().map(|(k, n)| (n, k)).collect())
-            .unwrap_or_default();
+            .map_or_default(|e| e.members.into_iter().map(|(k, n)| (n, k)).collect());
         let body: Vec<String> = all
             .get(base..)
             .unwrap_or(&[])

@@ -242,11 +242,7 @@ fn unresolved_section_names_are_noted() {
     };
     let out = h.render(&[]);
     assert!(out.contains("9 section names unresolved"), "{out}");
-    assert!(
-        borer_engine::headers::Headers::default()
-            .render(&[])
-            .is_empty()
-    );
+    assert_eq!(borer_engine::headers::Headers::default().render(&[]), "");
 }
 
 /// Shannon entropy is near 0 for constant data and near 8 for a uniform byte cycle.

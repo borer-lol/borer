@@ -227,7 +227,9 @@ impl Insns {
                 let mut va = b.start;
                 Insns::A64(
                     words
-                        .chunks_exact(a64::INSN_LEN)
+                        .as_chunks::<{ a64::INSN_LEN }>()
+                        .0
+                        .iter()
                         .map(|w| {
                             let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
                             let i = a64::decode(word, va);

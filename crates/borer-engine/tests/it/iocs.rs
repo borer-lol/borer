@@ -227,8 +227,7 @@ fn an_indicator_no_code_references_reads_low_and_apart() {
     let row = |host: &str| -> Vec<String> {
         out.lines()
             .find(|l| l.contains(host))
-            .map(|l| l.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default()
+            .map_or_default(|l| l.split_whitespace().map(str::to_owned).collect())
     };
     let gate = row("gate.badhost.ru");
     assert_eq!(
@@ -304,8 +303,7 @@ fn a_literal_walk_stays_inside_its_section() {
     let row = |host: &str| -> Vec<String> {
         out.lines()
             .find(|l| l.contains(host))
-            .map(|l| l.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default()
+            .map_or_default(|l| l.split_whitespace().map(str::to_owned).collect())
     };
     assert_eq!(
         row("edge.badhost.ru")[..5],

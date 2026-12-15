@@ -1516,7 +1516,7 @@ impl Late {
         let debug = dirs.and_then(|d| d.get_debug_table().copied());
         Self {
             certificates: dirs.and_then(|d| d.get_certificate_table().copied()),
-            rows: debug.map(|_| pe.sections.clone()).unwrap_or_default(),
+            rows: debug.map_or_default(|_| pe.sections.clone()),
             debug,
             file_alignment: o.map_or(0, |o| o.windows_fields.file_alignment),
         }

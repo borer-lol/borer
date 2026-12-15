@@ -293,8 +293,7 @@ pub(super) fn decode_syscall_args(
     }
     syscall_string_arg(name)
         .and_then(|idx| text(arg(idx), false))
-        .map(|text| vec![ArgValue::Str { text, wide: false }])
-        .unwrap_or_default()
+        .map_or_default(|text| vec![ArgValue::Str { text, wide: false }])
 }
 
 /// Reads a printable string from memory, narrow or wide.

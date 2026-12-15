@@ -192,7 +192,9 @@ pub(super) fn steamstub_header(p: &Program) -> Option<String> {
         let start = entry.checked_sub(from_usize(len))?;
         let words: Vec<u32> = p
             .read_va(start, len)?
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter_map(|w| crate::num::u32_le(w, 0))
             .collect();
         let mut key = *words.first()?;

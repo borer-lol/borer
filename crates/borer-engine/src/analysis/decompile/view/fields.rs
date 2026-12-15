@@ -1098,8 +1098,7 @@ impl FieldCtx<'_, '_> {
                 };
                 if slot.as_ref().is_none_or(|(idx, _)| *idx != at.i) {
                     let map = inline_body_lines(at.line, at.pieces)
-                        .map(|src| infer_body_ptrs(&src, self.program.format))
-                        .unwrap_or_default();
+                        .map_or_default(|src| infer_body_ptrs(&src, self.program.format));
                     *slot = Some((at.i, map));
                 }
                 slot.as_ref().and_then(|(_, map)| map.get(var).cloned())

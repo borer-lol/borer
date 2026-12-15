@@ -520,8 +520,7 @@ pub fn warnings(
     let word = if program.is_64 { 64 } else { 32 };
     let in_binary: BTreeSet<String> = analysis
         .function(entry)
-        .map(|f| f.callees.as_slice())
-        .unwrap_or_default()
+        .map_or_default(|f| f.callees.as_slice())
         .iter()
         .filter_map(|&c| {
             let g = analysis.function(c)?;

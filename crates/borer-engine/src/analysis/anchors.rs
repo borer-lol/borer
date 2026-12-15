@@ -56,7 +56,7 @@ fn signature_referrers(
         if !names.contains(sig.name.as_str()) {
             continue;
         }
-        let list = out.entry(sig.name.clone()).or_default();
+        let list = out.entry(sig.name).or_default();
         list.extend(data_referrers(sites));
         dedup_sorted(list);
     }

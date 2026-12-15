@@ -1724,7 +1724,7 @@ mod tests {
             shown.contains(&format!("nz:+{:#x}:2", SHOWN_MAX + 2)),
             "{shown}"
         );
-        assert!(later_nonzero(&[1, 2, 3]).is_empty());
+        assert_eq!(later_nonzero(&[1, 2, 3]), "");
     }
 
     /// A function the signature types as `void` does not report the `rax`

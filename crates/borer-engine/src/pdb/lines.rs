@@ -202,7 +202,7 @@ pub(super) fn resolve_lines<'s>(
         return out;
     };
     for (start, (_, file, line)) in lines {
-        let name = table.get(*file).map(|n| n.to_string()).unwrap_or_default();
+        let name = table.get(*file).map_or_default(|n| n.to_string());
         if !name.is_empty() {
             out.insert(*start, (crate::text::one_line(&name), *line));
         }

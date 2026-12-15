@@ -294,8 +294,7 @@ pub(super) fn remove_json(text: &str, key: &str) -> Result<String, String> {
     };
     let out = format!("{}{}", &text[..from], &text[to..]);
     let gone = serde_json::from_str::<serde_json::Value>(&plain_json(&out))
-        .ok()
-        .is_some_and(|v| v.get(key).is_some_and(|s| s.get(NAME).is_none()));
+        .is_ok_and(|v| v.get(key).is_some_and(|s| s.get(NAME).is_none()));
     if gone {
         Ok(out)
     } else {
@@ -386,8 +385,7 @@ pub(super) fn add_json(text: &str, key: &str, entry: &str) -> Result<Change, Str
     out.push_str(&insert);
     out.push_str(&text[at + 1..]);
     let added = serde_json::from_str::<serde_json::Value>(&plain_json(&out))
-        .ok()
-        .is_some_and(|v| v.get(key).and_then(|s| s.get(NAME)).is_some());
+        .is_ok_and(|v| v.get(key).and_then(|s| s.get(NAME)).is_some());
     if !added {
         return Err(format!("adding the entry under {key} did not give JSON"));
     }

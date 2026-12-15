@@ -351,7 +351,9 @@ pub(super) fn pointers(program: &Program, walks: &mut Walks<'_>) {
         for (k, chunk) in data
             .get(skew..)
             .unwrap_or_default()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
         {
             let site = s.va.0 + crate::num::from_usize(skew + 4 * k);

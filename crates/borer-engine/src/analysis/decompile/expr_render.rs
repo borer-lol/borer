@@ -1181,7 +1181,7 @@ impl Expr {
                         (format!("{ls} {} {c}", op.sym()), p)
                     }
                     Op::And if low_clear(r).is_some() => {
-                        let cleared = low_clear(r).map_or(0, |c| c);
+                        let cleared = low_clear(r).unwrap_or(0);
                         (format!("{ls} & ~{}", render_const(cleared, true)), p)
                     }
                     Op::Sar => {

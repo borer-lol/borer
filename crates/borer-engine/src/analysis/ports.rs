@@ -355,8 +355,7 @@ pub fn routes(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Vec<
                 .classes
                 .by_name
                 .get(&class)
-                .map(|c| c.slots.clone())
-                .unwrap_or_default();
+                .map_or_default(|c| c.slots.clone());
             let dispatch = slots
                 .iter()
                 .copied()

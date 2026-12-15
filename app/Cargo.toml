@@ -2,7 +2,7 @@
 # - MSVC C++ x64 build tools (`link.exe` / Windows import libraries; `../.cargo/config.toml` selects `rust-lld`).
 # - Windows 10/11 SDK 10.0.20348 or newer (`rc.exe` embeds the manifest in `gpui_platform`; `fxc.exe` compiles
 #   DirectX HLSL shaders in release builds of `gpui_windows`, overridable via `GPUI_FXC_PATH`).
-# - Rust toolchain 1.98.1 (`rustup toolchain install 1.98.1 --profile minimal -c rustfmt -c clippy`).
+# - Rust toolchain 1.100.1 (`rustup toolchain install 1.100.1 --profile minimal -c rustfmt -c clippy`).
 # - `git` and ~0.6 GB in Cargo's git cache for the pinned Zed checkout (`v1.28.1`). CMake is not needed.
 
 [workspace]
@@ -11,7 +11,7 @@ members = ["borer-app"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/imjustprism/borer"
 publish = false
@@ -128,6 +128,7 @@ trivially_copy_pass_by_ref = "allow"
 self_only_used_in_recursion = "allow"
 decimal_bitwise_operands = "allow"
 manual_assert = "allow"
+assert_is_empty = "allow"
 needless_for_each = "allow"
 range_plus_one = "allow"
 redundant_closure_for_method_calls = "allow"

@@ -273,8 +273,7 @@ pub fn read(line: &str) -> Result<Event, String> {
             request: response.request_id,
             models: response
                 .response
-                .map(|a| a.models.into_iter().take(MODELS_MAX).collect())
-                .unwrap_or_default(),
+                .map_or_default(|a| a.models.into_iter().take(MODELS_MAX).collect()),
             error: (response.subtype == "error").then(|| {
                 response
                     .error

@@ -290,7 +290,10 @@ fn pdb_publics(
 /// of `std::panicking::panic_handler`). Two
 /// spellings of one function (the set's v0 names demangled, the PDB's
 /// MSVC-style ones) agree on the last word outside every argument list,
-/// and every outer word of the PDB's name is among the set's words.
+/// and every outer word of the PDB's name is among the set's words. A
+/// function the PDB names nowhere (a local function of the precompiled
+/// standard library has no public symbol) cannot be checked against it, so
+/// each is listed here by name, read by hand, and a new one fails.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -302,6 +305,9 @@ fn pdb_publics(
 )]
 fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
     use borer_engine::analysis::NameSource;
+    /// Functions the PDB names nowhere, each checked against its code: this
+    /// one writes the five bytes `Error`.
+    const UNNAMED_BY_PDB: [&str; 1] = ["<core::fmt::Error as core::fmt::Debug>::fmt"];
     let Some(exe) = example_exe("crackme") else {
         panic!("crackme example not built; run cargo build -p borer-fixtures --examples");
     };
@@ -316,6 +322,7 @@ fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
         .filter_map(|f| Some((f.entry, f.name.clone()?)))
         .collect();
     assert!(named.len() >= 100, "{} named", named.len());
+    let mut unnamed_by_pdb: Vec<&str> = Vec::new();
     let wrong: Vec<String> = named
         .iter()
         .filter_map(|(entry, got)| {
@@ -332,6 +339,10 @@ fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
                         .map(|n| borer_engine::search::demangled_name(n)),
                 )
                 .collect();
+            if wants.is_empty() {
+                unnamed_by_pdb.push(got);
+                return None;
+            }
             let og = name_words(got, true);
             let agree = wants.iter().any(|want| {
                 let ow = name_words(want, true);
@@ -344,6 +355,10 @@ fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        unnamed_by_pdb, UNNAMED_BY_PDB,
+        "functions the PDB names nowhere"
+    );
 }
 
 /// The `locals` fixture's own PDB names its frame's locals.

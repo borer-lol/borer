@@ -136,8 +136,7 @@ impl DecompileItem {
             .marks
             .as_ref()
             .filter(|m| *m.state() == state)
-            .map(|m| m.checks().clone())
-            .unwrap_or_default();
+            .map_or_default(|m| m.checks().clone());
         if let Some(function) = fresh {
             held.remove(&function);
         }

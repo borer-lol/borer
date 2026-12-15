@@ -67,7 +67,7 @@ fn read_pages<R: Read + Seek>(
     if count != byte_len.div_ceil(page_size) {
         return None;
     }
-    for chunk in table.chunks_exact(4) {
+    for chunk in table.as_chunks::<4>().0 {
         let pg = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if pg == 0 || pg > pages_used || pg >= file_pages {
             return None;
@@ -179,7 +179,7 @@ fn msf_check<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<()> {
     }
     let sp_bytes = usize::try_from(total_pages).ok()?.checked_mul(4)?;
     let pages_slice = dir.get(sizes_end..sizes_end.checked_add(sp_bytes)?)?;
-    for chunk in pages_slice.chunks_exact(4) {
+    for chunk in pages_slice.as_chunks::<4>().0 {
         let pg = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if pg == 0 || pg > pages_used || pg >= file_pages {
             return None;
@@ -334,7 +334,11 @@ fn read_section_vas<'s>(db: &mut pdb::PDB<'s, Cursor<&'s [u8]>>, id: u16) -> Opt
     if b.len() % 40 != 0 {
         return None;
     }
-    b.chunks_exact(40).map(|row| u32_at(row, 12)).collect()
+    b.as_chunks::<40>()
+        .0
+        .iter()
+        .map(|row| u32_at(row, 12))
+        .collect()
 }
 
 /// Validates an 8-byte-record OMAP stream and optionally checks non-decreasing `source_address`.
@@ -364,7 +368,7 @@ fn read_omap<'s>(
     }
     let mut out = Vec::with_capacity(b.len() / 8);
     let mut prev = 0u32;
-    for (i, rec) in b.chunks_exact(8).enumerate() {
+    for (i, rec) in b.as_chunks::<8>().0.iter().enumerate() {
         let src = u32_at(rec, 0)?;
         let dst = u32_at(rec, 4)?;
         if i > 0 && src < prev {
@@ -582,7 +586,7 @@ fn lines_subsection_ok(body: &[u8]) -> bool {
         if body.len() < block_end {
             return true;
         }
-        for entry in entries.chunks_exact(8) {
+        for entry in entries.as_chunks::<8>().0 {
             let Some(off) = u32_at(entry, 0) else {
                 return false;
             };

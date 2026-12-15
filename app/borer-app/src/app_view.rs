@@ -1193,7 +1193,7 @@ pub(crate) mod tests {
                 .map(|tab| {
                     let tab = tab.read(cx);
                     let text = tab.code().and_then(|code| code.get(0));
-                    let text = text.map(|(view, _)| view.spell()).unwrap_or_default();
+                    let text = text.map_or_default(|(view, _)| view.spell());
                     (tab.form(), tab.top_line(), text)
                 })
                 .collect::<Vec<_>>()

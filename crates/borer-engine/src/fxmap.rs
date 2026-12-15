@@ -49,18 +49,14 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(c);
-            self.add(u64::from_le_bytes(w));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add(u64::from_le_bytes(*c));
         }
-        let rest = chunks.remainder();
         if !rest.is_empty() {
             let mut w = [0u8; 8];
             w.get_mut(..rest.len())
-                .map(|d| d.copy_from_slice(rest))
-                .unwrap_or_default();
+                .map_or_default(|d| d.copy_from_slice(rest));
             self.add(u64::from_le_bytes(w));
         }
     }

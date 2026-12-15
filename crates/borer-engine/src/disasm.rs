@@ -482,7 +482,7 @@ fn sweep(
             decode(rest, at).unwrap_or_else(|| (rest.len().min(2), "(bad)".to_owned(), None));
         out.push(DisasmLine {
             va: at,
-            bytes: rest.get(..len).map(<[u8]>::to_vec).unwrap_or_default(),
+            bytes: rest.get(..len).map_or_default(<[u8]>::to_vec),
             text,
             target,
         });

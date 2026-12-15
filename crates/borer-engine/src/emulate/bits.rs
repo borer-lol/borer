@@ -70,7 +70,7 @@ fn set_bits(m: u64) -> impl Iterator<Item = u64> {
         let next = rest & (rest - 1);
         (next != 0).then_some(next)
     })
-    .map(|rest| rest & rest.wrapping_neg())
+    .map(|rest| rest.isolate_lowest_one())
 }
 
 /// Returns `pdep x, m`: the low bits of `x`, in order, at the set bits of
@@ -358,7 +358,7 @@ impl Emulator<'_> {
                 (field & mask(u64::MAX, lo32(len)), false)
             }
             Mnemonic::Blsr => (x & x.wrapping_sub(1), x == 0),
-            Mnemonic::Blsi => (x & x.wrapping_neg(), x != 0),
+            Mnemonic::Blsi => (x.isolate_lowest_one(), x != 0),
             _ => (x ^ x.wrapping_sub(1), x == 0),
         };
         let r = mask(r, bits);

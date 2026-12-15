@@ -418,8 +418,7 @@ fn params_of(ctx: &Ctx<'_>) -> Vec<Reg> {
         .iter()
         .nth(ctx.entry_block)
         .and_then(|e| arg_regs(ctx, *e))
-        .map(|a| a.to_vec())
-        .unwrap_or_default()
+        .map_or_default(|a| a.to_vec())
 }
 
 /// Returns the state at a function's entry: each parameter in its

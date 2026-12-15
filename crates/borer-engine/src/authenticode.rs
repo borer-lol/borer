@@ -303,8 +303,10 @@ fn printable(tag: u8, value: &[u8]) -> String {
     let value = value.get(..NAME_MAX * 4).unwrap_or(value);
     let text = if tag == 0x1e {
         let units: Vec<u16> = value
-            .chunks_exact(2)
-            .filter_map(|c| <[u8; 2]>::try_from(c).ok().map(u16::from_be_bytes))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {

@@ -157,12 +157,11 @@ fn decode(program: &Program, start: u64, end: u64) -> Vec<Instruction> {
     usize::try_from(end.saturating_sub(start))
         .ok()
         .and_then(|n| program.read_va(start, n))
-        .map(|bytes| {
+        .map_or_default(|bytes| {
             Decoder::with_ip(32, bytes, start, DecoderOptions::NONE)
                 .into_iter()
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Reads what a store to the registration's index writes.

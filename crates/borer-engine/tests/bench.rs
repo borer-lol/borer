@@ -1024,8 +1024,7 @@ fn mcp_latency() {
         if let Some(dir) = &out_dir {
             let name = std::path::Path::new(path)
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             std::fs::write(std::path::Path::new(dir).join(format!("{name}.tsv")), &rows)
                 .expect("write hashes");
         }

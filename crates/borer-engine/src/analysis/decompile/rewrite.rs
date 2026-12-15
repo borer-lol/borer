@@ -1202,8 +1202,7 @@ pub(super) fn drop_dead_assignments(
         let parts: Vec<&str> = line
             .trim()
             .strip_suffix(';')
-            .map(|t| t.split(" = ").collect())
-            .unwrap_or_default();
+            .map_or_default(|t| t.split(" = ").collect());
         let Some((rhs, targets)) = parts
             .split_last()
             .filter(|(rhs, t)| t.iter().any(|n| is_register_name(n) || n == *rhs))

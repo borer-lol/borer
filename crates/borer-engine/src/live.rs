@@ -1101,14 +1101,13 @@ pub fn render_changes(was: &Snapshot, diff: &Diff, fields: &BTreeMap<u64, Field>
             .range(..=c.offset)
             .next_back()
             .filter(|(off, f)| c.offset - **off < from_usize(f.len))
-            .map(|(off, f)| {
+            .map_or_default(|(off, f)| {
                 if *off == c.offset {
                     f.name.clone()
                 } else {
                     format!("{}+{:#x}", f.name, c.offset - off)
                 }
-            })
-            .unwrap_or_default();
+            });
         let hex = |b: &[u8]| {
             b.iter()
                 .map(|x| format!("{x:02x}"))

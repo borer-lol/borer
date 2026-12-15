@@ -269,7 +269,7 @@ fn lex(text: &str) -> anyhow::Result<Vec<Token>> {
             i += 1;
             continue;
         }
-        let shown = rest.chars().next().map(String::from).unwrap_or_default();
+        let shown = rest.chars().next().map_or_default(String::from);
         return Err(anyhow::anyhow!(
             "line {line}: {} is not part of the C declarations this reads",
             crate::text::quoted(&shown)

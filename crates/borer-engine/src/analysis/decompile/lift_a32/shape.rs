@@ -1044,8 +1044,7 @@ pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
     let mut env = Env::entry();
     let regs = entry_of(ctx)
         .and_then(|e| arg_regs(ctx, e))
-        .map(|a| a.to_vec())
-        .unwrap_or_default();
+        .map_or_default(|a| a.to_vec());
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {
         if let Ok(i) = u8::try_from(p) {
             env.vals.insert(Key::A32(*r), Expr::Var(Key::Param(i)));
@@ -1107,8 +1106,7 @@ pub(in crate::analysis::decompile) fn param_types(
 ) -> BTreeMap<usize, String> {
     let regs = entry_of(ctx)
         .and_then(|e| arg_regs(ctx, e))
-        .map(|a| a.to_vec())
-        .unwrap_or_default();
+        .map_or_default(|a| a.to_vec());
     let mut typed: BTreeMap<usize, String> = BTreeMap::new();
     let mut holds: BTreeMap<Reg, usize> = BTreeMap::new();
     for (p, r) in regs.iter().enumerate().take(ctx.arg_count) {

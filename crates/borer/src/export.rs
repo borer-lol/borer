@@ -1599,8 +1599,7 @@ mod tests {
         let row = |class: &str| {
             map.lines()
                 .find(|l| l.starts_with(&format!("{class}\t")))
-                .map(|l| l.split('\t').skip(2).take(2).collect::<Vec<_>>().join("\t"))
-                .unwrap_or_default()
+                .map_or_default(|l| l.split('\t').skip(2).take(2).collect::<Vec<_>>().join("\t"))
         };
         assert_eq!(
             row("C"),

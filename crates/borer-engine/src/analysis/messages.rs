@@ -250,22 +250,18 @@ pub fn catalog(
                     .into_iter()
                     .map(|(off, label)| (off, label.to_string()))
                     .collect(),
-                referrers: referrers
-                    .get(&code)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .copied()
-                            .filter(|&e| {
-                                class_of(&name_of(analysis, overlay, e)) != Some(class.as_str())
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                referrers: referrers.get(&code).map_or_default(|entries| {
+                    entries
+                        .iter()
+                        .copied()
+                        .filter(|&e| {
+                            class_of(&name_of(analysis, overlay, e)) != Some(class.as_str())
+                        })
+                        .collect()
+                }),
                 id_global: home.map(|h| h.global),
                 handlers: home
-                    .map(|h| readers_of(analysis, overlay, h.global, h.accessor, class))
-                    .unwrap_or_default(),
+                    .map_or_default(|h| readers_of(analysis, overlay, h.global, h.accessor, class)),
             }
         },
     )

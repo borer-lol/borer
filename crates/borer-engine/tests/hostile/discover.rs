@@ -586,7 +586,7 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
     const BLOCK: usize = 8 + 2 * 4096;
     let reloc_rva = DATA_RVA + (PAGES + 1) * 0x1000;
     let mut reloc = vec![0u8; BLOCK * 512];
-    for (k, block) in reloc.chunks_exact_mut(BLOCK).enumerate() {
+    for (k, block) in reloc.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
         let page = DATA_RVA + u32::try_from(k).expect("fits") * 0x1000;
         put32(block, 0, page);
         put32(block, 4, u32::try_from(BLOCK).expect("fits"));

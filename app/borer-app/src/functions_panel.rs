@@ -960,8 +960,7 @@ mod tests {
         let (text, place, revision, names) = panel.read_with(cx, |panel, cx| {
             let names: Vec<String> = panel
                 .rows()
-                .map(|rows| rows.rows.iter().map(|row| row.name.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|rows| rows.rows.iter().map(|row| row.name.clone()).collect());
             let text = panel.filter.read(cx).text(cx);
             (text, panel.selected_place(), panel.revision(), names)
         });

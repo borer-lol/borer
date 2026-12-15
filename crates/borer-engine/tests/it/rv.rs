@@ -167,7 +167,7 @@ fn random_bytes_decode_without_a_panic() {
         bytes[..2].copy_from_slice(&k.to_le_bytes());
         for xlen in [Xlen::X32, Xlen::X64] {
             if let Some(i) = decode(&bytes, 0x1_0000, xlen) {
-                assert!(!text(&i).is_empty());
+                assert_ne!(text(&i), "");
                 assert!(i.len == 2 || i.len == 4);
             }
         }

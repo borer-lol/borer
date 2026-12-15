@@ -63,8 +63,7 @@ fn reach_symbol_server() -> Reach {
     std::thread::spawn(move || {
         let found = (SYMBOL_HOST, SYMBOL_PORT)
             .to_socket_addrs()
-            .map(Iterator::collect)
-            .unwrap_or_default();
+            .map_or_default(Iterator::collect);
         tx.send(found).ok();
     });
     let addrs = rx.recv_timeout(REACH_WAIT).unwrap_or_default();

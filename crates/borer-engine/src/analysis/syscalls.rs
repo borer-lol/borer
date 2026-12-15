@@ -287,8 +287,8 @@ fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
         };
         match isa {
             Isa::A64 => {
-                for (k, word) in bytes.chunks_exact(4).enumerate() {
-                    if word == SVC0 {
+                for (k, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    if *word == SVC0 {
                         let va = s.va.0.saturating_add(crate::num::from_usize(k * 4));
                         if !found(svc_site(p, a, va)) {
                             break 'sections;

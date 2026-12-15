@@ -316,7 +316,7 @@ fn global(p: &Program, o: &Overlay, at: u64, kind: Kind) -> Offer {
         }
         Kind::Retype => Offer {
             form: Form::Apply { at },
-            now: o.applied.get(&at).map(|t| t.spell()).unwrap_or_default(),
+            now: o.applied.get(&at).map_or_default(|t| t.spell()),
         },
         Kind::Comment => comment(o, at),
     }
@@ -353,7 +353,7 @@ fn field(p: &Program, o: &Overlay, ty: &str, offset: u64, kind: Kind) -> Result<
             .map(|f| (f.name.clone(), f.ty.spell()))
     };
     let stated = o.fields.get(ty).and_then(|fs| fs.get(&offset)).map(|f| {
-        let spelled = f.ty.as_ref().map(|t| t.spell()).unwrap_or_default();
+        let spelled = f.ty.as_ref().map_or_default(|t| t.spell());
         (f.name.clone(), spelled)
     });
     let (name, now) = stated

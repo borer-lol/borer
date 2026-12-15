@@ -82,8 +82,8 @@ set's library files, their SHA-256 and the toolchain version.
   Corporation. Licensed under the Apache License 2.0 with LLVM Exceptions
   (both texts below).
 
-* rust-1.96-x64-msvc: from the Rust standard library (std, core, alloc and
-  compiler_builtins of rustc 1.96.1), https://github.com/rust-lang/rust.
+* rust-1.100-x64-msvc: from the Rust standard library (std, core, alloc and
+  compiler_builtins of rustc 1.100.1), https://github.com/rust-lang/rust.
   Copyright (c) the Rust Project contributors. Licensed under the MIT
   license or the Apache License 2.0, at the user's option; borer takes it
   under the MIT license (text below).

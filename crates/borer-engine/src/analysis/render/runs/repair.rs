@@ -375,7 +375,7 @@ fn searched(
         tried.push(Tried { sites, evidence });
         if agrees {
             return Repair::Repaired {
-                moved: tried.last().map(|t| t.sites.clone()).unwrap_or_default(),
+                moved: tried.last().map_or_default(|t| t.sites.clone()),
                 tried,
                 checks: checks.get(),
             };

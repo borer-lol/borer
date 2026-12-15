@@ -832,7 +832,7 @@ fn a_section_the_file_ends_inside_keeps_only_what_the_file_holds() {
         summary.contains("# warning: truncated: the sections state bytes up to file offset 0x100001d0 and the file ends at 0xb00"),
         "{summary}"
     );
-    assert!(p.read_va(BASE + 0x1d0, 11) == Some(&b"hello, elf\0"[..]));
+    assert_eq!(p.read_va(BASE + 0x1d0, 11), Some(&b"hello, elf\0"[..]));
     let a = Analysis::compute(&p);
     assert!(a.function(MAIN).is_some(), "main is still found");
 }

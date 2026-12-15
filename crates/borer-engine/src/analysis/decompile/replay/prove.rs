@@ -2114,11 +2114,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 }
             }
         }
-        let held = run
-            .flags
-            .as_ref()
-            .map(|(_, h)| h.clone())
-            .unwrap_or_default();
+        let held = run.flags.as_ref().map_or_default(|(_, h)| h.clone());
         let none = BTreeSet::new();
         let first = Lifted {
             width,

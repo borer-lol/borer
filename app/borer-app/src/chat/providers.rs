@@ -281,8 +281,7 @@ impl HttpClient for NoRedirects {
                     .headers()
                     .get("location")
                     .and_then(|to| to.to_str().ok())
-                    .map(borer_engine::text::one_line)
-                    .unwrap_or_default();
+                    .map_or_default(borer_engine::text::one_line);
                 anyhow::bail!(
                     "{host} answered {} with a redirect to {to}; the chat follows none, so nothing more was sent",
                     response.status()

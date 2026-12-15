@@ -253,7 +253,7 @@ fn encoded_regions(program: &Program, window: usize, threshold: f64, regions: &m
         ) {
             return;
         }
-        from = at + saturating_usize(u64::from(u32::BITS - seps.leading_zeros()));
+        from = at + saturating_usize(u64::from(seps.bit_width()));
     }
     for (j, &b) in tail.iter().enumerate() {
         if !text_byte[usize::from(b)] {

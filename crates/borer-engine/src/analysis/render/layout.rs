@@ -456,7 +456,7 @@ fn crossings(order: &[Vec<usize>], pos: &[usize], down: &[Vec<usize>]) -> usize 
             let mut i = b + 1;
             while i < tree.len() {
                 tree[i] += 1;
-                i += i & i.wrapping_neg();
+                i += i.isolate_lowest_one();
             }
         }
     }

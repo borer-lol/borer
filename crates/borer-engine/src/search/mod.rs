@@ -368,8 +368,8 @@ impl<'p> Finder<'p> {
                 m &= m - 1;
             }
         }
-        for z in words.len() * 8..span.data.len() {
-            if span.data[z] == anchor {
+        for (z, &b) in span.data.iter().enumerate().skip(words.len() * 8) {
+            if b == anchor {
                 test(z);
             }
         }
@@ -811,8 +811,10 @@ pub(crate) struct Span<'a> {
 fn utf16le_eq_ignore_ascii_case(window: &[u8], wide: &[u8]) -> bool {
     window.len() == wide.len()
         && window
-            .chunks_exact(2)
-            .zip(wide.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(wide.as_chunks::<2>().0)
             .all(|(w, n)| {
                 w[1] == n[1]
                     && if n[1] == 0 {

@@ -65,8 +65,7 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
     }
     let stem: String = binary
         .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default()
+        .map_or_default(|s| s.to_string_lossy())
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {

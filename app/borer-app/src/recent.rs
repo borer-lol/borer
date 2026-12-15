@@ -45,8 +45,7 @@ impl RecentBinary {
     pub fn folder(&self) -> String {
         self.path
             .parent()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_default()
+            .map_or_default(|dir| dir.display().to_string())
     }
 }
 

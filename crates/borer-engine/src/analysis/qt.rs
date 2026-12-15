@@ -767,12 +767,13 @@ fn literal_parts(program: &Program, at: u64) -> Option<(&'static str, String)> {
     };
     let wide = program
         .read_va(text, len.checked_mul(2)?.checked_add(2)?)
-        .and_then(|bytes| {
+        .map(|bytes| {
             bytes
-                .chunks_exact(2)
-                .map(|pair| pair.try_into().map(u16::from_le_bytes))
-                .collect::<Result<Vec<u16>, _>>()
-                .ok()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect::<Vec<u16>>()
         });
     if let Some(units) = &wide
         && let Some((&0, body)) = units.split_last()

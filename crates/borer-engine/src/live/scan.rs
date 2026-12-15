@@ -271,7 +271,7 @@ impl Needle {
             if units.len() % 2 != 0 {
                 return Err(format!("{token}: bytes are hex pairs, a wildcard ??"));
             }
-            for pair in units.chunks_exact(2) {
+            for pair in units.as_chunks::<2>().0 {
                 let pair = std::str::from_utf8(pair).unwrap_or("");
                 if pair == "??" {
                     out.push(None);
@@ -539,7 +539,9 @@ fn value_text(kind: Kind, b: &[u8]) -> String {
         Kind::CStr => format!("{:?}", String::from_utf8_lossy(b)),
         Kind::WStr => {
             let units: Vec<u16> = b
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect();
             format!("{:?}", String::from_utf16_lossy(&units))

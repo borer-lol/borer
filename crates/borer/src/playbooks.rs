@@ -606,8 +606,7 @@ mod tests {
         let described = borer_engine::answer::catalog::RESOURCE_TEMPLATES
             .iter()
             .find(|t| t.0 == "borer://playbook/{name}")
-            .map(|t| t.1)
-            .unwrap_or_default();
+            .map_or_default(|t| t.1);
         for p in &prompts {
             assert!(
                 described.contains(p.name.as_str()),

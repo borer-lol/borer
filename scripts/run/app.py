@@ -3,7 +3,7 @@
 
 Runs `cargo deny`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 `cargo doc`, and `cargo test` inside `app/` using a dedicated `<target>/app` build
-directory so its 1.98.1 artifacts never collide with the root workspace's 1.96.1 target.
+directory so its artifacts never collide with the root workspace's target.
 Linux needs the system packages the `app` job in `.github/workflows/ci.yml` installs.
 """
 

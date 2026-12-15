@@ -437,8 +437,7 @@ pub fn catalog(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Att
         .iter()
         .map(|&(e, _)| {
             plain_text_cached(program, analysis, overlay, overlay_key, e)
-                .map(|t| constant_stores(&t))
-                .unwrap_or_default()
+                .map_or_default(|t| constant_stores(&t))
         })
         .collect();
     let offset = type_offset(&stores);
@@ -474,8 +473,7 @@ pub fn catalog(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Att
         || (),
         |(), &site| {
             plain_text_cached(program, analysis, overlay, overlay_key, site)
-                .map(|text| parse_site(&text, &registrars))
-                .unwrap_or_default()
+                .map_or_default(|text| parse_site(&text, &registrars))
         },
     );
     let mut attrs: Vec<AttrDef> = Vec::new();

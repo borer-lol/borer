@@ -288,9 +288,7 @@ fn link_ok(
             mapped && referenced(*va) && global_hex(tok).is_none_or(|g| g == *va)
         }
         Ref::String(va) => {
-            let own = scope
-                .map(|s| spelled(&name_of(a, &Overlay::default(), s)))
-                .unwrap_or_default();
+            let own = scope.map_or_default(|s| spelled(&name_of(a, &Overlay::default(), s)));
             p.section_at(*va).is_some()
                 && referenced(*va)
                 && literal_at(p, a, *va, &own).as_deref() == Some(tok)
@@ -346,10 +344,7 @@ pub(super) fn unborne(p: &Program, a: &Analysis, entry: u64, v: &View, text: &st
         let line = v.line(i).unwrap_or_default();
         let tokens: Vec<_> = v.tokens(i).collect();
         let scope = line_scope(entry, line, &tokens);
-        let inline = scope
-            .filter(|s| *s != entry)
-            .map(targets)
-            .unwrap_or_default();
+        let inline = scope.filter(|s| *s != entry).map_or_default(targets);
         let referenced = |at: u64| match scope {
             Some(s) if s == entry => main.contains(&at),
             Some(_) => inline.contains(&at),

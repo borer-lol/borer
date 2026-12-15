@@ -458,7 +458,7 @@ fn a_rename_lets_go_of_only_the_views_that_name_it() {
     a.derived.moved(&a, &far, &near);
     let again = reads_of(&near, TEXT);
     assert!(!Arc::ptr_eq(&va, &again));
-    let linked = again.as_ref().as_ref().map(tokens).unwrap_or_default();
+    let linked = again.as_ref().as_ref().map_or_default(tokens);
     assert!(
         linked
             .iter()
@@ -1717,7 +1717,7 @@ fn a_committed_rename_keeps_the_views_that_do_not_name_it() {
         !Arc::ptr_eq(&caller, &rebuilt),
         "the caller's view was kept"
     );
-    let linked = rebuilt.as_ref().as_ref().map(tokens).unwrap_or_default();
+    let linked = rebuilt.as_ref().as_ref().map_or_default(tokens);
     assert!(
         linked
             .iter()

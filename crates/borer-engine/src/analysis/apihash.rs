@@ -362,7 +362,7 @@ fn scan(program: &Program, analysis: &Analysis) -> Vec<ApiHash> {
             continue;
         };
         budget = budget.saturating_sub(bytes.len());
-        for (k, word) in bytes.chunks_exact(4).enumerate() {
+        for (k, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let v = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             if !plausible(program, v) {
                 continue;

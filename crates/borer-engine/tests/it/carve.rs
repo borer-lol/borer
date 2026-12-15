@@ -237,8 +237,7 @@ fn the_blob_s_children_are_found_and_forgeries_are_not() {
         found
             .iter()
             .find(|c| c.off == off)
-            .map(|c| c.identity.clone())
-            .unwrap_or_default()
+            .map_or_default(|c| c.identity.clone())
     };
     assert_eq!(identity(0x400), "PE32+ x86-64 exe, console, 1 section");
     assert_eq!(identity(0x900), "zip archive, 1 entry, first 'a.txt'");

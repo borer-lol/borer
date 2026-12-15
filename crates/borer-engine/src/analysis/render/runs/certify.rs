@@ -262,8 +262,7 @@ impl<'r> Tally<'r> {
 /// * `entry` - The function's entry.
 fn block_starts(a: &Analysis, entry: u64) -> Vec<u64> {
     a.function(entry)
-        .map(|f| f.blocks.iter().map(|b| b.start).collect())
-        .unwrap_or_default()
+        .map_or_default(|f| f.blocks.iter().map(|b| b.start).collect())
 }
 
 /// Grades a page of functions as [`certify_tsv`] grades one, a row each.

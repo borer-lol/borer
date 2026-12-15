@@ -1023,7 +1023,7 @@ impl Harness {
             return;
         }
         run.take_frames();
-        let draws = self.draws.as_mut().map(std::mem::take).unwrap_or_default();
+        let draws = self.draws.as_mut().map_or_default(std::mem::take);
         let read = seen(&self.workspace, &self.binary, cx);
         match run.going.take() {
             Some(Going::Watching(mut watch, at, timed)) => {

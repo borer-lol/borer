@@ -54,6 +54,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -62,9 +63,12 @@ from harness.root import ROOT  # noqa: E402
 
 OUT = ROOT / "crates" / "borer-engine" / "src" / "libsets"
 
-HOME = Path.home()
+TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+RUST_VERSION = TOOLCHAIN["toolchain"]["channel"]
 RUST = (
-    HOME / ".rustup/toolchains/1.96.1-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/lib"
+    Path.home()
+    / f".rustup/toolchains/{RUST_VERSION}-x86_64-pc-windows-msvc"
+    / "lib/rustlib/x86_64-pc-windows-msvc/lib"
 )
 MSVC = Path(
     "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/lib/x64"
@@ -86,9 +90,9 @@ SETS = [
         [str(MSVC / "libcpmt.lib")],
     ),
     (
-        "rust-1.96-x64-msvc",
+        f"rust-{RUST_VERSION.rpartition('.')[0]}-x64-msvc",
         "MIT OR Apache-2.0",
-        "rustc 1.96.1",
+        f"rustc {RUST_VERSION}",
         [
             str(RUST / "libstd-*.rlib"),
             str(RUST / "libcore-*.rlib"),

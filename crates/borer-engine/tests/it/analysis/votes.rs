@@ -232,8 +232,10 @@ fn a_handler_takes_no_prefix_wider_than_its_callers() {
         let mut bytes = text.as_bytes().to_vec();
         bytes.resize(bytes.len() / 8 * 8 + 8, 0);
         bytes
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().expect("eight bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
             .collect()
     }
     let base_ctor: &[u8] = &[

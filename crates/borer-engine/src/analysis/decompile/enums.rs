@@ -176,14 +176,13 @@ pub fn enum_of(text: &str) -> Option<EnumTable> {
         .find_map(|l| l.strip_prefix("// signature: "))
         .and_then(|sig| sig.rsplit_once('(').map(|(_, rest)| rest))
         .and_then(|rest| rest.rsplit_once(')').map(|(inner, _)| inner))
-        .map(|inner| {
+        .map_or_default(|inner| {
             split_arguments(inner)
                 .into_iter()
                 .filter(|p| !p.is_empty())
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     enum_table(text, &params).or_else(|| listed_enum(text).map(ListedEnum::table))
 }
 

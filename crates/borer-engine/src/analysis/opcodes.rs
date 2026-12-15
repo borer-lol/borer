@@ -458,8 +458,7 @@ fn case_of(
                             .as_ref()
                             .is_some_and(|(_, p)| s.stream.split(' ').next() == Some(p.as_str()))
                     })
-                    .map(|s| s.fields)
-                    .unwrap_or_default()
+                    .map_or_default(|s| s.fields)
             };
             return Case {
                 labels,

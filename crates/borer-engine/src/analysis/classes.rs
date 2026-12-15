@@ -867,8 +867,7 @@ pub(crate) fn assert_votes(
                         .is_some_and(|q| q.ends_with("::"))
                 });
             decompile_plain(program, analysis, overlay, entry)
-                .map(|text| votes_in(&text, receiver, class_of(&name), own))
-                .unwrap_or_default()
+                .map_or_default(|text| votes_in(&text, receiver, class_of(&name), own))
                 .into_iter()
                 .flat_map(|(off, u)| u.names.into_iter().map(move |(m, n)| (off, m, n)))
                 .collect::<Votes>()

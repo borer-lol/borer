@@ -1011,7 +1011,7 @@ fn divisions(t: &mut Tally, w: u8, magics: &[(u64, u64)], xs: &[u64]) {
             let masked = b(Op::And, &q, &k(lane(w)));
             t.fold(
                 "q + ((q & lane) >> w - 1)",
-                (Op::Add, q.clone(), sign(&masked)),
+                (Op::Add, q, sign(&masked)),
                 w,
                 xs,
                 &one,

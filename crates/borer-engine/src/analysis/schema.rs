@@ -360,7 +360,7 @@ pub fn calls_in_order(text: &str) -> Vec<Call> {
             push_calls(&mut stack, done.calls);
         }
     }
-    let mut calls = stack.pop().map(|o| o.calls).unwrap_or_default();
+    let mut calls = stack.pop().map_or_default(|o| o.calls);
     calls.sort_by_key(|c| c.line);
     calls
 }

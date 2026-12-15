@@ -155,6 +155,10 @@ impl BorerServer {
 
 #[tool_handler]
 #[prompt_handler]
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "rmcp accepts a handler as an async fn, and several have nothing to await"
+)]
 impl ServerHandler for BorerServer {
     /// Returns capabilities (tools, prompts, resources, completions), the
     /// implementation name and version, and the agent-facing instructions,
@@ -251,8 +255,7 @@ impl ServerHandler for BorerServer {
         let args = request
             .arguments
             .as_ref()
-            .map(|a| serde_json::to_string(a).unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|a| serde_json::to_string(a).unwrap_or_default());
         let key = format!("tool:{}:{args}", request.name);
         let again = format!(
             "calling {}",

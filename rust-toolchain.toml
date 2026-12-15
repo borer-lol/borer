@@ -2,6 +2,6 @@
 # reproducible when everyone runs the same lint set. Bump deliberately, with
 # the gate green, and keep rust-version in Cargo.toml in step.
 [toolchain]
-channel = "1.96.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "rust-docs"]
 profile = "minimal"

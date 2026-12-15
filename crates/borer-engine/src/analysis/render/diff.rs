@@ -253,8 +253,7 @@ impl<'a> PrintIndex<'a> {
         let free: Vec<usize> = self
             .by_shape
             .get(&old_f.shape)
-            .map(|v| v.iter().copied().filter(|&i| !taken[i]).collect())
-            .unwrap_or_default();
+            .map_or_default(|v| v.iter().copied().filter(|&i| !taken[i]).collect());
         if let [i] = free.as_slice() {
             return Some(Match {
                 index: *i,

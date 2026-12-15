@@ -291,12 +291,7 @@ impl EGraph {
             if !live.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            for v in body
-                .nodes
-                .get(i)
-                .map(|n| operands(&n.inst))
-                .unwrap_or_default()
-            {
+            for v in body.nodes.get(i).map_or_default(|n| operands(&n.inst)) {
                 if let Some(l) = live.get_mut(index(v)) {
                     *l = true;
                 }
@@ -468,8 +463,7 @@ impl EGraph {
         let moved = self
             .classes
             .get_mut(index(child))
-            .map(|c| std::mem::take(&mut c.nodes))
-            .unwrap_or_default();
+            .map_or_default(|c| std::mem::take(&mut c.nodes));
         if let Some(c) = self.classes.get_mut(index(root)) {
             c.nodes.extend(moved);
         }
@@ -495,8 +489,7 @@ impl EGraph {
                 let nodes = self
                     .classes
                     .get_mut(i)
-                    .map(|c| std::mem::take(&mut c.nodes))
-                    .unwrap_or_default();
+                    .map_or_default(|c| std::mem::take(&mut c.nodes));
                 let mut kept: Vec<Inst> = Vec::with_capacity(nodes.len());
                 for n in nodes {
                     let n = remap(&n, |v| self.find(v));

@@ -909,8 +909,7 @@ impl<'a> Lineages<'a> {
                 .names
                 .get(k)
                 .and_then(|n| a.classes.by_name.get(*n))
-                .map(|info| links_of(p, rtti, info))
-                .unwrap_or_default();
+                .map_or_default(|info| links_of(p, rtti, info));
             let row: Vec<u32> = links
                 .iter()
                 .filter_map(|l| u32::try_from(h.index(&l.name)?).ok())

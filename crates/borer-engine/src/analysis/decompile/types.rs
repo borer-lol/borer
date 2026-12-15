@@ -1437,7 +1437,7 @@ pub(super) fn callable_pointers(text: &str, word: &str) -> String {
         }
         for (at, end, callee, count) in pointer_calls(line).into_iter().rev() {
             let with = if called.contains_key(&callee) {
-                callee.clone()
+                callee
             } else if is_ident(&callee) {
                 format!("(({}){callee})", word_function(count, "", word))
             } else {
@@ -1851,8 +1851,7 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
             .strip_prefix("uint32_t ")
             .map(|r| r.strip_suffix(';').unwrap_or(r))
             .filter(|_| note.is_empty() == decl.ends_with(';'))
-            .map(|r| r.split(", ").map(str::trim).collect())
-            .unwrap_or_default();
+            .map_or_default(|r| r.split(", ").map(str::trim).collect());
         let (signed, kept): (Vec<&str>, Vec<&str>) = names
             .iter()
             .filter(|n| is_ident(n))

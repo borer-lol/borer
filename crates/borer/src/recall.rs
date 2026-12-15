@@ -422,7 +422,7 @@ mod tests {
                 .starts_with("%% since=")
         );
         let table = "# rows\n".repeat(100);
-        assert!(tag_line(&r.answer("t", None, AGAIN, table)) != Tag::of(""));
+        assert_ne!(tag_line(&r.answer("t", None, AGAIN, table)), Tag::of(""));
     }
 
     /// A long answer goes out whole with its tag to every request passing

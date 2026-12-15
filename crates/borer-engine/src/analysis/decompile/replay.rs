@@ -873,14 +873,11 @@ fn replay_in<L: Replay>(
 pub fn replay_function(program: &Program, analysis: &Analysis, entry: u64, seed: u64) -> Replayed {
     match program.arch.isa() {
         Some(Isa::X86 { .. }) => arch::X86::rig(program, analysis)
-            .map(|t| replay_one::<arch::X86>(program, analysis, &t, entry, seed))
-            .unwrap_or_default(),
+            .map_or_default(|t| replay_one::<arch::X86>(program, analysis, &t, entry, seed)),
         Some(Isa::A64) => arch::A64::rig(program, analysis)
-            .map(|t| replay_one::<arch::A64>(program, analysis, &t, entry, seed))
-            .unwrap_or_default(),
+            .map_or_default(|t| replay_one::<arch::A64>(program, analysis, &t, entry, seed)),
         Some(Isa::A32) => arch::A32::rig(program, analysis)
-            .map(|t| replay_one::<arch::A32>(program, analysis, &t, entry, seed))
-            .unwrap_or_default(),
+            .map_or_default(|t| replay_one::<arch::A32>(program, analysis, &t, entry, seed)),
         Some(Isa::Rv(_)) | None => Replayed::default(),
     }
 }

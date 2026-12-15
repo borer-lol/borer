@@ -1350,10 +1350,7 @@ fn assemble(entry: u64, w: &Walked) -> (Function, Vec<(u64, u64, RefKind)>) {
                 Some(t) => (BlockTerm::Jmp, vec![t]),
                 None => (
                     BlockTerm::Indirect,
-                    w.tables
-                        .get(&l.va)
-                        .map(|t| t.targets.clone())
-                        .unwrap_or_default(),
+                    w.tables.get(&l.va).map_or_default(|t| t.targets.clone()),
                 ),
             },
             Flow::Call => (BlockTerm::Call, unguarded_fall()),

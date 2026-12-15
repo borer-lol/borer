@@ -1828,9 +1828,8 @@ fn decompile_in<L: Lifter>(
             "// hands back {second_reg}: a caller reads it after the call"
         );
     }
-    let against: Vec<String> = stated_returns
-        .map(|r| declared::contradictions(f, &shape, r, bitness))
-        .unwrap_or_default();
+    let against: Vec<String> =
+        stated_returns.map_or_default(|r| declared::contradictions(f, &shape, r, bitness));
     if !against.is_empty() {
         let _ = writeln!(
             out,

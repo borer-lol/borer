@@ -360,8 +360,7 @@ fn a_signed_slot_says_how_it_is_signed() {
         slots
             .lines()
             .find(|l| l.starts_with(&format!("{at:#x}")))
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default()
+            .map_or_default(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
     };
     assert!(
         row(DATA).ends_with(" signed DA, address-diversified, 0x1234"),
