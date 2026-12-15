@@ -101,22 +101,20 @@ fn rewriting_the_named_members_agrees_with_rewriting_every_member() {
         .map(str::to_owned)
         .into();
     let places = regions::places(&members);
+    let all = BTreeSet::from([0, 1, 2]);
     for seed in [0x2545_f491_4f6c_dd1d, 5, 0x9e37_79b9_7f4a_7c15] {
         for line in drawn_lines(&pool, seed, 300) {
             let mut every = line.clone();
-            regions::index_members(&mut every, "local_28", &members, 0..members.len());
+            regions::index_members(&mut every, "local_28", &members, &all);
             let mut named = line.clone();
-            let visit = regions::named_members(&named, &places);
-            regions::index_members(&mut named, "local_28", &members, visit);
+            let visit = regions::places_named(&named, &places);
+            regions::index_members(&mut named, "local_28", &members, &visit);
             assert_eq!(named, every, "{line}");
         }
     }
-    let mut line = String::from("f(&local_28, local_20, local_200, \"local_18\");");
-    let visit = regions::named_members(&line, &places);
-    assert_eq!(visit, BTreeSet::from([0, 1, 2]));
-    regions::index_members(&mut line, "local_28", &members, visit);
-    assert_eq!(
-        line,
-        "f(local_28, local_28[1], local_200, \"local_28[2]\");"
-    );
+    let mut line = String::from("f(&local_28, local_20, local_200, local_18);");
+    let visit = regions::places_named(&line, &places);
+    assert_eq!(visit, all);
+    regions::index_members(&mut line, "local_28", &members, &visit);
+    assert_eq!(line, "f(local_28, local_28[1], local_200, local_28[2]);");
 }

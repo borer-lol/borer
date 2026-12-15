@@ -114,35 +114,51 @@ pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> 
         .map(|r| format!("uint8_t {}[{}];", r.name, r.len))
         .collect();
     declare_arrays(&mut lines, &gone, decls);
-    for k in naming(&lines, &gone) {
-        let Some(line) = lines
-            .get_mut(k)
-            .filter(|l| !l.starts_with("//") && !is_declaration(l))
-        else {
-            continue;
-        };
-        for r in &arrays {
-            for (slot, off) in &r.parts {
-                *line = respell(line, slot, &r.name, *off);
-            }
-        }
+    let places = part_places(&arrays);
+    for line in lines
+        .iter_mut()
+        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+    {
+        let named = places_named(line, &places);
+        respell_parts(line, &arrays, &named);
     }
     lines.join("\n") + "\n"
 }
 
-/// Returns the lines that name one of `names` as a word, ascending.
-///
-/// [`respell`] changes only the uses of its own part, so a line naming
-/// none of the parts stays as it is through every spelling.
+/// Returns each part of the regions with its place: the region's index
+/// and the part's.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function.
-/// * `names` - The slots' names.
-fn naming(lines: &[String], names: &BTreeSet<&str>) -> BTreeSet<usize> {
-    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-    let uses = WordLines::of_words(lines, &names);
-    names.iter().flat_map(|n| uses.on(n)).copied().collect()
+/// * `arrays` - The regions.
+fn part_places<'r>(arrays: &'r [Region<'_>]) -> BTreeMap<&'r str, (usize, usize)> {
+    let mut out = BTreeMap::new();
+    for (r, region) in arrays.iter().enumerate() {
+        for (p, (slot, _)) in region.parts.iter().enumerate() {
+            out.insert(slot.name.as_str(), (r, p));
+        }
+    }
+    out
+}
+
+/// Spells the uses of the parts at `visit` in one line as their places
+/// ([`respell`]).
+///
+/// # Arguments
+///
+/// * `line` - One line, rewritten in place.
+/// * `arrays` - The regions.
+/// * `visit` - The places of the parts to spell ([`part_places`]).
+fn respell_parts(line: &mut String, arrays: &[Region<'_>], visit: &BTreeSet<(usize, usize)>) {
+    for &(r, p) in visit {
+        let Some(region) = arrays.get(r) else {
+            continue;
+        };
+        let Some((slot, off)) = region.parts.get(p) else {
+            continue;
+        };
+        *line = respell(line, slot, &region.name, *off);
+    }
 }
 
 /// Returns each member of an array of slots with its place in the array.
@@ -158,19 +174,26 @@ pub(super) fn places(members: &[String]) -> BTreeMap<&str, usize> {
         .collect()
 }
 
-/// Returns the places of the members `line` names as words, ascending.
+/// Returns the places of the names `line` holds as words, ascending.
 ///
-/// [`index_members`] rewrites only the uses of the member it visits, and
-/// the one name it writes is the array's, its first member, visited first:
-/// so a member the line does not name when the array's turn comes stays
-/// unnamed through the turn, and visiting these places alone rewrites the
-/// line as visiting every member does.
+/// A rewrite may visit only these places when it visits names in the
+/// order of their places, rewrites only the uses of the name it visits,
+/// and writes no name but the first of its group, which it visits before
+/// the rest of the group. Then a name the line does not hold before the
+/// rewrite is not written before its turn, and a name an earlier step
+/// removed is found nowhere at its turn either way. Removing an `&` joins
+/// the name after it to the text before it, which makes no `local_` name.
+///
+/// [`stack_arrays`] reads the line again for each array, whose first
+/// member is its name ([`index_members`]). [`filled_regions`] reads it once
+/// for every region ([`respell`]): each region's name is its first slot's,
+/// and regions share no slot, since overlapping spans are merged.
 ///
 /// # Arguments
 ///
 /// * `line` - One line.
-/// * `places` - The members with their places ([`places`]).
-pub(super) fn named_members(line: &str, places: &BTreeMap<&str, usize>) -> BTreeSet<usize> {
+/// * `places` - The names with their places.
+pub(super) fn places_named<P: Copy + Ord>(line: &str, places: &BTreeMap<&str, P>) -> BTreeSet<P> {
     tokens(line)
         .filter_map(|w| places.get(w).copied())
         .collect()
@@ -185,14 +208,14 @@ pub(super) fn named_members(line: &str, places: &BTreeMap<&str, usize>) -> BTree
 /// * `line` - One line, rewritten in place.
 /// * `name` - The array's name.
 /// * `members` - The slots, the array's own first.
-/// * `visit` - The places of the members to rewrite, in order.
+/// * `visit` - The places of the members to rewrite.
 pub(super) fn index_members(
     line: &mut String,
     name: &str,
     members: &[String],
-    visit: impl IntoIterator<Item = usize>,
+    visit: &BTreeSet<usize>,
 ) {
-    for k in visit {
+    for &k in visit {
         let Some(member) = members.get(k) else {
             continue;
         };
@@ -391,61 +414,10 @@ pub(super) fn declare_arrays(lines: &mut Vec<String>, gone: &BTreeSet<&str>, dec
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Slot, filled_regions, naming, respell};
-    use crate::analysis::decompile::line::{drawn_lines, word_positions};
     use std::collections::BTreeSet;
 
-    /// The lines [`naming`] gives are those a search of every line finds.
-    ///
-    /// Spelling a part leaves every other line as it is: names that are
-    /// prefixes of each other or hold one, in strings and in comments.
-    #[test]
-    fn only_the_lines_naming_a_part_are_spelled() {
-        let pool = [
-            "local_3",
-            "local_30",
-            "local_34",
-            "&local_30",
-            "\"local_34\"",
-            "// local_3",
-            " = ",
-            ";",
-            "xlocal_30",
-            "local_30x",
-            "(",
-            ")",
-            " + 1",
-            "->f",
-            " ",
-        ];
-        let names: BTreeSet<&str> = ["local_30", "local_34"].into();
-        for seed in [0x2545_f491_4f6c_dd1d, 11, 0x9e37_79b9_7f4a_7c15] {
-            let lines = drawn_lines(&pool, seed, 300);
-            let scanned: BTreeSet<usize> = (0..lines.len())
-                .filter(|&k| {
-                    names
-                        .iter()
-                        .any(|n| !word_positions(&lines[k], n).is_empty())
-                })
-                .collect();
-            assert_eq!(naming(&lines, &names), scanned, "{seed:#x}");
-            assert!(scanned.len() < lines.len(), "{seed:#x}");
-            for (k, line) in lines
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| !scanned.contains(k))
-            {
-                for name in &names {
-                    let slot = Slot {
-                        name: (*name).to_owned(),
-                        pointer: String::from("uint16_t*"),
-                        size: Some(2),
-                    };
-                    assert_eq!(respell(line, &slot, "local_40", 8), *line, "line {k}");
-                }
-            }
-        }
-    }
+    use super::{Region, Slot, filled_regions, part_places, places_named, respell_parts};
+    use crate::analysis::decompile::line::drawn_lines;
 
     /// A fill past its slot makes the slots among its bytes parts of one
     /// array, each read at its offset with its own type; a slot's name in a
@@ -533,5 +505,88 @@ mod tests {
         ] {
             assert_eq!(filled_regions(text, "uint64_t"), text);
         }
+    }
+
+    /// Returns a slot of the given name, pointer type and size.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The slot's name.
+    /// * `pointer` - The type a pointer to it has.
+    /// * `size` - Its bytes.
+    fn slot(name: &str, pointer: &str, size: i64) -> Slot {
+        Slot {
+            name: name.to_owned(),
+            pointer: pointer.to_owned(),
+            size: Some(size),
+        }
+    }
+
+    /// Spelling only the parts a line names spells it as spelling all does.
+    ///
+    /// The names are prefixes of each other, in addresses, in arithmetic, in
+    /// strings and inside longer words.
+    #[test]
+    fn spelling_the_named_parts_agrees_with_spelling_every_part() {
+        let slots = [
+            slot("local_70", "uint8_t*", 1),
+            slot("local_34", "uint8_t*", 1),
+            slot("local_30", "uint16_t*", 2),
+            slot("local_20", "uint64_t*", 8),
+            slot("local_18", "uint32_t*", 4),
+        ];
+        let [base, byte, half, wide, word] = &slots;
+        let arrays = [
+            Region {
+                name: base.name.clone(),
+                len: 0x60,
+                parts: vec![(base, 0), (byte, 0x3c), (half, 0x40)],
+            },
+            Region {
+                name: wide.name.clone(),
+                len: 0x10,
+                parts: vec![(wide, 0), (word, 8)],
+            },
+        ];
+        let pool = [
+            "local_70",
+            "local_34",
+            "local_30",
+            "local_20",
+            "local_18",
+            "local_3",
+            "local_300",
+            "&local_70",
+            "&local_30",
+            "&local_18",
+            "x&local_20",
+            "\"local_34\"",
+            "xlocal_30",
+            " + 1",
+            " = ",
+            "->f",
+            "[a1]",
+            "(",
+            ")",
+            ";",
+            " // local_18",
+            " ",
+        ];
+        let places = part_places(&arrays);
+        let every: BTreeSet<(usize, usize)> = places.values().copied().collect();
+        for seed in [0x2545_f491_4f6c_dd1d, 11, 0x9e37_79b9_7f4a_7c15] {
+            for line in drawn_lines(&pool, seed, 300) {
+                let mut all = line.clone();
+                respell_parts(&mut all, &arrays, &every);
+                let mut named = line.clone();
+                let visit = places_named(&named, &places);
+                respell_parts(&mut named, &arrays, &visit);
+                assert_eq!(named, all, "{line}");
+            }
+        }
+        assert_eq!(
+            places_named("f(&local_30, local_18 + local_300);", &places),
+            BTreeSet::from([(0, 2), (1, 1)])
+        );
     }
 }

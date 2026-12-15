@@ -1104,8 +1104,8 @@ pub(super) fn stack_arrays(text: &str) -> String {
             .iter_mut()
             .filter(|l| !l.starts_with("//") && !is_declaration(l))
         {
-            let named = regions::named_members(line, &places);
-            regions::index_members(line, name, members, named);
+            let named = regions::places_named(line, &places);
+            regions::index_members(line, name, members, &named);
         }
     }
     lines.join("\n") + "\n"
