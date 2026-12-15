@@ -325,8 +325,7 @@ fn compared_constant(text: &str, skip: &BTreeSet<u64>) -> Option<u64> {
 /// stores them at a run of it ([`emulate_tsv`]): a decoder or a checksum
 /// reads plainer run than read.
 ///
-/// Each block is decoded once; a loop is the blocks from a back edge's
-/// target up to the block that takes it.
+/// Each block is decoded once ([`mixing_loop`]).
 ///
 /// # Arguments
 ///
@@ -343,34 +342,66 @@ fn loop_step(p: &Program, f: &Function, bits: u32) -> Option<String> {
         return None;
     }
     let mut factory = InstructionInfoFactory::new();
-    let blocks: Vec<(u64, bool, bool)> = f
+    let kinds: Vec<(bool, bool)> = f
         .blocks
         .iter()
         .map(|b| {
             let instrs = crate::analysis::functions::decode_block(p, bits, b);
             let stored = instrs.iter().any(|i| stores(i, &mut factory));
-            (b.start, instrs.iter().any(mixes), stored)
+            (instrs.iter().any(mixes), stored)
         })
         .collect();
-    let shaped = f.blocks.iter().any(|latch| {
-        latch
-            .successors
-            .iter()
-            .filter(|&&head| head >= f.start && head <= latch.start)
-            .any(|&head| {
-                let body = || {
-                    blocks
-                        .iter()
-                        .filter(move |(start, _, _)| *start >= head && *start < latch.end)
-                };
-                body().any(|b| b.1) && body().any(|b| b.2)
-            })
-    });
-    shaped.then(|| {
+    mixing_loop(f.start, &f.blocks, &kinds).then(|| {
         format!(
             "borer://emulate/{:#x} (a loop that mixes bytes by xor or rotate and stores them: run it)",
             f.entry
         )
+    })
+}
+
+/// Tells whether a loop holds both a block that mixes and one that stores.
+///
+/// A loop is the blocks from a back edge's target up to the end of the
+/// block that takes it. The blocks are in address order, so each loop is a
+/// run of them found by two binary searches, and the first mixing and the
+/// first storing block at or after each block, found once from the end,
+/// say whether the run holds one.
+///
+/// # Arguments
+///
+/// * `start` - The function's lowest address: no back edge goes below it.
+/// * `blocks` - The function's blocks, sorted by start address.
+/// * `kinds` - Per block, whether it mixes and whether it stores.
+fn mixing_loop(start: u64, blocks: &[BasicBlock], kinds: &[(bool, bool)]) -> bool {
+    let none = kinds.len();
+    let mut after = (none, none);
+    let mut firsts: Vec<(usize, usize)> = kinds
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, &(mix, store))| {
+            if mix {
+                after.0 = i;
+            }
+            if store {
+                after.1 = i;
+            }
+            after
+        })
+        .collect();
+    firsts.reverse();
+    blocks.iter().any(|latch| {
+        let end = blocks.partition_point(|b| b.start < latch.end);
+        latch
+            .successors
+            .iter()
+            .filter(|&&head| head >= start && head <= latch.start)
+            .any(|&head| {
+                let from = blocks.partition_point(|b| b.start < head);
+                firsts
+                    .get(from)
+                    .is_some_and(|&(mixer, storer)| mixer < end && storer < end)
+            })
     })
 }
 
@@ -568,4 +599,82 @@ fn parameters(text: &str) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::mixing_loop;
+    use crate::analysis::{BasicBlock, BlockTerm};
+
+    /// Tells whether a loop mixes and stores the way [`mixing_loop`] did
+    /// before it indexed the blocks: each back edge against every block.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - The function's lowest address.
+    /// * `blocks` - The function's blocks.
+    /// * `kinds` - Per block, whether it mixes and whether it stores.
+    fn mixing_loop_by_scan(start: u64, blocks: &[BasicBlock], kinds: &[(bool, bool)]) -> bool {
+        blocks.iter().any(|latch| {
+            latch
+                .successors
+                .iter()
+                .filter(|&&head| head >= start && head <= latch.start)
+                .any(|&head| {
+                    let body = || {
+                        blocks
+                            .iter()
+                            .zip(kinds)
+                            .filter(move |(b, _)| b.start >= head && b.start < latch.end)
+                    };
+                    body().any(|(_, k)| k.0) && body().any(|(_, k)| k.1)
+                })
+        })
+    }
+
+    /// Indexing the blocks finds the mixing loops the scan over every block
+    /// found, on seeded functions with edges back, forward, below the start
+    /// and into the middle of a block.
+    #[test]
+    fn indexed_loops_mix_where_the_scan_found_them() {
+        let mut state: u64 = 0x6c6f_6f70;
+        let mut pick = |n: u64| {
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) % n
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let n = 1 + pick(6);
+            let blocks: Vec<BasicBlock> = (0..n)
+                .map(|i| BasicBlock {
+                    start: 0x10 * i,
+                    end: 0x10 * i + 4 + 8 * pick(2),
+                    term: BlockTerm::Cond,
+                    successors: (0..pick(3)).map(|_| 8 * pick(2 * n + 1)).collect(),
+                })
+                .collect();
+            let kinds: Vec<(bool, bool)> = blocks
+                .iter()
+                .map(|_| (pick(3) == 0, pick(3) == 0))
+                .collect();
+            let start = 0x10 * pick(2);
+            let shaped = mixing_loop(start, &blocks, &kinds);
+            assert_eq!(
+                shaped,
+                mixing_loop_by_scan(start, &blocks, &kinds),
+                "{start:#x} {blocks:?} {kinds:?}"
+            );
+            found += usize::from(shaped);
+        }
+        assert!(
+            found > 1000,
+            "{found} mixing loops: the inputs test too little"
+        );
+    }
 }
