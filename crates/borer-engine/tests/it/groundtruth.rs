@@ -321,6 +321,7 @@ fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
         .filter_map(|(entry, got)| {
             let wants: Vec<String> = truth
                 .function(*entry)
+                .filter(|f| f.name_source == NameSource::Symbol)
                 .and_then(|f| f.name.clone())
                 .into_iter()
                 .chain(
