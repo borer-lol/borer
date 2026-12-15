@@ -1520,7 +1520,7 @@ mod scan_tests {
 
     use super::{
         Scope, Text, at_loop_level, breaks, drop_fallthrough_gotos, drop_unreachable_runs,
-        endless_loop_closers, falls_to_label, indent_of, is_label, transfers,
+        endless_loop_closers, indent_of, is_label, transfers,
     };
     use crate::analysis::decompile::tests::drawn_body;
     use crate::analysis::decompile::verify::Rng;
@@ -1529,7 +1529,7 @@ mod scan_tests {
     ///
     /// The opener is found by scanning back to the nearest line at its
     /// indentation that ends in `{`: what [`Text::closes_branch`] must agree
-    /// with, and what [`falls_to_label`] asked of each closing brace.
+    /// with, and what `falls_to_label` asks of each closing brace.
     ///
     /// # Arguments
     ///
@@ -1583,6 +1583,30 @@ mod scan_tests {
         out
     }
 
+    /// Tells whether only closing braces of `if` and `else` blocks
+    /// ([`closers_plain`]) and labels lie between line `from` and label
+    /// `label`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `from` - The jump's line.
+    /// * `label` - The label's name.
+    fn falls_plain(lines: &[String], from: usize, label: &str) -> bool {
+        let closers = closers_plain(lines);
+        for (j, line) in lines.iter().enumerate().skip(from + 1) {
+            let t = line.trim();
+            if t.strip_suffix(':') == Some(label) {
+                return true;
+            }
+            let passes = if t == "}" { closers[j] } else { is_label(t) };
+            if !passes {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Drops each jump that falls to its label, the closing braces read
     /// afresh for every jump: what [`drop_fallthrough_gotos`] must agree
     /// with.
@@ -1599,7 +1623,7 @@ mod scan_tests {
             };
             label
                 .and_then(|g| g.strip_suffix(';'))
-                .is_some_and(|g| falls_to_label(&Text::new(lines), k, g))
+                .is_some_and(|g| falls_plain(lines, k, g))
         };
         let mut from = 0;
         let mut changed = false;
