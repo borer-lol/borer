@@ -151,6 +151,26 @@ impl<'a> IndexedLines<'a> {
     pub(super) fn words(&self) -> &WordLines<'a> {
         self.words.get_or_init(|| WordLines::of(self.lines))
     }
+
+    /// Returns the lines that name `word` as a word, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - An identifier; any other text is on no line.
+    pub(super) fn naming(&self, word: &str) -> impl Iterator<Item = &'a String> {
+        self.naming_at(word).map(|(_, line)| line)
+    }
+
+    /// Returns the lines that name `word` as a word, each with its index,
+    /// in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - An identifier; any other text is on no line.
+    pub(super) fn naming_at(&self, word: &str) -> impl Iterator<Item = (usize, &'a String)> {
+        let lines = self.lines;
+        (self.words().on(word).iter()).filter_map(move |&k| Some((k, lines.get(k)?)))
+    }
 }
 
 /// Tells whether a word is `prefix` followed by one or more decimal digits.
@@ -1139,7 +1159,51 @@ pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{impure, word_positions};
+    use super::{IndexedLines, drawn_lines, impure, word_positions};
+
+    /// The lines the index names a word on are the lines a search of every
+    /// line finds it on as a word, in order: names that are prefixes of each
+    /// other, names inside strings, inside longer words and after `->`.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn the_lines_naming_a_word_are_the_lines_a_scan_finds() {
+        let pool = [
+            "local_10",
+            "local_100",
+            "xlocal_10",
+            "local_10x",
+            "\"local_10\"",
+            "a1",
+            "a10",
+            " = ",
+            " += 4",
+            "++",
+            "for (",
+            "; ",
+            ") {",
+            "// ",
+            "p->local_10",
+            "*(uint8_t*)(",
+            ")",
+            ";",
+            " ",
+        ];
+        for seed in [0x2545_f491_4f6c_dd1d, 3, 0x9e37_79b9_7f4a_7c15] {
+            let lines = drawn_lines(&pool, seed, 300);
+            let text = IndexedLines::new(&lines);
+            for word in ["local_10", "local_100", "a1", "a10", "p", "x"] {
+                let scanned: Vec<&String> = lines
+                    .iter()
+                    .filter(|l| !word_positions(l, word).is_empty())
+                    .collect();
+                let named: Vec<&String> = text.naming(word).collect();
+                assert_eq!(named, scanned, "{word} with {seed:#x}");
+            }
+        }
+    }
 
     /// An empty word occurs nowhere, where it once matched at every byte
     /// without moving on and grew the list until memory ran out.

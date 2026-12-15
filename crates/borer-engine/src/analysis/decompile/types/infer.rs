@@ -99,18 +99,21 @@ pub(in crate::analysis::decompile) fn type_parameters(
     for (declared, param, shown_wide) in params {
         let bytes = matches!(declared.as_str(), "void *" | "uint8_t *");
         let untyped_word = declared == word || declared == "uint32_t";
-        if (bytes || untyped_word)
-            && let Some(pointer) = api_pointer(&lines, &param)
-            && (!bytes || matches!(pointer.as_str(), "char *" | "char **"))
-        {
+        let text = IndexedLines::new(&lines);
+        let pointer = (bytes || untyped_word)
+            .then(|| api_pointer(&text, &param))
+            .flatten()
+            .filter(|p| !bytes || matches!(p.as_str(), "char *" | "char **"));
+        let stack_copy_ptr = pointer.is_none()
+            && declared != word
+            && untyped_word
+            && copies(&text, &param)
+                .iter()
+                .any(|c| c.starts_with("local_"));
+        if let Some(pointer) = pointer {
             retype(&mut lines[sig], &declared, &param, &pointer);
             continue;
         }
-        let stack_copy_ptr = declared != word
-            && untyped_word
-            && copies(&lines, &param)
-                .iter()
-                .any(|c| c.starts_with("local_"));
         if let Some(ptr) = retype_pointer_param(&mut lines, &declared, &param, stack_copy_ptr) {
             retype(&mut lines[sig], &declared, &param, ptr);
             continue;
@@ -118,10 +121,11 @@ pub(in crate::analysis::decompile) fn type_parameters(
         let inferred = (!shown_wide)
             .then(|| inferred_type(&lines, &param))
             .flatten();
+        let text = IndexedLines::new(&lines);
         let narrow_copy = inferred.filter(|t| {
             declared == "uint32_t"
                 && matches!(*t, "uint8_t" | "uint16_t" | "int8_t" | "int16_t")
-                && !copies(&lines, &param).is_empty()
+                && !copies(&text, &param).is_empty()
         });
         let signed_word =
             inferred.filter(|&t| declared == "uint32_t" && word == "uint64_t" && t == "int32_t");
@@ -131,7 +135,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
             declared.as_str()
         } else if let Some(found) = inferred.filter(|&t| t != word) {
             found
-        } else if let Some(pointer) = pointed_at(&lines, &param) {
+        } else if let Some(pointer) = pointed_at(&text, &param) {
             retype(&mut lines[sig], word, &param, pointer);
             continue;
         } else if let Some(found) = inferred {
@@ -223,11 +227,12 @@ fn retype_pointer_param(
             return Some(ty);
         }
     }
-    if declared == "void *" && pointed_at(lines, param) == Some("uint8_t *") {
+    let text = IndexedLines::new(lines);
+    if declared == "void *" && pointed_at(&text, param) == Some("uint8_t *") {
         return Some("uint8_t *");
     }
     if stack_copy_ptr {
-        return pointed_at(lines, param)
+        return pointed_at(&text, param)
             .filter(|&p| matches!(p, "uint8_t *" | "float *" | "double *" | "void *"));
     }
     None
@@ -650,10 +655,7 @@ fn is_byte_xor_accum(casts: &Casts<'_>, dest: &str) -> bool {
     let mut has_ret = false;
     for line in casts
         .text
-        .words()
-        .on(dest)
-        .iter()
-        .filter_map(|&k| lines.get(k))
+        .naming(dest)
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
         let t = line.trim();
@@ -692,14 +694,10 @@ const BYTE_COPY_HOPS: u8 = 1;
 /// * `dest` - A `varN` local name.
 /// * `depth` - Remaining copy hops to follow.
 fn var_reads_are_byte(casts: &Casts<'_>, dest: &str, depth: u8) -> bool {
-    let lines = casts.text.lines();
     let mut reads = 0usize;
     for line in casts
         .text
-        .words()
-        .on(dest)
-        .iter()
-        .filter_map(|&k| lines.get(k))
+        .naming(dest)
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
         for at in word_positions(line, dest) {
@@ -1512,28 +1510,28 @@ fn callee_slot(lines: &[String], line: &str, at: usize) -> Option<Slot> {
 /// a value some use masks, shifts, multiplies or divides ([`bit_operand`]),
 /// which C allows of no pointer. A call
 /// passing a copy of the parameter that only steps from it ([`copies`])
-/// says the same of the parameter.
+/// says the same of the parameter. Every use is on a line that names the
+/// parameter or a copy as a word, so only those lines are read.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `param` - The parameter name.
 ///
 /// # Returns
 ///
 /// The type as a declaration spells it (`char *`), or `None`.
-pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str) -> Option<String> {
+pub(in crate::analysis::decompile) fn api_pointer(
+    text: &IndexedLines<'_>,
+    param: &str,
+) -> Option<String> {
+    let lines = text.lines();
     if assigned_values(lines, param) > 0 {
         return None;
     }
-    let text = IndexedLines::new(lines);
     let mut found: Option<String> = None;
     let mut whole = true;
-    for (before, line) in lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| !l.starts_with("//"))
-    {
+    for (before, line) in text.naming_at(param).filter(|(_, l)| !l.starts_with("//")) {
         for at in word_positions(line, param) {
             let u64_deref = line
                 .get(..at)
@@ -1551,7 +1549,7 @@ pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str)
                 s
             });
             let slot_line = stripped.as_deref().unwrap_or(line);
-            match known_slot(&text, slot_line, at, before) {
+            match known_slot(text, slot_line, at, before) {
                 Some(Slot::Narrow(_)) => return None,
                 Some(Slot::Pointer(mut t)) => {
                     if elem_deref && t == "char *" {
@@ -1573,20 +1571,16 @@ pub(in crate::analysis::decompile) fn api_pointer(lines: &[String], param: &str)
             }
         }
     }
-    for copy in copies(lines, param)
+    for copy in copies(text, param)
         .into_iter()
-        .chain(for_init_copies(lines, param))
+        .chain(for_init_copies(text, param))
     {
-        for (before, line) in lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.starts_with("//"))
-        {
+        for (before, line) in text.naming_at(&copy).filter(|(_, l)| !l.starts_with("//")) {
             for at in word_positions(line, &copy) {
                 let elem_deref = line
                     .get(..at)
                     .is_some_and(|h| h.ends_with("*(uint64_t*)") || h.ends_with("((uint64_t*)"));
-                match known_slot(&text, line, at, before) {
+                match known_slot(text, line, at, before) {
                     Some(Slot::Narrow(_)) => return None,
                     Some(Slot::Pointer(mut t)) => {
                         if elem_deref && t == "char *" {
@@ -1640,7 +1634,17 @@ mod tests {
         Casts, Slot, api_pointer, declared_scalar, inferred_type, pointed_at, slot_at,
         var_reads_are_byte,
     };
-    use crate::analysis::decompile::line::{drawn_lines, word_positions};
+    use crate::analysis::decompile::line::{IndexedLines, drawn_lines, word_positions};
+
+    /// Returns what [`api_pointer`] finds of `param` in `lines`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function, header lines included.
+    /// * `param` - The parameter name.
+    fn pointer_of(lines: &[String], param: &str) -> Option<String> {
+        api_pointer(&IndexedLines::new(lines), param)
+    }
 
     /// The lines the index gives a name are the lines a search of every
     /// line finds it on as a word, in order: names that are prefixes of each
@@ -1869,7 +1873,7 @@ if ((a1 & 7) == 0) {
   return var1;
 }",
         );
-        assert_eq!(api_pointer(&masked, "a1"), None);
+        assert_eq!(pointer_of(&masked, "a1"), None);
         let positional = "printf(\"%1$s\", a1);";
         assert_eq!(
             slot_at(positional, positional.find("a1").unwrap_or(0)),
@@ -1886,89 +1890,89 @@ if ((a1 & 7) == 0) {
             "format = dcgettext(NULL, a1, 5);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "// formats a1: \"%lu\"
 format = gettext(a1);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "// formats a1: \"%s\" \"%d\"
 format = gettext(a1);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "// formats a1: \"%s\" \"%I64u\"
 format = gettext(a1);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "// formats a1: \"missing operand after '%s'\" \"too many file label options\"
 format = dcgettext(NULL, a1, 5);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), Some("char *".to_owned()));
+        assert_eq!(pointer_of(&text, "a2"), Some("char *".to_owned()));
         let text = lines(
             "format = dcgettext(NULL, \"%s: pass %lu/%lu (%s)...\", 5);
 error(0, 0, format, a3, a7, a8, name);",
         );
-        assert_eq!(api_pointer(&text, "a3"), Some("char *".to_owned()));
-        assert_eq!(api_pointer(&text, "a7"), None);
-        assert_eq!(api_pointer(&text, "a8"), None);
+        assert_eq!(pointer_of(&text, "a3"), Some("char *".to_owned()));
+        assert_eq!(pointer_of(&text, "a7"), None);
+        assert_eq!(pointer_of(&text, "a8"), None);
         let text = lines(
             "format = gettext(\"%d\");
 error(0, 0, format, a1);",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines(
             "format = gettext(a1);
 error(0, 0, format, a2, a3);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "format = dcgettext(NULL, a1, 5);
 error(0, 0, format, a2);
 a2 = 0;",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "format = gettext(\"%s %lu\") + 3;
 printf(format, a1);",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines(
             "// formats a1: \"%s %lu\"
 a1 += 3;
 format = gettext(a1);
 error(0, 0, format, a2);",
         );
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines(
             "uint64_t g64_1000; // @ 0x1000
 printf(g64_1000, a1);
 g64_1000 = gettext(\"%s\");",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines(
             "printf(format, a1);
 format = gettext(\"%s\");",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines(
             "format = gettext(\"%s %lu\");
 format += 3;
 printf(format, a1);",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines(
             "format = gettext(\"%s\");
 format++;
 printf(format, a1);",
         );
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let plain = "// signature: void f(char *a1, uint64_t a2)\nformat = gettext(a1);\nerror(0, 0, format, a2);\n";
         let typed = super::type_parameters(plain, "uint64_t", &std::collections::BTreeSet::new());
         assert!(typed.contains("f(char *a1, uint64_t a2)"), "{typed}");
@@ -1992,7 +1996,7 @@ printf(f1, a3);
 f2 = gettext(a2);
 printf(f2, a3);",
         );
-        assert_eq!(api_pointer(&text, "a3"), None);
+        assert_eq!(pointer_of(&text, "a3"), None);
     }
 
     /// A narrow parameter loses every cast of a stack the promotion makes
@@ -2031,13 +2035,13 @@ return (uint32_t)a1;
     #[test]
     fn declared_pointers_type_parameters() {
         let text = lines("if (strlen(a1) > 4) {\n  *(uint8_t*)(a1 + 4) = 0;\n}");
-        assert_eq!(api_pointer(&text, "a1"), Some("char *".to_owned()));
+        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
         let text = lines("fputs(\"x\", a1);\nfclose(a1);");
-        assert_eq!(api_pointer(&text, "a1"), Some("FILE *".to_owned()));
+        assert_eq!(pointer_of(&text, "a1"), Some("FILE *".to_owned()));
         let text = lines("fputs(\"x\", a1);\nv = *(uint32_t*)(a1 + 8);");
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = lines("strlen(a1);\nexit(a1);");
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
     }
 
     /// A callee note types what is passed whole where it says, and says
@@ -2046,12 +2050,12 @@ return (uint32_t)a1;
     #[test]
     fn callee_notes_type_parameters() {
         let text = lines("// callee sub_10: FILE *|-\nsub_10(a1, a2);");
-        assert_eq!(api_pointer(&text, "a1"), Some("FILE *".to_owned()));
-        assert_eq!(api_pointer(&text, "a2"), None);
+        assert_eq!(pointer_of(&text, "a1"), Some("FILE *".to_owned()));
+        assert_eq!(pointer_of(&text, "a2"), None);
         let text = lines("// callee sub_10: uint8_t *\nsub_10(a1);\nstrlen(a1);");
-        assert_eq!(api_pointer(&text, "a1"), Some("char *".to_owned()));
+        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
         let text = lines("// callee sub_10: FILE *\nsub_10(a1);\nstrlen(a1);");
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
     }
 
     /// A parameter copied into the home an unoptimized build keeps it in
@@ -2060,11 +2064,14 @@ return (uint32_t)a1;
     #[test]
     fn copies_type_the_parameter_they_hold() {
         let text = lines("local_10 = a1;\nwhile (*(uint8_t*)local_10 != 0) {\n  local_10 += 1;\n}");
-        assert_eq!(pointed_at(&text, "a1"), Some("uint8_t *"));
+        assert_eq!(
+            pointed_at(&IndexedLines::new(&text), "a1"),
+            Some("uint8_t *")
+        );
         let text = lines("local_10 = a1;\nputs(local_10);");
-        assert_eq!(api_pointer(&text, "a1"), Some("char *".to_owned()));
+        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
         let text = lines("local_10 = a1;\nlocal_10 = 0;\nputs(local_10);");
-        assert_eq!(api_pointer(&text, "a1"), None);
+        assert_eq!(pointer_of(&text, "a1"), None);
         let text = "// signature: uint32_t f(void *a1)\nvar2 = a1;\nwhile (*(uint8_t*)var2 != 0) {\n  var2 += 1;\n}\n";
         let typed = super::type_parameters(text, "uint64_t", &std::collections::BTreeSet::new());
         assert!(typed.contains("f(uint8_t *a1)"), "{typed}");

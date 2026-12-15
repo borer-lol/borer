@@ -50,13 +50,14 @@ const LOAD_TYPES: [(&str, usize); 11] = [
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `param` - The parameter name.
 ///
 /// # Returns
 ///
 /// The pointer type, or `None` when nothing in the body shows one.
-pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> {
+pub(super) fn pointed_at(text: &IndexedLines<'_>, param: &str) -> Option<&'static str> {
+    let lines = text.lines();
     if assigned_values(lines, param) > 0 {
         return None;
     }
@@ -64,18 +65,18 @@ pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> 
     let mut offsets: BTreeSet<i64> = BTreeSet::new();
     let mut types: BTreeSet<&'static str> = BTreeSet::new();
     let mut walk =
-        accesses(lines, param, &mut widths, &mut offsets, &mut types)?.then_some(Witness::Walk);
+        accesses(text, param, &mut widths, &mut offsets, &mut types)?.then_some(Witness::Walk);
     let mut unshown = false;
-    let copied = copies(lines, param);
+    let copied = copies(text, param);
     let has_copy = !copied.is_empty();
-    for copy in copied.into_iter().chain(for_init_copies(lines, param)) {
+    for copy in copied.into_iter().chain(for_init_copies(text, param)) {
         let (mut own, mut moved) = (BTreeSet::new(), BTreeSet::new());
-        let indexed = accesses(lines, &copy, &mut own, &mut moved, &mut types)?;
+        let indexed = accesses(text, &copy, &mut own, &mut moved, &mut types)?;
         widths.extend(own.iter().copied());
         if moved.is_empty() {
             continue;
         }
-        let steps = steps(lines, &copy);
+        let steps = steps(text, &copy);
         let width = own.iter().copied().next().filter(|_| own.len() == 1);
         let by_width = width == Some(1)
             || steps.iter().all(|s| {
@@ -128,10 +129,13 @@ const NARROW_CASTS: [&str; 6] = [
 /// Collects the widths and offsets of the loads and stores through one
 /// name, for [`pointed_at`].
 ///
+/// Only the lines that name `name` as a word hold such a use, so only
+/// those are read, in order.
+///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `name` - The name.
+/// * `text` - The function, header lines included.
+/// * `name` - The name, an identifier.
 /// * `widths` - Access widths in bytes, added to.
 /// * `offsets` - Offsets from the name, added to.
 /// * `types` - Load cast types, added to.
@@ -142,14 +146,15 @@ const NARROW_CASTS: [&str; 6] = [
 /// constant offset ([`pointee_type`]), or `None` when a use casts the
 /// name to a narrow integer ([`NARROW_CASTS`]), which no pointer is.
 fn accesses(
-    lines: &[String],
+    text: &IndexedLines<'_>,
     name: &str,
     widths: &mut BTreeSet<usize>,
     offsets: &mut BTreeSet<i64>,
     types: &mut BTreeSet<&'static str>,
 ) -> Option<bool> {
+    let lines = text.lines();
     let mut walked = false;
-    for line in lines.iter().filter(|l| !l.starts_with("//")) {
+    for line in text.naming(name).filter(|l| !l.starts_with("//")) {
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
@@ -301,23 +306,27 @@ fn indexed_by_int(lines: &[String], tail: &str) -> bool {
 /// A copy assigned anything else as well holds more than the parameter,
 /// so it is left out.
 ///
+/// Every line that copies `param` or writes a copy names it as a word,
+/// so only those lines are read, in order.
+///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `param` - The parameter name.
-pub(super) fn copies(lines: &[String], param: &str) -> Vec<String> {
+pub(super) fn copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
     let whole = format!(" = {param};");
     let mut out: Vec<String> = Vec::new();
-    for line in lines.iter().filter(|l| !l.starts_with("//")) {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for line in text.naming(param).filter(|l| !l.starts_with("//")) {
         let Some(lhs) = line.trim().strip_suffix(whole.as_str()) else {
             continue;
         };
         for dest in lhs.split(" = ") {
-            if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
+            if !is_ident(dest) || dest == param || !seen.insert(dest) {
                 continue;
             }
             let writes_dest = writes_whole(dest);
-            let writes = lines.iter().filter(|l| writes_dest(l.trim())).count();
+            let writes = text.naming(dest).filter(|l| writes_dest(l.trim())).count();
             if writes == 1 {
                 out.push(dest.to_owned());
             }
@@ -340,13 +349,16 @@ fn writes_whole(dest: &str) -> impl Fn(&str) -> bool {
 /// The loop variables a `for` header initializes whole from `param` and
 /// that are never assigned outside that `for` header.
 ///
+/// Every header and write read names `param` or the copy as a word, so
+/// only those lines are read, in order.
+///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `text` - The function, header lines included.
 /// * `param` - The parameter name.
-pub(super) fn for_init_copies(lines: &[String], param: &str) -> Vec<String> {
+pub(super) fn for_init_copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for line in lines.iter().filter(|l| !l.starts_with("//")) {
+    for line in text.naming(param).filter(|l| !l.starts_with("//")) {
         let init = header_parts(line.trim()).next();
         let Some((dest, _)) = init
             .and_then(|i| i.split_once(" = "))
@@ -358,8 +370,8 @@ pub(super) fn for_init_copies(lines: &[String], param: &str) -> Vec<String> {
             continue;
         }
         let writes_dest = writes_whole(dest);
-        let other_writes = lines
-            .iter()
+        let other_writes = text
+            .naming(dest)
             .filter(|l| {
                 let t = l.trim();
                 !t.starts_with("for (") && writes_dest(t)
@@ -380,17 +392,18 @@ pub(super) fn for_init_copies(lines: &[String], param: &str) -> Vec<String> {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
-/// * `copy` - The copy's name.
+/// * `text` - The function, header lines included.
+/// * `copy` - The copy's name, an identifier; a statement stepping it names
+///   it as a word.
 ///
 /// # Returns
 ///
 /// One entry per stepping statement, empty when nothing steps the copy.
-fn steps(lines: &[String], copy: &str) -> Vec<Option<i64>> {
+fn steps(text: &IndexedLines<'_>, copy: &str) -> Vec<Option<i64>> {
     let constant = |k: &str| parse_const(k).and_then(|k| i64::try_from(k).ok());
     let mut out = Vec::new();
-    for t in lines
-        .iter()
+    for t in text
+        .naming(copy)
         .filter(|l| !l.starts_with("//"))
         .map(|l| l.trim())
     {
@@ -413,7 +426,41 @@ fn steps(lines: &[String], copy: &str) -> Vec<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::ends_with_cast;
+    use super::{IndexedLines, copies, ends_with_cast, for_init_copies, steps};
+
+    /// A copy is told from a longer name it begins, a write inside a string
+    /// or a chain counts against it, and steps are read only off the copy.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn copies_and_steps_are_told_from_names_they_begin() {
+        let lines: Vec<String> = [
+            "// signature: void f(void * a1)",
+            "local_10 = a1;",
+            "local_100 = a1;",
+            "local_100 = 0;",
+            "puts(\"local_10 = 3\");",
+            "local_18 = a1;",
+            "s = \"x = local_18 = 1\";",
+            "local_20 = local_28 = a1;",
+            "local_10 += 4;",
+            "local_100 += 8;",
+            "local_10x -= 2;",
+            "for (i = a1; i < 4; i++) {",
+            "for (local_200 = a1; local_200 != 0; local_200 -= 2) {",
+            "local_2000 = 1;",
+        ]
+        .map(str::to_owned)
+        .into();
+        let text = IndexedLines::new(&lines);
+        assert_eq!(copies(&text, "a1"), ["local_10", "local_20", "local_28"]);
+        assert_eq!(for_init_copies(&text, "a1"), ["i", "local_200"]);
+        assert_eq!(steps(&text, "local_10"), [Some(4)]);
+        assert_eq!(steps(&text, "local_200"), [Some(-2)]);
+        assert_eq!(steps(&text, "i"), [Some(1)]);
+    }
 
     /// A cast is read off the end of the text as the spelled cast would be
     /// found there, and a longer type name with the same ending is another
