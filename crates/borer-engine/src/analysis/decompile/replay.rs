@@ -84,7 +84,7 @@ use super::helper::{Helper, eval_call};
 use super::lift::{
     ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, SLOT_BYTES_MAX, Shown, try_level_store,
 };
-use super::liveness::Live;
+use super::liveness::{Live, predecessors};
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
     Bench, EVAL_DEPTH, FRAME_SPAN, GOLDEN, REGION_MAX, REGS, REGS_32, Rng, STACK_WORDS, XMMS,
@@ -1016,33 +1016,6 @@ fn replay_effects<L: Replay>(
         out.records.push(record);
     }
     out
-}
-
-/// The predecessors of each block, each once and in index order.
-///
-/// # Arguments
-///
-/// * `succs` - The successors of each block.
-///
-/// # Returns
-///
-/// By block index, the blocks with an edge to it, as long as the highest
-/// block either side names.
-fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
-    for (p, to) in succs.iter().enumerate() {
-        for &s in to {
-            if s >= preds.len() {
-                preds.resize(s + 1, Vec::new());
-            }
-            if let Some(from) = preds.get_mut(s)
-                && from.last() != Some(&p)
-            {
-                from.push(p);
-            }
-        }
-    }
-    preds
 }
 
 /// The stack slots the text's statements name anywhere in a function, with

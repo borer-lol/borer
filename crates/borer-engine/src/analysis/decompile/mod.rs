@@ -1335,9 +1335,9 @@ fn decompile_in_run(
 /// # Returns
 ///
 /// The pseudo-C, or `None` when there is no such function or the caller's
-/// cancel flag was raised at the end of lifting or of structuring, where it
-/// stops rather than spend the rest of the work on a text
-/// [`decompile_in_run`] answers as stopped.
+/// cancel flag was raised in the register liveness, at the end of lifting
+/// or at the end of structuring, where it stops rather than spend the rest
+/// of the work on a text [`decompile_in_run`] answers as stopped.
 fn decompile_in<L: Lifter>(
     run: Subject<'_>,
     bitness: u32,
@@ -1480,7 +1480,7 @@ fn decompile_in<L: Lifter>(
     ctx.eh_roots.clone_from(&plan.roots);
     ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
     ctx.rebase_flags = vec![None; code.len()];
-    let regs = L::live_in(&ctx, &code, &succs);
+    let regs = L::live_in(&ctx, &code, &succs)?;
     let need = code
         .iter()
         .enumerate()

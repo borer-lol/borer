@@ -2,6 +2,7 @@
 //! which values a block needs.
 
 use super::*;
+use crate::analysis::decompile::liveness::{predecessors, settle_backward};
 use crate::analysis::prototypes::Pops;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
@@ -1419,15 +1420,7 @@ pub(in crate::analysis::decompile) fn ret_lane(
     if let Some(d) = declared {
         return declared_bits(d);
     }
-    let n = code.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (b, ss) in succs.iter().enumerate() {
-        for &s in ss {
-            if s < n {
-                preds[s].push(b);
-            }
-        }
-    }
+    let preds = predecessors(succs);
     let handed_by = |i: &Instruction| match near_target(i)
         .and_then(|t| analysis.function(t))
         .map(|g| (g.signature.as_ref(), g))
@@ -1540,12 +1533,13 @@ pub(in crate::analysis::decompile) fn join_need(
 ///
 /// # Returns
 ///
-/// For every block, the registers live at its entry with the lane width needed.
+/// For every block, the registers live at its entry with the lane width
+/// needed, or `None` when the request was cancelled first ([`live_from`]).
 pub(in crate::analysis::decompile) fn live_in(
     ctx: &Ctx<'_>,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
-) -> Vec<FxHashMap<Key, u8>> {
+) -> Option<Vec<FxHashMap<Key, u8>>> {
     let mut factory = InstructionInfoFactory::new();
     let effects: Vec<Vec<Effects>> = code
         .iter()
@@ -1559,8 +1553,75 @@ pub(in crate::analysis::decompile) fn live_in(
     live_from(&effects, succs)
 }
 
+/// What one block does to the registers needed at its exit, read back to
+/// its entry ([`Through::of`]).
+struct Through {
+    /// The registers the block reads before a write ends them, with the
+    /// widest lane: the needs at its entry when none are needed at its exit.
+    adds: FxHashMap<Key, u8>,
+    /// Per register, the widest lane the block writes: a need at the exit
+    /// no wider than this ends in the block.
+    ends: FxHashMap<Key, u8>,
+}
+
+impl Through {
+    /// Returns the summary of a block's instructions, replayed once.
+    ///
+    /// Applying it ([`Through::apply`]) gives the same needs as replaying
+    /// the instructions with [`transfer`], partial writes included. Per
+    /// register, [`transfer`] keeps a need only when it is wider than every
+    /// write and then raises it to the widest read, so an instruction maps
+    /// a need `n` to `max(g, n if n > t)`, with no `g` when it reads none
+    /// and no `t` when it writes none. Two such maps in a row, `(g1, t1)`
+    /// nearer the exit, then `(g2, t2)`, make one of the same form: `t` is
+    /// the wider of `t1` and `t2`, and `g` is what the second makes of
+    /// `g1`. A need at most `t1` ends at the first; one above `t1` and at
+    /// most `t2` ends at the second unless `g1` is above `t2`, and then it
+    /// is under `g1`, which the second keeps. Folded over the block, `g`
+    /// is the needs over an empty exit ([`Self::adds`]) and `t` the widest
+    /// write ([`Self::ends`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `effects` - The block's instructions' register reads and writes.
+    fn of(effects: &[Effects]) -> Self {
+        let mut through = Self {
+            adds: FxHashMap::default(),
+            ends: FxHashMap::default(),
+        };
+        for (reads, writes) in effects.iter().rev() {
+            transfer(&mut through.adds, reads, writes);
+            for (k, w) in writes {
+                let e = through.ends.entry(*k).or_insert(*w);
+                *e = (*e).max(*w);
+            }
+        }
+        through
+    }
+
+    /// Moves the needs at the block's exit back to its entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `need` - The needs at the exit; updated to those at the entry.
+    fn apply(&self, need: &mut FxHashMap<Key, u8>) {
+        need.retain(|k, n| self.ends.get(k).is_none_or(|w| *n > *w));
+        join_need(need, &self.adds);
+    }
+}
+
 /// Computes register liveness per block from each instruction's reads and
 /// writes, whatever instruction set they were read from ([`live_in`]).
+///
+/// Each block's instructions are replayed once into a summary
+/// ([`Through`]); the blocks then settle from a worklist
+/// ([`settle_backward`]), which meets a block again only when a
+/// successor's needs rose, never more often than a plain sweep. The needs
+/// per register form
+/// a lattice of finite height, joined by the widest lane, and the
+/// transfer is monotone in it: a wider need at a block's exit is never
+/// ended where a narrower one survives, and a read only raises. The
+/// answer is the least fixpoint, the one a plain sweep reaches.
 ///
 /// # Arguments
 ///
@@ -1569,32 +1630,29 @@ pub(in crate::analysis::decompile) fn live_in(
 ///
 /// # Returns
 ///
-/// For every block, the registers live at its entry with the lane width needed.
+/// For every block, the registers live at its entry with the lane width
+/// needed, or `None` when the request was cancelled first: no partial
+/// answer, which would under-count the needs, is handed on.
 pub(in crate::analysis::decompile) fn live_from(
     effects: &[Vec<Effects>],
     succs: &[Vec<usize>],
-) -> Vec<FxHashMap<Key, u8>> {
-    let n = effects.len();
-    let mut live: Vec<FxHashMap<Key, u8>> = vec![FxHashMap::default(); n];
-    loop {
-        let mut changed = false;
-        for b in (0..n).rev() {
-            let mut need = FxHashMap::default();
-            for &s in &succs[b] {
-                join_need(&mut need, &live[s]);
-            }
-            for (reads, writes) in effects[b].iter().rev() {
-                transfer(&mut need, reads, writes);
-            }
-            if need != live[b] {
-                live[b] = need;
-                changed = true;
-            }
+) -> Option<Vec<FxHashMap<Key, u8>>> {
+    let through: Vec<Through> = effects.iter().map(|b| Through::of(b)).collect();
+    let mut live: Vec<FxHashMap<Key, u8>> = vec![FxHashMap::default(); effects.len()];
+    let mut need = FxHashMap::default();
+    settle_backward(succs, |b, next| {
+        need.clear();
+        for &s in next {
+            join_need(&mut need, &live[s]);
         }
-        if !changed {
-            return live;
+        through[b].apply(&mut need);
+        let changed = need != live[b];
+        if changed {
+            std::mem::swap(&mut need, &mut live[b]);
         }
-    }
+        changed
+    })?;
+    Some(live)
 }
 
 /// Computes, for every instruction of a block, the registers some later
@@ -2152,5 +2210,83 @@ fn subst_flags(flags: &Flags, from: &Expr, to: &Expr) -> Flags {
         }
         Flags::Truth(inner, cc) => Flags::Truth(inner.subst(from, to), *cc),
         Flags::Unknown => Flags::Unknown,
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Effects, FxHashMap, Key, Lanes, VECTOR_ARG_LANE, join_need, live_from, transfer};
+    use crate::analysis::decompile::verify::Rng;
+
+    /// Computes register liveness the plain way, every block swept from
+    /// the last until a sweep changes nothing: what [`live_from`] must
+    /// agree with.
+    ///
+    /// # Arguments
+    ///
+    /// * `effects` - Per block and instruction, the register reads and writes.
+    /// * `succs` - Successor block indices per block.
+    fn reference(effects: &[Vec<Effects>], succs: &[Vec<usize>]) -> Vec<FxHashMap<Key, u8>> {
+        let mut live: Vec<FxHashMap<Key, u8>> = vec![FxHashMap::default(); effects.len()];
+        loop {
+            let mut changed = false;
+            for b in (0..effects.len()).rev() {
+                let mut need = FxHashMap::default();
+                for &s in &succs[b] {
+                    join_need(&mut need, &live[s]);
+                }
+                for (reads, writes) in effects[b].iter().rev() {
+                    transfer(&mut need, reads, writes);
+                }
+                if need != live[b] {
+                    live[b] = need;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return live;
+            }
+        }
+    }
+
+    /// Returns up to two register accesses over four registers, each of a
+    /// drawn lane, the vector argument lane and an empty lane included.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    fn drawn_lanes(draw: &mut Rng) -> Lanes {
+        let widths = [0, VECTOR_ARG_LANE, 8, 16, 32, 64];
+        (0..draw.below(3))
+            .map(|_| (Key::Tmp(draw.pick(&[0, 1, 2, 3])), draw.pick(&widths)))
+            .collect()
+    }
+
+    /// The worklist liveness over block summaries agrees with the plain
+    /// sweep over drawn graphs and partial reads and writes.
+    #[test]
+    fn live_from_agrees_with_the_plain_sweep() {
+        let mut draw = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..500 {
+            let n = 1 + draw.below(10);
+            let effects: Vec<Vec<Effects>> = (0..n)
+                .map(|_| {
+                    (0..draw.below(5))
+                        .map(|_| (drawn_lanes(&mut draw), drawn_lanes(&mut draw)))
+                        .collect()
+                })
+                .collect();
+            let succs: Vec<Vec<usize>> = (0..n)
+                .map(|_| (0..draw.below(3)).map(|_| draw.below(n)).collect())
+                .collect();
+            assert_eq!(
+                live_from(&effects, &succs),
+                Some(reference(&effects, &succs))
+            );
+        }
     }
 }

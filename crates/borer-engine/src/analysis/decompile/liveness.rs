@@ -390,6 +390,80 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
     }
 }
 
+/// Returns the predecessors of each block, each once and in index order.
+///
+/// # Arguments
+///
+/// * `succs` - Successor block indices, one list per block; an index at
+///   or past its length names no block and is left out.
+pub(super) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
+    for (p, to) in succs.iter().enumerate() {
+        for &s in to {
+            if let Some(from) = preds.get_mut(s)
+                && from.last() != Some(&p)
+            {
+                from.push(p);
+            }
+        }
+    }
+    preds
+}
+
+/// Settles a backward dataflow over blocks from a worklist.
+///
+/// The blocks are taken in the order a plain sweep takes them, the last
+/// laid out first, pass after pass, but only those due: every block in the
+/// first pass, then a block whose successor changed. The due blocks are a
+/// set, and the next one taken is the highest below the last taken, or,
+/// when there is none, the highest, which starts the next pass; a block
+/// made due by itself or by a lower block waits for that pass, as in the
+/// sweep. Every visit is then one the plain sweep makes too, on the same
+/// states, and a skipped visit is one that would have changed nothing, so
+/// no input costs more visits than the plain sweep. A block is due again
+/// only after a successor's state rose, so it is visited once, and then
+/// at most once per rise of a successor's state.
+///
+/// The order of the visits cannot change the answer when `visit` is
+/// monotone (a larger state at a successor never gives a smaller one at
+/// the block) over states of finite height, and every block starts at or
+/// below the least fixpoint: each visit then stays at or below it, every
+/// change is met again until none is left, and the least fixpoint is
+/// unique. A raised cancel flag ([`crate::cancel::Cancel`]) stops it
+/// before the next block.
+///
+/// # Arguments
+///
+/// * `succs` - Successor block indices, one list per block.
+/// * `visit` - Recomputes a block's entry state from its successors', given
+///   the block and those successors, and tells whether it changed.
+///
+/// # Returns
+///
+/// `Some` once no block changes, `None` when the request was cancelled
+/// first and the states are short of the fixpoint.
+pub(super) fn settle_backward(
+    succs: &[Vec<usize>],
+    mut visit: impl FnMut(usize, &[usize]) -> bool,
+) -> Option<()> {
+    let preds = predecessors(succs);
+    let mut due: BTreeSet<usize> = (0..succs.len()).collect();
+    let mut below = usize::MAX;
+    loop {
+        let Some(&b) = due.range(..below).next_back().or_else(|| due.last()) else {
+            return Some(());
+        };
+        if crate::cancel::Cancel::raised() {
+            return None;
+        }
+        due.remove(&b);
+        below = b;
+        if visit(b, &succs[b]) {
+            due.extend(preds[b].iter().copied());
+        }
+    }
+}
+
 /// Computes backward liveness over slot offsets.
 ///
 /// A call reads whatever a callee may see (the argument window, or
@@ -401,12 +475,10 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
 ///
 /// PERF: the sets are bit vectors over the offsets the blocks touch, one
 /// word per 64 of them, so a function of a thousand blocks ORs words
-/// instead of merging trees. A block is met again only when a successor's
-/// row changed, from a worklist, so a chain of blocks each jumping to the
-/// one laid out before it settles in one visit per block and change, not
-/// one sweep per block. The fixpoint is the least one above the uses, the
-/// same whatever order reaches it. The answer is the rows themselves, a
-/// bit per block and slot.
+/// instead of merging trees. The blocks settle from a worklist
+/// ([`settle_backward`]); a row only gains bits as its successors' do, so
+/// the fixpoint is the least one above the uses. The answer is the rows
+/// themselves, a bit per block and slot.
 ///
 /// # Arguments
 ///
@@ -444,26 +516,11 @@ pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Optio
         bits_of(u, &mut r.uses.iter().copied());
         bits_of(d, &mut r.defs.iter().copied());
     }
-    let n = recorded.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (b, block_succs) in succs.iter().enumerate().take(n) {
-        for &s in block_succs {
-            if let Some(p) = preds.get_mut(s) {
-                p.push(b);
-            }
-        }
-    }
     let mut live = uses.clone();
     let mut out = vec![0u64; words];
-    let mut queued = vec![true; n];
-    let mut work: Vec<usize> = (0..n).collect();
-    while let Some(b) = work.pop() {
-        if crate::cancel::Cancel::raised() {
-            return None;
-        }
-        queued[b] = false;
+    settle_backward(succs, |b, next| {
         out.fill(0);
-        for &s in &succs[b] {
+        for &s in next {
             for (o, l) in out.iter_mut().zip(&live[s * words..(s + 1) * words]) {
                 *o |= l;
             }
@@ -477,15 +534,8 @@ pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Optio
                 changed = true;
             }
         }
-        if changed {
-            for &p in &preds[b] {
-                if !queued[p] {
-                    queued[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-    }
+        changed
+    })?;
     Some(SlotLive {
         universe,
         words,
@@ -1287,7 +1337,7 @@ mod tests {
 
     use super::{
         Cc, Env, Expr, Flags, Key, SlotLive, SlotRec, SlotUse, Ty, drop_key, forget_assigned,
-        slot_liveness, widen_slots,
+        settle_backward, slot_liveness, widen_slots,
     };
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
@@ -1420,6 +1470,104 @@ mod tests {
                 .sets(3),
             vec![BTreeSet::new(); 3]
         );
+    }
+
+    /// Returns block `b`'s bits from its successors': its own, and theirs
+    /// less those it ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `live` - Each block's bits so far.
+    /// * `graph` - Per block, its successors, its own bits and the bits it
+    ///   ends.
+    /// * `b` - The block.
+    fn bits_at(live: &[u64], graph: &[(Vec<usize>, u64, u64)], b: usize) -> u64 {
+        let (succs, own, ends) = &graph[b];
+        own | (succs.iter().fold(0, |out, &s| out | live[s]) & !ends)
+    }
+
+    /// Settles the bits of `graph` through [`settle_backward`], counting
+    /// the visits.
+    ///
+    /// # Arguments
+    ///
+    /// * `graph` - Per block, its successors, its own bits and the bits it
+    ///   ends.
+    fn settled(graph: &[(Vec<usize>, u64, u64)]) -> (Vec<u64>, usize) {
+        let succs: Vec<Vec<usize>> = graph.iter().map(|(s, ..)| s.clone()).collect();
+        let mut live = vec![0u64; graph.len()];
+        let mut visits = 0;
+        settle_backward(&succs, |b, _| {
+            visits += 1;
+            let inn = bits_at(&live, graph, b);
+            let changed = inn != live[b];
+            live[b] = inn;
+            changed
+        })
+        .unwrap();
+        (live, visits)
+    }
+
+    /// Settles the bits of `graph` the plain way, every block swept from
+    /// the last until a sweep changes nothing, counting the visits.
+    ///
+    /// # Arguments
+    ///
+    /// * `graph` - Per block, its successors, its own bits and the bits it
+    ///   ends.
+    fn swept(graph: &[(Vec<usize>, u64, u64)]) -> (Vec<u64>, usize) {
+        let mut live = vec![0u64; graph.len()];
+        let mut visits = 0;
+        loop {
+            let mut changed = false;
+            for b in (0..graph.len()).rev() {
+                visits += 1;
+                let inn = bits_at(&live, graph, b);
+                changed |= inn != live[b];
+                live[b] = inn;
+            }
+            if !changed {
+                return (live, visits);
+            }
+        }
+    }
+
+    /// The worklist reaches the plain sweep's states in no more visits.
+    ///
+    /// The graphs are drawn ones and a hub over arms that all jump to the
+    /// top of a chain laid out backwards. A backward chain alone costs it
+    /// under three visits per block.
+    #[test]
+    fn settle_backward_visits_no_more_than_the_plain_sweep() {
+        let mut draw = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut graphs: Vec<Vec<(Vec<usize>, u64, u64)>> = (0..300)
+            .map(|_| {
+                let n = 1 + draw.below(12);
+                (0..n)
+                    .map(|_| {
+                        let succs = (0..draw.below(3)).map(|_| draw.below(n)).collect();
+                        (succs, draw.next() & draw.next(), draw.next() & draw.next())
+                    })
+                    .collect()
+            })
+            .collect();
+        let chain = |b: usize| (b.checked_sub(1).into_iter().collect(), 1 << (b % 64), 0);
+        let mut hub: Vec<(Vec<usize>, u64, u64)> = (0..64).map(chain).collect();
+        hub.extend((0..64).map(|_| (vec![63], 0, 0)));
+        hub.push(((64..128).collect(), 0, 0));
+        graphs.push(hub);
+        for graph in &graphs {
+            let (live, visits) = settled(graph);
+            let (plain, plain_visits) = swept(graph);
+            assert_eq!(live, plain);
+            assert!(visits <= plain_visits, "{visits} > {plain_visits}");
+        }
+        let backward: Vec<(Vec<usize>, u64, u64)> = (0..200)
+            .map(|b: usize| (b.checked_sub(1).into_iter().collect(), u64::from(b == 0), 0))
+            .collect();
+        let (live, visits) = settled(&backward);
+        assert_eq!(live, swept(&backward).0);
+        assert!(visits < 3 * 200, "{visits}");
     }
 
     /// What one block's frame reads hold.

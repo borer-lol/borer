@@ -106,12 +106,13 @@ pub(super) trait Lifter {
     ///
     /// # Returns
     ///
-    /// For every block, the registers live at its entry.
+    /// For every block, the registers live at its entry, or `None` when
+    /// the request was cancelled first ([`lift::live_from`]).
     fn live_in(
         ctx: &Ctx<'_>,
         code: &[Vec<Self::Insn>],
         succs: &[Vec<usize>],
-    ) -> Vec<FxHashMap<Key, u8>>;
+    ) -> Option<Vec<FxHashMap<Key, u8>>>;
 
     /// Computes, for every instruction of a block, the registers a later
     /// instruction reads once it has executed.
@@ -398,7 +399,7 @@ impl Lifter for X86 {
         ctx: &Ctx<'_>,
         code: &[Vec<Instruction>],
         succs: &[Vec<usize>],
-    ) -> Vec<FxHashMap<Key, u8>> {
+    ) -> Option<Vec<FxHashMap<Key, u8>>> {
         lift::live_in(ctx, code, succs)
     }
 
@@ -552,7 +553,7 @@ impl Lifter for A64 {
         ctx: &Ctx<'_>,
         code: &[Vec<a64::Insn>],
         succs: &[Vec<usize>],
-    ) -> Vec<FxHashMap<Key, u8>> {
+    ) -> Option<Vec<FxHashMap<Key, u8>>> {
         let effects: Vec<Vec<lift::Effects>> = code
             .iter()
             .map(|b| b.iter().map(|i| lift_a64::effects(ctx, i)).collect())
@@ -693,7 +694,7 @@ impl Lifter for A32 {
         ctx: &Ctx<'_>,
         code: &[Vec<a32::Insn>],
         succs: &[Vec<usize>],
-    ) -> Vec<FxHashMap<Key, u8>> {
+    ) -> Option<Vec<FxHashMap<Key, u8>>> {
         let effects: Vec<Vec<lift::Effects>> = code
             .iter()
             .map(|b| b.iter().map(|i| lift_a32::effects(ctx, i)).collect())
@@ -835,7 +836,7 @@ impl Lifter for Rv {
         ctx: &Ctx<'_>,
         code: &[Vec<rv::Insn>],
         succs: &[Vec<usize>],
-    ) -> Vec<FxHashMap<Key, u8>> {
+    ) -> Option<Vec<FxHashMap<Key, u8>>> {
         let effects: Vec<Vec<lift::Effects>> = code
             .iter()
             .map(|b| b.iter().map(|i| lift_rv::effects(ctx, i)).collect())
