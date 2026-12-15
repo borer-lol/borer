@@ -114,10 +114,13 @@ pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> 
         .map(|r| format!("uint8_t {}[{}];", r.name, r.len))
         .collect();
     declare_arrays(&mut lines, &gone, decls);
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.starts_with("//") && !is_declaration(l))
-    {
+    for k in naming(&lines, &gone) {
+        let Some(line) = lines
+            .get_mut(k)
+            .filter(|l| !l.starts_with("//") && !is_declaration(l))
+        else {
+            continue;
+        };
         for r in &arrays {
             for (slot, off) in &r.parts {
                 *line = respell(line, slot, &r.name, *off);
@@ -125,6 +128,21 @@ pub(in crate::analysis::decompile) fn filled_regions(text: &str, word: &str) -> 
         }
     }
     lines.join("\n") + "\n"
+}
+
+/// Returns the lines that name one of `names` as a word, ascending.
+///
+/// [`respell`] changes only the uses of its own part, so a line naming
+/// none of the parts stays as it is through every spelling.
+///
+/// # Arguments
+///
+/// * `lines` - The function.
+/// * `names` - The slots' names.
+fn naming(lines: &[String], names: &BTreeSet<&str>) -> BTreeSet<usize> {
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    let uses = WordLines::of_words(lines, &names);
+    names.iter().flat_map(|n| uses.on(n)).copied().collect()
 }
 
 /// The frame slots the declarations name, by depth below the frame base.
@@ -311,7 +329,61 @@ pub(super) fn declare_arrays(lines: &mut Vec<String>, gone: &BTreeSet<&str>, dec
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::filled_regions;
+    use super::{Slot, filled_regions, naming, respell};
+    use crate::analysis::decompile::line::{drawn_lines, word_positions};
+    use std::collections::BTreeSet;
+
+    /// The lines [`naming`] gives are those a search of every line finds.
+    ///
+    /// Spelling a part leaves every other line as it is: names that are
+    /// prefixes of each other or hold one, in strings and in comments.
+    #[test]
+    fn only_the_lines_naming_a_part_are_spelled() {
+        let pool = [
+            "local_3",
+            "local_30",
+            "local_34",
+            "&local_30",
+            "\"local_34\"",
+            "// local_3",
+            " = ",
+            ";",
+            "xlocal_30",
+            "local_30x",
+            "(",
+            ")",
+            " + 1",
+            "->f",
+            " ",
+        ];
+        let names: BTreeSet<&str> = ["local_30", "local_34"].into();
+        for seed in [0x2545_f491_4f6c_dd1d, 11, 0x9e37_79b9_7f4a_7c15] {
+            let lines = drawn_lines(&pool, seed, 300);
+            let scanned: BTreeSet<usize> = (0..lines.len())
+                .filter(|&k| {
+                    names
+                        .iter()
+                        .any(|n| !word_positions(&lines[k], n).is_empty())
+                })
+                .collect();
+            assert_eq!(naming(&lines, &names), scanned, "{seed:#x}");
+            assert!(scanned.len() < lines.len(), "{seed:#x}");
+            for (k, line) in lines
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !scanned.contains(k))
+            {
+                for name in &names {
+                    let slot = Slot {
+                        name: (*name).to_owned(),
+                        pointer: String::from("uint16_t*"),
+                        size: Some(2),
+                    };
+                    assert_eq!(respell(line, &slot, "local_40", 8), *line, "line {k}");
+                }
+            }
+        }
+    }
 
     /// A fill past its slot makes the slots among its bytes parts of one
     /// array, each read at its offset with its own type; a slot's name in a
