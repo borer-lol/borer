@@ -649,7 +649,7 @@ fn repeated_statements_fold() {
 
 use super::{
     LIFT_TMP_BASE, SKELETON_LINE_MAX, clip_statement, fold_guarded_runs, impure, normalize_temps,
-    transfers,
+    opening_control_word, transfers, unreserved,
 };
 
 /// Builds the three lines of one guarded call over `local`.
@@ -794,11 +794,12 @@ fn normalize_temps_leaves_clean_text_alone() {
 
 /// A line ends its path only at a trap or a fast fail.
 ///
-/// The fast fail counts whatever it is passed, a parenthesis in a literal
-/// included, and only as the whole statement the lifter writes: not at
-/// another interrupt, a call whose name only contains the fast fail's, a
-/// literal or comment that spells it, an assignment, or a fast fail under
-/// a condition or a label.
+/// The fast fail is any line that opens `__fastfail(` and closes `);`,
+/// whatever it is passed, quotes and parentheses included, since no name
+/// spells it; the trap only as the whole statement. Neither ends a path
+/// as another interrupt, a call whose name only contains the fast fail's,
+/// a literal or comment that spells it, an assignment, or a statement
+/// under a condition or a label.
 #[test]
 fn only_a_trap_or_a_fast_fail_ends_a_line() {
     for line in [
@@ -806,6 +807,8 @@ fn only_a_trap_or_a_fast_fail_ends_a_line() {
         "__fastfail(7);",
         "  __fastfail(var1 + 2);",
         "__fastfail(f(\"a)b\"));",
+        "__fastfail(a'b);",
+        "__fastfail(`anonymous namespace'::g);",
     ] {
         assert!(transfers(line), "{line}");
     }
@@ -819,7 +822,65 @@ fn only_a_trap_or_a_fast_fail_ends_a_line() {
         "ns::__fastfail(1);",
         "if (c) __fastfail(7);",
         "case 3: __fastfail(7);",
+        "if (c) __builtin_trap();",
+        "x = __builtin_trap();",
     ] {
         assert!(!transfers(line), "{line}");
     }
+}
+
+/// A name that opens with a control word prints with `_` after the word.
+///
+/// The control words, listed in alphabetical order, are the statement
+/// keywords, the `try` heads and handlers, and the calls that end a path,
+/// each opening a name as a whole word; a name that only contains one, or
+/// differs in case, opens with none and prints as it is.
+#[test]
+fn a_control_word_prints_renamed() {
+    for word in [
+        "__builtin_trap",
+        "__except",
+        "__fastfail",
+        "__finally",
+        "__try",
+        "break",
+        "case",
+        "catch",
+        "continue",
+        "default",
+        "do",
+        "else",
+        "for",
+        "goto",
+        "if",
+        "return",
+        "switch",
+        "try",
+        "while",
+    ] {
+        assert_eq!(opening_control_word(word), Some((word, "")), "{word}");
+    }
+    assert_eq!(
+        opening_control_word("__fastfail(x"),
+        Some(("__fastfail", "(x"))
+    );
+    assert_eq!(opening_control_word("return::x"), Some(("return", "::x")));
+    assert_eq!(opening_control_word("goto L"), Some(("goto", " L")));
+    for name in [
+        "__fastfail_",
+        "fastfail",
+        "__fastfail_count",
+        "returns",
+        "Return",
+        "goto_end",
+        "ns::return",
+        "sub_401000",
+        "",
+    ] {
+        assert_eq!(opening_control_word(name), None, "{name}");
+    }
+    assert_eq!(unreserved("__fastfail".into()), "__fastfail_");
+    assert_eq!(unreserved("__fastfail(x".into()), "__fastfail_(x");
+    assert_eq!(unreserved("return::x".into()), "return_::x");
+    assert_eq!(unreserved("returns".into()), "returns");
 }

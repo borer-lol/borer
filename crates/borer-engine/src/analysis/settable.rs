@@ -133,7 +133,10 @@ const NAME_PUNCTUATION: &str = "_:<>~?@$.";
 /// Refuses a name the pseudo-C or a later lookup could not carry.
 ///
 /// A name is printed where C expects an identifier and is looked up as
-/// one, so a space, a parenthesis or a leading digit would break both.
+/// one, so a space, a parenthesis or a leading digit would break both. A
+/// name that opens with a word the pseudo-C reads as control flow
+/// (`return`, `goto`, `case`, `__fastfail`, or `return::x`) would make a
+/// call or a variable read as a statement that leaves.
 ///
 /// # Arguments
 ///
@@ -141,8 +144,9 @@ const NAME_PUNCTUATION: &str = "_:<>~?@$.";
 ///
 /// # Errors
 ///
-/// When the name opens with a digit or holds a character no identifier
-/// or mangled name has; the message names the character.
+/// When the name opens with a digit, holds a character no identifier or
+/// mangled name has, or opens with a control word; the message names the
+/// character or the word and what to pick instead.
 pub fn must_be_a_name(name: &str) -> Result<(), String> {
     if name.starts_with(|c: char| c.is_ascii_digit()) {
         return Err(format!(
@@ -150,12 +154,19 @@ pub fn must_be_a_name(name: &str) -> Result<(), String> {
             crate::text::quoted(name)
         ));
     }
-    match name
+    if let Some(c) = name
         .chars()
         .find(|&c| !c.is_alphanumeric() && !NAME_PUNCTUATION.contains(c))
     {
-        Some(c) => Err(format!(
+        return Err(format!(
             "{} holds {c:?}; a name is letters, digits and {NAME_PUNCTUATION}",
+            crate::text::quoted(name)
+        ));
+    }
+    match super::decompile::line::opening_control_word(name) {
+        Some((word, rest)) => Err(format!(
+            "{} opens with {word}, which the pseudo-C reads as control flow, so a call or a \
+             variable so named reads as a statement; pick another name, such as {word}_{rest}",
             crate::text::quoted(name)
         )),
         None => Ok(()),
@@ -225,5 +236,34 @@ mod tests {
             assert!(refused.is_err(), "{name:?}");
         }
         assert!(must_fit_a_row(&"a".repeat(100_000), Annotation::Name).is_err());
+    }
+
+    /// A name that opens with a word the pseudo-C reads as control flow is
+    /// refused, with the word and a name to pick instead; a name that only
+    /// contains one, or differs in case, passes.
+    ///
+    /// # Panics
+    ///
+    /// When a control word is let through or a name holding one refused.
+    #[test]
+    fn a_control_word_is_no_name() {
+        for (name, instead) in [
+            ("__fastfail", "__fastfail_"),
+            ("__builtin_trap", "__builtin_trap_"),
+            ("return", "return_"),
+            ("goto", "goto_"),
+            ("case", "case_"),
+            ("return::x", "return_::x"),
+        ] {
+            let refused = must_be_a_name(name).err().unwrap_or_default();
+            assert!(refused.contains("control flow"), "{name}: {refused}");
+            assert!(
+                refused.ends_with(&format!("such as {instead}")),
+                "{name}: {refused}"
+            );
+        }
+        for name in ["__fastfail_", "returns", "goto_end", "my_case", "Return"] {
+            assert_eq!(must_be_a_name(name), Ok(()), "{name}");
+        }
     }
 }

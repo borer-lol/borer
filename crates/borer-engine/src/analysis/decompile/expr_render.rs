@@ -79,7 +79,8 @@ pub(super) struct Names<'a> {
 /// `name.0` (gcc), and some toolchains use `$` or `@`; none of those is a
 /// C identifier, and `h.ops` reads as a member access. Each such character
 /// becomes `_`. A demangled C++ name (`ns::Class::member`) keeps its
-/// spelling: it is read as the qualified name it is.
+/// spelling: it is read as the qualified name it is. A control word
+/// (`return`) takes a trailing `_` ([`super::unreserved`]).
 ///
 /// # Arguments
 ///
@@ -89,9 +90,11 @@ pub(super) fn data_name(raw: &str) -> String {
     if name.contains("::") || name.contains('(') {
         return name;
     }
-    name.chars()
+    let name: String = name
+        .chars()
         .map(|c| if matches!(c, '.' | '$' | '@') { '_' } else { c })
-        .collect()
+        .collect();
+    super::unreserved(std::borrow::Cow::Owned(name)).into_owned()
 }
 
 impl Names<'_> {
@@ -329,7 +332,7 @@ impl Names<'_> {
             Key::Param(i) => self
                 .debug_params
                 .get(usize::from(i))
-                .map(|p| p.name.clone())
+                .map(|p| super::unreserved(std::borrow::Cow::Borrowed(&p.name)).into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| format!("a{}", u32::from(i) + 1)),
         }
@@ -439,7 +442,9 @@ pub(super) fn import_spelling(raw: &str) -> String {
 /// An import's `dll!` prefix goes, and the `.`, `$` and `@` a compiler's
 /// clone (`mallocFail.constprop.0`, `f.isra.0`, `g.part.1`, `h.cold`) or
 /// a versioned symbol puts in a C name turn to `_`. A qualified C++ name
-/// is read as the name it is and kept whole.
+/// is read as the name it is and kept whole. A control word (`return`,
+/// `__fastfail`) takes a trailing `_` ([`super::unreserved`]), so no name
+/// reads as a line the lifter writes.
 ///
 /// # Arguments
 ///
@@ -450,10 +455,12 @@ pub(super) fn import_spelling(raw: &str) -> String {
 /// The name, borrowed where nothing in it changes.
 pub(crate) fn bare(name: &str) -> std::borrow::Cow<'_, str> {
     let name = crate::analysis::bare_name(name);
-    if name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']) {
-        return std::borrow::Cow::Borrowed(name);
-    }
-    std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
+    let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
+    super::unreserved(if kept {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
+    })
 }
 
 /// Renders the text name of a stack slot.

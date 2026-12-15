@@ -61,7 +61,7 @@ pub(crate) mod lift;
 mod lift_a32;
 mod lift_a64;
 mod lift_rv;
-mod line;
+pub(crate) mod line;
 mod literal;
 mod liveness;
 mod loops;
