@@ -53,15 +53,13 @@ pub(super) fn named_choice(lines: &mut Vec<String>, k: usize) -> bool {
     };
     let name =
         |w: &str| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && is_ident(w);
-    let same_type =
-        decl_type(lines, &a).is_some_and(|ta| decl_type(lines, &b).as_ref() == Some(&ta));
     if x != y
         || !name(&a)
         || !name(&b)
         || a == b
         || a == x
         || b == x
-        || !same_type
+        || decl_type(lines, &a).is_none_or(|ta| decl_type(lines, &b).as_ref() != Some(&ta))
         || !private(lines, &x)
         || mentions_ident(cond, &x)
     {
