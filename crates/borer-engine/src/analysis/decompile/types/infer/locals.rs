@@ -3,12 +3,12 @@
 //! assigned results.
 
 use super::super::super::evidence::whole_read;
-use super::super::super::lexer::{Lex, Line, lex};
+use super::super::super::lexer::{Lex, Line};
 use super::super::*;
 use super::{FOLLOW_MAX, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
 use crate::analysis::{components, typelib};
 use crate::program::BinaryFormat;
-use std::cell::OnceCell;
+use std::cell::{LazyCell, OnceCell};
 
 /// Retypes stack locals whose uses prove them `bool` or a library pointer
 /// (`char*`, `FILE*`, `struct group*`, `struct passwd*`).
@@ -929,8 +929,7 @@ fn byte_buffer_local_span(
     {
         for at in word_positions(line, name) {
             seen = true;
-            let head = line.get(..at).unwrap_or("");
-            let tail = line.get(at + name.len()..).unwrap_or("");
+            let (head, tail) = around(line, at, name);
             let before_amp = head.strip_suffix('&')?;
             if !(before_amp.ends_with('(') || before_amp.ends_with(", "))
                 || !(tail.starts_with(", ") || tail.starts_with(')'))
@@ -1006,9 +1005,9 @@ fn local_api_pointer(
                 return None;
             }
         }
+        let tokens = LazyCell::new(|| Line::of(line));
         for at in word_positions(line, name) {
-            let head = line.get(..at).unwrap_or("");
-            let tail = line.get(at + name.len()..).unwrap_or("");
+            let (head, tail) = around(line, at, name);
             if chain.is_some() && (tail.starts_with(" = ") || head.ends_with(" = ")) {
                 continue;
             }
@@ -1019,7 +1018,7 @@ fn local_api_pointer(
             }
             if !check_pointer_read(
                 definers,
-                line,
+                &tokens,
                 at,
                 before,
                 head,
@@ -1044,6 +1043,18 @@ fn local_api_pointer(
     found.filter(|&f| !byte_step || f == "char*")
 }
 
+/// Returns what a line holds before and after the name at byte `at`.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `at` - The byte the name starts at.
+/// * `name` - The name.
+fn around<'l>(line: &'l str, at: usize, name: &str) -> (&'l str, &'l str) {
+    let head = line.get(..at).unwrap_or("");
+    (head, line.get(at + name.len()..).unwrap_or(""))
+}
+
 /// Checks that a read or step of `name` at byte `at` in `line` is compatible
 /// with a library pointer type (`char*` or `FILE*`).
 ///
@@ -1051,7 +1062,8 @@ fn local_api_pointer(
 ///
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
-/// * `line` - The line containing the occurrence.
+/// * `line` - The line containing the occurrence, split into tokens when
+///   first read.
 /// * `at` - Byte offset of `name` in `line`.
 /// * `before` - Line index of `line`.
 /// * `head` - Prefix of `line` before `at`.
@@ -1062,9 +1074,9 @@ fn local_api_pointer(
     clippy::too_many_arguments,
     reason = "borrows the scan state of the enclosing line loop"
 )]
-fn check_pointer_read(
+fn check_pointer_read<'t>(
     definers: &Definers<'_>,
-    line: &str,
+    line: &LazyCell<Line<'t>, impl FnOnce() -> Line<'t>>,
     at: usize,
     before: usize,
     head: &str,
@@ -1113,7 +1125,10 @@ fn check_pointer_read(
     {
         return false;
     }
-    match known_slot(&definers.text, line, at, before) {
+    let Some(k) = line.token_at(at) else {
+        return false;
+    };
+    match known_slot(&definers.text, line, k, before) {
         Some(Slot::Narrow(_)) => false,
         Some(Slot::Pointer(t)) => {
             let mapped = match t.as_str() {
@@ -1123,16 +1138,7 @@ fn check_pointer_read(
             };
             agrees(found, mapped)
         }
-        Some(Slot::Other) | None => {
-            let l = Line {
-                text: line,
-                toks: lex(line),
-            };
-            let Some(k) = l.toks.iter().position(|t| t.at == at) else {
-                return false;
-            };
-            !bit_operand(&l, k) && whole_read(&l, k)
-        }
+        Some(Slot::Other) | None => !bit_operand(line, k) && whole_read(line, k),
     }
 }
 
@@ -1219,10 +1225,7 @@ fn classify_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usize) ->
     if matches!(rhs, "0" | "NULL" | "nullptr") {
         return RhsType::Neutral;
     }
-    let l = Line {
-        text: rhs,
-        toks: lex(rhs),
-    };
+    let l = Line::of(rhs);
     if l.toks.len() == 1
         && l.toks[0].lex == Lex::Literal
         && rhs.starts_with('"')
@@ -1346,8 +1349,7 @@ fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usi
 /// Tells whether `param`'s layout is a contiguous run of two or more `u64`
 /// fields from offset zero, every one of them read as a string.
 pub(super) fn string_pointer_array(lines: &[String], param: &str) -> bool {
-    let prefix = format!("// layout {param}: ");
-    let Some(layout) = lines.iter().find_map(|l| l.strip_prefix(&prefix)) else {
+    let Some(layout) = layouts(lines, param).next() else {
         return false;
     };
     let fields: Vec<&str> = layout.split(", ").collect();
@@ -1373,13 +1375,23 @@ pub(super) fn string_pointer_array(lines: &[String], param: &str) -> bool {
     true
 }
 
+/// Returns the fields of each `// layout` note on `param`, in line order.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines included.
+/// * `param` - The parameter name.
+fn layouts<'l>(lines: &'l [String], param: &str) -> impl Iterator<Item = &'l str> {
+    let prefix = format!("// layout {param}: ");
+    lines
+        .iter()
+        .filter_map(move |l| l.strip_prefix(prefix.as_str()))
+}
+
 /// Tells whether `param`'s layout is a single `0x0 u32` field copied to or
 /// from a stack local and never used otherwise.
 pub(super) fn single_field_int_ptr(lines: &[String], param: &str) -> bool {
-    if !lines
-        .iter()
-        .any(|l| l == &format!("// layout {param}: 0x0 u32"))
-    {
+    if !layouts(lines, param).any(|l| l == "0x0 u32") {
         return false;
     }
     let field = format!("{param}->field_0x0");
@@ -1410,10 +1422,7 @@ pub(super) fn single_field_int_ptr(lines: &[String], param: &str) -> bool {
 /// Tells whether `param`'s layout is a single `0x0 u64` field copied into a
 /// stack local that steps by bytes (`local_N += 1` or `*(uint8_t*)local_N`).
 pub(super) fn single_field_char_ptr_ptr(lines: &[String], param: &str) -> bool {
-    if !lines
-        .iter()
-        .any(|l| l == &format!("// layout {param}: 0x0 u64"))
-    {
+    if !layouts(lines, param).any(|l| l == "0x0 u64") {
         return false;
     }
     let field = format!("{param}->field_0x0");
@@ -1517,15 +1526,15 @@ fn local_copies(
     let mut copies = Copies::default();
     for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
         let chain = chains.writing(before, name);
+        let tokens = LazyCell::new(|| Line::of(line));
         for at in word_positions(line, name) {
-            let head = line.get(..at).unwrap_or("");
-            let tail = line.get(at + name.len()..).unwrap_or("");
+            let (head, tail) = around(line, at, name);
             if chain.is_some() && (tail.starts_with(" = ") || head.ends_with(" = ")) {
                 continue;
             }
             if !check_pointer_read(
                 definers,
-                line,
+                &tokens,
                 at,
                 before,
                 head,
@@ -1676,8 +1685,7 @@ fn is_bool_local(lines: &[String], chains: &ChainWrites<'_>, at: &[usize], name:
             }
         }
         for at in positions {
-            let head = line.get(..at).unwrap_or("");
-            let tail = line.get(at + name.len()..).unwrap_or("");
+            let (head, tail) = around(line, at, name);
             if chain.is_some() && tail.starts_with(" = ") {
                 continue;
             }
@@ -1712,10 +1720,7 @@ fn is_bool_local(lines: &[String], chains: &ChainWrites<'_>, at: &[usize], name:
 ///
 /// * `rhs` - The right-hand side of an assignment.
 fn is_bool_expr(rhs: &str) -> bool {
-    let l = Line {
-        text: rhs.trim(),
-        toks: lex(rhs.trim()),
-    };
+    let l = Line::of(rhs.trim());
     if l.toks.is_empty() {
         return false;
     }

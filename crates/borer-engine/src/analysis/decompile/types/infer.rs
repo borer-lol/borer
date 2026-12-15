@@ -2,8 +2,10 @@
 //! the text applies to it, the stores and returns it fills, and the
 //! declared parameters of the calls it is passed to whole.
 
+use std::cell::LazyCell;
+
 use super::super::evidence::{argument_of, whole_read};
-use super::super::lexer::{Lex, Line, lex};
+use super::super::lexer::{Lex, Line};
 use super::*;
 use crate::analysis::typelib::{self, Pass};
 use crate::program::BinaryFormat;
@@ -103,14 +105,19 @@ pub(in crate::analysis::decompile) fn type_parameters(
         let found = {
             let casts = Casts::of(&lines);
             params.by_ref().find_map(|(declared, param, shown_wide)| {
-                let typing = parameter_typing(&casts, word, &declared, &param, shown_wide);
-                (!matches!(typing, Typing::Kept)).then_some((declared, param, typing))
+                let typing = parameter_typing(&casts, word, &declared, &param, shown_wide)?;
+                let changed = rewrites(&casts.text, sig, word, &declared, &param, &typing);
+                (!changed.is_empty()).then_some(changed)
             })
         };
-        let Some((declared, param, typing)) = found else {
+        let Some(changed) = found else {
             break;
         };
-        write_typing(&mut lines, sig, word, &declared, &param, typing);
+        for (k, line) in changed {
+            if let Some(old) = lines.get_mut(k) {
+                *old = line;
+            }
+        }
     }
     lines.retain(|l| !l.starts_with("// formats ") && !l.starts_with("// callee "));
     let mut out = lines.join("\n");
@@ -118,64 +125,96 @@ pub(in crate::analysis::decompile) fn type_parameters(
     out
 }
 
-/// Drops the casts and masks of a parameter its declared type makes
-/// redundant, and the parentheses they leave, a stack of them too.
+/// Returns a line without the casts and masks of a parameter its
+/// declared type makes redundant, and the parentheses they leave, a stack
+/// of them too.
 ///
 /// A line that does not name the parameter has none of them.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included.
+/// * `line` - The line.
 /// * `param` - The parameter name.
 /// * `casts` - Cast prefixes the declared type makes redundant.
 /// * `mask` - Mask width the declared type makes redundant.
 /// * `wide` - The machine's word is 64 bits.
 fn strip_redundant(
-    lines: &mut [String],
+    line: &str,
     param: &str,
     casts: &[&str],
     mask: Option<u8>,
     wide: bool,
-) {
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.starts_with("//") && l.contains(param))
-    {
-        for _ in 0..casts.len() {
-            let stripped = unwrap_parens(&strip_casts(line, param, casts, mask, wide), param);
-            if stripped == *line {
-                break;
-            }
-            *line = stripped;
+) -> String {
+    let mut line = line.to_owned();
+    for _ in 0..casts.len() {
+        let stripped = unwrap_parens(&strip_casts(&line, param, casts, mask, wide), param);
+        if stripped == line {
+            break;
         }
+        line = stripped;
     }
+    line
 }
 
 /// What the reads of one parameter decide to write.
 #[derive(Debug)]
 enum Typing {
-    /// Nothing.
-    Kept,
-    /// The signature's `from` for the parameter becomes `to`.
-    Retyped {
-        /// The type the signature spells now.
-        from: String,
-        /// The type it spells after.
-        to: String,
-    },
-    /// Every `param->field_0x0` becomes `*param`, and the declared type
-    /// the pointer type held.
+    /// The signature declares the parameter this pointer type.
+    Retyped(String),
+    /// Every `param->field_0x0` becomes `*param` ([`dereferenced`]), and
+    /// the signature declares the pointer type the field held.
     Dereferenced(&'static str),
-    /// The parameter's casts to the 64-bit word go ([`drop_word_casts`]).
+    /// The parameter's casts to the 64-bit word go, since that is the type
+    /// it has. A 32-bit word's parameter keeps them.
     WordCastsDropped,
-    /// The casts and masks `ty` makes redundant go ([`strip_redundant`]),
-    /// and the signature declares `ty` when `retype` is set.
+    /// The casts and masks a narrow type makes redundant go
+    /// ([`strip_redundant`]), as [`narrow_type`] gives them.
     Narrowed {
-        /// The narrow type.
-        ty: String,
-        /// Whether the signature changes to `ty`.
-        retype: bool,
+        /// The cast prefixes that go.
+        casts: &'static [&'static str],
+        /// The mask width that goes.
+        mask: Option<u8>,
+        /// The narrow type the signature declares, when it changes.
+        declare: Option<String>,
     },
+}
+
+impl Typing {
+    /// Returns a line of the body as this typing writes it.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - A line of the body, not a comment.
+    /// * `param` - The parameter name.
+    /// * `word` - The machine word's type.
+    ///
+    /// # Returns
+    ///
+    /// The line written, or `None` when this typing writes no line of the
+    /// body. A line it leaves as it was may come back unchanged.
+    fn body_line(&self, line: &str, param: &str, word: &str) -> Option<String> {
+        let wide = word == "uint64_t";
+        match self {
+            Self::Retyped(_) => None,
+            Self::Dereferenced(_) => Some(dereferenced(line, param)),
+            Self::WordCastsDropped => (wide && line.contains("(uint64_t)"))
+                .then(|| strip_casts(line, param, &["(uint64_t)"], None, true)),
+            Self::Narrowed { casts, mask, .. } => {
+                Some(strip_redundant(line, param, casts, *mask, wide))
+            }
+        }
+    }
+
+    /// Returns the type the signature declares the parameter after this
+    /// typing, or `None` when it keeps the one it has.
+    fn declares(&self) -> Option<&str> {
+        match self {
+            Self::Retyped(to) => Some(to),
+            Self::Dereferenced(ty) => Some(ty),
+            Self::WordCastsDropped => None,
+            Self::Narrowed { declare, .. } => declare.as_deref(),
+        }
+    }
 }
 
 /// Returns what [`type_parameters`] writes for one parameter.
@@ -190,13 +229,18 @@ enum Typing {
 /// * `declared` - The type the signature declares the parameter.
 /// * `param` - The parameter name.
 /// * `shown_wide` - The code showed the parameter to be a whole word.
+///
+/// # Returns
+///
+/// The typing, or `None` when the parameter keeps its type and every
+/// cast of it.
 fn parameter_typing(
     casts: &Casts<'_>,
     word: &str,
     declared: &str,
     param: &str,
     shown_wide: bool,
-) -> Typing {
+) -> Option<Typing> {
     let text = &casts.text;
     let bytes = matches!(declared, "void *" | "uint8_t *");
     let untyped_word = declared == word || declared == "uint32_t";
@@ -205,19 +249,16 @@ fn parameter_typing(
         .flatten()
         .filter(|p| !bytes || matches!(p.as_str(), "char *" | "char **"));
     if let Some(to) = pointer {
-        return Typing::Retyped {
-            from: declared.to_owned(),
-            to,
-        };
+        return Some(Typing::Retyped(to));
     }
     let stack_copy_ptr = declared != word
         && untyped_word
         && copies(text, param).iter().any(|c| c.starts_with("local_"));
     if let Some(typing) = pointer_typing(text, declared, param, stack_copy_ptr) {
-        return typing;
+        return Some(typing);
     }
     let inferred = (!shown_wide)
-        .then(|| inferred_type_on(casts, text.lines().iter(), param))
+        .then(|| inferred_type_on(casts, text.naming(param), param))
         .flatten();
     let narrow_copy = inferred.filter(|t| {
         declared == "uint32_t"
@@ -233,63 +274,63 @@ fn parameter_typing(
     } else if let Some(found) = inferred.filter(|&t| t != word) {
         found
     } else if let Some(pointer) = pointed_at(text, param) {
-        return Typing::Retyped {
-            from: word.to_owned(),
-            to: pointer.to_owned(),
-        };
+        return Some(Typing::Retyped(pointer.to_owned()));
     } else if let Some(found) = inferred {
         found
     } else {
-        return Typing::WordCastsDropped;
+        return Some(Typing::WordCastsDropped);
     };
-    if narrow_type(ty).is_none() {
-        return Typing::Kept;
-    }
-    Typing::Narrowed {
-        ty: ty.to_owned(),
-        retype: declared == word
-            || narrow_copy.is_some()
-            || signed_word.is_some()
-            || ty != declared,
-    }
+    let (casts, mask) = narrow_type(ty)?;
+    let retype =
+        declared == word || narrow_copy.is_some() || signed_word.is_some() || ty != declared;
+    Some(Typing::Narrowed {
+        casts,
+        mask,
+        declare: retype.then(|| ty.to_owned()),
+    })
 }
 
-/// Writes what [`parameter_typing`] decided for one parameter.
+/// Returns the lines that what [`parameter_typing`] decided for one
+/// parameter changes, each with its index and its new text.
+///
+/// Only the lines that name the parameter and the signature can change,
+/// so only those are read. A line the typing leaves as it was is not
+/// among them, so an empty list means the text stays as it stands.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, header lines included, rewritten in place.
+/// * `text` - The function, header lines included.
 /// * `sig` - The index of the `// signature:` line.
 /// * `word` - The machine word's type.
 /// * `declared` - The type the signature declares the parameter.
 /// * `param` - The parameter name.
 /// * `typing` - What to write.
-fn write_typing(
-    lines: &mut [String],
+fn rewrites(
+    text: &IndexedLines<'_>,
     sig: usize,
     word: &str,
     declared: &str,
     param: &str,
-    typing: Typing,
-) {
-    match typing {
-        Typing::Kept => {}
-        Typing::Retyped { from, to } => retype(&mut lines[sig], &from, param, &to),
-        Typing::Dereferenced(ty) => {
-            dereference_field(lines, param);
-            retype(&mut lines[sig], declared, param, ty);
-        }
-        Typing::WordCastsDropped => drop_word_casts(lines, param, word),
-        Typing::Narrowed { ty, retype: also } => {
-            let Some((casts, mask)) = narrow_type(&ty) else {
-                return;
-            };
-            strip_redundant(lines, param, casts, mask, word == "uint64_t");
-            if also {
-                retype(&mut lines[sig], declared, param, &ty);
-            }
+    typing: &Typing,
+) -> Vec<(usize, String)> {
+    let mut changed: Vec<(usize, String)> = text
+        .naming_at(param)
+        .filter(|(_, l)| !l.starts_with("//"))
+        .filter_map(|(k, l)| {
+            let written = typing.body_line(l, param, word)?;
+            (written != *l).then_some((k, written))
+        })
+        .collect();
+    if let Some(ty) = typing.declares()
+        && let Some(line) = text.lines().get(sig)
+    {
+        let mut retyped = line.clone();
+        retype(&mut retyped, declared, param, ty);
+        if retyped != *line {
+            changed.push((sig, retyped));
         }
     }
+    changed
 }
 
 /// Returns the pointer type a `void *` or stack-copied word parameter
@@ -325,34 +366,31 @@ fn pointer_typing(
     } else {
         None
     }?;
-    Some(Typing::Retyped {
-        from: declared.to_owned(),
-        to: to.to_owned(),
-    })
+    Some(Typing::Retyped(to.to_owned()))
 }
 
-/// Writes every `param->field_0x0` as `*param`.
+/// Returns a line with every `param->field_0x0` written as `*param`.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, rewritten in place.
+/// * `line` - The line.
 /// * `param` - The parameter name.
-fn dereference_field(lines: &mut [String], param: &str) {
+fn dereferenced(line: &str, param: &str) -> String {
     let field = format!("{param}->field_0x0");
     let deref = format!("*{param}");
-    for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
-        let positions: Vec<usize> = word_positions(line, param)
-            .into_iter()
-            .filter(|&at| {
-                line.get(at..)
-                    .and_then(|s| s.strip_prefix(&field))
-                    .is_some_and(|r| !r.starts_with(is_ident_char))
-            })
-            .collect();
-        for at in positions.into_iter().rev() {
-            line.replace_range(at..at + field.len(), &deref);
-        }
+    let mut line = line.to_owned();
+    let positions: Vec<usize> = word_positions(&line, param)
+        .into_iter()
+        .filter(|&at| {
+            line.get(at..)
+                .and_then(|s| s.strip_prefix(&field))
+                .is_some_and(|r| !r.starts_with(is_ident_char))
+        })
+        .collect();
+    for at in positions.into_iter().rev() {
+        line.replace_range(at..at + field.len(), &deref);
     }
+    line
 }
 
 /// Rewrites a parameter's type in the signature line from the one it is
@@ -411,6 +449,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     let has_cast32 = casts.cast32(param);
     let mut ty: Option<&'static str> = None;
     for line in uses.filter(|l| !l.starts_with("//")) {
+        let l = LazyCell::new(|| Line::of(line));
         for at in word_positions(line, param) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + param.len()..).unwrap_or("");
@@ -449,7 +488,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
             {
                 continue;
             } else {
-                match slot_at(line, at)? {
+                match l.token_at(at).and_then(|k| slot_at(&l, k))? {
                     Slot::Narrow(t) => t,
                     Slot::Pointer(_) | Slot::Other => return None,
                 }
@@ -483,26 +522,6 @@ fn offset_mask_width(head: &str, tail: &str) -> Option<u8> {
     let (k, after) = rest.split_once(')')?;
     parse_const(k)?;
     mask_width(after)
-}
-
-/// Drops the casts of a parameter left the 64-bit word to that word, which
-/// is the type it has; a 32-bit word's parameter keeps them.
-///
-/// # Arguments
-///
-/// * `lines` - The function, header lines included.
-/// * `param` - The parameter.
-/// * `word` - The machine word's type.
-fn drop_word_casts(lines: &mut [String], param: &str, word: &str) {
-    if word != "uint64_t" {
-        return;
-    }
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.starts_with("//") && l.contains("(uint64_t)") && l.contains(param))
-    {
-        *line = strip_casts(line, param, &["(uint64_t)"], None, true);
-    }
 }
 
 /// The narrow integer cast the text ends with, as [`inferred_type_on`] spells
@@ -808,8 +827,8 @@ pub(in crate::analysis::decompile) enum Slot {
     Other,
 }
 
-/// Returns what the declared parameter the name at byte `at` of `line` is
-/// passed as says of it.
+/// Returns what the declared parameter token `k` of `l` is passed as says
+/// of it.
 ///
 /// The callee is a function the type library declares, a POSIX row before
 /// a Windows one, and the name its whole argument. A fixed parameter says
@@ -823,20 +842,15 @@ pub(in crate::analysis::decompile) enum Slot {
 ///
 /// # Arguments
 ///
-/// * `line` - The line.
-/// * `at` - The byte the name starts at.
+/// * `l` - The line.
+/// * `k` - The name's token.
 ///
 /// # Returns
 ///
 /// The slot, or `None` when the name is no whole argument of a declared
 /// call.
-pub(in crate::analysis::decompile) fn slot_at(line: &str, at: usize) -> Option<Slot> {
-    let l = Line {
-        text: line,
-        toks: lex(line),
-    };
-    let k = l.toks.iter().position(|t| t.at == at)?;
-    let (callee, index, open) = argument_of(&l, k)?;
+pub(in crate::analysis::decompile) fn slot_at(l: &Line<'_>, k: usize) -> Option<Slot> {
+    let (callee, index, open) = argument_of(l, k)?;
     let posix = typelib::declared(callee, BinaryFormat::Elf);
     let windows = typelib::declared(callee, BinaryFormat::Pe);
     let decl = posix.or(windows)?;
@@ -848,7 +862,7 @@ pub(in crate::analysis::decompile) fn slot_at(line: &str, at: usize) -> Option<S
     if !decl.variadic || decl.params.get(format)?.name != "format" || callee.contains("scanf") {
         return None;
     }
-    let literal = argument_token(&l, open, format)?;
+    let literal = argument_token(l, open, format)?;
     conversion_slot(l.word(literal), index - decl.params.len())
 }
 
@@ -1097,10 +1111,7 @@ fn argument_text<'a>(l: &Line<'a>, open: usize, index: usize) -> Option<&'a str>
 /// those calls. The call has to be the whole expression: `gettext("%s") + 3`
 /// starts at a different conversion, so it says nothing.
 fn message_format(expr: &str) -> Option<Resolved> {
-    let l = Line {
-        text: expr,
-        toks: lex(expr),
-    };
+    let l = Line::of(expr);
     if l.toks.len() < 3 || !l.is(1, "(") || l.toks.first()?.lex != Lex::Name {
         return None;
     }
@@ -1273,20 +1284,15 @@ fn resolved_format(
 /// # Arguments
 ///
 /// * `text` - The function, header lines included.
-/// * `line` - The line.
-/// * `at` - The byte the operand starts at.
-/// * `before` - The index of `line`. Only an earlier assignment of the format counts.
+/// * `l` - The line.
+/// * `k` - The operand's token.
+/// * `before` - The index of the line. Only an earlier assignment of the format counts.
 ///
 /// # Returns
 ///
 /// The slot, or `None` when the call shows none.
-fn format_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) -> Option<Slot> {
-    let l = Line {
-        text: line,
-        toks: lex(line),
-    };
-    let k = l.toks.iter().position(|t| t.at == at)?;
-    let (callee, index, open) = argument_of(&l, k)?;
+fn format_slot(text: &IndexedLines<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
+    let (callee, index, open) = argument_of(l, k)?;
     if callee.contains("scanf") {
         return None;
     }
@@ -1303,7 +1309,7 @@ fn format_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) ->
     if !decl.variadic || decl.params.get(format)?.name != "format" || index < decl.params.len() {
         return None;
     }
-    let expr = argument_text(&l, open, format)?;
+    let expr = argument_text(l, open, format)?;
     let variadic = index - decl.params.len();
     match resolved_format(text, expr, 0, before)? {
         Resolved::Literal(lit) => conversion_slot(&lit, variadic),
@@ -1457,41 +1463,36 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
 /// # Arguments
 ///
 /// * `text` - The function, header lines included.
-/// * `line` - The line.
-/// * `at` - The byte the name starts at.
-/// * `before` - The index of `line`.
+/// * `l` - The line.
+/// * `k` - The name's token.
+/// * `before` - The index of the line.
 ///
 /// # Returns
 ///
 /// The slot, or `None` when the name is not a whole argument of a
 /// declared call.
-fn known_slot(text: &IndexedLines<'_>, line: &str, at: usize, before: usize) -> Option<Slot> {
-    slot_at(line, at)
-        .or_else(|| callee_slot(text.lines(), line, at))
-        .or_else(|| format_slot(text, line, at, before))
+fn known_slot(text: &IndexedLines<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
+    slot_at(l, k)
+        .or_else(|| callee_slot(text.lines(), l, k))
+        .or_else(|| format_slot(text, l, k, before))
 }
 
-/// Returns what a `// callee` note says of the name at byte `at` of
-/// `line`: the pointer type the function it is passed to whole gives that
-/// parameter in its own text.
+/// Returns what a `// callee` note says of token `k` of `l`: the pointer
+/// type the function it is passed to whole gives that parameter in its
+/// own text.
 ///
 /// # Arguments
 ///
 /// * `lines` - The function, header lines and notes included.
-/// * `line` - The line.
-/// * `at` - The byte the name starts at.
+/// * `l` - The line.
+/// * `k` - The name's token.
 ///
 /// # Returns
 ///
 /// The slot, or `None` when the name is no whole argument of a call a
 /// note names, or the note gives that parameter no type.
-fn callee_slot(lines: &[String], line: &str, at: usize) -> Option<Slot> {
-    let l = Line {
-        text: line,
-        toks: lex(line),
-    };
-    let k = l.toks.iter().position(|t| t.at == at)?;
-    let (callee, index, _) = argument_of(&l, k)?;
+fn callee_slot(lines: &[String], l: &Line<'_>, k: usize) -> Option<Slot> {
+    let (callee, index, _) = argument_of(l, k)?;
     let head = format!("// callee {callee}: ");
     let types = lines.iter().find_map(|n| n.strip_prefix(head.as_str()))?;
     let ty = types.split('|').nth(index)?;
@@ -1527,12 +1528,13 @@ pub(in crate::analysis::decompile) fn api_pointer(
     param: &str,
 ) -> Option<String> {
     let lines = text.lines();
-    if assigned_values(lines, param) > 0 {
+    if assigned_values(text.naming(param), param) > 0 {
         return None;
     }
     let mut found: Option<String> = None;
     let mut whole = true;
     for (before, line) in text.naming_at(param).filter(|(_, l)| !l.starts_with("//")) {
+        let l = Line::of(line);
         for at in word_positions(line, param) {
             let u64_deref = line
                 .get(..at)
@@ -1544,13 +1546,9 @@ pub(in crate::analysis::decompile) fn api_pointer(
                 .get(at + param.len()..)
                 .is_some_and(|r| r.starts_with("->field_0x0"));
             let elem_deref = u64_deref || field_zero;
-            let stripped = field_zero.then(|| {
-                let mut s = line.clone();
-                s.replace_range(at + param.len()..at + param.len() + "->field_0x0".len(), "");
-                s
-            });
-            let slot_line = stripped.as_deref().unwrap_or(line);
-            match known_slot(text, slot_line, at, before) {
+            let k = l.token_at(at);
+            let cut = k.filter(|_| field_zero).map(|k| without_field_zero(&l, k));
+            match k.and_then(|k| known_slot(text, cut.as_ref().unwrap_or(&l), k, before)) {
                 Some(Slot::Narrow(_)) => return None,
                 Some(Slot::Pointer(mut t)) => {
                     if elem_deref && t == "char *" {
@@ -1559,11 +1557,6 @@ pub(in crate::analysis::decompile) fn api_pointer(
                     found = Some(agreed(found.as_deref(), t)?);
                 }
                 Some(Slot::Other) | None => {
-                    let l = Line {
-                        text: line,
-                        toks: lex(line),
-                    };
-                    let k = l.toks.iter().position(|t| t.at == at);
                     if k.is_some_and(|k| bit_operand(&l, k)) {
                         return None;
                     }
@@ -1577,11 +1570,12 @@ pub(in crate::analysis::decompile) fn api_pointer(
         .chain(for_init_copies(text, param))
     {
         for (before, line) in text.naming_at(&copy).filter(|(_, l)| !l.starts_with("//")) {
+            let l = Line::of(line);
             for at in word_positions(line, &copy) {
                 let elem_deref = line
                     .get(..at)
                     .is_some_and(|h| h.ends_with("*(uint64_t*)") || h.ends_with("((uint64_t*)"));
-                match known_slot(text, line, at, before) {
+                match l.token_at(at).and_then(|k| known_slot(text, &l, k, before)) {
                     Some(Slot::Narrow(_)) => return None,
                     Some(Slot::Pointer(mut t)) => {
                         if elem_deref && t == "char *" {
@@ -1600,6 +1594,32 @@ pub(in crate::analysis::decompile) fn api_pointer(
             || (t == "char **" && locals::string_pointer_array(lines, param)))
         .then_some(t),
         None => locals::string_pointer_array(lines, param).then(|| "char **".to_owned()),
+    }
+}
+
+/// Returns `l` read as if the `->field_0x0` after token `k` were not
+/// written, so an element of a pointer array reads as its array.
+///
+/// The `->` and the field are the two tokens after `k`. Cutting them from
+/// the text instead joins the name with any word bytes after the field,
+/// but no reader of a slot reads token `k`'s own text, and the lexer
+/// starts each token afresh, so every other token is the same: the
+/// answer is the one the cut text gives.
+///
+/// # Arguments
+///
+/// * `l` - The line.
+/// * `k` - The token the field follows.
+fn without_field_zero<'t>(l: &Line<'t>, k: usize) -> Line<'t> {
+    Line {
+        text: l.text,
+        toks: l
+            .toks
+            .iter()
+            .take(k + 1)
+            .chain(l.toks.iter().skip(k + 3))
+            .copied()
+            .collect(),
     }
 }
 
@@ -1630,509 +1650,4 @@ fn agreed(found: Option<&str>, t: String) -> Option<String> {
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-mod tests {
-    use super::{
-        Casts, Slot, api_pointer, declared_scalar, inferred_type_on, pointed_at, slot_at,
-        var_reads_are_byte,
-    };
-    use crate::analysis::decompile::line::{IndexedLines, drawn_lines, word_positions};
-
-    /// Returns what [`api_pointer`] finds of `param` in `lines`.
-    ///
-    /// # Arguments
-    ///
-    /// * `lines` - The function, header lines included.
-    /// * `param` - The parameter name.
-    fn pointer_of(lines: &[String], param: &str) -> Option<String> {
-        api_pointer(&IndexedLines::new(lines), param)
-    }
-
-    /// The lines the index gives a name are the lines a search of every
-    /// line finds it on as a word, in order: names that are prefixes of each
-    /// other, names inside strings and inside longer words.
-    ///
-    /// # Panics
-    ///
-    /// When the index and the search disagree on a name.
-    #[test]
-    fn the_word_index_finds_the_lines_a_scan_finds() {
-        let pool = [
-            "var1",
-            "var10",
-            "avar1",
-            "var1_x",
-            "\"var1 \"",
-            "(uint8_t)",
-            " = ",
-            " & 0xff",
-            ";",
-            "// ",
-            "var2",
-            "*(uint8_t*)",
-            "(var10)",
-            " ",
-            "v",
-            "x->var1",
-        ];
-        for seed in [0x2545_f491_4f6c_dd1d, 7, 0x9e37_79b9_7f4a_7c15] {
-            let lines = drawn_lines(&pool, seed, 200);
-            let casts = Casts::of(&lines);
-            for name in ["var1", "var10", "var2", "v", "x", "avar1", "var1_x"] {
-                let scanned: Vec<usize> = (0..lines.len())
-                    .filter(|&k| !word_positions(&lines[k], name).is_empty())
-                    .collect();
-                assert_eq!(
-                    casts.text.words().on(name),
-                    scanned,
-                    "{name} with {seed:#x}"
-                );
-            }
-        }
-    }
-
-    /// The narrow declarations read once give each name what a search of
-    /// every line for its first narrow declaration gives.
-    ///
-    /// # Panics
-    ///
-    /// When the two disagree on a name.
-    #[test]
-    fn declared_widths_read_once_agree_with_a_search() {
-        let pool = [
-            "uint8_t var1;",
-            "uint64_t var1, var10;",
-            "int8_t var10, var2;",
-            "char *var2;",
-            "// uint8_t var3;",
-            "uint16_t var3;",
-            "bool var1;",
-            "var1 = 0;",
-            "uint8_t var2 // x;",
-        ];
-        for seed in [3, 0x51_7cc1_b727_220a] {
-            for lines in drawn_lines(&pool, seed, 40).iter().map(|l| vec![l.clone()]) {
-                let casts = Casts::of(&lines);
-                for name in ["var1", "var10", "var2", "var3", "var"] {
-                    assert_eq!(
-                        casts.words().scalars.get(name).copied(),
-                        declared_scalar(&lines, name)
-                    );
-                }
-            }
-            let pooled: Vec<String> = pool.iter().map(|l| (*l).to_owned()).collect();
-            let casts = Casts::of(&pooled);
-            for name in ["var1", "var10", "var2", "var3", "var"] {
-                assert_eq!(
-                    casts.words().scalars.get(name).copied(),
-                    declared_scalar(&pooled, name)
-                );
-            }
-        }
-    }
-
-    /// A copy read only as a byte reads as one, and a longer name that
-    /// starts with it, read wider, does not make it wider.
-    ///
-    /// # Panics
-    ///
-    /// When a copy's reads are misread.
-    #[test]
-    fn a_copy_read_as_a_byte_is_told_from_a_longer_name() {
-        let text = lines(concat!(
-            "uint64_t var1, var10;\n",
-            "var1 = a1;\n",
-            "var10 = a1;\n",
-            "*(uint8_t*)a2 = var1;\n",
-            "*(uint32_t*)a3 = var10;\n",
-            "puts(\"var1 var10\");\n",
-        ));
-        let casts = Casts::of(&text);
-        assert!(!var_reads_are_byte(&casts, "var1", 1));
-        assert!(!var_reads_are_byte(&casts, "var10", 1));
-        let quiet = text.get(..5).unwrap_or_default().to_vec();
-        let casts = Casts::of(&quiet);
-        assert!(var_reads_are_byte(&casts, "var1", 1));
-        assert!(!var_reads_are_byte(&casts, "var10", 1));
-        assert!(!var_reads_are_byte(&casts, "var2", 1));
-    }
-
-    /// Returns what a search of every line not a comment says of `name`:
-    /// cast to 32 bits and never sign extended back.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The lines.
-    /// * `name` - The text searched for right after each cast.
-    fn searched(text: &[String], name: &str) -> bool {
-        let on = |cast: &str| {
-            let t = format!("{cast}{name}");
-            text.iter().any(|l| !l.starts_with("//") && l.contains(&t))
-        };
-        !on("(int64_t)(int32_t)") && (on("(int32_t)") || on("(uint32_t)"))
-    }
-
-    /// The casts read once say of each name what a search of every line
-    /// for it says: the text right after a cast, a longer name's included,
-    /// comment lines left out.
-    ///
-    /// # Panics
-    ///
-    /// When the two disagree on a name.
-    #[test]
-    fn casts_read_once_agree_with_a_search_per_name() {
-        let text: Vec<String> = [
-            "// (int32_t)var3",
-            "uint64_t var1, var10, var2, var3;",
-            "x = (int32_t)var10;",
-            "y = (uint32_t)(var2) + (uint32_t)var2;",
-            "z = (int64_t)(int32_t)var20;",
-            "w = (int32_t)var2;",
-        ]
-        .map(str::to_owned)
-        .into();
-        let casts = Casts::of(&text);
-        for name in [
-            "var1", "var10", "var2", "var20", "var3", "var", "v", "va r", "",
-        ] {
-            assert_eq!(casts.cast32(name), searched(&text, name), "{name}");
-        }
-        assert!(casts.cast32("var1") && !casts.cast32("var2"));
-    }
-
-    /// The casts read off each closing parenthesis say what a search does.
-    ///
-    /// A longer type with the same ending (`sint32_t`, `xuint32_t`) is no
-    /// cast, and only `(int64_t)` right before `(int32_t)` sign extends.
-    ///
-    /// # Panics
-    ///
-    /// When the casts disagree with a search of every line for a name.
-    #[test]
-    fn casts_read_once_tell_a_cast_from_a_longer_type() {
-        let text: Vec<String> = [
-            "a = (sint32_t)var4 + (xuint32_t)var7;",
-            "b = (int64_t)(uint32_t)var5 + (uint64_t)(int32_t)var8;",
-            "c = f(int32_t)var6 + (int32_t)) + (int32_t)var9(int64_t)(int32_t)var9;",
-            "d = (int64_t) (int32_t)var11 + (uint32_t)var12;",
-        ]
-        .map(str::to_owned)
-        .into();
-        let casts = Casts::of(&text);
-        for name in [
-            "var4", "var5", "var6", "var7", "var8", "var9", "var11", "var12",
-        ] {
-            assert_eq!(casts.cast32(name), searched(&text, name), "{name}");
-        }
-        assert!(!casts.cast32("var4") && !casts.cast32("var7"));
-        assert!(casts.cast32("var5") && casts.cast32("var8"));
-        assert!(!casts.cast32("var9") && casts.cast32("var11"));
-    }
-
-    /// Splits a text into owned lines.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The text.
-    fn lines(text: &str) -> Vec<String> {
-        text.lines().map(str::to_owned).collect()
-    }
-
-    /// A whole argument takes the declared parameter's type, and a
-    /// `printf` argument the conversion's; a parameter the two platforms
-    /// declare differently (`connect`'s socket) says nothing.
-    #[test]
-    fn declared_parameters_type_their_arguments() {
-        assert_eq!(slot_at("exit(a1);", 5), Some(Slot::Narrow("int32_t")));
-        assert_eq!(
-            slot_at("strlen(a1);", 7),
-            Some(Slot::Pointer("char *".to_owned()))
-        );
-        let line = "fprintf(stderr, \"%s: %*d %lu %u\", a1, a2, a3, a4, a5);";
-        let at = |w: &str| line.find(w).unwrap_or(0);
-        assert_eq!(
-            slot_at(line, at("a1")),
-            Some(Slot::Pointer("char *".to_owned()))
-        );
-        assert_eq!(slot_at(line, at("a2")), Some(Slot::Narrow("int32_t")));
-        assert_eq!(slot_at(line, at("a3")), Some(Slot::Narrow("int32_t")));
-        assert_eq!(slot_at(line, at("a4")), Some(Slot::Other));
-        assert_eq!(slot_at(line, at("a5")), Some(Slot::Narrow("uint32_t")));
-        assert_eq!(slot_at("strlen(a1 + 1);", 7), None);
-        assert_eq!(slot_at("connect(a1, a2, a3);", 8), None);
-        let line = "printf(\"%m %s %d\", a1, a2);";
-        let at = |w: &str| line.find(w).unwrap_or(0);
-        assert_eq!(
-            slot_at(line, at("a1")),
-            Some(Slot::Pointer("char *".to_owned()))
-        );
-        assert_eq!(slot_at(line, at("a2")), Some(Slot::Narrow("int32_t")));
-        let masked = lines(
-            "uint64_t var1;
-
-var1 = strlen(a1);
-if ((a1 & 7) == 0) {
-  return var1;
-}",
-        );
-        assert_eq!(pointer_of(&masked, "a1"), None);
-        let positional = "printf(\"%1$s\", a1);";
-        assert_eq!(
-            slot_at(positional, positional.find("a1").unwrap_or(0)),
-            None
-        );
-    }
-
-    /// A format hidden in `gettext` types its operands from the literal.
-    /// An unknown message stays a word, and the callers' literals type the
-    /// operand only when every one of them agrees.
-    #[test]
-    fn a_translated_format_types_its_operand() {
-        let text = lines(
-            "format = dcgettext(NULL, a1, 5);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "// formats a1: \"%lu\"
-format = gettext(a1);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "// formats a1: \"%s\" \"%d\"
-format = gettext(a1);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "// formats a1: \"%s\" \"%I64u\"
-format = gettext(a1);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "// formats a1: \"missing operand after '%s'\" \"too many file label options\"
-format = dcgettext(NULL, a1, 5);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), Some("char *".to_owned()));
-        let text = lines(
-            "format = dcgettext(NULL, \"%s: pass %lu/%lu (%s)...\", 5);
-error(0, 0, format, a3, a7, a8, name);",
-        );
-        assert_eq!(pointer_of(&text, "a3"), Some("char *".to_owned()));
-        assert_eq!(pointer_of(&text, "a7"), None);
-        assert_eq!(pointer_of(&text, "a8"), None);
-        let text = lines(
-            "format = gettext(\"%d\");
-error(0, 0, format, a1);",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines(
-            "format = gettext(a1);
-error(0, 0, format, a2, a3);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "format = dcgettext(NULL, a1, 5);
-error(0, 0, format, a2);
-a2 = 0;",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "format = gettext(\"%s %lu\") + 3;
-printf(format, a1);",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines(
-            "// formats a1: \"%s %lu\"
-a1 += 3;
-format = gettext(a1);
-error(0, 0, format, a2);",
-        );
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines(
-            "uint64_t g64_1000; // @ 0x1000
-printf(g64_1000, a1);
-g64_1000 = gettext(\"%s\");",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines(
-            "printf(format, a1);
-format = gettext(\"%s\");",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines(
-            "format = gettext(\"%s %lu\");
-format += 3;
-printf(format, a1);",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines(
-            "format = gettext(\"%s\");
-format++;
-printf(format, a1);",
-        );
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let plain = "// signature: void f(char *a1, uint64_t a2)\nformat = gettext(a1);\nerror(0, 0, format, a2);\n";
-        let typed = super::type_parameters(plain, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(char *a1, uint64_t a2)"), "{typed}");
-        let noted = "// signature: void f(char *a1, uint64_t a2)\n// formats a1: \"missing operand after '%s'\" \"too many file label options\"\nformat = gettext(a1);\nerror(0, 0, format, a2);\n";
-        let typed = super::type_parameters(noted, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(char *a1, char *a2)"), "{typed}");
-        assert!(!typed.contains("// formats"), "{typed}");
-    }
-
-    /// An integer format on one call stops a pointer learned from another.
-    ///
-    /// `%u` is evidence. Dropping it lets the `%s` call type the shared
-    /// operand `char *`.
-    #[test]
-    fn an_integer_format_stops_a_pointer_from_another_call() {
-        let text = lines(
-            "// formats a1: \"%s\"
-// formats a2: \"%u\"
-f1 = gettext(a1);
-printf(f1, a3);
-f2 = gettext(a2);
-printf(f2, a3);",
-        );
-        assert_eq!(pointer_of(&text, "a3"), None);
-    }
-
-    /// A narrow parameter loses every cast of a stack the promotion makes
-    /// redundant and the mask to its width, not only the innermost.
-    #[test]
-    fn a_narrow_parameter_loses_a_stack_of_casts() {
-        let text = "// signature: uint32_t f(int8_t a1, uint8_t a2)
-if ((int32_t)(int64_t)(int8_t)a1 < 0 && (int32_t)(a2 & 0xff) > 200) {
-  return 1;
-}
-return 0;
-";
-        let typed = super::type_parameters(text, "uint32_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("if (a1 < 0 && a2 > 200) {"), "{typed}");
-        let text = "// signature: uint32_t f(uint8_t a1)
-return (uint32_t)a1;
-";
-        let typed = super::type_parameters(text, "uint32_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("return (uint32_t)a1;"), "{typed}");
-    }
-
-    /// A parameter only passed to `exit` and stored to a 32-bit global is
-    /// an `int`; one compared unsigned and closed as a descriptor is too.
-    #[test]
-    fn narrow_uses_agree_on_an_int() {
-        let text = lines("uint32_t g32_10; // @ 0x10\n\ng32_10 = a1;\nexit(a1);");
-        assert_eq!(
-            inferred_type_on(&Casts::of(&text), text.iter(), "a1"),
-            Some("int32_t")
-        );
-        let text = lines("if ((uint32_t)a1 != 5) {\n  close(a1);\n}");
-        assert_eq!(
-            inferred_type_on(&Casts::of(&text), text.iter(), "a1"),
-            Some("int32_t")
-        );
-        let text = lines("exit(a1);\nfree(a1);");
-        assert_eq!(inferred_type_on(&Casts::of(&text), text.iter(), "a1"), None);
-    }
-
-    /// A string the calls agree on is a `char *`, whatever else reads it;
-    /// a stream is a `FILE *` only while every use passes it on whole.
-    #[test]
-    fn declared_pointers_type_parameters() {
-        let text = lines("if (strlen(a1) > 4) {\n  *(uint8_t*)(a1 + 4) = 0;\n}");
-        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
-        let text = lines("fputs(\"x\", a1);\nfclose(a1);");
-        assert_eq!(pointer_of(&text, "a1"), Some("FILE *".to_owned()));
-        let text = lines("fputs(\"x\", a1);\nv = *(uint32_t*)(a1 + 8);");
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = lines("strlen(a1);\nexit(a1);");
-        assert_eq!(pointer_of(&text, "a1"), None);
-    }
-
-    /// A callee note types what is passed whole where it says, and says
-    /// nothing at a `-`; a byte pointer it names agrees with a library's
-    /// `char *`, and another pointer does not.
-    #[test]
-    fn callee_notes_type_parameters() {
-        let text = lines("// callee sub_10: FILE *|-\nsub_10(a1, a2);");
-        assert_eq!(pointer_of(&text, "a1"), Some("FILE *".to_owned()));
-        assert_eq!(pointer_of(&text, "a2"), None);
-        let text = lines("// callee sub_10: uint8_t *\nsub_10(a1);\nstrlen(a1);");
-        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
-        let text = lines("// callee sub_10: FILE *\nsub_10(a1);\nstrlen(a1);");
-        assert_eq!(pointer_of(&text, "a1"), None);
-    }
-
-    /// A parameter copied into the home an unoptimized build keeps it in
-    /// takes what the copy shows: bytes walked through it, or a string
-    /// passed on.
-    #[test]
-    fn copies_type_the_parameter_they_hold() {
-        let text = lines("local_10 = a1;\nwhile (*(uint8_t*)local_10 != 0) {\n  local_10 += 1;\n}");
-        assert_eq!(
-            pointed_at(&IndexedLines::new(&text), "a1"),
-            Some("uint8_t *")
-        );
-        let text = lines("local_10 = a1;\nputs(local_10);");
-        assert_eq!(pointer_of(&text, "a1"), Some("char *".to_owned()));
-        let text = lines("local_10 = a1;\nlocal_10 = 0;\nputs(local_10);");
-        assert_eq!(pointer_of(&text, "a1"), None);
-        let text = "// signature: uint32_t f(void *a1)\nvar2 = a1;\nwhile (*(uint8_t*)var2 != 0) {\n  var2 += 1;\n}\n";
-        let typed = super::type_parameters(text, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(uint8_t *a1)"), "{typed}");
-        let arm_byte = "// signature: void f(uint32_t a1, uint32_t a2)\nuint8_t local_5;\nlocal_5 = a1;\ng(local_5, a2);\n";
-        let typed =
-            super::type_parameters(arm_byte, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(uint8_t a1, uint32_t a2)"), "{typed}");
-        let arm_ptr = "// signature: void f(uint32_t a1, uint32_t a2)\nuint32_t local_8;\nlocal_8 = a2;\ng(*(uint8_t*)local_8);\n";
-        let typed = super::type_parameters(arm_ptr, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(uint32_t a1, uint8_t *a2)"), "{typed}");
-        let argv = "// signature: uint32_t f(uint64_t a1, void *a2)\n// layout a2: 0x0 u64, 0x8 u64\nuint32_t g32_10; // @ 0x10\ng32_10 = a1 - 1;\nstrrchr(a2->field_0x0, 47);\nif ((int32_t)a1 > 1 && strcmp(a2->field_0x8, \"--help\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-        let typed = super::type_parameters(argv, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(int32_t a1, char **a2)"), "{typed}");
-        let mixed_struct = "// signature: uint32_t f(void *a2)\n// layout a2: 0x0 u32, 0x8 u64\nif (strcmp(a2->field_0x8, \"--help\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-        let typed =
-            super::type_parameters(mixed_struct, "uint64_t", &std::collections::BTreeSet::new());
-        assert!(typed.contains("f(void *a2)"), "{typed}");
-        let call_only_field = "// signature: uint32_t f(void *a2)\n// layout a2: 0x0 u64, 0x8 u64\nfclose(a2->field_0x8);\nif (strcmp(a2->field_0x0, \"x\") == 0) {\n  return 0;\n}\nreturn 1;\n";
-        let typed = super::type_parameters(
-            call_only_field,
-            "uint64_t",
-            &std::collections::BTreeSet::new(),
-        );
-        assert!(!typed.contains("char **a2"), "{typed}");
-    }
-
-    /// The wide place is counted over the signature's own parameters, so a
-    /// template name's commas do not move the veto onto another one.
-    #[test]
-    fn a_wide_place_is_counted_past_a_template_name() {
-        let text = concat!(
-            "// signature: void Pair<int, int>::f(uint64_t a1, uint64_t a2)\n",
-            "*(uint32_t*)0x1000 = a1;\n",
-            "*(uint32_t*)0x1004 = a2;\n",
-        );
-        let typed =
-            super::type_parameters(text, "uint64_t", &std::collections::BTreeSet::from([1]));
-        assert!(typed.contains("f(uint32_t a1, uint64_t a2)"), "{typed}");
-    }
-
-    /// The wide places are read before a 32-bit double's high half leaves
-    /// the signature, so dropping it moves no veto onto the next parameter.
-    #[test]
-    fn a_wide_place_survives_a_dropped_high_half() {
-        let text = concat!(
-            "// signature: void f(double a1, uint32_t a2, uint32_t a3, uint32_t a4)\n",
-            "*(uint8_t*)0x1000 = a3;\n",
-            "*(uint8_t*)0x1004 = a4;\n",
-        );
-        let typed =
-            super::type_parameters(text, "uint32_t", &std::collections::BTreeSet::from([2]));
-        assert!(
-            typed.contains("f(double a1, uint32_t a3, uint8_t a4)"),
-            "{typed}"
-        );
-    }
-}
+mod tests;

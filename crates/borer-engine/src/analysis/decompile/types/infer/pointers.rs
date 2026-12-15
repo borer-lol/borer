@@ -57,8 +57,7 @@ const LOAD_TYPES: [(&str, usize); 11] = [
 ///
 /// The pointer type, or `None` when nothing in the body shows one.
 pub(super) fn pointed_at(text: &IndexedLines<'_>, param: &str) -> Option<&'static str> {
-    let lines = text.lines();
-    if assigned_values(lines, param) > 0 {
+    if assigned_values(text.naming(param), param) > 0 {
         return None;
     }
     let mut widths: BTreeSet<usize> = BTreeSet::new();

@@ -249,6 +249,22 @@ impl Line<'_> {
         self.toks.get(k).is_some_and(|t| t.lex == Lex::Punct) && self.word(k) == p
     }
 
+    /// Returns the index of the token that starts at byte `at`.
+    ///
+    /// The tokens are in order of their first byte, so this is a binary
+    /// search, not a scan.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - A byte of the line.
+    ///
+    /// # Returns
+    ///
+    /// The index, or `None` when no token starts there.
+    pub(super) fn token_at(&self, at: usize) -> Option<usize> {
+        self.toks.binary_search_by_key(&at, |t| t.at).ok()
+    }
+
     /// The token closing the bracket opened at `open`, if it closes.
     ///
     /// # Arguments
