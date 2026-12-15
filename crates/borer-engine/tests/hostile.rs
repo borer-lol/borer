@@ -44,6 +44,8 @@ mod certificates;
 mod classes;
 #[path = "hostile/discover.rs"]
 mod discover;
+#[path = "hostile/flow.rs"]
+mod flow;
 #[path = "hostile/heap.rs"]
 mod heap;
 #[path = "hostile/indirect.rs"]
