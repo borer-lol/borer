@@ -18,26 +18,27 @@ use super::*;
 /// # Returns
 ///
 /// Indices into `lines` of those closing braces.
+///
+/// PERF: each line is trimmed and measured once, not once per loop around
+/// it, and a loop's walk stops at its first `break`, after which nothing
+/// of it is kept.
 pub(super) fn endless_loop_closers(lines: &[String]) -> BTreeSet<usize> {
+    let shape: Vec<(usize, &str)> = lines.iter().map(|l| (indent_of(l), l.trim())).collect();
     let mut out = BTreeSet::new();
-    for (k, l) in lines.iter().enumerate() {
-        if l.trim() != "while (1) {" {
+    for (k, &(d, head)) in shape.iter().enumerate() {
+        if head != "while (1) {" {
             continue;
         }
-        let d = indent_of(l);
         let mut nested: Vec<Scope> = Vec::new();
-        let mut leaves = false;
-        for (j, m) in lines.iter().enumerate().skip(k + 1) {
-            let t = m.trim();
-            let ind = indent_of(m);
+        for (j, &(ind, t)) in shape.iter().enumerate().skip(k + 1) {
             if ind <= d {
-                if t == "}" && ind == d && !leaves {
+                if t == "}" && ind == d {
                     out.insert(j);
                 }
                 break;
             }
-            if at_loop_level(m, &mut nested) && breaks(t) {
-                leaves = true;
+            if at_loop_level(t, &mut nested) && breaks(t) {
+                break;
             }
         }
     }
@@ -463,6 +464,7 @@ pub(super) fn loop_exits(lines: &mut Vec<String>) -> bool {
     }
     let mut changed = false;
     let mut nest = Nest::of(lines);
+    let closers = branch_closers(lines);
     for i in 0..lines.len() {
         let t = lines[i].trim();
         let Some(target) = goto_target(t).filter(|_| is_goto(t) || conditional_goto(t).is_some())
@@ -472,7 +474,7 @@ pub(super) fn loop_exits(lines: &mut Vec<String>) -> bool {
         let Some((_, close)) = enclosing_loop(lines, &nest, i) else {
             continue;
         };
-        if !falls_to_label(lines, close, target) {
+        if !falls_to_label(lines, close, target, &closers) {
             continue;
         }
         let Some(cut) = lines[i]
@@ -699,7 +701,9 @@ pub(super) fn hoist_common_tails(lines: &mut Vec<String>) -> bool {
 /// * `lines` - The body lines.
 /// * `from` - Index of the `goto` line.
 /// * `label` - The label's name.
-pub(super) fn falls_to_label(lines: &[String], from: usize, label: &str) -> bool {
+/// * `closers` - Which lines close an `if`/`else` block
+///   ([`branch_closers`] of `lines`).
+pub(super) fn falls_to_label(lines: &[String], from: usize, label: &str, closers: &[bool]) -> bool {
     let mut j = from + 1;
     while let Some(l) = lines.get(j) {
         let t = l.trim();
@@ -713,21 +717,42 @@ pub(super) fn falls_to_label(lines: &[String], from: usize, label: &str) -> bool
             }
             return false;
         }
-        let ind = indent_of(l);
-        let opener = lines
-            .get(..j)
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|m| indent_of(m) == ind && m.trim().ends_with('{'))
-            .map(|m| m.trim());
-        match opener {
-            Some(o) if o.starts_with("if (") || o.starts_with("} else") => {}
-            _ => return false,
+        if closers.get(j) != Some(&true) {
+            return false;
         }
         j += 1;
     }
     false
+}
+
+/// Tells for each line whether it is a `}` closing an `if` or `else`
+/// block: the nearest earlier line at its indentation that ends in `{`
+/// opens an `if` or an `else`.
+///
+/// One pass keeps the last such line per indentation, so a caller asks
+/// once per line instead of scanning back over the block. Only a line
+/// ending in `{` changes the answer of a later line: one that does not
+/// may be removed and the same entry removed with it.
+///
+/// # Arguments
+///
+/// * `lines` - The body lines.
+pub(super) fn branch_closers(lines: &[String]) -> Vec<bool> {
+    let mut opens: Vec<bool> = Vec::new();
+    lines
+        .iter()
+        .map(|l| {
+            let (ind, t) = (indent_of(l), l.trim());
+            let closes = t == "}" && opens.get(ind) == Some(&true);
+            if t.ends_with('{') {
+                if opens.len() <= ind {
+                    opens.resize(ind + 1, false);
+                }
+                opens[ind] = t.starts_with("if (") || t.starts_with("} else");
+            }
+            closes
+        })
+        .collect()
 }
 
 /// Inverts a rendered condition.
@@ -1415,6 +1440,7 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
         return false;
     }
     let mut jumps = goto_index(lines);
+    let mut closers = None;
     let mut changed = false;
     let mut i = 0;
     while i + 2 < lines.len() {
@@ -1456,7 +1482,16 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
                 end
             }
             None => match run_to_dedent(lines, i + 2, outer, RUN_MAX) {
-                Some(end) if falls_to_label(lines, end - 1, name) => end,
+                Some(end)
+                    if falls_to_label(
+                        lines,
+                        end - 1,
+                        name,
+                        closers.get_or_insert_with(|| branch_closers(lines)),
+                    ) =>
+                {
+                    end
+                }
                 Some(_) | None => continue,
             },
         };
@@ -1472,6 +1507,7 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
         arm.push(format!("{pad}}}"));
         lines.splice(i..end, arm);
         jumps = goto_index(lines);
+        closers = None;
         changed = true;
     }
     changed
@@ -1650,6 +1686,7 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
         return false;
     }
     let mut jumps = goto_index(lines);
+    let mut closers = None;
     let mut changed = false;
     let mut i = 0;
     while i < lines.len() {
@@ -1674,7 +1711,16 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
                 end
             }
             None => match run_to_dedent(lines, i + 1, ind, SPAN_MAX) {
-                Some(end) if falls_to_label(lines, end - 1, &label) => end,
+                Some(end)
+                    if falls_to_label(
+                        lines,
+                        end - 1,
+                        &label,
+                        closers.get_or_insert_with(|| branch_closers(lines)),
+                    ) =>
+                {
+                    end
+                }
                 Some(_) | None => continue,
             },
         };
@@ -1690,6 +1736,7 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
         arm.push(format!("{pad}}}"));
         lines.splice(i..end, arm);
         jumps = goto_index(lines);
+        closers = None;
         changed = true;
     }
     changed

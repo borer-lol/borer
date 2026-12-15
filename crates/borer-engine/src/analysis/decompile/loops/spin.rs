@@ -177,10 +177,10 @@ fn exit_spin(lines: &mut Vec<String>, k: usize) -> bool {
         return false;
     };
     let pad = indent_of(open);
-    let (Some(close), Some(cond)) = (
-        closing(lines, k, pad),
-        lines.get(k + 1).and_then(|l| if_opener(l.trim())),
-    ) else {
+    let Some(cond) = lines.get(k + 1).and_then(|l| if_opener(l.trim())) else {
+        return false;
+    };
+    let Some(close) = closing(lines, k, pad) else {
         return false;
     };
     let inner = close - 1;

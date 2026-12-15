@@ -888,6 +888,7 @@ fn cleanup_settled(
 /// Whether any jump went.
 fn drop_fallthrough_gotos(lines: &mut Vec<String>) -> bool {
     let mut changed = false;
+    let mut closers = branch_closers(lines);
     let mut i = 0;
     while i + 1 < lines.len() {
         let t = lines[i].trim();
@@ -896,9 +897,10 @@ fn drop_fallthrough_gotos(lines: &mut Vec<String>) -> bool {
             .or_else(|| t.rsplit_once(") goto ").map(|(_, g)| g))
             .and_then(|r| r.strip_suffix(';'));
         if let Some(g) = goto
-            && falls_to_label(lines, i, g)
+            && falls_to_label(lines, i, g, &closers)
         {
             lines.remove(i);
+            closers.remove(i);
             changed = true;
             continue;
         }
@@ -1246,7 +1248,10 @@ fn drop_unreachable_runs(lines: &mut Vec<String>) -> bool {
             if li < ind || (li == ind && label) {
                 break;
             }
-            has_label |= label;
+            if label {
+                has_label = true;
+                break;
+            }
             end += 1;
         }
         if !has_label && end > k + 1 {
@@ -1496,6 +1501,215 @@ mod origin_tests {
         assert_eq!(lines.told, 0);
         assert!(round.run(Pass::FoldTempCopies, &mut lines, |_| true));
         assert_eq!(lines.told, 1);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod scan_tests {
+    //! The jump passes' one-pass scans against the plain scans they
+    //! replaced, on drawn text.
+
+    use std::collections::BTreeSet;
+
+    use super::{
+        Scope, at_loop_level, branch_closers, breaks, drop_fallthrough_gotos,
+        drop_unreachable_runs, endless_loop_closers, falls_to_label, indent_of, is_label,
+        transfers,
+    };
+    use crate::analysis::decompile::tests::Draw;
+
+    /// Tells for each line whether it is a `}` that closes an `if` or `else`.
+    ///
+    /// The opener is found by scanning back to the nearest line at its
+    /// indentation that ends in `{`: what [`branch_closers`] must agree with,
+    /// and what [`falls_to_label`] asked of each closing brace.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    fn closers_plain(lines: &[String]) -> Vec<bool> {
+        (0..lines.len())
+            .map(|j| {
+                let ind = indent_of(&lines[j]);
+                lines[j].trim() == "}"
+                    && lines[..j]
+                        .iter()
+                        .rev()
+                        .find(|m| indent_of(m) == ind && m.trim().ends_with('{'))
+                        .is_some_and(|m| {
+                            let o = m.trim();
+                            o.starts_with("if (") || o.starts_with("} else")
+                        })
+            })
+            .collect()
+    }
+
+    /// Finds the closers of break-less `while (1)` loops, each loop's body
+    /// walked to its end: what [`endless_loop_closers`] must agree with.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    fn endless_plain(lines: &[String]) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for (k, l) in lines.iter().enumerate() {
+            if l.trim() != "while (1) {" {
+                continue;
+            }
+            let d = indent_of(l);
+            let mut nested: Vec<Scope> = Vec::new();
+            let mut leaves = false;
+            for (j, m) in lines.iter().enumerate().skip(k + 1) {
+                let t = m.trim();
+                let ind = indent_of(m);
+                if ind <= d {
+                    if t == "}" && ind == d && !leaves {
+                        out.insert(j);
+                    }
+                    break;
+                }
+                if at_loop_level(m, &mut nested) && breaks(t) {
+                    leaves = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Drops each jump that falls to its label, the closing braces read
+    /// afresh for every jump: what [`drop_fallthrough_gotos`] must agree
+    /// with.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines, rewritten in place.
+    fn fallthrough_plain(lines: &mut Vec<String>) -> bool {
+        let falls = |lines: &[String], k: usize| {
+            let t = lines[k].trim();
+            let label = match t.strip_prefix("goto ") {
+                Some(g) => Some(g),
+                None => t.rsplit_once(") goto ").map(|(_, g)| g),
+            };
+            label
+                .and_then(|g| g.strip_suffix(';'))
+                .is_some_and(|g| falls_to_label(lines, k, g, &closers_plain(lines)))
+        };
+        let mut from = 0;
+        let mut changed = false;
+        while let Some(k) = (from..lines.len().saturating_sub(1)).find(|&k| falls(lines, k)) {
+            lines.remove(k);
+            from = k;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Drops unreachable runs, each measured to its end before the labels
+    /// in it are looked for: what [`drop_unreachable_runs`] must agree
+    /// with.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines, rewritten in place.
+    fn unreachable_plain(lines: &mut Vec<String>) -> bool {
+        let endless = endless_plain(lines);
+        let mut changed = false;
+        for k in (0..lines.len()).rev() {
+            if !(transfers(&lines[k]) || endless.contains(&k)) {
+                continue;
+            }
+            let ind = indent_of(&lines[k]);
+            let run = lines[k + 1..]
+                .iter()
+                .take_while(|l| {
+                    let li = indent_of(l);
+                    li > ind || (li == ind && !is_label(l))
+                })
+                .count();
+            if run > 0 && !lines[k + 1..=k + run].iter().any(|l| is_label(l)) {
+                lines.drain(k + 1..=k + run);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Draws a body of up to 60 lines from the shapes the jump passes read,
+    /// braces balanced or not, at indents of up to eight.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    fn drawn_body(draw: &mut Draw) -> Vec<String> {
+        const SHAPES: [&str; 20] = [
+            "if (a1 == 0) {",
+            "} else {",
+            "} else if (a2 != 0) {",
+            "while (1) {",
+            "while (a1 != 0) {",
+            "do {",
+            "} while (a2 != 0);",
+            "switch (a1) {",
+            "case 1:",
+            "}",
+            "}",
+            "break;",
+            "if (a2 == 0) break;",
+            "goto L_1;",
+            "if (a1 == 2) goto L_2;",
+            "L_1:",
+            "L_2:",
+            "x = 1;",
+            "return 0;",
+            "",
+        ];
+        (0..draw.below(60))
+            .map(|_| {
+                let shape = draw.pick(&SHAPES);
+                if shape.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}{shape}", " ".repeat(2 * draw.below(5)))
+                }
+            })
+            .collect()
+    }
+
+    /// The opener table and the trimmed walk agree with the plain scans.
+    ///
+    /// So do the passes built on them, on drawn bodies: the one that edits
+    /// the lines while it reads the table, and the one whose walk stops at a
+    /// label.
+    #[test]
+    fn the_jump_scans_agree_with_the_plain_scans() {
+        let mut draw = Draw {
+            state: 0x5851_f42d_4c95_7f2d,
+        };
+        for _ in 0..3000 {
+            let lines = drawn_body(&mut draw);
+            assert_eq!(branch_closers(&lines), closers_plain(&lines), "{lines:#?}");
+            assert_eq!(
+                endless_loop_closers(&lines),
+                endless_plain(&lines),
+                "{lines:#?}"
+            );
+            let (mut new, mut plain) = (lines.clone(), lines.clone());
+            assert_eq!(
+                drop_fallthrough_gotos(&mut new),
+                fallthrough_plain(&mut plain)
+            );
+            assert_eq!(new, plain);
+            let (mut new, mut plain) = (lines.clone(), lines);
+            assert_eq!(
+                drop_unreachable_runs(&mut new),
+                unreachable_plain(&mut plain)
+            );
+            assert_eq!(new, plain);
+        }
     }
 }
 
