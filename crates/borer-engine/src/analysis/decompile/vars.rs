@@ -1296,14 +1296,7 @@ impl<'t> Text<'t> {
         if names.is_empty() {
             return None;
         }
-        let lines: Vec<Line<'t>> = parts
-            .body
-            .iter()
-            .map(|t| Line {
-                text: t,
-                toks: lex(t),
-            })
-            .collect();
+        let lines: Vec<Line<'t>> = parts.body.iter().map(|t| Line::of(t)).collect();
         let blanked: Vec<String> = parts
             .body
             .iter()

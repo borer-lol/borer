@@ -12,7 +12,7 @@
 //! they are what its body shows of its parameters and no caller's guess
 //! is passed on, and no text waits on one that waits on it.
 
-use super::super::lexer::{Lex, Line, lex};
+use super::super::lexer::{Lex, Line};
 use super::super::passes::Pass;
 use super::*;
 use crate::analysis::typelib;
@@ -96,10 +96,7 @@ fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
     }
     let mut named: Vec<(String, u64)> = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with("//")) {
-        let l = Line {
-            text: line,
-            toks: lex(line),
-        };
+        let l = Line::of(line);
         for k in 0..l.toks.len() {
             if l.toks.get(k).is_none_or(|t| t.lex != Lex::Name)
                 || !untyped.iter().any(|p| p == l.word(k))
@@ -180,10 +177,7 @@ pub(in crate::analysis::decompile) fn agreed_params(
     }
     let mut passed: BTreeMap<String, BTreeMap<usize, Vec<Option<&str>>>> = BTreeMap::new();
     for line in text.lines().filter(|l| !l.starts_with("//")) {
-        let l = Line {
-            text: line,
-            toks: lex(line),
-        };
+        let l = Line::of(line);
         for c in 0..l.toks.len() {
             if l.toks.get(c).is_none_or(|t| t.lex != Lex::Name) || !l.is(c + 1, "(") {
                 continue;

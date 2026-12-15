@@ -212,6 +212,20 @@ pub(super) struct Line<'t> {
     pub(super) toks: Vec<Tok>,
 }
 
+impl<'t> Line<'t> {
+    /// Returns `text` split into its tokens ([`lex`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - One line.
+    pub(super) fn of(text: &'t str) -> Self {
+        Self {
+            text,
+            toks: lex(text),
+        }
+    }
+}
+
 impl Line<'_> {
     /// The text of token `k`, empty past the end.
     ///

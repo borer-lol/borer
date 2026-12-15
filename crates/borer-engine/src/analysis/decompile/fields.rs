@@ -998,10 +998,7 @@ pub(super) fn step_block_comment(line: &str, in_comment: &mut bool) -> Option<us
 /// * `line` - Code slice of one source line.
 /// * `assigned` - Per-identifier write counter.
 pub(super) fn note_line_writes<'a>(line: &'a str, assigned: &mut BTreeMap<&'a str, usize>) {
-    let ln = lexer::Line {
-        text: line,
-        toks: lexer::lex(line),
-    };
+    let ln = lexer::Line::of(line);
     let mut ctrl_parens: Vec<bool> = Vec::new();
     let mut close_ctrl = false;
     let mut decl_stars = false;

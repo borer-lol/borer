@@ -722,10 +722,7 @@ pub(super) fn traps(t: &str) -> bool {
     if !opens || !t.ends_with(");") {
         return false;
     }
-    let line = lexer::Line {
-        text: t,
-        toks: lexer::lex(t),
-    };
+    let line = lexer::Line::of(t);
     line.closing(1)
         .is_some_and(|close| close + 2 == line.toks.len() && line.is(close + 1, ";"))
 }

@@ -15,7 +15,7 @@
 //! a parameter, and a variable no evidence names keeps its number. Names
 //! are spelling: no line reads anything else for them.
 
-use super::lexer::{Lex, Line, lex};
+use super::lexer::{Lex, Line};
 use super::vars::{declaration, is_var_name, parts};
 use super::*;
 use crate::analysis::typelib::{self, Decl, Os, Pass};
@@ -238,10 +238,7 @@ fn retype(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
     }
     let mut refused: BTreeSet<&str> = BTreeSet::new();
     for t in &p.body {
-        let l = Line {
-            text: t,
-            toks: lex(t),
-        };
+        let l = Line::of(t);
         let def = assignment(&l).filter(|(_, rhs)| lone_call(rhs));
         for (k, tok) in l.toks.iter().enumerate() {
             let Some(w) = l
@@ -393,10 +390,7 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
             out.push(line.to_owned());
             continue;
         }
-        let l = Line {
-            text: line,
-            toks: lex(line),
-        };
+        let l = Line::of(line);
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         for (k, tok) in l.toks.iter().enumerate() {
             let w = l.text.get(tok.at..tok.end).unwrap_or("");
@@ -477,10 +471,7 @@ fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
             out.push(line.to_owned());
             continue;
         }
-        let l = Line {
-            text: line,
-            toks: lex(line),
-        };
+        let l = Line::of(line);
         let mut edits: Vec<(usize, usize, &str)> = Vec::new();
         for c in 0..l.toks.len() {
             if !l.is(c + 1, "(") {
@@ -586,14 +577,7 @@ fn rename(text: &str, formats: &[BinaryFormat]) -> Option<String> {
     if vars.is_empty() {
         return None;
     }
-    let lines: Vec<Line<'_>> = p
-        .body
-        .iter()
-        .map(|t| Line {
-            text: t,
-            toks: lex(t),
-        })
-        .collect();
+    let lines: Vec<Line<'_>> = p.body.iter().map(|t| Line::of(t)).collect();
     let mut offer = |var: &str, rank: Rank, name: &str| {
         if let Some(slot) = vars.get_mut(var)
             && nameable(name)
