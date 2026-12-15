@@ -186,7 +186,7 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
         assert!(text.is_none_or(|t| !t.is_empty()));
         took
     };
-    super::assert_scales("ladder", RUNGS, 8, timed);
+    super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.

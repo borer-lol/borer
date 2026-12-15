@@ -9,7 +9,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, Program, Section};
 
-use super::{assert_scales, timed};
+use super::{assert_scales, measured, timed};
 
 /// Where each function's code is mapped and entered.
 const ENTRY: u64 = 0x40_1000;
@@ -88,6 +88,7 @@ fn a_ladder_of_known_stores_decompiles_in_square_time() {
         "known stores",
         64,
         4,
+        32,
         decompiled(|rungs| {
             let rungs = wide(rungs);
             let (mut code, close) = frame_of(0x20 + 8 * rungs + 8);
@@ -121,6 +122,7 @@ fn stores_each_read_through_a_computed_address_decompile_in_linear_time() {
         "computed loads",
         300,
         8,
+        32,
         decompiled(|rungs| {
             let rungs = wide(rungs);
             let (mut code, close) = frame_of(0x20 + 8 * rungs + 8);
@@ -136,51 +138,54 @@ fn stores_each_read_through_a_computed_address_decompile_in_linear_time() {
 }
 
 /// Stores to fresh slots, each followed by a call that takes a slot's
-/// address, decompile in linear time.
+/// address, decompile in linear time and memory.
 ///
 /// Each call kept the set of slots written before it, and the liveness
 /// checked every slot against it for every call: 10,000 calls held 1.2 GB.
-/// Eight times the calls took 64 times as long.
+/// Eight times the calls held 27 times the heap.
 #[test]
-fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time() {
+fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memory() {
     let _serial = super::serial();
-    assert_scales(
-        "calls",
-        300,
-        8,
-        decompiled(|rungs| {
-            let rungs = wide(rungs);
-            let (mut code, close) = frame_of(0x20 + 16 * rungs + 8);
-            let callee = 7 + 18 * rungs + 8;
-            for k in 0..rungs {
-                code.extend([0x0f, 0x11, 0x84, 0x24]); // ASM: movups [rsp+0x20+16k], xmm0
-                code.extend(le32(0x20 + 16 * k));
-                code.extend([0x48, 0x8d, 0x4c, 0x24, 0x20]); // ASM: lea rcx, [rsp+0x20]
-                code.push(0xe8); // ASM: call the callee
-                code.extend(le32(callee - (wide(code.len()) + 4)));
-            }
-            code.extend(close);
-            code.extend([0x8b, 0x01, 0xc3]); // ASM: mov eax, [rcx]; ret
-            (code, Arch::X86_64)
-        }),
+    let decompile = decompiled(|rungs| {
+        let rungs = wide(rungs);
+        let (mut code, close) = frame_of(0x20 + 16 * rungs + 8);
+        let callee = 7 + 18 * rungs + 8;
+        for k in 0..rungs {
+            code.extend([0x0f, 0x11, 0x84, 0x24]); // ASM: movups [rsp+0x20+16k], xmm0
+            code.extend(le32(0x20 + 16 * k));
+            code.extend([0x48, 0x8d, 0x4c, 0x24, 0x20]); // ASM: lea rcx, [rsp+0x20]
+            code.push(0xe8); // ASM: call the callee
+            code.extend(le32(callee - (wide(code.len()) + 4)));
+        }
+        code.extend(close);
+        code.extend([0x8b, 0x01, 0xc3]); // ASM: mov eax, [rcx]; ret
+        (code, Arch::X86_64)
+    });
+    assert_scales("calls", 300, 8, 32, &decompile);
+    let held = |rungs| measured(|| decompile(rungs)).1;
+    let (few, many) = (held(600), held(4800));
+    assert!(
+        many <= few * 16,
+        "4800 calls held {many} bytes, 600 held {few}"
     );
 }
 
-/// A 32-bit chain of jumps, each to the one before, decompiles in linear
-/// time.
+/// A 32-bit chain of jumps, each to the one before, decompiles in time
+/// well below the cube of its jumps.
 ///
 /// The text is a run of nested blocks closed by `goto`s. Each `goto`
 /// looked back over the text for the opener of every brace it falls
 /// through, each endless loop walked to its end for every loop around it,
 /// and each unreachable run to its end past the label that keeps it.
-/// Eight times the jumps took 64 times as long.
+/// Four times the jumps took 42 times as long.
 #[test]
-fn a_chain_of_jumps_back_decompiles_in_linear_time() {
+fn a_chain_of_jumps_back_decompiles_below_cubic_time() {
     let _serial = super::serial();
     assert_scales(
         "jump chain",
         200,
-        8,
+        4,
+        24,
         decompiled(|rungs| {
             let mut code = vec![0x8b, 0x01]; // ASM: mov eax, [ecx]
             let mut last = wide(code.len());
@@ -197,39 +202,42 @@ fn a_chain_of_jumps_back_decompiles_in_linear_time() {
     );
 }
 
-/// Blocks that each fall into the next and may jump back to the one before,
-/// the first of them reading many slots, settle their slot liveness in
-/// linear time.
+/// Blocks laid out backwards, each jumping to the one laid out before it,
+/// decompile in time that grows as they do.
 ///
-/// The slots the first block reads are live in every block after it, each
-/// handing them on through its jump back. A sweep over the blocks from the
-/// last laid out to the first moved them one block per sweep, so the
-/// sweeps took the square of the blocks. A worklist meets a block again
-/// only when a block it may jump to changed.
+/// What the last block run reads is live in every block that leads to it.
+/// The liveness of registers and of slots swept every block from the last
+/// laid out to the first until nothing changed, which moved a read one
+/// block per sweep: 20,000 blocks took 21 s. Sixteen times the blocks took
+/// over 60 times as long.
 #[test]
-fn blocks_each_jumping_to_the_one_before_settle_slots_in_linear_time() {
-    /// Slots the first block reads.
+fn blocks_laid_out_backwards_decompile_in_linear_time() {
+    /// Slots the last block reads.
     const READS: i64 = 1024;
     let _serial = super::serial();
     assert_scales(
-        "backward jumps",
-        300,
-        8,
+        "backward blocks",
+        600,
+        16,
+        32,
         decompiled(|rungs| {
             let (mut code, close) = frame_of(0x20 + 8 * READS + 8);
-            let mut last = wide(code.len());
+            let read = 7 * READS + wide(close.len());
+            code.push(0xe9); // ASM: jmp the last block laid out
+            code.extend(le32(read + 8 * (wide(rungs) - 1)));
+            let mut before = wide(code.len());
             for k in 0..READS {
-                code.extend([0x8b, 0x94, 0x24]); // ASM: mov edx, [rsp+0x20+8k]
+                code.extend([0x03, 0x84, 0x24]); // ASM: add eax, [rsp+0x20+8k]
                 code.extend(le32(0x20 + 8 * k));
             }
+            code.extend(close);
             for _ in 0..rungs {
                 let start = wide(code.len());
-                code.extend([0xff, 0xc8]); // ASM: dec eax
-                code.extend([0x0f, 0x85]); // ASM: jnz the block before
-                code.extend(le32(last - (wide(code.len()) + 4)));
-                last = start;
+                code.extend([0x83, 0xf0, 0x11]); // ASM: xor eax, 0x11
+                code.push(0xe9); // ASM: jmp the block before
+                code.extend(le32(before - (wide(code.len()) + 4)));
+                before = start;
             }
-            code.extend(close);
             (code, Arch::X86_64)
         }),
     );

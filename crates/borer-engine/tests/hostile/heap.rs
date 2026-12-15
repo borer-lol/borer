@@ -156,7 +156,7 @@ pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
     (out, started.elapsed())
 }
 
-/// Checks that `times` times the size takes at most 32 times as long as
+/// Checks that `times` times the size takes at most `at_most` times as long as
 /// the size, with 100 ms to spare for a loaded machine.
 ///
 /// # Arguments
@@ -164,6 +164,7 @@ pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
 /// * `what` - The input's name, for the message.
 /// * `size` - The smaller size.
 /// * `times` - How many times the smaller size the larger is.
+/// * `at_most` - How many times as long the larger may take.
 /// * `took` - How long the work of a size takes ([`timed`]).
 ///
 /// # Panics
@@ -173,12 +174,13 @@ pub(crate) fn assert_scales(
     what: &str,
     size: usize,
     times: usize,
+    at_most: u32,
     took: impl Fn(usize) -> Duration,
 ) {
     let short = took(size);
     let long = took(times * size);
     assert!(
-        long <= short * 32 + Duration::from_millis(100),
+        long <= short * at_most + Duration::from_millis(100),
         "{what}: {} took {long:?}, {size} took {short:?}",
         times * size
     );

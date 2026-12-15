@@ -98,7 +98,7 @@ fn many_assert_sites_in_one_function_read_in_linear_time() {
         assert!(text.starts_with("# 0 of 0 asserted field names"), "{text}");
         took
     };
-    assert_scales("assert sites", SITES, 8, timed_sites);
+    assert_scales("assert sites", SITES, 8, 32, timed_sites);
 }
 
 /// The assert conditions reader holds no text for the references that are
