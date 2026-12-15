@@ -608,6 +608,7 @@ fn parameters(text: &str) -> usize {
 )]
 mod tests {
     use super::mixing_loop;
+    use crate::analysis::decompile::verify::Rng;
     use crate::analysis::{BasicBlock, BlockTerm};
 
     /// Tells whether a loop mixes and stores the way [`mixing_loop`] did
@@ -641,12 +642,10 @@ mod tests {
     /// and into the middle of a block.
     #[test]
     fn indexed_loops_mix_where_the_scan_found_them() {
-        let mut state: u64 = 0x6c6f_6f70;
+        let mut draw = Rng(0x6c6f_6f70);
         let mut pick = |n: u64| {
-            state = state
-                .wrapping_mul(0x5851_f42d_4c95_7f2d)
-                .wrapping_add(0x1405_7b7e_f767_814f);
-            (state >> 33) % n
+            let below = draw.below(usize::try_from(n).unwrap());
+            u64::try_from(below).unwrap()
         };
         let mut found = 0;
         for _ in 0..20_000 {

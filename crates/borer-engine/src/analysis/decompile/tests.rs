@@ -1062,26 +1062,6 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
     }
 }
 
-impl Rng {
-    /// Returns the next number below `n`, which is not zero.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - The bound.
-    pub(super) fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() >> 33).unwrap() % n
-    }
-
-    /// Returns one of `of`, which is not empty.
-    ///
-    /// # Arguments
-    ///
-    /// * `of` - The choices.
-    pub(super) fn pick<T: Copy>(&mut self, of: &[T]) -> T {
-        of[self.below(of.len())]
-    }
-}
-
 /// Draws a body of up to 60 lines from the shapes the passes over text
 /// read: blocks, loops, switches, jumps, labels, breaks and returns, braces
 /// balanced or not, at indents of up to eight.

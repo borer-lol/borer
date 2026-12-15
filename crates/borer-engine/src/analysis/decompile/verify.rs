@@ -482,15 +482,46 @@ pub(super) enum Effect {
 }
 
 /// A small, seeded generator, so a run is the same each time.
-pub(super) struct Rng(pub(super) u64);
+///
+/// It is xorshift: a seed of zero draws only zeros, so a seed is never zero.
+pub(in crate::analysis) struct Rng(pub(in crate::analysis) u64);
 
 impl Rng {
     /// The next value.
-    pub(super) fn next(&mut self) -> u64 {
+    pub(in crate::analysis) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
+    }
+}
+
+#[cfg(test)]
+impl Rng {
+    /// Returns the next number below `n`.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The bound, not zero.
+    ///
+    /// # Panics
+    ///
+    /// When `n` is zero.
+    pub(in crate::analysis) fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() >> 33).unwrap_or(0) % n
+    }
+
+    /// Returns one of `of`.
+    ///
+    /// # Arguments
+    ///
+    /// * `of` - The choices, not empty.
+    ///
+    /// # Panics
+    ///
+    /// When `of` is empty.
+    pub(in crate::analysis) fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
     }
 }
 
