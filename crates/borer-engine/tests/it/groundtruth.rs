@@ -14,31 +14,42 @@ use borer_engine::analysis::{Analysis, Overlay, decompile::decompile, render::ru
 use borer_engine::program::Program;
 use borer_engine::search::{find_bytes, parse_pattern};
 
-/// Finds the crackme, the `borer-fixtures` example that `cargo test
-/// --workspace` builds unoptimized (the workspace profile pins that package
-/// to level 0, the code shape this test checks).
+/// Finds a `borer-fixtures` example, which `cargo test --workspace` builds
+/// unoptimized (the workspace profile pins that package to level 0, the
+/// code shape these tests check).
 ///
-/// The examples sit beside this test binary's own directory
-/// (`<target>/debug/deps/` holds the test, `<target>/debug/examples/` the
-/// examples), so the search follows wherever cargo put the build, a
-/// `CARGO_TARGET_DIR` included.
+/// The examples sit in `<target>/debug/examples/` and this test binary
+/// somewhere below `<target>/debug/` (cargo has moved it between releases),
+/// so the search takes the nearest `examples` directory above the test
+/// binary and follows wherever cargo put the build, a `CARGO_TARGET_DIR`
+/// included.
+///
+/// # Arguments
+///
+/// * `name` - The example's name, its source file's stem (`crackme`).
 ///
 /// # Returns
 ///
-/// The path of `crackme.exe` or `crackme-<hash>.exe`, or `None` when the
+/// The path of `<name>.exe` or `<name>-<hash>.exe`, or `None` when the
 /// examples directory is missing.
-fn crackme_exe() -> Option<std::path::PathBuf> {
+fn example_exe(name: &str) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?.join("examples");
+    let dir = exe
+        .ancestors()
+        .map(|a| a.join("examples"))
+        .find(|d| d.is_dir())?;
     let rd = std::fs::read_dir(dir.as_path()).ok()?;
+    let (plain, hashed) = (dir.join(format!("{name}.exe")), format!("{name}-"));
+    if plain.is_file() {
+        return Some(plain);
+    }
     let mut hits: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
     hits.sort();
     hits.into_iter().find(|p| {
-        let n = p
-            .file_name()
-            .map(|x| x.to_string_lossy().to_string())
-            .unwrap_or_default();
-        (n == "crackme.exe" || n.starts_with("crackme-")) && n.ends_with(".exe")
+        p.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with(&hashed) && n.ends_with(".exe")
+        })
     })
 }
 
@@ -58,7 +69,7 @@ fn crackme_exe() -> Option<std::path::PathBuf> {
     ignore = "the crackme's shape is that of its Windows x64 dev build"
 )]
 fn decompiled_serial_check_matches_source_shape() {
-    let Some(exe) = crackme_exe() else {
+    let Some(exe) = example_exe("crackme") else {
         panic!("crackme example not built; run cargo build -p borer-fixtures --examples");
     };
     let p = Program::load_with(&exe, false).expect("load crackme");
@@ -147,7 +158,7 @@ fn decompiled_serial_check_matches_source_shape() {
     ignore = "the crackme's shape is that of its Windows x64 dev build"
 )]
 fn the_serial_check_runs_and_its_text_is_read() {
-    let Some(exe) = crackme_exe() else {
+    let Some(exe) = example_exe("crackme") else {
         panic!("crackme example not built; run cargo build -p borer-fixtures --examples");
     };
     let p = Program::load_with(&exe, false).expect("load crackme");
@@ -291,7 +302,7 @@ fn pdb_publics(
 )]
 fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
     use borer_engine::analysis::NameSource;
-    let Some(exe) = crackme_exe() else {
+    let Some(exe) = example_exe("crackme") else {
         panic!("crackme example not built; run cargo build -p borer-fixtures --examples");
     };
     let bare = Program::load_with(&exe, false).expect("load crackme");
@@ -332,4 +343,73 @@ fn the_shipped_rust_set_names_the_crackme_as_its_pdb_does() {
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The `locals` fixture's own PDB names its frame's locals.
+///
+/// The fixture is built unoptimized, so its PDB holds a frame-relative
+/// record for each of the probe's locals; where the PDB applies, the record
+/// names the decompiler's slot at that offset, so the local renders by its
+/// own name where the synthesized `local_N` otherwise would. The widths
+/// stay the lifting's own: `gamma` reads and writes as the byte pair the
+/// code moves, whatever the PDB's type for it says.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "the fixture keeps its locals in stack slots only in its dev build"
+)]
+#[cfg_attr(
+    all(debug_assertions, not(windows)),
+    ignore = "the fixture has a PDB only on Windows"
+)]
+fn the_locals_fixtures_pdb_names_its_locals() {
+    let Some(exe) = example_exe("locals") else {
+        panic!("locals example not built; run cargo build -p borer-fixtures --examples");
+    };
+    let program = Program::load(&exe).expect("load the locals fixture");
+    assert!(
+        matches!(
+            program.pdb,
+            Some(borer_engine::pdb::Outcome::Applied { .. })
+        ),
+        "the fixture's PDB was not applied: {:?}",
+        program.pdb
+    );
+    let sub = program
+        .debug_functions
+        .iter()
+        .find(|d| d.name.contains("locals_probe"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the probe's debug function was not read: {} debug functions",
+                program.debug_functions.len()
+            )
+        });
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(
+            sub.locals.values().any(|n| n == name),
+            "the local {name} was not stated: {:?}",
+            sub.locals
+        );
+    }
+    assert!(
+        sub.locals.keys().all(|off| *off < 0),
+        "a local sat above the return address: {:?}",
+        sub.locals
+    );
+    let a = Analysis::compute(&program);
+    let text = decompile(&program, &a, &Overlay::default(), sub.low_pc).unwrap_or_default();
+    let frame = borer_engine::analysis::protos::frame_base(&program);
+    for name in ["alpha", "beta", "gamma"] {
+        let off = sub
+            .locals
+            .iter()
+            .find_map(|(off, n)| (n.as_str() == name).then_some(*off))
+            .unwrap_or_default();
+        let synthesized = borer_engine::analysis::protos::local_at(off, frame);
+        assert!(
+            text.contains(name) && !text.contains(&synthesized),
+            "the local {name} at {off:#x} does not render as itself:\n{text}"
+        );
+    }
 }
