@@ -196,3 +196,41 @@ fn a_chain_of_jumps_back_decompiles_in_linear_time() {
         }),
     );
 }
+
+/// Blocks that each fall into the next and may jump back to the one before,
+/// the first of them reading many slots, settle their slot liveness in
+/// linear time.
+///
+/// The slots the first block reads are live in every block after it, each
+/// handing them on through its jump back. A sweep over the blocks from the
+/// last laid out to the first moved them one block per sweep, so the
+/// sweeps took the square of the blocks. A worklist meets a block again
+/// only when a block it may jump to changed.
+#[test]
+fn blocks_each_jumping_to_the_one_before_settle_slots_in_linear_time() {
+    /// Slots the first block reads.
+    const READS: i64 = 1024;
+    let _serial = super::serial();
+    assert_scales(
+        "backward jumps",
+        300,
+        8,
+        decompiled(|rungs| {
+            let (mut code, close) = frame_of(0x20 + 8 * READS + 8);
+            let mut last = wide(code.len());
+            for k in 0..READS {
+                code.extend([0x8b, 0x94, 0x24]); // ASM: mov edx, [rsp+0x20+8k]
+                code.extend(le32(0x20 + 8 * k));
+            }
+            for _ in 0..rungs {
+                let start = wide(code.len());
+                code.extend([0xff, 0xc8]); // ASM: dec eax
+                code.extend([0x0f, 0x85]); // ASM: jnz the block before
+                code.extend(le32(last - (wide(code.len()) + 4)));
+                last = start;
+            }
+            code.extend(close);
+            (code, Arch::X86_64)
+        }),
+    );
+}

@@ -449,11 +449,17 @@ fn first_covered(
 /// everything once an address escaped), minus what the block already wrote
 /// before the call.
 ///
+/// A raised cancel flag ([`crate::cancel::Cancel`]) stops the iteration
+/// before the next block, as it stops the dataflow.
+///
 /// PERF: the sets are bit vectors over the offsets the blocks touch, one
-/// word per 64 of them, so a sweep over a function of a thousand blocks
-/// ORs words instead of merging trees; the fixpoint is the least one
-/// above the uses, the same whatever order reaches it. The answer is the
-/// rows themselves, a bit per block and slot.
+/// word per 64 of them, so a function of a thousand blocks ORs words
+/// instead of merging trees. A block is met again only when a successor's
+/// row changed, from a worklist, so a chain of blocks each jumping to the
+/// one laid out before it settles in one visit per block and change, not
+/// one sweep per block. The fixpoint is the least one above the uses, the
+/// same whatever order reaches it. The answer is the rows themselves, a
+/// bit per block and slot.
 ///
 /// # Arguments
 ///
@@ -463,8 +469,9 @@ fn first_covered(
 ///
 /// # Returns
 ///
-/// For every block, the slots live at its entry.
-pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> SlotLive {
+/// For every block, the slots live at its entry, or `None` when the
+/// request was cancelled first: every slot then counts as live.
+pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Option<SlotLive> {
     let universe: Vec<i64> = recorded
         .iter()
         .flat_map(|r| r.uses.iter().chain(r.defs.iter()).copied())
@@ -490,35 +497,53 @@ pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> SlotL
         bits_of(u, &mut r.uses.iter().copied());
         bits_of(d, &mut r.defs.iter().copied());
     }
-    let mut live = uses.clone();
-    let mut out = vec![0u64; words];
-    loop {
-        let mut changed = false;
-        for b in (0..recorded.len()).rev() {
-            out.fill(0);
-            for &s in &succs[b] {
-                for (o, l) in out.iter_mut().zip(&live[s * words..(s + 1) * words]) {
-                    *o |= l;
-                }
+    let n = recorded.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, block_succs) in succs.iter().enumerate().take(n) {
+        for &s in block_succs {
+            if let Some(p) = preds.get_mut(s) {
+                p.push(b);
             }
-            for (w, o) in out.iter().enumerate() {
-                let at = b * words + w;
-                let inn = uses[at] | (o & !defs[at]);
-                if inn != live[at] {
-                    live[at] = inn;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
         }
     }
-    SlotLive {
+    let mut live = uses.clone();
+    let mut out = vec![0u64; words];
+    let mut queued = vec![true; n];
+    let mut work: Vec<usize> = (0..n).collect();
+    while let Some(b) = work.pop() {
+        if crate::cancel::Cancel::raised() {
+            return None;
+        }
+        queued[b] = false;
+        out.fill(0);
+        for &s in &succs[b] {
+            for (o, l) in out.iter_mut().zip(&live[s * words..(s + 1) * words]) {
+                *o |= l;
+            }
+        }
+        let mut changed = false;
+        for (w, o) in out.iter().enumerate() {
+            let at = b * words + w;
+            let inn = uses[at] | (o & !defs[at]);
+            if inn != live[at] {
+                live[at] = inn;
+                changed = true;
+            }
+        }
+        if changed {
+            for &p in &preds[b] {
+                if !queued[p] {
+                    queued[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+    }
+    Some(SlotLive {
         universe,
         words,
         live,
-    }
+    })
 }
 
 /// Sets in a block's row the slots its frame reads see that its stores
@@ -1435,12 +1460,14 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            slot_liveness(&recorded, &succs).sets(12),
+            slot_liveness(&recorded, &succs).unwrap().sets(12),
             reference(&recorded, &succs)
         );
         let empty = vec![SlotRec::default(); 3];
         assert_eq!(
-            slot_liveness(&empty, &[vec![1], vec![2], vec![0]]).sets(3),
+            slot_liveness(&empty, &[vec![1], vec![2], vec![0]])
+                .unwrap()
+                .sets(3),
             vec![BTreeSet::new(); 3]
         );
     }
@@ -1607,7 +1634,7 @@ mod tests {
                 .map(|_| (0..draw.below(3)).map(|_| draw.below(n)).collect())
                 .collect();
             assert_eq!(
-                slot_liveness(&recorded, &succs).sets(n),
+                slot_liveness(&recorded, &succs).unwrap().sets(n),
                 reference(&recorded, &succs)
             );
         }

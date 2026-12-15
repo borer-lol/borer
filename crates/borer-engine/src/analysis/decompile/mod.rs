@@ -1510,7 +1510,7 @@ fn decompile_in<L: Lifter>(
             succs_eh[p].push(*root);
         }
     }
-    live.slots = Some(slot_liveness(&recorded, &succs_eh));
+    live.slots = slot_liveness(&recorded, &succs_eh);
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &recorded);
     let (in_envs, processed, recorded, assumes) =
         dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);
