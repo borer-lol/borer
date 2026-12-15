@@ -689,6 +689,13 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
 /// variable written out is unknown too, and so is every value that reads
 /// one of those.
 ///
+/// PERF: a join that forgets one variable scans each environment once, as
+/// a plain scan does; from the second variable on, each environment is
+/// indexed by what its values may read ([`Readers`]), so a ladder whose
+/// joins forget hundreds costs their readers, not a scan per variable.
+/// Both closures are least fixpoints, the same whatever order the
+/// worklist takes.
+///
 /// # Arguments
 ///
 /// * `m` - The block's IN as met so far.
@@ -699,11 +706,6 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
 ///
 /// Every variable the predecessor assigns at its end: the phis and the
 /// values of its own it writes out before them.
-///
-/// PERF: each environment's values are indexed once by what they may read
-/// ([`Readers`]), so a variable written out costs its readers, not a scan
-/// of every known value. Both closures are least fixpoints, the same
-/// whatever order the worklist takes.
 fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     for &k in &phis {
         let v = out.vals.get(&k);
@@ -712,24 +714,21 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
             drop_key(m, k);
         }
     }
-    if phis.is_empty() {
-        return BTreeSet::new();
-    }
     let mut written = phis;
     let mut marked: BTreeSet<Key> = written.iter().copied().collect();
-    let readers = Readers::of(&out.vals);
+    let mut readers = Readers::Unasked;
     let mut at = 0;
     while let Some(&k) = written.get(at) {
         at += 1;
-        for x in readers.of_key(k) {
+        for x in readers.of_key(&out.vals, k) {
             if marked.insert(x) {
                 written.push(x);
             }
         }
     }
-    let readers = Readers::of(&m.vals);
+    let mut readers = Readers::Unasked;
     while let Some(k) = written.pop() {
-        for x in readers.of_key(k) {
+        for x in readers.of_key(&m.vals, k) {
             if m.vals.contains_key(&x) {
                 drop_key(m, x);
                 written.push(x);
@@ -739,63 +738,88 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     marked
 }
 
-/// The known values of an environment, indexed by the variables each may
-/// read ([`Expr::may_read`]).
-struct Readers {
-    /// Per variable, the variables whose values mention it.
-    mentions: BTreeMap<Key, Vec<Key>>,
-    /// The variables whose values read through a computed frame address,
-    /// each with the lowest slot that read reaches, ascending.
-    based: Vec<(i64, Key)>,
+/// The values of an environment, asked which of them may read a variable
+/// ([`Expr::may_read`]): the first question scans them, a second indexes
+/// them.
+///
+/// The environment may lose values between questions but gains none, so
+/// an index stays a superset of the values still there.
+enum Readers {
+    /// Not asked yet.
+    Unasked,
+    /// Asked once, answered by a scan.
+    Scanned,
+    /// Indexed at the second question.
+    Indexed {
+        /// Per variable, the variables whose values name it.
+        names: BTreeMap<Key, Vec<Key>>,
+        /// The variables whose values read through a computed frame
+        /// address, each with the lowest slot that read reaches,
+        /// ascending.
+        based: Vec<(i64, Key)>,
+    },
 }
 
 impl Readers {
-    /// Indexes an environment's known values.
+    /// Lists the variables other than `k` whose values in `vals` may read
+    /// `k`, in no set order.
+    ///
+    /// # Arguments
+    ///
+    /// * `vals` - The values, by variable: the same map, or what is left
+    ///   of it, at every question.
+    /// * `k` - The variable read.
+    fn of_key(&mut self, vals: &BTreeMap<Key, Expr>, k: Key) -> Vec<Key> {
+        match self {
+            Readers::Unasked => {
+                *self = Readers::Scanned;
+                vals.iter()
+                    .filter(|&(&x, e)| x != k && e.may_read(k))
+                    .map(|(&x, _)| x)
+                    .collect()
+            }
+            Readers::Scanned => {
+                *self = Readers::index(vals);
+                self.of_key(vals, k)
+            }
+            Readers::Indexed { names, based } => names
+                .get(&k)
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(
+                    based
+                        .iter()
+                        .take_while(|&&(b, _)| Expr::base_reads(b, k))
+                        .map(|&(_, x)| x),
+                )
+                .filter(|&x| x != k)
+                .collect(),
+        }
+    }
+
+    /// Indexes the values by what each may read ([`Expr::reads`]).
     ///
     /// # Arguments
     ///
     /// * `vals` - The values, by variable.
-    fn of(vals: &BTreeMap<Key, Expr>) -> Self {
-        let mut mentions: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+    fn index(vals: &BTreeMap<Key, Expr>) -> Self {
+        let mut names: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         let mut based = Vec::new();
+        let mut read = Vec::new();
         for (&x, e) in vals {
-            let read = std::cell::RefCell::new(Vec::new());
-            e.any_var(&|v| {
-                read.borrow_mut().push(v);
-                false
-            });
-            let mut read = read.into_inner();
+            read.clear();
+            if let Some(b) = e.reads(&mut read) {
+                based.push((b, x));
+            }
             read.sort_unstable();
             read.dedup();
-            for v in read {
-                mentions.entry(v).or_default().push(x);
-            }
-            if let Some(b) = e.frame_read_base() {
-                based.push((b, x));
+            for &v in &read {
+                names.entry(v).or_default().push(x);
             }
         }
         based.sort_unstable();
-        Self { mentions, based }
-    }
-
-    /// Lists the variables other than `k` whose values may read `k`.
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - The variable read.
-    fn of_key(&self, k: Key) -> impl Iterator<Item = Key> + '_ {
-        let reach = if let Key::Slot(o) = k {
-            self.based.partition_point(|&(b, _)| b <= o)
-        } else {
-            0
-        };
-        self.mentions
-            .get(&k)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(self.based.iter().take(reach).map(|&(_, x)| x))
-            .filter(move |&x| x != k)
+        Readers::Indexed { names, based }
     }
 }
 

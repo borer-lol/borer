@@ -1,7 +1,7 @@
 //! What a computed frame address may reach: the slots a read through it
 //! may read, and whether it may land below its base.
 
-use super::{Expr, Key, Op, known_bits, min_opt};
+use super::{Expr, Flags, Key, Op, known_bits, min_opt};
 
 impl Expr {
     /// Tells whether the expression may read text variable `k`: it reads
@@ -14,14 +14,79 @@ impl Expr {
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn may_read(&self, k: Key) -> bool {
         self.mentions(k)
-            || matches!(k, Key::Slot(o) if self.frame_read_base().is_some_and(|b| b <= o))
+            || self
+                .frame_read_base()
+                .is_some_and(|b| Expr::base_reads(b, k))
+    }
+
+    /// Returns what the expression may read ([`Expr::may_read`]), for a
+    /// caller that asks once and keeps the answer.
+    ///
+    /// The variables it names are appended to `keys`, in the order it
+    /// names them and as often; the return is the lowest frame offset it
+    /// reads through a computed address from, whose slots
+    /// [`Expr::base_reads`] says it may read as well.
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - Where the variables named go.
+    pub(in crate::analysis::decompile) fn reads(&self, keys: &mut Vec<Key>) -> Option<i64> {
+        self.push_vars(keys);
+        self.frame_read_base()
+    }
+
+    /// Tells whether a read through a computed frame address from `base`
+    /// up may read variable `k`: a slot at or above the base.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The lowest frame offset the read starts from.
+    /// * `k` - The variable.
+    pub(in crate::analysis::decompile) fn base_reads(base: i64, k: Key) -> bool {
+        matches!(k, Key::Slot(o) if base <= o)
+    }
+
+    /// Appends each variable the expression names to `out`, as
+    /// [`Expr::any_var`] visits them.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Where the variables go.
+    fn push_vars(&self, out: &mut Vec<Key>) {
+        match self {
+            Expr::Var(v) => out.push(*v),
+            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => {}
+            Expr::Deref(a, _) if matches!(**a, Expr::Sp(_)) => {
+                if let Expr::Sp(k) = **a {
+                    out.push(Key::Slot(k));
+                }
+            }
+            Expr::Bin(_, l, r) => {
+                l.push_vars(out);
+                r.push_vars(out);
+            }
+            Expr::Un(_, e)
+            | Expr::Deref(e, _)
+            | Expr::Sext(e, _)
+            | Expr::Cast(e, ..)
+            | Expr::Bitcast(e, _) => e.push_vars(out),
+            Expr::Call(_, args) | Expr::Helper(_, args) => {
+                args.iter().for_each(|a| a.push_vars(out));
+            }
+            Expr::Cond(c) => c.flags.push_vars(out),
+            Expr::Ternary(c, a, b) => {
+                c.flags.push_vars(out);
+                a.push_vars(out);
+                b.push_vars(out);
+            }
+        }
     }
 
     /// The lowest frame offset the expression reads through a computed
     /// address from: `k` for `*(&local + x)`, any offset when `x` may
     /// reach below it ([`Expr::reaches_below`]), never for a slot read
     /// whole.
-    pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
+    pub(super) fn frame_read_base(&self) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,
@@ -102,6 +167,30 @@ impl Expr {
                 _ => true,
             },
             _ => true,
+        }
+    }
+}
+
+impl Flags {
+    /// Appends each variable the operands name to `out`, as
+    /// [`Flags::any_var`] visits them.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Where the variables go.
+    fn push_vars(&self, out: &mut Vec<Key>) {
+        match self {
+            Flags::Cmp(l, r, _)
+            | Flags::Float(l, r, _)
+            | Flags::FCmp(_, l, r, _)
+            | Flags::Test(l, r, _)
+            | Flags::Add(l, r, _)
+            | Flags::Shift(l, _, r) => {
+                l.push_vars(out);
+                r.push_vars(out);
+            }
+            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.push_vars(out),
+            Flags::Unknown => {}
         }
     }
 }
