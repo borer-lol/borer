@@ -139,7 +139,7 @@ fn a_thread_local_slot_past_the_top_decompiles() {
 }
 
 /// A 32-bit function of many jumps back to its entry decompiles, with
-/// its next steps, in time linear in the jumps.
+/// its next steps, in time well under the square of the jumps.
 ///
 /// `F: mov eax, [ecx]`, then the jumps, each `jnz F`, then `ret`. Each
 /// jump is a block. Reading the convention asks nothing of a conditional
@@ -148,9 +148,11 @@ fn a_thread_local_slot_past_the_top_decompiles() {
 /// the square of the jumps: each jump's test was compared with every
 /// earlier one's for a twin, each guard merge copied the entry's whole
 /// predecessor list for every jump it took in, and the next steps' loop
-/// rule read every block for each jump back. Eight times the jumps now
-/// take about eight times the time, where those took sixty-four. The
-/// bound, thirty-two, holds while the gate runs heavy steps beside it.
+/// rule read every block for each jump back, sixty-four times as long for
+/// eight times the jumps. A guard merge still scans the entry's list once
+/// for each jump it takes in, one comparison per entry and no copy, so a
+/// square term with a small step stays. The bound, thirty-two, holds while
+/// the gate runs heavy steps beside it.
 #[test]
 fn a_ladder_of_jumps_to_the_entry_decompiles() {
     /// The jumps back to the entry in the shorter ladder.

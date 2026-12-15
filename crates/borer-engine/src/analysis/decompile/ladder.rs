@@ -199,7 +199,7 @@ pub(super) fn try_ladder<L: Lifter>(
             .chain(residual.iter())
             .any(|&l| l == i || nodes.contains(&l) || st.outside(l) || st.loops.contains(&l))
     {
-        journal.restore(&mut st.emitted, &mut st.succs, &mut st.preds, 0);
+        journal.restore(st, 0);
         return None;
     }
     let switch_expr = v.render(&ctx.names());

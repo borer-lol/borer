@@ -1019,6 +1019,54 @@ fn indexed_twin_tests_pair_what_the_scan_paired() {
     assert!(paired > 50, "{paired} twins: the inputs test too little");
 }
 
+/// Runs `check` on the emission state of a function with no code whose
+/// blocks have the predecessors `preds` and no successors.
+///
+/// # Arguments
+///
+/// * `preds` - Each block's predecessors.
+/// * `check` - What runs on the state.
+fn on_bare_emit(
+    preds: Vec<Vec<usize>>,
+    check: impl FnOnce(&mut super::Emit<'_, super::arch::X86>),
+) {
+    let live = super::Live {
+        regs: Vec::new(),
+        need: Vec::new(),
+        slots: None,
+    };
+    let n = preds.len();
+    check(&mut super::Emit {
+        assumes: &[],
+        blocks: &[],
+        bound: n,
+        code: &[],
+        copy_calls: false,
+        copy_stop: false,
+        copy_targets: std::collections::BTreeSet::new(),
+        dead: vec![false; n],
+        dup_stack: Vec::new(),
+        eh_roots: std::collections::BTreeSet::new(),
+        emitted: vec![false; n],
+        entry: 0,
+        guards: std::collections::BTreeMap::new(),
+        in_envs: &[],
+        live: &live,
+        loops: Vec::new(),
+        no_dup: std::collections::BTreeSet::new(),
+        orders: Vec::new(),
+        preds,
+        processed: &[],
+        skipped: std::collections::BTreeSet::new(),
+        starts: crate::fxmap::FxHashMap::default(),
+        succs: vec![Vec::new(); n],
+        tail_clones: 0,
+        twins: std::collections::BTreeMap::new(),
+        varying: std::collections::BTreeSet::new(),
+        vector_test: None,
+    });
+}
+
 /// A journal of the predecessor entries each change replaced gives back
 /// what a copy of each changed list gave back, on seeded tables, changes,
 /// marks and restores.
@@ -1028,37 +1076,39 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
     for _ in 0..200 {
         let n = 1 + draw.below(12);
         let first = seeded_preds(&mut draw, n);
-        let (mut preds, mut copied) = (first.clone(), first.clone());
-        let mut journal = super::structure::Journal::default();
-        let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut marks = Vec::new();
-        for _ in 0..40 {
-            match draw.below(4) {
-                0 => marks.push((journal.mark(), copies.len())),
-                1 => {
-                    let (mark, len) = marks.pop().unwrap_or((0, 0));
-                    journal.restore(&mut [], &mut [], &mut preds, mark);
-                    while copies.len() > len {
-                        let (b, was) = copies.pop().unwrap();
-                        copied[b] = was;
-                    }
-                }
-                _ => {
-                    let b = draw.below(n);
-                    let (from, to) = (draw.below(n), draw.below(n));
-                    copies.push((b, copied[b].clone()));
-                    for p in &mut copied[b] {
-                        if *p == from {
-                            *p = to;
+        on_bare_emit(first.clone(), |st| {
+            let mut copied = first.clone();
+            let mut journal = super::structure::Journal::default();
+            let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut marks = Vec::new();
+            for _ in 0..40 {
+                match draw.below(4) {
+                    0 => marks.push((journal.mark(), copies.len())),
+                    1 => {
+                        let (mark, len) = marks.pop().unwrap_or((0, 0));
+                        journal.restore(st, mark);
+                        while copies.len() > len {
+                            let (b, was) = copies.pop().unwrap();
+                            copied[b] = was;
                         }
                     }
-                    journal.repoint(&mut preds, b, from, to);
+                    _ => {
+                        let b = draw.below(n);
+                        let (from, to) = (draw.below(n), draw.below(n));
+                        copies.push((b, copied[b].clone()));
+                        for p in &mut copied[b] {
+                            if *p == from {
+                                *p = to;
+                            }
+                        }
+                        journal.repoint(&mut st.preds, b, from, to);
+                    }
                 }
+                assert_eq!(st.preds, copied);
             }
-            assert_eq!(preds, copied);
-        }
-        journal.restore(&mut [], &mut [], &mut preds, 0);
-        assert_eq!(preds, first);
+            journal.restore(st, 0);
+            assert_eq!(st.preds, first);
+        });
     }
 }
 
