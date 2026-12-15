@@ -493,8 +493,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
     if !body_reads(ctx, f) {
         return None;
     }
-    let mut read: BTreeSet<Register> = BTreeSet::new();
-    let mut written: BTreeSet<Register> = BTreeSet::new();
+    let (mut read, mut written, mut code) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut pushed: Vec<Option<(Register, bool)>> = Vec::new();
     let mut seen = 0usize;
     let mut forward = None;
@@ -560,20 +559,16 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 va = i.next_ip();
                 continue;
             }
-            let used = info
-                .info(&i)
-                .used_registers()
-                .iter()
-                .map(|u| (u.register(), u.access()));
-            let implicit = implicit_reads(ctx, &i)
-                .iter()
-                .map(|&reg| (reg, OpAccess::Read));
+            for &r in implicit_reads(ctx, &i) {
+                let r = canon(r, ctx.bitness);
+                if conv.slot(r).is_some() && !written.contains(&r) && read.insert(r) {
+                    code.insert(r);
+                }
+            }
             let set_only = sets_without_reading(&i).then(|| canon(i.op0_register(), ctx.bitness));
             let mut writes: Vec<Register> = Vec::new();
-            for (r, access) in used
-                .chain(implicit)
-                .map(|(r, a)| (canon(r, ctx.bitness), a))
-            {
+            for u in info.info(&i).used_registers() {
+                let (r, access) = (canon(u.register(), ctx.bitness), u.access());
                 if conv.slot(r).is_none() {
                     continue;
                 }
@@ -591,10 +586,12 @@ pub(in crate::analysis::decompile) fn leading_reads(
     let fixed = homes.fixed().or_else(|| late_fixed(ctx, conv, t, &homes));
     if let Some(k) = fixed {
         read.retain(|r| conv.slot(*r).is_some_and(|s| s < k));
+        code.retain(|r| read.contains(r));
     }
     Some(Leading {
         read,
         written,
+        code,
         forward,
         fixed,
     })
@@ -662,6 +659,9 @@ pub(in crate::analysis::decompile) struct Leading {
     /// Argument registers written before the hand-off: what the function
     /// it forwards to reads of these is the wrapper's own value.
     pub(in crate::analysis::decompile) written: BTreeSet<Register>,
+    /// Those of [`Leading::read`] first read as a fast fail's code
+    /// ([`is_fast_fail`]), before any operand read them.
+    pub(in crate::analysis::decompile) code: BTreeSet<Register>,
     /// The function a wrapper hands its arguments on to.
     pub(in crate::analysis::decompile) forward: Option<u64>,
     /// The fixed argument count of a variadic function: it homed its
@@ -692,31 +692,42 @@ pub(in crate::analysis::decompile) struct Leading {
 /// before writing them; none when the target is unknown or reads none. An
 /// instruction with no target reads only what it reads unnamed
 /// ([`implicit_reads`]): a `syscall` the arguments its number's call
-/// takes, Windows' fast fail its code.
+/// takes, Windows' fast fail its code. Each read first as a fast fail's
+/// code is marked so ([`Forwarded::code`]), whichever link of the chain
+/// read it.
 pub(in crate::analysis::decompile) fn forwarded_reads(
     ctx: &Ctx<'_>,
     info: &mut InstructionInfoFactory,
     instr: &Instruction,
-) -> Vec<Register> {
+) -> Forwarded {
     /// Most wrappers followed to the function that reads the arguments.
     const FORWARD_MAX: usize = 4;
     let Some(t) = static_target(instr).filter(|&t| t != 0) else {
-        let implicit = implicit_reads(ctx, instr).iter();
-        return implicit.map(|&r| canon(r, ctx.bitness)).collect();
+        let read: Vec<Register> = implicit_reads(ctx, instr)
+            .iter()
+            .map(|&r| canon(r, ctx.bitness))
+            .collect();
+        let code = read.iter().copied().filter(|_| is_fast_fail(ctx, instr));
+        return Forwarded {
+            code: code.collect(),
+            read,
+        };
     };
     if let Some(p) = import_prototype(ctx, Some(t)) {
         if ctx.bitness == 32 {
-            return if p.this {
+            return Forwarded::plain(if p.this {
                 vec![Register::ECX]
             } else {
                 Vec::new()
-            };
+            });
         }
         let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
         let count = usize::from(p.params) + usize::from(p.this);
-        return (0..count.min(ctx.conv.reg_args()))
-            .filter_map(|i| ctx.conv.arg_reg(i, floats))
-            .collect();
+        return Forwarded::plain(
+            (0..count.min(ctx.conv.reg_args()))
+                .filter_map(|i| ctx.conv.arg_reg(i, floats))
+                .collect(),
+        );
     }
     let conv: &Conv = if ctx.bitness == 32 {
         &FASTCALL_X86
@@ -727,6 +738,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     let mut seen: BTreeSet<u64> = BTreeSet::from([t]);
     let mut shadow: BTreeSet<Register> = BTreeSet::new();
     let mut out: BTreeSet<Register> = BTreeSet::new();
+    let mut code = BTreeSet::new();
     let deep = ctx.bitness == 64;
     while seen.len() <= FORWARD_MAX {
         if at != t
@@ -746,13 +758,18 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         let Some(Leading {
             read,
             written,
+            code: coded,
             forward: onward,
             ..
         }) = leading_reads(ctx, info, conv, at)
         else {
             break;
         };
-        out.extend(read.difference(&shadow));
+        for &r in read.difference(&shadow) {
+            if out.insert(r) && coded.contains(&r) {
+                code.insert(r);
+            }
+        }
         if !deep && !out.is_empty() {
             break;
         }
@@ -762,7 +779,33 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
             _ => break,
         }
     }
-    out.into_iter().collect()
+    Forwarded {
+        read: out.into_iter().collect(),
+        code,
+    }
+}
+
+/// The argument registers a call or jump passes on ([`forwarded_reads`]).
+pub(in crate::analysis::decompile) struct Forwarded {
+    /// The registers read before being written, in register order.
+    pub(in crate::analysis::decompile) read: Vec<Register>,
+    /// Those of [`Forwarded::read`] whose first read is a fast fail's code
+    /// ([`Leading::code`]): no `this` and no other value the caller means.
+    pub(in crate::analysis::decompile) code: BTreeSet<Register>,
+}
+
+impl Forwarded {
+    /// Returns reads of which none is a fast fail's code.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The registers read.
+    fn plain(read: Vec<Register>) -> Self {
+        Self {
+            read,
+            code: BTreeSet::new(),
+        }
+    }
 }
 
 /// Most functions [`call_writes`] reads under one callee, the callee

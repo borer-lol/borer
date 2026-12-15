@@ -404,7 +404,9 @@ fn reads_by_proxy(
 ) -> bool {
     instr.flow_control() == FlowControl::IndirectCall
         || ((instr.flow_control() == FlowControl::Call || reads_unnamed(ctx, instr))
-            && lift::forwarded_reads(ctx, factory, instr).contains(&canon))
+            && lift::forwarded_reads(ctx, factory, instr)
+                .read
+                .contains(&canon))
 }
 
 /// Tells whether an instruction reads registers it does not name.
@@ -714,9 +716,11 @@ impl Shape {
 /// The registers it reads under fastcall's ([`detect_params`]) decide:
 /// `edx` read makes it a fastcall, `ecx` alone a thiscall, neither a
 /// cdecl. Windows' fast fail reads `ecx` as the code it ends the process
-/// with ([`lift::is_fast_fail`]), which is no `this`: an `ecx` that only
-/// the function's own fast fail reads makes it a fastcall, whose first
-/// argument the code is.
+/// with, which is no `this`: an `ecx` whose only reads are a fast fail's
+/// code ([`lift::Forwarded::code`]), its own or one a call or jump hands
+/// it on to, makes it a fastcall, whose first argument the code is. A
+/// method that reads `ecx` before its error path fast-fails passes `this`
+/// on, and a wrapper that jumps to it stays a thiscall.
 ///
 /// # Arguments
 ///
@@ -739,15 +743,18 @@ fn x86_conv(
     if !regs.contains(&Register::ECX) {
         return &abi::CDECL_X86;
     }
-    let fails = |i: &Instruction| lift::is_fast_fail(ctx, i);
-    if !code.iter().flatten().any(fails) {
-        return &abi::THISCALL_X86;
-    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut fails = |i: &Instruction| {
+        let forwarded = lift::forwarded_reads(ctx, &mut factory, i);
+        forwarded.code.contains(&Register::ECX)
+    };
     let unfailed: Vec<Vec<Instruction>> = code
         .iter()
         .map(|b| b.iter().filter(|&i| !fails(i)).copied().collect())
         .collect();
-    if detect_params(ctx, &unfailed, succs, entry).contains(&Register::ECX) {
+    if unfailed.iter().zip(code).all(|(u, b)| u.len() == b.len())
+        || detect_params(ctx, &unfailed, succs, entry).contains(&Register::ECX)
+    {
         &abi::THISCALL_X86
     } else {
         &abi::FASTCALL_X86
@@ -1595,7 +1602,7 @@ pub(super) fn detect_params(
                 break;
             }
             if reads_unnamed(ctx, instr) {
-                let reads = lift::forwarded_reads(ctx, &mut factory, instr);
+                let reads = lift::forwarded_reads(ctx, &mut factory, instr).read;
                 forward(&mut found, &written, reads);
                 continue;
             }
@@ -1829,7 +1836,7 @@ fn call_reads(
     instr: &Instruction,
     here: &BTreeSet<Register>,
 ) -> Vec<Register> {
-    let reads = lift::forwarded_reads(ctx, factory, instr);
+    let reads = lift::forwarded_reads(ctx, factory, instr).read;
     let target = lift::static_target(instr);
     let bodyless =
         target.is_none_or(|t| ctx.analysis.function(t).is_none_or(|f| f.thunk.is_some()));

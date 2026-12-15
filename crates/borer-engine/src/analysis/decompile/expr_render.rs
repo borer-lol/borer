@@ -354,13 +354,26 @@ impl Names<'_> {
             Key::Rv(r) => crate::isa::rv::var_name(r),
             Key::Param(0) if self.this_param => "this".to_owned(),
             Key::Param(i) if Some(i) == self.result_param => "result".to_owned(),
-            Key::Param(i) => self
-                .debug_params
-                .get(usize::from(i))
-                .map(|p| p.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("a{}", u32::from(i) + 1)),
+            Key::Param(i) => self.param(usize::from(i)),
         }
+    }
+
+    /// Renders the name of the parameter at a position: its debug name,
+    /// else `aN`, counted from 1.
+    ///
+    /// A debug name that opens with a control word takes `_` after it
+    /// ([`super::unreserved`]). `this` and the result are not told apart
+    /// here ([`Names::key`] does).
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The position, from 0.
+    pub(super) fn param(&self, i: usize) -> String {
+        self.debug_params
+            .get(i)
+            .map(|p| super::unreserved(p.name.as_str().into()).into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("a{}", i.saturating_add(1)))
     }
 }
 

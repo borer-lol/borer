@@ -408,6 +408,33 @@ fn a_call_to_a_lone_fast_fail_passes_its_code() {
     assert!(text.lines().any(|l| l.trim() == "fail(a1);"), "{text}");
 }
 
+/// Decompiles a 32-bit wrapper, `jmp callee`, whose callee at 0x401010 is
+/// exported as `name`.
+///
+/// # Arguments
+///
+/// * `callee` - The callee's bytes.
+/// * `name` - The callee's export name.
+///
+/// # Returns
+///
+/// The wrapper's pseudo-C.
+fn jumps_on_32(callee: &[u8], name: &str) -> String {
+    use borer_engine::program::{Symbol, SymbolKind};
+    let mut p = program32(&with_callee(
+        &[
+            0xeb, 0x0e, // ASM: jmp 0x401010
+        ],
+        callee,
+    ));
+    p.symbols.push(Symbol {
+        name: name.to_owned(),
+        addr: 0x40_1010,
+        kind: SymbolKind::Export,
+    });
+    decompiled(&p, 0x40_1000)
+}
+
 /// A 32-bit wrapper that jumps on to a method whose error path fast-fails
 /// stays a thiscall and passes `this`: the method reads `ecx` as `this`
 /// before its fast fail sets the code.
@@ -416,11 +443,7 @@ fn a_call_to_a_lone_fast_fail_passes_its_code() {
 /// int 0x29; ok: ret`.
 #[test]
 fn a_32_bit_jump_to_a_method_that_fast_fails_is_a_thiscall() {
-    use borer_engine::program::{Symbol, SymbolKind};
-    let mut p = program32(&with_callee(
-        &[
-            0xeb, 0x0e, // ASM: jmp 0x401010
-        ],
+    let text = jumps_on_32(
         &[
             0x8b, 0x41, 0x04, // ASM: mov eax, [ecx+4]
             0x85, 0xc0, // ASM: test eax, eax
@@ -429,15 +452,33 @@ fn a_32_bit_jump_to_a_method_that_fast_fails_is_a_thiscall() {
             0xcd, 0x29, // ASM: int 0x29
             0xc3, // ASM: ret
         ],
-    ));
-    p.symbols.push(Symbol {
-        name: "M".to_owned(),
-        addr: 0x40_1010,
-        kind: SymbolKind::Export,
-    });
-    let text = decompiled(&p, 0x40_1000);
+        "M",
+    );
     assert!(signature(&text).contains("*this)"), "{text}");
     assert!(text.contains("M(this)"), "{text}");
+}
+
+/// A 32-bit wrapper that jumps on to a fast fail takes one argument.
+///
+/// The fast fail's read of `ecx` it hands on is the code, no `this`, and
+/// no `edx` it never sets is a second argument.
+///
+/// `f: jmp fail`, `fail: mov edi, edi; push ebp; mov ebp, esp; int 0x29`.
+#[test]
+fn a_32_bit_jump_to_a_fast_fail_is_no_this() {
+    let text = jumps_on_32(
+        &[
+            0x8b, 0xff, // ASM: mov edi, edi
+            0x55, // ASM: push ebp
+            0x8b, 0xec, // ASM: mov ebp, esp
+            0xcd, 0x29, // ASM: int 0x29
+        ],
+        "fail",
+    );
+    assert!(!text.contains("this"), "{text}");
+    assert!(signature(&text).contains(" a1)"), "{text}");
+    assert!(!signature(&text).contains(','), "{text}");
+    assert!(text.contains("fail(a1)"), "{text}");
 }
 
 /// A fast fail the text writes ends its path even where calls through a
