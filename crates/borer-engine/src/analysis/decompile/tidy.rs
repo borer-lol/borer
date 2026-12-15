@@ -879,6 +879,11 @@ fn cleanup_settled(
 /// Drops each `goto` (bare or `if (...) goto`) whose label follows it
 /// across nothing that runs ([`falls_to_label`]).
 ///
+/// Every jump is decided on the lines as they come, then all that fall go
+/// at once. A jump's answer reads only the lines after it, which no removal
+/// of an earlier jump changes, and the openers before them, which are no
+/// jumps.
+///
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
@@ -887,26 +892,24 @@ fn cleanup_settled(
 ///
 /// Whether any jump went.
 fn drop_fallthrough_gotos(lines: &mut Vec<String>) -> bool {
-    let mut changed = false;
-    let mut closers = branch_closers(lines);
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        let t = lines[i].trim();
-        let goto = t
-            .strip_prefix("goto ")
-            .or_else(|| t.rsplit_once(") goto ").map(|(_, g)| g))
-            .and_then(|r| r.strip_suffix(';'));
-        if let Some(g) = goto
-            && falls_to_label(lines, i, g, &closers)
-        {
-            lines.remove(i);
-            closers.remove(i);
-            changed = true;
-            continue;
-        }
-        i += 1;
-    }
-    changed
+    let falls: Vec<bool> = {
+        let text = Text::new(lines);
+        (0..lines.len())
+            .map(|i| {
+                let Some((_, t)) = text.line(i).filter(|_| i + 1 < lines.len()) else {
+                    return false;
+                };
+                t.strip_prefix("goto ")
+                    .or_else(|| t.rsplit_once(") goto ").map(|(_, g)| g))
+                    .and_then(|r| r.strip_suffix(';'))
+                    .is_some_and(|g| falls_to_label(&text, i, g))
+            })
+            .collect()
+    };
+    let mut falls = falls.into_iter();
+    let before = lines.len();
+    lines.retain(|_| !falls.next().unwrap_or(false));
+    lines.len() < before
 }
 
 /// Folds the jumps the passes after [`cleanup_text`] leave foldable.
@@ -1516,9 +1519,8 @@ mod scan_tests {
     use std::collections::BTreeSet;
 
     use super::{
-        Scope, at_loop_level, branch_closers, breaks, drop_fallthrough_gotos,
-        drop_unreachable_runs, endless_loop_closers, falls_to_label, indent_of, is_label,
-        transfers,
+        Scope, Text, at_loop_level, breaks, drop_fallthrough_gotos, drop_unreachable_runs,
+        endless_loop_closers, falls_to_label, indent_of, is_label, transfers,
     };
     use crate::analysis::decompile::tests::drawn_body;
     use crate::analysis::decompile::verify::Rng;
@@ -1526,8 +1528,8 @@ mod scan_tests {
     /// Tells for each line whether it is a `}` that closes an `if` or `else`.
     ///
     /// The opener is found by scanning back to the nearest line at its
-    /// indentation that ends in `{`: what [`branch_closers`] must agree with,
-    /// and what [`falls_to_label`] asked of each closing brace.
+    /// indentation that ends in `{`: what [`Text::closes_branch`] must agree
+    /// with, and what [`falls_to_label`] asked of each closing brace.
     ///
     /// # Arguments
     ///
@@ -1597,7 +1599,7 @@ mod scan_tests {
             };
             label
                 .and_then(|g| g.strip_suffix(';'))
-                .is_some_and(|g| falls_to_label(lines, k, g, &closers_plain(lines)))
+                .is_some_and(|g| falls_to_label(&Text::new(lines), k, g))
         };
         let mut from = 0;
         let mut changed = false;
@@ -1641,15 +1643,17 @@ mod scan_tests {
 
     /// The opener table and the trimmed walk agree with the plain scans.
     ///
-    /// So do the passes built on them, on drawn bodies: the one that edits
-    /// the lines while it reads the table, and the one whose walk stops at a
+    /// So do the passes built on them, on drawn bodies: the one that decides
+    /// every jump before it removes any, and the one whose walk stops at a
     /// label.
     #[test]
     fn the_jump_scans_agree_with_the_plain_scans() {
         let mut draw = Rng(0x5851_f42d_4c95_7f2d);
         for _ in 0..3000 {
             let lines = drawn_body(&mut draw);
-            assert_eq!(branch_closers(&lines), closers_plain(&lines), "{lines:#?}");
+            let text = Text::new(&lines);
+            let closers: Vec<bool> = (0..lines.len()).map(|j| text.closes_branch(j)).collect();
+            assert_eq!(closers, closers_plain(&lines), "{lines:#?}");
             assert_eq!(
                 endless_loop_closers(&lines),
                 endless_plain(&lines),

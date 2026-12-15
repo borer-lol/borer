@@ -11,6 +11,10 @@ use super::*;
 /// nested one is tracked by the indent its closing brace stands at. A break
 /// under a condition (`if (c) break;`) leaves the loop like any other.
 ///
+/// PERF: each line is trimmed and measured once, not once per loop around
+/// it, and only in a text that holds such a loop. A loop's walk stops at
+/// its first `break`, after which nothing of it is kept.
+///
 /// # Arguments
 ///
 /// * `lines` - The body lines.
@@ -18,13 +22,12 @@ use super::*;
 /// # Returns
 ///
 /// Indices into `lines` of those closing braces.
-///
-/// PERF: each line is trimmed and measured once, not once per loop around
-/// it, and a loop's walk stops at its first `break`, after which nothing
-/// of it is kept.
 pub(super) fn endless_loop_closers(lines: &[String]) -> BTreeSet<usize> {
-    let shape: Vec<(usize, &str)> = lines.iter().map(|l| (indent_of(l), l.trim())).collect();
     let mut out = BTreeSet::new();
+    if !lines.iter().any(|l| l.contains("while (1) {")) {
+        return out;
+    }
+    let shape: Vec<(usize, &str)> = lines.iter().map(|l| (indent_of(l), l.trim())).collect();
     for (k, &(d, head)) in shape.iter().enumerate() {
         if head != "while (1) {" {
             continue;
@@ -462,30 +465,27 @@ pub(super) fn loop_exits(lines: &mut Vec<String>) -> bool {
     {
         return false;
     }
-    let mut changed = false;
     let mut nest = Nest::of(lines);
-    let closers = branch_closers(lines);
-    for i in 0..lines.len() {
-        let t = lines[i].trim();
-        let Some(target) = goto_target(t).filter(|_| is_goto(t) || conditional_goto(t).is_some())
-        else {
-            continue;
-        };
-        let Some((_, close)) = enclosing_loop(lines, &nest, i) else {
-            continue;
-        };
-        if !falls_to_label(lines, close, target, &closers) {
-            continue;
-        }
-        let Some(cut) = lines[i]
-            .strip_suffix(&format!("goto {target};"))
-            .map(str::len)
-        else {
-            continue;
-        };
+    let exits: Vec<(usize, usize)> = {
+        let text = Text::new(lines);
+        (0..lines.len())
+            .filter_map(|i| {
+                let (_, t) = text.line(i)?;
+                let target =
+                    goto_target(t).filter(|_| is_goto(t) || conditional_goto(t).is_some())?;
+                let (_, close) = enclosing_loop(lines, &nest, i)?;
+                if !falls_to_label(&text, close, target) {
+                    return None;
+                }
+                let cut = lines[i].strip_suffix(&format!("goto {target};"))?.len();
+                Some((i, cut))
+            })
+            .collect()
+    };
+    let mut changed = !exits.is_empty();
+    for (i, cut) in exits {
         lines[i].truncate(cut);
         lines[i].push_str("break;");
-        changed = true;
     }
     let mut j = 2;
     while j < lines.len() {
@@ -698,26 +698,23 @@ pub(super) fn hoist_common_tails(lines: &mut Vec<String>) -> bool {
 ///
 /// # Arguments
 ///
-/// * `lines` - The body lines.
+/// * `text` - The body lines.
 /// * `from` - Index of the `goto` line.
 /// * `label` - The label's name.
-/// * `closers` - Which lines close an `if`/`else` block
-///   ([`branch_closers`] of `lines`).
-pub(super) fn falls_to_label(lines: &[String], from: usize, label: &str, closers: &[bool]) -> bool {
+pub(super) fn falls_to_label(text: &Text<'_>, from: usize, label: &str) -> bool {
     let mut j = from + 1;
-    while let Some(l) = lines.get(j) {
-        let t = l.trim();
+    while let Some((_, t)) = text.line(j) {
         if t != "}" {
             if t.strip_suffix(':') == Some(label) {
                 return true;
             }
-            if label_name(l).is_some() {
+            if label_name(t).is_some() {
                 j += 1;
                 continue;
             }
             return false;
         }
-        if closers.get(j) != Some(&true) {
+        if !text.closes_branch(j) {
             return false;
         }
         j += 1;
@@ -725,34 +722,98 @@ pub(super) fn falls_to_label(lines: &[String], from: usize, label: &str, closers
     false
 }
 
-/// Tells for each line whether it is a `}` closing an `if` or `else`
-/// block: the nearest earlier line at its indentation that ends in `{`
-/// opens an `if` or an `else`.
+/// A line's indentation and the length of its trimmed text, once read.
+type Measure = std::cell::Cell<Option<(usize, usize)>>;
+
+/// The body lines as the jump passes read them, each line measured once.
 ///
-/// One pass keeps the last such line per indentation, so a caller asks
-/// once per line instead of scanning back over the block. Only a line
-/// ending in `{` changes the answer of a later line: one that does not
-/// may be removed and the same entry removed with it.
-///
-/// # Arguments
-///
-/// * `lines` - The body lines.
-pub(super) fn branch_closers(lines: &[String]) -> Vec<bool> {
-    let mut opens: Vec<bool> = Vec::new();
-    lines
-        .iter()
-        .map(|l| {
-            let (ind, t) = (indent_of(l), l.trim());
-            let closes = t == "}" && opens.get(ind) == Some(&true);
-            if t.ends_with('{') {
-                if opens.len() <= ind {
-                    opens.resize(ind + 1, false);
-                }
-                opens[ind] = t.starts_with("if (") || t.starts_with("} else");
-            }
-            closes
-        })
-        .collect()
+/// A pass reads one line for many jumps, and a line deep in the nesting is
+/// mostly spaces, so each line's indentation and trimmed text are taken
+/// the first time it is read and kept. The view borrows the lines: a pass
+/// that edits them reads them again through a new view.
+pub(super) struct Text<'l> {
+    /// The lines.
+    lines: &'l [String],
+    /// Per line, its indentation and the length of its trimmed text, once
+    /// read; allocated at the first read.
+    measures: std::cell::OnceCell<Vec<Measure>>,
+    /// Per line, whether it closes an `if` or `else` block
+    /// ([`Text::closes_branch`]); built at the first question.
+    closers: std::cell::OnceCell<Vec<bool>>,
+}
+
+impl<'l> Text<'l> {
+    /// Returns a view of `lines` that has read none of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    pub(super) fn new(lines: &'l [String]) -> Self {
+        Self {
+            lines,
+            measures: std::cell::OnceCell::new(),
+            closers: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Returns the lines.
+    pub(super) fn lines(&self) -> &'l [String] {
+        self.lines
+    }
+
+    /// Returns line `j`'s indentation ([`indent_of`]) and its text as
+    /// [`str::trim`] gives it.
+    ///
+    /// # Arguments
+    ///
+    /// * `j` - The line's index.
+    ///
+    /// # Returns
+    ///
+    /// `None` past the last line.
+    pub(super) fn line(&self, j: usize) -> Option<(usize, &'l str)> {
+        let l = self.lines.get(j)?;
+        let measures = self
+            .measures
+            .get_or_init(|| vec![std::cell::Cell::new(None); self.lines.len()]);
+        let cell = measures.get(j)?;
+        let (indent, len) = cell.get().unwrap_or_else(|| {
+            let measure = (indent_of(l), l.trim().len());
+            cell.set(Some(measure));
+            measure
+        });
+        Some((indent, l.get(indent..indent + len).unwrap_or("")))
+    }
+
+    /// Tells whether line `j` is a `}` closing an `if` or `else` block:
+    /// the nearest earlier line at its indentation that ends in `{` opens
+    /// an `if` or an `else`.
+    ///
+    /// The first question reads every line once, keeping the last opener
+    /// per indentation, so no closing brace scans back over its block.
+    ///
+    /// # Arguments
+    ///
+    /// * `j` - The line's index.
+    pub(super) fn closes_branch(&self, j: usize) -> bool {
+        let closers = self.closers.get_or_init(|| {
+            let mut opens: Vec<bool> = Vec::new();
+            (0..self.lines.len())
+                .map(|k| {
+                    let (ind, t) = self.line(k).unwrap_or((0, ""));
+                    let closes = t == "}" && opens.get(ind) == Some(&true);
+                    if t.ends_with('{') {
+                        if opens.len() <= ind {
+                            opens.resize(ind + 1, false);
+                        }
+                        opens[ind] = t.starts_with("if (") || t.starts_with("} else");
+                    }
+                    closes
+                })
+                .collect()
+        });
+        closers.get(j) == Some(&true)
+    }
 }
 
 /// Inverts a rendered condition.
@@ -1434,115 +1495,133 @@ pub(super) fn second_result(rhs: &str) -> bool {
 ///
 /// Whether anything was absorbed.
 pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
-    /// Longest run absorbed into an `else`.
-    const RUN_MAX: usize = 200;
     if !lines.iter().any(|l| l.contains("goto ")) {
         return false;
     }
-    let mut jumps = goto_index(lines);
-    let mut measured = Measured::of(lines);
-    let mut closers = None;
-    let mut changed = false;
-    let mut i = 0;
-    while i + 2 < lines.len() {
-        let here = i;
-        i += 1;
-        let i = here;
-        let t = lines[i].trim();
-        let Some(target) = is_goto(t).then(|| goto_target(t)).flatten() else {
-            continue;
-        };
-        let ind = indent_of(&lines[i]);
-        if ind < 2 || lines[i + 1].trim() != "}" || indent_of(&lines[i + 1]) + 2 != ind {
-            continue;
+    fold_arms(lines, |text, jumps, i| {
+        let all = text.lines();
+        let (ind, t) = text.line(i).filter(|_| i + 2 < all.len())?;
+        let target = is_goto(t).then(|| goto_target(t)).flatten()?;
+        let (close_ind, close) = text.line(i + 1)?;
+        if ind < 2 || close != "}" || close_ind + 2 != ind {
+            return None;
         }
         let outer = ind - 2;
-        let Some(open) = lines[..i]
+        let open = all[..i]
             .iter()
-            .rposition(|l| !l.trim().is_empty() && indent_of(l) <= outer)
-        else {
-            continue;
-        };
-        let head = lines[open].trim();
-        if indent_of(&lines[open]) != outer
+            .rposition(|l| !l.trim().is_empty() && indent_of(l) <= outer)?;
+        let (open_ind, head) = text.line(open)?;
+        if open_ind != outer
             || !head.ends_with(") {")
             || !(head.starts_with("if (")
-                || (head.starts_with("} else if (") && earlier_arms_leave(lines, open)))
+                || (head.starts_with("} else if (") && earlier_arms_leave(all, open)))
         {
-            continue;
+            return None;
         }
-        let name = target;
-        let target = format!("{target}:");
-        let end = match run_to_label(
-            lines,
-            &measured,
-            i + 2,
-            outer,
-            &target,
-            RunLabels::Contained,
-            RUN_MAX,
-        )
-        .filter(|(e, _)| *e > i + 2)
-        {
-            Some((end, inner)) => {
-                if !jumps_contained(&jumps, &inner, i, end) {
-                    continue;
-                }
-                end
-            }
-            None => match run_to_dedent(lines, i + 2, outer, RUN_MAX) {
-                Some(end)
-                    if falls_to_label(
-                        lines,
-                        end - 1,
-                        name,
-                        closers.get_or_insert_with(|| branch_closers(lines)),
-                    ) =>
-                {
-                    end
-                }
-                Some(_) | None => continue,
-            },
-        };
+        let end = run_end(text, jumps, i, i + 2, outer, target, RunLabels::Contained)?;
         let pad = " ".repeat(outer);
-        splice_arm(lines, i, i + 2, end, format!("{pad}}} else {{"), &pad);
-        jumps = goto_index(lines);
-        measured = Measured::of(lines);
-        closers = None;
-        changed = true;
-    }
-    changed
+        Some(Arm {
+            at: i,
+            from: i + 2,
+            end,
+            head: format!("{pad}}} else {{"),
+            pad,
+        })
+    })
 }
 
-/// Replaces lines `at..end` with an arm: `head`, the lines `from..end`
-/// one level deeper, and a closing brace at `pad`.
+/// One run folded into an arm: lines `at..end` become `head`, the lines
+/// `from..end` one level deeper, and a closing brace at `pad`.
+struct Arm {
+    /// The first line replaced.
+    at: usize,
+    /// The first line kept, inside the arm.
+    from: usize,
+    /// The line after the last one replaced.
+    end: usize,
+    /// The arm's opening line.
+    head: String,
+    /// The indentation of the arm's closing brace.
+    pad: String,
+}
+
+/// Folds the arms `find` finds, first to last, each looked for in the
+/// text as the folds before it left it.
+///
+/// After a fold the search goes on at the line after the arm's head, in a
+/// new view of the edited lines and a new index of their jumps.
 ///
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
-/// * `at` - The first line replaced.
-/// * `from` - The first line kept, inside the arm.
-/// * `end` - The line after the last one replaced.
-/// * `head` - The arm's opening line.
-/// * `pad` - The indentation of the arm's closing brace.
-fn splice_arm(
+/// * `find` - The arm the jump on a line folds into, given the view, the
+///   index of jumps ([`goto_index`]) and the line.
+///
+/// # Returns
+///
+/// Whether anything was folded.
+fn fold_arms(
     lines: &mut Vec<String>,
+    find: impl Fn(&Text<'_>, &BTreeMap<String, Vec<usize>>, usize) -> Option<Arm>,
+) -> bool {
+    let mut changed = false;
+    let mut from = 0;
+    loop {
+        let arm = {
+            let text = Text::new(lines);
+            let jumps = goto_index(lines);
+            (from..lines.len()).find_map(|i| find(&text, &jumps, i))
+        };
+        let Some(arm) = arm else {
+            return changed;
+        };
+        let mut body = vec![arm.head];
+        body.extend(
+            lines
+                .get(arm.from..arm.end)
+                .unwrap_or(&[])
+                .iter()
+                .map(|l| format!("  {l}")),
+        );
+        body.push(format!("{}}}", arm.pad));
+        lines.splice(arm.at..arm.end, body);
+        from = arm.at + 1;
+        changed = true;
+    }
+}
+
+/// Finds where a run that a jump skips ends.
+///
+/// That is its label, when nothing outside the run jumps into it
+/// ([`run_to_label`]), or else the brace that leaves its block, when the
+/// braces from there fall to the label ([`run_to_dedent`]).
+///
+/// # Arguments
+///
+/// * `text` - The body lines.
+/// * `jumps` - Their jumps ([`goto_index`]).
+/// * `at` - The jump's line.
+/// * `from` - The run's first line.
+/// * `ind` - The run's indentation.
+/// * `label` - The label's name.
+/// * `labels` - Whether the run may hold labels of its own.
+///
+/// # Returns
+///
+/// The line the run ends before, or `None` when neither ends it.
+fn run_end(
+    text: &Text<'_>,
+    jumps: &BTreeMap<String, Vec<usize>>,
     at: usize,
     from: usize,
-    end: usize,
-    head: String,
-    pad: &str,
-) {
-    let mut arm = vec![head];
-    arm.extend(
-        lines
-            .get(from..end)
-            .unwrap_or(&[])
-            .iter()
-            .map(|l| format!("  {l}")),
-    );
-    arm.push(format!("{pad}}}"));
-    lines.splice(at..end, arm);
+    ind: usize,
+    label: &str,
+    labels: RunLabels,
+) -> Option<usize> {
+    match run_to_label(text, from, ind, &format!("{label}:"), labels).filter(|(e, _)| *e > from) {
+        Some((end, inner)) => jumps_contained(jumps, &inner, at, end).then_some(end),
+        None => run_to_dedent(text, from, ind).filter(|&end| falls_to_label(text, end - 1, label)),
+    }
 }
 
 /// Finds the closing brace that ends a label-free run starting at `from`
@@ -1554,24 +1633,23 @@ fn splice_arm(
 ///
 /// # Arguments
 ///
-/// * `lines` - The body lines.
+/// * `text` - The body lines.
 /// * `from` - The first line of the run.
 /// * `ind` - The run's indentation.
-/// * `max` - Longest run looked at.
 ///
 /// # Returns
 ///
 /// The index of the `}` line below `ind`, when the run is not empty.
-fn run_to_dedent(lines: &[String], from: usize, ind: usize, max: usize) -> Option<usize> {
-    if lines.get(from)?.trim().starts_with('}') {
+fn run_to_dedent(text: &Text<'_>, from: usize, ind: usize) -> Option<usize> {
+    if text.line(from)?.1.starts_with('}') {
         return None;
     }
-    for (j, l) in lines.iter().enumerate().skip(from).take(max) {
-        let t = l.trim();
-        if indent_of(l) < ind {
+    for j in from..from.saturating_add(RUN_MAX) {
+        let (indent, t) = text.line(j)?;
+        if indent < ind {
             return (t == "}" && j > from).then_some(j);
         }
-        if is_label(l) || t.starts_with("case ") || t.starts_with("default:") {
+        if label_name(t).is_some() || t.starts_with("case ") || t.starts_with("default:") {
             return None;
         }
     }
@@ -1621,44 +1699,8 @@ pub(super) fn earlier_arms_leave(lines: &[String], at: usize) -> bool {
     }
 }
 
-/// A line's indentation and the length of its text without it.
-///
-/// A walk that reads the same lines for many jumps reads them through
-/// these instead of trimming each again: a line deep in the nesting is
-/// mostly spaces.
-#[derive(Debug, Clone, Copy)]
-struct Measured {
-    /// The indentation in bytes ([`indent_of`]).
-    indent: usize,
-    /// The length in bytes of the line's [`str::trim`] text.
-    len: usize,
-}
-
-impl Measured {
-    /// Measures each line.
-    ///
-    /// # Arguments
-    ///
-    /// * `lines` - The body lines.
-    fn of(lines: &[String]) -> Vec<Self> {
-        lines
-            .iter()
-            .map(|l| Self {
-                indent: indent_of(l),
-                len: l.trim().len(),
-            })
-            .collect()
-    }
-
-    /// Returns the measured line's text as [`str::trim`] would.
-    ///
-    /// # Arguments
-    ///
-    /// * `line` - The line these measure.
-    fn text(self, line: &str) -> &str {
-        line.get(self.indent..self.indent + self.len).unwrap_or("")
-    }
-}
+/// Longest run, in lines, folded into an arm.
+const RUN_MAX: usize = 200;
 
 /// How a run folded under a guard may hold labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1671,48 +1713,38 @@ pub(super) enum RunLabels {
 
 /// Finds the label `target` at indentation `ind` that ends a balanced run
 /// starting at `from`, with no `case` or `default` line and no dedent on
-/// the way.
+/// the way, within [`RUN_MAX`] lines.
 ///
 /// # Arguments
 ///
-/// * `lines` - The body lines.
-/// * `measured` - Each line's measure ([`Measured::of`] of `lines`).
+/// * `text` - The body lines.
 /// * `from` - The first line of the run.
 /// * `ind` - The indentation the label must stand at.
 /// * `target` - The label line, `L_x:`.
 /// * `labels` - Whether the run may hold labels of its own.
-/// * `max` - Longest run looked at.
 ///
 /// # Returns
 ///
 /// The label's index and the names of the labels inside the run, or
 /// `None` when no such run ends at the label.
 fn run_to_label(
-    lines: &[String],
-    measured: &[Measured],
+    text: &Text<'_>,
     from: usize,
     ind: usize,
     target: &str,
     labels: RunLabels,
-    max: usize,
 ) -> Option<(usize, Vec<String>)> {
     let mut depth = 0i32;
     let mut inner: Vec<String> = Vec::new();
-    for (j, (l, m)) in lines
-        .iter()
-        .zip(measured)
-        .enumerate()
-        .take((from + max).min(lines.len()))
-        .skip(from)
-    {
-        let t = m.text(l);
+    for j in from..from.saturating_add(RUN_MAX) {
+        let (indent, t) = text.line(j)?;
         if t.is_empty() {
             continue;
         }
-        if depth == 0 && m.indent == ind && t == target {
+        if depth == 0 && indent == ind && t == target {
             return Some((j, inner));
         }
-        if m.indent < ind || is_case(t) {
+        if indent < ind || is_case(t) {
             return None;
         }
         if let Some(name) = label_name(t) {
@@ -1754,79 +1786,42 @@ fn run_to_label(
 ///
 /// Whether anything was folded.
 pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels) -> bool {
-    /// Longest run folded into the arm.
-    const SPAN_MAX: usize = 200;
     if !lines.iter().any(|l| l.contains(") goto ")) {
         return false;
     }
-    let mut jumps = goto_index(lines);
-    let mut measured = Measured::of(lines);
-    let mut closers = None;
-    let mut changed = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let here = i;
-        i += 1;
-        let i = here;
-        let Some((cond, label)) = lines.get(i).and_then(|l| {
-            let (c, g) = conditional_goto(l.trim())?;
-            Some((c.to_owned(), g.to_owned()))
-        }) else {
-            continue;
-        };
-        let ind = lines.get(i).map_or(0, |l| indent_of(l));
-        let target = format!("{label}:");
-        let end = match run_to_label(lines, &measured, i + 1, ind, &target, labels, SPAN_MAX)
-            .filter(|(e, _)| *e > i + 1)
-        {
-            Some((end, inner)) => {
-                if !jumps_contained(&jumps, &inner, i, end) {
-                    continue;
-                }
-                end
-            }
-            None => match run_to_dedent(lines, i + 1, ind, SPAN_MAX) {
-                Some(end)
-                    if falls_to_label(
-                        lines,
-                        end - 1,
-                        &label,
-                        closers.get_or_insert_with(|| branch_closers(lines)),
-                    ) =>
-                {
-                    end
-                }
-                Some(_) | None => continue,
-            },
-        };
+    fold_arms(lines, |text, jumps, i| {
+        let (ind, t) = text.line(i)?;
+        let (cond, label) = conditional_goto(t)?;
+        let end = run_end(text, jumps, i, i + 1, ind, label, labels)?;
         let pad = " ".repeat(ind);
-        let head = format!("{pad}if ({}) {{", invert_condition(&cond));
-        splice_arm(lines, i, i + 1, end, head, &pad);
-        jumps = goto_index(lines);
-        measured = Measured::of(lines);
-        closers = None;
-        changed = true;
-    }
-    changed
+        Some(Arm {
+            at: i,
+            from: i + 1,
+            end,
+            head: format!("{pad}if ({}) {{", invert_condition(cond)),
+            pad,
+        })
+    })
 }
 
 #[cfg(test)]
 mod jump_tests {
-    use super::{Measured, Nest, flip_jump_pairs, indent_of, loop_exits};
+    use super::{Nest, Text, flip_jump_pairs, indent_of, loop_exits};
     use crate::analysis::decompile::tests::drawn_body;
     use crate::analysis::decompile::verify::Rng;
 
-    /// A line's measure gives back its indentation and its trimmed text,
-    /// so a walk reading lines through it reads what trimming them did.
+    /// A view gives back each line's indentation and trimmed text.
     ///
-    /// The lines are drawn bodies with tabs, wide spaces and trailing
-    /// blanks around them, and lines of blanks only.
+    /// A walk reading lines through it reads what trimming them did, the
+    /// first read and a kept one alike. The lines are drawn bodies with
+    /// tabs, wide spaces and trailing blanks around them, and lines of
+    /// blanks only, read last to first.
     #[test]
     #[expect(
         clippy::missing_panics_doc,
         reason = "assertions are the point of a test"
     )]
-    fn a_measure_reads_as_the_trimmed_line() {
+    fn a_view_reads_as_the_trimmed_line() {
         const BLANKS: [&str; 5] = ["", " ", "\t", "\u{3000}", "  \t "];
         let mut draw = Rng(0x6a09_e667_f3bc_c908);
         for _ in 0..500 {
@@ -1834,10 +1829,12 @@ mod jump_tests {
                 .into_iter()
                 .map(|l| format!("{}{l}{}", draw.pick(&BLANKS), draw.pick(&BLANKS)))
                 .collect();
-            for (l, m) in lines.iter().zip(Measured::of(&lines)) {
-                assert_eq!(m.indent, indent_of(l), "{l:?}");
-                assert_eq!(m.text(l), l.trim(), "{l:?}");
+            let text = Text::new(&lines);
+            for (j, l) in lines.iter().enumerate().rev() {
+                assert_eq!(text.line(j), Some((indent_of(l), l.trim())), "{l:?}");
+                assert_eq!(text.line(j), Some((indent_of(l), l.trim())), "{l:?}");
             }
+            assert_eq!(text.line(lines.len()), None);
         }
     }
 
