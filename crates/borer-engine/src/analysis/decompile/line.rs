@@ -1119,6 +1119,24 @@ pub(super) fn split_arguments(args: &str) -> Vec<&str> {
     out
 }
 
+/// Returns `count` lines of words drawn from `pool` by a generator seeded
+/// with `seed`, three to six words a line, for tests that compare an index
+/// with a scan of every line.
+///
+/// # Arguments
+///
+/// * `pool` - The words, not empty.
+/// * `seed` - The generator's seed, not zero.
+/// * `count` - How many lines.
+#[cfg(test)]
+pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String> {
+    let mut rng = super::verify::Rng(seed);
+    let mut pick = |n: usize| usize::try_from(rng.next() % 64).unwrap_or(0) % n;
+    (0..count)
+        .map(|_| (0..3 + pick(4)).map(|_| pool[pick(pool.len())]).collect())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{impure, word_positions};

@@ -285,7 +285,7 @@ pub(in crate::analysis::decompile) fn inferred_type(
 /// to 32 bits and never widens it back, and of each assignment what the
 /// destination is declared as, which a search of every line for each
 /// variable answered at the cost of the text times its variables.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::analysis::decompile) struct Casts<'a> {
     /// The word after each `(int64_t)(int32_t)`.
     widened: BTreeSet<&'a str>,
@@ -295,6 +295,10 @@ pub(in crate::analysis::decompile) struct Casts<'a> {
     scalars: BTreeMap<&'a str, &'static str>,
     /// The words of every line carrying `// @` ([`global_name`]).
     globals: BTreeSet<&'a str>,
+    /// The lines the casts were read from, with the lines each word is on
+    /// ([`var_reads_are_byte`] reads only those of the variable it asks
+    /// about).
+    text: IndexedLines<'a>,
 }
 
 impl<'a> Casts<'a> {
@@ -304,7 +308,13 @@ impl<'a> Casts<'a> {
     ///
     /// * `lines` - The function, header lines included.
     pub(in crate::analysis::decompile) fn of(lines: &'a [String]) -> Self {
-        let mut casts = Self::default();
+        let mut casts = Self {
+            widened: BTreeSet::new(),
+            narrowed: BTreeSet::new(),
+            scalars: BTreeMap::new(),
+            globals: BTreeSet::new(),
+            text: IndexedLines::new(lines),
+        };
         for line in lines.iter().filter(|l| !l.starts_with("//")) {
             for (close, _) in line.match_indices(')') {
                 let (Some(head), Some(rest)) = (line.get(..close), line.get(close + 1..)) else {
@@ -412,7 +422,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
                 stored
             } else if head.trim() == "return" && tail.trim_start().starts_with(';') {
                 scalar_width(signature_result(lines)?)?
-            } else if let Some(width) = assigned_width(lines, casts, head, tail) {
+            } else if let Some(width) = assigned_width(casts, head, tail) {
                 width
             } else if let Some(bits) = mask_width(tail).or_else(|| offset_mask_width(head, tail)) {
                 if has_cast32
@@ -588,16 +598,10 @@ fn is_offset_stmt_tail(tail: &str, paren: bool) -> bool {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, declarations included.
-/// * `casts` - The casts of `lines` ([`Casts::of`]).
+/// * `casts` - The casts of the function ([`Casts::of`]).
 /// * `head` - The line up to the name.
 /// * `tail` - The line after the name.
-fn assigned_width(
-    lines: &[String],
-    casts: &Casts<'_>,
-    head: &str,
-    tail: &str,
-) -> Option<&'static str> {
+fn assigned_width(casts: &Casts<'_>, head: &str, tail: &str) -> Option<&'static str> {
     let h = head.trim();
     let (dest, paren) = if let Some(d) = h.strip_suffix(" = (") {
         (d.trim(), true)
@@ -609,7 +613,7 @@ fn assigned_width(
     }
     if vars::is_var_name(dest)
         && is_offset_stmt_tail(tail, paren)
-        && (var_reads_are_byte(lines, dest, BYTE_COPY_HOPS) || is_byte_xor_accum(lines, dest))
+        && (var_reads_are_byte(casts, dest, BYTE_COPY_HOPS) || is_byte_xor_accum(casts, dest))
     {
         return Some("uint8_t");
     }
@@ -624,7 +628,15 @@ fn assigned_width(
 
 /// Tells whether `dest` is an 8-bit XOR accumulator (`dest ^= *(uint8_t*)...`)
 /// whose only other occurrence past its initialization is `return dest;`.
-fn is_byte_xor_accum(lines: &[String], dest: &str) -> bool {
+///
+/// Every line the scan reads names `dest`, so it reads only those.
+///
+/// # Arguments
+///
+/// * `casts` - The casts of the function ([`Casts::of`]).
+/// * `dest` - A `varN` local name.
+fn is_byte_xor_accum(casts: &Casts<'_>, dest: &str) -> bool {
+    let lines = casts.text.lines();
     if !matches!(
         signature_result(lines).and_then(scalar_width),
         Some("uint8_t" | "int8_t")
@@ -636,8 +648,12 @@ fn is_byte_xor_accum(lines: &[String], dest: &str) -> bool {
     let ret_stmt = format!("return {dest};");
     let mut has_xor = false;
     let mut has_ret = false;
-    for line in lines
+    for line in casts
+        .text
+        .words()
+        .on(dest)
         .iter()
+        .filter_map(|&k| lines.get(k))
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
         let t = line.trim();
@@ -667,15 +683,23 @@ const BYTE_COPY_HOPS: u8 = 1;
 /// Tells whether `dest` is read at least once and every read of `dest`
 /// uses only its low 8 bits.
 ///
+/// The reads are on the lines that name `dest` as a word, so only those
+/// are read, in order.
+///
 /// # Arguments
 ///
-/// * `lines` - The function, declarations included.
+/// * `casts` - The casts of the function ([`Casts::of`]).
 /// * `dest` - A `varN` local name.
 /// * `depth` - Remaining copy hops to follow.
-fn var_reads_are_byte(lines: &[String], dest: &str, depth: u8) -> bool {
+fn var_reads_are_byte(casts: &Casts<'_>, dest: &str, depth: u8) -> bool {
+    let lines = casts.text.lines();
     let mut reads = 0usize;
-    for line in lines
+    for line in casts
+        .text
+        .words()
+        .on(dest)
         .iter()
+        .filter_map(|&k| lines.get(k))
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
         for at in word_positions(line, dest) {
@@ -692,9 +716,9 @@ fn var_reads_are_byte(lines: &[String], dest: &str, depth: u8) -> bool {
                 || (depth > 0
                     && head.trim().strip_suffix(" =").is_some_and(|d| {
                         is_offset_stmt_tail(tail, false)
-                            && (matches!(declared_scalar(lines, d), Some("uint8_t" | "int8_t"))
+                            && (matches!(casts.scalars.get(d), Some(&("uint8_t" | "int8_t")))
                                 || (vars::is_var_name(d)
-                                    && var_reads_are_byte(lines, d, depth - 1)))
+                                    && var_reads_are_byte(casts, d, depth - 1)))
                     }));
             if !byte_use {
                 return false;
@@ -1612,7 +1636,120 @@ fn agreed(found: Option<&str>, t: String) -> Option<String> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Casts, Slot, api_pointer, inferred_type, pointed_at, slot_at};
+    use super::{
+        Casts, Slot, api_pointer, declared_scalar, inferred_type, pointed_at, slot_at,
+        var_reads_are_byte,
+    };
+    use crate::analysis::decompile::line::{drawn_lines, word_positions};
+
+    /// The lines the index gives a name are the lines a search of every
+    /// line finds it on as a word, in order: names that are prefixes of each
+    /// other, names inside strings and inside longer words.
+    ///
+    /// # Panics
+    ///
+    /// When the index and the search disagree on a name.
+    #[test]
+    fn the_word_index_finds_the_lines_a_scan_finds() {
+        let pool = [
+            "var1",
+            "var10",
+            "avar1",
+            "var1_x",
+            "\"var1 \"",
+            "(uint8_t)",
+            " = ",
+            " & 0xff",
+            ";",
+            "// ",
+            "var2",
+            "*(uint8_t*)",
+            "(var10)",
+            " ",
+            "v",
+            "x->var1",
+        ];
+        for seed in [0x2545_f491_4f6c_dd1d, 7, 0x9e37_79b9_7f4a_7c15] {
+            let lines = drawn_lines(&pool, seed, 200);
+            let casts = Casts::of(&lines);
+            for name in ["var1", "var10", "var2", "v", "x", "avar1", "var1_x"] {
+                let scanned: Vec<usize> = (0..lines.len())
+                    .filter(|&k| !word_positions(&lines[k], name).is_empty())
+                    .collect();
+                assert_eq!(
+                    casts.text.words().on(name),
+                    scanned,
+                    "{name} with {seed:#x}"
+                );
+            }
+        }
+    }
+
+    /// The narrow declarations read once give each name what a search of
+    /// every line for its first narrow declaration gives.
+    ///
+    /// # Panics
+    ///
+    /// When the two disagree on a name.
+    #[test]
+    fn declared_widths_read_once_agree_with_a_search() {
+        let pool = [
+            "uint8_t var1;",
+            "uint64_t var1, var10;",
+            "int8_t var10, var2;",
+            "char *var2;",
+            "// uint8_t var3;",
+            "uint16_t var3;",
+            "bool var1;",
+            "var1 = 0;",
+            "uint8_t var2 // x;",
+        ];
+        for seed in [3, 0x51_7cc1_b727_220a] {
+            for lines in drawn_lines(&pool, seed, 40).iter().map(|l| vec![l.clone()]) {
+                let casts = Casts::of(&lines);
+                for name in ["var1", "var10", "var2", "var3", "var"] {
+                    assert_eq!(
+                        casts.scalars.get(name).copied(),
+                        declared_scalar(&lines, name)
+                    );
+                }
+            }
+            let pooled: Vec<String> = pool.iter().map(|l| (*l).to_owned()).collect();
+            let casts = Casts::of(&pooled);
+            for name in ["var1", "var10", "var2", "var3", "var"] {
+                assert_eq!(
+                    casts.scalars.get(name).copied(),
+                    declared_scalar(&pooled, name)
+                );
+            }
+        }
+    }
+
+    /// A copy read only as a byte reads as one, and a longer name that
+    /// starts with it, read wider, does not make it wider.
+    ///
+    /// # Panics
+    ///
+    /// When a copy's reads are misread.
+    #[test]
+    fn a_copy_read_as_a_byte_is_told_from_a_longer_name() {
+        let text = lines(concat!(
+            "uint64_t var1, var10;\n",
+            "var1 = a1;\n",
+            "var10 = a1;\n",
+            "*(uint8_t*)a2 = var1;\n",
+            "*(uint32_t*)a3 = var10;\n",
+            "puts(\"var1 var10\");\n",
+        ));
+        let casts = Casts::of(&text);
+        assert!(!var_reads_are_byte(&casts, "var1", 1));
+        assert!(!var_reads_are_byte(&casts, "var10", 1));
+        let quiet = text.get(..5).unwrap_or_default().to_vec();
+        let casts = Casts::of(&quiet);
+        assert!(var_reads_are_byte(&casts, "var1", 1));
+        assert!(!var_reads_are_byte(&casts, "var10", 1));
+        assert!(!var_reads_are_byte(&casts, "var2", 1));
+    }
 
     /// Returns what a search of every line not a comment says of `name`:
     /// cast to 32 bits and never sign extended back.
