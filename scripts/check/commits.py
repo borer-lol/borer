@@ -3,11 +3,11 @@
 
     python scripts/check/commits.py [base]
 
-A title is one line, `type: summary`, at most 72 characters of plain ASCII:
-the type one of the listed words, no scope in parentheses, no period at
-the end. (Lowercase is left to review: a proper noun such as Qt may start
-a summary.) Below the title the only
-thing allowed is a blank line and `Co-Authored-By:` trailers. The base is
+A title is one line, `(tag): summary`, at most 72 characters of plain ASCII,
+no period at the end. The tag is the area the change belongs to (AREAS), or,
+when no single area fits, the kind of change (KINDS). (Lowercase is left to
+review: a proper noun such as Qt may start a summary.) Nothing follows the
+title: no body and no trailer, a co-author line included. The base is
 the upstream of the current branch, or `origin/main`; with neither, there
 is nothing pushed to compare with and the check passes, saying so.
 
@@ -22,7 +22,28 @@ import os
 import subprocess
 import sys
 
-TYPES = ("add", "fix", "improve", "refactor", "perf", "docs", "test", "chore", "revert")
+AREAS = (
+    "engine",
+    "loader",
+    "lift",
+    "decompile",
+    "analysis",
+    "emulate",
+    "live",
+    "server",
+    "front",
+    "app",
+    "fixtures",
+    "fuzz",
+    "gate",
+    "ci",
+    "build",
+    "deps",
+    "release",
+    "docs",
+    "plugins",
+)
+KINDS = ("add", "fix", "improve", "refactor", "perf", "test", "chore", "revert")
 TITLE_MAX = 72
 
 
@@ -66,22 +87,17 @@ def problems(message: str) -> list[str]:
     lines = message.rstrip("\n").split("\n")
     title, rest = lines[0], lines[1:]
     found: list[str] = []
-    kind, sep, summary = title.partition(": ")
-    if not sep or kind not in TYPES:
-        found.append(f"type is not one of {', '.join(TYPES)}")
-    if "(" in kind:
-        found.append("no scope in parentheses")
+    tag, sep, _summary = title.partition("): ")
+    if not sep or not tag.startswith("(") or tag[1:] not in AREAS + KINDS:
+        found.append(f"title is not `(tag): summary` with a tag from {', '.join(AREAS + KINDS)}")
     if len(title) > TITLE_MAX:
         found.append(f"title is {len(title)} characters, the cap is {TITLE_MAX}")
     if not title.isascii():
         found.append("title is not plain ASCII")
     if title.endswith("."):
         found.append("title ends with a period")
-    body = [line for line in rest if line.strip()]
-    if any(not line.startswith("Co-Authored-By:") for line in body):
-        found.append("a body below the title; only Co-Authored-By trailers may follow it")
-    if body and rest and rest[0].strip():
-        found.append("no blank line between the title and the trailer")
+    if any(line.strip() for line in rest):
+        found.append("text below the title; a commit is its title, with no body or trailer")
     return found
 
 

@@ -84,7 +84,7 @@
     },
     {
       "id": "commits",
-      "rule": "Each commit holds one concern. Commit and PR titles are `type: summary`: lowercase, imperative, plain ASCII, at most 72 characters, no scope, no trailing period; type is one of add, fix, improve, refactor, perf, docs, test, chore, revert.",
+      "rule": "Each commit holds one concern. Commit and PR titles are `(tag): summary`: lowercase, imperative, plain ASCII, at most 72 characters, no trailing period, no body or trailer; the tag is the area (engine, loader, lift, decompile, analysis, emulate, live, server, front, app, fixtures, fuzz, gate, ci, build, deps, release, docs, plugins) or, when no area fits, the kind (add, fix, improve, refactor, perf, test, chore, revert).",
       "severity": "low"
     }
   ]
