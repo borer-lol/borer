@@ -228,6 +228,9 @@ pub(super) fn partial_hint(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -
 
 /// The checks in one function, at most [`CHECKS_MAX`].
 ///
+/// Every check needs a multiply on its cycle ([`muls_in`]), so a function
+/// with none has no check and its cycles are not looked for.
+///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
@@ -240,26 +243,49 @@ pub(super) fn partial_hint(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -
 /// The checks, filled in by one forward scan.
 fn checks_of(p: &Program, a: &Analysis, f: &Function, bitness: u32) -> Vec<Check> {
     let instrs = function_instructions(p, a, f.entry);
-    if instrs.is_empty() {
+    if !instrs.iter().any(multiplies) {
         return Vec::new();
     }
+    checks_in(p, a, f, bitness, &instrs)
+}
+
+/// The checks on the cycles of a function, at most [`CHECKS_MAX`].
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `f` - The function.
+/// * `bitness` - Decoder bitness.
+/// * `instrs` - The function's instructions.
+///
+/// # Returns
+///
+/// The checks, filled in by one forward scan.
+fn checks_in(
+    p: &Program,
+    a: &Analysis,
+    f: &Function,
+    bitness: u32,
+    instrs: &[Instruction],
+) -> Vec<Check> {
     let mut factory = InstructionInfoFactory::new();
     let volatile = volatile_registers(p, f.entry, bitness);
     let mut pending = Vec::new();
     let mut seen_extract = BTreeSet::new();
     for cycle in cycles_of(f) {
-        let Some(counter) = counter_of(p, f, &cycle, &instrs, bitness) else {
+        let Some(counter) = counter_of(p, f, &cycle, instrs, bitness) else {
             continue;
         };
-        let Some(extract) = extract_of(&cycle, f, &instrs, bitness) else {
+        let Some(extract) = extract_of(&cycle, f, instrs, bitness) else {
             continue;
         };
-        if !seen_extract.insert(extract.at) || muls_in(&cycle, f, &instrs, bitness).is_empty() {
+        if !seen_extract.insert(extract.at) || muls_in(&cycle, f, instrs, bitness).is_empty() {
             continue;
         }
         pending.push(Check {
-            stored: cycle_slots(f, &cycle, &instrs, bitness, &mut factory),
-            written: cycle_regs(f, &cycle, &instrs, bitness, volatile, &mut factory),
+            stored: cycle_slots(f, &cycle, instrs, bitness, &mut factory),
+            written: cycle_regs(f, &cycle, instrs, bitness, volatile, &mut factory),
             cycle,
             counter,
             extract,
@@ -274,7 +300,7 @@ fn checks_of(p: &Program, a: &Analysis, f: &Function, bitness: u32) -> Vec<Check
         }
     }
     if !pending.is_empty() {
-        fold(p, a, f, bitness, &instrs, &mut pending);
+        fold(p, a, f, bitness, instrs, &mut pending);
     }
     pending
 }
@@ -513,7 +539,7 @@ fn counter_of(
 ) -> Option<Counter> {
     let inc: BTreeSet<Register> = instrs
         .iter()
-        .filter(|i| on_cycle(f, cycle, i.ip()) && increments(i, bitness))
+        .filter(|i| increments(i, bitness) && on_cycle(f, cycle, i.ip()))
         .filter_map(|i| reg_op(i, 0, bitness))
         .collect();
     if inc.is_empty() {
@@ -565,7 +591,7 @@ fn counter_of(
         let ge = matches!(term.condition_code(), ConditionCode::ge | ConditionCode::ae);
         let from_zero = instrs
             .iter()
-            .any(|i| !on_cycle(f, cycle, i.ip()) && zeros(i, reg, bitness));
+            .any(|i| zeros(i, reg, bitness) && !on_cycle(f, cycle, i.ip()));
         return Some(Counter {
             reg,
             imm,
@@ -661,12 +687,12 @@ fn extract_of(
     bitness: u32,
 ) -> Option<Extract> {
     for (n, i) in instrs.iter().enumerate() {
-        if !on_cycle(f, cycle, i.ip()) {
-            continue;
-        }
         let Some((how, count_reg, imm)) = shift_of(i, bitness) else {
             continue;
         };
+        if !on_cycle(f, cycle, i.ip()) {
+            continue;
+        }
         let Some(dest) = reg_op(i, 0, bitness) else {
             continue;
         };
@@ -878,13 +904,21 @@ fn mem_index(i: &Instruction, bitness: u32) -> Option<(Register, i64, Register, 
 fn muls_in(cycle: &Cycle, f: &Function, instrs: &[Instruction], bitness: u32) -> Vec<Know> {
     instrs
         .iter()
-        .filter(|i| on_cycle(f, cycle, i.ip()))
-        .filter(|i| matches!(i.mnemonic(), Mnemonic::Mul | Mnemonic::Imul))
+        .filter(|i| multiplies(i) && on_cycle(f, cycle, i.ip()))
         .find_map(|i| {
             let sources = mul_sources(i, bitness);
             (!sources.is_empty()).then_some(sources)
         })
         .unwrap_or_default()
+}
+
+/// Tells whether the instruction is a multiply, `mul` or `imul`.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn multiplies(i: &Instruction) -> bool {
+    matches!(i.mnemonic(), Mnemonic::Mul | Mnemonic::Imul)
 }
 
 /// The multiplicands a multiply reads.
@@ -1759,8 +1793,10 @@ pub(super) fn reg_name(reg: Register) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Env, Facts, apply, canonical};
-    use crate::analysis::Analysis;
+    use super::{
+        Env, Facts, apply, canonical, checks_in, checks_of, function_instructions, render_checks,
+    };
+    use crate::analysis::{Analysis, Overlay};
     use crate::isa::x86::{Decoder, DecoderOptions, Register};
     use crate::program::{Arch, Program};
     use std::collections::BTreeMap;
@@ -1861,5 +1897,72 @@ mod tests {
         ];
         let eax = scanned(&code, 64).concrete(canonical(Register::EAX, 64));
         assert_eq!(eax, Some(0xffff_fffc));
+    }
+
+    /// Returns the counted loop of a partial product check, entered at
+    /// `0x1000`, with `product` where its multiply stands.
+    ///
+    /// # Arguments
+    ///
+    /// * `product` - Four bytes of one instruction.
+    fn product_loop(product: [u8; 4]) -> Vec<u8> {
+        let [p0, p1, p2, p3] = product;
+        vec![
+            0x45, 0x31, 0xff, // ASM: xor r15d, r15d
+            0x4c, 0x8d, 0x0d, 0xd6, 0x11, 0x00, 0x00, // ASM: lea r9, [rip+0x11d6]
+            0x4c, 0x8d, 0x05, 0xef, 0x0f, 0x00, 0x00, // ASM: lea r8, [rip+0xfef]
+            0xeb, 0x00, // ASM: jmp 0x1013
+            0x48, 0x8b, 0xc1, // ASM: mov rax, rcx
+            p0, p1, p2, p3, // ASM: mul qword [r8+r15*8], or what stands there
+            0x48, 0xc1, 0xea, 0x3d, // ASM: shr rdx, 61
+            0x43, 0x3a, 0x14, 0x39, // ASM: cmp dl, [r9+r15]
+            0x49, 0xff, 0xc7, // ASM: inc r15
+            0x49, 0x83, 0xff, 0x3c, // ASM: cmp r15, 0x3c
+            0x7d, 0x02, // ASM: jge 0x102d
+            0xeb, 0xe6, // ASM: jmp 0x1013
+            0x31, 0xc0, // ASM: xor eax, eax
+            0xc3, // ASM: ret
+        ]
+    }
+
+    /// Returns the report of the function at `0x1000` of `code` through
+    /// the multiply gate ([`checks_of`]) and from every cycle without it
+    /// ([`checks_in`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The function's bytes.
+    ///
+    /// # Panics
+    ///
+    /// When no function starts at `0x1000`.
+    fn gated_and_not(code: &[u8]) -> [String; 2] {
+        let p = Program::raw_x64(code);
+        let a = Analysis::compute(&p);
+        let f = a.function_at(0x1000).expect("a function at the entry");
+        let instrs = function_instructions(&p, &a, f.entry);
+        [checks_of(&p, &a, f, 64), checks_in(&p, &a, f, 64, &instrs)]
+            .map(|checks| render_checks(&a, &Overlay::default(), f, &checks))
+    }
+
+    /// The loop with its multiply holds one check and the same loop adding
+    /// in its place none, through the gate as without it.
+    ///
+    /// # Panics
+    ///
+    /// When the gate and the scan of every cycle disagree, or the count is
+    /// off.
+    #[test]
+    fn a_function_without_a_multiply_has_no_check() {
+        let [gated, plain] = gated_and_not(&product_loop([
+            0x4b, 0xf7, 0x24, 0xf8, // ASM: mul qword [r8+r15*8]
+        ]));
+        assert!(gated.starts_with("# 1 partial product check in"), "{gated}");
+        assert_eq!(gated, plain);
+        let [gated, plain] = gated_and_not(&product_loop([
+            0x4b, 0x03, 0x14, 0xf8, // ASM: add rdx, [r8+r15*8]
+        ]));
+        assert!(gated.starts_with("# 0 partial product check"), "{gated}");
+        assert_eq!(gated, plain);
     }
 }
