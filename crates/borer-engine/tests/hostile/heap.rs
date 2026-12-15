@@ -5,6 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use borer_engine::program::read_regular;
 
@@ -134,6 +135,53 @@ pub(crate) fn kept<T>(f: impl FnOnce() -> T) -> (T, usize) {
         out,
         HEAP.live.load(Ordering::Relaxed).saturating_sub(before),
     )
+}
+
+/// Runs `run` and says how long it took.
+///
+/// # Arguments
+///
+/// * `run` - The work to time.
+///
+/// # Returns
+///
+/// The result and the time `run` took.
+pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the tests bound the time a hostile input takes"
+    )]
+    let started = std::time::Instant::now();
+    let out = run();
+    (out, started.elapsed())
+}
+
+/// Checks that `times` times the size takes at most 32 times as long as
+/// the size, with 100 ms to spare for a loaded machine.
+///
+/// # Arguments
+///
+/// * `what` - The input's name, for the message.
+/// * `size` - The smaller size.
+/// * `times` - How many times the smaller size the larger is.
+/// * `took` - How long the work of a size takes ([`timed`]).
+///
+/// # Panics
+///
+/// When the larger size takes longer than that.
+pub(crate) fn assert_scales(
+    what: &str,
+    size: usize,
+    times: usize,
+    took: impl Fn(usize) -> Duration,
+) {
+    let short = took(size);
+    let long = took(times * size);
+    assert!(
+        long <= short * 32 + Duration::from_millis(100),
+        "{what}: {} took {long:?}, {size} took {short:?}",
+        times * size
+    );
 }
 
 /// Takes the serial lock, poisoned or not.

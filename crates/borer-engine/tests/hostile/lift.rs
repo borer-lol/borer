@@ -170,34 +170,21 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
         p.format = BinaryFormat::Pe;
         let a = Analysis::compute(&p);
         let o = Overlay::default();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test bounds the time a hostile image takes"
-        )]
-        let started = std::time::Instant::now();
-        let text = decompile(&p, &a, &o, 0x40_1000);
-        std::hint::black_box(next_steps_for(
-            &p,
-            &a,
-            &o,
-            0x40_1000,
-            text.as_deref().unwrap_or_default(),
-        ));
-        let took = started.elapsed();
+        let (text, took) = super::timed(|| {
+            let text = decompile(&p, &a, &o, 0x40_1000);
+            std::hint::black_box(next_steps_for(
+                &p,
+                &a,
+                &o,
+                0x40_1000,
+                text.as_deref().unwrap_or_default(),
+            ));
+            text
+        });
         assert!(text.is_none_or(|t| !t.is_empty()));
         took
     };
-    let short = timed(RUNGS);
-    let long = timed(8 * RUNGS);
-    println!(
-        "ladder: {RUNGS} jumps in {short:?}, {} in {long:?}",
-        8 * RUNGS
-    );
-    assert!(
-        long <= short * 32 + std::time::Duration::from_millis(100),
-        "{} jumps took {long:?}, {RUNGS} took {short:?}",
-        8 * RUNGS
-    );
+    super::assert_scales("ladder", RUNGS, 8, timed);
 }
 
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.

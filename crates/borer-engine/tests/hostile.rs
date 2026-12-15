@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use borer_engine::program::{FileOff, Program, Section, SymbolKind, read_regular};
 use borer_engine::{analysis::Analysis, num::from_usize};
-use heap::{kept, measured, serial};
+use heap::{assert_scales, kept, measured, serial, timed};
 
 #[path = "common/elfgen.rs"]
 #[expect(dead_code, reason = "writer helpers serve integration tests")]

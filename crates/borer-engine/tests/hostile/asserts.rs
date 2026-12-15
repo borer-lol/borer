@@ -7,7 +7,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section};
 
-use super::{LOAD_HEAP_PER_BYTE, measured, serial};
+use super::{LOAD_HEAP_PER_BYTE, assert_scales, measured, serial, timed};
 
 /// Where `.text` starts, and the function there.
 const TEXT: u64 = 0x1000;
@@ -91,30 +91,14 @@ fn many_assert_sites_in_one_function_read_in_linear_time() {
     /// Sites in the smaller function.
     const SITES: usize = 5000;
     let _serial = serial();
-    let timed = |n: usize| {
+    let timed_sites = |n: usize| {
         let p = asserting(n);
         let a = Analysis::compute(&p);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the test bounds the time a hostile image takes"
-        )]
-        let started = std::time::Instant::now();
-        let text = asserted_fields_tsv(&p, &a, &Overlay::default(), "zzz");
-        let took = started.elapsed();
+        let (text, took) = timed(|| asserted_fields_tsv(&p, &a, &Overlay::default(), "zzz"));
         assert!(text.starts_with("# 0 of 0 asserted field names"), "{text}");
         took
     };
-    let short = timed(SITES);
-    let long = timed(8 * SITES);
-    println!(
-        "assert sites: {SITES} in {short:?}, {} in {long:?}",
-        8 * SITES
-    );
-    assert!(
-        long <= short * 32 + std::time::Duration::from_millis(100),
-        "{} sites took {long:?}, {SITES} took {short:?}",
-        8 * SITES
-    );
+    assert_scales("assert sites", SITES, 8, timed_sites);
 }
 
 /// The assert conditions reader holds no text for the references that are
