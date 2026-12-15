@@ -740,6 +740,8 @@ pub(super) struct Text<'l> {
     /// Per line, whether it closes an `if` or `else` block
     /// ([`Text::closes_branch`]); built at the first question.
     closers: std::cell::OnceCell<Vec<bool>>,
+    /// The lines' jumps by label ([`goto_index`]); built at the first read.
+    jumps: std::cell::OnceCell<BTreeMap<String, Vec<usize>>>,
 }
 
 impl<'l> Text<'l> {
@@ -753,7 +755,14 @@ impl<'l> Text<'l> {
             lines,
             measures: std::cell::OnceCell::new(),
             closers: std::cell::OnceCell::new(),
+            jumps: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Returns the lines' jumps by label ([`goto_index`]), indexed at the
+    /// first read.
+    pub(super) fn jumps(&self) -> &BTreeMap<String, Vec<usize>> {
+        self.jumps.get_or_init(|| goto_index(self.lines))
     }
 
     /// Returns the lines.
@@ -1498,7 +1507,7 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
     if !lines.iter().any(|l| l.contains("goto ")) {
         return false;
     }
-    fold_arms(lines, |text, jumps, i| {
+    fold_arms(lines, |text, i| {
         let all = text.lines();
         let (ind, t) = text.line(i).filter(|_| i + 2 < all.len())?;
         let target = is_goto(t).then(|| goto_target(t)).flatten()?;
@@ -1518,7 +1527,7 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
         {
             return None;
         }
-        let end = run_end(text, jumps, i, i + 2, outer, target, RunLabels::Contained)?;
+        let end = run_end(text, i, i + 2, outer, target, RunLabels::Contained)?;
         let pad = " ".repeat(outer);
         Some(Arm {
             at: i,
@@ -1549,28 +1558,25 @@ struct Arm {
 /// text as the folds before it left it.
 ///
 /// After a fold the search goes on at the line after the arm's head, in a
-/// new view of the edited lines and a new index of their jumps.
+/// new view of the edited lines, which indexes their jumps only when a
+/// search reads them ([`Text::jumps`]).
 ///
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
-/// * `find` - The arm the jump on a line folds into, given the view, the
-///   index of jumps ([`goto_index`]) and the line.
+/// * `find` - The arm the jump on a line folds into, given the view and
+///   the line.
 ///
 /// # Returns
 ///
 /// Whether anything was folded.
-fn fold_arms(
-    lines: &mut Vec<String>,
-    find: impl Fn(&Text<'_>, &BTreeMap<String, Vec<usize>>, usize) -> Option<Arm>,
-) -> bool {
+fn fold_arms(lines: &mut Vec<String>, find: impl Fn(&Text<'_>, usize) -> Option<Arm>) -> bool {
     let mut changed = false;
     let mut from = 0;
     loop {
         let arm = {
             let text = Text::new(lines);
-            let jumps = goto_index(lines);
-            (from..lines.len()).find_map(|i| find(&text, &jumps, i))
+            (from..lines.len()).find_map(|i| find(&text, i))
         };
         let Some(arm) = arm else {
             return changed;
@@ -1598,8 +1604,7 @@ fn fold_arms(
 ///
 /// # Arguments
 ///
-/// * `text` - The body lines.
-/// * `jumps` - Their jumps ([`goto_index`]).
+/// * `text` - The body lines, and their jumps ([`Text::jumps`]).
 /// * `at` - The jump's line.
 /// * `from` - The run's first line.
 /// * `ind` - The run's indentation.
@@ -1611,7 +1616,6 @@ fn fold_arms(
 /// The line the run ends before, or `None` when neither ends it.
 fn run_end(
     text: &Text<'_>,
-    jumps: &BTreeMap<String, Vec<usize>>,
     at: usize,
     from: usize,
     ind: usize,
@@ -1619,7 +1623,7 @@ fn run_end(
     labels: RunLabels,
 ) -> Option<usize> {
     match run_to_label(text, from, ind, &format!("{label}:"), labels).filter(|(e, _)| *e > from) {
-        Some((end, inner)) => jumps_contained(jumps, &inner, at, end).then_some(end),
+        Some((end, inner)) => jumps_contained(text.jumps(), &inner, at, end).then_some(end),
         None => run_to_dedent(text, from, ind).filter(|&end| falls_to_label(text, end - 1, label)),
     }
 }
@@ -1789,10 +1793,10 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
     if !lines.iter().any(|l| l.contains(") goto ")) {
         return false;
     }
-    fold_arms(lines, |text, jumps, i| {
+    fold_arms(lines, |text, i| {
         let (ind, t) = text.line(i)?;
         let (cond, label) = conditional_goto(t)?;
-        let end = run_end(text, jumps, i, i + 1, ind, label, labels)?;
+        let end = run_end(text, i, i + 1, ind, label, labels)?;
         let pad = " ".repeat(ind);
         Some(Arm {
             at: i,
