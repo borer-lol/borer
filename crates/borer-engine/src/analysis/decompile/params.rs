@@ -338,14 +338,7 @@ fn home_spills(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> BTreeM
                 && instr.op1_kind() == OpKind::Register
                 && matches!(instr.memory_size().size(), 4 | 8)
                 && lift::canon(instr.op1_register(), 64) == canon;
-            let forwarded = matches!(
-                instr.flow_control(),
-                FlowControl::Call
-                    | FlowControl::IndirectCall
-                    | FlowControl::UnconditionalBranch
-                    | FlowControl::IndirectBranch
-            ) && (instr.flow_control() == FlowControl::IndirectCall
-                || lift::forwarded_reads(ctx, &mut factory, instr).contains(&canon));
+            let forwarded = reads_by_proxy(ctx, &mut factory, instr, canon);
             let info = factory.info(instr);
             let reads = forwarded
                 || info.used_registers().iter().any(|u| {
@@ -393,6 +386,44 @@ fn home_spills(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> BTreeM
     out
 }
 
+/// Tells whether an instruction reads `canon` without naming it: an
+/// indirect call, which may read any register, or a call, a jump or a fast
+/// fail whose reads [`lift::forwarded_reads`] finds it among.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the convention.
+/// * `factory` - Reused instruction-info factory.
+/// * `instr` - The instruction.
+/// * `canon` - The canonical register.
+fn reads_by_proxy(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    instr: &Instruction,
+    canon: Register,
+) -> bool {
+    instr.flow_control() == FlowControl::IndirectCall
+        || ((instr.flow_control() == FlowControl::Call || reads_unnamed(ctx, instr))
+            && lift::forwarded_reads(ctx, factory, instr).contains(&canon))
+}
+
+/// Tells whether an instruction reads registers it does not name.
+///
+/// That is a jump, whose target reads them, or Windows' fast fail
+/// ([`lift::is_fast_fail`]), which reads its code;
+/// [`lift::forwarded_reads`] finds which registers.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, for its format.
+/// * `instr` - The instruction.
+fn reads_unnamed(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
+    matches!(
+        instr.flow_control(),
+        FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+    ) || lift::is_fast_fail(ctx, instr)
+}
+
 /// Tells whether `instrs` reads `canon` before overwriting it or calling.
 fn block_reads_before_kill(
     ctx: &Ctx<'_>,
@@ -401,14 +432,7 @@ fn block_reads_before_kill(
     canon: Register,
 ) -> bool {
     for instr in instrs {
-        let forwarded = matches!(
-            instr.flow_control(),
-            FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::UnconditionalBranch
-                | FlowControl::IndirectBranch
-        ) && (instr.flow_control() == FlowControl::IndirectCall
-            || lift::forwarded_reads(ctx, factory, instr).contains(&canon));
+        let forwarded = reads_by_proxy(ctx, factory, instr, canon);
         let info = factory.info(instr);
         if forwarded
             || info.used_registers().iter().any(|u| {
@@ -1458,7 +1482,8 @@ pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usi
 /// are alike. A
 /// register passed on untouched to a callee or a jump's target that reads
 /// it is read by proxy ([`lift::forwarded_reads`]): `this` reaches a
-/// method's wrapper through `ecx` the wrapper never names. A push of a
+/// method's wrapper through `ecx` the wrapper never names, and Windows'
+/// fast fail reads its code ([`reads_unnamed`]). A push of a
 /// register that the next call consumes as one of its arguments reads it
 /// too, while a push beyond the callee's arity only makes room.
 ///
@@ -1540,10 +1565,7 @@ pub(super) fn detect_params(
                 stopped = true;
                 break;
             }
-            if matches!(
-                instr.flow_control(),
-                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-            ) {
+            if reads_unnamed(ctx, instr) {
                 let reads = lift::forwarded_reads(ctx, &mut factory, instr);
                 forward(&mut found, &written, reads);
                 continue;

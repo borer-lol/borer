@@ -650,7 +650,8 @@ pub(in crate::analysis::decompile) struct Leading {
 /// The registers the target, or a callee it passes them on to, reads
 /// before writing them; none when the target is unknown or reads none. A
 /// Linux `syscall` reads the arguments its number's call takes
-/// ([`kernel::kernel_reads`]).
+/// ([`kernel::kernel_reads`]), and Windows' fast fail its code
+/// ([`kernel::is_fast_fail`]).
 pub(in crate::analysis::decompile) fn forwarded_reads(
     ctx: &Ctx<'_>,
     info: &mut InstructionInfoFactory,
@@ -660,6 +661,9 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     const FORWARD_MAX: usize = 4;
     if instr.mnemonic() == Mnemonic::Syscall {
         return kernel::kernel_reads(ctx, instr);
+    }
+    if is_fast_fail(ctx, instr) {
+        return vec![canon(kernel::FAST_FAIL_CODE, ctx.bitness)];
     }
     let Some(t) = static_target(instr).filter(|&t| t != 0) else {
         return Vec::new();
@@ -1159,7 +1163,8 @@ pub(crate) fn sets_without_reading(instr: &Instruction) -> bool {
 /// callee's rather than the caller's, and the register a dispatch thunk
 /// jumps through ([`Ctx::jumps_through`]), and write the volatile ones, rax
 /// excepted for a callee that hands it back untouched; a return reads rax;
-/// a tail jump out of the function reads the argument registers.
+/// a tail jump out of the function reads the argument registers; Windows'
+/// fast fail reads its code ([`kernel::is_fast_fail`]).
 ///
 /// # Arguments
 ///
@@ -1260,6 +1265,10 @@ pub(super) fn reg_effects(
             {
                 reads.extend(args());
             }
+        }
+        FlowControl::Interrupt if is_fast_fail(ctx, instr) => {
+            let code = kernel::FAST_FAIL_CODE;
+            reads.push((Key::Reg(canon(code, ctx.bitness)), lane_bits(code)));
         }
         FlowControl::Next
         | FlowControl::ConditionalBranch

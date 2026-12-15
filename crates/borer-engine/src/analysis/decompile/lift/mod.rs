@@ -45,6 +45,7 @@ pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
+pub(in crate::analysis::decompile) use kernel::is_fast_fail;
 pub(in crate::analysis::decompile) use memo::*;
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;

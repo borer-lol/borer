@@ -9,28 +9,53 @@ use crate::analysis::decompile::line::FAST_FAIL;
 const LINUX_GATE_VECTOR: u8 = 0x80;
 
 /// The vector of `int` that is Windows' fast fail: the kernel ends the
-/// process with the code in `ecx`, and the instruction never returns.
+/// process with the code in [`FAST_FAIL_CODE`], and the instruction never
+/// returns.
 const FAST_FAIL_VECTOR: u8 = 0x29;
+
+/// The register Windows' fast fail reads the code it ends the process
+/// with from.
+pub(super) const FAST_FAIL_CODE: Register = Register::ECX;
+
+/// Tells whether an instruction is Windows' fast fail: `int 0x29` in a PE
+/// image.
+///
+/// It reads [`FAST_FAIL_CODE`], which the instruction does not name, so
+/// every place that computes the registers an instruction reads asks this.
+/// Outside a PE image the vector is no fast fail.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, for its format.
+/// * `instr` - The instruction.
+pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
+    ctx.program.format == BinaryFormat::Pe
+        && instr.code() == Code::Int_imm8
+        && instr.immediate8() == FAST_FAIL_VECTOR
+}
 
 impl Exec<'_, '_> {
     /// Lifts `int n`.
     ///
-    /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]). On a
-    /// PE image `int 0x29` is Windows' fast fail, written as [`FAST_FAIL`]
-    /// with the code `ecx` holds: a line that ends the text's path where
-    /// the graph ends it. Outside Windows the vector is no fast fail. Every
-    /// other vector is `__interrupt(n);`, which runs on.
+    /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]).
+    /// Windows' fast fail ([`is_fast_fail`]) is written as [`FAST_FAIL`]
+    /// with the code [`FAST_FAIL_CODE`] holds: a line that ends the text's
+    /// path where the graph ends it. Every other vector is
+    /// `__interrupt(n);`, after which the text runs on. The graph ends its
+    /// path at every such `int` but `int 0x2d`, which it also runs on past
+    /// (`crate::analysis::functions`' walk).
     ///
     /// # Arguments
     ///
-    /// * `vector` - The interrupt's vector, its immediate.
-    pub(super) fn interrupt(&mut self, vector: u8) {
+    /// * `instr` - The `int`.
+    pub(super) fn interrupt(&mut self, instr: &Instruction) {
+        let vector = instr.immediate8();
         if vector == LINUX_GATE_VECTOR {
             self.kernel_call(KernelGate::Int80);
             return;
         }
-        let line = if vector == FAST_FAIL_VECTOR && self.ctx.program.format == BinaryFormat::Pe {
-            let code = self.reg_read(Register::ECX).render(&self.names());
+        let line = if is_fast_fail(self.ctx, instr) {
+            let code = self.reg_read(FAST_FAIL_CODE).render(&self.names());
             format!("{FAST_FAIL}({code});")
         } else {
             format!("__interrupt({vector});")
