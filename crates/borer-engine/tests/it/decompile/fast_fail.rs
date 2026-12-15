@@ -72,10 +72,6 @@ fn a_fast_fail_ends_its_path() {
     );
 }
 
-/// The names the code of a fast fail would print as had the text lost
-/// the value the register holds.
-const CODE_REGISTERS: [&str; 4] = ["rax", "eax", "rcx", "ecx"];
-
 /// Returns the argument of the text's fast fail.
 ///
 /// # Arguments
@@ -85,20 +81,37 @@ const CODE_REGISTERS: [&str; 4] = ["rax", "eax", "rcx", "ecx"];
 /// # Returns
 ///
 /// The text between the parentheses of the first `__fastfail(...);` line,
-/// empty when there is none.
-fn fast_fail_argument(text: &str) -> &str {
+/// or `None` when there is none.
+fn fast_fail_argument(text: &str) -> Option<&str> {
     text.lines()
         .find_map(|l| l.trim().strip_prefix("__fastfail(")?.strip_suffix(");"))
+}
+
+/// Returns the signature line of a decompiled function.
+///
+/// # Arguments
+///
+/// * `text` - The pseudo-C.
+///
+/// # Returns
+///
+/// The `// signature: ` line, empty when there is none.
+fn signature(text: &str) -> &str {
+    text.lines()
+        .find(|l| l.starts_with("// signature: "))
         .unwrap_or("")
 }
 
-/// A fast fail's code a call returned is the call's result in the text,
-/// not the register it came back in.
+/// A fast fail's code a call returned is the call itself, passed
+/// straight on: the text calls `get_code` once, inside the fast fail, and
+/// reads no variable it never set.
 ///
-/// `call [get_code]; mov ecx, eax; int 0x29`.
+/// `call [get_code]; mov ecx, eax; int 0x29` prints
+/// `__fastfail(get_code());`, not the register the result came back in,
+/// a variable or a second call.
 #[test]
 fn a_fast_fail_code_from_a_call_stays_set() {
-    use borer_engine::analysis::decompile::decompile_named;
+    use borer_engine::analysis::decompile::{decompile_named, unset_reads};
     let code = [
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
         0xff, 0x15, 0xf6, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
@@ -109,42 +122,42 @@ fn a_fast_fail_code_from_a_call_stays_set() {
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let text = decompile_named(&p, &a, &o, FAST_FAIL_ENTRY).unwrap_or_default();
-    let result = text
-        .lines()
-        .find_map(|l| l.trim().strip_suffix(" = get_code();"))
-        .unwrap_or("get_code()");
-    assert!(
-        text.lines()
-            .any(|l| l.trim().starts_with("__fastfail(") && l.contains(result)),
+    assert_eq!(fast_fail_argument(&text), Some("get_code()"), "{text}");
+    assert_eq!(text.matches("get_code(").count(), 1, "{text}");
+    assert_eq!(
+        unset_reads(&p, &a, &o, FAST_FAIL_ENTRY, &text),
+        Ok(Vec::new()),
         "{text}"
     );
-    let argument = fast_fail_argument(&text);
-    assert!(!CODE_REGISTERS.contains(&argument), "{text}");
 }
 
-/// The code a fast fail is passed is the value loaded into `ecx`, kept
-/// across the store between the load and the fast fail, not the
-/// parameter `rcx` the load overwrote.
+/// The code a fast fail is passed is the value loaded into `ecx` before a
+/// store to the same field, not that field read again after the store.
 ///
-/// `mov rbx, rcx; mov ecx, [rbx+0x10]; mov dword [rbx+0x14], 1; int
-/// 0x29`.
+/// `mov rbx, rcx; mov ecx, [rbx+0x10]; mov dword [rbx+0x10], 1; int
+/// 0x29`. The text is a variable set to the load of `a1`'s field at 0x10,
+/// then the store of 1 to that field, then the fast fail passed that
+/// variable; a fast fail passed the field itself would pass 1.
 #[test]
 fn a_fast_fail_code_loaded_before_a_store_is_the_load() {
     let p = program64(&[
         0x48, 0x89, 0xcb, // ASM: mov rbx, rcx
         0x8b, 0x4b, 0x10, // ASM: mov ecx, [rbx+0x10]
-        0xc7, 0x43, 0x14, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rbx+0x14], 1
+        0xc7, 0x43, 0x10, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rbx+0x10], 1
         0xcd, 0x29, // ASM: int 0x29
     ]);
     let text = decompiled(&p, FAST_FAIL_ENTRY);
-    let argument = fast_fail_argument(&text);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let argument = fast_fail_argument(&text).unwrap_or("");
     let set = format!("{argument} = ");
-    let value = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix(set.as_str()))
-        .unwrap_or(argument);
-    assert!(value.contains("0x10"), "{text}");
-    assert!(!argument.contains("rcx"), "{text}");
+    let load = lines
+        .iter()
+        .position(|l| l.starts_with(&set) && l.contains("a1") && l.contains("0x10"));
+    let store = lines
+        .iter()
+        .position(|l| l.contains("a1") && l.contains("0x10") && l.ends_with(" = 1;"));
+    let fail = lines.iter().position(|l| l.starts_with("__fastfail("));
+    assert!(load.is_some() && load < store && store < fail, "{text}");
 }
 
 /// A function that only fast-fails takes the code as its one parameter:
@@ -157,16 +170,139 @@ fn a_fast_fail_reads_its_code_as_a_parameter() {
         0xcd, 0x29, // ASM: int 0x29
     ]);
     let text = decompiled(&p, FAST_FAIL_ENTRY);
-    let signature = text
-        .lines()
-        .find(|l| l.starts_with("// signature: "))
-        .unwrap_or("");
-    assert!(signature.contains(" a1)"), "{text}");
-    assert!(!signature.contains(" a2"), "{text}");
+    assert!(signature(&text).contains(" a1)"), "{text}");
+    assert!(!signature(&text).contains(" a2"), "{text}");
     assert!(
         text.lines().any(|l| l.trim() == "__fastfail(a1);"),
         "{text}"
     );
+}
+
+/// The address the fixtures below export a callee of the entry at.
+const CALLEE: u64 = 0x1_4000_1010;
+
+/// Decompiles the entry of a 64-bit image of `code` that exports [`CALLEE`]
+/// under `name`.
+///
+/// # Arguments
+///
+/// * `code` - The bytes of `.text`, the callee's at offset 0x10.
+/// * `name` - The name the export gives the callee.
+///
+/// # Returns
+///
+/// The entry's pseudo-C.
+fn decompiled_with_export(code: &[u8], name: &str) -> String {
+    use borer_engine::program::{Symbol, SymbolKind};
+    let mut p = program64(code);
+    p.symbols.push(Symbol {
+        name: name.to_owned(),
+        addr: CALLEE,
+        kind: SymbolKind::Export,
+    });
+    decompiled(&p, FAST_FAIL_ENTRY)
+}
+
+/// Decompiles `f` at the entry, whose first bytes hand on to `fail` at
+/// [`CALLEE`], an exported function that fast-fails with the code its
+/// caller passes: `sub rsp, 0x28; int 0x29`.
+///
+/// # Arguments
+///
+/// * `head` - The bytes of `f`, which call or jump to [`CALLEE`].
+///
+/// # Returns
+///
+/// The pseudo-C of `f`.
+fn hands_on_to_a_fast_fail(head: &[u8]) -> String {
+    let mut code = head.to_vec();
+    code.resize(0x10, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0xcd, 0x29, // ASM: int 0x29
+    ]);
+    decompiled_with_export(&code, "fail")
+}
+
+/// A function that calls one whose fast fail reads `ecx` it never wrote
+/// passes the code on: it takes it as its own parameter.
+///
+/// `f: sub rsp, 0x28; call fail`.
+#[test]
+fn a_call_to_a_fast_fail_takes_its_code() {
+    let text = hands_on_to_a_fast_fail(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0xe8, 0x07, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+    ]);
+    assert!(signature(&text).contains(" a1)"), "{text}");
+}
+
+/// A wrapper that jumps on to a function that fast-fails takes the code
+/// that function reads.
+///
+/// `f: jmp fail`.
+#[test]
+fn a_jump_to_a_fast_fail_takes_its_code() {
+    let text = hands_on_to_a_fast_fail(&[
+        0xe9, 0x0b, 0x00, 0x00, 0x00, // ASM: jmp 0x140001010
+    ]);
+    assert!(signature(&text).contains(" a1)"), "{text}");
+}
+
+/// A 32-bit function that only fast-fails takes the code in `ecx` as a
+/// fastcall argument: the fast fail's read of `ecx` is no `this`.
+///
+/// `int 0x29`.
+#[test]
+fn a_32_bit_fast_fail_code_is_no_this() {
+    let p = program32(&[
+        0xcd, 0x29, // ASM: int 0x29
+    ]);
+    let text = decompiled(&p, 0x40_1000);
+    assert_eq!(fast_fail_argument(&text), Some("a1"), "{text}");
+    assert!(!text.contains("this"), "{text}");
+}
+
+/// A home slot spill of `ecx` is no 32-bit witness when a fast fail in
+/// another block reads `ecx` too: the parameter keeps the word type.
+///
+/// `mov [rsp+8], ecx; test eax, eax; je fail; ret; fail: int 0x29`. Were
+/// the fast fail's read missed, the spill alone would type `a1` as
+/// `uint32_t`.
+#[test]
+fn a_fast_fail_read_is_no_narrow_spill() {
+    let p = program64(&[
+        0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8], ecx
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x01, // ASM: je 0x140001009
+        0xc3, // ASM: ret
+        0xcd, 0x29, // ASM: int 0x29
+    ]);
+    let text = decompiled(&p, FAST_FAIL_ENTRY);
+    assert!(signature(&text).contains("(uint64_t a1)"), "{text}");
+}
+
+/// A callee the binary names `__fastfail` prints renamed, so its call is
+/// no fast fail: the text runs on past it to the caller's `return 1;`.
+///
+/// `mov ecx, 7; call g; mov eax, 1; ret`, with `g` (`ret`) exported as
+/// `__fastfail`.
+#[test]
+fn a_callee_named_like_a_fast_fail_is_renamed() {
+    let code = [
+        0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx, 7
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled_with_export(&code, "__fastfail");
+    assert!(text.lines().any(|l| l.trim() == "return 1;"), "{text}");
+    assert!(
+        !text.lines().any(|l| l.trim() == "__fastfail(7);"),
+        "{text}"
+    );
+    assert!(text.contains("__fastfail_("), "{text}");
 }
 
 /// A fast fail the text writes ends its path even where calls through a

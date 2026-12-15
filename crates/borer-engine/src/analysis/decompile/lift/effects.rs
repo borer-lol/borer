@@ -569,32 +569,27 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 va = i.next_ip();
                 continue;
             }
-            let facts = info.info(&i);
+            let used = info
+                .info(&i)
+                .used_registers()
+                .iter()
+                .map(|u| (u.register(), u.access()));
+            let implicit = implicit_reads(ctx, &i)
+                .into_iter()
+                .map(|r| (r, OpAccess::Read));
             let set_only = sets_without_reading(&i).then(|| canon(i.op0_register(), ctx.bitness));
             let mut writes: Vec<Register> = Vec::new();
-            for ur in facts.used_registers() {
-                let r = canon(ur.register(), ctx.bitness);
+            for (r, access) in used
+                .chain(implicit)
+                .map(|(r, a)| (canon(r, ctx.bitness), a))
+            {
                 if conv.slot(r).is_none() {
                     continue;
                 }
-                let reads = set_only != Some(r)
-                    && matches!(
-                        ur.access(),
-                        OpAccess::Read
-                            | OpAccess::CondRead
-                            | OpAccess::ReadWrite
-                            | OpAccess::ReadCondWrite
-                    );
-                if reads && !written.contains(&r) {
+                if set_only != Some(r) && access_reads(access) && !written.contains(&r) {
                     read.insert(r);
                 }
-                if matches!(
-                    ur.access(),
-                    OpAccess::Write
-                        | OpAccess::ReadWrite
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadCondWrite
-                ) {
+                if access_writes(access) {
                     writes.push(r);
                 }
             }
@@ -612,6 +607,32 @@ pub(in crate::analysis::decompile) fn leading_reads(
         forward,
         fixed,
     })
+}
+
+/// Tells whether an operand access reads the register, surely or under a
+/// condition.
+///
+/// # Arguments
+///
+/// * `access` - How the instruction uses the register.
+fn access_reads(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// Tells whether an operand access writes the register, surely or under a
+/// condition.
+///
+/// # Arguments
+///
+/// * `access` - How the instruction uses the register.
+fn access_writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// What [`leading_reads`] found at the head of a function.
@@ -648,10 +669,10 @@ pub(in crate::analysis::decompile) struct Leading {
 /// # Returns
 ///
 /// The registers the target, or a callee it passes them on to, reads
-/// before writing them; none when the target is unknown or reads none. A
-/// Linux `syscall` reads the arguments its number's call takes
-/// ([`kernel::kernel_reads`]), and Windows' fast fail its code
-/// ([`kernel::is_fast_fail`]).
+/// before writing them; none when the target is unknown or reads none. An
+/// instruction with no target reads only what it reads unnamed
+/// ([`implicit_reads`]): a `syscall` the arguments its number's call
+/// takes, Windows' fast fail its code.
 pub(in crate::analysis::decompile) fn forwarded_reads(
     ctx: &Ctx<'_>,
     info: &mut InstructionInfoFactory,
@@ -659,14 +680,9 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
 ) -> Vec<Register> {
     /// Most wrappers followed to the function that reads the arguments.
     const FORWARD_MAX: usize = 4;
-    if instr.mnemonic() == Mnemonic::Syscall {
-        return kernel::kernel_reads(ctx, instr);
-    }
-    if is_fast_fail(ctx, instr) {
-        return vec![canon(kernel::FAST_FAIL_CODE, ctx.bitness)];
-    }
     let Some(t) = static_target(instr).filter(|&t| t != 0) else {
-        return Vec::new();
+        let implicit = implicit_reads(ctx, instr).into_iter();
+        return implicit.map(|r| canon(r, ctx.bitness)).collect();
     };
     if let Some(p) = import_prototype(ctx, Some(t)) {
         if ctx.bitness == 32 {
@@ -824,13 +840,7 @@ fn own_writes(ctx: &Ctx<'_>, target: u64) -> std::sync::Arc<OwnWrites> {
                         Some(None) => {}
                     }
                     for ur in factory.info(&i).used_registers() {
-                        if matches!(
-                            ur.access(),
-                            OpAccess::Write
-                                | OpAccess::ReadWrite
-                                | OpAccess::CondWrite
-                                | OpAccess::ReadCondWrite
-                        ) {
+                        if access_writes(ur.access()) {
                             out.written
                                 .insert(Key::Reg(canon(ur.register(), ctx.bitness)));
                         }
@@ -1163,8 +1173,8 @@ pub(crate) fn sets_without_reading(instr: &Instruction) -> bool {
 /// callee's rather than the caller's, and the register a dispatch thunk
 /// jumps through ([`Ctx::jumps_through`]), and write the volatile ones, rax
 /// excepted for a callee that hands it back untouched; a return reads rax;
-/// a tail jump out of the function reads the argument registers; Windows'
-/// fast fail reads its code ([`kernel::is_fast_fail`]).
+/// a tail jump out of the function reads the argument registers; an
+/// instruction reads what it reads unnamed ([`implicit_reads`]).
 ///
 /// # Arguments
 ///
@@ -1208,6 +1218,9 @@ pub(super) fn reg_effects(
                 writes.push((k, lane));
             }
         }
+    }
+    for r in implicit_reads(ctx, instr) {
+        reads.push((Key::Reg(canon(r, ctx.bitness)), lane_bits(r)));
     }
     let args = || {
         ctx.conv.args.iter().map(|r| (Key::Reg(*r), 64u8)).chain(
@@ -1265,10 +1278,6 @@ pub(super) fn reg_effects(
             {
                 reads.extend(args());
             }
-        }
-        FlowControl::Interrupt if is_fast_fail(ctx, instr) => {
-            let code = kernel::FAST_FAIL_CODE;
-            reads.push((Key::Reg(canon(code, ctx.bitness)), lane_bits(code)));
         }
         FlowControl::Next
         | FlowControl::ConditionalBranch

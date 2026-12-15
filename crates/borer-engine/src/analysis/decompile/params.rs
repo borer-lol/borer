@@ -409,19 +409,19 @@ fn reads_by_proxy(
 
 /// Tells whether an instruction reads registers it does not name.
 ///
-/// That is a jump, whose target reads them, or Windows' fast fail
-/// ([`lift::is_fast_fail`]), which reads its code;
-/// [`lift::forwarded_reads`] finds which registers.
+/// That is a jump, whose target reads them, or an instruction that reads
+/// some unnamed ([`lift::implicit_reads`]), as Windows' fast fail reads
+/// its code; [`lift::forwarded_reads`] finds which registers.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The program, for its format.
+/// * `ctx` - The program, its analysis and the function's name.
 /// * `instr` - The instruction.
 fn reads_unnamed(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
     matches!(
         instr.flow_control(),
         FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
-    ) || lift::is_fast_fail(ctx, instr)
+    ) || !lift::implicit_reads(ctx, instr).is_empty()
 }
 
 /// Tells whether `instrs` reads `canon` before overwriting it or calling.
@@ -709,6 +709,50 @@ impl Shape {
     }
 }
 
+/// Returns the convention a 32-bit function with none stated reads as,
+/// from the registers it reads under fastcall's ([`detect_params`]).
+///
+/// `edx` read makes it a fastcall, `ecx` alone a thiscall, neither a
+/// cdecl. Windows' fast fail reads `ecx` as the code it ends the process
+/// with ([`lift::is_fast_fail`]), which is no `this`: an `ecx` that only a
+/// fast fail reads makes it a fastcall, whose first argument the code is.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context; its convention is left as fastcall.
+/// * `code` - Decoded instructions per block.
+/// * `succs` - Successor block indices per block.
+/// * `entry` - Index of the entry block.
+fn x86_conv(
+    ctx: &mut Ctx<'_>,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+    entry: usize,
+) -> &'static Conv {
+    ctx.conv = &abi::FASTCALL_X86;
+    let ctx = &*ctx;
+    let regs = detect_params(ctx, code, succs, entry);
+    if regs.contains(&Register::EDX) {
+        return &abi::FASTCALL_X86;
+    }
+    if !regs.contains(&Register::ECX) {
+        return &abi::CDECL_X86;
+    }
+    let fails = |i: &Instruction| lift::is_fast_fail(ctx, i);
+    if !code.iter().flatten().any(fails) {
+        return &abi::THISCALL_X86;
+    }
+    let unfailed: Vec<Vec<Instruction>> = code
+        .iter()
+        .map(|b| b.iter().filter(|&i| !fails(i)).copied().collect())
+        .collect();
+    if detect_params(ctx, &unfailed, succs, entry).contains(&Register::ECX) {
+        &abi::THISCALL_X86
+    } else {
+        &abi::FASTCALL_X86
+    }
+}
+
 /// Reads what a function takes from its code, its declared signature and
 /// its debug information ([`Shape`]).
 ///
@@ -722,7 +766,7 @@ impl Shape {
 /// lists `this`, the hidden result and its parameters: the SDK's prototype
 /// for the function's own name fixes the count, an attributed signature
 /// sets its least. On a 32-bit target the convention is chosen first, from
-/// the registers read under fastcall's, and a declared method is a
+/// the registers read under fastcall's ([`x86_conv`]), and a declared method is a
 /// thiscall whether or not its body reads `ecx`.
 ///
 /// # Arguments
@@ -746,17 +790,7 @@ pub(super) fn shape_of(
             Some(CallConv::Fastcall) => &abi::FASTCALL_X86,
             Some(CallConv::Thiscall) => &abi::THISCALL_X86,
             Some(CallConv::Cdecl | CallConv::Stdcall) => &abi::CDECL_X86,
-            None => {
-                ctx.conv = &abi::FASTCALL_X86;
-                let regs = detect_params(ctx, code, succs, entry);
-                if regs.contains(&Register::EDX) {
-                    &abi::FASTCALL_X86
-                } else if regs.contains(&Register::ECX) {
-                    &abi::THISCALL_X86
-                } else {
-                    &abi::CDECL_X86
-                }
-            }
+            None => x86_conv(ctx, code, succs, entry),
         };
     }
     let mut params = detect_params(ctx, code, succs, entry);
@@ -1342,18 +1376,20 @@ fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction)
 ///
 /// The shape, or `None` when no function starts there, the function is an
 /// import thunk, whose import's prototype says what it takes, or its whole
-/// body is one instruction that hands nothing on to another function (a
-/// bare `ret`, a `jmp $`): a body that reads nothing says nothing of what
-/// its callers pass.
+/// body is one instruction that hands nothing on to another function and
+/// is no fast fail (a bare `ret`, a `jmp $`): a body that reads nothing
+/// says nothing of what its callers pass, while a lone fast fail reads its
+/// code ([`lift::is_fast_fail`]).
 pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<Shape>> {
     let forwards = |i: Instruction| {
         lift::near_target(&i)
             .is_some_and(|n| n != target && ctx.analysis.function(n).is_some_and(|g| g.entry == n))
     };
+    let reads_any = |i: Instruction| forwards(i) || lift::is_fast_fail(ctx, &i);
     let f = ctx.analysis.function(target).filter(|f| {
         f.entry == target
             && f.thunk.is_none()
-            && (f.instr_count > 1 || ctx.decode(target).is_some_and(forwards))
+            && (f.instr_count > 1 || ctx.decode(target).is_some_and(reads_any))
     })?;
     Some(abi::shape(
         ctx.program,

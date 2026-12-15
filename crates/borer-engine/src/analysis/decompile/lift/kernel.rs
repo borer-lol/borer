@@ -15,14 +15,13 @@ const FAST_FAIL_VECTOR: u8 = 0x29;
 
 /// The register Windows' fast fail reads the code it ends the process
 /// with from.
-pub(super) const FAST_FAIL_CODE: Register = Register::ECX;
+const FAST_FAIL_CODE: Register = Register::ECX;
 
 /// Tells whether an instruction is Windows' fast fail: `int 0x29` in a PE
 /// image.
 ///
-/// It reads [`FAST_FAIL_CODE`], which the instruction does not name, so
-/// every place that computes the registers an instruction reads asks this.
-/// Outside a PE image the vector is no fast fail.
+/// It reads [`FAST_FAIL_CODE`], which the instruction does not name
+/// ([`implicit_reads`]). Outside a PE image the vector is no fast fail.
 ///
 /// # Arguments
 ///
@@ -211,10 +210,7 @@ fn native_service(own: &str) -> Option<usize> {
 ///
 /// The registers in argument order; none for a number not named, or one
 /// its block does not set.
-pub(in crate::analysis::decompile) fn kernel_reads(
-    ctx: &Ctx<'_>,
-    instr: &Instruction,
-) -> Vec<Register> {
+fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
     if ctx.program.format == BinaryFormat::Pe {
         let arity = native_service(&ctx.own_name).unwrap_or(0);
         return NT_ARGS.iter().copied().take(arity).collect();
@@ -227,6 +223,38 @@ pub(in crate::analysis::decompile) fn kernel_reads(
         .and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
         .map_or(0, |d| d.params.len());
     SYSCALL_ARGS.iter().copied().take(arity).collect()
+}
+
+/// Returns the registers an instruction reads that its operands do not
+/// name.
+///
+/// A `syscall` reads the arguments of the call it makes
+/// ([`kernel_reads`]), and Windows' fast fail ([`is_fast_fail`]) the code
+/// in [`FAST_FAIL_CODE`]. Every place that computes the registers an
+/// instruction reads asks this: liveness (`reg_effects`), a callee's
+/// leading reads (`leading_reads`), what a call or jump hands on
+/// (`forwarded_reads`) and a function's parameters (`detect_params`).
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the function's name.
+/// * `instr` - The instruction.
+///
+/// # Returns
+///
+/// The registers as the instruction reads them, not made canonical; none
+/// for any other instruction.
+pub(in crate::analysis::decompile) fn implicit_reads(
+    ctx: &Ctx<'_>,
+    instr: &Instruction,
+) -> Vec<Register> {
+    if instr.mnemonic() == Mnemonic::Syscall {
+        kernel_reads(ctx, instr)
+    } else if is_fast_fail(ctx, instr) {
+        vec![FAST_FAIL_CODE]
+    } else {
+        Vec::new()
+    }
 }
 
 /// How a program enters the kernel, which says where the call's number

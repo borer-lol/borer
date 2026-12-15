@@ -38,7 +38,7 @@ crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
 crates/borer-engine/src/analysis/decompile/lift/calls.rs	2040
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	156
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	514
-crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	126
+crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	121
 crates/borer-engine/src/analysis/decompile/lift/float.rs::x87#1	256
 crates/borer-engine/src/analysis/decompile/lift/homes.rs::step#1	101
 crates/borer-engine/src/analysis/decompile/lift/mod.rs::exec_block#1	132
@@ -62,7 +62,7 @@ crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	792
 crates/borer-engine/src/analysis/decompile/mod.rs::name_fields#1	109
 crates/borer-engine/src/analysis/decompile/params.rs::detect_params#1	106
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	142
-crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	135
+crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	125
 crates/borer-engine/src/analysis/decompile/replay.rs	2776
 crates/borer-engine/src/analysis/decompile/replay.rs::packed_op#1	136
 crates/borer-engine/src/analysis/decompile/replay.rs::replay_effect#1	193
