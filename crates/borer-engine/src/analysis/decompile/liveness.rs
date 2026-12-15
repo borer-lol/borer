@@ -718,12 +718,12 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
 /// variable written out is unknown too, and so is every value that reads
 /// one of those.
 ///
-/// PERF: a join that forgets one variable scans each environment once, as
-/// a plain scan does; from the second variable on, each environment is
-/// indexed by what its values may read ([`Readers`]), so a ladder whose
-/// joins forget hundreds costs their readers, not a scan per variable.
-/// Both closures are least fixpoints, the same whatever order the
-/// worklist takes.
+/// PERF: the readers of each environment are found by [`close_readers`],
+/// which indexes it once when more than one variable is asked about, so a
+/// ladder whose joins forget hundreds costs their readers, not a scan per
+/// variable. Both closures are least fixpoints, the same whatever order
+/// the worklist takes, and the block's values are dropped once the second
+/// is known: [`drop_key`] forgets one variable, the same in any order.
 ///
 /// # Arguments
 ///
@@ -743,96 +743,71 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
             drop_key(m, k);
         }
     }
-    let mut written = phis;
-    let mut marked: BTreeSet<Key> = written.iter().copied().collect();
-    let mut readers = Readers::Unasked;
-    let mut at = 0;
-    while let Some(&k) = written.get(at) {
-        at += 1;
-        for x in readers.of_key(&out.vals, k) {
-            if marked.insert(x) {
-                written.push(x);
-            }
-        }
-    }
-    let mut readers = Readers::Unasked;
-    while let Some(k) = written.pop() {
-        for x in readers.of_key(&m.vals, k) {
-            if m.vals.contains_key(&x) {
-                drop_key(m, x);
-                written.push(x);
-            }
-        }
+    let mut marked: BTreeSet<Key> = phis.iter().copied().collect();
+    close_readers(&out.vals, phis, |x| marked.insert(x));
+    let mut gone: BTreeSet<Key> = BTreeSet::new();
+    close_readers(&m.vals, marked.iter().copied().collect(), |x| {
+        m.vals.contains_key(&x) && gone.insert(x)
+    });
+    for x in gone {
+        drop_key(m, x);
     }
     marked
 }
 
-/// The values of an environment, asked which of them may read a variable
-/// ([`Expr::may_read`]): the first question scans them, a second indexes
-/// them.
+/// Runs `take` over every variable whose value in `vals` may read a
+/// variable of `start` ([`Expr::may_read`]), or one `take` accepted.
 ///
-/// The environment may lose values between questions but gains none, so
-/// an index stays a superset of the values still there.
-enum Readers {
-    /// Not asked yet.
-    Unasked,
-    /// Asked once, answered by a scan.
-    Scanned,
-    /// Indexed at the second question.
-    Indexed {
-        /// Per variable, the variables whose values name it.
-        names: BTreeMap<Key, Vec<Key>>,
-        /// The variables whose values read through a computed frame
-        /// address, each with the lowest slot that read reaches,
-        /// ascending.
-        based: Vec<(i64, Key)>,
-    },
-}
-
-impl Readers {
-    /// Lists the variables other than `k` whose values in `vals` may read
-    /// `k`, in no set order.
-    ///
-    /// # Arguments
-    ///
-    /// * `vals` - The values, by variable: the same map, or what is left
-    ///   of it, at every question.
-    /// * `k` - The variable read.
-    fn of_key(&mut self, vals: &BTreeMap<Key, Expr>, k: Key) -> Vec<Key> {
-        match self {
-            Readers::Unasked => {
-                *self = Readers::Scanned;
-                vals.iter()
+/// A lone variable is answered by a scan; with more than one to ask
+/// about, or once a scan names a reader, the values are indexed by what
+/// each may read ([`ReadIndex`]), so each later question costs its
+/// readers. The index is of this one map, which no caller can swap.
+///
+/// # Arguments
+///
+/// * `vals` - The values, by variable.
+/// * `start` - The variables first asked about.
+/// * `take` - Tells whether a reader is new, so its own readers are asked
+///   about too.
+fn close_readers(vals: &BTreeMap<Key, Expr>, start: Vec<Key>, mut take: impl FnMut(Key) -> bool) {
+    let mut index = (start.len() > 1).then(|| ReadIndex::of(vals));
+    let mut work = start;
+    while let Some(k) = work.pop() {
+        let found = match &index {
+            Some(index) => index.readers(k),
+            None => {
+                let found: Vec<Key> = vals
+                    .iter()
                     .filter(|&(&x, e)| x != k && e.may_read(k))
                     .map(|(&x, _)| x)
-                    .collect()
+                    .collect();
+                if !found.is_empty() {
+                    index = Some(ReadIndex::of(vals));
+                }
+                found
             }
-            Readers::Scanned => {
-                *self = Readers::index(vals);
-                self.of_key(vals, k)
-            }
-            Readers::Indexed { names, based } => names
-                .get(&k)
-                .into_iter()
-                .flatten()
-                .copied()
-                .chain(
-                    based
-                        .iter()
-                        .take_while(|&&(b, _)| Expr::base_reads(b, k))
-                        .map(|&(_, x)| x),
-                )
-                .filter(|&x| x != k)
-                .collect(),
-        }
+        };
+        work.extend(found.into_iter().filter(|&x| take(x)));
     }
+}
 
-    /// Indexes the values by what each may read ([`Expr::reads`]).
+/// The values of an environment indexed by what each may read
+/// ([`Expr::reads`]).
+struct ReadIndex {
+    /// Per variable, the variables whose values name it.
+    names: BTreeMap<Key, Vec<Key>>,
+    /// The variables whose values read through a computed frame address,
+    /// each with the lowest slot that read reaches, ascending.
+    based: Vec<(i64, Key)>,
+}
+
+impl ReadIndex {
+    /// Returns the index of `vals`.
     ///
     /// # Arguments
     ///
     /// * `vals` - The values, by variable.
-    fn index(vals: &BTreeMap<Key, Expr>) -> Self {
+    fn of(vals: &BTreeMap<Key, Expr>) -> Self {
         let mut names: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         let mut based = Vec::new();
         let mut read = Vec::new();
@@ -848,7 +823,29 @@ impl Readers {
             }
         }
         based.sort_unstable();
-        Readers::Indexed { names, based }
+        Self { names, based }
+    }
+
+    /// Lists the variables other than `k` whose values may read `k`, in no
+    /// set order.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable read.
+    fn readers(&self, k: Key) -> Vec<Key> {
+        self.names
+            .get(&k)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(
+                self.based
+                    .iter()
+                    .take_while(|&&(b, _)| Expr::base_reads(b, k))
+                    .map(|&(_, x)| x),
+            )
+            .filter(|&x| x != k)
+            .collect()
     }
 }
 
@@ -1342,12 +1339,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        Env, Expr, Flags, Key, SlotLive, SlotRec, SlotUse, Ty, drop_key, forget_assigned,
+        Cc, Env, Expr, Flags, Key, SlotLive, SlotRec, SlotUse, Ty, drop_key, forget_assigned,
         slot_liveness, widen_slots,
     };
-    use crate::analysis::decompile::expr::Op;
+    use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
+    use crate::analysis::decompile::fcmp::FPred;
+    use crate::analysis::decompile::helper::Helper;
     use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX, StoreCount};
     use crate::analysis::decompile::verify::Rng;
+    use crate::isa::x86::ConditionCode;
 
     impl SlotLive {
         /// Returns the slots live at each block's entry as sets.
@@ -1708,24 +1708,28 @@ mod tests {
         Key::Slot(8),
     ];
 
-    /// Draws a value: a constant, a variable, a sum, a slot read whole, or
-    /// a read through a computed frame address that may or may not reach
-    /// below its base.
+    /// Draws a value of any form that holds variables, or a constant.
+    ///
+    /// Among them are a slot read whole and a read through a computed frame
+    /// address that may or may not reach below its base.
     ///
     /// # Arguments
     ///
     /// * `draw` - The generator.
-    /// * `depth` - How many more levels a sum may nest.
+    /// * `depth` - How many more levels a value may nest.
     fn drawn_value(draw: &mut Rng, depth: u8) -> Expr {
         let base = Box::new(Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
-        match draw.below(if depth == 0 { 2 } else { 6 }) {
+        if depth == 0 {
+            return match draw.below(2) {
+                0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
+                _ => Expr::Var(draw.pick(&KEYS)),
+            };
+        }
+        let inner = |draw: &mut Rng| Box::new(drawn_value(draw, depth - 1));
+        match draw.below(14) {
             0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
             1 => Expr::Var(draw.pick(&KEYS)),
-            2 => Expr::Bin(
-                Op::Add,
-                Box::new(drawn_value(draw, depth - 1)),
-                Box::new(drawn_value(draw, depth - 1)),
-            ),
+            2 => Expr::Bin(Op::Add, inner(draw), inner(draw)),
             3 => Expr::Deref(base, Ty::U64),
             4 => {
                 let index = Expr::Bin(
@@ -1735,10 +1739,53 @@ mod tests {
                 );
                 Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
             }
-            _ => {
+            5 => {
                 let index = Expr::Var(draw.pick(&KEYS));
                 Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
             }
+            6 => Expr::Un(UnOp::Neg, inner(draw)),
+            7 => Expr::Sext(inner(draw), 8),
+            8 => Expr::Cast(inner(draw), Ty::U32, CastKind::Int(IntCast::Trunc)),
+            9 => Expr::Bitcast(inner(draw), Ty::F64),
+            10 => Expr::Call("f".to_owned(), vec![*inner(draw), *inner(draw)]),
+            11 => Expr::Helper(Helper::Rotl(32), vec![*inner(draw), *inner(draw)]),
+            12 => Expr::Cond(Box::new(drawn_cond(draw, depth - 1))),
+            _ => {
+                let cond = Box::new(drawn_cond(draw, depth - 1));
+                Expr::Ternary(cond, inner(draw), inner(draw))
+            }
+        }
+    }
+
+    /// Draws flags of each shape, their operands drawn values.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    /// * `depth` - How many more levels the operands may nest.
+    fn drawn_flags(draw: &mut Rng, depth: u8) -> Flags {
+        let operand = |draw: &mut Rng| drawn_value(draw, depth);
+        match draw.below(7) {
+            0 => Flags::Cmp(operand(draw), operand(draw), 32),
+            1 => Flags::Test(operand(draw), operand(draw), 32),
+            2 => Flags::FCmp(FPred::Oeq, operand(draw), operand(draw), 64),
+            3 => Flags::Shift(operand(draw), 1, operand(draw)),
+            4 => Flags::Carry(operand(draw)),
+            5 => Flags::Truth(operand(draw), Cc(ConditionCode::ne)),
+            _ => Flags::Unknown,
+        }
+    }
+
+    /// Draws a condition over drawn flags.
+    ///
+    /// # Arguments
+    ///
+    /// * `draw` - The generator.
+    /// * `depth` - How many more levels the operands may nest.
+    fn drawn_cond(draw: &mut Rng, depth: u8) -> Cond {
+        Cond {
+            cc: Cc(ConditionCode::e),
+            flags: drawn_flags(draw, depth),
         }
     }
 
@@ -1758,7 +1805,7 @@ mod tests {
             }
         }
         if draw.below(2) == 0 {
-            env.flags = Flags::Cmp(Expr::Var(draw.pick(&KEYS)), Expr::Const(0), 32);
+            env.flags = drawn_flags(draw, 1);
         }
         env
     }
