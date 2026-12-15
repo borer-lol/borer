@@ -122,6 +122,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
 /// identifier is looked for as text, as before. A line's variables are
 /// listed once, and again only after a strip changed the line: a
 /// declaration naming thousands of them is read once, not once per name.
+/// `keep` is asked once per version of the line, for the same reason.
 ///
 /// # Arguments
 ///
@@ -161,16 +162,18 @@ pub(super) fn strip_widths(
     };
     for line in lines {
         let mut ahead = named(line.as_str(), 0);
+        let mut kept = None;
         while let Some(k) = ahead.next() {
             let Some((name, ty)) = typed.get(k) else {
                 break;
             };
             if let Some((casts, mask)) = narrow_type(ty)
-                && keep(line)
+                && *kept.get_or_insert_with(|| keep(line))
             {
                 let stripped = strip_width(line, name, casts, mask);
                 if stripped != *line {
                     *line = stripped;
+                    kept = None;
                     ahead = named(line.as_str(), k + 1);
                 }
             }
