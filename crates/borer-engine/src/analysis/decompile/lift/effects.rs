@@ -654,7 +654,9 @@ fn access_writes(access: OpAccess) -> bool {
 /// How a function's walk reads an argument register ([`Leading::read`]).
 ///
 /// An ordinary read wins over a fast fail's code: a register is a code
-/// only when every read of it on the walk is one.
+/// only when every read of the caller's value the walk counts is one. The
+/// walk goes by address, not by path, so a write on one path hides a later
+/// read on another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::analysis::decompile) enum ReadAs {
     /// Only as the code Windows' fast fail ends the process with
@@ -667,8 +669,8 @@ pub(in crate::analysis::decompile) enum ReadAs {
 /// What [`leading_reads`] found at the head of a function.
 pub(in crate::analysis::decompile) struct Leading {
     /// Argument registers read before being written, with how they are
-    /// read; an operand read of one anywhere on the walk makes it
-    /// [`ReadAs::Operand`].
+    /// read; an operand read of one before the walk meets a write of it
+    /// makes it [`ReadAs::Operand`].
     pub(in crate::analysis::decompile) read: BTreeMap<Register, ReadAs>,
     /// Argument registers written before the hand-off: what the function
     /// it forwards to reads of these is the wrapper's own value.
