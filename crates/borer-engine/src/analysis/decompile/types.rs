@@ -1099,20 +1099,13 @@ pub(super) fn stack_arrays(text: &str) -> String {
         .collect();
     regions::declare_arrays(&mut lines, &gone, decls);
     for (name, _, members, _) in &arrays {
+        let places = regions::places(members);
         for line in lines
             .iter_mut()
             .filter(|l| !l.starts_with("//") && !is_declaration(l))
         {
-            for (k, member) in members.iter().enumerate() {
-                for pos in word_positions(line, member).into_iter().rev() {
-                    let head = line.get(..pos).unwrap_or("");
-                    if k == 0 && head.ends_with('&') {
-                        line.replace_range(pos - 1..pos + member.len(), name);
-                        continue;
-                    }
-                    line.replace_range(pos..pos + member.len(), &format!("{name}[{k}]"));
-                }
-            }
+            let named = regions::named_members(line, &places);
+            regions::index_members(line, name, members, named);
         }
     }
     lines.join("\n") + "\n"

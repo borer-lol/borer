@@ -145,6 +145,68 @@ fn naming(lines: &[String], names: &BTreeSet<&str>) -> BTreeSet<usize> {
     names.iter().flat_map(|n| uses.on(n)).copied().collect()
 }
 
+/// Returns each member of an array of slots with its place in the array.
+///
+/// # Arguments
+///
+/// * `members` - The slots, the array's own first.
+pub(super) fn places(members: &[String]) -> BTreeMap<&str, usize> {
+    members
+        .iter()
+        .enumerate()
+        .map(|(k, m)| (m.as_str(), k))
+        .collect()
+}
+
+/// Returns the places of the members `line` names as words, ascending.
+///
+/// [`index_members`] rewrites only the uses of the member it visits, and
+/// the one name it writes is the array's, its first member, visited first:
+/// so a member the line does not name when the array's turn comes stays
+/// unnamed through the turn, and visiting these places alone rewrites the
+/// line as visiting every member does.
+///
+/// # Arguments
+///
+/// * `line` - One line.
+/// * `places` - The members with their places ([`places`]).
+pub(super) fn named_members(line: &str, places: &BTreeMap<&str, usize>) -> BTreeSet<usize> {
+    tokens(line)
+        .filter_map(|w| places.get(w).copied())
+        .collect()
+}
+
+/// Writes the uses of an array's members in one line as its elements.
+///
+/// `local_20` becomes `name[1]`, and the first member's address `name`.
+///
+/// # Arguments
+///
+/// * `line` - One line, rewritten in place.
+/// * `name` - The array's name.
+/// * `members` - The slots, the array's own first.
+/// * `visit` - The places of the members to rewrite, in order.
+pub(super) fn index_members(
+    line: &mut String,
+    name: &str,
+    members: &[String],
+    visit: impl IntoIterator<Item = usize>,
+) {
+    for k in visit {
+        let Some(member) = members.get(k) else {
+            continue;
+        };
+        for pos in word_positions(line, member).into_iter().rev() {
+            let head = line.get(..pos).unwrap_or("");
+            if k == 0 && head.ends_with('&') {
+                line.replace_range(pos - 1..pos + member.len(), name);
+                continue;
+            }
+            line.replace_range(pos..pos + member.len(), &format!("{name}[{k}]"));
+        }
+    }
+}
+
 /// The frame slots the declarations name, by depth below the frame base.
 ///
 /// # Arguments

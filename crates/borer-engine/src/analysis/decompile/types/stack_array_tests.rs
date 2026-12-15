@@ -1,4 +1,7 @@
-use super::stack_arrays;
+use std::collections::BTreeSet;
+
+use super::{regions, stack_arrays};
+use crate::analysis::decompile::line::drawn_lines;
 
 /// Slots a computed index reads through the first one's address are
 /// one array; slots only named directly stay apart.
@@ -63,4 +66,57 @@ fn a_lone_indexed_slot_runs_up_to_the_next_named_one() {
     let out = stack_arrays(&run);
     assert!(out.contains("uint64_t local_8[2];"), "{out}");
     assert!(out.contains("((uint8_t*)&local_8[1])[a1]"), "{out}");
+}
+
+/// Rewriting only the members a line names rewrites it as every member would.
+///
+/// The names are prefixes of each other, the first member's address, and
+/// names in strings and inside longer words.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn rewriting_the_named_members_agrees_with_rewriting_every_member() {
+    let pool = [
+        "local_28",
+        "local_20",
+        "local_2",
+        "local_200",
+        "&local_28",
+        "&local_20",
+        "\"local_20\"",
+        "x&local_28",
+        "local_18",
+        " = ",
+        "[a1]",
+        " + ",
+        ";",
+        "(",
+        ")",
+        "xlocal_20",
+        " ",
+    ];
+    let members: Vec<String> = ["local_28", "local_20", "local_18"]
+        .map(str::to_owned)
+        .into();
+    let places = regions::places(&members);
+    for seed in [0x2545_f491_4f6c_dd1d, 5, 0x9e37_79b9_7f4a_7c15] {
+        for line in drawn_lines(&pool, seed, 300) {
+            let mut every = line.clone();
+            regions::index_members(&mut every, "local_28", &members, 0..members.len());
+            let mut named = line.clone();
+            let visit = regions::named_members(&named, &places);
+            regions::index_members(&mut named, "local_28", &members, visit);
+            assert_eq!(named, every, "{line}");
+        }
+    }
+    let mut line = String::from("f(&local_28, local_20, local_200, \"local_18\");");
+    let visit = regions::named_members(&line, &places);
+    assert_eq!(visit, BTreeSet::from([0, 1, 2]));
+    regions::index_members(&mut line, "local_28", &members, visit);
+    assert_eq!(
+        line,
+        "f(local_28, local_28[1], local_200, \"local_28[2]\");"
+    );
 }
