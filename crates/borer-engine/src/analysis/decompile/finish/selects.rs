@@ -46,8 +46,9 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
     let mut changed = false;
     let mut k = 0;
     while k < lines.len() {
+        let facts = Facts::at(&lines, k);
         let step = RULES.iter().find_map(|rule| {
-            if rule.start.holds(&lines, k) {
+            if rule.start.holds(facts) {
                 (rule.apply)(&mut lines, k, word, taken)
             } else {
                 None
@@ -83,7 +84,9 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
 ///
 /// Each rule's first check is one of these, and a rule returns before it
 /// edits anything when its check fails, so the pass runs only the rules
-/// whose need a line meets.
+/// whose need a line meets. The line's [`Facts`] are read once for all of
+/// them: a rule that answers `None` has edited nothing, so they still hold
+/// for the next.
 #[derive(Debug, Clone, Copy)]
 enum Start {
     /// An `if (` opens line `k`.
@@ -97,24 +100,53 @@ enum Start {
 }
 
 impl Start {
-    /// Tells whether line `k` meets the need.
+    /// Tells whether a line with these facts meets the need.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - What the line and the next start with ([`Facts::at`]).
+    fn holds(self, facts: Facts) -> bool {
+        match self {
+            Self::Opens => facts.opens,
+            Self::OpensNext => facts.opens_next,
+            Self::Choice => facts.choice,
+            Self::Helper => facts.helper,
+        }
+    }
+}
+
+/// What a line offers the rules' starts ([`Start`]), read once per line.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    /// An `if (` opens the line.
+    opens: bool,
+    /// An `if (` opens the next line.
+    opens_next: bool,
+    /// The line holds a `?`.
+    choice: bool,
+    /// The line holds a helper's name ([`kept::SPELLED`]).
+    helper: bool,
+}
+
+impl Facts {
+    /// Returns the facts of line `k`.
     ///
     /// # Arguments
     ///
     /// * `lines` - The body lines.
     /// * `k` - The line.
-    fn holds(self, lines: &[String], k: usize) -> bool {
+    fn at(lines: &[String], k: usize) -> Self {
         let opens = |j: usize| {
             lines
                 .get(j)
                 .is_some_and(|l| l.trim_start().starts_with("if ("))
         };
         let line = lines.get(k).map_or("", String::as_str);
-        match self {
-            Self::Opens => opens(k),
-            Self::OpensNext => opens(k + 1),
-            Self::Choice => line.contains('?'),
-            Self::Helper => kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
+        Self {
+            opens: opens(k),
+            opens_next: opens(k + 1),
+            choice: line.contains('?'),
+            helper: kept::SPELLED.iter().any(|(name, ..)| line.contains(name)),
         }
     }
 }

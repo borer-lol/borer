@@ -1,7 +1,7 @@
 //! The rewrites on hand-written text, each beside a case that keeps its
 //! form.
 
-use super::{RULES, Rule, select_statements};
+use super::{Facts, RULES, Rule, select_statements};
 
 /// Tells whether `rule`, run alone with no gate in front, rewrites line
 /// `k` of `text`.
@@ -25,7 +25,7 @@ fn fires(rule: &Rule, text: &str, k: usize) -> bool {
 /// * `k` - The line.
 fn starts(rule: &Rule, text: &str, k: usize) -> bool {
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    rule.start.holds(&lines, k)
+    rule.start.holds(Facts::at(&lines, k))
 }
 
 /// Each rule of the table fires on its own text at a line that meets its
