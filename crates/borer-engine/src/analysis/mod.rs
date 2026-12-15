@@ -444,6 +444,17 @@ impl Function {
             .map(|b| b.end.saturating_sub(b.start))
             .sum()
     }
+
+    /// Tells whether some block goes on at or below its own start.
+    ///
+    /// Every loop of the function has such an edge back to its head, so a
+    /// function without one has no loop.
+    #[must_use]
+    pub(crate) fn turns_back(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| b.successors.iter().any(|&s| s <= b.start))
+    }
 }
 
 /// A function signature as its source declared it, from a `__FUNCSIG__` or

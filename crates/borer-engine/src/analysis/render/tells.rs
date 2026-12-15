@@ -1133,11 +1133,7 @@ fn debugger_name(p: &Program, va: u64) -> bool {
 fn breakpoint_scan(p: &Program, a: &Analysis, f: &Function, instrs: &[Instruction]) -> bool {
     let mut exits = import_sites(p, a, f.entry, "exitprocess");
     exits.extend(import_sites(p, a, f.entry, "terminateprocess"));
-    let loops = f
-        .blocks
-        .iter()
-        .any(|b| b.successors.iter().any(|s| *s <= b.start));
-    if exits.is_empty() || !loops {
+    if exits.is_empty() || !f.turns_back() {
         return false;
     }
     let code: Vec<Register> = instrs

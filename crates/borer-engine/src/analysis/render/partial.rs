@@ -228,8 +228,11 @@ pub(super) fn partial_hint(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -
 
 /// The checks in one function, at most [`CHECKS_MAX`].
 ///
-/// Every check needs a multiply on its cycle ([`muls_in`]), so a function
-/// with none has no check and its cycles are not looked for.
+/// Every check lies on a cycle, whose head some block goes on to at or
+/// below its own start ([`cycles_of`]), so a function where no block does
+/// ([`Function::turns_back`]) has no check and is not decoded. Every check
+/// needs a multiply on its cycle ([`muls_in`]), so a function with none
+/// has no check and its cycles are not looked for.
 ///
 /// # Arguments
 ///
@@ -242,6 +245,9 @@ pub(super) fn partial_hint(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -
 ///
 /// The checks, filled in by one forward scan.
 fn checks_of(p: &Program, a: &Analysis, f: &Function, bitness: u32) -> Vec<Check> {
+    if !f.turns_back() {
+        return Vec::new();
+    }
     let instrs = function_instructions(p, a, f.entry);
     if !instrs.iter().any(multiplies) {
         return Vec::new();

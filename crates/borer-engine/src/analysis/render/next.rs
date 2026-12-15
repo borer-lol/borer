@@ -325,7 +325,9 @@ fn compared_constant(text: &str, skip: &BTreeSet<u64>) -> Option<u64> {
 /// stores them at a run of it ([`emulate_tsv`]): a decoder or a checksum
 /// reads plainer run than read.
 ///
-/// Each block is decoded once ([`mixing_loop`]).
+/// Each block is decoded once ([`mixing_loop`]), and none when no block
+/// goes on at or below its own start ([`Function::turns_back`]): every
+/// back edge [`mixing_loop`] follows is such an edge, so it finds no loop.
 ///
 /// # Arguments
 ///
@@ -338,7 +340,7 @@ fn compared_constant(text: &str, skip: &BTreeSet<u64>) -> Option<u64> {
 /// The step, or `None` when no loop of the function both mixes and
 /// stores, or the architecture is not emulated.
 fn loop_step(p: &Program, f: &Function, bits: u32) -> Option<String> {
-    if p.refuses(Feature::Emulate).is_some() {
+    if p.refuses(Feature::Emulate).is_some() || !f.turns_back() {
         return None;
     }
     let mut factory = InstructionInfoFactory::new();
@@ -371,20 +373,21 @@ fn loop_step(p: &Program, f: &Function, bits: u32) -> Option<String> {
 ///
 /// * `start` - The function's lowest address: no back edge goes below it.
 /// * `blocks` - The function's blocks, sorted by start address.
-/// * `kinds` - Per block, whether it mixes and whether it stores.
+/// * `kinds` - Per block, in the blocks' order, whether it mixes and
+///   whether it stores; a block past its end does neither.
 fn mixing_loop(start: u64, blocks: &[BasicBlock], kinds: &[(bool, bool)]) -> bool {
-    let none = kinds.len();
-    let mut after = (none, none);
-    let mut firsts: Vec<(usize, usize)> = kinds
+    let mut after: (Option<usize>, Option<usize>) = (None, None);
+    let mut firsts: Vec<(Option<usize>, Option<usize>)> = blocks
         .iter()
+        .zip(kinds)
         .enumerate()
         .rev()
-        .map(|(i, &(mix, store))| {
+        .map(|(i, (_, &(mix, store)))| {
             if mix {
-                after.0 = i;
+                after.0 = Some(i);
             }
             if store {
-                after.1 = i;
+                after.1 = Some(i);
             }
             after
         })
@@ -398,9 +401,9 @@ fn mixing_loop(start: u64, blocks: &[BasicBlock], kinds: &[(bool, bool)]) -> boo
             .filter(|&&head| head >= start && head <= latch.start)
             .any(|&head| {
                 let from = blocks.partition_point(|b| b.start < head);
-                firsts
-                    .get(from)
-                    .is_some_and(|&(mixer, storer)| mixer < end && storer < end)
+                firsts.get(from).is_some_and(|&(mixer, storer)| {
+                    mixer.is_some_and(|m| m < end) && storer.is_some_and(|s| s < end)
+                })
             })
     })
 }
