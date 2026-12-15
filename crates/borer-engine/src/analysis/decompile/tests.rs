@@ -792,22 +792,33 @@ fn normalize_temps_leaves_clean_text_alone() {
     assert_eq!(normalize_temps(input), input);
 }
 
-/// A line ends its path at a trap or a fast fail, whatever the fast fail
-/// is passed, and at no other interrupt or call whose name only contains
-/// the fast fail's.
+/// A line ends its path only at a trap or a fast fail.
+///
+/// The fast fail counts whatever it is passed, a parenthesis in a literal
+/// included, and only as the whole statement the lifter writes: not at
+/// another interrupt, a call whose name only contains the fast fail's, a
+/// literal or comment that spells it, an assignment, or a fast fail under
+/// a condition or a label.
 #[test]
 fn only_a_trap_or_a_fast_fail_ends_a_line() {
     for line in [
         "__builtin_trap();",
         "__fastfail(7);",
         "  __fastfail(var1 + 2);",
+        "__fastfail(f(\"a)b\"));",
     ] {
         assert!(transfers(line), "{line}");
     }
     for line in [
         "__interrupt(45);",
         "my__fastfail(7);",
-        "x = __fastfail_count(7) + 1;",
+        "__fastfail_count(7);",
+        "puts(\"__fastfail(\");",
+        "// see __fastfail(3);",
+        "x = __fastfail(1);",
+        "ns::__fastfail(1);",
+        "if (c) __fastfail(7);",
+        "case 3: __fastfail(7);",
     ] {
         assert!(!transfers(line), "{line}");
     }

@@ -9,6 +9,8 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::lexer;
+
 /// Tells whether a character can be part of an identifier.
 ///
 /// # Arguments
@@ -608,7 +610,8 @@ pub(super) fn is_return(t: &str) -> bool {
 
 /// Tells whether a line leaves unconditionally (nothing textually after it runs).
 ///
-/// A trap or a fast fail ([`traps`]) leaves as a `return` does.
+/// A trap or a fast fail ([`traps`]) leaves as a `return` does, only as
+/// the whole statement the lifter writes on its own line.
 ///
 /// # Arguments
 ///
@@ -622,26 +625,40 @@ pub(super) fn transfers(line: &str) -> bool {
 /// process with the code it is passed.
 pub(super) const FAST_FAIL: &str = "__fastfail";
 
-/// Tells whether a trimmed line ends the program where it stands: it ends
-/// in `__builtin_trap();` or in a [`FAST_FAIL`] call statement.
+/// Tells whether a trimmed line ends the program where it stands: it is
+/// the whole statement `__builtin_trap();` or a whole [`FAST_FAIL`] call
+/// statement, as the lifter writes each on a line of its own.
 ///
-/// The call is the one whose `(` the final `)` before the `;` closes, its
-/// name not the tail of a longer identifier, so `my__fastfail(7);` and
-/// `x = __fastfail_count(7) + 1;` run on. Like the trap, it is matched at
-/// the line's end, so `if (c) __fastfail(7);` counts too.
+/// A fast fail is the line that starts with `__fastfail(` and whose last
+/// `;` follows directly the `)` that `(` opens, read by the lexer
+/// ([`lexer::lex`]) so a parenthesis inside a string or character literal
+/// of the argument counts for nothing. Text the binary or a user controls
+/// therefore ends no path: a literal (`puts("__fastfail(");`), a comment,
+/// an assignment (`x = __fastfail(1);`), a qualified or longer name
+/// (`ns::__fastfail(1);`, `__fastfail_count(7);`) and a statement under a
+/// condition or a label (`if (c) __fastfail(7);`,
+/// `case 3: __fastfail(7);`) all run on. A line not spelled so is refused
+/// before it is lexed.
 ///
 /// # Arguments
 ///
 /// * `t` - The line without indentation.
 pub(super) fn traps(t: &str) -> bool {
-    let before_fast_fail = || {
-        let call = t.strip_suffix(';')?;
-        let close = call.strip_suffix(')')?.len();
-        call.get(..opening_paren(call, close)?)?
-            .strip_suffix(FAST_FAIL)
+    if t == "__builtin_trap();" {
+        return true;
+    }
+    let opens = t
+        .strip_prefix(FAST_FAIL)
+        .is_some_and(|call| call.starts_with('('));
+    if !opens || !t.ends_with(");") {
+        return false;
+    }
+    let line = lexer::Line {
+        text: t,
+        toks: lexer::lex(t),
     };
-    t.ends_with("__builtin_trap();")
-        || before_fast_fail().is_some_and(|before| !before.ends_with(is_ident_char))
+    line.closing(1)
+        .is_some_and(|close| close + 2 == line.toks.len() && line.is(close + 1, ";"))
 }
 
 /// Tells whether a trimmed line breaks out, bare or under a condition or a
