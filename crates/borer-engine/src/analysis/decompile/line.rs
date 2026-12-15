@@ -608,16 +608,40 @@ pub(super) fn is_return(t: &str) -> bool {
 
 /// Tells whether a line leaves unconditionally (nothing textually after it runs).
 ///
+/// A trap or a fast fail ([`traps`]) leaves as a `return` does.
+///
 /// # Arguments
 ///
 /// * `line` - One emitted line.
 pub(super) fn transfers(line: &str) -> bool {
     let t = line.trim();
-    is_goto(t)
-        || is_return(t)
-        || t == "break;"
-        || t == "continue;"
-        || t.ends_with("__builtin_trap();")
+    is_goto(t) || is_return(t) || t == "break;" || t == "continue;" || traps(t)
+}
+
+/// The name the text gives Windows' fast fail, `int 0x29`, which ends the
+/// process with the code it is passed.
+pub(super) const FAST_FAIL: &str = "__fastfail";
+
+/// Tells whether a trimmed line ends the program where it stands: it ends
+/// in `__builtin_trap();` or in a [`FAST_FAIL`] call statement.
+///
+/// The call is the one whose `(` the final `)` before the `;` closes, its
+/// name not the tail of a longer identifier, so `my__fastfail(7);` and
+/// `x = __fastfail_count(7) + 1;` run on. Like the trap, it is matched at
+/// the line's end, so `if (c) __fastfail(7);` counts too.
+///
+/// # Arguments
+///
+/// * `t` - The line without indentation.
+pub(super) fn traps(t: &str) -> bool {
+    let before_fast_fail = || {
+        let call = t.strip_suffix(';')?;
+        let close = call.strip_suffix(')')?.len();
+        call.get(..opening_paren(call, close)?)?
+            .strip_suffix(FAST_FAIL)
+    };
+    t.ends_with("__builtin_trap();")
+        || before_fast_fail().is_some_and(|before| !before.ends_with(is_ident_char))
 }
 
 /// Tells whether a trimmed line breaks out, bare or under a condition or a

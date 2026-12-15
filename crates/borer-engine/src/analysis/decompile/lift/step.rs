@@ -1253,14 +1253,7 @@ impl Exec<'_, '_> {
                 emit_line!(self, "__halt();".to_owned());
                 self.record(EffectKind::Unmodeled);
             }
-            Mnemonic::Int if instr.op_count() == 1 && instr.immediate(0) == 0x80 => {
-                self.kernel_call(kernel::KernelGate::Int80);
-            }
-            Mnemonic::Int if instr.op_count() == 1 => {
-                let n = instr.immediate(0);
-                emit_line!(self, format!("__interrupt({n});"));
-                self.record(EffectKind::Unmodeled);
-            }
+            Mnemonic::Int if instr.op_count() == 1 => self.interrupt(instr.immediate8()),
             Mnemonic::Cpuid => self.cpuid(),
             Mnemonic::Rdtsc | Mnemonic::Rdtscp => self.timestamp(mn == Mnemonic::Rdtscp),
             Mnemonic::Xgetbv => {

@@ -649,6 +649,7 @@ fn repeated_statements_fold() {
 
 use super::{
     LIFT_TMP_BASE, SKELETON_LINE_MAX, clip_statement, fold_guarded_runs, impure, normalize_temps,
+    transfers,
 };
 
 /// Builds the three lines of one guarded call over `local`.
@@ -789,4 +790,25 @@ fn normalize_temps_is_consistent() {
 fn normalize_temps_leaves_clean_text_alone() {
     let input = "local_4 = tmp_1 + tmp_2; call sub_tmp_3();\n";
     assert_eq!(normalize_temps(input), input);
+}
+
+/// A line ends its path at a trap or a fast fail, whatever the fast fail
+/// is passed, and at no other interrupt or call whose name only contains
+/// the fast fail's.
+#[test]
+fn only_a_trap_or_a_fast_fail_ends_a_line() {
+    for line in [
+        "__builtin_trap();",
+        "__fastfail(7);",
+        "  __fastfail(var1 + 2);",
+    ] {
+        assert!(transfers(line), "{line}");
+    }
+    for line in [
+        "__interrupt(45);",
+        "my__fastfail(7);",
+        "x = __fastfail_count(7) + 1;",
+    ] {
+        assert!(!transfers(line), "{line}");
+    }
 }

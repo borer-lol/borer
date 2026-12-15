@@ -805,7 +805,8 @@ pub(super) enum Stmt {
     Continue,
     /// `return ...;` on this line.
     Return(usize),
-    /// A path the text ends: `goto *x;` or a trap.
+    /// A path the text ends: `goto *x;`, or a trap or a fast fail on this
+    /// line ([`traps`](super::traps)).
     Halt(usize),
     /// `try {` or `__try {` on this line, its body, and its handlers in
     /// order, each with the line of its head.
@@ -1081,6 +1082,10 @@ pub(super) fn statements(lines: &[String], base: usize) -> Result<Vec<Stmt>, &'s
 
 /// Reads a line that opens no structure.
 ///
+/// A `goto` to no label and a line that [`traps`](super::traps) end the
+/// path there ([`Stmt::Halt`]), as the binary's graph ends it at the
+/// instruction.
+///
 /// # Arguments
 ///
 /// * `t` - The line, trimmed.
@@ -1105,7 +1110,7 @@ fn simple(t: &str, line: usize) -> Result<Stmt, &'static str> {
         "break;" => Stmt::Break,
         "continue;" => Stmt::Continue,
         _ if super::is_return(t) => Stmt::Return(line),
-        _ if t.ends_with("__builtin_trap();") => Stmt::Halt(line),
+        _ if super::traps(t) => Stmt::Halt(line),
         _ => Stmt::Plain(line),
     })
 }

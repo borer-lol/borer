@@ -1,9 +1,44 @@
 //! Calls into the kernel: `syscall` and `int 0x80`, named by the number
-//! the block sets and read with the arguments the entry passes.
+//! the block sets and read with the arguments the entry passes, and the
+//! other software interrupts, Windows' fast fail among them.
 
 use super::*;
+use crate::analysis::decompile::line::FAST_FAIL;
+
+/// The vector of `int` that enters the Linux i386 kernel.
+const LINUX_GATE_VECTOR: u8 = 0x80;
+
+/// The vector of `int` that is Windows' fast fail: the kernel ends the
+/// process with the code in `ecx`, and the instruction never returns.
+const FAST_FAIL_VECTOR: u8 = 0x29;
 
 impl Exec<'_, '_> {
+    /// Lifts `int n`.
+    ///
+    /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]). On a
+    /// PE image `int 0x29` is Windows' fast fail, written as [`FAST_FAIL`]
+    /// with the code `ecx` holds: a line that ends the text's path where
+    /// the graph ends it. Outside Windows the vector is no fast fail. Every
+    /// other vector is `__interrupt(n);`, which runs on.
+    ///
+    /// # Arguments
+    ///
+    /// * `vector` - The interrupt's vector, its immediate.
+    pub(super) fn interrupt(&mut self, vector: u8) {
+        if vector == LINUX_GATE_VECTOR {
+            self.kernel_call(KernelGate::Int80);
+            return;
+        }
+        let line = if vector == FAST_FAIL_VECTOR && self.ctx.program.format == BinaryFormat::Pe {
+            let code = self.reg_read(Register::ECX).render(&self.names());
+            format!("{FAST_FAIL}({code});")
+        } else {
+            format!("__interrupt({vector});")
+        };
+        emit_line!(self, line);
+        self.record(EffectKind::Unmodeled);
+    }
+
     /// Lifts a call into the kernel as the call it names.
     ///
     /// On Linux the number in `eax` names the call, by the table of the
