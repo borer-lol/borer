@@ -66,7 +66,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
                 .iter()
                 .filter_map(|&k| lines.get(k))
                 .filter(|l| !is_declaration(l));
-            if inferred_type_on(&lines, &casts, reads, &name)
+            if inferred_type_on(&casts, reads, &name)
                 .and_then(integer_bits)
                 .is_some_and(|bits| bits < 32)
             {

@@ -1776,7 +1776,7 @@ fn narrowed_words(lines: &[String]) -> Vec<(String, &'static str)> {
         .into_iter()
         .filter_map(|name| {
             let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
-            inferred_type_on(&body, &casts, on, &name).map(|ty| (name, ty))
+            inferred_type_on(&casts, on, &name).map(|ty| (name, ty))
         })
         .collect()
 }
