@@ -5,7 +5,7 @@ use super::*;
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
-use lift::Homes;
+use lift::{Forwarded, Homes};
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -716,11 +716,11 @@ impl Shape {
 /// The registers it reads under fastcall's ([`detect_params`]) decide:
 /// `edx` read makes it a fastcall, `ecx` alone a thiscall, neither a
 /// cdecl. Windows' fast fail reads `ecx` as the code it ends the process
-/// with, which is no `this`: an `ecx` whose only reads are a fast fail's
-/// code ([`lift::Forwarded::code`]), its own or one a call or jump hands
-/// it on to, makes it a fastcall, whose first argument the code is. A
-/// method that reads `ecx` before its error path fast-fails passes `this`
-/// on, and a wrapper that jumps to it stays a thiscall.
+/// with, which is no `this`: an `ecx` only ever read as a fast fail's code
+/// ([`Found`]), by its own fast fail or one a call or jump hands it on to,
+/// makes it a fastcall, whose first argument the code is. A method that
+/// reads `ecx` anywhere besides its fast fail passes `this` on, and a
+/// wrapper that jumps to it stays a thiscall.
 ///
 /// # Arguments
 ///
@@ -735,29 +735,13 @@ fn x86_conv(
     entry: usize,
 ) -> &'static Conv {
     ctx.conv = &abi::FASTCALL_X86;
-    let ctx = &*ctx;
-    let regs = detect_params(ctx, code, succs, entry);
-    if regs.contains(&Register::EDX) {
-        return &abi::FASTCALL_X86;
-    }
-    if !regs.contains(&Register::ECX) {
-        return &abi::CDECL_X86;
-    }
-    let mut factory = InstructionInfoFactory::new();
-    let mut fails = |i: &Instruction| {
-        let forwarded = lift::forwarded_reads(ctx, &mut factory, i);
-        forwarded.code.contains(&Register::ECX)
-    };
-    let unfailed: Vec<Vec<Instruction>> = code
-        .iter()
-        .map(|b| b.iter().filter(|&i| !fails(i)).copied().collect())
-        .collect();
-    if unfailed.iter().zip(code).all(|(u, b)| u.len() == b.len())
-        || detect_params(ctx, &unfailed, succs, entry).contains(&Register::ECX)
-    {
+    let found = detect_params(ctx, code, succs, entry);
+    if found.regs.contains(&Register::EDX) || found.only_code(Register::ECX) {
+        &abi::FASTCALL_X86
+    } else if found.regs.contains(&Register::ECX) {
         &abi::THISCALL_X86
     } else {
-        &abi::FASTCALL_X86
+        &abi::CDECL_X86
     }
 }
 
@@ -801,7 +785,7 @@ pub(super) fn shape_of(
             None => x86_conv(ctx, code, succs, entry),
         };
     }
-    let mut params = detect_params(ctx, code, succs, entry);
+    let mut params = detect_params(ctx, code, succs, entry).regs;
     let fixed = variadic_fixed(ctx, f.entry);
     if let Some(fixed) = fixed {
         params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < fixed));
@@ -1532,24 +1516,17 @@ pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usi
 ///
 /// # Returns
 ///
-/// The registers in convention order.
+/// The registers in convention order, and which are only ever read as a
+/// fast fail's code ([`Found`]).
 pub(super) fn detect_params(
     ctx: &Ctx<'_>,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
     entry: usize,
-) -> Vec<Register> {
-    let mut found: Vec<Register> = Vec::new();
+) -> Found {
+    let mut found = Found::default();
     let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
-    let forward = |found: &mut Vec<Register>, written: &BTreeSet<Register>, regs: Vec<Register>| {
-        for r in regs {
-            let r = lift::canon(r, ctx.bitness);
-            if ctx.conv.slot(r).is_some() && !written.contains(&r) && !found.contains(&r) {
-                found.push(r);
-            }
-        }
-    };
     type Path = (
         usize,
         BTreeSet<Register>,
@@ -1578,7 +1555,7 @@ pub(super) fn detect_params(
             if instr.mnemonic() == Mnemonic::Push {
                 if instr.op0_kind() == OpKind::Memory {
                     let mem = vec![instr.memory_base(), instr.memory_index()];
-                    forward(&mut found, &written, mem);
+                    found.take(ctx, &written, Forwarded::plain(mem));
                 }
                 pushed.push(pushed_arg(ctx, instr, &written));
                 continue;
@@ -1590,20 +1567,20 @@ pub(super) fn detect_params(
                 let arity = call_stack_arity(ctx, instr).unwrap_or(pushed.len());
                 let args = stack_args(&pushed, arity);
                 pushed.clear();
-                forward(&mut found, &written, args);
+                found.take(ctx, &written, Forwarded::plain(args));
                 if crate::analysis::render::preserves_registers(ctx.analysis, ctx.overlay, instr)
                     || crate::analysis::render::frame_helper(ctx.analysis, ctx.overlay, instr)
                 {
                     continue;
                 }
                 let reads = call_reads(ctx, &mut factory, instr, &here);
-                forward(&mut found, &written, reads);
+                found.take(ctx, &written, reads);
                 stopped = true;
                 break;
             }
             if reads_unnamed(ctx, instr) {
-                let reads = lift::forwarded_reads(ctx, &mut factory, instr).read;
-                forward(&mut found, &written, reads);
+                let reads = lift::forwarded_reads(ctx, &mut factory, instr);
+                found.take(ctx, &written, reads);
                 continue;
             }
             let info = factory.info(instr);
@@ -1621,7 +1598,7 @@ pub(super) fn detect_params(
                     | OpAccess::CondRead
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite => {
-                        forward(&mut found, &written, vec![r]);
+                        found.take(ctx, &written, Forwarded::plain(vec![r]));
                         let saves = homes.saves(instr, home.as_ref(), r, ctx.bitness)
                             || rewrites_only(instr, ur.access(), r, ctx.bitness);
                         valued.extend(Some(r).filter(|r| !written.contains(r) && !saves));
@@ -1642,7 +1619,54 @@ pub(super) fn detect_params(
             }
         }
     }
-    one_per_slot(ctx, found, &valued)
+    one_per_slot(ctx, &mut found.regs, &valued);
+    found
+}
+
+/// The argument registers [`detect_params`] finds a function reads.
+#[derive(Default)]
+pub(super) struct Found {
+    /// The registers read before being written, one per argument slot, in
+    /// slot order.
+    pub(super) regs: Vec<Register>,
+    /// Those read as anything but a fast fail's code
+    /// ([`lift::Forwarded::code`]) somewhere on the walk: by an operand, a
+    /// push or an ordinary forwarded read.
+    plain: BTreeSet<Register>,
+}
+
+impl Found {
+    /// Notes the registers a read takes before the path wrote them.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Convention and bitness.
+    /// * `written` - The argument registers the path wrote.
+    /// * `reads` - The registers read, and which are only a fast fail's code.
+    fn take(&mut self, ctx: &Ctx<'_>, written: &BTreeSet<Register>, reads: Forwarded) {
+        for r in reads.read {
+            let coded = reads.code.contains(&r);
+            let r = lift::canon(r, ctx.bitness);
+            if ctx.conv.slot(r).is_none() || written.contains(&r) {
+                continue;
+            }
+            if !coded {
+                self.plain.insert(r);
+            }
+            if !self.regs.contains(&r) {
+                self.regs.push(r);
+            }
+        }
+    }
+
+    /// Tells whether `r` is read only ever as a fast fail's code.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The canonical register.
+    fn only_code(&self, r: Register) -> bool {
+        self.regs.contains(&r) && !self.plain.contains(&r)
+    }
 }
 
 /// Returns the argument registers the last `arity` pushes put on the
@@ -1687,17 +1711,12 @@ fn pushed_arg(
 /// # Arguments
 ///
 /// * `ctx` - Convention and bitness.
-/// * `found` - The registers read before written.
+/// * `found` - The registers read before written, sorted in place.
 /// * `valued` - Those of them some instruction reads as a value.
-fn one_per_slot(
-    ctx: &Ctx<'_>,
-    mut found: Vec<Register>,
-    valued: &BTreeSet<Register>,
-) -> Vec<Register> {
+fn one_per_slot(ctx: &Ctx<'_>, found: &mut Vec<Register>, valued: &BTreeSet<Register>) {
     let rank = |r: &Register| (!valued.contains(r), !ctx.conv.args.contains(r));
     found.sort_by_key(|r| (ctx.conv.slot(*r), rank(r)));
     found.dedup_by_key(|r| ctx.conv.slot(*r));
-    found
 }
 
 /// Tells whether an instruction reads a register for no value.
@@ -1835,12 +1854,12 @@ fn call_reads(
     factory: &mut InstructionInfoFactory,
     instr: &Instruction,
     here: &BTreeSet<Register>,
-) -> Vec<Register> {
-    let reads = lift::forwarded_reads(ctx, factory, instr).read;
+) -> Forwarded {
+    let reads = lift::forwarded_reads(ctx, factory, instr);
     let target = lift::static_target(instr);
     let bodyless =
         target.is_none_or(|t| ctx.analysis.function(t).is_none_or(|f| f.thunk.is_some()));
-    if !reads.is_empty()
+    if !reads.read.is_empty()
         || !bodyless
         || ctx.bitness == 32
         || lift::import_prototype(ctx, target).is_some()
@@ -1862,11 +1881,13 @@ fn call_reads(
         .filter(|(_, r)| here.contains(r))
         .map(|(j, _)| j)
         .last();
-    ctx.conv
-        .args
-        .get(..top.unwrap_or(0))
-        .unwrap_or_default()
-        .to_vec()
+    Forwarded::plain(
+        ctx.conv
+            .args
+            .get(..top.unwrap_or(0))
+            .unwrap_or_default()
+            .to_vec(),
+    )
 }
 
 /// Tells whether block `b` is where the prologue's register saves happen.

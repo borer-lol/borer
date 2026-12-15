@@ -458,6 +458,53 @@ fn a_32_bit_jump_to_a_method_that_fast_fails_is_a_thiscall() {
     assert!(text.contains("M(this)"), "{text}");
 }
 
+/// A 32-bit wrapper that jumps on to a method whose fast fail comes first
+/// by address stays a thiscall: the method reads `ecx` as `this` on its
+/// other path, and any such read makes `ecx` more than a code.
+///
+/// `W: jmp M`, `M: test byte [esp+4], 1; jz ok; int 0x29; ok: mov eax,
+/// [ecx+4]; ret`.
+#[test]
+fn a_32_bit_jump_to_a_method_that_fast_fails_first_is_a_thiscall() {
+    let text = jumps_on_32(
+        &[
+            0xf6, 0x44, 0x24, 0x04, 0x01, // ASM: test byte [esp+4], 1
+            0x74, 0x02, // ASM: jz 0x401019
+            0xcd, 0x29, // ASM: int 0x29
+            0x8b, 0x41, 0x04, // ASM: mov eax, [ecx+4]
+            0xc3, // ASM: ret
+        ],
+        "M",
+    );
+    assert!(signature(&text).contains("*this"), "{text}");
+    assert!(text.contains("M(this"), "{text}");
+}
+
+/// A 32-bit wrapper of a method whose shared fast fail lies above its
+/// read of `this` stays a thiscall.
+///
+/// `W: jmp M`, `M: mov edi, edi; jmp body; fail: int 0x29; body: mov eax,
+/// [ecx+4]; test eax, eax; jne ok; mov ecx, 3; jmp fail; ok: ret`.
+#[test]
+fn a_32_bit_jump_to_a_method_whose_fast_fail_lies_above_is_a_thiscall() {
+    let text = jumps_on_32(
+        &[
+            0x8b, 0xff, // ASM: mov edi, edi
+            0xeb, 0x02, // ASM: jmp 0x401016
+            0xcd, 0x29, // ASM: int 0x29
+            0x8b, 0x41, 0x04, // ASM: mov eax, [ecx+4]
+            0x85, 0xc0, // ASM: test eax, eax
+            0x75, 0x07, // ASM: jne 0x401024
+            0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx, 3
+            0xeb, 0xf0, // ASM: jmp 0x401014
+            0xc3, // ASM: ret
+        ],
+        "M",
+    );
+    assert!(signature(&text).contains("*this"), "{text}");
+    assert!(text.contains("M(this"), "{text}");
+}
+
 /// A 32-bit wrapper that jumps on to a fast fail takes one argument.
 ///
 /// The fast fail's read of `ecx` it hands on is the code, no `this`, and

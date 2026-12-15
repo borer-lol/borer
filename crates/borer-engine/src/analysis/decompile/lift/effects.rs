@@ -493,15 +493,14 @@ pub(in crate::analysis::decompile) fn leading_reads(
     if !body_reads(ctx, f) {
         return None;
     }
-    let (mut read, mut written, mut code) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut read, mut written) = (BTreeMap::new(), BTreeSet::new());
     let mut pushed: Vec<Option<(Register, bool)>> = Vec::new();
-    let mut seen = 0usize;
-    let mut forward = None;
+    let (mut seen, mut forward) = (0usize, None);
     let mut homes = Homes::new(ctx.bitness, conv);
     'blocks: for b in &f.blocks {
         let mut va = b.start;
-        while va < b.end && seen < INSTRS_MAX {
-            let Some(i) = ctx.decode(va) else {
+        while va < b.end {
+            let Some(i) = ctx.decode(va).filter(|_| seen < INSTRS_MAX) else {
                 break 'blocks;
             };
             seen += 1;
@@ -512,7 +511,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 }
                 Some(Home::Load(r)) => {
                     if conv.slot(r).is_some() && !written.contains(&r) {
-                        read.insert(r);
+                        read.insert(r, ReadAs::Operand);
                     }
                 }
                 Some(Home::VaStart | Home::Park) | None => {}
@@ -530,7 +529,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                     crate::analysis::decompile::call_stack_arity(ctx, &i).unwrap_or(pushed.len());
                 for (r, was_written) in pushed.iter().rev().take(arity).flatten() {
                     if !was_written {
-                        read.insert(*r);
+                        read.insert(*r, ReadAs::Operand);
                     }
                 }
                 if i.flow_control() == FlowControl::Call {
@@ -559,10 +558,12 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 va = i.next_ip();
                 continue;
             }
+            let coded = is_fast_fail(ctx, &i);
             for &r in implicit_reads(ctx, &i) {
                 let r = canon(r, ctx.bitness);
-                if conv.slot(r).is_some() && !written.contains(&r) && read.insert(r) {
-                    code.insert(r);
+                if conv.slot(r).is_some() && !written.contains(&r) {
+                    read.entry(r)
+                        .or_insert(if coded { ReadAs::Code } else { ReadAs::Operand });
                 }
             }
             let set_only = sets_without_reading(&i).then(|| canon(i.op0_register(), ctx.bitness));
@@ -572,8 +573,9 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 if conv.slot(r).is_none() {
                     continue;
                 }
-                if set_only != Some(r) && access_reads(access) && !written.contains(&r) {
-                    read.insert(r);
+                let fresh = !written.contains(&r) || read.contains_key(&r);
+                if set_only != Some(r) && access_reads(access) && fresh {
+                    read.insert(r, ReadAs::Operand);
                 }
                 if access_writes(access) {
                     writes.push(r);
@@ -585,13 +587,11 @@ pub(in crate::analysis::decompile) fn leading_reads(
     }
     let fixed = homes.fixed().or_else(|| late_fixed(ctx, conv, t, &homes));
     if let Some(k) = fixed {
-        read.retain(|r| conv.slot(*r).is_some_and(|s| s < k));
-        code.retain(|r| read.contains(r));
+        read.retain(|r, _| conv.slot(*r).is_some_and(|s| s < k));
     }
     Some(Leading {
         read,
         written,
-        code,
         forward,
         fixed,
     })
@@ -652,16 +652,28 @@ fn access_writes(access: OpAccess) -> bool {
     )
 }
 
+/// How a function's walk reads an argument register ([`Leading::read`]).
+///
+/// An ordinary read wins over a fast fail's code: a register is a code
+/// only when every read of it on the walk is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::decompile) enum ReadAs {
+    /// Only as the code Windows' fast fail ends the process with
+    /// ([`is_fast_fail`]): no `this` and no other value the caller means.
+    Code,
+    /// By an operand, a push a call consumes or a home slot's load.
+    Operand,
+}
+
 /// What [`leading_reads`] found at the head of a function.
 pub(in crate::analysis::decompile) struct Leading {
-    /// Argument registers read before being written.
-    pub(in crate::analysis::decompile) read: BTreeSet<Register>,
+    /// Argument registers read before being written, with how they are
+    /// read; an operand read of one anywhere on the walk makes it
+    /// [`ReadAs::Operand`].
+    pub(in crate::analysis::decompile) read: BTreeMap<Register, ReadAs>,
     /// Argument registers written before the hand-off: what the function
     /// it forwards to reads of these is the wrapper's own value.
     pub(in crate::analysis::decompile) written: BTreeSet<Register>,
-    /// Those of [`Leading::read`] first read as a fast fail's code
-    /// ([`is_fast_fail`]), before any operand read them.
-    pub(in crate::analysis::decompile) code: BTreeSet<Register>,
     /// The function a wrapper hands its arguments on to.
     pub(in crate::analysis::decompile) forward: Option<u64>,
     /// The fixed argument count of a variadic function: it homed its
@@ -692,9 +704,9 @@ pub(in crate::analysis::decompile) struct Leading {
 /// before writing them; none when the target is unknown or reads none. An
 /// instruction with no target reads only what it reads unnamed
 /// ([`implicit_reads`]): a `syscall` the arguments its number's call
-/// takes, Windows' fast fail its code. Each read first as a fast fail's
-/// code is marked so ([`Forwarded::code`]), whichever link of the chain
-/// read it.
+/// takes, Windows' fast fail its code. Each read only ever as a fast
+/// fail's code is marked so ([`Forwarded::code`]); an ordinary read in any
+/// link of the chain wins.
 pub(in crate::analysis::decompile) fn forwarded_reads(
     ctx: &Ctx<'_>,
     info: &mut InstructionInfoFactory,
@@ -737,8 +749,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     let mut at = t;
     let mut seen: BTreeSet<u64> = BTreeSet::from([t]);
     let mut shadow: BTreeSet<Register> = BTreeSet::new();
-    let mut out: BTreeSet<Register> = BTreeSet::new();
-    let mut code = BTreeSet::new();
+    let mut out: BTreeMap<Register, ReadAs> = BTreeMap::new();
     let deep = ctx.bitness == 64;
     while seen.len() <= FORWARD_MAX {
         if at != t
@@ -749,7 +760,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
                 let count = usize::from(p.params) + usize::from(p.this);
                 for r in (0..count.min(conv.reg_args())).filter_map(|i| conv.arg_reg(i, floats)) {
                     if !shadow.contains(&r) {
-                        out.insert(r);
+                        out.insert(r, ReadAs::Operand);
                     }
                 }
             }
@@ -758,17 +769,15 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         let Some(Leading {
             read,
             written,
-            code: coded,
             forward: onward,
             ..
         }) = leading_reads(ctx, info, conv, at)
         else {
             break;
         };
-        for &r in read.difference(&shadow) {
-            if out.insert(r) && coded.contains(&r) {
-                code.insert(r);
-            }
+        for (r, how) in read.into_iter().filter(|(r, _)| !shadow.contains(r)) {
+            let held = out.entry(r).or_insert(how);
+            *held = (*held).max(how);
         }
         if !deep && !out.is_empty() {
             break;
@@ -780,8 +789,12 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         }
     }
     Forwarded {
-        read: out.into_iter().collect(),
-        code,
+        code: out
+            .iter()
+            .filter(|(_, how)| **how == ReadAs::Code)
+            .map(|(r, _)| *r)
+            .collect(),
+        read: out.into_keys().collect(),
     }
 }
 
@@ -789,8 +802,8 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
 pub(in crate::analysis::decompile) struct Forwarded {
     /// The registers read before being written, in register order.
     pub(in crate::analysis::decompile) read: Vec<Register>,
-    /// Those of [`Forwarded::read`] whose first read is a fast fail's code
-    /// ([`Leading::code`]): no `this` and no other value the caller means.
+    /// Those of [`Forwarded::read`] only ever read as a fast fail's code
+    /// ([`ReadAs::Code`]), by the instruction itself or down the chain.
     pub(in crate::analysis::decompile) code: BTreeSet<Register>,
 }
 
@@ -800,7 +813,7 @@ impl Forwarded {
     /// # Arguments
     ///
     /// * `read` - The registers read.
-    fn plain(read: Vec<Register>) -> Self {
+    pub(in crate::analysis::decompile) fn plain(read: Vec<Register>) -> Self {
         Self {
             read,
             code: BTreeSet::new(),

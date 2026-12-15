@@ -4,7 +4,7 @@
 
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 /// A push, a pop, a `leave`, stores, loads and calls at a stack offset the
 /// code moved to the end of the 64-bit range decompile, where a sum over
@@ -135,6 +135,38 @@ fn a_thread_local_slot_past_the_top_decompiles() {
     assert!(a.classes.tls_slots.is_empty());
     a.classes.tls_slots.insert(u64::MAX - 7, "Foo".to_owned());
     assert!(decompile(&p, &a, &Overlay::default(), 0x1000).is_some());
+}
+
+/// A 32-bit function of 20 000 jumps back to its entry decompiles.
+///
+/// Each jump is a block. Reading the convention asks nothing of a
+/// conditional jump, and a scan of a function's head stops at its cap of
+/// instructions rather than stepping through every block after it.
+///
+/// `F: mov eax, [ecx]`, then 20 000 times `jnz F`, then `ret`. Each jump's
+/// target is a function entry, so a convention read that scanned every
+/// jump's target to its last block took the square of the block count.
+/// No counter of that work is exposed, so the test asserts only that the
+/// decompile returns.
+#[test]
+fn a_ladder_of_jumps_to_the_entry_decompiles() {
+    /// The jumps back to the entry.
+    const RUNGS: usize = 20_000;
+    let _serial = super::serial();
+    let mut code = vec![0x8b, 0x01]; // ASM: mov eax, [ecx]
+    for _ in 0..RUNGS {
+        let back = i32::try_from(code.len() + 6).unwrap();
+        code.extend([0x0f, 0x85]); // ASM: jnz 0x401000
+        code.extend((-back).to_le_bytes());
+    }
+    code.push(0xc3); // ASM: ret
+    let size = u64::try_from(code.len()).unwrap();
+    let text = Section::mapped(".text", 0x40_1000, 0, size, false, true);
+    let mut p = Program::raw(code, Arch::X86, 0x40_0000, Some(0x40_1000), vec![text]);
+    p.format = BinaryFormat::Pe;
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x40_1000);
+    assert!(text.is_none_or(|t| !t.is_empty()));
 }
 
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.

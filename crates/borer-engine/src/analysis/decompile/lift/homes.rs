@@ -731,6 +731,9 @@ pub(super) fn late_fixed(ctx: &Ctx<'_>, conv: &Conv, t: u64, early: &Homes) -> O
     let mut frame = None;
     let mut seen = 0usize;
     for b in &f.blocks {
+        if seen == INSTRS_MAX {
+            break;
+        }
         homes.below = frame.unwrap_or(homes.below);
         let mut va = b.start;
         while va < b.end && seen < INSTRS_MAX {

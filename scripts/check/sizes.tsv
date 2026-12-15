@@ -60,7 +60,6 @@ crates/borer-engine/src/analysis/decompile/mir/eval.rs::value#1	116
 crates/borer-engine/src/analysis/decompile/mod.rs	1592
 crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	792
 crates/borer-engine/src/analysis/decompile/mod.rs::name_fields#1	109
-crates/borer-engine/src/analysis/decompile/params.rs::detect_params#1	106
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	142
 crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	125
 crates/borer-engine/src/analysis/decompile/replay.rs	2776
