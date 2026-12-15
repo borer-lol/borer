@@ -464,10 +464,10 @@ pub(in crate::analysis::decompile) fn import_raw<'n>(
 /// The blocks are decoded in address order up to the first call or 64
 /// instructions. A push of an argument register that the first call
 /// consumes as one of its arguments reads it; a push beyond the callee's
-/// arity only makes room. A function of one instruction is a thunk: it
-/// reads nothing, and it counts as a forward to the function it jumps to
-/// when that jump is direct and lands in a function; an import thunk
-/// jumps through a table and stays unknown.
+/// arity only makes room. A function of one instruction that says nothing
+/// of its callers' registers ([`lone_body_reads`]) stays unknown, an
+/// import thunk among them; one that jumps on to a function's entry
+/// forwards to it, and a lone fast fail reads its code.
 ///
 /// # Arguments
 ///
@@ -490,17 +490,8 @@ pub(in crate::analysis::decompile) fn leading_reads(
     /// Longest prologue examined.
     const INSTRS_MAX: usize = 64;
     let f = ctx.analysis.function(t)?;
-    if f.instr_count <= 1 {
-        let i = ctx.decode(f.entry)?;
-        let onward = (i.flow_control() == FlowControl::UnconditionalBranch)
-            .then(|| i.near_branch_target())
-            .filter(|&n| n != 0 && n != t && ctx.analysis.function(n).is_some())?;
-        return Some(Leading {
-            read: BTreeSet::new(),
-            written: BTreeSet::new(),
-            forward: Some(onward),
-            fixed: None,
-        });
+    if f.instr_count <= 1 && !lone_body_reads(ctx, &ctx.decode(f.entry)?, t) {
+        return None;
     }
     let mut read: BTreeSet<Register> = BTreeSet::new();
     let mut written: BTreeSet<Register> = BTreeSet::new();
@@ -575,8 +566,8 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 .iter()
                 .map(|u| (u.register(), u.access()));
             let implicit = implicit_reads(ctx, &i)
-                .into_iter()
-                .map(|r| (r, OpAccess::Read));
+                .iter()
+                .map(|&reg| (reg, OpAccess::Read));
             let set_only = sets_without_reading(&i).then(|| canon(i.op0_register(), ctx.bitness));
             let mut writes: Vec<Register> = Vec::new();
             for (r, access) in used
@@ -607,6 +598,31 @@ pub(in crate::analysis::decompile) fn leading_reads(
         forward,
         fixed,
     })
+}
+
+/// Tells whether a function whose whole body is one instruction says
+/// anything of the registers its callers pass.
+///
+/// It does when it calls or jumps on to another function's entry, which
+/// reads them in its stead, or reads some it does not name
+/// ([`implicit_reads`]), as a lone fast fail reads its code. A bare `ret`
+/// or a `jmp $` says nothing. [`leading_reads`] and the callee's shape
+/// (`callee_shape`) both ask this, so a caller passes what the callee is
+/// read to take.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the decoder.
+/// * `i` - The instruction.
+/// * `t` - The function's entry.
+pub(in crate::analysis::decompile) fn lone_body_reads(
+    ctx: &Ctx<'_>,
+    i: &Instruction,
+    t: u64,
+) -> bool {
+    let forwards = near_target(i)
+        .is_some_and(|n| n != t && ctx.analysis.function(n).is_some_and(|g| g.entry == n));
+    forwards || !implicit_reads(ctx, i).is_empty()
 }
 
 /// Tells whether an operand access reads the register, surely or under a
@@ -681,8 +697,8 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
     /// Most wrappers followed to the function that reads the arguments.
     const FORWARD_MAX: usize = 4;
     let Some(t) = static_target(instr).filter(|&t| t != 0) else {
-        let implicit = implicit_reads(ctx, instr).into_iter();
-        return implicit.map(|r| canon(r, ctx.bitness)).collect();
+        let implicit = implicit_reads(ctx, instr).iter();
+        return implicit.map(|&r| canon(r, ctx.bitness)).collect();
     };
     if let Some(p) = import_prototype(ctx, Some(t)) {
         if ctx.bitness == 32 {
@@ -1219,7 +1235,7 @@ pub(super) fn reg_effects(
             }
         }
     }
-    for r in implicit_reads(ctx, instr) {
+    for &r in implicit_reads(ctx, instr) {
         reads.push((Key::Reg(canon(r, ctx.bitness)), lane_bits(r)));
     }
     let args = || {

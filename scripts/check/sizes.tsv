@@ -38,7 +38,7 @@ crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
 crates/borer-engine/src/analysis/decompile/lift/calls.rs	2040
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	156
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	514
-crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	121
+crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	112
 crates/borer-engine/src/analysis/decompile/lift/float.rs::x87#1	256
 crates/borer-engine/src/analysis/decompile/lift/homes.rs::step#1	101
 crates/borer-engine/src/analysis/decompile/lift/mod.rs::exec_block#1	132

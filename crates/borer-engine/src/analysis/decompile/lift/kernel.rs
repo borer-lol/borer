@@ -3,7 +3,7 @@
 //! other software interrupts, Windows' fast fail among them.
 
 use super::*;
-use crate::analysis::decompile::line::FAST_FAIL;
+use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
 const LINUX_GATE_VECTOR: u8 = 0x80;
@@ -210,10 +210,9 @@ fn native_service(own: &str) -> Option<usize> {
 ///
 /// The registers in argument order; none for a number not named, or one
 /// its block does not set.
-fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
+fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> &'static [Register] {
     if ctx.program.format == BinaryFormat::Pe {
-        let arity = native_service(&ctx.own_name).unwrap_or(0);
-        return NT_ARGS.iter().copied().take(arity).collect();
+        return first(&NT_ARGS, native_service(&ctx.own_name).unwrap_or(0));
     }
     let sites = crate::analysis::syscalls::syscall_sites(ctx.program, ctx.analysis);
     let arity = sites
@@ -222,7 +221,17 @@ fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
         .and_then(|k| sites.get(k)?.name)
         .and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
         .map_or(0, |d| d.params.len());
-    SYSCALL_ARGS.iter().copied().take(arity).collect()
+    first(&SYSCALL_ARGS, arity)
+}
+
+/// Returns the first `n` of `regs`, all of them when `n` is more.
+///
+/// # Arguments
+///
+/// * `regs` - The registers in argument order.
+/// * `n` - How many arguments.
+fn first(regs: &'static [Register], n: usize) -> &'static [Register] {
+    regs.get(..n.min(regs.len())).unwrap_or_default()
 }
 
 /// Returns the registers an instruction reads that its operands do not
@@ -230,10 +239,11 @@ fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
 ///
 /// A `syscall` reads the arguments of the call it makes
 /// ([`kernel_reads`]), and Windows' fast fail ([`is_fast_fail`]) the code
-/// in [`FAST_FAIL_CODE`]. Every place that computes the registers an
-/// instruction reads asks this: liveness (`reg_effects`), a callee's
-/// leading reads (`leading_reads`), what a call or jump hands on
-/// (`forwarded_reads`) and a function's parameters (`detect_params`).
+/// in [`FAST_FAIL_CODE`]. Liveness (`reg_effects`), what a call or jump
+/// hands on (`forwarded_reads`) and a function's parameters
+/// (`detect_params`) ask this of every instruction. A callee's leading
+/// reads (`leading_reads`) stop at its first call, which a `syscall` is
+/// to the decoder, so they see a fast fail's read and never a `syscall`'s.
 ///
 /// # Arguments
 ///
@@ -247,13 +257,13 @@ fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
 pub(in crate::analysis::decompile) fn implicit_reads(
     ctx: &Ctx<'_>,
     instr: &Instruction,
-) -> Vec<Register> {
+) -> &'static [Register] {
     if instr.mnemonic() == Mnemonic::Syscall {
         kernel_reads(ctx, instr)
     } else if is_fast_fail(ctx, instr) {
-        vec![FAST_FAIL_CODE]
+        &[FAST_FAIL_CODE]
     } else {
-        Vec::new()
+        &[]
     }
 }
 
