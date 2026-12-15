@@ -505,6 +505,28 @@ fn a_32_bit_jump_to_a_method_whose_fast_fail_lies_above_is_a_thiscall() {
     assert!(text.contains("M(this"), "{text}");
 }
 
+/// A 32-bit wrapper of a function that reads an `ecx` it set itself
+/// after its fast fail is no thiscall.
+///
+/// `W: jmp F`, `F: test byte [esp+4], 1; jz ok; int 0x29; ok: mov ecx,
+/// [esp+8]; mov eax, [ecx+4]; ret`: the later read is of `F`'s own value.
+#[test]
+fn a_32_bit_jump_to_a_fast_fail_that_then_sets_ecx_is_no_this() {
+    let text = jumps_on_32(
+        &[
+            0xf6, 0x44, 0x24, 0x04, 0x01, // ASM: test byte [esp+4], 1
+            0x74, 0x02, // ASM: jz 0x401019
+            0xcd, 0x29, // ASM: int 0x29
+            0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx, [esp+8]
+            0x8b, 0x41, 0x04, // ASM: mov eax, [ecx+4]
+            0xc3, // ASM: ret
+        ],
+        "F",
+    );
+    assert!(!signature(&text).contains("this"), "{text}");
+    assert!(text.contains("F(a1"), "{text}");
+}
+
 /// A 32-bit wrapper that jumps on to a fast fail takes one argument.
 ///
 /// The fast fail's read of `ecx` it hands on is the code, no `this`, and

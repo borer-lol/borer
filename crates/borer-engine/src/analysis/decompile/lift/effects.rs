@@ -573,8 +573,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 if conv.slot(r).is_none() {
                     continue;
                 }
-                let fresh = !written.contains(&r) || read.contains_key(&r);
-                if set_only != Some(r) && access_reads(access) && fresh {
+                if set_only != Some(r) && access_reads(access) && !written.contains(&r) {
                     read.insert(r, ReadAs::Operand);
                 }
                 if access_writes(access) {
@@ -705,8 +704,8 @@ pub(in crate::analysis::decompile) struct Leading {
 /// instruction with no target reads only what it reads unnamed
 /// ([`implicit_reads`]): a `syscall` the arguments its number's call
 /// takes, Windows' fast fail its code. Each read only ever as a fast
-/// fail's code is marked so ([`Forwarded::code`]); an ordinary read in any
-/// link of the chain wins.
+/// fail's code is marked so ([`Forwarded::code`]); an ordinary read of the
+/// register on the same walk wins.
 pub(in crate::analysis::decompile) fn forwarded_reads(
     ctx: &Ctx<'_>,
     info: &mut InstructionInfoFactory,
