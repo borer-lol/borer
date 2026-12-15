@@ -901,3 +901,120 @@ fn a_control_word_prints_renamed() {
     assert_eq!(unreserved(" __fastfail".into()), " __fastfail_");
     assert_eq!(unreserved("returns".into()), "returns");
 }
+
+use super::expr::fold_tests::pick;
+
+/// Returns a seeded x86 block: up to four of two tests, then a `jz`, `jnz`
+/// or `jb` between three addresses, or a `ret`.
+///
+/// So few tests and addresses leave many blocks making one test.
+///
+/// # Arguments
+///
+/// * `seed` - The stream state, advanced in place.
+fn seeded_block(seed: &mut u64) -> Vec<crate::isa::x86::Instruction> {
+    use crate::isa::x86::{Decoder, DecoderOptions};
+    const BODY: [&[u8]; 2] = [
+        &[0x85, 0xc0],       // ASM: test eax, eax
+        &[0x83, 0xf9, 0x01], // ASM: cmp ecx, 1
+    ];
+    const EXITS: [u64; 3] = [0x100, 0x110, 0x120];
+    const CLOSE: [u8; 4] = [
+        0x74, // ASM: jz rel8
+        0x75, // ASM: jnz rel8
+        0x72, // ASM: jb rel8
+        0xc3, // ASM: ret
+    ];
+    let mut bytes = Vec::new();
+    for _ in 0..pick(seed, 5) {
+        bytes.extend_from_slice(BODY[pick(seed, BODY.len())]);
+    }
+    let mut block: Vec<_> = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE)
+        .into_iter()
+        .collect();
+    let (fall, target) = (EXITS[pick(seed, 3)], EXITS[pick(seed, 3)]);
+    let close = [
+        CLOSE[pick(seed, CLOSE.len())],
+        target.wrapping_sub(fall).to_le_bytes()[0],
+    ];
+    block.push(Decoder::with_ip(64, &close, fall - 2, DecoderOptions::NONE).decode());
+    block
+}
+
+/// Returns seeded predecessor lists for `n` blocks, up to three each, some
+/// empty.
+///
+/// # Arguments
+///
+/// * `seed` - The stream state, advanced in place.
+/// * `n` - The blocks.
+fn seeded_preds(seed: &mut u64, n: usize) -> Vec<Vec<usize>> {
+    (0..n)
+        .map(|_| (0..pick(seed, 4)).map(|_| pick(seed, n)).collect())
+        .collect()
+}
+
+/// Pairs twin tests the way [`super::structure::twin_tests`] did before
+/// it indexed the blocks by their exits: each block against every earlier
+/// one.
+///
+/// # Arguments
+///
+/// * `code` - Each block's instructions.
+/// * `preds` - Each block's predecessors.
+fn twins_by_scan(
+    code: &[Vec<crate::isa::x86::Instruction>],
+    preds: &[Vec<usize>],
+) -> std::collections::BTreeMap<usize, usize> {
+    use super::arch::{Lifter, X86};
+    let runs_forward = |from: usize, to: usize| {
+        let mut seen = std::collections::BTreeSet::from([to]);
+        let mut work = vec![to];
+        while let Some(b) = work.pop() {
+            if b == from {
+                return true;
+            }
+            work.extend(
+                preds[b]
+                    .iter()
+                    .copied()
+                    .filter(|&p| p >= from && p < b && seen.insert(p)),
+            );
+        }
+        false
+    };
+    let mut twins = std::collections::BTreeMap::new();
+    for (b, (instrs, pb)) in code.iter().zip(preds).enumerate() {
+        if instrs.len() > super::structure::TWIN_MAX_INSTRS || pb.is_empty() {
+            continue;
+        }
+        for (a, (other, pa)) in code.iter().zip(preds).enumerate().take(b) {
+            let apart = pb
+                .iter()
+                .all(|&p| p != a && !pa.contains(&p) && !runs_forward(a, p));
+            if !twins.contains_key(&a) && X86::same_test(other, instrs) && apart {
+                twins.insert(b, a);
+                break;
+            }
+        }
+    }
+    twins
+}
+
+/// Indexing the blocks by their branch's exits pairs the twin tests the
+/// scan over every earlier block paired, on seeded functions where many
+/// blocks make one test.
+#[test]
+fn indexed_twin_tests_pair_what_the_scan_paired() {
+    let mut seed = 0x7477_696e;
+    let mut paired = 0;
+    for _ in 0..1000 {
+        let n = 1 + pick(&mut seed, 40);
+        let code: Vec<_> = (0..n).map(|_| seeded_block(&mut seed)).collect();
+        let preds = seeded_preds(&mut seed, n);
+        let twins = super::structure::twin_tests::<super::arch::X86>(&code, &preds);
+        assert_eq!(twins, twins_by_scan(&code, &preds), "{code:?} {preds:?}");
+        paired += twins.len();
+    }
+    assert!(paired > 50, "{paired} twins: the inputs test too little");
+}

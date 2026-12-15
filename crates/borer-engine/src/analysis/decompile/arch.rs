@@ -185,6 +185,23 @@ pub(super) trait Lifter {
     /// * `b` - The other's.
     fn same_test(a: &[Self::Insn], b: &[Self::Insn]) -> bool;
 
+    /// Returns where the conditional branch closing a block goes when taken
+    /// and when not.
+    ///
+    /// Two blocks [`Lifter::same_test`] pairs give the same two addresses,
+    /// in either order, so [`twin_tests`] looks for a block's twin only
+    /// among the blocks with its two.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrs` - The block's instructions.
+    ///
+    /// # Returns
+    ///
+    /// The target and the fall-through, or `None` when the block ends in no
+    /// branch [`Lifter::same_test`] pairs.
+    fn cond_exits(instrs: &[Self::Insn]) -> Option<(u64, u64)>;
+
     /// Tells whether the function runs under a structured exception handler
     /// whose bookkeeping renders as nothing.
     ///
@@ -413,6 +430,11 @@ impl Lifter for X86 {
         same_test(a, b)
     }
 
+    fn cond_exits(instrs: &[Instruction]) -> Option<(u64, u64)> {
+        let j = instrs.last().filter(|j| j.is_jcc_short_or_near())?;
+        Some((j.near_branch_target(), j.next_ip()))
+    }
+
     fn seh_frame(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
         seh_frame(ctx, code)
     }
@@ -564,6 +586,10 @@ impl Lifter for A64 {
         false
     }
 
+    fn cond_exits(_instrs: &[a64::Insn]) -> Option<(u64, u64)> {
+        None
+    }
+
     fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<a64::Insn>]) -> bool {
         false
     }
@@ -699,6 +725,13 @@ impl Lifter for A32 {
         lift_a32::same_test(a, b)
     }
 
+    fn cond_exits(instrs: &[a32::Insn]) -> Option<(u64, u64)> {
+        let j = instrs
+            .last()
+            .filter(|j| j.va & a32::SKIP == 0 && j.flow() == a32::Flow::CondJump)?;
+        Some((j.target()?, j.next() & !a32::SKIP))
+    }
+
     fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<a32::Insn>]) -> bool {
         false
     }
@@ -832,6 +865,14 @@ impl Lifter for Rv {
 
     fn same_test(a: &[rv::Insn], b: &[rv::Insn]) -> bool {
         lift_rv::same_test(a, b)
+    }
+
+    fn cond_exits(instrs: &[rv::Insn]) -> Option<(u64, u64)> {
+        let j = instrs.last()?;
+        let rv::Op::Branch { target, .. } = j.op else {
+            return None;
+        };
+        Some((target, j.next()))
     }
 
     fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<rv::Insn>]) -> bool {

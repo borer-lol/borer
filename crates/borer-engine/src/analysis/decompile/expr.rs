@@ -3897,4 +3897,4 @@ mod cond_tests;
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-mod fold_tests;
+pub(super) mod fold_tests;

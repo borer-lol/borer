@@ -1522,7 +1522,9 @@ pub(super) const TWIN_MAX_INSTRS: usize = 4;
 /// predecessor of the later one: there the later test is a rotated loop's
 /// own (`if (c) do { .. } while (c)`), and the merge would turn the loop's
 /// exit test into a jump back to its guard, a loop the structurer cannot
-/// read.
+/// read. A block is compared only with the earlier blocks whose branch
+/// goes to the same two places ([`Lifter::cond_exits`]), in address order,
+/// the only blocks that can make its test.
 ///
 /// # Arguments
 ///
@@ -1537,22 +1539,27 @@ pub(super) fn twin_tests<L: Lifter>(
     preds: &[Vec<usize>],
 ) -> BTreeMap<usize, usize> {
     let mut twins = BTreeMap::new();
+    let mut by_exits: FxHashMap<[u64; 2], Vec<usize>> = FxHashMap::default();
     for (b, instrs) in code.iter().enumerate() {
-        if instrs.len() > TWIN_MAX_INSTRS || preds.get(b).is_none_or(Vec::is_empty) {
+        let Some((t, f)) = L::cond_exits(instrs) else {
             continue;
-        }
-        let first = (0..b).find(|&a| {
-            !twins.contains_key(&a)
+        };
+        let earlier = by_exits.entry([t.min(f), t.max(f)]).or_default();
+        let pb = preds.get(b).map_or(&[][..], Vec::as_slice);
+        let first = earlier.iter().copied().find(|&a| {
+            instrs.len() <= TWIN_MAX_INSTRS
+                && !pb.is_empty()
                 && code.get(a).is_some_and(|other| L::same_test(other, instrs))
                 && preds.get(a).is_some_and(|pa| {
-                    preds.get(b).is_some_and(|pb| {
-                        pb.iter()
-                            .all(|p| *p != a && !pa.contains(p) && !runs_forward(preds, a, *p))
-                    })
+                    pb.iter()
+                        .all(|p| *p != a && !pa.contains(p) && !runs_forward(preds, a, *p))
                 })
         });
-        if let Some(a) = first {
-            twins.insert(b, a);
+        match first {
+            Some(a) => {
+                twins.insert(b, a);
+            }
+            None => earlier.push(b),
         }
     }
     twins
@@ -1568,14 +1575,14 @@ pub(super) fn twin_tests<L: Lifter>(
 /// * `from` - The earlier block.
 /// * `to` - The later block.
 fn runs_forward(preds: &[Vec<usize>], from: usize, to: usize) -> bool {
-    let mut seen = vec![false; preds.len()];
+    let mut seen = vec![false; to.saturating_sub(from)];
     let mut work = vec![to];
     while let Some(b) = work.pop() {
         if b == from {
             return true;
         }
         for &p in preds.get(b).map_or(&[][..], Vec::as_slice) {
-            if p >= from && p < b && !std::mem::replace(&mut seen[p], true) {
+            if p >= from && p < b && !std::mem::replace(&mut seen[p - from], true) {
                 work.push(p);
             }
         }
