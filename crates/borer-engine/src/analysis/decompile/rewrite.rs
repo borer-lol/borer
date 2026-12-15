@@ -1440,6 +1440,7 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
         return false;
     }
     let mut jumps = goto_index(lines);
+    let mut measured = Measured::of(lines);
     let mut closers = None;
     let mut changed = false;
     let mut i = 0;
@@ -1472,8 +1473,16 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
         }
         let name = target;
         let target = format!("{target}:");
-        let end = match run_to_label(lines, i + 2, outer, &target, RunLabels::Contained, RUN_MAX)
-            .filter(|(e, _)| *e > i + 2)
+        let end = match run_to_label(
+            lines,
+            &measured,
+            i + 2,
+            outer,
+            &target,
+            RunLabels::Contained,
+            RUN_MAX,
+        )
+        .filter(|(e, _)| *e > i + 2)
         {
             Some((end, inner)) => {
                 if !jumps_contained(&jumps, &inner, i, end) {
@@ -1496,21 +1505,44 @@ pub(super) fn absorb_else(lines: &mut Vec<String>) -> bool {
             },
         };
         let pad = " ".repeat(outer);
-        let mut arm = vec![format!("{pad}}} else {{")];
-        arm.extend(
-            lines
-                .get(i + 2..end)
-                .unwrap_or(&[])
-                .iter()
-                .map(|l| format!("  {l}")),
-        );
-        arm.push(format!("{pad}}}"));
-        lines.splice(i..end, arm);
+        splice_arm(lines, i, i + 2, end, format!("{pad}}} else {{"), &pad);
         jumps = goto_index(lines);
+        measured = Measured::of(lines);
         closers = None;
         changed = true;
     }
     changed
+}
+
+/// Replaces lines `at..end` with an arm: `head`, the lines `from..end`
+/// one level deeper, and a closing brace at `pad`.
+///
+/// # Arguments
+///
+/// * `lines` - The body lines, rewritten in place.
+/// * `at` - The first line replaced.
+/// * `from` - The first line kept, inside the arm.
+/// * `end` - The line after the last one replaced.
+/// * `head` - The arm's opening line.
+/// * `pad` - The indentation of the arm's closing brace.
+fn splice_arm(
+    lines: &mut Vec<String>,
+    at: usize,
+    from: usize,
+    end: usize,
+    head: String,
+    pad: &str,
+) {
+    let mut arm = vec![head];
+    arm.extend(
+        lines
+            .get(from..end)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| format!("  {l}")),
+    );
+    arm.push(format!("{pad}}}"));
+    lines.splice(at..end, arm);
 }
 
 /// Finds the closing brace that ends a label-free run starting at `from`
@@ -1589,6 +1621,45 @@ pub(super) fn earlier_arms_leave(lines: &[String], at: usize) -> bool {
     }
 }
 
+/// A line's indentation and the length of its text without it.
+///
+/// A walk that reads the same lines for many jumps reads them through
+/// these instead of trimming each again: a line deep in the nesting is
+/// mostly spaces.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    /// The indentation in bytes ([`indent_of`]).
+    indent: usize,
+    /// The length in bytes of the line's [`str::trim`] text.
+    len: usize,
+}
+
+impl Measured {
+    /// Measures each line.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    fn of(lines: &[String]) -> Vec<Self> {
+        lines
+            .iter()
+            .map(|l| Self {
+                indent: indent_of(l),
+                len: l.trim().len(),
+            })
+            .collect()
+    }
+
+    /// Returns the measured line's text as [`str::trim`] would.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line these measure.
+    fn text(self, line: &str) -> &str {
+        line.get(self.indent..self.indent + self.len).unwrap_or("")
+    }
+}
+
 /// How a run folded under a guard may hold labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunLabels {
@@ -1605,6 +1676,7 @@ pub(super) enum RunLabels {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `measured` - Each line's measure ([`Measured::of`] of `lines`).
 /// * `from` - The first line of the run.
 /// * `ind` - The indentation the label must stand at.
 /// * `target` - The label line, `L_x:`.
@@ -1617,6 +1689,7 @@ pub(super) enum RunLabels {
 /// `None` when no such run ends at the label.
 fn run_to_label(
     lines: &[String],
+    measured: &[Measured],
     from: usize,
     ind: usize,
     target: &str,
@@ -1625,23 +1698,24 @@ fn run_to_label(
 ) -> Option<(usize, Vec<String>)> {
     let mut depth = 0i32;
     let mut inner: Vec<String> = Vec::new();
-    for (j, l) in lines
+    for (j, (l, m)) in lines
         .iter()
+        .zip(measured)
         .enumerate()
         .take((from + max).min(lines.len()))
         .skip(from)
     {
-        let t = l.trim();
+        let t = m.text(l);
         if t.is_empty() {
             continue;
         }
-        if depth == 0 && indent_of(l) == ind && t == target {
+        if depth == 0 && m.indent == ind && t == target {
             return Some((j, inner));
         }
-        if indent_of(l) < ind || is_case(t) {
+        if m.indent < ind || is_case(t) {
             return None;
         }
-        if let Some(name) = label_name(l) {
+        if let Some(name) = label_name(t) {
             if labels == RunLabels::Forbidden {
                 return None;
             }
@@ -1686,6 +1760,7 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
         return false;
     }
     let mut jumps = goto_index(lines);
+    let mut measured = Measured::of(lines);
     let mut closers = None;
     let mut changed = false;
     let mut i = 0;
@@ -1701,7 +1776,7 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
         };
         let ind = lines.get(i).map_or(0, |l| indent_of(l));
         let target = format!("{label}:");
-        let end = match run_to_label(lines, i + 1, ind, &target, labels, SPAN_MAX)
+        let end = match run_to_label(lines, &measured, i + 1, ind, &target, labels, SPAN_MAX)
             .filter(|(e, _)| *e > i + 1)
         {
             Some((end, inner)) => {
@@ -1725,17 +1800,10 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
             },
         };
         let pad = " ".repeat(ind);
-        let mut arm = vec![format!("{pad}if ({}) {{", invert_condition(&cond))];
-        arm.extend(
-            lines
-                .get(i + 1..end)
-                .unwrap_or(&[])
-                .iter()
-                .map(|l| format!("  {l}")),
-        );
-        arm.push(format!("{pad}}}"));
-        lines.splice(i..end, arm);
+        let head = format!("{pad}if ({}) {{", invert_condition(&cond));
+        splice_arm(lines, i, i + 1, end, head, &pad);
         jumps = goto_index(lines);
+        measured = Measured::of(lines);
         closers = None;
         changed = true;
     }
@@ -1744,7 +1812,35 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
 
 #[cfg(test)]
 mod jump_tests {
-    use super::{Nest, flip_jump_pairs, loop_exits};
+    use super::{Measured, Nest, flip_jump_pairs, indent_of, loop_exits};
+    use crate::analysis::decompile::tests::{Draw, drawn_body};
+
+    /// A line's measure gives back its indentation and its trimmed text,
+    /// so a walk reading lines through it reads what trimming them did.
+    ///
+    /// The lines are drawn bodies with tabs, wide spaces and trailing
+    /// blanks around them, and lines of blanks only.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_measure_reads_as_the_trimmed_line() {
+        const BLANKS: [&str; 5] = ["", " ", "\t", "\u{3000}", "  \t "];
+        let mut draw = Draw {
+            state: 0x6a09_e667_f3bc_c908,
+        };
+        for _ in 0..500 {
+            let lines: Vec<String> = drawn_body(&mut draw)
+                .into_iter()
+                .map(|l| format!("{}{l}{}", draw.pick(&BLANKS), draw.pick(&BLANKS)))
+                .collect();
+            for (l, m) in lines.iter().zip(Measured::of(&lines)) {
+                assert_eq!(m.indent, indent_of(l), "{l:?}");
+                assert_eq!(m.text(l), l.trim(), "{l:?}");
+            }
+        }
+    }
 
     /// Each line's block opener skips labels, and each opener's closer is
     /// the first line back at its depth, a label included.

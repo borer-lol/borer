@@ -1520,7 +1520,7 @@ mod scan_tests {
         drop_unreachable_runs, endless_loop_closers, falls_to_label, indent_of, is_label,
         transfers,
     };
-    use crate::analysis::decompile::tests::Draw;
+    use crate::analysis::decompile::tests::{Draw, drawn_body};
 
     /// Tells for each line whether it is a `}` that closes an `if` or `else`.
     ///
@@ -1636,47 +1636,6 @@ mod scan_tests {
             }
         }
         changed
-    }
-
-    /// Draws a body of up to 60 lines from the shapes the jump passes read,
-    /// braces balanced or not, at indents of up to eight.
-    ///
-    /// # Arguments
-    ///
-    /// * `draw` - The generator.
-    fn drawn_body(draw: &mut Draw) -> Vec<String> {
-        const SHAPES: [&str; 20] = [
-            "if (a1 == 0) {",
-            "} else {",
-            "} else if (a2 != 0) {",
-            "while (1) {",
-            "while (a1 != 0) {",
-            "do {",
-            "} while (a2 != 0);",
-            "switch (a1) {",
-            "case 1:",
-            "}",
-            "}",
-            "break;",
-            "if (a2 == 0) break;",
-            "goto L_1;",
-            "if (a1 == 2) goto L_2;",
-            "L_1:",
-            "L_2:",
-            "x = 1;",
-            "return 0;",
-            "",
-        ];
-        (0..draw.below(60))
-            .map(|_| {
-                let shape = draw.pick(&SHAPES);
-                if shape.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}{shape}", " ".repeat(2 * draw.below(5)))
-                }
-            })
-            .collect()
     }
 
     /// The opener table and the trimmed walk agree with the plain scans.

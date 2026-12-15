@@ -1092,3 +1092,48 @@ impl Draw {
         of[self.below(of.len())]
     }
 }
+
+/// Draws a body of up to 60 lines from the shapes the passes over text
+/// read: blocks, loops, switches, jumps, labels, breaks and returns, braces
+/// balanced or not, at indents of up to eight.
+///
+/// # Arguments
+///
+/// * `draw` - The generator.
+pub(super) fn drawn_body(draw: &mut Draw) -> Vec<String> {
+    const SHAPES: [&str; 23] = [
+        "if (a1 == 0) {",
+        "} else {",
+        "} else if (a2 != 0) {",
+        "while (1) {",
+        "while (a1 != 0) {",
+        "for (;;) {",
+        "do {",
+        "} while (a2 != 0);",
+        "switch (a1) {",
+        "case 1:",
+        "default:",
+        "}",
+        "}",
+        "break;",
+        "if (a2 == 0) break;",
+        "goto L_1;",
+        "if (a1 == 2) goto L_2;",
+        "L_1:",
+        "L_2:",
+        "x = 1;",
+        "return 0;",
+        "if (a1 == 3) return 0;",
+        "",
+    ];
+    (0..draw.below(60))
+        .map(|_| {
+            let shape = draw.pick(&SHAPES);
+            if shape.is_empty() {
+                String::new()
+            } else {
+                format!("{}{shape}", " ".repeat(2 * draw.below(5)))
+            }
+        })
+        .collect()
+}

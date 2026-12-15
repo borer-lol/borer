@@ -614,10 +614,10 @@ fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
         return false;
     };
     if close < k + 7
-        || (k + 2..close).any(|j| {
-            lines.get(j).is_some_and(|l| is_label(l))
-                || (lines.get(j).is_some_and(|l| breaks(l.trim())) && breaks_loop(lines, k + 1, j))
-        })
+        || lines
+            .get(k + 2..close)
+            .is_some_and(|body| body.iter().any(|l| is_label(l)))
+        || !leaving(lines, k + 1, close, breaks).is_empty()
     {
         return false;
     }
@@ -700,10 +700,7 @@ fn exit_arm(lines: &mut Vec<String>, k: usize) -> bool {
     else {
         return false;
     };
-    let owned: Vec<usize> = (k + 1..close)
-        .filter(|&j| lines.get(j).is_some_and(|l| breaks(l.trim())) && breaks_loop(lines, k, j))
-        .collect();
-    let &[j] = owned.as_slice() else {
+    let &[j] = leaving(lines, k, close, breaks).as_slice() else {
         return false;
     };
     let at = |n: usize, text: &str, ind: usize| {
@@ -777,14 +774,10 @@ fn shared_return(lines: &mut [String], k: usize) -> bool {
     }) else {
         return false;
     };
-    let inner: Vec<usize> = (k + 1..close)
-        .filter(|&j| {
-            lines.get(j).is_some_and(|l| {
-                let t = l.trim();
-                t == ret || t.starts_with("if (") && t.ends_with(&format!(") {ret}"))
-            }) && breaks_loop(lines, k, j)
-        })
-        .collect();
+    let guarded = format!(") {ret}");
+    let inner = leaving(lines, k, close, |t| {
+        t == ret || (t.starts_with("if (") && t.ends_with(guarded.as_str()))
+    });
     for &j in &inner {
         if let Some(l) = lines.get_mut(j)
             && let Some(head) = l.strip_suffix(ret.as_str())
@@ -795,43 +788,54 @@ fn shared_return(lines: &mut [String], k: usize) -> bool {
     !inner.is_empty()
 }
 
-/// Tells whether the `break` on line `j` leaves the loop opened on line
-/// `k`, not a loop or `switch` nested in it.
+/// Lists the lines after the loop opened on line `k`, up to `end`, that
+/// `pick` accepts and on which a `break` leaves that loop.
+///
+/// A `break` binds to the nearest loop, `switch` or `case` among the lines
+/// that enclose it by indentation ([`binds_break`]), so one that a nested
+/// one encloses first, or that sits on a `case` line, leaves that one
+/// instead. One pass keeps the enclosing lines, each with what a `break`
+/// under it binds to, so no line scans back for its own.
 ///
 /// # Arguments
 ///
 /// * `lines` - The body lines.
 /// * `k` - The loop's opening line.
-/// * `j` - The `break`'s line.
-fn breaks_loop(lines: &[String], k: usize, j: usize) -> bool {
-    let Some(line) = lines.get(j) else {
-        return false;
-    };
-    if is_case(line.trim()) {
-        return false;
-    }
-    let mut ind = indent_of(line);
-    for o in (k..j).rev() {
-        let Some(l) = lines.get(o).filter(|l| !l.trim().is_empty()) else {
-            continue;
-        };
-        if indent_of(l) >= ind {
-            continue;
-        }
-        if o == k {
-            return true;
-        }
-        ind = indent_of(l);
+/// * `end` - The line the scan stops before, the loop's closing brace.
+/// * `pick` - Which trimmed lines to list.
+fn leaving(lines: &[String], k: usize, end: usize, pick: impl Fn(&str) -> bool) -> Vec<usize> {
+    let mut open: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut out = Vec::new();
+    for (j, l) in lines.iter().enumerate().take(end).skip(k) {
         let t = l.trim();
-        if ["while (", "for (", "do {", "switch (", "default:"]
-            .iter()
-            .any(|p| t.starts_with(p))
-            || is_case(t)
-        {
-            return false;
+        if t.is_empty() {
+            continue;
         }
+        let ind = indent_of(l);
+        while open.last().is_some_and(|&(i, _)| i >= ind) {
+            open.pop();
+        }
+        let bound = open.last().and_then(|&(_, b)| b);
+        if j > k && bound == Some(k) && !is_case(t) && pick(t) {
+            out.push(j);
+        }
+        let binds = (j == k || binds_break(t)).then_some(j).or(bound);
+        open.push((ind, binds));
     }
-    false
+    out
+}
+
+/// Tells whether a trimmed line opens what a `break` under it binds to: a
+/// loop, a `switch`, a `case` or a `default`.
+///
+/// # Arguments
+///
+/// * `t` - The trimmed line.
+fn binds_break(t: &str) -> bool {
+    ["while (", "for (", "do {", "switch (", "default:"]
+        .iter()
+        .any(|p| t.starts_with(p))
+        || is_case(t)
 }
 
 /// Finds the line that closes the block opened on line `k`: the first
@@ -1028,7 +1032,10 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use super::{decided_loops, guarded_loops, recover_loops};
+    use super::{
+        binds_break, decided_loops, guarded_loops, indent_of, is_case, leaving, recover_loops,
+    };
+    use crate::analysis::decompile::tests::{Draw, drawn_body};
 
     /// Runs the rewrites over a body, at a 64-bit word.
     ///
@@ -1615,5 +1622,58 @@ return 0;
         );
         let short = "if (rcx != 0 && *(uint64_t*)rcx != 0) {\n  rsi = *(uint64_t*)rcx;\n  rax = rcx;\n  do {\n    sub_1(rax, rsi);\n    rax = *(uint64_t*)(rax + 8);\n  } while (rax != 0 && *(uint64_t*)rax != 0);\n}\nreturn 0;\n";
         assert_eq!(run(short), short);
+    }
+
+    /// Tells whether the `break` on line `j` leaves the loop opened on line
+    /// `k`, scanning back from it: what [`leaving`] must agree with.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `k` - The loop's opening line.
+    /// * `j` - The `break`'s line.
+    fn breaks_loop_plain(lines: &[String], k: usize, j: usize) -> bool {
+        let line = &lines[j];
+        if is_case(line.trim()) {
+            return false;
+        }
+        let mut ind = indent_of(line);
+        for o in (k..j).rev() {
+            let l = &lines[o];
+            if l.trim().is_empty() || indent_of(l) >= ind {
+                continue;
+            }
+            if o == k {
+                return true;
+            }
+            ind = indent_of(l);
+            if binds_break(l.trim()) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// One pass over the enclosing lines finds the lines a `break` leaves
+    /// each loop from, as scanning back from every line does.
+    ///
+    /// The bodies are drawn, each loop read to the end and to a cut short
+    /// of it, every line asked about, blank ones included.
+    #[test]
+    fn leaving_agrees_with_scanning_back_from_each_line() {
+        let mut draw = Draw {
+            state: 0x1405_7b7e_f767_814f,
+        };
+        for _ in 0..3000 {
+            let lines = drawn_body(&mut draw);
+            for k in 0..lines.len() {
+                for end in [lines.len(), k + (lines.len() - k) / 2] {
+                    let plain: Vec<usize> = (k + 1..end)
+                        .filter(|&j| breaks_loop_plain(&lines, k, j))
+                        .collect();
+                    assert_eq!(leaving(&lines, k, end, |_| true), plain, "{lines:#?} {k}");
+                }
+            }
+        }
     }
 }
