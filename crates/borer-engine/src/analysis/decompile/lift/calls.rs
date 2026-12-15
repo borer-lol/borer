@@ -1214,21 +1214,22 @@ impl Exec<'_, '_> {
         match self.env.sp {
             Some(_) => {
                 if let Some(f) = self.ctx.escape_floor {
-                    self.call_uses
-                        .push((SlotUse::Window(f, i64::MAX), self.written_slots()));
+                    self.note_frame_read(SlotUse::Window(f, i64::MAX));
                 }
             }
-            None => self.call_uses.push((SlotUse::All, self.written_slots())),
+            None => self.note_frame_read(SlotUse::All),
         }
     }
 
-    /// The frame bytes the block's stores wrote so far, which a call made
-    /// now reads as the block left them.
-    pub(super) fn written_slots(&self) -> BTreeSet<i64> {
-        self.slot_def
-            .iter()
-            .flat_map(|(&o, &b)| o..o.saturating_add(i64::from(b / 8).max(1)))
-            .collect()
+    /// Records a read of the frame the block makes now, for slot liveness:
+    /// the slots it may see, against the block's stores so far.
+    ///
+    /// # Arguments
+    ///
+    /// * `seen` - The slots the read may see.
+    pub(super) fn note_frame_read(&mut self, seen: SlotUse) {
+        let before = self.frame_reads.stores.len();
+        self.frame_reads.reads.push((seen, before));
     }
 
     /// Drops the pending value of a volatile register a call clobbers; an

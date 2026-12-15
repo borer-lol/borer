@@ -654,9 +654,8 @@ pub(super) struct BlockOut {
     /// Slot offsets written in this block, each with the widest store in
     /// bits.
     pub slot_def: BTreeMap<i64, u8>,
-    /// Slots each call in the block may read, with the frame bytes already
-    /// written in the block before that call.
-    pub call_uses: Vec<(SlotUse, BTreeSet<i64>)>,
+    /// The block's calls and other reads of the frame, against its stores.
+    pub frame_reads: FrameReads,
     /// The `cmp`/`test` whose flags the block leaves to its successors.
     pub flag_src: Option<Instruction>,
     /// A successor needed the out flags, but they mention this block's
@@ -787,8 +786,8 @@ pub(super) struct Exec<'c, 'a> {
     /// with the value the copy left there: a float operation reading that
     /// value reads the slot ([`Exec::note_float_read`]).
     pub(super) copied: BTreeMap<Key, (i64, Expr)>,
-    /// Slots each call may read, with the frame bytes written before it.
-    pub(super) call_uses: Vec<(SlotUse, BTreeSet<i64>)>,
+    /// The block's calls and other reads of the frame, against its stores.
+    pub(super) frame_reads: FrameReads,
     /// Is the return register read by a successor? (`None`: not known yet.)
     rax_live_out: Option<bool>,
     /// Values written out early for size, by key: a jump-table target
@@ -909,7 +908,7 @@ impl<'c, 'a> Exec<'c, 'a> {
         out.effects = self.effects;
         out.slot_use = self.slot_use;
         out.slot_def = self.slot_def;
-        out.call_uses = self.call_uses;
+        out.frame_reads = self.frame_reads;
         out.unmodeled = self.unmodeled;
         out
     }
@@ -949,7 +948,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             slot_def: BTreeMap::new(),
             float_def: BTreeSet::new(),
             copied: BTreeMap::new(),
-            call_uses: Vec::new(),
+            frame_reads: FrameReads::default(),
             rax_live_out: None,
             flags_needed: u32::MAX,
             big_written: BTreeMap::new(),

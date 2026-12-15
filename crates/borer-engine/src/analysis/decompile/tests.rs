@@ -1061,3 +1061,34 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
         assert_eq!(preds, first);
     }
 }
+
+/// A generator of fixed seed, so a test that draws its cases draws the
+/// same ones every run.
+pub(super) struct Draw {
+    /// The generator's state.
+    pub(super) state: u64,
+}
+
+impl Draw {
+    /// Returns the next number below `n`, which is not zero.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - The bound.
+    pub(super) fn below(&mut self, n: usize) -> usize {
+        self.state = self
+            .state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.state >> 33).unwrap() % n
+    }
+
+    /// Returns one of `of`, which is not empty.
+    ///
+    /// # Arguments
+    ///
+    /// * `of` - The choices.
+    pub(super) fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}

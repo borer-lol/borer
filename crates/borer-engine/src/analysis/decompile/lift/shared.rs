@@ -7,6 +7,25 @@
 use super::*;
 use crate::analysis::Function;
 
+/// A block's reads of the frame beyond its reads of named slots: its
+/// calls and its reads through a computed frame address, each against the
+/// block's stores to the frame before it.
+///
+/// A read counts the stores before it rather than keeping the bytes they
+/// wrote: the stores only grow, so the bytes written before a read are
+/// those of a prefix of [`FrameReads::stores`].
+#[derive(Debug, Clone, Default)]
+pub(in crate::analysis::decompile) struct FrameReads {
+    /// The block's slot stores in order: offset and width in bits.
+    pub stores: Vec<(i64, u8)>,
+    /// Each read in order: the slots it may see, and how many of
+    /// [`FrameReads::stores`] precede it.
+    pub reads: Vec<(SlotUse, usize)>,
+    /// Each slot the stores cover whole, with how many of them first do;
+    /// empty as the lifter leaves it.
+    pub covered: BTreeMap<i64, usize>,
+}
+
 /// Returns a function's control-flow edges as block indices, and its entry
 /// block's index.
 ///
@@ -92,15 +111,10 @@ impl Exec<'_, '_> {
     /// liveness: a window from the lowest escaped slot up while the stack
     /// pointer is a tracked offset, every slot when it is not.
     pub(in crate::analysis::decompile) fn note_call_slots(&mut self) {
-        let written = self
-            .slot_def
-            .iter()
-            .flat_map(|(&o, &b)| o..o.saturating_add(i64::from(b / 8).max(1)))
-            .collect();
         match (self.env.sp, self.ctx.escape_floor) {
-            (Some(_), Some(f)) => self.call_uses.push((SlotUse::Window(f, i64::MAX), written)),
+            (Some(_), Some(f)) => self.note_frame_read(SlotUse::Window(f, i64::MAX)),
             (Some(_), None) => {}
-            (None, _) => self.call_uses.push((SlotUse::All, written)),
+            (None, _) => self.note_frame_read(SlotUse::All),
         }
     }
 

@@ -1049,6 +1049,7 @@ impl<'a> Exec<'_, 'a> {
         self.note_slot(k, ty);
         let widest = self.slot_def.entry(k).or_default();
         *widest = (*widest).max(ty.bits());
+        self.frame_reads.stores.push((k, ty.bits()));
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }
@@ -1127,8 +1128,7 @@ impl<'a> Exec<'_, 'a> {
                 None if below => SlotUse::All,
                 None => SlotUse::Window(lo, i64::MAX),
             };
-            let before = self.written_slots();
-            self.call_uses.push((seen, before));
+            self.note_frame_read(seen);
         }
         let covers = |o: i64, end: i64| match span {
             Some((a, b)) => o < b && a < end,
