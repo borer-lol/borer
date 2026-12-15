@@ -371,12 +371,13 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
             .collect();
         r.uses.extend(read);
         r.defs = written.into_iter().collect();
-        if r.frame_reads.reads.is_empty() {
+        if r.frame_reads.reads().is_empty() {
             continue;
         }
-        r.frame_reads.covered = first_covered(&r.frame_reads.stores, &span, reach);
-        let covered = &r.frame_reads.covered;
-        for (seen, before) in &r.frame_reads.reads {
+        let covered = first_covered(r.frame_reads.stores(), &span, reach);
+        r.frame_reads.set_covered(covered);
+        let covered = r.frame_reads.covered();
+        for (seen, before) in r.frame_reads.reads() {
             if let SlotUse::Window(lo, _) = *seen {
                 r.uses.extend(
                     near(lo, 0)
@@ -411,8 +412,11 @@ fn first_covered(
     stores: &[(i64, u8)],
     span: &BTreeMap<i64, i64>,
     reach: i64,
-) -> BTreeMap<i64, usize> {
-    let mut covered: BTreeMap<i64, usize> = span.range(i64::MAX..).map(|(&o, _)| (o, 0)).collect();
+) -> BTreeMap<i64, lift::StoreCount> {
+    let mut covered: BTreeMap<i64, lift::StoreCount> = span
+        .range(i64::MAX..)
+        .map(|(&o, _)| (o, lift::StoreCount(0)))
+        .collect();
     let mut runs: BTreeMap<i64, i64> = BTreeMap::new();
     for (n, &(o, bits)) in stores.iter().enumerate() {
         let end = o.saturating_add(i64::from(bits / 8).max(1));
@@ -432,7 +436,7 @@ fn first_covered(
         runs.insert(lo, hi);
         for (&s, &len) in span.range(o.saturating_sub(reach - 1)..end) {
             if s >= lo && s.saturating_add(len) <= hi {
-                covered.entry(s).or_insert(n + 1);
+                covered.entry(s).or_insert(lift::StoreCount(n + 1));
             }
         }
     }
@@ -533,8 +537,8 @@ pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> SlotL
 /// * `frame` - The block's frame reads, widened ([`widen_slots`]).
 fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
     let mut held: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut claims: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    for (seen, before) in &frame.reads {
+    let mut claims: BTreeMap<usize, (usize, lift::StoreCount)> = BTreeMap::new();
+    for (seen, before) in frame.reads() {
         let (a, b) = match *seen {
             SlotUse::All => (0, universe.len()),
             SlotUse::Window(lo, hi) => (
@@ -579,7 +583,7 @@ fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
             i += n;
         }
     }
-    for (&o, &t) in &frame.covered {
+    for (&o, &t) in frame.covered() {
         let Ok(i) = universe.binary_search(&o) else {
             continue;
         };
@@ -1317,7 +1321,7 @@ mod tests {
         slot_liveness, widen_slots,
     };
     use crate::analysis::decompile::expr::Op;
-    use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX};
+    use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX, StoreCount};
     use crate::analysis::decompile::verify::Rng;
 
     impl SlotLive {
@@ -1355,10 +1359,10 @@ mod tests {
             .iter()
             .map(|r| {
                 let mut u = r.uses.clone();
-                for (cu, n) in &r.frame_reads.reads {
+                for (cu, n) in r.frame_reads.reads() {
                     let before: BTreeSet<i64> = r
                         .frame_reads
-                        .covered
+                        .covered()
                         .iter()
                         .filter(|&(_, t)| t <= n)
                         .map(|(&o, _)| o)
@@ -1390,19 +1394,21 @@ mod tests {
         }
     }
 
-    /// Reads that see `seen` after `n` stores, with `covered` the slots
-    /// those stores cover whole, as [`widen_slots`] leaves them.
+    /// Returns reads that each see a window after one store, with
+    /// `covered` the slots it covers whole, as [`widen_slots`] leaves them.
     ///
     /// # Arguments
     ///
-    /// * `reads` - Each read: what it sees and the stores before it.
-    /// * `covered` - Each slot covered, with the stores it takes.
-    fn frame(reads: Vec<(SlotUse, usize)>, covered: &[(i64, usize)]) -> FrameReads {
-        FrameReads {
-            stores: Vec::new(),
-            reads,
-            covered: covered.iter().copied().collect(),
+    /// * `reads` - What each read sees.
+    /// * `covered` - The slots the store covers whole.
+    fn frame(reads: &[SlotUse], covered: &[i64]) -> FrameReads {
+        let mut frame = FrameReads::default();
+        frame.push_store(0, 8);
+        for seen in reads {
+            frame.push_read(seen.clone());
         }
+        frame.set_covered(covered.iter().map(|&o| (o, StoreCount(1))).collect());
+        frame
     }
 
     /// The bit-vector liveness agrees with the plain one over loops, calls
@@ -1417,8 +1423,8 @@ mod tests {
                 ..SlotRec::default()
             })
             .collect();
-        recorded[2].frame_reads = frame(vec![(SlotUse::Window(-40, -8), 1)], &[(-16, 1)]);
-        recorded[5].frame_reads = frame(vec![(SlotUse::All, 1)], &[(-48, 1), (-340, 1)]);
+        recorded[2].frame_reads = frame(&[SlotUse::Window(-40, -8)], &[-16]);
+        recorded[5].frame_reads = frame(&[SlotUse::All], &[-48, -340]);
         let succs: Vec<Vec<usize>> = (0..12)
             .map(|b| match b {
                 3 => vec![4, 1],
@@ -1468,9 +1474,9 @@ mod tests {
         for r in recorded {
             let mut covers = Vec::new();
             let mut seen_by_reads = BTreeSet::new();
-            for (seen, n) in &r.frame_reads.reads {
+            for (seen, n) in r.frame_reads.reads() {
                 let mut written = BTreeSet::new();
-                for &(o, bits) in &r.frame_reads.stores[..*n] {
+                for &(o, bits) in &r.frame_reads.stores()[..n.0] {
                     written.extend(o..o.saturating_add(width(bits)));
                 }
                 let whole =
@@ -1544,11 +1550,11 @@ mod tests {
                         SlotUse::Window(lo, lo.saturating_add(draw.pick(&[4, 16, 40])))
                     }
                 };
-                r.frame_reads.reads.push((seen, k));
+                r.frame_reads.push_read(seen);
             }
             if k < stores {
                 let (o, b) = (draw.pick(&OFFSETS), draw.pick(&BITS));
-                r.frame_reads.stores.push((o, b));
+                r.frame_reads.push_store(o, b);
                 let w = r.stores.entry(o).or_default();
                 *w = (*w).max(b);
             }
@@ -1572,7 +1578,7 @@ mod tests {
             let plain = held_plain(&recorded);
             let mut bare = recorded.clone();
             for r in &mut bare {
-                r.frame_reads.reads.clear();
+                r.frame_reads = FrameReads::default();
             }
             widen_slots(&mut bare);
             widen_slots(&mut recorded);
@@ -1584,11 +1590,11 @@ mod tests {
                 );
                 let counted: Vec<BTreeSet<i64>> = r
                     .frame_reads
-                    .reads
+                    .reads()
                     .iter()
                     .map(|(_, n)| {
                         r.frame_reads
-                            .covered
+                            .covered()
                             .iter()
                             .filter(|&(_, t)| t <= n)
                             .map(|(&o, _)| o)

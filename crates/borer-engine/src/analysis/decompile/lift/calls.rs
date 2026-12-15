@@ -1228,8 +1228,7 @@ impl Exec<'_, '_> {
     ///
     /// * `seen` - The slots the read may see.
     pub(super) fn note_frame_read(&mut self, seen: SlotUse) {
-        let before = self.frame_reads.stores.len();
-        self.frame_reads.reads.push((seen, before));
+        self.frame_reads.push_read(seen);
     }
 
     /// Drops the pending value of a volatile register a call clobbers; an

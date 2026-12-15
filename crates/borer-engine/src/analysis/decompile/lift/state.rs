@@ -1049,7 +1049,7 @@ impl<'a> Exec<'_, 'a> {
         self.note_slot(k, ty);
         let widest = self.slot_def.entry(k).or_default();
         *widest = (*widest).max(ty.bits());
-        self.frame_reads.stores.push((k, ty.bits()));
+        self.frame_reads.push_store(k, ty.bits());
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }

@@ -17,13 +17,67 @@ use crate::analysis::Function;
 #[derive(Debug, Clone, Default)]
 pub(in crate::analysis::decompile) struct FrameReads {
     /// The block's slot stores in order: offset and width in bits.
-    pub stores: Vec<(i64, u8)>,
+    stores: Vec<(i64, u8)>,
     /// Each read in order: the slots it may see, and how many of
     /// [`FrameReads::stores`] precede it.
-    pub reads: Vec<(SlotUse, usize)>,
+    reads: Vec<(SlotUse, StoreCount)>,
     /// Each slot the stores cover whole, with how many of them first do;
     /// empty as the lifter leaves it.
-    pub covered: BTreeMap<i64, usize>,
+    covered: BTreeMap<i64, StoreCount>,
+}
+
+/// How many of a block's frame stores come first: the length of a prefix
+/// of [`FrameReads::stores`], never a slot's index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::decompile) struct StoreCount(pub usize);
+
+impl FrameReads {
+    /// Records the block's next slot store.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - The slot's frame offset.
+    /// * `bits` - The store's width in bits.
+    pub(in crate::analysis::decompile) fn push_store(&mut self, offset: i64, bits: u8) {
+        self.stores.push((offset, bits));
+    }
+
+    /// Records the block's next frame read, after the stores so far.
+    ///
+    /// # Arguments
+    ///
+    /// * `seen` - The slots the read may see.
+    pub(in crate::analysis::decompile) fn push_read(&mut self, seen: SlotUse) {
+        self.reads.push((seen, StoreCount(self.stores.len())));
+    }
+
+    /// Records after how many stores each slot is first covered whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `covered` - Each slot covered, with the stores it takes.
+    pub(in crate::analysis::decompile) fn set_covered(
+        &mut self,
+        covered: BTreeMap<i64, StoreCount>,
+    ) {
+        self.covered = covered;
+    }
+
+    /// Returns the block's slot stores in order: offset and width in bits.
+    pub(in crate::analysis::decompile) fn stores(&self) -> &[(i64, u8)] {
+        &self.stores
+    }
+
+    /// Returns each read in order with the stores before it.
+    pub(in crate::analysis::decompile) fn reads(&self) -> &[(SlotUse, StoreCount)] {
+        &self.reads
+    }
+
+    /// Returns each slot the stores cover whole, with how many of them
+    /// first do; empty until [`FrameReads::set_covered`].
+    pub(in crate::analysis::decompile) fn covered(&self) -> &BTreeMap<i64, StoreCount> {
+        &self.covered
+    }
 }
 
 /// Returns a function's control-flow edges as block indices, and its entry
