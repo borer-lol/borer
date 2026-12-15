@@ -585,7 +585,7 @@ fn falls_by_removal(list: &mut Vec<super::Stmt>, cx: &super::Cx) -> bool {
 /// ends that go nowhere, to a label, or to a jump and the next round.
 #[test]
 fn one_pass_drops_the_jumps_removal_dropped() {
-    use crate::analysis::decompile::expr::fold_tests::pick;
+    use crate::analysis::decompile::verify::Rng;
     const LINES: [&str; 11] = [
         "goto L_10;",
         "goto L_20;",
@@ -612,14 +612,14 @@ fn one_pass_drops_the_jumps_removal_dropped() {
             round: true,
         },
     ];
-    let mut seed = 0x6661_6c6c;
+    let mut draw = Rng(0x6661_6c6c);
     let mut dropped = 0;
     for _ in 0..2000 {
-        let text: String = (0..pick(&mut seed, 12))
-            .map(|_| format!("{}\n", LINES[pick(&mut seed, LINES.len())]))
+        let text: String = (0..draw.below(12))
+            .map(|_| format!("{}\n", LINES[draw.below(LINES.len())]))
             .collect();
         let cx = super::Cx {
-            after: ends[pick(&mut seed, ends.len())].clone(),
+            after: ends[draw.below(ends.len())].clone(),
             frames: Vec::new(),
         };
         let mut one_pass = build(&text).stmts;

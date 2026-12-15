@@ -1151,9 +1151,8 @@ pub(super) fn split_arguments(args: &str) -> Vec<&str> {
 #[cfg(test)]
 pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String> {
     let mut rng = super::verify::Rng(seed);
-    let mut pick = |n: usize| usize::try_from(rng.next() % 64).unwrap_or(0) % n;
     (0..count)
-        .map(|_| (0..3 + pick(4)).map(|_| pool[pick(pool.len())]).collect())
+        .map(|_| (0..3 + rng.below(4)).map(|_| rng.pick(pool)).collect())
         .collect()
 }
 

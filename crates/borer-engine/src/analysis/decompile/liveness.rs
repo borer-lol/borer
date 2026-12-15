@@ -1294,7 +1294,7 @@ mod tests {
     };
     use crate::analysis::decompile::expr::Op;
     use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX};
-    use crate::analysis::decompile::tests::Draw;
+    use crate::analysis::decompile::verify::Rng;
 
     impl SlotLive {
         /// Returns the slots live at each block's entry as sets.
@@ -1479,7 +1479,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `draw` - The generator.
-    fn drawn_block(draw: &mut Draw) -> SlotRec {
+    fn drawn_block(draw: &mut Rng) -> SlotRec {
         const OFFSETS: [i64; 20] = [
             i64::MIN + 2,
             -72,
@@ -1541,9 +1541,7 @@ mod tests {
     /// and offsets at both ends of the range.
     #[test]
     fn widen_slots_agrees_with_the_bytes_each_read_held() {
-        let mut draw = Draw {
-            state: 0x9e37_79b9_7f4a_7c15,
-        };
+        let mut draw = Rng(0x9e37_79b9_7f4a_7c15);
         for _ in 0..300 {
             let n = 1 + draw.below(8);
             let mut recorded: Vec<SlotRec> = (0..n).map(|_| drawn_block(&mut draw)).collect();
@@ -1661,7 +1659,7 @@ mod tests {
     ///
     /// * `draw` - The generator.
     /// * `depth` - How many more levels a sum may nest.
-    fn drawn_value(draw: &mut Draw, depth: u8) -> Expr {
+    fn drawn_value(draw: &mut Rng, depth: u8) -> Expr {
         let base = Box::new(Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
         match draw.below(if depth == 0 { 2 } else { 6 }) {
             0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
@@ -1693,7 +1691,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `draw` - The generator.
-    fn drawn_env(draw: &mut Draw) -> Env {
+    fn drawn_env(draw: &mut Rng) -> Env {
         let mut env = Env::unknown();
         for _ in 0..draw.below(10) {
             let k = draw.pick(&KEYS);
@@ -1715,9 +1713,7 @@ mod tests {
     /// and flags that read what is forgotten.
     #[test]
     fn forget_assigned_agrees_with_the_plain_scans() {
-        let mut draw = Draw {
-            state: 0x2545_f491_4f6c_dd1d,
-        };
+        let mut draw = Rng(0x2545_f491_4f6c_dd1d);
         for _ in 0..2000 {
             let out = drawn_env(&mut draw);
             let mut m = drawn_env(&mut draw);

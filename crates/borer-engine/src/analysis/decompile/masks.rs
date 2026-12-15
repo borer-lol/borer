@@ -1236,7 +1236,7 @@ mod width_tests {
     //! [`strip_widths`] against the scan it replaced, on drawn lines.
 
     use super::{is_declaration, is_ident, narrow_type, strip_width, strip_widths, tokens};
-    use crate::analysis::decompile::tests::Draw;
+    use crate::analysis::decompile::verify::Rng;
 
     /// Strips widths variable by variable, each looked for in every line
     /// as it stands: what [`strip_widths`] must agree with.
@@ -1306,9 +1306,7 @@ mod width_tests {
         .map(|(n, ty)| (n.to_owned(), ty))
         .into();
         let keep = |l: &str| !l.starts_with("//") && !is_declaration(l);
-        let mut draw = Draw {
-            state: 0xda94_2042_e4dd_58b5,
-        };
+        let mut draw = Rng(0xda94_2042_e4dd_58b5);
         for _ in 0..2000 {
             let lines: Vec<String> = (0..draw.below(6))
                 .map(|_| match draw.below(8) {

@@ -1035,7 +1035,8 @@ mod tests {
     use super::{
         binds_break, decided_loops, guarded_loops, indent_of, is_case, leaving, recover_loops,
     };
-    use crate::analysis::decompile::tests::{Draw, drawn_body};
+    use crate::analysis::decompile::tests::drawn_body;
+    use crate::analysis::decompile::verify::Rng;
 
     /// Runs the rewrites over a body, at a 64-bit word.
     ///
@@ -1661,9 +1662,7 @@ return 0;
     /// of it, every line asked about, blank ones included.
     #[test]
     fn leaving_agrees_with_scanning_back_from_each_line() {
-        let mut draw = Draw {
-            state: 0x1405_7b7e_f767_814f,
-        };
+        let mut draw = Rng(0x1405_7b7e_f767_814f);
         for _ in 0..3000 {
             let lines = drawn_body(&mut draw);
             for k in 0..lines.len() {

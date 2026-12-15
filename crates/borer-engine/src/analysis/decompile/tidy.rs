@@ -1520,7 +1520,8 @@ mod scan_tests {
         drop_unreachable_runs, endless_loop_closers, falls_to_label, indent_of, is_label,
         transfers,
     };
-    use crate::analysis::decompile::tests::{Draw, drawn_body};
+    use crate::analysis::decompile::tests::drawn_body;
+    use crate::analysis::decompile::verify::Rng;
 
     /// Tells for each line whether it is a `}` that closes an `if` or `else`.
     ///
@@ -1645,9 +1646,7 @@ mod scan_tests {
     /// label.
     #[test]
     fn the_jump_scans_agree_with_the_plain_scans() {
-        let mut draw = Draw {
-            state: 0x5851_f42d_4c95_7f2d,
-        };
+        let mut draw = Rng(0x5851_f42d_4c95_7f2d);
         for _ in 0..3000 {
             let lines = drawn_body(&mut draw);
             assert_eq!(branch_closers(&lines), closers_plain(&lines), "{lines:#?}");

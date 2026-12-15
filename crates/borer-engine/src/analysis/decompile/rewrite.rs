@@ -1813,7 +1813,8 @@ pub(super) fn fold_conditional_gotos(lines: &mut Vec<String>, labels: RunLabels)
 #[cfg(test)]
 mod jump_tests {
     use super::{Measured, Nest, flip_jump_pairs, indent_of, loop_exits};
-    use crate::analysis::decompile::tests::{Draw, drawn_body};
+    use crate::analysis::decompile::tests::drawn_body;
+    use crate::analysis::decompile::verify::Rng;
 
     /// A line's measure gives back its indentation and its trimmed text,
     /// so a walk reading lines through it reads what trimming them did.
@@ -1827,9 +1828,7 @@ mod jump_tests {
     )]
     fn a_measure_reads_as_the_trimmed_line() {
         const BLANKS: [&str; 5] = ["", " ", "\t", "\u{3000}", "  \t "];
-        let mut draw = Draw {
-            state: 0x6a09_e667_f3bc_c908,
-        };
+        let mut draw = Rng(0x6a09_e667_f3bc_c908);
         for _ in 0..500 {
             let lines: Vec<String> = drawn_body(&mut draw)
                 .into_iter()

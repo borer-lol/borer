@@ -1359,16 +1359,6 @@ fn next(s: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Returns a seeded index below `n`.
-///
-/// # Arguments
-///
-/// * `seed` - The stream state, advanced in place.
-/// * `n` - How many indices there are, at least one.
-pub(in crate::analysis::decompile) fn pick(seed: &mut u64, n: usize) -> usize {
-    usize::try_from(next(seed) % u64::try_from(n).unwrap()).unwrap()
-}
-
 /// Builds one seeded random tree over the folder's algebra.
 ///
 /// # Arguments

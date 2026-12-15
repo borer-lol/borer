@@ -902,7 +902,7 @@ fn a_control_word_prints_renamed() {
     assert_eq!(unreserved("returns".into()), "returns");
 }
 
-use super::expr::fold_tests::pick;
+use super::verify::Rng;
 
 /// Returns a seeded x86 block: up to four of two tests, then a `jz`, `jnz`
 /// or `jb` between three addresses, or a `ret`.
@@ -911,8 +911,8 @@ use super::expr::fold_tests::pick;
 ///
 /// # Arguments
 ///
-/// * `seed` - The stream state, advanced in place.
-fn seeded_block(seed: &mut u64) -> Vec<crate::isa::x86::Instruction> {
+/// * `draw` - The generator.
+fn seeded_block(draw: &mut Rng) -> Vec<crate::isa::x86::Instruction> {
     use crate::isa::x86::{Decoder, DecoderOptions};
     const BODY: [&[u8]; 2] = [
         &[0x85, 0xc0],       // ASM: test eax, eax
@@ -926,15 +926,15 @@ fn seeded_block(seed: &mut u64) -> Vec<crate::isa::x86::Instruction> {
         0xc3, // ASM: ret
     ];
     let mut bytes = Vec::new();
-    for _ in 0..pick(seed, 5) {
-        bytes.extend_from_slice(BODY[pick(seed, BODY.len())]);
+    for _ in 0..draw.below(5) {
+        bytes.extend_from_slice(BODY[draw.below(BODY.len())]);
     }
     let mut block: Vec<_> = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE)
         .into_iter()
         .collect();
-    let (fall, target) = (EXITS[pick(seed, 3)], EXITS[pick(seed, 3)]);
+    let (fall, target) = (EXITS[draw.below(3)], EXITS[draw.below(3)]);
     let close = [
-        CLOSE[pick(seed, CLOSE.len())],
+        CLOSE[draw.below(CLOSE.len())],
         target.wrapping_sub(fall).to_le_bytes()[0],
     ];
     block.push(Decoder::with_ip(64, &close, fall - 2, DecoderOptions::NONE).decode());
@@ -946,11 +946,11 @@ fn seeded_block(seed: &mut u64) -> Vec<crate::isa::x86::Instruction> {
 ///
 /// # Arguments
 ///
-/// * `seed` - The stream state, advanced in place.
+/// * `draw` - The generator.
 /// * `n` - The blocks.
-fn seeded_preds(seed: &mut u64, n: usize) -> Vec<Vec<usize>> {
+fn seeded_preds(draw: &mut Rng, n: usize) -> Vec<Vec<usize>> {
     (0..n)
-        .map(|_| (0..pick(seed, 4)).map(|_| pick(seed, n)).collect())
+        .map(|_| (0..draw.below(4)).map(|_| draw.below(n)).collect())
         .collect()
 }
 
@@ -1006,12 +1006,12 @@ fn twins_by_scan(
 /// blocks make one test.
 #[test]
 fn indexed_twin_tests_pair_what_the_scan_paired() {
-    let mut seed = 0x7477_696e;
+    let mut draw = Rng(0x7477_696e);
     let mut paired = 0;
     for _ in 0..1000 {
-        let n = 1 + pick(&mut seed, 40);
-        let code: Vec<_> = (0..n).map(|_| seeded_block(&mut seed)).collect();
-        let preds = seeded_preds(&mut seed, n);
+        let n = 1 + draw.below(40);
+        let code: Vec<_> = (0..n).map(|_| seeded_block(&mut draw)).collect();
+        let preds = seeded_preds(&mut draw, n);
         let twins = super::structure::twin_tests::<super::arch::X86>(&code, &preds);
         assert_eq!(twins, twins_by_scan(&code, &preds), "{code:?} {preds:?}");
         paired += twins.len();
@@ -1024,16 +1024,16 @@ fn indexed_twin_tests_pair_what_the_scan_paired() {
 /// marks and restores.
 #[test]
 fn a_journal_of_changed_entries_restores_what_copies_restored() {
-    let mut seed = 0x6a6f_7572;
+    let mut draw = Rng(0x6a6f_7572);
     for _ in 0..200 {
-        let n = 1 + pick(&mut seed, 12);
-        let first = seeded_preds(&mut seed, n);
+        let n = 1 + draw.below(12);
+        let first = seeded_preds(&mut draw, n);
         let (mut preds, mut copied) = (first.clone(), first.clone());
         let mut journal = super::structure::Journal::default();
         let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut marks = Vec::new();
         for _ in 0..40 {
-            match pick(&mut seed, 4) {
+            match draw.below(4) {
                 0 => marks.push((journal.mark(), copies.len())),
                 1 => {
                     let (mark, len) = marks.pop().unwrap_or((0, 0));
@@ -1044,8 +1044,8 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
                     }
                 }
                 _ => {
-                    let b = pick(&mut seed, n);
-                    let (from, to) = (pick(&mut seed, n), pick(&mut seed, n));
+                    let b = draw.below(n);
+                    let (from, to) = (draw.below(n), draw.below(n));
                     copies.push((b, copied[b].clone()));
                     for p in &mut copied[b] {
                         if *p == from {
@@ -1062,25 +1062,14 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
     }
 }
 
-/// A generator of fixed seed, so a test that draws its cases draws the
-/// same ones every run.
-pub(super) struct Draw {
-    /// The generator's state.
-    pub(super) state: u64,
-}
-
-impl Draw {
+impl Rng {
     /// Returns the next number below `n`, which is not zero.
     ///
     /// # Arguments
     ///
     /// * `n` - The bound.
     pub(super) fn below(&mut self, n: usize) -> usize {
-        self.state = self
-            .state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        usize::try_from(self.state >> 33).unwrap() % n
+        usize::try_from(self.next() >> 33).unwrap() % n
     }
 
     /// Returns one of `of`, which is not empty.
@@ -1100,7 +1089,7 @@ impl Draw {
 /// # Arguments
 ///
 /// * `draw` - The generator.
-pub(super) fn drawn_body(draw: &mut Draw) -> Vec<String> {
+pub(super) fn drawn_body(draw: &mut Rng) -> Vec<String> {
     const SHAPES: [&str; 23] = [
         "if (a1 == 0) {",
         "} else {",
