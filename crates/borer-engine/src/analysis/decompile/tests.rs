@@ -1018,3 +1018,46 @@ fn indexed_twin_tests_pair_what_the_scan_paired() {
     }
     assert!(paired > 50, "{paired} twins: the inputs test too little");
 }
+
+/// A journal of the predecessor entries each change replaced gives back
+/// what a copy of each changed list gave back, on seeded tables, changes,
+/// marks and restores.
+#[test]
+fn a_journal_of_changed_entries_restores_what_copies_restored() {
+    let mut seed = 0x6a6f_7572;
+    for _ in 0..200 {
+        let n = 1 + pick(&mut seed, 12);
+        let first = seeded_preds(&mut seed, n);
+        let (mut preds, mut copied) = (first.clone(), first.clone());
+        let mut journal = super::structure::Journal::default();
+        let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut marks = Vec::new();
+        for _ in 0..40 {
+            match pick(&mut seed, 4) {
+                0 => marks.push((journal.mark(), copies.len())),
+                1 => {
+                    let (mark, len) = marks.pop().unwrap_or((0, 0));
+                    journal.restore(&mut [], &mut [], &mut preds, mark);
+                    while copies.len() > len {
+                        let (b, was) = copies.pop().unwrap();
+                        copied[b] = was;
+                    }
+                }
+                _ => {
+                    let b = pick(&mut seed, n);
+                    let (from, to) = (pick(&mut seed, n), pick(&mut seed, n));
+                    copies.push((b, copied[b].clone()));
+                    for p in &mut copied[b] {
+                        if *p == from {
+                            *p = to;
+                        }
+                    }
+                    journal.repoint(&mut preds, b, from, to);
+                }
+            }
+            assert_eq!(preds, copied);
+        }
+        journal.restore(&mut [], &mut [], &mut preds, 0);
+        assert_eq!(preds, first);
+    }
+}

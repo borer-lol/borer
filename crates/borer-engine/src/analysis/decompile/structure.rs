@@ -1154,8 +1154,9 @@ pub(super) enum Undo {
     Emitted(usize, bool),
     /// The successors of a block.
     Succs(usize, Vec<usize>),
-    /// The predecessors of a block.
-    Preds(usize, Vec<usize>),
+    /// One entry of a block's predecessors: the block, the entry's
+    /// position in its list and the predecessor it held.
+    Pred(usize, usize, usize),
 }
 
 /// The structuring state a speculative merge changes, recorded entry by
@@ -1196,28 +1197,47 @@ impl Journal {
         self.0.push(Undo::Succs(b, st.succs[b].clone()));
     }
 
-    /// Records block `b`'s predecessors before they change.
+    /// Makes `to` a predecessor of block `b` wherever `from` was one,
+    /// recording each entry it changes.
+    ///
+    /// Only the changed entries are kept, so a block many jumps reach (a
+    /// loop's head) costs one entry per change, not a copy of its list.
     ///
     /// # Arguments
     ///
-    /// * `st` - Emission state.
+    /// * `preds` - Each block's predecessors.
     /// * `b` - Block index.
-    pub(super) fn preds<L: Lifter>(&mut self, st: &Emit<'_, L>, b: usize) {
-        self.0.push(Undo::Preds(b, st.preds[b].clone()));
+    /// * `from` - The predecessor replaced.
+    /// * `to` - The predecessor put in its place.
+    pub(super) fn repoint(&mut self, preds: &mut [Vec<usize>], b: usize, from: usize, to: usize) {
+        for (at, p) in preds[b].iter_mut().enumerate() {
+            if *p == from {
+                self.0.push(Undo::Pred(b, at, from));
+                *p = to;
+            }
+        }
     }
 
     /// Gives back every change recorded since `mark`, newest first.
     ///
     /// # Arguments
     ///
-    /// * `st` - Emission state.
+    /// * `emitted` - Each block's emitted flag.
+    /// * `succs` - Each block's successors.
+    /// * `preds` - Each block's predecessors.
     /// * `mark` - Where the journal stood ([`Journal::mark`]).
-    pub(super) fn restore<L: Lifter>(&mut self, st: &mut Emit<'_, L>, mark: usize) {
+    pub(super) fn restore(
+        &mut self,
+        emitted: &mut [bool],
+        succs: &mut [Vec<usize>],
+        preds: &mut [Vec<usize>],
+        mark: usize,
+    ) {
         while self.0.len() > mark {
             match self.0.pop() {
-                Some(Undo::Emitted(b, was)) => st.emitted[b] = was,
-                Some(Undo::Succs(b, was)) => st.succs[b] = was,
-                Some(Undo::Preds(b, was)) => st.preds[b] = was,
+                Some(Undo::Emitted(b, was)) => emitted[b] = was,
+                Some(Undo::Succs(b, was)) => succs[b] = was,
+                Some(Undo::Pred(b, at, was)) => preds[b][at] = was,
                 None => break,
             }
         }
@@ -1318,7 +1338,7 @@ pub(super) fn merge_chain<L: Lifter>(
             } else if f2 == t {
                 (Guard::Or(Box::new(guard), Box::new(g2.invert())), t, t2)
             } else {
-                journal.restore(st, mark);
+                journal.restore(&mut st.emitted, &mut st.succs, &mut st.preds, mark);
                 return (guard, t, f);
             };
             consume(st, header, consumed, journal);
@@ -1343,7 +1363,7 @@ pub(super) fn merge_chain<L: Lifter>(
             } else if t2 == f {
                 (Guard::And(Box::new(guard), Box::new(g2.invert())), f2, f)
             } else {
-                journal.restore(st, mark);
+                journal.restore(&mut st.emitted, &mut st.succs, &mut st.preds, mark);
                 return (guard, t, f);
             };
             consume(st, header, consumed, journal);
@@ -1380,12 +1400,7 @@ pub(super) fn consume<L: Lifter>(
     let succs: Vec<usize> = st.succs[b].clone();
     journal.succs(st, header);
     for s in &succs {
-        journal.preds(st, *s);
-        for p in &mut st.preds[*s] {
-            if *p == b {
-                *p = header;
-            }
-        }
+        journal.repoint(&mut st.preds, *s, b, header);
         if !st.succs[header].contains(s) {
             st.succs[header].push(*s);
         }
