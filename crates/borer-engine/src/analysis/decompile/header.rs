@@ -148,21 +148,8 @@ fn param_list(
     let floats = shape.floats();
     let (params, floated): (Vec<String>, Vec<Option<(u8, Ty)>>) = (0..shape.count)
         .map(|i| {
-            let unread = || {
-                ctx.debug_params
-                    .get(i)
-                    .map(|p| unreserved(p.name.as_str().into()).into_owned())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| format!("a{}", i + 1))
-            };
             let key = u8::try_from(i)
-                .ok()
-                .filter(|_| {
-                    ctx.conv
-                        .arg_reg(i, floats)
-                        .is_some_and(|r| ctx.params.contains(&r))
-                })
-                .map_or_else(unread, |p| names.key(Key::Param(p)));
+                .map_or_else(|_| format!("a{}", i + 1), |p| names.key(Key::Param(p)));
             if ctx.this_param && i == 0 {
                 let this_class = if class.is_empty() {
                     f.param_hints.get(&0).map_or("void", String::as_str)

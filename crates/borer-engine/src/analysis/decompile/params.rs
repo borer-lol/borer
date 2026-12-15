@@ -714,10 +714,9 @@ impl Shape {
 /// The registers it reads under fastcall's ([`detect_params`]) decide:
 /// `edx` read makes it a fastcall, `ecx` alone a thiscall, neither a
 /// cdecl. Windows' fast fail reads `ecx` as the code it ends the process
-/// with ([`lift::is_fast_fail`]), which is no `this`, whether the function
-/// fast-fails itself or hands `ecx` on to a callee that does
-/// ([`fails_on`]): an `ecx` that only such a fast fail reads makes it a
-/// fastcall, whose first argument the code is.
+/// with ([`lift::is_fast_fail`]), which is no `this`: an `ecx` that only
+/// the function's own fast fail reads makes it a fastcall, whose first
+/// argument the code is.
 ///
 /// # Arguments
 ///
@@ -740,7 +739,7 @@ fn x86_conv(
     if !regs.contains(&Register::ECX) {
         return &abi::CDECL_X86;
     }
-    let fails = |i: &Instruction| lift::is_fast_fail(ctx, i) || fails_on(ctx, i);
+    let fails = |i: &Instruction| lift::is_fast_fail(ctx, i);
     if !code.iter().flatten().any(fails) {
         return &abi::THISCALL_X86;
     }
@@ -753,43 +752,6 @@ fn x86_conv(
     } else {
         &abi::FASTCALL_X86
     }
-}
-
-/// Tells whether a call or jump hands on to a function that fast-fails
-/// within the instructions a callee's leading reads cover
-/// ([`lift::leading_reads`]).
-///
-/// Only the direct target is read, its blocks in address order: a chain
-/// of wrappers before the fast fail is not followed.
-///
-/// # Arguments
-///
-/// * `ctx` - The program, its analysis and the decoder.
-/// * `instr` - The instruction.
-fn fails_on(ctx: &Ctx<'_>, instr: &Instruction) -> bool {
-    /// Most instructions of the target read, as the leading scan reads.
-    const INSTRS_MAX: usize = 64;
-    let hands_on = matches!(
-        instr.flow_control(),
-        FlowControl::Call | FlowControl::UnconditionalBranch
-    );
-    let Some(f) = lift::near_target(instr)
-        .filter(|_| hands_on)
-        .and_then(|t| ctx.analysis.function(t).filter(|f| f.entry == t))
-    else {
-        return false;
-    };
-    f.blocks
-        .iter()
-        .flat_map(|b| {
-            std::iter::successors(ctx.decode(b.start), move |i| {
-                (i.next_ip() < b.end)
-                    .then(|| ctx.decode(i.next_ip()))
-                    .flatten()
-            })
-        })
-        .take(INSTRS_MAX)
-        .any(|i| lift::is_fast_fail(ctx, &i))
 }
 
 /// Reads what a function takes from its code, its declared signature and
@@ -1416,14 +1378,12 @@ fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction)
 /// The shape, or `None` when no function starts there, the function is an
 /// import thunk, whose import's prototype says what it takes, or its whole
 /// body is one instruction that says nothing of what its callers pass
-/// ([`lift::lone_body_reads`]): a bare `ret`, a `jmp $`.
+/// ([`lift::body_reads`]): a bare `ret`, a `jmp $`.
 pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<Shape>> {
-    let reads_any = |i: Instruction| lift::lone_body_reads(ctx, &i, target);
-    let f = ctx.analysis.function(target).filter(|f| {
-        f.entry == target
-            && f.thunk.is_none()
-            && (f.instr_count > 1 || ctx.decode(target).is_some_and(reads_any))
-    })?;
+    let f = ctx
+        .analysis
+        .function(target)
+        .filter(|f| f.thunk.is_none() && lift::body_reads(ctx, f))?;
     Some(abi::shape(
         ctx.program,
         ctx.analysis,

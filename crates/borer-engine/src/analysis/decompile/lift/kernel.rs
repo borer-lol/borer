@@ -212,7 +212,8 @@ fn native_service(own: &str) -> Option<usize> {
 /// its block does not set.
 fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> &'static [Register] {
     if ctx.program.format == BinaryFormat::Pe {
-        return first(&NT_ARGS, native_service(&ctx.own_name).unwrap_or(0));
+        let arity = native_service(&ctx.own_name).unwrap_or(0);
+        return NT_ARGS.get(..arity).unwrap_or(&NT_ARGS);
     }
     let sites = crate::analysis::syscalls::syscall_sites(ctx.program, ctx.analysis);
     let arity = sites
@@ -221,17 +222,7 @@ fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> &'static [Register] {
         .and_then(|k| sites.get(k)?.name)
         .and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
         .map_or(0, |d| d.params.len());
-    first(&SYSCALL_ARGS, arity)
-}
-
-/// Returns the first `n` of `regs`, all of them when `n` is more.
-///
-/// # Arguments
-///
-/// * `regs` - The registers in argument order.
-/// * `n` - How many arguments.
-fn first(regs: &'static [Register], n: usize) -> &'static [Register] {
-    regs.get(..n.min(regs.len())).unwrap_or_default()
+    SYSCALL_ARGS.get(..arity).unwrap_or(&SYSCALL_ARGS)
 }
 
 /// Returns the registers an instruction reads that its operands do not
@@ -241,9 +232,12 @@ fn first(regs: &'static [Register], n: usize) -> &'static [Register] {
 /// ([`kernel_reads`]), and Windows' fast fail ([`is_fast_fail`]) the code
 /// in [`FAST_FAIL_CODE`]. Liveness (`reg_effects`), what a call or jump
 /// hands on (`forwarded_reads`) and a function's parameters
-/// (`detect_params`) ask this of every instruction. A callee's leading
-/// reads (`leading_reads`) stop at its first call, which a `syscall` is
-/// to the decoder, so they see a fast fail's read and never a `syscall`'s.
+/// (`detect_params`) ask this of the function's own instructions, whose
+/// name [`kernel_reads`] reads. A callee's leading reads (`leading_reads`)
+/// ask it of the callee's instructions up to its first call, which a
+/// `syscall` is to the decoder, so for a callee it only ever answers a
+/// fast fail's code; a callee of one instruction is read only when that
+/// instruction is a fast fail or hands on (`body_reads`).
 ///
 /// # Arguments
 ///

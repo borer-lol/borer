@@ -465,7 +465,7 @@ pub(in crate::analysis::decompile) fn import_raw<'n>(
 /// instructions. A push of an argument register that the first call
 /// consumes as one of its arguments reads it; a push beyond the callee's
 /// arity only makes room. A function of one instruction that says nothing
-/// of its callers' registers ([`lone_body_reads`]) stays unknown, an
+/// of its callers' registers ([`body_reads`]) stays unknown, an
 /// import thunk among them; one that jumps on to a function's entry
 /// forwards to it, and a lone fast fail reads its code.
 ///
@@ -490,7 +490,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
     /// Longest prologue examined.
     const INSTRS_MAX: usize = 64;
     let f = ctx.analysis.function(t)?;
-    if f.instr_count <= 1 && !lone_body_reads(ctx, &ctx.decode(f.entry)?, t) {
+    if !body_reads(ctx, f) {
         return None;
     }
     let mut read: BTreeSet<Register> = BTreeSet::new();
@@ -600,29 +600,33 @@ pub(in crate::analysis::decompile) fn leading_reads(
     })
 }
 
-/// Tells whether a function whose whole body is one instruction says
-/// anything of the registers its callers pass.
+/// Tells whether a function's body can say which registers its callers
+/// pass.
 ///
-/// It does when it calls or jumps on to another function's entry, which
-/// reads them in its stead, or reads some it does not name
-/// ([`implicit_reads`]), as a lone fast fail reads its code. A bare `ret`
-/// or a `jmp $` says nothing. [`leading_reads`] and the callee's shape
+/// Any body of more than one instruction can. A body of one instruction
+/// can when it calls or jumps on to another function, which reads them in
+/// its stead, or is Windows' fast fail ([`is_fast_fail`]), which reads its
+/// code. A bare `ret`, a `jmp $` or a lone `syscall` cannot: what a
+/// `syscall` reads depends on the function's own name, which a caller
+/// does not know. [`leading_reads`] and the callee's shape
 /// (`callee_shape`) both ask this, so a caller passes what the callee is
 /// read to take.
 ///
 /// # Arguments
 ///
 /// * `ctx` - The program, its analysis and the decoder.
-/// * `i` - The instruction.
-/// * `t` - The function's entry.
-pub(in crate::analysis::decompile) fn lone_body_reads(
+/// * `f` - The function.
+pub(in crate::analysis::decompile) fn body_reads(
     ctx: &Ctx<'_>,
-    i: &Instruction,
-    t: u64,
+    f: &crate::analysis::Function,
 ) -> bool {
-    let forwards = near_target(i)
-        .is_some_and(|n| n != t && ctx.analysis.function(n).is_some_and(|g| g.entry == n));
-    forwards || !implicit_reads(ctx, i).is_empty()
+    if f.instr_count > 1 {
+        return true;
+    }
+    ctx.decode(f.entry).is_some_and(|i| {
+        near_target(&i).is_some_and(|n| n != f.entry && ctx.analysis.function(n).is_some())
+            || is_fast_fail(ctx, &i)
+    })
 }
 
 /// Tells whether an operand access reads the register, surely or under a

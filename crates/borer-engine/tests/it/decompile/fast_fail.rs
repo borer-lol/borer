@@ -301,8 +301,27 @@ fn a_32_bit_fast_fail_code_is_no_this() {
     assert!(!text.contains("this"), "{text}");
 }
 
-/// Asserts a call to a callee exported as `name` prints renamed, so it is
-/// no fast fail: the text runs on past it to the caller's `return 1;`.
+/// A home slot spill of `ecx` is no 32-bit witness when a fast fail in
+/// another block reads `ecx` too: the parameter keeps the word type.
+///
+/// `mov [rsp+8], ecx; test eax, eax; je fail; ret; fail: int 0x29`. Were
+/// the fast fail's read missed, the spill alone would type `a1` as
+/// `uint32_t`.
+#[test]
+fn a_fast_fail_read_is_no_narrow_spill() {
+    let p = program64(&[
+        0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8], ecx
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x01, // ASM: je 0x140001009
+        0xc3, // ASM: ret
+        0xcd, 0x29, // ASM: int 0x29
+    ]);
+    let text = decompiled(&p, FAST_FAIL_ENTRY);
+    assert!(signature(&text).contains("(uint64_t a1)"), "{text}");
+}
+
+/// Asserts a call to a callee exported as `name` is no fast fail: the
+/// text runs on past it to the caller's `return 1;`.
 ///
 /// `mov ecx, 7; call g; mov eax, 1; ret`, with `g` (`ret`) exported as
 /// `name`.
@@ -310,7 +329,11 @@ fn a_32_bit_fast_fail_code_is_no_this() {
 /// # Arguments
 ///
 /// * `name` - The export's name, which spells a fast fail.
-fn assert_runs_past_a_callee_named(name: &str) {
+///
+/// # Returns
+///
+/// The caller's pseudo-C.
+fn runs_past_a_callee_named(name: &str) -> String {
     let code = [
         0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx, 7
         0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x140001010
@@ -324,21 +347,23 @@ fn assert_runs_past_a_callee_named(name: &str) {
         !text.lines().any(|l| l.trim().starts_with("__fastfail(")),
         "{text}"
     );
-    assert!(text.contains("__fastfail_("), "{text}");
+    text
 }
 
 /// A callee the binary names `__fastfail` prints renamed
-/// ([`assert_runs_past_a_callee_named`]).
+/// ([`runs_past_a_callee_named`]).
 #[test]
 fn a_callee_named_like_a_fast_fail_is_renamed() {
-    assert_runs_past_a_callee_named("__fastfail");
+    let text = runs_past_a_callee_named("__fastfail");
+    assert!(text.contains("__fastfail_("), "{text}");
 }
 
 /// A callee named `__fastfail` after a space prints renamed too
-/// ([`assert_runs_past_a_callee_named`]).
+/// ([`runs_past_a_callee_named`]).
 #[test]
 fn a_callee_named_like_a_fast_fail_after_a_space_is_renamed() {
-    assert_runs_past_a_callee_named(" __fastfail");
+    let text = runs_past_a_callee_named(" __fastfail");
+    assert!(text.contains("__fastfail_("), "{text}");
 }
 
 /// A store to a global named `__fastfail(0)` prints renamed, so it is no
@@ -383,34 +408,36 @@ fn a_call_to_a_lone_fast_fail_passes_its_code() {
     assert!(text.lines().any(|l| l.trim() == "fail(a1);"), "{text}");
 }
 
-/// A 32-bit wrapper that jumps on to a fast fail takes the code in `ecx`
-/// as a fastcall argument: the fast fail's read of `ecx` it hands on is no
-/// `this`.
+/// A 32-bit wrapper that jumps on to a method whose error path fast-fails
+/// stays a thiscall and passes `this`: the method reads `ecx` as `this`
+/// before its fast fail sets the code.
 ///
-/// `f: jmp fail`, `fail: mov edi, edi; push ebp; mov ebp, esp; int 0x29`.
+/// `W: jmp M`, `M: mov eax, [ecx+4]; test eax, eax; jnz ok; mov ecx, 3;
+/// int 0x29; ok: ret`.
 #[test]
-fn a_32_bit_jump_to_a_fast_fail_is_no_this() {
+fn a_32_bit_jump_to_a_method_that_fast_fails_is_a_thiscall() {
     use borer_engine::program::{Symbol, SymbolKind};
     let mut p = program32(&with_callee(
         &[
             0xeb, 0x0e, // ASM: jmp 0x401010
         ],
         &[
-            0x8b, 0xff, // ASM: mov edi, edi
-            0x55, // ASM: push ebp
-            0x8b, 0xec, // ASM: mov ebp, esp
+            0x8b, 0x41, 0x04, // ASM: mov eax, [ecx+4]
+            0x85, 0xc0, // ASM: test eax, eax
+            0x75, 0x07, // ASM: jnz 0x40101e
+            0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx, 3
             0xcd, 0x29, // ASM: int 0x29
+            0xc3, // ASM: ret
         ],
     ));
     p.symbols.push(Symbol {
-        name: "fail".to_owned(),
+        name: "M".to_owned(),
         addr: 0x40_1010,
         kind: SymbolKind::Export,
     });
     let text = decompiled(&p, 0x40_1000);
-    assert!(!text.contains("this"), "{text}");
-    assert!(signature(&text).contains(" a1)"), "{text}");
-    assert!(text.contains("fail(a1)"), "{text}");
+    assert!(signature(&text).contains("*this)"), "{text}");
+    assert!(text.contains("M(this)"), "{text}");
 }
 
 /// A fast fail the text writes ends its path even where calls through a
