@@ -597,6 +597,31 @@ fn a_stepped_copy_of_a_char_pointer_whose_address_is_taken_takes_it() {
     assert!(out.contains("char* local_10;"), "{out}");
 }
 
+/// A string local gives its type to the first parameter copied into it,
+/// skipping a comment and a copy into a longer name.
+#[test]
+fn a_string_local_retypes_its_first_parameter_copy() {
+    let raw = [
+        "// signature: void f(uint64_t a1, uint64_t a2, uint64_t a3)",
+        "uint64_t local_8, local_80;",
+        "",
+        "// local_8 = a1;",
+        "local_80 = a3;",
+        "if (local_80 != 0) {",
+        "  local_8 = a2;",
+        "} else {",
+        "  local_8 = a1;",
+        "}",
+        "puts(local_8);",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(
+        out.contains("f(uint64_t a1, char *a2, uint64_t a3)"),
+        "{out}"
+    );
+}
+
 /// A local copied into a local that takes `char*` from another copy
 /// takes `char*` too.
 #[test]

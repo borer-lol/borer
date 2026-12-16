@@ -49,7 +49,7 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             }
         }
     }
-    let sig_changed = propagate_char_ptr_params(lines, &ptrs.found);
+    let sig_changed = propagate_char_ptr_params(lines, &index, &ptrs.found);
     copied_pointers(lines, &words, &mut ptrs, sig_changed);
     if ptrs.found.is_empty() && arrays.is_empty() && bools.is_empty() {
         return sig_changed;
@@ -873,7 +873,14 @@ fn rewrite_local_declarations(
 
 /// Retypes an untyped word parameter in `// signature:` to `char *` when it is
 /// copied into a `char*` stack local and only used in byte-offset sums.
-fn propagate_char_ptr_params(lines: &mut [String], ptrs: &[(String, &'static str)]) -> bool {
+///
+/// The first copy must name the local. Only the signature changes, so the
+/// index keeps every candidate copy in source order.
+fn propagate_char_ptr_params(
+    lines: &mut [String],
+    index: &LocalLines,
+    ptrs: &[(String, &'static str)],
+) -> bool {
     let Some(sig_idx) = lines.iter().position(|l| l.starts_with("// signature: ")) else {
         return false;
     };
@@ -883,8 +890,9 @@ fn propagate_char_ptr_params(lines: &mut [String], ptrs: &[(String, &'static str
             continue;
         }
         let prefix = format!("{local} = ");
-        let Some(param) = lines.iter().find_map(|l| {
-            let p = l.trim().strip_prefix(&prefix)?.strip_suffix(';')?;
+        let Some(param) = index.on(lines, local).into_iter().find_map(|k| {
+            let line = lines.get(k)?.trim();
+            let p = line.strip_prefix(&prefix)?.strip_suffix(';')?;
             is_param_name(p).then(|| p.to_owned())
         }) else {
             continue;
