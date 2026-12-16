@@ -132,6 +132,8 @@ pub struct Binary {
     loaded: Option<Arc<LoadedBinary>>,
     /// What the status line leads with for [`Self::loaded`], built when it loaded.
     facts: Vec<(SharedString, Color)>,
+    /// Identifies one open of a binary or project across edits and saves.
+    document: u64,
     /// The project file last saved or opened for the binary.
     project: Option<PathBuf>,
     /// [`LoadedBinary::fingerprint`] of the overlay last saved, opened or loaded.
@@ -204,6 +206,7 @@ impl Binary {
         Self {
             loaded: None,
             facts: Vec::new(),
+            document: 0,
             project: None,
             saved: 0,
             restoring: Vec::new(),
@@ -536,6 +539,21 @@ impl Binary {
         self.window.is_some() && self.is_unsaved()
     }
 
+    /// Returns whether the document that asked a question is still open.
+    ///
+    /// # Arguments
+    ///
+    /// * `document` - The value of [`Self::document`] when the question was asked.
+    fn still_open(&self, document: u64) -> bool {
+        self.loaded.is_some() && self.document == document
+    }
+
+    /// Returns the document and edits a discard question refers to, or `None` with none open.
+    fn open_revision(&self) -> Option<(u64, u64)> {
+        self.loaded()
+            .map(|loaded| (self.document, loaded.fingerprint))
+    }
+
     /// Asks, over edits no project file holds, whether `doing` may drop them: Save writes
     /// them to the project file first (asking for one when there is none), Discard drops
     /// them, Cancel keeps them; with no such edits, or no window to ask in, it answers at
@@ -549,11 +567,13 @@ impl Binary {
     /// # Returns
     ///
     /// Whether to go on: `true` once the edits are saved or the person discards them,
-    /// `false` on Cancel, on a save that did not land, or when the window is gone.
+    /// `false` on Cancel, a failed save, a replaced document or a Discard over newer edits.
     pub fn settled(&mut self, doing: &str, cx: &mut Context<'_, Self>) -> Task<bool> {
         let Some(window) = self.window.filter(|_| self.is_unsaved()) else {
             return Task::ready(true);
         };
+        let document = self.document;
+        let revision = self.open_revision();
         let question = format!("The binary has edits no project file holds; {doing} drops them.");
         cx.spawn(async move |this, cx| {
             let asked = window.update(cx, |_, window, cx| {
@@ -562,20 +582,23 @@ impl Binary {
             let Ok(answer) = asked else {
                 return false;
             };
-            match answer.await {
-                Ok(DISCARD) => true,
-                Ok(SAVE) => {
-                    let Some(this) = this.upgrade() else {
-                        return false;
-                    };
+            let (Ok(answer), Some(this)) = (answer.await, this.upgrade()) else {
+                return false;
+            };
+            match answer {
+                DISCARD => this.read_with(cx, |binary, _| binary.open_revision() == revision),
+                SAVE if this.read_with(cx, |binary, _| binary.still_open(document)) => {
                     let (landed, saved) = oneshot::channel();
                     let then = move |_: &mut Self, _: &mut Context<'_, Self>| {
                         landed.send(()).unwrap_or_default();
                     };
                     this.update(cx, |binary, cx| binary.save(false, then, cx));
-                    saved.await.is_ok() && this.read_with(cx, |binary, _| !binary.is_unsaved())
+                    saved.await.is_ok()
+                        && this.read_with(cx, |binary, _| {
+                            binary.still_open(document) && !binary.is_unsaved()
+                        })
                 }
-                Ok(_) | Err(_) => false,
+                _ => false,
             }
         })
     }
@@ -794,6 +817,7 @@ impl Binary {
             let why = format!("recent binaries not kept: {err:#}");
             this.update(cx, |binary, cx| binary.set_status(why, cx));
         }));
+        self.document = self.document.wrapping_add(1);
         self.saved = loaded.fingerprint;
         self.history.clear();
         self.restore_tabs(&loaded);
@@ -939,7 +963,7 @@ impl Binary {
         cx: &mut Context<'_, Self>,
     ) {
         if self.is_unsaved() {
-            Self::confirm(window, question, "Open", then, cx);
+            self.confirm(window, question, "Open", then, cx);
         } else {
             then(self, cx);
         }
@@ -1047,6 +1071,7 @@ impl Binary {
                 Ok((next, said, left_out)) => {
                     let saved = next.fingerprint;
                     if binary.advance(&base, next, cx) {
+                        binary.document = binary.document.wrapping_add(1);
                         let forgot = binary.history.clear();
                         let whole = left_out == 0;
                         if whole {
@@ -1070,7 +1095,7 @@ impl Binary {
                     let why = format!("{err:#}");
                     binary.set_status(format!("project refused: {why}"), cx);
                     if err.downcast_ref::<Foreign>().is_some() {
-                        Self::confirm(
+                        binary.confirm(
                             window,
                             &why,
                             "Force",
@@ -1085,7 +1110,7 @@ impl Binary {
     }
 
     /// Asks `question` in `window` with `yes` and Cancel, and runs `then` on the binary when
-    /// the person picks `yes`.
+    /// the person picks `yes` and the document and its edits are unchanged.
     ///
     /// # Arguments
     ///
@@ -1095,6 +1120,7 @@ impl Binary {
     /// * `then` - What that answer does.
     /// * `cx` - Binary context.
     fn confirm(
+        &self,
         window: AnyWindowHandle,
         question: &str,
         yes: &'static str,
@@ -1107,9 +1133,11 @@ impl Binary {
         let Ok(answer) = asked else {
             return;
         };
+        let revision = self.open_revision();
         cx.spawn(async move |this, cx| {
             if matches!(answer.await, Ok(0))
                 && let Some(this) = this.upgrade()
+                && this.read_with(cx, |binary, _| binary.open_revision() == revision)
             {
                 this.update(cx, then);
             }
@@ -1147,10 +1175,11 @@ impl Binary {
             self.write_project(path, then, cx);
             return;
         }
-        let Some(loaded) = self.loaded.clone() else {
+        let Some(loaded) = self.loaded() else {
             self.set_status("open a binary first".to_owned(), cx);
             return;
         };
+        let document = self.document;
         let dir = self
             .project
             .as_deref()
@@ -1165,7 +1194,11 @@ impl Binary {
         let answer = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.json")));
         self.on_dialog(
             answer,
-            move |binary, path, cx| binary.write_project(path, then, cx),
+            move |binary, path, cx| {
+                if binary.still_open(document) {
+                    binary.write_project(path, then, cx);
+                }
+            },
             cx,
         );
     }
@@ -1186,18 +1219,19 @@ impl Binary {
         cx: &mut Context<'_, Self>,
     ) {
         let file = path.clone();
+        let document = self.document;
         let label = format!("Saving project {}", file_name(&path));
         self.run(
             label,
             move |loaded| save_project_blocking(loaded, &file),
             move |binary, base, out, cx| match out {
                 Ok(()) => {
-                    let status = format!("saved project {}", path.display());
-                    let same = binary.loaded.as_ref();
-                    if same.is_some_and(|now| Arc::ptr_eq(&now.program, &base.program)) {
-                        binary.saved = base.fingerprint;
-                        binary.project = Some(path);
+                    if !binary.still_open(document) {
+                        return;
                     }
+                    let status = format!("saved project {}", path.display());
+                    binary.saved = base.fingerprint;
+                    binary.project = Some(path);
                     binary.set_status(status, cx);
                     if !binary.is_unsaved() {
                         then(binary, cx);
@@ -1552,6 +1586,8 @@ mod tests {
     use crate::app_view::tests::sample;
     use crate::worker::tests::{HELPER, scratch, tiny_pe};
     use crate::worker::{LoadedBinary, Shown, planned_blocking};
+
+    mod dialogs;
 
     impl Binary {
         /// Plans `edits` over the binary's state now and commits the plan through
