@@ -455,10 +455,11 @@ pub fn find_strings(bytes: &[u8], min_len: usize) -> Vec<StringHit> {
 /// `"rand_s\0" L"advapi32.dll"` read that way gives `L"sadvapi32.dll"`.
 ///
 /// Every unit's high byte is zero, so the scan flags zero bytes eight at a
-/// time ([`crate::search::eq_mask`]) and tests the byte before each as a
-/// unit's low half; units two bytes apart chain into one run, which the
-/// start rule trims by a unit when its first sits on an ASCII tail. The
-/// runs are spans; a query's page materializes the rows it prints.
+/// time ([`crate::search::eq_mask`]). Only the first flag in each group of
+/// adjacent flags can follow a printable byte. The mask flags only zero
+/// and `0x01` reached by a borrow, both unprintable. The first byte of a
+/// word is still checked against the previous word's last byte. Units two
+/// bytes apart form a run, trimmed by one unit if it starts on an ASCII tail.
 ///
 /// # Arguments
 ///
@@ -489,6 +490,9 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
         end: usize,
         min_len: usize,
     ) {
+        if (end - first) / 2 < min_len {
+            return;
+        }
         let start = if ascii_tail(
             &bytes[first.saturating_sub(TAIL_SCAN_MAX)..first],
             first.is_multiple_of(WIDE_ALIGN),
@@ -539,7 +543,8 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
     let mut run: Option<(usize, usize)> = None;
     let (words, tail) = bytes.as_chunks::<8>();
     for (k, w) in words.iter().enumerate() {
-        let mut m = eq_mask(u64::from_le_bytes(*w), 0);
+        let flags = eq_mask(u64::from_le_bytes(*w), 0);
+        let mut m = flags & !(flags << 8);
         while m != 0 {
             let z = k * 8 + saturating_usize(u64::from(m.trailing_zeros())) / 8;
             m &= m - 1;

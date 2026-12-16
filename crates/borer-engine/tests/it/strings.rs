@@ -285,6 +285,21 @@ fn wide_spans_trim_the_first_unit_and_respect_the_minimum() {
     );
 }
 
+/// A wide run keeps its last unit when the high byte starts a block of
+/// zero padding, including when that byte begins a new word.
+#[test]
+fn wide_spans_keep_the_first_zero_of_padding_at_every_alignment() {
+    for pad in 0..8 {
+        let mut bytes = vec![0; pad];
+        bytes.extend_from_slice(b"a\0b\0c\0d\0e");
+        bytes.extend_from_slice(&[0; 24]);
+        bytes.extend_from_slice(b"\x01\x01X\0\x01\0p\0q\0r\0s\0t\0");
+        for min_len in [0, 1, 5, 6] {
+            assert_wide_walk(&bytes, min_len);
+        }
+    }
+}
+
 /// The wide scan survives the borrow chains of its word-wise zero test.
 ///
 /// The test over-flags bytes (a 0x01 after a zero); the printable check
