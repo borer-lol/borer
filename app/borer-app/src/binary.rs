@@ -105,6 +105,29 @@ pub trait Revision {
     fn revision(&self) -> Option<u64>;
 }
 
+/// Permission to close one document, including only edits explicitly discarded.
+#[derive(Debug)]
+pub struct Settlement {
+    /// The open document, absent in an empty window.
+    document: Option<u64>,
+    /// Fingerprint of the unsaved edits approved for discard, absent after Save.
+    discard: Option<u64>,
+}
+
+impl Settlement {
+    /// Returns whether closing `binary` still drops only the edits the person approved.
+    ///
+    /// # Arguments
+    ///
+    /// * `binary` - The window's binary just before closing it.
+    #[must_use]
+    pub fn allows(&self, binary: &Binary) -> bool {
+        binary.open_document() == self.document
+            && (!binary.is_unsaved()
+                || binary.loaded().map(|loaded| loaded.fingerprint) == self.discard)
+    }
+}
+
 /// What became of a plan handed to [`Binary::commit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Committed {
@@ -523,10 +546,14 @@ impl Binary {
         }
         let settled = self.settled(&format!("opening {}", file_name(&path)), cx);
         cx.spawn(async move |this, cx| {
-            if settled.await
+            if let Some(approval) = settled.await
                 && let Some(this) = this.upgrade()
             {
-                this.update(cx, |binary, cx| binary.load_path(path, cx));
+                this.update(cx, |binary, cx| {
+                    if approval.allows(binary) {
+                        binary.load_path(path, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -545,7 +572,7 @@ impl Binary {
     }
 
     /// Returns the document and edits a discard question refers to, or `None` with none open.
-    pub(crate) fn open_revision(&self) -> Option<(u64, u64)> {
+    fn open_revision(&self) -> Option<(u64, u64)> {
         self.loaded()
             .map(|loaded| (self.document, loaded.fingerprint))
     }
@@ -562,39 +589,47 @@ impl Binary {
     ///
     /// # Returns
     ///
-    /// Whether to go on: `true` once the edits are saved or the person discards them,
-    /// `false` on Cancel, a failed save, a replaced document or a Discard over newer edits.
-    pub fn settled(&mut self, doing: &str, cx: &mut Context<'_, Self>) -> Task<bool> {
-        let Some(window) = self.window.filter(|_| self.is_unsaved()) else {
-            return Task::ready(true);
-        };
+    /// Permission to check again with [`Settlement::allows`] before closing, or `None` on
+    /// Cancel, a failed save, a replaced document or a Discard over newer edits.
+    pub fn settled(&mut self, doing: &str, cx: &mut Context<'_, Self>) -> Task<Option<Settlement>> {
         let document = self.open_document();
+        let clean = Settlement {
+            document,
+            discard: None,
+        };
+        let Some(window) = self.window.filter(|_| self.is_unsaved()) else {
+            return Task::ready(Some(clean));
+        };
         let revision = self.open_revision();
         let question = format!("The binary has edits no project file holds; {doing} drops them.");
         cx.spawn(async move |this, cx| {
             let asked = window.update(cx, |_, window, cx| {
                 window.prompt(PromptLevel::Warning, &question, None, &SETTLE_ANSWERS, cx)
             });
-            let Ok(answer) = asked else {
-                return false;
-            };
-            let (Ok(answer), Some(this)) = (answer.await, this.upgrade()) else {
-                return false;
-            };
+            let answer = asked.ok()?.await.ok()?;
+            let this = this.upgrade()?;
             match answer {
-                DISCARD => this.read_with(cx, |binary, _| binary.open_revision() == revision),
+                DISCARD => this.read_with(cx, |binary, _| {
+                    (binary.open_revision() == revision).then(|| Settlement {
+                        document,
+                        discard: revision
+                            .filter(|_| binary.is_unsaved())
+                            .map(|(_, edits)| edits),
+                    })
+                }),
                 SAVE if this.read_with(cx, |binary, _| binary.open_document() == document) => {
                     let (landed, saved) = oneshot::channel();
                     let then = move |_: &mut Self, _: &mut Context<'_, Self>| {
                         landed.send(()).unwrap_or_default();
                     };
                     this.update(cx, |binary, cx| binary.save(false, then, cx));
-                    saved.await.is_ok()
-                        && this.read_with(cx, |binary, _| {
-                            binary.open_document() == document && !binary.is_unsaved()
-                        })
+                    saved.await.ok()?;
+                    this.read_with(cx, |binary, _| {
+                        (binary.open_document() == document && !binary.is_unsaved())
+                            .then_some(clean)
+                    })
                 }
-                _ => false,
+                _ => None,
             }
         })
     }

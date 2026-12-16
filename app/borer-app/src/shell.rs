@@ -22,7 +22,7 @@ use workspace::{CloseIntent, CloseWindow, MultiWorkspace, Workspace};
 
 use crate::actions::OpenMenuBar;
 use crate::app_view::AppWindow;
-use crate::binary::Binary;
+use crate::binary::{Binary, Settlement};
 use crate::rail::Rail;
 use crate::title_bar::TitleBar;
 
@@ -112,40 +112,7 @@ impl Shell {
     }
 }
 
-/// The document a close request covers and the edits it may discard.
-#[derive(Debug)]
-struct CloseState {
-    /// The open document, absent in an empty window.
-    document: Option<u64>,
-    /// Fingerprint of the unsaved edits, absent when the document was clean.
-    edits: Option<u64>,
-}
-
 impl Shell {
-    /// Records the document and its unsaved edits before asking to close it.
-    fn close_state(&self, cx: &App) -> CloseState {
-        let binary = self.app.binary.read(cx);
-        let revision = binary.open_revision();
-        CloseState {
-            document: revision.map(|(document, _)| document),
-            edits: revision
-                .filter(|_| binary.is_unsaved())
-                .map(|(_, edits)| edits),
-        }
-    }
-
-    /// Returns whether closing still drops only the edits the person approved.
-    ///
-    /// A save can leave the same document clean. A window opened during Quit has
-    /// no approval and may only close while clean.
-    fn can_close(&self, approved: Option<&CloseState>, cx: &App) -> bool {
-        let now = self.close_state(cx);
-        let Some(approved) = approved else {
-            return now.edits.is_none();
-        };
-        now.document == approved.document && (now.edits.is_none() || now.edits == approved.edits)
-    }
-
     /// Asks whether the binary's edits no project file holds may go as `doing` drops them
     /// ([`Binary::settled`]).
     ///
@@ -156,8 +123,8 @@ impl Shell {
     ///
     /// # Returns
     ///
-    /// Whether to go on.
-    pub fn settled(&self, doing: &str, cx: &mut App) -> Task<bool> {
+    /// Permission to check before closing, or `None` if closing was refused.
+    pub fn settled(&self, doing: &str, cx: &mut App) -> Task<Option<Settlement>> {
         self.app
             .binary
             .update(cx, |binary, cx| binary.settled(doing, cx))
@@ -185,12 +152,11 @@ impl Shell {
     /// * `window` - The window.
     /// * `cx` - Shell context.
     fn close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let state = self.close_state(cx);
         let settled = self.settled("closing the window", cx);
         cx.spawn_in(window, async move |this, cx| {
-            if !settled.await {
+            let Some(approval) = settled.await else {
                 return anyhow::Ok(());
-            }
+            };
             let prepare = this.update_in(cx, |shell, window, cx| {
                 shell.app.workspace.update(cx, |workspace, cx| {
                     workspace.prepare_to_close(CloseIntent::CloseWindow, window, cx)
@@ -205,7 +171,7 @@ impl Shell {
                 flush.await;
             }
             this.update_in(cx, |shell, window, cx| {
-                if shell.can_close(Some(&state), cx) {
+                if approval.allows(shell.app.binary.read(cx)) {
                     window.remove_window();
                 }
             })
@@ -223,11 +189,14 @@ fn shell_windows(cx: &App) -> impl Iterator<Item = WindowHandle<Shell>> + use<> 
 }
 
 /// Checks all windows again after the last prompt, including any opened while waiting.
-fn can_quit(approved: &BTreeMap<WindowId, CloseState>, cx: &App) -> bool {
+fn can_quit(approved: &BTreeMap<WindowId, Settlement>, cx: &App) -> bool {
     shell_windows(cx).all(|window| {
-        window
-            .read(cx)
-            .is_ok_and(|shell| shell.can_close(approved.get(&window.window_id()), cx))
+        window.read(cx).is_ok_and(|shell| {
+            let binary = shell.app.binary.read(cx);
+            approved
+                .get(&window.window_id())
+                .map_or_else(|| !binary.is_unsaved(), |approval| approval.allows(binary))
+        })
     })
 }
 
@@ -244,15 +213,14 @@ pub fn quit(cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut approved = BTreeMap::new();
         for window in shells {
-            let Ok((state, settled)) = window.update(cx, |shell, _, cx| {
-                (shell.close_state(cx), shell.settled("quitting", cx))
-            }) else {
+            let Ok(settled) = window.update(cx, |shell, _, cx| shell.settled("quitting", cx))
+            else {
                 continue;
             };
-            if !settled.await {
+            let Some(approval) = settled.await else {
                 return;
-            }
-            approved.insert(window.window_id(), state);
+            };
+            approved.insert(window.window_id(), approval);
         }
         cx.update(|cx| {
             if can_quit(&approved, cx) {
@@ -405,14 +373,17 @@ fn each_workspace(cx: &mut App, f: impl Fn(&mut Workspace, &mut Context<'_, Work
     reason = "assertions are the point of a test; gpui::test hides each body in an undocumented fn"
 )]
 mod tests {
+    use std::collections::BTreeMap;
+
     use borer_engine::analysis::edit::Edit;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Task, TestAppContext, VisualTestContext, WindowId};
 
     use workspace::notifications::NotificationId;
 
-    use super::{Shell, dismiss_app_notice, show_app_notice};
+    use super::{Shell, can_quit, dismiss_app_notice, show_app_notice};
     use crate::actions::{CloseBinary, OpenMenuBar};
-    use crate::app_view::tests::{CALLEE, init, load_sample, open, open_caller};
+    use crate::app_view::tests::{CALLEE, init, load_sample, open, open_caller, rename_callee};
+    use crate::binary::Settlement;
     use crate::decompile_item::TabMode;
 
     /// Returns the window's root.
@@ -563,41 +534,83 @@ mod tests {
         assert_eq!(cx.windows().len(), 1);
     }
 
+    /// Starts this window's Quit prompt and returns its id and pending answer.
+    fn quit_prompt(cx: &mut VisualTestContext) -> (WindowId, Task<Option<Settlement>>) {
+        let id = cx.update(|window, _| window.window_handle().window_id());
+        let answer = shell(cx).update(cx, |shell, cx| shell.settled("quitting", cx));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        (id, answer)
+    }
+
+    /// Answers the pending Quit prompt with Discard and returns its permission.
+    async fn discard(answer: Task<Option<Settlement>>, cx: &VisualTestContext) -> Settlement {
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        answer.await.unwrap()
+    }
+
     /// The last Quit answer cannot discard changes made in an earlier window while
     /// that prompt waited, or edits in a window opened after the prompts began.
     #[gpui::test]
     async fn quit_rechecks_earlier_and_new_windows(cx: &mut TestAppContext) {
-        use super::{can_quit, shell_windows};
-        use crate::app_view::tests::rename_callee;
-
-        let states = |cx: &gpui::App| {
-            shell_windows(cx)
-                .map(|window| (window.window_id(), window.read(cx).unwrap().close_state(cx)))
-                .collect()
-        };
         let app_state = init(cx);
         let (first, vcx) = open(&app_state, cx);
         load_sample(&first, vcx);
         rename_callee(&first.binary, "first_edit", vcx);
+        let (id, answer) = quit_prompt(vcx);
+        let mut approved = BTreeMap::from([(id, discard(answer, vcx).await)]);
+        let mut earlier = vcx.clone();
+
         let (second, vcx) = open(&app_state, cx);
         load_sample(&second, vcx);
         rename_callee(&second.binary, "second_edit", vcx);
-        let approved = vcx.cx.read(states);
-        let last = shell(vcx).update(vcx, |shell, cx| shell.settled("quitting", cx));
-        vcx.run_until_parked();
-        assert!(vcx.has_pending_prompt());
-        rename_callee(&first.binary, "later_edit", vcx);
-        vcx.simulate_prompt_answer("Discard");
-        vcx.run_until_parked();
-        assert!(last.await);
+        let (id, last) = quit_prompt(vcx);
+        rename_callee(&first.binary, "later_edit", &mut earlier);
+        approved.insert(id, discard(last, vcx).await);
         assert!(!cx.read(|cx| can_quit(&approved, cx)));
 
-        let current = cx.read(states);
+        let (id, answer) = quit_prompt(&mut earlier);
+        approved.insert(id, discard(answer, &earlier).await);
         let (new, vcx) = open(&app_state, cx);
         load_sample(&new, vcx);
-        assert!(vcx.cx.read(|cx| can_quit(&current, cx)));
+        assert!(vcx.cx.read(|cx| can_quit(&approved, cx)));
         rename_callee(&new.binary, "new_edit", vcx);
-        assert!(!cx.read(|cx| can_quit(&current, cx)));
+        assert!(!cx.read(|cx| can_quit(&approved, cx)));
+    }
+
+    /// Saving a later edit during Quit does not approve discarding an undo back
+    /// to the edit the original question was about.
+    #[gpui::test]
+    async fn saving_during_quit_does_not_authorize_discard_after_undo(cx: &mut TestAppContext) {
+        let app_state = init(cx);
+        let (app, vcx) = open(&app_state, cx);
+        load_sample(&app, vcx);
+        rename_callee(&app.binary, "before_prompt", vcx);
+        let before = app
+            .binary
+            .read_with(vcx, |binary, _| binary.loaded().unwrap().fingerprint);
+        let (id, answer) = quit_prompt(vcx);
+        rename_callee(&app.binary, "saved_edit", vcx);
+        vcx.simulate_prompt_answer("Save");
+        vcx.run_until_parked();
+        assert!(vcx.did_prompt_for_new_path());
+        let dir = crate::worker::tests::scratch("quit-save-undo");
+        vcx.simulate_new_path_selection(|_| Some(dir.join("saved.json")));
+        vcx.run_until_parked();
+        let approved = BTreeMap::from([(id, answer.await.unwrap())]);
+        assert!(vcx.cx.read(|cx| can_quit(&approved, cx)));
+        assert!(!app.binary.read_with(vcx, |binary, _| binary.is_unsaved()));
+
+        app.binary
+            .update(vcx, |binary, cx| binary.step(crate::history::Way::Undo, cx));
+        vcx.run_until_parked();
+        app.binary.read_with(vcx, |binary, _| {
+            assert_eq!(binary.loaded().unwrap().fingerprint, before);
+            assert!(binary.is_unsaved());
+        });
+        assert!(!cx.read(|cx| can_quit(&approved, cx)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Closing the only window keeps its code tabs, and the quit that follows with no
