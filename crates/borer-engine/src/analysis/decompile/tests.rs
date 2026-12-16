@@ -1111,10 +1111,12 @@ fn a_trampoline_entered_from_another_block_is_not_followed() {
     }
 }
 
-/// Tells whether block `b` may be on a loop the search finds, spelled out
-/// here rather than read from [`super::Emit::open`], so the reference
-/// stands apart from the code it checks: inside the bound, not skipped,
-/// not written and no open loop's header.
+/// Tells whether block `b` may be on a loop the search finds.
+///
+/// The rule is spelled out here rather than read from
+/// [`super::Emit::open`], so the reference stands apart from the code it
+/// checks: inside the bound, not skipped, not written and no open loop's
+/// header.
 ///
 /// # Arguments
 ///

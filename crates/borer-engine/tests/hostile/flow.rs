@@ -336,10 +336,11 @@ fn blocks_laid_out_backwards_decompile_in_linear_time() {
     );
 }
 
-/// Returns a function of `rungs` calls in a row after the bytes `open`,
-/// each followed by `xor eax, eax` and all to one small function laid out
-/// behind it, closed by the bytes `close` gives for the offset they start
-/// at.
+/// Returns a function of `rungs` calls in a row between two byte runs.
+///
+/// The calls follow the bytes `open`, each followed by `xor eax, eax` and
+/// all to one small function laid out behind it; the bytes `close` gives
+/// for the offset they start at end the function.
 ///
 /// # Arguments
 ///
