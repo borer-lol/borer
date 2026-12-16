@@ -61,6 +61,16 @@ class Refresh(unittest.TestCase):
             )
         )
 
+    def test_windows_refresh_preserves_a_directory_and_stale_slots(self) -> None:
+        stale = self.installed.rename(self.installed.with_suffix(".exe.old0"))
+        self.installed.mkdir()
+        sentinel = self.installed / "sentinel"
+        sentinel.write_bytes(b"keep")
+        self.lock_server()
+        self.assertEqual(refresh_mcp.main(), 1)
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.assertEqual(stale.read_bytes(), b"old")
+
     def test_a_locked_windows_server_can_still_be_moved_aside(self) -> None:
         self.lock_server()
         self.assertEqual(refresh_mcp.main(), 0)

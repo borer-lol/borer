@@ -41,6 +41,8 @@ def displace(path: Path) -> str | None:
     Returns:
         The old server's new path, or None if it could not be moved.
     """
+    if path.is_symlink() or not path.is_file():
+        return None
     for n in range(64):
         stale = f"{path}.old{n}"
         if os.path.exists(stale):
@@ -79,7 +81,7 @@ def main() -> int:
                 raise
             old = displace(installed)
             if old is None:
-                print(f"[FAIL] {installed} is in use and could not be moved aside")
+                print(f"[FAIL] {installed} could not be moved aside")
                 return 1
             # On Windows neither rename overwrites a concurrent installation.
             try:
