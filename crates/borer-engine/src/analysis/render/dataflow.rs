@@ -1437,8 +1437,8 @@ impl ExperimentSpec {
     /// refused, not run for hours), `trace=<n>` records what each of the last `n` instructions changed
     /// (the run's head is watched by giving it a small `steps=`),
     /// `origin=<v>` names the instruction that first produced `v` in a
-    /// register or in memory, `profile=<n>` reports the `n` most-executed
-    /// addresses and most-read pages off the stack (where a budget went),
+    /// register or in memory, `profile=<n>` ranks control-flow landings
+    /// (entry and non-fall-through transfers) and off-stack page reads,
     /// and `dump=<addr>:<len>` reads a region back as a load reads it (what
     /// the run wrote over the image's bytes, `??` where a load faults), at
     /// most [`DUMP_MAX`] bytes, saying when it read fewer. A bare `reg=val` stays

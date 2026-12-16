@@ -11,7 +11,7 @@ impl Emulator<'_> {
     ///
     /// * `ip` - The instruction's address.
     pub(super) fn note_step(&mut self, ip: u64) {
-        if self.profiling && ip != self.fall_through {
+        if self.profiling && (self.steps == 1 || ip != self.fall_through) {
             *self.hits.entry(ip).or_insert(0) += 1;
         }
         if let Ok(k) = self.watched.binary_search_by_key(&ip, |w| w.0)

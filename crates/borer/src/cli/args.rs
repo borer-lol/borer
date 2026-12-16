@@ -75,7 +75,7 @@ commands:
   devirt <binary> <address>[,steps=N,...]  run a virtualized function and recover its virtual program; steps=N pushes past a long bootstrap
   unpack <binary> <address>[,steps=N] [out]  run the unpacker; with out, write the materialized image
   oracle <binary> <address|name>           run a checksum on the standard probe and name it
-  emulate <binary> <spec>                  run code and read it back; spec: addr[,reg=v,aN=v,w<addr>=<hex>,stop=<addr>,steps=<n>,trace=<n>,origin=<v>,dump=<addr>:<len>]; aN is the decompiler's aN, a1 the first
+  emulate <binary> <spec>                  run code and read it back; spec: addr[,reg=v,aN=v,w<addr>=<hex>,stop=<addr>,steps=<n>,trace=<n>,origin=<v>,profile=<n>,dump=<addr>:<len>]; aN is the decompiler's aN, a1 the first. On x86, profile ranks control-flow landings (entry and non-fall-through transfers) and off-stack page reads, up to 64 each
   run <binary> <function>[,steps=N]/<input>[;<input>...]  call a function on typed inputs (each: comma-separated 5, -1, \"text\", hex:0102, out:16) and check its decompiled text gives the same
   blame <binary> <function>[,count=N][,steps=N]  the first text cleanup pass that breaks a function: the input it differs on and whether leaving it out alone repairs it
   certify <binary> <function>[,count=N][,steps=N]  how far a function's decompilation was checked: lifted blocks proved vs lift or tested, the text's agreement on checked inputs, and a grade; *[filter][,offset=N][,limit=N] grades a page of functions

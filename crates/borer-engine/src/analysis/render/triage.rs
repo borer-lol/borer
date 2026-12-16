@@ -1031,7 +1031,7 @@ pub fn emulate_tsv(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Resu
     let mut out = run_head(a, o, &spec, &run, &emu.registers(), emu.last_ip());
     if spec.profile > 0 {
         let (hot, pages) = emu.profile(spec.profile);
-        out.push_str("# hot: where control landed, times\n");
+        out.push_str("# hot: where control landed, times (entry and non-fall-through transfers)\n");
         for (at, n) in hot {
             let _ = writeln!(out, "{at:#x}  {n}{}", where_in(a, o, at));
         }
@@ -1697,5 +1697,27 @@ mod tests {
             !out.contains("QklFMQ"),
             "the encoded text is printed: {out}"
         );
+    }
+
+    /// The first iteration falls through, and only the other fifteen
+    /// land back at the loop head. Even an entry at zero counts once.
+    ///
+    /// # Panics
+    ///
+    /// When the profile loses the entry or counts a fall-through.
+    #[test]
+    fn profiling_counts_landings_including_address_zero() {
+        use crate::program::{Arch, Section};
+        let code = [0xb9, 16, 0, 0, 0, 0xff, 0xc9, 0x75, 0xfc, 0xc3]; // ASM: mov ecx,16; dec ecx; jnz -4; ret
+        for base in [0, 0x1000] {
+            let text = Section::mapped(".text", base, 0, 10, false, true);
+            let p = Program::raw(code.to_vec(), Arch::X86_64, base, Some(base), vec![text]);
+            let a = Analysis::compute(&p);
+            let out =
+                emulate_tsv(&p, &a, &Overlay::default(), &format!("{base:#x},profile=5")).unwrap();
+            assert!(out.contains("returned after 34 steps"), "{out}");
+            assert!(out.contains(&format!("\n{base:#x}  1 ")), "{out}");
+            assert!(out.contains(&format!("\n{:#x}  15 ", base + 5)), "{out}");
+        }
     }
 }

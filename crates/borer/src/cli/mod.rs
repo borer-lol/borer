@@ -1357,6 +1357,26 @@ mod tests {
         }
     }
 
+    /// Both help surfaces explain what the profile counts.
+    ///
+    /// # Panics
+    ///
+    /// When either omits the option or mislabels the counts.
+    #[test]
+    fn emulate_help_explains_profile_landings() {
+        let usage = command_usage(USAGE, "emulate").expect("emulate help");
+        let (_, description, _) = borer_engine::answer::catalog::RESOURCE_TEMPLATES
+            .iter()
+            .find(|(uri, _, _)| *uri == "borer://emulate/{address}")
+            .expect("emulate resource");
+        for help in [usage.as_str(), *description] {
+            assert!(
+                help.contains("profile=<n>") && help.contains("non-fall-through"),
+                "{help}"
+            );
+        }
+    }
+
     /// `export` reads `--c <out.c>`, `--library` and `--only`, and the
     /// mod files `--h`, `--ct` and `--rcnet`; it refuses a line without a
     /// file, `--library` or `--only` without `--c`, and another word.
