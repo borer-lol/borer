@@ -135,9 +135,6 @@ pub(super) fn try_ladder<L: Lifter>(
     }
     let root = test_of(cond)?;
     let v = root.value().clone();
-    if cycle_of(st, i).is_some_and(|(_, entry)| entry == i) {
-        return None;
-    }
     let edges = |work: &mut Vec<Edge>, from: usize, test: &Test, t: usize, f: usize| {
         let edge = |to: usize, case: Option<u64>| Edge { from, to, case };
         match test {

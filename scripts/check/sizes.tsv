@@ -33,7 +33,6 @@ crates/borer-engine/src/analysis/decompile/interp.rs::binary#1	111
 crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140
-crates/borer-engine/src/analysis/decompile/ladder.rs::try_ladder#1	103
 crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
 crates/borer-engine/src/analysis/decompile/lift/calls.rs	2032
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	156
