@@ -1,6 +1,6 @@
 //! The one value a name is assigned before a use, read once per name.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use super::*;
 
@@ -13,6 +13,9 @@ use super::*;
 pub(super) struct Text<'a> {
     /// The lines, with the lines each word is on.
     pub(super) indexed: IndexedLines<'a>,
+    /// The words of every line carrying `// @` ([`global_words`]), once
+    /// read.
+    globals: OnceCell<BTreeSet<&'a str>>,
     /// Each name asked about with its assignments, once read.
     writes: RefCell<BTreeMap<String, Writes<'a>>>,
 }
@@ -26,6 +29,7 @@ impl<'a> Text<'a> {
     pub(super) fn new(lines: &'a [String]) -> Self {
         Self {
             indexed: IndexedLines::new(lines),
+            globals: OnceCell::new(),
             writes: RefCell::default(),
         }
     }
@@ -55,9 +59,19 @@ impl<'a> Text<'a> {
         if let Some(known) = self.writes.borrow().get(name) {
             return known.sole_before(before);
         }
-        let read = writes_of(&self.indexed, name);
+        let read = writes_of(self, name);
         self.writes.borrow_mut().insert(name.to_owned(), read);
         read.sole_before(before)
+    }
+
+    /// Returns the words of every line carrying `// @` ([`global_words`]),
+    /// reading them the first time.
+    pub(super) fn globals(&self) -> &BTreeSet<&'a str> {
+        self.globals.get_or_init(|| {
+            (self.indexed.lines().iter())
+                .flat_map(|line| global_words(line).into_iter().flatten())
+                .collect()
+        })
     }
 }
 
@@ -127,10 +141,11 @@ impl<'a> Writes<'a> {
 
 /// Reads what the lines say of `name`'s assignments, for [`Text::sole_rhs`].
 ///
-/// Only the lines that mention `name` as a word can assign or locate it,
-/// so only those are read. Whether a line carrying an address comment
-/// (`// @`) names it is read over all of them, declarations included; the
-/// assignments over all but the declarations, which assign nothing. A plain
+/// A global is one of [`Text::globals`]: a word of a line carrying an
+/// address comment (`// @`) is a word of that line, so the set holds
+/// `name` exactly when one of the lines naming it locates it. Only the
+/// lines that mention `name` as a word can assign it, so only those are
+/// read, but the declarations, which assign nothing. A plain
 /// assignment is a line `name = rhs;` outside a comment; the values are
 /// those [`assigned_values`] counts, whose count over the lines before a
 /// use is the count after the last of them, since reading a line never
@@ -149,14 +164,18 @@ impl<'a> Writes<'a> {
 /// # Returns
 ///
 /// The assignments, each counted over the lines that name `name`.
-fn writes_of<'a>(text: &IndexedLines<'a>, name: &str) -> Writes<'a> {
+fn writes_of<'a>(text: &Text<'a>, name: &str) -> Writes<'a> {
     let mut writes = Writes::default();
-    let mut global = false;
+    if text.globals().contains(name) {
+        return writes;
+    }
+    let indexed = &text.indexed;
+    let statements =
+        || (indexed.naming_at(name)).filter(move |&(k, _)| !indexed.words().declares(k));
     let mut plain = 0usize;
-    for (k, line) in text.naming_at(name) {
-        global |= global_words(line).is_some_and(|mut words| words.any(|w| w == name));
-        if plain >= 2 || is_declaration(line) {
-            continue;
+    for (k, line) in statements() {
+        if plain >= 2 {
+            break;
         }
         let code = line.split("//").next().unwrap_or("").trim();
         if !line.starts_with("//")
@@ -168,17 +187,14 @@ fn writes_of<'a>(text: &IndexedLines<'a>, name: &str) -> Writes<'a> {
             writes.plain.reach(plain, k);
         }
     }
-    if global || writes.rhs.is_none() {
+    if writes.rhs.is_none() {
         return Writes::default();
     }
     let second_plain = writes.plain.two;
     let mut values = AssignedValues::new(name);
-    for (k, line) in text.naming_at(name) {
+    for (k, line) in statements() {
         if second_plain.is_some_and(|at| k > at) || writes.values.two.is_some() {
             break;
-        }
-        if is_declaration(line) {
-            continue;
         }
         values.add(line);
         writes.values.reach(values.count(), k);

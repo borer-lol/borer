@@ -29,7 +29,9 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
     let definers = Definers::new(lines);
     let chains = ChainWrites::of(lines);
     for (kind, name) in declared_locals(lines) {
-        let at = index.on(lines, name);
+        let at: Vec<usize> = (index.on(lines, name).into_iter())
+            .filter(|&k| !index.declares(k))
+            .collect();
         match kind {
             Declared::Word => {
                 if let Some(ty) = local_api_pointer(&definers, &chains, &at, name) {
@@ -630,11 +632,19 @@ impl<'l> ChainWrite<'l> {
 /// the start of a run of identifier characters after a `local_`, so the
 /// lines of every such run beginning with `local_x` are all the lines that
 /// hold it, words or not.
+///
+/// Each line is told a declaration or not once ([`LocalLines::declares`]),
+/// so a line declaring every local is skipped by each, not read by each.
+/// A declaration names each local whole (`name`, `*name`, `name[len]`),
+/// with no `&`, `(` or `=`, so no reader of a local's lines finds its
+/// address, a call, a load or a write there.
 #[derive(Debug, Default)]
 struct LocalLines {
     /// Each run of identifier characters starting at a `local_`, with the
     /// lines it is on, ascending.
     runs: BTreeMap<String, Vec<usize>>,
+    /// Whether each line is a declaration ([`is_declaration`]), by index.
+    declarations: Vec<bool>,
     /// The frame offset of each `local_<hex>` the declarations declare,
     /// ascending.
     declared: Vec<i64>,
@@ -661,10 +671,10 @@ impl LocalLines {
                 }
             }
         }
-        index.declared = lines
-            .iter()
-            .filter(|l| is_declaration(l))
-            .flat_map(|l| {
+        index.declarations = lines.iter().map(|l| is_declaration(l)).collect();
+        index.declared = (lines.iter().zip(&index.declarations))
+            .filter(|&(_, &declares)| declares)
+            .flat_map(|(l, _)| {
                 l.trim_end_matches(';')
                     .split_once(' ')
                     .map_or("", |(_, names)| names)
@@ -706,6 +716,15 @@ impl LocalLines {
         at.sort_unstable();
         at.dedup();
         at
+    }
+
+    /// Tells whether line `line` declares variables ([`is_declaration`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - A line index; one past the text reads as no declaration.
+    fn declares(&self, line: usize) -> bool {
+        self.declarations.get(line).copied().unwrap_or(false)
     }
 }
 
@@ -926,7 +945,7 @@ fn byte_buffer_local_span(
     for line in at
         .iter()
         .filter_map(|&k| lines.get(k))
-        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+        .filter(|l| !l.starts_with("//"))
     {
         for at in word_positions(line, name) {
             seen = true;
@@ -959,7 +978,8 @@ fn byte_buffer_local_span(
 /// * `definers` - The function, header lines included, with what
 ///   declares or defines each name.
 /// * `chains` - The function's chain writes.
-/// * `at` - The lines that hold `name` ([`LocalLines::on`]).
+/// * `at` - The lines other than declarations that hold `name`
+///   ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 fn local_api_pointer(
     definers: &Definers<'_>,
@@ -977,7 +997,7 @@ fn local_api_pointer(
             return None;
         }
     }
-    for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
+    for (before, line) in on().filter(|(_, l)| !l.starts_with("//")) {
         let chain = chains.writing(before, name);
         if let Some(chain) = chain
             && !check_chain_write(
@@ -1499,7 +1519,8 @@ fn ternary_arms<'a>(l: &Line<'a>) -> Option<(&'a str, &'a str)> {
 /// * `chains` - The function's chain writes.
 /// * `shared` - The type a typed target of each chain write that links
 ///   its targets gives, by line ([`ChainWrites::shared`]).
-/// * `at` - The lines that hold `name` ([`LocalLines::on`]).
+/// * `at` - The lines other than declarations that hold `name`
+///   ([`LocalLines::on`]).
 /// * `name` - The stack local's name.
 /// * `ptrs` - Stack locals already resolved to library pointer types.
 /// * `words` - The untyped stack word locals a copy may link to.
@@ -1525,7 +1546,7 @@ fn local_copies(
         return None;
     }
     let mut copies = Copies::default();
-    for (before, line) in on().filter(|(_, l)| !l.starts_with("//") && !is_declaration(l)) {
+    for (before, line) in on().filter(|(_, l)| !l.starts_with("//")) {
         let chain = chains.writing(before, name);
         let tokens = LazyCell::new(|| Line::of(line));
         for at in word_positions(line, name) {
@@ -1660,14 +1681,15 @@ fn is_step(operand: &str) -> bool {
 ///
 /// * `lines` - The function, header lines included.
 /// * `chains` - The function's chain writes.
-/// * `at` - The lines that hold `name` ([`LocalLines::on`]).
+/// * `at` - The lines other than declarations that hold `name`
+///   ([`LocalLines::on`]).
 /// * `name` - The local's name, a `local_` one.
 fn is_bool_local(lines: &[String], chains: &ChainWrites<'_>, at: &[usize], name: &str) -> bool {
     let (mut zero, mut one, mut rel_write, mut reads) = (false, false, false, 0usize);
     let mut all_reads_zero_test = true;
     for (k, line) in (at.iter())
         .filter_map(|&k| Some((k, lines.get(k)?)))
-        .filter(|(_, l)| !l.starts_with("//") && !is_declaration(l))
+        .filter(|(_, l)| !l.starts_with("//"))
     {
         let positions = word_positions(line, name);
         if positions.is_empty() {

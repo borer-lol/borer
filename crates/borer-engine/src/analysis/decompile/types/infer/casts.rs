@@ -1,13 +1,13 @@
-//! The casts, narrow declarations and globals of a function, read once
-//! for every variable of it.
+//! The casts and narrow declarations of a function, read once for every
+//! variable of it.
 
 use std::cell::OnceCell;
 
 use super::*;
 
 /// The words a 32-bit cast stands right in front of, on the lines that
-/// are not comments, and the narrow declarations and located globals of a
-/// text, read once for every variable of it.
+/// are not comments, and the narrow declarations of a text, read once for
+/// every variable of it.
 ///
 /// [`inferred_type_on`] asks of each variable whether the text casts it
 /// to 32 bits and never widens it back, and of each assignment what the
@@ -19,7 +19,7 @@ pub(in crate::analysis::decompile) struct Casts<'a> {
     /// ([`var_reads_are_byte`] reads only those of the variable it asks
     /// about).
     pub(super) text: Text<'a>,
-    /// The cast words, declarations and globals, read the first time a
+    /// The cast words and declarations, read the first time a
     /// reader asks for them.
     words: OnceCell<CastWords<'a>>,
 }
@@ -33,12 +33,10 @@ pub(super) struct CastWords<'a> {
     narrowed: BTreeSet<&'a str>,
     /// Each variable's first narrow declaration ([`declared_scalar`]).
     pub(super) scalars: BTreeMap<&'a str, &'static str>,
-    /// The words of every line carrying `// @` ([`global_name`]).
-    pub(super) globals: BTreeSet<&'a str>,
 }
 
 impl<'a> CastWords<'a> {
-    /// Reads the cast words, declarations and globals of a function.
+    /// Reads the cast words and declarations of a function.
     ///
     /// # Arguments
     ///
@@ -75,9 +73,6 @@ impl<'a> CastWords<'a> {
                     casts.scalars.entry(n).or_insert(w);
                 }
             }
-            casts
-                .globals
-                .extend(global_words(line).into_iter().flatten());
         }
         casts
     }
@@ -96,8 +91,8 @@ impl<'a> Casts<'a> {
         }
     }
 
-    /// Returns the cast words, declarations and globals, reading them the
-    /// first time.
+    /// Returns the cast words and declarations, reading them the first
+    /// time.
     pub(super) fn words(&self) -> &CastWords<'a> {
         self.words
             .get_or_init(|| CastWords::of(self.text.indexed.lines()))

@@ -643,7 +643,7 @@ fn assigned_width(casts: &Casts<'_>, head: &str, tail: &str) -> Option<&'static 
         return Some("uint8_t");
     }
     if ((!paren && tail.trim_start().starts_with(';'))
-        || (is_offset_stmt_tail(tail, paren) && casts.words().globals.contains(dest)))
+        || (is_offset_stmt_tail(tail, paren) && casts.text.globals().contains(dest)))
         && let Some(&w) = casts.words().scalars.get(dest)
     {
         return Some(w);
@@ -673,11 +673,9 @@ fn is_byte_xor_accum(casts: &Casts<'_>, dest: &str) -> bool {
     let ret_stmt = format!("return {dest};");
     let mut has_xor = false;
     let mut has_ret = false;
-    for line in casts
-        .text
-        .indexed
-        .naming(dest)
-        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+    let indexed = &casts.text.indexed;
+    for (_, line) in (indexed.naming_at(dest))
+        .filter(|&(k, l)| !l.starts_with("//") && !indexed.words().declares(k))
     {
         let t = line.trim();
         if t.starts_with(&xor_compound) || t.starts_with(&xor_plain) {
@@ -716,11 +714,9 @@ const BYTE_COPY_HOPS: u8 = 1;
 /// * `depth` - Remaining copy hops to follow.
 fn var_reads_are_byte(casts: &Casts<'_>, dest: &str, depth: u8) -> bool {
     let mut reads = 0usize;
-    for line in casts
-        .text
-        .indexed
-        .naming(dest)
-        .filter(|l| !l.starts_with("//") && !is_declaration(l))
+    let indexed = &casts.text.indexed;
+    for (_, line) in (indexed.naming_at(dest))
+        .filter(|&(k, l)| !l.starts_with("//") && !indexed.words().declares(k))
     {
         for at in word_positions(line, dest) {
             let head = line.get(..at).unwrap_or("");

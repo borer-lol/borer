@@ -1815,9 +1815,9 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
     let text = IndexedLines::new(lines);
     let signed_only = |name: &str| {
         let mut read = false;
-        let rows = text.words().on(name);
-        for line in rows
-            .iter()
+        let words = text.words();
+        for line in (words.on(name).iter())
+            .filter(|&&k| !words.declares(k))
             .filter_map(|&k| lines.get(k))
             .filter(|l| !l.starts_with("//") && !declares(l))
         {

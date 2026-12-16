@@ -129,7 +129,9 @@ const NARROW_CASTS: [&str; 6] = [
 /// name, for [`pointed_at`].
 ///
 /// Only the lines that name `name` as a word hold such a use, so only
-/// those are read, in order.
+/// those are read, in order. A declaration holds none: it has no `(`,
+/// which every load and cast is spelled with, and names each variable
+/// whole, with no `->` after it.
 ///
 /// # Arguments
 ///
@@ -153,7 +155,9 @@ fn accesses(
 ) -> Option<bool> {
     let lines = text.lines();
     let mut walked = false;
-    for line in text.naming(name).filter(|l| !l.starts_with("//")) {
+    for (_, line) in
+        (text.naming_at(name)).filter(|&(k, l)| !l.starts_with("//") && !text.words().declares(k))
+    {
         for at in word_positions(line, name) {
             let head = line.get(..at).unwrap_or("");
             let tail = line.get(at + name.len()..).unwrap_or("");
