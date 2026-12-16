@@ -77,10 +77,9 @@ pub fn over_budget(len: usize) -> bool {
 /// Cuts an answer to `budget` bytes at the last whole line, with a note on
 /// what was left out; an answer within the budget is kept whole.
 ///
-/// The answer's `# since=` (or `%% since=`) line stays last, since the
-/// reader passes it back to be told nothing changed: the cut took it with
-/// the rest of the tail. The note says how this reader narrows: a tool by
-/// its parameters, a URI by its suffixes and its filter.
+/// The answer's `# since=` (or `%% since=`) line stays last so the reader
+/// can pass the tag back. Only one to eight hex digits count as a tag.
+/// The note says how this reader narrows by tool parameters or URI suffixes.
 ///
 /// # Arguments
 ///
@@ -88,15 +87,25 @@ pub fn over_budget(len: usize) -> bool {
 /// * `budget` - Most bytes kept, the tag line included.
 /// * `narrow` - How its reader asks for less.
 pub fn cut_to(text: String, budget: usize, narrow: Narrow) -> String {
+    /// Longest tag line in bytes, including a CRLF.
+    const TAG_MAX: usize = "%% since=00000000\r\n".len();
     if text.len() <= budget {
         return text;
     }
-    let last_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
+    let content = text.strip_suffix('\n').unwrap_or(&text);
+    let last_at = content
+        .bytes()
+        .rev()
+        .take(TAG_MAX)
+        .position(|b| b == b'\n')
+        .map_or(0, |trailing| content.len() - trailing);
     let last = &text[last_at..];
-    let (body, tag, mark) = if last.starts_with("# since=") {
-        (&text[..last_at], last, "#")
-    } else if last.starts_with("%% since=") {
-        (&text[..last_at], last, "%%")
+    let (body, tag, mark) = if last.len() <= TAG_MAX
+        && let Some((mark @ ("#" | "%%"), digits)) = last.trim_end().split_once(" since=")
+        && (1..=8).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        (&text[..last_at], last, mark)
     } else {
         (text.as_str(), "", "#")
     };
@@ -118,4 +127,44 @@ pub fn cut_to(text: String, budget: usize, narrow: Narrow) -> String {
         &body[..cut],
         text.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Narrow, cut_to};
+
+    /// A final line that resembles a tag still counts toward the byte budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a non-tag displaces a whole line or survives the cut.
+    #[test]
+    fn a_since_prefix_alone_does_not_keep_a_line() {
+        for line in [
+            "# since=",
+            "# since=today",
+            "%% since=123456789",
+            "# since=0000beef and more",
+        ] {
+            let cut = cut_to(format!("one\n{line}\n"), 4, Narrow::Tool);
+            assert!(cut.starts_with("one\n# cut at 4 of "), "{cut}");
+            assert!(cut.contains("(1 of 2 lines)"), "{cut}");
+            assert!(!cut.contains("since="), "{cut}");
+        }
+    }
+
+    /// A cut preserves the tag line exactly, including its line ending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cut drops a line that fits, changes a tag or counts it as text.
+    #[test]
+    fn a_since_tag_keeps_its_spelling_and_line_ending() {
+        for tag in ["# since=A", "# since=deadbeef\n", "%% since=0000beef\r\n"] {
+            let cut = cut_to(format!("one\né\n{tag}"), 4 + tag.len(), Narrow::Uri);
+            assert!(cut.starts_with("one\n"), "{cut}");
+            assert!(cut.contains("(1 of 2 lines)"), "{cut}");
+            assert!(cut.ends_with(tag), "{cut}");
+        }
+    }
 }
