@@ -995,7 +995,7 @@ impl Binary {
                 return;
             };
             this.update(cx, |binary, cx| match read {
-                Ok(_) if binary.open_document() != document => {}
+                _ if binary.open_document() != document => {}
                 Ok(project) if binary.loaded.is_some() => {
                     let question = replaces(&path);
                     let project = Arc::new(project);

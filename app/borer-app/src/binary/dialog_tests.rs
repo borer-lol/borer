@@ -10,7 +10,7 @@ use super::tests::{binary, open, open_project, rename, renamed_and_saved, state,
 use super::{Binary, NO_BINARY};
 use crate::app_view::tests::sample;
 use crate::history::Way;
-use crate::worker::tests::{HELPER, scratch};
+use crate::worker::tests::{HELPER, scratch, tiny_pe};
 
 /// Changes the helper's name after a prompt was shown.
 ///
@@ -182,6 +182,28 @@ fn pending_project_opens_stay_with_the_original_document(cx: &mut TestAppContext
     cx.simulate_path_prompt_response(|_| Some(vec![project]));
     cx.run_until_parked();
     assert_eq!(state(&binary, cx).0, fresh.fingerprint);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// If a dropped file turns out to be a binary, the delayed fallback must not replace
+/// a document opened in the meantime. A fresh drop still opens the file.
+#[gpui::test]
+fn a_delayed_drop_cannot_replace_a_new_document(cx: &mut TestAppContext) {
+    let dir = scratch("pending-drop");
+    let path = dir.join("dropped.exe");
+    std::fs::write(&path, tiny_pe()).unwrap();
+    let (binary, cx) = binary(cx);
+    let window = window(cx);
+    let next = sample();
+    binary.update(cx, |b, cx| {
+        b.open_dropped(path.clone(), window, cx);
+        b.show_loaded(next.clone(), cx);
+    });
+    cx.run_until_parked();
+    assert!(binary.read_with(cx, |b, _| Arc::ptr_eq(b.loaded().unwrap(), &next)));
+    binary.update(cx, |b, cx| b.open_dropped(path.clone(), window, cx));
+    cx.run_until_parked();
+    assert!(binary.read_with(cx, |b, _| b.loaded().unwrap().path == path));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
