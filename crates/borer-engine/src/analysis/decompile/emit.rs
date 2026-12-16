@@ -203,15 +203,13 @@ pub(super) fn emit_block<L: Lifter>(
     {
         let cond = guard.render(&names, body_side);
         let mut buf = String::new();
-        emit_run(
-            ctx,
-            st,
-            &body,
-            Some(st.blocks[i].start),
-            Some(st.start(exit)),
-            &mut buf,
-            depth + 1,
-        );
+        let (join, exit_at) = (Some(st.blocks[i].start), Some(st.start(exit)));
+        let span = (body.order.iter().min())
+            .zip(body.order.iter().max())
+            .map_or(0..0, |(&lo, &hi)| lo..hi + 1);
+        within_table(st, span, |st| {
+            emit_run(ctx, st, &body, join, exit_at, &mut buf, depth + 1);
+        });
         if !header_lines.is_empty() && buf.contains("continue;") {
             out.truncate(lines_at);
             let _ = writeln!(out, "while (1) {{");
@@ -862,22 +860,21 @@ pub(super) fn try_loop<L: Lifter>(
     st.bound = max + 1;
     st.skipped.extend(skipped.iter().copied());
     st.loops.push(i);
-    let inner = Cycles::among(&st.succs, min..st.bound, |b| st.open(b));
-    st.cycles.push(inner);
     let order: Vec<usize> = (i..=max)
         .chain(min..i)
         .filter(|b| !skipped.contains(b))
         .collect();
     st.orders.push((order.clone(), 0));
     let mut buf = String::new();
-    for (pos, b) in order.iter().copied().enumerate() {
-        st.set_pos(pos);
-        if !st.emitted[b] {
-            emit_block(ctx, st, b, &mut buf, depth + 1);
+    within_table(st, min..max + 1, |st| {
+        for (pos, b) in order.iter().copied().enumerate() {
+            st.set_pos(pos);
+            if !st.emitted[b] {
+                emit_block(ctx, st, b, &mut buf, depth + 1);
+            }
         }
-    }
+    });
     st.orders.pop();
-    st.cycles.pop();
     st.loops.pop();
     st.bound = saved_bound;
     st.skipped = saved_skipped;
@@ -1224,6 +1221,34 @@ impl Cycles {
         let at = b.checked_sub(self.first)?;
         self.component.get(at).copied().flatten()
     }
+}
+
+/// Runs `body` with a table of the components among the open blocks of
+/// `range` last on [`Emit::cycles`], and takes the table off after.
+///
+/// A loop's body or a `while` body is written under its own table, so a
+/// search from one of its blocks costs the blocks of its component there,
+/// not of the loop's in the table below. The table must hold every open
+/// cycle through a block it covers while `body` runs ([`Emit::cycles`]):
+/// [`try_loop`] opens it over the loop's range once its header is no
+/// longer open and its skipped blocks are outside, and a `while` over its
+/// body's span once the header is written, the body being a region entered
+/// only from the header.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `range` - The blocks the table may cover, each a block index.
+/// * `body` - What runs under the table.
+pub(super) fn within_table<'e, L: Lifter>(
+    st: &mut Emit<'e, L>,
+    range: std::ops::Range<usize>,
+    body: impl FnOnce(&mut Emit<'e, L>),
+) {
+    let table = Cycles::among(&st.succs, range, |b| st.open(b));
+    st.cycles.push(table);
+    body(st);
+    st.cycles.pop();
 }
 
 /// Finds the loop block `i` belongs to.

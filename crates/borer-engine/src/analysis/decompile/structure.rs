@@ -19,8 +19,8 @@ pub(super) struct Emit<'e, L: Lifter> {
     pub(super) preds: Vec<Vec<usize>>,
     /// The component tables [`cycle_of`] searches within, a block in the
     /// last that covers it: the graph [`Emit::succs`] drew before
-    /// structuring, then per loop being emitted its blocks open when it
-    /// opened ([`try_loop`]).
+    /// structuring, then per loop or `while` body being written its blocks
+    /// open when it opened ([`within_table`]).
     ///
     /// Structuring rewires only blocks written before the next search
     /// ([`consume`], [`follow_trampoline`]), so the edges among open blocks
@@ -30,7 +30,9 @@ pub(super) struct Emit<'e, L: Lifter> {
     /// the body, so a cycle through one stays in the body, and the skip step
     /// leaves every other block the table keeps with all its predecessors
     /// in the range and none skipped. A body block may still lead out of the
-    /// range, below it too, but no open path comes back.
+    /// range, below it too, but no open path comes back. A `while` body is a
+    /// closed region: each of its blocks is entered only from the body or
+    /// from the header, which is written, so no open path enters it either.
     pub(super) cycles: Vec<Cycles>,
     /// IN environments per block from the dataflow.
     pub(super) in_envs: &'e [Env],

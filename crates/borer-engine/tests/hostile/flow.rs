@@ -244,18 +244,21 @@ fn blocks_laid_out_backwards_decompile_in_linear_time() {
     );
 }
 
-/// Returns a function of `rungs` calls in a row, each followed by
-/// `xor eax, eax` and all to one small function laid out behind it, closed
-/// by the bytes `close` gives for the offset they start at.
+/// Returns a function of `rungs` calls in a row after the bytes `open`,
+/// each followed by `xor eax, eax` and all to one small function laid out
+/// behind it, closed by the bytes `close` gives for the offset they start
+/// at.
 ///
 /// # Arguments
 ///
 /// * `rungs` - The calls.
-/// * `close` - The function's last instruction, by its offset.
-fn calls_in_a_row(rungs: usize, close: impl Fn(i64) -> Vec<u8>) -> (Vec<u8>, Arch) {
-    let close = close(7 * wide(rungs));
-    let callee = 7 * wide(rungs) + wide(close.len());
-    let mut code = Vec::new();
+/// * `open` - The function's first instructions, before the first call.
+/// * `close` - The function's last instructions, by their offset.
+fn calls_in_a_row(rungs: usize, open: &[u8], close: impl Fn(i64) -> Vec<u8>) -> (Vec<u8>, Arch) {
+    let calls = wide(open.len()) + 7 * wide(rungs);
+    let close = close(calls);
+    let callee = calls + wide(close.len());
+    let mut code = open.to_vec();
     for _ in 0..rungs {
         code.push(0xe8); // ASM: call the callee
         code.extend(le32(callee - (wide(code.len()) + 4)));
@@ -280,7 +283,7 @@ fn calls_in_a_row_decompile_in_linear_time() {
         5000,
         8,
         16,
-        decompiled(|rungs| calls_in_a_row(rungs, |_| vec![0xc3])), // ASM: ret
+        decompiled(|rungs| calls_in_a_row(rungs, &[], |_| vec![0xc3])), // ASM: ret
     );
 }
 
@@ -298,9 +301,37 @@ fn a_loop_of_calls_in_a_row_decompiles_in_linear_time() {
         8,
         16,
         decompiled(|rungs| {
-            calls_in_a_row(rungs, |at| {
+            calls_in_a_row(rungs, &[], |at| {
                 let mut back = vec![0xe9]; // ASM: jmp the first call
                 back.extend(le32(-(at + 5)));
+                back
+            })
+        }),
+    );
+}
+
+/// A `while` tested at its top around calls in a row, one block per call,
+/// decompiles in linear time.
+///
+/// The `while` writes its header before its body and opened no table of
+/// its own, so every block of the body shared the loop's component and
+/// searched the rest of the body for a loop through it.
+#[test]
+fn a_while_around_calls_in_a_row_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "a while around calls",
+        5000,
+        8,
+        16,
+        decompiled(|rungs| {
+            let mut open = vec![0x85, 0xc9]; // ASM: test ecx, ecx
+            open.extend([0x0f, 0x84]); // ASM: jz the return
+            open.extend(le32(7 * wide(rungs) + 5));
+            calls_in_a_row(rungs, &open, |at| {
+                let mut back = vec![0xe9]; // ASM: jmp the test
+                back.extend(le32(-(at + 5)));
+                back.push(0xc3); // ASM: ret
                 back
             })
         }),
