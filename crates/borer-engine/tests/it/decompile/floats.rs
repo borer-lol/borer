@@ -1361,3 +1361,69 @@ fn a_32_bit_sse_return_agrees_with_the_emulator() {
     assert!(out.contains("\n-\t0x3ff0000000000000\treturned\t"), "{out}");
     assert!(out.contains("\tagrees\n"), "{out}");
 }
+
+/// Checks the bits a mask returns and the text's agreement with the machine.
+///
+/// # Arguments
+///
+/// * `code` - The body of a parameterless x64 function.
+/// * `expected` - The return value as printed by `run`.
+fn check_mask(code: &[u8], expected: &str) {
+    let p = program64(code);
+    let a = Analysis::compute(&p);
+    let out = borer_engine::analysis::render::run_tsv(&p, &a, &Overlay::default(), "0x140001000/")
+        .unwrap_or_else(|why| why);
+    assert!(
+        out.contains(&format!("\n-\t{expected}\treturned\t")),
+        "{out}"
+    );
+    assert!(out.contains("\tagrees\n"), "{out}");
+}
+
+/// The high immediate bits of a legacy scalar comparison are ignored.
+#[test]
+fn a_legacy_compare_agrees_with_the_emulator() {
+    check_mask(
+        &[
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0xf3, 0x0f, 0xc2, 0xc0, 8, // ASM: cmpss xmm0,xmm0,8
+            0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax,xmm0
+            0xc3, // ASM: ret
+        ],
+        "0xffffffff",
+    );
+}
+
+/// A scalar move replaces the low double and keeps the upper two mask lanes.
+#[test]
+fn a_high_lane_mask_agrees_with_the_emulator() {
+    check_mask(
+        &[
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0xc2, 0xc0, 2, // ASM: cmpleps xmm0,xmm0
+            0x0f, 0x57, 0xc9, // ASM: xorps xmm1,xmm1
+            0xf2, 0x0f, 0x10, 0xc1, // ASM: movsd xmm0,xmm1
+            0x0f, 0x50, 0xc0, // ASM: movmskps eax,xmm0
+            0xc3, // ASM: ret
+        ],
+        "0xc",
+    );
+}
+
+/// Equal compares on NaN clear only the low lane of a packed mask.
+/// Unordered compares on the same input set the low lane.
+#[test]
+fn a_scalar_compare_on_a_packed_mask_agrees_with_the_emulator() {
+    for (prefix, predicate, expected) in [(0xf2, 8, "0xc"), (0xf3, 8, "0xe"), (0xf2, 3, "0xf")] {
+        check_mask(
+            &[
+                0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+                0x0f, 0xc2, 0xc0, 2, // ASM: cmpleps xmm0,xmm0
+                prefix, 0x0f, 0xc2, 0xc0, predicate, // ASM: cmpsd or cmpss xmm0,xmm0,imm
+                0x0f, 0x50, 0xc0, // ASM: movmskps eax,xmm0
+                0xc3, // ASM: ret
+            ],
+            expected,
+        );
+    }
+}

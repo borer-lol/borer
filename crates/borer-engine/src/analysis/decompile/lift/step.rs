@@ -1329,15 +1329,7 @@ impl Exec<'_, '_> {
             {
                 let single = matches!(mn, Mnemonic::Cmpss | Mnemonic::Vcmpss);
                 let ty = if single { Ty::F32 } else { Ty::F64 };
-                let vex = matches!(mn, Mnemonic::Vcmpss | Mnemonic::Vcmpsd);
-                let left = u32::from(vex);
-                let upper = self.val(instr, left);
-                let l = self.operand_lane(instr, left, ty);
-                let r = self.operand_lane(instr, left + 1, ty);
-                match Self::cmp_mask(l, r, instr.immediate8() & 0x1f, ty.bits()) {
-                    Some(mask) => self.write_scalar_lane(instr, mask, ty, &upper),
-                    None => self.vector_op(instr),
-                }
+                self.compare_scalar(instr, ty);
             }
             _ if self.is_vector_op(instr) => self.vector_op(instr),
             _ if instr.condition_code() != ConditionCode::None && instr.op_count() == 1 => {

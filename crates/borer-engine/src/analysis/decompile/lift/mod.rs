@@ -2041,7 +2041,7 @@ fn moved_lane_mask(v: &Expr, bits: u8) -> Option<(Ty, Expr)> {
 /// Whether `v` may still hold lanes above the low qword.
 ///
 /// A 128-bit load, a vector register this function has not narrowed, or a
-/// move that copied one of those, still has bits a scalar write must not
+/// packed result, or a copy of one still has bits a scalar write must not
 /// drop. A scalar load, a merged lane, or float arithmetic does not.
 ///
 /// # Arguments
@@ -2049,28 +2049,23 @@ fn moved_lane_mask(v: &Expr, bits: u8) -> Option<(Ty, Expr)> {
 /// * `v` - The register's value.
 fn keeps_vector(v: &Expr) -> bool {
     match v {
-        Expr::Deref(_, Ty::U128) => true,
+        Expr::Deref(_, ty) => *ty == Ty::U128,
         Expr::Var(Key::Reg(r)) => r.is_vector_register(),
         Expr::Var(Key::Param(_)) => true,
-        Expr::Call(name, _) => matches!(
-            name.as_str(),
-            "movss"
-                | "movsd"
-                | "vmovss"
-                | "vmovsd"
-                | "movups"
-                | "movaps"
-                | "movupd"
-                | "movapd"
-                | "movdqa"
-                | "movdqu"
-                | "vmovups"
-                | "vmovaps"
-                | "vmovupd"
-                | "vmovapd"
-                | "vmovdqa"
-                | "vmovdqu"
-        ),
+        Expr::Call(name, _) => {
+            (!name.starts_with("__lane_") && super::vector::packs(name))
+                || matches!(
+                    name.strip_prefix('v').unwrap_or(name),
+                    "movss"
+                        | "movsd"
+                        | "movups"
+                        | "movaps"
+                        | "movupd"
+                        | "movapd"
+                        | "movdqa"
+                        | "movdqu"
+                )
+        }
         Expr::Const(_)
         | Expr::FConst(_, _)
         | Expr::Var(_)
@@ -2078,7 +2073,6 @@ fn keeps_vector(v: &Expr) -> bool {
         | Expr::Sp(_)
         | Expr::Bin(..)
         | Expr::Un(..)
-        | Expr::Deref(_, _)
         | Expr::Cond(_)
         | Expr::Ternary(..)
         | Expr::Sext(..)

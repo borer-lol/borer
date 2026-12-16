@@ -739,7 +739,7 @@ impl Emulator<'_> {
     /// When an operand cannot be accessed or a VEX predicate is unsupported.
     fn float_mask(&mut self, i: &Instruction, width: Width) -> Result<(), Stop> {
         let vex = i.op_count() == 4;
-        let holds: fn(f64, f64) -> bool = match i.immediate8() & if vex { 31 } else { 7 } {
+        let holds: fn(f64, f64) -> bool = match crate::isa::x86::float_predicate(i) {
             0 => |x, y| x == y,
             1 => |x, y| x < y,
             2 => |x, y| x <= y,

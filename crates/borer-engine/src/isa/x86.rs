@@ -139,3 +139,13 @@ fn address_bits(i: &Instruction, bits: u32) -> u32 {
             r => u32::try_from(r.size()).map_or(bits, |n| n * 8),
         })
 }
+
+/// Returns the predicate from an SSE or VEX floating-point comparison.
+/// Legacy instructions use three low bits, VEX uses five.
+///
+/// # Arguments
+///
+/// * `i` - A comparison with two or three operands before the immediate.
+pub(crate) fn float_predicate(i: &Instruction) -> u8 {
+    i.immediate8() & if i.op_count() == 4 { 31 } else { 7 }
+}

@@ -27,6 +27,15 @@ fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
         ("pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpeqq", [Expr::Const(0), Expr::Const(0)]) => {
             Some(15)
         }
+        ("movss" | "movsd", [a, Expr::FConst(bits, _)]) => {
+            let (low, width) = if name == "movsd" { (3, 64) } else { (1, 32) };
+            let mask = known_ps_mask(a, next)? & !low;
+            match *bits {
+                0 => Some(mask),
+                n if n == mask_bits(width) => Some(mask | low),
+                _ => None,
+            }
+        }
         ("blendps", [a, b, Expr::Const(select)]) => {
             Some((known_ps_mask(a, next)? & !select) | (known_ps_mask(b, next)? & select))
         }
@@ -98,14 +107,10 @@ impl Exec<'_, '_> {
         let vector = |op: u32| {
             instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
         };
-        let wide = keeps_vector(&v)
-            || matches!(&v, Expr::Call(name, _)
-                if !name.starts_with("__lane_")
-                    && crate::analysis::decompile::vector::packs(name));
         if matches!(instr.mnemonic(), Mnemonic::Movq | Mnemonic::Vmovq)
             && vector(0)
             && vector(1)
-            && wide
+            && keeps_vector(&v)
             && !self.holds_float(instr.op1_register(), &v)
         {
             IntCast::Trunc.cast(v, Ty::U64)
@@ -1171,32 +1176,58 @@ impl Exec<'_, '_> {
         })
     }
 
-    /// The lane `cmpss` or `cmpsd` writes for one of the eight SSE
-    /// predicates.
+    /// Compares the low lanes, preserving the rest of a known packed mask.
     ///
-    /// All ones where the predicate holds, else zero. Each SSE predicate is
-    /// one float compare predicate ([`FPred`]): `eq`, `lt` and `le` are
-    /// ordered, their negations `neq`, `nlt` and `nle` unordered, and
-    /// `unord` and `ord` test for a NaN.
+    /// Each lane of a packed mask is zero or all ones. A double reads two
+    /// such lanes together, so its low half alone can be all ones without
+    /// the double being a NaN.
     ///
     /// # Arguments
     ///
-    /// * `l` - The left lane.
-    /// * `r` - The right lane.
-    /// * `predicate` - The immediate's predicate, 0 to 7: `eq`, `lt`,
-    ///   `le`, `unord`, `neq`, `nlt`, `nle`, `ord`.
-    /// * `bits` - `32` for a single, `64` for a double.
-    ///
-    /// # Returns
-    ///
-    /// The lane, or `None` for a predicate past 7.
-    pub(super) fn cmp_mask(l: Expr, r: Expr, predicate: u8, bits: u8) -> Option<Expr> {
-        let p = FPred::sse(predicate)?;
+    /// * `instr` - The scalar comparison, including the predicate immediate.
+    /// * `ty` - The lane type, `F32` or `F64`.
+    pub(super) fn compare_scalar(&mut self, instr: &Instruction, ty: Ty) {
+        let left = u32::from(instr.op_count() == 4);
+        let upper = self.val(instr, left);
+        let right = self.val(instr, left + 1);
+        let Some(p) = FPred::sse(crate::isa::x86::float_predicate(instr)) else {
+            self.vector_op(instr);
+            return;
+        };
+        let bits = ty.bits();
+        if matches!(upper, Expr::Call(..))
+            && let Some(a) = known_ps_mask(&upper, 8)
+            && let Some(b) = known_ps_mask(&right, 8)
+        {
+            let lane = |mask: u64| {
+                let lo = if mask & 1 == 0 { 0 } else { 0xffff_ffff };
+                let hi = if mask & 2 == 0 {
+                    0
+                } else {
+                    0xffff_ffff_0000_0000
+                };
+                crate::analysis::decompile::ctext::float_of(lo | hi, bits)
+            };
+            let low = if p.holds(lane(a), lane(b)) {
+                mask_bits(bits)
+            } else {
+                0
+            };
+            let name = if ty == Ty::F32 { "movss" } else { "movsd" };
+            self.write_op0(
+                instr,
+                Expr::Call(name.to_owned(), vec![upper, Expr::FConst(low, ty)]),
+            );
+            return;
+        }
+        let l = self.read_float_operand(instr, left, upper.clone(), ty);
+        let r = self.read_float_operand(instr, left + 1, right, ty);
         let truth = Expr::Cond(Box::new(Cond {
             cc: Cc(ConditionCode::ne),
             flags: Flags::FCmp(p, l, r, bits),
         }));
-        Some(mask(unary(UnOp::Neg, truth, bits), mask_bits(bits)))
+        let low = mask(unary(UnOp::Neg, truth, bits), mask_bits(bits));
+        self.write_scalar_lane(instr, low, ty, &upper);
     }
 
     /// The unsigned 64-bit integer an `addsd` converts, when it ends the
