@@ -313,19 +313,13 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .iter()
         .map(|f| (f.body_write <= 16).then_some(f.body_write))
         .collect();
-    let tails: Vec<Vec<Option<usize>>> = facts
-        .iter()
-        .map(|f| {
-            f.sites
-                .iter()
-                .filter_map(|site| match site {
-                    Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
-                    Site::Used(_) | Site::Dead | Site::Unknown => None,
-                })
-                .collect()
+    let tails = facts.iter().map(|f| {
+        f.sites.iter().filter_map(|site| match site {
+            Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
+            Site::Used(_) | Site::Dead | Site::Unknown => None,
         })
-        .collect();
-    tails::hand_on(&tails, &nothing, &floats, &mut verdicts);
+    });
+    tails::hand_on(tails, &nothing, &floats, &mut verdicts);
     for (((((f, verdict), width), partial), facts), float) in analysis
         .functions
         .iter_mut()

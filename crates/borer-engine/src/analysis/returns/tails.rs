@@ -1,6 +1,6 @@
 //! The hand-on rule over tail calls, run to its fixpoint.
 
-use crate::analysis::predecessors;
+use crate::fxmap::FxHashMap;
 
 /// Marks as returning a value every function whose result a tail call
 /// hands on to a caller that may use it, until no verdict changes.
@@ -10,16 +10,11 @@ use crate::analysis::predecessors;
 /// whose verdict is not `Some(false)` and that hands back no float. The
 /// rule only ever sets `Some(true)`, and it is monotone: a caller's
 /// condition holds for good once it holds, since floats are fixed and a
-/// verdict moves only to `Some(true)`. So the least fixpoint above the
-/// given verdicts is the same whatever order the functions are checked
-/// in, and a plain sweep repeated until nothing changes reaches it too.
-/// The condition of a function can only turn true when one of its tail
-/// callers changed: one from `None` already held it (`None` is not
-/// `Some(false)`), and one that hands back a float never does. Each
-/// function is checked once, then again only when a function that hands
-/// its result on changed, which settles it, so the work is the functions
-/// plus the tail edges. The sweep moved a chain of tail calls one link a
-/// pass.
+/// verdict moves only to `Some(true)`. Record only the edges waiting on
+/// a caller that can still change. Each new positive verdict releases its
+/// waiting edges once, so the work is linear and a graph without tails
+/// needs no auxiliary storage.
+///
 ///
 /// # Arguments
 ///
@@ -29,28 +24,41 @@ use crate::analysis::predecessors;
 /// * `floats` - Per function, the float result it hands back, if any.
 /// * `verdicts` - Per function, whether it returns a value; raised in place.
 pub(super) fn hand_on(
-    tails: &[Vec<Option<usize>>],
+    tails: impl Iterator<Item = impl Iterator<Item = Option<usize>>>,
     nothing: &[bool],
     floats: &[Option<u8>],
     verdicts: &mut [Option<bool>],
 ) {
-    let known: Vec<Vec<usize>> = tails
-        .iter()
-        .map(|callers| callers.iter().flatten().copied().collect())
-        .collect();
-    let callees = predecessors(&known);
-    let mut due: Vec<usize> = (0..tails.len()).rev().collect();
-    while let Some(i) = due.pop() {
+    let mut waiting: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut due = Vec::new();
+    for (i, callers) in tails.enumerate() {
         if verdicts[i] == Some(true) || nothing[i] {
             continue;
         }
-        let handed_on = tails[i]
-            .iter()
-            .any(|t| t.is_none_or(|c| verdicts[c] != Some(false) && floats[c].is_none()));
-        if handed_on {
+        for caller in callers {
+            if let Some(c) = caller {
+                if floats[c].is_some() {
+                    continue;
+                }
+                if verdicts[c] == Some(false) {
+                    if !nothing[c] {
+                        waiting.entry(c).or_default().push(i);
+                    }
+                    continue;
+                }
+            }
             verdicts[i] = Some(true);
-            if floats[i].is_none() {
-                due.extend(&callees[i]);
+            due.push(i);
+            break;
+        }
+    }
+    while let Some(c) = due.pop() {
+        if let Some(callees) = waiting.remove(&c) {
+            for i in callees {
+                if verdicts[i] != Some(true) {
+                    verdicts[i] = Some(true);
+                    due.push(i);
+                }
             }
         }
     }
@@ -158,7 +166,12 @@ mod tests {
             let mut expected = verdicts.clone();
             swept(&tails, &nothing, &floats, &mut expected);
             let mut got = verdicts;
-            hand_on(&tails, &nothing, &floats, &mut got);
+            hand_on(
+                tails.iter().map(|t| t.iter().copied()),
+                &nothing,
+                &floats,
+                &mut got,
+            );
             assert_eq!(got, expected, "graph {k}: {tails:?}");
         }
     }
