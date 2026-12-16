@@ -30,6 +30,9 @@ const CORNER_PX: f32 = 22.0;
 /// Inset in logical pixels that keeps the rectangular docks inside the curve.
 const INSET_PX: f32 = 8.0;
 
+/// Space above the tab strip inside the workspace frame, in logical pixels.
+pub(crate) const TOP_INSET_PX: f32 = 10.0;
+
 /// Left edge of a fresh workspace, including the frame's hairline.
 pub(crate) const WORKSPACE_LEFT_PX: f32 = crate::title_bar::MARK_CELL_PX + INSET_PX + 1.0;
 
@@ -234,6 +237,7 @@ impl Render for Shell {
         let actions = workspace.update(cx, |workspace, cx| workspace.actions(div(), window, cx));
         let colors = cx.theme().colors();
         let workspace = div()
+            .debug_selector(|| "workspace-frame".to_owned())
             .flex_1()
             .min_w_0()
             .h_full()
@@ -245,7 +249,7 @@ impl Render for Shell {
             .border_color(colors.border_selected)
             .bg(colors.panel_background)
             .pl(px(INSET_PX))
-            .pt(px(10.0))
+            .pt(px(TOP_INSET_PX))
             .pb(px(2.0))
             .child(self.root.clone());
         actions

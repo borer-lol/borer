@@ -1386,10 +1386,9 @@ mod tests {
         assert_eq!(got.disagree, 0);
     }
 
-    /// The left dock's switch shows whether the left dock is open and the chat's whether the
-    /// chat panel is, each following Zed's docks; before a load the left dock is closed and
-    /// the chat's switch does not show. Zed's key for the left dock and the chat's toggle
-    /// flip what they show.
+    /// Before loading, both dock switches show closed and the chat switch is absent.
+    /// After loading, toggling either dock leaves the other alone and the chat switch
+    /// reflects whether its panel is visible.
     ///
     /// # Panics
     ///
@@ -1408,28 +1407,41 @@ mod tests {
         let app_state = init(cx);
         let (app, cx) = open(&app_state, cx);
         let switches = app.workspace.update(cx, |workspace, cx| {
-            [DockToggle::LeftDock, DockToggle::Chat]
-                .map(|toggle| cx.new(|cx| DockSwitch::new(toggle, workspace, cx)))
+            [
+                DockToggle::LeftDock,
+                DockToggle::RightDock,
+                DockToggle::Chat,
+            ]
+            .map(|toggle| cx.new(|cx| DockSwitch::new(toggle, workspace, cx)))
         });
         let states = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| switches.each_ref().map(|s| s.read(cx).open(window, cx)))
         };
-        assert_eq!(states(cx), [Some(false), None]);
+        assert_eq!(states(cx), [Some(false), Some(false), None]);
         load_sample(&app, cx);
-        let [left, chat] = states(cx);
+        let [left, right, chat] = states(cx);
         assert_eq!(left, Some(true));
+        let right = right.unwrap();
         let chat = chat.unwrap();
         cx.dispatch_action(workspace::ToggleLeftDock);
         cx.run_until_parked();
-        assert_eq!(states(cx), [Some(false), Some(chat)]);
+        assert_eq!(states(cx), [Some(false), Some(right), Some(chat)]);
         let click = crate::chat::PANEL.hooks.click;
         app.workspace.update_in(cx, click);
         cx.run_until_parked();
-        assert_eq!(states(cx)[1], Some(!chat));
+        assert_eq!(states(cx)[2], Some(!chat));
         for want in [chat, !chat] {
             cx.dispatch_action(crate::chat::ToggleChat);
             cx.run_until_parked();
-            assert_eq!(states(cx)[1], Some(want));
+            assert_eq!(states(cx)[2], Some(want));
+        }
+        let [left, right, _] = states(cx);
+        let right = right.unwrap();
+        for want in [!right, right] {
+            cx.dispatch_action(workspace::ToggleRightDock);
+            cx.run_until_parked();
+            let [other, state, _] = states(cx);
+            assert_eq!([other, state], [left, Some(want)]);
         }
     }
 
