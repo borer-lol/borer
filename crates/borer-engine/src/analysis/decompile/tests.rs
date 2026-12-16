@@ -1067,6 +1067,36 @@ fn on_bare_emit(
     });
 }
 
+/// A trampoline whose one predecessor is not the header is not followed,
+/// and nothing is rewired: its predecessor still jumps to it.
+#[test]
+fn a_trampoline_entered_from_another_block_is_not_followed() {
+    let p = crate::program::Program::raw_x64(&[0xc3]); // ASM: ret
+    let a = crate::analysis::Analysis::compute(&p);
+    let overlay = crate::analysis::Overlay::default();
+    let f = a.function(0x1000).expect("the entry is a function");
+    let ctx = super::new_ctx(
+        &p,
+        &a,
+        &overlay,
+        f,
+        64,
+        std::collections::BTreeSet::new(),
+        &[],
+    );
+    on_bare_emit(vec![Vec::new(), Vec::new(), vec![1], vec![2]], |st| {
+        st.succs = vec![vec![2], vec![2], vec![3], Vec::new()];
+        let (succs, preds) = (st.succs.clone(), st.preds.clone());
+        let mut journal = super::structure::Journal::default();
+        assert_eq!(
+            super::emit::follow_trampoline(&ctx, st, 0, 2, &mut journal),
+            2
+        );
+        assert_eq!((&st.succs, &st.preds), (&succs, &preds));
+        assert!(!st.emitted[2]);
+    });
+}
+
 /// A journal of the predecessor entries each change replaced gives back
 /// what a copy of each changed list gave back, on seeded tables, changes,
 /// marks and restores.

@@ -1222,7 +1222,9 @@ pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSe
 ///
 /// # Returns
 ///
-/// The trampoline's target, or `b` itself when it is not a trampoline.
+/// The trampoline's target, or `b` itself when it is not a trampoline,
+/// also when its one predecessor is another block, whose jump to it would
+/// otherwise land on a label never written.
 pub(super) fn follow_trampoline<L: Lifter>(
     ctx: &Ctx<'_>,
     st: &mut Emit<'_, L>,
@@ -1230,8 +1232,10 @@ pub(super) fn follow_trampoline<L: Lifter>(
     b: usize,
     journal: &mut Journal,
 ) -> usize {
-    let block = &st.blocks[b];
-    if block.term != BlockTerm::Jmp || st.preds[b].len() != 1 || st.succs[b].len() != 1 {
+    if st.preds[b].as_slice() != [header]
+        || st.succs[b].len() != 1
+        || st.blocks[b].term != BlockTerm::Jmp
+    {
         return b;
     }
     let target = st.succs[b][0];
