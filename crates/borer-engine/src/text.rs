@@ -562,32 +562,28 @@ pub fn short_path(path: &str) -> String {
 /// * `max` - Widest result, before the `...` that marks a cut.
 fn escaped(text: &str, max: usize) -> String {
     let text = fenced(text);
-    if !text.chars().any(needs_escape)
-        && (text.chars().count() <= max
-            || text
-                .strip_suffix("...")
-                .is_some_and(|s| s.chars().count() <= max))
+    if (text.len() <= max || text.strip_suffix("...").unwrap_or(&text).chars().count() <= max)
+        && !text.chars().any(needs_escape)
     {
         return text.into_owned();
     }
     let mut out = String::with_capacity(text.len().min(max) + 4);
     let mut room = max;
     for c in text.chars() {
-        let escaped;
-        let piece: &str = if needs_escape(c) {
-            escaped = format!("\\x{:02x}", u32::from(c));
-            &escaped
+        let start = out.len();
+        let width = if needs_escape(c) {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+            out.len() - start
         } else {
-            escaped = c.to_string();
-            &escaped
+            out.push(c);
+            1
         };
-        let width = piece.chars().count();
         if width > room {
+            out.truncate(start);
             out.push_str("...");
             break;
         }
         room -= width;
-        out.push_str(piece);
     }
     out.shrink_to_fit();
     match fenced(&out) {
@@ -1526,6 +1522,26 @@ mod tests {
         assert_eq!(one_line("red\u{1b}[31m"), "red\\x1b[31m");
         assert_eq!(one_line("txet\u{202e}"), "txet\\x202e");
         assert_eq!(one_line("a\u{200f}b"), "a\\x200fb");
+    }
+
+    /// Counts a normal character once and keeps each escape whole at the cut.
+    ///
+    /// # Panics
+    ///
+    /// When a multibyte character or a short or long escape changes width.
+    #[test]
+    fn one_line_keeps_only_complete_escapes_at_the_limit() {
+        for (c, escaped) in [
+            ('\n', "\\x0a"),
+            ('\u{61c}', "\\x61c"),
+            ('\u{202e}', "\\x202e"),
+        ] {
+            let head = "é".repeat(OUTSIDE_MAX - escaped.len());
+            assert_eq!(one_line(&format!("{head}{c}")), format!("{head}{escaped}"));
+            let cut = one_line(&format!("{head}🙂{c}"));
+            assert_eq!(cut, format!("{head}🙂..."));
+            assert_eq!(one_line(&cut), cut);
+        }
     }
 
     /// A name is bounded, and a real one is under the bound.
