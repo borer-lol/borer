@@ -1056,7 +1056,7 @@ fn on_bare_emit(
         blocks: &blocks,
         bound: n,
         code: &code,
-        cycles: super::emit::Cycles::of(&succs),
+        cycles: vec![super::emit::Cycles::of(&succs)],
         copy_calls: false,
         copy_stop: false,
         copy_targets: std::collections::BTreeSet::new(),
@@ -1117,13 +1117,12 @@ fn cycle_by_scan(
     st: &super::Emit<'_, super::arch::X86>,
     i: usize,
 ) -> Option<(std::collections::BTreeSet<usize>, usize)> {
-    let open = |b: usize| !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b);
     let from_i = |edges: &[Vec<usize>]| {
         let mut seen = vec![false; edges.len()];
         let mut work = vec![i];
         while let Some(b) = work.pop() {
             for &s in &edges[b] {
-                if open(s) && !std::mem::replace(&mut seen[s], true) {
+                if st.open(s) && !std::mem::replace(&mut seen[s], true) {
                     work.push(s);
                 }
             }

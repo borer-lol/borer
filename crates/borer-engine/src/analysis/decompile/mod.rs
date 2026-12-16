@@ -1539,7 +1539,7 @@ fn decompile_in<L: Lifter>(
         blocks,
         starts,
         code: &code,
-        cycles: Cycles::of(&succs_live),
+        cycles: vec![Cycles::of(&succs_live)],
         succs: succs_live,
         preds: preds_live,
         in_envs: &in_envs,

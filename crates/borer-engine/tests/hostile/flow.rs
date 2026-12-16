@@ -244,6 +244,28 @@ fn blocks_laid_out_backwards_decompile_in_linear_time() {
     );
 }
 
+/// Returns a function of `rungs` calls in a row, each followed by
+/// `xor eax, eax` and all to one small function laid out behind it, closed
+/// by the bytes `close` gives for the offset they start at.
+///
+/// # Arguments
+///
+/// * `rungs` - The calls.
+/// * `close` - The function's last instruction, by its offset.
+fn calls_in_a_row(rungs: usize, close: impl Fn(i64) -> Vec<u8>) -> (Vec<u8>, Arch) {
+    let close = close(7 * wide(rungs));
+    let callee = 7 * wide(rungs) + wide(close.len());
+    let mut code = Vec::new();
+    for _ in 0..rungs {
+        code.push(0xe8); // ASM: call the callee
+        code.extend(le32(callee - (wide(code.len()) + 4)));
+        code.extend([0x31, 0xc0]); // ASM: xor eax, eax
+    }
+    code.extend(close);
+    code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 1; ret
+    (code, Arch::X86_64)
+}
+
 /// Calls in a row, each ending its block and all to one small function,
 /// decompile in linear time.
 ///
@@ -258,17 +280,29 @@ fn calls_in_a_row_decompile_in_linear_time() {
         5000,
         8,
         16,
+        decompiled(|rungs| calls_in_a_row(rungs, |_| vec![0xc3])), // ASM: ret
+    );
+}
+
+/// Calls in a row that jump back to the first when they are done, one loop
+/// of a block per call, decompile in linear time.
+///
+/// Every block of the loop shared the loop's component while the loop was
+/// written, so each searched the rest of the loop for a loop through it.
+#[test]
+fn a_loop_of_calls_in_a_row_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "a loop of calls",
+        5000,
+        8,
+        16,
         decompiled(|rungs| {
-            let callee = 7 * wide(rungs) + 1;
-            let mut code = Vec::new();
-            for _ in 0..rungs {
-                code.push(0xe8); // ASM: call the callee
-                code.extend(le32(callee - (wide(code.len()) + 4)));
-                code.extend([0x31, 0xc0]); // ASM: xor eax, eax
-            }
-            code.push(0xc3); // ASM: ret
-            code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 1; ret
-            (code, Arch::X86_64)
+            calls_in_a_row(rungs, |at| {
+                let mut back = vec![0xe9]; // ASM: jmp the first call
+                back.extend(le32(-(at + 5)));
+                back
+            })
         }),
     );
 }

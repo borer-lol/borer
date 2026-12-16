@@ -17,12 +17,14 @@ pub(super) struct Emit<'e, L: Lifter> {
     pub(super) succs: Vec<Vec<usize>>,
     /// Owned: structuring through a trampoline re-parents its target.
     pub(super) preds: Vec<Vec<usize>>,
-    /// The strongly connected components of the graph [`Emit::succs`] drew
-    /// before structuring, each the most [`cycle_of`] searches. Every edge
-    /// structuring puts in [`Emit::succs`] or [`Emit::preds`] later (a
-    /// [`consume`], a [`follow_trampoline`] or a [`Journal::restore`])
-    /// stands for a path that graph had, so no cycle leaves a component.
-    pub(super) cycles: Cycles,
+    /// The component tables [`cycle_of`] searches within, a block in the
+    /// last that covers it: the graph [`Emit::succs`] drew before
+    /// structuring, then per loop being emitted its blocks open when it
+    /// opened ([`try_loop`]). Structuring rewires only blocks written by the
+    /// next search, so the edges among open blocks stay the first graph's,
+    /// and none of a loop's open blocks leads below it, so no cycle of open
+    /// blocks leaves a component.
+    pub(super) cycles: Vec<Cycles>,
     /// IN environments per block from the dataflow.
     pub(super) in_envs: &'e [Env],
     /// Liveness oracle.
@@ -126,6 +128,17 @@ impl<L: Lifter> Emit<'_, L> {
     /// * `b` - Block index.
     pub(super) fn outside(&self, b: usize) -> bool {
         b >= self.bound || self.skipped.contains(&b)
+    }
+
+    /// Tells whether block `b` may still be on a loop [`cycle_of`] finds:
+    /// not outside the loop being emitted, not written and no open loop's
+    /// header.
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - Block index.
+    pub(super) fn open(&self, b: usize) -> bool {
+        !self.outside(b) && !self.emitted[b] && !self.loops.contains(&b)
     }
 
     /// Returns the block whose text will follow block `i`.

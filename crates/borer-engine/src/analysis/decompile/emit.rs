@@ -862,6 +862,8 @@ pub(super) fn try_loop<L: Lifter>(
     st.bound = max + 1;
     st.skipped.extend(skipped.iter().copied());
     st.loops.push(i);
+    let inner = Cycles::among(&st.succs, min..st.bound, |b| st.open(b));
+    st.cycles.push(inner);
     let order: Vec<usize> = (i..=max)
         .chain(min..i)
         .filter(|b| !skipped.contains(b))
@@ -875,6 +877,7 @@ pub(super) fn try_loop<L: Lifter>(
         }
     }
     st.orders.pop();
+    st.cycles.pop();
     st.loops.pop();
     st.bound = saved_bound;
     st.skipped = saved_skipped;
@@ -1141,26 +1144,54 @@ pub(super) fn continues_at_top(body: &[String]) -> bool {
         .any(|l| at_continue_level(l, &mut nested) && continues(l.trim()))
 }
 
-/// The strongly connected components of a function's block graph, which
-/// bound the search of [`cycle_of`] ([`Emit::cycles`]).
+/// The strongly connected components of part of a function's block graph,
+/// which bound the search of [`cycle_of`] ([`Emit::cycles`]).
 pub(super) struct Cycles {
-    /// Each block's component.
-    component: Vec<usize>,
-    /// Each block's position among the blocks of its component, in index
-    /// order.
+    /// The lowest block the table covers.
+    first: usize,
+    /// Per block from `first` on, its component, or `None` for a block the
+    /// table leaves out.
+    component: Vec<Option<usize>>,
+    /// Per block from `first` on, its position among the blocks of its
+    /// component, in index order.
     rank: Vec<usize>,
     /// Each component's number of blocks.
     size: Vec<usize>,
 }
 
 impl Cycles {
-    /// Returns the components of the graph `succs` draws.
+    /// Returns the components of the whole graph `succs` draws.
     ///
     /// # Arguments
     ///
     /// * `succs` - Each block's successors, every one a block index.
     pub(super) fn of(succs: &[Vec<usize>]) -> Self {
-        let component = crate::analysis::components(succs);
+        Self::among(succs, 0..succs.len(), |_| true)
+    }
+
+    /// Returns the components of the graph `succs` draws among the blocks
+    /// of `range` that `kept` keeps, every other block left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `succs` - Each block's successors, every one a block index.
+    /// * `range` - The blocks considered, each below `succs.len()`.
+    /// * `kept` - Whether a block of `range` is covered.
+    pub(super) fn among(
+        succs: &[Vec<usize>],
+        range: std::ops::Range<usize>,
+        kept: impl Fn(usize) -> bool,
+    ) -> Self {
+        let first = range.start;
+        let covered = |b: usize| range.contains(&b) && kept(b);
+        let edges: Vec<Vec<usize>> = range
+            .clone()
+            .map(|b| {
+                let to = succs[b].iter().filter(|&&s| covered(b) && covered(s));
+                to.map(|&s| s - first).collect()
+            })
+            .collect();
+        let component = crate::analysis::components(&edges);
         let mut size = vec![0; component.iter().max().map_or(0, |&c| c + 1)];
         let rank = component
             .iter()
@@ -1170,11 +1201,28 @@ impl Cycles {
                 at
             })
             .collect();
+        let component = component
+            .into_iter()
+            .zip(range.clone())
+            .map(|(c, b)| covered(b).then_some(c))
+            .collect();
         Self {
+            first,
             component,
             rank,
             size,
         }
+    }
+
+    /// Returns the component of block `b`, or `None` when the table leaves
+    /// it out.
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - Block index.
+    fn component(&self, b: usize) -> Option<usize> {
+        let at = b.checked_sub(self.first)?;
+        self.component.get(at).copied().flatten()
     }
 }
 
@@ -1187,10 +1235,10 @@ impl Cycles {
 /// `jmp` to the condition at the bottom, the body above it), so the header
 /// need not be the lowest block.
 ///
-/// Both walks stay in `i`'s component ([`Emit::cycles`]), which holds
-/// every block of the answer, so a block alone in its component without an
-/// edge to itself answers at once and a loop costs the blocks of its
-/// component.
+/// Both walks stay in `i`'s component in the last table that covers it
+/// ([`Emit::cycles`]), which holds every block of the answer, so a block
+/// alone in its component without an edge to itself answers at once and a
+/// loop costs the blocks of its component.
 ///
 /// # Arguments
 ///
@@ -1202,43 +1250,42 @@ impl Cycles {
 /// The loop's blocks and its entry, or `None` when `i` is on no cycle or the
 /// cycle has several entries.
 pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSet<usize>, usize)> {
-    let Cycles {
-        component,
-        rank,
-        size,
-    } = &st.cycles;
-    if size[component[i]] == 1 && !st.succs[i].contains(&i) {
+    let (cycles, c) = st
+        .cycles
+        .iter()
+        .rev()
+        .find_map(|t| Some((t, t.component(i)?)))?;
+    if cycles.size[c] == 1 && !st.succs[i].contains(&i) {
         return None;
     }
-    let open = |b: usize| {
-        component[b] == component[i] && !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b)
-    };
-    let mut forward = vec![false; size[component[i]]];
+    let open = |b: usize| cycles.component(b) == Some(c) && st.open(b);
+    let rank = |b: usize| cycles.rank[b - cycles.first];
+    let mut forward = vec![false; cycles.size[c]];
     let mut reached: Vec<usize> = Vec::new();
     let mut work = vec![i];
     while let Some(b) = work.pop() {
         for &s in &st.succs[b] {
-            if open(s) && !forward[rank[s]] {
-                forward[rank[s]] = true;
+            if open(s) && !forward[rank(s)] {
+                forward[rank(s)] = true;
                 reached.push(s);
                 work.push(s);
             }
         }
     }
-    if !forward[rank[i]] {
+    if !forward[rank(i)] {
         return None;
     }
     let mut backward = vec![false; forward.len()];
     work.push(i);
     while let Some(b) = work.pop() {
         for &p in &st.preds[b] {
-            if open(p) && !backward[rank[p]] {
-                backward[rank[p]] = true;
+            if open(p) && !backward[rank(p)] {
+                backward[rank(p)] = true;
                 work.push(p);
             }
         }
     }
-    let body: BTreeSet<usize> = reached.into_iter().filter(|&b| backward[rank[b]]).collect();
+    let body: BTreeSet<usize> = reached.into_iter().filter(|&b| backward[rank(b)]).collect();
     let mut entries = body
         .iter()
         .copied()
