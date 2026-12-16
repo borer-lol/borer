@@ -338,6 +338,45 @@ fn a_while_around_calls_in_a_row_decompiles_in_linear_time() {
     );
 }
 
+/// A loop whose address range holds a chain of blocks, each jumping to
+/// the one before and entered only from behind the loop, decompiles in
+/// linear time.
+///
+/// The loop is its first block and its test laid out after the chain, and
+/// skips the chain, which it does not enter. Each sweep of the range
+/// skipped one more block of the chain, so finding them swept the range
+/// once per block.
+#[test]
+fn a_loop_skipping_a_chain_in_its_range_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "a skipped chain",
+        1000,
+        8,
+        16,
+        decompiled(|rungs| {
+            let test = 6 + 7 * wide(rungs);
+            let mut code = vec![0xe9]; // ASM: jmp the test
+            code.extend(le32(test - 5));
+            code.push(0xc3); // ASM: ret
+            let mut before = 5;
+            for _ in 0..rungs {
+                let start = wide(code.len());
+                code.extend([0xff, 0xc0]); // ASM: inc eax
+                code.push(0xe9); // ASM: jmp the block before
+                code.extend(le32(before - (wide(code.len()) + 4)));
+                before = start;
+            }
+            code.extend([0x85, 0xc0]); // ASM: test eax, eax
+            code.extend([0x0f, 0x85]); // ASM: jnz the first block
+            code.extend(le32(-(wide(code.len()) + 4)));
+            code.push(0xe9); // ASM: jmp the last block of the chain
+            code.extend(le32(before - (wide(code.len()) + 4)));
+            (code, Arch::X86_64)
+        }),
+    );
+}
+
 /// Returns an x64 image of `links` functions, each tail-calling the one
 /// laid out before it, and an entry that calls them all, reading only the
 /// last one's result, with the first function's address.

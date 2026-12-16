@@ -830,21 +830,7 @@ pub(super) fn try_loop<L: Lifter>(
     }
     let min = *body.first()?;
     let max = *body.last()?;
-    let mut skipped: BTreeSet<usize> = BTreeSet::new();
-    loop {
-        let more: Vec<usize> = (min..=max)
-            .filter(|b| !body.contains(b) && !skipped.contains(b))
-            .filter(|&b| {
-                st.preds[b]
-                    .iter()
-                    .any(|&p| p < min || p > max || skipped.contains(&p))
-            })
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        skipped.extend(more);
-    }
+    let skipped = skipped_blocks(st, &body, min..=max);
     for b in min..=max {
         if body.contains(&b) || skipped.contains(&b) || st.dead[b] {
             continue;
@@ -1221,6 +1207,50 @@ impl Cycles {
         let at = b.checked_sub(self.first)?;
         self.component.get(at).copied().flatten()
     }
+}
+
+/// Returns the blocks of a loop's range outside its body that code before
+/// or after the range enters without passing through the body: those
+/// [`try_loop`] skips.
+///
+/// The least set holding each such block with a predecessor outside the
+/// range or in the set. One walk finds it, from the blocks entered from
+/// outside along each predecessor entry read backwards, so it costs the
+/// range and its entries once, where a sweep of the range per block added
+/// cost the range once per block.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `body` - The loop's blocks.
+/// * `range` - The loop's lowest block to its highest.
+pub(super) fn skipped_blocks<L: Lifter>(
+    st: &Emit<'_, L>,
+    body: &BTreeSet<usize>,
+    range: std::ops::RangeInclusive<usize>,
+) -> BTreeSet<usize> {
+    let min = *range.start();
+    let len = range.end().saturating_sub(min) + 1;
+    let mut entered: Vec<Vec<usize>> = vec![Vec::new(); len];
+    let mut skipped = vec![false; len];
+    let mut work = Vec::new();
+    for b in range.clone().filter(|b| !body.contains(b)) {
+        for &p in &st.preds[b] {
+            if range.contains(&p) {
+                entered[p - min].push(b);
+            } else if !std::mem::replace(&mut skipped[b - min], true) {
+                work.push(b);
+            }
+        }
+    }
+    while let Some(p) = work.pop() {
+        for &b in &entered[p - min] {
+            if !std::mem::replace(&mut skipped[b - min], true) {
+                work.push(b);
+            }
+        }
+    }
+    range.filter(|b| skipped[b - min]).collect()
 }
 
 /// Runs `body` with a table of the components among the open blocks of
