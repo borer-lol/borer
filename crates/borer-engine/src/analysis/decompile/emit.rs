@@ -66,10 +66,10 @@ pub(super) fn emit_block<L: Lifter>(
     if i >= n || st.emitted[i] {
         return i + 1;
     }
-    let mut cyc: Option<(BTreeSet<usize>, usize)> = None;
+    let mut cyc = None;
     if depth < MAX_DEPTH && !st.loops.contains(&i) {
-        let found = cycle_of(st, i);
-        let recursed = if let Some((body, entry)) = &found
+        cyc = cycle_of(st, i);
+        if let Some((body, entry)) = &cyc
             && *entry != i
             && body.first() == Some(&i)
             && !st.emitted[*entry]
@@ -78,12 +78,7 @@ pub(super) fn emit_block<L: Lifter>(
             if st.emitted[i] {
                 return next;
             }
-            true
-        } else {
-            false
-        };
-        if !recursed {
-            cyc = found;
+            cyc = cycle_of(st, i);
         }
     }
     if let Some(next) = try_loop(ctx, st, i, out, depth, cyc) {
@@ -800,6 +795,8 @@ pub(super) fn copy_chain<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, start: 
 /// * `i` - The candidate header.
 /// * `out` - Receives the text.
 /// * `depth` - Structuring nesting depth.
+/// * `cyc` - What [`cycle_of`] answers for `i` in this state; the caller
+///   searched whenever `depth` and the open loops let it.
 ///
 /// # Returns
 ///
@@ -816,7 +813,7 @@ pub(super) fn try_loop<L: Lifter>(
     if depth >= MAX_DEPTH || st.loops.contains(&i) {
         return None;
     }
-    let (body, entry) = cyc.or_else(|| cycle_of(st, i))?;
+    let (body, entry) = cyc?;
     if entry != i {
         return None;
     }
