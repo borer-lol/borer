@@ -1022,3 +1022,17 @@ fn a_callers_widening_needs_the_whole_register_right_before_the_call() {
     let win = checked_at(&windows, CALLEE);
     assert!(win.contains("uint64_t a2"), "{win}");
 }
+
+/// One call can read many locals at both widths. Dropping every wide
+/// argument in the first round still leaves each cast argument narrow.
+#[test]
+fn shared_arguments_keep_their_own_widths() {
+    let raw = concat!(
+        "// signature: void f(void)\n",
+        "uint64_t var1, var2, var3, var4;\n\n",
+        "consume(var1, var2, (uint32_t)var3, (uint32_t)var4);\n",
+    );
+    let text = polish(raw, 64, &Packs::default());
+    assert!(text.contains("uint64_t var1, var2;"), "{text}");
+    assert!(text.contains("uint32_t var3, var4;"), "{text}");
+}

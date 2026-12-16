@@ -664,8 +664,8 @@ fn low_demand(
     let statements = |name: &str| {
         (uses.on(name).iter())
             .filter(move |&&k| !uses.declares(k))
-            .filter_map(move |&k| lines.get(k))
-            .filter(|line| !line.starts_with("//"))
+            .filter_map(move |&k| lines.get(k).map(|line| (k, line)))
+            .filter(|(_, line)| !line.starts_with("//"))
     };
     let mut asked = low.clone();
     loop {
@@ -673,7 +673,7 @@ fn low_demand(
             .iter()
             .copied()
             .filter(|&name| {
-                !statements(name).all(|line| {
+                !statements(name).all(|(_, line)| {
                     word_positions(line, name)
                         .into_iter()
                         .all(|p| low_read(line, p, name, &sinks))
@@ -689,12 +689,15 @@ fn low_demand(
                 sinks.remove(name);
             }
         }
-        asked = gone
-            .iter()
-            .flat_map(|&name| statements(name))
-            .flat_map(|line| tokens(line))
-            .filter(|w| low.contains(w))
-            .collect();
+        asked.clear();
+        let mut visited = BTreeSet::new();
+        for (k, line) in gone.into_iter().flat_map(statements) {
+            if visited.insert(k) {
+                for word in tokens(line).filter(|w| low.contains(w)) {
+                    asked.insert(word);
+                }
+            }
+        }
     }
 }
 
