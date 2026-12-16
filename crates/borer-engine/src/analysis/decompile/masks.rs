@@ -626,6 +626,12 @@ fn sink_rhs<'a>(raw: &'a str, sinks: &BTreeSet<&str>) -> Option<&'a str> {
 /// not cover turns up, until none does. Only `varN` locals qualify, as a
 /// register name can hold an entry value.
 ///
+/// Whether a read is covered asks the set only of the names on that read's
+/// line ([`low_read`] of the name itself, [`sink_rhs`] of the name the
+/// statement writes). So after a round only the locals sharing a statement
+/// with one that left can change their answer, and only those are asked
+/// again: every round leaves the set the round over all of it leaves.
+///
 /// # Arguments
 ///
 /// * `lines` - The function.
@@ -644,42 +650,51 @@ fn low_demand(
     declared: &[String],
     narrow: &[(String, &'static str)],
 ) -> BTreeSet<String> {
+    let narrow_sinks: BTreeSet<&str> = narrow
+        .iter()
+        .filter(|(_, ty)| integer_bits(ty).is_some())
+        .map(|(n, _)| n.as_str())
+        .collect();
     let mut low: BTreeSet<&str> = declared
         .iter()
         .map(String::as_str)
         .filter(|n| vars::is_var_name(n))
         .collect();
+    let mut sinks: BTreeSet<&str> = low.union(&narrow_sinks).copied().collect();
+    let statements = |name: &str| {
+        (uses.on(name).iter())
+            .filter(move |&&k| !uses.declares(k))
+            .filter_map(move |&k| lines.get(k))
+            .filter(|line| !line.starts_with("//"))
+    };
+    let mut asked = low.clone();
     loop {
-        let mut sinks = low.clone();
-        sinks.extend(
-            narrow
-                .iter()
-                .filter(|(_, ty)| integer_bits(ty).is_some())
-                .map(|(n, _)| n.as_str()),
-        );
-        let gone: Vec<&str> = low
+        let gone: Vec<&str> = asked
             .iter()
             .copied()
-            .filter(|name| {
-                !uses
-                    .on(name)
-                    .iter()
-                    .filter(|&&k| !uses.declares(k))
-                    .filter_map(|&k| lines.get(k))
-                    .all(|line| {
-                        line.starts_with("//")
-                            || word_positions(line, name)
-                                .into_iter()
-                                .all(|p| low_read(line, p, name, &sinks))
-                    })
+            .filter(|&name| {
+                !statements(name).all(|line| {
+                    word_positions(line, name)
+                        .into_iter()
+                        .all(|p| low_read(line, p, name, &sinks))
+                })
             })
             .collect();
         if gone.is_empty() {
             return low.into_iter().map(str::to_owned).collect();
         }
-        for name in gone {
+        for name in &gone {
             low.remove(name);
+            if !narrow_sinks.contains(name) {
+                sinks.remove(name);
+            }
         }
+        asked = gone
+            .iter()
+            .flat_map(|&name| statements(name))
+            .flat_map(|line| tokens(line))
+            .filter(|w| low.contains(w))
+            .collect();
     }
 }
 
