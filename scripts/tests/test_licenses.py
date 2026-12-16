@@ -1,4 +1,4 @@
-"""Tests of fallback license texts in scripts/dev/licenses.py."""
+"""Tests of declared and fallback license texts in scripts/dev/licenses.py."""
 
 from __future__ import annotations
 
@@ -12,25 +12,54 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dev import licenses  # noqa: E402
 
 
-class Fallback(unittest.TestCase):
-    """Crates without license files use the available rust-docs texts."""
+class CrateSection(unittest.TestCase):
+    """Crates use their own license files before the available rust-docs texts."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="licenses-test-")
         self.addCleanup(tmp.cleanup)
+        self.crate = Path(tmp.name) / "example"
+        self.crate.mkdir()
         self.known = Path(tmp.name) / "rust-docs"
         self.known.mkdir()
         self.missing: list[str] = []
 
-    def section(self, expression: str | None) -> str:
+    def section(self, expression: str | None, declared: str | None = None) -> str:
         package = {
             "name": "example",
             "version": "1.0.0",
-            "manifest_path": str(self.known.parent / "Cargo.toml"),
+            "manifest_path": str(self.crate / "Cargo.toml"),
             "source": "registry",
             "license": expression,
+            "license_file": declared,
         }
         return licenses.crate_section(package, [], self.missing, self.known)
+
+    def test_nested_declared_file_supplies_the_actual_text(self) -> None:
+        (self.crate / "legal").mkdir()
+        (self.crate / "legal" / "MIT").write_text("crate text", encoding="utf-8")
+        (self.known / "MIT.txt").write_text("fallback text", encoding="utf-8")
+        section = self.section(None, "legal/MIT")
+        self.assertIn("== legal/MIT ==\n\ncrate text\n", section)
+        self.assertNotIn("fallback text", section)
+        self.assertEqual(self.missing, [])
+
+    def test_declared_root_file_is_relative_and_included_once(self) -> None:
+        path = self.crate / "LICENSE"
+        path.write_text("crate text", encoding="utf-8")
+        section = self.section(None, str(path))
+        self.assertIn("license: LICENSE\n", section)
+        self.assertEqual(section.count("== LICENSE =="), 1)
+        self.assertNotIn(str(self.crate), section)
+
+    def test_outside_file_and_path_are_excluded(self) -> None:
+        outside = self.crate.parent / "other.txt"
+        outside.write_text("outside text", encoding="utf-8")
+        for declared in ("../other.txt", str(outside)):
+            with self.subTest(declared=declared):
+                section = self.section(None, declared)
+                self.assertNotIn("outside text", section)
+                self.assertNotIn(declared, section)
 
     def test_absent_text_is_named_in_the_entry_and_warning(self) -> None:
         section = self.section("0BSD")
