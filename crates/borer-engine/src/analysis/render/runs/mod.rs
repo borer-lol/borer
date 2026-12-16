@@ -387,7 +387,7 @@ fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32, ret_ss
         u64::try_from(xmm0 & u128::from(u64::MAX)).unwrap_or(0)
     } else {
         let rax = emu.register("rax").unwrap_or(0);
-        if word == 32 && bits > 32 {
+        if word == 32 && ret.is_some() && bits > 32 {
             let rdx = emu.register("rdx").unwrap_or(0);
             return (rdx << 32) | (rax & 0xffff_ffff);
         }
@@ -2001,6 +2001,27 @@ mod tests {
             let out = run_tsv(&p, &a, &Overlay::default(), "0x1000/").unwrap();
             assert!(out.contains(&format!("\n-\t{want}\treturned\t")), "{out}");
             assert!(out.contains("\tagrees\n"), "{out}");
+        }
+    }
+
+    /// Only a declared wide result uses both registers on a 32-bit target.
+    ///
+    /// # Panics
+    ///
+    /// When the machine rejects the setup or the reported bits differ.
+    #[test]
+    fn only_a_wide_return_includes_edx() {
+        let text = Section::mapped(".text", 0x1000, 0, 1, false, true);
+        let p = Program::raw(vec![0xc3], Arch::X86, 0, Some(0x1000), vec![text]);
+        let mut emu = crate::emulate::Emulator::new(&p, 1).unwrap();
+        assert!(emu.set_register("eax", 1));
+        assert!(emu.set_register("edx", 2));
+        for (ret, want) in [
+            (None, 1),
+            (Some((Kind::Int(32, false), 32)), 1),
+            (Some((Kind::Int(64, false), 64)), 0x2_0000_0001),
+        ] {
+            assert_eq!(super::returned_value(&emu, ret, 32, false), want);
         }
     }
 
