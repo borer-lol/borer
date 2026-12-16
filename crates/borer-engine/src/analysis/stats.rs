@@ -717,7 +717,7 @@ pub fn stats_tsv(
 /// * `window` - The page shown.
 fn shaped(whole: &str, filter: Option<&str>, count: bool, window: Window<'_>) -> String {
     let needle = filter.map(str::to_lowercase);
-    let lines = table::classify(whole);
+    let lines = table::classified(whole);
     let keeps = |kind: Line, line: &str| {
         kind != Line::Row
             || needle
@@ -726,8 +726,7 @@ fn shaped(whole: &str, filter: Option<&str>, count: bool, window: Window<'_>) ->
     };
     if count {
         let rows = lines
-            .iter()
-            .filter(|&&(kind, line)| kind == Line::Row && keeps(kind, line))
+            .filter(|&(kind, line)| kind == Line::Row && keeps(kind, line))
             .count();
         let note = whole.lines().next().unwrap_or_default();
         return format!("{note}\n# {rows} rows\n");

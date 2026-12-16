@@ -12,8 +12,6 @@
 //! Paging a listing ([`page`]) and a script's `rows` ([`records`]) both
 //! read it this way, so a listing pages the same rows a script sees.
 
-use std::fmt::Write as _;
-
 /// What one line of a listing is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Line {
@@ -60,15 +58,13 @@ fn is_name(word: &str) -> bool {
 ///
 /// The names, or `None` when the line is not a header.
 fn names(line: &str, whole: bool) -> Option<Vec<String>> {
-    let fields: Vec<&str> = line.split('\t').collect();
-    if fields.len() < 2 {
+    if !line.contains('\t') {
         return None;
     }
-    fields
-        .iter()
+    line.split('\t')
         .map(|f| {
             let word = if whole {
-                *f
+                f
             } else {
                 f.split(' ').next().unwrap_or_default()
             };
@@ -88,21 +84,28 @@ fn names(line: &str, whole: bool) -> Option<Vec<String>> {
 /// Each line with what it is, in order.
 #[must_use]
 pub fn classify(text: &str) -> Vec<(Line, &str)> {
-    let mut out: Vec<(Line, &str)> = Vec::new();
+    classified(text).collect()
+}
+
+/// Classifies lines as the caller consumes them.
+///
+/// # Arguments
+///
+/// * `text` - The listing.
+pub(crate) fn classified(text: &str) -> impl Iterator<Item = (Line, &str)> {
     let mut opened = false;
-    for line in text.lines() {
+    text.lines().map(move |line| {
         let kind = if is_note(line) {
             Line::Note
-        } else if !opened && names(line, true).is_some() {
+        } else if !opened && line.contains('\t') && line.split('\t').all(is_name) {
             opened = true;
             Line::Header
         } else {
             opened = true;
             Line::Row
         };
-        out.push((kind, line));
-    }
-    out
+        (kind, line)
+    })
 }
 
 /// The column names of a listing, from its header line or from the
@@ -117,7 +120,14 @@ pub fn classify(text: &str) -> Vec<(Line, &str)> {
 /// The names, or `None` when the listing names no columns this reads.
 #[must_use]
 pub fn columns(text: &str) -> Option<Vec<String>> {
-    columns_of(&classify(text))
+    let mut head = Vec::new();
+    for (kind, line) in classified(text) {
+        head.push((kind, line));
+        if kind != Line::Note {
+            break;
+        }
+    }
+    columns_of(&head)
 }
 
 /// The column names of a listing already classified ([`classify`]), as
@@ -170,8 +180,7 @@ pub fn columns_of(lines: &[(Line, &str)]) -> Option<Vec<String>> {
 #[must_use]
 pub fn records(text: &str) -> Vec<Vec<(String, String)>> {
     let columns = columns(text);
-    classify(text)
-        .into_iter()
+    classified(text)
         .filter(|(k, _)| *k == Line::Row)
         .map(|(_, line)| match &columns {
             Some(names) => {
@@ -236,33 +245,37 @@ pub fn page(text: &str, offset: usize, limit: usize, again: &str) -> String {
 /// The page and the listing's row count.
 #[must_use]
 pub fn page_counted(text: &str, offset: usize, limit: usize, again: &str) -> (String, usize) {
-    let lines = classify(text);
-    let total = lines.iter().filter(|(k, _)| *k == Line::Row).count();
-    let start = offset.min(total);
-    let end = start.saturating_add(limit).min(total);
-    let mut out = format!("# showing {} of {total} from {offset}\n", end - start);
+    let page = offset..offset.saturating_add(limit);
+    let mut out = String::new();
+    let mut emit = |line: &str| {
+        out.push_str(line);
+        out.push('\n');
+    };
     let mut pending: Vec<&str> = Vec::new();
-    let mut row = 0usize;
-    for (kind, line) in lines {
+    let mut total = 0usize;
+    for (kind, line) in classified(text) {
         if kind != Line::Row {
             pending.push(line);
             continue;
         }
-        if row == 0 || (start..end).contains(&row) {
+        if total == 0 || page.contains(&total) {
             for note in pending.drain(..) {
-                let _ = writeln!(out, "{note}");
+                emit(note);
             }
         } else {
             pending.clear();
         }
-        if (start..end).contains(&row) {
-            let _ = writeln!(out, "{line}");
+        if page.contains(&total) {
+            emit(line);
         }
-        row += 1;
+        total += 1;
     }
     for note in pending {
-        let _ = writeln!(out, "{note}");
+        emit(note);
     }
+    let end = page.end.min(total);
+    let shown = end.saturating_sub(offset);
+    out.insert_str(0, &format!("# showing {shown} of {total} from {offset}\n"));
     out.push_str(&next_page(total, end, again));
     (out, total)
 }
@@ -417,6 +430,31 @@ mod tests {
                     ("b".to_owned(), String::new())
                 ]
             ]
+        );
+    }
+
+    /// Keeps the legend and trailer on an empty page, even past the last row.
+    ///
+    /// # Panics
+    ///
+    /// When the count, notes, or page boundary changes.
+    #[test]
+    fn empty_pages_keep_the_outer_notes_and_count_all_rows() {
+        let text = "# title\r\nname\tcount\r\nx\t1\n# group\ny\t2\n# end";
+        let (page, total) = super::page_counted(text, usize::MAX, 1, "x");
+        assert_eq!(total, 2);
+        assert_eq!(
+            page,
+            format!(
+                "# showing 0 of 2 from {}\n# title\nname\tcount\n# end\n",
+                usize::MAX
+            )
+        );
+        let (page, total) = super::page_counted(text, 1, 0, "x");
+        assert_eq!(total, 2);
+        assert_eq!(
+            page,
+            "# showing 0 of 2 from 1\n# title\nname\tcount\n# end\n# 1 more; x!offset=1 for the next page\n"
         );
     }
 
