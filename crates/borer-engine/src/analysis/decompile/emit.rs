@@ -204,10 +204,7 @@ pub(super) fn emit_block<L: Lifter>(
         let cond = guard.render(&names, body_side);
         let mut buf = String::new();
         let (join, exit_at) = (Some(st.blocks[i].start), Some(st.start(exit)));
-        let span = (body.order.iter().min())
-            .zip(body.order.iter().max())
-            .map_or(0..0, |(&lo, &hi)| lo..hi + 1);
-        within_table(st, span, |st| {
+        within_table(st, written_span(&body), |st| {
             emit_run(ctx, st, &body, join, exit_at, &mut buf, depth + 1);
         });
         if !header_lines.is_empty() && buf.contains("continue;") {
@@ -1253,6 +1250,19 @@ pub(super) fn skipped_blocks<L: Lifter>(
     range.filter(|b| skipped[b - min]).collect()
 }
 
+/// Returns the blocks from the lowest to the highest that a region writes
+/// itself, its copies ([`Region::dups`]) left out, or none.
+///
+/// # Arguments
+///
+/// * `region` - The region.
+fn written_span(region: &Region) -> std::ops::Range<usize> {
+    let written = region.order.iter().filter(|b| !region.dups.contains(b));
+    (written.clone().min())
+        .zip(written.max())
+        .map_or(0..0, |(&lo, &hi)| lo..hi + 1)
+}
+
 /// Runs `body` with a table of the components among the open blocks of
 /// `range` last on [`Emit::cycles`], and takes the table off after.
 ///
@@ -1261,9 +1271,9 @@ pub(super) fn skipped_blocks<L: Lifter>(
 /// not of the loop's in the table below. The table must hold every open
 /// cycle through a block it covers while `body` runs ([`Emit::cycles`]):
 /// [`try_loop`] opens it over the loop's range once its header is no
-/// longer open and its skipped blocks are outside, and a `while` over its
-/// body's span once the header is written, the body being a region entered
-/// only from the header.
+/// longer open and its skipped blocks are outside, and a `while` over the
+/// span of the body blocks it writes, not the copies, once the header is
+/// written, the body being a region entered only from the header.
 ///
 /// # Arguments
 ///
