@@ -27,6 +27,19 @@ fn nested_loops_scale_with_their_indented_text() {
     });
 }
 
+/// A run of distinct values used to compare each value with every
+/// preceding one while looking for assignments to chain.
+#[test]
+fn distinct_assignments_scale_with_the_run() {
+    let _serial = serial();
+    assert_scales("distinct assignments", 2500, 16, 48, |n| {
+        let text: String = (0..n).map(|k| format!("g{k} = a1 * {k};\n")).collect();
+        let (out, took) = timed(|| cleanup(&text));
+        assert_eq!(out, text);
+        took
+    });
+}
+
 /// Polishes a function's text, requiring it to take under two seconds.
 ///
 /// # Arguments

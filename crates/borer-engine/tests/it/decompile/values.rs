@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Independent assignments group by first use of the value. A read of
+/// an earlier target and a call each end the run.
+#[test]
+fn assignment_chains_keep_first_use_order_and_stop_at_dependencies() {
+    let body = "g0 = a1 * 3;\ng1 = a1 * 1;\ng2 = a1 * 3;\ng3 = a1 * 1;\ng4 = g2;\ng5 = a1 * 3;\nsub_1();\ng6 = a1 * 3;\n";
+    assert_eq!(
+        cleanup(body),
+        "g0 = g2 = a1 * 3;\ng1 = g3 = a1 * 1;\ng4 = g2;\ng5 = a1 * 3;\nsub_1();\ng6 = a1 * 3;\n"
+    );
+}
+
 /// Three arms that name three literals under one value are a flag tested
 /// three times, not a name table.
 #[test]

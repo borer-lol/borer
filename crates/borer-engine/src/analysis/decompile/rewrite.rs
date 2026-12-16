@@ -81,8 +81,8 @@ pub(super) fn merge_chains(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         };
-        let indent = pad_of(&lines[i]).to_owned();
-        let mut run: Vec<(String, String)> = vec![(first.0.to_owned(), first.1.to_owned())];
+        let indent = pad_of(&lines[i]);
+        let mut run = vec![first];
         let mut lefts = BTreeSet::from([first.0]);
         let mut read: BTreeSet<&str> = tokens(first.1).collect();
         let mut j = i + 1;
@@ -92,7 +92,7 @@ pub(super) fn merge_chains(lines: &mut Vec<String>) -> bool {
             && !read.contains(l)
             && !tokens(r).any(|w| w == l || lefts.contains(w))
         {
-            run.push((l.to_owned(), r.to_owned()));
+            run.push((l, r));
             lefts.insert(l);
             read.extend(tokens(r));
             j += 1;
@@ -104,16 +104,16 @@ pub(super) fn merge_chains(lines: &mut Vec<String>) -> bool {
             i += 1;
             continue;
         }
-        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut by_value = BTreeMap::new();
+        let mut groups = Vec::new();
         for (l, r) in run {
-            match groups.iter_mut().find(|(gr, _)| *gr == r) {
-                Some((_, ls)) => {
-                    ls.push(l);
-                    changed = true;
-                }
-                None => groups.push((r, vec![l])),
-            }
+            let group = *by_value.entry(r).or_insert_with(|| {
+                groups.push((r, Vec::new()));
+                groups.len() - 1
+            });
+            groups[group].1.push(l);
         }
+        changed |= groups.len() < j - i;
         let fresh: Vec<String> = groups
             .into_iter()
             .map(|(r, ls)| format!("{indent}{} = {r};", ls.join(" = ")))
