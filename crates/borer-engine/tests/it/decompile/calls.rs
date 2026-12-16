@@ -1515,3 +1515,25 @@ fn an_untyped_call_keeps_the_argument_bits_numeric() {
     assert!(text.contains("(1, 0x80000001)"), "{text}");
     assert!(!text.contains("STATUS_GUARD_PAGE_VIOLATION"), "{text}");
 }
+
+/// A second result of a qualified call falls away when unused. A real
+/// read of the result or a nested call still has to run.
+#[test]
+fn only_unused_companion_results_disappear() {
+    for (name, args) in [
+        ("ns::Ptr<Math::Vec>::operator ->", "a2"),
+        (
+            "report",
+            r#""a1->ready()", "example.cc", 42, __FUNCSIG__(Example::draw)"#,
+        ),
+    ] {
+        let pair = format!("rax = {name}({args});\nrdx = {name}__rdx({args});\n");
+        let text = cleanup(&format!("{pair}return rax;\n"));
+        assert!(text.contains(&format!("{name}(")), "{text}");
+        assert!(!text.contains("__rdx"), "{text}");
+        let used = cleanup(&format!("{pair}return rax + rdx;\n"));
+        assert!(used.contains("__rdx"), "{used}");
+    }
+    let nested = cleanup("rdx = report__rdx(next(a1));\nreturn 0;\n");
+    assert!(nested.contains("next(a1)"), "{nested}");
+}

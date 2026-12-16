@@ -1485,16 +1485,39 @@ pub(super) fn lone_call(rhs: &str) -> bool {
 ///
 /// * `rhs` - The text after the last ` = `, without the `;`.
 pub(super) fn second_result(rhs: &str) -> bool {
-    let Some((callee, rest)) = rhs.split_once('(') else {
+    let Some((callee, args)) = rhs.strip_suffix(')').and_then(|s| s.split_once("__rdx(")) else {
         return false;
     };
-    let args = rest.strip_suffix(')').unwrap_or(rest);
-    callee.ends_with("__rdx")
-        && callee
+    let name = callee
+        .strip_suffix(" ->")
+        .filter(|s| s.ends_with("::operator"))
+        .unwrap_or(callee);
+    if name.is_empty()
+        || name.contains(['(', ')'])
+        || !(name
             .chars()
             .all(|c| is_ident_char(c) || matches!(c, ':' | '~'))
-        && rest.ends_with(')')
-        && !impure(args)
+            || ctext::name_end(name) == name.len())
+    {
+        return false;
+    }
+    let plain;
+    let args = if args.contains('"') {
+        plain = blank_strings(args);
+        plain.as_str()
+    } else {
+        args
+    };
+    if let Some((prefix, signature)) = args
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once("__FUNCSIG__("))
+        && (prefix.is_empty() || prefix.ends_with(", "))
+        && !signature.is_empty()
+        && ctext::name_end(signature) == signature.len()
+    {
+        return !impure(prefix);
+    }
+    !impure(args)
 }
 
 /// Turns the trailing `goto` of an `if` arm into an `else` around the run
