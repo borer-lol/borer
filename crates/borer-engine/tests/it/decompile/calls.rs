@@ -1537,3 +1537,24 @@ fn only_unused_companion_results_disappear() {
     let nested = cleanup("rdx = report__rdx(next(a1));\nreturn 0;\n");
     assert!(nested.contains("next(a1)"), "{nested}");
 }
+
+/// A known address alone does not give a flag word a status type.
+#[test]
+fn only_a_status_parameter_names_a_status() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 1, 0, 0, 0x80, // ASM: mov ecx,0x80000001
+        0xe8, 0x12, 0, 0, 0, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86_64, &caller, "Example.dll!Report");
+    let (flags, _) = stated_at_thunk(&p, None);
+    assert!(flags.contains("Report(0x80000001)"), "{flags}");
+    let (status, _) = stated_at_thunk(&p, Some("void Report(NTSTATUS code)"));
+    assert!(
+        status.contains("Report(STATUS_GUARD_PAGE_VIOLATION)"),
+        "{status}"
+    );
+}

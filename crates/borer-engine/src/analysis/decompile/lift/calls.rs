@@ -126,7 +126,7 @@ impl Exec<'_, '_> {
                 match value {
                     Some(e) if passed => {
                         self.note_escape(&e);
-                        out.push(e.render_argument(&n, target));
+                        out.push(e.render_argument(&n));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
@@ -188,7 +188,7 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    out.push(e.render_argument(&n, target));
+                    out.push(e.render_argument(&n));
                     if emit {
                         values.push((ArgAt::Reg(r), e));
                     }
@@ -219,7 +219,7 @@ impl Exec<'_, '_> {
             .and_then(|c| usize::try_from(c).ok())
             .is_some_and(|c| rendered < c);
         if open {
-            out.extend(stack.iter().map(|e| e.render_argument(&n, target)));
+            out.extend(stack.iter().map(|e| e.render_argument(&n)));
             if emit {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
                 let sp = self.env.sp;

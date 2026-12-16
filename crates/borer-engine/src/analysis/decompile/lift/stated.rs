@@ -971,6 +971,12 @@ impl Exec<'_, '_> {
             };
             let pass = passes.get(i).copied().flatten();
             let guid = types.get(i).is_some_and(|t| sdk::guid_pointer(t));
+            if types.get(i).is_some_and(|ty| ty == "NTSTATUS")
+                && let Some(status) = crate::winconst::name(v).filter(|s| s.starts_with("STATUS_"))
+            {
+                *arg = status.to_owned();
+                continue;
+            }
             let named = match (decl.group(i).and_then(typelib::group), pass) {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),

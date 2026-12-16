@@ -918,17 +918,15 @@ impl Expr {
         self.render_prec(n, false, false).0
     }
 
-    /// Renders a call argument. Without a known callee, a bit pattern
-    /// alone cannot distinguish a flag word from a Windows status code.
+    /// Keeps a possible status code numeric until the callee's parameter
+    /// type distinguishes a status from a flag word.
     ///
     /// # Arguments
     ///
     /// * `n` - Name resolution for variables and globals.
-    /// * `target` - A known callee or import slot, if any.
-    pub(super) fn render_argument(&self, n: &Names<'_>, target: Option<u64>) -> String {
+    pub(super) fn render_argument(&self, n: &Names<'_>) -> String {
         let text = self.render(n);
-        if target.is_none()
-            && let Expr::Const(value) = self
+        if let Expr::Const(value) = self
             && text.starts_with("STATUS_")
             && crate::winconst::name(*value) == Some(text.as_str())
         {
