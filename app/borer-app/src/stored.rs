@@ -258,38 +258,43 @@ fn listed(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// Changes one open setting with `change`, saves it, and says on `binary`'s status line what
-/// it is now, which the next open uses.
+/// The most recent open settings write, shared by every window using the record.
+#[derive(Default)]
+struct OpenWrites(Option<Task<()>>);
+
+impl Global for OpenWrites {}
+
+/// Changes one open setting after earlier writes finish, so each change reads what
+/// the last one saved. The requesting window's status line reports the result.
 ///
 /// # Arguments
 ///
-/// * `binary` - The binary whose status line takes the answer.
 /// * `change` - Changes the settings and says what they hold now.
 /// * `cx` - Binary context.
 fn update(
-    binary: &mut Binary,
-    change: impl FnOnce(&mut OpenSettings) -> String,
+    change: impl FnOnce(&mut OpenSettings) -> String + 'static,
     cx: &mut Context<'_, Binary>,
 ) {
-    let mut settings = match open_settings(cx) {
-        Ok(settings) => settings,
-        Err(err) => {
-            binary.set_status(format!("open settings not changed: {err:#}"), cx);
-            return;
+    let before = cx.default_global::<OpenWrites>().0.take();
+    let saving = cx.spawn(async move |this, cx| {
+        if let Some(before) = before {
+            before.await;
         }
-    };
-    let said = change(&mut settings);
-    let saving = write(Key::Open, &settings, cx);
-    cx.spawn(async move |this, cx| {
-        let status = match saving.await {
-            Ok(()) => format!("{said}; the next open uses it"),
-            Err(err) => format!("open settings not saved: {err:#}"),
+        let status = match cx.update(|cx| open_settings(cx)) {
+            Ok(mut settings) => {
+                let said = change(&mut settings);
+                match cx.update(|cx| write(Key::Open, &settings, cx)).await {
+                    Ok(()) => format!("{said}; the next open uses it"),
+                    Err(err) => format!("open settings not saved: {err:#}"),
+                }
+            }
+            Err(err) => format!("open settings not changed: {err:#}"),
         };
         if let Some(this) = this.upgrade() {
             this.update(cx, |binary, cx| binary.set_status(status, cx));
         }
-    })
-    .detach();
+    });
+    cx.default_global::<OpenWrites>().0 = Some(saving);
 }
 
 /// Asks for the symbol cache directory or the pack files through the system dialog and
@@ -311,9 +316,8 @@ pub fn choose(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
     binary.update(cx, |binary, cx| {
         binary.pick(
             options,
-            move |binary, picked, cx| {
+            move |_, picked, cx| {
                 update(
-                    binary,
                     move |settings| match what {
                         Choice::SymbolCache => {
                             let dir = picked.into_iter().next().unwrap_or_default();
@@ -343,10 +347,9 @@ pub fn choose(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
 /// * `binary` - The binary whose status line says what changed.
 /// * `cx` - Application context.
 pub fn forget(what: Choice, binary: &Entity<Binary>, cx: &mut App) {
-    binary.update(cx, |binary, cx| {
+    binary.update(cx, |_, cx| {
         update(
-            binary,
-            |settings| match what {
+            move |settings| match what {
                 Choice::SymbolCache => {
                     settings.symbol_cache = None;
                     default_sources().0.symbol_cache.map_or_else(
@@ -487,11 +490,44 @@ pub(crate) fn restore_places(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test; gpui::test hides each body in an undocumented fn"
+)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{OpenSettings, merged};
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::{Choice, Key, OpenSettings, forget, merged, open_settings, write};
+    use crate::binary::Binary;
     use crate::worker::Sources;
+
+    /// Two windows can forget different settings before either write runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store fails or either setting reappears.
+    #[gpui::test]
+    async fn quick_open_settings_changes_keep_both_updates(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let settings = OpenSettings {
+            symbol_cache: Some(PathBuf::from("chosen-cache")),
+            packs: vec![PathBuf::from("chosen.borer")],
+        };
+        cx.update(|cx| write(Key::Open, &settings, cx))
+            .await
+            .unwrap();
+        let first = cx.new(|cx| Binary::new(cx));
+        let second = cx.new(|cx| Binary::new(cx));
+        cx.update(|cx| {
+            forget(Choice::SymbolCache, &first, cx);
+            forget(Choice::Packs, &second, cx);
+        });
+        drop(first);
+        cx.run_until_parked();
+        assert_eq!(cx.read(open_settings).unwrap(), OpenSettings::default());
+    }
 
     /// The person's symbol cache and pack files go over the defaults, an unset cache keeps
     /// the default one, and settings that do not read leave the defaults with a note after
