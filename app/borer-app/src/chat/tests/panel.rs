@@ -470,6 +470,37 @@ fn a_closed_block_of_a_streaming_reply_is_read_once(cx: &mut TestAppContext) {
     redraws_read_nothing(&panel, cx);
 }
 
+/// An open fence is colored again when its text grows, never on a redraw alone.
+#[gpui::test]
+fn an_open_block_tracks_the_stream(cx: &mut TestAppContext) {
+    use crate::chat::view::LEXED;
+    let (panel, thread, cx) = replied("```c\nint main(", false, cx);
+    redraws_read_nothing(&panel, cx);
+    let before = LEXED.with(std::cell::Cell::get);
+    thread.update(cx, |t, cx| t.stream_text("void);\n```", false, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(LEXED.with(std::cell::Cell::get), before + 1);
+    thread.update(cx, |t, cx| t.stream_text("\nDone.", false, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(LEXED.with(std::cell::Cell::get), before + 1);
+}
+
+/// Reading partway through a long message keeps that position as more text arrives.
+#[gpui::test]
+fn streaming_keeps_the_offset_inside_a_reply(cx: &mut TestAppContext) {
+    let (panel, thread, cx) = replied(&"still going\n".repeat(200), false, cx);
+    let list = panel.read_with(cx, |p, _| p.list.clone());
+    let at = gpui::ListOffset {
+        item_ix: list.item_count() - 1,
+        offset_in_item: gpui::px(80.0),
+    };
+    list.scroll_to(at);
+    thread.update(cx, |t, cx| t.stream_text("more", false, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!list.is_following_tail());
+    assert_eq!(list.logical_scroll_top(), at);
+}
+
 /// A code block keeps its sideways scroll from one frame to the next: its id is made of
 /// its entry and its place, not of anything a frame makes anew.
 #[gpui::test]
