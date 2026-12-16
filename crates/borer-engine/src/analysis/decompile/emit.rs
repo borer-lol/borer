@@ -1147,6 +1147,43 @@ pub(super) fn continues_at_top(body: &[String]) -> bool {
         .any(|l| at_continue_level(l, &mut nested) && continues(l.trim()))
 }
 
+/// The strongly connected components of a function's block graph, which
+/// bound the search of [`cycle_of`] ([`Emit::cycles`]).
+pub(super) struct Cycles {
+    /// Each block's component.
+    component: Vec<usize>,
+    /// Each block's position among the blocks of its component, in index
+    /// order.
+    rank: Vec<usize>,
+    /// Each component's number of blocks.
+    size: Vec<usize>,
+}
+
+impl Cycles {
+    /// Returns the components of the graph `succs` draws.
+    ///
+    /// # Arguments
+    ///
+    /// * `succs` - Each block's successors, every one a block index.
+    pub(super) fn of(succs: &[Vec<usize>]) -> Self {
+        let component = crate::analysis::components(succs);
+        let mut size = vec![0; component.iter().max().map_or(0, |&c| c + 1)];
+        let rank = component
+            .iter()
+            .map(|&c| {
+                let at = size[c];
+                size[c] += 1;
+                at
+            })
+            .collect();
+        Self {
+            component,
+            rank,
+            size,
+        }
+    }
+}
+
 /// Finds the loop block `i` belongs to.
 ///
 /// The loop is the set of blocks that reach `i` and that `i` reaches
@@ -1155,6 +1192,10 @@ pub(super) fn continues_at_top(body: &[String]) -> bool {
 /// it. Compilers often place a loop's header after part of its body (a
 /// `jmp` to the condition at the bottom, the body above it), so the header
 /// need not be the lowest block.
+///
+/// Both walks stay in `i`'s component ([`Emit::cycles`]), which holds
+/// every block of the answer, so a block on no cycle costs its own edges
+/// and a loop the blocks of its component.
 ///
 /// # Arguments
 ///
@@ -1166,34 +1207,40 @@ pub(super) fn continues_at_top(body: &[String]) -> bool {
 /// The loop's blocks and its entry, or `None` when `i` is on no cycle or the
 /// cycle has several entries.
 pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSet<usize>, usize)> {
-    let n = st.blocks.len();
-    let open = |b: usize| !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b);
-    let mut forward = vec![false; n];
+    let Cycles {
+        component,
+        rank,
+        size,
+    } = &st.cycles;
+    let open = |b: usize| {
+        component[b] == component[i] && !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b)
+    };
+    let mut forward = vec![false; size[component[i]]];
     let mut reached: Vec<usize> = Vec::new();
     let mut work = vec![i];
     while let Some(b) = work.pop() {
         for &s in &st.succs[b] {
-            if open(s) && !forward[s] {
-                forward[s] = true;
+            if open(s) && !forward[rank[s]] {
+                forward[rank[s]] = true;
                 reached.push(s);
                 work.push(s);
             }
         }
     }
-    if !forward[i] {
+    if !forward[rank[i]] {
         return None;
     }
-    let mut backward = vec![false; n];
+    let mut backward = vec![false; forward.len()];
     work.push(i);
     while let Some(b) = work.pop() {
         for &p in &st.preds[b] {
-            if open(p) && !backward[p] {
-                backward[p] = true;
+            if open(p) && !backward[rank[p]] {
+                backward[rank[p]] = true;
                 work.push(p);
             }
         }
     }
-    let body: BTreeSet<usize> = reached.into_iter().filter(|&b| backward[b]).collect();
+    let body: BTreeSet<usize> = reached.into_iter().filter(|&b| backward[rank[b]]).collect();
     let mut entries = body
         .iter()
         .copied()

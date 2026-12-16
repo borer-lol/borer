@@ -17,6 +17,12 @@ pub(super) struct Emit<'e, L: Lifter> {
     pub(super) succs: Vec<Vec<usize>>,
     /// Owned: structuring through a trampoline re-parents its target.
     pub(super) preds: Vec<Vec<usize>>,
+    /// The strongly connected components of the graph [`Emit::succs`] drew
+    /// before structuring, each the most [`cycle_of`] searches. Every edge
+    /// structuring puts in [`Emit::succs`] or [`Emit::preds`] later (a
+    /// [`consume`], a [`follow_trampoline`] or a [`Journal::restore`])
+    /// stands for a path that graph had, so no cycle leaves a component.
+    pub(super) cycles: Cycles,
     /// IN environments per block from the dataflow.
     pub(super) in_envs: &'e [Env],
     /// Liveness oracle.

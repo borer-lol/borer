@@ -1036,11 +1036,13 @@ fn on_bare_emit(
         slots: None,
     };
     let n = preds.len();
+    let succs = vec![Vec::new(); n];
     check(&mut super::Emit {
         assumes: &[],
         blocks: &[],
         bound: n,
         code: &[],
+        cycles: super::emit::Cycles::of(&succs),
         copy_calls: false,
         copy_stop: false,
         copy_targets: std::collections::BTreeSet::new(),
@@ -1059,7 +1061,7 @@ fn on_bare_emit(
         processed: &[],
         skipped: std::collections::BTreeSet::new(),
         starts: crate::fxmap::FxHashMap::default(),
-        succs: vec![Vec::new(); n],
+        succs,
         tail_clones: 0,
         twins: std::collections::BTreeMap::new(),
         varying: std::collections::BTreeSet::new(),
@@ -1095,6 +1097,124 @@ fn a_trampoline_entered_from_another_block_is_not_followed() {
         assert_eq!((&st.succs, &st.preds), (&succs, &preds));
         assert!(!st.emitted[2]);
     });
+}
+
+/// Returns the loop block `i` belongs to as [`super::emit::cycle_of`]
+/// found it before it searched only `i`'s component: over every block.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `i` - Any block.
+///
+/// # Returns
+///
+/// The loop's blocks and its entry, or `None` when `i` is on no cycle or
+/// the cycle has several entries.
+fn cycle_by_scan(
+    st: &super::Emit<'_, super::arch::X86>,
+    i: usize,
+) -> Option<(std::collections::BTreeSet<usize>, usize)> {
+    let open = |b: usize| !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b);
+    let from_i = |edges: &[Vec<usize>]| {
+        let mut seen = vec![false; edges.len()];
+        let mut work = vec![i];
+        while let Some(b) = work.pop() {
+            for &s in &edges[b] {
+                if open(s) && !std::mem::replace(&mut seen[s], true) {
+                    work.push(s);
+                }
+            }
+        }
+        seen
+    };
+    let (forward, backward) = (from_i(&st.succs), from_i(&st.preds));
+    if !forward[i] {
+        return None;
+    }
+    let body: std::collections::BTreeSet<usize> = (0..forward.len())
+        .filter(|&b| forward[b] && backward[b])
+        .collect();
+    let entries: Vec<usize> = body
+        .iter()
+        .copied()
+        .filter(|&b| b == st.entry || st.preds[b].iter().any(|p| !body.contains(p)))
+        .collect();
+    match entries[..] {
+        [entry] => Some((body, entry)),
+        _ => None,
+    }
+}
+
+/// The loop search kept to a block's component finds what the search over
+/// every block found.
+///
+/// The graphs are drawn and change as structuring changes them: blocks
+/// emitted, skipped or put past the bound, loops opened, blocks folded into
+/// a predecessor, trampolines skipped and changes given back.
+#[test]
+fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
+    use super::emit::{Cycles, cycle_of};
+    use super::structure::{Journal, consume};
+    let mut draw = Rng(0x6379_636c);
+    let mut found = 0;
+    for _ in 0..300 {
+        let n = 1 + draw.below(24);
+        let succs: Vec<Vec<usize>> = (0..n)
+            .map(|_| (0..draw.below(4)).map(|_| draw.below(n)).collect())
+            .collect();
+        let mut preds = vec![Vec::new(); n];
+        for (b, ss) in succs.iter().enumerate() {
+            for &s in ss {
+                preds[s].push(b);
+            }
+        }
+        on_bare_emit(preds, |st| {
+            st.cycles = Cycles::of(&succs);
+            st.succs = succs;
+            st.entry = draw.below(n);
+            let (mut journal, mut marks) = (Journal::default(), Vec::new());
+            for _ in 0..30 {
+                let h = draw.below(n);
+                let b = st.succs[h].get(draw.below(4)).copied().unwrap_or(h);
+                match draw.below(8) {
+                    0 => st.emitted[b] = true,
+                    1 => st.loops.push(b),
+                    2 => st.bound = 1 + b,
+                    3 => {
+                        st.skipped.insert(b);
+                    }
+                    4 => marks.push(journal.mark()),
+                    5 => journal.restore(st, marks.pop().unwrap_or(0)),
+                    _ if b == h || st.emitted[b] => {}
+                    6 => consume(st, h, b, &mut journal),
+                    _ => {
+                        if st.preds[b] == [h]
+                            && let &[t] = st.succs[b].as_slice()
+                            && t != b
+                        {
+                            journal.emit(&mut st.emitted, b);
+                            journal.repoint(&mut st.preds, t, b, h);
+                            for s in journal.succs(&mut st.succs, h) {
+                                if *s == b {
+                                    *s = t;
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..n {
+                    let want = cycle_by_scan(st, i);
+                    found += usize::from(want.is_some());
+                    assert_eq!(cycle_of(st, i), want, "block {i} of {:?}", st.succs);
+                }
+            }
+        });
+    }
+    assert!(
+        found > 1000,
+        "{found} loops found: the graphs test too little"
+    );
 }
 
 /// A journal of the predecessor entries each change replaced gives back

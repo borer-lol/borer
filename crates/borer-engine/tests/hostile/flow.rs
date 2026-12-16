@@ -242,3 +242,32 @@ fn blocks_laid_out_backwards_decompile_in_linear_time() {
         }),
     );
 }
+
+/// Calls in a row, each ending its block and all to one small function,
+/// decompile in linear time.
+///
+/// Each block written searched every block still open after it for a loop
+/// through it, in two tables as long as the function: 40,000 calls took
+/// 59 s, 61 % of it in that search.
+#[test]
+fn calls_in_a_row_decompile_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "calls in a row",
+        5000,
+        8,
+        16,
+        decompiled(|rungs| {
+            let callee = 7 * wide(rungs) + 1;
+            let mut code = Vec::new();
+            for _ in 0..rungs {
+                code.push(0xe8); // ASM: call the callee
+                code.extend(le32(callee - (wide(code.len()) + 4)));
+                code.extend([0x31, 0xc0]); // ASM: xor eax, eax
+            }
+            code.push(0xc3); // ASM: ret
+            code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 1; ret
+            (code, Arch::X86_64)
+        }),
+    );
+}

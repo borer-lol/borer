@@ -1532,14 +1532,14 @@ fn decompile_in<L: Lifter>(
     let starts = blocks
         .iter()
         .enumerate()
-        .fold(FxHashMap::default(), |mut m, (i, b)| {
-            m.entry(b.start).or_insert(i);
-            m
-        });
+        .rev()
+        .map(|(i, b)| (b.start, i))
+        .collect();
     let mut st = Emit::<L> {
         blocks,
         starts,
         code: &code,
+        cycles: Cycles::of(&succs_live),
         succs: succs_live,
         preds: preds_live,
         in_envs: &in_envs,
