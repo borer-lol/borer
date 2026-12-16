@@ -1973,6 +1973,7 @@ impl Running<'_, '_> {
                 None => global_name(n).map_or(word, |(_, ty)| ty),
             },
             Ast::Un(Un::Deref, a) | Ast::Index(a, _) => self.type_of(a)?.pointee()?,
+            Ast::Un(Un::Bitcast(ty), _) => *ty,
             Ast::Un(Un::Addr, a) => self.type_of(a)?.to(),
             Ast::Un(Un::LogNot, _) | Ast::Logic(..) => CTy::int(32, true),
             Ast::Un(Un::Neg | Un::Not | Un::Plus, a) => {
@@ -2608,10 +2609,8 @@ impl Running<'_, '_> {
                 let p = self.place(&Ast::Un(Un::Deref, Box::new(a.clone())))?;
                 self.read(p)
             }
-            Un::LogNot => {
-                let t = self.truth(a)?;
-                Ok(Self::boolean(!t))
-            }
+            Un::Bitcast(ty) => self.value(a).map(|v| Val { ty, ..v }),
+            Un::LogNot => Ok(Self::boolean(!self.truth(a)?)),
             Un::Plus | Un::Neg | Un::Not => {
                 let v = self.value(a)?;
                 if let Some(fb) = v.ty.float() {

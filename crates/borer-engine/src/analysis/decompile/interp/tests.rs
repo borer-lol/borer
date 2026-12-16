@@ -385,6 +385,24 @@ return 0;
     assert_eq!(run(pick, &[0]).0, End::Returned(Some(1)));
 }
 
+/// The emitted union reinterprets equal widths in both directions.
+///
+/// # Panics
+///
+/// When the sign bit of zero is lost or a mismatched union is accepted.
+#[test]
+fn union_members_keep_their_bits() {
+    let text = "// signature: uint64_t f(uint64_t a1)\n\nreturn ((union { double from; uint64_t to; }){ .from = ((union { uint64_t from; double to; }){ .from = a1 }).to }).to;\n";
+    assert_eq!(run(text, &[1 << 63]).0, End::Returned(Some(1 << 63)));
+    for bad in ["uint32_t to;", "double to;", "uint64_t other;"] {
+        let broken = text.replace("uint64_t to;", bad);
+        assert!(
+            matches!(run(&broken, &[0]).0, End::Unchecked(_)),
+            "{broken}"
+        );
+    }
+}
+
 /// What the reader does not model stops the run at its line, unchecked,
 /// rather than guessing.
 ///

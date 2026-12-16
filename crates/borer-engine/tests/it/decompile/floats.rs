@@ -1273,3 +1273,23 @@ fn float_lanes_distinguish_names_on_one_declaration() {
         )
     );
 }
+
+/// Moving a computed float back to an integer reads the sum's bits.
+/// The interpreter must understand the union the decompiler prints.
+#[test]
+fn the_bitcast_of_a_sum_agrees_with_the_emulator() {
+    let p = program64(&[
+        0xb8, 0, 0, 0x80, 0x3f, // ASM: mov eax,0x3f800000
+        0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let a = Analysis::compute(&p);
+    let out = borer_engine::analysis::render::run_tsv(&p, &a, &Overlay::default(), "0x140001000/")
+        .unwrap();
+    assert!(
+        out.contains("\t0x40000000\treturned\t5\t-\tagrees"),
+        "{out}"
+    );
+}

@@ -467,6 +467,7 @@ fn integral(lines: &[String], e: &Ast) -> bool {
         Ast::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::Div, x, y) => {
             integral(lines, x) && integral(lines, y)
         }
+        Ast::Un(Un::Bitcast(ty), _) => integer(*ty),
         Ast::Un(Un::Neg | Un::Plus, x) => integral(lines, x),
         Ast::Un(Un::Deref, p) | Ast::Index(p, _) => {
             stated(lines, p).and_then(CTy::pointee).is_some_and(integer)

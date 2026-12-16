@@ -719,6 +719,8 @@ pub(super) enum Un {
     Deref,
     /// `&x`.
     Addr,
+    /// Reads the other member of the equal-width union emitted for a bitcast.
+    Bitcast(CTy),
 }
 
 /// A binary operator that evaluates both operands.
@@ -1112,6 +1114,58 @@ impl Parser<'_> {
         Ok(out)
     }
 
+    /// Reads the bitcast emitted by `render_bitcast`, after the opening
+    /// parenthesis. The initializer converts to the first member's type
+    /// before the second member reads its bits.
+    ///
+    /// # Errors
+    ///
+    /// When the fields, their types or the initializer differ from that form.
+    fn bitcast(&mut self) -> Result<Ast, String> {
+        let name = |p: &mut Self, word: &str| {
+            if matches!(p.peek(), Some(Tok::Name(n)) if n == word) {
+                p.at += 1;
+                Ok(())
+            } else {
+                Err(format!("expected `{word}`, read {}", p.shown()))
+            }
+        };
+        let field = |p: &mut Self, member: &str| {
+            let ty = read_type(p.toks, &mut p.at, p.word).ok_or("missing union member type")?;
+            name(p, member)?;
+            p.expect(";")?;
+            Ok::<_, String>(ty)
+        };
+        self.expect("(")?;
+        name(self, "union")?;
+        self.expect("{")?;
+        let from = field(self, "from")?;
+        let to = field(self, "to")?;
+        if from.ptr != 0
+            || to.ptr != 0
+            || !matches!((from.base, to.base),
+            (Base::Float(f), Base::Int(i, false)) | (Base::Int(i, false), Base::Float(f))
+                if f == i)
+        {
+            return Err("expected equal-width floating and unsigned union members".to_owned());
+        }
+        self.expect("}")?;
+        self.expect(")")?;
+        self.expect("{")?;
+        self.expect(".")?;
+        name(self, "from")?;
+        self.expect("=")?;
+        let value = self.assign()?;
+        self.expect("}")?;
+        self.expect(")")?;
+        self.expect(".")?;
+        name(self, "to")?;
+        Ok(Ast::Un(
+            Un::Bitcast(to),
+            Box::new(Ast::Cast(from, Box::new(value))),
+        ))
+    }
+
     /// Reads a primary expression and the calls, indexes, fields and steps
     /// after it.
     ///
@@ -1126,6 +1180,12 @@ impl Parser<'_> {
             Some(Tok::Float(v, ty)) => Ast::Float(v, ty),
             Some(Tok::Str(s)) => Ast::Str(s),
             Some(Tok::Name(n)) => Ast::Name(n),
+            Some(Tok::Punct("("))
+                if matches!(self.peek(), Some(Tok::Punct("(")))
+                    && matches!(self.peek2(), Some(Tok::Name(n)) if n == "union") =>
+            {
+                self.bitcast()?
+            }
             Some(Tok::Punct("(")) => {
                 let inner = self.assign()?;
                 self.expect(")")?;
