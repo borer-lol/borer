@@ -945,11 +945,8 @@ impl ChatPanel {
                         ),
                 )
         });
-        let help = if can {
-            "Choose a question or write your own. You review each proposed edit."
-        } else {
-            "Pick a model above to ask a question. You review each proposed edit."
-        };
+        let help =
+            "The model can read this file through Borer's tools. You review each proposed edit.";
         v_flex()
             .id("chat-starters")
             .min_h_0()
