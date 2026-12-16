@@ -60,7 +60,7 @@ line names it with its own last line. The memory lives beside the build
 ignore it, and a build step is never skipped, since cargo answers an
 up-to-date one in a second anyway.
 
-A linked worktree builds in its own `target-worktrees/<name>` directory
+A linked worktree builds in its own `target-worktrees/<git-id>` directory
 beside the main checkout unless `CARGO_TARGET_DIR` says otherwise
 (`shared_target`): two checkouts of one workspace write the same artifact
 names, so sharing the main `target` would link one checkout's crates into
@@ -353,18 +353,15 @@ def git(*args: str) -> str:
 def shared_target() -> str | None:
     """A linked worktree's own target directory beside the main checkout's.
 
-    A worktree's own `.git` is a file naming the common directory; the main
-    checkout's is that directory itself. Each worktree builds into
-    `target-worktrees/<name>` next to the main checkout, never into the main
-    `target`: cargo hashes a workspace's own crates by their path inside the
-    workspace, so two checkouts of the same workspace write the same artifact
-    names, and one checkout's build would link the other's crates.
+    Git gives each linked worktree its own directory under `.git/worktrees`,
+    even when two checkout paths end in the same name. Use that directory's
+    name for the build so the worktrees keep separate cargo artifacts.
     """
     git_dir = git("rev-parse", "--absolute-git-dir")
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if not git_dir or not common or Path(git_dir) == Path(common):
         return None
-    return str(Path(common).parent / "target-worktrees" / ROOT.name)
+    return str(Path(common).parent / "target-worktrees" / Path(git_dir).name)
 
 
 SEEDED = (

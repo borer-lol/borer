@@ -1,4 +1,4 @@
-"""Tests of caching and partial golden results in scripts/gate.py."""
+"""Tests of worktree targets, caching and partial golden results in scripts/gate.py."""
 
 from __future__ import annotations
 
@@ -35,6 +35,27 @@ class Fixture(unittest.TestCase):
             _, rest = gate.plan(False, False, str(self.tmp / "target"), True)
         step = next(s for s in rest if s.name == "golden")
         return dataclasses.replace(step, inputs=("scripts/run/golden.py",))
+
+
+class SharedTarget(Fixture):
+    """Linked worktrees keep separate builds even with identical checkout names."""
+
+    def test_same_named_checkouts_use_their_git_directories(self) -> None:
+        common = self.tmp / "main" / ".git"
+        for name in ("borer", "borer2"):
+            root = self.tmp / name / "borer"
+            git_dir = common / "worktrees" / name
+            with (
+                self.subTest(name=name),
+                mock.patch.object(gate, "ROOT", root),
+                mock.patch.object(gate, "git", side_effect=[str(git_dir), str(common)]),
+            ):
+                expected = common.parent / "target-worktrees" / name
+                self.assertEqual(gate.shared_target(), str(expected))
+
+    def test_main_checkout_keeps_the_default_target(self) -> None:
+        with mock.patch.object(gate, "git", return_value=str(self.tmp / ".git")):
+            self.assertIsNone(gate.shared_target())
 
 
 class DisabledCache(Fixture):
