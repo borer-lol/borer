@@ -8,7 +8,7 @@ borer has no telemetry or crash reporting. Only these reach the network:
 - The desktop app checks for a newer release 5 seconds after its window
   opens, once a day while it runs, and when Check for Updates is picked in
   its command palette: one `GET` of
-  `https://api.github.com/repos/imjustprism/borer/releases/latest` with only
+  `https://api.github.com/repos/borer-lol/borer/releases/latest` with only
   `User-Agent: borer-app/<version>` and `Accept: application/vnd.github+json`,
   no redirect followed. `BORER_NO_UPDATE_CHECK=1` or `"auto_update": false`
   in its settings file turns it off, and so does a settings file that does

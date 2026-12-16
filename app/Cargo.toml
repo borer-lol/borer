@@ -13,7 +13,7 @@ members = ["borer-app"]
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-only"
-repository = "https://github.com/imjustprism/borer"
+repository = "https://github.com/borer-lol/borer"
 publish = false
 
 [workspace.dependencies]

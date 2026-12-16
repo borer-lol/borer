@@ -19,7 +19,7 @@ try {
     `borer: no borer binary for ${process.platform}-${process.arch} (package ${pkg} is not installed).\n` +
       "Prebuilt binaries exist for win32-x64, linux-x64 (glibc 2.35+), darwin-x64 and darwin-arm64.\n" +
       "On one of those, reinstall without --omit=optional or --no-optional.\n" +
-      "Elsewhere, build from source: https://github.com/imjustprism/borer#install\n",
+      "Elsewhere, build from source: https://github.com/borer-lol/borer#install\n",
   );
   process.exit(1);
 }

@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/imjustprism/borer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/imjustprism/borer?style=flat-square&labelColor=0b0c0e&color=26272b&label=release&logo=github&logoColor=EEEDE8"></a>
-  <a href="https://github.com/imjustprism/borer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/imjustprism/borer/ci.yml?branch=main&style=flat-square&labelColor=0b0c0e&color=26272b&label=ci&logo=githubactions&logoColor=EEEDE8"></a>
+  <a href="https://github.com/borer-lol/borer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/borer-lol/borer?style=flat-square&labelColor=0b0c0e&color=26272b&label=release&logo=github&logoColor=EEEDE8"></a>
+  <a href="https://github.com/borer-lol/borer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/borer-lol/borer/ci.yml?branch=main&style=flat-square&labelColor=0b0c0e&color=26272b&label=ci&logo=githubactions&logoColor=EEEDE8"></a>
   <a href="LICENSE"><img alt="AGPL-3.0 license" src="https://img.shields.io/badge/license-AGPL--3.0-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=gnu&logoColor=EEEDE8"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=rust&logoColor=EEEDE8"></a>
   <a href="#a-desktop-app-held-to-the-same-bars"><img alt="Desktop app" src="https://img.shields.io/badge/desktop-app-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjQgMiA0MCA0NCI%2BPHBhdGggZD0iTTkuNSA0VjMwQTE0IDE0IDAgMCAwIDM3LjUgMzBBMTEuNyAxMS43IDAgMCAwIDE0LjEgMzBBOS40IDkuNCAwIDAgMCAzMi45IDMwQTcuMSA3LjEgMCAwIDAgMTguNyAzMEE0LjggNC44IDAgMCAwIDI4LjMgMzAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0VFRURFOCIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8%2BPC9zdmc%2B"></a>
@@ -82,9 +82,9 @@ ways, each with the same facts:
 These are borer's own numbers against its own bars, each measured on one
 desktop machine (sources in
 [Fast enough to read everything](#fast-enough-to-read-everything) and
-[app/measurements.md](https://github.com/imjustprism/borer/blob/main/app/measurements.md));
+[app/measurements.md](https://github.com/borer-lol/borer/blob/main/app/measurements.md));
 this README publishes no head-to-head comparison with other tools. borer's
-limits are listed in [docs/limits.md](https://github.com/imjustprism/borer/blob/main/docs/limits.md).
+limits are listed in [docs/limits.md](https://github.com/borer-lol/borer/blob/main/docs/limits.md).
 
 Everything below is real output of borer 0.2.12 (release build, commit
 `7d9bb42c`) on two files of Windows 11: `notepad.exe` (sha256
@@ -284,7 +284,7 @@ read every function instead of guessing where to look.
 `borer-app` is the engine in Zed's workspace: the function list in the left
 dock, decompile tabs in the center, Zed's command palette, navigation history
 and saved docks. No engine call runs on the UI thread. Release build
-`c3f3742f`, AMD Ryzen 7 9800X3D, Windows ([app/measurements.md](https://github.com/imjustprism/borer/blob/main/app/measurements.md)):
+`c3f3742f`, AMD Ryzen 7 9800X3D, Windows ([app/measurements.md](https://github.com/borer-lol/borer/blob/main/app/measurements.md)):
 
 | Measure | Result | Bar |
 | --- | ---: | ---: |
@@ -350,7 +350,7 @@ pipx install borer                    # or uvx borer
 
 On Windows with Scoop: `scoop bucket add imjustprism
 https://github.com/imjustprism/scoop-bucket`, then `scoop install
-imjustprism/borer`. In Claude Code: `/plugin marketplace add imjustprism/borer`,
+imjustprism/borer`. In Claude Code: `/plugin marketplace add borer-lol/borer`,
 then `/plugin install borer@borer`. From source, with the toolchain
 `rust-toolchain.toml` pins: `cargo build --release`.
 
@@ -521,9 +521,9 @@ a trace and a dump (`borer help` shows the grammar). `borer://diverge` runs a
 function on two inputs and names the first instruction where the paths part.
 
 What borer does not do yet is in
-[docs/limits.md](https://github.com/imjustprism/borer/blob/main/docs/limits.md).
+[docs/limits.md](https://github.com/borer-lol/borer/blob/main/docs/limits.md).
 It has no telemetry; the few things that reach the network are in
-[docs/network.md](https://github.com/imjustprism/borer/blob/main/docs/network.md).
+[docs/network.md](https://github.com/borer-lol/borer/blob/main/docs/network.md).
 
 ## Contributing
 

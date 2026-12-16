@@ -1606,7 +1606,7 @@ mod tests {
     /// When a location reads otherwise.
     #[test]
     fn the_latest_tag_is_read_from_the_redirect() {
-        let at = "https://github.com/imjustprism/borer/releases/tag/";
+        let at = "https://github.com/borer-lol/borer/releases/tag/";
         assert_eq!(tag_of(&format!("{at}v0.2.10")).as_deref(), Some("v0.2.10"));
         assert_eq!(
             tag_of(&format!("{at}v0.2.10\r\n")).as_deref(),
@@ -1618,7 +1618,7 @@ mod tests {
         );
         for not in [
             String::new(),
-            "https://github.com/imjustprism/borer/releases".to_owned(),
+            "https://github.com/borer-lol/borer/releases".to_owned(),
             format!("{at}latest"),
             format!("{at}v1.2.3/x"),
             format!("{at}v1.2.3-..%2F..%2Fx"),
@@ -1637,12 +1637,12 @@ mod tests {
     #[test]
     fn a_release_names_where_each_file_downloads_from() {
         let json = r#"{"tag_name":"v9.0.0","body":"notes","assets":[{"name":"SHA256SUMS",
-            "url":"https://api.github.com/repos/imjustprism/borer/releases/assets/7","size":90}]}"#;
+            "url":"https://api.github.com/repos/borer-lol/borer/releases/assets/7","size":90}]}"#;
         let release = release_of(json).expect("a release");
         assert_eq!(
             release.file("SHA256SUMS").expect("listed"),
             (
-                "https://api.github.com/repos/imjustprism/borer/releases/assets/7".to_owned(),
+                "https://api.github.com/repos/borer-lol/borer/releases/assets/7".to_owned(),
                 Some("application/octet-stream")
             )
         );
@@ -1656,8 +1656,7 @@ mod tests {
         assert_eq!(
             web.file("SHA256SUMS").expect("a url"),
             (
-                "https://github.com/imjustprism/borer/releases/download/v9.0.0/SHA256SUMS"
-                    .to_owned(),
+                "https://github.com/borer-lol/borer/releases/download/v9.0.0/SHA256SUMS".to_owned(),
                 None
             )
         );
