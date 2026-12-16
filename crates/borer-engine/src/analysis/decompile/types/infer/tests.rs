@@ -1,9 +1,9 @@
 //! The types parameters and locals take from hand-written text.
 
 use super::{
-    Casts, Slot, Typing, api_pointer, declared_scalar, inferred_type_on, known_slot,
-    parameter_typing, pointed_at, retype, rewrites, slot_at, var_reads_are_byte,
-    without_field_zero,
+    Casts, Slot, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
+    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, slot_at, sole_rhs,
+    var_reads_are_byte, without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
 use crate::analysis::decompile::lexer::Line;
@@ -725,4 +725,116 @@ fn a_wide_place_survives_a_dropped_high_half() {
         typed.contains("f(double a1, uint32_t a3, uint8_t a4)"),
         "{typed}"
     );
+}
+
+/// Returns the one right-hand side assigned to `name` before line
+/// `before`, as a plain reference for [`super::sole_rhs`]: every earlier
+/// line that names it read for each use.
+///
+/// # Arguments
+///
+/// * `text` - The function.
+/// * `name` - The variable.
+/// * `before` - The line index of the use.
+fn sole_rhs_read_per_use<'a>(
+    text: &IndexedLines<'a>,
+    name: &str,
+    before: usize,
+) -> Option<&'a str> {
+    let holding: Vec<&'a String> = text.naming(name).collect();
+    let earlier: Vec<&'a String> = text
+        .naming_at(name)
+        .take_while(|&(k, _)| k < before)
+        .map(|(_, l)| l)
+        .filter(|l| !is_declaration(l))
+        .collect();
+    let mut found = None;
+    for line in earlier.iter().filter(|l| !l.starts_with("//")) {
+        let code = line.split("//").next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = code.strip_suffix(';').and_then(|c| c.split_once(" = ")) else {
+            continue;
+        };
+        if lhs.trim() != name {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(rhs.trim());
+    }
+    let global = holding
+        .iter()
+        .any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)));
+    found.filter(|_| !global && assigned_values(earlier, name) == 1)
+}
+
+/// The right-hand side read once per name answers, for every use, what
+/// a reading of the earlier lines per use answers.
+///
+/// The drawn lines hold plain, chained, nested and compound assignments,
+/// increments before and after the name, `for` headers, stores through
+/// it, literals, comments, address comments, declarations and several
+/// statements on a line, and many lines of a single statement.
+///
+/// # Panics
+///
+/// When an answer differs, or no use finds a right-hand side.
+#[test]
+fn the_sole_rhs_read_once_agrees_with_a_reading_per_use() {
+    let pool = [
+        "x",
+        "x1",
+        "g",
+        " = ",
+        "0",
+        ";",
+        " ",
+        "x = 0;",
+        "x = y;",
+        "x = y = 0;",
+        "x1 = x;",
+        "g = 5;",
+        "x += 2;",
+        "x++;",
+        "--x;",
+        "for (x = 0; x < 4; x++) {",
+        "if ((x = f()) != 0) {",
+        "*(int *)x = 0;",
+        "\"x = 1\"",
+        "// ",
+        "// x = 3;",
+        "g; // @0x4000",
+        "int ",
+        "uint32_t x;",
+        "f(x);",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ];
+    let mut found = 0;
+    for seed in 1..=40 {
+        let lines = drawn_lines(&pool, seed, 40);
+        let text = IndexedLines::new(&lines);
+        for name in ["x", "x1", "g", "y"] {
+            for before in 0..=lines.len() {
+                let read = sole_rhs_read_per_use(&text, name, before);
+                found += usize::from(read.is_some());
+                assert_eq!(
+                    sole_rhs(&text, name, before),
+                    read,
+                    "{name} before {before} with {seed}"
+                );
+            }
+        }
+    }
+    assert!(found > 0, "no use found a right-hand side");
 }

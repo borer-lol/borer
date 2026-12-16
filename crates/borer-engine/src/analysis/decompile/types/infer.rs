@@ -1164,10 +1164,9 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// An assignment after the call does not reach it. A global (`// @`)
 /// can change between the assignment and the call, so it is not followed.
 /// A compound assignment or an increment before the use (`format += 3`)
-/// moves the text, so that name is not followed either. Only the lines
-/// that mention `name` as a word can assign or locate it, so only those
-/// are read, and of those no declaration, which assigns nothing: a line
-/// declaring every local would cost each name the length of the line.
+/// moves the text, so that name is not followed either. What the lines
+/// say of `name` is read once ([`writes_of`]) and asked of every use, so a
+/// name used on every line costs the text once, not once a use.
 ///
 /// # Arguments
 ///
@@ -1180,50 +1179,51 @@ fn call_is_whole(l: &Line<'_>) -> bool {
 /// The right-hand side, or `None` when `name` is a global, is written
 /// more than once before the use, or is not assigned before it.
 fn sole_rhs<'a>(text: &IndexedLines<'a>, name: &str, before: usize) -> Option<&'a str> {
-    let lines = text.lines();
-    let holding = text.words().on(name);
-    let held = |k: &usize| lines.get(*k);
-    let earlier = || {
-        (holding.iter().take_while(|&&k| k < before))
-            .filter_map(held)
-            .filter(|l| !is_declaration(l))
-    };
-    let mut found = None;
-    for line in earlier().filter(|l| !l.starts_with("//")) {
-        let code = line.split("//").next().unwrap_or("").trim();
-        let Some(stmt) = code.strip_suffix(';') else {
-            continue;
-        };
-        let Some((lhs, rhs)) = stmt.split_once(" = ") else {
-            continue;
-        };
-        if lhs.trim() != name {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(rhs.trim());
-    }
-    found.filter(|_| {
-        !global_name(holding.iter().filter_map(held), name) && assigned_values(earlier(), name) == 1
+    let writes = text.writes(name, || writes_of(text, name));
+    writes.rhs.filter(|_| {
+        !writes.global && writes.plain.one_before(before) && writes.values.one_before(before)
     })
 }
 
-/// Tells whether `name` is a global the text locates with `// @`.
+/// Reads what the lines say of `name`'s assignments, for [`sole_rhs`].
+///
+/// Only the lines that mention `name` as a word can assign or locate it,
+/// so only those are read, and of those no declaration, which assigns
+/// nothing. A plain assignment is a line `name = rhs;` outside a comment;
+/// the values are those [`assigned_values`] counts, whose count over the
+/// lines before a use is the count after the last of them, since reading
+/// a line never lowers it.
 ///
 /// # Arguments
 ///
-/// * `lines` - Lines of the function, at least each that mentions `name`.
-/// * `name` - The variable.
+/// * `text` - The function, header lines included.
+/// * `name` - The variable, an identifier.
 ///
 /// # Returns
 ///
-/// Whether a declaration of `name` carries an address comment.
-fn global_name<'a>(lines: impl IntoIterator<Item = &'a String>, name: &str) -> bool {
-    lines
-        .into_iter()
-        .any(|l| global_words(l).is_some_and(|mut words| words.any(|w| w == name)))
+/// The assignments, each counted over the lines that name `name`.
+fn writes_of<'a>(text: &IndexedLines<'a>, name: &str) -> Writes<'a> {
+    let mut writes = Writes::default();
+    let mut values = AssignedValues::default();
+    let mut plain = 0usize;
+    for (k, line) in text.naming_at(name) {
+        writes.global |= global_words(line).is_some_and(|mut words| words.any(|w| w == name));
+        if is_declaration(line) {
+            continue;
+        }
+        values.add(line, name);
+        writes.values.reach(values.count(), k);
+        let code = line.split("//").next().unwrap_or("").trim();
+        if !line.starts_with("//")
+            && let Some((lhs, rhs)) = code.strip_suffix(';').and_then(|c| c.split_once(" = "))
+            && lhs.trim() == name
+        {
+            plain += 1;
+            writes.rhs.get_or_insert(rhs.trim());
+            writes.plain.reach(plain, k);
+        }
+    }
+    writes
 }
 
 /// The words before a line's `// @` address comment, `None` when it has

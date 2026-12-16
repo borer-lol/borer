@@ -7,7 +7,7 @@
 //! a `goto` looks like or where a line's indentation ends.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lexer;
@@ -110,6 +110,56 @@ impl<'a> WordLines<'a> {
     }
 }
 
+/// The lines on which a running count over a text's lines first reaches
+/// one and two.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Tally {
+    /// The line on which the count first reaches one.
+    one: Option<usize>,
+    /// The line on which the count first reaches two.
+    two: Option<usize>,
+}
+
+impl Tally {
+    /// Records the count after line `k`, the lines given in ascending order.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The count over the lines up to `k`; it never falls.
+    /// * `k` - The line index.
+    pub(super) fn reach(&mut self, count: usize, k: usize) {
+        if count >= 1 {
+            self.one.get_or_insert(k);
+        }
+        if count >= 2 {
+            self.two.get_or_insert(k);
+        }
+    }
+
+    /// Tells whether the count over the lines before `before` is one.
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - A line index.
+    pub(super) fn one_before(self, before: usize) -> bool {
+        self.one.is_some_and(|k| k < before) && self.two.is_none_or(|k| k >= before)
+    }
+}
+
+/// What a text's lines say of one name's assignments, wherever a use of
+/// it stands: read once, then asked of every use.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Writes<'a> {
+    /// Whether a line carrying an address comment (`// @`) names it.
+    pub(super) global: bool,
+    /// The right-hand side of its first plain assignment, `name = rhs;`.
+    pub(super) rhs: Option<&'a str>,
+    /// Its plain assignments.
+    pub(super) plain: Tally,
+    /// The values assigned it, constants counted once.
+    pub(super) values: Tally,
+}
+
 /// A function's lines, with the lines each word is on read the first time
 /// a reader asks for them.
 #[derive(Debug)]
@@ -118,6 +168,8 @@ pub(super) struct IndexedLines<'a> {
     lines: &'a [String],
     /// Each word with the lines it is on, once read.
     words: OnceCell<WordLines<'a>>,
+    /// Each name asked about with its assignments, once read.
+    writes: RefCell<BTreeMap<String, Writes<'a>>>,
 }
 
 impl<'a> IndexedLines<'a> {
@@ -130,6 +182,7 @@ impl<'a> IndexedLines<'a> {
         Self {
             lines,
             words: OnceCell::new(),
+            writes: RefCell::default(),
         }
     }
 
@@ -150,6 +203,26 @@ impl<'a> IndexedLines<'a> {
     /// The index of [`Self::lines()`].
     pub(super) fn words(&self) -> &WordLines<'a> {
         self.words.get_or_init(|| WordLines::of(self.lines))
+    }
+
+    /// Returns what the lines say of `name`'s assignments, reading them
+    /// with `read` the first time `name` is asked about.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - An identifier.
+    /// * `read` - Reads the assignments; the same reader for every name.
+    ///
+    /// # Returns
+    ///
+    /// The assignments, read now or the first time.
+    pub(super) fn writes(&self, name: &str, read: impl FnOnce() -> Writes<'a>) -> Writes<'a> {
+        if let Some(known) = self.writes.borrow().get(name) {
+            return *known;
+        }
+        let found = read();
+        self.writes.borrow_mut().insert(name.to_owned(), found);
+        found
     }
 
     /// Returns the lines that name `word` as a word, in order.

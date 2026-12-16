@@ -358,16 +358,40 @@ pub(super) fn assert_names(lines: &[String]) -> Vec<Rename> {
 /// * `lines` - The decompiled lines, or at least each that mentions `var`.
 /// * `var` - The variable.
 pub(super) fn assigned_values<'a>(lines: impl IntoIterator<Item = &'a String>, var: &str) -> usize {
-    /// Operators that write their left side from its old value.
-    const UPDATES: [&str; 12] = [
-        "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
-    ];
-    let mut constants: BTreeSet<u64> = BTreeSet::new();
-    let mut others = 0usize;
-    for line in lines
-        .into_iter()
-        .filter(|l| l.contains(var) && !l.trim_start().starts_with("//"))
-    {
+    let mut values = AssignedValues::default();
+    for line in lines {
+        values.add(line, var);
+    }
+    values.count()
+}
+
+/// The values the lines read so far assign a variable ([`assigned_values`]).
+///
+/// Reading a line only adds values, so the count never falls: the count
+/// after the lines before some line is the count over those lines.
+#[derive(Debug, Default)]
+pub(super) struct AssignedValues {
+    /// The distinct constants assigned.
+    constants: BTreeSet<u64>,
+    /// The other assignments, compound ones and increments, each a value.
+    others: usize,
+}
+
+impl AssignedValues {
+    /// Adds the values one line assigns `var`.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - A decompiled line.
+    /// * `var` - The variable.
+    pub(super) fn add(&mut self, line: &str, var: &str) {
+        /// Operators that write their left side from its old value.
+        const UPDATES: [&str; 12] = [
+            "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        ];
+        if !line.contains(var) || line.trim_start().starts_with("//") {
+            return;
+        }
         let code = without_literals(line);
         for (w, start, end) in words(&code) {
             if w != var {
@@ -382,26 +406,30 @@ pub(super) fn assigned_values<'a>(lines: impl IntoIterator<Item = &'a String>, v
             let starts_statement =
                 before.is_empty() || before.ends_with(['{', ';', '(', ',']) || chained;
             if before.ends_with("++") || before.ends_with("--") {
-                others += 1;
+                self.others += 1;
                 continue;
             }
             if !starts_statement {
                 continue;
             }
             if UPDATES.iter().any(|op| after.starts_with(op)) {
-                others += 1;
+                self.others += 1;
             } else if let Some(rest) = after.strip_prefix('=').filter(|r| !r.starts_with('=')) {
                 let value = rest.rsplit(" = ").next().unwrap_or(rest);
                 match parse_const(value.trim().trim_end_matches(';')) {
                     Some(c) => {
-                        constants.insert(c);
+                        self.constants.insert(c);
                     }
-                    None => others += 1,
+                    None => self.others += 1,
                 }
             }
         }
     }
-    constants.len() + others
+
+    /// Returns how many values the lines read so far assign.
+    pub(super) fn count(&self) -> usize {
+        self.constants.len() + self.others
+    }
 }
 
 /// A variable and the name the function's asserts give it.
