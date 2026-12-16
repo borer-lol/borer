@@ -55,24 +55,16 @@ impl Listing {
     ///   not page the answer.
     /// * `places` - Where the rows hold addresses.
     pub(crate) fn read(text: String, total: Option<usize>, places: &'static [Place]) -> Listing {
-        let classified = table::classify(&text);
-        let columns = table::columns_of(&classified);
-        let mut at = 0usize;
-        let lines: Vec<(Line, Range<usize>)> = classified
-            .iter()
-            .zip(text.split_inclusive('\n'))
-            .map(|(&(kind, line), piece)| {
-                let range = at..at.saturating_add(line.len());
-                at = at.saturating_add(piece.len());
-                (kind, range)
-            })
-            .collect();
-        let rows = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, (kind, _))| *kind == Line::Row)
-            .map(|(i, _)| i)
-            .collect();
+        let columns = table::columns(&text);
+        let mut lines = Vec::new();
+        let mut rows = Vec::new();
+        for (kind, line) in table::classified(&text) {
+            if kind == Line::Row {
+                rows.push(lines.len());
+            }
+            let range = text.substr_range(line).map_or_default(Range::from);
+            lines.push((kind, range));
+        }
         Listing {
             text,
             lines,
@@ -140,11 +132,21 @@ impl Listing {
     /// The fields, `None` past the last row.
     #[must_use]
     pub fn fields(&self, row: usize) -> Option<Vec<&str>> {
-        let line = self.row(row)?;
-        Some(match &self.columns {
-            Some(names) => line.splitn(names.len(), '\t').collect(),
-            None => vec![line],
-        })
+        Some(self.cells(row)?.collect())
+    }
+
+    /// Splits one row, leaving tabs beyond the columns in the final cell.
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row, from 0.
+    ///
+    /// # Returns
+    ///
+    /// The cells, or `None` past the last row.
+    fn cells(&self, row: usize) -> Option<impl Iterator<Item = &str>> {
+        let count = self.columns.as_ref().map_or(1, Vec::len);
+        Some(self.row(row)?.splitn(count, '\t'))
     }
 
     /// Returns where this answer's rows hold addresses, as its resource
@@ -168,16 +170,15 @@ impl Listing {
     /// name, or for a word the row does not have.
     #[must_use]
     pub fn cell(&self, row: usize, at: Place) -> Option<&str> {
-        let fields = self.fields(row)?;
         match at {
             Place::Column(name) => {
                 let column = self.columns()?.iter().position(|c| c == name)?;
-                fields.get(column).copied()
+                self.cells(row)?.nth(column)
             }
             Place::Word(n) => self
                 .columns
                 .is_none()
-                .then(|| fields.first()?.split_whitespace().nth(n))
+                .then(|| self.row(row)?.split_whitespace().nth(n))
                 .flatten(),
         }
     }
@@ -218,6 +219,26 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::Listing;
+
+    /// Reads individual cells without losing row boundaries or extra tabs.
+    ///
+    /// # Panics
+    ///
+    /// When a cell differs from the corresponding field or word.
+    #[test]
+    fn cells_keep_tabs_in_the_last_column_and_skip_blank_lines() {
+        use super::Place;
+
+        let text = "# rows\r\n\r\na\tb\r\n1\tπ\t3\r\n\n1";
+        let tabbed = Listing::read(text.to_owned(), None, &[]);
+        assert_eq!(tabbed.cell(0, Place::Column("b")), Some("π\t3"));
+        assert_eq!(tabbed.cell(1, Place::Column("b")), None);
+        assert_eq!(tabbed.cell(0, Place::Word(0)), None);
+        assert_eq!(tabbed.cell(2, Place::Column("a")), None);
+        let plain = Listing::read("  x  y\tz\n".to_owned(), None, &[]);
+        assert_eq!(plain.cell(0, Place::Word(2)), Some("z"));
+        assert_eq!(plain.cell(0, Place::Column("a")), None);
+    }
 
     /// A listing spells its text as it was given, padded columns, a
     /// carriage return and a missing last newline included, and reads a
