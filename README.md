@@ -540,6 +540,11 @@ agents are in [`borer.rules`](borer.rules), and the terms for contributions in
 | [`borer-fixtures`](crates/borer-fixtures) | Programs the tests decompile and check against their source. |
 | [`borer-app`](app/borer-app) | The desktop app, in its own workspace under `app/` on Zed's crates. |
 
+Thanks to Greptile for providing free code reviews for Borer through its
+open source program.
+
+[![Greptile: The War on Bugs](https://www.greptile.com/badge.svg)](https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source)
+
 ## License
 
 Borer's original source code is available under the [MIT License](LICENSE).
