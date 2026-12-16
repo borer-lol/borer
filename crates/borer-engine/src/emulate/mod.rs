@@ -1154,8 +1154,8 @@ impl<'a> Emulator<'a> {
         self.trace.clear();
     }
 
-    /// Counts where the run's steps go: instructions executed per address
-    /// and reads off the stack per 4 KiB page ([`Emulator::profile`]).
+    /// Counts the entry and non-fall-through landings by address, and
+    /// reads off the stack per 4 KiB page ([`Emulator::profile`]).
     ///
     /// # Arguments
     ///
