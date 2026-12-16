@@ -1245,48 +1245,40 @@ impl<'a> Emulator<'a> {
         self.origin_at.clone()
     }
 
-    /// Names the loads and stores one step made, in the order it made them.
+    /// Lists changed general and XMM registers, followed by memory accesses
+    /// in instruction order.
     ///
     /// # Arguments
     ///
-    /// * `touched` - `(stored, address, width, value)` per access.
-    ///
-    /// # Returns
-    ///
-    /// `r<width>[addr]=value` per load and `w<width>[addr]=value` per
-    /// store, or an empty string.
-    fn memory_note(touched: &[(bool, u64, usize, u64)]) -> String {
-        touched
+    /// * `regs` - General registers before the instruction.
+    /// * `xmm` - Vector registers before the instruction.
+    fn step_changes(&self, regs: &[u64; 16], xmm: &[u128; 16]) -> String {
+        let general = readout_order(self.bitness).iter().filter_map(|name| {
+            let at = gpr_bank_index(named_register(name)?)?;
+            let now = self.regs.get(at)?;
+            (regs.get(at)? != now).then(|| format!("{name}={now:#x}"))
+        });
+        let vectors = xmm
             .iter()
-            .map(|&(stored, at, width, v)| {
-                let verb = if stored { "w" } else { "r" };
-                format!("{verb}{width}[{at:#x}]={v:#x}")
-            })
+            .zip(&self.xmm)
+            .enumerate()
+            .filter(|(_, (was, now))| was != now)
+            .map(|(n, (_, now))| format!("xmm{n}={now:#x}"));
+        let touched = self.step_memory.borrow();
+        let memory = touched.iter().map(|&(stored, at, width, v)| {
+            let verb = if stored { "w" } else { "r" };
+            format!("{verb}{width}[{at:#x}]={v:#x}")
+        });
+        let note = general
+            .chain(vectors)
+            .chain(memory)
             .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    /// Names the registers that differ between two snapshots.
-    ///
-    /// # Arguments
-    ///
-    /// * `before` - The register file before the instruction.
-    /// * `after` - The register file after it.
-    ///
-    /// # Returns
-    ///
-    /// `name=value` for each changed register, or an empty string.
-    fn register_changes(bitness: u32, before: &[u64; 16], after: &[u64; 16]) -> String {
-        readout_order(bitness)
-            .iter()
-            .filter_map(|name| {
-                let r = named_register(name)?;
-                let at = gpr_bank_index(r)?;
-                let (was, now) = (before.get(at)?, after.get(at)?);
-                (was != now).then(|| format!("{name}={now:#x}"))
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        if note.is_empty() {
+            "(no GPR or XMM changed)".to_owned()
+        } else {
+            note
+        }
     }
 
     /// Writes a byte into the emulator's memory before a run.
@@ -1477,29 +1469,21 @@ impl<'a> Emulator<'a> {
             self.last_ip = ip;
             self.steps += 1;
             self.note_step(ip);
-            let watched = self.trace_cap > 0;
-            let before = if watched { self.regs } else { [0; 16] };
             self.step_writes.clear();
-            if watched {
+            let before = (self.trace_cap > 0).then(|| {
                 self.step_memory.borrow_mut().clear();
-            }
+                (self.regs, self.xmm)
+            });
             let outcome = self.step(&instr);
             if self.origin.is_some() && self.origin_at.is_none() && self.born() {
                 self.origin_at = Some((ip, format!("{instr}")));
             }
-            if watched {
+            if let Some((regs, xmm)) = before {
                 if self.trace.len() >= self.trace_cap {
                     self.trace.pop_front();
                 }
-                let changed = Self::register_changes(self.bitness, &before, &self.regs);
-                let touched = Self::memory_note(&self.step_memory.borrow());
                 let note = match &outcome {
-                    Ok(_) if changed.is_empty() && touched.is_empty() => {
-                        String::from("(no register changed)")
-                    }
-                    Ok(_) if changed.is_empty() => touched,
-                    Ok(_) if touched.is_empty() => changed,
-                    Ok(_) => format!("{changed} {touched}"),
+                    Ok(_) => self.step_changes(&regs, &xmm),
                     Err(stop) => format!("stopped: {stop}"),
                 };
                 self.trace.push_back(format!("{ip:#x}  {instr}    {note}"));

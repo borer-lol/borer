@@ -535,6 +535,33 @@ fn a_trace_records_what_each_step_changed() {
     assert!(trace[0].contains("0x1008"), "{}", trace[0]);
 }
 
+/// A trace names vector changes even if the integer registers stay put.
+///
+/// # Panics
+///
+/// When the scalar move or sum leaves no trace, or an upper lane is missed.
+#[test]
+fn a_trace_shows_the_full_changed_xmm_register() {
+    let code = [
+        0xb8, 0, 0, 0x80, 0x3f, // ASM: mov eax,0x3f800000
+        0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x66, 0x0f, 0x76, 0xc9, // ASM: pcmpeqd xmm1,xmm1
+        0xc3, // ASM: ret
+    ];
+    let p = image(&code, &[]);
+    let mut emu = Emulator::new(&p, 10).expect("emulator");
+    emu.set_trace(5);
+    assert_eq!(emu.run(0x1000).stop, Stop::Returned);
+    let trace = emu.trace();
+    assert!(trace[1].ends_with("xmm0=0x3f800000"), "{trace:?}");
+    assert!(trace[2].ends_with("xmm0=0x40000000"), "{trace:?}");
+    assert!(
+        trace[3].ends_with(&format!("xmm1={:#x}", u128::MAX)),
+        "{trace:?}"
+    );
+}
+
 /// A trace follows a loop to its last iteration, not its first.
 ///
 /// A ring that kept the head would show the counter starting out; one
