@@ -1925,9 +1925,10 @@ pub(crate) mod tests {
             assert!(workspace.active_item_as::<StartItem>(cx).is_some());
         });
         let start = cx.debug_bounds("start-item").unwrap();
-        let title = cx.debug_bounds("title-bar").unwrap();
+        let frame = cx.debug_bounds("workspace-frame").unwrap();
+        let top = frame.origin.y + px(crate::shell::TOP_INSET_PX);
         assert!(
-            start.origin.y - title.bottom() < px(4.0),
+            (start.origin.y - top).abs() < px(4.0),
             "a tab bar sits over the start tab"
         );
         load_sample(&app, cx);
