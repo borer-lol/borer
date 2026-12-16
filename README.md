@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/borer-lol/borer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/borer-lol/borer?style=flat-square&labelColor=0b0c0e&color=26272b&label=release&logo=github&logoColor=EEEDE8"></a>
-  <a href="https://github.com/borer-lol/borer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/borer-lol/borer/ci.yml?branch=main&style=flat-square&labelColor=0b0c0e&color=26272b&label=ci&logo=githubactions&logoColor=EEEDE8"></a>
+  <a href="https://github.com/borer-lol/borer/actions/workflows/ci.yml?query=branch%3Adev"><img alt="CI" src="https://github.com/borer-lol/borer/actions/workflows/ci.yml/badge.svg?branch=dev"></a>
   <a href="#license"><img alt="MIT license for Borer source" src="https://img.shields.io/badge/license-MIT-26272b?style=flat-square&labelColor=0b0c0e&color=26272b"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=rust&logoColor=EEEDE8"></a>
   <a href="#a-desktop-app-held-to-the-same-bars"><img alt="Desktop app" src="https://img.shields.io/badge/desktop-app-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjQgMiA0MCA0NCI%2BPHBhdGggZD0iTTkuNSA0VjMwQTE0IDE0IDAgMCAwIDM3LjUgMzBBMTEuNyAxMS43IDAgMCAwIDE0LjEgMzBBOS40IDkuNCAwIDAgMCAzMi45IDMwQTcuMSA3LjEgMCAwIDAgMTguNyAzMEE0LjggNC44IDAgMCAwIDI4LjMgMzAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0VFRURFOCIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8%2BPC9zdmc%2B"></a>
