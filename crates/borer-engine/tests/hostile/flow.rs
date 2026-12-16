@@ -138,6 +138,38 @@ fn stores_each_read_through_a_computed_address_decompile_in_linear_time() {
     );
 }
 
+/// One call's result stored to many slots, which a read through a
+/// computed address then writes out, decompiles in linear time.
+///
+/// Each slot's line assigns it the same name, and retyping the slots asks
+/// of each line what that name was assigned once before it. Every ask read
+/// the lines naming the name up to its own, the square of the stores.
+#[test]
+fn one_value_stored_to_many_slots_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "one value in many slots",
+        300,
+        8,
+        32,
+        decompiled(|rungs| {
+            let rungs = wide(rungs);
+            let (mut code, close) = frame_of(0x20 + 8 * rungs + 8);
+            let callee = 7 + 5 + 8 * rungs + 4 + wide(close.len());
+            code.push(0xe8); // ASM: call the callee
+            code.extend(le32(callee - (wide(code.len()) + 4)));
+            for k in 0..rungs {
+                code.extend([0x48, 0x89, 0x84, 0x24]); // ASM: mov [rsp+0x20+8k], rax
+                code.extend(le32(0x20 + 8 * k));
+            }
+            code.extend([0x03, 0x44, 0x8c, 0x20]); // ASM: add eax, [rsp+rcx*4+0x20]
+            code.extend(close);
+            code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 1; ret
+            (code, Arch::X86_64)
+        }),
+    );
+}
+
 /// Stores to fresh slots, each followed by a call that takes a slot's
 /// address, decompile in linear time and memory.
 ///
