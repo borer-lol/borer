@@ -177,8 +177,41 @@ fn icon_of(name: &str) -> IconName {
 /// The color runs of each line of one code block: each run's bytes in its line and role.
 pub(crate) type Runs = Vec<Vec<(Range<usize>, Role)>>;
 
-/// The color runs of each code block of a text, by block; `None` for a block drawn plain.
-pub(crate) type Colors = Vec<Option<Runs>>;
+/// Colors one append-only message on demand, retaining closed blocks across chunks.
+#[derive(Default)]
+pub(super) struct Colors {
+    /// Byte count the last time the message was drawn.
+    bytes: usize,
+    /// Whether [`text::visible`] doubled backslashes, shifting earlier color runs.
+    escaped: bool,
+    /// Number of blocks whose closing fence was already drawn.
+    closed: usize,
+    /// Runs per block, including an open block until the text grows.
+    runs: Vec<Option<Runs>>,
+}
+
+impl Colors {
+    /// Writes out the text, keeping only runs whose byte ranges still match.
+    fn refresh<'a>(&mut self, said: &'a str) -> std::borrow::Cow<'a, str> {
+        let visible = text::visible(said);
+        if self.bytes != visible.len() {
+            let escaped = matches!(visible, std::borrow::Cow::Owned(_));
+            if self.escaped == escaped {
+                self.runs.truncate(self.closed);
+            } else {
+                self.escaped = escaped;
+                self.runs.clear();
+            }
+            self.bytes = visible.len();
+            self.closed = visible
+                .lines()
+                .filter(|line| line.trim_start().starts_with("```"))
+                .count()
+                / 2;
+        }
+        visible
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -226,35 +259,6 @@ pub(crate) fn code_runs(lang: &str, lines: &[&str]) -> Option<Runs> {
             })
             .collect(),
     )
-}
-
-/// Returns how many of `said`'s code blocks are closed: a reply still streaming may end
-/// inside one, which [`blocks`] runs to the end.
-///
-/// # Arguments
-///
-/// * `said` - The text, written out ([`text::visible`]).
-pub(crate) fn closed_code_blocks(said: &str) -> usize {
-    said.lines()
-        .filter(|line| line.trim_start().starts_with("```"))
-        .count()
-        / 2
-}
-
-/// Returns the color runs of each code block of `said` ([`code_runs`]), as a finished
-/// entry keeps them so they are read once.
-///
-/// # Arguments
-///
-/// * `said` - The entry's text, written out ([`text::visible`]).
-pub(crate) fn text_colors(said: &str) -> Colors {
-    blocks(said)
-        .into_iter()
-        .filter_map(|block| match block {
-            Block::Code(lang, lines) => Some(code_runs(lang, &lines)),
-            Block::Text(_) => None,
-        })
-        .collect()
 }
 
 /// Returns a text button as every one of the chat's is drawn: one size, so one height and
@@ -479,7 +483,7 @@ impl ChatPanel {
     /// * `window` - Window it is drawn in.
     /// * `cx` - Panel context.
     pub(super) fn entry(
-        &self,
+        &mut self,
         ix: usize,
         window: &mut gpui::Window,
         cx: &mut Context<'_, Self>,
@@ -489,23 +493,17 @@ impl ChatPanel {
             return div().into_any_element();
         };
         let turn_start = ix > 0 && matches!(entry, Entry::Person(_));
-        let kept = self.colors.get(&ix).or_else(|| {
-            self.streamed
-                .as_ref()
-                .filter(|(at, _)| *at == ix)
-                .map(|(_, kept)| kept)
-        });
         let body = match entry {
             Entry::Person(_) => {
+                let kept = self.colors.entry(ix).or_default();
                 self.thread
                     .update(cx, |thread, cx| match thread.entries().get(ix) {
-                        Some(Entry::Person(said)) => {
-                            person(ix, &text::visible(said), kept, window, cx)
-                        }
+                        Some(Entry::Person(said)) => person(ix, said, kept, window, cx),
                         _ => div().into_any_element(),
                     })
             }
             Entry::Model(_) => {
+                let kept = self.colors.entry(ix).or_default();
                 let first = !thread
                     .entries()
                     .get(..ix)
@@ -921,14 +919,14 @@ fn quiet(said: &str) -> AnyElement {
 /// # Arguments
 ///
 /// * `ix` - The entry's index in the thread.
-/// * `said` - What the person wrote, written out ([`text::visible`]).
-/// * `kept` - The color runs kept for its code blocks ([`text_colors`]).
+/// * `said` - What the person wrote.
+/// * `kept` - The color runs kept for its code blocks.
 /// * `window` - Window it is drawn in.
 /// * `cx` - App context.
 fn person(
     ix: usize,
     said: &str,
-    kept: Option<&Colors>,
+    kept: &mut Colors,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> AnyElement {
@@ -960,18 +958,18 @@ fn person(
 /// * `ix` - The entry's index in the thread.
 /// * `said` - What the model wrote, as it wrote it.
 /// * `opens` - The model's name when the reply opens its turn.
-/// * `kept` - The color runs kept for its code blocks ([`text_colors`]).
+/// * `kept` - The color runs kept for its code blocks.
 /// * `window` - Window it is drawn in.
 /// * `cx` - App context.
 fn model(
     ix: usize,
     said: &str,
     opens: Option<SharedString>,
-    kept: Option<&Colors>,
+    kept: &mut Colors,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> AnyElement {
-    let body = prose(ix, &text::visible(said), kept, window, cx);
+    let body = prose(ix, said, kept, window, cx);
     let group = SharedString::from(format!("chat-model-{ix}"));
     let copy = CopyButton::new(("chat-copy", ix), said.to_owned())
         .icon_size(IconSize::Small)
@@ -1007,21 +1005,21 @@ fn model(
 
 /// Returns `said` as running text and code blocks, code in the editor's font.
 ///
-/// A small C block ([`code_runs`]) takes the theme's syntax colors, from `kept` once the
-/// entry is finished, else read now; a code line is never wrapped, and its block scrolls
-/// sideways under an id made of the entry and the block's place, the same every frame.
+/// A small C block ([`code_runs`]) takes the theme's syntax colors. Only an unfinished
+/// block needs coloring again when the text grows. A code line is never wrapped, and its
+/// block scrolls sideways under the same id every frame.
 ///
 /// # Arguments
 ///
 /// * `ix` - The entry's index in the thread.
-/// * `said` - Its text, written out ([`text::visible`]).
-/// * `kept` - The color runs kept for the entry's closed code blocks ([`text_colors`]).
+/// * `said` - Its text before [`text::visible`] writes it out.
+/// * `kept` - The color runs kept for this entry.
 /// * `window` - Window it is drawn in.
 /// * `cx` - App context.
 fn prose(
     ix: usize,
     said: &str,
-    kept: Option<&Colors>,
+    kept: &mut Colors,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> AnyElement {
@@ -1035,9 +1033,10 @@ fn prose(
         colors.editor_background,
     );
     let palette = CodePalette::from_theme(cx.theme());
+    let visible = kept.refresh(said);
     let mut code = 0usize;
     let mut parts = Vec::new();
-    for block in blocks(said) {
+    for block in blocks(&visible) {
         parts.push(match block {
             Block::Text(said) => {
                 let (said, ranges) = spans(said);
@@ -1059,14 +1058,10 @@ fn prose(
                     .into_any_element()
             }
             Block::Code(lang, lines) => {
-                let read;
-                let runs = match kept.and_then(|k| k.get(code)) {
-                    Some(runs) => runs.as_ref(),
-                    None => {
-                        read = code_runs(lang, &lines);
-                        read.as_ref()
-                    }
-                };
+                if code == kept.runs.len() {
+                    kept.runs.push(code_runs(lang, &lines));
+                }
+                let runs = kept.runs.get(code).and_then(Option::as_ref);
                 let rows = lines.iter().enumerate().map(|(n, line)| {
                     let styled = StyledText::new((*line).to_owned());
                     let styled = match runs.and_then(|r| r.get(n)) {
