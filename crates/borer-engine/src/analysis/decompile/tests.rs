@@ -1019,29 +1019,43 @@ fn indexed_twin_tests_pair_what_the_scan_paired() {
     assert!(paired > 50, "{paired} twins: the inputs test too little");
 }
 
-/// Runs `check` on the emission state of a function with no code whose
-/// blocks have the predecessors `preds` and no successors.
+/// Runs `check` on the emission state of a function whose blocks each hold
+/// one `jmp` that writes nothing and have the successors `succs` and the
+/// predecessors `preds`.
 ///
 /// # Arguments
 ///
+/// * `succs` - Each block's successors.
 /// * `preds` - Each block's predecessors.
 /// * `check` - What runs on the state.
 fn on_bare_emit(
+    succs: Vec<Vec<usize>>,
     preds: Vec<Vec<usize>>,
     check: impl FnOnce(&mut super::Emit<'_, super::arch::X86>),
 ) {
+    use crate::isa::x86::{Decoder, DecoderOptions};
     let live = super::Live {
         regs: Vec::new(),
         need: Vec::new(),
         slots: None,
     };
     let n = preds.len();
-    let succs = vec![Vec::new(); n];
+    let blocks: Vec<super::BasicBlock> = (0..n)
+        .map(|b| super::BasicBlock {
+            start: 2 * crate::num::from_usize(b),
+            end: 2 * crate::num::from_usize(b) + 2,
+            term: super::BlockTerm::Jmp,
+            successors: smallvec::SmallVec::new(),
+        })
+        .collect();
+    let jmp = Decoder::with_ip(64, &[0xeb, 0x00], 0, DecoderOptions::NONE).decode(); // ASM: jmp $+2
+    let code = vec![vec![jmp]; n];
+    let (in_envs, processed) = (vec![super::lift::Env::entry(); n], vec![false; n]);
     check(&mut super::Emit {
         assumes: &[],
-        blocks: &[],
+        blocks: &blocks,
         bound: n,
-        code: &[],
+        code: &code,
         cycles: super::emit::Cycles::of(&succs),
         copy_calls: false,
         copy_stop: false,
@@ -1052,13 +1066,13 @@ fn on_bare_emit(
         emitted: vec![false; n],
         entry: 0,
         guards: std::collections::BTreeMap::new(),
-        in_envs: &[],
+        in_envs: &in_envs,
         live: &live,
         loops: Vec::new(),
         no_dup: std::collections::BTreeSet::new(),
         orders: Vec::new(),
         preds,
-        processed: &[],
+        processed: &processed,
         skipped: std::collections::BTreeSet::new(),
         starts: crate::fxmap::FxHashMap::default(),
         succs,
@@ -1071,10 +1085,14 @@ fn on_bare_emit(
 
 /// A trampoline whose one predecessor is not the header is not followed,
 /// and nothing is rewired: its predecessor still jumps to it.
+///
+/// Block 0 names block 2, a lone `jmp` to block 3 that only block 1
+/// enters; any other block would have been followed.
 #[test]
 fn a_trampoline_entered_from_another_block_is_not_followed() {
-    on_bare_emit(vec![Vec::new(), Vec::new(), vec![1], vec![2]], |st| {
-        st.succs = vec![vec![2], vec![2], vec![3], Vec::new()];
+    let succs = vec![vec![1], vec![2], vec![3], Vec::new()];
+    let preds = crate::analysis::predecessors(&succs);
+    on_bare_emit(succs, preds, |st| {
         let (succs, preds) = (st.succs.clone(), st.preds.clone());
         let mut journal = super::structure::Journal::default();
         assert_eq!(super::emit::follow_trampoline(st, 0, 2, &mut journal), 2);
@@ -1138,7 +1156,7 @@ fn cycle_by_scan(
 /// a predecessor, trampolines skipped and changes given back.
 #[test]
 fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
-    use super::emit::{Cycles, cycle_of};
+    use super::emit::cycle_of;
     use super::structure::{Journal, consume};
     let mut draw = Rng(0x6379_636c);
     let mut found = 0;
@@ -1153,9 +1171,7 @@ fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
                 preds[s].push(b);
             }
         }
-        on_bare_emit(preds, |st| {
-            st.cycles = Cycles::of(&succs);
-            st.succs = succs;
+        on_bare_emit(succs, preds, |st| {
             st.entry = draw.below(n);
             let (mut journal, mut marks) = (Journal::default(), Vec::new());
             for _ in 0..30 {
@@ -1210,7 +1226,7 @@ fn a_journal_of_changed_entries_restores_what_copies_restored() {
     for _ in 0..200 {
         let n = 1 + draw.below(12);
         let first = seeded_preds(&mut draw, n);
-        on_bare_emit(first.clone(), |st| {
+        on_bare_emit(vec![Vec::new(); n], first.clone(), |st| {
             let mut copied = first.clone();
             let mut journal = super::structure::Journal::default();
             let mut copies: Vec<(usize, Vec<usize>)> = Vec::new();
