@@ -1500,3 +1500,18 @@ fn a_stated_import_defines_a_library_type_first() {
         "{text}"
     );
 }
+
+/// A flag word passed through an unknown slot has no status type.
+#[test]
+fn an_untyped_call_keeps_the_argument_bits_numeric() {
+    let p = program64(&[
+        0x48, 0x8b, 1, // ASM: mov rax,[rcx]
+        0x41, 0xb8, 1, 0, 0, 0x80, // ASM: mov r8d,0x80000001
+        0xba, 1, 0, 0, 0, // ASM: mov edx,1
+        0xff, 0x90, 0x30, 3, 0, 0,    // ASM: call [rax+0x330]
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("(1, 0x80000001)"), "{text}");
+    assert!(!text.contains("STATUS_GUARD_PAGE_VIOLATION"), "{text}");
+}
