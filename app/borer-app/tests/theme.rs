@@ -440,6 +440,49 @@ fn the_theme_toggles_and_follows_the_system_again(cx: &mut TestAppContext) {
     assert_eq!(notice(cx), None);
 }
 
+/// A toggle queued behind following a dark system flips that dark mode, even while the
+/// app still shows light.
+#[gpui::test]
+fn a_queued_toggle_flips_the_system_appearance(cx: &mut TestAppContext) {
+    cx.update(boot);
+    run(&ToggleTheme, cx);
+    assert_eq!(shown(cx), "borer light");
+    cx.update(|cx| {
+        cx.dispatch_action(&FollowSystemTheme);
+        cx.dispatch_action(&ToggleTheme);
+    });
+    cx.run_until_parked();
+    assert_eq!(saved(cx), Some(ThemeAppearanceMode::Light));
+    assert_eq!(shown(cx), "borer light");
+}
+
+/// A toggle respects a pair edited outside the app and leaves a new single theme alone.
+#[gpui::test]
+async fn a_toggle_uses_the_selection_now_on_disk(cx: &mut TestAppContext) {
+    let path = themes_dir().join("night.json");
+    let files = [(
+        path.as_path(),
+        Some(family("night", "night dark", "dark", "{}")),
+    )];
+    let app_state = boot_with_files(&files, cx).await;
+    let fake = app_state.fs.as_fake();
+    let pair = br#"{"theme":{"mode":"light","light":"borer light","dark":"night dark"}}"#;
+    fake.insert_file(settings_file(), pair.to_vec()).await;
+    run(&ToggleTheme, cx);
+    assert_eq!(shown(cx), "night dark");
+    assert_eq!(saved(cx), Some(ThemeAppearanceMode::Dark));
+    let single = br#"{"theme":"borer light"}"#;
+    fake.insert_file(settings_file(), single.to_vec()).await;
+    run(&ToggleTheme, cx);
+    let text = fake
+        .load_bytes(settings_file())
+        .await
+        .expect("the settings");
+    assert_eq!(text.as_slice(), single);
+    let said = notice(cx).expect("the no-op is reported");
+    assert!(said.contains("nothing to switch"), "{said}");
+}
+
 /// A toggle keeps what else the person's settings file holds, its comments among it.
 #[gpui::test]
 async fn a_toggle_keeps_the_rest_of_the_settings_file(cx: &mut TestAppContext) {
@@ -850,6 +893,26 @@ async fn the_theme_picker_previews_keeps_and_puts_back(cx: &mut TestAppContext) 
         workspace.active_modal::<ThemePicker>(cx).is_some()
     });
     assert!(!open);
+}
+
+/// Choosing a light theme preserves a dark theme edited while the picker was open.
+#[gpui::test]
+async fn a_theme_choice_keeps_the_other_slot_on_disk(cx: &mut TestAppContext) {
+    let app_state = boot_with_files(&[], cx).await;
+    let (workspace, cx) = open_window(&app_state, cx);
+    pick(&workspace, "borer light", cx);
+    let pair = br#"{"theme":{"mode":"dark","light":"day light","dark":"night dark"}}"#;
+    app_state
+        .fs
+        .as_fake()
+        .insert_file(settings_file(), pair.to_vec())
+        .await;
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(saved(cx), Some(ThemeAppearanceMode::Light));
+    let text = app_state.fs.load(settings_file()).await.expect("written");
+    assert!(text.contains("borer light"), "{text}");
+    assert!(text.contains("night dark"), "{text}");
 }
 
 /// A theme the picker keeps over a settings file one field of which does not apply is

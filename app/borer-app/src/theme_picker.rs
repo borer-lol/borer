@@ -22,7 +22,7 @@ use ui::{ListItem, ListItemSpacing};
 use workspace::{DismissDecision, ModalView, Workspace};
 
 use crate::actions::{ImportTheme, ImportThemeFromZed, SelectTheme};
-use crate::app_settings::{ThemeChange, change_theme, choose_theme, save_settings};
+use crate::app_settings::{ThemeChange, change_theme, choose_theme};
 use crate::binary::Binary;
 use crate::commands;
 
@@ -279,14 +279,12 @@ impl PickerDelegate for ThemeDelegate {
         cx: &mut Context<'_, Picker<Self>>,
     ) {
         if let Some(meta) = self.selected_theme() {
-            let system = SystemAppearance::global(cx).0;
-            let chosen = choose_theme(&self.original.theme, &meta.name, meta.appearance, system);
+            let change = ThemeChange::Select {
+                name: meta.name.clone(),
+                appearance: meta.appearance,
+            };
             self.settled = true;
-            save_settings(
-                "theme",
-                move |content| content.theme.theme = Some(chosen),
-                cx,
-            );
+            change_theme(change, cx);
         }
         self.close(cx);
     }
