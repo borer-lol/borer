@@ -423,6 +423,9 @@ pub(crate) fn keep_open_tabs(cx: &mut App) -> impl Future<Output = ()> + use<> {
 
 /// Returns the code tabs of `workspace`'s panes that show a function, by place, in tab order.
 ///
+/// Skips paths that cannot be stored as UTF-8. Otherwise one tab prevents the whole
+/// record from replacing the previous session's tabs.
+///
 /// # Arguments
 ///
 /// * `workspace` - The workspace.
@@ -436,7 +439,7 @@ pub(crate) fn open_tabs(workspace: &Workspace, cx: &App) -> Vec<SavedTab> {
             let place = place_of(&item, cx)?;
             let item = item.read(cx);
             Some(SavedTab {
-                path: item.loaded().path.clone(),
+                path: item.loaded().path.to_str()?.into(),
                 sha256: item.loaded().identity.clone(),
                 place,
                 top: item.top_line(),

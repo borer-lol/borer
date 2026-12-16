@@ -515,6 +515,42 @@ mod tests {
         assert_eq!(kept, open_now);
     }
 
+    /// A tab whose path is not UTF-8 neither blocks another window's tabs nor keeps
+    /// those tabs in the store once their window closes.
+    #[gpui::test]
+    async fn a_path_outside_utf8_does_not_block_tab_saves(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+
+        use crate::app_view::tests::{CALLER, open_place, sample, shown};
+        use crate::places::Place;
+        use crate::stored::{keep_open_tabs, open_tabs, saved_tabs};
+
+        let app_state = init(cx);
+        let (odd, vcx) = open(&app_state, cx);
+        let mut loaded = sample();
+        Arc::get_mut(&mut loaded).unwrap().path = crate::recent::tests::not_utf8();
+        open_place(
+            &odd.workspace,
+            &loaded,
+            Place::decompile(CALLER),
+            TabMode::Permanent,
+            vcx,
+        );
+        assert!(shown(&odd.workspace, vcx).is_some());
+
+        let (other, vcx) = open(&app_state, cx);
+        open_caller(&other.workspace, TabMode::Permanent, vcx);
+        vcx.run_until_parked();
+        let expected = other.workspace.read_with(vcx, open_tabs);
+        assert_eq!(expected.len(), 1);
+        vcx.dispatch_action(workspace::CloseWindow);
+        vcx.run_until_parked();
+        assert_eq!(cx.update(|cx| saved_tabs(cx)).unwrap(), expected);
+
+        cx.update(keep_open_tabs).await;
+        assert!(cx.update(|cx| saved_tabs(cx)).unwrap().is_empty());
+    }
+
     /// An app-wide notice reaches the workspace of every shell window, each of two, and is
     /// taken back from both.
     ///
