@@ -61,18 +61,17 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     let typed: Vec<(String, &'static str)> = declared
         .into_iter()
         .filter_map(|name| {
-            let at = uses.on(&name);
-            let reads = at
-                .iter()
-                .filter_map(|&k| lines.get(k))
-                .filter(|l| !is_declaration(l));
+            let at: Vec<usize> = (uses.on(&name).iter().copied())
+                .filter(|&k| !uses.declares(k))
+                .collect();
+            let reads = at.iter().filter_map(|&k| lines.get(k));
             if inferred_type_on(&casts, reads, &name)
                 .and_then(integer_bits)
                 .is_some_and(|bits| bits < 32)
             {
                 return None;
             }
-            lane_type(&lines, at, &name, &sinks, &held)
+            lane_type(&lines, &at, &name, &sinks, &held)
                 .or_else(|| low.contains(&name).then_some("uint32_t"))
                 .map(|ty| (name, ty))
         })
@@ -217,7 +216,7 @@ pub(super) fn uint64_names(lines: &[String]) -> Vec<String> {
 /// # Arguments
 ///
 /// * `lines` - The function.
-/// * `at` - The lines that name `name`, in order.
+/// * `at` - The lines that name `name`, in order, declarations left out.
 /// * `name` - A `uint64_t` local.
 /// * `sinks` - The locals only the low 32 bits of a value reach
 ///   ([`masked_read`]).
@@ -239,7 +238,7 @@ fn lane_type(
     let mut compound = false;
     let mut whole = false;
     for line in at.iter().filter_map(|&k| lines.get(k)) {
-        if line.starts_with("//") || is_declaration(line) {
+        if line.starts_with("//") {
             continue;
         }
         let trimmed = line.trim();
@@ -665,10 +664,10 @@ fn low_demand(
                 !uses
                     .on(name)
                     .iter()
+                    .filter(|&&k| !uses.declares(k))
                     .filter_map(|&k| lines.get(k))
                     .all(|line| {
                         line.starts_with("//")
-                            || is_declaration(line)
                             || word_positions(line, name)
                                 .into_iter()
                                 .all(|p| low_read(line, p, name, &sinks))

@@ -11,6 +11,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lexer;
+use super::types::is_declaration;
 use crate::analysis::utypes::{CONTROL_WORDS, FAST_FAIL, TRAP};
 
 /// Tells whether a character can be part of an identifier.
@@ -49,8 +50,18 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
 /// finds it only on these lines, so a scan over them reads what one over
 /// every line reads. An index of a list ([`WordLines::of_words`]) answers
 /// only for the words in that list.
+///
+/// Each line an indexed word is on is also told a declaration or not
+/// ([`is_declaration`]) once, so a pass reading the lines of many names
+/// skips a declaration of all of them without reading it once per name.
 #[derive(Debug)]
-pub(super) struct WordLines<'a>(BTreeMap<&'a str, Vec<usize>>);
+pub(super) struct WordLines<'a> {
+    /// Each indexed word with the lines it is on, ascending.
+    lines_of: BTreeMap<&'a str, Vec<usize>>,
+    /// Whether each line is a declaration, by index; `false` on a line no
+    /// indexed word is on.
+    declarations: Vec<bool>,
+}
 
 impl<'a> WordLines<'a> {
     /// Indexes a text's lines.
@@ -84,16 +95,23 @@ impl<'a> WordLines<'a> {
     /// * `lines` - The text's lines.
     /// * `keep` - Whether a word is indexed; one left out is on no line.
     fn indexed<S: AsRef<str>>(lines: &'a [S], keep: impl Fn(&str) -> bool) -> Self {
-        let mut uses: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut lines_of: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        let mut declarations = Vec::with_capacity(lines.len());
         for (k, l) in lines.iter().enumerate() {
+            let mut indexed = false;
             for tok in tokens(l.as_ref()).filter(|t| keep(t)) {
-                let at = uses.entry(tok).or_default();
+                indexed = true;
+                let at = lines_of.entry(tok).or_default();
                 if at.last() != Some(&k) {
                     at.push(k);
                 }
             }
+            declarations.push(indexed && is_declaration(l.as_ref()));
         }
-        Self(uses)
+        Self {
+            lines_of,
+            declarations,
+        }
     }
 
     /// Returns the lines `word` is on.
@@ -106,7 +124,17 @@ impl<'a> WordLines<'a> {
     ///
     /// Their indices, ascending and without repeats.
     pub(super) fn on(&self, word: &str) -> &[usize] {
-        self.0.get(word).map_or(&[], Vec::as_slice)
+        self.lines_of.get(word).map_or(&[], Vec::as_slice)
+    }
+
+    /// Tells whether line `line` declares variables ([`is_declaration`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - A line index [`Self::on`] returned; any other line reads
+    ///   as no declaration.
+    pub(super) fn declares(&self, line: usize) -> bool {
+        self.declarations.get(line).copied().unwrap_or(false)
     }
 }
 
