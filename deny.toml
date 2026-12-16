@@ -46,13 +46,6 @@ allow = [
 ]
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
-# borer's own crates carry its copyleft license; dependencies stay permissive.
-exceptions = [
-  { allow = ["AGPL-3.0-only"], crate = "borer" },
-  { allow = ["AGPL-3.0-only"], crate = "borer-engine" },
-  { allow = ["AGPL-3.0-only"], crate = "borer-front" },
-  { allow = ["AGPL-3.0-only"], crate = "borer-live" },
-]
 
 [licenses.private]
 ignore = true

@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/borer-lol/borer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/borer-lol/borer?style=flat-square&labelColor=0b0c0e&color=26272b&label=release&logo=github&logoColor=EEEDE8"></a>
   <a href="https://github.com/borer-lol/borer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/borer-lol/borer/ci.yml?branch=main&style=flat-square&labelColor=0b0c0e&color=26272b&label=ci&logo=githubactions&logoColor=EEEDE8"></a>
-  <a href="LICENSE"><img alt="AGPL-3.0 license" src="https://img.shields.io/badge/license-AGPL--3.0-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=gnu&logoColor=EEEDE8"></a>
+  <a href="#license"><img alt="MIT license for Borer source" src="https://img.shields.io/badge/license-MIT-26272b?style=flat-square&labelColor=0b0c0e&color=26272b"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/rust-1.100.1-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=rust&logoColor=EEEDE8"></a>
   <a href="#a-desktop-app-held-to-the-same-bars"><img alt="Desktop app" src="https://img.shields.io/badge/desktop-app-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjQgMiA0MCA0NCI%2BPHBhdGggZD0iTTkuNSA0VjMwQTE0IDE0IDAgMCAwIDM3LjUgMzBBMTEuNyAxMS43IDAgMCAwIDE0LjEgMzBBOS40IDkuNCAwIDAgMCAzMi45IDMwQTcuMSA3LjEgMCAwIDAgMTguNyAzMEE0LjggNC44IDAgMCAwIDI4LjMgMzAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0VFRURFOCIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8%2BPC9zdmc%2B"></a>
   <a href="#command-line-and-mcp-server"><img alt="MCP server" src="https://img.shields.io/badge/MCP-server-26272b?style=flat-square&labelColor=0b0c0e&color=26272b&logo=modelcontextprotocol&logoColor=EEEDE8"></a>
@@ -538,18 +538,17 @@ agents are in [`borer.rules`](borer.rules), and the terms for contributions in
 | [`borer-front`](crates/borer-front) | What the server and the app share outside the engine: the default places, read from the environment, and writing a project file. |
 | [`borer-live`](crates/borer-live) | Read-only access to a running process. |
 | [`borer-fixtures`](crates/borer-fixtures) | Programs the tests decompile and check against their source. |
-| [`borer-app`](app/borer-app) | The desktop app, in its own workspace under `app/` on Zed's crates. AGPL-3.0 only. |
+| [`borer-app`](app/borer-app) | The desktop app, in its own workspace under `app/` on Zed's crates. |
 
 ## License
 
-borer is free software under the [GNU Affero General Public License
-v3.0](LICENSE) (AGPL-3.0-only). If you distribute borer or a modified version,
-or let users interact with a modified version over a network, you must offer
-its complete source under the same license. Versions 0.1.0 and 0.1.1 were
-released under MIT. A commercial license is available for the main workspace
-(the engine, server and live crates) where the AGPL does not fit: open an
-issue or reach out on GitHub. The desktop app builds on GPL-3.0-or-later
-crates of Zed, so it is AGPL-3.0 only and outside that license.
+Borer's original source code is available under the [MIT License](LICENSE).
+This includes the engine, CLI, MCP server, desktop source and developer tools.
+
+The desktop executable links GPL-licensed Zed components. We distribute the
+combined executable under the [GNU GPL v3](packaging/borer-app/COPYING).
+Zed and other third-party components retain their own licenses. For older
+releases, see the license files shipped with each release.
 
 Third-party notices are in [NOTICE](NOTICE), and each release archive carries
 the licenses of everything the binary links. Ghidra is a project of the NSA.

@@ -10,14 +10,15 @@ Thanks for helping. Before you open a pull request:
 
 ## License of contributions
 
-borer is released under the [GNU Affero General Public License v3.0](LICENSE)
-(AGPL-3.0-only), and the maintainer also offers it under commercial terms.
+Borer's original source code, including the desktop app source, is available
+under the [MIT License](LICENSE). Third-party code retains its own terms.
+See the [desktop distribution terms](README.md#license).
 
 By submitting a contribution (code, documentation, tests or anything else) you
 agree that:
 
 1. you wrote it, or otherwise have the right to submit it;
-2. it is licensed to the project under the project's license; and
+2. you license your original contribution under the MIT License; and
 3. you grant imjustprism a perpetual, worldwide, non-exclusive, royalty-free,
    irrevocable license to use, modify, sublicense and relicense it, including
    under commercial or other license terms.
