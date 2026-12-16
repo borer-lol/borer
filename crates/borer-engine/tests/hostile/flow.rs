@@ -110,6 +110,42 @@ fn a_ladder_of_known_stores_decompiles_in_square_time() {
     );
 }
 
+/// Returns an x64 function whose frame holds a slot per rung above 0x20
+/// bytes of its own, the bytes `fill` writes between its opening and its
+/// return.
+///
+/// # Arguments
+///
+/// * `rungs` - The slots.
+/// * `fill` - Writes the function's body.
+fn slots_and_computed_loads(rungs: usize, fill: impl FnOnce(&mut Vec<u8>)) -> (Vec<u8>, Arch) {
+    let (mut code, close) = frame_of(0x20 + 8 * wide(rungs) + 8);
+    fill(&mut code);
+    code.extend(close);
+    (code, Arch::X86_64)
+}
+
+/// Writes a store of `rdx` to slot `k` of [`slots_and_computed_loads`].
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes so far.
+/// * `k` - The slot.
+fn store_rdx(code: &mut Vec<u8>, k: i64) {
+    code.extend([0x48, 0x89, 0x94, 0x24]); // ASM: mov [rsp+0x20+8k], rdx
+    code.extend(le32(0x20 + 8 * k));
+}
+
+/// Writes a load through a computed address that may reach any slot of
+/// [`slots_and_computed_loads`].
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes so far.
+fn computed_load(code: &mut Vec<u8>) {
+    code.extend([0x03, 0x44, 0x8c, 0x20]); // ASM: add eax, [rsp+rcx*4+0x20]
+}
+
 /// One block of stores to fresh slots, each followed by a load through a
 /// computed frame address, decompiles in linear time.
 ///
@@ -125,15 +161,39 @@ fn stores_each_read_through_a_computed_address_decompile_in_linear_time() {
         8,
         32,
         decompiled(|rungs| {
-            let rungs = wide(rungs);
-            let (mut code, close) = frame_of(0x20 + 8 * rungs + 8);
-            for k in 0..rungs {
-                code.extend([0x48, 0x89, 0x94, 0x24]); // ASM: mov [rsp+0x20+8k], rdx
-                code.extend(le32(0x20 + 8 * k));
-                code.extend([0x03, 0x44, 0x8c, 0x20]); // ASM: add eax, [rsp+rcx*4+0x20]
-            }
-            code.extend(close);
-            (code, Arch::X86_64)
+            slots_and_computed_loads(rungs, |code| {
+                for k in 0..wide(rungs) {
+                    store_rdx(code, k);
+                    computed_load(code);
+                }
+            })
+        }),
+    );
+}
+
+/// Stores to fresh slots, then as many loads through a computed frame
+/// address, each of which may read every slot, decompile in linear time.
+///
+/// The first load writes the stores out. Every later load went over each
+/// slot stored in the frame again, written out or not, the square of the
+/// stores.
+#[test]
+fn stores_then_loads_through_a_computed_address_decompile_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "stores then computed loads",
+        300,
+        8,
+        32,
+        decompiled(|rungs| {
+            slots_and_computed_loads(rungs, |code| {
+                for k in 0..wide(rungs) {
+                    store_rdx(code, k);
+                }
+                for _ in 0..rungs {
+                    computed_load(code);
+                }
+            })
         }),
     );
 }
