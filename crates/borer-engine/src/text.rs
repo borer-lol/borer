@@ -1057,7 +1057,7 @@ pub fn nearest<'a>(
     /// Fewest opening characters a candidate shares with the word to rank
     /// by them.
     const PREFIX_MIN: usize = 4;
-    if want.chars().take(NEAREST_WORD_MAX + 1).count() > NEAREST_WORD_MAX {
+    if n == 0 || want.chars().take(NEAREST_WORD_MAX + 1).count() > NEAREST_WORD_MAX {
         return Vec::new();
     }
     let want = want.trim().to_lowercase();
@@ -1073,15 +1073,16 @@ pub fn nearest<'a>(
             if len >= CONTAINED_MIN && lower.contains(&want) {
                 return Some((Near::Contains(lower.len()), c));
             }
-            let tail = lower.rsplit("::").next().unwrap_or(&lower);
-            let forms = [lower.as_str(), tail];
-            let edits = forms
-                .iter()
+            let tail = lower.rsplit_once("::").map(|(_, tail)| tail);
+            let forms = std::iter::once(lower.as_str()).chain(tail);
+            if let Some(edits) = forms
+                .clone()
                 .filter_map(|t| edits_within(&want, t, limit))
                 .min()
-                .map(Near::Edits);
-            let shared = forms
-                .iter()
+            {
+                return Some((Near::Edits(edits), c));
+            }
+            forms
                 .map(|t| {
                     t.chars()
                         .zip(want.chars())
@@ -1090,8 +1091,7 @@ pub fn nearest<'a>(
                 })
                 .max()
                 .filter(|&shared| shared >= PREFIX_MIN)
-                .map(|shared| Near::Prefix(std::cmp::Reverse(shared)));
-            edits.or(shared).map(|near| (near, c))
+                .map(|shared| (Near::Prefix(std::cmp::Reverse(shared)), c))
         })
         .collect();
     ranked.sort_unstable();
@@ -1117,14 +1117,16 @@ pub fn nearest<'a>(
 /// The edit count, or `None` when it is above `limit`.
 fn edits_within(a: &str, b: &str, limit: usize) -> Option<usize> {
     let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+    let max = a.len().saturating_add(limit).saturating_add(1);
+    let b: Vec<char> = b.chars().take(max).collect();
     if a.len().abs_diff(b.len()) > limit {
         return None;
     }
-    let mut before: Vec<usize> = Vec::new();
+    let mut before = Vec::with_capacity(b.len() + 1);
     let mut last: Vec<usize> = (0..=b.len()).collect();
+    let mut row = Vec::with_capacity(b.len() + 1);
     for (i, ca) in a.iter().enumerate() {
-        let mut row = Vec::with_capacity(b.len() + 1);
+        row.clear();
         row.push(i + 1);
         for (j, cb) in b.iter().enumerate() {
             let mut d = (last[j] + usize::from(ca != cb))
@@ -1138,7 +1140,8 @@ fn edits_within(a: &str, b: &str, limit: usize) -> Option<usize> {
         if row.iter().min().is_some_and(|&least| least > limit) {
             return None;
         }
-        before = std::mem::replace(&mut last, row);
+        std::mem::swap(&mut before, &mut last);
+        std::mem::swap(&mut last, &mut row);
     }
     last.last().copied().filter(|&d| d <= limit)
 }
@@ -1647,6 +1650,25 @@ mod tests {
         assert_eq!(edits_within("winmian", "winmain", 2), Some(1));
         assert_eq!(edits_within("winmian", "wwinmain", 2), Some(2));
         assert_eq!(edits_within("xy", "yx", 1), Some(1));
+    }
+
+    /// Ranks a whole word and a qualified suffix alike, even after a swap.
+    ///
+    /// # Panics
+    ///
+    /// When a zero limit reads a candidate or a long prefix outranks a swap.
+    #[test]
+    fn nearest_limits_work_without_losing_qualified_names() {
+        let names = ["métriste_longue", "métriuqe", "a::b::métriuqe"];
+        let mut candidates = names.into_iter();
+        assert!(nearest("word", &mut candidates, 0).is_empty());
+        assert_eq!(candidates.len(), names.len());
+        assert_eq!(
+            nearest("MÉTRIQUE", names, 3),
+            ["a::b::métriuqe", "métriuqe", "métriste_longue"]
+        );
+        assert_eq!(edits_within("éé", "éééé", 2), Some(2));
+        assert_eq!(edits_within("éé", "ééééé", 2), None);
     }
 
     /// A misspelled name finds the names it meant, nearest first.
