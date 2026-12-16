@@ -838,32 +838,25 @@ impl ReadIndex {
 ///
 /// Whether anything changed.
 pub(super) fn merge_return_assignments(lines: &mut Vec<String>) -> bool {
-    let mut changed = false;
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        let (pad, rest) = lines[i].split_at(indent_of(&lines[i]));
-        let merged = rest
-            .strip_suffix(';')
-            .and_then(|r| r.split_once(" = "))
-            .filter(|(v, _)| is_plain_var(v))
-            .filter(|(v, _)| {
-                let next = lines[i + 1].as_bytes();
-                next.len() == pad.len() + v.len() + 8
-                    && next.starts_with(pad.as_bytes())
-                    && next[pad.len()..].starts_with(b"return ")
-                    && next[pad.len() + 7..pad.len() + 7 + v.len()] == *v.as_bytes()
-                    && next[next.len() - 1] == b';'
-            })
-            .map(|(_, x)| format!("{pad}return {x};"));
-        if let Some(m) = merged {
-            lines[i] = m;
-            lines.remove(i + 1);
-            changed = true;
-        } else {
-            i += 1;
+    let before = lines.len();
+    lines.dedup_by(|next, prev| {
+        let (pad, rest) = prev.split_at(indent_of(prev));
+        let Some((v, x)) = rest.strip_suffix(';').and_then(|r| r.split_once(" = ")) else {
+            return false;
+        };
+        if !is_plain_var(v)
+            || next
+                .strip_prefix(pad)
+                .and_then(|r| r.strip_prefix("return "))
+                .and_then(|r| r.strip_suffix(';'))
+                != Some(v)
+        {
+            return false;
         }
-    }
-    changed
+        *prev = format!("{pad}return {x};");
+        true
+    });
+    lines.len() < before
 }
 
 /// Returns the class a declared parameter type points or refers to.

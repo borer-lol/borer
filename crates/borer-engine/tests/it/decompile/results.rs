@@ -514,6 +514,27 @@ fn a_dead_result_before_a_bare_return_is_dropped() {
     assert!(!text.contains("rax"), "{text}");
 }
 
+/// Splitting the final return folds every earlier guard's own result in
+/// order, preserving a store to a global even when it is returned at once.
+#[test]
+fn many_return_assignments_keep_their_values_and_order() {
+    let mut text = String::new();
+    let mut expected = String::new();
+    for i in 1..=256 {
+        text.push_str(&format!(
+            "if (a1 == {i}) {{\n  var1 = f({i});\n  return var1;\n}}\n"
+        ));
+        expected.push_str(&format!("if (a1 == {i}) {{\n  return f({i});\n}}\n"));
+    }
+    let global = "if (a1 == 0) {\n  g32_1000 = 5;\n  return g32_1000;\n}\n";
+    text.push_str(global);
+    expected.push_str(global);
+    text.push_str("if (a2 == 0) {\n  var1 = 1;\n} else {\n  var1 = 2;\n}\nreturn var1;\n");
+    expected.push_str("if (a2 == 0) {\n  return 1;\n}\nreturn 2;\n");
+    let out = polish(&text, 64, &borer_engine::pack::Packs::default());
+    assert_eq!(out, expected);
+}
+
 /// A register several calls write and no line reads holds results nobody
 /// reads: each call stands as a statement of its own.
 ///
