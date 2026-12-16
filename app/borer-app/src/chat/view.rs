@@ -12,7 +12,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Context, ElementId, Focusable as _,
     HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, div, px,
+    StatefulInteractiveElement as _, Styled as _, StyledText, div, px, svg,
 };
 use theme_settings::ThemeSettings;
 use ui::{
@@ -30,6 +30,7 @@ use super::thread::{
     Arg, Call, Chosen, Entry, FENCE_CLOSE, FENCE_OPEN, Fault, HEAD_BYTES, Phase, Ran,
 };
 use super::{ChatPanel, NewChatThread, PickChatModel, StopChat};
+use crate::app_assets::MARK_PATH;
 use crate::code_view::{CodePalette, Role};
 
 /// Debug selector of the header, for layout tests.
@@ -177,6 +178,29 @@ fn icon_of(name: &str) -> IconName {
         Some(true) => IconName::ToolSearch,
         Some(false) => IconName::ToolPencil,
         None => IconName::ToolHammer,
+    }
+}
+
+/// Returns the outcome of a call or its current progress.
+///
+/// # Arguments
+///
+/// * `ran` - Execution state of this tool call.
+fn tool_state(ran: &Ran) -> AnyElement {
+    match ran {
+        Ran::Running => small("running".to_owned(), Color::Accent),
+        Ran::Answered { bytes, .. } => h_flex()
+            .gap_1()
+            .child(
+                Icon::new(IconName::Check)
+                    .size(IconSize::XSmall)
+                    .color(Color::Success),
+            )
+            .child(small(size_of(*bytes), Color::Muted))
+            .into_any_element(),
+        Ran::Failed(_) => small("refused".to_owned(), Color::Error),
+        Ran::TimedOut => small("timed out".to_owned(), Color::Error),
+        Ran::Cancelled => small("cancelled".to_owned(), Color::Muted),
     }
 }
 
@@ -391,9 +415,9 @@ fn sideways(
 }
 
 impl ChatPanel {
-    /// Returns the header: the picker's button with where it sends, the thread's state as
-    /// a dot, and New Thread; where it sends goes under the button when both do not fit,
-    /// and is never cut.
+    /// Returns the thread controls above the model and its destination.
+    ///
+    /// The destination can wrap independently of the model name.
     pub(super) fn header(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let thread = self.thread.read(cx);
         let chosen = thread.chosen();
@@ -407,7 +431,7 @@ impl ChatPanel {
         let (dot, said) = match (thread.activity(), waits, chosen) {
             (Some((_, phase)), _, _) => (Color::Accent, phase.label()),
             (None, true, _) => (Color::Warning, "Waiting on you"),
-            (None, false, Some(_)) => (Color::Muted, "Idle"),
+            (None, false, Some(_)) => (Color::Muted, "Ready"),
             (None, false, None) => (Color::Disabled, "No model picked"),
         };
         let panel = cx.entity();
@@ -415,8 +439,8 @@ impl ChatPanel {
             .menu(move |_, cx| Some(cx.new(|cx| ChatPicker::new(&panel, cx))))
             .trigger_with_tooltip(
                 Button::new("chat-pick", label)
-                    .style(ButtonStyle::Subtle)
-                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Filled)
+                    .size(ButtonSize::Medium)
                     .truncate(true)
                     .start_icon(chosen.map(|c| {
                         Icon::new(c.endpoint.offered.icon())
@@ -433,52 +457,57 @@ impl ChatPanel {
             .with_handle(self.picker.clone())
             .anchor(gpui::Anchor::TopLeft)
             .offset(gpui::point(px(0.0), px(2.0)));
-        let hint = hint.map(|hint| {
-            div()
-                .min_w_0()
-                .py_2()
-                .debug_selector(|| HINT_SELECTOR.to_owned())
-                .child(Label::new(hint).size(LabelSize::Small).color(Color::Muted))
-        });
-        h_flex()
-            .min_h_8()
+        let controls = h_flex()
+            .gap_2()
+            .child(Icon::new(IconName::Chat).size(IconSize::Medium))
+            .child(Label::new("Assistant").weight(gpui::FontWeight::SEMIBOLD))
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .id("chat-status")
+                    .min_w_0()
+                    .gap_1p5()
+                    .tooltip(Tooltip::text(said))
+                    .child(Indicator::dot().color(dot))
+                    .child(
+                        Label::new(said)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                IconButton::new("chat-new-thread", IconName::Plus)
+                    .aria_label("New thread")
+                    .icon_size(IconSize::Medium)
+                    .style(ButtonStyle::OutlinedGhost)
+                    .tooltip(Tooltip::for_action_title("New Thread", &NewChatThread))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.thread.update(cx, super::thread::Thread::clear);
+                    })),
+            );
+        v_flex()
             .flex_none()
-            .items_start()
-            .px_2()
-            .py_1()
-            .gap_1()
+            .px_4()
+            .py_3()
+            .gap_2()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
             .debug_selector(|| HEADER_SELECTOR.to_owned())
+            .child(controls)
             .child(
                 h_flex()
-                    .min_w_0()
-                    .flex_1()
+                    .gap_2()
                     .flex_wrap()
-                    .gap_x_1()
-                    .child(div().min_w_0().py_1().child(picker))
-                    .children(hint),
-            )
-            .child(
-                div()
-                    .id("chat-status")
-                    .h_8()
-                    .flex()
-                    .items_center()
-                    .px_1()
-                    .tooltip(Tooltip::text(said))
-                    .child(Indicator::dot().color(dot)),
-            )
-            .child(
-                div().h_8().flex().items_center().child(
-                    IconButton::new("chat-new-thread", IconName::Plus)
-                        .aria_label("New thread")
-                        .icon_size(IconSize::Medium)
-                        .tooltip(Tooltip::for_action_title("New Thread", &NewChatThread))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.thread.update(cx, super::thread::Thread::clear);
-                        })),
-                ),
+                    .child(div().min_w_0().child(picker))
+                    .when_some(hint, |row, hint| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .debug_selector(|| HINT_SELECTOR.to_owned())
+                                .child(Label::new(hint).size(LabelSize::Small).color(Color::Muted)),
+                        )
+                    }),
             )
     }
 
@@ -534,7 +563,7 @@ impl ChatPanel {
                     })
             }
             Entry::Tool(_) => match thread.call_at(ix).cloned() {
-                Some(call) => self.tool(&call, window, cx),
+                Some(call) => return self.tool(&call, window, cx),
                 None => div().into_any_element(),
             },
             Entry::Notice(said) => {
@@ -576,6 +605,12 @@ impl ChatPanel {
     ) -> AnyElement {
         let ix = call.entry;
         let open = self.opened.contains(&ix);
+        let entries = self.thread.read(cx).entries();
+        let first = !matches!(
+            entries.get(..ix).and_then(<[_]>::last),
+            Some(Entry::Tool(_))
+        );
+        let last = !matches!(entries.get(ix.saturating_add(1)), Some(Entry::Tool(_)));
         let address = call
             .key
             .as_ref()
@@ -605,27 +640,11 @@ impl ChatPanel {
                     .into_any_element(),
             }
         });
-        let state = match &call.ran {
-            Ran::Running => small("running".to_owned(), Color::Accent),
-            Ran::Answered { bytes, .. } => h_flex()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(Color::Success),
-                )
-                .child(small(size_of(*bytes), Color::Muted))
-                .into_any_element(),
-            Ran::Failed(_) => small("refused".to_owned(), Color::Error),
-            Ran::TimedOut => small("timed out".to_owned(), Color::Error),
-            Ran::Cancelled => small("cancelled".to_owned(), Color::Muted),
-        };
         let row = h_flex()
             .id(("chat-call", ix))
-            .h_8()
-            .px_2()
-            .gap_1p5()
-            .rounded_lg()
+            .h_9()
+            .px_3()
+            .gap_2()
             .bg(cx.theme().colors().element_background)
             .cursor_pointer()
             .hover(|s| s.bg(cx.theme().colors().element_hover))
@@ -633,28 +652,38 @@ impl ChatPanel {
             .child(
                 Icon::new(icon_of(&call.name))
                     .size(IconSize::Small)
-                    .color(Color::Accent),
+                    .color(Color::Muted),
             )
             .child(
                 div().min_w_0().flex_shrink_0().max_w_1_2().child(
                     Label::new(text::visible(&call.name).into_owned())
-                        .size(LabelSize::Small)
+                        .weight(gpui::FontWeight::MEDIUM)
                         .truncate(),
                 ),
             )
             .children(key)
             .child(div().flex_1())
-            .child(div().flex_none().child(state))
+            .child(div().flex_none().child(tool_state(&call.ran)))
             .child(
                 Disclosure::new(("chat-call-open", ix), open)
                     .opened_icon(IconName::ChevronUp)
                     .closed_icon(IconName::ChevronDown)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_call(ix, cx))),
             );
-        v_flex()
-            .px_3()
-            .child(row)
-            .when(open, |col| col.child(details(call, window, cx)))
+        div()
+            .px_4()
+            .when(first, |d| d.pt_3())
+            .child(
+                v_flex()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .when(first, |d| d.rounded_t_lg())
+                    .when(!last, |d| d.border_b_0())
+                    .when(last, |d| d.rounded_b_lg())
+                    .child(row)
+                    .when(open, |col| col.child(details(call, window, cx))),
+            )
             .into_any_element()
     }
 
@@ -759,19 +788,13 @@ impl ChatPanel {
             )
     }
 
-    /// Returns the editor and its controls with the active turn or the shortcut hint.
-    pub(super) fn composer(
-        &self,
-        window: &gpui::Window,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
+    /// Returns the one action available at the right of the composer.
+    fn submit_button(&self, cx: &mut Context<'_, Self>) -> IconButton {
         let thread = self.thread.read(cx);
-        let activity = thread.activity();
-        let reason = thread.chosen().is_none().then_some("Pick a model to start");
-        let colors = cx.theme().colors();
-        let button = if activity.is_some() {
+        if thread.is_running() {
             IconButton::new("chat-stop", IconName::Stop)
                 .aria_label("Stop reply")
+                .size(ButtonSize::Large)
                 .icon_size(IconSize::Medium)
                 .icon_color(Color::Error)
                 .style(ButtonStyle::Tinted(TintColor::Error))
@@ -780,21 +803,41 @@ impl ChatPanel {
                     this.thread.update(cx, super::thread::Thread::stop);
                 }))
         } else {
-            let idle = reason.is_some() || !self.sendable;
+            let idle = thread.chosen().is_none() || !self.sendable;
             let style = if idle {
                 ButtonStyle::Filled
             } else {
                 ButtonStyle::Tinted(TintColor::Accent)
             };
-            IconButton::new("chat-send", IconName::Send)
+            IconButton::new("chat-send", IconName::ArrowUp)
                 .aria_label("Send message")
+                .size(ButtonSize::Large)
                 .icon_size(IconSize::Medium)
                 .style(style)
                 .icon_color(if idle { Color::Muted } else { Color::Accent })
                 .disabled(idle)
                 .tooltip(Tooltip::for_action_title("Send", &menu::Confirm))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-        };
+        }
+    }
+
+    /// Returns the composer with the current file, input and live turn controls.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The open binary's display name.
+    /// * `window` - The panel window for the focus outline.
+    /// * `cx` - The panel context.
+    pub(super) fn composer(
+        &self,
+        file: &str,
+        window: &gpui::Window,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        let thread = self.thread.read(cx);
+        let activity = thread.activity();
+        let reason = thread.chosen().is_none().then_some("Pick a model");
+        let colors = cx.theme().colors();
         let hint = match (activity, reason) {
             (Some((previous, phase)), _) => working(previous, phase, colors.text_accent),
             (None, Some(reason)) => div()
@@ -804,7 +847,7 @@ impl ChatPanel {
                 .hover(|s| s.underline())
                 .tooltip(Tooltip::for_action_title("Pick a Model", &PickChatModel))
                 .on_click(cx.listener(|this, _, window, cx| this.picker.show(window, cx)))
-                .child(small(reason.to_owned(), Color::Muted))
+                .child(small(reason.to_owned(), Color::Accent))
                 .into_any_element(),
             (None, None) => div()
                 .px_1()
@@ -819,44 +862,56 @@ impl ChatPanel {
         } else {
             colors.border
         };
-        div().flex_none().p_3().child(
+        let context = h_flex()
+            .min_w_0()
+            .gap_1p5()
+            .child(
+                Icon::new(IconName::File)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(super::shown(file))
+                    .color(Color::Muted)
+                    .size(LabelSize::Small)
+                    .truncate(),
+            );
+        v_flex().flex_none().p_4().gap_2().child(context).child(
             v_flex()
                 .rounded_xl()
                 .border_1()
                 .border_color(border)
                 .bg(colors.editor_background)
-                .child(div().px_3().pt_3().pb_2().child(self.input.clone()))
+                .child(div().min_h(px(60.0)).p_3().child(self.input.clone()))
                 .child(
                     h_flex()
                         .px_2()
-                        .pb_2()
-                        .gap_1()
+                        .py_2()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(colors.border_variant)
                         .child(div().min_w_0().flex_1().child(hint))
-                        .child(button),
+                        .child(self.submit_button(cx)),
                 ),
         )
     }
 
     /// Returns what an empty thread shows: what the chat does, and three questions to ask
     /// as buttons, each sent by a click and disabled until a model is picked.
-    pub(super) fn empty_state(&self, file: &str, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    pub(super) fn empty_state(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let can = self.thread.read(cx).chosen().is_some();
         let colors = cx.theme().colors();
         let asks = EXAMPLES.iter().enumerate().map(|(n, ask)| {
             let group = SharedString::from(format!("chat-example-{n}"));
             let line = div()
-                .text_ui_sm(cx)
-                .text_color(if can {
-                    colors.text_muted
-                } else {
-                    colors.text_disabled
-                })
+                .text_ui(cx)
+                .text_color(colors.text_muted)
                 .when(can, |line| {
                     line.group_hover(group.clone(), |s| s.text_color(colors.text))
                 })
                 .child(*ask);
             ButtonLike::new(("chat-example", n))
-                .style(ButtonStyle::OutlinedGhost)
+                .style(ButtonStyle::Subtle)
                 .full_width()
                 .auto_height()
                 .disabled(!can)
@@ -868,8 +923,12 @@ impl ChatPanel {
                     h_flex()
                         .group(group)
                         .w_full()
-                        .py_1p5()
-                        .gap_2()
+                        .px_2()
+                        .py_3()
+                        .gap_3()
+                        .when(n > 0, |row| {
+                            row.border_t_1().border_color(colors.border_variant)
+                        })
                         .child(div().min_w_0().flex_1().text_left().child(line))
                         .child(
                             Icon::new(IconName::ArrowUpRight)
@@ -878,28 +937,45 @@ impl ChatPanel {
                         ),
                 )
         });
+        let help = if can {
+            "Choose a question or write your own. You review each proposed edit."
+        } else {
+            "Pick a model above to ask a question. You review each proposed edit."
+        };
         v_flex()
+            .id("chat-starters")
+            .min_h_0()
             .flex_1()
-            .justify_center()
+            .overflow_y_scroll()
+            .items_center()
             .px_4()
+            .py_6()
             .child(
                 v_flex()
                     .w_full()
                     .max_w_96()
-                    .gap_3()
+                    .flex_none()
+                    .gap_4()
+                    .child(svg().path(MARK_PATH).size(px(36.0)).text_color(colors.text))
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(Label::new(format!("Ask about {file}")).size(LabelSize::Large))
                             .child(
-                                Label::new(
-                                    "The model reads the binary through borer's tools. Edits it proposes wait for you.",
-                                )
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                            ),
+                                Label::new("Ask about this file")
+                                    .size(LabelSize::Large)
+                                    .weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(Label::new(help).color(Color::Muted)),
                     )
-                    .child(v_flex().w_full().gap_2().children(asks)),
+                    .child(
+                        v_flex()
+                            .rounded_xl()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.editor_background)
+                            .children(asks),
+                    ),
             )
     }
 }
@@ -957,7 +1033,11 @@ fn working(previous: Option<Phase>, phase: Phase, accent: gpui::Hsla) -> AnyElem
                     .color(Color::Muted),
             )
         })
-        .child(small(phase.label().into(), Color::Accent))
+        .child(
+            Label::new(phase.label())
+                .color(Color::Accent)
+                .weight(gpui::FontWeight::MEDIUM),
+        )
         .child(dots)
         .into_any_element()
 }
@@ -1001,15 +1081,20 @@ fn person(
     let body = prose(ix, said, kept, window, cx);
     let colors = cx.theme().colors();
     div()
-        .px_3()
+        .flex()
+        .justify_end()
+        .pl_8()
+        .pr_4()
         .child(
             div()
-                .px_3()
-                .py_2()
-                .rounded_lg()
+                .min_w_0()
+                .max_w_full()
+                .px_4()
+                .py_3()
+                .rounded_xl()
                 .border_1()
                 .border_color(colors.border)
-                .bg(colors.elevated_surface_background)
+                .bg(colors.element_selected)
                 .child(body),
         )
         .into_any_element()
@@ -1043,20 +1128,20 @@ fn model(
         .icon_size(IconSize::Small)
         .tooltip_label("Copy reply")
         .visible_on_hover(group.clone());
-    let row = h_flex().h_6().gap_1p5();
+    let row = h_flex().h_6().gap_2();
     let (top, end) = match opens {
         Some(opens) => (
             Some(
                 row.child(
-                    Icon::new(IconName::Sparkle)
-                        .size(IconSize::Small)
-                        .color(Color::Accent),
+                    svg()
+                        .path(MARK_PATH)
+                        .size(px(18.0))
+                        .text_color(cx.theme().colors().text),
                 )
                 .child(
                     div().min_w_0().flex_1().child(
                         Label::new(opens)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
+                            .weight(gpui::FontWeight::SEMIBOLD)
                             .truncate(),
                     ),
                 )
@@ -1069,7 +1154,7 @@ fn model(
     v_flex()
         .group(group)
         .px_4()
-        .gap_1p5()
+        .gap_2()
         .children(top)
         .child(body)
         .children(end)
@@ -1098,6 +1183,7 @@ fn prose(
 ) -> AnyElement {
     let settings = ThemeSettings::get_global(cx);
     let mono = settings.buffer_font.family.clone();
+    let code_size = settings.buffer_font_size(cx);
     let colors = cx.theme().colors();
     let (text, span_bg, border, code_bg) = (
         colors.text,
@@ -1154,10 +1240,10 @@ fn prose(
                 code = code.saturating_add(1);
                 let body = v_flex()
                     .debug_selector(|| CODE_SELECTOR.to_owned())
-                    .px_2()
-                    .py_1p5()
+                    .px_3()
+                    .py_2()
                     .font_family(mono.clone())
-                    .text_ui_sm(cx)
+                    .text_size(code_size)
                     .whitespace_nowrap()
                     .children(rows);
                 div()
@@ -1172,9 +1258,9 @@ fn prose(
         });
     }
     v_flex()
-        .gap_2()
+        .gap_3()
         .text_ui(cx)
-        .line_height(gpui::relative(1.5))
+        .line_height(gpui::relative(1.6))
         .text_color(text)
         .children(parts)
         .into_any_element()
@@ -1281,11 +1367,9 @@ fn details(
     let unseen = (unseen > 0).then(|| small(format!("{} more", size_of(unseen)), Color::Muted));
     let colors = cx.theme().colors();
     v_flex()
-        .mt_1()
-        .rounded_lg()
         .overflow_hidden()
         .debug_selector(|| DETAILS_SELECTOR.to_owned())
-        .border_1()
+        .border_t_1()
         .border_color(colors.border_variant)
         .bg(colors.editor_background)
         .child(

@@ -745,7 +745,7 @@ impl Render for ChatPanel {
             .loaded()
             .map_or_default(|l| crate::recent::file_name(&l.program.path));
         let body = if self.thread.read(cx).entries().is_empty() {
-            self.empty_state(&file, cx).into_any_element()
+            self.empty_state(cx).into_any_element()
         } else {
             list(
                 self.list.clone(),
@@ -762,7 +762,7 @@ impl Render for ChatPanel {
             .child(self.header(cx))
             .child(body)
             .child(self.bars(cx))
-            .child(self.composer(window, cx))
+            .child(self.composer(&file, window, cx))
     }
 }
 
