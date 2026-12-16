@@ -7,11 +7,13 @@
 //! carries the workspace's key context and actions, as Zed's own root does, so a key
 //! pressed while nothing has focus still reaches them.
 
+use std::collections::BTreeMap;
+
 use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Task, TaskExt as _, Window,
-    WindowHandle, div, px,
+    WindowHandle, WindowId, div, px,
 };
 use theme::ActiveTheme as _;
 use workspace::notifications::simple_message_notification::MessageNotification;
@@ -110,7 +112,40 @@ impl Shell {
     }
 }
 
+/// The document a close request covers and the edits it may discard.
+#[derive(Debug)]
+struct CloseState {
+    /// The open document, absent in an empty window.
+    document: Option<u64>,
+    /// Fingerprint of the unsaved edits, absent when the document was clean.
+    edits: Option<u64>,
+}
+
 impl Shell {
+    /// Records the document and its unsaved edits before asking to close it.
+    fn close_state(&self, cx: &App) -> CloseState {
+        let binary = self.app.binary.read(cx);
+        let revision = binary.open_revision();
+        CloseState {
+            document: revision.map(|(document, _)| document),
+            edits: revision
+                .filter(|_| binary.is_unsaved())
+                .map(|(_, edits)| edits),
+        }
+    }
+
+    /// Returns whether closing still drops only the edits the person approved.
+    ///
+    /// A save can leave the same document clean. A window opened during Quit has
+    /// no approval and may only close while clean.
+    fn can_close(&self, approved: Option<&CloseState>, cx: &App) -> bool {
+        let now = self.close_state(cx);
+        let Some(approved) = approved else {
+            return now.edits.is_none();
+        };
+        now.document == approved.document && (now.edits.is_none() || now.edits == approved.edits)
+    }
+
     /// Asks whether the binary's edits no project file holds may go as `doing` drops them
     /// ([`Binary::settled`]).
     ///
@@ -150,6 +185,7 @@ impl Shell {
     /// * `window` - The window.
     /// * `cx` - Shell context.
     fn close(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let state = self.close_state(cx);
         let settled = self.settled("closing the window", cx);
         cx.spawn_in(window, async move |this, cx| {
             if !settled.await {
@@ -168,37 +204,61 @@ impl Shell {
             for flush in flushes {
                 flush.await;
             }
-            cx.update(|window, _| window.remove_window())
-                .context("removing the closed window")
+            this.update_in(cx, |shell, window, cx| {
+                if shell.can_close(Some(&state), cx) {
+                    window.remove_window();
+                }
+            })
+            .context("removing the closed window")
         })
         .detach_and_log_err(cx);
     }
 }
 
-/// Quits the app once no window's binary holds edits that no project file holds.
+/// Returns the handles of the app windows open now.
+fn shell_windows(cx: &App) -> impl Iterator<Item = WindowHandle<Shell>> + use<> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<Shell>())
+}
+
+/// Checks all windows again after the last prompt, including any opened while waiting.
+fn can_quit(approved: &BTreeMap<WindowId, CloseState>, cx: &App) -> bool {
+    shell_windows(cx).all(|window| {
+        window
+            .read(cx)
+            .is_ok_and(|shell| shell.can_close(approved.get(&window.window_id()), cx))
+    })
+}
+
+/// Quits the app once every window's unsaved edits are saved or approved for discard.
 ///
-/// Each window, one after another, asks to save or discard such edits
-/// ([`Binary::settled`]); a Cancel in any window keeps the app running.
+/// Each window asks in turn ([`Binary::settled`]). A cancellation or a new unsaved
+/// edit in an earlier window keeps the app running.
 ///
 /// # Arguments
 ///
 /// * `cx` - Application context listing the windows.
 pub fn quit(cx: &mut App) {
-    let shells: Vec<WindowHandle<Shell>> = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<Shell>())
-        .collect();
+    let shells = shell_windows(cx);
     cx.spawn(async move |cx| {
-        for shell in shells {
-            let settled = shell.update(cx, |shell, _, cx| shell.settled("quitting", cx));
-            if let Ok(settled) = settled
-                && !settled.await
-            {
+        let mut approved = BTreeMap::new();
+        for window in shells {
+            let Ok((state, settled)) = window.update(cx, |shell, _, cx| {
+                (shell.close_state(cx), shell.settled("quitting", cx))
+            }) else {
+                continue;
+            };
+            if !settled.await {
                 return;
             }
+            approved.insert(window.window_id(), state);
         }
-        cx.update(|cx| cx.quit());
+        cx.update(|cx| {
+            if can_quit(&approved, cx) {
+                cx.quit();
+            }
+        });
     })
     .detach();
 }
@@ -210,10 +270,7 @@ pub fn quit(cx: &mut App) {
 ///
 /// * `cx` - Application context listing the windows.
 pub fn flush_windows(cx: &mut App) -> impl Future<Output = ()> + use<> {
-    let flushes: Vec<Task<()>> = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<Shell>())
+    let flushes: Vec<Task<()>> = shell_windows(cx)
         .filter_map(|window| {
             window
                 .update(cx, |shell, window, cx| shell.flushes(window, cx))
@@ -329,11 +386,7 @@ pub fn dismiss_app_notice(id: &NotificationId, cx: &mut App) {
 /// * `f` - What to do in each workspace.
 fn each_workspace(cx: &mut App, f: impl Fn(&mut Workspace, &mut Context<'_, Workspace>) + 'static) {
     cx.defer(move |cx| {
-        let shells = cx
-            .windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<Shell>());
-        let workspaces: Vec<_> = shells
+        let workspaces: Vec<_> = shell_windows(cx)
             .filter_map(|shell| {
                 shell
                     .read_with(cx, |shell, _| shell.workspace().clone())
@@ -489,6 +542,62 @@ mod tests {
         cx.simulate_prompt_answer("Discard");
         cx.run_until_parked();
         assert!(cx.cx.update(|cx| cx.windows()).is_empty());
+    }
+
+    /// A clean window can switch documents before its asynchronous close finishes.
+    /// The new document stays open even when its edits match the old one's.
+    #[gpui::test]
+    fn closing_a_window_does_not_close_a_reopened_document(cx: &mut TestAppContext) {
+        let app_state = init(cx);
+        let (app, vcx) = open(&app_state, cx);
+        load_sample(&app, vcx);
+        let replacement = crate::app_view::tests::sample();
+        shell(vcx).update_in(vcx, |shell, window, cx| {
+            shell.close(window, cx);
+            app.binary.update(cx, |binary, cx| {
+                binary.close(cx);
+                binary.show_loaded(replacement, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    /// The last Quit answer cannot discard changes made in an earlier window while
+    /// that prompt waited, or edits in a window opened after the prompts began.
+    #[gpui::test]
+    async fn quit_rechecks_earlier_and_new_windows(cx: &mut TestAppContext) {
+        use super::{can_quit, shell_windows};
+        use crate::app_view::tests::rename_callee;
+
+        let states = |cx: &gpui::App| {
+            shell_windows(cx)
+                .map(|window| (window.window_id(), window.read(cx).unwrap().close_state(cx)))
+                .collect()
+        };
+        let app_state = init(cx);
+        let (first, vcx) = open(&app_state, cx);
+        load_sample(&first, vcx);
+        rename_callee(&first.binary, "first_edit", vcx);
+        let (second, vcx) = open(&app_state, cx);
+        load_sample(&second, vcx);
+        rename_callee(&second.binary, "second_edit", vcx);
+        let approved = vcx.cx.read(states);
+        let last = shell(vcx).update(vcx, |shell, cx| shell.settled("quitting", cx));
+        vcx.run_until_parked();
+        assert!(vcx.has_pending_prompt());
+        rename_callee(&first.binary, "later_edit", vcx);
+        vcx.simulate_prompt_answer("Discard");
+        vcx.run_until_parked();
+        assert!(last.await);
+        assert!(!cx.read(|cx| can_quit(&approved, cx)));
+
+        let current = cx.read(states);
+        let (new, vcx) = open(&app_state, cx);
+        load_sample(&new, vcx);
+        assert!(vcx.cx.read(|cx| can_quit(&current, cx)));
+        rename_callee(&new.binary, "new_edit", vcx);
+        assert!(!cx.read(|cx| can_quit(&current, cx)));
     }
 
     /// Closing the only window keeps its code tabs, and the quit that follows with no

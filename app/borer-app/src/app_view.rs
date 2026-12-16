@@ -1163,7 +1163,7 @@ pub(crate) mod tests {
 
     /// Renames the sample's callee to `name` through the edit path and waits for every
     /// view to settle.
-    fn rename_callee(binary: &Entity<Binary>, name: &str, cx: &mut VisualTestContext) {
+    pub(crate) fn rename_callee(binary: &Entity<Binary>, name: &str, cx: &mut VisualTestContext) {
         let rename = borer_engine::analysis::edit::Edit::Name {
             at: CALLEE,
             name: name.to_owned(),
