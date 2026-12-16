@@ -732,7 +732,7 @@ fn shown(text: &str) -> String {
 }
 
 impl Render for ChatPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let binary = self.binary.read(cx);
         if binary.loaded().is_none() {
             return v_flex()
@@ -762,7 +762,7 @@ impl Render for ChatPanel {
             .child(self.header(cx))
             .child(body)
             .child(self.bars(cx))
-            .child(self.composer(cx))
+            .child(self.composer(window, cx))
     }
 }
 
