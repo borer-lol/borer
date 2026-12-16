@@ -601,12 +601,9 @@ impl Emulator<'_> {
             | M::Vsubps
             | M::Vmulps
             | M::Vdivps => self.packed_float(i, m, Width::Single),
-            M::Cmpss | M::Vcmpss => self.scalar_cmp(i, Width::Single),
-            M::Cmpsd | M::Vcmpsd
-                if i.op0_kind() == OpKind::Register && i.op0_register().is_vector_register() =>
-            {
-                self.scalar_cmp(i, Width::Double)
-            }
+            M::Cmpps | M::Cmpss | M::Vcmpss => self.float_mask(i, Width::Single),
+            M::Cmpsd | M::Vcmpsd if i.op_count() >= 3 => self.float_mask(i, Width::Double),
+            M::Blendps => self.blend_ps(i),
             M::Comisd | M::Ucomisd | M::Vcomisd | M::Vucomisd => {
                 self.float_compare(i, Width::Double)
             }
@@ -728,44 +725,70 @@ impl Emulator<'_> {
         self.vector_store(i, v)
     }
 
-    /// `cmpss` and `cmpsd`: the low lane becomes all ones when the
-    /// predicate holds, and zero otherwise.
-    ///
-    /// The eight SSE predicates are `eq`, `lt`, `le`, `unord`, `neq`,
-    /// `nlt`, `nle` and `ord`. A NaN makes the ordered ones false and the
-    /// negated ones true, and the two zeros compare equal, as C's
-    /// operators do. The bits above the lane stay. A predicate past 7 is
-    /// left unmodeled.
+    /// Compares the low scalar lane or all four `cmpps` lanes. Each
+    /// matching lane becomes all ones. Legacy SSE reads three predicate
+    /// bits, VEX five. A scalar compare preserves the other lanes.
     ///
     /// # Arguments
     ///
     /// * `i` - The compare.
-    /// * `width` - The lane.
+    /// * `width` - The lane precision.
     ///
     /// # Errors
     ///
-    /// When an operand cannot be read or written, or the predicate is past
-    /// 7.
-    fn scalar_cmp(&mut self, i: &Instruction, width: Width) -> Result<(), Stop> {
-        let rest_op = u32::from(i.op_count() >= 4);
-        let rest = self.vector_operand(i, rest_op)?;
-        let a = lo64(rest & width.lane());
-        let b = self.lane_operand(i, i.op_count() - 2, width.bytes())?;
-        let (x, y) = (width.to_f64(a), width.to_f64(b));
-        let unordered = x.is_nan() || y.is_nan();
-        let holds = match i.immediate8() & 0x1f {
-            0 => x == y,
-            1 => x < y,
-            2 => x <= y,
-            3 => unordered,
-            4 => x != y,
-            5 => unordered || x >= y,
-            6 => unordered || x > y,
-            7 => !unordered,
+    /// When an operand cannot be accessed or a VEX predicate is unsupported.
+    fn float_mask(&mut self, i: &Instruction, width: Width) -> Result<(), Stop> {
+        let vex = i.op_count() == 4;
+        let holds: fn(f64, f64) -> bool = match i.immediate8() & if vex { 31 } else { 7 } {
+            0 => |x, y| x == y,
+            1 => |x, y| x < y,
+            2 => |x, y| x <= y,
+            3 => |x, y| x.is_nan() || y.is_nan(),
+            4 => |x, y| x != y,
+            5 => |x, y| x.is_nan() || y.is_nan() || x >= y,
+            6 => |x, y| x.is_nan() || y.is_nan() || x > y,
+            7 => |x, y| !x.is_nan() && !y.is_nan(),
             _ => return Err(Stop::Unmodeled(format!("{:?}", i.mnemonic()))),
         };
-        let mask = if holds { width.lane() } else { 0 };
-        self.vector_store(i, (rest & !width.lane()) | mask)
+        let compare = |a, b| {
+            if holds(width.to_f64(a), width.to_f64(b)) {
+                u64::MAX
+            } else {
+                0
+            }
+        };
+        let left = self.vector_operand(i, u32::from(vex))?;
+        let result = if i.mnemonic() == Mnemonic::Cmpps {
+            packed(left, self.vector_operand(i, 1)?, width.bits(), compare)
+        } else {
+            let right = self.lane_operand(i, i.op_count() - 2, width.bytes())?;
+            let low = compare(lo64(left), right);
+            (left & !width.lane()) | (u128::from(low) & width.lane())
+        };
+        self.vector_store(i, result)
+    }
+
+    /// Selects each 32-bit lane from the source where its immediate bit
+    /// is set, keeping the destination's other lanes bit for bit.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The legacy `blendps` instruction.
+    ///
+    /// # Errors
+    ///
+    /// When an operand cannot be accessed.
+    fn blend_ps(&mut self, i: &Instruction) -> Result<(), Stop> {
+        let dest = self.vector_operand(i, 0)?;
+        let src = self.vector_operand(i, 1)?;
+        let mut result = dest;
+        for lane in 0..4 {
+            if i.immediate8() & (1 << lane) != 0 {
+                let mask = u128::from(u32::MAX) << (lane * 32);
+                result = (result & !mask) | (src & mask);
+            }
+        }
+        self.vector_store(i, result)
     }
 
     /// `comisd`, `ucomisd` and their single forms: zero, parity and carry
@@ -1201,6 +1224,57 @@ mod tests {
         assert_eq!(emu.register("r8"), Some(1), "3.5 is above 2");
         assert_eq!(emu.register("r9"), Some(1), "the root of 2 is below 2");
         assert_eq!(emu.register("r10"), Some(1), "0 / 0 compares unordered");
+    }
+
+    /// The four lanes compare equal (signed zeros), less, greater and
+    /// unordered. Each predicate sets just the corresponding sign bits.
+    #[test]
+    fn packed_comparisons_cover_all_eight_predicates() {
+        let data = [-0.0f32, -1.0, 4.0, f32::NAN, 0.0, 2.0, 3.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for (predicate, want) in (0u8..).zip([1, 2, 3, 8, 14, 13, 12, 7]) {
+            let code = [
+                0x0f, 0x10, 4, 0x25, 0, 0x20, 0, 0, // ASM: movups xmm0,[0x2000]
+                0x0f, 0xc2, 4, 0x25, 16, 0x20, 0, 0,
+                predicate, // ASM: cmpps xmm0,[0x2010],imm
+                0x0f, 0x50, 0xc0, 0xc3, // ASM: movmskps eax,xmm0; ret
+            ];
+            let emu = returned(image(&code, &data));
+            assert_eq!(emu.register("rax"), Some(want), "predicate {predicate}");
+            let [mask, ..] = emu.xmm();
+            for lane in 0..4 {
+                let bits = if want & (1 << lane) == 0 { 0 } else { u32::MAX };
+                assert_eq!(
+                    (mask >> (lane * 32)) & u128::from(u32::MAX),
+                    u128::from(bits)
+                );
+            }
+        }
+    }
+
+    /// A blend preserves complete lane payloads and ignores high mask bits.
+    #[test]
+    fn a_blend_selects_lanes_without_converting_them() {
+        let data: Vec<u8> = (0..32).collect();
+        for select in 0xf0u8..=0xff {
+            let code = [
+                0x0f, 0x10, 4, 0x25, 0, 0x20, 0, 0, // ASM: movups xmm0,[0x2000]
+                0x66, 0x0f, 0x3a, 0x0c, 4, 0x25, 16, 0x20, 0, 0,
+                select, // ASM: blendps xmm0,[0x2010],imm
+                0xc3,   // ASM: ret
+            ];
+            let [out, ..] = returned(image(&code, &data)).xmm();
+            for (k, byte) in out.to_le_bytes().into_iter().enumerate() {
+                let from = if select & (1 << (k / 4)) == 0 {
+                    k
+                } else {
+                    k + 16
+                };
+                assert_eq!(byte, data[from], "mask {select:#x}, byte {k}");
+            }
+        }
     }
 
     /// `ptest` sets ZF when the operands share no bits and CF when the
