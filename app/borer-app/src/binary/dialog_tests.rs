@@ -1,13 +1,16 @@
 //! Delayed project dialogs and saves when the window moves on.
 
+use std::sync::Arc;
+
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use super::{
-    Binary, Edit, HELPER, binary, open, open_project, rename, renamed_and_saved, scratch, state,
-    text_of, window,
-};
-use crate::binary::NO_BINARY;
+use borer_engine::analysis::edit::Edit;
+
+use super::tests::{binary, open, open_project, rename, renamed_and_saved, state, text_of, window};
+use super::{Binary, NO_BINARY};
+use crate::app_view::tests::sample;
 use crate::history::Way;
+use crate::worker::tests::{HELPER, scratch};
 
 /// Changes the helper's name after a prompt was shown.
 ///
@@ -150,5 +153,76 @@ fn closing_during_a_save_drops_its_continuation(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(text_of(&copy), text_of(&project));
     assert!(binary.read_with(cx, |b, _| b.status() == NO_BINARY));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project picked, read or dropped before the binary reopens cannot replace the
+/// fresh document's edits.
+#[gpui::test]
+fn pending_project_opens_stay_with_the_original_document(cx: &mut TestAppContext) {
+    let dir = scratch("pending-project");
+    let (binary, cx) = binary(cx);
+    let (exe, project, edited) = renamed_and_saved(&binary, &dir, cx);
+    let window = window(cx);
+    open(&binary, &exe, cx);
+    let fresh = binary.read_with(cx, |b, _| b.loaded().unwrap().clone());
+    assert_ne!(fresh.fingerprint, edited);
+    for read in [Binary::open_project, Binary::open_dropped] {
+        open(&binary, &exe, cx);
+        binary.update(cx, |b, cx| {
+            read(b, project.clone(), window, cx);
+            b.show_loaded(fresh.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state(&binary, cx).0, fresh.fingerprint);
+        assert!(binary.read_with(cx, |b, _| b.project.is_none()));
+    }
+    binary.update(cx, |b, cx| b.prompt_open_project(window, cx));
+    open(&binary, &exe, cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![project]));
+    cx.run_until_parked();
+    assert_eq!(state(&binary, cx).0, fresh.fingerprint);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A refusal from the old document cannot offer to force a project onto its replacement.
+#[gpui::test]
+fn stale_project_refusals_do_not_ask_to_force(cx: &mut TestAppContext) {
+    let dir = scratch("stale-refusal");
+    let (binary, cx) = binary(cx);
+    let (_, project, _) = renamed_and_saved(&binary, &dir, cx);
+    let window = window(cx);
+    let original = binary.read_with(cx, |b, _| b.loaded().unwrap().clone());
+    let other = sample();
+    assert_ne!(original.identity, other.identity);
+    let file = Arc::new(serde_json::from_str(&text_of(&project)).unwrap());
+    let status = binary.update(cx, |b, cx| {
+        b.show_loaded(other, cx);
+        b.admit(project, file, false, window, cx);
+        b.show_loaded(original, cx);
+        b.status().to_owned()
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(state(&binary, cx).2, status);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A failed write reports the error only in the document that requested it.
+#[gpui::test]
+fn failed_saves_do_not_change_a_replacement_document_status(cx: &mut TestAppContext) {
+    let dir = scratch("stale-write");
+    let (binary, cx) = binary(cx);
+    renamed_and_saved(&binary, &dir, cx);
+    let status = binary.update(cx, |b, cx| {
+        b.save_to(dir.clone(), cx);
+        b.show_loaded(sample(), cx);
+        b.status().to_owned()
+    });
+    cx.run_until_parked();
+    assert_eq!(state(&binary, cx).2, status);
+    binary.update(cx, |b, cx| b.save_to(dir.clone(), cx));
+    cx.run_until_parked();
+    assert!(state(&binary, cx).2.starts_with("project not saved"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

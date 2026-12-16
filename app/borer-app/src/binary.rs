@@ -539,17 +539,13 @@ impl Binary {
         self.window.is_some() && self.is_unsaved()
     }
 
-    /// Returns whether the document that asked a question is still open.
-    ///
-    /// # Arguments
-    ///
-    /// * `document` - The value of [`Self::document`] when the question was asked.
-    fn still_open(&self, document: u64) -> bool {
-        self.loaded.is_some() && self.document == document
+    /// Returns which open a project request belongs to, or `None` with no binary open.
+    fn open_document(&self) -> Option<u64> {
+        self.loaded.is_some().then_some(self.document)
     }
 
     /// Returns the document and edits a discard question refers to, or `None` with none open.
-    fn open_revision(&self) -> Option<(u64, u64)> {
+    pub(crate) fn open_revision(&self) -> Option<(u64, u64)> {
         self.loaded()
             .map(|loaded| (self.document, loaded.fingerprint))
     }
@@ -572,7 +568,7 @@ impl Binary {
         let Some(window) = self.window.filter(|_| self.is_unsaved()) else {
             return Task::ready(true);
         };
-        let document = self.document;
+        let document = self.open_document();
         let revision = self.open_revision();
         let question = format!("The binary has edits no project file holds; {doing} drops them.");
         cx.spawn(async move |this, cx| {
@@ -587,7 +583,7 @@ impl Binary {
             };
             match answer {
                 DISCARD => this.read_with(cx, |binary, _| binary.open_revision() == revision),
-                SAVE if this.read_with(cx, |binary, _| binary.still_open(document)) => {
+                SAVE if this.read_with(cx, |binary, _| binary.open_document() == document) => {
                     let (landed, saved) = oneshot::channel();
                     let then = move |_: &mut Self, _: &mut Context<'_, Self>| {
                         landed.send(()).unwrap_or_default();
@@ -595,7 +591,7 @@ impl Binary {
                     this.update(cx, |binary, cx| binary.save(false, then, cx));
                     saved.await.is_ok()
                         && this.read_with(cx, |binary, _| {
-                            binary.still_open(document) && !binary.is_unsaved()
+                            binary.open_document() == document && !binary.is_unsaved()
                         })
                 }
                 _ => false,
@@ -908,10 +904,13 @@ impl Binary {
             multiple: false,
             prompt: None,
         };
+        let document = self.open_document();
         self.pick(
             options,
             move |binary, mut paths, cx| {
-                if let Some(path) = paths.pop() {
+                if binary.open_document() == document
+                    && let Some(path) = paths.pop()
+                {
                     binary.open_project(path, window, cx);
                 }
             },
@@ -985,6 +984,7 @@ impl Binary {
         cx: &mut Context<'_, Self>,
     ) {
         let file = path.clone();
+        let document = self.open_document();
         let label = format!("Reading {}", file_name(&path));
         let read = spawn_engine(label, cx, move || read_project_blocking(&file));
         cx.spawn(async move |this, cx| {
@@ -995,6 +995,7 @@ impl Binary {
                 return;
             };
             this.update(cx, |binary, cx| match read {
+                Ok(_) if binary.open_document() != document => {}
                 Ok(project) if binary.loaded.is_some() => {
                     let question = replaces(&path);
                     let project = Arc::new(project);
@@ -1029,11 +1030,13 @@ impl Binary {
     /// * `cx` - Binary context.
     fn read_project(&mut self, path: PathBuf, window: AnyWindowHandle, cx: &mut Context<'_, Self>) {
         let file = path.clone();
+        let document = self.open_document();
         let label = format!("Reading project {}", file_name(&path));
         self.run(
             label,
             move |_| read_project_blocking(&file),
             move |binary, _, out, cx| match out {
+                _ if binary.open_document() != document => {}
                 Ok(project) => binary.admit(path, Arc::new(project), false, window, cx),
                 Err(err) => binary.set_status(format!("project not read: {err:#}"), cx),
             },
@@ -1063,11 +1066,13 @@ impl Binary {
         cx: &mut Context<'_, Self>,
     ) {
         let kept = file.clone();
+        let document = self.open_document();
         let label = format!("Opening project {}", file_name(&path));
         self.run(
             label,
             move |loaded| open_project_blocking(loaded, &kept, force),
             move |binary, base, out, cx| match out {
+                _ if binary.open_document() != document => {}
                 Ok((next, said, left_out)) => {
                     let saved = next.fingerprint;
                     if binary.advance(&base, next, cx) {
@@ -1179,7 +1184,7 @@ impl Binary {
             self.set_status("open a binary first".to_owned(), cx);
             return;
         };
-        let document = self.document;
+        let document = self.open_document();
         let dir = self
             .project
             .as_deref()
@@ -1195,7 +1200,7 @@ impl Binary {
         self.on_dialog(
             answer,
             move |binary, path, cx| {
-                if binary.still_open(document) {
+                if binary.open_document() == document {
                     binary.write_project(path, then, cx);
                 }
             },
@@ -1219,16 +1224,14 @@ impl Binary {
         cx: &mut Context<'_, Self>,
     ) {
         let file = path.clone();
-        let document = self.document;
+        let document = self.open_document();
         let label = format!("Saving project {}", file_name(&path));
         self.run(
             label,
             move |loaded| save_project_blocking(loaded, &file),
             move |binary, base, out, cx| match out {
+                _ if binary.open_document() != document => {}
                 Ok(()) => {
-                    if !binary.still_open(document) {
-                        return;
-                    }
                     let status = format!("saved project {}", path.display());
                     binary.saved = base.fingerprint;
                     binary.project = Some(path);
@@ -1535,6 +1538,13 @@ impl Digest {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test; gpui::test hides each body in an undocumented fn"
+)]
+mod dialog_tests;
+
+#[cfg(test)]
 impl Binary {
     /// Shows `path` as read since `since` with no engine load behind it, for tests of what
     /// draws a running load over time.
@@ -1586,8 +1596,6 @@ mod tests {
     use crate::app_view::tests::sample;
     use crate::worker::tests::{HELPER, scratch, tiny_pe};
     use crate::worker::{LoadedBinary, Shown, planned_blocking};
-
-    mod dialogs;
 
     impl Binary {
         /// Plans `edits` over the binary's state now and commits the plan through
@@ -1814,14 +1822,14 @@ mod tests {
     /// # Panics
     ///
     /// Panics if it does not read as UTF-8 text.
-    fn text_of(path: &Path) -> String {
+    pub(super) fn text_of(path: &Path) -> String {
         let bytes = borer_engine::program::read_regular(path, 1 << 20).unwrap();
         String::from_utf8(bytes).unwrap()
     }
 
     /// Returns a binary in a fresh window over an in-memory database, its loads reading no
     /// packs or symbol cache of the machine's, and the window.
-    fn binary(cx: &mut TestAppContext) -> (Entity<Binary>, &mut VisualTestContext) {
+    pub(super) fn binary(cx: &mut TestAppContext) -> (Entity<Binary>, &mut VisualTestContext) {
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             cx.set_global(crate::stored::FixedSources::default());
@@ -1831,19 +1839,19 @@ mod tests {
     }
 
     /// Returns the test window's handle.
-    fn window(cx: &mut VisualTestContext) -> AnyWindowHandle {
+    pub(super) fn window(cx: &mut VisualTestContext) -> AnyWindowHandle {
         cx.update(|window, _| window.window_handle())
     }
 
     /// Opens `exe` in `binary` and waits for the load.
-    fn open(binary: &Entity<Binary>, exe: &Path, cx: &mut VisualTestContext) {
+    pub(super) fn open(binary: &Entity<Binary>, exe: &Path, cx: &mut VisualTestContext) {
         let exe = exe.to_path_buf();
         binary.update(cx, |binary, cx| binary.open_path(exe, cx));
         cx.run_until_parked();
     }
 
     /// Asks `binary` to open the project at `path` and waits for it, or for its question.
-    fn open_project(binary: &Entity<Binary>, path: &Path, cx: &mut VisualTestContext) {
+    pub(super) fn open_project(binary: &Entity<Binary>, path: &Path, cx: &mut VisualTestContext) {
         let (path, window) = (path.to_path_buf(), window(cx));
         binary.update(cx, |binary, cx| binary.open_project(path, window, cx));
         cx.run_until_parked();
@@ -1854,7 +1862,10 @@ mod tests {
     /// # Panics
     ///
     /// Panics if no binary is open.
-    fn state(binary: &Entity<Binary>, cx: &mut VisualTestContext) -> (u64, String, String) {
+    pub(super) fn state(
+        binary: &Entity<Binary>,
+        cx: &mut VisualTestContext,
+    ) -> (u64, String, String) {
         binary.read_with(cx, |binary, _| {
             let loaded = binary.loaded().unwrap();
             (
@@ -1866,7 +1877,7 @@ mod tests {
     }
 
     /// Renames [`tiny_pe`]'s helper in `binary` through the edit path.
-    fn rename(binary: &Entity<Binary>, cx: &mut VisualTestContext) {
+    pub(super) fn rename(binary: &Entity<Binary>, cx: &mut VisualTestContext) {
         let rename = Edit::Name {
             at: HELPER,
             name: "renamed_helper".to_owned(),
@@ -1886,7 +1897,7 @@ mod tests {
     ///
     /// Panics if a step fails or the title's unsaved mark is wrong after the edit or the
     /// save.
-    fn renamed_and_saved(
+    pub(super) fn renamed_and_saved(
         binary: &Entity<Binary>,
         dir: &Path,
         cx: &mut VisualTestContext,
