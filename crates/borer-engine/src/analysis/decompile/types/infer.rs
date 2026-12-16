@@ -1445,7 +1445,9 @@ fn callee_slot(lines: &[String], l: &Line<'_>, k: usize) -> Option<Slot> {
 /// which C allows of no pointer. A call
 /// passing a copy of the parameter that only steps from it ([`copies`])
 /// says the same of the parameter. Every use is on a line that names the
-/// parameter or a copy as a word, so only those lines are read.
+/// parameter or a copy as a word, so only those lines are read. A
+/// declaration has no `(`, so no copy on it is passed to a call
+/// ([`argument_of`]): it says nothing of a copy and is not read for one.
 ///
 /// # Arguments
 ///
@@ -1504,7 +1506,7 @@ fn api_pointer(text: &Text<'_>, param: &str) -> Option<String> {
     {
         for (before, line) in indexed
             .naming_at(&copy)
-            .filter(|(_, l)| !l.starts_with("//"))
+            .filter(|&(k, l)| !l.starts_with("//") && !indexed.words().declares(k))
         {
             let l = Line::of(line);
             for at in word_positions(line, &copy) {

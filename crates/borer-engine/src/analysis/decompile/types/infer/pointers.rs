@@ -306,7 +306,8 @@ fn indexed_by_int(lines: &[String], tail: &str) -> bool {
 /// so it is left out.
 ///
 /// Every line that copies `param` or writes a copy names it as a word,
-/// so only those lines are read, in order.
+/// so only those lines are read, in order. A declaration assigns nothing,
+/// so it is not read for a copy's writes.
 ///
 /// # Arguments
 ///
@@ -325,7 +326,9 @@ pub(super) fn copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
                 continue;
             }
             let writes_dest = writes_whole(dest);
-            let writes = text.naming(dest).filter(|l| writes_dest(l.trim())).count();
+            let writes = (text.naming_at(dest))
+                .filter(|&(k, l)| !text.words().declares(k) && writes_dest(l.trim()))
+                .count();
             if writes == 1 {
                 out.push(dest.to_owned());
             }
@@ -349,7 +352,8 @@ fn writes_whole(dest: &str) -> impl Fn(&str) -> bool {
 /// that are never assigned outside that `for` header.
 ///
 /// Every header and write read names `param` or the copy as a word, so
-/// only those lines are read, in order.
+/// only those lines are read, in order. A declaration assigns nothing, so
+/// it is not read for a copy's writes.
 ///
 /// # Arguments
 ///
@@ -370,10 +374,10 @@ pub(super) fn for_init_copies(text: &IndexedLines<'_>, param: &str) -> Vec<Strin
         }
         let writes_dest = writes_whole(dest);
         let other_writes = text
-            .naming(dest)
-            .filter(|l| {
+            .naming_at(dest)
+            .filter(|&(k, l)| {
                 let t = l.trim();
-                !t.starts_with("for (") && writes_dest(t)
+                !text.words().declares(k) && !t.starts_with("for (") && writes_dest(t)
             })
             .count();
         if other_writes == 0 {
