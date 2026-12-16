@@ -1558,3 +1558,22 @@ fn only_a_status_parameter_names_a_status() {
         "{status}"
     );
 }
+
+/// A name ending in `__rdx` needs a matching primary call to be a companion.
+#[test]
+fn a_standalone_call_keeps_its_side_effects() {
+    let name = "ns::Box<int>::refresh__rdx(a1)";
+    for before in ["", "ns::Box<int>::refresh(a2);\n"] {
+        let text = cleanup(&format!("{before}rax = {name};\nreturn 0;\n"));
+        assert!(text.contains(name), "{text}");
+    }
+    let other = cleanup("f(a1);\nrdx = f__rdx(a2);\nreturn 0;\n");
+    assert!(other.contains("f__rdx(a2)"), "{other}");
+    let real = cleanup("f(a1);\nrax = f__rdx(a1);\nreturn 0;\n");
+    assert!(real.contains("f__rdx(a1)"), "{real}");
+    let pair = cleanup("rax = ns::get<int>(a1);\nrdx = ns::get<int>__rdx(a1);\nreturn rax;\n");
+    assert!(
+        pair.contains("ns::get<int>(a1)") && !pair.contains("__rdx"),
+        "{pair}"
+    );
+}

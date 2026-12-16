@@ -1328,7 +1328,8 @@ pub(super) fn drop_dead_assignments(
         let local = |name: &str| {
             is_register_name(name) || ["local_", "home_", "arg_"].iter().any(|p| own(name, p))
         };
-        let pure = !impure(rhs) || second_result(rhs);
+        let prev = at.checked_sub(1).and_then(|i| lines.get(i));
+        let pure = !impure(rhs) || second_result(rhs, line, prev.map(String::as_str));
         let call = !pure && lone_call(rhs);
         let kept: Vec<&str> = targets
             .iter()
@@ -1481,13 +1482,44 @@ pub(super) fn lone_call(rhs: &str) -> bool {
 /// arguments: no call of its own, only the register the call on the line
 /// before left a value in.
 ///
+/// The primary call may already name a parameter
+/// where the second result still names the incoming `rdx`.
+///
 /// # Arguments
 ///
 /// * `rhs` - The text after the last ` = `, without the `;`.
-pub(super) fn second_result(rhs: &str) -> bool {
+/// * `line` - The assignment, which must write the second result register.
+/// * `prev` - The preceding line, which must make the primary call.
+pub(super) fn second_result(rhs: &str, line: &str, prev: Option<&str>) -> bool {
+    if !line.trim_start().starts_with("rdx = ") {
+        return false;
+    }
     let Some((callee, args)) = rhs.strip_suffix(')').and_then(|s| s.split_once("__rdx(")) else {
         return false;
     };
+    let Some(line) = prev.and_then(|s| s.trim().strip_suffix(';')) else {
+        return false;
+    };
+    let primary = line.rsplit_once(" = ").map_or(line, |(_, call)| call);
+    let Some(passed) = primary
+        .strip_prefix(callee)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    if passed != args {
+        let passed = split_arguments(passed);
+        let copied = split_arguments(args);
+        if passed.len() != copied.len()
+            || !passed
+                .into_iter()
+                .zip(copied)
+                .all(|(a, b)| a == b || (is_param_name(a) && b == "rdx"))
+        {
+            return false;
+        }
+    }
     let name = callee
         .strip_suffix(" ->")
         .filter(|s| s.ends_with("::operator"))
@@ -1497,6 +1529,7 @@ pub(super) fn second_result(rhs: &str) -> bool {
         || !(name
             .chars()
             .all(|c| is_ident_char(c) || matches!(c, ':' | '~'))
+            || ctext::name_end(primary) == callee.len()
             || ctext::name_end(name) == name.len())
     {
         return false;

@@ -1489,20 +1489,15 @@ impl<'t> Text<'t> {
             let mut w = self.webs(v);
             let touch = std::mem::take(self.touch.get_mut(v).unwrap_or(&mut Vec::new()));
             for &i in &touch {
-                let Some(node) = self.graph.nodes.get(i) else {
+                let (Some(node), Some(o)) = (self.graph.nodes.get(i), self.occs.get(i)) else {
                     continue;
                 };
                 let Some(l) = node.line.and_then(|x| self.lines.get(x)) else {
                     continue;
                 };
-                let Some(o) = self.occs.get(i) else {
-                    continue;
-                };
                 let whole = node.span.0 == 0;
-                let dead = {
-                    let r = w.def_at(i);
-                    !w.read.contains(&r)
-                };
+                let r = w.def_at(i);
+                let dead = !w.read.contains(&r);
                 let dead_defs: Vec<usize> = o
                     .defs
                     .iter()
@@ -1516,7 +1511,11 @@ impl<'t> Text<'t> {
                     self.assigns.get(i).and_then(Option::as_ref),
                 ) {
                     let rhs = span_text(l, a.rhs);
-                    let pure = !impure(rhs) || second_result(rhs);
+                    let prev = node
+                        .line
+                        .and_then(|k| k.checked_sub(1))
+                        .and_then(|k| self.lines.get(k));
+                    let pure = !impure(rhs) || second_result(rhs, l.text, prev.map(|l| l.text));
                     let left = a
                         .targets
                         .iter()
