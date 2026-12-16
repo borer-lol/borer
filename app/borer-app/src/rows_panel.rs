@@ -24,8 +24,9 @@ use settings::{Settings as _, SettingsStore};
 use theme::{ActiveTheme as _, GlobalTheme};
 use theme_settings::ThemeSettings;
 use ui::{
-    Color, ColumnWidthConfig, KeyBinding, Label, LabelCommon as _, LabelSize,
-    ResizableColumnsState, Table, TableInteractionState, TableResizeBehavior, Tooltip, h_flex,
+    Color, ColumnWidthConfig, Icon, IconName, IconSize, KeyBinding, Label, LabelCommon as _,
+    LabelSize, ResizableColumnsState, Table, TableInteractionState, TableResizeBehavior, Tooltip,
+    h_flex,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
@@ -1280,22 +1281,19 @@ impl<K: RowKind> RowsPanel<K> {
             .iter()
             .enumerate()
             .map(|(ix, column)| {
-                let mark = match sort {
-                    Some(Sort {
-                        column: c,
-                        descending,
-                    }) if c == ix => {
-                        if descending {
-                            " v"
+                let label = Label::new(column.header).size(LabelSize::Small);
+                let label = h_flex()
+                    .gap_1()
+                    .child(label.color(Color::Muted))
+                    .when_some(sort.filter(|s| s.column == ix), |row, sort| {
+                        let arrow = if sort.descending {
+                            IconName::ArrowDown
                         } else {
-                            " ^"
-                        }
-                    }
-                    Some(_) | None => "",
-                };
-                let label = Label::new(format!("{}{mark}", column.header))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted);
+                            IconName::ArrowUp
+                        };
+                        let icon = Icon::new(arrow).size(IconSize::XSmall);
+                        row.child(icon.color(Color::Accent))
+                    });
                 let cell = aligned(column.align, label)
                     .font(ui_font.clone())
                     .debug_selector(|| HEADER_SELECTOR.to_owned());
@@ -1340,6 +1338,34 @@ impl<K: RowKind> RowsPanel<K> {
 }
 
 impl<K: RowKind> RowsPanel<K> {
+    /// Frames the filter and its shortcut, marking focus without changing their size.
+    fn filter_field(&self, window: &Window, cx: &App) -> Div {
+        let colors = cx.theme().colors();
+        let border = if self.filter.focus_handle(cx).is_focused(window) {
+            colors.border_focused
+        } else {
+            colors.border
+        };
+        h_flex()
+            .flex_none()
+            .mx_2()
+            .mb_1()
+            .px_2()
+            .py_1p5()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(colors.editor_background)
+            .child(
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(div().min_w_0().flex_1().child(self.filter.clone()))
+            .child(Self::filter_hint(cx))
+    }
+
     /// Returns `root` answering the actions about the highlighted row and the table:
     /// Xrefs, Show Hex, Cycle Sort and Focus Filter, each left to the workspace when the
     /// panel has nothing to answer it with.
@@ -1371,14 +1397,12 @@ impl<K: RowKind> RowsPanel<K> {
 }
 
 impl<K: RowKind> Render for RowsPanel<K> {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let rows = self.rows();
-        let header = h_flex()
-            .justify_between()
-            .gap_2()
-            .px(px(8.0))
-            .pt(px(6.0))
+        let header = K::PANEL
+            .heading()
             .child(Label::new(K::PANEL.title).weight(FontWeight::SEMIBOLD))
+            .child(div().flex_1())
             .children(rows.map(|rows| {
                 h_flex()
                     .min_w_0()
@@ -1404,14 +1428,7 @@ impl<K: RowKind> Render for RowsPanel<K> {
                     .color(Color::Warning),
             )
         });
-        let filter = K::FILTERS.then(|| {
-            h_flex()
-                .gap_2()
-                .px(px(8.0))
-                .py(px(6.0))
-                .child(div().flex_1().child(self.filter.clone()))
-                .child(Self::filter_hint(cx))
-        });
+        let filter = K::FILTERS.then(|| self.filter_field(window, cx));
         let body = match self.empty(cx) {
             Some(empty) => empty.card().render(cx),
             None => self.render_table(cx),

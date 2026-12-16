@@ -37,13 +37,10 @@ use crate::title_bar::MARK_CELL_PX;
 const CELL_PX: f32 = 32.0;
 
 /// Gap in logical pixels between rail cells.
-const GAP_PX: f32 = 2.0;
+const GAP_PX: f32 = 4.0;
 
 /// Padding in logical pixels above the first rail cell and below the last.
 const PAD_PX: f32 = 6.0;
-
-/// Corner radius in logical pixels of a rail cell.
-const RADIUS_PX: f32 = 5.0;
 
 /// Width in logical pixels of the bar marking the open panel's cell.
 const BAR_PX: f32 = 2.0;
@@ -373,11 +370,11 @@ impl Rail {
     ) -> AnyElement {
         let state = self.state(entry, window, cx);
         let colors = cx.theme().colors();
-        let (hover, lit, fg) = (colors.element_hover, colors.element_selected, colors.text);
+        let hover = colors.element_hover;
         let color = match state {
             CellState::Planned | CellState::NeedsBinary => Color::Disabled,
-            CellState::Closed => Color::Placeholder,
-            CellState::Open => Color::Default,
+            CellState::Closed => Color::Muted,
+            CellState::Open => Color::Accent,
         };
         let icon = entry.glyph.icon().size(IconSize::Medium).color(color);
         let cell = div()
@@ -387,16 +384,17 @@ impl Rail {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_PX))
+            .rounded_lg()
             .when(state == CellState::Open, |cell| {
-                cell.bg(lit).child(
+                cell.bg(colors.element_selected).child(
                     div()
                         .absolute()
                         .left(px(-(MARK_CELL_PX - CELL_PX) / 2.0))
-                        .top_0()
-                        .h_full()
+                        .top_2()
+                        .bottom_2()
                         .w(px(BAR_PX))
-                        .bg(fg),
+                        .rounded_full()
+                        .bg(colors.text_accent),
                 )
             })
             .child(icon);
@@ -439,7 +437,7 @@ impl Rail {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS_PX))
+            .rounded_lg()
             .cursor_pointer()
             .hover(move |cell| cell.bg(hover))
             .tooltip(Tooltip::for_action_title("Settings File", &open))
@@ -450,7 +448,7 @@ impl Rail {
                 Glyph::Zed(IconName::Settings)
                     .icon()
                     .size(IconSize::Medium)
-                    .color(Color::Placeholder),
+                    .color(Color::Muted),
             )
             .into_any_element()
     }

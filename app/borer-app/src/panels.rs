@@ -4,7 +4,8 @@
 //! title, icon, toggle, docks, size, rail hooks and activation priority); [`add_panels`] is
 //! the one way to add them to a workspace, each in the dock the last run left it active in.
 
-use gpui::{Action, App, Context, Entity, Window};
+use gpui::{Action, App, Context, Div, Entity, ParentElement as _, Styled as _, Window};
+use ui::{Color, IconSize, h_flex};
 use workspace::DockStructure;
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel};
@@ -42,6 +43,18 @@ pub struct PanelSpec {
     /// Returns whether the panel shows nothing older than the binary state of the given
     /// fingerprint; true while it is not docked.
     pub current: fn(&Workspace, Option<u64>, &App) -> bool,
+}
+
+impl PanelSpec {
+    /// Starts a dock header with the same icon as its rail button.
+    pub(crate) fn heading(&self) -> Div {
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .child(self.icon.icon().size(IconSize::Small).color(Color::Accent))
+    }
 }
 
 /// Registers every panel's toggle on `workspace`, docked or not yet, in reach as its
