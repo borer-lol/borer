@@ -692,7 +692,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     let entries: BTreeSet<u64> = st.functions.iter().map(|f| f.entry).collect();
     let mut xrefs: BTreeMap<u64, Vec<RefSite>> =
         std::mem::take(&mut st.xrefs).into_iter().collect();
-    record_table_refs(program, &entries, &st.functions, &mut xrefs);
+    record_table_refs(program, &entries, &st.take_covered(), &mut xrefs);
     analysis.noreturn = entries
         .iter()
         .copied()

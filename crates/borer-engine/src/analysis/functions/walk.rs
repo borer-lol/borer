@@ -963,47 +963,58 @@ impl WalkState<'_> {
     /// function's own counts, not a function it tail-calls backward, and the
     /// references a dropped guess's walk recorded go with it.
     pub(super) fn drop_held_guesses(&mut self) {
-        let case_blocks: FxHashSet<u64> = self.jump_tables.values().flatten().copied().collect();
         let xrefs = &self.xrefs;
         let called = |e: u64| {
             xrefs
                 .get(&e)
                 .is_some_and(|sites| sites.iter().any(|s| s.kind == RefKind::Call))
         };
-        let back_targets = |f: &Function| {
-            let own: BTreeSet<u64> = f.blocks.iter().map(|b| b.start).collect();
-            f.blocks
-                .iter()
-                .flat_map(|b| b.successors.iter().copied().filter(move |&t| t <= b.start))
-                .filter(|&t| t != f.entry && own.contains(&t))
-                .collect::<Vec<u64>>()
-        };
-        let mut order: Vec<&Function> = self.functions.iter().collect();
-        order.sort_by_key(|f| f.entry);
-        let mut heads: FxHashSet<u64> = order
-            .iter()
-            .filter(|f| !self.padded.contains(&f.entry))
-            .flat_map(|f| back_targets(f))
-            .collect();
         let mut held: Vec<u64> = Vec::new();
-        for f in order {
-            if !self.padded.contains(&f.entry) {
-                continue;
+        if !self.padded.is_empty() {
+            let add_heads = |f: &Function, heads: &mut FxHashSet<u64>| {
+                for b in &f.blocks {
+                    for &t in &b.successors {
+                        if t <= b.start
+                            && t != f.entry
+                            && self.padded.contains(&t)
+                            && f.blocks.binary_search_by_key(&t, |b| b.start).is_ok()
+                        {
+                            heads.insert(t);
+                        }
+                    }
+                }
+            };
+            let mut heads = FxHashSet::default();
+            let mut order = Vec::new();
+            for f in &self.functions {
+                if self.padded.contains(&f.entry) {
+                    order.push(f);
+                } else {
+                    add_heads(f, &mut heads);
+                }
             }
-            if heads.contains(&f.entry) && !called(f.entry) {
-                held.push(f.entry);
-            } else {
-                heads.extend(back_targets(f));
+            order.sort_by_key(|f| f.entry);
+            for f in order {
+                if heads.contains(&f.entry) && !called(f.entry) {
+                    held.push(f.entry);
+                } else {
+                    add_heads(f, &mut heads);
+                }
             }
+            held.retain(|&e| !opens_a_function(&mut self.worker.cursors, e));
         }
-        held.retain(|&e| !opens_a_function(&mut self.worker.cursors, e));
-        held.extend(
-            self.functions
-                .iter()
-                .map(|f| f.entry)
-                .filter(|&e| case_blocks.contains(&e) && !called(e)),
-        );
-        self.forget(&held);
+        if !self.jump_tables.is_empty() {
+            let cases: FxHashSet<u64> = self.jump_tables.values().flatten().copied().collect();
+            held.extend(
+                self.functions
+                    .iter()
+                    .map(|f| f.entry)
+                    .filter(|&e| cases.contains(&e) && !called(e)),
+            );
+        }
+        if !held.is_empty() {
+            self.forget(&held);
+        }
     }
 
     /// Drops functions and everything their walks recorded so they can be walked again.

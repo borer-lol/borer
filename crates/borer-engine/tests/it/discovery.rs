@@ -16,7 +16,7 @@
 use crate::raw;
 
 use borer_engine::analysis::decompile::decompile;
-use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::analysis::{Analysis, Overlay, RefKind};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section};
 use std::path::PathBuf;
@@ -778,6 +778,24 @@ fn a_pointed_at_endless_loop_is_a_function() {
     code.extend_from_slice(&[0xeb, 0xfe]); // ASM: jmp $
     let data = (TEXT + 0x20).to_le_bytes();
     assert_eq!(entries(&code, &data), vec![TEXT, TEXT + 0x20]);
+}
+
+/// A pointer into padding names data while a pointer to the same byte
+/// inside a function discovered after padding names no data.
+#[test]
+fn table_references_respect_blocks_found_after_padding() {
+    let code = [
+        0xc3, 0xcc, // ASM: ret; int3
+        0xb8, 0xcc, 0x00, 0x00, 0x00, 0xc3, // ASM: mov eax, 0xcc; ret
+    ];
+    let data = [(TEXT + 1).to_le_bytes(), (TEXT + 3).to_le_bytes()].concat();
+    let a = Analysis::compute(&raw::image(Arch::X86_64, &code, &data));
+    assert!(a.function(TEXT + 2).is_some());
+    assert_eq!(
+        a.xrefs_to(TEXT + 1).first().map(|s| s.kind),
+        Some(RefKind::Ptr)
+    );
+    assert!(a.xrefs_to(TEXT + 3).is_empty());
 }
 
 /// A guess rejected once is still a function when a call reaches it later.

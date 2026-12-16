@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::sets::{Covered, RelocSites, RelocWords};
 use super::{SEEDS_MAX, push_site};
-use crate::analysis::{Function, RefKind, RefSite, le_word, pointer_size, read_word};
+use crate::analysis::{RefKind, RefSite, le_word, pointer_size, read_word};
 use crate::isa::x86::{FlowControl, Instruction, OpKind, Register};
 use crate::num::{from_usize, saturating_usize};
 use crate::program::{Program, Section};
@@ -126,16 +126,14 @@ fn pointer_section_bytes<'a>(program: &'a Program, s: &Section, word: usize) -> 
 /// * `program` - The loaded image.
 /// * `entries` - Function entry addresses; most words in a data section
 ///   are not addresses at all, so a range check comes before the lookup.
-/// * `functions` - The functions, whose blocks tell code from data in an
-///   executable section.
+/// * `covered` - The final blocks, distinguishing code from data in executable sections.
 /// * `xrefs` - Reference sites, extended in place.
 pub(super) fn record_table_refs(
     program: &Program,
     entries: &BTreeSet<u64>,
-    functions: &[Function],
+    covered: &Covered,
     xrefs: &mut BTreeMap<u64, Vec<RefSite>>,
 ) {
-    let covered = Covered::new(program, functions);
     let word = saturating_usize(pointer_size(program));
     let sorted: Vec<u64> = entries.iter().copied().collect();
     let mapped = mapped_range(program);
