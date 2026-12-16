@@ -21,7 +21,10 @@ use gpui::{
 };
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
-use ui::{ActiveTheme as _, Color, Label, LabelCommon as _, LabelSize, v_flex};
+use ui::{
+    ActiveTheme as _, Color, Icon, IconName, IconSize, Label, LabelCommon as _, LabelSize, h_flex,
+    v_flex,
+};
 
 use workspace::Workspace;
 
@@ -751,14 +754,23 @@ impl Render for Annotator {
             .max_w_full()
             .overflow_hidden()
             .font(ThemeSettings::get_global(cx).ui_font.clone())
-            .px_2()
+            .px_3()
             .py_1()
             .gap_0p5()
             .border_1()
-            .rounded_sm()
-            .border_color(colors.border)
-            .bg(colors.editor_background)
-            .child(small(self.ask.title(), Color::Muted))
+            .rounded_lg()
+            .border_color(colors.border_focused)
+            .bg(colors.elevated_surface_background)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Pencil)
+                            .size(IconSize::XSmall)
+                            .color(Color::Accent),
+                    )
+                    .child(small(self.ask.title(), Color::Accent)),
+            )
             .child(div().w_full().child(self.input.clone()))
             .children(lines)
     }

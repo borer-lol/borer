@@ -544,13 +544,11 @@ fn header(tree: &CallTree) -> AnyElement {
     let showing = tree
         .root_level()
         .map(|(shown, total)| format!("showing {shown} of {total}"));
-    h_flex()
-        .px(px(8.0))
-        .py(px(4.0))
-        .gap_2()
-        .justify_between()
+    PANEL
+        .heading()
         .child(
             h_flex()
+                .flex_1()
                 .min_w_0()
                 .gap_2()
                 .child(
