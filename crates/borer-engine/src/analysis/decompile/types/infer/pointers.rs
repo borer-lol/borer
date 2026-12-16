@@ -357,14 +357,16 @@ fn writes_whole(dest: &str) -> impl Fn(&str) -> bool {
 ///
 /// Every header and write read names `param` or the copy as a word, so
 /// only those lines are read, in order. A declaration assigns nothing, so
-/// it is not read for a copy's writes.
+/// it is not read for a copy's writes. Whether a destination has another
+/// write is the same at every header, so check even a rejected name once.
 ///
 /// # Arguments
 ///
 /// * `text` - The function, header lines included.
 /// * `param` - The parameter name.
 pub(super) fn for_init_copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for line in text.naming(param).filter(|l| !l.starts_with("//")) {
         let init = header_parts(line.trim()).next();
         let Some((dest, _)) = init
@@ -373,18 +375,14 @@ pub(super) fn for_init_copies(text: &IndexedLines<'_>, param: &str) -> Vec<Strin
         else {
             continue;
         };
-        if !is_ident(dest) || dest == param || out.iter().any(|c| c == dest) {
+        if !is_ident(dest) || dest == param || !seen.insert(dest) {
             continue;
         }
         let writes_dest = writes_whole(dest);
-        let other_writes = text
-            .naming_at(dest)
-            .filter(|&(k, l)| {
-                let t = l.trim();
-                !text.words().declares(k) && !t.starts_with("for (") && writes_dest(t)
-            })
-            .count();
-        if other_writes == 0 {
+        if !text.naming_at(dest).any(|(k, l)| {
+            let t = l.trim();
+            !text.words().declares(k) && !t.starts_with("for (") && writes_dest(t)
+        }) {
             out.push(dest.to_owned());
         }
     }

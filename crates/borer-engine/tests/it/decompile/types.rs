@@ -815,6 +815,21 @@ fn a_for_header_step_counts_as_a_step() {
     assert!(header_copy.contains("uint8_t *a1"), "{header_copy}");
 }
 
+/// Repeated loop headers copy each parameter into the same variable.
+/// A write after the loops disqualifies only the copy it overwrites.
+#[test]
+fn repeated_header_copies_check_writes_after_the_last_loop() {
+    let pair = concat!(
+        "for (p = a1; *(uint8_t*)p != 0; p += 1) {\n}\n",
+        "for (q = a2; *(uint8_t*)q != 0; q += 1) {\n}\n",
+    );
+    let raw = format!(
+        "// signature: uint64_t f(uint64_t a1, uint64_t a2)\nuint64_t p, q;\n\n{pair}{pair}p = 0;\nreturn q;\n"
+    );
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(out.contains("f(uint64_t a1, uint8_t *a2)"), "{out}");
+}
+
 /// A copy stepped back by one and read one byte back reads where its step
 /// lands: a backward string walk is a byte pointer.
 #[test]
