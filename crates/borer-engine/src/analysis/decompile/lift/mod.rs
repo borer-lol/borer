@@ -31,6 +31,7 @@ mod kernel;
 mod memo;
 mod pack;
 mod record;
+mod region;
 mod shared;
 mod shifts;
 mod state;
