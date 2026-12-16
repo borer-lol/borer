@@ -172,11 +172,11 @@ pub(super) fn emit_block<L: Lifter>(
         }
     }
     let mut journal = Journal::default();
-    let t = follow_trampoline(ctx, st, i, t, &mut journal);
-    let f = follow_trampoline(ctx, st, i, f, &mut journal);
+    let t = follow_trampoline(st, i, t, &mut journal);
+    let f = follow_trampoline(st, i, f, &mut journal);
     let (guard, t, f) = merge_guard(ctx, st, i, (br.cond, call.map(|(_, c)| c)), t, f);
-    let t = follow_trampoline(ctx, st, i, t, &mut journal);
-    let f = follow_trampoline(ctx, st, i, f, &mut journal);
+    let t = follow_trampoline(st, i, t, &mut journal);
+    let f = follow_trampoline(st, i, f, &mut journal);
     if t == f {
         if guard.calls() {
             let _ = writeln!(
@@ -1258,7 +1258,6 @@ pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSe
 ///
 /// # Arguments
 ///
-/// * `ctx` - Per-function state (unused; kept for symmetry with the other structurers).
 /// * `st` - Emission state.
 /// * `header` - The block whose branch reaches `b`.
 /// * `b` - The candidate trampoline.
@@ -1270,7 +1269,6 @@ pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSe
 /// also when its one predecessor is another block, whose jump to it would
 /// otherwise land on a label never written.
 pub(super) fn follow_trampoline<L: Lifter>(
-    ctx: &Ctx<'_>,
     st: &mut Emit<'_, L>,
     header: usize,
     b: usize,
@@ -1286,7 +1284,6 @@ pub(super) fn follow_trampoline<L: Lifter>(
     if target == b || st.emitted[b] {
         return b;
     }
-    let _ = ctx;
     if st.code[b].len() != 1 {
         return b;
     }

@@ -1338,8 +1338,8 @@ pub(super) fn merge_chain<L: Lifter>(
             let consumed = f;
             let decides = d.test.unwrap_or(consumed);
             let mark = journal.mark();
-            let t2 = follow_trampoline(ctx, st, decides, d.t, journal);
-            let f2 = follow_trampoline(ctx, st, decides, d.f, journal);
+            let t2 = follow_trampoline(st, decides, d.t, journal);
+            let f2 = follow_trampoline(st, decides, d.f, journal);
             let (g2, t2, f2) =
                 sub_chain(ctx, st, decides, (d.cond, d.call), t2, f2, depth, journal);
             let (g, nt, nf) = if t2 == t {
@@ -1363,8 +1363,8 @@ pub(super) fn merge_chain<L: Lifter>(
             let consumed = t;
             let decides = d.test.unwrap_or(consumed);
             let mark = journal.mark();
-            let t2 = follow_trampoline(ctx, st, decides, d.t, journal);
-            let f2 = follow_trampoline(ctx, st, decides, d.f, journal);
+            let t2 = follow_trampoline(st, decides, d.t, journal);
+            let f2 = follow_trampoline(st, decides, d.f, journal);
             let (g2, t2, f2) =
                 sub_chain(ctx, st, decides, (d.cond, d.call), t2, f2, depth, journal);
             let (g, nt, nf) = if f2 == f {

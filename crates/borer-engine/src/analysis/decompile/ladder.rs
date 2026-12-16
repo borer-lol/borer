@@ -167,7 +167,7 @@ pub(super) fn try_ladder<L: Lifter>(
             }
             continue;
         }
-        let b = follow_trampoline(ctx, st, from, b, &mut journal);
+        let b = follow_trampoline(st, from, b, &mut journal);
         if b != i
             && !nodes.contains(&b)
             && nodes.len() < LADDER_MAX_NODES
