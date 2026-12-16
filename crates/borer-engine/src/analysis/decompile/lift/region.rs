@@ -91,26 +91,23 @@ impl Exec<'_, '_> {
                 self.forget_interface(o);
             }
         }
+        let stored = |o: i64, bits: u8| covers(o, o + i64::from(bits / 8).max(1));
+        self.write_out_slots(&stored);
+        if !writes {
+            return;
+        }
         let stores: Vec<i64> = self
             .env
             .slot_bits
             .iter()
-            .filter(|(o, bits)| covers(**o, **o + i64::from(**bits / 8).max(1)))
+            .filter(|(o, bits)| stored(**o, **bits))
             .map(|(o, _)| *o)
             .collect();
         if self.ctx.symbolic_only {
-            if writes {
-                for o in stores {
-                    self.env.vals.remove(&Key::Slot(o));
-                    self.env.slot_bits.remove(&o);
-                }
+            for o in stores {
+                self.env.vals.remove(&Key::Slot(o));
+                self.env.slot_bits.remove(&o);
             }
-            return;
-        }
-        for &o in &stores {
-            self.materialize(Key::Slot(o), &mut Vec::new(), None);
-        }
-        if !writes {
             return;
         }
         let reads =
@@ -133,6 +130,38 @@ impl Exec<'_, '_> {
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
             self.env.slot_bits.remove(&o);
+        }
+    }
+
+    /// Writes out each stored slot that still holds a value not written,
+    /// lowest first.
+    ///
+    /// Writing one slot out may leave or settle the value of another, so
+    /// the next is looked up after each. A slot already written out costs
+    /// nothing, so reads of one frame cost its stores once, not once each.
+    ///
+    /// # Arguments
+    ///
+    /// * `stored` - Which slots, by offset and the width in bits stored.
+    fn write_out_slots(&mut self, stored: &impl Fn(i64, u8) -> bool) {
+        if self.ctx.symbolic_only {
+            return;
+        }
+        let mut from = Some(i64::MIN);
+        while let Some(at) = from {
+            let pending = self
+                .env
+                .vals
+                .range(Key::Slot(at)..=Key::Slot(i64::MAX))
+                .find_map(|(k, _)| {
+                    let Key::Slot(o) = *k else { return None };
+                    let bits = *self.env.slot_bits.get(&o)?;
+                    stored(o, bits).then_some(o)
+                });
+            if let Some(o) = pending {
+                self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            }
+            from = pending.and_then(|o| o.checked_add(1));
         }
     }
 }
