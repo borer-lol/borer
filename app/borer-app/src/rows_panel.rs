@@ -25,8 +25,8 @@ use theme::{ActiveTheme as _, GlobalTheme};
 use theme_settings::ThemeSettings;
 use ui::{
     Color, ColumnWidthConfig, Icon, IconName, IconSize, KeyBinding, Label, LabelCommon as _,
-    LabelSize, ResizableColumnsState, Table, TableInteractionState, TableResizeBehavior, Tooltip,
-    h_flex,
+    LabelSize, ResizableColumnsState, ScrollAxes, Scrollbars, Table, TableInteractionState,
+    TableResizeBehavior, Tooltip, h_flex,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
@@ -488,6 +488,9 @@ impl<K: RowKind> std::fmt::Debug for RowsPanel<K> {
 impl<K: RowKind> RowsPanel<K> {
     /// Returns the panel listing `binary`'s rows of kind `K`.
     ///
+    /// The vertical scrollbar reserves its track outside the horizontal viewport.
+    /// This keeps the last column clear of the thumb even when the table is wider than the dock.
+    ///
     /// # Arguments
     ///
     /// * `workspace` - Workspace the panel opens a row's place in.
@@ -533,7 +536,11 @@ impl<K: RowKind> RowsPanel<K> {
             focus_handle: cx.focus_handle(),
             rows_focus: cx.focus_handle(),
             filter,
-            table_state: cx.new(|cx| TableInteractionState::new(cx)),
+            table_state: cx.new(|cx| {
+                let scrollbar = Scrollbars::new(ScrollAxes::Vertical)
+                    .with_track_along(ScrollAxes::Vertical, transparent_black());
+                TableInteractionState::new(cx).with_custom_scrollbar(scrollbar)
+            }),
             shown: None,
             rows: None,
             selected: 0,

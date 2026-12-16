@@ -447,13 +447,15 @@ mod tests {
     ///
     /// Panics if the rows keep the scrollbar's room while they fit, or not while they scroll.
     fn the_scrollbar_covers_no_column_steps(cx: &mut TestAppContext) {
-        let (_, _, cx) = listed(cx);
+        let (_, panel, cx) = listed(cx);
         for (height, scrolls) in [(SCROLLS_PX, true), (FITS_PX, false)] {
             cx.simulate_resize(gpui::size(px(800.0), px(height)));
             for _ in 0..3 {
                 cx.update(|window, cx| window.draw(cx).clear(cx));
                 cx.run_until_parked();
             }
+            crate::rows_panel::tests::show_last_column(&panel, cx);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
             let body = cx.debug_bounds(BODY_SELECTOR).unwrap();
             let row = cx.debug_bounds(ROW_SELECTOR).unwrap();
             let room = body.right() - row.right();
@@ -515,9 +517,8 @@ mod tests {
         assert_eq!(hidden(LeftOut::default()), None);
     }
 
-    /// Vertical padding of a cell of Zed's table at the pin, both sides together, in rems
-    /// (`py_0p5` in `data_table.rs`).
-    const CELL_PAD_Y_REMS: f32 = 0.25;
+    /// Padding in rems on each vertical edge of a cell in Zed's table (`py_0p5`).
+    const CELL_PAD_EDGE_REMS: f32 = 0.125;
 
     /// Opens a window over the app's workspace with a functions panel docked on the left
     /// before any load, and returns the workspace.
@@ -612,6 +613,10 @@ mod tests {
 
     /// Runs the steps of [`the_function_table_draws_no_row_border`].
     ///
+    /// GPUI rounds each padding edge to device pixels before layout, with ties
+    /// toward zero. At a 14px rem and 2x scale each edge rounds from 3.5 to 3
+    /// device pixels, leaving 3 logical pixels of padding across both edges.
+    ///
     /// # Panics
     ///
     /// Panics when a step goes wrong, as [`the_function_table_draws_no_row_border`] says.
@@ -621,7 +626,8 @@ mod tests {
         show_rows(&workspace, rows_at(&[0x1000, 0x2000, 0x3000]), cx);
         let row = cx.debug_bounds(ROW_SELECTOR).unwrap();
         let entry = cx.debug_bounds(ENTRY_SELECTOR).unwrap();
-        let pad = cx.update(|window, _| window.rem_size()) * CELL_PAD_Y_REMS;
+        let pad =
+            cx.update(|window, _| window.pixel_snap(window.rem_size() * CELL_PAD_EDGE_REMS) * 2.0);
         let extra = row.size.height - entry.size.height - pad;
         assert!(
             extra.abs() < px(0.5),
