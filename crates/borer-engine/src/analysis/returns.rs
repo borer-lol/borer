@@ -918,7 +918,7 @@ fn float_bits(i: &Instruction) -> Option<u8> {
 /// A scalar move or conversion into the register (`movsd xmm0, xmm1`,
 /// `cvtsi2sd xmm0, rax`) keeps its upper lanes, so the decoder counts it as
 /// read, but the value in its low lane is replaced unread; `xorps xmm0,
-/// xmm0` clears it whatever it held. Any other read is a read of the value.
+/// xmm0` clears it and `pcmpeqd xmm0, xmm0` sets every bit whatever it held.
 ///
 /// # Arguments
 ///
@@ -927,13 +927,7 @@ fn float_bits(i: &Instruction) -> Option<u8> {
 /// * `full` - The register by its widest name (`zmm0` for `xmm0`).
 fn reads_vector(factory: &mut InstructionInfoFactory, i: &Instruction, full: Register) -> bool {
     let xmm0 = |r: Register| r.full_register() == full;
-    let clears = matches!(
-        i.mnemonic(),
-        Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor
-    ) && i.op_count() == 2
-        && i.op0_kind() == OpKind::Register
-        && i.op1_kind() == OpKind::Register
-        && i.op0_register() == i.op1_register();
+    let independent = i.op0_register().is_xmm() && sets_without_reading(i);
     let replaces = matches!(
         i.mnemonic(),
         Mnemonic::Movsd
@@ -950,7 +944,7 @@ fn reads_vector(factory: &mut InstructionInfoFactory, i: &Instruction, full: Reg
         && xmm0(i.op0_register())
         && (1..i.op_count()).all(|k| i.op_kind(k) != OpKind::Register || !xmm0(i.op_register(k)));
     !replaces
-        && !clears
+        && !independent
         && factory.info(i).used_registers().iter().any(|ur| {
             xmm0(ur.register())
                 && matches!(

@@ -1214,7 +1214,8 @@ fn x87_body(ctx: &Ctx<'_>, target: u64) -> Option<x87::Effect> {
 ///
 /// The encoding reads the operand, the idiom does not: `xor r, r` and
 /// `sub r, r` clear it, `sbb r, r` spreads the carry over it, `or r, -1`
-/// sets every bit, `and r, 0` clears it.
+/// sets every bit, `and r, 0` clears it. Comparing a vector of integers
+/// with itself for equality sets every bit, independent of lane width.
 /// What the register held is not in the result, so the register is
 /// written and not read.
 ///
@@ -1235,7 +1236,16 @@ pub(crate) fn sets_without_reading(instr: &Instruction) -> bool {
         _ => u64::MAX,
     };
     match instr.mnemonic() {
-        Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb => same_register,
+        Mnemonic::Xor
+        | Mnemonic::Sub
+        | Mnemonic::Sbb
+        | Mnemonic::Xorps
+        | Mnemonic::Xorpd
+        | Mnemonic::Pxor
+        | Mnemonic::Pcmpeqb
+        | Mnemonic::Pcmpeqw
+        | Mnemonic::Pcmpeqd
+        | Mnemonic::Pcmpeqq => same_register,
         Mnemonic::Or => immediate && instr.immediate(1) & mask == mask,
         Mnemonic::And => immediate && instr.immediate(1) & mask == 0,
         _ => false,

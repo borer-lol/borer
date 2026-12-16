@@ -1293,3 +1293,47 @@ fn the_bitcast_of_a_sum_agrees_with_the_emulator() {
         "{out}"
     );
 }
+
+/// Zero, self-equality and lane selection form masks without parameters.
+/// A floating comparison of two all-one lanes is unordered.
+#[test]
+fn a_packed_mask_agrees_with_the_emulator() {
+    let zero = [0x0f, 0x57, 0xc0]; // ASM: xorps xmm0,xmm0
+    let ones = [0x66, 0x0f, 0x76, 0xc9]; // ASM: pcmpeqd xmm1,xmm1
+    let blend = [0x66, 0x0f, 0x3a, 0x0c, 0xc1, 4]; // ASM: blendps xmm0,xmm1,4
+    let le = [0x0f, 0xc2, 0xc0, 2]; // ASM: cmpleps xmm0,xmm0
+    let gather = [0x0f, 0x50, 0xc0, 0xc3]; // ASM: movmskps eax,xmm0; ret
+    for (ops, want) in [
+        (vec![], "0"),
+        (le.to_vec(), "0xf"),
+        ([ones.as_slice(), &blend].concat(), "4"),
+        ([ones.as_slice(), &blend, &le].concat(), "0xb"),
+    ] {
+        let p = program64(&[zero.as_slice(), &ops, &gather].concat());
+        let a = Analysis::compute(&p);
+        let out =
+            borer_engine::analysis::render::run_tsv(&p, &a, &Overlay::default(), "0x140001000/")
+                .unwrap();
+        assert!(out.contains(&format!("\n-\t{want}\treturned\t")), "{out}");
+        assert!(out.contains("\tagrees\n"), "{out}");
+    }
+}
+
+/// With unknown lanes the operation stays visible, and comparing two
+/// distinct registers still depends on the second one.
+#[test]
+fn packed_inputs_keep_their_lane_operations() {
+    let load = [0x0f, 0x10, 1]; // ASM: movups xmm0,[rcx]
+    let le = [0x0f, 0xc2, 2, 2]; // ASM: cmpleps xmm0,[rdx]
+    let blend = [0x66, 0x0f, 0x3a, 0x0c, 2, 4]; // ASM: blendps xmm0,[rdx],4
+    let gather = [0x0f, 0x50, 0xc0, 0xc3]; // ASM: movmskps eax,xmm0; ret
+    for (op, want) in [(le.as_slice(), " <= "), (blend.as_slice(), "0, 1, 6, 3")] {
+        let p = program64(&[load.as_slice(), op, &gather].concat());
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(want) && text.contains("a2"), "{text}");
+    }
+    let different = [0x0f, 0x57, 0xc0, 0x66, 0x0f, 0x76, 0xc1]; // ASM: xorps xmm0,xmm0; pcmpeqd xmm0,xmm1
+    let p = program64(&[different.as_slice(), &gather].concat());
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("a2") && text.contains(" == "), "{text}");
+}

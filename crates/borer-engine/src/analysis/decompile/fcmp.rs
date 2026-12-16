@@ -47,6 +47,29 @@ pub(super) enum FPred {
 }
 
 impl FPred {
+    /// Decodes one of the eight legacy SSE compare predicates.
+    ///
+    /// # Arguments
+    ///
+    /// * `predicate` - The immediate after masking off reserved bits.
+    ///
+    /// # Returns
+    ///
+    /// The predicate, or `None` for an extended code.
+    pub(super) fn sse(predicate: u8) -> Option<Self> {
+        Some(match predicate {
+            0 => FPred::Oeq,
+            1 => FPred::Olt,
+            2 => FPred::Ole,
+            3 => FPred::Uno,
+            4 => FPred::Une,
+            5 => FPred::Uge,
+            6 => FPred::Ugt,
+            7 => FPred::Ord,
+            _ => return None,
+        })
+    }
+
     /// Every predicate, in declaration order: a predicate's position here is
     /// its code in a packed lift.
     pub(super) const ALL: [FPred; 16] = [

@@ -3,6 +3,47 @@
 
 use super::*;
 
+/// Evaluates a four-lane mask as the four bits `movmskps` would gather.
+/// Each lane must be known to be exactly zero or all ones. The latter is a
+/// NaN in a floating comparison, even against itself.
+///
+/// # Arguments
+///
+/// * `e` - The vector feeding the gather.
+/// * `depth` - Remaining levels of nested mask operations.
+///
+/// # Returns
+///
+/// The mask, or `None` for an unknown lane or an exhausted depth bound.
+fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
+    if e == &Expr::Const(0) {
+        return Some(0);
+    }
+    let Expr::Call(name, args) = e else {
+        return None;
+    };
+    let next = depth.checked_sub(1)?;
+    match (name.as_str(), args.as_slice()) {
+        ("pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpeqq", [Expr::Const(0), Expr::Const(0)]) => {
+            Some(15)
+        }
+        ("blendps", [a, b, Expr::Const(select)]) => {
+            Some((known_ps_mask(a, next)? & !select) | (known_ps_mask(b, next)? & select))
+        }
+        ("cmpps", [a, b, Expr::Const(imm)]) => {
+            let unordered = known_ps_mask(a, next)? | known_ps_mask(b, next)?;
+            let pred = FPred::sse(crate::num::lo8(*imm) & 7)?;
+            let equal = if pred.holds(0.0, 0.0) { 15 } else { 0 };
+            Some(if pred.holds(f64::NAN, 0.0) {
+                equal | unordered
+            } else {
+                equal & !unordered
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Bytes of an x87 extended-precision value in memory (`tword`).
 const EXTENDED_BYTES: u64 = 10;
 
@@ -1150,17 +1191,7 @@ impl Exec<'_, '_> {
     ///
     /// The lane, or `None` for a predicate past 7.
     pub(super) fn cmp_mask(l: Expr, r: Expr, predicate: u8, bits: u8) -> Option<Expr> {
-        let p = match predicate {
-            0 => FPred::Oeq,
-            1 => FPred::Olt,
-            2 => FPred::Ole,
-            3 => FPred::Uno,
-            4 => FPred::Une,
-            5 => FPred::Uge,
-            6 => FPred::Ugt,
-            7 => FPred::Ord,
-            _ => return None,
-        };
+        let p = FPred::sse(predicate)?;
         let truth = Expr::Cond(Box::new(Cond {
             cc: Cc(ConditionCode::ne),
             flags: Flags::FCmp(p, l, r, bits),
@@ -1250,9 +1281,20 @@ impl Exec<'_, '_> {
             OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
         );
         let first = u32::from(!reads_dst);
-        let args: Vec<Expr> = (first..instr.op_count())
-            .map(|i| self.val(instr, i))
-            .collect();
+        let args: Vec<Expr> = if sets_without_reading(instr) {
+            vec![Expr::Const(0); 2]
+        } else {
+            (first..instr.op_count())
+                .map(|i| self.val(instr, i))
+                .collect()
+        };
+        if instr.mnemonic() == Mnemonic::Movmskps
+            && let [v] = args.as_slice()
+            && let Some(mask) = known_ps_mask(v, 8)
+        {
+            self.write_op0(instr, Expr::Const(mask));
+            return;
+        }
         let name = format!("{:?}", instr.mnemonic()).to_lowercase();
         if let (Some((select, ty)), Some(upper)) = (blend_select(&name, &args), args.first())
             && (ty == Ty::F64 || self.single_lane(instr))

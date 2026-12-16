@@ -228,7 +228,9 @@ impl V {
 }
 
 /// The x86 packed instructions [`sse`] spells, by lowercased mnemonic.
-const SSE: [&str; 75] = [
+const SSE: [&str; 77] = [
+    "cmpps",
+    "blendps",
     "pxor",
     "xorps",
     "xorpd",
@@ -409,8 +411,54 @@ fn movemask(f: &str, args: &[Expr], n: &Names<'_>) -> Option<String> {
 fn packed(f: &str, args: &[Expr], n: &Names<'_>) -> Option<V> {
     match f.strip_prefix("__") {
         Some(rest) => neon(rest, args, n),
+        None if matches!(f, "cmpps" | "blendps") => packed_select(f, args, n),
         None => sse(f, args, n),
     }
+}
+
+/// Renders a packed single-precision comparison or immediate blend.
+///
+/// # Arguments
+///
+/// * `f` - The instruction's name.
+/// * `args` - The two vectors and the immediate.
+/// * `n` - Name resolution.
+///
+/// # Returns
+///
+/// The vector expression, or `None` for unexpected operands.
+fn packed_select(f: &str, args: &[Expr], n: &Names<'_>) -> Option<V> {
+    let [a, b, Expr::Const(imm)] = args else {
+        return None;
+    };
+    let t = Vt::whole(Elem::F32);
+    if f == "blendps" {
+        let order = [0, 1, 2, 3].map(|i| i + 4 * pick(*imm, i, 1));
+        return Some(shuffle(t, a, Some(b), &order, n));
+    }
+    let pred = super::fcmp::FPred::sse(crate::num::lo8(*imm) & 7)?;
+    if let Some((op, negate)) = pred.operator() {
+        let v = compare(op, t, a, b, n);
+        return Some(if negate {
+            V::untyped(format!("~({})", v.text), true, true)
+        } else {
+            v
+        });
+    }
+    let builtin = if *imm & 7 == 3 {
+        "cmpunordps"
+    } else {
+        "cmpordps"
+    };
+    Some(V::of(
+        format!(
+            "__builtin_ia32_{builtin}({}, {})",
+            operand(a, t, n),
+            operand(b, t, n)
+        ),
+        t,
+        true,
+    ))
 }
 
 /// An x86 packed operation.
