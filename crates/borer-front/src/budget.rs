@@ -105,8 +105,8 @@ pub fn cut_to(text: String, budget: usize, narrow: Narrow) -> String {
         end -= 1;
     }
     let cut = body[..end].rfind('\n').map_or(0, |i| i + 1);
-    let kept = body[..cut].lines().count();
-    let total = body.lines().count();
+    let kept = body[..cut].bytes().filter(|&b| b == b'\n').count();
+    let total = kept + body[cut..].lines().count();
     let how = match narrow {
         Narrow::Tool => "narrow with a filter or page with an offset",
         Narrow::Uri => {

@@ -644,6 +644,21 @@ mod tests {
         );
     }
 
+    /// Counts a blank CRLF line before a cut inside a UTF-8 character
+    /// and a final line without a newline.
+    ///
+    /// # Panics
+    ///
+    /// When the cut reports different line counts.
+    #[test]
+    fn a_cut_counts_blank_and_unterminated_lines() {
+        let cut = super::cut_to("a\r\n\r\né\nlast".to_owned(), 6, Narrow::Tool);
+        assert!(
+            cut.starts_with("a\r\n\r\n# cut at 5 of 12 bytes (2 of 4 lines)"),
+            "{cut}"
+        );
+    }
+
     /// A cut keeps the answer's tag line last, so the reader can still pass
     /// it back, and tells a resource reader to page the URI with its
     /// suffixes or narrow it by its filter.
