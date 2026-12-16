@@ -536,14 +536,18 @@ pub(crate) fn adopt(program: &mut Program) {
 /// The path, or its two ends around `...`, escaped as [`one_line`] escapes.
 #[must_use]
 pub fn short_path(path: &str) -> String {
-    let n = path.chars().count();
-    if n <= PATH_MAX {
-        return escaped(path, PATH_MAX);
-    }
     let keep = PATH_MAX / 2;
-    let head: String = path.chars().take(keep).collect();
-    let tail: String = path.chars().skip(n - keep).collect();
-    escaped(&format!("{head}...{tail}"), PATH_MAX + 3)
+    let mut chars = path.char_indices();
+    if path.len() > PATH_MAX
+        && let Some((head, _)) = chars.nth(keep)
+        && let Some((tail, _)) = chars.nth_back(keep - 1)
+    {
+        return escaped(
+            &format!("{}...{}", &path[..head], &path[tail..]),
+            PATH_MAX + 3,
+        );
+    }
+    escaped(path, PATH_MAX)
 }
 
 /// Escapes `text` to one line of at most `max` characters.
@@ -1584,6 +1588,23 @@ mod tests {
         assert_eq!(
             budget.note().as_deref(),
             Some("2 names past the load name budget replaced")
+        );
+    }
+
+    /// Shortens a path by character count, keeping the boundary characters.
+    ///
+    /// # Panics
+    ///
+    /// When a path at the exact limit is shortened or a longer one loses either end.
+    #[test]
+    fn short_path_keeps_both_multibyte_boundaries() {
+        let start = "é".repeat(PATH_MAX / 2);
+        let end = "🙂".repeat(PATH_MAX / 2);
+        let full = format!("{start}{end}");
+        assert_eq!(short_path(&full), full);
+        assert_eq!(
+            short_path(&format!("{start}字{end}")),
+            format!("{start}...{end}")
         );
     }
 
