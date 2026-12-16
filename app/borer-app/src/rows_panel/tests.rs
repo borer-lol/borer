@@ -2,6 +2,7 @@
 
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use borer_engine::analysis::render::symbol_rows;
 use borer_engine::analysis::{Analysis, EnumSource, Overlay};
@@ -353,6 +354,111 @@ impl RowKind for Probe {
     fn subject(row: &u64) -> Option<borer_engine::view::Ref> {
         (*row != 0x1030).then_some(borer_engine::view::Ref::Address(*row))
     }
+}
+
+/// A table whose full columns count how many rows they measure.
+#[derive(Debug)]
+enum Measured {}
+
+impl RowKind for Measured {
+    type Row = Arc<AtomicUsize>;
+    type Shown = Page<Self::Row>;
+    type Target = Self::Row;
+    const PANEL: &'static PanelSpec = &PROBE;
+    const PLACEHOLDER: &'static str = "";
+    const TABLE: &'static str = "measured table";
+    const FILTERING: &'static str = "Measuring";
+
+    fn columns(columns: Columns) -> &'static [Column<Self::Row>] {
+        /// A capped column followed by the fill column shown in both sets.
+        const COLUMNS: &[Column<Arc<AtomicUsize>>] = &[
+            Column {
+                header: "description",
+                cell: |_| "a long description".into(),
+                align: Align::Start,
+                ink: Ink::Muted,
+                fit: Fit::UpTo(
+                    |reads| {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        1
+                    },
+                    0.4,
+                ),
+                sort: Some(|_, _| std::cmp::Ordering::Equal),
+            },
+            Column {
+                header: "name",
+                cell: |_| "row".into(),
+                align: Align::Start,
+                ink: Ink::Muted,
+                fit: Fit::Fill,
+                sort: None,
+            },
+        ];
+        match columns {
+            Columns::Brief => &COLUMNS[1..],
+            Columns::Full => COLUMNS,
+        }
+    }
+
+    fn fetch(
+        _loaded: &LoadedBinary,
+        reads: &Self::Target,
+        _filter: &str,
+        _limit: usize,
+    ) -> Self::Shown {
+        Page::counted(vec![reads.clone(), reads.clone()], 2, "rows")
+    }
+
+    fn nothing(shown: &Self::Shown, query: &SharedString) -> Empty {
+        shown.nothing("row", query)
+    }
+
+    fn place(_row: &Self::Row) -> Option<Place> {
+        None
+    }
+}
+
+/// Resizing recalculates the cap without scanning the rows again. Changing the columns
+/// or replacing the rows after a sort measures the new cells.
+#[gpui::test]
+fn resizing_reuses_cell_measurements_until_rows_or_columns_change(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    let app_state = init(cx);
+    let (app, cx) = open(&app_state, cx);
+    let workspace = app.workspace.downgrade();
+    let dock = DockPosition::Left;
+    let panel = cx.update(|window, cx| {
+        cx.new(|cx| RowsPanel::<Measured>::new(workspace, app.binary, dock, window, cx))
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let rows = Arc::new(Page::counted(vec![reads.clone()], 1, "rows"));
+    let loaded = sample();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.show(loaded.clone(), rows.clone(), window, cx);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        panel.toggle_columns(cx);
+        panel.set_table_width(gpui::px(80.0), cx);
+        assert_eq!(panel.capped.as_ref(), &[true, false]);
+        panel.set_table_width(gpui::px(5000.0), cx);
+        assert_eq!(panel.capped.as_ref(), &[false, false]);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        panel.set_sort(
+            Some(Sort {
+                column: 0,
+                descending: false,
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    panel.update_in(cx, |panel, window, cx| {
+        assert_eq!(panel.target().load(Ordering::Relaxed), 2);
+        panel.follow(window, cx);
+        assert!(panel.rows().is_none());
+        panel.show(loaded, rows, window, cx);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    });
 }
 
 /// Opens a window with a [`Probe`] panel added on the left dock.
