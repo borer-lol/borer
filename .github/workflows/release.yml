@@ -64,7 +64,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ inputs.dev_build && 0 || 1 }}
+          # A numeric zero would fall through to the shallow checkout.
+          fetch-depth: ${{ inputs.dev_build && '0' || '1' }}
+      - name: verify full history for dev builds
+        if: inputs.dev_build
+        run: |
+          shallow=$(git rev-parse --is-shallow-repository) || exit 1
+          test "$shallow" = false
       - id: resolve
         env:
           DEV_BUILD: ${{ inputs.dev_build || false }}
