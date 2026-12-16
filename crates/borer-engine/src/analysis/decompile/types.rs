@@ -1513,14 +1513,13 @@ pub(super) fn float_lanes(text: &str) -> String {
         }
     }
     let names = uint64_names(&lines);
+    let uses = WordLines::of_words(&lines, &names);
     let mut typed: Vec<(String, &'static str)> = Vec::new();
     for name in names {
         let mut merges = 0usize;
-        let fits = lines.iter().all(|line| {
-            if line.starts_with("//")
-                || is_declaration(line)
-                || word_positions(line, &name).is_empty()
-            {
+        let fits = uses.on(&name).iter().all(|&k| {
+            let line = &lines[k];
+            if line.starts_with("//") || uses.declares(k) {
                 return true;
             }
             let t = line.trim();
@@ -1541,6 +1540,7 @@ pub(super) fn float_lanes(text: &str) -> String {
             typed.push((name, "float"));
         }
     }
+    drop(uses);
     if typed.is_empty() && !changed {
         return text.to_owned();
     }

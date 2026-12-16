@@ -1248,3 +1248,28 @@ fn a_subnormal_each_float_operation_reads_keeps_its_slot_a_float() {
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+/// Keeps the bits of `var10` when its integer read shares a name prefix
+/// with `var1`, whose only reads are in scalar merges.
+#[test]
+fn float_lanes_distinguish_names_on_one_declaration() {
+    let text = concat!(
+        "// signature: uint64_t f(float a1)\n",
+        "uint64_t var1, var10;\n\n",
+        "var1 = (var1 & 0xffffffff00000000) | ((a1 * a1) & 0xffffffff);\n",
+        "var10 = (var10 & 0xffffffff00000000) | ((var1 + a1) & 0xffffffff);\n",
+        "return var10 ^ 1;\n",
+    );
+    let out = polish(text, 64, &borer_engine::pack::Packs::default());
+    assert_eq!(
+        out,
+        concat!(
+            "// signature: uint64_t f(float a1)\n",
+            "uint64_t var10;\n",
+            "float var1;\n\n",
+            "var1 = a1 * a1;\n",
+            "var10 = (var10 & 0xffffffff00000000) | ((var1 + a1) & 0xffffffff);\n",
+            "return var10 ^ 1;\n",
+        )
+    );
+}
