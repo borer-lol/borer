@@ -1086,19 +1086,29 @@ fn on_bare_emit(
 /// A trampoline whose one predecessor is not the header is not followed,
 /// and nothing is rewired: its predecessor still jumps to it.
 ///
-/// Block 0 names block 2, a lone `jmp` to block 3 that only block 1
-/// enters; any other block would have been followed.
+/// Block 2 is a lone `jmp` to block 3 that only block 1 enters, and block
+/// 0 asks to follow it: in a graph that agrees, and in one where block 0
+/// names block 2 too while block 2's predecessors list only block 1, as
+/// after a rewiring. Any other block would have been followed.
 #[test]
 fn a_trampoline_entered_from_another_block_is_not_followed() {
-    let succs = vec![vec![1], vec![2], vec![3], Vec::new()];
-    let preds = crate::analysis::predecessors(&succs);
-    on_bare_emit(succs, preds, |st| {
-        let (succs, preds) = (st.succs.clone(), st.preds.clone());
-        let mut journal = super::structure::Journal::default();
-        assert_eq!(super::emit::follow_trampoline(st, 0, 2, &mut journal), 2);
-        assert_eq!((&st.succs, &st.preds), (&succs, &preds));
-        assert!(!st.emitted[2]);
-    });
+    let agreeing = vec![vec![1], vec![2], vec![3], Vec::new()];
+    let rewired = (
+        vec![vec![2], vec![2], vec![3], Vec::new()],
+        vec![Vec::new(), Vec::new(), vec![1], vec![2]],
+    );
+    for (succs, preds) in [
+        (agreeing.clone(), crate::analysis::predecessors(&agreeing)),
+        rewired,
+    ] {
+        on_bare_emit(succs, preds, |st| {
+            let (succs, preds) = (st.succs.clone(), st.preds.clone());
+            let mut journal = super::structure::Journal::default();
+            assert_eq!(super::emit::follow_trampoline(st, 0, 2, &mut journal), 2);
+            assert_eq!((&st.succs, &st.preds), (&succs, &preds));
+            assert!(!st.emitted[2]);
+        });
+    }
 }
 
 /// Returns the loop block `i` belongs to as [`super::emit::cycle_of`]
