@@ -573,7 +573,9 @@ jobs:
       - name: assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
+        run: >
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
+          --pattern SHA256SUMS --pattern 'borer-v*.tar.gz' --pattern 'borer-v*.zip'
       - name: packages
         run: python3 scripts/dev/packages.py npm dist npm
       - name: try
@@ -615,7 +617,9 @@ jobs:
       - name: assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
+        run: >
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir dist
+          --pattern SHA256SUMS --pattern 'borer-v*.tar.gz' --pattern 'borer-v*.zip'
       - name: wheels
         run: python3 scripts/dev/packages.py wheels dist wheels
       - name: try
