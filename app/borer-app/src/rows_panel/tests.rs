@@ -241,6 +241,33 @@ fn a_sort_reaches_past_the_first_page(cx: &mut TestAppContext) {
     });
 }
 
+/// Scrolling into the next page keeps the viewport where it was and the highlight on
+/// the same offscreen row.
+#[gpui::test]
+fn loading_more_rows_preserves_the_scroll_position(cx: &mut TestAppContext) {
+    use super::Rows as _;
+    let app_state = init(cx);
+    let (app, cx) = open(&app_state, cx);
+    let panel = panel_of::<Strings>(&app.workspace, &many_strings(MANY), cx);
+    let offset = |cx: &mut VisualTestContext| {
+        panel.read_with(cx, |p, cx| p.table_state.read(cx).scroll_offset().y)
+    };
+    panel.update(cx, |panel, cx| {
+        panel.select(2, cx);
+        panel.scroll_to(PAGE_ROWS - 100, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = offset(cx);
+    assert!(before < gpui::Pixels::ZERO);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.rows().unwrap().rows.len(), MANY);
+        assert_eq!(panel.selected(), Some(2));
+    });
+    assert_eq!(offset(cx), before);
+}
+
 /// Arrow keys pressed while a request is in flight stay pressed when its rows land:
 /// the highlight is kept on the place it is on when they land, not when they were
 /// asked for.

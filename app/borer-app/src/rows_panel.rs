@@ -295,6 +295,8 @@ pub fn cycled<R>(sort: Option<Sort>, columns: &[Column<R>]) -> Option<Sort> {
 enum Then {
     /// It stays on the place of the row highlighted then ([`RowsPanel::kept_row`]).
     Kept,
+    /// Appending a page leaves both the highlight and the scroll position alone.
+    More,
     /// It goes back to the first row, highlighted only if a row was.
     First,
     /// It goes to the first row and highlights it, as the person typed a filter, so Enter
@@ -949,6 +951,7 @@ impl<K: RowKind> RowsPanel<K> {
             .run(K::FILTERING, cx, work, move |panel, rows, cx| {
                 match then {
                     Then::Kept => panel.selected = panel.kept_row(&rows),
+                    Then::More => {}
                     Then::First => panel.selected = 0,
                     Then::Typed => (panel.selected, panel.lit) = (0, !rows.rows().is_empty()),
                 }
@@ -957,7 +960,9 @@ impl<K: RowKind> RowsPanel<K> {
                     rows,
                     revision,
                 });
-                panel.scroll_to_selected(cx);
+                if then != Then::More {
+                    panel.scroll_to_selected(cx);
+                }
                 panel.relayout(cx);
             });
     }
@@ -996,7 +1001,7 @@ impl<K: RowKind> RowsPanel<K> {
         let more = len < shown.total() && len == self.limit && self.sort.is_none();
         if more && !self.filter_job.is_running() && end.saturating_add(PAGE_ROWS / 4) >= len {
             self.limit = self.limit.saturating_add(PAGE_ROWS);
-            self.request(Then::Kept, cx);
+            self.request(Then::More, cx);
         }
     }
 
