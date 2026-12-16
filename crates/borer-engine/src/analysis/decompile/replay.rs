@@ -64,7 +64,7 @@
 //! which of them it can check), and [`Rig`], what it asks of that
 //! instruction set's machine.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::isa::x86::{
@@ -2730,7 +2730,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if !self.borne(b, out) {
             return Err(edge::ASSUMED);
         }
-        let pool = L::comparands(code, self.width);
+        let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
         let mut why = "no state compared";
@@ -3130,6 +3130,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             result_ty: self.entry_result_ty(b),
             flag_setters: L::flag_setters(code),
         };
+        text.vars.reserve(self.regs.len() + self.vectors.len());
         for &(_, k) in &self.regs {
             let mut v = text.drawn(k);
             if !inn.vals.contains_key(&k)
@@ -3173,13 +3174,13 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             emu.set_register(name, v & mask);
         }
         let whole = L::whole_lanes(code);
+        text.vecs.reserve(self.vectors.len());
         for (n, &k) in self.vectors.iter().enumerate() {
             let lo = text.drawn(k);
-            let v = if whole {
-                u128::from(lo) | u128::from(mix(lo)) << 64
-            } else {
-                u128::from(lo)
-            };
+            let mut v = u128::from(lo);
+            if whole {
+                v |= u128::from(mix(lo)) << 64;
+            }
             text.vars.insert(k, lo);
             text.vecs.insert(k, v);
             emu.set_vector(n, v);
@@ -3245,10 +3246,9 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             self.replay_effect(&mut t, start, end, block, e, out);
         }
         t.text.flag_setters = (Vec::new(), Vec::new());
-        let last = end.last().map_or(start, |i| L::start(&i));
-        t.called |= end
-            .last()
-            .is_some_and(|i| L::transfer(&i) == Transfer::Call);
+        let last = end.last();
+        t.called |= last.is_some_and(|i| L::transfer(&i) == Transfer::Call);
+        let last = last.as_ref().map_or(start, L::start);
         if !t.called && !t.settled {
             self.memory(&mut t, start, last, Some(b), out);
         }

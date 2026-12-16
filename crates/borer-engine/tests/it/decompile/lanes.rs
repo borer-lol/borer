@@ -145,6 +145,18 @@ fn scalar_float_blocks_are_checked_not_counted() {
     );
 }
 
+/// A full replay still samples all three states of a proved block and one
+/// whose vector masks need concrete tests.
+#[test]
+fn full_replay_samples_every_state_after_a_proof() {
+    use borer_engine::analysis::decompile::replay::replay;
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let run = replay(&p, &a, &[0x1300, 0x1320], 0);
+    assert_eq!((run.checked, run.proved, run.trials), (2, 1, 6));
+    assert!(run.disagreements.is_empty(), "{:?}", run.disagreements);
+}
+
 /// A byte write defines only the lane later code reads.
 ///
 /// The chain in `PC` renders as plain byte stores with no `rax` merge or

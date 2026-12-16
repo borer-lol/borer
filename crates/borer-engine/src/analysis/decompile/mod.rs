@@ -212,8 +212,8 @@ struct Ctx<'a> {
     /// What the lifter did beyond its environment, recorded only while
     /// [`verify`] checks it.
     probe: Option<verify::Probe>,
-    /// Start addresses of the function's blocks (a jump elsewhere leaves the function).
-    block_starts: BTreeSet<u64>,
+    /// Block starts shared by the function's lifting and replay snapshots.
+    block_starts: std::sync::Arc<BTreeSet<u64>>,
     /// The function registers a structured exception handler: its prologue
     /// is a frame helper or stores `esp` to `fs:[0]`. The handler's
     /// bookkeeping, the try-level stores at `[ebp-4]` and the unlink that
@@ -730,7 +730,7 @@ fn new_ctx<'a>(
             .iter()
             .filter_map(|&(slot, v)| Some((*conv.args.get(usize::from(slot))?, v)))
             .collect(),
-        block_starts,
+        block_starts: std::sync::Arc::new(block_starts),
         symbolic_only: false,
         probe: None,
         seh_frame: false,
