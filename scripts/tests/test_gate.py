@@ -1,5 +1,4 @@
-"""Tests of scripts/gate.py: the golden step's cache key and how a golden
-pass that skipped binaries is reported and remembered."""
+"""Tests of caching and partial golden results in scripts/gate.py."""
 
 from __future__ import annotations
 
@@ -36,6 +35,27 @@ class Fixture(unittest.TestCase):
             _, rest = gate.plan(False, False, str(self.tmp / "target"), True)
         step = next(s for s in rest if s.name == "golden")
         return dataclasses.replace(step, inputs=("scripts/run/golden.py",))
+
+
+class DisabledCache(Fixture):
+    """A gate without caching runs all steps without reading files for cache keys."""
+
+    def test_check_and_no_cache_never_collect_inputs(self) -> None:
+        for flag in ("--check", "--no-cache"):
+            fmt = gate.Step("fmt", ["fmt"], inputs=gate.RUST, rewrites=flag == "--no-cache")
+            tests = gate.Step("test", ["test"], inputs=gate.RUST)
+            with (
+                self.subTest(flag=flag),
+                mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.tmp)}),
+                mock.patch.object(gate, "plan", return_value=([fmt], [tests])),
+                mock.patch.object(gate.Runner, "run", return_value=gate.Outcome.PASSED) as run,
+                mock.patch.object(gate, "Inputs") as inputs,
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(gate.main([flag]), 0)
+                self.assertEqual(run.call_args_list, [mock.call(fmt), mock.call(tests)])
+                inputs.assert_not_called()
 
 
 class GoldenKey(Fixture):

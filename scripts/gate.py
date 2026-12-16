@@ -874,10 +874,13 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
     return first, rest
 
 
-def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wide: bool) -> str:
+def schedule(
+    steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs | None, wide: bool
+) -> str:
     """Runs `steps`, each once the steps it needs have passed, and returns
     the name of the first that failed, empty when none did.
 
+    With no `inputs`, steps run without computing cache keys.
     A step that passed before over the same inputs is `[cache]`d and counts
     as passed; one that passed over part of what it checks is not
     remembered. `wide` starts every step that may start, but no more than
@@ -899,7 +902,7 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
                         break
                     if any(n in planned and n not in passed for n in s.needs):
                         continue
-                    if cache.hit(s.name, inputs.key(s)):
+                    if inputs is not None and cache.hit(s.name, inputs.key(s)):
                         print(f"[cache] {s.name}", flush=True)
                         pending.remove(s)
                         passed.add(s.name)
@@ -919,7 +922,8 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
                     match f.result():
                         case Outcome.PASSED:
                             passed.add(s.name)
-                            cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
+                            if inputs is not None:
+                                cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
                         case Outcome.PARTIAL:
                             passed.add(s.name)
                         case Outcome.FAILED:
@@ -976,12 +980,16 @@ def main(argv: list[str]) -> int:
         print(f"\nGATE FAILED at: {failed} ({took:.0f}s); every step's log is in {runner.logs}")
         return 1
 
+    def run(steps: list[Step]) -> str:
+        inputs = Inputs() if use_cache and any(s.inputs is not None for s in steps) else None
+        return schedule(steps, runner, cache, inputs, wide)
+
     # fmt rewrites files, so each first step's inputs are read after the one
     # before it, and the rest's after them all.
     for s in first:
-        if failed := schedule([s], runner, cache, Inputs(), wide):
+        if failed := run([s]):
             return finish(failed)
-    return finish(schedule(rest, runner, cache, Inputs(), wide))
+    return finish(run(rest))
 
 
 if __name__ == "__main__":
