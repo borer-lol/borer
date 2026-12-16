@@ -390,26 +390,6 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
     }
 }
 
-/// Returns the predecessors of each block, each once and in index order.
-///
-/// # Arguments
-///
-/// * `succs` - Successor block indices, one list per block; an index at
-///   or past its length names no block and is left out.
-pub(in crate::analysis) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
-    for (p, to) in succs.iter().enumerate() {
-        for &s in to {
-            if let Some(from) = preds.get_mut(s)
-                && from.last() != Some(&p)
-            {
-                from.push(p);
-            }
-        }
-    }
-    preds
-}
-
 /// Settles a backward dataflow over blocks from a worklist.
 ///
 /// The blocks are taken in the order a plain sweep takes them, the last
@@ -446,7 +426,7 @@ pub(super) fn settle_backward(
     succs: &[Vec<usize>],
     mut visit: impl FnMut(usize, &[usize]) -> bool,
 ) -> Option<()> {
-    let preds = predecessors(succs);
+    let preds = crate::analysis::predecessors(succs);
     let mut due: BTreeSet<usize> = (0..succs.len()).collect();
     let mut below = usize::MAX;
     loop {

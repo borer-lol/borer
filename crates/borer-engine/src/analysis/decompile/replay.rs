@@ -84,14 +84,14 @@ use super::helper::{Helper, eval_call};
 use super::lift::{
     ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, SLOT_BYTES_MAX, Shown, try_level_store,
 };
-use super::liveness::{Live, predecessors};
+use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
     Bench, EVAL_DEPTH, FRAME_SPAN, GOLDEN, REGION_MAX, REGS, REGS_32, Rng, STACK_WORDS, XMMS,
     aligns_stack, low, sext, word,
 };
 use super::{Ctx, Kept, decompile_with, table_target};
-use crate::analysis::{Analysis, BasicBlock, Overlay, striped_with};
+use crate::analysis::{Analysis, BasicBlock, Overlay, predecessors, striped_with};
 use crate::emulate::{Emulator, HISTORY_MAX, Run, Stop, ThreadBlock, fill_byte};
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::Isa;

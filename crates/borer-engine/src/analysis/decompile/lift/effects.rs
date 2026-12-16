@@ -2,7 +2,8 @@
 //! which values a block needs.
 
 use super::*;
-use crate::analysis::decompile::liveness::{predecessors, settle_backward};
+use crate::analysis::decompile::liveness::settle_backward;
+use crate::analysis::predecessors;
 use crate::analysis::prototypes::Pops;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;

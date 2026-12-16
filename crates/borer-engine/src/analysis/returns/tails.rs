@@ -1,6 +1,6 @@
 //! The hand-on rule over tail calls, run to its fixpoint.
 
-use crate::analysis::decompile::predecessors;
+use crate::analysis::predecessors;
 
 /// Marks as returning a value every function whose result a tail call
 /// hands on to a caller that may use it, until no verdict changes.

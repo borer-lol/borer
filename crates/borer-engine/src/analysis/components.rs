@@ -1,4 +1,5 @@
-//! The strongly connected components of a graph given as edge lists.
+//! Graphs given as edge lists: their strongly connected components and
+//! the predecessors of their nodes.
 
 /// Returns the strongly connected component of each node of a graph.
 ///
@@ -71,6 +72,26 @@ where
         }
     }
     component
+}
+
+/// Returns the predecessors of each block, each once and in index order.
+///
+/// # Arguments
+///
+/// * `succs` - Successor block indices, one list per block; an index at
+///   or past its length names no block and is left out.
+pub(crate) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
+    for (p, to) in succs.iter().enumerate() {
+        for &s in to {
+            if let Some(from) = preds.get_mut(s)
+                && from.last() != Some(&p)
+            {
+                from.push(p);
+            }
+        }
+    }
+    preds
 }
 
 #[cfg(test)]

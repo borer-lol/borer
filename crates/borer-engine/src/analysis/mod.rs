@@ -28,7 +28,7 @@ pub mod cdecl;
 mod cell;
 pub mod classes;
 mod components;
-pub(crate) use components::components;
+pub(crate) use components::{components, predecessors};
 pub mod decompile;
 mod descriptors;
 mod discover;
