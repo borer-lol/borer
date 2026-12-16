@@ -11,11 +11,8 @@ use borer_engine::program::checked_metadata;
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::{App, BorrowAppContext as _, Global, SharedString, Task};
-use settings::{
-    ParseStatus, Settings as _, SettingsContent, SettingsFile, SettingsStore, ThemeAppearanceMode,
-};
+use settings::{ParseStatus, SettingsContent, SettingsFile, SettingsStore, ThemeAppearanceMode};
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
-use theme_settings::ThemeSettings;
 
 use crate::actions::{FollowSystemTheme, ToggleTheme};
 use crate::binary::SettingsNotice;
@@ -216,7 +213,7 @@ pub(crate) fn change_theme(change: ThemeChange, cx: &mut App) {
 }
 
 impl ThemeChange {
-    /// Updates the stored selection, using the active one when the file has none.
+    /// Updates the stored selection, falling back to the merged settings without picker previews.
     ///
     /// # Arguments
     ///
@@ -225,13 +222,16 @@ impl ThemeChange {
     ///
     /// # Errors
     ///
-    /// Returns an error when a mode change has no dark and light pair to switch.
+    /// Returns an error when the app has no theme or a mode change has no pair to switch.
     fn apply(self, content: &mut SettingsContent, cx: &App) -> anyhow::Result<()> {
         let system = SystemAppearance::global(cx).0;
-        let selection = content
-            .theme
-            .theme
-            .get_or_insert_with(|| stored_theme(&ThemeSettings::get_global(cx).theme));
+        let selection = &mut content.theme.theme;
+        if selection.is_none() {
+            selection.clone_from(&cx.global::<SettingsStore>().merged_settings().theme.theme);
+        }
+        let selection = selection
+            .as_mut()
+            .context("the app settings have no theme")?;
         match (self, selection) {
             (Self::Select { name, appearance }, _) => {
                 theme_settings::set_theme(content, name, appearance, system);
@@ -319,20 +319,6 @@ fn write_theme(change: ThemeChange, cx: &mut App) -> Shared<Task<Result<(), Shar
     write
 }
 
-/// Returns the theme selection as a settings file holds it.
-///
-/// # Arguments
-///
-/// * `current` - The selection in force.
-fn stored_theme(current: &theme_settings::ThemeSelection) -> settings::ThemeSelection {
-    match current.clone() {
-        theme_settings::ThemeSelection::Static(theme) => settings::ThemeSelection::Static(theme),
-        theme_settings::ThemeSelection::Dynamic { mode, light, dark } => {
-            settings::ThemeSelection::Dynamic { mode, light, dark }
-        }
-    }
-}
-
 /// Returns `current` with `name` chosen as Zed's theme selector chooses it.
 ///
 /// The light or dark slot is picked by `appearance`, and the mode is kept unless keeping
@@ -356,7 +342,12 @@ pub fn choose_theme(
     appearance: Appearance,
     system: Appearance,
 ) -> settings::ThemeSelection {
-    let current = stored_theme(current);
+    let current = match current.clone() {
+        theme_settings::ThemeSelection::Static(theme) => settings::ThemeSelection::Static(theme),
+        theme_settings::ThemeSelection::Dynamic { mode, light, dark } => {
+            settings::ThemeSelection::Dynamic { mode, light, dark }
+        }
+    };
     let mut content = SettingsContent::default();
     content.theme.theme = Some(current.clone());
     theme_settings::set_theme(&mut content, name, appearance, system);

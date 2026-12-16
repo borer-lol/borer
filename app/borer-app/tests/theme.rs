@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use borer_app::actions::{FollowSystemTheme, SelectTheme, ToggleTheme};
 use borer_app::app_dirs::Dirs;
-use borer_app::app_settings::BORER_THEME;
+use borer_app::app_settings::{BORER_THEME, choose_theme};
 use borer_app::app_view::{configure, new_workspace};
 use borer_app::binary::{Binary, SettingsNotice, StatusLine};
 use borer_app::code_view::{CodePalette, Role};
@@ -454,6 +454,28 @@ fn a_queued_toggle_flips_the_system_appearance(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(saved(cx), Some(ThemeAppearanceMode::Light));
     assert_eq!(shown(cx), "borer light");
+}
+
+/// A pending toggle on an empty file keeps the configured dark slot even if a picker
+/// previews another dark theme before the write runs.
+#[gpui::test]
+async fn a_queued_toggle_leaves_a_later_preview_out_of_the_file(cx: &mut TestAppContext) {
+    let path = themes_dir().join("preview.json");
+    let theme = family("preview", "preview dark", "dark", "{}");
+    let app_state = boot_with_files(&[(path.as_path(), Some(theme))], cx).await;
+    cx.update(|cx| {
+        cx.dispatch_action(&ToggleTheme);
+        let mut preview = ThemeSettings::get_global(cx).clone();
+        let system = SystemAppearance::global(cx).0;
+        preview.theme =
+            choose_theme(&preview.theme, "preview dark", Appearance::Dark, system).into();
+        cx.update_global(|store: &mut SettingsStore, _| store.override_global(preview));
+    });
+    cx.run_until_parked();
+    assert_eq!(saved(cx), Some(ThemeAppearanceMode::Light));
+    let text = app_state.fs.load(settings_file()).await.expect("written");
+    assert!(text.contains("borer dark"), "{text}");
+    assert!(!text.contains("preview dark"), "{text}");
 }
 
 /// A toggle respects a pair edited outside the app and leaves a new single theme alone.
