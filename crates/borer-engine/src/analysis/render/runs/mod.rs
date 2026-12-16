@@ -321,9 +321,6 @@ struct Machine {
     /// What it returned at the declared width, or `rax` with no
     /// declaration; `None` when it did not return.
     value: Option<u64>,
-    /// The low 64 bits of `xmm0` after a 64-bit run returned, where a
-    /// floating result comes back; `None` otherwise.
-    float: Option<u64>,
     /// Each buffer argument's bytes after the run, guard included.
     buffers: Vec<Option<Vec<u8>>>,
     /// The names of the imports it called, in order.
@@ -363,24 +360,40 @@ fn call_lines(calls: &[ApiCall], defaulted: &[usize]) -> Vec<String> {
         .collect()
 }
 
-/// The register value a return of `bits` hands back: `rax`'s low bits,
-/// or `edx:eax` for a 64-bit value on a 32-bit target.
+/// Reads the declared result from its return register, or `rax` for an
+/// untyped run.
+///
+/// A 32-bit target returns wide integers in `edx:eax` and
+/// floats in `st0`. On x64 a floating result occupies the low lane of `xmm0`.
 ///
 /// # Arguments
 ///
 /// * `emu` - The machine after the run.
-/// * `bits` - The declared width.
+/// * `ret` - The declared return kind and width, if known.
 /// * `word` - The machine word in bits.
-fn returned_value(emu: &Emulator<'_>, bits: u8, word: u32) -> u64 {
-    let rax = emu.register("rax").unwrap_or(0);
+fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32) -> u64 {
+    let bits = ret.map_or(64, |(_, bits)| bits);
+    let value = if let Some((Kind::Float(_), _)) = ret {
+        if word == 32 {
+            let (top, stack) = emu.x87();
+            return crate::analysis::decompile::ctext::float_bits(
+                stack.get(top).copied().unwrap_or_default(),
+                bits,
+            );
+        }
+        let [xmm0, ..] = emu.xmm();
+        u64::try_from(xmm0 & u128::from(u64::MAX)).unwrap_or(0)
+    } else {
+        emu.register("rax").unwrap_or(0)
+    };
     if word == 32 && bits > 32 {
         let rdx = emu.register("rdx").unwrap_or(0);
-        return (rdx << 32) | (rax & 0xffff_ffff);
+        return (rdx << 32) | (value & 0xffff_ffff);
     }
     if bits >= 64 {
-        rax
+        value
     } else {
-        rax & ((1u64 << bits) - 1)
+        value & ((1u64 << bits) - 1)
     }
 }
 
@@ -412,6 +425,29 @@ fn read_back(byte_at: impl Fn(u64) -> Option<u8>, at: u64, len: usize) -> Vec<u8
         .collect()
 }
 
+/// Reads back every buffer argument and its trailing guard.
+///
+/// # Arguments
+///
+/// * `input` - The arguments, in call order.
+/// * `at` - Their buffer addresses, absent for scalar arguments.
+/// * `byte_at` - Reads a byte from the machine that just ran.
+///
+/// # Returns
+///
+/// The bytes for each buffer, `None` for a scalar.
+fn read_buffers(
+    input: &[Arg],
+    at: &[Option<u64>],
+    byte_at: impl Fn(u64) -> Option<u8>,
+) -> Vec<Option<Vec<u8>>> {
+    input
+        .iter()
+        .zip(at)
+        .map(|(arg, addr)| addr.map(|a| read_back(&byte_at, a, arg.initial().len() + GUARD)))
+        .collect()
+}
+
 /// Runs the binary's function on one input.
 ///
 /// # Arguments
@@ -421,7 +457,7 @@ fn read_back(byte_at: impl Fn(u64) -> Option<u8>, at: u64, len: usize) -> Vec<u8
 /// * `entry` - The function.
 /// * `pass` - How it takes its arguments on x86; `None` on arm64, whose
 ///   machine places them by the procedure call standard ([`run_a64`]).
-/// * `ret_bits` - The declared return width, `None` to report `rax`.
+/// * `ret` - The declared return kind and width, `None` to report `rax`.
 /// * `input` - The arguments.
 /// * `layout` - The values, buffer addresses and setup of the input.
 /// * `budget` - Steps.
@@ -434,14 +470,22 @@ fn run_machine(
     a: &Analysis,
     entry: u64,
     pass: Option<&Passing>,
-    ret_bits: Option<u8>,
+    ret: Option<(Kind, u8)>,
     input: &[Arg],
     layout: &Layout,
     budget: usize,
     traced: bool,
 ) -> Option<Machine> {
     let Some(pass) = pass else {
-        return run_a64(p, entry, ret_bits, input, layout, budget, traced);
+        return run_a64(
+            p,
+            entry,
+            ret.map(|(_, bits)| bits),
+            input,
+            layout,
+            budget,
+            traced,
+        );
     };
     let Layout { values, at, pokes } = layout;
     let mut emu = Emulator::with_imports(p, a, budget)?;
@@ -460,25 +504,12 @@ fn run_machine(
     }
     let run = emu.run(entry);
     let word = p.arch.bitness().unwrap_or(64);
-    let value = matches!(run.stop, Stop::Returned)
-        .then(|| returned_value(&emu, ret_bits.unwrap_or(64), word));
-    let float = (matches!(run.stop, Stop::Returned) && word == 64).then(|| {
-        let [xmm0, ..] = emu.xmm();
-        u64::try_from(xmm0 & u128::from(u64::MAX)).unwrap_or(0)
-    });
-    let buffers = input
-        .iter()
-        .zip(at)
-        .map(|(arg, addr)| {
-            addr.map(|a| read_back(|b| emu.byte_at(b), a, arg.initial().len() + GUARD))
-        })
-        .collect();
+    let value = matches!(run.stop, Stop::Returned).then(|| returned_value(&emu, ret, word));
     Some(Machine {
         stop: run.stop,
         steps: run.steps,
         value,
-        float,
-        buffers,
+        buffers: read_buffers(input, at, |b| emu.byte_at(b)),
         calls: emu.api_names().iter().map(|s| (*s).to_owned()).collect(),
         call_lines: call_lines(emu.api_calls(), emu.defaulted_calls()),
         defaulted: emu.defaulted().into_iter().map(str::to_owned).collect(),
@@ -532,19 +563,11 @@ fn run_a64(
             Some(_) | None => x0,
         }
     });
-    let buffers = input
-        .iter()
-        .zip(at)
-        .map(|(arg, addr)| {
-            addr.map(|a| read_back(|b| emu.byte_at(b), a, arg.initial().len() + GUARD))
-        })
-        .collect();
     Some(Machine {
         stop: run.stop,
         steps: run.steps,
         value,
-        float: None,
-        buffers,
+        buffers: read_buffers(input, at, |b| emu.byte_at(b)),
         calls: Vec::new(),
         call_lines: call_lines(emu.api_calls(), emu.defaulted_calls()),
         defaulted: emu.defaulted().into_iter().map(str::to_owned).collect(),
@@ -887,18 +910,17 @@ fn judge(m: &Machine, t: &TextRun<'_>, at: &[Option<u64>], ret: Option<(Kind, u8
             ),
         );
     }
-    floating_verdict(ret, returned, m.float, line)
+    floating_verdict(ret, returned, m.value, line)
 }
 
 /// The verdict on a run whose memory and calls agree, from its result: a
-/// floating one compared with what the binary left in `xmm0`.
+/// floating one compared at the precision the signature declares.
 ///
 /// # Arguments
 ///
 /// * `ret` - The declared result's kind and width.
 /// * `returned` - What the text returned.
-/// * `machine` - The low bits of `xmm0` after the binary's run, `None`
-///   where a floating result does not come back there.
+/// * `machine` - The binary's result at its declared width.
 /// * `line` - The text's line that returned.
 fn floating_verdict(
     ret: Option<(Kind, u8)>,
@@ -1002,7 +1024,7 @@ fn run_one(
         a,
         entry,
         shared.pass.as_ref(),
-        ret.map(|(_, bits)| bits),
+        ret,
         input,
         &layout,
         budget,
@@ -1934,5 +1956,62 @@ mod tests {
         assert!(out.contains("\n5\t5\treturned\t2\t-\t"), "{out}");
         assert!(out.contains("\n0x10\t0x10\treturned\t2\t-\t"), "{out}");
         assert_eq!(out, run_tsv(&p, &a, &o, "0x1000/5;0x10").unwrap());
+    }
+
+    /// The return column and the verdict read the same register, even
+    /// when a different value remains in the other return register.
+    ///
+    /// # Panics
+    ///
+    /// When a run fails, reports stale bits or disagrees.
+    #[test]
+    fn run_reports_the_declared_result() {
+        let single = [
+            0xb8, 0, 0, 0x80, 0x3f, // ASM: mov eax,0x3f800000
+            0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+            0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        ];
+        let double = [
+            0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // ASM: mov rax,0x3ff0000000000000
+            0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        ];
+        let zero = [0xb8, 42, 0, 0, 0, 0x0f, 0x57, 0xc0]; // ASM: mov eax,42; xorps xmm0,xmm0
+        let integer = [0xb8, 3, 0, 0, 0]; // ASM: mov eax,3
+        for (prefix, suffix, want) in [
+            (single.as_slice(), &[][..], "0x40000000"),
+            (double.as_slice(), &[], "0x4000000000000000"),
+            (zero.as_slice(), &[], "0"),
+            (single.as_slice(), integer.as_slice(), "3"),
+        ] {
+            let p = Program::raw_x64(&[prefix, suffix, &[0xc3]].concat());
+            let a = Analysis::compute(&p);
+            let out = run_tsv(&p, &a, &Overlay::default(), "0x1000/").unwrap();
+            assert!(out.contains(&format!("\n-\t{want}\treturned\t")), "{out}");
+            assert!(out.contains("\tagrees\n"), "{out}");
+        }
+    }
+
+    /// The floating lane is read at the declared width. A 32-bit
+    /// target takes it from the x87 stack instead.
+    ///
+    /// # Panics
+    ///
+    /// When upper bits leak or the wrong register is read.
+    #[test]
+    fn floating_returns_use_the_lane_and_width_of_the_target() {
+        let code = [0xd9, 0xe8, 0xc3]; // ASM: fld1; ret
+        let text = Section::mapped(".text", 0x1000, 0, 3, false, true);
+        let ret = Some((Kind::Float(32), 32));
+        for (arch, word, want) in [(Arch::X86, 32, 1.0f32), (Arch::X86_64, 64, 2.0)] {
+            let p = Program::raw(code.to_vec(), arch, 0, Some(0x1000), vec![text.clone()]);
+            let mut emu = crate::emulate::Emulator::new(&p, 10).unwrap();
+            emu.set_xmm(0, 0xdead_beef_4000_0000);
+            assert_eq!(emu.run(0x1000).stop, crate::emulate::Stop::Returned);
+            assert_eq!(
+                super::returned_value(&emu, ret, word),
+                u64::from(want.to_bits())
+            );
+        }
     }
 }

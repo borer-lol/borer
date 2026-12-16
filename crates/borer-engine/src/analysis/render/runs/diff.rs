@@ -54,7 +54,7 @@ fn diff_one(
         a,
         entry,
         shared.pass.as_ref(),
-        ret.map(|(_, bits)| bits),
+        ret,
         input,
         &layout,
         budget,
