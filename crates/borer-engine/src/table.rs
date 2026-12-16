@@ -120,14 +120,19 @@ pub(crate) fn classified(text: &str) -> impl Iterator<Item = (Line, &str)> {
 /// The names, or `None` when the listing names no columns this reads.
 #[must_use]
 pub fn columns(text: &str) -> Option<Vec<String>> {
-    let mut head = Vec::new();
-    for (kind, line) in classified(text) {
-        head.push((kind, line));
+    let mut previous = None;
+    for pair @ (kind, line) in classified(text) {
         if kind != Line::Note {
-            break;
+            return match previous {
+                Some(note) => columns_of(&[note, pair]),
+                None => columns_of(&[pair]),
+            };
+        }
+        if !line.trim().is_empty() {
+            previous = Some(pair);
         }
     }
-    columns_of(&head)
+    None
 }
 
 /// The column names of a listing already classified ([`classify`]), as
@@ -431,6 +436,23 @@ mod tests {
                 ]
             ]
         );
+    }
+
+    /// Uses only the last nonblank note before the first row as a fallback.
+    ///
+    /// # Panics
+    ///
+    /// When older notes win or a note alone opens a table.
+    #[test]
+    fn columns_follow_the_last_nonblank_note() {
+        let notes = "# a\tb\n# title\n# x\ty (items)\r\n  \n";
+        assert_eq!(columns(notes), None);
+        assert_eq!(
+            columns(&format!("{notes}1\t2")),
+            Some(vec!["x".to_owned(), "y".to_owned()])
+        );
+        assert_eq!(columns(&format!("{notes}%% title\n1\t2")), None);
+        assert_eq!(columns(&format!("{notes}c\td\n1\t2")), columns("c\td"));
     }
 
     /// Keeps the legend and trailer on an empty page, even past the last row.
