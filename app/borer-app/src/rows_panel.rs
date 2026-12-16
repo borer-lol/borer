@@ -1282,10 +1282,9 @@ impl<K: RowKind> RowsPanel<K> {
             .enumerate()
             .map(|(ix, column)| {
                 let label = Label::new(column.header).size(LabelSize::Small);
-                let label = h_flex()
-                    .gap_1()
-                    .child(label.color(Color::Muted))
-                    .when_some(sort.filter(|s| s.column == ix), |row, sort| {
+                let label = h_flex().gap_1().child(label.color(Color::Muted)).when_some(
+                    sort.filter(|s| s.column == ix),
+                    |row, sort| {
                         let arrow = if sort.descending {
                             IconName::ArrowDown
                         } else {
@@ -1293,7 +1292,8 @@ impl<K: RowKind> RowsPanel<K> {
                         };
                         let icon = Icon::new(arrow).size(IconSize::XSmall);
                         row.child(icon.color(Color::Accent))
-                    });
+                    },
+                );
                 let cell = aligned(column.align, label)
                     .font(ui_font.clone())
                     .debug_selector(|| HEADER_SELECTOR.to_owned());

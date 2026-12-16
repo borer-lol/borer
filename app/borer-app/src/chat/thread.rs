@@ -1185,9 +1185,8 @@ async fn run_turn(
         })?;
         let (mut text, mut uses, mut block) = (String::new(), Vec::new(), false);
         while let Some(event) = within(cx, &provider, events.next()).await? {
-            let progress = |phase, cx: &mut AsyncApp| {
-                step(this, generation, cx, |t, cx| t.advance(phase, cx))
-            };
+            let progress =
+                |phase, cx: &mut AsyncApp| step(this, generation, cx, |t, cx| t.advance(phase, cx));
             match event? {
                 LanguageModelCompletionEvent::Queued { .. } => progress(Phase::Queued, cx)?,
                 LanguageModelCompletionEvent::Started => progress(Phase::Working, cx)?,
