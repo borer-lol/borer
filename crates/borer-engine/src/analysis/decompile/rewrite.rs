@@ -329,6 +329,30 @@ pub(super) fn flatten_else_if(lines: &mut Vec<String>) -> bool {
     changed
 }
 
+/// Records the first line at or left of each outstanding indentation
+/// reached by line `k`, then opens that line's block.
+///
+/// # Arguments
+///
+/// * `open` - The outstanding indentations and their line indices.
+/// * `closer` - The end of each block, indexed from the same origin as `k`.
+/// * `k` - The next nonblank line.
+/// * `d` - Its indentation.
+pub(super) fn close_blocks(
+    open: &mut Vec<(usize, usize)>,
+    closer: &mut [Option<usize>],
+    k: usize,
+    d: usize,
+) {
+    while let Some(&(ind, at)) = open.last()
+        && ind >= d
+    {
+        closer[at] = Some(k);
+        open.pop();
+    }
+    open.push((d, k));
+}
+
 /// Where each line's block opens and where each line's block closes,
 /// found in one walk.
 ///
@@ -369,13 +393,7 @@ impl Nest {
                 continue;
             }
             let d = indent_of(l);
-            while let Some(&(ind, at)) = shallow.last()
-                && ind >= d
-            {
-                nest.closer[at] = Some(k);
-                shallow.pop();
-            }
-            shallow.push((d, k));
+            close_blocks(&mut shallow, &mut nest.closer, k, d);
             while level.last().is_some_and(|&(ind, _)| ind > d) {
                 level.pop();
             }

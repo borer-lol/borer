@@ -16,13 +16,14 @@ use super::*;
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line the loop opens on.
 ///
 /// # Returns
 ///
 /// Whether the loop became a `while (test);`.
-pub(super) fn spins(lines: &mut Vec<String>, k: usize) -> bool {
-    spin_do(lines, k) || exit_spin(lines, k)
+pub(super) fn spins(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
+    spin_do(lines, blocks, k) || exit_spin(lines, blocks, k)
 }
 
 /// Rewrites the `do` at line `k` whose body is empty or one assignment
@@ -31,17 +32,18 @@ pub(super) fn spins(lines: &mut Vec<String>, k: usize) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `do {`.
 ///
 /// # Returns
 ///
 /// Whether the `do` became a `while (test);`.
-fn spin_do(lines: &mut Vec<String>, k: usize) -> bool {
+fn spin_do(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
     let Some(open) = lines.get(k).filter(|l| l.trim() == "do {") else {
         return false;
     };
     let pad = indent_of(open);
-    let Some(close) = closing(lines, k, pad) else {
+    let Some(close) = blocks.closing(lines, k, pad) else {
         return false;
     };
     let Some(cond) = lines
@@ -51,18 +53,17 @@ fn spin_do(lines: &mut Vec<String>, k: usize) -> bool {
     else {
         return false;
     };
-    let body: Vec<&str> = lines[k + 1..close]
+    let mut body = lines[k + 1..close]
         .iter()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let test = match body.as_slice() {
-        [] => cond.to_owned(),
-        [one] => match spin_temp(lines, k, close, one, cond) {
+        .filter(|l| !l.is_empty());
+    let test = match (body.next(), body.next()) {
+        (None, _) => cond.to_owned(),
+        (Some(one), None) => match spin_temp(lines, k, close, one, cond) {
             Some(test) => test,
             None => return false,
         },
-        _ => return false,
+        (Some(_), Some(_)) => return false,
     };
     let line = format!("{}while ({test});", " ".repeat(pad));
     lines.splice(k..=close, [line]);
@@ -167,12 +168,13 @@ fn reads_only(e: &Ast, t: &str) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `while (1) {`.
 ///
 /// # Returns
 ///
 /// Whether the loop became a `while (test);` and its arm.
-fn exit_spin(lines: &mut Vec<String>, k: usize) -> bool {
+fn exit_spin(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
     let Some(open) = lines.get(k).filter(|l| l.trim() == "while (1) {") else {
         return false;
     };
@@ -180,23 +182,23 @@ fn exit_spin(lines: &mut Vec<String>, k: usize) -> bool {
     let Some(cond) = lines.get(k + 1).and_then(|l| if_opener(l.trim())) else {
         return false;
     };
-    let Some(close) = closing(lines, k, pad) else {
+    let Some(close) = blocks.closing(lines, k, pad) else {
         return false;
     };
     let inner = close - 1;
-    if closing(lines, k + 1, pad + 2) != Some(inner) {
-        return false;
-    }
-    let tail = &lines[k + 2..inner];
+    let tail = lines.get(k + 2..inner).unwrap_or(&[]);
     let returns = tail
         .iter()
-        .rfind(|l| !l.trim().is_empty())
-        .is_some_and(|l| is_return(l.trim()));
-    let leaves = tail.iter().any(|l| {
+        .map(|l| l.trim())
+        .rfind(|t| !t.is_empty())
+        .is_some_and(is_return);
+    if !returns || closing(lines, k + 1, pad + 2) != Some(inner) {
+        return false;
+    }
+    if tail.iter().any(|l| {
         let t = l.trim();
         breaks(t) || continues(t) || is_label(l)
-    });
-    if !returns || leaves {
+    }) {
         return false;
     }
     let mut out = vec![format!(

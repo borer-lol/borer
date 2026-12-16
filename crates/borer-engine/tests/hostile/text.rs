@@ -1,6 +1,31 @@
 //! Text passes over hostile decompiled text stay bounded.
 
-use super::serial;
+use super::{assert_scales, serial, timed};
+use borer_engine::analysis::decompile::cleanup;
+
+/// Six times as many nested loops write about 36 times as many spaces.
+/// Scanning each inner body for every outer loop cost a further factor
+/// of six.
+#[test]
+fn nested_loops_scale_with_their_indented_text() {
+    let _serial = serial();
+    assert_scales("nested do loops", 140, 6, 72, |n| {
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&"  ".repeat(i));
+            text.push_str("do {\n");
+        }
+        text.push_str(&"  ".repeat(n));
+        text.push_str("sub_1();\n");
+        for i in (0..n).rev() {
+            text.push_str(&"  ".repeat(i));
+            text.push_str("} while (a1);\n");
+        }
+        let (out, took) = timed(|| cleanup(&text));
+        assert_eq!(out, text);
+        took
+    });
+}
 
 /// Polishes a function's text, requiring it to take under two seconds.
 ///

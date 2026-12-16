@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// A shared return with trailing whitespace becomes a break on the same
+/// pass that recognizes it, so cleanup can advance past the loop.
+#[test]
+fn a_shared_return_with_trailing_space_is_a_break() {
+    let body = "while (a1 != 0) {\n  if (f(a1)) return 0;  \n  sub_1();\n}\nreturn 0;\n";
+    assert_eq!(
+        cleanup(body),
+        "while (a1 != 0) {\n  if (f(a1)) break;\n  sub_1();\n}\nreturn 0;\n"
+    );
+}
+
 /// A call site's scan follows a jump within the caller.
 ///
 /// `call 0x140001040; jmp L; int3; L: xor eax,eax; ret` overwrites the

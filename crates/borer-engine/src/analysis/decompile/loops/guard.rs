@@ -29,8 +29,13 @@ pub(in crate::analysis::decompile) fn guarded_loops(
     word: u8,
     seen: &BTreeSet<String>,
 ) -> String {
+    let mut blocks = Blocks::default();
     sweep(text, |lines, k, declared| {
-        proved(lines, k, word, seen, declared)
+        let changed = proved(lines, &mut blocks, k, word, seen, declared);
+        if changed {
+            blocks.ends.clear();
+        }
+        changed
     })
 }
 
@@ -51,6 +56,7 @@ pub(in crate::analysis::decompile) fn guarded_loops(
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `if`.
 /// * `word` - The image's word in bits.
 /// * `seen` - The names a reader outside the function sees.
@@ -61,12 +67,13 @@ pub(in crate::analysis::decompile) fn guarded_loops(
 /// Whether the `if` became a `while` or a `for`.
 fn proved(
     lines: &mut Vec<String>,
+    blocks: &mut Blocks,
     k: usize,
     word: u8,
     seen: &BTreeSet<String>,
     declared: &mut Declared,
 ) -> bool {
-    let Some(parts) = guarded_parts(lines, k) else {
+    let Some(parts) = guarded_parts(lines, blocks, k) else {
         return false;
     };
     let (pad, close, cond) = (parts.pad, parts.close, &parts.cond);

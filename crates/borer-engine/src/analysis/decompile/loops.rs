@@ -57,17 +57,19 @@ pub(super) fn recover_loops(
     word: Option<u8>,
     seen: &BTreeSet<String>,
 ) -> bool {
+    let mut blocks = Blocks::default();
     let mut changed = false;
     let mut k = 0;
     while k < lines.len() {
-        if guarded_loop(lines, k, word, seen)
-            || positive_guarded_for(lines, k, word, seen)
-            || counted_while(lines, k)
-            || returning_while(lines, k)
-            || exit_arm(lines, k)
-            || shared_return(lines, k)
-            || spin::spins(lines, k)
+        if guarded_loop(lines, &mut blocks, k, word, seen)
+            || positive_guarded_for(lines, &mut blocks, k, word, seen)
+            || counted_while(lines, &mut blocks, k)
+            || returning_while(lines, &mut blocks, k)
+            || exit_arm(lines, &mut blocks, k)
+            || shared_return(lines, &mut blocks, k)
+            || spin::spins(lines, &mut blocks, k)
         {
+            blocks.ends.clear();
             changed = true;
             continue;
         }
@@ -98,18 +100,20 @@ pub(super) struct Guarded {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `if`.
 ///
 /// # Returns
 ///
 /// Its parts, `None` for any other line.
-pub(super) fn guarded_parts(lines: &[String], k: usize) -> Option<Guarded> {
+fn guarded_parts(lines: &[String], blocks: &mut Blocks, k: usize) -> Option<Guarded> {
     let open = lines.get(k)?;
+    let guard = if_opener(open.trim())?;
     let pad = indent_of(open);
-    let guard = if_opener(open.trim())?.to_owned();
     let inner = pad + 2;
-    let close =
-        closing(lines, k, pad).filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))?;
+    let close = blocks
+        .closing(lines, k, pad)
+        .filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))?;
     let latch = close.checked_sub(1).filter(|&l| l > k)?;
     let cond = lines
         .get(latch)
@@ -134,7 +138,7 @@ pub(super) fn guarded_parts(lines: &[String], k: usize) -> Option<Guarded> {
     }
     Some(Guarded {
         pad,
-        guard,
+        guard: guard.to_owned(),
         close,
         latch,
         cond,
@@ -147,6 +151,7 @@ pub(super) fn guarded_parts(lines: &[String], k: usize) -> Option<Guarded> {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `if`.
 /// * `word` - The image's word in bits, `None` where it is not known.
 /// * `seen` - The names a reader outside the function sees.
@@ -156,11 +161,12 @@ pub(super) fn guarded_parts(lines: &[String], k: usize) -> Option<Guarded> {
 /// Whether the `if` was a guarded loop and became a `while` or a `for`.
 fn guarded_loop(
     lines: &mut Vec<String>,
+    blocks: &mut Blocks,
     k: usize,
     word: Option<u8>,
     seen: &BTreeSet<String>,
 ) -> bool {
-    let Some(parts) = guarded_parts(lines, k) else {
+    let Some(parts) = guarded_parts(lines, blocks, k) else {
         return false;
     };
     let (pad, close) = (parts.pad, parts.close);
@@ -395,6 +401,7 @@ pub(super) fn guarded_lines(
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `if`.
 /// * `word` - The image's word in bits, `None` where it is not known.
 /// * `seen` - The names a reader outside the function sees.
@@ -404,6 +411,7 @@ pub(super) fn guarded_lines(
 /// Whether the guarded loop became a `for`.
 fn positive_guarded_for(
     lines: &mut Vec<String>,
+    blocks: &mut Blocks,
     k: usize,
     word: Option<u8>,
     seen: &BTreeSet<String>,
@@ -411,10 +419,10 @@ fn positive_guarded_for(
     let Some(open) = lines.get(k) else {
         return false;
     };
-    let pad = indent_of(open);
     let Some(guard) = if_opener(open.trim()) else {
         return false;
     };
+    let pad = indent_of(open);
     let Some(n) = guard
         .strip_prefix("(int32_t)")
         .and_then(|s| s.strip_suffix(" > 0"))
@@ -424,8 +432,9 @@ fn positive_guarded_for(
         return false;
     };
     let inner = pad + 2;
-    let Some(close) =
-        closing(lines, k, pad).filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
+    let Some(close) = blocks
+        .closing(lines, k, pad)
+        .filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
     else {
         return false;
     };
@@ -494,6 +503,25 @@ fn positive_guarded_for(
     true
 }
 
+/// Returns the initialization, indentation and condition of a possible
+/// counted loop, before parsing any assignment.
+///
+/// # Arguments
+///
+/// * `lines` - The body lines.
+/// * `k` - The line before the `while`.
+///
+/// # Returns
+///
+/// `None` unless the next line opens a `while` at the same indentation.
+fn counter_head(lines: &[String], k: usize) -> Option<(&str, usize, &str)> {
+    let head = lines.get(k + 1)?;
+    let cond = head.trim().strip_prefix("while (")?.strip_suffix(") {")?;
+    let init = lines.get(k)?;
+    let pad = indent_of(init);
+    (indent_of(head) == pad).then_some((init, pad, cond))
+}
+
 /// Splits a loop counter's initialization, `a = b = v = value;`, into the
 /// earlier targets (`a = b`), the counter and its value.
 ///
@@ -508,19 +536,19 @@ fn positive_guarded_for(
 ///
 /// The earlier targets (if any), the counter and its value, or `None` for
 /// a line that is no pure assignment chain of names.
-fn counter_init(init: &str) -> Option<(Option<String>, String, String)> {
+fn counter_init(init: &str) -> Option<(Option<&str>, &str, &str)> {
     let (chain, value) = init.trim().strip_suffix(';')?.rsplit_once(" = ")?;
-    let value = value.trim().to_owned();
+    let value = value.trim();
     let (prefix, v) = match chain.rsplit_once(" = ") {
-        Some((p, v)) => (Some(p.trim().to_owned()), v.trim().to_owned()),
-        None => (None, chain.trim().to_owned()),
+        Some((p, v)) => (Some(p.trim()), v.trim()),
+        None => (None, chain.trim()),
     };
-    let clean = is_ident(&v)
-        && !impure(&value)
-        && prefix.as_ref().is_none_or(|p| {
-            !mentions_ident(&value, &v)
+    let clean = is_ident(v)
+        && !impure(value)
+        && prefix.is_none_or(|p| {
+            !mentions_ident(value, v)
                 && p.split(" = ")
-                    .all(|lhs| is_ident(lhs) && !mentions_ident(&value, lhs))
+                    .all(|lhs| is_ident(lhs) && !mentions_ident(value, lhs))
         });
     clean.then_some((prefix, v, value))
 }
@@ -531,29 +559,21 @@ fn counter_init(init: &str) -> Option<(Option<String>, String, String)> {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the assignment.
 ///
 /// # Returns
 ///
 /// Whether the loop became a `for`.
-fn counted_while(lines: &mut Vec<String>, k: usize) -> bool {
-    let (Some(init), Some(head)) = (lines.get(k), lines.get(k + 1)) else {
+fn counted_while(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
+    let Some((init, pad, cond)) = counter_head(lines, k) else {
         return false;
     };
-    let pad = indent_of(init);
-    let Some((prefix, v, value)) = counter_init(init) else {
-        return false;
-    };
-    let Some(cond) = head
-        .trim()
-        .strip_prefix("while (")
-        .and_then(|r| r.strip_suffix(") {"))
-        .filter(|c| indent_of(head) == pad && mentions_ident(c, &v))
-        .map(str::to_owned)
+    let Some((prefix, v, value)) = counter_init(init).filter(|(_, v, _)| mentions_ident(cond, v))
     else {
         return false;
     };
-    let Some(close) = closing(lines, k + 1, pad) else {
+    let Some(close) = blocks.closing(lines, k + 1, pad) else {
         return false;
     };
     if lines.get(close).is_none_or(|l| l.trim() != "}") {
@@ -563,7 +583,7 @@ fn counted_while(lines: &mut Vec<String>, k: usize) -> bool {
     if body.iter().any(|l| is_label(l)) {
         return false;
     }
-    let Some((at, step)) = entry::step(body, pad, &v) else {
+    let Some((at, step)) = entry::step(body, pad, v) else {
         return false;
     };
     let pad_s = " ".repeat(pad);
@@ -592,24 +612,22 @@ fn counted_while(lines: &mut Vec<String>, k: usize) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the counter initialization.
 ///
 /// # Returns
 ///
 /// Whether the loop became a `for`.
-fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
-    let (Some(init), Some(head)) = (lines.get(k), lines.get(k + 1)) else {
+fn returning_while(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
+    let Some((init, pad, "1")) = counter_head(lines, k) else {
         return false;
     };
-    let pad = indent_of(init);
-    if indent_of(head) != pad || head.trim() != "while (1) {" {
-        return false;
-    }
     let Some((prefix, v, value)) = counter_init(init) else {
         return false;
     };
-    let Some(close) =
-        closing(lines, k + 1, pad).filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
+    let Some(close) = blocks
+        .closing(lines, k + 1, pad)
+        .filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
     else {
         return false;
     };
@@ -617,7 +635,7 @@ fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
         || lines
             .get(k + 2..close)
             .is_some_and(|body| body.iter().any(|l| is_label(l)))
-        || !leaving(lines, k + 1, close, breaks).is_empty()
+        || blocks.leaving(lines, k + 1, close, breaks).next().is_some()
     {
         return false;
     }
@@ -626,7 +644,7 @@ fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
         .filter(|l| indent_of(l) == pad + 2)
         .and_then(|l| l.trim().strip_prefix("if (")?.split_once(") return "))
         .and_then(|(c, r)| Some((c.to_owned(), r.strip_suffix(';')?.to_owned())))
-        .filter(|(c, _)| mentions_ident(c, &v) && !impure(c))
+        .filter(|(c, _)| mentions_ident(c, v) && !impure(c))
     else {
         return false;
     };
@@ -647,7 +665,7 @@ fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
     let Some(raw_step) = lines
         .get(k + 6..close)
         .filter(|_| same_ret)
-        .and_then(|b| step_of(b, pad + 2, &v))
+        .and_then(|b| step_of(b, pad + 2, v))
     else {
         return false;
     };
@@ -685,23 +703,29 @@ fn returning_while(lines: &mut Vec<String>, k: usize) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the `while (1) {`.
 ///
 /// # Returns
 ///
 /// Whether the exit's statements moved.
-fn exit_arm(lines: &mut Vec<String>, k: usize) -> bool {
+fn exit_arm(lines: &mut Vec<String>, blocks: &mut Blocks, k: usize) -> bool {
     let Some(open) = lines.get(k).filter(|l| l.trim() == "while (1) {") else {
         return false;
     };
     let pad = indent_of(open);
-    let Some(close) =
-        closing(lines, k, pad).filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
+    let Some(close) = blocks
+        .closing(lines, k, pad)
+        .filter(|&c| lines.get(c).is_some_and(|l| l.trim() == "}"))
     else {
         return false;
     };
-    let &[j] = leaving(lines, k, close, breaks).as_slice() else {
-        return false;
+    let j = {
+        let mut exits = blocks.leaving(lines, k, close, breaks);
+        let (Some(j), None) = (exits.next(), exits.next()) else {
+            return false;
+        };
+        j
     };
     let at = |n: usize, text: &str, ind: usize| {
         lines
@@ -749,12 +773,13 @@ fn exit_arm(lines: &mut Vec<String>, k: usize) -> bool {
 /// # Arguments
 ///
 /// * `lines` - The body lines.
+/// * `blocks` - The block ends for the current text.
 /// * `k` - The line of the loop's opener.
 ///
 /// # Returns
 ///
 /// Whether a `return` became a `break`.
-fn shared_return(lines: &mut [String], k: usize) -> bool {
+fn shared_return(lines: &mut [String], blocks: &mut Blocks, k: usize) -> bool {
     let Some(open) = lines.get(k).map(|l| l.trim()) else {
         return false;
     };
@@ -766,7 +791,7 @@ fn shared_return(lines: &mut [String], k: usize) -> bool {
         return false;
     }
     let pad = lines.get(k).map_or(0, |l| indent_of(l));
-    let Some((close, ret)) = closing(lines, k, pad).and_then(|c| {
+    let Some((close, ret)) = blocks.closing(lines, k, pad).and_then(|c| {
         lines
             .get(c + 1)
             .filter(|l| indent_of(l) == pad && l.trim().starts_with("return "))
@@ -775,54 +800,119 @@ fn shared_return(lines: &mut [String], k: usize) -> bool {
         return false;
     };
     let guarded = format!(") {ret}");
-    let inner = leaving(lines, k, close, |t| {
-        t == ret || (t.starts_with("if (") && t.ends_with(guarded.as_str()))
-    });
-    for &j in &inner {
+    let inner: Vec<usize> = blocks
+        .leaving(lines, k, close, |t| {
+            t == ret || (t.starts_with("if (") && t.ends_with(guarded.as_str()))
+        })
+        .collect();
+    let mut changed = false;
+    for j in inner {
         if let Some(l) = lines.get_mut(j)
-            && let Some(head) = l.strip_suffix(ret.as_str())
+            && let Some(head) = l.trim_end().strip_suffix(ret.as_str())
         {
-            *l = format!("{head}break;");
+            l.truncate(head.len());
+            l.push_str("break;");
+            changed = true;
         }
     }
-    !inner.is_empty()
+    changed
 }
 
-/// Lists the lines after the loop opened on line `k`, up to `end`, that
-/// `pick` accepts and on which a `break` leaves that loop.
+/// Records the end of each nested block in the last block scanned.
 ///
-/// A `break` binds to the nearest loop, `switch` or `case` among the lines
-/// that enclose it by indentation ([`binds_break`]), so one that a nested
-/// one encloses first, or that sits on a `case` line, leaves that one
-/// instead. One pass keeps the enclosing lines, each with what a `break`
-/// under it binds to, so no line scans back for its own.
-///
-/// # Arguments
-///
-/// * `lines` - The body lines.
-/// * `k` - The loop's opening line.
-/// * `end` - The line the scan stops before, the loop's closing brace.
-/// * `pick` - Which trimmed lines to list.
-fn leaving(lines: &[String], k: usize, end: usize, pick: impl Fn(&str) -> bool) -> Vec<usize> {
-    let mut open: Vec<(usize, Option<usize>)> = Vec::new();
-    let mut out = Vec::new();
-    for (j, l) in lines.iter().enumerate().take(end).skip(k) {
-        let t = l.trim();
-        if t.is_empty() {
-            continue;
+/// An edit clears the index. The next lookup reads only the new block,
+/// even in a long run of adjacent loops.
+#[derive(Default)]
+struct Blocks {
+    /// The first line of the indexed block.
+    first: usize,
+    /// The end of each line's block, both indices relative to `first`.
+    ends: Vec<Option<usize>>,
+}
+
+impl Blocks {
+    /// Returns the first line after `k` at its indentation or less, or the
+    /// end of the text when no such line follows.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines, unchanged since the last lookup.
+    /// * `k` - A nonblank line.
+    fn end(&mut self, lines: &[String], k: usize) -> usize {
+        if let Some(at) = k.checked_sub(self.first).and_then(|i| self.ends.get(i)) {
+            return at.map_or(lines.len(), |j| self.first + j);
         }
-        let ind = indent_of(l);
-        while open.last().is_some_and(|&(i, _)| i >= ind) {
-            open.pop();
+        self.first = k;
+        self.ends.clear();
+        let mut open = Vec::new();
+        for (i, line) in lines.iter().skip(k).enumerate() {
+            self.ends.push(None);
+            let pad = indent_of(line);
+            if pad == line.len() {
+                continue;
+            }
+            close_blocks(&mut open, &mut self.ends, i, pad);
+            if i > 0 && open.len() == 1 {
+                self.ends.pop();
+                return k + i;
+            }
         }
-        let bound = open.last().and_then(|&(_, b)| b);
-        if j > k && bound == Some(k) && !is_case(t) && pick(t) {
-            out.push(j);
-        }
-        let binds = (j == k || binds_break(t)).then_some(j).or(bound);
-        open.push((ind, binds));
+        lines.len()
     }
-    out
+
+    /// Returns the closing brace of line `k` as [`closing`] would find it.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `k` - The opening line.
+    /// * `pad` - Its indentation.
+    fn closing(&mut self, lines: &[String], k: usize, pad: usize) -> Option<usize> {
+        let j = self.end(lines, k);
+        let line = lines.get(j)?;
+        (indent_of(line) == pad && line.trim_start().starts_with('}')).then_some(j)
+    }
+
+    /// Lists the lines on which a `break` would leave the loop on line `k`.
+    ///
+    /// A nested loop, switch or case binds its own breaks, so the
+    /// walk skips its entire body, even when it has no closing brace.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The body lines.
+    /// * `k` - The loop's opening line.
+    /// * `end` - The first line to leave out.
+    /// * `pick` - Which trimmed lines to return.
+    fn leaving(
+        &mut self,
+        lines: &[String],
+        k: usize,
+        end: usize,
+        pick: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = usize> {
+        let mut next = k + 1;
+        let stop = if lines.get(k).is_some_and(|l| !l.trim().is_empty()) {
+            end.min(self.end(lines, k))
+        } else {
+            k
+        };
+        std::iter::from_fn(move || {
+            while next < stop {
+                let j = next;
+                let t = lines.get(j)?.trim();
+                next = if binds_break(t) {
+                    self.end(lines, j)
+                } else {
+                    j + 1
+                };
+                if !t.is_empty() && !is_case(t) && pick(t) {
+                    return Some(j);
+                }
+            }
+            None
+        })
+    }
 }
 
 /// Tells whether a trimmed line opens what a `break` under it binds to: a
@@ -1033,7 +1123,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        binds_break, decided_loops, guarded_loops, indent_of, is_case, leaving, recover_loops,
+        Blocks, binds_break, closing, decided_loops, guarded_loops, indent_of, is_case,
+        recover_loops,
     };
     use crate::analysis::decompile::tests::drawn_body;
     use crate::analysis::decompile::verify::Rng;
@@ -1148,6 +1239,17 @@ mod tests {
             "  case 1: break;\n  }\n  if (rax == 2) {\n    break;\n",
         );
         assert_eq!(run(&two), two);
+    }
+
+    /// Shortening the first inner loop moves the second loop's closing
+    /// brace and the return that follows it.
+    #[test]
+    fn a_spin_before_a_shared_return_moves_its_block_end() {
+        let body = "while (a1) {\n  do {\n  } while (a2);\n  while (a3) {\n    if (a4) return 7;\n    sub_1();\n  }\n  return 7;\n}\n";
+        assert_eq!(
+            run(body),
+            "while (a1) {\n  while (a2);\n  while (a3) {\n    if (a4) break;\n    sub_1();\n  }\n  return 7;\n}\n"
+        );
     }
 
     /// A loop's `return` of what the line after the loop returns is a
@@ -1626,7 +1728,7 @@ return 0;
     }
 
     /// Tells whether the `break` on line `j` leaves the loop opened on line
-    /// `k`, scanning back from it: what [`leaving`] must agree with.
+    /// `k`, scanning back from it: what [`Blocks::leaving`] must agree with.
     ///
     /// # Arguments
     ///
@@ -1665,12 +1767,22 @@ return 0;
         let mut draw = Rng(0x1405_7b7e_f767_814f);
         for _ in 0..3000 {
             let lines = drawn_body(&mut draw);
+            let mut blocks = Blocks::default();
             for k in 0..lines.len() {
+                let pad = indent_of(&lines[k]);
+                if !lines[k].trim().is_empty() {
+                    assert_eq!(
+                        blocks.closing(&lines, k, pad),
+                        closing(&lines, k, pad),
+                        "{lines:#?} {k}"
+                    );
+                }
                 for end in [lines.len(), k + (lines.len() - k) / 2] {
                     let plain: Vec<usize> = (k + 1..end)
                         .filter(|&j| breaks_loop_plain(&lines, k, j))
                         .collect();
-                    assert_eq!(leaving(&lines, k, end, |_| true), plain, "{lines:#?} {k}");
+                    let found: Vec<_> = blocks.leaving(&lines, k, end, |_| true).collect();
+                    assert_eq!(found, plain, "{lines:#?} {k}");
                 }
             }
         }
