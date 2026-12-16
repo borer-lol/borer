@@ -1146,7 +1146,7 @@ impl Cycles {
     ///
     /// * `succs` - Each block's successors, every one a block index.
     pub(super) fn of(succs: &[Vec<usize>]) -> Self {
-        Self::among(succs, 0..succs.len(), |_| true)
+        Self::index(crate::analysis::components(succs), 0, |_| true)
     }
 
     /// Returns the components of the graph `succs` draws among the blocks
@@ -1171,7 +1171,17 @@ impl Cycles {
                 to.map(|&s| s - first).collect()
             })
             .collect();
-        let component = crate::analysis::components(&edges);
+        Self::index(crate::analysis::components(&edges), first, covered)
+    }
+
+    /// Ranks the blocks in each component and marks the gaps outside the table.
+    ///
+    /// # Arguments
+    ///
+    /// * `component` - The component of each block in the local graph.
+    /// * `first` - The first block's index in the enclosing graph.
+    /// * `covered` - Which enclosing blocks belong to the table.
+    fn index(component: Vec<usize>, first: usize, covered: impl Fn(usize) -> bool) -> Self {
         let mut size = vec![0; component.iter().max().map_or(0, |&c| c + 1)];
         let rank = component
             .iter()
@@ -1183,7 +1193,7 @@ impl Cycles {
             .collect();
         let component = component
             .into_iter()
-            .zip(range.clone())
+            .zip(first..)
             .map(|(c, b)| covered(b).then_some(c))
             .collect();
         Self {
@@ -1250,17 +1260,24 @@ pub(super) fn skipped_blocks<L: Lifter>(
     range.filter(|b| skipped[b - min]).collect()
 }
 
-/// Returns the blocks from the lowest to the highest that a region writes
-/// itself, its copies ([`Region::dups`]) left out, or none.
+/// Returns a contiguous body without copies. For a body with gaps, keep
+/// using the enclosing table: a switch arm emitted in a gap can be part
+/// of a cycle extending outside the span.
 ///
 /// # Arguments
 ///
 /// * `region` - The region.
-fn written_span(region: &Region) -> std::ops::Range<usize> {
-    let written = region.order.iter().filter(|b| !region.dups.contains(b));
-    (written.clone().min())
-        .zip(written.max())
-        .map_or(0..0, |(&lo, &hi)| lo..hi + 1)
+pub(super) fn written_span(region: &Region) -> std::ops::Range<usize> {
+    let mut written = region.order.iter().filter(|b| !region.dups.contains(b));
+    let Some(&first) = written.clone().min() else {
+        return 0..0;
+    };
+    let end = first.saturating_add(written.clone().count());
+    if written.all(|&b| b < end) {
+        first..end
+    } else {
+        0..0
+    }
 }
 
 /// Runs `body` with a table of the components among the open blocks of

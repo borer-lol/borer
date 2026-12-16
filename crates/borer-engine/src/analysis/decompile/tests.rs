@@ -1495,3 +1495,32 @@ pub(super) fn drawn_body(draw: &mut Rng) -> Vec<String> {
         })
         .collect()
 }
+
+/// A switch can emit an arm in a gap in its enclosing while body.
+/// Its cycle must still reach blocks beyond the end of the body.
+#[test]
+fn a_switch_arm_in_a_while_gap_keeps_its_loop() {
+    use super::emit::{cycle_of, within_table, written_span};
+    use super::structure::Region;
+    let succs = vec![
+        vec![2, 1],
+        vec![4],
+        vec![5, 3],
+        vec![2],
+        vec![0, 2],
+        vec![3],
+    ];
+    let preds = preds_per_edge(&succs);
+    on_bare_emit(succs, preds, |st| {
+        st.emitted[0] = true;
+        let body = Region {
+            order: vec![1, 4],
+            exits: [0, 2].into(),
+            closed: true,
+            dups: std::collections::BTreeSet::new(),
+        };
+        within_table(st, written_span(&body), |st| {
+            assert_eq!(cycle_of(st, 2), Some(([2, 3, 5].into(), 2)));
+        });
+    });
+}
