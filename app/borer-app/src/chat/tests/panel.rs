@@ -14,6 +14,46 @@ use crate::chat::thread::{Arg, Entry, FENCE_OPEN, Fault, Ran, Verdict, first_lin
 use crate::chat::view::hint;
 use borer_engine::analysis::edit::{Edit, Force, plan};
 
+/// Progress follows real events and a new turn never inherits the previous steps.
+#[gpui::test]
+fn activity_follows_the_provider_and_tools(cx: &mut TestAppContext) {
+    use crate::chat::thread::Phase::{Finishing, Preparing, Querying, Queued, Working, Writing};
+    use crate::chat::view::ACTIVITY_SELECTOR;
+    use language_model::{LanguageModelCompletionEvent as Event, StopReason};
+
+    let (_app, panel, _, cx) = docked(cx);
+    let (thread, fake, model) = talking(&panel, cx);
+    let activity = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let steps = thread.read_with(cx, |t, _| t.activity());
+        let visible = cx.debug_bounds(ACTIVITY_SELECTOR).is_some();
+        assert_eq!(visible, steps.is_some());
+        steps
+    };
+    assert_eq!(activity(cx), None);
+    thread.update(cx, |t, cx| t.send("Go".to_owned(), cx));
+    assert_eq!(activity(cx), Some((None, Working)));
+    fake.send_last_event(&model, Event::Queued { position: 2 });
+    assert_eq!(activity(cx), Some((Some(Working), Queued)));
+    let query = super::call("1", "query", json!({ "uri": "borer://triage" }));
+    fake.send_last_event(&model, query);
+    assert_eq!(activity(cx), Some((Some(Queued), Preparing)));
+    fake.end_last(&model);
+    assert_eq!(activity(cx), Some((Some(Querying), Working)));
+    fake.send_last_text(&model, "First");
+    fake.send_last_text(&model, " chunk");
+    assert_eq!(activity(cx), Some((Some(Working), Writing)));
+    fake.send_last_event(&model, Event::Stop(StopReason::EndTurn));
+    assert_eq!(activity(cx), Some((Some(Writing), Finishing)));
+    fake.end_last(&model);
+    assert_eq!(activity(cx), None);
+    thread.update(cx, |t, cx| t.send("Again".to_owned(), cx));
+    assert_eq!(activity(cx), Some((None, Working)));
+    thread.update(cx, |t, cx| t.stop(cx));
+    assert_eq!(activity(cx), None);
+}
+
 /// Sends Enter's key down, `held` repeats of it, then its key up, to what has focus.
 fn press_enter(held: usize, cx: &mut VisualTestContext) {
     let enter = Keystroke::parse("enter").unwrap();
