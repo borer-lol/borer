@@ -18,7 +18,7 @@ pub(in crate::analysis::decompile) struct Casts<'a> {
     /// The lines the casts are read from, with the lines each word is on
     /// ([`var_reads_are_byte`] reads only those of the variable it asks
     /// about).
-    pub(super) text: IndexedLines<'a>,
+    pub(super) text: Text<'a>,
     /// The cast words, declarations and globals, read the first time a
     /// reader asks for them.
     words: OnceCell<CastWords<'a>>,
@@ -91,7 +91,7 @@ impl<'a> Casts<'a> {
     /// * `lines` - The function, header lines included.
     pub(in crate::analysis::decompile) fn of(lines: &'a [String]) -> Self {
         Self {
-            text: IndexedLines::new(lines),
+            text: Text::new(lines),
             words: OnceCell::new(),
         }
     }
@@ -99,7 +99,8 @@ impl<'a> Casts<'a> {
     /// Returns the cast words, declarations and globals, reading them the
     /// first time.
     pub(super) fn words(&self) -> &CastWords<'a> {
-        self.words.get_or_init(|| CastWords::of(self.text.lines()))
+        self.words
+            .get_or_init(|| CastWords::of(self.text.indexed.lines()))
     }
 
     /// Tells whether the text casts `param` to 32 bits and never sign
@@ -111,7 +112,7 @@ impl<'a> Casts<'a> {
     ///
     /// * `param` - The variable's name.
     pub(super) fn cast32(&self, param: &str) -> bool {
-        let lines = self.text.lines();
+        let lines = self.text.indexed.lines();
         if param.is_empty() || !param.chars().all(is_ident_char) {
             let on = |cast: &str| {
                 let text = format!("{cast}{param}");

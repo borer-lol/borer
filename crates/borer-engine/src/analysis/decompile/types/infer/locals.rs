@@ -5,7 +5,7 @@
 use super::super::super::evidence::whole_read;
 use super::super::super::lexer::{Lex, Line};
 use super::super::*;
-use super::{FOLLOW_MAX, Slot, bit_operand, call_is_whole, cast_before, known_slot, sole_rhs};
+use super::{FOLLOW_MAX, Slot, Text, bit_operand, call_is_whole, cast_before, known_slot};
 use crate::analysis::{components, typelib};
 use crate::program::BinaryFormat;
 use std::cell::{LazyCell, OnceCell};
@@ -719,8 +719,9 @@ impl LocalLines {
 /// change while it is alive.
 #[derive(Debug)]
 struct Definers<'a> {
-    /// The lines, with the lines each word is on.
-    text: IndexedLines<'a>,
+    /// The lines, with the lines each word is on and the one value each
+    /// name is assigned before a use.
+    text: Text<'a>,
     /// The identifiers a located declaration (`char *optarg; // @...`)
     /// types `char *`, once read.
     char_globals: OnceCell<BTreeSet<String>>,
@@ -737,7 +738,7 @@ impl<'a> Definers<'a> {
     /// * `lines` - The function, header lines included.
     fn new(lines: &'a [String]) -> Self {
         Self {
-            text: IndexedLines::new(lines),
+            text: Text::new(lines),
             char_globals: OnceCell::new(),
             signatures: OnceCell::new(),
         }
@@ -749,7 +750,7 @@ impl<'a> Definers<'a> {
     ///
     /// The lines, header lines included.
     fn lines(&self) -> &'a [String] {
-        self.text.lines()
+        self.text.indexed.lines()
     }
 
     /// Tells whether a located declaration types `name` `char *`.
@@ -1340,7 +1341,7 @@ fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usi
             return RhsType::NonPointer;
         }
     }
-    if let Some(src) = sole_rhs(&definers.text, rhs, before) {
+    if let Some(src) = definers.text.sole_rhs(rhs, before) {
         return classify_rhs(definers, src, depth + 1, before);
     }
     RhsType::Neutral

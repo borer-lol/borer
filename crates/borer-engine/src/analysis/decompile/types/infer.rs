@@ -13,10 +13,12 @@ use crate::program::BinaryFormat;
 mod casts;
 mod locals;
 mod pointers;
+mod sole;
 
 use super::super::signature::drop_high_halves;
 pub(in crate::analysis::decompile) use casts::Casts;
 use pointers::{copies, for_init_copies, pointed_at};
+use sole::Text;
 
 pub(in crate::analysis::decompile) use locals::refine_locals;
 
@@ -106,7 +108,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
             let casts = Casts::of(&lines);
             params.by_ref().find_map(|(declared, param, shown_wide)| {
                 let typing = parameter_typing(&casts, word, &declared, &param, shown_wide)?;
-                let changed = rewrites(&casts.text, sig, word, &declared, &param, &typing);
+                let changed = rewrites(&casts.text.indexed, sig, word, &declared, &param, &typing);
                 (!changed.is_empty()).then_some(changed)
             })
         };
@@ -241,11 +243,11 @@ fn parameter_typing(
     param: &str,
     shown_wide: bool,
 ) -> Option<Typing> {
-    let text = &casts.text;
+    let text = &casts.text.indexed;
     let bytes = matches!(declared, "void *" | "uint8_t *");
     let untyped_word = declared == word || declared == "uint32_t";
     let pointer = (bytes || untyped_word)
-        .then(|| api_pointer(text, param))
+        .then(|| api_pointer(&casts.text, param))
         .flatten()
         .filter(|p| !bytes || matches!(p.as_str(), "char *" | "char **"));
     if let Some(to) = pointer {
@@ -445,7 +447,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     uses: impl Iterator<Item = &'a String>,
     param: &str,
 ) -> Option<&'static str> {
-    let lines = casts.text.lines();
+    let lines = casts.text.indexed.lines();
     let has_cast32 = casts.cast32(param);
     let mut ty: Option<&'static str> = None;
     for line in uses.filter(|l| !l.starts_with("//")) {
@@ -659,7 +661,7 @@ fn assigned_width(casts: &Casts<'_>, head: &str, tail: &str) -> Option<&'static 
 /// * `casts` - The casts of the function ([`Casts::of`]).
 /// * `dest` - A `varN` local name.
 fn is_byte_xor_accum(casts: &Casts<'_>, dest: &str) -> bool {
-    let lines = casts.text.lines();
+    let lines = casts.text.indexed.lines();
     if !matches!(
         signature_result(lines).and_then(scalar_width),
         Some("uint8_t" | "int8_t")
@@ -673,6 +675,7 @@ fn is_byte_xor_accum(casts: &Casts<'_>, dest: &str) -> bool {
     let mut has_ret = false;
     for line in casts
         .text
+        .indexed
         .naming(dest)
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
@@ -715,6 +718,7 @@ fn var_reads_are_byte(casts: &Casts<'_>, dest: &str, depth: u8) -> bool {
     let mut reads = 0usize;
     for line in casts
         .text
+        .indexed
         .naming(dest)
         .filter(|l| !l.starts_with("//") && !is_declaration(l))
     {
@@ -1159,73 +1163,6 @@ fn call_is_whole(l: &Line<'_>) -> bool {
     false
 }
 
-/// The one right-hand side assigned to `name` before line `before`.
-///
-/// An assignment after the call does not reach it. A global (`// @`)
-/// can change between the assignment and the call, so it is not followed.
-/// A compound assignment or an increment before the use (`format += 3`)
-/// moves the text, so that name is not followed either. What the lines
-/// say of `name` is read once ([`writes_of`]) and asked of every use, so a
-/// name used on every line costs the text once, not once a use.
-///
-/// # Arguments
-///
-/// * `text` - The function, header lines included.
-/// * `name` - The variable, an identifier.
-/// * `before` - The line index of the use. Earlier lines are the only ones read.
-///
-/// # Returns
-///
-/// The right-hand side, or `None` when `name` is a global, is written
-/// more than once before the use, or is not assigned before it.
-fn sole_rhs<'a>(text: &IndexedLines<'a>, name: &str, before: usize) -> Option<&'a str> {
-    let writes = text.writes(name, || writes_of(text, name));
-    writes.rhs.filter(|_| {
-        !writes.global && writes.plain.one_before(before) && writes.values.one_before(before)
-    })
-}
-
-/// Reads what the lines say of `name`'s assignments, for [`sole_rhs`].
-///
-/// Only the lines that mention `name` as a word can assign or locate it,
-/// so only those are read, and of those no declaration, which assigns
-/// nothing. A plain assignment is a line `name = rhs;` outside a comment;
-/// the values are those [`assigned_values`] counts, whose count over the
-/// lines before a use is the count after the last of them, since reading
-/// a line never lowers it.
-///
-/// # Arguments
-///
-/// * `text` - The function, header lines included.
-/// * `name` - The variable, an identifier.
-///
-/// # Returns
-///
-/// The assignments, each counted over the lines that name `name`.
-fn writes_of<'a>(text: &IndexedLines<'a>, name: &str) -> Writes<'a> {
-    let mut writes = Writes::default();
-    let mut values = AssignedValues::default();
-    let mut plain = 0usize;
-    for (k, line) in text.naming_at(name) {
-        writes.global |= global_words(line).is_some_and(|mut words| words.any(|w| w == name));
-        if is_declaration(line) {
-            continue;
-        }
-        values.add(line, name);
-        writes.values.reach(values.count(), k);
-        let code = line.split("//").next().unwrap_or("").trim();
-        if !line.starts_with("//")
-            && let Some((lhs, rhs)) = code.strip_suffix(';').and_then(|c| c.split_once(" = "))
-            && lhs.trim() == name
-        {
-            plain += 1;
-            writes.rhs.get_or_insert(rhs.trim());
-            writes.plain.reach(plain, k);
-        }
-    }
-    writes
-}
-
 /// The words before a line's `// @` address comment, `None` when it has
 /// none.
 ///
@@ -1250,12 +1187,7 @@ fn global_words(line: &str) -> Option<impl Iterator<Item = &str>> {
 /// # Returns
 ///
 /// The format, or `None` when `expr` is not one of those.
-fn resolved_format(
-    text: &IndexedLines<'_>,
-    expr: &str,
-    depth: u8,
-    before: usize,
-) -> Option<Resolved> {
+fn resolved_format(text: &Text<'_>, expr: &str, depth: u8, before: usize) -> Option<Resolved> {
     if depth >= FOLLOW_MAX {
         return None;
     }
@@ -1269,7 +1201,7 @@ fn resolved_format(
     if !is_ident(expr) {
         return None;
     }
-    resolved_format(text, sole_rhs(text, expr, before)?, depth + 1, before)
+    resolved_format(text, text.sole_rhs(expr, before)?, depth + 1, before)
 }
 
 /// What a variadic format argument is, when the format is not itself a
@@ -1291,7 +1223,7 @@ fn resolved_format(
 /// # Returns
 ///
 /// The slot, or `None` when the call shows none.
-fn format_slot(text: &IndexedLines<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
+fn format_slot(text: &Text<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
     let (callee, index, open) = argument_of(l, k)?;
     if callee.contains("scanf") {
         return None;
@@ -1313,7 +1245,7 @@ fn format_slot(text: &IndexedLines<'_>, l: &Line<'_>, k: usize, before: usize) -
     let variadic = index - decl.params.len();
     match resolved_format(text, expr, 0, before)? {
         Resolved::Literal(lit) => conversion_slot(&lit, variadic),
-        Resolved::Message(msgid) => agreed_slot(text.lines(), msgid.trim(), variadic),
+        Resolved::Message(msgid) => agreed_slot(text.indexed.lines(), msgid.trim(), variadic),
     }
 }
 
@@ -1471,9 +1403,9 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
 ///
 /// The slot, or `None` when the name is not a whole argument of a
 /// declared call.
-fn known_slot(text: &IndexedLines<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
+fn known_slot(text: &Text<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<Slot> {
     slot_at(l, k)
-        .or_else(|| callee_slot(text.lines(), l, k))
+        .or_else(|| callee_slot(text.indexed.lines(), l, k))
         .or_else(|| format_slot(text, l, k, before))
 }
 
@@ -1523,17 +1455,18 @@ fn callee_slot(lines: &[String], l: &Line<'_>, k: usize) -> Option<Slot> {
 /// # Returns
 ///
 /// The type as a declaration spells it (`char *`), or `None`.
-pub(in crate::analysis::decompile) fn api_pointer(
-    text: &IndexedLines<'_>,
-    param: &str,
-) -> Option<String> {
-    let lines = text.lines();
-    if assigned_values(text.naming(param), param) > 0 {
+fn api_pointer(text: &Text<'_>, param: &str) -> Option<String> {
+    let indexed = &text.indexed;
+    let lines = indexed.lines();
+    if assigned_values(indexed.naming(param), param) > 0 {
         return None;
     }
     let mut found: Option<String> = None;
     let mut whole = true;
-    for (before, line) in text.naming_at(param).filter(|(_, l)| !l.starts_with("//")) {
+    for (before, line) in indexed
+        .naming_at(param)
+        .filter(|(_, l)| !l.starts_with("//"))
+    {
         let l = Line::of(line);
         for at in word_positions(line, param) {
             let u64_deref = line
@@ -1565,11 +1498,14 @@ pub(in crate::analysis::decompile) fn api_pointer(
             }
         }
     }
-    for copy in copies(text, param)
+    for copy in copies(indexed, param)
         .into_iter()
-        .chain(for_init_copies(text, param))
+        .chain(for_init_copies(indexed, param))
     {
-        for (before, line) in text.naming_at(&copy).filter(|(_, l)| !l.starts_with("//")) {
+        for (before, line) in indexed
+            .naming_at(&copy)
+            .filter(|(_, l)| !l.starts_with("//"))
+        {
             let l = Line::of(line);
             for at in word_positions(line, &copy) {
                 let elem_deref = line

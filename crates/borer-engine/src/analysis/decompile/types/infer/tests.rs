@@ -1,8 +1,8 @@
 //! The types parameters and locals take from hand-written text.
 
 use super::{
-    Casts, Slot, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
-    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, slot_at, sole_rhs,
+    Casts, Slot, Text, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
+    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, slot_at,
     var_reads_are_byte, without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
@@ -104,12 +104,12 @@ return strlen(a2) + (uint64_t)a10;
             for (_, param) in declared_params(&all) {
                 let p = param.as_str();
                 assert_eq!(
-                    inferred_type_on(&casts, casts.text.naming(p), p),
+                    inferred_type_on(&casts, casts.text.indexed.naming(p), p),
                     inferred_type_on(&casts, all.iter(), p),
                     "{word}: {p} in {text}"
                 );
                 assert_eq!(
-                    assigned_values(casts.text.naming(p), p),
+                    assigned_values(casts.text.indexed.naming(p), p),
                     assigned_values(&all, p),
                     "{word}: {p} in {text}"
                 );
@@ -161,7 +161,7 @@ return x + a3;
             );
             if let Some(typing) = typing {
                 assert_eq!(
-                    rewrites(&casts.text, 0, word, &declared, &param, &typing),
+                    rewrites(&casts.text.indexed, 0, word, &declared, &param, &typing),
                     Vec::new(),
                     "{word}: {param}"
                 );
@@ -203,7 +203,7 @@ fn mentions_read_from_one_split_agree_with_a_split_per_mention() {
         unit.repeat(40),
         unit.repeat(3)
     ));
-    let indexed = IndexedLines::new(&text);
+    let indexed = Text::new(&text);
     let mut seen = Vec::new();
     for (before, line) in text.iter().enumerate().skip(2) {
         let l = Line::of(line);
@@ -246,7 +246,7 @@ fn mentions_read_from_one_split_agree_with_a_split_per_mention() {
 /// * `lines` - The function, header lines included.
 /// * `param` - The parameter name.
 fn pointer_of(lines: &[String], param: &str) -> Option<String> {
-    api_pointer(&IndexedLines::new(lines), param)
+    api_pointer(&Text::new(lines), param)
 }
 
 /// The lines the index gives a name are the lines a search of every
@@ -284,7 +284,7 @@ fn the_word_index_finds_the_lines_a_scan_finds() {
                 .filter(|&k| !word_positions(&lines[k], name).is_empty())
                 .collect();
             assert_eq!(
-                casts.text.words().on(name),
+                casts.text.indexed.words().on(name),
                 scanned,
                 "{name} with {seed:#x}"
             );
@@ -728,7 +728,7 @@ fn a_wide_place_survives_a_dropped_high_half() {
 }
 
 /// Returns the one right-hand side assigned to `name` before line
-/// `before`, as a plain reference for [`super::sole_rhs`]: every earlier
+/// `before`, as a plain reference for [`Text::sole_rhs`]: every earlier
 /// line that names it read for each use.
 ///
 /// # Arguments
@@ -823,13 +823,13 @@ fn the_sole_rhs_read_once_agrees_with_a_reading_per_use() {
     let mut found = 0;
     for seed in 1..=40 {
         let lines = drawn_lines(&pool, seed, 40);
-        let text = IndexedLines::new(&lines);
+        let text = Text::new(&lines);
         for name in ["x", "x1", "g", "y"] {
             for before in 0..=lines.len() {
-                let read = sole_rhs_read_per_use(&text, name, before);
+                let read = sole_rhs_read_per_use(&text.indexed, name, before);
                 found += usize::from(read.is_some());
                 assert_eq!(
-                    sole_rhs(&text, name, before),
+                    text.sole_rhs(name, before),
                     read,
                     "{name} before {before} with {seed}"
                 );

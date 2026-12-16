@@ -358,43 +358,58 @@ pub(super) fn assert_names(lines: &[String]) -> Vec<Rename> {
 /// * `lines` - The decompiled lines, or at least each that mentions `var`.
 /// * `var` - The variable.
 pub(super) fn assigned_values<'a>(lines: impl IntoIterator<Item = &'a String>, var: &str) -> usize {
-    let mut values = AssignedValues::default();
+    let mut values = AssignedValues::new(var);
     for line in lines {
-        values.add(line, var);
+        values.add(line);
     }
     values.count()
 }
 
-/// The values the lines read so far assign a variable ([`assigned_values`]).
+/// The values the lines read so far assign one variable
+/// ([`assigned_values`]).
 ///
 /// Reading a line only adds values, so the count never falls: the count
 /// after the lines before some line is the count over those lines.
-#[derive(Debug, Default)]
-pub(super) struct AssignedValues {
+#[derive(Debug)]
+pub(super) struct AssignedValues<'v> {
+    /// The variable.
+    var: &'v str,
     /// The distinct constants assigned.
     constants: BTreeSet<u64>,
     /// The other assignments, compound ones and increments, each a value.
     others: usize,
 }
 
-impl AssignedValues {
-    /// Adds the values one line assigns `var`.
+impl<'v> AssignedValues<'v> {
+    /// Returns the values of `var`, no line read yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `var` - The variable.
+    pub(super) fn new(var: &'v str) -> Self {
+        Self {
+            var,
+            constants: BTreeSet::new(),
+            others: 0,
+        }
+    }
+
+    /// Adds the values one line assigns the variable.
     ///
     /// # Arguments
     ///
     /// * `line` - A decompiled line.
-    /// * `var` - The variable.
-    pub(super) fn add(&mut self, line: &str, var: &str) {
+    pub(super) fn add(&mut self, line: &str) {
         /// Operators that write their left side from its old value.
         const UPDATES: [&str; 12] = [
             "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
         ];
-        if !line.contains(var) || line.trim_start().starts_with("//") {
+        if !line.contains(self.var) || line.trim_start().starts_with("//") {
             return;
         }
         let code = without_literals(line);
         for (w, start, end) in words(&code) {
-            if w != var {
+            if w != self.var {
                 continue;
             }
             let before = code[..start].trim_end();
