@@ -1,6 +1,7 @@
-//! Functions built to make the decompiler's dataflow and jump passes take
-//! the cube or the square of their size: each decompiles in time that
-//! grows with its size as the work it holds does.
+//! Functions built to take a pass the cube or the square of their size.
+//!
+//! Each decompiles, or loads, in time that grows with its size as the work
+//! it holds does.
 
 use std::time::Duration;
 
@@ -270,4 +271,63 @@ fn calls_in_a_row_decompile_in_linear_time() {
             (code, Arch::X86_64)
         }),
     );
+}
+
+/// Returns an x64 image of `links` functions, each tail-calling the one
+/// laid out before it, and an entry that calls them all, reading only the
+/// last one's result, with the first function's address.
+///
+/// The entry is `call f; xor eax, eax` for every function but the last,
+/// then `call f; mov [rcx], eax; ret`. Each function is 16 bytes,
+/// `mov eax, [rcx+8]` then `jmp` to the one before, the first `ret`.
+///
+/// # Arguments
+///
+/// * `links` - The functions in the chain, at least one.
+fn tail_chain(links: usize) -> (Program, u64) {
+    let base = (7 * links + 1).next_multiple_of(16);
+    let mut code = Vec::with_capacity(base + 16 * links);
+    let to = |code: &mut Vec<u8>, op: u8, link: usize| {
+        code.push(op);
+        code.extend(le32(wide(base + 16 * link) - wide(code.len() + 4)));
+    };
+    for link in 0..links - 1 {
+        to(&mut code, 0xe8, link); // ASM: call the link
+        code.extend([0x31, 0xc0]); // ASM: xor eax, eax
+    }
+    to(&mut code, 0xe8, links - 1); // ASM: call the last link
+    code.extend([0x89, 0x01, 0xc3]); // ASM: mov [rcx], eax; ret
+    code.resize(base, 0xcc);
+    for link in 0..links {
+        code.extend([0x8b, 0x41, 0x08]); // ASM: mov eax, [rcx+8]
+        match link.checked_sub(1) {
+            Some(before) => to(&mut code, 0xe9, before), // ASM: jmp the link before
+            None => code.push(0xc3),                     // ASM: ret
+        }
+        code.resize(base + 16 * (link + 1), 0xcc);
+    }
+    let text = Section::mapped(".text", ENTRY, 0, from_usize(code.len()), false, true);
+    let p = Program::raw(code, Arch::X86_64, 0x40_0000, Some(ENTRY), vec![text]);
+    (p, ENTRY + from_usize(base))
+}
+
+/// A chain of functions, each tail-calling the one laid out before it and
+/// handing its result on, loads in linear time.
+///
+/// Only the last function's result is read, and each one before it returns
+/// a value because the one that tail-calls it does. The return verdicts
+/// swept every function until none changed, which moved that fact one link
+/// down the chain per sweep: 40,000 functions took 20 s more to load. A
+/// worklist checks a function again only when one that tail-calls it
+/// changed.
+#[test]
+fn a_chain_of_tail_calls_loads_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales("tail chain", 2000, 8, 32, |links| {
+        let (p, first) = tail_chain(links);
+        let (a, took) = timed(|| Analysis::compute(&p));
+        let verdict = a.function(first).and_then(|f| f.returns_value);
+        assert_eq!(verdict, Some(true), "{links} links");
+        took
+    });
 }

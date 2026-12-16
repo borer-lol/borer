@@ -396,7 +396,7 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
 ///
 /// * `succs` - Successor block indices, one list per block; an index at
 ///   or past its length names no block and is left out.
-pub(super) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(in crate::analysis) fn predecessors(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); succs.len()];
     for (p, to) in succs.iter().enumerate() {
         for &s in to {

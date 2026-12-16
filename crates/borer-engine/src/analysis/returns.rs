@@ -45,6 +45,7 @@ use exits::Scan;
 use uses::{Decoded, FloatUse, Sites, block_holding, block_starting, blocks_ordered, float_use};
 
 mod exits;
+mod tails;
 mod uses;
 
 /// Fewest functions worth a worker each when the call sites are classified.
@@ -312,28 +313,19 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .iter()
         .map(|f| (f.body_write <= 16).then_some(f.body_write))
         .collect();
-    loop {
-        let mut changed = false;
-        for (i, f) in facts.iter().enumerate() {
-            if verdicts[i] == Some(true) || nothing[i] {
-                continue;
-            }
-            let handed_on = f.sites.iter().any(|site| match site {
-                Site::Tail(caller) => analysis
-                    .entry_index
-                    .get(caller)
-                    .is_none_or(|&c| verdicts[c] != Some(false) && floats[c].is_none()),
-                Site::Used(_) | Site::Dead | Site::Unknown => false,
-            });
-            if handed_on {
-                verdicts[i] = Some(true);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let tails: Vec<Vec<Option<usize>>> = facts
+        .iter()
+        .map(|f| {
+            f.sites
+                .iter()
+                .filter_map(|site| match site {
+                    Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
+                    Site::Used(_) | Site::Dead | Site::Unknown => None,
+                })
+                .collect()
+        })
+        .collect();
+    tails::hand_on(&tails, &nothing, &floats, &mut verdicts);
     for (((((f, verdict), width), partial), facts), float) in analysis
         .functions
         .iter_mut()
