@@ -87,6 +87,47 @@ fn the_diff_reports_what_changed_between_versions() {
     );
 }
 
+/// Checks that duplicate names and bodies favor the first entry and that
+/// an ambiguous shape can become unique after other matches.
+///
+/// # Panics
+///
+/// When the diff pairs the fingerprints differently.
+#[test]
+fn duplicate_fingerprints_keep_match_order_and_shape_ambiguity() {
+    use borer_engine::analysis::render::{diff_prints_tsv, parse_prints};
+    let old = parse_prints(concat!(
+        "0x1\t9\t3\n",
+        "0x2\t9\t3\tmiddle\n",
+        "0x3\t9\t3\n",
+        "0x4\t1\t3\n",
+        "0x5\t9\t3\ttwin\n",
+        "0x6\t1\t3\n",
+        "0x7\t9\t3\tonly\n",
+        "0x8\t2\t3\n",
+    ));
+    let new = parse_prints(concat!(
+        "0x10\t1\t3\ttwin\n",
+        "0x20\t1\t3\tmiddle\n",
+        "0x30\t2\t3\ttwin\n",
+        "0x40\t1\t3\tlast\n",
+    ));
+    let expected = concat!(
+        "# diff: old (baseline) vs new\n",
+        "# 8 functions -> 4 functions\n",
+        "# unchanged 2, changed 2, added 0, removed 4\n",
+        "# changed (same function, different code):\n",
+        "  middle  (by name)\n",
+        "  only -> twin  (same shape, body differs)\n",
+        "# removed (only in old):\n",
+        "  sub_1  0x1\n",
+        "  sub_3  0x3\n",
+        "  twin  0x5\n",
+        "  sub_8  0x8\n",
+    );
+    assert_eq!(diff_prints_tsv(&old, &new, "old", "new"), expected);
+}
+
 /// The per-function diff shows how a changed function changed, in its C.
 ///
 /// Both builds hold `check`, which compares a field against a constant; the

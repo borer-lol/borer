@@ -167,9 +167,9 @@ pub fn parse_prints(text: &str) -> Vec<FuncPrint> {
 pub(super) struct PrintIndex<'a> {
     /// The first function of each name.
     by_name: BTreeMap<&'a str, usize>,
-    /// The functions of each body fingerprint.
+    /// The functions of each body fingerprint, first in file order on top.
     by_body: BTreeMap<u64, Vec<usize>>,
-    /// The functions of each shape fingerprint.
+    /// The functions of each shape fingerprint, first in file order on top.
     by_shape: BTreeMap<u64, Vec<usize>>,
 }
 
@@ -194,9 +194,9 @@ impl<'a> PrintIndex<'a> {
         let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
         let mut by_body: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         let mut by_shape: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (i, f) in fs.iter().enumerate() {
+        for (i, f) in fs.iter().enumerate().rev() {
             if let Some(n) = &f.name {
-                by_name.entry(n.as_str()).or_insert(i);
+                by_name.insert(n.as_str(), i);
             }
             by_body.entry(f.body).or_default().push(i);
             by_shape.entry(f.shape).or_default().push(i);
@@ -208,23 +208,26 @@ impl<'a> PrintIndex<'a> {
         }
     }
 
-    /// Finds the unused function that best matches `old_f`.
+    /// Takes the unused function that best matches `old_f`.
     ///
     /// Most specific first: same name, then an identical body (moved but
     /// unchanged), then a lone matching shape (the body differs only in
     /// constants or registers).
     ///
+    /// Each stack discards paired indices once. Two free indices prove a
+    /// shape ambiguous, so both go back for later matches.
+    ///
     /// # Arguments
     ///
     /// * `old_f` - The baseline fingerprint to match.
     /// * `new` - The fingerprints this indexes.
-    /// * `taken` - Which of them are already paired.
+    /// * `taken` - Which are already paired. Mark each match before the next call.
     ///
     /// # Returns
     ///
     /// The match, or `None` when nothing is left.
     pub(super) fn matching(
-        &self,
+        &mut self,
         old_f: &FuncPrint,
         new: &[FuncPrint],
         taken: &[bool],
@@ -239,29 +242,32 @@ impl<'a> PrintIndex<'a> {
                 why: "by name",
             });
         }
-        if let Some(i) = self
-            .by_body
-            .get(&old_f.body)
-            .and_then(|v| v.iter().copied().find(|&i| !taken[i]))
-        {
+        let pop_free = |stack: &mut Vec<usize>| {
+            while let Some(i) = stack.pop() {
+                if !taken[i] {
+                    return Some(i);
+                }
+            }
+            None
+        };
+        if let Some(i) = self.by_body.get_mut(&old_f.body).and_then(pop_free) {
             return Some(Match {
                 index: i,
                 identical: true,
                 why: "identical body",
             });
         }
-        let free: Vec<usize> = self
-            .by_shape
-            .get(&old_f.shape)
-            .map_or_default(|v| v.iter().copied().filter(|&i| !taken[i]).collect());
-        if let [i] = free.as_slice() {
-            return Some(Match {
-                index: *i,
-                identical: false,
-                why: "same shape, body differs",
-            });
+        let shapes = self.by_shape.get_mut(&old_f.shape)?;
+        let i = pop_free(shapes)?;
+        if let Some(second) = pop_free(shapes) {
+            shapes.extend([second, i]);
+            return None;
         }
-        None
+        Some(Match {
+            index: i,
+            identical: false,
+            why: "same shape, body differs",
+        })
     }
 }
 
@@ -335,7 +341,7 @@ pub fn diff_prints_tsv(
     old_name: &str,
     new_name: &str,
 ) -> String {
-    let index = PrintIndex::new(new);
+    let mut index = PrintIndex::new(new);
     let mut taken = vec![false; new.len()];
     let mut unchanged = 0usize;
     let mut changed: Vec<Changed> = Vec::new();
