@@ -1304,6 +1304,10 @@ pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSe
 /// rewired too, so a later [`consume`] of the header into its own
 /// predecessor re-parents through it) and the trampoline is never emitted.
 ///
+/// The header must be written before the next [`cycle_of`] search: the
+/// edge to `X` this adds starts at it, and only a written block may lead
+/// where the first graph had no edge, which keeps [`Emit::cycles`] right.
+///
 /// # Arguments
 ///
 /// * `st` - Emission state.

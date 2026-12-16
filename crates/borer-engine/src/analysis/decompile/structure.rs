@@ -20,10 +20,17 @@ pub(super) struct Emit<'e, L: Lifter> {
     /// The component tables [`cycle_of`] searches within, a block in the
     /// last that covers it: the graph [`Emit::succs`] drew before
     /// structuring, then per loop being emitted its blocks open when it
-    /// opened ([`try_loop`]). Structuring rewires only blocks written by the
-    /// next search, so the edges among open blocks stay the first graph's,
-    /// and none of a loop's open blocks leads below it, so no cycle of open
-    /// blocks leaves a component.
+    /// opened ([`try_loop`]).
+    ///
+    /// Structuring rewires only blocks written before the next search
+    /// ([`consume`], [`follow_trampoline`]), so the edges among open blocks
+    /// stay the first graph's and no cycle of open blocks leaves a component
+    /// of the first table. Nor does one leave a loop's table: a body block
+    /// other than the header, which is no longer open, is entered only from
+    /// the body, so a cycle through one stays in the body, and the skip step
+    /// leaves every other block the table keeps with all its predecessors
+    /// in the range and none skipped. A body block may still lead out of the
+    /// range, below it too, but no open path comes back.
     pub(super) cycles: Vec<Cycles>,
     /// IN environments per block from the dataflow.
     pub(super) in_envs: &'e [Env],
@@ -1404,6 +1411,10 @@ pub(super) fn merge_chain<L: Lifter>(
 
 /// Folds block `b` into `header`: never emitted; whoever `b` reached is now
 /// reached from the header.
+///
+/// The header must be written before the next [`cycle_of`] search: the
+/// edges this adds start at it, and only a written block may lead where
+/// the first graph had no edge, which keeps [`Emit::cycles`] right.
 ///
 /// # Arguments
 ///
