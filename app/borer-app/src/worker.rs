@@ -2042,6 +2042,62 @@ pub(crate) mod tests {
         assert_eq!(row.map(|row| row.name.as_str()), Some("packed_helper"));
     }
 
+    /// Returns whether the parent declares an external `tests` module under `#[cfg(test)]`.
+    fn declares_tests(parent: &str) -> bool {
+        let mut lines = parent.lines();
+        while lines.any(|line| line == "#[cfg(test)]") {
+            let mut item = lines.next();
+            if item == Some("#[expect(") && lines.any(|line| line == ")]") {
+                item = lines.next();
+            }
+            if item.and_then(declared_module) == Some("tests") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the modules checked for compute calls, keeping unguarded namesakes.
+    fn compute_sources<'a>(
+        files: &'a [(&'a str, &'a str)],
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        files.iter().copied().filter(move |(name, _)| {
+            let Some((parent, suffix)) = name.split_once("/tests") else {
+                return true;
+            };
+            if suffix != ".rs" && !suffix.starts_with('/') {
+                return true;
+            }
+            !files.iter().any(|(path, text)| {
+                path.strip_suffix(".rs") == Some(parent) && declares_tests(text)
+            })
+        })
+    }
+
+    /// The scan keeps production calls even in a module named `tests` without the guard.
+    #[test]
+    fn the_compute_scan_keeps_unguarded_test_modules() {
+        let call = "Analysis::compute(&program)";
+        let files = [
+            ("view.rs", "#[cfg(test)]\nuse crate::stub;\nmod tests;"),
+            ("view/tests.rs", call),
+            ("rows_panel.rs", include_str!("rows_panel.rs")),
+            ("rows_panel/tests.rs", call),
+            ("rows_panel/tests/panel.rs", call),
+            ("rows_panel/tests_support.rs", call),
+        ];
+        let seen: Vec<_> = compute_sources(&files)
+            .filter(|(_, text)| kept(text).contains(call))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("view/tests.rs", call),
+                ("rows_panel/tests_support.rs", call)
+            ]
+        );
+    }
+
     /// No module of the app but this one names the engine's compute calls outside its tests.
     ///
     /// Those are its load, session, analysis, decompile, listing, project and edit calls, so
@@ -2089,7 +2145,7 @@ pub(crate) mod tests {
             "propose(",
             "answer::ask(",
         ];
-        for (name, text) in sources() {
+        for (name, text) in compute_sources(&SOURCES) {
             let code = kept(text);
             for call in calls {
                 assert!(!code.contains(call), "{name} names {call}");
