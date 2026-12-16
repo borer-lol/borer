@@ -1111,6 +1111,19 @@ fn a_trampoline_entered_from_another_block_is_not_followed() {
     }
 }
 
+/// Tells whether block `b` may be on a loop the search finds, spelled out
+/// here rather than read from [`super::Emit::open`], so the reference
+/// stands apart from the code it checks: inside the bound, not skipped,
+/// not written and no open loop's header.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `b` - Block index.
+fn open_by_rule(st: &super::Emit<'_, super::arch::X86>, b: usize) -> bool {
+    b < st.bound && !st.skipped.contains(&b) && !st.emitted[b] && !st.loops.contains(&b)
+}
+
 /// Returns the loop block `i` belongs to as [`super::emit::cycle_of`]
 /// found it before it searched only `i`'s component: over every block.
 ///
@@ -1132,7 +1145,7 @@ fn cycle_by_scan(
         let mut work = vec![i];
         while let Some(b) = work.pop() {
             for &s in &edges[b] {
-                if st.open(s) && !std::mem::replace(&mut seen[s], true) {
+                if open_by_rule(st, s) && !std::mem::replace(&mut seen[s], true) {
                     work.push(s);
                 }
             }
@@ -1187,16 +1200,9 @@ fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
     let (mut found, mut followed) = (0, 0);
     for _ in 0..300 {
         let n = 1 + draw.below(24);
-        let succs: Vec<Vec<usize>> = (0..n)
-            .map(|_| (0..draw.below(4)).map(|_| draw.below(n)).collect())
-            .collect();
+        let succs = drawn_graph(&mut draw, n);
         let order = crate::analysis::components(&succs);
-        let mut preds = vec![Vec::new(); n];
-        for (b, ss) in succs.iter().enumerate() {
-            for &s in ss {
-                preds[s].push(b);
-            }
-        }
+        let preds = preds_per_edge(&succs);
         on_bare_emit(succs, preds, |st| {
             st.entry = draw.below(n);
             let (mut journal, mut marks) = (Journal::default(), Vec::new());
@@ -1235,6 +1241,166 @@ fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
     assert!(
         found > 1000 && followed > 50,
         "{found} loops found, {followed} trampolines followed: the graphs test too little"
+    );
+}
+
+/// Returns a drawn graph of `n` blocks, each with up to three successors.
+///
+/// # Arguments
+///
+/// * `draw` - The generator.
+/// * `n` - The blocks, at least one.
+fn drawn_graph(draw: &mut Rng, n: usize) -> Vec<Vec<usize>> {
+    (0..n)
+        .map(|_| (0..draw.below(4)).map(|_| draw.below(n)).collect())
+        .collect()
+}
+
+/// Returns each block's predecessors in the graph `succs` draws, one entry
+/// per edge.
+///
+/// # Arguments
+///
+/// * `succs` - Each block's successors.
+fn preds_per_edge(succs: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut preds = vec![Vec::new(); succs.len()];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    preds
+}
+
+/// Checks that the loop search finds for every block what the search over
+/// every block finds.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `covered` - Per block, whether the last table covers it.
+///
+/// # Returns
+///
+/// How many of the searches were of a covered block, and how many of
+/// those found a loop.
+///
+/// # Panics
+///
+/// When a search finds something else.
+fn searches_agree(st: &super::Emit<'_, super::arch::X86>, covered: &[bool]) -> (usize, usize) {
+    let (mut searches, mut loops) = (0, 0);
+    for (b, &covered) in covered.iter().enumerate() {
+        let want = cycle_by_scan(st, b);
+        assert_eq!(
+            super::emit::cycle_of(st, b),
+            want,
+            "block {b} of {:?}",
+            st.succs
+        );
+        if covered {
+            searches += 1;
+            loops += usize::from(want.is_some());
+        }
+    }
+    (searches, loops)
+}
+
+/// The loop search under a loop's own component table finds what the
+/// search over every block finds, while the loop's blocks are written.
+///
+/// Each graph opens the loop of its first block that enters the loop
+/// through it, as [`super::emit::try_loop`] opens one: the bound past the
+/// loop's range, the blocks it skips skipped, its header pushed, then the
+/// table over the range. Under the table blocks are only written, and
+/// folded into or followed from a written block, as structuring changes
+/// them; the searches are compared before each step and once the loop is
+/// closed again.
+///
+/// The first graph is drawn by hand: `0 -> 1 -> 2 <-> 3 -> 4 -> 1`, and
+/// `4 -> 5`. Block 1 heads the loop `{1, 2, 3, 4}`, so its table covers
+/// blocks 2, 3 and 4, the open ones of its range, and in it blocks 2 and 3
+/// are a loop entered at 2. Before the first step, then, three searches
+/// are answered from an inner table and two of them find a loop; the drawn
+/// graphs only add to both.
+#[test]
+fn a_cycle_search_under_a_loops_table_finds_what_the_whole_search_found() {
+    use super::emit::{cycle_of, follow_trampoline, skipped_blocks, within_table};
+    use super::structure::{Journal, consume};
+    let mut draw = Rng(0x6c6f_6f70);
+    let mut graphs = vec![vec![
+        vec![1],
+        vec![2],
+        vec![3],
+        vec![2, 4],
+        vec![1, 5],
+        Vec::new(),
+    ]];
+    for _ in 0..300 {
+        let n = 1 + draw.below(24);
+        graphs.push(drawn_graph(&mut draw, n));
+    }
+    let (mut inner, mut inner_loops) = (0, 0);
+    for succs in graphs {
+        let n = succs.len();
+        let preds = preds_per_edge(&succs);
+        on_bare_emit(succs, preds, |st| {
+            let mut count = |(searches, loops): (usize, usize)| {
+                inner += searches;
+                inner_loops += loops;
+            };
+            let headed = (0..n).find_map(|i| match cycle_of(st, i) {
+                Some((body, entry)) if entry == i => Some((i, body)),
+                _ => None,
+            });
+            let Some((i, body)) = headed else {
+                return;
+            };
+            let (Some(&min), Some(&max)) = (body.first(), body.last()) else {
+                return;
+            };
+            let skipped = skipped_blocks(st, &body, min..=max);
+            st.bound = max + 1;
+            st.skipped.extend(skipped);
+            st.loops.push(i);
+            let covered: Vec<bool> = (0..n)
+                .map(|b| (min..=max).contains(&b) && open_by_rule(st, b))
+                .collect();
+            within_table(st, min..max + 1, |st| {
+                let mut journal = Journal::default();
+                for _ in 0..20 {
+                    count(searches_agree(st, &covered));
+                    let b = draw.below(n);
+                    let written: Vec<usize> = (0..n).filter(|&h| st.emitted[h]).collect();
+                    let h = written.get(draw.below(n)).copied();
+                    match (draw.below(3), h) {
+                        (1, Some(h)) if h != b && !st.emitted[b] => consume(st, h, b, &mut journal),
+                        (2, _) => {
+                            let passed = |&b: &usize| {
+                                st.preds[b].len() == 1 && st.succs[b].len() == 1 && !st.emitted[b]
+                            };
+                            let b = (b..n).chain(0..b).find(passed).unwrap_or(b);
+                            match st.preds[b].first().copied() {
+                                Some(h) if st.emitted[h] => {
+                                    follow_trampoline(st, h, b, &mut journal);
+                                }
+                                Some(h) => st.emitted[h] = true,
+                                None => st.emitted[b] = true,
+                            }
+                        }
+                        _ => st.emitted[b] = true,
+                    }
+                }
+            });
+            st.loops.pop();
+            st.bound = n;
+            st.skipped.clear();
+            count(searches_agree(st, &vec![false; n]));
+        });
+    }
+    assert!(
+        inner >= 3 && inner_loops >= 2,
+        "{inner} searches from an inner table, {inner_loops} loops found there"
     );
 }
 
