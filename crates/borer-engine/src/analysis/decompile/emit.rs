@@ -1188,8 +1188,9 @@ impl Cycles {
 /// need not be the lowest block.
 ///
 /// Both walks stay in `i`'s component ([`Emit::cycles`]), which holds
-/// every block of the answer, so a block on no cycle costs its own edges
-/// and a loop the blocks of its component.
+/// every block of the answer, so a block alone in its component without an
+/// edge to itself answers at once and a loop costs the blocks of its
+/// component.
 ///
 /// # Arguments
 ///
@@ -1206,6 +1207,9 @@ pub(super) fn cycle_of<L: Lifter>(st: &Emit<'_, L>, i: usize) -> Option<(BTreeSe
         rank,
         size,
     } = &st.cycles;
+    if size[component[i]] == 1 && !st.succs[i].contains(&i) {
+        return None;
+    }
     let open = |b: usize| {
         component[b] == component[i] && !st.outside(b) && !st.emitted[b] && !st.loops.contains(&b)
     };
