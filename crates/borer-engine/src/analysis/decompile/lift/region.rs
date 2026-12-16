@@ -3,6 +3,8 @@
 //! Such an access may touch many slots at once, so the values still pending
 //! for them are written out before it.
 
+use std::ops::Bound;
+
 use super::*;
 
 impl Exec<'_, '_> {
@@ -91,8 +93,14 @@ impl Exec<'_, '_> {
                 self.forget_interface(o);
             }
         }
-        let stored = |o: i64, bits: u8| covers(o, o + i64::from(bits / 8).max(1));
-        self.write_out_slots(&stored);
+        let width = |bits: u8| i64::from(bits / 8).max(1);
+        let stored = |o: i64, bits: u8| covers(o, o + width(bits));
+        let first = match span {
+            None if below => i64::MIN,
+            _ => lo.saturating_sub(width(u8::MAX)),
+        };
+        let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
+        self.write_out_slots(first, end, &stored);
         if !writes {
             return;
         }
@@ -133,26 +141,34 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out each stored slot that still holds a value not written,
-    /// lowest first.
+    /// Writes out each stored slot from `first` up to `end` that still
+    /// holds a value not written, lowest first.
     ///
     /// Writing one slot out may leave or settle the value of another, so
     /// the next is looked up after each. A slot already written out costs
-    /// nothing, so reads of one frame cost its stores once, not once each.
+    /// nothing, and the look-ups pass only the pending slots between `first`
+    /// and `end`, so reads of one frame cost its stores once, not once each,
+    /// and a pending slot further below an access's base than the widest
+    /// store, or at or past its end, costs that access nothing.
     ///
     /// # Arguments
     ///
+    /// * `first` - The lowest offset a stored slot may start at: `stored`
+    ///   keeps no slot below it, whatever the slot's width.
+    /// * `end` - The end of the offsets a stored slot may start at, past
+    ///   which `stored` keeps none either.
     /// * `stored` - Which slots, by offset and the width in bits stored.
-    fn write_out_slots(&mut self, stored: &impl Fn(i64, u8) -> bool) {
+    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, stored: &impl Fn(i64, u8) -> bool) {
         if self.ctx.symbolic_only {
             return;
         }
-        let mut from = Some(i64::MIN);
+        let end = end.map(Key::Slot);
+        let mut from = Some(first);
         while let Some(at) = from {
             let pending = self
                 .env
                 .vals
-                .range(Key::Slot(at)..=Key::Slot(i64::MAX))
+                .range((Bound::Included(Key::Slot(at)), end))
                 .find_map(|(k, _)| {
                     let Key::Slot(o) = *k else { return None };
                     let bits = *self.env.slot_bits.get(&o)?;
