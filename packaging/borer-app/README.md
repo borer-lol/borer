@@ -64,8 +64,9 @@ asks now.
 
 ## License
 
-borer-app is licensed under the GNU Affero General Public License v3.0 only
-(LICENSE), with the attributions in NOTICE. THIRD-PARTY-LICENSES lists every
-crate the binary contains, Zed's among them, with its license text and where
-its source is published; RUST-STD-COPYRIGHT.html covers the Rust standard
-library. The source of this build is at https://github.com/borer-lol/borer.
+Borer's original source is licensed under MIT (LICENSE). The desktop executable
+links GPL-licensed Zed components and is distributed under GNU GPL v3 (COPYING).
+See NOTICE for attributions. THIRD-PARTY-LICENSES includes a download link for
+the exact Borer source used in this build, along with the license texts and
+source locations for its dependencies, including Zed. RUST-STD-COPYRIGHT.html
+covers the Rust standard library.

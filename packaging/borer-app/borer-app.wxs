@@ -5,7 +5,7 @@
     wix build borer-app.wxs -arch x64 -ext WixToolset.UI.wixext -d Version=0.2.12 -d Dir=<staging> -o borer-app.msi
 
   Version is numeric (major.minor.build); Dir holds borer-app.exe, LICENSE,
-  LICENSE.rtf (LICENSE as RTF, for the license page), NOTICE, README.md,
+  COPYING, LICENSE.rtf (COPYING as RTF for the license page), NOTICE, README.md,
   THIRD-PARTY-LICENSES and RUST-STD-COPYRIGHT.html. It installs for every user
   under Program Files\borer with a Start menu shortcut and an entry in
   installed apps. The upgrade code never changes, and any version replaces any
@@ -38,6 +38,7 @@
         </File>
       </Component>
       <Component><File Source="$(var.Dir)\LICENSE" KeyPath="yes" /></Component>
+      <Component><File Source="$(var.Dir)\COPYING" KeyPath="yes" /></Component>
       <Component><File Source="$(var.Dir)\NOTICE" KeyPath="yes" /></Component>
       <Component><File Source="$(var.Dir)\README.md" KeyPath="yes" /></Component>
       <Component><File Source="$(var.Dir)\THIRD-PARTY-LICENSES" KeyPath="yes" /></Component>

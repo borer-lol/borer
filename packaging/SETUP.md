@@ -108,7 +108,8 @@ scoop install imjustprism/borer; borer --version
 - The next `v*` tag runs everything; the `registries` job of that run lists
   which publishers were on (`crates=true` and so on). A job left off shows
   as skipped and the release stays green.
-- To try a package before a tag:
-  `gh release download <tag> -R borer-lol/borer -D dist` (for example `v0.2.6`), then
+- To try a package, use a checkout of the matching tag so that the package
+  metadata and license match the release. Run
+  `gh release download <tag> -R borer-lol/borer -D dist`, then
   `python scripts/dev/packages.py npm dist out` (or `wheels dist out`,
   `manifests dist`).

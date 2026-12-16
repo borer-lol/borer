@@ -84,7 +84,7 @@ def emit(manifest: dict[str, Any]) -> dict[str, Any]:
         },
         "icon": {"kind": "react-icon", "name": "HiMiniCube", "background": "#0B0C0E"},
         "homepage": "https://borer.lol",
-        "license": "AGPL-3.0-only",
+        "license": "MIT",
         "launch": {"kind": "direct-command", "command": "borer"},
         "riskClasses": [RISK[w] for w in effects if RISK[w]],
         "tools": [{"name": t["name"], "state": state(t)} for t in tools]

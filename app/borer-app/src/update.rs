@@ -232,12 +232,12 @@ async fn ask(http: Option<Arc<dyn HttpClient>>) -> Option<(u16, Vec<u8>)> {
     Some((status, body))
 }
 
-/// Returns what the About dialog says: the app, the version `borer --version` shows for the
-/// same build ([`borer_front::release::shown_version`]), and its license.
+/// Returns the app name, [CLI version](borer_front::release::shown_version) and the
+/// licenses of the original source and combined desktop binary.
 #[must_use]
 pub fn about_text() -> String {
     format!(
-        "borer-app {}, license {}",
+        "borer-app {}, source {}, desktop binary GPL-3.0",
         borer_front::release::shown_version(),
         env!("CARGO_PKG_LICENSE")
     )
@@ -505,7 +505,7 @@ mod tests {
         let shown = borer_front::release::shown_version();
         assert_eq!(
             about_text(),
-            format!("borer-app {shown}, license AGPL-3.0-only")
+            format!("borer-app {shown}, source MIT, desktop binary GPL-3.0")
         );
         let dev = format!("{VERSION}-dev");
         assert!(shown == VERSION || shown.starts_with(&dev), "{shown}");

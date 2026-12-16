@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write borer's package-manager packages from a release's archives.
 
-    gh release download v0.2.5 -R borer-lol/borer -D dist
+    gh release download <tag> -R borer-lol/borer -D dist
     python scripts/dev/packages.py manifests dist [OUT]
     python scripts/dev/packages.py npm dist OUT
     python scripts/dev/packages.py wheels dist OUT
@@ -19,6 +19,7 @@ wheel's script so pip puts a `borer` command on PATH (the ruff and uv
 pattern), tagged with the platform the binary itself requires. Every
 archive is checked against SHA256SUMS before it is read.
 
+Use the script from the release tag so its license matches the archives.
 Nothing is published: the release workflow copies what this writes into the
 tap and bucket and publishes the packages.
 """
@@ -53,7 +54,7 @@ TAGLINE = DESCRIPTION.partition(":")[0]
 """The summary cut to its tagline, for Homebrew's `desc` (at most 80 characters,
 no final period)."""
 
-LICENSE = "AGPL-3.0-only"
+LICENSE = "MIT"
 """borer's SPDX license expression."""
 
 TARGETS = {
