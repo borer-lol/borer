@@ -101,12 +101,12 @@ def license_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
     return sorted(
-        {
-            path
+        (
+            f
             for f in directory.iterdir()
-            if f.name.lower().startswith(LICENSE_PREFIXES) and (path := crate_file(directory, f))
-        },
-        key=lambda f: (f.name.lower(), f.as_posix()),
+            if f.is_file() and f.name.lower().startswith(LICENSE_PREFIXES)
+        ),
+        key=lambda f: f.name.lower(),
     )
 
 
@@ -148,7 +148,7 @@ def crate_section(package: dict, bundled: list[str], missing: list[str], known: 
     if declared := package.get("license_file"):
         path = crate_file(directory, directory / declared)
         file_label = path.relative_to(directory).as_posix() if path else "declared file unavailable"
-        if path and path not in files:
+        if path and not any(path.samefile(f) for f in files):
             files.append(path)
     head = [
         RULE,

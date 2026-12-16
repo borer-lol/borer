@@ -22,6 +22,7 @@ class CrateSection(unittest.TestCase):
         self.crate.mkdir()
         self.known = Path(tmp.name) / "rust-docs"
         self.known.mkdir()
+        self.bundled: list[str] = []
         self.missing: list[str] = []
 
     def section(self, expression: str | None, declared: str | None = None) -> str:
@@ -33,7 +34,20 @@ class CrateSection(unittest.TestCase):
             "license": expression,
             "license_file": declared,
         }
-        return licenses.crate_section(package, [], self.missing, self.known)
+        return licenses.crate_section(package, self.bundled, self.missing, self.known)
+
+    def test_shared_root_license_is_included_alongside_bundled_text(self) -> None:
+        shared = self.crate.parent / "LICENSE-GPL"
+        shared.write_text("shared text", encoding="utf-8")
+        try:
+            (self.crate / "LICENSE-GPL").symlink_to(Path("..") / shared.name)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"file symlinks unavailable: {error}")
+        (self.crate / "fonts.txt").write_text("font text", encoding="utf-8")
+        self.bundled.append("fonts.txt")
+        section = self.section("GPL-3.0-or-later")
+        self.assertIn("== LICENSE-GPL ==\n\nshared text\n", section)
+        self.assertIn("== fonts.txt ==\n\nfont text\n", section)
 
     def test_nested_declared_file_supplies_the_actual_text(self) -> None:
         (self.crate / "legal").mkdir()
