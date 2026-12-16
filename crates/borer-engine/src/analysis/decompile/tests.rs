@@ -1148,23 +1148,40 @@ fn cycle_by_scan(
     }
 }
 
+/// Tells whether no successor edge and no predecessor entry of `st` runs
+/// to a higher component of `order` than the one it leaves.
+///
+/// # Arguments
+///
+/// * `st` - Emission state.
+/// * `order` - Each block's component in the graph structuring started
+///   from, a component reaching only lower numbers.
+fn keeps_component_order(st: &super::Emit<'_, super::arch::X86>, order: &[usize]) -> bool {
+    let downward = |from: usize, to: usize| order[from] >= order[to];
+    (0..order.len()).all(|b| {
+        st.succs[b].iter().all(|&s| downward(b, s)) && st.preds[b].iter().all(|&p| downward(p, b))
+    })
+}
+
 /// The loop search kept to a block's component finds what the search over
 /// every block found.
 ///
 /// The graphs are drawn and change as structuring changes them: blocks
 /// emitted, skipped or put past the bound, loops opened, blocks folded into
-/// a predecessor, trampolines skipped and changes given back.
+/// a predecessor, trampolines followed and changes given back. No change
+/// makes an edge climb the components the search started from.
 #[test]
 fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
-    use super::emit::cycle_of;
+    use super::emit::{cycle_of, follow_trampoline};
     use super::structure::{Journal, consume};
     let mut draw = Rng(0x6379_636c);
-    let mut found = 0;
+    let (mut found, mut followed) = (0, 0);
     for _ in 0..300 {
         let n = 1 + draw.below(24);
         let succs: Vec<Vec<usize>> = (0..n)
             .map(|_| (0..draw.below(4)).map(|_| draw.below(n)).collect())
             .collect();
+        let order = crate::analysis::components(&succs);
         let mut preds = vec![Vec::new(); n];
         for (b, ss) in succs.iter().enumerate() {
             for &s in ss {
@@ -1189,20 +1206,15 @@ fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
                     _ if b == h || st.emitted[b] => {}
                     6 => consume(st, h, b, &mut journal),
                     _ => {
-                        if st.preds[b] == [h]
-                            && let &[t] = st.succs[b].as_slice()
-                            && t != b
-                        {
-                            journal.emit(&mut st.emitted, b);
-                            journal.repoint(&mut st.preds, t, b, h);
-                            for s in journal.succs(&mut st.succs, h) {
-                                if *s == b {
-                                    *s = t;
-                                }
-                            }
-                        }
+                        let passed = |&b: &usize| {
+                            st.preds[b].len() == 1 && st.succs[b].len() == 1 && !st.emitted[b]
+                        };
+                        let b = (b..n).chain(0..b).find(passed).unwrap_or(b);
+                        let h = st.preds[b].first().copied().unwrap_or(h);
+                        followed += usize::from(follow_trampoline(st, h, b, &mut journal) != b);
                     }
                 }
+                assert!(keeps_component_order(st, &order), "{:?}", st.succs);
                 for i in 0..n {
                     let want = cycle_by_scan(st, i);
                     found += usize::from(want.is_some());
@@ -1212,8 +1224,8 @@ fn a_cycle_search_in_one_component_finds_what_the_whole_search_found() {
         });
     }
     assert!(
-        found > 1000,
-        "{found} loops found: the graphs test too little"
+        found > 1000 && followed > 50,
+        "{found} loops found, {followed} trampolines followed: the graphs test too little"
     );
 }
 
