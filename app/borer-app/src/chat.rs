@@ -22,13 +22,13 @@ use gpui::{
     InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Task, WeakEntity, Window, list, px,
 };
-use ui::{IconName, PopoverMenuHandle, v_flex};
+use ui::{PopoverMenuHandle, v_flex};
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use borer_engine::text;
 
-use crate::app_assets::Glyph;
+use crate::app_assets::{AppIcon, Glyph};
 use crate::binary::Binary;
 use crate::decompile_item::TabMode;
 use crate::panels::{PanelSpec, remove, spec_panel};
@@ -95,7 +95,7 @@ type CardState = (usize, std::mem::Discriminant<thread::Verdict>, bool);
 pub const PANEL: PanelSpec = PanelSpec {
     key: "Chat",
     title: "Chat",
-    icon: Glyph::Zed(IconName::Chat),
+    icon: Glyph::App(AppIcon::Assistant),
     toggle: &ToggleChat,
     dock: DockPosition::Right,
     docks: &[
@@ -103,7 +103,7 @@ pub const PANEL: PanelSpec = PanelSpec {
         DockPosition::Left,
         DockPosition::Bottom,
     ],
-    size_px: 380.0,
+    size_px: 354.0,
     hooks: crate::rail::panel::<ChatPanel>(),
     add: |workspace, binary, dock, window, cx| {
         let at = workspace.weak_handle();

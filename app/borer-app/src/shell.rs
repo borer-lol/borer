@@ -11,8 +11,9 @@ use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Task, TaskExt as _, Window,
-    WindowHandle, div,
+    WindowHandle, div, px,
 };
+use theme::ActiveTheme as _;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use workspace::notifications::{NotificationId, dismiss_app_notification, show_app_notification};
 use workspace::{CloseIntent, CloseWindow, MultiWorkspace, Workspace};
@@ -22,6 +23,15 @@ use crate::app_view::AppWindow;
 use crate::binary::Binary;
 use crate::rail::Rail;
 use crate::title_bar::TitleBar;
+
+/// The workspace rounds only where it meets the rail, in logical pixels.
+const CORNER_PX: f32 = 22.0;
+
+/// Inset in logical pixels that keeps the rectangular docks inside the curve.
+const INSET_PX: f32 = 8.0;
+
+/// Left edge of a fresh workspace, including the frame's hairline.
+pub(crate) const WORKSPACE_LEFT_PX: f32 = crate::title_bar::MARK_CELL_PX + INSET_PX + 1.0;
 
 /// The window's root view.
 pub struct Shell {
@@ -222,7 +232,24 @@ impl Render for Shell {
         let workspace = self.app.workspace.clone();
         let key_context = workspace.read(cx).key_context(cx);
         let actions = workspace.update(cx, |workspace, cx| workspace.actions(div(), window, cx));
+        let colors = cx.theme().colors();
+        let workspace = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded_tl(px(CORNER_PX))
+            .rounded_bl(px(CORNER_PX))
+            .border_l_1()
+            .border_t_1()
+            .border_b_1()
+            .border_color(colors.border_selected)
+            .bg(colors.panel_background)
+            .pl(px(INSET_PX))
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .child(self.root.clone());
         actions
+            .bg(colors.title_bar_background)
             .key_context(key_context)
             .font(ui_font)
             .size_full()
@@ -242,8 +269,10 @@ impl Render for Shell {
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .pt_1()
                     .child(self.rail.clone())
-                    .child(div().flex_1().min_w_0().h_full().child(self.root.clone())),
+                    .pb_2()
+                    .child(workspace),
             )
     }
 }

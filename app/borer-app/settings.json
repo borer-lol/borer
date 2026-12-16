@@ -6,8 +6,8 @@
     "light": "borer light"
   },
   "ui_font_family": ".ZedSans",
-  "ui_font_size": 15,
-  "ui_font_weight": 400,
+  "ui_font_size": 14,
+  "ui_font_weight": 500,
   "buffer_font_family": ".ZedMono",
   "buffer_font_size": 13,
   "buffer_font_features": {
@@ -15,7 +15,7 @@
     "liga": false
   },
   "buffer_line_height": {
-    "custom": 1.4
+    "custom": 1.35
   },
   "unstable.ui_density": "compact",
   "cursor_blink": false,
@@ -31,7 +31,7 @@
     "show": "never"
   },
   "tab_bar": {
-    "show_nav_history_buttons": false
+    "show_nav_history_buttons": true
   },
   "tabs": {
     "show_close_button": "hover"

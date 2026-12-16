@@ -7,16 +7,27 @@
 
 use std::borrow::Cow;
 
-use gpui::{AssetSource, SharedString};
-use ui::{Icon, IconName};
+use gpui::{AssetSource, Hsla, InteractiveElement as _, SharedString, Styled as _, Svg, svg};
+use ui::{Icon, IconName, IconSize};
 
 /// Asset path the borer mark is served at.
 pub const MARK_PATH: &str = "borer/mark.svg";
 
-/// An icon of borer's own, drawn in Zed's icon style: 16 by 16, a 1.2 px stroke, round caps
-/// and joins, no fill.
+/// A single-color icon drawn with round line caps and joins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppIcon {
+    /// A function in mathematical notation.
+    Functions,
+    /// A quoted letter for the strings table.
+    Strings,
+    /// An arrow entering a tray.
+    Imports,
+    /// An arrow leaving a tray.
+    Exports,
+    /// Two linked sections for cross-references.
+    References,
+    /// A conversation with the assistant.
+    Assistant,
     /// The imports and exports panel: one arrow in, one arrow out.
     ImportsExports,
     /// The types panel: a brace beside fields.
@@ -35,7 +46,13 @@ pub enum AppIcon {
 
 impl AppIcon {
     /// Every app icon, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 13] = [
+        Self::Functions,
+        Self::Strings,
+        Self::Imports,
+        Self::Exports,
+        Self::References,
+        Self::Assistant,
         Self::ImportsExports,
         Self::Types,
         Self::Packs,
@@ -49,6 +66,12 @@ impl AppIcon {
     #[must_use]
     pub const fn path(self) -> &'static str {
         match self {
+            Self::Functions => "icons/borer/functions.svg",
+            Self::Strings => "icons/borer/strings.svg",
+            Self::Imports => "icons/borer/imports.svg",
+            Self::Exports => "icons/borer/exports.svg",
+            Self::References => "icons/borer/references.svg",
+            Self::Assistant => "icons/borer/assistant.svg",
             Self::ImportsExports => "icons/borer/imports_exports.svg",
             Self::Types => "icons/borer/types.svg",
             Self::Packs => "icons/borer/packs.svg",
@@ -62,6 +85,12 @@ impl AppIcon {
     /// Returns the icon's SVG.
     const fn svg(self) -> &'static [u8] {
         match self {
+            Self::Functions => include_bytes!("../assets/icons/functions.svg"),
+            Self::Strings => include_bytes!("../assets/icons/strings.svg"),
+            Self::Imports => include_bytes!("../assets/icons/imports.svg"),
+            Self::Exports => include_bytes!("../assets/icons/exports.svg"),
+            Self::References => include_bytes!("../assets/icons/references.svg"),
+            Self::Assistant => include_bytes!("../assets/icons/assistant.svg"),
             Self::ImportsExports => include_bytes!("../assets/icons/imports_exports.svg"),
             Self::Types => include_bytes!("../assets/icons/types.svg"),
             Self::Packs => include_bytes!("../assets/icons/packs.svg"),
@@ -83,6 +112,25 @@ pub enum Glyph {
 }
 
 impl Glyph {
+    /// Tints the icon when its whole control is hovered.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - Glyph size, independent of the hit area.
+    /// * `rest` - Color at rest.
+    /// * `hover` - Color when the pointer is over the control.
+    pub(crate) fn control(self, size: IconSize, rest: Hsla, hover: Hsla) -> Svg {
+        let path: SharedString = match self {
+            Self::Zed(name) => name.path().into(),
+            Self::App(icon) => icon.path().into(),
+        };
+        svg()
+            .path(path)
+            .size(size.rems())
+            .text_color(rest)
+            .group_hover("icon-control", |style| style.text_color(hover))
+    }
+
     /// Returns the icon, in the default size and color.
     #[must_use]
     pub fn icon(self) -> Icon {

@@ -8,12 +8,11 @@ use borer_engine::analysis::render::{
 };
 use borer_engine::view::Ref;
 use gpui::{Context, Entity, SharedString};
-use ui::IconName;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 
 use crate::actions::{FocusFilter, ToggleFunctionColumns, ToggleFunctions};
-use crate::app_assets::Glyph;
+use crate::app_assets::{AppIcon, Glyph};
 use crate::binary::Binary;
 use crate::commands;
 use crate::decompile_item::DecompileItem;
@@ -30,11 +29,11 @@ use crate::worker::{LoadedBinary, filter_rows_blocking};
 pub const PANEL: PanelSpec = PanelSpec {
     key: "Functions",
     title: "Functions",
-    icon: Glyph::Zed(IconName::ListTree),
+    icon: Glyph::App(AppIcon::Functions),
     toggle: &ToggleFunctions,
     dock: DockPosition::Left,
     docks: &[DockPosition::Left, DockPosition::Right],
-    size_px: 560.0,
+    size_px: 302.0,
     hooks: panel::<FunctionsPanel>(),
     add: |workspace, binary, dock, window, cx| {
         add::<Functions>(workspace, binary, dock, window, cx);

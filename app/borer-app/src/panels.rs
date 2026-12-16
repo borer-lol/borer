@@ -47,11 +47,15 @@ pub struct PanelSpec {
 
 impl PanelSpec {
     /// Starts a dock header with the same icon as its rail button.
-    pub(crate) fn heading(&self) -> Div {
+    ///
+    /// # Arguments
+    ///
+    /// * `cx` - The app context supplying the tab bar height.
+    pub(crate) fn heading(&self, cx: &App) -> Div {
         h_flex()
             .flex_none()
             .px_3()
-            .py_2()
+            .h(ui::Tab::container_height(cx))
             .gap_2()
             .child(self.icon.icon().size(IconSize::Small).color(Color::Accent))
     }

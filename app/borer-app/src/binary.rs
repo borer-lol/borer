@@ -1372,8 +1372,17 @@ pub(crate) fn status_label(text: impl Into<SharedString>, color: Color) -> Label
 impl Render for StatusLine {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let facts = self.binary.read(cx).facts();
-        let text = self.text(cx);
+        let mut text = self.text(cx);
+        if self
+            .binary
+            .read(cx)
+            .loaded()
+            .is_some_and(|loaded| loaded.path.to_str() == Some(text.as_str()))
+        {
+            text.clear();
+        }
         h_flex()
+            .pl_2()
             .min_w_0()
             .gap_3()
             .when(!facts.is_empty() || !text.is_empty(), |line| line.pr_2())

@@ -2,8 +2,7 @@
 //!
 //! They are the engine's check grades of the function in the active tab, the running work
 //! with the engine's phase and progress (the load with its cancel), the active function's
-//! address, the light and dark switch, the palette's key, and a dock switch at each end:
-//! the left dock's and the chat's.
+//! address, the theme switch, the palette shortcut and the dock controls on the right.
 //!
 //! Each formats what the engine or the binary holds and derives nothing; the grades come
 //! from a background engine call, never from the UI thread.
@@ -21,9 +20,9 @@ use gpui::{
 };
 use theme::{ActiveTheme as _, Theme};
 use ui::{
-    ButtonCommon as _, Clickable as _, Color, Disableable as _, IconButton, IconName, IconSize,
-    Indicator, KeyBinding, Label, LabelCommon as _, ProgressBar, Toggleable as _, Tooltip, h_flex,
-    rems_from_px,
+    ButtonCommon as _, ButtonStyle, Clickable as _, Color, Disableable as _, IconButton, IconName,
+    IconSize, Indicator, KeyBinding, Label, LabelCommon as _, ProgressBar, Toggleable as _,
+    Tooltip, h_flex, rems_from_px,
 };
 use workspace::{HideStatusItem, ItemHandle, StatusItemView};
 
@@ -276,21 +275,24 @@ impl Render for Grades {
         let Some((_, counts)) = self.shown() else {
             return div().into_any_element();
         };
-        let cells = SHOWN_GRADES.into_iter().map(|grade| {
-            let color = match grade {
-                Grade::Wrong if counts.disagree > 0 => Color::Error,
-                Grade::Proved | Grade::Tested | Grade::Unchecked | Grade::Wrong => Color::Muted,
-            };
-            h_flex()
-                .gap_1p5()
-                .child(
-                    div()
-                        .w(px(RAIL_WIDTH_PX))
-                        .h(px(RAIL_HEIGHT_PX))
-                        .bg(grade_color(grade, cx.theme())),
-                )
-                .child(status_label(grade_text(&counts, grade), color))
-        });
+        let cells = SHOWN_GRADES
+            .into_iter()
+            .filter(|grade| counts.count(*grade) > 0)
+            .map(|grade| {
+                let color = match grade {
+                    Grade::Wrong if counts.disagree > 0 => Color::Error,
+                    Grade::Proved | Grade::Tested | Grade::Unchecked | Grade::Wrong => Color::Muted,
+                };
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w(px(RAIL_WIDTH_PX))
+                            .h(px(RAIL_HEIGHT_PX))
+                            .bg(grade_color(grade, cx.theme())),
+                    )
+                    .child(status_label(grade_text(&counts, grade), color))
+            });
         h_flex()
             .flex_none()
             .gap_3()
@@ -622,6 +624,8 @@ impl Render for Work {
                 )))
                 .child(
                     IconButton::new("cancel-load", IconName::Close)
+                        .style(ButtonStyle::Transparent)
+                        .hover_color(Color::Default)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
                         .tooltip(Tooltip::text("Cancel"))
@@ -706,15 +710,12 @@ impl StatusItemView for Address {
 /// * `title` - What the tooltip calls the action.
 /// * `action` - The action.
 /// * `child` - What the control shows.
-/// * `cx` - Application context reading the theme.
 fn action_control(
     id: &'static str,
     title: &'static str,
     action: &dyn Action,
     child: AnyElement,
-    cx: &App,
 ) -> AnyElement {
-    let hover = cx.theme().colors().ghost_element_hover;
     let run = action.boxed_clone();
     div()
         .id(id)
@@ -724,7 +725,7 @@ fn action_control(
         .items_center()
         .gap_1p5()
         .cursor_pointer()
-        .hover(move |cell| cell.bg(hover))
+        .group("icon-control")
         .tooltip(Tooltip::for_action_title(title, action))
         .on_click(move |_, window, cx| window.dispatch_action(run.boxed_clone(), cx))
         .child(child)
@@ -737,16 +738,14 @@ pub struct ThemeSwitch;
 
 impl Render for ThemeSwitch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let icon = Glyph::App(AppIcon::Theme)
-            .icon()
-            .size(IconSize::Small)
-            .color(Color::Muted);
+        let colors = cx.theme().colors();
+        let icon =
+            Glyph::App(AppIcon::Theme).control(IconSize::Medium, colors.icon_muted, colors.text);
         action_control(
             "theme-switch",
             "Toggle Light and Dark",
             &ToggleTheme,
             icon.into_any_element(),
-            cx,
         )
     }
 }
@@ -774,10 +773,14 @@ impl Render for PaletteHint {
         let (toggle, _) = PALETTE_HINT;
         let child = h_flex()
             .gap_1p5()
-            .child(status_label("palette", Color::Muted))
+            .child(
+                ui::Icon::new(IconName::Command)
+                    .color(Color::Muted)
+                    .size(IconSize::Small),
+            )
             .child(KeyBinding::for_action(toggle, cx).size(rems_from_px(KEY_PX)))
             .into_any_element();
-        action_control("palette", "Command Palette", toggle, child, cx)
+        action_control("palette", "Command Palette", toggle, child)
     }
 }
 
@@ -795,12 +798,13 @@ impl StatusItemView for PaletteHint {
     }
 }
 
-/// A dock switch at one end of the status bar, as Zed's are for whole docks; the panels
-/// themselves are listed on the rail.
+/// A dock switch in the group at the right of the status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockToggle {
-    /// At the left end: shows or hides the left dock.
+    /// Shows or hides the left dock.
     LeftDock,
+    /// Shows or hides the right dock.
+    RightDock,
     /// At the right end: opens or closes the chat panel, in the right dock.
     Chat,
 }
@@ -860,7 +864,7 @@ impl DockSwitch {
     }
 
     /// Returns whether a chat turn runs with the chat panel hidden, following the panel's
-    /// thread from now on; false for the left dock's switch.
+    /// thread from now on. Both dock switches return false.
     ///
     /// # Arguments
     ///
@@ -887,7 +891,7 @@ impl DockSwitch {
     }
 
     /// Returns whether what the switch toggles is open, `None` while the chat panel is not
-    /// docked; the left dock's switch shows, disabled, while the dock holds no panel.
+    /// docked. A dock with no panels has a disabled switch.
     ///
     /// # Arguments
     ///
@@ -899,6 +903,7 @@ impl DockSwitch {
         let workspace = workspace.read(cx);
         match self.toggle {
             DockToggle::LeftDock => Some(workspace.left_dock().read(cx).is_open()),
+            DockToggle::RightDock => Some(workspace.right_dock().read(cx).is_open()),
             DockToggle::Chat => {
                 let placed = (crate::chat::PANEL.hooks.placed)(workspace, window, cx)?;
                 Some(placed.open)
@@ -913,23 +918,34 @@ impl Render for DockSwitch {
             return div().into_any_element();
         };
         let (icon, tooltip) = match (self.toggle, open) {
-            (DockToggle::LeftDock, true) => (IconName::ThreadsSidebarLeftOpen, "Toggle Left Dock"),
-            (DockToggle::LeftDock, false) => {
-                (IconName::ThreadsSidebarLeftClosed, "Toggle Left Dock")
+            (DockToggle::LeftDock, true) => (IconName::ThreadsSidebarLeftOpen, "Hide Left Dock"),
+            (DockToggle::LeftDock, false) => (IconName::ThreadsSidebarLeftClosed, "Show Left Dock"),
+            (DockToggle::RightDock, true) => (IconName::ThreadsSidebarRightOpen, "Hide Right Dock"),
+            (DockToggle::RightDock, false) => {
+                (IconName::ThreadsSidebarRightClosed, "Show Right Dock")
             }
-            (DockToggle::Chat, _) => (IconName::Chat, "Toggle AI Chat"),
+            (DockToggle::Chat, true) => (IconName::Sparkle, "Hide AI Chat"),
+            (DockToggle::Chat, false) => (IconName::Sparkle, "Show AI Chat"),
         };
         let toggle = self.toggle;
         let hidden_turn = self.hidden_turn(open, cx);
-        let empty = toggle == DockToggle::LeftDock
-            && self
-                .workspace
-                .upgrade()
-                .is_none_or(|workspace| workspace.read(cx).left_dock().read(cx).panels_len() == 0);
+        let empty = self.workspace.upgrade().is_none_or(|workspace| {
+            let workspace = workspace.read(cx);
+            match toggle {
+                DockToggle::LeftDock => workspace.left_dock().read(cx).panels_len() == 0,
+                DockToggle::RightDock => workspace.right_dock().read(cx).panels_len() == 0,
+                DockToggle::Chat => false,
+            }
+        });
         let workspace = self.workspace.clone();
         let button = IconButton::new("dock-switch", icon)
-            .icon_size(IconSize::Small)
+            .aria_label(tooltip)
+            .aria_expanded(open)
+            .icon_size(IconSize::Medium)
             .icon_color(Color::Muted)
+            .style(ButtonStyle::Transparent)
+            .hover_color(Color::Default)
+            .selected_icon_color(Color::Accent)
             .toggle_state(open)
             .disabled(empty)
             .when(hidden_turn, |button| {
@@ -938,6 +954,9 @@ impl Render for DockSwitch {
             .on_click(move |_, window, cx| match toggle {
                 DockToggle::LeftDock => {
                     window.dispatch_action(Box::new(workspace::ToggleLeftDock), cx);
+                }
+                DockToggle::RightDock => {
+                    window.dispatch_action(Box::new(workspace::ToggleRightDock), cx);
                 }
                 DockToggle::Chat => {
                     if let Some(workspace) = workspace.upgrade() {
@@ -950,6 +969,10 @@ impl Render for DockSwitch {
             DockToggle::LeftDock => button.tooltip(Tooltip::for_action_title(
                 tooltip,
                 &workspace::ToggleLeftDock,
+            )),
+            DockToggle::RightDock => button.tooltip(Tooltip::for_action_title(
+                tooltip,
+                &workspace::ToggleRightDock,
             )),
             DockToggle::Chat => button.tooltip(Tooltip::for_action_title(
                 tooltip,
@@ -976,8 +999,8 @@ impl StatusItemView for DockSwitch {
 
 /// Adds the status items to `workspace`'s status bar.
 ///
-/// In the order the bar shows them: the left dock's switch, the facts line, grades and
-/// work on the left, then address, theme, palette and the chat's switch on the right.
+/// Facts, grades and progress sit on the left. The address, appearance, commands,
+/// dock controls and assistant sit on the right.
 ///
 /// # Arguments
 ///
@@ -992,9 +1015,9 @@ pub fn add_items(
     cx: &mut Context<'_, workspace::Workspace>,
 ) {
     let left = cx.new(|cx| DockSwitch::new(DockToggle::LeftDock, workspace, cx));
+    let right = cx.new(|cx| DockSwitch::new(DockToggle::RightDock, workspace, cx));
     let line = cx.new(|cx| StatusLine::new(binary.clone(), cx));
     workspace.status_bar().update(cx, |bar, cx| {
-        bar.add_left_item(left, window, cx);
         bar.add_left_item(line, window, cx);
     });
     let grades = cx.new(|_| Grades::new(binary.clone()));
@@ -1007,6 +1030,8 @@ pub fn add_items(
         bar.add_left_item(grades, window, cx);
         bar.add_left_item(work, window, cx);
         bar.add_right_item(chat, window, cx);
+        bar.add_right_item(right, window, cx);
+        bar.add_right_item(left, window, cx);
         bar.add_right_item(palette, window, cx);
         bar.add_right_item(theme, window, cx);
         bar.add_right_item(address, window, cx);

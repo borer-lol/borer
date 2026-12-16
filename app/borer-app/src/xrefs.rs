@@ -6,12 +6,11 @@
 use borer_engine::analysis::render::{XrefRow, XrefRows};
 use borer_engine::num::from_usize;
 use gpui::{Context, SharedString, Window};
-use ui::IconName;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 
 use crate::actions::ToggleXrefs;
-use crate::app_assets::Glyph;
+use crate::app_assets::{AppIcon, Glyph};
 use crate::code_view::Role;
 use crate::decompile_item::Form;
 use crate::panels::PanelSpec;
@@ -31,7 +30,7 @@ pub type XrefsPanel = RowsPanel<Xrefs>;
 pub const XREFS: PanelSpec = PanelSpec {
     key: "Xrefs",
     title: "Xrefs",
-    icon: Glyph::Zed(IconName::ArrowRightLeft),
+    icon: Glyph::App(AppIcon::References),
     toggle: &ToggleXrefs,
     dock: DockPosition::Bottom,
     docks: &[
