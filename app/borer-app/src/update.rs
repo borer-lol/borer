@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(shown(cx), (Some(NEWER), true));
         assert_eq!(
             NEWER.url(),
-            "https://github.com/imjustprism/borer/releases/tag/v9.0.0"
+            "https://github.com/borer-lol/borer/releases/tag/v9.0.0"
         );
         let seen = seen.lock().unwrap();
         let sent = &seen[0];

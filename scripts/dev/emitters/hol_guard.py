@@ -80,7 +80,7 @@ def emit(manifest: dict[str, Any]) -> dict[str, Any]:
         "publisher": {
             "id": "io.github.imjustprism",
             "displayName": "imjustprism",
-            "url": "https://github.com/imjustprism/borer",
+            "url": "https://github.com/borer-lol/borer",
         },
         "icon": {"kind": "react-icon", "name": "HiMiniCube", "background": "#0B0C0E"},
         "homepage": "https://borer.lol",
@@ -90,7 +90,7 @@ def emit(manifest: dict[str, Any]) -> dict[str, Any]:
         "tools": [{"name": t["name"], "state": state(t)} for t in tools]
         + [{"name": "other", "state": "inherit"}],
         "referenceUrls": [
-            "https://github.com/imjustprism/borer",
+            "https://github.com/borer-lol/borer",
             "https://borer.lol/docs",
         ],
         "saferAlternatives": [SAFER[w] for w in effects if w in SAFER],

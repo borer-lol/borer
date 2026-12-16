@@ -53,7 +53,7 @@ first argument keeps everything in another directory.
 
 Five seconds after its window opens, the first launch included, and once a
 day while it runs, the app asks GitHub for borer's latest release with one
-`GET` of `https://api.github.com/repos/imjustprism/borer/releases/latest`,
+`GET` of `https://api.github.com/repos/borer-lol/borer/releases/latest`,
 sending only `User-Agent: borer-app/<version>` and
 `Accept: application/vnd.github+json`; a newer release shows a button in the
 title bar that opens its page, and nothing is downloaded. Set
@@ -68,4 +68,4 @@ borer-app is licensed under the GNU Affero General Public License v3.0 only
 (LICENSE), with the attributions in NOTICE. THIRD-PARTY-LICENSES lists every
 crate the binary contains, Zed's among them, with its license text and where
 its source is published; RUST-STD-COPYRIGHT.html covers the Rust standard
-library. The source of this build is at https://github.com/imjustprism/borer.
+library. The source of this build is at https://github.com/borer-lol/borer.

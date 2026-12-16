@@ -11,7 +11,7 @@
 set -eu
 
 main() {
-  repo="imjustprism/borer"
+  repo="borer-lol/borer"
   data="${CLAUDE_PLUGIN_DATA:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/data/borer-borer}"
   here="$(cd "$(dirname "$0")/.." && pwd)"
 

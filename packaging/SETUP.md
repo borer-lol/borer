@@ -46,7 +46,7 @@ The next tag publishes `@imjustprism/borer-win32-x64`,
 `@imjustprism/borer-darwin-arm64` and then `@imjustprism/borer`, each
 public and with provenance. After the first publish, the token can be narrowed to those
 five packages, or replaced by npm trusted publishing (each package's
-Settings > Trusted Publisher: GitHub Actions, `imjustprism/borer`,
+Settings > Trusted Publisher: GitHub Actions, `borer-lol/borer`,
 workflow `release.yml`), which needs no secret but a change to the npm job.
 
 Verify: `npx -y @imjustprism/borer --version`
@@ -58,7 +58,7 @@ PyPI publishing uses trusted publishing, so there is no token to store.
 1. Create an account at https://pypi.org and turn on two-factor
    authentication.
 2. Account > Publishing > Add a new pending publisher > GitHub: PyPI
-   project name `borer`, owner `imjustprism`, repository `borer`, workflow
+   project name `borer`, owner `borer-lol`, repository `borer`, workflow
    name `release.yml`, environment name `pypi`.
 3. Add the repository variable (Variables tab, not Secrets) `PYPI_PUBLISH`
    with the value `true`. The `pypi` environment is created by the first
@@ -109,6 +109,6 @@ scoop install imjustprism/borer; borer --version
   which publishers were on (`crates=true` and so on). A job left off shows
   as skipped and the release stays green.
 - To try a package before a tag:
-  `gh release download <tag> -R imjustprism/borer -D dist` (for example `v0.2.6`), then
+  `gh release download <tag> -R borer-lol/borer -D dist` (for example `v0.2.6`), then
   `python scripts/dev/packages.py npm dist out` (or `wheels dist out`,
   `manifests dist`).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write borer's package-manager packages from a release's archives.
 
-    gh release download v0.2.5 -R imjustprism/borer -D dist
+    gh release download v0.2.5 -R borer-lol/borer -D dist
     python scripts/dev/packages.py manifests dist [OUT]
     python scripts/dev/packages.py npm dist OUT
     python scripts/dev/packages.py wheels dist OUT
@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.root import ROOT  # noqa: E402
 
-REPO = "https://github.com/imjustprism/borer"
+REPO = "https://github.com/borer-lol/borer"
 """Where the releases are published."""
 
 DESCRIPTION = (

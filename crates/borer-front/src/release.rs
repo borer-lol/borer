@@ -21,13 +21,13 @@ pub const COMMIT: &str = env!("BORER_COMMIT");
 pub const DESCRIBE: &str = env!("BORER_DESCRIBE");
 
 /// The repository releases are published from, `owner/name` on GitHub.
-pub const REPO: &str = "imjustprism/borer";
+pub const REPO: &str = "borer-lol/borer";
 
 /// The environment variable that turns every update check off when set to `1`.
 pub const OPT_OUT: &str = "BORER_NO_UPDATE_CHECK";
 
 /// The GitHub API's latest release of [`REPO`].
-pub const LATEST_URL: &str = "https://api.github.com/repos/imjustprism/borer/releases/latest";
+pub const LATEST_URL: &str = "https://api.github.com/repos/borer-lol/borer/releases/latest";
 
 /// What every release page's address starts with, [`REPO`]'s releases on GitHub.
 pub const RELEASES_PREFIX: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/");
@@ -308,7 +308,7 @@ mod tests {
 
     /// Returns what the check makes of a published release tagged `tag`.
     fn released(tag: &str) -> Outcome {
-        let url = format!("https://github.com/imjustprism/borer/releases/tag/{tag}");
+        let url = format!("https://github.com/borer-lol/borer/releases/tag/{tag}");
         judge(RUNNING, Some((200, &answer(tag, &url, false, false))))
     }
 
@@ -374,15 +374,15 @@ mod tests {
         assert_eq!(released("v0.3.2"), Outcome::Newer(newer));
         assert_eq!(
             newer.url(),
-            "https://github.com/imjustprism/borer/releases/tag/v0.3.2"
+            "https://github.com/borer-lol/borer/releases/tag/v0.3.2"
         );
         assert_eq!(released("v0.3.1"), Outcome::Current(RUNNING));
         assert_eq!(released("v0.2.9"), Outcome::Current(RUNNING));
         let huge = format!("v{0}.0.0", u64::MAX);
         assert!(matches!(released(&huge), Outcome::Newer(_)));
         for hostile in [
-            "https://github.com/imjustprism/borer/releases/../../../evil/x/releases/download/v1/borer-app.zip",
-            "https://evil.example/imjustprism/borer/releases/tag/v0.3.2",
+            "https://github.com/borer-lol/borer/releases/../../../evil/x/releases/download/v1/borer-app.zip",
+            "https://evil.example/borer-lol/borer/releases/tag/v0.3.2",
             "javascript:alert(1)",
         ] {
             let body = answer("v0.3.2", hostile, false, false);
@@ -396,7 +396,7 @@ mod tests {
     /// Drafts and pre-releases, the rolling `dev-build` among them, are never newer.
     #[test]
     fn drafts_and_prereleases_are_not_newer() {
-        let url = "https://github.com/imjustprism/borer/releases/tag/v9.0.0";
+        let url = "https://github.com/borer-lol/borer/releases/tag/v9.0.0";
         let current = Outcome::Current(RUNNING);
         let prerelease = answer("v9.0.0", url, true, false);
         assert_eq!(judge(RUNNING, Some((200, &prerelease))), current);

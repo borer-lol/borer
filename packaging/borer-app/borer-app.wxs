@@ -20,7 +20,7 @@
     <Icon Id="borer.ico" SourceFile="$(sys.SOURCEFILEDIR)icons\borer-app.ico" />
     <Property Id="ARPPRODUCTICON" Value="borer.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://borer.lol" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/imjustprism/borer" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/borer-lol/borer" />
 
     <WixVariable Id="WixUILicenseRtf" Value="$(var.Dir)\LICENSE.rtf" />
     <ui:WixUI Id="WixUI_Minimal" />

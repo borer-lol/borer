@@ -1,11 +1,11 @@
 {
   "version": "0.2.5",
   "description": "Blazing fast, Rust-based reverse engineering tool built for humans and AI: one pure Rust engine behind a desktop app, a CLI and an MCP server.",
-  "homepage": "https://github.com/imjustprism/borer",
+  "homepage": "https://github.com/borer-lol/borer",
   "license": "AGPL-3.0-only",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/imjustprism/borer/releases/download/v0.2.5/borer-v0.2.5-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/borer-lol/borer/releases/download/v0.2.5/borer-v0.2.5-x86_64-pc-windows-msvc.zip",
       "hash": "ce1967cd8e9c7e34e56060c416eff66d32e732f4abf847e4009eb694a0a635d9",
       "extract_dir": "borer-v0.2.5-x86_64-pc-windows-msvc"
     }
@@ -15,7 +15,7 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/imjustprism/borer/releases/download/v$version/borer-v$version-x86_64-pc-windows-msvc.zip",
+        "url": "https://github.com/borer-lol/borer/releases/download/v$version/borer-v$version-x86_64-pc-windows-msvc.zip",
         "hash": {
           "url": "$baseurl/SHA256SUMS"
         },

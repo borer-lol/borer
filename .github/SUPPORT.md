@@ -1,13 +1,13 @@
 # Getting help
 
 - **A question** (how to do something, why an answer looks the way it does):
-  [Discussions, Q&A](https://github.com/imjustprism/borer/discussions/categories/q-a).
+  [Discussions, Q&A](https://github.com/borer-lol/borer/discussions/categories/q-a).
 - **A bug** (wrong output, a crash, a hang):
-  [open an issue](https://github.com/imjustprism/borer/issues/new/choose) with
+  [open an issue](https://github.com/borer-lol/borer/issues/new/choose) with
   the command or tool call, what it answered and the borer version
   (`borer doctor offline`).
 - **Something borer should do and does not**: a feature request issue, or an
-  idea in [Discussions](https://github.com/imjustprism/borer/discussions/categories/ideas)
+  idea in [Discussions](https://github.com/borer-lol/borer/discussions/categories/ideas)
   if it is not ready to build yet.
 - **A vulnerability**: report it privately, see [SECURITY.md](SECURITY.md).
 
