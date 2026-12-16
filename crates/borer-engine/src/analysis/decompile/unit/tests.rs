@@ -175,6 +175,27 @@ fn the_implementation_s_names_are_recognized() {
     }
 }
 
+/// Prints the ELF library declarations for a function named `f`.
+///
+/// # Arguments
+///
+/// * `text` - The decompiled function.
+/// * `ix` - Names of the program's objects and imports.
+fn elf_items(text: &str, ix: &Index) -> String {
+    let items = library_items(
+        text,
+        &words(text),
+        BinaryFormat::Elf,
+        &BTreeMap::new(),
+        ix,
+        "f",
+        &mut BTreeMap::new(),
+    );
+    let mut out = String::new();
+    cir::print_items(&items, &mut out);
+    out
+}
+
 /// The C library's `stderr` a text reads is declared with the type
 /// the headers give it, and `FILE` before it, the signature's use of
 /// `FILE` counted; a PE's library names no such object.
@@ -189,16 +210,7 @@ fn the_library_s_data_and_types_are_declared() {
     let text = "// signature: int f(FILE *s, time_t t)\n\
                 \n\
                 fputs(\"x\", *(uint64_t*)&stderr);\n";
-    let mut out = String::new();
-    let items = library_items(
-        text,
-        BinaryFormat::Elf,
-        &BTreeMap::new(),
-        &ix,
-        "f",
-        &mut BTreeMap::new(),
-    );
-    cir::print_items(&items, &mut out);
+    let out = elf_items(text, &ix);
     assert_eq!(
         out,
         "#define FILE struct _IO_FILE\n#define time_t long\nextern FILE* stderr;\n"
@@ -206,6 +218,7 @@ fn the_library_s_data_and_types_are_declared() {
     assert!(
         library_items(
             text,
+            &words(text),
             BinaryFormat::Pe,
             &BTreeMap::new(),
             &ix,
@@ -229,16 +242,7 @@ fn the_library_s_constants_are_defined() {
                 \n\
                 if (a1 == nullptr) {\n  signal(SIGALRM, 0);\n}\n\
                 return open(a1, O_RDWR);\n";
-    let mut out = String::new();
-    let items = library_items(
-        text,
-        BinaryFormat::Elf,
-        &BTreeMap::new(),
-        &Index::default(),
-        "f",
-        &mut BTreeMap::new(),
-    );
-    cir::print_items(&items, &mut out);
+    let out = elf_items(text, &Index::default());
     assert_eq!(
         out,
         "#define nullptr ((void *)0)\n#define SIGALRM 14\n#define O_RDWR 2\n"
@@ -276,6 +280,7 @@ fn the_debug_typedefs_a_text_spells_are_defined() {
     let mut out = String::new();
     let items = library_items(
         text,
+        &words(text),
         BinaryFormat::Elf,
         &typedefs,
         &Index::default(),
@@ -300,20 +305,12 @@ fn the_thread_block_is_declared_on_linux() {
     let text = "// signature: uint64_t f(void)\n\
                 \n\
                 return *(uint64_t*)(fs + 0x28);\n";
-    let mut out = String::new();
-    let items = library_items(
-        text,
-        BinaryFormat::Elf,
-        &BTreeMap::new(),
-        &Index::default(),
-        "f",
-        &mut BTreeMap::new(),
-    );
-    cir::print_items(&items, &mut out);
+    let out = elf_items(text, &Index::default());
     assert_eq!(out, "#define fs (*(uint64_t __seg_fs *)0)\n");
     assert!(
         library_items(
             text,
+            &words(text),
             BinaryFormat::Pe,
             &BTreeMap::new(),
             &Index::default(),
@@ -499,6 +496,7 @@ fn stated_items(text: &str, stated: &[(&str, Vec<String>)]) -> (String, Vec<Stri
         .collect();
     let items = library_items(
         text,
+        &words(text),
         BinaryFormat::Pe,
         &BTreeMap::new(),
         &Index::default(),

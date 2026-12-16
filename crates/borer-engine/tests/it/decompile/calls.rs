@@ -1306,6 +1306,27 @@ fn a_stated_import_prototype_sets_the_calls_rows() {
     assert_eq!(rows, ["Sleep()"]);
 }
 
+/// Two calls share one declaration of the stated import and keep both arguments.
+#[test]
+fn repeated_calls_share_one_stated_import_declaration() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x6a, 0x02, // ASM: push 2
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, "KERNEL32.dll!Sleep");
+    let (text, _) = stated_at_thunk(&p, Some("void __stdcall Sleep(uint32_t ms)"));
+    assert_eq!(
+        text.matches("extern void Sleep(uint32_t ms);").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("Sleep(1);\nSleep(2);"), "{text}");
+}
+
 /// A stated `__cdecl` wins over the SDK's `__stdcall` for who pops.
 ///
 /// `push 100; call thunk; add esp,4; mov eax,[esp+4]; ret` on 32-bit x86,

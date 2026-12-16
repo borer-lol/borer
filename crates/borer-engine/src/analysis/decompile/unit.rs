@@ -226,23 +226,6 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
     })
 }
 
-/// Returns the names a unit looks up in the [`Index`] to declare them: the
-/// words of `text` and the entries of its function tables, each noted as
-/// looked up ([`crate::analysis::reads::note_name`]).
-///
-/// # Arguments
-///
-/// * `text` - A finished decompilation.
-/// * `tables` - Its function tables ([`designators`]).
-fn looked(text: &str, tables: &[Table]) -> Vec<String> {
-    let mut names = words(text);
-    names.extend(tables.iter().flat_map(|t| t.entries.iter().cloned()));
-    names
-        .iter()
-        .for_each(|n| crate::analysis::reads::note_name(n));
-    names
-}
-
 /// Returns the entry of the function a text names `name`, under the names
 /// in force ([`Index`]).
 ///
@@ -284,16 +267,48 @@ struct Declared {
     words: Vec<String>,
 }
 
-/// Gives each function the unit declares outside it the pointer types
-/// the text and the function's own text agree on ([`agreed_params`]).
+/// Returns declarations for names in the text and its function tables.
+/// External declarations get the pointer types both texts agree on
+/// ([`agreed_params`]).
 ///
 /// # Arguments
 ///
-/// * `decls` - The functions the unit declares, by name.
 /// * `text` - The finished function.
+/// * `used` - The words in its code, in first-use order.
+/// * `tables` - Its function tables, in address order.
+/// * `own` - The function's own name.
+/// * `ix` - The program's names.
 /// * `scope` - The image, the analysis, the names in force and the
 ///   function.
-fn retype_callees(decls: &mut BTreeMap<String, Declared>, text: &str, scope: Subject<'_>) {
+fn callee_declarations(
+    text: &str,
+    used: &[String],
+    tables: &[Table],
+    own: &str,
+    ix: &Index,
+    scope: Subject<'_>,
+) -> BTreeMap<String, Declared> {
+    let (program, analysis, overlay, _) = scope;
+    let names = used.iter().chain(tables.iter().flat_map(|t| &t.entries));
+    names
+        .clone()
+        .for_each(|n| crate::analysis::reads::note_name(n));
+    let mut decls: BTreeMap<String, Declared> = BTreeMap::new();
+    let mut bodies = 0usize;
+    for name in names {
+        if name == own || decls.contains_key(name) || Helper::parse(name).is_some() {
+            continue;
+        }
+        let define = bodies < BODIES_MAX;
+        if let Some(d) = declaration(program, analysis, overlay, ix, name, define) {
+            bodies += usize::from(d.body.is_some());
+            decls.insert(name.clone(), d);
+        }
+    }
+    if !decls.is_empty() {
+        let calls = identifier_arities(text, |w| decls.contains_key(w));
+        decls.retain(|name, d| called_as_declared(text, &calls, name, &d.proto));
+    }
     for (name, slots) in agreed_params(text, scope) {
         let Some(d) = decls.get_mut(&name).filter(|d| d.body.is_none()) else {
             continue;
@@ -304,6 +319,7 @@ fn retype_callees(decls: &mut BTreeMap<String, Declared>, text: &str, scope: Sub
             }
         }
     }
+    decls
 }
 
 /// A table of function addresses the text indexes.
@@ -346,24 +362,12 @@ pub(super) fn close(
     let ix = index(program, analysis, overlay);
     let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
     let mut tables = designators(text, program, analysis, overlay, &ix);
-    let names = looked(text, &tables);
-    let mut decls: BTreeMap<String, Declared> = BTreeMap::new();
-    let mut bodies = 0usize;
-    for name in names {
-        if name == own || decls.contains_key(&name) || Helper::parse(&name).is_some() {
-            continue;
-        }
-        let define = bodies < BODIES_MAX;
-        if let Some(d) = declaration(program, analysis, overlay, &ix, &name, define) {
-            bodies += usize::from(d.body.is_some());
-            decls.insert(name, d);
-        }
-    }
-    let calls = identifier_arities(text, |w| decls.contains_key(w));
-    decls.retain(|name, d| called_as_declared(text, &calls, name, &d.proto));
-    retype_callees(&mut decls, text, (program, analysis, overlay, entry));
+    let used = words(text);
+    let scope = (program, analysis, overlay, entry);
+    let mut decls = callee_declarations(text, &used, &tables, &own, &ix, scope);
     let mut items = library_items(
         text,
+        &used,
         program.format,
         &program.debug_typedefs,
         &ix,
@@ -471,6 +475,7 @@ pub(super) fn close(
 /// # Arguments
 ///
 /// * `text` - The decompilation.
+/// * `used` - Its code words in first-use order, excluding table entries added later.
 /// * `format` - The binary's format, which picks the library.
 /// * `typedefs` - The debug information's typedefs, by name.
 /// * `ix` - The program's names: an object must be data or an import.
@@ -485,6 +490,7 @@ pub(super) fn close(
 /// the objects.
 fn library_items(
     text: &str,
+    used: &[String],
     format: crate::program::BinaryFormat,
     typedefs: &BTreeMap<String, String>,
     ix: &Index,
@@ -493,20 +499,21 @@ fn library_items(
 ) -> Vec<Item> {
     let (types, declared) = typed_words(text);
     let declared: BTreeSet<String> = declared.into_iter().collect();
-    let used = words(text);
-    let typed: BTreeSet<&str> = types.iter().map(String::as_str).collect();
-    let other: BTreeSet<&str> = used
-        .iter()
-        .map(String::as_str)
-        .filter(|w| !typed.contains(w))
-        .collect();
-    let refused = |w: &str| {
-        cir::KEYWORDS.contains(&w)
-            || cir::LATER_KEYWORDS.contains(&w)
-            || w == own
-            || other.contains(w)
-    };
-    decls.retain(|_, d| !d.words.iter().any(|w| refused(w)));
+    if decls.values().any(|d| !d.words.is_empty()) {
+        let typed: BTreeSet<&str> = types.iter().map(String::as_str).collect();
+        let other: BTreeSet<&str> = used
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !typed.contains(w))
+            .collect();
+        let refused = |w: &str| {
+            cir::KEYWORDS.contains(&w)
+                || cir::LATER_KEYWORDS.contains(&w)
+                || w == own
+                || other.contains(w)
+        };
+        decls.retain(|_, d| !d.words.iter().any(|w| refused(w)));
+    }
     let objects: Vec<(&String, &'static str)> = used
         .iter()
         .filter(|w| {
@@ -525,8 +532,7 @@ fn library_items(
     let mut aliased: BTreeSet<String> = BTreeSet::new();
     let mut items: Vec<Item> = Vec::new();
     let mut pending: Vec<String> = types
-        .iter()
-        .cloned()
+        .into_iter()
         .chain(objects.iter().flat_map(|(_, t)| words(t)))
         .chain(stated.iter().map(|w| (*w).to_owned()))
         .collect();
@@ -1502,7 +1508,11 @@ fn designators(
     let bits = if program.is_64 { 64 } else { 32 };
     let cast = format!("((uint{bits}_t*)0x");
     let mut found: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
-    let declared = words(&declarations(text));
+    let declared = std::cell::LazyCell::new(|| {
+        words(&declarations(text))
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    });
     for line in text.lines().filter(|l| !l.starts_with("//")) {
         let line = code_of(line);
         for (at, _) in line.match_indices('&') {
@@ -1510,7 +1520,7 @@ fn designators(
             let len = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
             let name = &rest[..len];
             if let Some(&addr) = ix.data.get(name)
-                && !declared.iter().any(|d| d == name)
+                && !declared.contains(name)
             {
                 found
                     .entry(addr)
@@ -1926,6 +1936,9 @@ fn arity_at(code: &str, at: usize, len: usize) -> Option<usize> {
 ///
 /// * `line` - The line.
 fn code_of(line: &str) -> &str {
+    if !line.contains("//") {
+        return line;
+    }
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (i, c) in line.char_indices() {
