@@ -1337,3 +1337,27 @@ fn packed_inputs_keep_their_lane_operations() {
     let text = decompiled(&p, 0x1_4000_1000);
     assert!(text.contains("a2") && text.contains(" == "), "{text}");
 }
+
+/// The caller reads a double from `xmm0` even though this is 32-bit code.
+/// The upper bits come from the same lane, never from `edx`.
+#[test]
+fn a_32_bit_sse_return_agrees_with_the_emulator() {
+    let mut code = vec![
+        0xe8, 0x1b, 0, 0, 0, // ASM: call 0x401020
+        0xf2, 0x0f, 0x11, 1,    // ASM: movsd [ecx],xmm0
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[
+        0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+        0xb8, 1, 0, 0, 0, // ASM: mov eax,1
+        0xf2, 0x0f, 0x2a, 0xc0, // ASM: cvtsi2sd xmm0,eax
+        0xc3, // ASM: ret
+    ]);
+    let p = program32(&code);
+    let a = Analysis::compute(&p);
+    let out =
+        borer_engine::analysis::render::run_tsv(&p, &a, &Overlay::default(), "0x401020/").unwrap();
+    assert!(out.contains("\n-\t0x3ff0000000000000\treturned\t"), "{out}");
+    assert!(out.contains("\tagrees\n"), "{out}");
+}

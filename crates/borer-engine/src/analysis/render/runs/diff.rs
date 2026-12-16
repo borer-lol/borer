@@ -49,17 +49,7 @@ fn diff_one(
     let buffers = input.iter().filter(|a| a.is_buffer()).count();
     let layout = lay_out(buffer_base(p, buffers.max(input.len())), input);
     let ret = shared.sig.as_ref().ok().and_then(Signature::return_kind);
-    let m = run_machine(
-        p,
-        a,
-        entry,
-        shared.pass.as_ref(),
-        ret,
-        input,
-        &layout,
-        budget,
-        true,
-    )?;
+    let m = run_machine(p, a, entry, shared, ret, input, &layout, budget, true)?;
     let writes = buffer_writes(input, &m.buffers);
     Some(DiffRun {
         stop: m.stop.to_string(),

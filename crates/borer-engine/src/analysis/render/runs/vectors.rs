@@ -315,6 +315,7 @@ pub(super) fn generated_in(
         script,
         sig: Ok(sig),
         pass: Some(pass),
+        ret_sse: super::sse_result(p, a, o, entry),
     };
     Ok(inputs
         .iter()
@@ -698,6 +699,7 @@ pub(super) fn first_difference(
         script: Script::read_iso(p, a, u, entry, &text),
         sig: Ok(drawn.sig.clone()),
         pass: Some(drawn.pass.clone()),
+        ret_sse: super::sse_result(p, a, u, entry),
     };
     for (n, input) in drawn.inputs.iter().enumerate() {
         match run_one(p, a, &shared, entry, input, budget).verdict {
@@ -1052,6 +1054,7 @@ pub fn vectors_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     let shared = Shared {
         script: Script::read(p, a, o, entry, &text),
         pass: Some(pass),
+        ret_sse: super::sse_result(p, a, o, entry),
         sig: Ok(sig.clone()),
     };
     let names = o.fingerprint();

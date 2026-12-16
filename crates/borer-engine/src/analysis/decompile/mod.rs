@@ -1128,6 +1128,8 @@ fn name_fields(
 pub(crate) struct Decompiled {
     /// The pseudo-C text.
     pub(crate) text: String,
+    /// Whether this 32-bit function returns a float in `xmm0` instead of `st0`.
+    pub(crate) ret_sse: bool,
     /// The block each line of the text stands for; `None` unless the
     /// decompile was traced ([`Kept::ORIGINS`]).
     origins: Option<Origins>,
@@ -1448,13 +1450,8 @@ fn decompile_in<L: Lifter>(
         Some(lift::Returns::Float(w)) => Some(w),
         Some(lift::Returns::Nothing | lift::Returns::Int(_)) => None,
         None => ctx.ret_float.then(|| {
-            f.ret_float.unwrap_or_else(|| {
-                if f.signature.as_ref().is_some_and(|s| s.ret == "float") {
-                    32
-                } else {
-                    64
-                }
-            })
+            let single = f.signature.as_ref().is_some_and(|s| s.ret == "float");
+            f.ret_float.unwrap_or(if single { 32 } else { 64 })
         }),
     }
     .filter(|_| bitness == 64 || ctx.ret_sse);
@@ -2127,6 +2124,7 @@ fn decompile_in<L: Lifter>(
     lap.end(crate::timing::Step::Header);
     Some(Decompiled {
         text,
+        ret_sse: ctx.ret_sse,
         origins,
         spelled: spelled.filter(|_| kept.has(Kept::SPELLED)),
         virtual_calls: ctx.vcalls.iter().copied().collect(),

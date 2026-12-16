@@ -364,17 +364,19 @@ fn call_lines(calls: &[ApiCall], defaulted: &[usize]) -> Vec<String> {
 /// untyped run.
 ///
 /// A 32-bit target returns wide integers in `edx:eax` and
-/// floats in `st0`. On x64 a floating result occupies the low lane of `xmm0`.
+/// floats in `st0`, except for SSE helpers. Those and x64 functions
+/// return a float in the low lane of `xmm0`.
 ///
 /// # Arguments
 ///
 /// * `emu` - The machine after the run.
 /// * `ret` - The declared return kind and width, if known.
 /// * `word` - The machine word in bits.
-fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32) -> u64 {
+/// * `ret_sse` - Whether a 32-bit helper returns a float in `xmm0`.
+fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32, ret_sse: bool) -> u64 {
     let bits = ret.map_or(64, |(_, bits)| bits);
     let value = if let Some((Kind::Float(_), _)) = ret {
-        if word == 32 {
+        if word == 32 && !ret_sse {
             let (top, stack) = emu.x87();
             return crate::analysis::decompile::ctext::float_bits(
                 stack.get(top).copied().unwrap_or_default(),
@@ -384,12 +386,13 @@ fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32) -> u64
         let [xmm0, ..] = emu.xmm();
         u64::try_from(xmm0 & u128::from(u64::MAX)).unwrap_or(0)
     } else {
-        emu.register("rax").unwrap_or(0)
+        let rax = emu.register("rax").unwrap_or(0);
+        if word == 32 && bits > 32 {
+            let rdx = emu.register("rdx").unwrap_or(0);
+            return (rdx << 32) | (rax & 0xffff_ffff);
+        }
+        rax
     };
-    if word == 32 && bits > 32 {
-        let rdx = emu.register("rdx").unwrap_or(0);
-        return (rdx << 32) | (value & 0xffff_ffff);
-    }
     if bits >= 64 {
         value
     } else {
@@ -455,8 +458,7 @@ fn read_buffers(
 /// * `p` - The loaded image.
 /// * `a` - Its analysis, holding the machine's setup.
 /// * `entry` - The function.
-/// * `pass` - How it takes its arguments on x86; `None` on arm64, whose
-///   machine places them by the procedure call standard ([`run_a64`]).
+/// * `shared` - The calling convention and return register.
 /// * `ret` - The declared return kind and width, `None` to report `rax`.
 /// * `input` - The arguments.
 /// * `layout` - The values, buffer addresses and setup of the input.
@@ -469,14 +471,14 @@ fn run_machine(
     p: &Program,
     a: &Analysis,
     entry: u64,
-    pass: Option<&Passing>,
+    shared: &Shared<'_>,
     ret: Option<(Kind, u8)>,
     input: &[Arg],
     layout: &Layout,
     budget: usize,
     traced: bool,
 ) -> Option<Machine> {
-    let Some(pass) = pass else {
+    let Some(pass) = &shared.pass else {
         return run_a64(
             p,
             entry,
@@ -504,7 +506,8 @@ fn run_machine(
     }
     let run = emu.run(entry);
     let word = p.arch.bitness().unwrap_or(64);
-    let value = matches!(run.stop, Stop::Returned).then(|| returned_value(&emu, ret, word));
+    let value =
+        matches!(run.stop, Stop::Returned).then(|| returned_value(&emu, ret, word, shared.ret_sse));
     Some(Machine {
         stop: run.stop,
         steps: run.steps,
@@ -996,6 +999,24 @@ struct Shared<'p> {
     /// How the function takes its arguments on x86; `None` on arm64,
     /// whose machine places them itself.
     pass: Option<Passing>,
+    /// Whether a 32-bit helper hands back a float in `xmm0`.
+    ret_sse: bool,
+}
+
+/// Reads the 32-bit return convention that produced the printed signature.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis holding the memoized decompilation.
+/// * `o` - The names and prototypes used for that decompilation.
+/// * `entry` - The function's address.
+fn sse_result(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> bool {
+    p.arch.word_bits() == 32
+        && crate::analysis::decompiled_cached(p, a, o, o.fingerprint(), entry)
+            .as_ref()
+            .as_ref()
+            .is_some_and(|d| d.ret_sse)
 }
 
 /// Runs one input: the binary, then the text, and the verdict.
@@ -1019,17 +1040,7 @@ fn run_one(
     let buffers = input.iter().filter(|a| a.is_buffer()).count();
     let layout = lay_out(buffer_base(p, buffers.max(input.len())), input);
     let ret = shared.sig.as_ref().ok().and_then(Signature::return_kind);
-    let Some(m) = run_machine(
-        p,
-        a,
-        entry,
-        shared.pass.as_ref(),
-        ret,
-        input,
-        &layout,
-        budget,
-        false,
-    ) else {
+    let Some(m) = run_machine(p, a, entry, shared, ret, input, &layout, budget, false) else {
         return Outcome {
             stop: "this architecture is not emulated".to_owned(),
             steps: 0,
@@ -1283,6 +1294,7 @@ fn shared_for<'s>(
     };
     let word = p.arch.word_bits();
     let shared = Shared {
+        ret_sse: sse_result(p, a, o, entry),
         sig: text
             .as_deref()
             .ok_or_else(|| why.to_owned())
@@ -2009,7 +2021,7 @@ mod tests {
             emu.set_xmm(0, 0xdead_beef_4000_0000);
             assert_eq!(emu.run(0x1000).stop, crate::emulate::Stop::Returned);
             assert_eq!(
-                super::returned_value(&emu, ret, word),
+                super::returned_value(&emu, ret, word, false),
                 u64::from(want.to_bits())
             );
         }
