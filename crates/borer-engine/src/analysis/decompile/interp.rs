@@ -1835,6 +1835,10 @@ impl Running<'_, '_> {
             return unchecked("a 128-bit vector value");
         };
         Ok(match (v.ty.float(), to.float()) {
+            (Some(fb), Some(tb)) if fb == tb => Val {
+                bits: v.bits,
+                ty: to,
+            },
             (Some(fb), Some(tb)) => Val {
                 bits: float_bits(float_of(v.bits, fb), tb),
                 ty: to,
@@ -1852,14 +1856,8 @@ impl Running<'_, '_> {
                 }
             }
             (Some(fb), None) => self.int(float_to_int(float_of(v.bits, fb), to_bits), to),
-            (None, None) => {
-                let wide = if v.ty.signed() {
-                    sext(v.bits, from_bits)
-                } else {
-                    v.bits
-                };
-                self.int(wide, to)
-            }
+            (None, None) if v.ty.signed() => self.int(sext(v.bits, from_bits), to),
+            (None, None) => self.int(v.bits, to),
         })
     }
 

@@ -565,3 +565,15 @@ fn a_callee_finds_the_texts_registers_and_hands_back_its_width() {
         assert_eq!(r.end, End::Returned(Some(want)), "{body}");
     }
 }
+
+/// Reinterpreting a signaling NaN never converts it to a quiet NaN.
+///
+/// # Panics
+///
+/// When the union round trip changes any bit.
+#[test]
+fn a_signaling_nan_keeps_its_bits() {
+    let text = "// signature: uint32_t f(uint32_t a1)\n\nreturn ((union { float from; uint32_t to; }){ .from = ((union { uint32_t from; float to; }){ .from = a1 }).to }).to;\n";
+    let bits = 0x7f80_0001;
+    assert_eq!(run(text, &[bits]).0, End::Returned(Some(bits)));
+}
