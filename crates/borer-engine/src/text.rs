@@ -1268,6 +1268,9 @@ pub fn edit_script<T: PartialEq>(
     compares: usize,
 ) -> Option<Vec<Edit>> {
     let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > max {
+        return None;
+    }
     let n_i = isize::try_from(n).ok()?;
     let m_i = isize::try_from(m).ok()?;
     let most = isize::try_from(max.min(n.saturating_add(m))).ok()?;
@@ -1422,6 +1425,22 @@ mod tests {
             self.1.set(self.1.get() + 1);
             self.0 == other.0
         }
+    }
+
+    /// Rejects a length gap beyond the edit limit before comparing any lines.
+    ///
+    /// # Panics
+    ///
+    /// When a line is compared or an exact fit is rejected.
+    #[test]
+    fn an_edit_script_checks_the_length_gap_first() {
+        let seen = std::cell::Cell::new(0);
+        let lines = [Counted(0, &seen), Counted(1, &seen), Counted(2, &seen)];
+        let first = &lines[..1];
+        assert_eq!(edit_script(first, &lines, 1, usize::MAX), None);
+        assert_eq!(edit_script(&lines, first, 1, usize::MAX), None);
+        assert_eq!(seen.get(), 0);
+        assert_eq!(edit_script(first, &lines, 2, usize::MAX).unwrap().len(), 2);
     }
 
     /// A long script stops at its comparison budget: two lists of 200,000
