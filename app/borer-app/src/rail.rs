@@ -17,14 +17,13 @@
 //! tooltip shows its key. Every cell reads its state from Zed's docks through the public
 //! [`Workspace`] API, so a dock changed from anywhere (a key, a drag, a restore) shows here.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
     Window, div, px,
 };
 use theme::ActiveTheme as _;
-use ui::{Color, ContextMenu, IconName, IconSize, Tooltip, right_click_menu, v_flex};
+use ui::{ContextMenu, IconName, IconSize, Tooltip, right_click_menu, v_flex};
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel};
 
@@ -33,17 +32,19 @@ use crate::binary::Binary;
 use crate::panels::{PANELS, PanelSpec};
 use crate::title_bar::MARK_CELL_PX;
 
+/// Scales sidebar glyphs with the UI font.
+fn icon_size() -> IconSize {
+    IconSize::Custom(ui::rems_from_px(19.0_f32))
+}
+
 /// Side in logical pixels of a rail cell.
 const CELL_PX: f32 = 32.0;
 
 /// Gap in logical pixels between rail cells.
-const GAP_PX: f32 = 4.0;
+const GAP_PX: f32 = 3.0;
 
 /// Padding in logical pixels above the first rail cell and below the last.
-const PAD_PX: f32 = 6.0;
-
-/// Width in logical pixels of the bar marking the open panel's cell.
-const BAR_PX: f32 = 2.0;
+const PAD_PX: f32 = 10.0;
 
 /// Where a panel sits, read from Zed's docks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,34 +371,22 @@ impl Rail {
     ) -> AnyElement {
         let state = self.state(entry, window, cx);
         let colors = cx.theme().colors();
-        let hover = colors.element_hover;
-        let color = match state {
-            CellState::Planned | CellState::NeedsBinary => Color::Disabled,
-            CellState::Closed => Color::Muted,
-            CellState::Open => Color::Accent,
+        let (rest, hover) = match state {
+            CellState::Planned | CellState::NeedsBinary => {
+                (colors.icon_disabled, colors.icon_disabled)
+            }
+            CellState::Closed => (colors.icon_muted, colors.text),
+            CellState::Open => (colors.icon_accent, colors.text),
         };
-        let icon = entry.glyph.icon().size(IconSize::Medium).color(color);
         let cell = div()
             .id(("rail-cell", ix))
-            .relative()
+            .group("icon-control")
             .size(px(CELL_PX))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_lg()
-            .when(state == CellState::Open, |cell| {
-                cell.bg(colors.element_selected).child(
-                    div()
-                        .absolute()
-                        .left(px(-(MARK_CELL_PX - CELL_PX) / 2.0))
-                        .top_2()
-                        .bottom_2()
-                        .w(px(BAR_PX))
-                        .rounded_full()
-                        .bg(colors.text_accent),
-                )
-            })
-            .child(icon);
+            .child(entry.glyph.control(icon_size(), rest, hover));
         let name = entry.name;
         let Slot::Panel(spec) = entry.slot else {
             let why = format!("{name}: not built yet");
@@ -412,7 +401,6 @@ impl Rail {
         let menu_workspace = self.workspace.clone();
         let cell = cell
             .cursor_pointer()
-            .hover(move |cell| cell.bg(hover))
             .tooltip(Tooltip::for_action_title(name, spec.toggle))
             .on_click(move |_, window, cx| {
                 Self::on_workspace(&workspace, window, cx, hooks.click);
@@ -429,27 +417,26 @@ impl Rail {
     ///
     /// * `cx` - Rail context.
     fn render_settings(cx: &mut Context<'_, Self>) -> AnyElement {
-        let hover = cx.theme().colors().element_hover;
+        let colors = cx.theme().colors();
         let open = zed_actions::OpenSettingsFile;
         div()
             .id("rail-settings")
             .size(px(CELL_PX))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_lg()
+            .group("icon-control")
             .cursor_pointer()
-            .hover(move |cell| cell.bg(hover))
             .tooltip(Tooltip::for_action_title("Settings File", &open))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(zed_actions::OpenSettingsFile), cx);
             })
-            .child(
-                Glyph::Zed(IconName::Settings)
-                    .icon()
-                    .size(IconSize::Medium)
-                    .color(Color::Muted),
-            )
+            .child(Glyph::Zed(IconName::Settings).control(
+                icon_size(),
+                colors.icon_muted,
+                colors.text,
+            ))
             .into_any_element()
     }
 }
@@ -470,9 +457,14 @@ impl Render for Rail {
             .justify_between()
             .py(px(PAD_PX))
             .bg(colors.title_bar_background)
-            .border_r_1()
-            .border_color(colors.border)
-            .child(v_flex().gap(px(GAP_PX)).children(cells))
+            .child(
+                v_flex()
+                    .id("panel-buttons")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(GAP_PX))
+                    .children(cells),
+            )
             .child(Self::render_settings(cx))
     }
 }

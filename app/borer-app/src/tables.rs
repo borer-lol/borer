@@ -8,12 +8,11 @@ use borer_engine::program::SymbolKind;
 use borer_engine::strings::walk::StringLine;
 use borer_engine::view::Ref;
 use gpui::{Entity, SharedString};
-use ui::IconName;
 use workspace::Workspace;
 use workspace::dock::DockPosition;
 
 use crate::actions::{CycleSort, ToggleExports, ToggleImports, ToggleStrings};
-use crate::app_assets::Glyph;
+use crate::app_assets::{AppIcon, Glyph};
 use crate::binary::Binary;
 use crate::code_view::Role;
 use crate::commands;
@@ -49,13 +48,13 @@ const SIDE: &[DockPosition] = &[DockPosition::Right, DockPosition::Left];
 /// * `toggle` - The action showing it.
 const fn side<K: RowKind>(
     key: &'static str,
-    icon: IconName,
+    icon: AppIcon,
     toggle: &'static dyn gpui::Action,
 ) -> PanelSpec {
     PanelSpec {
         key,
         title: key,
-        icon: Glyph::Zed(icon),
+        icon: Glyph::App(icon),
         toggle,
         dock: DockPosition::Right,
         docks: SIDE,
@@ -84,13 +83,13 @@ pub fn register(workspace: &mut Workspace, binary: &Entity<Binary>) {
 }
 
 /// The strings panel's row of [`crate::panels::PANELS`].
-pub const STRINGS: PanelSpec = side::<Strings>("Strings", IconName::Quote, &ToggleStrings);
+pub const STRINGS: PanelSpec = side::<Strings>("Strings", AppIcon::Strings, &ToggleStrings);
 
 /// The imports panel's row of [`crate::panels::PANELS`].
-pub const IMPORTS: PanelSpec = side::<Imports>("Imports", IconName::ArrowDownRight, &ToggleImports);
+pub const IMPORTS: PanelSpec = side::<Imports>("Imports", AppIcon::Imports, &ToggleImports);
 
 /// The exports panel's row of [`crate::panels::PANELS`].
-pub const EXPORTS: PanelSpec = side::<Exports>("Exports", IconName::ArrowUpRight, &ToggleExports);
+pub const EXPORTS: PanelSpec = side::<Exports>("Exports", AppIcon::Exports, &ToggleExports);
 
 /// Every column of the strings table.
 const STRING_COLUMNS: &[Column<StringLine>] = &[

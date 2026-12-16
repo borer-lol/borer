@@ -1353,7 +1353,7 @@ impl Render for DecompileItem {
         let item = cx.entity().downgrade();
         let grade_of = move |row, cx: &App| item.upgrade()?.read(cx).grade(row);
         let marks = glyph_layer(self.editor.clone(), grade_of, self.hits.clone());
-        answer_asks(div(), cx, Self::annotate)
+        let content = answer_asks(div(), cx, Self::annotate)
             .key_context("DecompileView")
             .on_action(cx.listener(|item, _: &Xrefs, window, cx| {
                 item.open_function_place(
@@ -1405,7 +1405,13 @@ impl Render for DecompileItem {
             }))
             .child(self.editor.clone())
             .child(marks)
-            .children(over.map(|over| div().absolute().inset_0().child(over)))
+            .children(over.map(|over| div().absolute().inset_0().child(over)));
+        div()
+            .size_full()
+            .py_2()
+            .px_1()
+            .bg(cx.theme().colors().editor_background)
+            .child(content)
     }
 }
 

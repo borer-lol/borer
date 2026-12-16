@@ -8,9 +8,9 @@
 //! app fills it with its own children.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, div, px, svg,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, px, svg,
 };
 use platform_title_bar::PlatformTitleBar;
 use theme::{ActiveTheme as _, ThemeColors};
@@ -22,10 +22,10 @@ use crate::menus::MenuBar;
 use crate::start_item::{Edges, small, watch_edges};
 
 /// Width in logical pixels of the cell the mark sits in, the rail's width below it.
-pub const MARK_CELL_PX: f32 = 40.0;
+pub const MARK_CELL_PX: f32 = 42.0;
 
 /// Side in logical pixels of the mark in the title bar.
-const MARK_PX: f32 = 19.0;
+const MARK_PX: f32 = 20.0;
 
 /// Gap in logical pixels between the mark's cell and the first menu.
 const MARK_GAP_PX: f32 = 4.0;
@@ -136,8 +136,8 @@ impl TitleBar {
     ///
     /// * `cx` - Title bar context.
     fn render_mark(cx: &mut Context<'_, Self>) -> AnyElement {
-        let hover = cx.theme().colors().ghost_element_hover;
-        let soft = cx.theme().colors().text_muted;
+        let hover = cx.theme().colors().text_accent;
+        let ink = cx.theme().colors().text;
         let palette = zed_actions::command_palette::Toggle;
         div()
             .id("title-mark")
@@ -149,12 +149,18 @@ impl TitleBar {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(move |cell| cell.bg(hover))
+            .group("brand")
             .tooltip(Tooltip::for_action_title("Command Palette", &palette))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(zed_actions::command_palette::Toggle), cx);
             })
-            .child(svg().path(MARK_PATH).size(px(MARK_PX)).text_color(soft))
+            .child(
+                svg()
+                    .path(MARK_PATH)
+                    .size(px(MARK_PX))
+                    .text_color(ink)
+                    .group_hover("brand", |s| s.text_color(hover)),
+            )
             .into_any_element()
     }
 
@@ -166,17 +172,26 @@ impl TitleBar {
     /// * `cx` - Title bar context.
     fn render_name(&self, window: &Window, cx: &App) -> AnyElement {
         let (name, folder) = binary_title(&self.binary, cx);
+        let title = if self.binary.read(cx).loaded().is_some() {
+            name
+        } else {
+            String::from("Start")
+        };
         let wide = window.viewport_size().width >= px(FOLDER_SHOWN_FROM_PX);
         h_flex()
             .debug_selector(|| TITLE_SELECTOR.to_owned())
             .min_w_0()
             .overflow_hidden()
             .gap(px(8.0))
-            .child(small(name, Color::Muted).truncate())
+            .child(
+                small(title, Color::Default)
+                    .weight(FontWeight::MEDIUM)
+                    .truncate(),
+            )
             .children(
                 folder
                     .filter(|_| wide)
-                    .map(|folder| small(folder, Color::Placeholder).truncate_start()),
+                    .map(|folder| small(folder, Color::Muted).truncate_start()),
             )
             .into_any_element()
     }
@@ -192,6 +207,13 @@ impl Render for TitleBar {
             .h_full()
             .gap(px(MARK_GAP_PX))
             .child(Self::render_mark(cx))
+            .children(
+                (window.viewport_size().width >= px(FOLDER_SHOWN_FROM_PX)).then(|| {
+                    div()
+                        .pr_4()
+                        .child(ui::Label::new("borer").weight(FontWeight::SEMIBOLD))
+                }),
+            )
             .child(self.menu_bar.clone())
             .child(watch(bar.clone(), |edges| &mut edges.left))
             .into_any_element();
@@ -209,8 +231,6 @@ impl Render for TitleBar {
             .update(cx, |platform, _| platform.set_children([left, name, right]));
         div()
             .debug_selector(|| "title-bar".to_owned())
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
             .text_color(caption_glyph(cx.theme().colors()))
             .child(self.platform.clone())
     }

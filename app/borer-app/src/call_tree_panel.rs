@@ -21,15 +21,15 @@ use smallvec::SmallVec;
 use theme::ActiveTheme as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    Color, IconName, IndentGuideColors, Label, LabelCommon as _, LabelSize, ListItem,
-    ListItemSpacing, Toggleable as _, h_flex, indent_guides,
+    Color, IndentGuideColors, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing,
+    Toggleable as _, h_flex, indent_guides,
 };
 use workspace::Workspace;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 
 use crate::actions::ToggleVirtualCalls;
 use crate::actions::{CallTree as CallTreeAction, CallTreeDirection, Hint, ShowCallSites};
-use crate::app_assets::Glyph;
+use crate::app_assets::{AppIcon, Glyph};
 use crate::binary::{Binary, BinaryEvent};
 use crate::call_tree::{Answer, CallTree, Direction, Missing, Row, Shape, Virtuals, via_label};
 use crate::card::{Card, Tone};
@@ -44,7 +44,7 @@ use crate::worker::{Job, LoadedBinary, call_level_blocking, function_name_blocki
 pub const PANEL: PanelSpec = PanelSpec {
     key: "CallTree",
     title: "Call tree",
-    icon: Glyph::Zed(IconName::GitGraph),
+    icon: Glyph::App(AppIcon::CallTree),
     toggle: &CallTreeAction,
     dock: DockPosition::Bottom,
     docks: &[
@@ -531,7 +531,8 @@ impl CallTreePanel {
 /// # Arguments
 ///
 /// * `tree` - The tree.
-fn header(tree: &CallTree) -> AnyElement {
+/// * `cx` - The current tab sizing settings.
+fn header(tree: &CallTree, cx: &App) -> AnyElement {
     let title = match tree.direction() {
         Direction::Callees => "Callees of",
         Direction::Callers => "Callers of",
@@ -545,7 +546,7 @@ fn header(tree: &CallTree) -> AnyElement {
         .root_level()
         .map(|(shown, total)| format!("showing {shown} of {total}"));
     PANEL
-        .heading()
+        .heading(cx)
         .child(
             h_flex()
                 .flex_1()
@@ -743,7 +744,7 @@ impl Render for CallTreePanel {
             return root;
         };
         let count = tree.rows().len();
-        let header = header(tree);
+        let header = header(tree, cx);
         let list = uniform_list("call-tree", count, cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             .with_decoration(

@@ -35,7 +35,7 @@ use crate::actions::{CycleSort, FocusFilter, Hint, OPEN_HINT, ShowHex, Xrefs};
 use crate::annotate::{Ask, Strip, answer_asks};
 use crate::binary::{Binary, BinaryEvent, Revision, SettingsNotice, reading_label};
 use crate::card::{Card, Tone};
-use crate::code_view::CodePalette;
+use crate::code_view::{CodePalette, Role};
 use crate::decompile_item::{TabMode, code_row_height};
 use crate::panels::{PanelSpec, spec_panel};
 use crate::places::{Opening, Place, open_later};
@@ -43,6 +43,9 @@ use crate::table::{
     Column, Columns, Fit, Ink, aligned, count_text, fit_width, row_cells, scrollbar_room, widths,
 };
 use crate::worker::{Job, LoadedBinary, Referent};
+
+/// Table glyph size relative to code, shared by measurement and drawing.
+const TABLE_TEXT_SCALE: f32 = 0.94;
 
 /// Rows one page asks the engine for.
 pub const PAGE_ROWS: usize = 20_000;
@@ -564,7 +567,10 @@ impl<K: RowKind> RowsPanel<K> {
     fn relayout(&mut self, cx: &mut Context<'_, Self>) {
         self.palette = CodePalette::from_theme(cx.theme());
         let settings = ThemeSettings::get_global(cx);
-        let (font, size) = (settings.buffer_font.clone(), settings.buffer_font_size(cx));
+        let (font, size) = (
+            settings.buffer_font.clone(),
+            settings.buffer_font_size(cx) * TABLE_TEXT_SCALE,
+        );
         let pad = settings.ui_font_size(cx) * CELL_PAD_REMS;
         let text = cx.text_system();
         let measured = text.ch_advance(text.resolve_font(&font), size);
@@ -1195,9 +1201,11 @@ impl<K: RowKind> RowsPanel<K> {
         let selected = self.lit.then_some(self.selected);
         let colors = cx.theme().colors();
         let (selected_bg, hover_bg) = (colors.element_selected, colors.element_hover);
-        let (bar, muted) = (colors.text, colors.text_muted);
+        let (bar, muted, text) = (colors.text_accent, colors.text_muted, colors.text);
         let palette = self.palette;
-        let ink = move |ink| match ink {
+        let ink = move |ix, ink| match ink {
+            Ink::Role(Role::Function) if selected == Some(ix) => bar,
+            Ink::Role(Role::Function) => text,
             Ink::Role(role) => palette.color(role),
             Ink::Muted => muted,
         };
@@ -1261,7 +1269,15 @@ impl<K: RowKind> RowsPanel<K> {
                     };
                     range
                         .filter_map(|ix| Some((ix, rows.rows().get(ix)?)))
-                        .map(|(ix, row)| row_cells((ix, row), shown, &capped, ink, ENTRY_SELECTOR))
+                        .map(|(ix, row)| {
+                            row_cells(
+                                (ix, row),
+                                shown,
+                                &capped,
+                                |tone| ink(ix, tone),
+                                ENTRY_SELECTOR,
+                            )
+                        })
                         .collect()
                 },
             )
@@ -1344,16 +1360,17 @@ impl<K: RowKind> RowsPanel<K> {
         let border = if self.filter.focus_handle(cx).is_focused(window) {
             colors.border_focused
         } else {
-            colors.border
+            colors.border_variant
         };
         h_flex()
             .flex_none()
             .mx_2()
+            .mt_1()
             .mb_1()
             .px_2()
-            .py_1p5()
+            .py_1()
             .gap_2()
-            .rounded_lg()
+            .rounded_md()
             .border_1()
             .border_color(border)
             .bg(colors.editor_background)
@@ -1400,7 +1417,7 @@ impl<K: RowKind> Render for RowsPanel<K> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let rows = self.rows();
         let header = K::PANEL
-            .heading()
+            .heading(cx)
             .child(Label::new(K::PANEL.title).weight(FontWeight::SEMIBOLD))
             .child(div().flex_1())
             .children(rows.map(|rows| {
@@ -1435,7 +1452,10 @@ impl<K: RowKind> Render for RowsPanel<K> {
         };
         let (font, size) = {
             let settings = ThemeSettings::get_global(cx);
-            (settings.buffer_font.clone(), settings.buffer_font_size(cx))
+            (
+                settings.buffer_font.clone(),
+                settings.buffer_font_size(cx) * TABLE_TEXT_SCALE,
+            )
         };
         let panel = cx.entity().downgrade();
         let watch_width = canvas(
@@ -1464,6 +1484,7 @@ impl<K: RowKind> Render for RowsPanel<K> {
             .size_full()
             .flex()
             .flex_col()
+            .px_1p5()
             .child(header)
             .children(incomplete)
             .children(filter)

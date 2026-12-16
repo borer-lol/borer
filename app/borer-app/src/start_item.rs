@@ -1,23 +1,21 @@
 //! The start tab: the tab a pane holds when it has no decompile tab.
 //!
 //! A file dropped on any pane so reaches a tab's drop handler and never Zed's own open path.
-//! With nothing loaded the tab is one narrow centred column, as Zed's welcome page is: the
-//! mark and a greeting, the actions to start with, then the binaries opened before; while a
-//! binary loads it says which.
+//! The launcher shows file actions beside recent binaries when the pane is wide enough,
+//! and stacks them in a narrow pane. While a binary loads it says which.
 
 use std::any::Any;
 
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    canvas, div, px, svg,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, canvas, div, px, svg,
 };
 use theme::ActiveTheme as _;
 use ui::{
-    Color, Divider, DividerColor, Headline, Icon, IconName, IconSize, KeyBinding, Label,
-    LabelCommon as _, LabelSize, ListItem, ListItemSpacing, Toggleable as _, h_flex, rems_from_px,
-    v_flex,
+    Color, Icon, IconName, IconSize, KeyBinding, Label, LabelCommon as _, LabelSize, ListItem,
+    ListItemSpacing, Toggleable as _, h_flex, rems_from_px, v_flex,
 };
 use workspace::{Item, Pane};
 
@@ -27,27 +25,30 @@ use crate::app_view::open_dropped;
 use crate::binary::{Binary, reading_label};
 use crate::recent::{RecentBinary, SHOWN_MAX};
 use crate::rows_panel::{Rows, row_keys};
+use crate::shell::WORKSPACE_LEFT_PX;
 use crate::status::{Work, gauge, spinner};
-use crate::title_bar::MARK_CELL_PX;
 
-/// Side in logical pixels of the borer mark beside the greeting.
-const MARK_PX: f32 = 40.0;
+/// Side in logical pixels of the borer mark beside the wordmark.
+const MARK_PX: f32 = 46.0;
 
-/// Width in logical pixels of the start column.
-const COLUMN_PX: f32 = 360.0;
+/// Least width for two columns of file actions and recent files, in logical pixels.
+const COLUMN_PX: f32 = 608.0;
+
+/// Maximum width of the launcher in a wide pane, in logical pixels.
+const LAUNCHER_PX: f32 = 760.0;
+
+/// Width of the start actions when shown alone, in logical pixels.
+const ACTIONS_PX: f32 = 364.0;
 
 /// Least space in logical pixels left and right of the start column.
 const SIDE_PX: f32 = 16.0;
 
 /// Size in logical pixels of the chrome's text: the title bar and the menu bar.
-pub(crate) const TEXT_PX: f32 = 12.5;
-
-/// What the line under the greeting says borer is, in the project's own words.
-const TAGLINE: &str = "Reverse engineering for people and agents";
+pub(crate) const TEXT_PX: f32 = 14.0;
 
 /// The actions the start column offers first, each with its icon and label, in order.
 const STARTS: [(IconName, &str, &dyn Action); 3] = [
-    (IconName::FolderOpen, "Open File...", &Open),
+    (IconName::FolderOpen, "Open file", &Open),
     (
         IconName::ListCollapse,
         "Open Command Palette",
@@ -253,69 +254,120 @@ impl StartItem {
         }
     }
 
-    /// Returns the greeting: the mark beside `Welcome to borer`, `Welcome back` once a binary
-    /// was opened before, and what borer is under it.
-    ///
-    /// # Arguments
-    ///
-    /// * `cx` - Tab context.
-    fn render_greeting(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let welcome = if self.shown(cx).is_empty() {
-            "Welcome to borer"
-        } else {
-            "Welcome back to borer"
-        };
-        h_flex()
-            .w_full()
-            .justify_center()
-            .gap_4()
-            .mb_4()
+    /// Returns the file opener, drop hint and workspace actions.
+    fn render_starts(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let mark = h_flex()
+            .gap_3()
             .child(
                 svg()
                     .path(MARK_PATH)
                     .size(px(MARK_PX))
-                    .flex_none()
-                    .text_color(cx.theme().colors().text_muted),
+                    .text_color(colors.text),
             )
             .child(
-                v_flex().child(Headline::new(welcome)).child(
-                    Label::new(TAGLINE)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .italic(),
-                ),
+                Label::new("borer")
+                    .size(LabelSize::Custom(rems_from_px(36.0_f32)))
+                    .weight(FontWeight::MEDIUM),
             )
-            .into_any_element()
-    }
-
-    /// Returns the action rows, then a line saying a file can be dropped instead.
-    ///
-    /// # Arguments
-    ///
-    /// * `cx` - Tab context.
-    fn render_starts(&self, cx: &mut Context<'_, Self>) -> AnyElement {
-        let focus = self.focus_handle.clone();
-        let rows = STARTS
+            .child(small(borer_front::release::VERSION, Color::Muted));
+        let actions = STARTS
             .iter()
             .enumerate()
             .map(|(ix, (icon, label, action))| {
-                let key = KeyBinding::for_action_in(*action, &focus, cx).size(rems_from_px(KEY_PX));
-                let row = start_row(("start", ix), (*icon, Label::new(*label)), key);
-                row.toggle_state(ix == self.selected).on_click(cx.listener(
-                    move |this, _, window, cx| {
+                let primary = ix == 0;
+                let selected = ix == self.selected;
+                let ink = if primary {
+                    Color::Custom(colors.background)
+                } else {
+                    Color::Default
+                };
+                let secondary = if primary { ink } else { Color::Muted };
+                let key = KeyBinding::for_action_in(*action, &self.focus_handle, cx)
+                    .color(secondary)
+                    .size(rems_from_px(KEY_PX));
+                let (bg, hover) = match (primary, selected) {
+                    (true, _) => (colors.text, colors.text_muted),
+                    (false, true) => (colors.element_selected, colors.element_selected),
+                    (false, false) => (colors.ghost_element_background, colors.element_hover),
+                };
+                h_flex()
+                    .id(("start", ix))
+                    .w_full()
+                    .h_10()
+                    .px_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if selected {
+                        colors.text_accent
+                    } else {
+                        colors.border_transparent
+                    })
+                    .bg(bg)
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(hover))
+                    .child(Icon::new(*icon).size(IconSize::Small).color(secondary))
+                    .child(Label::new(*label).color(ink).weight(FontWeight::MEDIUM))
+                    .child(div().flex_1())
+                    .child(key)
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected = ix;
                         this.activate(window, cx);
-                    },
-                ))
+                    }))
             });
-        let drop = Label::new("or drop a file on the window")
-            .size(LabelSize::Small)
-            .color(Color::Placeholder);
         v_flex()
             .w_full()
-            .child(section("Get Started", cx))
-            .children(rows)
-            .child(div().px_2().pt_1().child(drop))
+            .max_w(px(ACTIONS_PX))
+            .p_5()
+            .gap_1()
+            .child(div().px_2().child(mark))
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .pb_5()
+                    .child(Label::new("Drop a file anywhere in this window.").color(Color::Muted)),
+            )
+            .children(actions)
+            .into_any_element()
+    }
+
+    /// Places actions alongside recent files when the pane can fit both.
+    fn launcher(&self, available: Pixels, cx: &mut Context<'_, Self>) -> AnyElement {
+        let files = self.render_recent(cx);
+        let side_by_side = files.is_some() && available >= px(COLUMN_PX);
+        let width = if side_by_side {
+            LAUNCHER_PX
+        } else {
+            ACTIONS_PX
+        };
+        let actions = self.render_starts(cx);
+        let colors = cx.theme().colors();
+        let frame = div()
+            .flex()
+            .w(px(width))
+            .max_w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.panel_background);
+        let frame = if side_by_side {
+            frame.flex_row().items_center()
+        } else {
+            frame.flex_col()
+        };
+        frame
+            .child(actions)
+            .children(files.map(|files| {
+                let side = div().min_w_0().border_color(colors.border);
+                let side = if side_by_side {
+                    side.w_full().border_l_1()
+                } else {
+                    side.border_t_1()
+                };
+                side.child(files)
+            }))
             .into_any_element()
     }
 
@@ -330,23 +382,37 @@ impl StartItem {
             return None;
         }
         let rows = shown.into_iter().enumerate().map(|(ix, recent)| {
-            let name = h_flex()
+            let name = v_flex()
                 .min_w_0()
-                .gap_2()
-                .child(div().flex_none().child(Label::new(recent.name())))
+                .child(
+                    Label::new(recent.name())
+                        .weight(FontWeight::MEDIUM)
+                        .truncate(),
+                )
                 .child(
                     Label::new(recent.folder())
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                         .truncate_start(),
                 );
-            let digit = div().pr_0p5().child(
-                Label::new((ix + 1).to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
+            let digit = div()
+                .px_1p5()
+                .rounded_md()
+                .bg(cx.theme().colors().editor_background)
+                .child(small((ix + 1).to_string(), Color::Muted));
             let tip = format!("{} - {}", recent.kind, recent.path.display());
-            start_row(("recent", ix), (IconName::File, name), digit)
+            ListItem::new(("recent", ix))
+                .inset(true)
+                .rounded()
+                .height(px(48.0))
+                .spacing(ListItemSpacing::Sparse)
+                .start_slot(
+                    Icon::new(IconName::File)
+                        .color(Color::Muted)
+                        .size(IconSize::Small),
+                )
+                .child(name)
+                .end_slot(digit)
                 .toggle_state(STARTS.len() + ix == self.selected)
                 .tooltip(ui::Tooltip::text(tip))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
@@ -354,53 +420,18 @@ impl StartItem {
         Some(
             v_flex()
                 .w_full()
-                .child(section("Recent", cx))
+                .p_4()
+                .gap_1()
+                .child(
+                    div()
+                        .pl_2()
+                        .pb_1()
+                        .child(Label::new("Recent files").weight(FontWeight::SEMIBOLD)),
+                )
                 .children(rows)
                 .into_any_element(),
         )
     }
-}
-
-/// Returns a section's header as Zed's welcome page draws it: its title in small capitals,
-/// then a hairline to the column's edge.
-///
-/// # Arguments
-///
-/// * `title` - The section's title.
-/// * `cx` - Application context reading the buffer font.
-fn section(title: &str, cx: &App) -> impl IntoElement {
-    h_flex()
-        .px_1()
-        .mb_2()
-        .gap_2()
-        .child(
-            Label::new(title.to_ascii_uppercase())
-                .buffer_font(cx)
-                .color(Color::Muted)
-                .size(LabelSize::XSmall),
-        )
-        .child(Divider::horizontal().color(DividerColor::BorderVariant))
-}
-
-/// Returns one row of the start column as Zed's lists draw it: a muted icon and `label` on
-/// the left, `end` against the right edge, the whole row one click target.
-///
-/// # Arguments
-///
-/// * `id` - The row's element id.
-/// * `(icon, label)` - What the row shows on its left.
-/// * `end` - What the row shows on its right: a key binding or a digit.
-fn start_row(
-    id: impl Into<gpui::ElementId>,
-    (icon, label): (IconName, impl IntoElement),
-    end: impl IntoElement,
-) -> ListItem {
-    ListItem::new(id)
-        .inset(true)
-        .spacing(ListItemSpacing::Sparse)
-        .start_slot(Icon::new(icon).color(Color::Muted).size(IconSize::Small))
-        .child(label)
-        .end_slot(div().flex_none().child(end))
 }
 
 /// Returns a label in the chrome's text size ([`TEXT_PX`]) and `color`.
@@ -462,7 +493,12 @@ impl Item for StartItem {
 
 impl Render for StartItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let column = v_flex().w(px(COLUMN_PX)).max_w_full().gap_6();
+        let width = window.viewport_size().width;
+        let Edges { left, right } = self.pane;
+        let pane = width - left - right;
+        let (left, right) = centring(width, left, pane);
+        let available = pane - left - right - px(SIDE_PX * 2.0);
+        let column = v_flex().w_full().items_center().gap_4();
         let binary = self.binary.read(cx);
         let column = if let Some(busy) = binary.busy() {
             let words = self.work.as_ref().map(|work| work.read(cx).load_words(cx));
@@ -489,15 +525,8 @@ impl Render for StartItem {
                     .size(LabelSize::Small)
                     .color(Color::Error)
             });
-            column
-                .child(self.render_greeting(cx))
-                .children(error)
-                .child(self.render_starts(cx))
-                .children(self.render_recent(cx))
+            column.children(error).child(self.launcher(available, cx))
         };
-        let width = window.viewport_size().width;
-        let Edges { left, right } = self.pane;
-        let (left, right) = centring(width, left, width - left - right);
         let item = cx.entity().downgrade();
         let watch = watch_edges(move |edges, cx| {
             item.upgrade().is_some_and(|item| {
@@ -583,7 +612,7 @@ impl Edges {
     /// right pane draws its first frame off by the dock or the pane left of it, and the
     /// frame its measure asks for centres it.
     const BESIDE_RAIL: Self = Self {
-        left: px(MARK_CELL_PX),
+        left: px(WORKSPACE_LEFT_PX),
         right: px(0.0),
     };
 }
