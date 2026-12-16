@@ -6,31 +6,37 @@
 //! links or loads from anywhere.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, ElementId, HighlightStyle, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, div, px,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, ElementId, HighlightStyle,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, div, px,
 };
 use theme_settings::ThemeSettings;
 use ui::{
     ActiveTheme as _, Banner, Button, ButtonCommon as _, ButtonLike, ButtonSize, ButtonStyle,
-    Clickable as _, Color, CommonAnimationExt as _, CopyButton, Disableable as _, Disclosure,
-    FixedWidth as _, Icon, IconButton, IconName, IconSize, Indicator, Label, LabelCommon as _,
-    LabelSize, PopoverMenu, Severity, StyledTypography as _, TintColor, Tooltip, h_flex, v_flex,
+    Clickable as _, Color, CopyButton, Disableable as _, Disclosure, FixedWidth as _, Icon,
+    IconButton, IconName, IconSize, Indicator, Label, LabelCommon as _, LabelSize, PopoverMenu,
+    Severity, StyledTypography as _, TintColor, Tooltip, h_flex, v_flex,
 };
 
 use borer_engine::text;
 use settings::Settings as _;
 
 use super::picker::ChatPicker;
-use super::thread::{Arg, Call, Chosen, Entry, FENCE_CLOSE, FENCE_OPEN, Fault, HEAD_BYTES, Ran};
+use super::thread::{
+    Arg, Call, Chosen, Entry, FENCE_CLOSE, FENCE_OPEN, Fault, HEAD_BYTES, Phase, Ran,
+};
 use super::{ChatPanel, NewChatThread, PickChatModel, StopChat};
 use crate::code_view::{CodePalette, Role};
 
 /// Debug selector of the header, for layout tests.
 pub(crate) const HEADER_SELECTOR: &str = "chat-header";
+
+/// Debug selector of the active turn's progress, absent once the turn ends.
+pub(crate) const ACTIVITY_SELECTOR: &str = "chat-activity";
 
 /// Debug selector of the header's line saying where requests go, for layout tests.
 pub(crate) const HINT_SELECTOR: &str = "chat-header-hint";
@@ -398,11 +404,11 @@ impl ChatPanel {
         let provider = chosen.map_or("No model picked", |c| c.endpoint.offered.label());
         let hint = chosen.map(hint);
         let waits = thread.held().is_some() || thread.head().is_some();
-        let (dot, said) = match (thread.is_running(), waits, chosen) {
-            (true, _, _) => (Color::Accent, "Running: the model is answering"),
-            (false, true, _) => (Color::Warning, "Waiting on you"),
-            (false, false, Some(_)) => (Color::Muted, "Idle"),
-            (false, false, None) => (Color::Disabled, "No model picked"),
+        let (dot, said) = match (thread.activity(), waits, chosen) {
+            (Some((_, phase)), _, _) => (Color::Accent, phase.label()),
+            (None, true, _) => (Color::Warning, "Waiting on you"),
+            (None, false, Some(_)) => (Color::Muted, "Idle"),
+            (None, false, None) => (Color::Disabled, "No model picked"),
         };
         let panel = cx.entity();
         let picker = PopoverMenu::new("chat-picker")
@@ -598,11 +604,7 @@ impl ChatPanel {
             }
         });
         let state = match &call.ran {
-            Ran::Running => Icon::new(IconName::LoadCircle)
-                .size(IconSize::Small)
-                .color(Color::Muted)
-                .with_keyed_rotate_animation(("chat-call-spin", ix), 2)
-                .into_any_element(),
+            Ran::Running => small("running".to_owned(), Color::Accent),
             Ran::Answered { bytes, .. } => small(size_of(*bytes), Color::Muted),
             Ran::Failed(_) => small("refused".to_owned(), Color::Error),
             Ran::TimedOut => small("timed out".to_owned(), Color::Error),
@@ -675,16 +677,9 @@ impl ChatPanel {
         .into_any_element()
     }
 
-    /// Returns the bars above the input: the turn that runs, the proposal that waits, and
-    /// the agreement a held message waits on, with its two buttons beside what it explains.
+    /// Returns the bars above the input for proposals, held messages and errors.
     pub(super) fn bars(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let thread = self.thread.read(cx);
-        let working = thread.is_running().then(|| {
-            let who = thread
-                .chosen()
-                .map_or_else(|| "The model".into(), |c| text::visible(&c.model.name.0));
-            working(&who)
-        });
         let waiting = thread
             .proposals()
             .iter()
@@ -720,7 +715,6 @@ impl ChatPanel {
         });
         v_flex()
             .flex_none()
-            .children(working)
             .children(self.note.clone().map(|note| {
                 div()
                     .px_2()
@@ -755,14 +749,13 @@ impl ChatPanel {
             )
     }
 
-    /// Returns the input: the editor, Send or Stop beside it, and a line with its keys or
-    /// why it cannot send.
+    /// Returns the editor and its controls with the active turn or the shortcut hint.
     pub(super) fn composer(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let thread = self.thread.read(cx);
-        let running = thread.is_running();
+        let activity = thread.activity();
         let reason = thread.chosen().is_none().then_some("Pick a model to start");
         let colors = cx.theme().colors();
-        let button = if running {
+        let button = if activity.is_some() {
             IconButton::new("chat-stop", IconName::Stop)
                 .icon_size(IconSize::Small)
                 .icon_color(Color::Error)
@@ -781,8 +774,9 @@ impl ChatPanel {
                 .tooltip(Tooltip::for_action_title("Send", &menu::Confirm))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
-        let hint = match reason {
-            Some(reason) => div()
+        let hint = match (activity, reason) {
+            (Some((previous, phase)), _) => working(previous, phase, colors.text_accent),
+            (None, Some(reason)) => div()
                 .id("chat-pick-hint")
                 .px_1()
                 .cursor_pointer()
@@ -791,7 +785,7 @@ impl ChatPanel {
                 .on_click(cx.listener(|this, _, window, cx| this.picker.show(window, cx)))
                 .child(small(reason.to_owned(), Color::Muted))
                 .into_any_element(),
-            None => div()
+            (None, None) => div()
                 .px_1()
                 .child(small(
                     "Enter sends \u{b7} Shift+Enter breaks a line".to_owned(),
@@ -878,19 +872,61 @@ impl ChatPanel {
     }
 }
 
-/// Returns the line that says `who` is answering, with a spinner.
-fn working(who: &str) -> AnyElement {
+impl Phase {
+    /// Returns the label of an observed step in this turn.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Working => "Working",
+            Self::Preparing => "Preparing tool",
+            Self::Querying => "Querying",
+            Self::RunningTool => "Running tool",
+            Self::Writing => "Writing",
+            Self::Finishing => "Finishing",
+        }
+    }
+}
+
+/// Shows the last transition, keeping the current step in view on a narrow dock.
+fn working(previous: Option<Phase>, phase: Phase, accent: gpui::Hsla) -> AnyElement {
+    let cycle = Animation::new(Duration::from_millis(1200))
+        .repeat()
+        .with_max_fps(18.0);
+    let dots = h_flex()
+        .gap_0p5()
+        .with_animation("chat-typing", cycle, move |row, time| {
+            row.children([0.0, 0.15, 0.3].map(|delay| {
+                let wave = ((time - delay) * std::f32::consts::TAU).cos();
+                div()
+                    .size(px(4.0))
+                    .rounded_full()
+                    .bg(accent)
+                    .opacity(0.65 + 0.35 * wave)
+            }))
+        });
     h_flex()
-        .h_7()
-        .px_4()
+        .debug_selector(|| ACTIVITY_SELECTOR.to_owned())
+        .min_w_0()
+        .overflow_hidden()
+        .px_1()
         .gap_1p5()
-        .child(
-            Icon::new(IconName::LoadCircle)
-                .size(IconSize::Small)
-                .color(Color::Muted)
-                .with_rotate_animation(2),
-        )
-        .child(small(format!("{who} is answering"), Color::Muted))
+        .when_some(previous, |row, step| {
+            row.child(
+                div().min_w_0().child(
+                    Label::new(step.label())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+            )
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+        })
+        .child(small(phase.label().into(), Color::Accent))
+        .child(dots)
         .into_any_element()
 }
 

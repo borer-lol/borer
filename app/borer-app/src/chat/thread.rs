@@ -90,6 +90,25 @@ pub enum Entry {
     Error(String),
 }
 
+/// What the latest event of a running turn says it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// The provider has put the request in its queue.
+    Queued,
+    /// The turn is active with no more specific status.
+    Working,
+    /// The provider is sending a tool request.
+    Preparing,
+    /// A query is running.
+    Querying,
+    /// A tool other than a query is running.
+    RunningTool,
+    /// Reply text is arriving.
+    Writing,
+    /// The provider signalled the end of the turn and the stream is still open.
+    Finishing,
+}
+
 /// What parts two blocks of one reply as the person reads it: a blank line.
 const BLOCK_GAP: &str = "\n\n";
 
@@ -365,6 +384,8 @@ pub struct Thread {
     /// The running turn; dropping it stops the stream and the tool calls, and kills the
     /// Claude Code it holds.
     turn: Option<Task<()>>,
+    /// The last two distinct phases of this turn, reset when a message is sent.
+    activity: (Option<Phase>, Phase),
     /// The Claude Code that ran the thread's last turn, kept for its next one while no turn
     /// runs; dropping it kills it ([`super::claude_code::Session`]).
     pub(super) claude: Option<super::claude_code::Session>,
@@ -412,6 +433,7 @@ impl Thread {
             calls: Vec::new(),
             faults: Vec::new(),
             turn: None,
+            activity: (None, Phase::Working),
             claude: None,
             unanswered: Vec::new(),
             budget: borer_front::budget::budget(),
@@ -524,6 +546,9 @@ impl Thread {
     /// shows, after a blank line when it starts a new block (`block`), or starts one after a
     /// tool call or a notice.
     pub(super) fn stream_text(&mut self, chunk: &str, block: bool, cx: &mut Context<'_, Self>) {
+        if !chunk.is_empty() {
+            self.advance(Phase::Writing, cx);
+        }
         if let Some(Entry::Model(shown)) = self.entries.last_mut() {
             if block && !shown.is_empty() {
                 shown.push_str(BLOCK_GAP);
@@ -558,13 +583,14 @@ impl Thread {
             },
             Err(why) => Ran::Failed(one_line(why)),
         };
-        cx.notify();
+        self.advance(Phase::Working, cx);
     }
 
     /// Marks the newest running call as past its deadline.
-    fn time_out_call(&mut self) {
+    fn time_out_call(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(call) = self.calls.iter_mut().rfind(|c| c.ran == Ran::Running) {
             call.ran = Ran::TimedOut;
+            self.advance(Phase::Working, cx);
         }
     }
 
@@ -612,6 +638,19 @@ impl Thread {
     #[must_use]
     pub const fn is_running(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// Returns the previous and current phases while the turn is running.
+    pub(super) fn activity(&self) -> Option<(Option<Phase>, Phase)> {
+        self.is_running().then_some(self.activity)
+    }
+
+    /// Advances the activity line on a change of phase, never on a timer.
+    fn advance(&mut self, phase: Phase, cx: &mut Context<'_, Self>) {
+        if self.activity.1 != phase {
+            self.activity = (Some(self.activity.1), phase);
+            cx.notify();
+        }
     }
 
     /// Makes `chosen` the model sends go to. A model with another receiver than the one
@@ -679,6 +718,7 @@ impl Thread {
             );
         }
         let generation = self.generation;
+        self.activity = (None, Phase::Working);
         self.entries.push(Entry::Person(text.clone()));
         if matches!(chosen.runs, Runs::Api(_)) {
             self.messages
@@ -1028,7 +1068,12 @@ impl Thread {
             key: key_of(&args),
             ran: Ran::Running,
         });
-        cx.notify();
+        let phase = if name == "query" {
+            Phase::Querying
+        } else {
+            Phase::RunningTool
+        };
+        self.advance(phase, cx);
         let file = crate::recent::file_name(&loaded.program.path);
         if !self.files.contains(&file) {
             self.files.push(file);
@@ -1045,8 +1090,7 @@ impl Thread {
                 Err(()) => {
                     this.update(cx, |thread, cx| {
                         if thread.generation == generation {
-                            thread.time_out_call();
-                            cx.notify();
+                            thread.time_out_call(cx);
                         }
                     })
                     .unwrap_or(());
@@ -1135,12 +1179,18 @@ async fn run_turn(
         let asked = client.stream_completion(&chosen.model, request, cx);
         let mut events = within(cx, &provider, asked).await??;
         step(this, generation, cx, |thread, cx| {
+            thread.advance(Phase::Working, cx);
             thread.entries.push(Entry::Model(String::new()));
             cx.notify();
         })?;
         let (mut text, mut uses, mut block) = (String::new(), Vec::new(), false);
         while let Some(event) = within(cx, &provider, events.next()).await? {
+            let progress = |phase, cx: &mut AsyncApp| {
+                step(this, generation, cx, |t, cx| t.advance(phase, cx))
+            };
             match event? {
+                LanguageModelCompletionEvent::Queued { .. } => progress(Phase::Queued, cx)?,
+                LanguageModelCompletionEvent::Started => progress(Phase::Working, cx)?,
                 LanguageModelCompletionEvent::Text(chunk) => {
                     text.push_str(&chunk);
                     let parted = std::mem::take(&mut block);
@@ -1150,16 +1200,23 @@ async fn run_turn(
                 }
                 LanguageModelCompletionEvent::ToolUse(call) => {
                     block = true;
+                    progress(Phase::Preparing, cx)?;
                     if call.is_input_complete {
                         uses.push(call);
                     }
                 }
                 LanguageModelCompletionEvent::Thinking { .. }
-                | LanguageModelCompletionEvent::RedactedThinking { .. } => block = true,
+                | LanguageModelCompletionEvent::RedactedThinking { .. } => {
+                    block = true;
+                    progress(Phase::Working, cx)?;
+                }
                 event @ LanguageModelCompletionEvent::ToolUseJsonParseError { .. } => {
                     uses.extend(unparsed(event));
                 }
                 LanguageModelCompletionEvent::Stop(why) => {
+                    if why == StopReason::EndTurn && uses.is_empty() {
+                        progress(Phase::Finishing, cx)?;
+                    }
                     if let Some(said) = stopped(why) {
                         step(this, generation, cx, |thread, cx| {
                             thread.fail(Fault::Provider, said.to_owned());
