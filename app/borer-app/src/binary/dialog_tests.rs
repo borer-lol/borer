@@ -230,6 +230,31 @@ fn stale_project_refusals_do_not_ask_to_force(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file dialog error reaches the requesting document but not a later open of it.
+#[gpui::test]
+fn a_delayed_dialog_error_stays_with_its_document(cx: &mut TestAppContext) {
+    let (binary, cx) = binary(cx);
+    binary.update(cx, |b, cx| b.show_loaded(sample(), cx));
+    for reopen in [true, false] {
+        let (send, answer) = futures::channel::oneshot::channel();
+        binary.update(cx, |b, cx| {
+            b.on_dialog(answer, |_, _: std::path::PathBuf, _| {}, cx);
+            if reopen {
+                b.show_loaded(sample(), cx);
+            }
+        });
+        let before = state(&binary, cx).2;
+        send.send(Err(anyhow::anyhow!("unavailable"))).unwrap();
+        cx.run_until_parked();
+        let after = state(&binary, cx).2;
+        if reopen {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(after, "file dialog failed: unavailable");
+        }
+    }
+}
+
 /// A failed write reports the error only in the document that requested it.
 #[gpui::test]
 fn failed_saves_do_not_change_a_replacement_document_status(cx: &mut TestAppContext) {

@@ -478,7 +478,7 @@ impl Binary {
     }
 
     /// Hands what a system file dialog answers to `then`; a cancelled dialog does nothing,
-    /// and one that fails says so on the status line.
+    /// and a failure reaches the status line while the same document is open.
     ///
     /// # Arguments
     ///
@@ -491,6 +491,7 @@ impl Binary {
         then: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
         cx: &mut Context<'_, Self>,
     ) {
+        let document = self.open_document();
         self.prompt_task = Some(cx.spawn(async move |this, cx| {
             let Ok(outcome) = answer.await else {
                 return;
@@ -500,8 +501,10 @@ impl Binary {
             };
             this.update(cx, |binary, cx| match outcome {
                 Ok(Some(picked)) => then(binary, picked, cx),
-                Ok(None) => {}
-                Err(err) => binary.set_status(format!("file dialog failed: {err:#}"), cx),
+                Err(err) if binary.open_document() == document => {
+                    binary.set_status(format!("file dialog failed: {err:#}"), cx);
+                }
+                Ok(None) | Err(_) => {}
             });
         }));
     }
