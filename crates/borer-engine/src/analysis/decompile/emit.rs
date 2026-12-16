@@ -66,10 +66,9 @@ pub(super) fn emit_block<L: Lifter>(
     if i >= n || st.emitted[i] {
         return i + 1;
     }
-    let mut cyc = None;
     if depth < MAX_DEPTH && !st.loops.contains(&i) {
-        cyc = cycle_of(st, i);
-        if let Some((body, entry)) = &cyc
+        let mut found = cycle_of(st, i);
+        if let Some((body, entry)) = &found
             && *entry != i
             && body.first() == Some(&i)
             && !st.emitted[*entry]
@@ -78,11 +77,11 @@ pub(super) fn emit_block<L: Lifter>(
             if st.emitted[i] {
                 return next;
             }
-            cyc = cycle_of(st, i);
+            found = cycle_of(st, i);
         }
-    }
-    if let Some(next) = try_loop(ctx, st, i, out, depth, cyc) {
-        return next;
+        if let Some(next) = found.and_then(|found| try_loop(ctx, st, i, out, depth, found)) {
+            return next;
+        }
     }
     let mut block_out = run_block(ctx, st, i);
     let _ = writeln!(out, "{}", label(st.blocks[i].start));
@@ -795,8 +794,9 @@ pub(super) fn copy_chain<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, start: 
 /// * `i` - The candidate header.
 /// * `out` - Receives the text.
 /// * `depth` - Structuring nesting depth.
-/// * `cyc` - What [`cycle_of`] answers for `i` in this state; the caller
-///   searched whenever `depth` and the open loops let it.
+/// * `found` - The loop [`cycle_of`] finds through `i` in this state, its
+///   blocks and its entry; `depth` is below [`MAX_DEPTH`] and `i` heads no
+///   open loop.
 ///
 /// # Returns
 ///
@@ -808,12 +808,9 @@ pub(super) fn try_loop<L: Lifter>(
     i: usize,
     out: &mut String,
     depth: usize,
-    cyc: Option<(BTreeSet<usize>, usize)>,
+    found: (BTreeSet<usize>, usize),
 ) -> Option<usize> {
-    if depth >= MAX_DEPTH || st.loops.contains(&i) {
-        return None;
-    }
-    let (body, entry) = cyc?;
+    let (body, entry) = found;
     if entry != i {
         return None;
     }
