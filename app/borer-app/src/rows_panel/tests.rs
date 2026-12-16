@@ -28,6 +28,18 @@ use crate::tables::{Exports, Imports, Strings};
 use crate::worker::{LoadedBinary, Referent};
 use crate::xrefs::Xrefs;
 
+/// Scrolls to the last column so its right edge is visible even in a narrow dock.
+pub(crate) fn show_last_column<K: RowKind>(
+    panel: &Entity<RowsPanel<K>>,
+    cx: &mut VisualTestContext,
+) {
+    panel.update(cx, |panel, cx| {
+        let scroll = &panel.table_state.read(cx).horizontal_scroll_handle;
+        scroll.set_offset(gpui::point(-scroll.max_offset().x, scroll.offset().y));
+        cx.notify();
+    });
+}
+
 /// Returns the sample program, a caller, its callee and a string, with an import, two
 /// exports and a forwarder in its symbol table, as a loaded binary.
 pub(crate) fn sample() -> Arc<LoadedBinary> {
