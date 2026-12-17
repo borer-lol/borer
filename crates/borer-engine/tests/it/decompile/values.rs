@@ -290,6 +290,31 @@ fn a_64_bit_division_reads_as_the_division() {
     assert!(text.contains(" / "), "{text}");
 }
 
+/// A product keeps a quotient or remainder on its right grouped.
+///
+/// For `(3, 5, 2)`, `3 * (5 / 2)` gives 6 and `3 * (5 % 2)` gives 3.
+/// Reading straight across would give 7 and 1. A remainder on the left
+/// already runs first.
+#[test]
+fn a_product_groups_a_quotient_or_remainder_on_the_right() {
+    for (imul, mov, want) in [
+        (0xc8, 0xc8, "a1 * (a2 / a3)"), // ASM: imul rcx,rax; mov rax,rcx
+        (0xca, 0xc8, "a1 * (a2 % a3)"), // ASM: imul rcx,rdx; mov rax,rcx
+        (0xd1, 0xd0, "a2 % a3 * a1"),   // ASM: imul rdx,rcx; mov rax,rdx
+    ] {
+        let code = [
+            0x48, 0x89, 0xd0, // ASM: mov rax,rdx
+            0x31, 0xd2, // ASM: xor edx,edx
+            0x49, 0xf7, 0xf0, // ASM: div r8
+            0x48, 0x0f, 0xaf, imul, // ASM: imul
+            0x48, 0x89, mov,  // ASM: mov
+            0xc3, // ASM: ret
+        ];
+        let text = decompiled(&program64(&code), 0x1_4000_1000);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
 /// A signed division by a constant, as a compiler spells it with the high
 /// half of a signed multiply, reads as the division.
 #[test]
