@@ -11,7 +11,7 @@
 //! lists the fields in wire order with their widths and the object field
 //! each came from, following helpers into the members they write.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -91,6 +91,8 @@ pub struct Encoding {
     pub stream: String,
     /// The writes in wire order.
     pub fields: Vec<Write>,
+    /// Whether the field budget prevented a complete walk.
+    pub truncated: bool,
 }
 
 /// One write as the text states it, before helpers are followed.
@@ -524,12 +526,10 @@ pub(crate) fn packed_components(lines: &[&str], buffer: &str, bits: u64) -> Vec<
         .collect()
 }
 
-/// One recovery's inputs and the helpers it has followed.
-///
-/// It answers one question, an encoder's or a class's: what it keeps of a
-/// helper is cut where that question's depth ran out ([`DEPTH_MAX`]), so a
-/// second question read from the same context would be answered from the
-/// first one's cuts.
+/// A chain of helper names, member indices and remaining depths.
+type HelperPath = Vec<(String, usize, usize)>;
+
+/// Holds one encoder or class recovery's inputs and the helpers it followed.
 struct Ctx<'a> {
     /// The loaded image.
     program: &'a Program,
@@ -539,8 +539,16 @@ struct Ctx<'a> {
     overlay: &'a Overlay,
     /// The overlay's fingerprint, keying the shared decompilation memo.
     overlay_key: u64,
-    /// Helpers followed so far, by callee and member index.
-    memo: RefCell<FxHashMap<(String, usize), Vec<Write>>>,
+    /// Writes still available across every level of the current encoding.
+    left: Cell<usize>,
+    /// A site or part of a helper was omitted from the current encoding.
+    cut: Cell<bool>,
+    /// Nodes still available for cached trees, counting an empty result as one.
+    memo_left: Cell<usize>,
+    /// Calls in progress. A repeated helper on this path ends the walk.
+    path: RefCell<HelperPath>,
+    /// A cut depends on both the remaining depth and which helpers are active.
+    memo: RefCell<FxHashMap<HelperPath, Vec<Write>>>,
     /// The caller named the stream: a helper no stream type reaches writes
     /// through the parameter it is handed the stream in, the first.
     seeded: bool,
@@ -567,6 +575,10 @@ impl<'a> Ctx<'a> {
             analysis,
             overlay,
             overlay_key,
+            left: Cell::new(FIELDS_MAX),
+            cut: Cell::new(false),
+            memo_left: Cell::new(FIELDS_MAX),
+            path: RefCell::default(),
             memo: RefCell::new(FxHashMap::default()),
             seeded: false,
         }
@@ -592,6 +604,8 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        self.left.set(FIELDS_MAX);
+        self.cut.set(false);
         let mut fields = self.writes_of(&lines, &sites, DEPTH_MAX);
         let object = class.map(str::to_owned).or_else(|| param_class(&text));
         if let Some(class) = object {
@@ -623,7 +637,47 @@ impl<'a> Ctx<'a> {
             entry,
             stream: param.unwrap_or_default(),
             fields,
+            truncated: self.cut.get(),
         })
+    }
+
+    /// Reserves nodes before constructing a site or descending into its children.
+    ///
+    /// # Arguments
+    ///
+    /// * `wanted` - Number of writes to add.
+    ///
+    /// # Returns
+    ///
+    /// The number that fit in this encoding.
+    fn reserve_fields(&self, wanted: usize) -> usize {
+        let n = wanted.min(self.left.get());
+        self.left.set(self.left.get() - n);
+        if n < wanted {
+            self.cut.set(true);
+        }
+        n
+    }
+
+    /// Splits a packed write within the remaining field allowance.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function's lines.
+    /// * `buffer` - The local containing the write.
+    /// * `bits` - Bits written.
+    ///
+    /// # Returns
+    ///
+    /// The components that fit, the first already reserved by the site.
+    fn packed_fields(&self, lines: &[&str], buffer: &str, bits: u64) -> Vec<(String, u64)> {
+        if bits <= 64 {
+            return Vec::new();
+        }
+        let mut parts = packed_components(lines, buffer, bits);
+        let extra = self.reserve_fields(parts.len().saturating_sub(1));
+        parts.truncate(1 + extra);
+        parts
     }
 
     /// Turns the sites of one text into writes, following helpers.
@@ -637,16 +691,12 @@ impl<'a> Ctx<'a> {
         let types = declared_types(lines);
         let mut out: Vec<Write> = Vec::new();
         for site in sites {
-            if out.len() >= FIELDS_MAX {
+            if self.reserve_fields(1) == 0 {
                 break;
             }
             let mut writes = match &site.raw {
                 Raw::Bits { bits, buffer } => {
-                    let parts = if *bits > 64 {
-                        packed_components(lines, buffer, *bits)
-                    } else {
-                        Vec::new()
-                    };
+                    let parts = self.packed_fields(lines, buffer, *bits);
                     if parts.is_empty() {
                         vec![Write {
                             order: String::new(),
@@ -739,11 +789,15 @@ impl<'a> Ctx<'a> {
                     } else {
                         self.follow(callee, *index, depth - 1)
                     };
-                    let (kind, bits) = match children.as_slice() {
-                        [] => self.param_kind(callee, *index),
-                        [one] if one.repeat.is_none() => (one.kind.clone(), one.bits),
-                        [len, run] if is_string(len, run) => ("string".to_owned(), 0),
-                        _ => ("struct".to_owned(), 0),
+                    let (kind, bits) = if self.cut.get() {
+                        ("?".to_owned(), 0)
+                    } else {
+                        match children.as_slice() {
+                            [] => self.param_kind(callee, *index),
+                            [one] if one.repeat.is_none() => (one.kind.clone(), one.bits),
+                            [len, run] if is_string(len, run) => ("string".to_owned(), 0),
+                            _ => ("struct".to_owned(), 0),
+                        }
                     };
                     vec![Write {
                         order: String::new(),
@@ -773,8 +827,7 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// What a helper writes of the member at argument `index`, once per
-    /// helper and index.
+    /// Returns what a helper writes of argument `index` on this call path.
     ///
     /// # Arguments
     ///
@@ -782,13 +835,43 @@ impl<'a> Ctx<'a> {
     /// * `index` - The member's argument index.
     /// * `depth` - Helpers still allowed below.
     fn follow(&self, callee: &str, index: usize, depth: usize) -> Vec<Write> {
-        let key = (callee.to_owned(), index);
-        if let Some(w) = self.memo.borrow().get(&key) {
-            return w.clone();
+        let before = self.left.get();
+        if before == 0 {
+            self.cut.set(true);
+            return Vec::new();
         }
-        self.memo.borrow_mut().insert(key.clone(), Vec::new());
-        let found = self.follow_uncached(callee, index, depth);
-        self.memo.borrow_mut().insert(key, found.clone());
+        let mut path = self.path.borrow_mut();
+        if path
+            .iter()
+            .any(|(name, arg, _)| name == callee && *arg == index)
+        {
+            return Vec::new();
+        }
+        path.push((callee.to_owned(), index, depth));
+        let cached = self.memo.borrow().get(&*path).and_then(|writes| {
+            let left = before.checked_sub(count(writes))?;
+            if left == 0 {
+                return None;
+            }
+            self.left.set(left);
+            Some(writes.clone())
+        });
+        drop(path);
+        let found = cached.unwrap_or_else(|| {
+            let writes = self.follow_uncached(callee, index, depth);
+            let cost = (before - self.left.get()).max(1);
+            if !self.cut.get()
+                && let Some(room) = self.memo_left.get().checked_sub(cost)
+                && !self.memo.borrow().contains_key(&*self.path.borrow())
+            {
+                self.memo_left.set(room);
+                self.memo
+                    .borrow_mut()
+                    .insert(self.path.borrow().clone(), writes.clone());
+            }
+            writes
+        });
+        self.path.borrow_mut().pop();
         found
     }
 
@@ -1204,6 +1287,19 @@ fn render_writes(out: &mut String, fields: &[Write]) {
     }
 }
 
+/// Qualifies counts from an encoding that reached its field budget.
+///
+/// # Arguments
+///
+/// * `e` - The encoding whose totals are displayed.
+fn count_note(e: &Encoding) -> &'static str {
+    if e.truncated {
+        " [field limit reached, partial field and bit counts]"
+    } else {
+        ""
+    }
+}
+
 /// Renders one encoding as a `#`-headed table.
 ///
 /// # Arguments
@@ -1225,10 +1321,11 @@ fn render_encoding(analysis: &Analysis, overlay: &Overlay, e: &Encoding, class: 
         format!(" from {}", e.stream)
     };
     let mut out = format!(
-        "# {subject} @ {:#x} writes {} fields{stream}: {} bits fixed\n",
+        "# {subject} @ {:#x} writes {} fields{stream}: {} bits fixed{}\n",
         e.entry,
         count(&e.fields),
-        fixed_bits(&e.fields)
+        fixed_bits(&e.fields),
+        count_note(e)
     );
     out.push_str("order\tkind\tbits\tsource\tvia\trepeat\tname\n");
     render_writes(&mut out, &e.fields);
@@ -1320,10 +1417,11 @@ pub fn encodings_tsv(
             Some((entry, e)) => {
                 let _ = writeln!(
                     out,
-                    "{value:#x}\t{class}\t{entry:#x}\t{}\t{}\t{}",
+                    "{value:#x}\t{class}\t{entry:#x}\t{}\t{}\t{}{}",
                     count(&e.fields),
                     fixed_bits(&e.fields),
-                    compact_writes(&e.fields)
+                    compact_writes(&e.fields),
+                    count_note(&e)
                 );
             }
             None => {
@@ -1337,6 +1435,132 @@ pub fn encodings_tsv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that a depth cut and a recursive call stay on their own path.
+    #[test]
+    fn helper_cuts_do_not_hide_members_on_other_paths() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        for (entry, next) in [(0x1000u64, 0x1010), (0x1010, 0x1000)] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            write!(
+                d.text,
+                "a1->vtable[1](&local_8, 8);\nsub_{next:x}(a1, a2 + 8);"
+            )
+            .unwrap();
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+        }
+        let cut = ctx.follow("sub_1000", 1, 0);
+        assert_eq!(count(&cut), 2);
+        for name in ["sub_1000", "sub_1010"] {
+            let writes = ctx.follow(name, 1, DEPTH_MAX);
+            assert_eq!(count(&writes), 4);
+            assert_eq!(fixed_bits(&writes), 16);
+        }
+    }
+
+    /// A final helper needs the same budget check with and without a cached tree.
+    ///
+    /// # Panics
+    ///
+    /// When warming the cache changes the last field or hides a partial scan.
+    #[test]
+    fn exact_fit_helpers_agree_with_a_cold_walk() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        let mut d = crate::analysis::decompile::Decompiled::default();
+        d.text
+            .push_str("a1->vtable[1](&local_8, 8);\nsub_1010(a1, a2 + 8);");
+        a.derived
+            .get_or_build_item("plain_text", ctx.overlay_key, 0x1000u64, || Some(d), |_| 0);
+        let run = |budget| {
+            ctx.cut.set(false);
+            ctx.left.set(budget);
+            let writes = ctx.follow("sub_1000", 1, DEPTH_MAX);
+            (writes, ctx.cut.get())
+        };
+        let cold = run(2);
+        assert!(cold.1);
+        assert!(!run(FIELDS_MAX).1);
+        assert!(!ctx.memo.borrow().is_empty());
+        assert_eq!(cold, run(2));
+    }
+
+    /// A complete result at the field limit has no truncation notice.
+    ///
+    /// # Panics
+    ///
+    /// When a clipped result looks complete or an exact fit looks clipped.
+    #[test]
+    fn only_a_skipped_field_marks_the_counts_partial() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        for (entry, n) in [(0x1000u64, FIELDS_MAX + 1), (0x1010, FIELDS_MAX)] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            d.text.push_str(&"a1->vtable[1](&local_8, 8);\n".repeat(n));
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+            let e = ctx.encoding(entry, None, None).expect("stream writes");
+            assert_eq!(e.fields.len(), FIELDS_MAX);
+            let header = render_encoding(&a, &o, &e, "");
+            assert_eq!(
+                header.contains("partial field and bit counts"),
+                n > FIELDS_MAX
+            );
+        }
+    }
+
+    /// Helper calls, their cached descendants and packed writes share one limit.
+    ///
+    /// # Panics
+    ///
+    /// When a clipped result is reused, a cache hit is free or either limit is passed.
+    #[test]
+    fn encoding_limits_include_cached_helpers_and_packed_children() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        let leaf = "a1->vtable[1](&local_8, 8);\n";
+        let call = "sub_1010(a1, a2 + 8);\n";
+        let packed = "local_8 = local_4 = local_0 = local_m4 = 0;\na1->vtable[1](&local_8, 128);";
+        for (entry, text) in [
+            (0x1000u64, leaf.repeat(FIELDS_MAX - 2) + call),
+            (0x1010, packed.to_owned()),
+            (
+                0x1020,
+                leaf.repeat(3) + "sub_1050(a1, a2 + 8);\n".repeat(80).as_str(),
+            ),
+            (0x1030, format!("{leaf}sub_1040(a1, a2 + 8);")),
+            (0x1040, leaf.repeat(FIELDS_MAX - 3)),
+            (0x1050, format!("{leaf}{call}")),
+        ] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            d.text.push_str(&text);
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+        }
+        let fields = |entry| ctx.encoding(entry, None, None).unwrap().fields;
+        let clipped = fields(0x1000);
+        assert_eq!(count(&clipped), FIELDS_MAX);
+        assert_eq!(clipped.last().unwrap().kind, "?");
+        assert!(ctx.memo.borrow().is_empty());
+        let repeated = fields(0x1020);
+        assert_eq!(count(&repeated), FIELDS_MAX);
+        assert_eq!(repeated[3].children[1].children.len(), 4);
+        assert_eq!(repeated.last().unwrap().children[1].children.len(), 2);
+        assert_eq!(ctx.memo_left.get(), FIELDS_MAX - 10);
+        assert_eq!(count(&fields(0x1030)), FIELDS_MAX - 1);
+        assert_eq!(ctx.memo.borrow().len(), 2);
+        assert_eq!(ctx.memo_left.get(), FIELDS_MAX - 10);
+    }
 
     /// A string-carrying encoder as decompiled: a length in
     /// bits, the bytes under it, and a flag masked from a register.
