@@ -87,11 +87,7 @@ pub(super) fn opens_a_function(cursors: &mut Cursors<'_>, va: u64) -> bool {
                         .is_some_and(|t| frame_helper_name(program, bitness, t).is_some())
             })
         }
-        Mnemonic::Mov => {
-            first.op0_kind() == OpKind::Register
-                && first.op1_kind() == OpKind::Register
-                && first.op0_register() == first.op1_register()
-        }
+        Mnemonic::Mov => hotpatch(&first),
         Mnemonic::Sub => {
             is(&first, Register::RSP)
                 && first.op1_kind() != OpKind::Register
@@ -113,6 +109,18 @@ pub(super) fn opens_a_function(cursors: &mut Cursors<'_>, va: u64) -> bool {
         Mnemonic::Jmp => first.op0_kind() == OpKind::Memory,
         _ => false,
     }
+}
+
+/// Recognizes the two-byte `mov edi, edi` hotpatch prologue.
+///
+/// # Arguments
+///
+/// * `instr` - A move at the candidate entry.
+fn hotpatch(instr: &Instruction) -> bool {
+    instr.op0_kind() == OpKind::Register
+        && instr.op1_kind() == OpKind::Register
+        && instr.op0_register() == Register::EDI
+        && instr.op1_register() == Register::EDI
 }
 
 /// Tells whether `instr` is one a function opens with.
@@ -168,8 +176,7 @@ pub(super) fn prologue_like(instr: &Instruction) -> bool {
                 );
             let frame_copy =
                 op0_reg && op1_reg && instr.op1_register().full_register() == Register::RSP;
-            let hotpatch = op0_reg && op1_reg && instr.op0_register() == instr.op1_register();
-            homing || frame_copy || hotpatch
+            homing || frame_copy || hotpatch(instr)
         }
         Mnemonic::Sub => moves_rsp_by_imm(instr),
         Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Jmp => true,
@@ -578,4 +585,17 @@ pub(super) fn opens_on_frame(program: &Program, bitness: u32, va: u64) -> bool {
         (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
             && i.memory_base().full_register() == Register::RBP
     })
+}
+
+/// Checks that a register self-copy alone does not establish a function start.
+#[test]
+fn only_the_edi_self_copy_opens_a_hotpatch_entry() {
+    // ASM: mov eax, eax; mov edi, edi; mov di, di
+    let p = Program::raw_x64(&[0x8b, 0xc0, 0x8b, 0xff, 0x66, 0x8b, 0xff]);
+    for bits in [32, 64] {
+        let mut cursors = Cursors::new(&p, bits);
+        assert!(!opens_a_function(&mut cursors, 0x1000));
+        assert!(opens_a_function(&mut cursors, 0x1002));
+        assert!(!opens_a_function(&mut cursors, 0x1004));
+    }
 }
