@@ -993,3 +993,18 @@ fn overlapping_sections_answer_in_declaration_order() {
     assert_eq!(tied.section_at(0x1000).map(|s| s.name.as_str()), Some(".a"));
     assert_eq!(tied.read_va(0x1000, 2), Some(&[0x11, 0x22][..]));
 }
+
+/// Keeps a declared function even when a switch also names its entry.
+#[test]
+fn a_table_case_cannot_erase_a_declared_function() {
+    let mut p = fixture();
+    p.symbols.push(Symbol {
+        name: "shared_case".to_owned(),
+        addr: 0x4cc4,
+        kind: SymbolKind::Local,
+    });
+    let a = Analysis::compute(&p);
+    assert!(a.jump_tables[&0x4cb7].contains(&0x4cc4));
+    assert!(a.function(0x4cc4).is_some());
+    assert!(a.function(0x4cbe).is_none());
+}

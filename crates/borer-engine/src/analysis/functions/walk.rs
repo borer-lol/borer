@@ -1005,12 +1005,9 @@ impl WalkState<'_> {
         }
         if !self.jump_tables.is_empty() {
             let cases: FxHashSet<u64> = self.jump_tables.values().flatten().copied().collect();
-            held.extend(
-                self.functions
-                    .iter()
-                    .map(|f| f.entry)
-                    .filter(|&e| cases.contains(&e) && !called(e)),
-            );
+            held.extend(self.functions.iter().map(|f| f.entry).filter(|&e| {
+                self.accepted_guesses.contains(&e) && cases.contains(&e) && !called(e)
+            }));
         }
         if !held.is_empty() {
             self.forget(&held);
