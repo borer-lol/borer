@@ -91,6 +91,8 @@ pub struct Encoding {
     pub stream: String,
     /// The writes in wire order.
     pub fields: Vec<Write>,
+    /// Whether the field budget prevented a complete walk.
+    pub truncated: bool,
 }
 
 /// One write as the text states it, before helpers are followed.
@@ -635,6 +637,7 @@ impl<'a> Ctx<'a> {
             entry,
             stream: param.unwrap_or_default(),
             fields,
+            truncated: self.cut.get(),
         })
     }
 
@@ -1284,6 +1287,19 @@ fn render_writes(out: &mut String, fields: &[Write]) {
     }
 }
 
+/// Qualifies counts from an encoding that reached its field budget.
+///
+/// # Arguments
+///
+/// * `e` - The encoding whose totals are displayed.
+fn count_note(e: &Encoding) -> &'static str {
+    if e.truncated {
+        " [field limit reached, partial field and bit counts]"
+    } else {
+        ""
+    }
+}
+
 /// Renders one encoding as a `#`-headed table.
 ///
 /// # Arguments
@@ -1305,10 +1321,11 @@ fn render_encoding(analysis: &Analysis, overlay: &Overlay, e: &Encoding, class: 
         format!(" from {}", e.stream)
     };
     let mut out = format!(
-        "# {subject} @ {:#x} writes {} fields{stream}: {} bits fixed\n",
+        "# {subject} @ {:#x} writes {} fields{stream}: {} bits fixed{}\n",
         e.entry,
         count(&e.fields),
-        fixed_bits(&e.fields)
+        fixed_bits(&e.fields),
+        count_note(e)
     );
     out.push_str("order\tkind\tbits\tsource\tvia\trepeat\tname\n");
     render_writes(&mut out, &e.fields);
@@ -1400,10 +1417,11 @@ pub fn encodings_tsv(
             Some((entry, e)) => {
                 let _ = writeln!(
                     out,
-                    "{value:#x}\t{class}\t{entry:#x}\t{}\t{}\t{}",
+                    "{value:#x}\t{class}\t{entry:#x}\t{}\t{}\t{}{}",
                     count(&e.fields),
                     fixed_bits(&e.fields),
-                    compact_writes(&e.fields)
+                    compact_writes(&e.fields),
+                    count_note(&e)
                 );
             }
             None => {
@@ -1471,6 +1489,32 @@ mod tests {
         assert!(!run(FIELDS_MAX).1);
         assert!(!ctx.memo.borrow().is_empty());
         assert_eq!(cold, run(2));
+    }
+
+    /// A complete result at the field limit has no truncation notice.
+    ///
+    /// # Panics
+    ///
+    /// When a clipped result looks complete or an exact fit looks clipped.
+    #[test]
+    fn only_a_skipped_field_marks_the_counts_partial() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        for (entry, n) in [(0x1000u64, FIELDS_MAX + 1), (0x1010, FIELDS_MAX)] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            d.text.push_str(&"a1->vtable[1](&local_8, 8);\n".repeat(n));
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+            let e = ctx.encoding(entry, None, None).expect("stream writes");
+            assert_eq!(e.fields.len(), FIELDS_MAX);
+            let header = render_encoding(&a, &o, &e, "");
+            assert_eq!(
+                header.contains("partial field and bit counts"),
+                n > FIELDS_MAX
+            );
+        }
     }
 
     /// Helper calls, their cached descendants and packed writes share one limit.
