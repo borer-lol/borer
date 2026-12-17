@@ -87,14 +87,16 @@ def problems(message: str) -> list[str]:
     lines = message.rstrip("\n").split("\n")
     title, rest = lines[0], lines[1:]
     found: list[str] = []
-    tag, sep, _summary = title.partition("): ")
+    tag, sep, summary = title.partition("): ")
     if not sep or not tag.startswith("(") or tag[1:] not in AREAS + KINDS:
         found.append(f"title is not `(tag): summary` with a tag from {', '.join(AREAS + KINDS)}")
+    elif not summary.strip():
+        found.append("title has no summary")
     if len(title) > TITLE_MAX:
         found.append(f"title is {len(title)} characters, the cap is {TITLE_MAX}")
-    if not title.isascii():
+    if not title.isascii() or not title.isprintable():
         found.append("title is not plain ASCII")
-    if title.endswith("."):
+    if title.rstrip().endswith("."):
         found.append("title ends with a period")
     if any(line.strip() for line in rest):
         found.append("text below the title; a commit is its title, with no body or trailer")
@@ -106,19 +108,20 @@ def main(argv: list[str]) -> int:
     if base is None:
         print("commits: no upstream or origin/main to compare with; nothing checked")
         return 0
-    log = git("log", "--no-merges", "--format=%h%x1f%an%x1f%B%x1e", f"{base}..HEAD")
+    log = git("log", "--no-merges", "--format=%h%x1f%an%x1f%B%x00", f"{base}..HEAD")
     if log.returncode != 0:
         print(log.stderr.strip())
         return 1
     bad = 0
-    records = [r.strip("\n") for r in log.stdout.split("\x1e") if r.strip()]
+    records = [r.strip("\n") for r in log.stdout.split("\0") if r.strip()]
     for record in records:
         short, author, message = record.split("\x1f", 2)
         if author.endswith("[bot]"):
             continue
+        title = message.partition("\n")[0] or "(empty title)"
         for problem in problems(message):
             bad += 1
-            print(f"{short} {message.splitlines()[0]}\n    {problem}")
+            print(f"{short} {title}\n    {problem}")
     print(f"commits: {len(records)} after {base}, {bad} problems")
     return 1 if bad else 0
 
