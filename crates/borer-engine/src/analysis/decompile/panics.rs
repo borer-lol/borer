@@ -19,8 +19,8 @@
 //! callees whose calls left are returned for the header to say so.
 
 use super::line::{
-    if_opener, indent_of, is_case, is_ident_char, is_label, matching_paren, mentions_ident,
-    parse_const, split_arguments, tokens, transfers, word_positions,
+    if_opener, impure, indent_of, is_case, is_ident_char, is_label, matching_paren, mentions_ident,
+    parse_const, plain_assignment, split_arguments, tokens, transfers, word_positions, writes_var,
 };
 use crate::program::Program;
 
@@ -324,6 +324,7 @@ fn guards_statement(t: &str, d: &Diamond<'_>) -> bool {
         });
     }
     let operands = without_location(&d.args, d.located);
+    let t = plain_assignment(t).map_or(t, |(_, rhs)| rhs);
     !operands.is_empty()
         && operands.iter().all(|o| operand_in(t, o))
         && (ARITH.iter().any(|op| t.contains(op)) || operands.iter().any(|o| negates(t, o)))
@@ -334,7 +335,8 @@ fn guards_statement(t: &str, d: &Diamond<'_>) -> bool {
 /// The first one after it at the diamond's own depth, stopping where
 /// control flow could reach the rest unguarded (a branch, a loop, a
 /// label, a jump or a return that does not itself index or compute with
-/// the operands).
+/// the operands). A call or an intervening write to a checked operand
+/// may change what the later statement reads.
 ///
 /// # Arguments
 ///
@@ -365,7 +367,12 @@ fn guarded_statement(lines: &[&str], from: usize, pad: usize, d: &Diamond<'_>) -
         if guards_statement(t, d) {
             return Some(j);
         }
-        if transfers(line) {
+        if transfers(line)
+            || impure(t)
+            || without_location(&d.args, d.located)
+                .iter()
+                .any(|o| writes_var(t, o))
+        {
             return None;
         }
     }
@@ -600,6 +607,19 @@ mod tests {
             "{out}"
         );
         assert_eq!(callees, vec!["panic_bounds_check".to_owned()]);
+    }
+
+    /// A new value of a checked operand is not covered by the old test.
+    #[test]
+    fn a_checked_operation_cannot_cross_an_operand_write_or_call() {
+        for stmt in ["a1 = f();", "a1 = a3 + 4;", "a1++;", "f();"] {
+            let body = format!(
+                "if (mulhi64(a1, 4) != 0) {{\n  panic_const_mul_overflow(a1, 4, 0x2100);\n}}\n{stmt}\nreturn a1 * 4;\n"
+            );
+            let (out, _) = fold_checks(&body);
+            assert!(out.contains("/* overflow panics */"), "{out}");
+            assert!(!out.contains("/* checked */"), "{out}");
+        }
     }
 
     /// A diamond whose guarded statement only runs before it (the scan is
