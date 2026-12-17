@@ -2209,15 +2209,18 @@ impl Overlay {
             }
         }
         for (name, ty) in self.types.raw() {
+            fold(&[1]);
+            fold(&crate::num::from_usize(name.len()).to_le_bytes());
             fold(name.as_bytes());
-            fold(&[0]);
             ty.fold(&mut fold);
             fold(&[0]);
         }
         for (addr, ty) in self.applied.raw() {
+            fold(&[2]);
             fold(&addr.to_le_bytes());
-            fold(ty.spell().as_bytes());
-            fold(&[0]);
+            let text = ty.spell();
+            fold(&crate::num::from_usize(text.len()).to_le_bytes());
+            fold(text.as_bytes());
         }
         for (addr, proto) in self.prototypes.raw() {
             fold(&[3]);
