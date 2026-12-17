@@ -314,7 +314,7 @@ impl Pack {
     ///
     /// # Returns
     ///
-    /// The pack and the warnings about keys the engine does not read.
+    /// The pack and warnings for unread sections and keys.
     ///
     /// # Errors
     ///
@@ -326,7 +326,7 @@ impl Pack {
             ..Pack::default()
         };
         let mut warnings = Vec::new();
-        let mut section: Option<String> = None;
+        let mut section = None;
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim();
             let n = i + 1;
@@ -339,13 +339,20 @@ impl Pack {
                         "{source}:{n}: a section before the `pack <name> <version>` line"
                     ));
                 }
-                section = Some(name.trim().to_owned());
+                let name = name.trim();
+                let known = KEYS.iter().any(|k| k.section == name);
+                if !known {
+                    warnings.push(format!(
+                        "{source}:{n}: unknown section [{name}] (entries kept)"
+                    ));
+                }
+                section = Some((name, known));
                 continue;
             }
             let (key, value) = line
                 .split_once(char::is_whitespace)
                 .map_or((line, ""), |(k, v)| (k, v.trim()));
-            let Some(current) = &section else {
+            let Some((current, known)) = section else {
                 match key {
                     "pack" => {
                         let mut words = value.split_whitespace();
@@ -364,13 +371,13 @@ impl Pack {
                 }
                 continue;
             };
-            if !KEYS.iter().any(|k| k.section == current && k.key == key) {
+            if known && !KEYS.iter().any(|k| k.section == current && k.key == key) {
                 warnings.push(format!(
                     "{source}:{n}: borer reads no `{key}` in [{current}]; kept"
                 ));
             }
             pack.entries.push(Entry {
-                section: current.clone(),
+                section: current.to_owned(),
                 key: key.to_owned(),
                 value: value.to_owned(),
                 line: n,
