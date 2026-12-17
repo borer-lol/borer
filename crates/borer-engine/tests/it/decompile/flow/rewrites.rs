@@ -18,7 +18,10 @@ fn a_lone_guard_keeps_the_else_path_into_the_run() {
     );
     let out = cleanup(body);
     assert!(out.contains("if (a1 < 2) goto L_10;"), "{out}");
-    assert!(out.contains("if (probe()) goto L_20;\n}\nfirst();"), "{out}");
+    assert!(
+        out.contains("if (probe()) goto L_20;\n}\nfirst();"),
+        "{out}"
+    );
 }
 
 /// Moving a landing pad keeps just one copy of its result inside the handler.
