@@ -346,6 +346,8 @@ enum Entries {
     },
     /// Nowhere the file holds, which the directory allows: the descriptor has none.
     Absent,
+    /// A delay descriptor names a nonzero name table outside the image.
+    UnmappedNames,
     /// Nowhere, because the address table maps nowhere: its entries are not read.
     Unmapped,
 }
@@ -380,6 +382,8 @@ enum Damage {
     Entries(Option<usize>),
     /// The module's address table maps nowhere, so its entries are not read.
     AddressTable(Option<usize>),
+    /// The delay descriptor's name table maps nowhere.
+    NameTable(Option<usize>),
 }
 
 /// How an import walk ended.
@@ -482,6 +486,7 @@ impl<'a> ImportWalk<'a> {
             }
             match d.entries {
                 Entries::Unmapped => visit(Step::Damage(Damage::AddressTable(d.module))),
+                Entries::UnmappedNames => visit(Step::Damage(Damage::NameTable(d.module))),
                 Entries::Absent => visit(Step::Module(d.module)),
                 Entries::At { table, slot } => {
                     visit(Step::Module(d.module));
@@ -625,6 +630,7 @@ impl<'a> ImportWalk<'a> {
                     .and_then(|r| rva_to_va(self.layout.base, r));
                 let entries = match (self.map(relative, table), slot) {
                     (Some(table), Some(slot)) => Entries::At { table, slot },
+                    (None, Some(_)) if table != 0 => Entries::UnmappedNames,
                     _ => Entries::Absent,
                 };
                 Some(Descriptor {
@@ -669,6 +675,9 @@ impl Damages {
             Damage::Descriptors => "the descriptors run past the end of the file".to_owned(),
             Damage::Entries(at) => {
                 format!("the entries of {} run past the end of the file", module(at))
+            }
+            Damage::NameTable(at) => {
+                format!("the name table of {} maps nowhere", module(at))
             }
             Damage::AddressTable(at) => {
                 format!("the address table of {} maps nowhere", module(at))
