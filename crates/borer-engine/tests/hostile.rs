@@ -42,6 +42,8 @@ mod asserts;
 mod certificates;
 #[path = "hostile/classes.rs"]
 mod classes;
+#[path = "hostile/tables/delay.rs"]
+mod delay;
 #[path = "hostile/discover.rs"]
 mod discover;
 #[path = "hostile/flow.rs"]

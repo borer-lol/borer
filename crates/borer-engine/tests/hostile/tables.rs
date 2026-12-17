@@ -459,7 +459,7 @@ fn libraries_are_listed_in_byte_order() {
 
 /// Returns whether `p` carries the warning that its import walks met
 /// `first` and `count` damages in all.
-fn damaged(p: &Program, first: &str, count: usize) -> bool {
+pub(super) fn damaged(p: &Program, first: &str, count: usize) -> bool {
     let line = format!(
         "the headers do not all parse ({first}; {count} in all); read leniently, what does not parse is skipped"
     );
