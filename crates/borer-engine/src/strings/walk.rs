@@ -131,8 +131,28 @@ impl StringRow {
     ///   too ([`RawStringSpan::text_in`]).
     #[must_use]
     pub fn display_text(&self, bytes: &[u8], literals: &[RawStringSpan]) -> String {
+        self.display_on_page(bytes, literals, &mut None)
+    }
+
+    /// Renders a row with the token positions kept by the page.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The program's bytes.
+    /// * `literals` - The literals of this walk in offset order.
+    /// * `last` - The most recent literal's token positions for these bytes.
+    ///
+    /// # Returns
+    ///
+    /// The fenced text, or the heap reader's display text.
+    fn display_on_page(
+        &self,
+        bytes: &[u8],
+        literals: &[RawStringSpan],
+        last: &mut Option<(RawStringSpan, Vec<usize>)>,
+    ) -> String {
         match self {
-            StringRow::Span(s) => s.text_in(bytes, literals),
+            StringRow::Span(s) => s.text_on_page(bytes, literals, last),
             StringRow::Hit(h) => h.text.clone(),
         }
     }
@@ -537,6 +557,7 @@ pub fn string_rows(
         });
         super::literals(&p.bytes, spans.collect())
     };
+    let mut last = None;
     StringRows {
         min,
         encoding,
@@ -548,7 +569,7 @@ pub fn string_rows(
                 va: p.offset_to_va(row.off()),
                 len: row.char_len(),
                 encoding: row.encoding(),
-                text: row.display_text(&p.bytes, &literals),
+                text: row.display_on_page(&p.bytes, &literals, &mut last),
             })
             .collect(),
     }
@@ -849,6 +870,31 @@ off=0x16 15 utf16 \"wide stringxyzw\"
         assert_eq!(crate::text::aimed_lines(&all), 2, "{all}");
         let last = page(2);
         assert!(last.contains("0x13 9 ascii \"<\\/system>\""), "{last}");
+    }
+
+    /// Each line reuses only the paired tags of its own literal.
+    ///
+    /// # Panics
+    ///
+    /// When a wide line misses a fence or a later literal inherits one.
+    #[test]
+    fn page_breaks_follow_each_wide_literal() {
+        let bytes = b"<system>\nexample\n</system>\0<system>\0"
+            .iter()
+            .flat_map(|&b| [b, 0])
+            .collect();
+        let p = raw(bytes);
+        let page = string_rows(
+            &p,
+            &Analysis::default(),
+            StringEncoding::Utf16,
+            5,
+            None,
+            0,
+            4,
+        );
+        let shown: Vec<_> = page.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(shown, [r"<\system>", "example", r"<\/system>", "<system>"]);
     }
 
     /// Returns what the text filter answers of a row: its whole text

@@ -162,6 +162,26 @@ impl RawStringSpan {
     /// was cut, with its own tokens and its literal's broken.
     #[must_use]
     pub fn text_in(self, bytes: &[u8], literals: &[RawStringSpan]) -> String {
+        self.text_on_page(bytes, literals, &mut None)
+    }
+
+    /// Reuses a literal's token positions for consecutive rows of one page.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes walked.
+    /// * `literals` - The page's literals in offset order.
+    /// * `last` - The previous literal and its sorted token offsets for these bytes.
+    ///
+    /// # Returns
+    ///
+    /// The fenced display text of this line.
+    fn text_on_page(
+        self,
+        bytes: &[u8],
+        literals: &[RawStringSpan],
+        last: &mut Option<(Self, Vec<usize>)>,
+    ) -> String {
         let unit = match self.encoding {
             Encoding::Ascii => 1,
             Encoding::Utf16 => 2,
@@ -171,14 +191,28 @@ impl RawStringSpan {
             .partition_point(|l| l.off <= self.off)
             .checked_sub(1)
             .and_then(|k| literals.get(k));
-        let breaks: Vec<usize> = held.map_or_else(Vec::new, |l| {
-            let skip = saturating_usize(self.off.saturating_sub(l.off) / unit);
-            crate::text::token_breaks(&l.whole_text(bytes))
-                .into_iter()
-                .filter_map(|b| b.checked_sub(skip))
-                .collect()
+        let text = self.whole_text(bytes).into_owned();
+        let Some(&literal) = held else {
+            return cut_decoded(text, &[]);
+        };
+        if last.as_ref().is_some_and(|(span, _)| *span != literal) {
+            *last = None;
+        }
+        let (_, offsets) = last.get_or_insert_with(|| {
+            (
+                literal,
+                crate::text::token_breaks(&literal.whole_text(bytes)),
+            )
         });
-        cut_decoded(self.whole_text(bytes).into_owned(), &breaks)
+        let skip = saturating_usize(self.off.saturating_sub(literal.off) / unit);
+        let first = offsets.partition_point(|&b| b < skip);
+        let breaks: Vec<_> = offsets
+            .iter()
+            .skip(first)
+            .map(|&b| b - skip)
+            .take_while(|&b| b < text.len())
+            .collect();
+        cut_decoded(text, &breaks)
     }
 
     /// The span's bytes in `bytes`, empty when they no longer stand there.
