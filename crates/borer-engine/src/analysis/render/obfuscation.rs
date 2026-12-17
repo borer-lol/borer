@@ -141,7 +141,7 @@ pub fn flattening_tsv(
     let leads = reaching(f, head);
     let isa = p.isa_for(Feature::Disasm)?;
     for (n, t) in targets.iter().enumerate().take(CASES_MAX) {
-        let block = f.blocks.iter().find(|b| b.start == *t);
+        let block = first_block(f, *t);
         let instrs = block.map_or(0, |b| {
             let len = usize::try_from(b.end.saturating_sub(b.start)).unwrap_or(0);
             p.read_va_upto(b.start, len.max(1)).map_or(0, |code| {
@@ -195,6 +195,17 @@ pub fn flattening_tsv(
         }
     }
     Ok(out)
+}
+
+/// Finds the first block at an exact address, preserving ties as [`reaching`] does.
+///
+/// # Arguments
+///
+/// * `f` - The function, whose blocks are sorted by start address.
+/// * `start` - The requested block's start.
+fn first_block(f: &Function, start: u64) -> Option<&BasicBlock> {
+    let k = f.blocks.partition_point(|b| b.start < start);
+    f.blocks.get(k).filter(|b| b.start == start)
 }
 
 /// Distinguishes a direct selection of the dispatch block from a return.
@@ -747,7 +758,7 @@ fn decode_shape(p: &Program, a: &Analysis, d: &DispatchLoop) -> String {
         for &s in &b.successors {
             preds.entry(s).or_default().push(b.start);
         }
-        if b.term == BlockTerm::Call && f.blocks.iter().any(|x| x.start == b.end) {
+        if b.term == BlockTerm::Call && first_block(f, b.end).is_some() {
             preds.entry(b.end).or_default().push(b.start);
         }
     }
@@ -767,7 +778,7 @@ fn decode_shape(p: &Program, a: &Analysis, d: &DispatchLoop) -> String {
         if !window.insert(start) {
             continue;
         }
-        let Some(b) = f.blocks.iter().find(|b| b.start == start) else {
+        let Some(b) = first_block(f, start) else {
             continue;
         };
         let len = usize::try_from(b.end - b.start).unwrap_or(0);
@@ -785,7 +796,7 @@ fn decode_shape(p: &Program, a: &Analysis, d: &DispatchLoop) -> String {
     }
     let mut lines: Vec<disasm::DisasmLine> = Vec::new();
     for &start in &window {
-        let Some(b) = f.blocks.iter().find(|b| b.start == start) else {
+        let Some(b) = first_block(f, start) else {
             continue;
         };
         let len = usize::try_from(b.end - b.start).unwrap_or(0);
@@ -1226,7 +1237,7 @@ fn fetches(i: &Instruction, want: Register) -> bool {
 /// # Returns
 /// The decoded instructions, empty when the block or its bytes are gone.
 fn block_instructions(p: &Program, f: &Function, start: u64, bits: u32) -> Vec<Instruction> {
-    let Some(b) = f.blocks.iter().find(|b| b.start == start) else {
+    let Some(b) = first_block(f, start) else {
         return Vec::new();
     };
     let len = usize::try_from(b.end - b.start).unwrap_or(0);
@@ -1268,7 +1279,7 @@ pub(super) const HANDLER_SPAN: u64 = 64;
 pub(super) fn handler_effect(p: &Program, a: &Analysis, at: u64) -> (usize, String) {
     let end = a
         .function_at(at)
-        .and_then(|f| f.blocks.iter().find(|b| b.start == at).map(|b| b.end))
+        .and_then(|f| first_block(f, at).map(|b| b.end))
         .unwrap_or(at + HANDLER_SPAN);
     let len = usize::try_from(end.saturating_sub(at)).unwrap_or(0).max(1);
     let Some(code) = p.read_va(at, len) else {
@@ -1556,6 +1567,28 @@ mod tests {
     use super::{flattening_tsv, vm_dispatch_tsv};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
+
+    /// Checks exact hits and ties when looking up a block by its start.
+    #[test]
+    fn block_lookup_preserves_the_first_of_equal_starts() {
+        use crate::analysis::{BasicBlock, BlockTerm};
+
+        let mut f = super::super::listing::tests::bare(1, None);
+        for (start, end) in [(1, 2), (3, 5), (3, 6), (7, 9)] {
+            f.blocks.push(BasicBlock {
+                start,
+                end,
+                term: BlockTerm::Ret,
+                successors: smallvec::SmallVec::new(),
+            });
+        }
+        for at in 0..=9 {
+            assert_eq!(
+                super::first_block(&f, at).map(|b| b.end),
+                f.blocks.iter().find(|b| b.start == at).map(|b| b.end)
+            );
+        }
+    }
 
     /// Keeps the dispatch block out of the rows labeled as returns.
     #[test]
