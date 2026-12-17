@@ -430,6 +430,36 @@ pub(super) fn signature_params(text: &str) -> Vec<(String, String)> {
     signature_places(text).into_iter().flatten().collect()
 }
 
+/// Finds the parameter list in a generated signature, excluding its parentheses.
+///
+/// # Arguments
+///
+/// * `line` - A header line.
+///
+/// # Returns
+///
+/// The byte range of the parameters, or `None` without a complete signature.
+pub(super) fn parameter_range(line: &str) -> Option<std::ops::Range<usize>> {
+    if !line.starts_with("// signature: ") {
+        return None;
+    }
+    let body = line
+        .strip_suffix(" const")
+        .unwrap_or(line)
+        .strip_suffix(')')?;
+    let mut depth = 0usize;
+    let open = body.char_indices().rev().find_map(|(i, c)| {
+        match c {
+            ')' | '>' => depth += 1,
+            '(' if depth == 0 => return Some(i),
+            '(' | '<' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        None
+    })?;
+    Some(open + 1..body.len())
+}
+
 /// The signature's parameter places, in order, nesting in the function's
 /// name (`Pair<int, int>::f`) and in the types (`int (*)(int, int)`)
 /// tracked.
@@ -443,24 +473,11 @@ pub(super) fn signature_params(text: &str) -> Vec<(String, String)> {
 /// `(name, type)` per place, `None` for one with no plain name (`...`, a
 /// function pointer spelled around its name); empty without a signature.
 pub(super) fn signature_places(text: &str) -> Vec<Option<(String, String)>> {
-    let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: ")) else {
-        return Vec::new();
-    };
-    let sig = sig.strip_suffix(" const").unwrap_or(sig);
-    let Some(body) = sig.strip_suffix(')') else {
-        return Vec::new();
-    };
-    let mut depth = 0usize;
-    let open = body.char_indices().rev().find_map(|(i, c)| {
-        match c {
-            ')' | '>' => depth += 1,
-            '(' if depth == 0 => return Some(i),
-            '(' | '<' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        None
-    });
-    let Some(params) = open.and_then(|i| body.get(i + 1..)) else {
+    let Some(params) = text
+        .lines()
+        .find(|l| l.starts_with("// signature: "))
+        .and_then(|l| l.get(parameter_range(l)?))
+    else {
         return Vec::new();
     };
     let mut parts: Vec<&str> = Vec::new();

@@ -19,6 +19,28 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
+/// An assert renames the parameter in the signature and body, never in the file path.
+#[test]
+fn assert_renames_keep_source_paths_literal() {
+    let code = [
+        0x8b, 0x44, 0x24, 0x04, 0x85, 0xc0, 0x75,
+        0x14, // ASM: mov eax,[esp+4]; test eax,eax; jnz done
+        0x6a, 0x09, 0x68, 0x0f, 0x20, 0x40, 0x00, // ASM: push 9; push path
+        0x68, 0x00, 0x20, 0x40, 0x00, 0xe8, 0x06, 0, 0, 0, // ASM: push condition; call report
+        0x83, 0xc4, 0x0c, 0x8b, 0x00, 0xc3,
+        0xc3, // ASM: add esp,12; done: mov eax,[eax]; ret; report: ret
+    ];
+    let p = crate::raw::image(Arch::X86, &code, b"buf.isvalid()\0\0src/a1.cc\0");
+    let a = Analysis::compute(&p);
+    let text =
+        borer_engine::analysis::decompile::decompile_named(&p, &a, &Overlay::default(), 0x401000)
+            .unwrap_or_default();
+    assert!(text.contains("sub_401000(uint32_t buf)"), "{text}");
+    assert!(text.contains("var1 = buf;"), "{text}");
+    assert!(text.contains("// source: src/a1.cc"), "{text}");
+    assert!(text.contains("\"src/a1.cc\""), "{text}");
+}
+
 /// The source file both asserts cite, at offset 0x100 of the data page.
 const PATH: &str = "audio/SourceArray.cpp";
 
