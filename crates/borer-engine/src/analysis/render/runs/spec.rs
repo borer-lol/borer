@@ -23,23 +23,20 @@ pub(super) struct RunSpec {
 ///
 /// * `text` - The text.
 /// * `sep` - The separator.
-fn split_unquoted(text: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut quoted, mut escaped, mut from) = (false, false, 0);
-    for (k, c) in text.char_indices() {
+fn split_unquoted(text: &str, sep: char) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    text.split(move |c| {
         if escaped {
             escaped = false;
         } else if quoted && c == '\\' {
             escaped = true;
         } else if c == '"' {
             quoted = !quoted;
-        } else if c == sep && !quoted {
-            out.push(&text[from..k]);
-            from = k + c.len_utf8();
+        } else {
+            return c == sep && !quoted;
         }
-    }
-    out.push(&text[from..]);
-    out
+        false
+    })
 }
 
 /// Reads a quoted text argument's bytes, its terminating zero added.
@@ -182,21 +179,19 @@ pub(super) fn parse_run(a: &Analysis, o: &Overlay, spec: &str) -> Result<RunSpec
     }
     let mut out = Vec::new();
     for set in split_unquoted(inputs, ';') {
-        let args: Vec<Arg> = if set.trim().is_empty() {
-            Vec::new()
-        } else {
-            split_unquoted(set, ',')
-                .into_iter()
-                .map(argument)
-                .collect::<Result<_, _>>()?
-        };
-        if args.len() > ARGS_MAX {
-            return Err(format!("an input passes at most {ARGS_MAX} arguments"));
+        if out.len() == INPUTS_MAX {
+            return Err(format!("at most {INPUTS_MAX} inputs a run"));
+        }
+        let mut args = Vec::new();
+        if !set.trim().is_empty() {
+            for arg in split_unquoted(set, ',') {
+                if args.len() == ARGS_MAX {
+                    return Err(format!("an input passes at most {ARGS_MAX} arguments"));
+                }
+                args.push(argument(arg)?);
+            }
         }
         out.push(args);
-    }
-    if out.len() > INPUTS_MAX {
-        return Err(format!("at most {INPUTS_MAX} inputs a run"));
     }
     within_total(out.len(), budget)?;
     Ok(RunSpec {
