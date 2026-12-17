@@ -11,7 +11,7 @@
 //! lists the fields in wire order with their widths and the object field
 //! each came from, following helpers into the members they write.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -537,6 +537,12 @@ struct Ctx<'a> {
     overlay: &'a Overlay,
     /// The overlay's fingerprint, keying the shared decompilation memo.
     overlay_key: u64,
+    /// Writes still available across every level of the current encoding.
+    left: Cell<usize>,
+    /// A site or part of a helper was omitted from the current encoding.
+    cut: Cell<bool>,
+    /// Nodes still available for cached trees, counting an empty result as one.
+    memo_left: Cell<usize>,
     /// Calls in progress. A repeated helper on this path ends the walk.
     path: RefCell<HelperPath>,
     /// A cut depends on both the remaining depth and which helpers are active.
@@ -567,6 +573,9 @@ impl<'a> Ctx<'a> {
             analysis,
             overlay,
             overlay_key,
+            left: Cell::new(FIELDS_MAX),
+            cut: Cell::new(false),
+            memo_left: Cell::new(FIELDS_MAX),
             path: RefCell::default(),
             memo: RefCell::new(FxHashMap::default()),
             seeded: false,
@@ -593,6 +602,8 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        self.left.set(FIELDS_MAX);
+        self.cut.set(false);
         let mut fields = self.writes_of(&lines, &sites, DEPTH_MAX);
         let object = class.map(str::to_owned).or_else(|| param_class(&text));
         if let Some(class) = object {
@@ -627,6 +638,45 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// Reserves nodes before constructing a site or descending into its children.
+    ///
+    /// # Arguments
+    ///
+    /// * `wanted` - Number of writes to add.
+    ///
+    /// # Returns
+    ///
+    /// The number that fit in this encoding.
+    fn reserve_fields(&self, wanted: usize) -> usize {
+        let n = wanted.min(self.left.get());
+        self.left.set(self.left.get() - n);
+        if n < wanted {
+            self.cut.set(true);
+        }
+        n
+    }
+
+    /// Splits a packed write within the remaining field allowance.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The function's lines.
+    /// * `buffer` - The local containing the write.
+    /// * `bits` - Bits written.
+    ///
+    /// # Returns
+    ///
+    /// The components that fit, the first already reserved by the site.
+    fn packed_fields(&self, lines: &[&str], buffer: &str, bits: u64) -> Vec<(String, u64)> {
+        if bits <= 64 {
+            return Vec::new();
+        }
+        let mut parts = packed_components(lines, buffer, bits);
+        let extra = self.reserve_fields(parts.len().saturating_sub(1));
+        parts.truncate(1 + extra);
+        parts
+    }
+
     /// Turns the sites of one text into writes, following helpers.
     ///
     /// # Arguments
@@ -638,16 +688,12 @@ impl<'a> Ctx<'a> {
         let types = declared_types(lines);
         let mut out: Vec<Write> = Vec::new();
         for site in sites {
-            if out.len() >= FIELDS_MAX {
+            if self.reserve_fields(1) == 0 {
                 break;
             }
             let mut writes = match &site.raw {
                 Raw::Bits { bits, buffer } => {
-                    let parts = if *bits > 64 {
-                        packed_components(lines, buffer, *bits)
-                    } else {
-                        Vec::new()
-                    };
+                    let parts = self.packed_fields(lines, buffer, *bits);
                     if parts.is_empty() {
                         vec![Write {
                             order: String::new(),
@@ -740,11 +786,15 @@ impl<'a> Ctx<'a> {
                     } else {
                         self.follow(callee, *index, depth - 1)
                     };
-                    let (kind, bits) = match children.as_slice() {
-                        [] => self.param_kind(callee, *index),
-                        [one] if one.repeat.is_none() => (one.kind.clone(), one.bits),
-                        [len, run] if is_string(len, run) => ("string".to_owned(), 0),
-                        _ => ("struct".to_owned(), 0),
+                    let (kind, bits) = if self.cut.get() {
+                        ("?".to_owned(), 0)
+                    } else {
+                        match children.as_slice() {
+                            [] => self.param_kind(callee, *index),
+                            [one] if one.repeat.is_none() => (one.kind.clone(), one.bits),
+                            [len, run] if is_string(len, run) => ("string".to_owned(), 0),
+                            _ => ("struct".to_owned(), 0),
+                        }
                     };
                     vec![Write {
                         order: String::new(),
@@ -782,6 +832,11 @@ impl<'a> Ctx<'a> {
     /// * `index` - The member's argument index.
     /// * `depth` - Helpers still allowed below.
     fn follow(&self, callee: &str, index: usize, depth: usize) -> Vec<Write> {
+        let before = self.left.get();
+        if before == 0 {
+            self.cut.set(true);
+            return Vec::new();
+        }
         let mut path = self.path.borrow_mut();
         if path
             .iter()
@@ -790,13 +845,21 @@ impl<'a> Ctx<'a> {
             return Vec::new();
         }
         path.push((callee.to_owned(), index, depth));
-        let cached = self.memo.borrow().get(&*path).cloned();
+        let cached = self.memo.borrow().get(&*path).and_then(|writes| {
+            self.left.set(before.checked_sub(count(writes))?);
+            Some(writes.clone())
+        });
         drop(path);
         let found = cached.unwrap_or_else(|| {
             let writes = self.follow_uncached(callee, index, depth);
-            let mut memo = self.memo.borrow_mut();
-            if memo.len() < FIELDS_MAX {
-                memo.insert(self.path.borrow().clone(), writes.clone());
+            let cost = (before - self.left.get()).max(1);
+            if !self.cut.get()
+                && let Some(room) = self.memo_left.get().checked_sub(cost)
+            {
+                self.memo_left.set(room);
+                self.memo
+                    .borrow_mut()
+                    .insert(self.path.borrow().clone(), writes.clone());
             }
             writes
         });
@@ -1374,6 +1437,51 @@ mod tests {
             assert_eq!(count(&writes), 4);
             assert_eq!(fixed_bits(&writes), 16);
         }
+    }
+
+    /// Helper calls, their cached descendants and packed writes share one limit.
+    ///
+    /// # Panics
+    ///
+    /// When a clipped result is reused, a cache hit is free or either limit is passed.
+    #[test]
+    fn encoding_limits_include_cached_helpers_and_packed_children() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        let leaf = "a1->vtable[1](&local_8, 8);\n";
+        let call = "sub_1010(a1, a2 + 8);\n";
+        let packed = "local_8 = local_4 = local_0 = local_m4 = 0;\na1->vtable[1](&local_8, 128);";
+        for (entry, text) in [
+            (0x1000u64, leaf.repeat(FIELDS_MAX - 2) + call),
+            (0x1010, packed.to_owned()),
+            (
+                0x1020,
+                leaf.repeat(3) + &"sub_1050(a1, a2 + 8);\n".repeat(80),
+            ),
+            (0x1030, format!("{leaf}sub_1040(a1, a2 + 8);")),
+            (0x1040, leaf.repeat(FIELDS_MAX - 3)),
+            (0x1050, format!("{leaf}{call}")),
+        ] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            d.text.push_str(&text);
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+        }
+        let fields = |entry| ctx.encoding(entry, None, None).unwrap().fields;
+        let clipped = fields(0x1000);
+        assert_eq!(count(&clipped), FIELDS_MAX);
+        assert_eq!(clipped.last().unwrap().kind, "?");
+        assert!(ctx.memo.borrow().is_empty());
+        let repeated = fields(0x1020);
+        assert_eq!(count(&repeated), FIELDS_MAX);
+        assert_eq!(repeated[3].children[1].children.len(), 4);
+        assert_eq!(repeated.last().unwrap().children[1].children.len(), 2);
+        assert_eq!(ctx.memo_left.get(), FIELDS_MAX - 10);
+        assert_eq!(count(&fields(0x1030)), FIELDS_MAX - 1);
+        assert_eq!(ctx.memo.borrow().len(), 2);
+        assert_eq!(ctx.memo_left.get(), FIELDS_MAX - 10);
     }
 
     /// A string-carrying encoder as decompiled: a length in
