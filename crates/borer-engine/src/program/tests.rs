@@ -1,6 +1,26 @@
 #![expect(clippy::disallowed_methods, reason = "the tests read their own files")]
 use super::{Arch, Program, caught, unusable_path};
 
+/// A shared string spends the allowance for whole keys. Both a previously
+/// recorded full spelling and a later head still match their static twins.
+#[test]
+fn elf_symbol_heads_match_across_the_comparison_limit() {
+    let name = "🦀".repeat(crate::text::OUTSIDE_MAX + 2);
+    let mut keys = super::ElfNames::new(name.len());
+    keys.insert(1, &name);
+    assert!(keys.contains(1, &name));
+    assert!(!keys.by_head);
+    keys.insert(2, &name);
+    assert!(keys.contains(1, &name));
+    assert!(keys.contains(2, &name));
+    assert!(keys.by_head);
+    assert!(!keys.contains(3, &name));
+    assert!(!keys.contains(1, &format!("other{name}")));
+    keys.insert(3, "abc");
+    assert!(!keys.contains(3, "ab"));
+    assert!(keys.contains(3, "abc"));
+}
+
 /// The summary of a file with no code says why code tools have nothing
 /// to read and what its magic names, and claims no width for an
 /// architecture it does not know; it read `arch: unknown (32-bit)`.

@@ -467,6 +467,82 @@ pub(crate) fn named_code(symbols: &[Symbol]) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Matches an ELF's static symbols to its dynamic entries before shortening
+/// their names for display.
+///
+/// Rows may name one string at overlapping offsets. The two tables share
+/// an allowance of twice the file size for long keys. Past that limit,
+/// match only on heads and report the loss of precision.
+struct ElfNames<'a> {
+    /// Dynamic addresses and names, borrowed from the file's string table.
+    dynamic: BTreeSet<(u64, &'a str)>,
+    /// Bytes left for long keys, or `None` once a key did not fit.
+    left: Option<usize>,
+    /// Whether a static symbol was suppressed by a head match alone.
+    by_head: bool,
+}
+
+impl<'a> ElfNames<'a> {
+    /// Sets the shared allowance for long keys.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_len` - File size in bytes.
+    fn new(file_len: usize) -> Self {
+        Self {
+            dynamic: BTreeSet::new(),
+            left: Some(file_len.saturating_mul(2)),
+            by_head: false,
+        }
+    }
+
+    /// Tells whether a name can be compared whole, charging a long key
+    /// once per tree operation.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Symbol name in the file.
+    fn whole(&mut self, raw: &str) -> bool {
+        if raw.len() <= crate::text::OUTSIDE_MAX {
+            return true;
+        }
+        self.left = self.left.and_then(|n| n.checked_sub(raw.len()));
+        self.left.is_some()
+    }
+
+    /// Records a dynamic symbol or a slot it names.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Export or import slot address.
+    /// * `raw` - Symbol name in the dynamic string table.
+    fn insert(&mut self, addr: u64, raw: &'a str) {
+        let key = if self.whole(raw) { raw } else { head(raw) };
+        self.dynamic.insert((addr, key));
+    }
+
+    /// Looks up a static name. The first key at or past the head also
+    /// finds twins recorded whole before the budget ran out.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Symbol address.
+    /// * `raw` - Symbol name in the static string table.
+    fn contains(&mut self, addr: u64, raw: &str) -> bool {
+        if self.whole(raw) {
+            return self.dynamic.contains(&(addr, raw));
+        }
+        let prefix = head(raw);
+        let found = self
+            .dynamic
+            .range((addr, prefix)..)
+            .next()
+            .is_some_and(|&(at, name)| at == addr && head(name) == prefix);
+        self.by_head |= found;
+        found
+    }
+}
+
 /// Returns an ELF's `PT_LOAD` segments as sections, for a file with no
 /// section table: `LOAD0`, `LOAD1`, ... in header order.
 ///
@@ -1326,7 +1402,7 @@ impl Program {
                 }
                 relocs = applied.relocs;
                 let strs = &elf.dynstrtab;
-                let mut exported: BTreeSet<(u64, &str)> = BTreeSet::new();
+                let mut exported = ElfNames::new(bytes.len());
                 for (i, sym) in elf.dynsyms.iter().enumerate() {
                     let Some(raw) = strs.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
                         continue;
@@ -1334,7 +1410,7 @@ impl Program {
                     if sym.st_shndx == 0 {
                         let slots = slots_of.get(&i).map_or(&[0][..], Vec::as_slice);
                         for &addr in slots {
-                            exported.insert((addr, head(raw)));
+                            exported.insert(addr, raw);
                             symbols.push(Symbol {
                                 name: names.take(raw),
                                 addr,
@@ -1342,7 +1418,7 @@ impl Program {
                             });
                         }
                     } else if sym.st_value != 0 {
-                        exported.insert((sym.st_value, head(raw)));
+                        exported.insert(sym.st_value, raw);
                         symbols.push(Symbol {
                             name: names.take(raw),
                             addr: sym.st_value,
@@ -1361,29 +1437,29 @@ impl Program {
                     let Some(raw) = elf.strtab.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
                         continue;
                     };
-                    let shown = head(raw);
-                    if is_data {
-                        if !exported.contains(&(sym.st_value, shown)) {
-                            symbols.push(Symbol {
-                                name: names.take(raw),
-                                addr: sym.st_value,
-                                kind: SymbolKind::Data,
-                            });
-                        }
-                        continue;
-                    }
-                    if sym.st_size != 0
+                    if is_code
+                        && sym.st_size != 0
                         && let Some(end) = sym.st_value.checked_add(sym.st_size)
                     {
                         function_ranges.push((sym.st_value, end));
                     }
-                    if !exported.contains(&(sym.st_value, shown)) {
+                    if !exported.contains(sym.st_value, raw) {
                         symbols.push(Symbol {
                             name: names.take(raw),
                             addr: sym.st_value,
-                            kind: SymbolKind::Local,
+                            kind: if is_data {
+                                SymbolKind::Data
+                            } else {
+                                SymbolKind::Local
+                            },
                         });
                     }
+                }
+                if exported.by_head {
+                    lenient.push(
+                        "ELF symbols with matching name prefixes were treated as duplicates after the comparison budget ran out"
+                            .to_owned(),
+                    );
                 }
                 let mut unwind = 0usize;
                 if let Some(sec) = sections.iter().find(|s| s.name == ".eh_frame")
