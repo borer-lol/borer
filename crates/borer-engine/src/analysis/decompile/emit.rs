@@ -861,7 +861,6 @@ pub(super) fn try_loop<L: Lifter>(
     st.loops.pop();
     st.bound = saved_bound;
     st.skipped = saved_skipped;
-    let header_goto = goto(st.blocks[i].start);
     let range: BTreeSet<usize> = (min..=max).filter(|b| !skipped.contains(b)).collect();
     let exits: BTreeSet<usize> = range
         .iter()
@@ -917,20 +916,18 @@ pub(super) fn try_loop<L: Lifter>(
     for l in buf.lines() {
         let level = at_loop_level(l, &mut open);
         let at_continue = at_continue_level(l, &mut open_continue);
-        if at_continue && let Some(pos) = l.find(&header_goto) {
-            lines.push(format!("{}continue;", &l[..pos]));
-            continue;
-        }
-        if !level {
+        let Some((prefix, va)) = loop_jump(l) else {
             lines.push(l.to_owned());
             continue;
+        };
+        if at_continue && va == st.blocks[i].start {
+            lines.push(format!("{prefix}continue;"));
+            continue;
         }
-        let target = goto_address(l).and_then(|va| st.index_of(va));
-        let goto_at = l.rfind("goto ").unwrap_or(l.len());
-        match target {
+        match st.index_of(va).filter(|_| level) {
             Some(x) if Some(x) == join => {
                 has_break = true;
-                lines.push(format!("{}break;", &l[..goto_at]));
+                lines.push(format!("{prefix}break;"));
             }
             Some(x) if absorbed.contains_key(&x) => {
                 if !inline.contains_key(&x)
@@ -949,7 +946,6 @@ pub(super) fn try_loop<L: Lifter>(
                     continue;
                 };
                 has_break |= body_lines.iter().any(|l| breaks(l.trim()));
-                let prefix = &l[..goto_at];
                 if prefix.trim().is_empty() {
                     lines.extend(body_lines.iter().map(|t| format!("{prefix}{t}")));
                 } else {
@@ -1889,20 +1885,18 @@ pub(super) fn emit_run<L: Lifter>(
         kept.pop();
     }
     if let Some(exit_start) = loop_exit {
-        let break_goto = goto(exit_start);
         let mut open: Vec<Scope> = Vec::new();
         let mut open_continue: Vec<Scope> = Vec::new();
         for l in &mut kept {
             let level = at_loop_level(l, &mut open);
             let at_continue = at_continue_level(l, &mut open_continue);
-            if level && let Some(pos) = l.find(&break_goto) {
-                *l = format!("{}break;", &l[..pos]);
-            } else if at_continue
-                && join_start != Some(exit_start)
-                && let Some(j) = &join_goto
-                && let Some(pos) = l.find(j)
-            {
-                *l = format!("{}continue;", &l[..pos]);
+            let Some((prefix, va)) = loop_jump(l) else {
+                continue;
+            };
+            if level && va == exit_start {
+                *l = format!("{prefix}break;");
+            } else if at_continue && va != exit_start && join_start == Some(va) {
+                *l = format!("{prefix}continue;");
             }
         }
     }
@@ -1910,4 +1904,27 @@ pub(super) fn emit_run<L: Lifter>(
         out.push_str(&l);
         out.push('\n');
     }
+}
+
+/// Reads a direct jump at the end of a statement in a loop.
+///
+/// # Arguments
+///
+/// * `line` - One emitted line.
+///
+/// # Returns
+///
+/// The indentation and optional guard or case labels, and the target address.
+/// A jump spelled inside a string or comment is not a statement.
+fn loop_jump(line: &str) -> Option<(&str, u64)> {
+    let (prefix, name) = line.strip_suffix(';')?.rsplit_once("goto ")?;
+    let head = prefix.trim_start();
+    let statement = head.is_empty()
+        || head.starts_with("if (") && head.ends_with(") ")
+        || head.starts_with("case ") && head.ends_with(": ")
+        || head == "default: ";
+    if !statement || head.contains("//") && lexer::Line::of(line).token_at(prefix.len()).is_none() {
+        return None;
+    }
+    Some((prefix, label_address(name)?))
 }
