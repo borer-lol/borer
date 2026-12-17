@@ -157,73 +157,60 @@ pub(super) fn value_hints(
     statics: &BTreeSet<u64>,
     held: &FirstMembers,
 ) -> ValueHints {
-    let member_of = |f: &Function| -> Option<String> {
-        let entry = f.entry;
-        if statics.contains(&entry) {
-            return None;
-        }
-        let name = renames.get(&entry).or(f.name.as_ref())?;
-        let class = class_of(name)?;
-        let member = match (&f.signature, scans.get(&entry)) {
-            (Some(sig), Some(scan)) => {
-                sig.is_const || scan.args_read > sig.params.len() + usize::from(sig.by_pointer)
-            }
-            (Some(_), None) => false,
-            (None, _) => true,
-        };
-        member.then(|| class.to_owned())
-    };
     let mut ret_votes: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     let mut field_votes: BTreeMap<(String, u64), BTreeSet<String>> = BTreeMap::new();
     let mut type_votes: BTreeMap<(String, u64), BTreeSet<String>> = BTreeMap::new();
     for f in &analysis.functions {
-        let Some(class) = member_of(f) else {
-            continue;
-        };
         let Some(scan) = scans.get(&f.entry) else {
             continue;
         };
-        for (target, pos, val) in &scan.calls {
-            let pos = usize::from(*pos);
-            let callee = analysis.function(*target);
-            let member = callee.and_then(member_of);
-            let lead = usize::from(member.is_some())
-                + usize::from(
-                    callee
-                        .and_then(|c| c.signature.as_ref())
-                        .is_some_and(|s| s.by_pointer),
-                );
-            let declared = callee
-                .and_then(|c| c.signature.as_ref())
-                .and_then(|s| pos.checked_sub(lead).and_then(|i| s.params.get(i)));
-            let (points_at, embedded) = if pos == 0 {
-                let recv = member.or_else(|| hints.get(target)?.get(&0).cloned());
-                (recv.clone(), recv)
-            } else if let Some(ty) = declared {
-                (
-                    crate::analysis::decompile::pointee_class(ty).map(str::to_owned),
-                    Some(object_type(ty)).filter(|t| !t.is_empty()),
-                )
-            } else {
-                (None, None)
-            };
-            match (val, points_at, embedded) {
-                (Tracked::Result(callee), Some(c), _) => {
-                    ret_votes.entry(*callee).or_default().insert(c);
+        let Some(class) = receiver_class(f, renames, statics, scans) else {
+            continue;
+        };
+        for group in scan.calls.chunk_by(|a, b| a.0 == b.0) {
+            let target = group[0].0;
+            let callee = analysis.function(target);
+            let member = callee
+                .filter(|c| c.signature.is_none() || scans.contains_key(&target))
+                .and_then(|c| receiver_class(c, renames, statics, scans));
+            let sig = callee.and_then(|c| c.signature.as_ref());
+            let lead =
+                usize::from(member.is_some()) + usize::from(sig.is_some_and(|s| s.by_pointer));
+            for (_, pos, val) in group {
+                let pos = usize::from(*pos);
+                let declared =
+                    sig.and_then(|s| pos.checked_sub(lead).and_then(|i| s.params.get(i)));
+                let (points_at, embedded) = if pos == 0 {
+                    let recv = member
+                        .map(str::to_owned)
+                        .or_else(|| hints.get(&target)?.get(&0).cloned());
+                    (recv.clone(), recv)
+                } else if let Some(ty) = declared {
+                    (
+                        crate::analysis::decompile::pointee_class(ty).map(str::to_owned),
+                        Some(object_type(ty)).filter(|t| !t.is_empty()),
+                    )
+                } else {
+                    (None, None)
+                };
+                match (val, points_at, embedded) {
+                    (Tracked::Result(callee), Some(c), _) => {
+                        ret_votes.entry(*callee).or_default().insert(c);
+                    }
+                    (Tracked::Field(off), Some(c), _) => {
+                        field_votes
+                            .entry((class.to_owned(), *off))
+                            .or_default()
+                            .insert(c);
+                    }
+                    (Tracked::FieldAddr(off), _, Some(t)) => {
+                        type_votes
+                            .entry((class.to_owned(), *off))
+                            .or_default()
+                            .insert(t);
+                    }
+                    _ => {}
                 }
-                (Tracked::Field(off), Some(c), _) => {
-                    field_votes
-                        .entry((class.clone(), *off))
-                        .or_default()
-                        .insert(c);
-                }
-                (Tracked::FieldAddr(off), _, Some(t)) => {
-                    type_votes
-                        .entry((class.clone(), *off))
-                        .or_default()
-                        .insert(t);
-                }
-                _ => {}
             }
         }
     }
@@ -282,6 +269,45 @@ fn receiver_votes_prefer_members_and_keep_hint_fallbacks() {
                 .map(String::as_str),
             Some(class)
         );
+    }
+}
+
+/// Adjacent arguments of the same call share a receiver but keep their own types.
+///
+/// # Panics
+///
+/// When the receiver or either embedded object loses its vote.
+#[test]
+fn adjacent_arguments_keep_their_declared_types() {
+    let mut a = Analysis::compute(&crate::program::Program::raw_x64(&[0xc3]));
+    let f = a.function_mut(0x1000).expect("entry");
+    f.name = Some("Owner::read".to_owned());
+    f.signature = Some(crate::analysis::Signature {
+        ret: "void".to_owned(),
+        name: "Owner::read".to_owned(),
+        params: vec!["Left &".to_owned(), "Right &".to_owned()],
+        is_const: true,
+        by_pointer: false,
+    });
+    let scan = Scan {
+        calls: vec![
+            (0x1000, 0, Tracked::FieldAddr(8)),
+            (0x1000, 1, Tracked::FieldAddr(16)),
+            (0x1000, 2, Tracked::FieldAddr(24)),
+        ],
+        ..Scan::default()
+    };
+    let votes = value_hints(
+        &a,
+        &BTreeMap::new(),
+        &[(0x1000, scan)].into(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &FirstMembers::default(),
+    );
+    for (offset, ty) in [(8, "Owner"), (16, "Left"), (24, "Right")] {
+        assert_eq!(votes.types[&("Owner".to_owned(), offset)], ty);
     }
 }
 
