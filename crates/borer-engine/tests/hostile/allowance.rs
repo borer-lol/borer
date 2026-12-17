@@ -859,6 +859,38 @@ fn an_implausible_export_note_names_the_allowance_it_was_judged_by() {
     assert!(!summary.contains("for the exception table"), "{summary}");
 }
 
+/// A partial indirect row cannot turn a declared function into a chunk.
+///
+/// # Panics
+///
+/// When the first range is lost before the second row fits or its valid
+/// indirection is ignored once both rows fit.
+#[test]
+fn indirect_unwind_requires_a_complete_directory_row() {
+    let _serial = serial();
+    let mut data = vec![0u8; 0x200];
+    for (i, word) in [0x1000, 0x1006, RDATA + 13, 0x1100, 0x1101, RDATA + 0x100]
+        .into_iter()
+        .enumerate()
+    {
+        put32(&mut data, i * 4, word);
+    }
+    data[0x100] = 0x21;
+    let sections = super::tables::with_rdata(data);
+    let read = |size| load(pe(&sections, &[(EXCEPTION_DIR, RDATA, size)]));
+    let first = (IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1006);
+    for size in [13, 23] {
+        let p = read(size);
+        assert_eq!(p.function_ranges, [first]);
+        assert!(p.headers.chained_chunks.is_empty());
+    }
+    let p = read(24);
+    assert_eq!(
+        p.headers.chained_chunks,
+        [first, (IMAGE_BASE + 0x1100, IMAGE_BASE + 0x1101)]
+    );
+}
+
 /// An x64 entry whose unwind info is chained, `21 00 00 00`, but whose
 /// chained entry runs past the end of the file is a chunk, as its flag
 /// says and as Windows reads it, not a function start.
