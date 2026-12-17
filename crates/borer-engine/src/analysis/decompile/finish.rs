@@ -670,7 +670,7 @@ pub(super) fn split_returns(text: &str) -> String {
 fn split_return_at(lines: &mut Vec<String>, r: usize) -> Option<usize> {
     let ret = lines.get(r)?;
     let v = ret.trim().strip_prefix("return ")?.strip_suffix(';')?;
-    if !is_plain_var(v) || v.starts_with("local_") || is_global_name(v) {
+    if !is_plain_var(v) || v.starts_with("local_") {
         return None;
     }
     let ind = indent_of(ret);
