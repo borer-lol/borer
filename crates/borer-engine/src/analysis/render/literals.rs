@@ -1,6 +1,7 @@
 //! Strings in both directions: the functions a string leads to, and the strings
 //! a program generates.
 
+use super::listing::lower_contains;
 use super::*;
 
 /// Most strings one function's row lists.
@@ -764,7 +765,7 @@ pub fn generated_summary(p: &Program, a: &Analysis) -> Summary {
 fn recovered_matching<'a>(all: &'a Recovery, filter: &str) -> impl Iterator<Item = &'a Generated> {
     all.found
         .iter()
-        .filter(move |g| super::listing::lower_contains(&g.text, filter))
+        .filter(move |g| lower_contains(&g.text, filter))
 }
 
 /// Recovers the strings a program generates, by running its generators.
