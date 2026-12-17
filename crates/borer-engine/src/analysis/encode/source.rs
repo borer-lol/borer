@@ -68,7 +68,7 @@ pub(crate) fn number(s: &str) -> Option<(u64, usize)> {
         None => (t, 10, 0),
     };
     let len = digits
-        .find(|c: char| !c.is_ascii_hexdigit())
+        .find(|c: char| !c.is_digit(radix))
         .unwrap_or(digits.len());
     if len == 0 {
         return None;
@@ -499,4 +499,12 @@ pub(super) fn out_arg_source_below(
         let name = crate::analysis::protos::local_name(base);
         out_arg_source_below(lines, at, &name, below)
     })
+}
+
+/// Checks that a numeric prefix and a complete literal keep distinct bounds.
+#[test]
+fn number_stops_at_the_first_non_digit_for_its_radix() {
+    assert_eq!(number("  12abc"), Some((12, 4)));
+    assert_eq!(number("0x1f!"), Some((31, 4)));
+    assert_eq!(literal("12abc"), None);
 }
