@@ -1851,3 +1851,17 @@ fn folding_a_copy_skips_writes_in_strings_and_comments() {
     let write = "tmp_4 = rbx;\nrbx = sub_1();\nsub_2(tmp_4, rbx);\n";
     assert!(cleanup(write).contains("sub_2(tmp_4, rbx);"));
 }
+
+/// A zero belongs to a null test only when the other operand is a pointer.
+#[test]
+fn a_zero_compared_to_an_indexed_integer_stays_numeric() {
+    let raw = concat!(
+        "// signature: int32_t f(uint32_t *a1, int32_t a2)\n\n",
+        "check(a2 != 0 == a1, 0 == a1[1]);\n",
+        "return 0 != a1;\n"
+    );
+    let out = polish(raw, 64, &borer_engine::pack::Packs::default());
+    assert!(out.contains("a2 != 0 == a1"), "{out}");
+    assert!(out.contains("0 == a1[1]"), "{out}");
+    assert!(out.contains("nullptr != a1"), "{out}");
+}
