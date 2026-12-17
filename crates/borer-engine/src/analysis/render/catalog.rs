@@ -209,8 +209,27 @@ fn asserted_members(p: &Program, a: &Analysis, o: &Overlay) -> (BTreeMap<String,
     let mut fields: BTreeMap<String, Asserted> = BTreeMap::new();
     let mut members = Named::new();
     for (target, lit) in literal_targets(p, a).iter() {
-        let sites = a.xrefs_to(*target);
-        let mut owners: Vec<(String, u64)> = Vec::new();
+        let raw = cstr_at(p, *target, 4, MEMBER_STRING_CAP);
+        if !lit.contains("this->")
+            && !raw
+                .as_ref()
+                .is_some_and(|(_, text)| text.contains("this->"))
+        {
+            continue;
+        }
+        let functions: BTreeSet<_> = a
+            .xrefs_to(*target)
+            .iter()
+            .filter_map(|s| s.from_entry)
+            .collect();
+        let owners: Vec<_> = functions
+            .iter()
+            .filter_map(|&entry| {
+                let name = name_of(a, o, entry);
+                let class = crate::analysis::classes::class_of(&name)?;
+                Some((class.to_owned(), entry))
+            })
+            .collect();
         let mut rest = lit.as_str();
         while let Some(at) = rest.find("this->") {
             let tail = rest.get(at + 6..).unwrap_or("");
@@ -228,19 +247,11 @@ fn asserted_members(p: &Program, a: &Analysis, o: &Overlay) -> (BTreeMap<String,
             {
                 e.conditions.insert(text.to_owned());
             }
-            owners.clear();
-            for site in sites {
-                let Some(entry) = site.from_entry else {
-                    continue;
-                };
-                e.functions.insert(entry);
-                if let Some(class) = crate::analysis::classes::class_of(&name_of(a, o, entry)) {
-                    e.classes.insert(class.to_owned());
-                    owners.push((class.to_owned(), entry));
-                }
-            }
+            e.functions.extend(&functions);
+            e.classes
+                .extend(owners.iter().map(|(class, _)| class.clone()));
         }
-        let Some((_, raw)) = cstr_at(p, *target, 4, MEMBER_STRING_CAP) else {
+        let Some((_, raw)) = raw else {
             continue;
         };
         for (name, how) in this_members(&raw) {
@@ -1308,6 +1319,43 @@ mod tests {
     use super::{Receiver, Tier, budgeted, render_pairs, site_list};
     use crate::analysis::Overlay;
     use crate::analysis::stated::Field;
+
+    /// Keeps a member at an interior reference beyond the displayed literal.
+    #[test]
+    fn member_owners_do_not_depend_on_the_displayed_prefix() {
+        use crate::analysis::{Analysis, RefKind, RefSite};
+        use crate::program::{Arch, Program, Section};
+
+        let mut bytes = vec![b' '; 402];
+        bytes[..6].copy_from_slice(b"this->");
+        bytes.extend_from_slice(b"this->width\0");
+        let data = Section::mapped(
+            ".data",
+            0x2000,
+            0,
+            crate::num::from_usize(bytes.len()),
+            false,
+            false,
+        );
+        let p = Program::raw(bytes, Arch::X86_64, 0, None, vec![data]);
+        let mut a = Analysis::default();
+        a.xrefs.insert(
+            0x2100,
+            vec![RefSite {
+                va: 0x1000,
+                kind: RefKind::Data,
+                from_entry: Some(0x1000),
+            }],
+        );
+        let mut o = Overlay::default();
+        o.names.insert(0x1000, "Box::check".to_owned());
+        let (fields, members) = super::asserted_members(&p, &a, &o);
+        assert!(fields.is_empty());
+        assert_eq!(
+            members[&("Box".to_owned(), "width".to_owned())],
+            BTreeSet::from([0x1000])
+        );
+    }
 
     /// The read budget is spent round-robin by class, so a class late in
     /// the order is read as far as an early one, and never past the cap.
