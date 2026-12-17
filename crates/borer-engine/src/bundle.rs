@@ -398,6 +398,23 @@ const INNO_TABLES: [([u8; 12], usize); 2] = [
 /// The text an Inno Setup data block opens with, back to front ([`reversed`]).
 const INNO_DATA: [u8; 23] = reversed(b"Inno Setup Setup Data (");
 
+/// Two setup blocks at the same offset describe a single byte range.
+///
+/// # Panics
+///
+/// When the listing counts the range twice or loses its end.
+#[test]
+fn inno_setup_keeps_one_entry_per_start() {
+    let mut bytes = [0; 96];
+    bytes[..12].copy_from_slice(&forward(&INNO_TABLES[0].0));
+    bytes[16..20].copy_from_slice(&96u32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&64u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&64u32.to_le_bytes());
+    let bundle = inno(&bytes).expect("a setup table");
+    assert_eq!(bundle.entries.len(), 1);
+    assert_eq!((bundle.entries[0].off, bundle.entries[0].size), (64, 32));
+}
+
 /// Reads an Inno Setup loader's offset table: where the compressed setup
 /// program, the setup data and the file data start.
 ///
@@ -435,7 +452,8 @@ fn inno(bytes: &[u8]) -> Option<Bundle> {
     blocks.sort_by_key(|b| b.1);
     let starts: Vec<u64> = blocks.iter().map(|b| b.1).collect();
     let entries = blocks
-        .iter()
+        .chunk_by(|a, b| a.1 == b.1)
+        .filter_map(|run| run.first())
         .filter(|(_, off, _)| *off > 0 && *off < end)
         .map(|&(name, off, unpacked)| Entry {
             name: name.to_owned(),
