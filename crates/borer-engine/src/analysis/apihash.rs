@@ -272,7 +272,7 @@ fn plausible(program: &Program, v: u32) -> bool {
 pub fn find_api_hashes(program: &Program, analysis: &Analysis) -> Arc<Vec<ApiHash>> {
     analysis
         .derived
-        .get_or_build("api_hashes", (), || scan(program, analysis))
+        .get_or_build("api_hashes", (), || scan(program, analysis, HITS_MAX))
 }
 
 /// Finds the constants that hash a known API name, as
@@ -282,11 +282,12 @@ pub fn find_api_hashes(program: &Program, analysis: &Analysis) -> Arc<Vec<ApiHas
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - Its functions.
+/// * `limit` - Maximum number of distinct hits, at least one.
 ///
 /// # Returns
 ///
 /// The hits by address, as [`find_api_hashes`] describes them.
-fn scan(program: &Program, analysis: &Analysis) -> Vec<ApiHash> {
+fn scan(program: &Program, analysis: &Analysis, limit: usize) -> Vec<ApiHash> {
     let Some(bitness) = program.arch.bitness() else {
         return Vec::new();
     };
@@ -311,7 +312,7 @@ fn scan(program: &Program, analysis: &Analysis) -> Vec<ApiHash> {
     let mut hits: BTreeMap<u64, ApiHash> = BTreeMap::new();
     for f in &analysis.functions {
         let mut found: Vec<u64> = Vec::new();
-        for b in &f.blocks {
+        'blocks: for b in &f.blocks {
             let len = crate::num::saturating_usize(b.end.saturating_sub(b.start));
             let Some(bytes) = program.read_va(b.start, len) else {
                 continue;
@@ -344,19 +345,19 @@ fn scan(program: &Program, analysis: &Analysis) -> Vec<ApiHash> {
                     },
                 );
                 found.push(i.ip());
-                if hits.len() >= HITS_MAX {
-                    break;
+                if hits.len() >= limit {
+                    break 'blocks;
                 }
             }
         }
         corroborate(&mut hits, &found, |_, _| true);
-        if hits.len() >= HITS_MAX {
+        if hits.len() >= limit {
             return hits.into_values().collect();
         }
     }
     let mut data: Vec<u64> = Vec::new();
     let mut budget = DATA_MAX;
-    for s in program.sections.iter().filter(|s| !s.executable) {
+    'sections: for s in program.sections.iter().filter(|s| !s.executable) {
         let len = crate::num::saturating_usize(s.file_size).min(budget);
         let Some(bytes) = program.read_va(s.va.0, len) else {
             continue;
@@ -382,8 +383,8 @@ fn scan(program: &Program, analysis: &Analysis) -> Vec<ApiHash> {
                 },
             );
             data.push(va);
-            if hits.len() >= HITS_MAX {
-                break;
+            if hits.len() >= limit {
+                break 'sections;
             }
         }
     }
@@ -483,6 +484,42 @@ mod tests {
     use super::{Scheme, api_hashes_tsv, find_api_hashes, hash};
     use crate::analysis::Analysis;
     use crate::program::Program;
+
+    /// The hit budget covers all blocks of a function and all data sections.
+    ///
+    /// # Panics
+    ///
+    /// When a later block or section adds a hit after the budget runs out.
+    #[test]
+    fn hit_limits_span_blocks_and_sections() {
+        use crate::program::{Arch, Section};
+
+        let p = Program::raw_x64(&[
+            0xb9, 0x4c, 0x77, 0x26, 0x07, // ASM: mov ecx,0x0726774c
+            0x75, 0x05, // ASM: jne ret
+            0xba, 0x49, 0xf7, 0x02, 0x78, // ASM: mov edx,0x7802f749
+            0xc3, // ASM: ret
+        ]);
+        let a = Analysis::compute(&p);
+        assert_eq!(super::scan(&p, &a, 2).len(), 2);
+        assert_eq!(super::scan(&p, &a, 1).len(), 1);
+
+        let p = Program::raw(
+            vec![
+                0x4c, 0x77, 0x26, 0x07, 0x49, 0xf7, 0x02, 0x78, 0x4c, 0x77, 0x26, 0x07,
+            ],
+            Arch::X86_64,
+            0,
+            None,
+            vec![
+                Section::mapped("a", 0x1000, 0, 8, false, false),
+                Section::mapped("b", 0x1008, 8, 4, false, false),
+            ],
+        );
+        let a = Analysis::compute(&p);
+        assert_eq!(super::scan(&p, &a, 3).len(), 3);
+        assert_eq!(super::scan(&p, &a, 2).len(), 2);
+    }
 
     /// Two constants in one function that hash under one scheme confirm
     /// each other; a constant alone is listed as unconfirmed, and a small
