@@ -1235,7 +1235,7 @@ fn var_taken(
 /// * `text` - The text searched.
 /// * `word` - The identifier.
 fn names_word(text: &str, word: &str) -> bool {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
     !word.is_empty()
         && text.match_indices(word).any(|(i, _)| {
             !text[..i].chars().next_back().is_some_and(ident)
@@ -1664,4 +1664,11 @@ pub fn revert(
 #[must_use]
 pub fn open_question(comment: &str) -> Option<&str> {
     comment.trim_start().strip_prefix('?')
+}
+
+/// Checks that a variable name stands alone even beside Unicode letters.
+#[test]
+fn variable_names_must_end_at_a_word_boundary() {
+    assert!(!names_word("a1é + βa1", "a1"));
+    assert!(names_word("β + (a1)", "a1"));
 }
