@@ -26,14 +26,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from check import ratchet  # noqa: E402
 from check.sizes import blank  # noqa: E402
-from check.strip_comments import is_app_build_output  # noqa: E402
+from check.strip_comments import app_sources  # noqa: E402
 from harness.root import ROOT  # noqa: E402
 
 ENGINE = "crates/borer-engine/src/"
 """The engine source the decoder and hash-map rules hold, from the repo root."""
-
-APP = "app/"
-"""The desktop app workspace, where standard hash maps are forbidden everywhere."""
 
 HASH_MAP_RULE = (
     "std hash map outside fxmap.rs",
@@ -67,14 +64,12 @@ def uses() -> dict[str, int]:
         for rule, pattern, home in RULES:
             if not rel.startswith(ENGINE + home) and (n := len(pattern.findall(text))):
                 found[f"{rule}: {rel}"] = n
-    app_root = ROOT / APP
-    if app_root.is_dir():
-        rule, pattern, _ = HASH_MAP_RULE
-        for path in sorted(p for p in app_root.rglob("*.rs") if not is_app_build_output(p)):
-            rel = path.relative_to(ROOT).as_posix()
-            text = blank(path.read_text(encoding="utf-8"))
-            if n := len(pattern.findall(text)):
-                found[f"{rule}: {rel}"] = n
+    rule, pattern, _ = HASH_MAP_RULE
+    for path in sorted(app_sources()):
+        rel = path.relative_to(ROOT).as_posix()
+        text = blank(path.read_text(encoding="utf-8"))
+        if n := len(pattern.findall(text)):
+            found[f"{rule}: {rel}"] = n
     return found
 
 
