@@ -1205,22 +1205,21 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 ///
 /// # Arguments
 ///
-/// * `text` - The hex, with spaces allowed between pairs.
+/// * `text` - The hex, with whitespace ignored.
 ///
 /// # Returns
 ///
-/// The bytes, or `None` when a character is not a hex digit or the count of
-/// digits is odd.
+/// The bytes, or `None` when there are no digits, an odd count of digits
+/// or any character other than a hex digit or whitespace.
 #[must_use]
 pub fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
-    let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean.is_empty() || !clean.len().is_multiple_of(2) {
-        return None;
+    let mut digits = text.chars().filter(|c| !c.is_whitespace());
+    let mut bytes = Vec::new();
+    while let Some(high) = digits.next() {
+        let byte = (high.to_digit(16)? << 4) | digits.next()?.to_digit(16)?;
+        bytes.push(u8::try_from(byte).ok()?);
     }
-    (0..clean.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(clean.get(i..i + 2)?, 16).ok())
-        .collect()
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// What one step of an edit script does ([`Edit`]).
@@ -1393,6 +1392,21 @@ mod tests {
         Aimed, Edit, OUTSIDE_MAX, Op, PATH_MAX, aimed, aimed_lines, edit_script, edits_within,
         fenced, head, nearest, one_line, plural, quoted, short_path,
     };
+
+    /// Hex bytes require two digits each after removing whitespace.
+    ///
+    /// # Panics
+    ///
+    /// When a sign or an incomplete pair reads as a byte, or spacing changes the bytes.
+    #[test]
+    fn hex_pairs_require_two_digits() {
+        use super::parse_hex_bytes;
+
+        assert_eq!(parse_hex_bytes(" a\tB\u{2003}0f\n"), Some(vec![0xab, 0x0f]));
+        for invalid in ["+f", "00 +1", "f+", "0x", "é", "abc", " \t"] {
+            assert_eq!(parse_hex_bytes(invalid), None, "{invalid:?}");
+        }
+    }
 
     /// The edit script deletes and inserts only the lines that differ, each
     /// placed by the lines of both lists before it, and gives up past its
