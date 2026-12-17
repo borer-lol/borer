@@ -887,6 +887,10 @@ fn literal_lambda(program: &Program, bitness: u32, entry: u64) -> Option<String>
 }
 
 /// Checks that a property's name alone cannot stand for a complete row.
+///
+/// # Panics
+///
+/// When a property is read from an incomplete table.
 #[test]
 fn qt_properties_require_all_three_words_after_the_header() {
     use crate::program::{Arch, Section};
@@ -906,6 +910,10 @@ fn qt_properties_require_all_three_words_after_the_header() {
 }
 
 /// Checks that candidate probing preserves alignment and the last full header.
+///
+/// # Panics
+///
+/// When an unaligned or incomplete marker is accepted.
 #[test]
 fn qt_table_candidates_need_an_aligned_marker_and_a_header() {
     let mut bytes = [0u8; 32];

@@ -635,6 +635,10 @@ fn parse_u64(word: &str) -> Option<u64> {
 }
 
 /// Marks an incomplete block even when the row budget has room to spare.
+///
+/// # Panics
+///
+/// When the listing leaves a short read unmarked.
 #[test]
 fn a_block_listing_marks_an_early_end_of_bytes() {
     use crate::program::{Arch, Section};

@@ -1667,6 +1667,10 @@ pub fn open_question(comment: &str) -> Option<&str> {
 }
 
 /// Checks that a variable name stands alone even beside Unicode letters.
+///
+/// # Panics
+///
+/// When a Unicode letter splits an identifier or punctuation hides it.
 #[test]
 fn variable_names_must_end_at_a_word_boundary() {
     assert!(!names_word("a1é + βa1", "a1"));

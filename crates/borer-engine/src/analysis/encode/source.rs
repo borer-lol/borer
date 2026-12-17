@@ -502,6 +502,10 @@ pub(super) fn out_arg_source_below(
 }
 
 /// Checks that a numeric prefix and a complete literal keep distinct bounds.
+///
+/// # Panics
+///
+/// When a numeric prefix includes a digit outside its radix.
 #[test]
 fn number_stops_at_the_first_non_digit_for_its_radix() {
     assert_eq!(number("  12abc"), Some((12, 4)));

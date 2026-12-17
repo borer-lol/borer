@@ -498,6 +498,10 @@ mod tests {
     use super::*;
 
     /// Checks that intervening messages cannot split two names of one route.
+    ///
+    /// # Panics
+    ///
+    /// When one port lists the same identifier more than once.
     #[test]
     fn one_id_is_listed_once_per_port_across_accept_methods() {
         let route = |class: &str, id, message: &str, accept| Route {

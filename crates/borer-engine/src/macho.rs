@@ -1144,6 +1144,10 @@ mod tests {
 
     /// A regular page repeats its first function and needs both words of
     /// each later entry to contribute another start.
+    ///
+    /// # Panics
+    ///
+    /// When an incomplete or repeated entry adds a function start.
     #[test]
     fn regular_pages_count_only_new_complete_starts() {
         let words = [

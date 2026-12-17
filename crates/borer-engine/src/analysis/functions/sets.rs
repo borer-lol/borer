@@ -864,6 +864,10 @@ mod tests {
     }
 
     /// Checks the strict successor across a hole and at the final address.
+    ///
+    /// # Panics
+    ///
+    /// When a search misses a closer address or wraps at the address limit.
     #[test]
     fn the_nearest_spill_bounds_a_successor_search() {
         let mut set = AddrSet::new(&wide());
