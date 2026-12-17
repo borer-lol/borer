@@ -1427,3 +1427,19 @@ fn a_scalar_compare_on_a_packed_mask_agrees_with_the_emulator() {
         );
     }
 }
+
+/// A System V header ends the floating bank at the last vector read.
+#[test]
+fn the_eighth_float_does_not_type_later_integer_parameters() {
+    let mut p = program64(&[
+        0xf3, 0x0f, 0x2c, 0xc7, // ASM: cvttss2si eax,xmm7
+        0x48, 0x03, 0x44, 0x24, 0x20, // ASM: add rax,[rsp+0x20]
+        0xc3, // ASM: ret
+    ]);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(
+        text.contains("float a8, uint64_t a9, uint64_t a10"),
+        "{text}"
+    );
+}

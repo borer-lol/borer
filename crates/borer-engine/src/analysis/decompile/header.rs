@@ -145,7 +145,7 @@ fn param_list(
     let class = classes::class_of(crate::analysis::bare_name(name)).unwrap_or("");
     let result_at = ctx.result_param.map(usize::from);
     let lead = lead(ctx);
-    let floats = shape.floats();
+    let floats = shape.header_floats();
     let (params, floated): (Vec<String>, Vec<Option<(u8, Ty)>>) = (0..shape.count)
         .map(|i| {
             let key = names.param(i);
@@ -161,7 +161,7 @@ fn param_list(
                 return (String::new(), None);
             }
             let hint = u8::try_from(i).ok().and_then(|p| f.param_hints.get(&p));
-            let float_only = floats & (1u8 << i.min(7)) != 0;
+            let float_only = float_at(floats, i);
             let plain = if float_only {
                 "float"
             } else {
@@ -326,13 +326,14 @@ pub(super) fn library(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> Option<Libr
         .iter()
         .map(|p| (p.ty, matches!(pass(p.ty), Some(typelib::Pass::Float(_)))))
         .collect();
-    let lead = u32::try_from(lead(ctx)).unwrap_or(u32::MAX);
+    let lead = lead(ctx);
     let params = match (agrees, ctx.bitness, ctx.conv.float_seq) {
         (false, _, _) => None,
         (true, 32, _) => Some(classed.iter().map(|(ty, _)| *ty).collect()),
-        (true, _, true) => by_class(&classed, shape.floats(), lead),
-        (true, _, false) => (proto.floats.checked_shl(lead) == Some(shape.floats()))
-            .then(|| classed.iter().map(|(ty, _)| *ty).collect()),
+        (true, _, true) => by_class(&classed, shape.header_floats(), lead),
+        (true, _, false) => (proto.floats.checked_shl(u32::try_from(lead).ok()?)
+            == Some(shape.floats()))
+        .then(|| classed.iter().map(|(ty, _)| *ty).collect()),
     }?;
     Some(Library {
         ret: decl.ret,
@@ -438,13 +439,16 @@ fn lead(ctx: &Ctx<'_>) -> usize {
 ///
 /// The types by header position, or `None` when the declaration has a
 /// float where the code has none or the other way round.
-fn by_class(params: &[(&'static str, bool)], floats: u8, lead: u32) -> Option<Vec<&'static str>> {
+fn by_class(
+    params: &[(&'static str, bool)],
+    floats: u16,
+    lead: usize,
+) -> Option<Vec<&'static str>> {
     let mut sse = params.iter().filter(|p| p.1).map(|p| p.0);
     let mut int = params.iter().filter(|p| !p.1).map(|p| p.0);
     let ordered = (0..params.len())
         .map(|j| {
-            let bit = u32::try_from(j).map_or(7, |j| j.saturating_add(lead).min(7));
-            if floats & (1u8 << bit) != 0 {
+            if float_at(floats, j.saturating_add(lead)) {
                 sse.next()
             } else {
                 int.next()
@@ -452,6 +456,11 @@ fn by_class(params: &[(&'static str, bool)], floats: u8, lead: u32) -> Option<Ve
         })
         .collect::<Option<Vec<_>>>()?;
     (sse.next().is_none() && int.next().is_none()).then_some(ordered)
+}
+
+/// Whether the header's floating register mask covers this position.
+fn float_at(mask: u16, i: usize) -> bool {
+    i < 16 && mask & (1 << i) != 0
 }
 
 /// Returns the result type a function's header prints.
