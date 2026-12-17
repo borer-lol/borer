@@ -335,6 +335,34 @@ fn float_constants_render_compactly() {
     assert_eq!(render_fconst(0x3f80_0000, Ty::F32), "1.0f");
 }
 
+/// Each float spelling keeps the original precision and the sign of zero.
+/// The minus in `-1e-22` pushes its plain spelling past 24 characters.
+#[test]
+fn float_literals_keep_their_precision_and_sign() {
+    use super::Ty;
+    use crate::analysis::decompile::expr_render::render_fconst;
+    for (f, want) in [
+        (0.1, "0.1f"),
+        (-0.0, "-0.0f"),
+        (1.234_567e-18, "1.234567e-18f"),
+        (f32::MIN, "-0x1.fffffep127f"),
+        (f32::INFINITY, "INFINITY"),
+        (f32::NAN, "NAN"),
+    ] {
+        assert_eq!(render_fconst(u64::from(f.to_bits()), Ty::F32), want);
+    }
+    for (f, want) in [
+        (-0.0, "-0.0"),
+        (1e-22, "0.0000000000000000000001"),
+        (-1e-22, "-1e-22"),
+        (f64::MAX, "0x1.fffffffffffffp1023"),
+        (f64::NEG_INFINITY, "-INFINITY"),
+        (f64::NAN, "NAN"),
+    ] {
+        assert_eq!(render_fconst(f.to_bits(), Ty::F64), want);
+    }
+}
+
 /// Builds the gathered-mask expression a fixed string compare produces.
 ///
 /// # Arguments

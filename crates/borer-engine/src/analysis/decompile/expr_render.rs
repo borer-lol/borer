@@ -711,19 +711,12 @@ impl Names<'_> {
 /// * `bits` - The bit pattern (low 32 bits for a `float`).
 /// * `ty` - [`Ty::F32`] or [`Ty::F64`]; anything else renders the bits in hex.
 pub(super) fn render_fconst(bits: u64, ty: Ty) -> String {
-    /// Longest decimal spelling kept without an exponent.
-    const DECIMAL_MAX: usize = 24;
-    let (value, text, sci, suffix) = match ty {
-        Ty::F32 => {
-            let f = f32::from_bits(lo32(bits));
-            (f64::from(f), format!("{f}"), format!("{f:e}"), "f")
-        }
-        Ty::F64 => {
-            let f = f64::from_bits(bits);
-            (f, format!("{f}"), format!("{f:e}"), "")
-        }
+    let suffix = match ty {
+        Ty::F32 => "f",
+        Ty::F64 => "",
         Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => return format!("{bits:#x}"),
     };
+    let value = super::floats::float_of(bits, ty.bits());
     if value.is_nan() {
         return "NAN".to_owned();
     }
@@ -732,14 +725,31 @@ pub(super) fn render_fconst(bits: u64, ty: Ty) -> String {
     }
     let mut s = match wild_float(bits, ty) {
         Some(hex) => hex,
-        None if text.len() > DECIMAL_MAX => sci,
-        None => text,
+        None if ty == Ty::F32 => decimal_float(f32::from_bits(lo32(bits))),
+        None => decimal_float(value),
     };
     if !s.contains(['.', 'e', 'p']) {
         s.push_str(".0");
     }
     s.push_str(suffix);
     s
+}
+
+/// Formats a decimal at its original precision, switching to an exponent
+/// only when the plain spelling runs long.
+///
+/// # Arguments
+///
+/// * `f` - The finite single or double.
+fn decimal_float(f: impl Copy + std::fmt::Display + std::fmt::LowerExp) -> String {
+    /// Longest decimal spelling kept without an exponent.
+    const DECIMAL_MAX: usize = 24;
+    let text = f.to_string();
+    if text.len() > DECIMAL_MAX {
+        format!("{f:e}")
+    } else {
+        text
+    }
 }
 
 /// The C99 hexadecimal literal of a finite float far outside any quantity
