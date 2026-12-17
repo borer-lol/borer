@@ -279,6 +279,31 @@ mod tests {
         f(&mut ctx, &mut InstructionInfoFactory::new(), &instrs);
     }
 
+    /// A byte write covers the byte reader, leaving two wider readers
+    /// for the first definition. A full overwrite covers all three.
+    #[test]
+    fn read_counts_stop_at_the_write_that_covers_each_lane() {
+        use crate::isa::x86::{Decoder, DecoderOptions};
+        on_a_call_line(|ctx, factory, _| {
+            for (write, remaining) in [(0x88, 2), (0x89, 0)] {
+                let code = [
+                    0x89, 0xd1, // ASM: mov ecx,edx
+                    write, 0xc1, // ASM: mov cl,al or mov ecx,eax
+                    0x00, 0xc8, // ASM: add al,cl
+                    0x66, 0x01, 0xcb, // ASM: add bx,cx
+                    0x01, 0xce, // ASM: add esi,ecx
+                ];
+                let block: Vec<_> = Decoder::with_ip(32, &code, 0, DecoderOptions::NONE)
+                    .into_iter()
+                    .collect();
+                let counts = read_counts(ctx, factory, &block);
+                let key = Key::Reg(Register::ECX);
+                assert_eq!(counts[0].get(&key), Some(&remaining));
+                assert_eq!(counts[1].get(&key), Some(&3));
+            }
+        });
+    }
+
     /// A 32-bit block's counts taken before a callee's arity was learnt are
     /// counted again, as a fresh count gives them.
     ///

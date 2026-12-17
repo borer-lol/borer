@@ -51,11 +51,11 @@ thread_local! {
 }
 
 /// Per instruction, how many later instructions of the block read each
-/// register it writes before the register is written again.
+/// register it writes before the lanes read are overwritten.
 ///
-/// A backward pass: a write takes the reads pending for its register and
-/// clears them, a read adds one for the definition before it; an
-/// instruction naming a register in two operands reads it once. A
+/// A backward pass keeps separate counts for byte, word and wider reads.
+/// A write consumes only the counts of lanes it covers. An instruction
+/// naming a register twice counts once, at the widest lane it reads. A
 /// same-width register copy counts as every later read of that copy.
 ///
 /// # Arguments
@@ -70,15 +70,18 @@ pub(super) fn read_counts(
 ) -> Vec<FxHashMap<Key, u32>> {
     #[cfg(test)]
     COUNTED.with(|c| c.set(c.get() + 1));
-    let mut pending: FxHashMap<Key, u32> = FxHashMap::default();
+    let mut pending: FxHashMap<Key, [u32; 3]> = FxHashMap::default();
+    let lane = |bits: u8| usize::from(bits > 8) + usize::from(bits > 16);
     let mut out: Vec<FxHashMap<Key, u32>> = vec![FxHashMap::default(); instrs.len()];
     for (idx, instr) in instrs.iter().enumerate().rev() {
-        let (reads, writes) = reg_effects(ctx, factory, instr);
+        let (mut reads, writes) = reg_effects(ctx, factory, instr);
         let copy = register_copy(instr, ctx.bitness);
         let mut weight: Option<(Key, u32)> = None;
         if let Some(counts) = out.get_mut(idx) {
-            for (k, _) in &writes {
-                let n = pending.remove(k).unwrap_or(0);
+            for (k, bits) in &writes {
+                let uses = pending.entry(*k).or_default();
+                let n = uses.iter().copied().fold(0u32, u32::saturating_add);
+                uses[..=lane(*bits)].fill(0);
                 counts.insert(*k, n);
                 if let Some((dst, src)) = copy
                     && dst == *k
@@ -87,12 +90,14 @@ pub(super) fn read_counts(
                 }
             }
         }
-        let distinct: BTreeSet<Key> = reads.iter().map(|(k, _)| *k).collect();
-        for k in distinct {
+        reads.sort_unstable_by_key(|&(k, bits)| (k, std::cmp::Reverse(bits)));
+        reads.dedup_by_key(|(k, _)| *k);
+        for (k, bits) in reads {
             let add = weight
                 .filter(|(src, n)| src == &k && *n > 1)
                 .map_or(1, |(_, n)| n);
-            *pending.entry(k).or_default() += add;
+            let count = &mut pending.entry(k).or_default()[lane(bits)];
+            *count = count.saturating_add(add);
         }
     }
     out

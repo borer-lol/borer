@@ -1838,3 +1838,16 @@ fn a_global_the_overlay_names_like_a_register_keeps_its_init_under_its_guard() {
         "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t rax; // @ 0x140003000\n\nif (a1 != 0) {\n  rax = 0;\n  do {\n    rax += 1;\n  } while (rax != a1);\n}\n"
     );
 }
+
+/// The second read needs the upper bits computed before the byte write.
+#[test]
+fn a_value_read_across_a_partial_write_agrees_with_the_emulator() {
+    let code = [
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x01, 0xc2, // ASM: add edx,eax
+        0xb0, 0x00, // ASM: mov al,0
+        0x01, 0xd0, // ASM: add eax,edx
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
