@@ -2921,7 +2921,7 @@ impl Exec<'_, '_> {
             return None;
         }
         let word = u64::try_from(self.ctx.conv.word).ok()?;
-        if k % word != 0 {
+        if k.cast_signed() < 0 || k % word != 0 {
             return None;
         }
         Some((*recv, usize::try_from(k / word).ok()?))
