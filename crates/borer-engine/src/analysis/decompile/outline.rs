@@ -60,9 +60,7 @@ pub fn skeleton(text: &str) -> String {
             if let Some(ind) = elided.take() {
                 out.push(format!("{}...", " ".repeat(ind)));
             }
-            out.push(
-                fold_assert_call(line).unwrap_or_else(|| clip_strings(line, SKELETON_STRING_MAX)),
-            );
+            out.push(fold_assert_call(line).unwrap_or_else(|| line.to_owned()));
         } else if elided.is_none() {
             elided = Some(indent_of(line));
         }
@@ -75,6 +73,9 @@ pub fn skeleton(text: &str) -> String {
     fold_repeated_statements(&mut out);
     fold_elided_blocks(&mut out);
     for line in &mut out {
+        if line.contains('"') {
+            *line = clip_strings(line, SKELETON_STRING_MAX);
+        }
         *line = elide_templates(line);
         clip_statement(line);
     }
@@ -210,38 +211,33 @@ pub(super) fn fold_guarded_runs(lines: &mut Vec<String>) {
 /// shows `throw_logic_error("basic_string::append")` thirty times over.
 /// Repeating a statement says nothing the first one did not.
 ///
-/// Only statements fold, and only when byte-identical, which means a label
-/// between two of them ends the run: nothing a `goto` names is ever inside
-/// what was removed.
+/// Only byte-identical statements fold. Compare them before clipping
+/// literals, since distinct arguments can share the same prefix. A label
+/// ends the run, so nothing a `goto` names is ever inside what was removed.
 ///
 /// # Arguments
 ///
 /// * `lines` - The skeleton's lines, folded in place.
 pub(super) fn fold_repeated_statements(lines: &mut Vec<String>) {
-    /// Shortest run worth folding: a second identical line is already pure
-    /// repetition, so a pair folds.
-    const MIN_RUN: usize = 2;
+    let mut kept = 0;
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].clone();
-        let statement = line.trim_end().ends_with(");") && !line.trim_start().starts_with("//");
-        if !statement {
-            i += 1;
-            continue;
-        }
+        let line = &lines[i];
         let mut end = i + 1;
-        while lines.get(end) == Some(&line) {
-            end += 1;
+        if line.trim_end().ends_with(");") && !line.trim_start().starts_with("//") {
+            while lines.get(end) == Some(line) {
+                end += 1;
+            }
         }
-        let run = end - i;
-        if run < MIN_RUN {
-            i = end;
-            continue;
+        let more = end - i - 1;
+        if more > 0 {
+            let _ = write!(lines[i], "   // and {more} more the same");
         }
-        let folded = format!("{line}   // and {} more the same", run - 1);
-        lines.splice(i..end, [folded]);
-        i += 1;
+        lines.swap(kept, i);
+        kept += 1;
+        i = end;
     }
+    lines.truncate(kept);
 }
 
 /// Puts a block whose whole body was elided back on one line.
