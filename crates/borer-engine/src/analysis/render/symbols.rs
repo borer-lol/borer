@@ -166,20 +166,25 @@ pub fn symbol_rows(
     limit: usize,
 ) -> SymbolRows {
     let q = filter.map(str::to_lowercase);
-    let matched: Vec<&Symbol> = p
+    let mut total = 0;
+    let mut matched = Vec::new();
+    for s in p
         .symbols
         .iter()
         .take_while(|_| !crate::cancel::Cancel::raised())
         .filter(|s| {
             kind.is_none_or(|k| s.kind == k)
                 && q.as_ref().is_none_or(|q| {
-                    s.name.to_lowercase().contains(q.as_str())
-                        || demangled_or_raw(bare_name(&s.name))
-                            .to_lowercase()
-                            .contains(q.as_str())
+                    listing::lower_contains(&s.name, q)
+                        || listing::lower_contains(&demangled_or_raw(bare_name(&s.name)), q)
                 })
         })
-        .collect();
+    {
+        if total >= offset && matched.len() < limit {
+            matched.push(s);
+        }
+        total += 1;
+    }
     let held = a.held();
     let called_slots: BTreeSet<u64> = held.map_or_else(BTreeSet::new, |a| {
         a.functions
@@ -189,9 +194,7 @@ pub fn symbol_rows(
             .collect()
     });
     let rows = matched
-        .iter()
-        .skip(offset)
-        .take(limit)
+        .into_iter()
         .map(|s| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
@@ -225,7 +228,7 @@ pub fn symbol_rows(
     SymbolRows {
         kind,
         offset,
-        total: matched.len(),
+        total,
         rows,
         unchecked: a.missing().map(str::to_owned),
     }
@@ -412,6 +415,26 @@ mod tests {
         })
         .collect();
         p
+    }
+
+    /// Only the page is kept, but the count includes every match.
+    ///
+    /// # Panics
+    ///
+    /// When a filter, offset or limit changes the count or page order.
+    #[test]
+    fn filtered_symbol_pages_keep_the_whole_count() {
+        let mut p = tabled();
+        p.symbols[1].name = "KERNEL32.dll!SŁeep".to_owned();
+        let a = Analyzed::NotYet(NOT_YET);
+        let page = symbol_rows(&p, &a, None, Some("kErNel"), 1, 1);
+        assert_eq!(page.total, 3);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].name, "SŁeep");
+        assert_eq!(symbol_rows(&p, &a, None, Some("sł"), 0, 0).total, 1);
+        let end = symbol_rows(&p, &a, None, Some("KERNEL"), usize::MAX, 1);
+        assert_eq!(end.total, 3);
+        assert!(end.rows.is_empty());
     }
 
     /// Pages read with no analysis say why no import is marked
