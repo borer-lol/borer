@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -129,8 +129,8 @@ pub(crate) fn note(line: &str) {
 /// A drawn loading line: the thread that draws it and what it says.
 #[derive(Debug)]
 struct Busy {
-    /// Set to stop the drawing thread.
-    done: Arc<AtomicBool>,
+    /// Dropped to wake the drawing thread and end the line.
+    keep: mpsc::Sender<()>,
     /// What the line shows, changed as the work moves on.
     shown: Arc<Mutex<Shown>>,
     /// The drawing thread.
@@ -194,7 +194,7 @@ pub(crate) fn busy(label: &str, bytes: &[u8]) {
         reason = "the loading line shows a person how long the work has taken; no answer reads it"
     )]
     let start = Instant::now();
-    let done = Arc::new(AtomicBool::new(false));
+    let (keep, done) = mpsc::channel();
     let shown = Arc::new(Mutex::new(Shown {
         label: label.to_owned(),
         hex: hex_pairs(bytes),
@@ -202,13 +202,12 @@ pub(crate) fn busy(label: &str, bytes: &[u8]) {
     }));
     let drew = Arc::new(AtomicBool::new(false));
     let thread = {
-        let done = Arc::clone(&done);
         let shown = Arc::clone(&shown);
         let drew = Arc::clone(&drew);
         std::thread::spawn(move || draw(&done, &shown, start, &drew))
     };
     *slot = Some(Busy {
-        done,
+        keep,
         shown,
         thread,
         drew,
@@ -383,6 +382,19 @@ fn show_spinner(terminal: bool) -> bool {
     terminal && styled(terminal)
 }
 
+/// Waits for the next frame, returning false if the line ends before it is due.
+///
+/// # Arguments
+///
+/// * `done` - Disconnected by [`stop`], even if it runs before the first wait.
+/// * `delay` - Time until the next frame.
+fn frame_due(done: &mpsc::Receiver<()>, delay: Duration) -> bool {
+    matches!(
+        done.recv_timeout(delay),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    )
+}
+
 /// Draws frames until told to stop.
 ///
 /// Each frame fits the terminal's own width, read again for every frame so
@@ -392,14 +404,14 @@ fn show_spinner(terminal: bool) -> bool {
 ///
 /// # Arguments
 ///
-/// * `done` - Set when the line is to go.
+/// * `done` - Disconnected when the line is to go.
 /// * `shown` - What the line shows.
 /// * `start` - When the line went up.
 /// * `drew` - Set after the first frame is written.
-fn draw(done: &AtomicBool, shown: &Mutex<Shown>, start: Instant, drew: &AtomicBool) {
-    std::thread::sleep(Duration::from_millis(140));
+fn draw(done: &mpsc::Receiver<()>, shown: &Mutex<Shown>, start: Instant, drew: &AtomicBool) {
+    let mut delay = Duration::from_millis(140);
     let mut turn = 0usize;
-    while !done.load(Ordering::Relaxed) {
+    while frame_due(done, delay) {
         let line = frame(
             turn,
             &shown.lock().unwrap_or_else(PoisonError::into_inner),
@@ -410,7 +422,7 @@ fn draw(done: &AtomicBool, shown: &Mutex<Shown>, start: Instant, drew: &AtomicBo
         publish_frame(&mut err, line.as_bytes(), drew);
         drop(err);
         turn = turn.wrapping_add(1);
-        std::thread::sleep(Duration::from_millis(70));
+        delay = Duration::from_millis(70);
     }
 }
 
@@ -419,7 +431,7 @@ pub(crate) fn stop() {
     let Some(b) = BUSY.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
-    b.done.store(true, Ordering::Relaxed);
+    drop(b.keep);
     let _ = b.thread.join();
     let clear = clear_bytes(b.drew.load(Ordering::Relaxed));
     if clear.is_empty() {
@@ -571,6 +583,22 @@ mod tests {
         show_spinner,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A frame needs an elapsed delay and a loading line still in use.
+    ///
+    /// # Panics
+    ///
+    /// When a timeout stops the spinner or a disconnected line draws again.
+    #[test]
+    fn ending_the_line_cancels_pending_frames() {
+        use std::time::Duration;
+
+        let (keep, done) = std::sync::mpsc::channel();
+        assert!(super::frame_due(&done, Duration::ZERO));
+        drop(keep);
+        assert!(!super::frame_due(&done, Duration::from_millis(140)));
+        assert!(!super::frame_due(&done, Duration::from_millis(70)));
+    }
 
     /// No frame is ever as wide as its terminal.
     ///
