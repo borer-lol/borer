@@ -31,6 +31,7 @@ mod lanes;
 mod library;
 mod literals;
 mod origins;
+mod outline;
 mod records;
 mod renames;
 mod results;

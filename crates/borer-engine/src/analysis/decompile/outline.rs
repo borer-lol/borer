@@ -510,13 +510,11 @@ pub(super) fn keeps_in_skeleton(t: &str) -> bool {
     if HEADS.iter().any(|h| t.starts_with(h)) {
         return true;
     }
-    t.find('(').is_some_and(|i| {
-        t[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '>' || c == ':')
-    }) && !t.starts_with("uint")
-        && !t.starts_with("int")
-        && !t.starts_with("float")
-        && !t.starts_with("double")
+    let Some((head, _)) = t.split_once('(') else {
+        return false;
+    };
+    head.ends_with(|c| is_ident_char(c) || matches!(c, '>' | ':'))
+        && !head.split_once([' ', '\t', '*']).is_some_and(|(ty, _)| {
+            matches!(ty, "int" | "uint") || ctext::named_type(ty, 64).is_some()
+        })
 }
