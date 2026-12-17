@@ -1709,3 +1709,19 @@ fn a_thumb_switch_guard_on_the_shifted_index_counts_every_case() {
     text[9] = 0xf000; // ASM: tbb [pc, r0]: indexed by k >> 1
     assert_eq!(table(&text), Some(cases[..2].to_vec()));
 }
+
+/// A nested IT cannot replace the outer block's remaining conditions.
+#[test]
+fn an_it_cannot_restart_an_active_block() {
+    use borer_engine::isa::a32::Op;
+
+    let mut it = ItState::default();
+    let first = 0xbf08u16.to_le_bytes(); // ASM: it eq
+    let nested = 0xbf18u16.to_le_bytes(); // ASM: it ne
+    let outer = decode(&first, 0, Mode::Thumb, &mut it).expect("it");
+    assert!(matches!(outer.op, Op::It { .. }));
+    assert!(it.active());
+    let inner = decode(&nested, 2, Mode::Thumb, &mut it).expect("nested it");
+    assert!(matches!(inner.op, Op::Invalid));
+    assert!(!it.active());
+}
