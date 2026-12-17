@@ -77,10 +77,10 @@ crates/borer-engine/src/analysis/decompile/vars.rs	2187
 crates/borer-engine/src/analysis/decompile/vars.rs::occs#1	102
 crates/borer-engine/src/analysis/decompile/vars.rs::plan#1	104
 crates/borer-engine/src/analysis/decompile/vars.rs::read#1	108
-crates/borer-engine/src/analysis/decompile/vector.rs::neon#1	258
+crates/borer-engine/src/analysis/decompile/vector.rs::neon#1	256
 crates/borer-engine/src/analysis/decompile/vector.rs::sse#1	162
 crates/borer-engine/src/analysis/decompile/verify.rs::stores#1	118
-crates/borer-engine/src/analysis/decompile/verify_lanes.rs::packed#1	103
+crates/borer-engine/src/analysis/decompile/verify_lanes.rs::packed#1	102
 crates/borer-engine/src/analysis/encode/mod.rs::writes_of#1	139
 crates/borer-engine/src/analysis/functions/mod.rs::build_blocks#1	109
 crates/borer-engine/src/analysis/functions/mod.rs::discover#1	245
