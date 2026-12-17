@@ -2074,3 +2074,12 @@ fn a_global_named_like_a_register_keeps_its_store_under_its_guard() {
         "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint32_t a1)\nuint32_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while ((uint32_t)r8 != a1);\n}\n"
     );
 }
+
+/// Moving a landing pad keeps just one copy of its result inside the handler.
+#[test]
+fn a_wrapped_landing_pad_keeps_its_own_result_once() {
+    let out = decompiled(&crate::lsda::throwing(true), 0x1000);
+    assert_eq!(out.matches("return 1;").count(), 1, "{out}");
+    let handler = out.split_once("catch (foo::Bar) {").map(|(_, rest)| rest);
+    assert!(handler.is_some_and(|s| s.contains("return 1;")), "{out}");
+}
