@@ -130,17 +130,17 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
         let Some(held) = program.section_bytes(s).filter(|b| b.len() >= 16) else {
             continue;
         };
-        let end = s.va.0.saturating_add(from_usize(held.len()));
-        let mut va = s.va.0;
-        while va.saturating_add(16) <= end {
-            match string_table(program, va, word) {
-                Some(names) => {
-                    let span = from_usize(names.len()) * entry_size(word);
-                    tables.push((va, names));
-                    va += span;
-                }
-                None => va += 4,
+        let mut next = s.va.0;
+        for va in table_candidates(held, s.va.0) {
+            if va < next {
+                continue;
             }
+            let Some(names) = string_table(program, va, word) else {
+                continue;
+            };
+            let span = from_usize(names.len()) * entry_size(word);
+            next = va.saturating_add(span);
+            tables.push((va, names));
         }
     }
     let by_table: BTreeMap<u64, usize> = tables
@@ -238,6 +238,21 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
     }
     classes.sort_by(|l, r| l.name.cmp(&r.name));
     analysis.qt = classes;
+}
+
+/// Finds aligned reference counts of -1 with room for a minimum header.
+///
+/// # Arguments
+///
+/// * `bytes` - The section's file-backed bytes.
+/// * `base` - Virtual address of the first byte.
+fn table_candidates(bytes: &[u8], base: u64) -> impl Iterator<Item = u64> {
+    bytes
+        .windows(16)
+        .step_by(4)
+        .enumerate()
+        .filter(|(_, header)| header.starts_with(&u32::MAX.to_le_bytes()))
+        .map_while(move |(i, _)| base.checked_add(from_usize(i * 4)))
 }
 
 /// Size of one `QByteArrayData` header for the word width.
@@ -888,4 +903,15 @@ fn qt_properties_require_all_three_words_after_the_header() {
     assert_eq!(read(14, 17), Some(vec!["width".to_owned()]));
     assert_eq!(read(14, 15), None);
     assert_eq!(read(8, 17), None);
+}
+
+/// Checks that candidate probing preserves alignment and the last full header.
+#[test]
+fn qt_table_candidates_need_an_aligned_marker_and_a_header() {
+    let mut bytes = [0u8; 32];
+    for start in [1, 8, 16, 24] {
+        bytes[start..start + 4].fill(0xff);
+    }
+    let candidates: Vec<_> = table_candidates(&bytes, 0x1000).collect();
+    assert_eq!(candidates, [0x1008, 0x1010]);
 }
