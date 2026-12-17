@@ -1,13 +1,13 @@
 # Turning on the package managers
 
-The release workflow (`.github/workflows/release.yml`) builds every package
-from the GitHub release's archives (`scripts/dev/packages.py`) and publishes
-it after the release job, but each publish job is skipped until its
-credential exists. All five were set up and went live with v0.2.6; the
-steps below are kept as the reference for renewing a credential or setting
-them up again. Each ends with one command that shows it worked. GitHub
-secrets and variables go under the borer repository's Settings > Secrets
-and variables > Actions.
+The [release workflow](../.github/workflows/release.yml) publishes Rust crates
+from source. It uses [packages.py](../scripts/dev/packages.py) to build the
+npm packages and PyPI wheels from the release archives and generate the
+Homebrew and Scoop manifests from `SHA256SUMS`.
+
+All five channels went live with v0.2.6. Each section below describes how to
+set up a channel again and check that it works. GitHub secrets and variables
+go under the borer repository's Settings > Secrets and variables > Actions.
 
 `borer` is taken on npm, so the npm packages live under the scope
 `@imjustprism`, which is the npm user named `imjustprism`. The npm token
@@ -19,12 +19,13 @@ expires on 2027-01-26; renew it, or move npm to trusted publishing.
    verify an email address (crates.io refuses to publish without one).
 2. Account Settings > API Tokens > New Token: name `borer release`, scopes
    `publish-new` and `publish-update`, crate pattern `borer*` (it covers
-   `borer`, `borer-engine` and `borer-live`).
+   `borer`, `borer-engine`, `borer-front` and `borer-live`).
 3. Add it as the secret `CARGO_REGISTRY_TOKEN`.
 
-The next tag publishes `borer-engine`, `borer-live` and `borer`, in that
-order. The three names then belong to the account; a rerun of a published
-version fails that job (crates.io refuses a version twice) and nothing else.
+The crates job publishes `borer-engine`, `borer-front`, `borer-live` and `borer`
+in that order. On a rerun it skips versions already listed in the crates.io
+index and publishes only the missing ones. If the index lookup fails, the
+job stops.
 
 Verify: `cargo binstall borer --no-confirm` (it takes the release archive
 named in `[package.metadata.binstall]` of `crates/borer/Cargo.toml`).
