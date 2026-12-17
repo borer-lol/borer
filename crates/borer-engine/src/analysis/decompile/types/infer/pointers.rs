@@ -310,8 +310,8 @@ fn indexed_by_int(lines: &[String], tail: &str) -> bool {
 /// so it is left out.
 ///
 /// Every line that copies `param` or writes a copy names it as a word,
-/// so only those lines are read, in order. A declaration assigns nothing,
-/// so it is not read for a copy's writes.
+/// so only those lines are read, in order. The source chain already
+/// writes each destination. Only another line can disqualify a copy.
 ///
 /// # Arguments
 ///
@@ -321,7 +321,7 @@ pub(super) fn copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
     let whole = format!(" = {param};");
     let mut out: Vec<String> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for line in text.naming(param).filter(|l| !l.starts_with("//")) {
+    for (source, line) in text.naming_at(param).filter(|(_, l)| !l.starts_with("//")) {
         let Some(lhs) = line.trim().strip_suffix(whole.as_str()) else {
             continue;
         };
@@ -330,10 +330,10 @@ pub(super) fn copies(text: &IndexedLines<'_>, param: &str) -> Vec<String> {
                 continue;
             }
             let writes_dest = writes_whole(dest);
-            let writes = (text.naming_at(dest))
-                .filter(|&(k, l)| !text.words().declares(k) && writes_dest(l.trim()))
-                .count();
-            if writes == 1 {
+            if !text
+                .naming_at(dest)
+                .any(|(k, l)| k != source && !text.words().declares(k) && writes_dest(l.trim()))
+            {
                 out.push(dest.to_owned());
             }
         }

@@ -1441,9 +1441,9 @@ fn callee_slot(lines: &[String], l: &Line<'_>, k: usize) -> Option<Slot> {
 /// which C allows of no pointer. A call
 /// passing a copy of the parameter that only steps from it ([`copies`])
 /// says the same of the parameter. Every use is on a line that names the
-/// parameter or a copy as a word, so only those lines are read. A
-/// declaration has no `(`, so no copy on it is passed to a call
-/// ([`argument_of`]): it says nothing of a copy and is not read for one.
+/// parameter or a copy as a word, so only those lines are read. A call
+/// needs a `(` ([`argument_of`]). Check once per line so a long chain of
+/// assignments is not tokenized again for each copy it makes.
 ///
 /// # Arguments
 ///
@@ -1496,14 +1496,14 @@ fn api_pointer(text: &Text<'_>, param: &str) -> Option<String> {
             }
         }
     }
+    let mut may_call = BTreeMap::new();
     for copy in copies(indexed, param)
         .into_iter()
         .chain(for_init_copies(indexed, param))
     {
-        for (before, line) in indexed
-            .naming_at(&copy)
-            .filter(|&(k, l)| !l.starts_with("//") && !indexed.words().declares(k))
-        {
+        for (before, line) in indexed.naming_at(&copy).filter(|&(k, l)| {
+            !l.starts_with("//") && *may_call.entry(k).or_insert_with(|| l.contains('('))
+        }) {
             let l = Line::of(line);
             for at in word_positions(line, &copy) {
                 let elem_deref = line
