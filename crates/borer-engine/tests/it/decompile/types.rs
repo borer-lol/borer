@@ -1036,3 +1036,28 @@ fn shared_arguments_keep_their_own_widths() {
     assert!(text.contains("uint64_t var1, var2;"), "{text}");
     assert!(text.contains("uint32_t var3, var4;"), "{text}");
 }
+
+/// Only a consecutive save area longer than one spill pair suggests
+/// variable arguments. Storing parameters to an output buffer does not.
+#[test]
+fn an_arm64_argument_save_area_agrees_with_the_emulator() {
+    for (first, last, variadic) in [
+        (0xd503_201f, 0xa901_1fe6, false), // ASM: nop; stp x6,x7,[sp,#16]
+        (0xa900_1404, 0xa901_1c06, false), // ASM: stp x4,x5,[x0]; stp x6,x7,[x0,#16]
+        (0xa900_17e4, 0xa902_1fe6, false), // ASM: stp x4,x5,[sp]; stp x6,x7,[sp,#32]
+        (0xa900_17e4, 0xa901_1fe6, true),  // ASM: stp x4,x5,[sp]; stp x6,x7,[sp,#16]
+    ] {
+        let text = checked_words(
+            Arch::Arm64,
+            &[
+                0xd100_c3ff, // ASM: sub sp,sp,#48
+                first,
+                last,
+                0x9100_c3ff, // ASM: add sp,sp,#48
+                0xd65f_03c0, // ASM: ret
+            ],
+        );
+        assert!(!text.is_empty());
+        assert_eq!(text.contains("..."), variadic, "{text}");
+    }
+}
