@@ -124,8 +124,8 @@ pub(super) fn msf_bytes_ok(bytes: &[u8]) -> bool {
 ///
 /// # Returns
 ///
-/// `Some(())` when every MSF table bound holds and `r` is rewound to byte 0.
-fn msf_check<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<()> {
+/// The page size and directory after validation and rewind, or `None` on failure.
+fn msf_check<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<(usize, Vec<u8>)> {
     if !(4096..=super::PDB_LEN_MAX).contains(&file_len) {
         return None;
     }
@@ -186,7 +186,71 @@ fn msf_check<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<()> {
         }
     }
     r.seek(SeekFrom::Start(0)).ok()?;
+    Some((ps, dir))
+}
+
+/// Adds `by` to a fixture's information stream age without changing the DBI age.
+///
+/// # Arguments
+///
+/// * `pdb` - An MSF 7.00 file to update in place.
+/// * `by` - The increment applied to the four-byte age.
+///
+/// # Returns
+///
+/// `None` without modifying the file if the directory, stream or increment is invalid.
+#[cfg(test)]
+pub(super) fn bump_info_age(pdb: &mut [u8], by: u32) -> Option<()> {
+    let len = u64::try_from(pdb.len()).ok()?;
+    let (page, dir) = msf_check(&mut Cursor::new(&*pdb), len)?;
+    let count = usize::try_from(u32_at(&dir, 0)?).ok()?;
+    if count < 2 || matches!(u32_at(&dir, 8)?, 0..=11 | u32::MAX) {
+        return None;
+    }
+    let first = match u32_at(&dir, 4)? {
+        u32::MAX => 0,
+        size => usize::try_from(size).ok()?.div_ceil(page),
+    };
+    let index = count.checked_add(1)?.checked_add(first)?.checked_mul(4)?;
+    let block = usize::try_from(u32_at(&dir, index)?).ok()?;
+    let at = block.checked_mul(page)?.checked_add(8)?;
+    let age = u32_at(pdb, at)?.checked_add(by)?;
+    pdb.get_mut(at..at.checked_add(4)?)?
+        .copy_from_slice(&age.to_le_bytes());
     Some(())
+}
+
+/// A malformed page size or overflowing age leaves the fixture untouched.
+#[test]
+fn a_fixture_age_change_requires_a_valid_directory_and_increment() {
+    let mut pdb = [0u8; 4096];
+    pdb[..32].copy_from_slice(MSF_MAGIC);
+    for (at, word) in [
+        (32, 512u32),
+        (40, 8),
+        (44, 20),
+        (52, 1),
+        (512, 2),
+        (1024, 2),
+        (1028, 4),
+        (1032, 12),
+        (1036, 3),
+        (1040, 4),
+        (2056, 1),
+    ] {
+        pdb[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(bump_info_age(&mut pdb, 3), Some(()));
+    assert_eq!(u32_at(&pdb, 2056), Some(4));
+    let before = pdb;
+    assert_eq!(bump_info_age(&mut pdb, u32::MAX), None);
+    assert_eq!(pdb, before);
+    for size in [0u32, u32::MAX] {
+        pdb[32..36].copy_from_slice(&size.to_le_bytes());
+        let before = pdb;
+        assert_eq!(bump_info_age(&mut pdb, 1), None);
+        assert_eq!(pdb, before);
+    }
 }
 
 /// Parses the DBI header and `DbgDataHdr` slice out of Stream 3 with checked `u32` sums.
