@@ -1354,7 +1354,7 @@ pub(super) fn rebuild_pe(
     let image_end = p.sections.iter().map(|s| s.span().end).max()?;
     /// Allows eight mapped bytes per input byte, with room for the copy budget.
     const EXPANSION: u64 = 8;
-    let limit = crate::num::from_usize(p.bytes.len())
+    let limit = from_usize(p.bytes.len())
         .saturating_mul(EXPANSION)
         .max(copy_max)
         .min(crate::session::MAX_FILE);

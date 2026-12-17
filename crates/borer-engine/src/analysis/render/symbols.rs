@@ -175,8 +175,8 @@ pub fn symbol_rows(
         .filter(|s| {
             kind.is_none_or(|k| s.kind == k)
                 && q.as_ref().is_none_or(|q| {
-                    listing::lower_contains(&s.name, q)
-                        || listing::lower_contains(&demangled_or_raw(bare_name(&s.name)), q)
+                    lower_contains(&s.name, q)
+                        || lower_contains(&demangled_or_raw(bare_name(&s.name)), q)
                 })
         })
     {

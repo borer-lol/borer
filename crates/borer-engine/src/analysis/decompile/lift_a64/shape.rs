@@ -415,9 +415,10 @@ fn detect(ctx: &Ctx<'_>, code: &[Vec<Insn>], succs: &[Vec<usize>], entry: usize)
     walk(ctx, g, true)
 }
 
-/// Returns the fixed parameters of a variadic function: the entry block
-/// saves whole argument registers through `x7` in consecutive stack slots
-/// before writing them. The displacement minus eight times the register
+/// Returns the fixed parameters inferred from a variadic register save area.
+///
+/// The entry block saves whole argument registers through `x7` in consecutive
+/// stack slots before writing them. The displacement minus eight times the register
 /// number is constant for one save area while `sp` stays put. A single
 /// pair is too little evidence to distinguish it from an ordinary spill.
 ///

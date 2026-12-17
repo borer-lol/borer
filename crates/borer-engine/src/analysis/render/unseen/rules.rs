@@ -197,7 +197,7 @@ fn stored_slot_scans_report_a_short_budget() {
     let mut a = Analysis::compute(&p);
     a.xrefs.insert(
         0x2000,
-        vec![crate::analysis::RefSite {
+        vec![RefSite {
             va: 0x1000,
             kind: RefKind::Data,
             from_entry: Some(0x1000),

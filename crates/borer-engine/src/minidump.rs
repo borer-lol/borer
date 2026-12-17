@@ -125,7 +125,7 @@ impl<'a> Streams<'a> {
             &available[..declared.min(available.len())]
         };
         let mut out = Vec::new();
-        for entry in data.chunks_exact(16).take(count.min(0x1_0000)) {
+        for entry in data.as_chunks::<16>().0.iter().take(count.min(0x1_0000)) {
             let (Some(start), Some(size), Some(at)) = (
                 u64_le(entry, 0),
                 u32_le(entry, 8).map(u64::from),
