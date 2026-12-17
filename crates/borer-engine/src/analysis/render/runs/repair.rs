@@ -262,8 +262,9 @@ fn evidence(c: Checked, refuted: Option<Counterexample>, live: bool) -> Evidence
 /// it; when both agree, or nothing could be checked, nothing moves. Otherwise each implicated site is moved
 /// to its literal rung alone, in order (the sites the differing line reads,
 /// the pass a bisection blames, the function's other sites), at most
-/// `budget.moves` renderings in all, the last of them every site tried at
-/// once; the first that agrees on every input it checks is kept. A move
+/// `budget.moves` renderings in all. When two or more sites and moves
+/// are available, the final move combines the first `budget.moves` sites
+/// or all of them if fewer. The first rendering that agrees is kept. A move
 /// agrees only if some input agreed, where the ISO check ran at all.
 ///
 /// # Arguments
@@ -364,10 +365,12 @@ fn searched(
         }
     }
     let mut tried: Vec<Tried> = Vec::new();
-    let singles = order.len().min(most);
+    order.truncate(most);
+    let combined = order.len() > 1;
+    let singles = most - usize::from(combined);
     let mut moves: Vec<Vec<Site>> = order.iter().take(singles).map(|s| vec![*s]).collect();
-    if order.len() > 1 && singles < most {
-        moves.push(order.iter().take(singles).copied().collect());
+    if combined {
+        moves.push(order);
     }
     for sites in moves {
         let evidence = judge(&sites.iter().fold(o.clone(), |u, s| s.moved(&u)));
@@ -479,6 +482,39 @@ pub fn answered_flagged(
 mod tests {
     use super::{Checked, Counterexample, Evidence, Repair, Site, evidence, implicated, searched};
     use crate::analysis::Overlay;
+
+    /// The last rendering combines sites even if single moves could use the whole budget.
+    ///
+    /// # Panics
+    ///
+    /// When the combination is skipped or the search spends extra moves.
+    #[test]
+    fn a_full_move_budget_still_tries_the_combination() {
+        let o = Overlay::default();
+        let at = Counterexample {
+            input: "0".to_owned(),
+            line: "return 0;".to_owned(),
+            why: "differs".to_owned(),
+        };
+        let points = || vec![Site::Return, Site::Slot(-8), Site::Slot(-16)];
+        let refutes = |u: &Overlay| {
+            (!(u.choices.literal(Site::Return) && u.choices.literal(Site::Slot(-8))))
+                .then(|| at.clone())
+        };
+        for budget in 0..=4 {
+            let r = searched(
+                &o,
+                Some(at.clone()),
+                &|_, _| Checked::default(),
+                &refutes,
+                &points,
+                0,
+                budget,
+            );
+            assert_eq!(matches!(r, Repair::Repaired { .. }), budget >= 2, "{r:?}");
+            assert_eq!(r.checks(), 1 + budget);
+        }
+    }
 
     /// A rendering that agrees on every input but the one the base text
     /// differs on, which it leaves unchecked, is unchecked, not tested.
