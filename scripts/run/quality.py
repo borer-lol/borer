@@ -38,7 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.client import Client  # noqa: E402
-from harness.root import ROOT  # noqa: E402
+from harness.root import built_exe  # noqa: E402
 
 ASM = re.compile(r"/\* asm: ([a-z0-9]+)")
 GOTO = re.compile(r"goto (L_[0-9a-f]+);")
@@ -85,11 +85,7 @@ def classify_gotos(lines: list[str]) -> collections.Counter:
 
 
 def main(argv: list[str]) -> int:
-    exe = (
-        os.path.abspath(argv[1])
-        if len(argv) > 1
-        else os.path.join(ROOT, "target", "release", "borer.exe")
-    )
+    exe = os.path.abspath(argv[1]) if len(argv) > 1 else built_exe("release")
     target = os.path.abspath(argv[2]) if len(argv) > 2 else exe
     want = int(argv[3]) if len(argv) > 3 else 200
 

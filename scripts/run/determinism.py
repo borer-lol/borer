@@ -39,7 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness.root import ROOT  # noqa: E402
+from harness.root import built_exe  # noqa: E402
 
 # One entry per command shape worth checking, with arguments that reach
 # something on any binary. The emulator-driven ones matter most: they run
@@ -121,15 +121,13 @@ def main(argv: list[str]) -> int:
     """Runs every query `runs` times and reports any difference."""
     # Absolute, because Windows will not launch a relative path that is not
     # on PATH, so an explicit argument failed where the default worked.
-    exe = os.path.abspath(argv[0]) if argv else os.path.join(ROOT, "target", "debug", "borer.exe")
-    if not os.path.exists(exe):
-        exe = os.path.join(ROOT, "target", "debug", "borer")
+    exe = os.path.abspath(argv[0]) if argv else built_exe("debug")
     target = os.path.abspath(argv[1]) if len(argv) > 1 else exe
     runs = int(argv[2]) if len(argv) > 2 else 2
     if runs < 2:
         print(f"[FAIL] {runs} runs compare nothing; give at least 2")
         return 1
-    if not os.path.exists(exe):
+    if not os.path.isfile(exe):
         print(f"[FAIL] {exe} is not built")
         return 1
     entry = entry_of(exe, target)
