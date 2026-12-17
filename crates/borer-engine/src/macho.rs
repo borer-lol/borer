@@ -525,7 +525,7 @@ fn unwind_starts(file: &[u8], raw: &[RawSection], text: u64) -> Vec<u64> {
         let entries = page.saturating_add(usize::from(entries));
         for k in 0..usize::from(n) {
             let offset = match kind {
-                UNWIND_REGULAR => u32_le(data, entries.saturating_add(k * 8)),
+                UNWIND_REGULAR => u64_le(data, entries.saturating_add(k * 8)).map(crate::num::lo32),
                 UNWIND_COMPRESSED => u32_le(data, entries.saturating_add(k * 4))
                     .map(|w| first.wrapping_add(w & UNWIND_OFFSET_MASK)),
                 _ => None,
@@ -533,9 +533,11 @@ fn unwind_starts(file: &[u8], raw: &[RawSection], text: u64) -> Vec<u64> {
             let Some(offset) = offset else {
                 break;
             };
-            out.push(text.wrapping_add(u64::from(offset)));
             if out.len() >= STARTS_MAX {
                 break;
+            }
+            if k != 0 || offset != first {
+                out.push(text.wrapping_add(u64::from(offset)));
             }
         }
     }
@@ -1139,6 +1141,45 @@ mod tests {
     use goblin::mach::MachO;
 
     use super::{Names, SymbolKind, image};
+
+    /// A regular page repeats its first function and needs both words of
+    /// each later entry to contribute another start.
+    #[test]
+    fn regular_pages_count_only_new_complete_starts() {
+        let words = [
+            1u32,
+            0,
+            0,
+            0,
+            0,
+            28,
+            1,
+            0x10,
+            40,
+            0,
+            2,
+            8 | (2 << 16),
+            0x10,
+            0,
+            0x18,
+            0,
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let starts = |size| {
+            let sec = super::RawSection {
+                name: "__TEXT,__unwind_info".to_owned(),
+                addr: 0,
+                size,
+                offset: 0,
+                flags: 0,
+                reserved1: 0,
+                prot: 0,
+            };
+            super::unwind_starts(&bytes, &[sec], 0)
+        };
+        assert_eq!(starts(60), [0x10]);
+        assert_eq!(starts(64), [0x10, 0x18]);
+    }
 
     /// Builds a 64-bit Mach-O image whose one `__DATA,__got` section sits
     /// at the top of the address space and names its slots through the
