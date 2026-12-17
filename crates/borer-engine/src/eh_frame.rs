@@ -397,7 +397,7 @@ pub(crate) fn fdes(bytes: &[u8], base: u64, ptr64: bool) -> Vec<Fde> {
         }
         pos = next;
     }
-    out.sort_unstable_by_key(|f| (f.start, f.end, f.lsda.filter(|&p| p != 0).is_none(), f.lsda));
+    out.sort_unstable_by_key(|f| (f.start, f.end, f.lsda.is_none_or(|p| p == 0), f.lsda));
     out.dedup_by_key(|f| (f.start, f.end));
     out
 }
