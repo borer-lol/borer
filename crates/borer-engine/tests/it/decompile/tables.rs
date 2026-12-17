@@ -244,3 +244,37 @@ fn enum_members_with_a_typedef_suffix_stay_numeric() {
     let out = apply_enums("paint(1);\npaint(2);\npaint(3);\n", &tables, &[]);
     assert_eq!(out, "paint(1);\npaint(2);\npaint(Red);\n");
 }
+
+/// A table declared with its global address gets one definition of its element.
+#[test]
+fn a_declared_table_defines_its_element_once() {
+    use borer_engine::analysis::utypes::{TypeExpr, UserField, UserStruct, UserType};
+    use borer_engine::dwarf::Global;
+    let code = [
+        0x8b, 0x05, 0xfa, 0x1f, 0, 0,    // ASM: mov eax,[rip+0x1ffa]
+        0xc3, // ASM: ret
+    ];
+    let addr = 0x1_4000_3000;
+    let mut p = program64_with_globals(&code, true, &[("items", addr)]);
+    let id = UserField {
+        name: "id".into(),
+        ty: TypeExpr::U32,
+    };
+    p.debug_types.insert(
+        "item".into(),
+        UserType::Struct(UserStruct {
+            size: 4,
+            fields: [(0, id)].into(),
+        }),
+    );
+    p.debug_globals.push(Global {
+        name: "items".into(),
+        addr: Some(addr),
+        type_name: None,
+        ty: Some(TypeExpr::Array(Box::new(TypeExpr::Named("item".into())), 2)),
+    });
+    let text = decompiled(&p, TEXT);
+    assert_eq!(text.matches("struct item {").count(), 1, "{text}");
+    assert_eq!(text.matches("struct item items[2];").count(), 1, "{text}");
+    assert!(text.contains("items[0].id"), "{text}");
+}

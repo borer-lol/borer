@@ -12,13 +12,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::analysis::utypes::{TypeExpr, UserStruct, UserType, width_of};
+use crate::analysis::utypes::{TypeExpr, UserType, width_of};
 use crate::program::Program;
 
 use super::line::is_ident_char;
 
 /// Most structs one text defines.
 const STRUCTS_MAX: usize = 16;
+
+/// Most external table declarations added to one text.
+const TABLES_MAX: usize = 16;
 
 /// Tells whether a line of a finished text is a struct definition
 /// [`declare`] put there.
@@ -63,7 +66,13 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
     let fields = member_names(&code);
     let words = words_of(&code);
     let mut tables: Vec<String> = Vec::new();
-    let mut by_value: Vec<String> = Vec::new();
+    let mut out = Defs {
+        types,
+        fields: &fields,
+        word,
+        done: BTreeSet::new(),
+        lines: Vec::new(),
+    };
     for g in &program.debug_globals {
         let Some(t) = g
             .addr
@@ -72,40 +81,26 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
         else {
             continue;
         };
-        if !code.iter().any(|l| indexes(l, &g.name)) || tables.len() >= STRUCTS_MAX {
+        if !code.iter().any(|l| indexes(l, &g.name)) {
             continue;
         }
         let declaration = code.iter().find(|l| declares(l, &g.name));
+        if declaration.is_none() && tables.len() >= TABLES_MAX {
+            continue;
+        }
         if let Some(tag) = t.declared.strip_prefix("struct ")
             && declaration.is_none_or(|l| l.contains(t.declared.as_str()))
         {
-            by_value.push(tag.to_owned());
+            out.define(tag, true, 0);
         }
         if declaration.is_none() {
             tables.push(format!("extern {} {}[{}];", t.declared, g.name, t.len));
         }
     }
-    let mut roots: Vec<String> = Vec::new();
     for w in &words {
-        let Some((tag, s)) = resolve(types, w) else {
-            continue;
-        };
-        if s.fields.values().any(|f| fields.contains(f.name.as_str())) && !roots.contains(&tag) {
-            roots.push(tag);
+        if let Some(tag) = resolve(types, w) {
+            out.define(&tag, false, 0);
         }
-    }
-    let mut out = Defs {
-        types,
-        fields: &fields,
-        word,
-        done: BTreeSet::new(),
-        lines: Vec::new(),
-    };
-    for tag in &by_value {
-        out.define(tag, true, 0);
-    }
-    for tag in &roots {
-        out.define(tag, false, 0);
     }
     if out.lines.is_empty() && tables.is_empty() {
         return text.to_owned();
@@ -202,16 +197,12 @@ impl Defs<'_> {
 ///
 /// # Returns
 ///
-/// The struct's tag and its layout, or `None` when the word names no
-/// struct.
-fn resolve<'t>(
-    types: &'t BTreeMap<String, UserType>,
-    name: &str,
-) -> Option<(String, &'t UserStruct)> {
+/// The struct's tag, or `None` when the word names no struct.
+fn resolve(types: &BTreeMap<String, UserType>, name: &str) -> Option<String> {
     match types.get(name)? {
-        UserType::Struct(s) => Some((name.to_owned(), s)),
+        UserType::Struct(_) => Some(name.to_owned()),
         UserType::Alias(TypeExpr::Named(tag)) => match types.get(tag)? {
-            UserType::Struct(s) => Some((tag.clone(), s)),
+            UserType::Struct(_) => Some(tag.clone()),
             UserType::Enum(_) | UserType::Alias(_) => None,
         },
         UserType::Enum(_) | UserType::Alias(_) => None,
@@ -226,7 +217,7 @@ fn resolve<'t>(
 /// * `ty` - The type.
 fn struct_tag(types: &BTreeMap<String, UserType>, ty: &TypeExpr) -> Option<String> {
     match ty {
-        TypeExpr::Named(n) => resolve(types, n).map(|(tag, _)| tag),
+        TypeExpr::Named(n) => resolve(types, n),
         TypeExpr::Array(elem, _) => struct_tag(types, elem),
         TypeExpr::U8
         | TypeExpr::U16
@@ -465,6 +456,29 @@ mod tests {
             )),
         }];
         p
+    }
+
+    /// A declared table still needs its element type after the extern limit.
+    #[test]
+    fn extern_tables_do_not_spend_the_struct_budget() {
+        let mut p = program();
+        let mut text = String::from("struct pair table[4];\n\n");
+        for i in 0..=super::TABLES_MAX {
+            let name = format!("values{i}");
+            text.push_str(&format!("use_item({name}[0]);\n"));
+            p.debug_globals.insert(
+                i,
+                Global {
+                    name,
+                    addr: Some(0x1000 + crate::num::from_usize(i) * 8),
+                    type_name: None,
+                    ty: Some(TypeExpr::Array(Box::new(TypeExpr::U32), 2)),
+                },
+            );
+        }
+        let out = declare(&text, &p);
+        assert_eq!(out.matches("extern ").count(), super::TABLES_MAX, "{out}");
+        assert_eq!(out.matches("struct pair {").count(), 1, "{out}");
     }
 
     /// A struct the text reaches through a typedef is defined with the
