@@ -158,7 +158,7 @@ pub fn flattening_tsv(
             | BlockTerm::Fall
                 if leads.contains(t) =>
             {
-                "back to the dispatch"
+                dispatch_label(head, *t)
             }
             BlockTerm::Indirect => "another indirect jump",
             BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Call | BlockTerm::Fall => "elsewhere",
@@ -195,6 +195,23 @@ pub fn flattening_tsv(
         }
     }
     Ok(out)
+}
+
+/// Distinguishes a direct selection of the dispatch block from a return.
+///
+/// A self-target executes no separate case body, so it contributes no
+/// evidence to the return count in [`flattened`].
+///
+/// # Arguments
+///
+/// * `head` - Start of the dispatch block.
+/// * `target` - A case target known to reach that block.
+fn dispatch_label(head: u64, target: u64) -> &'static str {
+    if head == target {
+        "dispatch itself"
+    } else {
+        "back to the dispatch"
+    }
 }
 
 /// Returns every flattening dispatcher of the program, the most cases
@@ -1539,6 +1556,13 @@ mod tests {
     use super::{flattening_tsv, vm_dispatch_tsv};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
+
+    /// Keeps the dispatch block out of the rows labeled as returns.
+    #[test]
+    fn a_self_target_is_labeled_as_the_dispatch_itself() {
+        assert_eq!(super::dispatch_label(1, 1), "dispatch itself");
+        assert_eq!(super::dispatch_label(1, 2), "back to the dispatch");
+    }
 
     /// A filter that names nothing is refused, where it listed every
     /// dispatcher; a name reaches the loop listing as an address does.
