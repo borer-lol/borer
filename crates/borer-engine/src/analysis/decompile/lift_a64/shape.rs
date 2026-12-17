@@ -12,9 +12,8 @@
 //! these the function reads before writing it on a path from its entry
 //! that no call precedes; a call or a jump out of the function reads what
 //! its target takes ([`forwarded`]). A function that stores the argument
-//! registers from some `x` register up to `x7` in its entry block before
-//! writing them is variadic, its fixed parameters the ones below: that is
-//! how it fills the save area its `va_list` walks.
+//! registers through `x7` in consecutive stack slots may be variadic:
+//! [`variadic_fixed`] looks for the save area its `va_list` walks.
 //!
 //! A declaration fixes the positions: the prototype an agent stated, the
 //! signature the function's name came from, the SDK's prototype for its
@@ -417,8 +416,10 @@ fn detect(ctx: &Ctx<'_>, code: &[Vec<Insn>], succs: &[Vec<usize>], entry: usize)
 }
 
 /// Returns the fixed parameters of a variadic function: the entry block
-/// stores the argument registers from this one up to `x7` before writing
-/// any of them, which fills the save area its `va_list` walks.
+/// saves whole argument registers through `x7` in consecutive stack slots
+/// before writing them. The displacement minus eight times the register
+/// number is constant for one save area while `sp` stays put. A single
+/// pair is too little evidence to distinguish it from an ordinary spill.
 ///
 /// # Arguments
 ///
@@ -429,34 +430,53 @@ fn detect(ctx: &Ctx<'_>, code: &[Vec<Insn>], succs: &[Vec<usize>], entry: usize)
 /// How many registers below the stored run are fixed parameters; `None`
 /// when the function is not variadic that way.
 fn variadic_fixed(entry: &[Insn]) -> Option<usize> {
-    let mut stored: BTreeSet<u8> = BTreeSet::new();
+    let mut stored = BTreeMap::new();
+    let mut frame = None;
     let mut written: u32 = 0;
     for i in entry {
         if i.flow != Flow::Next {
             break;
         }
-        if matches!(i.mnemonic, Mnemonic::Str(Width::Reg) | Mnemonic::Stp) {
-            for o in i.operands.iter().take(2) {
-                if let Opnd::Reg { reg: Reg::X(n), .. } = *o
+        let writes = i.registers().writes;
+        if writes.contains(&Reg::Sp) {
+            frame = Some(i.va);
+        }
+        if matches!(i.mnemonic, Mnemonic::Str(Width::Reg) | Mnemonic::Stp)
+            && let Some(Opnd::Mem(m)) = i.operands.iter().find(|o| matches!(o, Opnd::Mem(_)))
+            && m.base == Reg::Sp
+            && m.index.is_none()
+            && m.mode != a64::Mode::PostIndex
+        {
+            let at = if m.mode == a64::Mode::PreIndex {
+                0
+            } else {
+                m.disp
+            };
+            for (slot, o) in (0i64..).zip(i.operands.iter().take(2)) {
+                if let Opnd::Reg {
+                    reg: Reg::X(n),
+                    bits: 64,
+                } = *o
                     && n < INT_ARGS
                     && arg_bit(Reg::X(n)).is_some_and(|b| written & b == 0)
                 {
-                    stored.insert(n);
+                    let base = at.checked_add((slot - i64::from(n)) * 8)?;
+                    stored.insert(n, (frame, base));
                 }
             }
         }
-        for r in i.registers().writes {
+        for r in writes {
             if let Some(bit) = arg_bit(r) {
                 written |= bit;
             }
         }
     }
-    let last = INT_ARGS - 1;
-    if !stored.contains(&last) || !stored.contains(&(last - 1)) {
-        return None;
-    }
-    let low = (0..=last).rev().take_while(|n| stored.contains(n)).last()?;
-    Some(usize::from(low))
+    let area = stored.get(&(INT_ARGS - 1))?;
+    let low = (0..INT_ARGS)
+        .rev()
+        .take_while(|n| stored.get(n) == Some(area))
+        .last()?;
+    (INT_ARGS - low > 2).then_some(usize::from(low))
 }
 
 /// Reads what an arm64 function takes ([`Shape`]) from its code and the
