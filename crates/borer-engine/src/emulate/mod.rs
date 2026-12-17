@@ -1555,11 +1555,11 @@ impl<'a> Emulator<'a> {
                 self.flags_carry = ah & 1 == 1;
                 Ok(None)
             }
-            Mnemonic::Jrcxz | Mnemonic::Jecxz => {
-                let count = if m == Mnemonic::Jrcxz {
-                    self.reg(Register::RCX)
-                } else {
-                    self.reg(Register::RCX) & 0xffff_ffff
+            Mnemonic::Jrcxz | Mnemonic::Jecxz | Mnemonic::Jcxz => {
+                let count = match m {
+                    Mnemonic::Jrcxz => self.reg(Register::RCX),
+                    Mnemonic::Jecxz => self.reg_sized(Register::ECX),
+                    _ => self.reg_sized(Register::CX),
                 };
                 Ok((count == 0).then(|| branch_target(i)).flatten())
             }
