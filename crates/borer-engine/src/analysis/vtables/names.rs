@@ -730,7 +730,9 @@ pub(super) fn dominant_shapes(
 /// same virtual method, so a named override names the unnamed function an
 /// ancestor holds there (after its [`owner`], the topmost ancestor holding
 /// that function) and a named ancestor method names an unnamed override.
-/// Proposals repeat until nothing new is named; a function proposed two
+/// Each pass indexes the one slot holding a method per class, with
+/// `None` for names at multiple slots. Proposals repeat until nothing
+/// new is named. A function proposed two
 /// different names gets none. Constructor, destructor and `ctor_or_dtor`
 /// names do not travel, and neither does a method name that an ancestor
 /// holds at a different slot (the function that inlined that method took its
@@ -751,11 +753,30 @@ pub(super) fn propagate_slot_names(
 ) {
     let dominant = dominant_shapes(analysis, classes);
     loop {
-        let name_of = |e: u64| -> Option<String> {
-            renames
-                .get(&e)
-                .cloned()
-                .or_else(|| analysis.function(e)?.name.clone())
+        let names = &*renames;
+        let method = |e: u64| {
+            method_part(
+                names
+                    .get(&e)
+                    .map(String::as_str)
+                    .or_else(|| analysis.function(e)?.name.as_deref()),
+            )
+        };
+        let mut positions = BTreeMap::new();
+        for info in classes.values() {
+            for (i, &f) in info.slots.iter().enumerate() {
+                if let Some(m) = method(f) {
+                    positions
+                        .entry((info.name.as_str(), m))
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(i));
+                }
+            }
+        }
+        let elsewhere = |info: &ClassInfo, m: &str, i| {
+            positions
+                .get(&(info.name.as_str(), m))
+                .is_some_and(|&slot| slot != Some(i))
         };
         let mut proposals: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         for info in classes.values() {
@@ -774,7 +795,7 @@ pub(super) fn propagate_slot_names(
                     .filter_map(|a| a.slots.get(i).map(|&g| (*a, g)))
                     .filter(|(_, g)| *g != f)
                     .collect();
-                if let Some(m) = method_part(name_of(f).as_deref()) {
+                if let Some(m) = method(f) {
                     let odd_one = dominant
                         .get(&(introducer(classes, &info.name, i), i))
                         .is_some_and(|&shape| {
@@ -783,18 +804,12 @@ pub(super) fn propagate_slot_names(
                     if odd_one {
                         continue;
                     }
-                    let elsewhere = ancestors.iter().any(|a| {
-                        a.slots.iter().enumerate().any(|(j, &h)| {
-                            j != i
-                                && method_part(name_of(h).as_deref()).as_deref() == Some(m.as_str())
-                        })
-                    });
-                    if elsewhere {
+                    if ancestors.iter().any(|a| elsewhere(a, m, i)) {
                         continue;
                     }
                     let mut done: BTreeSet<u64> = BTreeSet::new();
                     for (a, g) in &chain {
-                        if !done.insert(*g) || method_part(name_of(*g).as_deref()).is_some() {
+                        if !done.insert(*g) || method(*g).is_some() {
                             continue;
                         }
                         let top = owner(classes, &a.name, i);
@@ -803,19 +818,13 @@ pub(super) fn propagate_slot_names(
                             .or_default()
                             .insert(format!("{top}::{m}"));
                     }
-                } else if let Some(mg) = chain
-                    .iter()
-                    .find_map(|(_, g)| method_part(name_of(*g).as_deref()))
+                } else if let Some(mg) = chain.iter().find_map(|(_, g)| method(*g))
+                    && !elsewhere(info, mg, i)
                 {
-                    let taken = info.slots.iter().enumerate().any(|(j, &h)| {
-                        j != i && method_part(name_of(h).as_deref()).as_deref() == Some(mg.as_str())
-                    });
-                    if !taken {
-                        proposals
-                            .entry(f)
-                            .or_default()
-                            .insert(format!("{}::{mg}", info.name));
-                    }
+                    proposals
+                        .entry(f)
+                        .or_default()
+                        .insert(format!("{}::{mg}", info.name));
                 }
             }
         }
@@ -838,6 +847,41 @@ pub(super) fn propagate_slot_names(
     }
 }
 
+/// A different slot using the same name blocks propagation to an ancestor.
+///
+/// # Panics
+///
+/// When a conflicting name travels or a unique name fails to travel.
+#[test]
+fn slot_positions_distinguish_same_name_at_another_index() {
+    use super::{Bases, ParentEvidence, ParentLink};
+
+    let mut a = Analysis::compute(&Program::raw_x64(&[0xc3]));
+    a.function_mut(0x1000).expect("entry").name = None;
+    let parent = ClassInfo {
+        name: "Base".to_owned(),
+        slots: vec![0x1000, 0x3000],
+        ..ClassInfo::default()
+    };
+    let child = ClassInfo {
+        name: "Child".to_owned(),
+        slots: vec![0x2000],
+        bases: Bases::Stated([ParentLink::at_start("Base", ParentEvidence::Name)].into()),
+        ..ClassInfo::default()
+    };
+    let classes = [(parent.name.clone(), parent), (child.name.clone(), child)].into();
+    let mut names = [
+        (0x2000, "Child::read".to_owned()),
+        (0x3000, "Base::read".to_owned()),
+    ]
+    .into();
+    propagate_slot_names(&a, &classes, &mut names);
+    assert!(!names.contains_key(&0x1000));
+    names.remove(&0x3000);
+    propagate_slot_names(&a, &classes, &mut names);
+    assert_eq!(names.get(&0x1000).map(String::as_str), Some("Base::read"));
+}
+
 /// Returns the method part of a qualified method name (`Foo` for `A::B::Foo`).
 ///
 /// `None` for a name without a class, a constructor or destructor, a
@@ -847,7 +891,7 @@ pub(super) fn propagate_slot_names(
 /// # Arguments
 ///
 /// * `name` - The function name, if any.
-pub(super) fn method_part(name: Option<&str>) -> Option<String> {
+pub(super) fn method_part(name: Option<&str>) -> Option<&str> {
     let name = name?;
     let class = class_of(name)?;
     let method = name.get(class.len() + 2..)?;
@@ -862,5 +906,5 @@ pub(super) fn method_part(name: Option<&str>) -> Option<String> {
     {
         return None;
     }
-    Some(method.to_owned())
+    Some(method)
 }
