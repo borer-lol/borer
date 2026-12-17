@@ -44,6 +44,8 @@ pub struct Census {
     /// register, directly or through others. Their own jumps are counted
     /// where they are called, not as sites.
     pub through: BTreeSet<u64>,
+    /// Whether a global slot scan had to skip code at the shared byte limit.
+    pub stores_truncated: bool,
 }
 
 /// One call or jump discovery resolved to no target.
@@ -382,9 +384,10 @@ pub fn census(p: &Program, a: &Analysis) -> Arc<Census> {
             });
         }
         sites.sort_unstable_by_key(|s| (s.at, s.function));
-        rules::fill(p, a, &mut sites);
+        let stores_truncated = rules::fill(p, a, &mut sites);
         Census {
             sites,
+            stores_truncated,
             through: found.through.clone(),
         }
     })
