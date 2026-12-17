@@ -372,6 +372,8 @@ enum Tracked {
 struct Scan {
     /// Table addresses stored at `[this]`, in instruction order.
     stores: Vec<u64>,
+    /// Distinct receiver tables whose stores do not form one constructor sequence.
+    conflicting_stores: bool,
     /// Table addresses stored at `[r]` where `r` holds a call's result (a
     /// creator constructing the instance it allocated), in instruction
     /// order.
@@ -385,8 +387,8 @@ struct Scan {
     /// Locals filled with a copy of what a parameter points at: the local's
     /// offset in the frame, the parameter and the block of the copy.
     frame_copies: Vec<(u64, u8, u64)>,
-    /// Target of the first direct call made with `this` in the argument
-    /// register before any store (the base constructor).
+    /// First direct call with `this` in the receiver register before any
+    /// table store, retained only if it dominates all stores at `[this]`.
     first_this_call: Option<u64>,
     /// Direct calls made with `this` in an argument register, with the
     /// argument's position.
@@ -404,8 +406,7 @@ struct Scan {
     tail_calls: Vec<(u64, u8, Tracked)>,
     /// Direct calls and tail jumps made with a data address in an argument
     /// register the call's own block loaded it into: target, position and
-    /// the address. The scan reads the blocks in address order, so a value
-    /// an earlier block left in a register may be another path's.
+    /// the address. A load in a predecessor alone is insufficient.
     data_args: Vec<(u64, u8, u64)>,
     /// TLS block offsets `this` was stored at (a singleton registering).
     tls_stores: Vec<u64>,
@@ -429,12 +430,51 @@ struct Scan {
     returns_field: Option<u64>,
     /// One past the highest argument register position read before being
     /// written (how many arguments the function itself uses), on some path
-    /// from the entry ([`entry_reads`](scan::entry_reads)).
+    /// from the entry.
     args_read: usize,
     /// How many arguments are fixed when the function takes a variable
     /// list ([`super::decompile::lift::vararg_fixed`]); the rest are no
     /// typed slots.
     vararg_fixed: Option<usize>,
+}
+
+impl Scan {
+    /// Picks the receiver table installed by a named constructor or destructor.
+    ///
+    /// # Arguments
+    ///
+    /// * `dtor` - A destructor installs its own table first, a constructor last.
+    ///
+    /// # Returns
+    ///
+    /// The table address, or `None` if stores are absent or ambiguous.
+    fn table_vote(&self, dtor: bool) -> Option<u64> {
+        if self.conflicting_stores {
+            return None;
+        }
+        if dtor {
+            self.stores.first()
+        } else {
+            self.stores.last()
+        }
+        .copied()
+    }
+
+    /// Identifies the receiver's own and base tables from ordered stores.
+    ///
+    /// # Arguments
+    ///
+    /// * `tables` - Slot lists per table.
+    ///
+    /// # Returns
+    ///
+    /// The own table and optional base, or `None` if the stores are ambiguous.
+    fn own_and_base(&self, tables: &BTreeMap<u64, Vec<u64>>) -> Option<(u64, Option<u64>)> {
+        if self.conflicting_stores {
+            return None;
+        }
+        own_and_base(&self.stores, tables)
+    }
 }
 
 /// Fills the class tables (`analysis.classes`) from the named
@@ -459,12 +499,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             continue;
         };
         let scan = scan_function(program, f, bitness, &conv);
-        let own = if dtor {
-            scan.stores.first()
-        } else {
-            scan.stores.last()
-        };
-        if let Some(&v) = own {
+        if let Some(v) = scan.table_vote(dtor) {
             *votes
                 .entry(class.to_owned())
                 .or_default()
@@ -533,12 +568,12 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     phases.mark("vtables referencing scans");
     let mut table_parent: BTreeMap<u64, u64> = BTreeMap::new();
     for scan in scans.values() {
-        let Some((own, inline_base)) = own_and_base(&scan.stores, &tables) else {
+        let Some((own, inline_base)) = scan.own_and_base(&tables) else {
             continue;
         };
         let Some(base) = inline_base.or_else(|| {
             let called = scans.get(&scan.first_this_call?)?;
-            own_and_base(&called.stores, &tables).map(|(o, _)| o)
+            called.own_and_base(&tables).map(|(o, _)| o)
         }) else {
             continue;
         };
@@ -556,7 +591,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     let mut ctors_of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut creators_of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&entry, scan) in &scans {
-        if let Some((table, _)) = own_and_base(&scan.stores, &tables) {
+        if let Some((table, _)) = scan.own_and_base(&tables) {
             ctors_of.entry(table).or_default().push(entry);
         } else if scan.stores.is_empty()
             && let Some((table, _)) = own_and_base(&scan.result_stores, &tables)
@@ -671,7 +706,9 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         let class = match f.name.as_deref().and_then(ctor_class) {
             Some((c, _)) if classes.contains_key(c) => Some(c.to_owned()),
             Some(_) => None,
-            None => own_and_base(&scan.stores, &tables).and_then(|(v, _)| vtables.get(&v).cloned()),
+            None => scan
+                .own_and_base(&tables)
+                .and_then(|(v, _)| vtables.get(&v).cloned()),
         };
         if let Some(c) = class {
             member.insert(entry, c);
@@ -710,14 +747,14 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     for info in classes.values_mut() {
         let parent = info.ctors.iter().find_map(|e| {
             let scan = scans.get(e)?;
-            if let Some((_, Some(base))) = own_and_base(&scan.stores, &tables) {
+            if let Some((_, Some(base))) = scan.own_and_base(&tables) {
                 return Some((vtables.get(&base)?.clone(), ParentEvidence::Vtable));
             }
             let callee = scan.first_this_call?;
             let f = analysis.function(callee)?;
             let own = match scans.get(&callee) {
-                Some(s) => own_and_base(&s.stores, &tables),
-                None => own_and_base(&scan_function(program, f, bitness, &conv).stores, &tables),
+                Some(s) => s.own_and_base(&tables),
+                None => scan_function(program, f, bitness, &conv).own_and_base(&tables),
             }
             .map(|(o, _)| o);
             let by_name = f.name.as_deref().map(super::bare_name).and_then(ctor_class);
