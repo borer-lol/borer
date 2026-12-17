@@ -90,21 +90,30 @@ def release(assets: Path) -> tuple[str, dict[str, tuple[str, str]]]:
 
     Returns:
         The version without its `v`, and a map from target to archive file
-        name and lowercase hex digest. Exits when a target's archive is
-        missing or two archives disagree on the version.
+        name and lowercase hex digest. Exits on missing, ambiguous or
+        malformed release entries or when the versions disagree.
     """
-    sums: dict[str, str] = {}
-    for line in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
-        digest, name = line.split()
-        sums[name.lstrip("*")] = digest.lower()
+    sums = []
+    lines = (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    for number, line in enumerate(lines, 1):
+        fields = line.split()
+        if len(fields) != 2:
+            raise SystemExit(f"SHA256SUMS line {number}: expected a digest and a filename")
+        digest, name = fields
+        sums.append((name.removeprefix("*"), digest.lower()))
     versions: set[str] = set()
     found: dict[str, tuple[str, str]] = {}
-    for target in TARGETS:
+    for target, (os_name, _) in TARGETS.items():
         pattern = re.compile(rf"borer-v(.+)-{target}\.(?:tar\.gz|zip)")
-        hits = [(n, d, m.group(1)) for n, d in sums.items() if (m := pattern.fullmatch(n))]
+        hits = [(n, d, m.group(1)) for n, d in sums if (m := pattern.fullmatch(n))]
         if len(hits) != 1:
             raise SystemExit(f"SHA256SUMS lists {len(hits)} archives for {target}, not one")
         name, digest, version = hits[0]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise SystemExit(f"SHA256SUMS lists an invalid SHA-256 for {name}")
+        suffix = ".zip" if os_name == "win32" else ".tar.gz"
+        if not name.endswith(suffix):
+            raise SystemExit(f"SHA256SUMS lists {name}, expected a {suffix} archive for {target}")
         versions.add(version)
         found[target] = (name, digest)
     if len(versions) != 1:
