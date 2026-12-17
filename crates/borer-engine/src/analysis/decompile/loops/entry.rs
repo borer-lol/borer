@@ -48,9 +48,6 @@ pub(super) fn sweep(
     text: String,
     mut at: impl FnMut(&mut Vec<String>, usize, &mut Declared) -> bool,
 ) -> String {
-    if !text.contains("do {") {
-        return text;
-    }
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut declared = Declared::default();
     let mut changed = false;
