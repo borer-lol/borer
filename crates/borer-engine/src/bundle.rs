@@ -132,8 +132,8 @@ fn pyi_kind(c: u8) -> &'static str {
 /// Reads a `PyInstaller` archive from the cookie that ends it: the Python
 /// version, the library it loads, and every table entry.
 ///
-/// An entry whose record runs past the table's end is left out, and the
-/// archive's description says the list is incomplete.
+/// The table must fit before the cookie. A record cut by its table or
+/// naming data outside the payload leaves the list explicitly incomplete.
 ///
 /// # Arguments
 ///
@@ -148,35 +148,41 @@ fn pyinstaller(bytes: &[u8]) -> Option<Bundle> {
             .rposition(|w| w == magic.as_slice())?;
     let lib = c_text(bytes, at + COOKIE_LEN_OLD, 64);
     let new = lib.contains("python") || lib.contains("Python");
-    let cookie_end = at + if new { COOKIE_LEN } else { COOKIE_LEN_OLD };
+    let cookie_end = at.checked_add(if new { COOKIE_LEN } else { COOKIE_LEN_OLD })?;
+    if cookie_end > bytes.len() {
+        return None;
+    }
     let pkg_len = saturating_usize(u64::from(u32_be(bytes, at + 8)?));
     let toc = saturating_usize(u64::from(u32_be(bytes, at + 12)?));
     let toc_len = saturating_usize(u64::from(u32_be(bytes, at + 16)?));
     let pyvers = u32_be(bytes, at + 20)?;
     let start = cookie_end.checked_sub(pkg_len)?;
-    let table =
-        bytes.get(start.checked_add(toc)?..start.checked_add(toc)?.checked_add(toc_len)?)?;
+    let table = bytes.get(start..at)?.get(toc..toc.checked_add(toc_len)?)?;
     let mut entries = Vec::new();
     let mut pos = 0usize;
-    let mut cut = false;
-    while pos + TOC_HEAD <= table.len() && entries.len() < ENTRIES_MAX {
+    let mut invalid_data = false;
+    for _ in 0..ENTRIES_MAX {
+        if table.len() - pos < TOC_HEAD {
+            break;
+        }
         let len = saturating_usize(u64::from(u32_be(table, pos)?));
-        if len < TOC_HEAD {
+        if len < TOC_HEAD || len > table.len() - pos {
             break;
         }
-        if pos.saturating_add(len) > table.len() {
-            cut = true;
-            break;
-        }
-        let data = start.saturating_add(saturating_usize(u64::from(u32_be(table, pos + 4)?)));
+        let data = u64::from(u32_be(table, pos + 4)?);
         let size = u64::from(u32_be(table, pos + 8)?);
+        if data.checked_add(size)? > from_usize(toc) {
+            invalid_data = true;
+            pos += len;
+            continue;
+        }
         let full = u64::from(u32_be(table, pos + 12)?);
         let kind = pyi_kind(*table.get(pos + 17)?);
         let name = c_text(table, pos + TOC_HEAD, (len - TOC_HEAD).min(NAME_MAX));
         entries.push(Entry {
             name,
             kind,
-            off: from_usize(data),
+            off: from_usize(start).checked_add(data)?,
             size,
             unpacked: (full != size).then_some(full),
         });
@@ -192,8 +198,11 @@ fn pyinstaller(bytes: &[u8]) -> Option<Bundle> {
     } else {
         format!("Python {major}.{minor}, a PyInstaller 2.0 cookie")
     };
-    if cut {
+    if pos < table.len() && entries.len() < ENTRIES_MAX && !invalid_data {
         about.push_str("; its table ends mid-entry, so the list is incomplete");
+    }
+    if invalid_data {
+        about.push_str("; entries outside the payload were omitted, so the list is incomplete");
     }
     Some(Bundle {
         wrapper: "PyInstaller",
