@@ -13,33 +13,32 @@ Usage: python scripts/check/strip_comments.py [--check]
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.root import ROOT  # noqa: E402
 
-SOURCE_ROOTS = (ROOT / "crates", ROOT / "app")
 
-
-def is_app_build_output(path: Path) -> bool:
-    """Reports whether `path` sits inside a Cargo build directory under `app/`."""
-    app_root = ROOT / "app"
-    if not path.is_relative_to(app_root):
-        return False
-    parts = path.relative_to(app_root).parts
-    return bool(parts) and parts[0].startswith("target")
+def app_sources() -> Iterator[Path]:
+    """Yields app sources without descending into top-level target* build trees."""
+    app = ROOT / "app"
+    if not app.is_dir():
+        return
+    for path in app.iterdir():
+        if path.name.startswith("target"):
+            continue
+        if path.is_dir() and not path.is_symlink():
+            yield from path.rglob("*.rs")
+        elif path.match("*.rs"):
+            yield path
 
 
 def rust_sources() -> list[Path]:
     """Every maintained Rust source file under `crates/` and `app/`, sorted by path."""
-    return sorted(
-        p
-        for base in SOURCE_ROOTS
-        if base.is_dir()
-        for p in base.rglob("*.rs")
-        if not is_app_build_output(p)
-    )
+    return sorted(chain((ROOT / "crates").rglob("*.rs"), app_sources()))
 
 
 def strip(src: str) -> str:
