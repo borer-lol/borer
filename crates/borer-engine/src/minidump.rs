@@ -91,19 +91,40 @@ impl<'a> Streams<'a> {
 
     /// Reads the memory ranges of the `MemoryListStream`: a count, then
     /// each range's start, size and file offset. Reports a partial list when
-    /// the file ends early or the range limit cuts it short.
+    /// the declared stream, the next stream or the range limit cuts it short.
+    /// A stale size can be recovered when the counted list ends exactly at
+    /// the next stream or file boundary. The discrepancy is reported.
     fn memory(&self) -> (Vec<Range>, Option<String>) {
-        let Some(at) = self
-            .first(MEMORY)
-            .and_then(|(_, at)| usize::try_from(at).ok())
-        else {
+        let Some((size, rva)) = self.first(MEMORY) else {
             return (Vec::new(), None);
         };
-        let Some(count) = u32_le(self.bytes, at).and_then(|c| usize::try_from(c).ok()) else {
-            return (Vec::new(), None);
+        let end = self
+            .dir
+            .iter()
+            .filter_map(|&(_, _, offset)| (offset > rva).then_some(offset))
+            .min()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(self.bytes.len())
+            .min(self.bytes.len());
+        let stream = usize::try_from(rva)
+            .ok()
+            .and_then(|at| self.bytes.get(at..end))
+            .unwrap_or_default();
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        let Some(count) =
+            u32_le(&stream[..size.min(stream.len())], 0).and_then(|c| usize::try_from(c).ok())
+        else {
+            return (Vec::new(), Some("incomplete memory list header".to_owned()));
+        };
+        let available = &stream[4..];
+        let declared = size.saturating_sub(4);
+        let recover = declared < available.len() && count.checked_mul(16) == Some(available.len());
+        let data = if recover {
+            available
+        } else {
+            &available[..declared.min(available.len())]
         };
         let mut out = Vec::new();
-        let data = self.bytes.get(at.saturating_add(4)..).unwrap_or_default();
         for entry in data.chunks_exact(16).take(count.min(0x1_0000)) {
             let (Some(start), Some(size), Some(at)) = (
                 u64_le(entry, 0),
@@ -115,7 +136,13 @@ impl<'a> Streams<'a> {
             out.push(Range { start, size, at });
         }
         let read = out.len();
-        let note = (read < count).then(|| format!("read {read} of {count} memory list entries"));
+        let note = if read < count {
+            Some(format!("read {read} of {count} memory list entries"))
+        } else {
+            recover.then(|| {
+                format!("recovered {read} memory list entries despite a short stream size")
+            })
+        };
         (out, note)
     }
 
