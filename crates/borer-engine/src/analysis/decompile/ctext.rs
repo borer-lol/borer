@@ -240,7 +240,7 @@ fn literal_type(v: u64, hex: bool, suffix: &str) -> CTy {
 /// # Returns
 ///
 /// The code unit, or `None` when the escape does not read.
-fn escape(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> Option<u32> {
+pub(super) fn escape(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> Option<u32> {
     let (_, c) = chars.next()?;
     Some(match c {
         'n' => 10,

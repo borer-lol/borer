@@ -49,3 +49,25 @@ fn the_skeleton_keeps_a_complete_escape_before_the_ellipsis() {
     let text = format!("show(\"{prefix}tail\");\n");
     assert_eq!(skeleton(&text), format!("show(\"{prefix}...\");\n"));
 }
+
+/// The cut keeps whole hexadecimal and octal escapes. A doubled slash
+/// leaves the following letters ordinary, and a bad escape ends the prefix.
+#[test]
+fn the_skeleton_keeps_numeric_escapes_whole() {
+    for (count, original, kept) in [
+        (26, r"\x41", ""),
+        (26, r"\101", ""),
+        (26, r"\\x41", r"\\x"),
+        (25, r"\x41", r"\x41"),
+        (25, r"\1012", r"\101"),
+        (26, r"\xZ", ""),
+    ] {
+        let prefix = "é".repeat(count);
+        let text = format!("show(\"{prefix}{original}tail\");\n");
+        assert_eq!(
+            skeleton(&text),
+            format!("show(\"{prefix}{kept}...\");\n"),
+            "{text}"
+        );
+    }
+}

@@ -381,8 +381,31 @@ pub(super) fn fold_assert_call(line: &str) -> Option<String> {
     Some(format!("{}assert({expr});", pad_of(line)))
 }
 
-/// Clips long string literals inside their quotes without leaving an
-/// unpaired backslash before the ellipsis.
+/// Returns the prefix of a long literal that fits before the ellipsis.
+///
+/// Read one character past the cut. The character or escape that consumes
+/// it must stay out, as must any escape the reader cannot finish.
+///
+/// # Arguments
+///
+/// * `text` - The literal between its quotes.
+///
+/// # Returns
+///
+/// The prefix, or `None` if the literal fits in full.
+fn clipped_prefix(text: &str) -> Option<&str> {
+    text.chars().nth(SKELETON_STRING_MAX)?;
+    let (cut, next) = text.char_indices().nth(SKELETON_STRING_MAX - 3)?;
+    let mut chars = text[..cut + next.len_utf8()].char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if (c == '\\' && ctext::escape(&mut chars).is_none()) || chars.peek().is_none() {
+            return Some(&text[..at]);
+        }
+    }
+    None
+}
+
+/// Clips long string literals inside their quotes at whole escapes.
 ///
 /// The lexer skips quotes in comments and character literals. Only a
 /// line with a clipped literal needs a new buffer.
@@ -406,14 +429,11 @@ fn clip_strings(line: &mut String) {
         else {
             continue;
         };
-        if text.chars().nth(SKELETON_STRING_MAX).is_none() {
+        let Some(shown) = clipped_prefix(text) else {
             continue;
-        }
+        };
         out.push_str(&line[kept..span.start + prefix.len() + 1]);
-        out.extend(text.chars().take(SKELETON_STRING_MAX - 3));
-        if !(out.len() - out.trim_end_matches('\\').len()).is_multiple_of(2) {
-            out.pop();
-        }
+        out.push_str(shown);
         out.push_str("...");
         kept = span.end - 1;
     }
