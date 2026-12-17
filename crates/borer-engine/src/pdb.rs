@@ -62,6 +62,10 @@ const S_DEFRANGE_FRAMEPOINTER_REL: u16 = 0x1142;
 /// `S_DEFRANGE_REGISTER_REL`: the live range of an `S_LOCAL` at an offset
 /// from a named register.
 const S_DEFRANGE_REGISTER_REL: u16 = 0x1145;
+/// Inline site scope, with its inlinee and binary annotations.
+const S_INLINESITE: u16 = 0x114d;
+/// Extended inline site scope, also carrying an invocation count.
+const S_INLINESITE2: u16 = 0x115d;
 
 /// The `CodeView` PDB70 record a PE's debug directory states, owned.
 #[derive(Debug, Clone)]
@@ -752,6 +756,25 @@ impl Gathered {
 #[derive(Debug, Clone, Copy, Default)]
 struct Scope(Option<u32>, bool);
 
+impl Scope {
+    /// Keeps the inline frame boundary even when the scope payload is damaged.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Raw symbol kind of the opening record.
+    ///
+    /// # Returns
+    ///
+    /// The nested state before any new procedure is identified.
+    #[must_use]
+    fn nested(self, kind: u16) -> Self {
+        Self(
+            self.0,
+            self.1 || matches!(kind, S_INLINESITE | S_INLINESITE2),
+        )
+    }
+}
+
 /// Reads the named symbols a PDB states, by RVA.
 ///
 /// Module procedures and thunks go in first: they carry the sizes and name
@@ -821,6 +844,7 @@ fn gather<'s>(
                 let kind = s.raw_kind();
                 let cur = scopes.last().copied().unwrap_or_default();
                 if s.starts_scope() {
+                    let nested = cur.nested(kind);
                     match s.parse() {
                         Ok(pdb::SymbolData::Procedure(p)) => {
                             let rva = guard.rva_of(map, p.offset);
@@ -848,8 +872,7 @@ fn gather<'s>(
                             );
                             scopes.push(cur);
                         }
-                        Ok(pdb::SymbolData::InlineSite(_)) => scopes.push(Scope(cur.0, true)),
-                        _ => scopes.push(cur),
+                        _ => scopes.push(nested),
                     }
                     pending = None;
                 } else if s.ends_scope() {
@@ -2114,6 +2137,19 @@ mod tests {
             "the probe decompiled without the static's name:
 {text}"
         );
+    }
+
+    /// A raw inline kind alone isolates locals until its matching end.
+    #[test]
+    fn inline_scope_does_not_need_a_decodable_payload() {
+        let outer = super::Scope(Some(17), false);
+        for kind in [0x114d, 0x115d] {
+            let site = outer.nested(kind);
+            assert!(site.1);
+            assert!(site.nested(0x1103).1);
+            assert_eq!(site.0, outer.0);
+        }
+        assert!(!outer.nested(0x1103).1);
     }
 
     /// A gather over arbitrary bytes ends without a panic.
