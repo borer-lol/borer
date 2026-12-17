@@ -117,7 +117,8 @@ pub(super) fn opens_a_function(cursors: &mut Cursors<'_>, va: u64) -> bool {
 ///
 /// * `instr` - A move at the candidate entry.
 fn hotpatch(instr: &Instruction) -> bool {
-    instr.op0_kind() == OpKind::Register
+    instr.len() == 2
+        && instr.op0_kind() == OpKind::Register
         && instr.op1_kind() == OpKind::Register
         && instr.op0_register() == Register::EDI
         && instr.op1_register() == Register::EDI
@@ -585,6 +586,16 @@ pub(super) fn opens_on_frame(program: &Program, bitness: u32, va: u64) -> bool {
         (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
             && i.memory_base().full_register() == Register::RBP
     })
+}
+
+/// Checks that a longer prefixed self-copy is no two-byte entry marker.
+#[test]
+fn a_prefixed_self_copy_is_not_a_hotpatch_marker() {
+    // ASM: address-size prefix; mov edi,edi
+    let p = Program::raw_x64(&[0x67, 0x8b, 0xff]);
+    for bits in [32, 64] {
+        assert!(!opens_a_function(&mut Cursors::new(&p, bits), 0x1000));
+    }
 }
 
 /// Checks that a register self-copy alone does not establish a function start.
