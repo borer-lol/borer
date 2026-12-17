@@ -797,6 +797,10 @@ fn render_within<T: Send + 'static>(
 }
 
 /// A worker released after timeout sees cancellation before splitting the first class.
+///
+/// # Panics
+///
+/// When the worker misses cancellation or reports the wrong class counts.
 #[test]
 fn a_timed_out_split_leaves_all_classes_out() {
     use super::header::class_headers;
