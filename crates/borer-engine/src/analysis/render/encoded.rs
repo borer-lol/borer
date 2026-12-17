@@ -58,10 +58,18 @@ fn reading(bytes: &[u8]) -> Option<String> {
     /// repeated is padding or a constant, not hidden text.
     const VARIETY_MIN: usize = 6;
     let printable = bytes.iter().filter(|b| literal_byte(**b)).count();
-    let distinct = bytes
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let mut seen = [false; 256];
+    let mut distinct = 0;
+    for &byte in bytes {
+        let present = &mut seen[usize::from(byte)];
+        if !*present {
+            *present = true;
+            distinct += 1;
+            if distinct == VARIETY_MIN {
+                break;
+            }
+        }
+    }
     if bytes.len() < 8
         || printable * 100 < bytes.len() * 95
         || distinct < VARIETY_MIN
@@ -199,6 +207,13 @@ mod tests {
     use super::{encoded_strings, encoded_strings_tsv, reading, shape};
     use crate::entropy::Encoding;
     use crate::program::{Arch, Program, Section};
+
+    /// Checks that repeated bytes count only once toward the variety floor.
+    #[test]
+    fn text_variety_counts_the_last_new_byte() {
+        assert_eq!(reading(b"abcdeabc"), None);
+        assert_eq!(reading(b"abcdeabf").as_deref(), Some("\"abcdeabf\""));
+    }
 
     /// A base64 URL stored in data is listed at its address, decoded.
     ///
