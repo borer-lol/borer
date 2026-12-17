@@ -81,11 +81,10 @@ pub fn functions_by_string_tsv(
             plural(n)
         )
     });
-    let found = if m.indexed || q.is_empty() {
-        Vec::new()
-    } else {
-        recovered_matching(p, a, filter).found
-    };
+    let recovery = (!m.indexed && !q.is_empty()).then(|| recovered_strings(p, a));
+    let found = recovery
+        .as_deref()
+        .map_or_default(|all| recovered_matching(all, &q).collect::<Vec<_>>());
     if m.by_function.is_empty() && !found.is_empty() {
         let head = format!("no function references {shown_filter} directly; ");
         return generated_rows(a, o, &found, offset, limit, &head, &note);
@@ -189,7 +188,7 @@ pub fn functions_by_string_tsv(
 fn generated_rows(
     a: &Analysis,
     o: &Overlay,
-    found: &[Generated],
+    found: &[&Generated],
     offset: usize,
     limit: usize,
     head: &str,
@@ -756,28 +755,16 @@ pub fn generated_summary(p: &Program, a: &Analysis) -> Summary {
 ///
 /// # Arguments
 ///
-/// * `p` - The loaded image.
-/// * `a` - The analysis, holding the recovery.
-/// * `filter` - Case-insensitive substring; empty keeps everything.
+/// * `all` - The cached recovery.
+/// * `filter` - Lowercase substring, empty to keep everything.
 ///
 /// # Returns
 ///
-/// The recovery with only the matching strings.
-fn recovered_matching(p: &Program, a: &Analysis, filter: &str) -> Recovery {
-    let all = recovered_strings(p, a);
-    let want = filter.to_lowercase();
-    Recovery {
-        found: all
-            .found
-            .iter()
-            .filter(|g| want.is_empty() || g.text.to_lowercase().contains(&want))
-            .cloned()
-            .collect(),
-        emulated: all.emulated.clone(),
-        stops: all.stops.clone(),
-        runs: all.runs,
-        generators: all.generators,
-    }
+/// Matching strings borrowed in recovery order.
+fn recovered_matching<'a>(all: &'a Recovery, filter: &str) -> impl Iterator<Item = &'a Generated> {
+    all.found
+        .iter()
+        .filter(move |g| super::listing::lower_contains(&g.text, filter))
 }
 
 /// Recovers the strings a program generates, by running its generators.
@@ -801,14 +788,11 @@ pub fn hidden_strings(
     a: &Analysis,
     filter: &str,
 ) -> (Vec<Generated>, BTreeMap<String, usize>, usize, usize) {
-    let Recovery {
-        found,
-        stops,
-        runs,
-        generators,
-        ..
-    } = recovered_matching(p, a, filter);
-    (found, stops, runs, generators)
+    let all = recovered_strings(p, a);
+    let found = recovered_matching(&all, &filter.to_lowercase())
+        .cloned()
+        .collect();
+    (found, all.stops.clone(), all.runs, all.generators)
 }
 
 /// Reports the strings a program generates instead of storing.
@@ -834,13 +818,9 @@ pub fn hidden_strings_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str) 
     if let Err(why) = x86_only(p, "hidden") {
         return format!("# {why}\n");
     }
-    let Recovery {
-        found,
-        stops,
-        runs,
-        generators,
-        ..
-    } = recovered_matching(p, a, filter);
+    let all = recovered_strings(p, a);
+    let (runs, generators) = (all.runs, all.generators);
+    let found: Vec<_> = recovered_matching(&all, &filter.to_lowercase()).collect();
     let total = found.len();
     let mut out = format!(
         "# {total} generated string{} from {runs} start point{} in {generators} function{} that mix a keystream\n{}",
@@ -862,8 +842,28 @@ pub fn hidden_strings_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str) 
         }
         more_line(&mut out, total, ROWS_MAX, "not shown");
     }
-    for (stop, n) in &stops {
+    for (stop, n) in &all.stops {
         let _ = writeln!(out, "# {n} run{} ended {stop}", plural(*n));
     }
     out
+}
+
+/// Checks that filtering borrows the cached strings in their original order.
+#[test]
+fn filtered_recoveries_borrow_their_rows() {
+    let all = Recovery {
+        found: ["Width", "Height", "WIDTH"]
+            .map(|text| Generated {
+                written_at: 0,
+                built_by: 0,
+                text: text.to_owned(),
+            })
+            .into(),
+        ..Recovery::default()
+    };
+    let found: Vec<_> = recovered_matching(&all, "wid").collect();
+    assert_eq!(found.len(), 2);
+    assert!(std::ptr::eq(found[0], &all.found[0]));
+    assert!(std::ptr::eq(found[1], &all.found[2]));
+    assert_eq!(recovered_matching(&all, "").count(), 3);
 }
