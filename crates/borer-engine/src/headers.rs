@@ -1332,14 +1332,16 @@ fn directory_name(kind: DataDirectoryType) -> &'static str {
 /// Computed 32-bit PE checksum over `bytes` excluding `field..field + 4`.
 pub(crate) fn pe_checksum(bytes: &[u8], field: usize) -> u32 {
     let mut sum: u32 = 0;
+    let skip = field..field.saturating_add(4);
     for (i, pair) in bytes.chunks(2).enumerate() {
-        let at = i * 2;
-        if at >= field && at < field.saturating_add(4) {
-            continue;
-        }
-        let low = u32::from(pair.first().copied().unwrap_or(0));
-        let high = u32::from(pair.get(1).copied().unwrap_or(0));
-        sum += low | (high << 8);
+        let byte = |j| {
+            if skip.contains(&(i * 2 + j)) {
+                0
+            } else {
+                u32::from(pair.get(j).copied().unwrap_or(0))
+            }
+        };
+        sum += byte(0) | (byte(1) << 8);
         sum = (sum & 0xffff) + (sum >> 16);
     }
     sum = (sum & 0xffff) + (sum >> 16);
@@ -1679,6 +1681,13 @@ mod tests {
     fn the_checksum_skips_its_own_field_and_adds_the_length() {
         let file = [1, 0, 2, 0, 0xff, 0xff, 0xff, 0xff, 3, 0];
         assert_eq!(pe_checksum(&file, 4), 16);
+    }
+
+    /// An odd checksum offset leaves both neighboring bytes in their lanes.
+    #[test]
+    fn a_checksum_field_can_straddle_three_words() {
+        let file = [1, 0xff, 0xff, 0xff, 0xff, 2, 3];
+        assert_eq!(pe_checksum(&file, 1), 1 + 0x200 + 3 + 7);
     }
 
     /// A Rich record masked under a key reads back to its product, build
