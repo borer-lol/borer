@@ -384,7 +384,11 @@ pub(super) fn word_positions(line: &str, word: &str) -> Vec<usize> {
 /// * `old` - The identifier replaced.
 /// * `new` - What replaces it.
 pub(super) fn rename_word(line: &str, old: &str, new: &str) -> String {
-    let positions = word_positions(line, old);
+    let mut positions = word_positions(line, old);
+    if !positions.is_empty() && line.contains(['"', '\'', '/']) {
+        let code = lexer::Line::of(line);
+        positions.retain(|&at| code.token_at(at).is_some());
+    }
     if positions.is_empty() {
         return line.to_owned();
     }
@@ -1000,21 +1004,12 @@ pub(super) fn plain_assignment(line: &str) -> Option<(&str, &str)> {
 /// * `t` - The trimmed line.
 /// * `var` - The variable.
 pub(super) fn writes_var(t: &str, var: &str) -> bool {
-    /// What follows a variable that is being written.
-    const WRITERS: [&str; 13] = [
-        " = ", " += ", " -= ", " *= ", " /= ", " %= ", " &= ", " |= ", " ^= ", " <<= ", " >>= ",
-        "++", "--",
-    ];
-    t.match_indices(var).any(|(i, _)| {
-        let before = t.get(..i).unwrap_or("");
-        let after = t.get(i + var.len()..).unwrap_or("");
-        if before.ends_with(is_ident_char) || after.starts_with(is_ident_char) {
-            return false;
-        }
-        before.ends_with("++")
-            || before.ends_with("--")
-            || WRITERS.iter().any(|w| after.starts_with(w))
-    })
+    if !t.contains(var) {
+        return false;
+    }
+    let mut assigned = BTreeMap::new();
+    super::fields::note_line_writes(t, &mut assigned);
+    assigned.contains_key(var)
 }
 
 /// Tells whether a line takes the address of `var`, after which a callee
