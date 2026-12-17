@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Any
 
-from .root import ROOT
+from .root import built_exe
 
 PROTOCOL = "2025-11-25"
 
@@ -26,12 +26,11 @@ def pick_exe(args: list[str]) -> str:
         exe = args[i + 1]
         del args[i : i + 2]
         return exe
-    name = "borer.exe" if os.name == "nt" else "borer"
     for profile in ("release", "debug"):
-        p = os.path.join(ROOT, "target", profile, name)
-        if os.path.exists(p):
+        p = built_exe(profile)
+        if os.path.isfile(p):
             return p
-    raise SystemExit(f"no {name} built; run `cargo build --release`")
+    raise SystemExit("no borer built; run `cargo build --release`")
 
 
 class Client:

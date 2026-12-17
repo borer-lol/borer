@@ -39,7 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.client import Client  # noqa: E402
-from harness.root import ROOT  # noqa: E402
+from harness.root import ROOT, built_exe  # noqa: E402
 
 BASELINE = str(Path(__file__).resolve().parent / "agent_eval.tsv")
 
@@ -902,8 +902,7 @@ def server_exe(args: list[str]) -> str:
     """The server to drive: the first argument, else the debug build."""
     if args:
         return os.path.abspath(args[0])
-    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
-    return os.path.join(target, "debug", "borer.exe" if sys.platform == "win32" else "borer")
+    return built_exe("debug")
 
 
 def fixture(exe: str) -> str:
