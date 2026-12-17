@@ -575,7 +575,7 @@ fn elf_symbol_aliases_survive_a_shared_name_head() {
         im.u64(SHOFF + 2 * 64 + 32, from_usize(names.len()));
         im.u32(SHOFF + 9 * 64 + 40, 2);
         im.sym(0x100 + 24, 1, 0x12, 5, HELPER, 4);
-        im.sym(0x300 + 24, 1 + 3 * step, 0x02, 5, HELPER, 4);
+        im.sym(0x300 + 24, 1 + 3 * step, 0x02, 5, HELPER, 3);
         im.sym(0x300 + 48, 1 + step, 0x12, 5, HELPER, 4);
         im.sym(0x300 + 72, 1 + 2 * step, 0x11, 5, HELPER, 8);
         im.sym(0x300 + 96, 1, 0x12, 5, WRAPPER, 7);
@@ -592,6 +592,7 @@ fn elf_symbol_aliases_survive_a_shared_name_head() {
             [SymbolKind::Export, SymbolKind::Local, SymbolKind::Data]
         );
         assert_eq!(kinds(WRAPPER), [SymbolKind::Local]);
+        assert!(p.function_ranges.contains(&(HELPER, HELPER + 3)));
         assert!(p.function_ranges.contains(&(HELPER, HELPER + 4)));
         assert!(!p.function_ranges.contains(&(HELPER, HELPER + 8)));
     }
