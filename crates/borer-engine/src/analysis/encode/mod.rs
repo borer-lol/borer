@@ -1536,7 +1536,7 @@ mod tests {
             (0x1010, packed.to_owned()),
             (
                 0x1020,
-                leaf.repeat(3) + &"sub_1050(a1, a2 + 8);\n".repeat(80),
+                leaf.repeat(3) + "sub_1050(a1, a2 + 8);\n".repeat(80).as_str(),
             ),
             (0x1030, format!("{leaf}sub_1040(a1, a2 + 8);")),
             (0x1040, leaf.repeat(FIELDS_MAX - 3)),
