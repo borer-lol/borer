@@ -400,6 +400,9 @@ fn entry(v: u64, size: u64, signed: bool) -> String {
     let bits = u32::try_from(size * 8).unwrap_or(64);
     let sign_bit = 1u64.checked_shl(bits - 1).unwrap_or(0);
     if signed && v & sign_bit != 0 {
+        if v == i64::MIN.cast_unsigned() {
+            return format!("(-{} - 1)", i64::MAX);
+        }
         let magnitude = (!v).wrapping_add(1) & 1u64.checked_shl(bits).map_or(u64::MAX, |m| m - 1);
         return format!("-{magnitude}");
     }
@@ -408,4 +411,17 @@ fn entry(v: u64, size: u64, signed: bool) -> String {
     } else {
         format!("{v:#x}")
     }
+}
+
+/// The sign of a C decimal literal is a separate operator. Its positive
+/// operand must still fit a signed integer type.
+///
+/// # Panics
+///
+/// When the spelling loses a sign or overflows a signed integer.
+#[test]
+fn the_minimum_signed_entry_uses_representable_constants() {
+    assert_eq!(entry(1 << 63, 8, true), "(-9223372036854775807 - 1)");
+    assert_eq!(entry(u64::MAX, 8, true), "-1");
+    assert_eq!(entry(0x80, 1, true), "-128");
 }
