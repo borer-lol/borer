@@ -1001,7 +1001,7 @@ impl<'p> Script<'p> {
     ///
     /// * `args` - The argument values, in order.
     /// * `pokes` - Memory to set up first, as `(address, bytes)`.
-    /// * `budget` - Most statements, callee steps included.
+    /// * `budget` - Most statements, including callee steps and block copy bytes.
     ///
     /// # Returns
     ///
@@ -3101,22 +3101,22 @@ impl Running<'_, '_> {
     /// The copy's outcome, the destination on success; `None` for any
     /// other call.
     fn literal_copy(&mut self, name: &str, args: &[Ast]) -> Option<Eval<Val>> {
-        let [dst, Ast::Str(bytes), rest @ ..] = args else {
-            return None;
-        };
-        let wanted = match (name, rest) {
-            ("strcpy", []) => Ok(bytes.iter().position(|b| *b == 0).map_or(0, |k| k + 1)),
-            ("memcpy", [len]) => self.value(len).and_then(|n| self.length(n)).and_then(|n| {
-                usize::try_from(n)
-                    .ok()
-                    .filter(|n| *n <= bytes.len())
-                    .ok_or_else(|| End::Unchecked("a copy past its literal".to_owned()))
-            }),
+        let (dst, bytes, wanted) = match (name, args) {
+            ("strcpy", [dst, Ast::Str(bytes)]) => {
+                let n = bytes.iter().position(|b| *b == 0).map_or(0, |k| k + 1);
+                let len = self.int(from_usize(n), CTy::int(64, false));
+                (dst, bytes, Ok(len))
+            }
+            ("memcpy", [dst, Ast::Str(bytes), len]) => (dst, bytes, self.value(len)),
             _ => return None,
         };
         Some(wanted.and_then(|n| {
+            let n = usize::try_from(self.length(n)?).unwrap_or(usize::MAX);
+            let Some(src) = bytes.get(..n) else {
+                return unchecked("a copy past its literal");
+            };
             let d = self.value(dst)?;
-            self.store(d.bits, bytes.iter().take(n).copied());
+            self.store(d.bits, src.iter().copied());
             Ok(d)
         }))
     }

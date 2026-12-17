@@ -577,3 +577,19 @@ fn a_signaling_nan_keeps_its_bits() {
     let bits = 0x7f80_0001;
     assert_eq!(run(text, &[bits]).0, End::Returned(Some(bits)));
 }
+
+/// A literal copy charges the terminator and stops at the first one.
+#[test]
+fn copying_a_literal_spends_the_same_fuel_as_a_block_copy() {
+    let p = Program::raw_x64(&[0xc3]); // ASM: ret
+    let a = Analysis::compute(&p);
+    let copy = |call: &str| {
+        let text = format!("// signature: uint64_t f(uint64_t a1)\n\n{call};\nreturn 1;\n");
+        let s = Script::read(&p, &a, &Overlay::default(), 0x1000, &text).unwrap();
+        s.run(&[0x5000], &[], 8).unwrap().end
+    };
+    let full = copy(r#"memcpy(a1, "1234567", 8)"#);
+    assert_eq!(full, End::Unchecked("a block of 0x8 bytes".to_owned()));
+    assert_eq!(copy(r#"strcpy(a1, "1234567")"#), full);
+    assert_eq!(copy(r#"strcpy(a1, "1\0rest")"#), End::Returned(Some(1)));
+}
