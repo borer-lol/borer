@@ -1549,9 +1549,10 @@ pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Header
         .program_headers
         .iter()
         .find(|p| p.p_type == PT_GNU_STACK);
-    match stack {
-        Some(p) if p.p_flags & PF_X == 0 => on.push("nx"),
-        _ => off.push("exec-stack"),
+    match (elf.header.e_type, stack) {
+        (ET_EXEC | ET_DYN, Some(p)) if p.p_flags & PF_X == 0 => on.push("nx"),
+        (ET_EXEC | ET_DYN, Some(_)) => off.push("exec-stack"),
+        _ => {}
     }
     if elf.program_headers.iter().any(|p| p.p_type == PT_GNU_RELRO) {
         on.push("relro");
