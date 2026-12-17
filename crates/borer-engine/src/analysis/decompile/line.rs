@@ -1026,11 +1026,17 @@ pub(super) fn writes_var(t: &str, var: &str) -> bool {
 /// * `line` - The line.
 /// * `var` - The variable.
 pub(super) fn takes_address(line: &str, var: &str) -> bool {
-    line.match_indices(&format!("&{var}")).any(|(i, m)| {
-        !line
-            .get(i + m.len()..)
-            .unwrap_or("")
-            .starts_with(is_ident_char)
+    if !line.contains('&') || !line.contains(var) {
+        return false;
+    }
+    let code = lexer::Line::of(line);
+    (0..code.toks.len()).any(|i| {
+        code.is(i, "&")
+            && code.word(i + 1) == var
+            && (i == 0
+                || code.word(i - 1) == "return"
+                || code.toks[i - 1].lex == lexer::Lex::Punct
+                    && !matches!(code.word(i - 1), "]" | "++" | "--"))
     })
 }
 

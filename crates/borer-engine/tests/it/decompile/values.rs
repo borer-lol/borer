@@ -1851,3 +1851,15 @@ fn a_value_read_across_a_partial_write_agrees_with_the_emulator() {
     ];
     runs_agree(&program64(&code), 0x1_4000_1000);
 }
+
+/// A bitwise or logical test of the counter does not expose its address.
+#[test]
+fn only_an_address_argument_keeps_the_counter_inside_its_guard() {
+    for (arg, counted) in [("a2&var1", true), ("a2&&var1", true), ("&var1", false)] {
+        let body = format!(
+            "if (a1 != 0) {{\n  var1 = a1;\n  do {{\n    sub_1({arg});\n    var1 -= 1;\n  }} while (var1 != 0);\n}}\nreturn 0;\n"
+        );
+        let text = cleanup(&body);
+        assert_eq!(text.contains("for ("), counted, "{text}");
+    }
+}
