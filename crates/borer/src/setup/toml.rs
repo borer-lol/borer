@@ -21,6 +21,28 @@ pub(super) fn toml_string(s: &str) -> String {
     }
 }
 
+/// Removes spacing around dotted key parts and quotes around complete parts only.
+///
+/// # Arguments
+///
+/// * `key` - A table name or assignment key.
+fn dotted_name(key: &str) -> String {
+    let mut name = String::with_capacity(key.len());
+    for (i, part) in key.split('.').enumerate() {
+        if i != 0 {
+            name.push('.');
+        }
+        let part = part.trim();
+        let bare = part
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| part.strip_prefix('\'')?.strip_suffix('\''))
+            .unwrap_or(part);
+        name.push_str(bare);
+    }
+    name
+}
+
 /// Adds the `[mcp_servers.borer]` table to a `config.toml`'s text by
 /// appending it, without a TOML parser.
 ///
@@ -44,23 +66,11 @@ pub(super) fn toml_string(s: &str) -> String {
 /// When `mcp_servers` is an inline table at the top, which a table appended
 /// after it cannot extend.
 pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
-    let squash = |s: &str| {
-        s.chars()
-            .filter(|c| !matches!(c, ' ' | '\t' | '"' | '\''))
-            .collect::<String>()
-    };
     let own = format!("mcp_servers.{NAME}");
     let mut table: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
-        if let Some(header) = line.strip_prefix('[') {
-            let name = squash(
-                header
-                    .trim_start_matches('[')
-                    .split(']')
-                    .next()
-                    .unwrap_or_default(),
-            );
+        if let Some(name) = toml_header(line) {
             if name == own || name.starts_with(&format!("{own}.")) {
                 return Ok(Change::Present(toml_command(text)));
             }
@@ -70,7 +80,7 @@ pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
         let Some((key, _)) = line.split_once('=') else {
             continue;
         };
-        let key = squash(key);
+        let key = dotted_name(key);
         let present = match table.as_deref() {
             None => {
                 if key == "mcp_servers" {
@@ -103,25 +113,15 @@ pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
     Ok(Change::Text(out))
 }
 
-/// The squashed name of a TOML table header line, `None` for any other
-/// line: quotes and spaces dropped, so `[mcp_servers."borer"]` reads
-/// `mcp_servers.borer`.
+/// Returns a normalized table name, or `None` for another line.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of the file.
 fn toml_header(line: &str) -> Option<String> {
     let header = line.trim().strip_prefix('[')?;
-    Some(
-        header
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '\t' | '"' | '\''))
-            .collect(),
-    )
+    let (name, _) = header.trim_start_matches('[').split_once(']')?;
+    Some(dotted_name(name))
 }
 
 /// Reads the program the `[mcp_servers.borer]` table runs.
@@ -256,6 +256,26 @@ mod tests {
             changed_text(add_toml("[other]\nborer = 1\n", &Codex.entry("/b"))),
             "[other]\nborer = 1\n\n[mcp_servers.borer]\ncommand = '/b'\nargs = []\nstartup_timeout_sec = 30\ntool_timeout_sec = 600\n"
         );
+    }
+
+    /// Quoted dots and spaces belong to a different server, even beside our table.
+    ///
+    /// # Panics
+    ///
+    /// When a distinct key is mistaken for ours or its table disappears on removal.
+    #[test]
+    fn quoted_server_names_survive_setup() {
+        for other in [
+            r#"["mcp_servers.borer"]"#,
+            r#"[mcp_servers."borer.notes"]"#,
+            "[mcp_servers.'bo rer']",
+        ] {
+            let text = format!("{other}\ncommand = 'other'\n");
+            let added = changed_text(add_toml(&text, &Codex.entry("x")));
+            assert_eq!(remove_toml(&added).expect("removed"), text);
+            let first = format!("['mcp_servers' . \"borer\"]\ncommand = 'x'\n{text}");
+            assert_eq!(remove_toml(&first).expect("removed"), text);
+        }
     }
 
     /// The Codex table comes out with its sub-tables and the blank line
