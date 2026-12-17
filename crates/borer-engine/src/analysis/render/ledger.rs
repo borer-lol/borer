@@ -29,7 +29,7 @@ pub const LEDGER_ROWS_MAX: usize = 1000;
 /// * `o` - The overlay.
 /// * `filter` - Keeps the rows holding it.
 /// * `offset` - Rows the filter keeps to skip.
-/// * `limit` - Most rows shown.
+/// * `limit` - Most rows shown, capped at [`LEDGER_ROWS_MAX`]. Zero requests a count.
 /// * `count_only` - The count line alone.
 #[must_use]
 pub fn annotations_tsv(
@@ -39,6 +39,11 @@ pub fn annotations_tsv(
     limit: usize,
     count_only: bool,
 ) -> String {
+    let limit = if count_only {
+        0
+    } else {
+        limit.min(LEDGER_ROWS_MAX)
+    };
     let (open, settled): (Vec<_>, Vec<_>) = o
         .comments
         .iter()
@@ -82,7 +87,7 @@ pub fn annotations_tsv(
             n => format!(", {n} stated field(s)"),
         }
     );
-    if count_only {
+    if limit == 0 {
         return format!("# {total} annotations ({counts})\n");
     }
     let mut out = format!(
@@ -98,4 +103,19 @@ pub fn annotations_tsv(
         );
     }
     out
+}
+
+/// Checks that direct callers get the same row cap and a count for zero.
+#[test]
+fn the_ledger_caps_oversized_pages_and_counts_zero_limit_rows() {
+    let mut o = Overlay::default();
+    for i in 0..=LEDGER_ROWS_MAX {
+        o.names
+            .insert(crate::num::from_usize(i), format!("name{i}"));
+    }
+    let page = |limit, count| annotations_tsv(&o, &Filter::new(None), 0, limit, count);
+    assert_eq!(page(0, false), page(10, true));
+    let full = page(usize::MAX, false);
+    assert!(full.starts_with("# showing 1000 of 1001 annotations"));
+    assert_eq!(full.lines().count(), LEDGER_ROWS_MAX + 2);
 }
