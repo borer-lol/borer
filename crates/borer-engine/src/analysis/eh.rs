@@ -231,7 +231,7 @@ pub(super) fn handler_thunk(
                 .and_then(|f| f.name.clone())
                 .or_else(|| import_jump(program, bitness, target))
         }
-        OpKind::Memory => import_jump(program, bitness, jump.ip()),
+        OpKind::Memory => Some(import_jump(program, bitness, jump.ip())?),
         _ => return None,
     };
     if handler.is_some_and(|h| !HANDLERS.contains(&bare_name(&h))) {
@@ -331,4 +331,26 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
         }
     }
     out
+}
+
+/// Requires a known import slot for a memory jump, even with valid metadata.
+#[test]
+fn an_indirect_handler_must_jump_through_its_import_slot() {
+    use crate::program::{Arch, Section, Symbol};
+
+    let thunk = |operand| {
+        // ASM: mov eax, 0x100b; jmp [0x1020] or [ecx+0x1020]; FuncInfo magic
+        let mut code = vec![0xb8, 0x0b, 0x10, 0, 0, 0xff, operand, 0x20, 0x10, 0, 0];
+        code.extend_from_slice(&MAGIC_MAX.to_le_bytes());
+        let text = Section::mapped(".text", 0x1000, 0, 15, false, true);
+        let mut p = Program::raw(code, Arch::X86, 0, Some(0x1000), vec![text]);
+        p.symbols.push(Symbol {
+            name: HANDLERS[0].to_owned(),
+            kind: SymbolKind::Import,
+            addr: 0x1020,
+        });
+        handler_thunk(&p, &Analysis::default(), 32, 0x1000)
+    };
+    assert_eq!(thunk(0x25), Some(0x100b));
+    assert_eq!(thunk(0xa1), None);
 }
