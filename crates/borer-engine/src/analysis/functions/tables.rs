@@ -492,7 +492,7 @@ fn unbounded_table(
     let named = rip_targets_after(program, bitness, &jmp, within);
     let targets: Vec<u64> = (0..UNBOUNDED_ENTRIES_MAX)
         .map_while(|i| {
-            let slot = table.checked_add(from_usize(i).checked_mul(4)?)?;
+            let slot = table_slot(table, i, 4)?;
             if i > 0 && (named.contains(&slot) || lea.values().any(|v| *v == slot)) {
                 return None;
             }
@@ -707,7 +707,7 @@ fn added_base(
 fn offset_targets(program: &Program, table: u64, entries: usize, base: u64) -> Option<Vec<u64>> {
     let targets: Option<Vec<u64>> = (0..entries)
         .map(|i| {
-            let slot = table.checked_add(from_usize(i).checked_mul(4)?)?;
+            let slot = table_slot(table, i, 4)?;
             let bytes: [u8; 4] = program.read_va(slot, 4)?.try_into().ok()?;
             Some(base.wrapping_add_signed(i64::from(u32::from_le_bytes(bytes).cast_signed())))
         })
@@ -802,6 +802,17 @@ pub(super) fn table_load(
     Some((table, base, instr.memory_index_scale()))
 }
 
+/// Returns the slot address when its byte offset and address both fit.
+///
+/// # Arguments
+///
+/// * `table` - Address of slot zero.
+/// * `index` - Zero-based slot number.
+/// * `width` - Bytes per slot.
+fn table_slot(table: u64, index: usize, width: u64) -> Option<u64> {
+    table.checked_add(from_usize(index).checked_mul(width)?)
+}
+
 /// Reads a jump table's targets, trying each encoding compilers emit.
 ///
 /// In order: absolute qword entries; dword entries relative to the table
@@ -823,7 +834,7 @@ pub(super) fn table_load(
 fn table_targets(program: &Program, table: u64, entries: usize) -> Option<Vec<u64>> {
     if !program.is_64 {
         let abs32: Option<Vec<u64>> = (0..entries)
-            .map(|i| read_u32(program, table + from_usize(i) * 4).map(u64::from))
+            .map(|i| read_u32(program, table_slot(table, i, 4)?).map(u64::from))
             .collect();
         if let Some(t) = abs32
             && accept_table(program, &t)
@@ -832,7 +843,7 @@ fn table_targets(program: &Program, table: u64, entries: usize) -> Option<Vec<u6
         }
     }
     let abs: Option<Vec<u64>> = (0..entries)
-        .map(|i| read_u64(program, table + from_usize(i) * 8))
+        .map(|i| read_u64(program, table_slot(table, i, 8)?))
         .collect();
     if let Some(t) = abs
         && accept_table(program, &t)
@@ -842,7 +853,7 @@ fn table_targets(program: &Program, table: u64, entries: usize) -> Option<Vec<u6
 
     let base_rel: Option<Vec<u64>> = (0..entries)
         .map(|i| {
-            read_u32(program, table + from_usize(i) * 4)
+            read_u32(program, table_slot(table, i, 4)?)
                 .map(|e| table.wrapping_add_signed(i64::from(e.cast_signed())))
         })
         .collect();
@@ -854,7 +865,7 @@ fn table_targets(program: &Program, table: u64, entries: usize) -> Option<Vec<u6
 
     let rel: Option<Vec<u64>> = (0..entries)
         .map(|i| {
-            let slot = table + from_usize(i) * 4;
+            let slot = table_slot(table, i, 4)?;
             read_u32(program, slot).map(|e| slot.wrapping_add_signed(i64::from(e.cast_signed())))
         })
         .collect();
@@ -867,7 +878,7 @@ fn table_targets(program: &Program, table: u64, entries: usize) -> Option<Vec<u6
     if program.image_base != 0 {
         let rva: Option<Vec<u64>> = (0..entries)
             .map(|i| {
-                read_u32(program, table + from_usize(i) * 4)
+                read_u32(program, table_slot(table, i, 4)?)
                     .and_then(|e| rva_to_va(program.image_base, e))
             })
             .collect();
@@ -901,4 +912,13 @@ pub(crate) fn accept_table(program: &Program, targets: &[u64]) -> bool {
         .filter(|&&t| crate::analysis::is_executable_va(program, t))
         .count();
     hits * 4 >= sample * 3
+}
+
+/// Checks that neither a wide slot nor a large index wraps to a low address.
+#[test]
+fn table_slots_stop_at_the_address_limit() {
+    assert_eq!(table_slot(u64::MAX - 7, 1, 4), Some(u64::MAX - 3));
+    assert_eq!(table_slot(u64::MAX - 7, 1, 8), None);
+    assert_eq!(table_slot(u64::MAX - 7, 2, 4), None);
+    assert_eq!(table_slot(0, 2, 1 << 63), None);
 }
