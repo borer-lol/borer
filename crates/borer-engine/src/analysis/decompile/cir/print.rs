@@ -26,8 +26,8 @@ pub(in crate::analysis::decompile) fn print(body: &Body) -> String {
     out
 }
 
-/// Prints declarations, one per line: `uint64_t a, b;`, a pointer type as
-/// `T *a, *b;`, a note after the semicolon.
+/// Prints one declaration per line with all pointer stars on each name
+/// (`T **a, **b;`) and any note after the semicolon.
 ///
 /// # Arguments
 ///
@@ -35,18 +35,25 @@ pub(in crate::analysis::decompile) fn print(body: &Body) -> String {
 /// * `out` - Receives the text.
 pub(in crate::analysis::decompile) fn print_decls(decls: &[Decl], out: &mut String) {
     for d in decls {
-        let names: Vec<&str> = d.names.iter().map(super::Name::as_str).collect();
-        match &d.ty {
-            CTy::Ptr(inner) => {
-                let mut base = String::new();
-                ty(inner, &mut base);
-                let _ = write!(out, "{} *{};", base.trim_end(), names.join(", *"));
-            }
-            CTy::Void | CTy::Int { .. } | CTy::Float(_) | CTy::FnPtr { .. } | CTy::Named(_) => {
-                ty(&d.ty, out);
-                let _ = write!(out, " {};", names.join(", "));
-            }
+        let mut base = &d.ty;
+        let mut stars = 0;
+        while let CTy::Ptr(inner) = base {
+            base = inner;
+            stars += 1;
         }
+        if stars > 0
+            && let CTy::Named(name) = base
+        {
+            out.push_str(name.trim_end());
+        } else {
+            ty(base, out);
+        }
+        for (i, name) in d.names.iter().enumerate() {
+            out.push_str(if i == 0 { " " } else { ", " });
+            out.extend(std::iter::repeat_n('*', stars));
+            out.push_str(name.as_str());
+        }
+        out.push(';');
         if let Some(note) = &d.note {
             let _ = write!(out, " // {note}");
         }
