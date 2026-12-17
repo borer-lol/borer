@@ -13,6 +13,7 @@
 
 use super::calls::{Cap, Outcome, gather, listed_args, reach_of};
 use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
+use super::listing::lower_contains;
 use super::literals::written_text;
 use super::*;
 use crate::analysis::decompile::CallArg;
@@ -415,7 +416,7 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     let rows: Vec<&DecodedRow> = all
         .rows
         .iter()
-        .filter(|r| super::listing::lower_contains(&r.text, &filter.text))
+        .filter(|r| lower_contains(&r.text, &filter.text))
         .collect();
     let total = rows.len();
     let mut out = format!(
