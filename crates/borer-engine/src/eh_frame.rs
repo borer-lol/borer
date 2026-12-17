@@ -342,7 +342,8 @@ fn lsda_of(c: &mut Cursor<'_>, cie: Cie) -> Option<u64> {
 ///
 /// # Returns
 ///
-/// The FDEs, sorted by extent and deduplicated by it.
+/// The FDEs, sorted by extent and deduplicated by it. For equal extents
+/// a nonzero LSDA pointer takes precedence over a missing one.
 pub(crate) fn fdes(bytes: &[u8], base: u64, ptr64: bool) -> Vec<Fde> {
     let mut out: Vec<Fde> = Vec::new();
     let mut cies: BTreeMap<usize, Option<Cie>> = BTreeMap::new();
@@ -396,9 +397,38 @@ pub(crate) fn fdes(bytes: &[u8], base: u64, ptr64: bool) -> Vec<Fde> {
         }
         pos = next;
     }
-    out.sort_unstable_by_key(|f| (f.start, f.end));
+    out.sort_unstable_by_key(|f| (f.start, f.end, f.lsda.filter(|&p| p != 0).is_none(), f.lsda));
     out.dedup_by_key(|f| (f.start, f.end));
     out
+}
+
+/// Duplicate extents preserve the available LSDA regardless of record order.
+///
+/// # Panics
+///
+/// When the augmentation is dropped or the extent appears twice.
+#[test]
+fn duplicate_extents_keep_the_lsda_pointer() {
+    for lengths in [[0, 4], [4, 0]] {
+        let mut bytes = vec![
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', b'L', 0, 1, 0x78, 0x1b, 2, 3, 3, 0,
+        ];
+        for len in lengths {
+            bytes.extend(17u32.to_le_bytes());
+            bytes.extend(
+                u32::try_from(bytes.len())
+                    .expect("small CIE offset")
+                    .to_le_bytes(),
+            );
+            bytes.extend(0x1000u32.to_le_bytes());
+            bytes.extend(16u32.to_le_bytes());
+            bytes.push(len);
+            bytes.extend(0x2000u32.to_le_bytes());
+        }
+        let found = fdes(&bytes, 0, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lsda, Some(0x2000));
+    }
 }
 
 /// Collects the `(start, end)` extents of every FDE in an `.eh_frame` section.
