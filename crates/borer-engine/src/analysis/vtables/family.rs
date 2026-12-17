@@ -157,7 +157,8 @@ fn anchors(slots: &[u64], stubs: &BTreeSet<u64>) -> BTreeSet<u64> {
 ///
 /// * `analysis` - Classes with their tables, and function names.
 /// * `overlay` - User names, which may name the pure-call handler.
-fn families(analysis: &Analysis, overlay: &Overlay) -> Families {
+/// * `pair_limit` - Most slot pairs examined across all buckets.
+fn families(analysis: &Analysis, overlay: &Overlay, pair_limit: usize) -> Families {
     let classes = &analysis.classes.by_name;
     let names: Vec<&String> = classes.keys().collect();
     let mut stubs = slot_stubs(classes, BUCKET_MAX);
@@ -186,17 +187,17 @@ fn families(analysis: &Analysis, overlay: &Overlay) -> Families {
     let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut work = 0usize;
     let mut capped = false;
-    for bucket in held.chunk_by(|x, y| (x.0, x.1, x.2) == (y.0, y.1, y.2)) {
+    'buckets: for bucket in held.chunk_by(|x, y| (x.0, x.1, x.2) == (y.0, y.1, y.2)) {
         if !(2..=BUCKET_MAX).contains(&bucket.len()) {
             continue;
         }
         for (i, a) in bucket.iter().enumerate() {
             for b in bucket.iter().skip(i + 1) {
-                work += 1;
-                if work > PAIR_WORK_MAX {
+                if work == pair_limit {
                     capped = true;
-                    break;
+                    break 'buckets;
                 }
+                work += 1;
                 *pairs.entry((a.3, b.3)).or_default() += 1;
             }
         }
@@ -228,6 +229,36 @@ fn families(analysis: &Analysis, overlay: &Overlay) -> Families {
         out.groups.push(members);
     }
     out
+}
+
+/// The shared budget can stop between two buckets or inside the second.
+///
+/// # Panics
+///
+/// When the first pair past the limit contributes to a family.
+#[test]
+fn the_pair_budget_is_shared_by_slot_buckets() {
+    let mut a = Analysis::compute(&crate::program::Program::raw_x64(&[0xc3]));
+    for name in ["A", "B", "C"] {
+        a.classes.by_name.insert(
+            name.to_owned(),
+            ClassInfo {
+                name: name.to_owned(),
+                vtable: Some(0x2000),
+                slots: vec![0x3000, 0x4000],
+                ..ClassInfo::default()
+            },
+        );
+    }
+    let o = Overlay::default();
+    let first = families(&a, &o, 3);
+    assert!(first.capped && first.of.is_empty());
+    let partial = families(&a, &o, 4);
+    assert!(partial.capped);
+    assert_eq!(partial.of.len(), 2);
+    let all = families(&a, &o, 6);
+    assert!(!all.capped);
+    assert_eq!(all.of.len(), 3);
 }
 
 /// Returns the family of `class`, with the names its members give each
@@ -319,7 +350,7 @@ fn build_family(analysis: &Analysis, overlay: &Overlay, class: &str) -> Option<F
         analysis
             .derived
             .get_or_build_named("vtable_families", overlay.fingerprint(), (), || {
-                families(analysis, overlay)
+                families(analysis, overlay, PAIR_WORK_MAX)
             });
     let group = all.groups.get(*all.of.get(class)?)?;
     let own = classes.get(class)?;
