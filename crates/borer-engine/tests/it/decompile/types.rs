@@ -1061,3 +1061,24 @@ fn an_arm64_argument_save_area_agrees_with_the_emulator() {
         assert_eq!(text.contains("..."), variadic, "{text}");
     }
 }
+
+/// Field evidence names both locals without changing a note or a string.
+#[test]
+fn naming_locals_preserves_header_notes_and_literals() {
+    let text = concat!(
+        "// signature: uint64_t f(uint64_t a1)\n",
+        "// note: var1 and var2\n",
+        "uint64_t var1, var2;\n\n",
+        "var1 = a1->count;\n",
+        "var2 = a1->limit;\n",
+        "log_pair(var1, var2, \"var1 and var2\");\n",
+        "return var1 + var2;\n"
+    );
+    let out = polish(text, 64, &Packs::default());
+    assert!(out.contains("// note: var1 and var2\n"), "{out}");
+    assert!(out.contains("count, limit;"), "{out}");
+    assert!(
+        out.contains("log_pair(count, limit, \"var1 and var2\");"),
+        "{out}"
+    );
+}
