@@ -1706,6 +1706,27 @@ mod tests {
         assert!(err.contains("past the 100000000"), "{err}");
     }
 
+    /// The first excess argument or input is refused before it is parsed.
+    ///
+    /// # Panics
+    ///
+    /// When a later syntax error hides the size limit or a quoted separator counts.
+    #[test]
+    fn run_limits_stop_before_decoding_excess_arguments() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        for (sep, cap, unit) in [
+            (",", super::ARGS_MAX, "arguments"),
+            (";", super::INPUTS_MAX, "inputs"),
+        ] {
+            let prefix = format!("0x1000/{}", format!(r#""a,;b"{sep}"#).repeat(cap - 1));
+            assert!(parse_run(&a, &o, &format!("{prefix}1")).is_ok());
+            let err = parse_run(&a, &o, &format!("{prefix}1{sep}bad")).unwrap_err();
+            assert!(err.contains(&format!("at most {cap} {unit}")), "{err}");
+        }
+    }
+
     /// The forms of an argument read, and a malformed one is refused naming
     /// it.
     ///
