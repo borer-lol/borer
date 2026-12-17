@@ -102,15 +102,15 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
     /// Bytes in one first-level index entry.
     const INDEX_ENTRY: u64 = 12;
     let mut out = Vec::new();
-    let Some(sec) = program
+    let Some(data) = program
         .sections
         .iter()
         .find(|s| s.name == "__TEXT,__unwind_info")
+        .and_then(|s| program.section_bytes(s))
     else {
         return out;
     };
-    let base = sec.va.0;
-    let word = |off: u64| crate::analysis::read_u32(program, base.checked_add(off)?);
+    let word = |off: u64| crate::num::u32_le(data, usize::try_from(off).ok()?);
     let (Some(VERSION), Some(index), Some(count)) = (word(0), word(20), word(24)) else {
         return out;
     };
@@ -118,9 +118,17 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
     let (Some(first), Some(last)) = (lsda_at(0), count.checked_sub(1).and_then(lsda_at)) else {
         return out;
     };
+    if first > last
+        || u64::from(last) > crate::num::from_usize(data.len())
+        || !(last - first).is_multiple_of(8)
+    {
+        return out;
+    }
     let text = program.image_base;
-    let mut at = u64::from(first);
-    while at + 8 <= u64::from(last) && out.len() < SITES_MAX {
+    for at in (u64::from(first)..u64::from(last))
+        .step_by(8)
+        .take(SITES_MAX)
+    {
         let (Some(func), Some(lsda)) = (word(at), word(at + 4)) else {
             break;
         };
@@ -128,7 +136,6 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
             text.wrapping_add(u64::from(func)),
             text.wrapping_add(u64::from(lsda)),
         ));
-        at += 8;
     }
     out
 }
@@ -501,6 +508,30 @@ fn name_of(raw: &str) -> String {
 mod tests {
     use super::{chain, name_of};
     use crate::program::{Arch, Program, Section};
+
+    /// A compact pair table must fit in the unwind section in full.
+    #[test]
+    fn compact_pairs_end_inside_their_own_section() {
+        let pairs = |end: u32| {
+            let mut data = vec![0; 60];
+            for (at, word) in [
+                (0, 1),
+                (20, 28),
+                (24, 2),
+                (36, 52),
+                (48, end),
+                (52, 4),
+                (56, 8),
+            ] {
+                data[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let sec = Section::mapped("__TEXT,__unwind_info", 0x3000, 0, 60, false, false);
+            let p = Program::raw(data, Arch::X86_64, 0x1000, None, vec![sec]);
+            super::compact_lsdas(&p)
+        };
+        assert_eq!(pairs(60), [(0x1004, 0x1008)]);
+        assert!(pairs(68).is_empty());
+    }
 
     /// The type-table names decode as C writes them: builtins by their
     /// letter, classes through the demangler behind the `_Z` a symbol
