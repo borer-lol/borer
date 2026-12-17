@@ -524,12 +524,10 @@ pub(crate) fn packed_components(lines: &[&str], buffer: &str, bits: u64) -> Vec<
         .collect()
 }
 
-/// One recovery's inputs and the helpers it has followed.
-///
-/// It answers one question, an encoder's or a class's: what it keeps of a
-/// helper is cut where that question's depth ran out ([`DEPTH_MAX`]), so a
-/// second question read from the same context would be answered from the
-/// first one's cuts.
+/// A chain of helper names, member indices and remaining depths.
+type HelperPath = Vec<(String, usize, usize)>;
+
+/// Holds one encoder or class recovery's inputs and the helpers it followed.
 struct Ctx<'a> {
     /// The loaded image.
     program: &'a Program,
@@ -539,8 +537,10 @@ struct Ctx<'a> {
     overlay: &'a Overlay,
     /// The overlay's fingerprint, keying the shared decompilation memo.
     overlay_key: u64,
-    /// Helpers followed so far, by callee and member index.
-    memo: RefCell<FxHashMap<(String, usize), Vec<Write>>>,
+    /// Calls in progress. A repeated helper on this path ends the walk.
+    path: RefCell<HelperPath>,
+    /// A cut depends on both the remaining depth and which helpers are active.
+    memo: RefCell<FxHashMap<HelperPath, Vec<Write>>>,
     /// The caller named the stream: a helper no stream type reaches writes
     /// through the parameter it is handed the stream in, the first.
     seeded: bool,
@@ -567,6 +567,7 @@ impl<'a> Ctx<'a> {
             analysis,
             overlay,
             overlay_key,
+            path: RefCell::default(),
             memo: RefCell::new(FxHashMap::default()),
             seeded: false,
         }
@@ -773,8 +774,7 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// What a helper writes of the member at argument `index`, once per
-    /// helper and index.
+    /// Returns what a helper writes of argument `index` on this call path.
     ///
     /// # Arguments
     ///
@@ -782,13 +782,25 @@ impl<'a> Ctx<'a> {
     /// * `index` - The member's argument index.
     /// * `depth` - Helpers still allowed below.
     fn follow(&self, callee: &str, index: usize, depth: usize) -> Vec<Write> {
-        let key = (callee.to_owned(), index);
-        if let Some(w) = self.memo.borrow().get(&key) {
-            return w.clone();
+        let mut path = self.path.borrow_mut();
+        if path
+            .iter()
+            .any(|(name, arg, _)| name == callee && *arg == index)
+        {
+            return Vec::new();
         }
-        self.memo.borrow_mut().insert(key.clone(), Vec::new());
-        let found = self.follow_uncached(callee, index, depth);
-        self.memo.borrow_mut().insert(key, found.clone());
+        path.push((callee.to_owned(), index, depth));
+        let cached = self.memo.borrow().get(&*path).cloned();
+        drop(path);
+        let found = cached.unwrap_or_else(|| {
+            let writes = self.follow_uncached(callee, index, depth);
+            let mut memo = self.memo.borrow_mut();
+            if memo.len() < FIELDS_MAX {
+                memo.insert(self.path.borrow().clone(), writes.clone());
+            }
+            writes
+        });
+        self.path.borrow_mut().pop();
         found
     }
 
@@ -1337,6 +1349,32 @@ pub fn encodings_tsv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that a depth cut and a recursive call stay on their own path.
+    #[test]
+    fn helper_cuts_do_not_hide_members_on_other_paths() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        for (entry, next) in [(0x1000u64, 0x1010), (0x1010, 0x1000)] {
+            let mut d = crate::analysis::decompile::Decompiled::default();
+            write!(
+                d.text,
+                "a1->vtable[1](&local_8, 8);\nsub_{next:x}(a1, a2 + 8);"
+            )
+            .unwrap();
+            a.derived
+                .get_or_build_item("plain_text", ctx.overlay_key, entry, || Some(d), |_| 0);
+        }
+        let cut = ctx.follow("sub_1000", 1, 0);
+        assert_eq!(count(&cut), 2);
+        for name in ["sub_1000", "sub_1010"] {
+            let writes = ctx.follow(name, 1, DEPTH_MAX);
+            assert_eq!(count(&writes), 4);
+            assert_eq!(fixed_bits(&writes), 16);
+        }
+    }
 
     /// A string-carrying encoder as decompiled: a length in
     /// bits, the bytes under it, and a flag masked from a register.
