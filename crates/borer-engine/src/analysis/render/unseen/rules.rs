@@ -23,7 +23,11 @@ const STORE_WINDOW: usize = 16;
 /// * `p` - The loaded image.
 /// * `a` - The analysis.
 /// * `sites` - The census's sites.
-pub(super) fn fill(p: &Program, a: &Analysis, sites: &mut [Site]) {
+///
+/// # Returns
+///
+/// Whether any global slot was only partially scanned.
+pub(super) fn fill(p: &Program, a: &Analysis, sites: &mut [Site]) -> bool {
     let slots: BTreeMap<usize, Admitted> = by_slot(a, sites)
         .into_iter()
         .map(|(slot, m)| {
@@ -35,11 +39,13 @@ pub(super) fn fill(p: &Program, a: &Analysis, sites: &mut [Site]) {
         .collect();
     let mut stored: BTreeMap<u64, Admitted> = BTreeMap::new();
     let mut fuel = STORE_CODE_MAX;
+    let mut truncated = false;
     for site in sites.iter_mut() {
         let admitted = match site.form {
             Form::VtableSlot { slot } => slots.get(&slot),
             Form::Global { slot } => Some(&*stored.entry(slot).or_insert_with(|| {
-                let m = stores_into(p, a, slot, &mut fuel);
+                let (m, partial) = stores_into(p, a, slot, &mut fuel);
+                truncated |= partial;
                 (m.len(), kept(&m, |&store| Rule::StoredSlot { store }))
             })),
             Form::Register
@@ -53,6 +59,7 @@ pub(super) fn fill(p: &Program, a: &Analysis, sites: &mut [Site]) {
             site.candidates = Arc::clone(kept);
         }
     }
+    truncated
 }
 
 /// How many targets a rule admits at one slot, and the first
@@ -122,7 +129,7 @@ fn by_slot(a: &Analysis, sites: &[Site]) -> BTreeMap<usize, BTreeMap<u64, Arc<st
 }
 
 /// Returns the functions whose address a store into exactly `slot`
-/// writes, each with its first store.
+/// writes, each with its first store, and whether the scan was cut short.
 ///
 /// A store counts when its own block loads the address it writes, within
 /// [`STORE_WINDOW`] instructions: `lea r, [f]` or `mov r, f` before `mov
@@ -135,10 +142,15 @@ fn by_slot(a: &Analysis, sites: &[Site]) -> BTreeMap<usize, BTreeMap<u64, Arc<st
 /// * `a` - The analysis.
 /// * `slot` - The slot's address.
 /// * `fuel` - Bytes of code left to decode, spent here.
-fn stores_into(p: &Program, a: &Analysis, slot: u64, fuel: &mut usize) -> BTreeMap<u64, u64> {
+fn stores_into(
+    p: &Program,
+    a: &Analysis,
+    slot: u64,
+    fuel: &mut usize,
+) -> (BTreeMap<u64, u64>, bool) {
     let mut out = BTreeMap::new();
     let Some(crate::isa::Isa::X86 { bits }) = p.arch.isa() else {
-        return out;
+        return (out, false);
     };
     let mut at: Vec<(u64, u64)> = a
         .xrefs
@@ -155,7 +167,7 @@ fn stores_into(p: &Program, a: &Analysis, slot: u64, fuel: &mut usize) -> BTreeM
         };
         let len = usize::try_from(b.end.saturating_sub(b.start)).unwrap_or(usize::MAX);
         let Some(left) = fuel.checked_sub(len) else {
-            break;
+            return (out, true);
         };
         *fuel = left;
         let insns = crate::analysis::functions::decode_block(p, bits, b);
@@ -171,7 +183,32 @@ fn stores_into(p: &Program, a: &Analysis, slot: u64, fuel: &mut usize) -> BTreeM
             }
         }
     }
-    out
+    (out, false)
+}
+
+/// Distinguishes an empty scan from one that could not inspect the last block.
+///
+/// # Panics
+///
+/// When the scan omits a block silently or reports truncation on an exact fit.
+#[test]
+fn stored_slot_scans_report_a_short_budget() {
+    let p = Program::raw_x64(&[0xc3]);
+    let mut a = Analysis::compute(&p);
+    a.xrefs.insert(
+        0x2000,
+        vec![crate::analysis::RefSite {
+            va: 0x1000,
+            kind: RefKind::Data,
+            from_entry: Some(0x1000),
+        }],
+    );
+    for mut bytes in [0, 1] {
+        let expected = bytes == 0;
+        let (found, partial) = stores_into(&p, &a, 0x2000, &mut bytes);
+        assert!(found.is_empty());
+        assert_eq!(partial, expected);
+    }
 }
 
 /// Returns the address an x86 store into `slot` writes, when its block
