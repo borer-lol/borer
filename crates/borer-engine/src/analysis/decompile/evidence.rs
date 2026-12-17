@@ -367,8 +367,8 @@ pub(super) fn whole_read(l: &Line<'_>, k: usize) -> bool {
 /// folded into the call later, and a status name the renderer guessed for
 /// a value it saw alone (`STATUS_DATATYPE_MISALIGNMENT` for an `HKEY` of
 /// `0x80000002`), are named here: by the parameter's group, else `NULL`
-/// for a zero pointer, else a guessed status name passed as a pointer
-/// reads as its number.
+/// for a zero pointer. A guess passed as a pointer or a status name
+/// passed as a plain 32-bit integer reads as its number.
 ///
 /// # Arguments
 ///
@@ -422,6 +422,11 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
                 (Some(g), _) => typelib::render(g, v, bits),
                 (None, Some(Pass::Pointer)) if v == 0 && !guessed => Some("NULL".to_owned()),
                 (None, Some(Pass::Pointer)) if guessed => Some(format!("{v:#x}")),
+                (None, Some(Pass::Int { bits: 32, .. }))
+                    if guessed && w.starts_with("STATUS_") && param.ty != "NTSTATUS" =>
+                {
+                    Some(format!("{v:#x}"))
+                }
                 (None, _) => None,
             };
             if let Some(n) = named.filter(|n| n != w) {

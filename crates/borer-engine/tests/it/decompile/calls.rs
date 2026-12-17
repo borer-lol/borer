@@ -1630,3 +1630,19 @@ fn a_bounds_check_does_not_move_past_another_call() {
     assert!(text.contains("observe("), "{text}");
     assert!(!text.contains("/* bounds-checked */"), "{text}");
 }
+
+/// A folded status name needs a status parameter to keep that spelling.
+#[test]
+fn a_folded_status_name_needs_a_status_parameter() {
+    let text = concat!(
+        "// signature: void f(void)\n\n",
+        "SetLastError(STATUS_GUARD_PAGE_VIOLATION);\n",
+        "RtlNtStatusToDosError(STATUS_GUARD_PAGE_VIOLATION);\n"
+    );
+    let out = polish(text, 64, &borer_engine::pack::Packs::default());
+    assert!(out.contains("SetLastError(0x80000001);"), "{out}");
+    assert!(
+        out.contains("RtlNtStatusToDosError(STATUS_GUARD_PAGE_VIOLATION);"),
+        "{out}"
+    );
+}
