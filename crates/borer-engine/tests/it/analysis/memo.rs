@@ -424,3 +424,18 @@ fn callgraph_reserves_budget_for_depth() {
         "callees were held back with budget to spare ({nodes} nodes):\n{out}"
     );
 }
+
+/// Distinguishes an alias from an application whose address encodes its prefix.
+#[test]
+fn type_and_application_fingerprints_keep_their_own_tags() {
+    use borer_engine::analysis::utypes::{TypeExpr, UserType};
+
+    let mut named = Overlay::default();
+    named
+        .types
+        .insert("Header".to_owned(), UserType::Alias(TypeExpr::U32));
+    let mut applied = Overlay::default();
+    let addr = u64::from_le_bytes(*b"Header\0\x01");
+    applied.applied.insert(addr, TypeExpr::U32);
+    assert_ne!(named.fingerprint(), applied.fingerprint());
+}
