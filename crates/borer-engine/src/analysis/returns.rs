@@ -37,12 +37,12 @@ use crate::isa::x86::{
 use super::decompile::lift::sets_without_reading;
 use super::functions::{decode_at, decode_block};
 use super::typelib;
-use super::{
-    Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped, striped_with, x87,
-};
+use super::{Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped_with, x87};
 use crate::program::{Program, SymbolKind};
 use exits::Scan;
-use uses::{Decoded, FloatUse, Sites, block_holding, block_starting, blocks_ordered, float_use};
+use uses::{Decoded, FloatUse, Sites, block_holding, block_starting, float_use};
+
+mod args;
 
 mod exits;
 mod tails;
@@ -185,13 +185,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         return;
     };
     let shared: &Analysis = analysis;
-    let rdx_args: Vec<bool> = striped_with(
-        &shared.functions,
-        CLASSIFY_MIN,
-        || RefCell::new(InstructionInfoFactory::new()),
-        |factory, f| reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f),
-    );
-    let ordered: Vec<bool> = striped(&shared.functions, |f| blocks_ordered(&f.blocks));
+    let (rdx_args, ordered) = args::entry_facts(program, bitness, &shared.functions);
     let callers = Sites {
         program,
         analysis: shared,
@@ -355,7 +349,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
 /// * `factory` - Reused instruction-info factory.
 /// * `f` - The callee.
 /// * `rdx_args` - Per function, in order, whether it reads `rdx` as an
-///   argument ([`reads_rdx_arg`]).
+///   argument ([`args::entry_facts`]).
 /// * `preserving` - Per function, in order, whether it hands xmm0 back
 ///   untouched.
 ///
@@ -2154,104 +2148,4 @@ fn full_names(reg: Register) -> [Register; 2] {
         Register::RDX => [Register::RDX, Register::EDX],
         _ => [Register::RAX, Register::EAX],
     }
-}
-
-/// Tells whether a function reads the argument the x64 convention passes in
-/// `rdx`: something reads the register before anything writes it in full.
-///
-/// A callee that never reads its second argument was not handed the value
-/// the lane carried to its boundary, so a call to it is no read of the
-/// caller's `rdx`; one that does read it was, whether the read names a
-/// value the caller set or one an earlier callee left there. A variadic
-/// function's store of `rdx` with its other variable arguments
-/// ([`rdx_variable`]) is no such read: a caller passes the register only
-/// when it sets it.
-///
-/// # Arguments
-///
-/// * `program` - The image the body is decoded from.
-/// * `factory` - Reused instruction-info factory.
-/// * `bitness` - Decoder bitness.
-/// * `f` - The function whose body is walked.
-fn reads_rdx_arg(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-) -> bool {
-    /// Most instructions walked in one body, so one huge function cannot
-    /// make the pass slow.
-    const BODY_MAX: usize = 256;
-    let mut walked = 0;
-    for b in &f.blocks {
-        let mut va = b.start;
-        while va < b.end && walked < BODY_MAX {
-            let Some(instr) = decode_at(program, bitness, va) else {
-                return false;
-            };
-            walked += 1;
-            va = instr.next_ip();
-            let mut read = false;
-            let mut wrote = false;
-            for ur in factory.info(&instr).used_registers() {
-                if ur.register().full_register() != Register::RDX {
-                    continue;
-                }
-                match ur.access() {
-                    OpAccess::Read
-                    | OpAccess::CondRead
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite => read = true,
-                    OpAccess::Write | OpAccess::CondWrite => {
-                        wrote |= full_names(Register::RDX).contains(&ur.register());
-                    }
-                    OpAccess::None | OpAccess::NoMemAccess => {}
-                }
-            }
-            if read {
-                return !rdx_variable(program, bitness, f);
-            }
-            if wrote {
-                return false;
-            }
-            if matches!(
-                instr.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                return false;
-            }
-        }
-    }
-    false
-}
-
-/// Tells whether `rdx` is one of a variadic function's variable arguments.
-///
-/// Its prologue keeps the argument registers from a fixed count on for
-/// `va_arg` ([`vararg_fixed`](super::decompile::lift::vararg_fixed)), and
-/// that count does not reach the slot `rdx` passes.
-///
-/// # Arguments
-///
-/// * `program` - The image the body is decoded from.
-/// * `bitness` - Decoder bitness.
-/// * `f` - The function.
-fn rdx_variable(program: &Program, bitness: u32, f: &Function) -> bool {
-    use super::decompile::{abi, lift};
-    /// Most instructions of a prologue read before its first call.
-    const PROLOGUE_MAX: usize = 64;
-    let mut prologue = Vec::new();
-    'blocks: for b in &f.blocks {
-        let mut va = b.start;
-        while va < b.end && prologue.len() < PROLOGUE_MAX {
-            let Some(i) = decode_at(program, bitness, va).filter(|i| !is_call(i)) else {
-                break 'blocks;
-            };
-            va = i.next_ip();
-            prologue.push(i);
-        }
-    }
-    lift::vararg_fixed(program, bitness, &prologue)
-        .zip(abi::conv(program, bitness).slot(Register::RDX))
-        .is_some_and(|(fixed, rdx)| fixed <= rdx)
 }
