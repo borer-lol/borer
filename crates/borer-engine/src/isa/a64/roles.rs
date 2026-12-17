@@ -121,15 +121,14 @@ impl Insn {
     /// move-keep and a bitfield insert read the destination they write;
     /// every other data-processing instruction writes its first operand and
     /// reads the rest. A branch on a register reads it; an indirect branch,
-    /// call or return reads its target.
+    /// call or return reads its target and any explicit modifier.
     #[must_use]
     pub fn registers(&self) -> Registers {
         let mut r = Registers::default();
         let ops = &self.operands;
         match self.op {
-            Op::Br | Op::Blr | Op::Ret | Op::Cbz | Op::Cbnz | Op::Tbz | Op::Tbnz => {
-                r.read(ops[0]);
-            }
+            Op::Br | Op::Blr | Op::Ret => r.rest(ops, 0),
+            Op::Cbz | Op::Cbnz | Op::Tbz | Op::Tbnz => r.read(ops[0]),
             Op::Adr | Op::Adrp => r.write(ops[0]),
             Op::B
             | Op::BCond(_)
