@@ -1863,3 +1863,16 @@ fn only_an_address_argument_keeps_the_counter_inside_its_guard() {
         assert_eq!(text.contains("for ("), counted, "{text}");
     }
 }
+
+/// Assignment text in a message cannot overwrite a copied value. The
+/// message itself must keep even the old temporary's spelling.
+#[test]
+fn folding_a_copy_skips_writes_in_strings_and_comments() {
+    let message = r#"sub_1("tmp_4 = rbx; rbx = 3");"#;
+    let body = format!("tmp_4 = rbx;\n{message}\nsub_2(tmp_4);\n");
+    assert_eq!(cleanup(&body), format!("{message}\nsub_2(rbx);\n"));
+    let comment = "tmp_4 = rbx;\nsub_1(); // rbx = 3\nsub_2(tmp_4);\n";
+    assert!(cleanup(comment).contains("sub_2(rbx);"));
+    let write = "tmp_4 = rbx;\nrbx = sub_1();\nsub_2(tmp_4, rbx);\n";
+    assert!(cleanup(write).contains("sub_2(tmp_4, rbx);"));
+}
