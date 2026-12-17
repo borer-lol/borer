@@ -157,13 +157,13 @@ pub(super) fn value_hints(
     statics: &BTreeSet<u64>,
     held: &FirstMembers,
 ) -> ValueHints {
-    let member_of = |entry: u64| -> Option<String> {
-        let f = analysis.function(entry)?;
+    let member_of = |f: &Function| -> Option<String> {
+        let entry = f.entry;
         if statics.contains(&entry) {
             return None;
         }
-        let name = renames.get(&entry).cloned().or_else(|| f.name.clone())?;
-        let class = class_of(&name)?;
+        let name = renames.get(&entry).or(f.name.as_ref())?;
+        let class = class_of(name)?;
         let member = match (&f.signature, scans.get(&entry)) {
             (Some(sig), Some(scan)) => {
                 sig.is_const || scan.args_read > sig.params.len() + usize::from(sig.by_pointer)
@@ -173,14 +173,11 @@ pub(super) fn value_hints(
         };
         member.then(|| class.to_owned())
     };
-    let receiver_class = |entry: u64| -> Option<String> {
-        member_of(entry).or_else(|| hints.get(&entry)?.get(&0).cloned())
-    };
     let mut ret_votes: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     let mut field_votes: BTreeMap<(String, u64), BTreeSet<String>> = BTreeMap::new();
     let mut type_votes: BTreeMap<(String, u64), BTreeSet<String>> = BTreeMap::new();
     for f in &analysis.functions {
-        let Some(class) = member_of(f.entry) else {
+        let Some(class) = member_of(f) else {
             continue;
         };
         let Some(scan) = scans.get(&f.entry) else {
@@ -189,7 +186,8 @@ pub(super) fn value_hints(
         for (target, pos, val) in &scan.calls {
             let pos = usize::from(*pos);
             let callee = analysis.function(*target);
-            let lead = usize::from(member_of(*target).is_some())
+            let member = callee.and_then(member_of);
+            let lead = usize::from(member.is_some())
                 + usize::from(
                     callee
                         .and_then(|c| c.signature.as_ref())
@@ -199,7 +197,7 @@ pub(super) fn value_hints(
                 .and_then(|c| c.signature.as_ref())
                 .and_then(|s| pos.checked_sub(lead).and_then(|i| s.params.get(i)));
             let (points_at, embedded) = if pos == 0 {
-                let recv = receiver_class(*target);
+                let recv = member.or_else(|| hints.get(target)?.get(&0).cloned());
                 (recv.clone(), recv)
             } else if let Some(ty) = declared {
                 (
@@ -244,6 +242,46 @@ pub(super) fn value_hints(
                 .map(|(k, v)| (k, held.outermost(v)))
                 .collect(),
         ),
+    }
+}
+
+/// A named receiver takes precedence over a hint, which still covers an
+/// unresolved call.
+///
+/// # Panics
+///
+/// When looking up a member once loses either source of receiver names.
+#[test]
+fn receiver_votes_prefer_members_and_keep_hint_fallbacks() {
+    let a = Analysis::compute(&crate::program::Program::raw_x64(&[0xc3]));
+    let scan = Scan {
+        calls: vec![
+            (0x1000, 0, Tracked::Field(8)),
+            (0x2000, 0, Tracked::Field(16)),
+        ],
+        ..Scan::default()
+    };
+    let hints = value_hints(
+        &a,
+        &BTreeMap::new(),
+        &[(0x1000, scan)].into(),
+        &[(0x1000, "Owner::read".to_owned())].into(),
+        &[
+            (0x1000, [(0, "Ignored".to_owned())].into()),
+            (0x2000, [(0, "Other".to_owned())].into()),
+        ]
+        .into(),
+        &BTreeSet::new(),
+        &FirstMembers::default(),
+    );
+    for (offset, class) in [(8, "Owner"), (16, "Other")] {
+        assert_eq!(
+            hints
+                .fields
+                .get(&("Owner".to_owned(), offset))
+                .map(String::as_str),
+            Some(class)
+        );
     }
 }
 
