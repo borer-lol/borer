@@ -21,7 +21,8 @@ pub(super) fn entry_facts(
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
             let ordered = blocks_ordered(&f.blocks);
-            let reads = reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f, ordered);
+            let reads = bitness == 64
+                && reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f, ordered);
             (reads, ordered)
         },
     )
@@ -110,6 +111,21 @@ fn reads_rdx_arg(
         }
     }
     false
+}
+
+/// The same register read is only an x64 argument in the 64-bit pass.
+///
+/// # Panics
+///
+/// When the pass reads a 32-bit argument as a 64-bit return lane.
+#[test]
+fn the_rdx_call_site_check_is_specific_to_x64() {
+    // ASM: mov eax,edx; ret
+    let p = Program::raw_x64(&[0x89, 0xd0, 0xc3]);
+    let a = Analysis::compute(&p);
+    let f = std::slice::from_ref(a.function(0x1000).expect("entry"));
+    assert_eq!(entry_facts(&p, 32, f).0, [false]);
+    assert_eq!(entry_facts(&p, 64, f).0, [true]);
 }
 
 /// Checks that overwriting `rdx` on one path leaves it live on the other.
