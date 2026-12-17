@@ -224,6 +224,24 @@ fn an_unstepped_copy_reads_fields() {
     assert!(!out.contains("uint8_t *a1"), "{out}");
 }
 
+/// A call through any copy in a chain types the parameter. Conflicting
+/// calls keep the word type unless another write rules out that copy.
+#[test]
+fn calls_through_chained_copies_must_agree() {
+    let head = concat!(
+        "// signature: void f(uint64_t a1)\n",
+        "uint64_t local_8, local_10, local_18;\n\n",
+        "local_8 = local_10 = local_18 = a1;\n",
+    );
+    let typed = |tail| polish(&format!("{head}{tail}\n"), 64, &Packs::default());
+    let agreed = typed("puts(local_10);");
+    assert!(agreed.contains("f(char *a1)"), "{agreed}");
+    let conflict = typed("puts(local_8);\nfclose(local_10);");
+    assert!(conflict.contains("f(uint64_t a1)"), "{conflict}");
+    let rewritten = typed("local_10 = 0;\nputs(local_8);\nfclose(local_10);");
+    assert!(rewritten.contains("f(char *a1)"), "{rewritten}");
+}
+
 /// A copy stepped by itself walks the bytes: the parameter is a byte
 /// pointer.
 #[test]
