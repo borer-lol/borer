@@ -73,10 +73,10 @@ pub fn skeleton(text: &str) -> String {
     fold_repeated_statements(&mut out);
     fold_elided_blocks(&mut out);
     for line in &mut out {
-        if line.contains('"') {
-            *line = clip_strings(line, SKELETON_STRING_MAX);
+        clip_strings(line);
+        if line.contains('<') {
+            *line = elide_templates(line);
         }
-        *line = elide_templates(line);
         clip_statement(line);
     }
     let mut s = out.join("\n");
@@ -381,48 +381,46 @@ pub(super) fn fold_assert_call(line: &str) -> Option<String> {
     Some(format!("{}assert({expr});", pad_of(line)))
 }
 
-/// Clips every string literal in a line to `cap` characters, ending clipped
-/// ones in `...` inside the quotes.
+/// Clips long string literals inside their quotes without leaving an
+/// unpaired backslash before the ellipsis.
 ///
-/// Escaped quotes and backslashes inside literals are honored.
+/// The lexer skips quotes in comments and character literals. Only a
+/// line with a clipped literal needs a new buffer.
 ///
 /// # Arguments
 ///
-/// * `line` - One pseudo-C line.
-/// * `cap` - Longest literal kept whole.
-pub(super) fn clip_strings(line: &str, cap: usize) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c != '"' {
-            out.push(c);
+/// * `line` - One skeleton line.
+fn clip_strings(line: &mut String) {
+    if line.len() <= SKELETON_STRING_MAX || !line.contains('"') {
+        return;
+    }
+    let mut out = String::new();
+    let mut kept = 0;
+    for (piece, span) in lexer::scan(line, 0) {
+        if piece != lexer::Piece::Token(lexer::Lex::Literal) {
             continue;
         }
-        let mut lit = String::new();
-        let mut escaped = false;
-        for c in chars.by_ref() {
-            if escaped {
-                lit.push(c);
-                escaped = false;
-            } else if c == '\\' {
-                lit.push(c);
-                escaped = true;
-            } else if c == '"' {
-                break;
-            } else {
-                lit.push(c);
-            }
+        let Some((prefix, text)) = line[span.clone()]
+            .strip_suffix('"')
+            .and_then(|s| s.split_once('"'))
+        else {
+            continue;
+        };
+        if text.chars().nth(SKELETON_STRING_MAX).is_none() {
+            continue;
         }
-        out.push('"');
-        if lit.chars().count() > cap {
-            out.extend(lit.chars().take(cap.saturating_sub(3)));
-            out.push_str("...");
-        } else {
-            out.push_str(&lit);
+        out.push_str(&line[kept..span.start + prefix.len() + 1]);
+        out.extend(text.chars().take(SKELETON_STRING_MAX - 3));
+        if !(out.len() - out.trim_end_matches('\\').len()).is_multiple_of(2) {
+            out.pop();
         }
-        out.push('"');
+        out.push_str("...");
+        kept = span.end - 1;
     }
-    out
+    if kept > 0 {
+        out.push_str(&line[kept..]);
+        *line = out;
+    }
 }
 
 /// Shrinks every template argument list in a skeleton line to `<..>`.
