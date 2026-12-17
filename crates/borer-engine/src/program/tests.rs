@@ -11,6 +11,9 @@ use super::{Arch, Program, caught, unusable_path};
 fn elf_symbol_heads_match_across_the_comparison_limit() {
     let name = "🦀".repeat(crate::text::OUTSIDE_MAX + 2);
     let mut keys = super::ElfNames::new(name.len());
+    let short = "🦀".repeat(crate::text::OUTSIDE_MAX);
+    keys.insert(4, &short);
+    assert!(keys.contains(4, &short));
     keys.insert(1, &name);
     assert!(keys.contains(1, &name));
     assert!(!keys.by_head);

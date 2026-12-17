@@ -503,7 +503,9 @@ impl<'a> ElfNames<'a> {
     ///
     /// * `raw` - Symbol name in the file.
     fn whole(&mut self, raw: &str) -> bool {
-        if raw.len() <= crate::text::OUTSIDE_MAX {
+        if raw.len() <= crate::text::OUTSIDE_MAX
+            || raw.chars().nth(crate::text::OUTSIDE_MAX).is_none()
+        {
             return true;
         }
         self.left = self.left.and_then(|n| n.checked_sub(raw.len()));
