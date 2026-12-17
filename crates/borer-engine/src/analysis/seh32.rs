@@ -252,13 +252,34 @@ fn spans(program: &Program, f: &Function, outermost: i64) -> Option<Vec<(u64, u6
             continue;
         };
         for i in instrs {
+            out.push((i.ip(), i.next_ip(), level));
             if let Some(v) = stored(i) {
                 level = v?;
             }
-            out.push((i.ip(), i.next_ip(), level));
         }
     }
     Some(out)
+}
+
+/// Checks that a try index store takes effect at the following instruction.
+///
+/// # Panics
+///
+/// When the guard spans include the entering store or miss the leaving store.
+#[test]
+fn try_level_changes_after_the_store() {
+    let code = vec![
+        0xc7, 0x45, 0xfc, 0, 0, 0, 0,    // ASM: mov dword [ebp-4],0
+        0x90, // ASM: nop
+        0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff, // ASM: mov dword [ebp-4],-1
+        0xc3, // ASM: ret
+    ];
+    let text = crate::program::Section::mapped(".text", 0x1000, 0, 16, false, true);
+    let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1000), vec![text]);
+    let analysis = Analysis::compute(&p);
+    let f = analysis.function(0x1000).expect("entry");
+    let levels = spans(&p, f, -1).expect("constant stores");
+    assert_eq!(in_levels(&levels, &BTreeSet::from([0])), [(0x1007, 0x100f)]);
 }
 
 /// Lists a region's own index and those of every region it encloses.
