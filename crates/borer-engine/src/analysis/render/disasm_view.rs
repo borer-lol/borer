@@ -176,9 +176,9 @@ pub fn disasm_view(
 /// [`disasm_view`] renders them all.
 ///
 /// The header, then each block named in `starts`, in address order, each
-/// cut with a `// ... N more bytes` row
-/// after its share of instructions: at most the per-block cap, and once
-/// the total is spent one, so every block keeps its first row.
+/// ending in a `// ... N more bytes` row if the bytes or instruction
+/// budget run out before the block ends. Each block gets at most the
+/// per-block cap and keeps its first row even after the total is spent.
 ///
 /// # Arguments
 ///
@@ -322,7 +322,7 @@ fn disasm_into<S: Sink>(
                 lines.len()
             }
         };
-        if each.is_some() && shown == room && reached < b.end {
+        if each.is_some() && reached < b.end {
             out.put(
                 &format!("// ... {} more bytes", b.end - reached),
                 Kind::Comment,
@@ -632,4 +632,26 @@ fn parse_u64(word: &str) -> Option<u64> {
     } else {
         word.parse::<u64>().ok()
     }
+}
+
+/// Marks an incomplete block even when the row budget has room to spare.
+#[test]
+fn a_block_listing_marks_an_early_end_of_bytes() {
+    use crate::program::{Arch, Section};
+
+    let text = Section::mapped(".text", 0x1000, 0, 1, false, true);
+    let p = Program::raw(vec![0xc3], Arch::X86_64, 0, Some(0x1000), vec![text]);
+    let mut a = Analysis::compute(&p);
+    a.function_mut(0x1000).unwrap().blocks[0].end = 0x1003;
+    let (_, short) = blocks_view(
+        &p,
+        &a,
+        &Overlay::default(),
+        0x1000,
+        Bytes::Shown,
+        &[0x1000],
+        (8, 8),
+    )
+    .unwrap();
+    assert_eq!(short, [0x1000]);
 }
