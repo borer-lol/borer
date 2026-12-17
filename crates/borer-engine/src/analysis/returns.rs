@@ -37,9 +37,7 @@ use crate::isa::x86::{
 use super::decompile::lift::sets_without_reading;
 use super::functions::{decode_at, decode_block};
 use super::typelib;
-use super::{
-    Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped, striped_with, x87,
-};
+use super::{Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped_with, x87};
 use crate::program::{Program, SymbolKind};
 use exits::Scan;
 use uses::{Decoded, FloatUse, Sites, block_holding, block_starting, blocks_ordered, float_use};
@@ -165,6 +163,28 @@ impl Handed {
     };
 }
 
+/// Collects reads of the incoming `rdx` and block ordering in function order.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `bitness` - Decoder bitness.
+/// * `functions` - Bodies to inspect.
+fn entry_facts(program: &Program, bitness: u32, functions: &[Function]) -> (Vec<bool>, Vec<bool>) {
+    striped_with(
+        functions,
+        CLASSIFY_MIN,
+        || RefCell::new(InstructionInfoFactory::new()),
+        |factory, f| {
+            let ordered = blocks_ordered(&f.blocks);
+            let reads = reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f, ordered);
+            (reads, ordered)
+        },
+    )
+    .into_iter()
+    .unzip()
+}
+
 /// Fills the return facts of every function.
 ///
 /// [`Function::returns_value`](super::Function::returns_value),
@@ -185,13 +205,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         return;
     };
     let shared: &Analysis = analysis;
-    let rdx_args: Vec<bool> = striped_with(
-        &shared.functions,
-        CLASSIFY_MIN,
-        || RefCell::new(InstructionInfoFactory::new()),
-        |factory, f| reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f),
-    );
-    let ordered: Vec<bool> = striped(&shared.functions, |f| blocks_ordered(&f.blocks));
+    let (rdx_args, ordered) = entry_facts(program, bitness, &shared.functions);
     let callers = Sites {
         program,
         analysis: shared,
@@ -2173,21 +2187,33 @@ fn full_names(reg: Register) -> [Register; 2] {
 /// * `factory` - Reused instruction-info factory.
 /// * `bitness` - Decoder bitness.
 /// * `f` - The function whose body is walked.
+/// * `ordered` - Whether block starts can be found by binary search.
 fn reads_rdx_arg(
     program: &Program,
     factory: &mut InstructionInfoFactory,
     bitness: u32,
     f: &Function,
+    ordered: bool,
 ) -> bool {
     /// Most instructions walked in one body, so one huge function cannot
     /// make the pass slow.
     const BODY_MAX: usize = 256;
     let mut walked = 0;
-    for b in &f.blocks {
+    let mut queue = smallvec::SmallVec::<[u64; 8]>::new();
+    queue.push(f.entry);
+    let mut next = 0;
+    'paths: while let Some(&start) = queue.get(next) {
+        next += 1;
+        let Some(b) = block_starting(&f.blocks, start, ordered) else {
+            continue;
+        };
         let mut va = b.start;
-        while va < b.end && walked < BODY_MAX {
-            let Some(instr) = decode_at(program, bitness, va) else {
+        while va < b.end {
+            if walked == BODY_MAX {
                 return false;
+            }
+            let Some(instr) = decode_at(program, bitness, va) else {
+                continue 'paths;
             };
             walked += 1;
             va = instr.next_ip();
@@ -2211,18 +2237,52 @@ fn reads_rdx_arg(
             if read {
                 return !rdx_variable(program, bitness, f);
             }
-            if wrote {
-                return false;
+            if wrote || is_call(&instr) {
+                continue 'paths;
             }
-            if matches!(
-                instr.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                return false;
+        }
+        for &succ in b.successors.iter().take(BODY_MAX) {
+            if queue.len() == BODY_MAX {
+                break;
+            }
+            if !queue.contains(&succ) {
+                queue.push(succ);
             }
         }
     }
     false
+}
+
+/// Checks that overwriting `rdx` on one path leaves it live on the other.
+///
+/// # Panics
+///
+/// If the sibling read is lost in either block order.
+#[test]
+fn an_argument_read_survives_a_sibling_write() {
+    let p = Program::raw_x64(&[
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x06, // ASM: je 0x100a
+        0xba, 1, 0, 0, 0, 0xc3, // ASM: mov edx,1; ret
+        0x89, 0xd0, 0xc3, // ASM: mov eax,edx; ret
+    ]);
+    let mut a = Analysis::compute(&p);
+    let f = a
+        .functions
+        .iter_mut()
+        .find(|f| f.entry == 0x1000)
+        .expect("entry");
+    let mut factory = InstructionInfoFactory::new();
+    for _ in 0..2 {
+        assert!(reads_rdx_arg(
+            &p,
+            &mut factory,
+            64,
+            f,
+            blocks_ordered(&f.blocks)
+        ));
+        f.blocks.reverse();
+    }
 }
 
 /// Tells whether `rdx` is one of a variadic function's variable arguments.
