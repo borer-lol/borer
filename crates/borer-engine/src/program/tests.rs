@@ -3,6 +3,10 @@ use super::{Arch, Program, caught, unusable_path};
 
 /// A shared string spends the allowance for whole keys. Both a previously
 /// recorded full spelling and a later head still match their static twins.
+///
+/// # Panics
+///
+/// When an ELF alias matches the wrong name or the fallback goes unreported.
 #[test]
 fn elf_symbol_heads_match_across_the_comparison_limit() {
     let name = "🦀".repeat(crate::text::OUTSIDE_MAX + 2);

@@ -221,6 +221,10 @@ pub(super) fn bump_info_age(pdb: &mut [u8], by: u32) -> Option<()> {
 }
 
 /// A malformed page size or overflowing age leaves the fixture untouched.
+///
+/// # Panics
+///
+/// When a valid age is unchanged or an invalid update mutates the fixture.
 #[test]
 fn a_fixture_age_change_requires_a_valid_directory_and_increment() {
     let mut pdb = [0u8; 4096];
