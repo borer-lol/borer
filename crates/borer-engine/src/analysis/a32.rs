@@ -1951,6 +1951,7 @@ pub(crate) fn infer_returns(program: &Program, analysis: &mut Analysis) {
         }
     }
     for _ in 0..TAIL_LINKS {
+        let mut changed = false;
         for &(k, t) in &onward {
             let float = analysis
                 .function(t)
@@ -1962,7 +1963,11 @@ pub(crate) fn infer_returns(program: &Program, analysis: &mut Analysis) {
             {
                 f.ret_float = float;
                 f.returns_value = Some(true);
+                changed = true;
             }
+        }
+        if !changed {
+            break;
         }
     }
 }

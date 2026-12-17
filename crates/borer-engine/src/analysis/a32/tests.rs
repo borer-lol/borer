@@ -24,6 +24,32 @@ fn thumb(code: &[u16]) -> Program {
     p
 }
 
+/// A forward chain needs another pass to carry the leaf's return width
+/// back to the first jump.
+///
+/// # Panics
+///
+/// When propagation stops before the first function gets its result.
+#[test]
+fn float_returns_reach_the_start_of_a_tail_chain() {
+    let mut p = thumb(&[
+        0xe000, 0xbf00, // ASM: b 0x4; nop
+        0xe000, 0xbf00, // ASM: b 0x8; nop
+        0xee30, 0x0b01, // ASM: vadd.f64 d0, d0, d1
+        0x4770, // ASM: bx lr
+    ]);
+    p.function_ranges = vec![
+        (BASE, BASE + 2),
+        (BASE + 4, BASE + 6),
+        (BASE + 8, BASE + 14),
+    ];
+    let mut analysis = super::discover(&p);
+    super::infer_returns(&p, &mut analysis);
+    for entry in [BASE, BASE + 4, BASE + 8] {
+        assert_eq!(analysis.function(entry).and_then(|f| f.ret_float), Some(64));
+    }
+}
+
 /// A walk made again, its call stopped at the literal after it, costs both
 /// times it was made.
 ///
