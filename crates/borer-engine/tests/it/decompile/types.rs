@@ -61,6 +61,32 @@ fn checked_words(arch: Arch, words: &[u32]) -> String {
     checked_at(&crate::raw::image(arch, &code, &[]), RAW_ENTRY)
 }
 
+/// Two slots declared together each need every star of their stated type.
+/// In `uint64_t * *left, *right;` only `left` is a pointer to a pointer.
+#[test]
+fn grouped_locals_each_keep_their_pointer_depth() {
+    use borer_engine::analysis::protos::{Var, VarKey};
+    let p = program64(&[
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax, [rsp+8]
+        0x48, 0x3b, 0x44, 0x24, 0x10, // ASM: cmp rax, [rsp+16]
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    let a = Analysis::compute(&p);
+    for stars in ["", "*", "**", "***"] {
+        let mut o = Overlay::default();
+        let vars = o.vars.entry(ENTRY).or_default();
+        for (offset, name) in [(8, "left"), (16, "right")] {
+            let var = Var::parse(&format!("uint64_t {stars}{name}")).expect("a declaration");
+            vars.insert(VarKey::Slot(offset), var);
+        }
+        let text = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+        let decl = format!("uint64_t {stars}left, {stars}right;");
+        assert!(text.lines().any(|line| line == decl), "{text}");
+    }
+}
+
 /// An unoptimized prologue spilling `rdi` and then `rsi` (`spill` bytes)
 /// to the frame, and a body storing the low half of the second to a field
 /// of the first.
