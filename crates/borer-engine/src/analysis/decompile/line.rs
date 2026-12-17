@@ -376,7 +376,7 @@ pub(super) fn word_positions(line: &str, word: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Rewrites every whole-word `old` in a line as `new`.
+/// Renames whole identifiers in code and signature parameters, preserving literals and notes.
 ///
 /// # Arguments
 ///
@@ -386,8 +386,9 @@ pub(super) fn word_positions(line: &str, word: &str) -> Vec<usize> {
 pub(super) fn rename_word(line: &str, old: &str, new: &str) -> String {
     let mut positions = word_positions(line, old);
     if !positions.is_empty() && line.contains(['"', '\'', '/']) {
-        let code = lexer::Line::of(line);
-        positions.retain(|&at| code.token_at(at).is_some());
+        let range = super::signature::parameter_range(line).unwrap_or(0..line.len());
+        let code = lexer::Line::of(&line[range.clone()]);
+        positions.retain(|&at| range.contains(&at) && code.token_at(at - range.start).is_some());
     }
     if positions.is_empty() {
         return line.to_owned();
