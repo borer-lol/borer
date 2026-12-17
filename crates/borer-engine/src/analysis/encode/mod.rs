@@ -846,7 +846,11 @@ impl<'a> Ctx<'a> {
         }
         path.push((callee.to_owned(), index, depth));
         let cached = self.memo.borrow().get(&*path).and_then(|writes| {
-            self.left.set(before.checked_sub(count(writes))?);
+            let left = before.checked_sub(count(writes))?;
+            if left == 0 {
+                return None;
+            }
+            self.left.set(left);
             Some(writes.clone())
         });
         drop(path);
@@ -855,6 +859,7 @@ impl<'a> Ctx<'a> {
             let cost = (before - self.left.get()).max(1);
             if !self.cut.get()
                 && let Some(room) = self.memo_left.get().checked_sub(cost)
+                && !self.memo.borrow().contains_key(&*self.path.borrow())
             {
                 self.memo_left.set(room);
                 self.memo
@@ -1437,6 +1442,35 @@ mod tests {
             assert_eq!(count(&writes), 4);
             assert_eq!(fixed_bits(&writes), 16);
         }
+    }
+
+    /// A final helper needs the same budget check with and without a cached tree.
+    ///
+    /// # Panics
+    ///
+    /// When warming the cache changes the last field or hides a partial scan.
+    #[test]
+    fn exact_fit_helpers_agree_with_a_cold_walk() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        let ctx = Ctx::new(&p, &a, &o, o.fingerprint());
+        let mut d = crate::analysis::decompile::Decompiled::default();
+        d.text
+            .push_str("a1->vtable[1](&local_8, 8);\nsub_1010(a1, a2 + 8);");
+        a.derived
+            .get_or_build_item("plain_text", ctx.overlay_key, 0x1000u64, || Some(d), |_| 0);
+        let run = |budget| {
+            ctx.cut.set(false);
+            ctx.left.set(budget);
+            let writes = ctx.follow("sub_1000", 1, DEPTH_MAX);
+            (writes, ctx.cut.get())
+        };
+        let cold = run(2);
+        assert!(cold.1);
+        assert!(!run(FIELDS_MAX).1);
+        assert!(!ctx.memo.borrow().is_empty());
+        assert_eq!(cold, run(2));
     }
 
     /// Helper calls, their cached descendants and packed writes share one limit.
