@@ -925,21 +925,14 @@ pub fn sweep_limit(p: &Program, a: &Analysis, va: u64) -> Option<u64> {
                 .all(|i| matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3))
     };
     let mut limit = va;
-    loop {
-        if let Some(b) = f.blocks.iter().find(|b| b.start <= limit && limit < b.end) {
-            limit = b.end;
+    for b in &f.blocks {
+        if b.end <= limit || b.start >= b.end {
             continue;
         }
-        let next = f
-            .blocks
-            .iter()
-            .map(|b| b.start)
-            .filter(|&s| s > limit && s - limit <= PAD_MAX)
-            .min();
-        match next {
-            Some(s) if padding(limit, s) => limit = s,
-            Some(_) | None => break,
+        if b.start > limit && (b.start - limit > PAD_MAX || !padding(limit, b.start)) {
+            break;
         }
+        limit = b.end;
     }
     (limit > va).then_some(limit)
 }
@@ -949,22 +942,43 @@ pub(super) mod tests {
     use super::*;
     use crate::analysis::NameSource;
 
-    /// Bounds a sweep from an interior instruction or from alignment padding.
-    #[test]
-    fn sweeps_inside_a_function_cross_only_padding() {
+    /// Builds a single function from sorted block spans for a sweep.
+    ///
+    /// # Arguments
+    ///
+    /// * `spans` - Start and exclusive end of each block.
+    fn sweep_blocks(spans: &[(u64, u64)]) -> Analysis {
         let mut f = bare(0x1000, None);
-        f.end = 0x1005;
-        f.blocks = [(0x1000, 0x1002), (0x1004, 0x1005)]
-            .map(|(start, end)| BasicBlock {
+        f.end = spans.iter().map(|s| s.1).max().unwrap_or(f.entry);
+        f.blocks = spans
+            .iter()
+            .map(|&(start, end)| BasicBlock {
                 start,
                 end,
                 term: BlockTerm::Ret,
                 successors: smallvec::SmallVec::new(),
             })
-            .into();
+            .collect();
         let mut a = Analysis::default();
         a.functions.push(f);
         a.index_functions();
+        a
+    }
+
+    /// A contained block must not shorten a sweep across adjacent blocks.
+    #[test]
+    fn sweeps_keep_the_furthest_end_across_overlapping_blocks() {
+        let a = sweep_blocks(&[(0x1000, 0x1008), (0x1001, 0x1003), (0x1008, 0x1010)]);
+        assert_eq!(
+            sweep_limit(&Program::raw_x64(&[0x90; 16]), &a, 0x1001),
+            Some(0x1010)
+        );
+    }
+
+    /// Bounds a sweep from an interior instruction or from alignment padding.
+    #[test]
+    fn sweeps_inside_a_function_cross_only_padding() {
+        let a = sweep_blocks(&[(0x1000, 0x1002), (0x1004, 0x1005)]);
         // ASM: nop; ret; nop; int3; ret
         let p = Program::raw_x64(&[0x90, 0xc3, 0x90, 0xcc, 0xc3]);
         assert_eq!(sweep_limit(&p, &a, 0x1001), Some(0x1005));
