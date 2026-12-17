@@ -909,7 +909,7 @@ pub fn block_instructions(p: &Program, b: &BasicBlock, va: u64) -> Vec<u64> {
 pub fn sweep_limit(p: &Program, a: &Analysis, va: u64) -> Option<u64> {
     /// Most bytes of padding a sweep crosses between two blocks.
     const PAD_MAX: u64 = 15;
-    let f = a.function(va)?;
+    let f = a.function_at(va)?;
     let padding = |from: u64, to: u64| {
         let (Some(bits), Some(code)) = (
             p.arch.bitness(),
@@ -920,8 +920,9 @@ pub fn sweep_limit(p: &Program, a: &Analysis, va: u64) -> Option<u64> {
             return false;
         };
         let mut d = Decoder::with_ip(bits, code, from, DecoderOptions::NONE);
-        d.iter()
-            .all(|i| matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3))
+        d.can_decode()
+            && d.iter()
+                .all(|i| matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3))
     };
     let mut limit = va;
     loop {
@@ -936,7 +937,7 @@ pub fn sweep_limit(p: &Program, a: &Analysis, va: u64) -> Option<u64> {
             .filter(|&s| s > limit && s - limit <= PAD_MAX)
             .min();
         match next {
-            Some(s) if limit > va && padding(limit, s) => limit = s,
+            Some(s) if padding(limit, s) => limit = s,
             Some(_) | None => break,
         }
     }
@@ -947,6 +948,32 @@ pub fn sweep_limit(p: &Program, a: &Analysis, va: u64) -> Option<u64> {
 pub(super) mod tests {
     use super::*;
     use crate::analysis::NameSource;
+
+    /// Bounds a sweep from an interior instruction or from alignment padding.
+    #[test]
+    fn sweeps_inside_a_function_cross_only_padding() {
+        let mut f = bare(0x1000, None);
+        f.end = 0x1005;
+        f.blocks = [(0x1000, 0x1002), (0x1004, 0x1005)]
+            .map(|(start, end)| BasicBlock {
+                start,
+                end,
+                term: BlockTerm::Ret,
+                successors: smallvec::SmallVec::new(),
+            })
+            .into();
+        let mut a = Analysis::default();
+        a.functions.push(f);
+        a.index_functions();
+        // ASM: nop; ret; nop; int3; ret
+        let p = Program::raw_x64(&[0x90, 0xc3, 0x90, 0xcc, 0xc3]);
+        assert_eq!(sweep_limit(&p, &a, 0x1001), Some(0x1005));
+        assert_eq!(sweep_limit(&p, &a, 0x1002), Some(0x1005));
+        // ASM: nop; ret; ud2; ret
+        let gap = Program::raw_x64(&[0x90, 0xc3, 0x0f, 0x0b, 0xc3]);
+        assert_eq!(sweep_limit(&gap, &a, 0x1001), Some(0x1002));
+        assert_eq!(sweep_limit(&gap, &a, 0x1002), None);
+    }
 
     /// A target whose sites filled the per-target cap says its count is a
     /// floor, and an analysis whose walk ran out says so under the xrefs
