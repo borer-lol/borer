@@ -524,3 +524,16 @@ fn an_unbounded_rel32_table_ends_where_the_next_table_begins() {
     );
     replays_clean(&p, &a, &[F]);
 }
+
+/// A conditional case value keeps its whole arm available to loop recovery.
+#[test]
+fn a_conditional_case_value_keeps_its_loop() {
+    for value in ["2", "1 ? 2 : 3", "1 ? 0 ? 2 : 3 : 4"] {
+        let body = format!(
+            "switch (a1) {{\ncase {value}: {{\n  L_1:\n  f();\n  if (g()) goto L_1;\n  break;\n}}\n}}\n"
+        );
+        let out = cleanup(&body);
+        assert!(out.contains(&format!("case {value}: {{\n  do {{")), "{out}");
+        assert!(out.contains("} while (g());"), "{out}");
+    }
+}

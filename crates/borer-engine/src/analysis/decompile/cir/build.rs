@@ -454,10 +454,13 @@ fn guard(t: &str) -> Option<(&str, &str)> {
 fn case_value(r: &str) -> Option<(&str, &str)> {
     let toks = lex(r)?;
     let mut depth = 0usize;
+    let mut questions = 0usize;
     for (tok, at) in &toks {
         match tok {
             Tok::Punct("(" | "[") => depth += 1,
             Tok::Punct(")" | "]") => depth = depth.checked_sub(1)?,
+            Tok::Punct("?") if depth == 0 => questions += 1,
+            Tok::Punct(":") if depth == 0 && questions > 0 => questions -= 1,
             Tok::Punct(":") if depth == 0 => {
                 return Some((r.get(..*at)?, r.get(*at..)?.strip_prefix(": ")?));
             }
