@@ -153,6 +153,30 @@ pub fn searched(auto: bool) -> Vec<PathBuf> {
     if auto { dirs() } else { Vec::new() }
 }
 
+/// Returns the platform data directory for project files.
+///
+/// # Returns
+///
+/// The first nonempty `LOCALAPPDATA` or `XDG_DATA_HOME`, then `~/.local/share`,
+/// or `None` if no variable supplies a directory.
+#[must_use]
+pub fn data_base() -> Option<PathBuf> {
+    data_base_in(&process)
+}
+
+/// Resolves the project data directory in an explicit environment.
+///
+/// # Arguments
+///
+/// * `env` - The environment.
+fn data_base_in(env: Env<'_>) -> Option<PathBuf> {
+    base(
+        env,
+        &["LOCALAPPDATA", "XDG_DATA_HOME"],
+        &[".local", "share"],
+    )
+}
+
 /// Returns the platform cache directory every borer cache hangs from (`%LOCALAPPDATA%`,
 /// `$XDG_CACHE_HOME`, else `~/.cache`).
 ///
@@ -254,7 +278,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use super::{cache_dir_with, dirs_in};
+    use super::{cache_dir_with, data_base_in, dirs_in};
 
     /// Returns an environment holding `vars`, every other variable unset.
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
@@ -263,6 +287,25 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
             .collect();
         move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+
+    /// Empty data paths fall through without selecting the working directory.
+    ///
+    /// # Panics
+    ///
+    /// When a blank value hides a later directory or produces a relative path.
+    #[test]
+    fn empty_project_data_paths_fall_through() {
+        let home = if cfg!(windows) { r"C:\home" } else { "/home/p" };
+        let empty = [("LOCALAPPDATA", ""), ("XDG_DATA_HOME", ""), ("HOME", "")];
+        assert_eq!(data_base_in(&env(&empty)), None);
+        let xdg = [("LOCALAPPDATA", ""), ("XDG_DATA_HOME", home)];
+        assert_eq!(data_base_in(&env(&xdg)), Some(PathBuf::from(home)));
+        let fallback = [("XDG_DATA_HOME", ""), ("HOME", home)];
+        assert_eq!(
+            data_base_in(&env(&fallback)),
+            Some(Path::new(home).join(".local/share"))
+        );
     }
 
     /// An empty base variable counts as unset, so no directory comes out relative.

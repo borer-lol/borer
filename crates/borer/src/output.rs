@@ -25,19 +25,6 @@ const STEM_MAX: usize = 64;
 /// Hex digits of the binary's SHA-256 a project directory name keeps.
 const HASH_SHOWN: usize = 12;
 
-/// The base of the borer data directory, before `borer`.
-///
-/// # Returns
-///
-/// `%LOCALAPPDATA%`, `$XDG_DATA_HOME` or `~/.local/share`, or `None` when
-/// no environment variable names one.
-fn data_base() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-}
-
 /// The output root for a loaded binary.
 ///
 /// # Arguments
@@ -77,7 +64,7 @@ pub fn root(binary: &Path, sha256: &str) -> Result<PathBuf, String> {
         .take(STEM_MAX)
         .collect();
     let hash: String = sha256.chars().take(HASH_SHOWN).collect();
-    let base = data_base().ok_or_else(|| {
+    let base = borer_front::places::data_base().ok_or_else(|| {
         format!("no output directory: set {OUTPUT_ENV}, LOCALAPPDATA, XDG_DATA_HOME or HOME")
     })?;
     Ok(base
