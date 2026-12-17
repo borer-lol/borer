@@ -163,7 +163,7 @@ fn an_argument_read_survives_a_sibling_write() {
 /// Tells whether `rdx` is one of a variadic function's variable arguments.
 ///
 /// Its prologue keeps the argument registers from a fixed count on for
-/// `va_arg` ([`vararg_fixed`](super::decompile::lift::vararg_fixed)), and
+/// `va_arg` ([`vararg_fixed`](crate::analysis::decompile::lift::vararg_fixed)), and
 /// that count does not reach the slot `rdx` passes.
 ///
 /// # Arguments
