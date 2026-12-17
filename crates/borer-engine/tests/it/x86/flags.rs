@@ -921,3 +921,21 @@ fn a_pushed_known_overflow_comes_back_known() {
     ];
     assert_eq!(emulated_64(&popped_twice), Some((Stop::Returned, 0)));
 }
+
+/// With bit 16 set in ECX, the address-size override changes a fall-through
+/// into a taken jump only when the low word is zero.
+#[test]
+fn jcxz_reads_only_the_low_word_in_32_bit_code() {
+    for (prefix, low, expected) in [(0x67, 0, 0), (0x67, 1, 1), (0x90, 0, 1)] {
+        let p = image(&[
+            0xb9, low, 0, 1, 0, // ASM: mov ecx, 0x10000 + low
+            0x31, 0xc0, // ASM: xor eax, eax
+            prefix, 0xe3, 1,    // ASM: jcxz L or nop; jecxz L
+            0x40, // ASM: inc eax
+            0xc3, // ASM: L: ret
+        ]);
+        let mut emu = Emulator::new(&p, 16).expect("x86 emulates");
+        assert_eq!(emu.run(0x401000).stop, Stop::Returned);
+        assert_eq!(emu.register("rax"), Some(expected));
+    }
+}
