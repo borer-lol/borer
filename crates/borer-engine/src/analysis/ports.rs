@@ -298,7 +298,7 @@ fn id_owners(
 ///
 /// # Returns
 ///
-/// The routes by class, then id order of declaration.
+/// The routes by class and message name, one per class and id.
 #[must_use]
 pub fn routes(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Vec<Route> {
     let overlay_key = overlay.fingerprint();
@@ -419,9 +419,19 @@ pub fn routes(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Vec<
         },
     );
     let mut out: Vec<Route> = found.into_iter().flatten().flatten().collect();
+    dedup_routes(&mut out);
     out.sort_by(|a, b| a.class.cmp(&b.class).then(a.message.cmp(&b.message)));
-    out.dedup_by(|a, b| a.class == b.class && a.id == b.id);
     out
+}
+
+/// Keeps the first message name in display order for each port and id.
+///
+/// # Arguments
+///
+/// * `routes` - The declarations from all accept methods.
+fn dedup_routes(routes: &mut Vec<Route>) {
+    routes.sort_by(|a, b| (&a.class, a.id, &a.message).cmp(&(&b.class, b.id, &b.message)));
+    routes.dedup_by(|a, b| a.class == b.class && a.id == b.id);
 }
 
 /// Renders every route as a `#`-headed table.
@@ -486,6 +496,31 @@ pub fn routes_tsv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that intervening messages cannot split two names of one route.
+    #[test]
+    fn one_id_is_listed_once_per_port_across_accept_methods() {
+        let route = |class: &str, id, message: &str, accept| Route {
+            class: class.to_owned(),
+            id,
+            message: message.to_owned(),
+            handler: None,
+            handler_text: None,
+            dispatch: None,
+            accept,
+        };
+        let mut rows = vec![
+            route("A", 1, "Alpha", 10),
+            route("A", 2, "Beta", 10),
+            route("A", 1, "Gamma", 20),
+            route("B", 1, "Gamma", 30),
+        ];
+        dedup_routes(&mut rows);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].accept, 10);
+        assert_eq!(rows[1].id, 2);
+        assert_eq!(rows[2].class, "B");
+    }
 
     /// One port's accept virtual: two ids, each inserted if absent.
     const ACCEPT: &str = "uint64_t rax, home_0;
