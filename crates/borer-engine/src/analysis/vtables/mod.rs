@@ -404,8 +404,7 @@ struct Scan {
     tail_calls: Vec<(u64, u8, Tracked)>,
     /// Direct calls and tail jumps made with a data address in an argument
     /// register the call's own block loaded it into: target, position and
-    /// the address. The scan reads the blocks in address order, so a value
-    /// an earlier block left in a register may be another path's.
+    /// the address. A load in a predecessor alone is insufficient.
     data_args: Vec<(u64, u8, u64)>,
     /// TLS block offsets `this` was stored at (a singleton registering).
     tls_stores: Vec<u64>,
@@ -429,7 +428,7 @@ struct Scan {
     returns_field: Option<u64>,
     /// One past the highest argument register position read before being
     /// written (how many arguments the function itself uses), on some path
-    /// from the entry ([`entry_reads`](scan::entry_reads)).
+    /// from the entry.
     args_read: usize,
     /// How many arguments are fixed when the function takes a variable
     /// list ([`super::decompile::lift::vararg_fixed`]); the rest are no
