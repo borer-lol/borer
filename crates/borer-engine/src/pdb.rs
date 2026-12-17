@@ -1367,6 +1367,7 @@ fn insert_data(
     reason = "the tests read the binary they run as"
 )]
 mod tests {
+    use super::streams::bump_info_age;
     use super::{
         Gathered, Record, candidates, data_va, extent_va, identifies, insert, insert_data,
         matches_record, pointer, primitive_text,
@@ -1775,40 +1776,6 @@ mod tests {
         record.guid[0] ^= 1;
         assert_eq!(identifies(&own, &record), Some(false));
         assert_eq!(identifies(b"not a pdb", &record), None);
-    }
-
-    /// Adds `by` to the age a PDB's information stream states, in place.
-    ///
-    /// This is the edit a symbol store's post-processing makes, leaving the DBI
-    /// stream's age as the linker wrote it.
-    ///
-    /// # Returns
-    ///
-    /// `None` when the file is no MSF this reads.
-    fn bump_info_age(pdb: &mut [u8], by: u32) -> Option<()> {
-        let word = |b: &[u8], at: usize| -> Option<usize> {
-            let v = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
-            usize::try_from(v).ok()
-        };
-        let block = word(pdb, 32)?;
-        let list = word(pdb, 52)? * block;
-        let mut dir = Vec::new();
-        for k in 0..word(pdb, 44)?.div_ceil(block) {
-            let at = word(pdb, list + 4 * k)? * block;
-            dir.extend_from_slice(pdb.get(at..at + block)?);
-        }
-        let streams = word(&dir, 0)?;
-        let size0 = word(&dir, 4)?;
-        let blocks0 = if size0 == 0xffff_ffff {
-            0
-        } else {
-            size0.div_ceil(block)
-        };
-        let at = word(&dir, 4 + 4 * streams + 4 * blocks0)? * block + 8;
-        let age = u32::from_le_bytes(pdb.get(at..at + 4)?.try_into().ok()?);
-        pdb.get_mut(at..at + 4)?
-            .copy_from_slice(&(age + by).to_le_bytes());
-        Some(())
     }
 
     /// A PDB whose information stream states a later age than its DBI stream is
