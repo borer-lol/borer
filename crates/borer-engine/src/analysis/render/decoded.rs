@@ -415,7 +415,7 @@ pub fn decoded_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     let rows: Vec<&DecodedRow> = all
         .rows
         .iter()
-        .filter(|r| filter.text.is_empty() || r.text.to_lowercase().contains(&filter.text))
+        .filter(|r| super::listing::lower_contains(&r.text, &filter.text))
         .collect();
     let total = rows.len();
     let mut out = format!(
@@ -482,6 +482,31 @@ mod tests {
     use super::{CALLERS_MAX, CANDIDATES_MAX, SITE_RUNS_MAX, SITES_MAX};
     use crate::analysis::decompile::export::BUDGET_BLOCKS;
     use crate::analysis::render::calls::CALLER_INSTRUCTIONS_MAX;
+
+    /// Checks case-insensitive filtering of cached ASCII and Unicode rows.
+    #[test]
+    fn decoded_filters_preserve_case_and_unicode_across_pages() {
+        use super::{Analysis, Decoded, DecodedRow, Overlay, Program, decoded_tsv};
+
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::default();
+        let o = Overlay::default();
+        a.derived
+            .get_or_build_named("decoded", o.fingerprint(), (), || Decoded {
+                rows: ["Box", "box", "Étage"]
+                    .map(|text| DecodedRow {
+                        decoder: 0x1000,
+                        caller: 0x1100,
+                        at: 0x1110,
+                        text: text.to_owned(),
+                    })
+                    .into(),
+                ..Decoded::default()
+            });
+        let page = decoded_tsv(&p, &a, &o, "BOx,offset=1").unwrap();
+        assert!(page.contains("\"box\"") && !page.contains("\"Box\""));
+        assert!(decoded_tsv(&p, &a, &o, "ét").unwrap().contains("\"Étage\""));
+    }
 
     /// The catalog's description of `borer://decoded` states the caps the
     /// read uses.
