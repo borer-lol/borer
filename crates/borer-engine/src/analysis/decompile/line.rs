@@ -302,7 +302,8 @@ pub(super) fn is_global_name(w: &str) -> bool {
     w.strip_prefix('g')
         .and_then(|rest| rest.split_once('_'))
         .is_some_and(|(bits, addr)| {
-            bits.chars().all(|c| c.is_ascii_digit())
+            !bits.is_empty()
+                && bits.chars().all(|c| c.is_ascii_digit())
                 && !addr.is_empty()
                 && addr.chars().all(|c| c.is_ascii_hexdigit())
         })
@@ -322,9 +323,7 @@ pub(super) fn is_plain_var(v: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(is_ident_char) {
         return false;
     }
-    !(first == 'g'
-        && v.get(1..2)
-            .is_some_and(|c| c.chars().all(|ch| ch.is_ascii_digit())))
+    !is_global_name(v)
 }
 
 /// Tells whether `text` contains `ident` as a whole word.

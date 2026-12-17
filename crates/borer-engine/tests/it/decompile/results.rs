@@ -839,3 +839,14 @@ fn a_setjmp_call_still_returns_a_result() {
     assert!(text.contains("return 100;"), "{text}");
     assert!(text.contains("return 200;"), "{text}");
 }
+
+/// A global needs a width and an address. Similar local names can fold.
+#[test]
+fn return_assignments_distinguish_globals_from_similarly_named_locals() {
+    for name in ["g1", "g2result", "g_1000"] {
+        let text = format!("{name} = f();\nreturn {name};\n");
+        assert_eq!(cleanup(&text), "return f();\n");
+    }
+    let global = "g32_1000 = f();\nreturn g32_1000;\n";
+    assert_eq!(cleanup(global), global);
+}
