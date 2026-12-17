@@ -28,3 +28,24 @@ fn the_skeleton_compares_calls_before_clipping_their_arguments() {
         )
     );
 }
+
+/// A quote in a comment or character literal stays as written. A clip
+/// keeps whole characters and leaves no half of an escaped quote.
+#[test]
+fn the_skeleton_clips_only_string_literals() {
+    let comment = "// A double quote \" marks the start of the field.";
+    let prefix = "é".repeat(28);
+    let text = format!("{comment}\nshow('\"', L\"{prefix}\\\"tail\", \"end\");\n");
+    assert_eq!(
+        skeleton(&text),
+        format!("{comment}\nshow('\"', L\"{prefix}...\", \"end\");\n")
+    );
+}
+
+/// A pair of backslashes at the cut spells a complete escape.
+#[test]
+fn the_skeleton_keeps_a_complete_escape_before_the_ellipsis() {
+    let prefix = format!("{}\\\\", "x".repeat(27));
+    let text = format!("show(\"{prefix}tail\");\n");
+    assert_eq!(skeleton(&text), format!("show(\"{prefix}...\");\n"));
+}
