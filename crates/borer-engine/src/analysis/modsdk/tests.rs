@@ -1,6 +1,8 @@
 //! Tests of the mod SDK over hand-built layouts and SDKs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use super::cheat::cheat_table;
 use super::header::header;
@@ -771,6 +773,50 @@ fn the_rows_after_the_classes_stop_once_the_flag_is_raised() {
     assert!(t.contains("Thread-local singleton"), "{t}");
 }
 
+/// Cancels a render as soon as the test stops waiting for its result.
+///
+/// # Arguments
+///
+/// * `timeout` - How long to wait for the worker.
+/// * `render` - The work performed under the worker's cancellation flag.
+///
+/// # Errors
+///
+/// Returns the receive error when the worker times out or disconnects.
+fn render_within<T: Send + 'static>(
+    timeout: Duration,
+    render: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RecvTimeoutError> {
+    let flag = crate::cancel::Cancel::new();
+    let worker = flag.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(worker.within(render)));
+    let result = rx.recv_timeout(timeout);
+    flag.raise();
+    result
+}
+
+/// A worker released after timeout sees cancellation before splitting the first class.
+#[test]
+fn a_timed_out_split_leaves_all_classes_out() {
+    use super::header::class_headers;
+    let (release, start) = mpsc::channel();
+    let (send, done) = mpsc::channel();
+    let sdk = sample();
+    let count = sdk.classes.len();
+    assert!(count > 0);
+    assert_eq!(class_headers(&sdk).classes.len(), count);
+    let result = render_within(Duration::ZERO, move || {
+        start.recv().expect("the test releases the worker");
+        let split = class_headers(&sdk);
+        send.send((split.classes.len(), split.left_out))
+            .expect("the test waits for the split");
+    });
+    assert_eq!(result, Err(RecvTimeoutError::Timeout));
+    release.send(()).expect("a waiting worker");
+    assert_eq!(done.recv_timeout(Duration::from_secs(10)), Ok((0, count)));
+}
+
 /// A header of 131,072 globals all named `x` names them in linear time.
 ///
 /// Each `x` tried every suffix from 2 up: nine billion tries, hours of an
@@ -794,10 +840,7 @@ fn many_globals_of_one_name_are_named_in_linear_time() {
             evidence: Evidence::Stated,
         })
         .collect();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(header(&sdk)));
-    let h = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
+    let h = render_within(Duration::from_secs(10), move || header(&sdk))
         .expect("the header is written within ten seconds");
     assert!(
         h.contains("constexpr std::uintptr_t x_131072 = "),
@@ -852,13 +895,8 @@ fn many_classes_and_pointer_globals_render_reclass_xml_without_rescanning() {
             evidence: Evidence::Stated,
         }))
         .collect();
-    let flag = crate::cancel::Cancel::new();
-    let worker = flag.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(worker.within(|| data_xml(&sdk))));
-    let rendered = rx.recv_timeout(std::time::Duration::from_secs(10));
-    flag.raise();
-    let rendered = rendered.expect("reclass XML renders within ten seconds");
+    let rendered = render_within(Duration::from_secs(10), move || data_xml(&sdk))
+        .expect("reclass XML renders within ten seconds");
     let expected = format!(
         "name=\"{stem}C00000\" comment=\"size 0x8 (stated)\" address=\"{}\"",
         xml("[<game.exe> + 999900]")
@@ -913,10 +951,7 @@ fn many_classes_of_one_folded_name_are_split_in_linear_time() {
             ..template.clone()
         })
         .collect();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(class_headers(&sdk)));
-    let headers = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
+    let headers = render_within(Duration::from_secs(10), move || class_headers(&sdk))
         .expect("the headers are split within ten seconds")
         .classes;
     let folded: BTreeSet<String> = headers
