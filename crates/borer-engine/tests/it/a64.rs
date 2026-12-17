@@ -2321,3 +2321,15 @@ fn a_switch_whose_index_is_spilled_across_its_check_resolves() {
         assert!(!bounded, "{what} after the check still bounds the table");
     }
 }
+
+/// An authenticated branch reads the modifier as well as the destination.
+#[test]
+fn branch_register_reads_include_explicit_modifiers() {
+    let reads = |word| a64::decode(word, 0).registers().reads;
+    // ASM: br x16
+    assert_eq!(reads(0xd61f_0200), [(Reg::X(16), 64)]);
+    // ASM: braa x16, x17
+    assert_eq!(reads(0xd71f_0a11), [(Reg::X(16), 64), (Reg::X(17), 64)]);
+    // ASM: blraa x8, sp
+    assert_eq!(reads(0xd73f_091f), [(Reg::X(8), 64), (Reg::Sp, 64)]);
+}
