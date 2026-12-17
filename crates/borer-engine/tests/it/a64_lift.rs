@@ -706,6 +706,24 @@ fn neon_bitwise_agrees_with_the_emulator() {
     }
 }
 
+/// Nonzero logical immediates use the old destination, with and without replication.
+#[test]
+fn neon_logical_immediate_lifting_agrees_with_the_emulator() {
+    let words = [
+        0x4e08_0c86, // ASM: dup v6.2d, x4
+        0x4e08_0c87, // ASM: dup v7.2d, x4
+        0x4f00_1506, // ASM: orr v6.4s, #8
+        0x6f00_1507, // ASM: bic v7.4s, #8
+        0x0f00_1428, // ASM: orr v8.2s, #1
+        0x0f0d_84c9, // ASM: shrn v9.8b, v6.8h, #3
+        0x0f0d_84ea, // ASM: shrn v10.8b, v7.8h, #3
+        0xd65f_03c0, // ASM: ret
+    ];
+    for v in agrees(&words, 1) {
+        assert_eq!(compared(&v, Fact::Vector), 32, "{}", verify_tsv(&v));
+    }
+}
+
 /// Packed float arithmetic over registers memory loaded.
 ///
 /// The packed operations lift as the intrinsics that name them, whose

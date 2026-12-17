@@ -127,14 +127,13 @@ pub(super) fn packed<M: Bench>(
             let (dd, a, b) = (val(dd)?, val(a)?, val(b)?);
             (dd & a) | (!dd & b)
         }
-        ("bit", [dd, a, b]) => {
+        ("bit" | "bif", [dd, a, b]) => {
             let (dd, a, b) = (val(dd)?, val(a)?, val(b)?);
-            (a & b) | (dd & !b)
+            let mask = if op == "bit" { b } else { !b };
+            (a & mask) | (dd & !mask)
         }
-        ("bif", [dd, a, b]) => {
-            let (dd, a, b) = (val(dd)?, val(a)?, val(b)?);
-            (a & !b) | (dd & b)
-        }
+        ("orr", [a, b]) => val(a)? | val(b)?,
+        ("bic", [a, b]) => val(a)? & !val(b)?,
         ("rbit", [x]) => u128::from_le_bytes(val(x)?.to_le_bytes().map(u8::reverse_bits)),
         ("cnt", [x]) => u128::from_le_bytes(
             val(x)?

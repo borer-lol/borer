@@ -27,7 +27,7 @@ use super::flags::{self, next_reader};
 use super::step::imm;
 use super::{Lift, low, low64, vector, width8};
 use crate::emulate::a64::expand_imm;
-use crate::isa::a64::{Insn, Opnd, Reg};
+use crate::isa::a64::{Insn, Mnemonic, Opnd, Reg};
 use crate::num::lo8;
 
 /// The bits of `v` as the float `src` names, not an integer converted to one.
@@ -99,6 +99,27 @@ fn arrangement(lane: u16, whole: bool) -> String {
 /// * `whole` - Whether the arrangement covers all 128 bits.
 pub(super) fn packed_name(name: &str, lane: u16, whole: bool) -> String {
     format!("__{}_{}", name, arrangement(lane, whole))
+}
+
+/// Expands a modified immediate, repeating its low word for a full vector.
+///
+/// # Arguments
+///
+/// * `w` - The encoded instruction word.
+/// * `invert` - Whether `mvni` complements the immediate before replication.
+///
+/// # Returns
+///
+/// The immediate operand, or `None` for a floating-point encoding.
+pub(super) fn vector_immediate(w: u32, invert: bool) -> Option<Expr> {
+    let imm8 = u64::from((((w >> 16) & 7) << 5) | ((w >> 5) & 0x1f));
+    let v = expand_imm((w >> 29) & 1, (w >> 12) & 0xf, imm8)?;
+    let v = if invert { !v } else { v };
+    Some(if (w >> 30) & 1 == 1 && v != 0 {
+        Expr::Call(packed_name("dup", 64, true), vec![Expr::Const(v)])
+    } else {
+        Expr::Const(v)
+    })
 }
 
 /// The lane width a vector floating-point word names: a single or a
@@ -863,15 +884,21 @@ impl Lift<'_, '_> {
         f: impl Fn(Expr, Expr) -> Expr,
     ) -> Option<()> {
         let w = i.word;
-        let (a, b) = match i.operands[1] {
-            Opnd::Other => (self.reg_at(vreg(w, 5), 128), self.reg_at(vreg(w, 16), 128)),
+        let v = match i.operands[1] {
+            Opnd::Other => f(self.reg_at(vreg(w, 5), 128), self.reg_at(vreg(w, 16), 128)),
             Opnd::Imm(_) => {
-                let imm8 = u64::from((((w >> 16) & 7) << 5) | ((w >> 5) & 0x1f));
-                let imm = expand_imm((w >> 29) & 1, (w >> 12) & 0xf, imm8)?;
-                if (w >> 30) & 1 == 1 && imm != 0 {
-                    return None;
+                let a = self.reg_at(vreg(w, 0), 128);
+                let b = vector_immediate(w, false)?;
+                if matches!(b, Expr::Const(_)) {
+                    f(a, b)
+                } else {
+                    let op = if i.mnemonic == Mnemonic::Bic {
+                        "bic"
+                    } else {
+                        "orr"
+                    };
+                    Expr::Call(packed_name(op, 64, true), vec![a, b])
                 }
-                (self.reg_at(vreg(w, 0), 128), Expr::Const(imm))
             }
             Opnd::Reg { .. }
             | Opnd::None
@@ -880,7 +907,6 @@ impl Lift<'_, '_> {
             | Opnd::Mem(_)
             | Opnd::Cond(_) => return None,
         };
-        let v = f(a, b);
         self.write(vreg(w, 0), 128, v);
         Some(())
     }
