@@ -1538,3 +1538,20 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
     let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the function decompiles");
     assert!(!text.contains("forged"), "{text}");
 }
+
+/// Only a loaded image's explicit stack flags describe its stack.
+#[test]
+fn an_elf_without_stack_flags_has_no_stack_verdict() {
+    for kind in [1, 2, 4] {
+        let mut bytes = elf_bytes(false);
+        bytes[0x10] = kind;
+        bytes[0x38] = if kind == 2 { 2 } else { 0 };
+        let p = Program::from_bytes("nostack.elf".into(), bytes).expect("loads");
+        assert!(!p.headers.mitigations.contains(&"nx"));
+        assert!(!p.headers.missing.contains(&"exec-stack"));
+    }
+    let mut bytes = elf_bytes(false);
+    bytes[0xb4] |= 1;
+    let p = Program::from_bytes("stack.elf".into(), bytes).expect("loads");
+    assert!(p.headers.missing.contains(&"exec-stack"));
+}

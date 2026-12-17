@@ -1416,8 +1416,9 @@ fn rich_header(bytes: &[u8], pe_pointer: usize) -> Vec<(u16, u16, u32)> {
 ///
 /// # Returns
 ///
-/// `[start, end)` address ranges, an end past the address space cut at its
-/// top; at most [`METADATA_MAX`] of them, the first in table order.
+/// `[start, end)` address ranges with ends capped at the address space's top.
+/// The first [`METADATA_MAX`] matching segments in table order come before
+/// up to five additional ranges from the dynamic table.
 fn metadata_ranges(elf: &Elf<'_>) -> Vec<(u64, u64)> {
     use goblin::elf::dynamic::{
         DT_JMPREL, DT_PLTRELSZ, DT_REL, DT_RELA, DT_RELASZ, DT_RELSZ, DT_STRSZ, DT_STRTAB,
@@ -1547,9 +1548,10 @@ pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Header
         .program_headers
         .iter()
         .find(|p| p.p_type == PT_GNU_STACK);
-    match stack {
-        Some(p) if p.p_flags & PF_X == 0 => on.push("nx"),
-        _ => off.push("exec-stack"),
+    match (elf.header.e_type, stack) {
+        (ET_EXEC | ET_DYN, Some(p)) if p.p_flags & PF_X == 0 => on.push("nx"),
+        (ET_EXEC | ET_DYN, Some(_)) => off.push("exec-stack"),
+        _ => {}
     }
     if elf.program_headers.iter().any(|p| p.p_type == PT_GNU_RELRO) {
         on.push("relro");
