@@ -66,15 +66,17 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
     let mut neutral: BTreeSet<u64> = BTreeSet::new();
     let mut failed = 0;
     for r in order {
-        let mut trial = body.stmts.clone();
-        if apply(&mut trial, &body.prov, r, &neutral) {
-            body.stmts = trial;
+        let mut cuts = Vec::new();
+        if apply(&mut body.stmts, &body.prov, r, &neutral, &mut cuts) {
             neutral.extend(r.protected.iter().copied());
             neutral.extend(r.dropped.iter().copied());
             for h in &r.handlers {
                 neutral.extend(h.owned.iter().copied());
             }
         } else {
+            for cut in cuts.into_iter().rev() {
+                cut.restore(&mut body.stmts);
+            }
             failed += 1;
             note_unwrapped(&mut body, r);
         }
@@ -82,22 +84,66 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
     (body, failed)
 }
 
+/// Runs removed from one statement list while trying a region.
+struct Cut {
+    /// Each enclosing statement and the index of the list in it.
+    path: Vec<(usize, usize)>,
+    /// Original positions in the list, in order.
+    at: Vec<usize>,
+    /// The statements at those positions.
+    run: Vec<Stmt>,
+}
+
+impl Cut {
+    /// Restores a cut after undoing all later cuts, so every enclosing
+    /// statement is back at its original index.
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The root of the body.
+    fn restore(self, mut list: &mut Vec<Stmt>) {
+        for (i, j) in self.path {
+            list = lists(&mut list[i]).swap_remove(j);
+        }
+        let Some(&start) = self.at.first() else {
+            return;
+        };
+        if self.at.last() == Some(&(start + self.run.len() - 1)) {
+            list.splice(start..start, self.run);
+            return;
+        }
+        let capacity = list.len() + self.run.len();
+        let mut kept = std::mem::replace(list, Vec::with_capacity(capacity)).into_iter();
+        for (i, stmt) in self.at.into_iter().zip(self.run) {
+            list.extend(kept.by_ref().take(i - list.len()));
+            list.push(stmt);
+        }
+        list.extend(kept);
+    }
+}
+
 /// Wraps one region in place.
 ///
 /// # Arguments
 ///
-/// * `stmts` - A trial copy of the statements.
+/// * `stmts` - The statements.
 /// * `sets` - The original body's provenance table.
 /// * `r` - The region.
 /// * `neutral` - Blocks of regions already wrapped, whose statements may
 ///   sit inside this one's run.
+/// * `cuts` - Handler and dispatch code to restore on failure.
 ///
 /// # Returns
 ///
-/// Whether the region wrapped; on `false` the body is partly changed and
-/// must be dropped.
-fn apply(stmts: &mut Vec<Stmt>, sets: &[Vec<u64>], r: &Region, neutral: &BTreeSet<u64>) -> bool {
-    let before = dangling(stmts);
+/// Whether the region wrapped. Only the cuts change the body before all
+/// checks pass.
+fn apply(
+    stmts: &mut Vec<Stmt>,
+    sets: &[Vec<u64>],
+    r: &Region,
+    neutral: &BTreeSet<u64>,
+    cuts: &mut Vec<Cut>,
+) -> bool {
     let blocks_of = |s: &Stmt| -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
         each(s, &mut |x| {
@@ -112,112 +158,182 @@ fn apply(stmts: &mut Vec<Stmt>, sets: &[Vec<u64>], r: &Region, neutral: &BTreeSe
             .iter()
             .all(|b| allowed.contains(b) || neutral.contains(b))
     };
-    let mut runs: BTreeMap<u64, Vec<Stmt>> = BTreeMap::new();
-    for h in &r.handlers {
+    let mut runs = BTreeMap::new();
+    for (k, h) in r.handlers.iter().enumerate() {
         let Some(entry) = h.entry else {
             continue;
         };
-        if runs.contains_key(&entry) {
+        if let Some((_, last)) = runs.get_mut(&entry) {
+            *last = k;
             continue;
         }
         let total = count(stmts, &|s| own(s, sets, &h.owned));
-        let Some(run) = take_run(stmts, Label(entry), &|s| within(s, &h.owned)) else {
-            return false;
-        };
-        if count(&run, &|s| own(s, sets, &h.owned)) != total {
+        let index = cuts.len();
+        if !detach(
+            stmts,
+            Some(Label(entry)),
+            &|s| within(s, &h.owned),
+            &mut Vec::new(),
+            cuts,
+        ) || count(&cuts[index].run, &|s| own(s, sets, &h.owned)) != total
+        {
             return false;
         }
-        runs.insert(entry, run);
+        runs.insert(entry, (index, k));
     }
+    let dispatch = cuts.len();
     if !r.dropped.is_empty() {
-        drop_all(stmts, &|s| {
-            let blocks = blocks_of(s);
-            !blocks.is_empty() && blocks.is_subset(&r.dropped)
-        });
+        detach(
+            stmts,
+            None,
+            &|s| {
+                let blocks = blocks_of(s);
+                !blocks.is_empty() && blocks.is_subset(&r.dropped)
+            },
+            &mut Vec::new(),
+            cuts,
+        );
         if count(stmts, &|s| own(s, sets, &r.dropped)) != 0 {
             return false;
         }
     }
-    let total = count(stmts, &|s| own(s, sets, &r.protected));
-    if total == 0 {
+    let protected = |s: &Stmt| own(s, sets, &r.protected);
+    let mut all = Bounds::default();
+    all.read(stmts, &protected);
+    if all.protected == 0 {
         return false;
     }
-    let handlers = r
-        .handlers
-        .iter()
-        .map(|h| Handler {
-            head: h.head.clone(),
-            body: h
-                .note
-                .iter()
-                .map(|n| Stmt {
-                    kind: StmtKind::Comment(format!(" {n}")),
-                    prov: super::Prov::ENTRY,
-                })
-                .chain(
-                    h.entry
-                        .and_then(|e| runs.get(&e))
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                )
-                .collect(),
-        })
-        .collect();
     let touches = |s: &Stmt| !blocks_of(s).is_disjoint(&r.protected);
     let fits = |s: &Stmt| within(s, &r.protected);
-    let Some(inside) = enclose(stmts, &touches, &fits, r.seh, handlers) else {
+    let Some((list, range)) = guarded_run(stmts, &touches, &fits) else {
         return false;
     };
-    let StmtKind::Try { body: guarded, .. } = &inside.kind else {
+    let mut inner = Bounds::default();
+    inner.read(&list[range.clone()], &protected);
+    let next = list.get(range.end);
+    for &(i, _) in runs.values() {
+        let run = &cuts[i].run;
+        all.read(&run[..fall_through(run, next)], &protected);
+    }
+    if !inner.exact(&all, &cuts[dispatch..]) {
         return false;
-    };
-    if count(guarded, &|s| own(s, sets, &r.protected))
-        != count(stmts, &|s| own(s, sets, &r.protected))
-    {
-        return false;
     }
-    let mut labels = BTreeSet::new();
-    let mut inner = BTreeMap::new();
-    for s in guarded {
-        each(s, &mut |x| {
-            if let StmtKind::Label(l) = x.kind {
-                labels.insert(l);
-            }
-            jumps(x, &mut inner);
-        });
-    }
-    let mut all = BTreeMap::new();
-    for s in stmts.iter() {
-        each(s, &mut |x| jumps(x, &mut all));
-    }
-    labels
-        .iter()
-        .all(|l| all.get(l).copied().unwrap_or(0) == inner.get(l).copied().unwrap_or(0))
-        && dangling(stmts).is_subset(&before)
+    let handlers = handlers(r, &runs, cuts, next);
+    let start = range.start;
+    let len = fall_through(&list[range.clone()], next);
+    let guarded: Vec<_> = list.drain(range).take(len).collect();
+    let prov = guarded.first().map_or(super::Prov::ENTRY, |s| s.prov);
+    list.insert(
+        start,
+        Stmt {
+            kind: StmtKind::Try {
+                seh: r.seh,
+                body: guarded,
+                handlers,
+            },
+            prov,
+        },
+    );
+    true
 }
 
-/// Lists the labels a jump names that no statement defines.
+/// Moves the handler runs into their clauses, copying a run only when
+/// several clauses share it.
 ///
 /// # Arguments
 ///
-/// * `list` - The statements.
-///
-/// # Returns
-///
-/// The labels jumped to but missing.
-fn dangling(list: &[Stmt]) -> BTreeSet<Label> {
-    let mut named = BTreeMap::new();
-    let mut defined = BTreeSet::new();
-    for s in list {
-        each(s, &mut |x| {
-            jumps(x, &mut named);
-            if let StmtKind::Label(l) = x.kind {
-                defined.insert(l);
+/// * `r` - The region.
+/// * `runs` - Each entry with its cut index and last clause index.
+/// * `cuts` - The detached code.
+/// * `next` - The statement following the `try`, if any.
+fn handlers(
+    r: &Region,
+    runs: &BTreeMap<u64, (usize, usize)>,
+    cuts: &mut [Cut],
+    next: Option<&Stmt>,
+) -> Vec<Handler> {
+    r.handlers
+        .iter()
+        .enumerate()
+        .map(|(k, h)| {
+            let mut body = match h.entry.and_then(|e| runs.get(&e)) {
+                Some(&(i, last)) if last == k => std::mem::take(&mut cuts[i].run),
+                Some(&(i, _)) => cuts[i].run.clone(),
+                None => Vec::new(),
+            };
+            body.truncate(fall_through(&body, next));
+            if let Some(n) = &h.note {
+                body.insert(
+                    0,
+                    Stmt {
+                        kind: StmtKind::Comment(format!(" {n}")),
+                        prov: super::Prov::ENTRY,
+                    },
+                );
             }
-        });
+            Handler {
+                head: h.head.clone(),
+                body,
+            }
+        })
+        .collect()
+}
+
+/// Facts used to check a proposed guarded run before moving it.
+#[derive(Default)]
+struct Bounds {
+    /// Statements that belong to a protected block.
+    protected: usize,
+    /// Labels defined by the statements.
+    labels: BTreeSet<Label>,
+    /// Jumps to each label.
+    jumps: BTreeMap<Label, usize>,
+}
+
+impl Bounds {
+    /// Adds the facts of a statement list.
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The statements.
+    /// * `protected` - Whether a statement is protected.
+    fn read(&mut self, list: &[Stmt], protected: &dyn Fn(&Stmt) -> bool) {
+        for s in list {
+            each(s, &mut |x| {
+                self.protected += usize::from(protected(x));
+                jumps(x, &mut self.jumps);
+                if let StmtKind::Label(l) = x.kind {
+                    self.labels.insert(l);
+                }
+            });
+        }
     }
-    named.into_keys().filter(|l| !defined.contains(l)).collect()
+
+    /// Checks that the run holds all protected code, no jump enters it
+    /// and no label went missing. Its final jump to the following label
+    /// can still be counted: it contributes equally to both sides, and
+    /// its target is defined.
+    ///
+    /// # Arguments
+    ///
+    /// * `all` - The function after removing dispatch code and attaching the handlers.
+    /// * `dispatch` - The only removed code. A new dangling jump must
+    ///   target one of its labels, since wrapping adds no jumps.
+    fn exact(&self, all: &Self, dispatch: &[Cut]) -> bool {
+        let missing = |s: &Stmt| {
+            if let StmtKind::Label(l) = s.kind {
+                all.jumps.contains_key(&l) && !all.labels.contains(&l)
+            } else {
+                false
+            }
+        };
+        self.protected == all.protected
+            && self
+                .labels
+                .iter()
+                .all(|l| all.jumps.get(l) == self.jumps.get(l))
+            && dispatch.iter().all(|cut| count(&cut.run, &missing) == 0)
+    }
 }
 
 /// Tells whether a statement itself (not what it holds) comes from one of
@@ -431,87 +547,103 @@ pub(super) fn jumps(s: &Stmt, out: &mut BTreeMap<Label, usize>) {
     }
 }
 
-/// Removes the run of statements a label begins and returns it.
-///
-/// The run is the label and the statements after it in the same list that
-/// `fits` holds for.
+/// Moves either a handler's run or all runtime dispatch code into `cuts`.
 ///
 /// # Arguments
 ///
-/// * `list` - The statements to search, nested lists included.
-/// * `label` - The label the run begins with.
-/// * `fits` - Whether a statement belongs to the run.
+/// * `list` - The statements, nested lists included.
+/// * `entry` - For a handler, the label starting its run. For dispatch
+///   code, `None` removes every matching statement.
+/// * `fits` - Whether a statement belongs to the code being removed.
+/// * `path` - The enclosing statements and their list indices.
+/// * `cuts` - Receives removed statements in removal order.
 ///
 /// # Returns
 ///
-/// The run, or `None` when the label is nowhere.
-fn take_run(list: &mut Vec<Stmt>, label: Label, fits: &dyn Fn(&Stmt) -> bool) -> Option<Vec<Stmt>> {
-    if let Some(k) = list
-        .iter()
-        .position(|s| matches!(s.kind, StmtKind::Label(l) if l == label))
-    {
-        let end = list[k..]
+/// Whether a requested handler entry was found, stopping the search.
+fn detach(
+    list: &mut Vec<Stmt>,
+    entry: Option<Label>,
+    fits: &dyn Fn(&Stmt) -> bool,
+    path: &mut Vec<(usize, usize)>,
+    cuts: &mut Vec<Cut>,
+) -> bool {
+    if let Some(label) = entry {
+        if let Some(start) = list
             .iter()
-            .position(|s| !fits(s))
-            .map_or(list.len(), |n| k + n);
-        return Some(list.drain(k..end).collect());
-    }
-    list.iter_mut()
-        .flat_map(lists)
-        .find_map(|inner| take_run(inner, label, fits))
-}
-
-/// Removes every statement, nested ones included, that `gone` holds for.
-///
-/// # Arguments
-///
-/// * `list` - The statements.
-/// * `gone` - Whether a statement goes.
-fn drop_all(list: &mut Vec<Stmt>, gone: &dyn Fn(&Stmt) -> bool) {
-    list.retain(|s| !gone(s));
-    for s in list.iter_mut() {
-        for inner in lists(s) {
-            drop_all(inner, gone);
+            .position(|s| matches!(s.kind, StmtKind::Label(l) if l == label))
+        {
+            let end = start + list[start..].iter().take_while(|s| fits(s)).count();
+            cuts.push(Cut {
+                path: path.clone(),
+                at: (start..end).collect(),
+                run: list.drain(start..end).collect(),
+            });
+            return true;
+        }
+    } else {
+        let mut at = Vec::new();
+        let mut i = 0;
+        let run = list
+            .extract_if(.., |s| {
+                let remove = fits(s);
+                if remove {
+                    at.push(i);
+                }
+                i += 1;
+                remove
+            })
+            .collect();
+        if !at.is_empty() {
+            cuts.push(Cut {
+                path: path.clone(),
+                at,
+                run,
+            });
         }
     }
+    for (i, stmt) in list.iter_mut().enumerate() {
+        for (j, child) in lists(stmt).into_iter().enumerate() {
+            path.push((i, j));
+            let found = detach(child, entry, fits, path, cuts);
+            path.pop();
+            if found {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Replaces the run of statements a region protects with one `try`.
+/// Finds the outermost run of statements a region protects.
 ///
-/// The run is found in the outermost list holding every statement that
-/// touches the region; one statement that touches it but also holds code
-/// from outside is looked into instead. Labels opening the run stay
-/// before the `try`, where a jump from outside may still land. A jump
-/// that ends the body or a handler to the label right after the `try` is
-/// dropped: leaving the `try` falls through to it.
+/// One statement that touches it but also holds outside code is looked into
+/// instead. Labels opening the run stay before the `try`, where an outside
+/// jump may still land.
 ///
 /// # Arguments
 ///
 /// * `list` - The statements.
 /// * `touches` - Whether a statement holds code of the region.
 /// * `fits` - Whether a statement holds code of the region only.
-/// * `seh` - Whether the `try` is written `__try`.
-/// * `handlers` - Its handlers.
 ///
 /// # Returns
 ///
-/// A copy of the `try` statement put in, or `None` when the touching
-/// statements do not form one run of fitting ones.
-fn enclose(
-    list: &mut Vec<Stmt>,
+/// The enclosing list and range, or `None` when the touching statements
+/// do not form one run of fitting ones.
+fn guarded_run<'a>(
+    list: &'a mut Vec<Stmt>,
     touches: &dyn Fn(&Stmt) -> bool,
     fits: &dyn Fn(&Stmt) -> bool,
-    seh: bool,
-    handlers: Vec<Handler>,
-) -> Option<Stmt> {
-    let hit: Vec<usize> = (0..list.len()).filter(|&k| touches(&list[k])).collect();
-    let (&first, &last) = (hit.first()?, hit.last()?);
+) -> Option<(&'a mut Vec<Stmt>, std::ops::Range<usize>)> {
+    let mut hit = (0..list.len()).filter(|&k| touches(&list[k]));
+    let first = hit.next()?;
+    let last = hit.next_back().unwrap_or(first);
     if first == last && !fits(&list[first]) {
-        return lists(&mut list[first])
+        let child = lists(&mut list[first])
             .into_iter()
-            .filter(|inner| inner.iter().any(touches))
-            .take(1)
-            .find_map(|inner| enclose(inner, touches, fits, seh, handlers.clone()));
+            .find(|inner| inner.iter().any(touches))?;
+        return guarded_run(child, touches, fits);
     }
     if !list[first..=last].iter().all(fits) {
         return None;
@@ -520,40 +652,25 @@ fn enclose(
     while start <= last && matches!(list[start].kind, StmtKind::Label(_)) {
         start += 1;
     }
-    if start > last {
-        return None;
-    }
-    let mut handlers = handlers;
-    let mut guarded: Vec<Stmt> = list.drain(start..=last).collect();
-    if let Some(&Stmt {
-        kind: StmtKind::Label(next),
-        ..
-    }) = list.get(start)
+    (start <= last).then_some((list, start..last + 1))
+}
+
+/// Returns the length after dropping a jump to the label following the `try`.
+///
+/// # Arguments
+///
+/// * `body` - The guarded run or a handler.
+/// * `next` - The statement after the `try`, if any.
+fn fall_through(body: &[Stmt], next: Option<&Stmt>) -> usize {
+    if let Some(StmtKind::Label(label)) = next.map(|s| &s.kind)
+        && body
+            .last()
+            .is_some_and(|s| matches!(s.kind, StmtKind::Goto(l) if l == *label))
     {
-        let falls = |body: &mut Vec<Stmt>| {
-            if body
-                .last()
-                .is_some_and(|s| matches!(s.kind, StmtKind::Goto(l) if l == next))
-            {
-                body.pop();
-            }
-        };
-        falls(&mut guarded);
-        for h in &mut handlers {
-            falls(&mut h.body);
-        }
+        body.len() - 1
+    } else {
+        body.len()
     }
-    let prov = guarded.first().map_or(super::Prov::ENTRY, |s| s.prov);
-    let stmt = Stmt {
-        kind: StmtKind::Try {
-            seh,
-            body: guarded,
-            handlers,
-        },
-        prov,
-    };
-    list.insert(start, stmt.clone());
-    Some(stmt)
 }
 
 /// Writes a comment naming a region's handlers before the first statement
