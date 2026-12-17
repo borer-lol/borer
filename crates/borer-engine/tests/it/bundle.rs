@@ -129,6 +129,26 @@ fn a_cut_pyinstaller_table_says_it_is_incomplete() {
     );
 }
 
+/// The table cannot borrow cookie bytes or data outside the archive.
+#[test]
+fn pyinstaller_offsets_stay_in_the_declared_archive() {
+    let mut pkg = pyinstaller_archive();
+    let cookie = pkg.len() - 88;
+    let render = |bytes: &[u8]| bundles_tsv(&load(image(vec![0; 0x200], bytes)));
+    let mut bad = pkg.clone();
+    bad[cookie + 8..cookie + 12].copy_from_slice(&24u32.to_be_bytes());
+    assert!(!render(&bad).contains("PyInstaller payload"));
+    bad.clone_from(&pkg);
+    bad[cookie + 16..cookie + 20].copy_from_slice(&65u32.to_be_bytes());
+    assert!(!render(&bad).contains("PyInstaller payload"));
+    let first = cookie - 64;
+    pkg[first + 4..first + 8].copy_from_slice(&u32::MAX.to_be_bytes());
+    let table = render(&pkg);
+    assert!(table.contains("outside the payload"), "{table}");
+    assert!(!table.contains("script\tmain"), "{table}");
+    assert!(table.contains("PYZ-00.pyz"), "{table}");
+}
+
 /// A .NET single-file bundle's manifest is read to each file it carries.
 ///
 /// Compressed files carry both sizes; a name is escaped onto its row, an
