@@ -915,6 +915,10 @@ pub(crate) fn accept_table(program: &Program, targets: &[u64]) -> bool {
 }
 
 /// Checks that neither a wide slot nor a large index wraps to a low address.
+///
+/// # Panics
+///
+/// When a table slot wraps or an in-range slot is lost.
 #[test]
 fn table_slots_stop_at_the_address_limit() {
     assert_eq!(table_slot(u64::MAX - 7, 1, 4), Some(u64::MAX - 3));

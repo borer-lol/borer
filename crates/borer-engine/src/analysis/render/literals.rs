@@ -850,6 +850,10 @@ pub fn hidden_strings_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str) 
 }
 
 /// Checks that filtering borrows the cached strings in their original order.
+///
+/// # Panics
+///
+/// When filtering copies, drops or reorders a matching string.
 #[test]
 fn filtered_recoveries_borrow_their_rows() {
     let all = Recovery {
@@ -864,7 +868,7 @@ fn filtered_recoveries_borrow_their_rows() {
     };
     let found: Vec<_> = recovered_matching(&all, "wid").collect();
     assert_eq!(found.len(), 2);
-    assert!(std::ptr::eq(found[0], &all.found[0]));
-    assert!(std::ptr::eq(found[1], &all.found[2]));
+    assert!(std::ptr::eq(found[0], &raw const all.found[0]));
+    assert!(std::ptr::eq(found[1], &raw const all.found[2]));
     assert_eq!(recovered_matching(&all, "").count(), 3);
 }

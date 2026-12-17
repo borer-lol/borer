@@ -1437,6 +1437,10 @@ mod tests {
     use super::*;
 
     /// Checks that a depth cut and a recursive call stay on their own path.
+    ///
+    /// # Panics
+    ///
+    /// When one helper walk changes the members observed on another path.
     #[test]
     fn helper_cuts_do_not_hide_members_on_other_paths() {
         let p = Program::raw_x64(&[0xc3]);

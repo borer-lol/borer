@@ -106,6 +106,10 @@ pub fn annotations_tsv(
 }
 
 /// Checks that direct callers get the same row cap and a count for zero.
+///
+/// # Panics
+///
+/// When a page exceeds its cap or loses the count at zero limit.
 #[test]
 fn the_ledger_caps_oversized_pages_and_counts_zero_limit_rows() {
     let mut o = Overlay::default();

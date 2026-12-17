@@ -967,6 +967,10 @@ pub(super) mod tests {
     }
 
     /// A contained block must not shorten a sweep across adjacent blocks.
+    ///
+    /// # Panics
+    ///
+    /// When a contained block shortens the sweep.
     #[test]
     fn sweeps_keep_the_furthest_end_across_overlapping_blocks() {
         let a = sweep_blocks(&[(0x1000, 0x1008), (0x1001, 0x1003), (0x1008, 0x1010)]);
@@ -977,6 +981,10 @@ pub(super) mod tests {
     }
 
     /// Bounds a sweep from an interior instruction or from alignment padding.
+    ///
+    /// # Panics
+    ///
+    /// When a sweep stops at padding or runs through embedded data.
     #[test]
     fn sweeps_inside_a_function_cross_only_padding() {
         let a = sweep_blocks(&[(0x1000, 0x1002), (0x1004, 0x1005)]);
@@ -1443,6 +1451,10 @@ caller: 0x1030 call
     }
 
     /// Long filters match at a late offset after a repeated ASCII prefix.
+    ///
+    /// # Panics
+    ///
+    /// When a repeated prefix changes the filter result.
     #[test]
     fn long_filters_fold_repeated_prefixes() {
         let hay = "A".repeat(256) + "B";

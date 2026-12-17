@@ -334,6 +334,10 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
 }
 
 /// Requires a known import slot for a memory jump, even with valid metadata.
+///
+/// # Panics
+///
+/// When a handler jump is accepted without its corresponding import slot.
 #[test]
 fn an_indirect_handler_must_jump_through_its_import_slot() {
     use crate::program::{Arch, Section, Symbol};
