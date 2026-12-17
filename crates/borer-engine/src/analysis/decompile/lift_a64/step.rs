@@ -17,9 +17,9 @@ use super::super::expr::{
 };
 use super::super::helper::Helper;
 use super::flags::{self, holds, next_reader};
-use super::float::{packed_name, vreg};
+use super::float::{packed_name, vector_immediate, vreg};
 use super::{EffectKind, Lift, low, low64, vector, width8};
-use crate::emulate::a64::{FMOV_IMM, SYSREG_NZCV, SYSREG_TPIDR_EL0, expand_imm, vfp_expand};
+use crate::emulate::a64::{FMOV_IMM, SYSREG_NZCV, SYSREG_TPIDR_EL0, vfp_expand};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
 use crate::num::lo8;
@@ -869,16 +869,7 @@ impl Lift<'_, '_> {
     /// * `i` - The instruction.
     /// * `invert` - Whether the immediate is inverted (`mvni`).
     fn movi(&mut self, i: &Insn, invert: bool) -> Option<()> {
-        let w = i.word;
-        let imm8 = u64::from((((w >> 16) & 7) << 5) | ((w >> 5) & 0x1f));
-        let v = expand_imm((w >> 29) & 1, (w >> 12) & 0xf, imm8)?;
-        let v = if invert { !v } else { v };
-        let v = if (w >> 30) & 1 == 1 && v != 0 {
-            Expr::Call(packed_name("dup", 64, true), vec![Expr::Const(v)])
-        } else {
-            Expr::Const(v)
-        };
-        self.write(Reg::V(lo8(u64::from(w & 0x1f))), 128, v);
+        self.write(vreg(i.word, 0), 128, vector_immediate(i.word, invert)?);
         Some(())
     }
 

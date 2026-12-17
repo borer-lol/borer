@@ -984,15 +984,13 @@ fn neon(f: &str, args: &[Expr], n: &Names<'_>) -> Option<V> {
                 .collect();
             gather(unsigned, regs, &order, n)?
         }
-        ("dup", [x]) => V::of(
-            format!(
-                "({}){{0}} + {}",
-                unsigned.name(),
-                scalar(x, unsigned.elem, n)
-            ),
-            unsigned,
-            false,
-        ),
+        ("orr", [a, b]) => binary("|", unsigned, a, b, n),
+        ("bic", [a, b]) => binary("& ~", unsigned, a, b, n),
+        ("dup", [x]) => {
+            let lane = scalar(x, unsigned.elem, n);
+            let splat = format!("({}){{0}} + {lane}", unsigned.name());
+            V::of(splat, unsigned, false)
+        }
         _ => return None,
     })
 }
