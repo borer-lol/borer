@@ -966,10 +966,10 @@ impl Expr {
 
     /// Renders the expression with its outermost precedence.
     ///
-    /// Operands are parenthesized when their precedence is lower, when they
-    /// share the precedence of a non-commutative operator on the right, or
-    /// when they belong to another operator family. `x + (-c)` renders as
-    /// `x - c`.
+    /// Operands of lower precedence or a different operator family take
+    /// parentheses. A right operand of equal precedence keeps them where
+    /// reading from the left could change the value, as in `x * (y / z)`
+    /// and `x * (y / z * w)`. `x + (-c)` renders as `x - c`.
     ///
     /// # Arguments
     ///
@@ -1156,7 +1156,7 @@ impl Expr {
                         format!("({ty})({ls})")
                     }
                 };
-                let regrouped = rp == p && (!op.commutative() || op.is_float());
+                let regrouped = rp == p && !matches!(op, Op::Add | Op::And | Op::Or | Op::Xor);
                 let rs = if rp < p || regrouped || other_family(r) {
                     format!("({rs})")
                 } else {
