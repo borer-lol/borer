@@ -1706,8 +1706,8 @@ impl Insn {
                 r.writes.extend(base);
             }
         }
-        if self.predicated() && self.flow() == Flow::Next {
-            let kept: Vec<Reg> = r.writes.clone();
+        if self.predicated() {
+            let kept: Vec<_> = r.writes.iter().filter(|x| !r.reads.contains(x)).collect();
             r.reads.extend(kept);
         }
         r.reads.retain(|x| *x != PC);
