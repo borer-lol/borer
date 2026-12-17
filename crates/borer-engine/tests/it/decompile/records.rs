@@ -311,3 +311,24 @@ fn x86_a_return_of_a_call_two_blocks_spell_stands_for_none() {
     assert!(text.contains("return sub_401010(1);"), "{text}");
     assert!(r.lines.is_empty() && r.blocks.is_empty(), "{text}\n{r:?}");
 }
+
+/// A conflicting global type stays visible in the affected definition.
+#[test]
+fn a_conflicting_global_is_noted_where_it_is_used() {
+    use borer_engine::analysis::decompile::export::Hoisted;
+    let mut hoisted = Hoisted::default();
+    let mut out = String::new();
+    for (name, ty, entry) in [("a", "uint32_t", 1), ("b", "uint64_t", 2)] {
+        let text = format!(
+            "// signature: {ty} {name}(void)\n{ty} counter; // @ 0x80\n\nreturn counter;\n"
+        );
+        hoisted.add(name, entry, Some(&text), &mut out);
+    }
+    assert_eq!(hoisted.conflicts, 1, "{out}");
+    assert!(out.contains("  extern uint32_t counter;"), "{out}");
+    assert!(!out.contains("extern uint64_t counter;"), "{out}");
+    assert!(
+        out.contains("  // omitted conflicting declaration uint64_t counter; // @ 0x80"),
+        "{out}"
+    );
+}
