@@ -673,11 +673,16 @@ impl Shape {
         self.count.min(self.conv.reg_args())
     }
 
-    /// The argument positions the function reads in their floating-point
-    /// register and not their integer one: a bit per position.
+    /// The first eight floating-point positions for the compact call mask.
     pub(super) fn floats(&self) -> u8 {
+        crate::num::lo8(u64::from(self.header_floats()))
+    }
+
+    /// The floating-point header positions, including a separate bank of
+    /// up to eight registers after the integer parameters on System V.
+    pub(super) fn header_floats(&self) -> u16 {
         if let Some(mask) = self.float_mask {
-            return mask;
+            return u16::from(mask);
         }
         if self.conv.float_seq {
             let base = self.conv.float_base(&self.params);
@@ -688,7 +693,7 @@ impl Shape {
                 .filter_map(|r| self.conv.slot(*r))
                 .max();
             let upto = |n: usize| {
-                if n >= 8 { u8::MAX } else { (1u8 << n) - 1 }
+                if n >= 16 { u16::MAX } else { (1u16 << n) - 1 }
             };
             return match last {
                 Some(s) => upto(base + s - self.conv.args.len() + 1) & !upto(base),
@@ -707,7 +712,7 @@ impl Shape {
                         .get(i)
                         .is_some_and(|r| self.params.contains(r))
             })
-            .fold(0u8, |m, i| m | (1 << i))
+            .fold(0u16, |m, i| m | (1 << i))
     }
 }
 
