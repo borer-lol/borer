@@ -400,10 +400,9 @@ fn function_matches(f: &Function, o: &Overlay, q: &str, hex_q: &str) -> bool {
 /// Case-insensitive substring test, what `hay.to_lowercase().contains(needle)`
 /// answers, without the lowered copy of `hay`.
 ///
-/// A filter runs this over every row, so an ASCII `hay` is folded byte by
-/// byte in place, which is all `to_lowercase` does to it; any other `hay`
-/// takes the allocating spelling, so the answer never differs. The needle
-/// is already lowered by the caller.
+/// Short filters compare ASCII bytes in place. Long ones use the standard
+/// substring search to avoid comparing an unbounded prefix at every offset.
+/// The needle is already lowered by the caller.
 ///
 /// # Arguments
 ///
@@ -416,7 +415,9 @@ pub(super) fn lower_contains(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if hay.is_ascii() {
+    /// Most bytes compared at each offset by the sliding window.
+    const WINDOW_MAX: usize = 32;
+    if needle.len() <= WINDOW_MAX && hay.is_ascii() {
         return ascii_lower_contains(hay.as_bytes(), needle.as_bytes());
     }
     hay.to_lowercase().contains(needle)
@@ -1439,6 +1440,15 @@ caller: 0x1030 call
                 "hay {hay:?}, needle {needle:?}"
             );
         }
+    }
+
+    /// Long filters match at a late offset after a repeated ASCII prefix.
+    #[test]
+    fn long_filters_fold_repeated_prefixes() {
+        let hay = "A".repeat(256) + "B";
+        let prefix = "a".repeat(128);
+        assert!(lower_contains(&hay, &format!("{prefix}b")));
+        assert!(!lower_contains(&hay, &format!("{prefix}c")));
     }
 
     /// An arm64 function lists word by word, its call named.
