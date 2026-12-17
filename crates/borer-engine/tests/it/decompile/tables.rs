@@ -210,3 +210,24 @@ fn a_user_enum_names_only_the_members_c_reads() {
         );
     }
 }
+
+/// The same high bit in an unsigned read-only table stays hexadecimal.
+#[test]
+fn the_top_bit_of_an_unsigned_table_entry_stays_unsigned() {
+    let code = [
+        0x83, 0xf9, 0x02, // ASM: cmp ecx,2
+        0x77, 0x0e, // ASM: ja default
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x48, 0x8d, 0x15, 0xf2, 0x0f, 0, 0, // ASM: lea rdx,[rip+0xff2]
+        0x48, 0x8b, 0x04, 0xc2, // ASM: mov rax,[rdx+rax*8]
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: default: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let data: Vec<_> = [1u64 << 63, 7, 9]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let text = decompiled(&program64_with_data(&code, &data), TEXT);
+    assert!(text.contains("= {0x8000000000000000, 7, 9};"), "{text}");
+}
