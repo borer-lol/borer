@@ -1771,6 +1771,9 @@ pub fn decode(bytes: &[u8], va: u64, mode: Mode, it: &mut ItState) -> Option<Ins
             let mut insn = thumb::decode(hw1, hw2, va, cond.is_some());
             if let Some(c) = cond {
                 insn.cond = c;
+                if matches!(insn.op, Op::It { .. }) {
+                    insn.op = Op::Invalid;
+                }
             }
             it.advance();
             if let Op::It { first, mask } = insn.op {
