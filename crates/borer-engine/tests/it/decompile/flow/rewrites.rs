@@ -33,6 +33,28 @@ fn a_wrapped_landing_pad_keeps_its_own_result_once() {
     assert!(handler.is_some_and(|s| s.contains("return 1;")), "{out}");
 }
 
+/// Two landing pads protect the same call. Wrapping the outer catch
+/// must keep the inner catch and its distinct return value.
+#[test]
+fn an_outer_region_preserves_the_inner_landing_pad() {
+    let mut p = crate::lsda::throwing(true);
+    p.bytes[0x50..0x56].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xc3]); // ASM: mov eax,2; ret
+    p.bytes[0x209..0x20d].copy_from_slice(&[0, 0x10, 0x50, 1]);
+    let out = decompiled(&p, 0x1000);
+    let before_catch = out.split("catch (foo::Bar) {").next().unwrap_or_default();
+    assert_eq!(before_catch.matches("try {").count(), 2, "{out}");
+    assert_eq!(out.matches("catch (foo::Bar) {").count(), 2, "{out}");
+    let mut bodies = out.split("catch (foo::Bar) {").skip(1);
+    assert!(
+        bodies.next().is_some_and(|s| s.contains("return 1;")),
+        "{out}"
+    );
+    assert!(
+        bodies.next().is_some_and(|s| s.contains("return 2;")),
+        "{out}"
+    );
+}
+
 /// A string mentioning the loop header stays intact when the back edge folds.
 #[test]
 fn a_loop_keeps_a_jump_spelled_in_a_string() {

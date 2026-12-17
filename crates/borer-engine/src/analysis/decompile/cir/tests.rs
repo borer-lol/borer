@@ -362,6 +362,60 @@ return rax;
     );
 }
 
+/// Rejecting a wrap that removes a jump target restores the handler
+/// inside the branch and both disjoint runs of dispatch code.
+#[test]
+fn a_rejected_wrap_restores_the_original_nested_statements() {
+    let source = concat!(
+        "L_1000:\nx = f();\n",
+        "L_1050:\ndispatch();\n",
+        "L_1020:\nif (ready) {\n  L_1040:\n  recover();\n}\n",
+        "L_1058:\nresume();\n",
+        "L_1030:\ngoto L_1050;\n",
+    );
+    let mut r = region(&[0x1000]);
+    r.dropped.insert(0x1058);
+    let (mut out, failed) = wrap(build(source), &[r]);
+    assert_eq!(failed, 1, "{}", print(&out));
+    assert!(matches!(out.stmts.remove(0).kind, StmtKind::Comment(_)));
+    assert_eq!(out, build(source));
+}
+
+/// Two clauses sharing an entry each receive its code in order. The
+/// unrelated comment keeps its allocation across a successful wrap.
+#[test]
+fn two_clauses_copy_only_the_shared_handler_run() {
+    let mut r = region(&[0x1000]);
+    let mut second = r.handlers[0].clone();
+    second.head = Head::Catch("Other &".to_owned());
+    second.note = None;
+    r.handlers.push(second);
+    let body =
+        build("// unchanged\nL_1000:\nf();\nL_1010:\nreturn;\nL_1040:\nrecover();\ngoto L_1010;\n");
+    let marker = |b: &Body| {
+        if let StmtKind::Comment(text) = &b.stmts[0].kind {
+            Some(text.as_ptr())
+        } else {
+            None
+        }
+    };
+    let original = marker(&body);
+    assert!(original.is_some());
+    let (out, failed) = wrap(body, &[r]);
+    let text = print(&out);
+    assert_eq!(failed, 0, "{text}");
+    assert_eq!(marker(&out), original);
+    let (first, second) = text.split_once("catch (Other &) {").unwrap_or_default();
+    assert!(
+        first.contains("catch (Error &) {") && first.contains("recover();"),
+        "{text}"
+    );
+    assert!(
+        second.contains("recover();") && !text.contains("goto"),
+        "{text}"
+    );
+}
+
 /// A jump from outside into the middle of the protected statements makes
 /// the bounds inexact: no `try` is drawn, and a comment names the handler.
 #[test]
