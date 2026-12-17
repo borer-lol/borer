@@ -844,3 +844,17 @@ fn a_stated_pop_is_not_blamed_for_an_earlier_guessed_call() {
     let header = two_imports_header(&code, &["proto fake.dll!Foo int __stdcall Foo(int a)"]);
     assert!(!header.contains("contradicted"), "{header}");
 }
+
+/// A misspelled match section warns at its header, keeping every row.
+#[test]
+fn an_unknown_section_warns_once_before_its_entries() {
+    let source = "pack demo 1\n[matches]\nstring one\nstring two\n[match]\nstring three\n";
+    let (pack, warnings) = Pack::parse(source, "demo.borer").expect("reads");
+    assert_eq!(
+        warnings,
+        ["demo.borer:2: unknown section [matches] (entries kept)"]
+    );
+    assert_eq!(pack.entries.len(), 3);
+    assert_eq!(pack.entries[1].section, "matches");
+    assert_eq!(pack.entries[2].section, "match");
+}
