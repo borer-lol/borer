@@ -505,11 +505,15 @@ fn keyed<'m, V>(
     map: &'m BTreeMap<String, V>,
 ) -> Result<BTreeMap<u64, (&'m str, &'m V)>, String> {
     let mut out: BTreeMap<u64, (&str, &V)> = BTreeMap::new();
-    let mut bad: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
+    let mut count = 0usize;
     for (k, v) in map {
         crate::cancel::Cancel::whole(())?;
         let Some(va) = parse_addr(k) else {
-            bad.push(crate::text::quoted(k));
+            count += 1;
+            if count <= BAD_KEYS_SHOWN {
+                bad.push(crate::text::quoted(k));
+            }
             continue;
         };
         if let Some((first, _)) = out.insert(va, (k, v)) {
@@ -520,19 +524,18 @@ fn keyed<'m, V>(
             ));
         }
     }
-    if bad.is_empty() {
+    if count == 0 {
         return Ok(out);
     }
-    let more = bad.len().saturating_sub(BAD_KEYS_SHOWN);
-    let tail = match (bad.len(), more) {
+    let tail = match (count, count.saturating_sub(BAD_KEYS_SHOWN)) {
         (1, _) => " is".to_owned(),
         (_, 0) => " are".to_owned(),
         (_, more) => format!(" and {more} more are"),
     };
     Err(format!(
         "{table} key{} {}{tail} not an address; a key is 0x-hex as save_project writes it, or decimal",
-        if bad.len() == 1 { "" } else { "s" },
-        bad[..bad.len().min(BAD_KEYS_SHOWN)].join(", "),
+        crate::text::plural(count),
+        bad.join(", "),
     ))
 }
 
@@ -1472,6 +1475,22 @@ mod tests {
                 .to_string();
             assert!(refused.contains("duplicate key"), "{tail}: {refused}");
         }
+    }
+
+    /// A refusal names the first eight bad comment keys and counts the rest.
+    #[test]
+    fn only_the_first_bad_keys_are_quoted() {
+        let project = Project {
+            comments: (0..10).map(|i| (format!("x{i}"), String::new())).collect(),
+            ..Project::default()
+        };
+        let why = project.to_overlay().expect_err("invalid comment keys");
+        assert!(
+            why.starts_with(
+                "comments keys 'x0', 'x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7' and 2 more are not an address"
+            ),
+            "{why}"
+        );
     }
 
     /// Repeated save and load cycles keep `names` and `comments` unchanged.
