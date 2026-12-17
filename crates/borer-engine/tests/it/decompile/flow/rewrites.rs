@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// When the call in the other arm falls through, the run must follow.
+/// The loop after the run keeps the shared tail from being copied.
+#[test]
+fn a_lone_guard_keeps_the_else_path_into_the_run() {
+    let body = concat!(
+        "if (a1 < 8) {\n",
+        "  if (a1 < 2) goto L_10;\n",
+        "} else {\n",
+        "  if (probe()) goto L_20;\n",
+        "}\n",
+        "first();\nsecond();\nthird();\nfourth();\nlast();\n",
+        "L_10:\ndone();\n",
+        "L_20:\nstep();\nif (a1 == 7) goto L_20;\nreturn;\n",
+    );
+    let out = cleanup(body);
+    assert!(out.contains("if (a1 < 2) goto L_10;"), "{out}");
+    assert!(
+        out.contains("if (probe()) goto L_20;\n}\nfirst();"),
+        "{out}"
+    );
+}
+
 /// Moving a landing pad keeps just one copy of its result inside the handler.
 #[test]
 fn a_wrapped_landing_pad_keeps_its_own_result_once() {

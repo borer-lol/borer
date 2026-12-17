@@ -21,6 +21,10 @@ use super::{Cx, Facts, RUN_MAX, idle, labelled, larger, meetings, negate, run_to
 /// then change, and no statement of the arms writes one, steps one, takes
 /// its address or is a line the tree could not read.
 ///
+/// Keep a lone guard opposite an `else`. Lifting it would leave an empty
+/// arm and make fallthrough from the `else` depend on testing `p` again.
+/// The structure check follows those two decisions independently.
+///
 /// # Arguments
 ///
 /// * `list` - The statements, rewritten in place.
@@ -61,6 +65,9 @@ pub(super) fn lifts(
         let StmtKind::Goto(l) = jump.kind else {
             continue;
         };
+        if other.is_some() && then[..last].iter().all(idle) {
+            continue;
+        }
         let mut names = BTreeSet::new();
         visit(p, &mut |e| {
             if let ExprKind::Name(n) = &e.kind {
