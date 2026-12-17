@@ -629,9 +629,18 @@ fn rename(text: &str, formats: &[BinaryFormat]) -> Option<String> {
     }
     let mut out: Vec<String> = Vec::with_capacity(p.head.len() + p.body.len() + 1);
     for h in &p.head {
-        out.push(renames.iter().fold((*h).to_owned(), |line, (old, new)| {
-            rename_word(&line, old, new)
-        }));
+        let Some((ty, items)) = declaration(h) else {
+            out.push((*h).to_owned());
+            continue;
+        };
+        let mut line = ty.to_owned();
+        for (i, (stars, name)) in items.into_iter().enumerate() {
+            line.push_str(if i == 0 { " " } else { ", " });
+            line.push_str(stars);
+            line.push_str(renames.get(name).map_or(name, String::as_str));
+        }
+        line.push(';');
+        out.push(line);
     }
     out.push(String::new());
     for l in &lines {
