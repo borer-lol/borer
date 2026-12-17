@@ -359,7 +359,7 @@ fn build_family(analysis: &Analysis, overlay: &Overlay, class: &str) -> Option<F
     });
     let method_at = |f: u64| {
         (f != 0)
-            .then(|| method_part(Some(&name_of(analysis, overlay, f))))
+            .then(|| method_part(Some(&name_of(analysis, overlay, f))).map(str::to_owned))
             .flatten()
             .filter(|m| !m.starts_with("vfunc_"))
     };
