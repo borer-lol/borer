@@ -20,9 +20,6 @@ use super::{
     export_directory, load, measured, pe, pe32, put16, put32, put64, serial, text,
 };
 
-#[path = "tables/delay.rs"]
-mod delay;
-
 /// Where the data of [`behind_empty_rows`] maps.
 const AT: u32 = 0x2000;
 
@@ -462,7 +459,7 @@ fn libraries_are_listed_in_byte_order() {
 
 /// Returns whether `p` carries the warning that its import walks met
 /// `first` and `count` damages in all.
-fn damaged(p: &Program, first: &str, count: usize) -> bool {
+pub(super) fn damaged(p: &Program, first: &str, count: usize) -> bool {
     let line = format!(
         "the headers do not all parse ({first}; {count} in all); read leniently, what does not parse is skipped"
     );

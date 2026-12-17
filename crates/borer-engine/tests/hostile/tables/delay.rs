@@ -1,6 +1,7 @@
 //! Delay import diagnostics.
 
-use super::{damaged, exports_then_delay, load, put32, serial};
+use super::tables::{damaged, exports_then_delay};
+use super::{load, put32, serial};
 
 /// A delay descriptor with an unmapped name table reports its module.
 ///
