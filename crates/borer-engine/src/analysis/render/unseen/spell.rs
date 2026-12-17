@@ -300,6 +300,11 @@ pub fn indirect_tsv(
         window.skip
     );
     out.push_str(LEGEND);
+    if found.stores_truncated {
+        out.push_str(
+            "# global slot scan reached its byte limit, candidate counts may be partial\n",
+        );
+    }
     let _ = writeln!(
         out,
         "# a candidates cell gives the count first, then at most {CANDIDATES_MAX} in address order, each with its rule"
