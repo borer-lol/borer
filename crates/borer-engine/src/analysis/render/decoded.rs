@@ -485,6 +485,10 @@ mod tests {
     use crate::analysis::render::calls::CALLER_INSTRUCTIONS_MAX;
 
     /// Checks case-insensitive filtering of cached ASCII and Unicode rows.
+    ///
+    /// # Panics
+    ///
+    /// When a filtered page loses a matching row or folds case incorrectly.
     #[test]
     fn decoded_filters_preserve_case_and_unicode_across_pages() {
         use super::{Analysis, Decoded, DecodedRow, Overlay, Program, decoded_tsv};

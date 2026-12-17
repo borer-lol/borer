@@ -1569,6 +1569,10 @@ mod tests {
     use crate::program::Program;
 
     /// Checks exact hits and ties when looking up a block by its start.
+    ///
+    /// # Panics
+    ///
+    /// When an equal block start selects a different block.
     #[test]
     fn block_lookup_preserves_the_first_of_equal_starts() {
         use crate::analysis::{BasicBlock, BlockTerm};
@@ -1591,6 +1595,10 @@ mod tests {
     }
 
     /// Keeps the dispatch block out of the rows labeled as returns.
+    ///
+    /// # Panics
+    ///
+    /// When the dispatch target is labeled as a return to another site.
     #[test]
     fn a_self_target_is_labeled_as_the_dispatch_itself() {
         assert_eq!(super::dispatch_label(1, 1), "dispatch itself");

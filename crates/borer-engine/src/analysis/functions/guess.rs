@@ -589,6 +589,10 @@ pub(super) fn opens_on_frame(program: &Program, bitness: u32, va: u64) -> bool {
 }
 
 /// Checks that a longer prefixed self-copy is no two-byte entry marker.
+///
+/// # Panics
+///
+/// When a prefixed move is mistaken for a two-byte prologue.
 #[test]
 fn a_prefixed_self_copy_is_not_a_hotpatch_marker() {
     // ASM: address-size prefix; mov edi,edi
@@ -599,6 +603,10 @@ fn a_prefixed_self_copy_is_not_a_hotpatch_marker() {
 }
 
 /// Checks that a register self-copy alone does not establish a function start.
+///
+/// # Panics
+///
+/// When the entry check accepts another register or rejects the expected pair.
 #[test]
 fn only_the_edi_self_copy_opens_a_hotpatch_entry() {
     // ASM: mov eax, eax; mov edi, edi; mov di, di

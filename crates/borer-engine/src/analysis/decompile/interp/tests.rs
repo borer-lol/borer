@@ -579,6 +579,10 @@ fn a_signaling_nan_keeps_its_bits() {
 }
 
 /// A literal copy charges the terminator and stops at the first one.
+///
+/// # Panics
+///
+/// When a literal copy miscounts fuel or continues past its terminator.
 #[test]
 fn copying_a_literal_spends_the_same_fuel_as_a_block_copy() {
     let p = Program::raw_x64(&[0xc3]); // ASM: ret

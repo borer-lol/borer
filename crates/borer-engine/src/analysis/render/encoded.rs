@@ -209,6 +209,10 @@ mod tests {
     use crate::program::{Arch, Program, Section};
 
     /// Checks that repeated bytes count only once toward the variety floor.
+    ///
+    /// # Panics
+    ///
+    /// When the last distinct byte is omitted from the count.
     #[test]
     fn text_variety_counts_the_last_new_byte() {
         assert_eq!(reading(b"abcdeabc"), None);
