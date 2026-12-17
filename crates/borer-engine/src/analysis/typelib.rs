@@ -17,7 +17,7 @@
 //! passes each C type word as). A row names an API; nothing here invokes
 //! one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use crate::num::sext32;
@@ -606,12 +606,11 @@ fn values_for(format: BinaryFormat) -> BTreeMap<&'static str, Option<u64>> {
         .iter()
         .filter(|d| d.os.serves(format))
         .flat_map(|d| d.params.iter().filter_map(|p| p.group).chain(d.ret_group));
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen = BTreeSet::new();
     for g in cited {
-        if seen.contains(&g) {
+        if !seen.insert(g) {
             continue;
         }
-        seen.push(g);
         for &(v, n) in GROUPS.get(g).map_or(&[][..], |g| g.members.as_slice()) {
             out.entry(n)
                 .and_modify(|e| {
@@ -946,6 +945,30 @@ mod tests {
             Some("PAGE_EXECUTE_READWRITE")
         );
         assert_eq!(g("signal").kind, Kind::Enum);
+    }
+
+    /// Processing repeated references to a group cannot change its constants.
+    #[test]
+    fn cited_constants_match_all_their_declarations() {
+        for format in [BinaryFormat::Pe, BinaryFormat::Elf] {
+            let mut values = std::collections::BTreeMap::new();
+            for d in DECLS.iter().filter(|d| d.os.serves(format)) {
+                for key in d.params.iter().filter_map(|p| p.group).chain(d.ret_group) {
+                    for &(v, n) in &GROUPS[key].members {
+                        values
+                            .entry(n)
+                            .or_insert_with(std::collections::BTreeSet::new)
+                            .insert(v);
+                    }
+                }
+            }
+            let actual = super::values_for(format);
+            assert_eq!(actual.len(), values.len());
+            for (name, numbers) in values {
+                let single = numbers.first().copied().filter(|_| numbers.len() == 1);
+                assert_eq!(actual[&name], single, "{name}");
+            }
+        }
     }
 
     /// A constant name reads back as its value on the platform whose
