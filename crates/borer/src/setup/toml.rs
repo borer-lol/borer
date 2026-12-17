@@ -48,7 +48,11 @@ fn dotted_name(key: &str) -> String {
 /// # Arguments
 ///
 /// * `text` - The TOML configuration.
-fn statements(text: &str) -> impl Iterator<Item = (usize, &str)> {
+///
+/// # Errors
+///
+/// Reports unterminated strings and arrays that could hide a table boundary.
+fn statements(text: &str) -> impl Iterator<Item = Result<(usize, &str), &'static str>> {
     let mut quote: Option<(u8, bool)> = None;
     let mut depth = 0usize;
     let mut offset = 0;
@@ -83,7 +87,12 @@ fn statements(text: &str) -> impl Iterator<Item = (usize, &str)> {
                 _ => {}
             }
         }
-        start
+        if matches!(quote, Some((_, false)))
+            || (offset == text.len() && (quote.is_some() || depth != 0))
+        {
+            return Some(Err("unfinished string or array in TOML"));
+        }
+        start.map(Ok)
     })
 }
 
@@ -108,11 +117,12 @@ fn statements(text: &str) -> impl Iterator<Item = (usize, &str)> {
 /// # Errors
 ///
 /// When `mcp_servers` is an inline table at the top, which a table appended
-/// after it cannot extend.
+/// after it cannot extend, or a string or array is unfinished.
 pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
     let own = format!("mcp_servers.{NAME}");
     let mut table: Option<String> = None;
-    for (_, line) in statements(text) {
+    for statement in statements(text) {
+        let (_, line) = statement?;
         let line = line.trim();
         if let Some(name) = toml_header(line) {
             if name == own || name.starts_with(&format!("{own}.")) {
@@ -181,7 +191,10 @@ fn toml_header(line: &str) -> Option<String> {
 fn toml_command(text: &str) -> Option<String> {
     let own = format!("mcp_servers.{NAME}");
     let mut inside = false;
-    for (_, line) in statements(text) {
+    for statement in statements(text) {
+        let Ok((_, line)) = statement else {
+            return None;
+        };
         if let Some(name) = toml_header(line) {
             inside = name == own;
             continue;
@@ -217,19 +230,32 @@ fn toml_command(text: &str) -> Option<String> {
 /// # Errors
 ///
 /// When the file has no such table: an entry spelled as a key inside
-/// `[mcp_servers]` or as a dotted key is left to remove by hand.
+/// `[mcp_servers]` or as a dotted key is left to remove by hand. Unfinished strings,
+/// unclosed arrays and noncontiguous tables are also left to edit by hand.
 pub(super) fn remove_toml(text: &str) -> Result<String, String> {
     let own = format!("mcp_servers.{NAME}");
     let prefix = format!("{own}.");
-    let ours = |name: &str| name == own || name.starts_with(&prefix);
-    let mut headers =
-        statements(text).filter_map(|(at, line)| toml_header(line).map(|name| (at, ours(&name))));
-    let (start, _) = headers
-        .find(|&(_, belongs)| belongs)
-        .ok_or_else(|| format!("it has no [{own}] table; remove the {NAME} entry by hand"))?;
-    let end = headers
-        .find(|&(_, belongs)| !belongs)
-        .map_or(text.len(), |(at, _)| at);
+    let mut start = None;
+    let mut end = None;
+    for statement in statements(text) {
+        let (at, line) = statement?;
+        let Some(name) = toml_header(line) else {
+            continue;
+        };
+        if name == own || name.starts_with(&prefix) {
+            if end.is_some() {
+                return Err(format!(
+                    "its [{own}] tables are separated; remove {NAME} by hand"
+                ));
+            }
+            start.get_or_insert(at);
+        } else if start.is_some() {
+            end.get_or_insert(at);
+        }
+    }
+    let start =
+        start.ok_or_else(|| format!("it has no [{own}] table; remove the {NAME} entry by hand"))?;
+    let end = end.unwrap_or(text.len());
     let from = text[..start]
         .split_inclusive('\n')
         .next_back()
@@ -324,6 +350,21 @@ mod tests {
             );
             assert_eq!(remove_toml(&inside).expect("removed"), "[keep]\nx = 1\n");
         }
+    }
+
+    /// Ambiguous boundaries leave the whole file untouched.
+    ///
+    /// # Panics
+    ///
+    /// When a broken value hides a neighbor or only half the server gets removed.
+    #[test]
+    fn removal_refuses_uncertain_table_boundaries() {
+        for value in ["'unfinished", "\"unfinished", "'''unfinished", "[1,"] {
+            let text = format!("[mcp_servers.borer]\ncommand = {value}\n[keep]\nx = 1\n");
+            assert!(remove_toml(&text).is_err());
+        }
+        let split = "[mcp_servers.borer]\n[keep]\n[mcp_servers.borer.env]\n";
+        assert!(remove_toml(split).is_err());
     }
 
     /// Quoted dots and spaces belong to a different server, even beside our table.
