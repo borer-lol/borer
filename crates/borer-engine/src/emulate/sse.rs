@@ -150,14 +150,28 @@ fn arith(m: Mnemonic, a: u64, b: u64, width: Width) -> Option<u64> {
                 | M::Vdivss
                 | M::Vdivpd
                 | M::Vdivps => x / y,
-                M::Minsd | M::Minss | M::Minpd | M::Minps | M::Vminsd | M::Vminss => {
+                M::Minsd
+                | M::Minss
+                | M::Minpd
+                | M::Minps
+                | M::Vminsd
+                | M::Vminss
+                | M::Vminpd
+                | M::Vminps => {
                     if x < y {
                         x
                     } else {
                         y
                     }
                 }
-                M::Maxsd | M::Maxss | M::Maxpd | M::Maxps | M::Vmaxsd | M::Vmaxss => {
+                M::Maxsd
+                | M::Maxss
+                | M::Maxpd
+                | M::Maxps
+                | M::Vmaxsd
+                | M::Vmaxss
+                | M::Vmaxpd
+                | M::Vmaxps => {
                     if x > y {
                         x
                     } else {
@@ -275,6 +289,8 @@ impl Emulator<'_> {
             }
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.store(i, MXCSR_DEFAULT),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => Ok(()),
+            Mnemonic::Vminps | Mnemonic::Vmaxps => self.packed_float(i, m, Width::Single),
+            Mnemonic::Vminpd | Mnemonic::Vmaxpd => self.packed_float(i, m, Width::Double),
             _ => self.vector_step(i, m)?,
         };
         Some(run.map(|()| None))
@@ -1332,6 +1348,37 @@ mod tests {
             "words reversed"
         );
         assert_eq!(emu.register("r8"), Some(0x6f), "word 1 is \"o\0\"");
+    }
+
+    /// Packed VEX extrema use both sources in every lane and take the
+    /// second source on ties and unordered comparisons.
+    #[test]
+    fn vex_packed_extrema_select_each_single_and_double() {
+        let extrema = |prefix, data: &[u8]| {
+            let code = [
+                0x0f, 0x10, 0x0c, 0x25, 0, 0x20, 0, 0, // ASM: movups xmm1,[0x2000]
+                0x0f, 0x10, 0x14, 0x25, 16, 0x20, 0, 0, // ASM: movups xmm2,[0x2010]
+                0xc5, prefix, 0x5d, 0xc2, // ASM: vminps or vminpd xmm0,xmm1,xmm2
+                0xc5, prefix, 0x5f, 0xda, // ASM: vmaxps or vmaxpd xmm3,xmm1,xmm2
+                0xc3, // ASM: ret
+            ];
+            let [min, _, _, max, ..] = returned(image(&code, data)).xmm();
+            (min.to_le_bytes(), max.to_le_bytes())
+        };
+        let singles = [-0.0, 3.0, -5.0, f32::NAN, 0.0, 1.0, -3.0, 10.0].map(f32::to_le_bytes);
+        let (min, max) = extrema(0xf0, singles.as_flattened());
+        assert_eq!(
+            min,
+            [0.0, 1.0, -5.0, 10.0].map(f32::to_le_bytes).as_flattened()
+        );
+        assert_eq!(
+            max,
+            [0.0, 3.0, -3.0, 10.0].map(f32::to_le_bytes).as_flattened()
+        );
+        let doubles = [-2.0, 6.0, -1.0, 4.0].map(f64::to_le_bytes);
+        let (min, max) = extrema(0xf1, doubles.as_flattened());
+        assert_eq!(min, [-2.0, 4.0].map(f64::to_le_bytes).as_flattened());
+        assert_eq!(max, [-1.0, 6.0].map(f64::to_le_bytes).as_flattened());
     }
 
     /// The VEX forms take their two sources apart from the destination.
