@@ -231,3 +231,16 @@ fn the_top_bit_of_an_unsigned_table_entry_stays_unsigned() {
     let text = decompiled(&program64_with_data(&code, &data), TEXT);
     assert!(text.contains("= {0x8000000000000000, 7, 9};"), "{text}");
 }
+
+/// Typedef suffixes stay numeric even when the member has no prefix.
+#[test]
+fn enum_members_with_a_typedef_suffix_stay_numeric() {
+    let table = EnumTable {
+        name: "color".to_owned(),
+        members: vec![(1, "_t".into()), (2, "a_t".into()), (3, "Red".into())],
+        param: Some(0),
+    };
+    let tables = BTreeMap::from([("paint".to_owned(), table)]);
+    let out = apply_enums("paint(1);\npaint(2);\npaint(3);\n", &tables, &[]);
+    assert_eq!(out, "paint(1);\npaint(2);\npaint(Red);\n");
+}

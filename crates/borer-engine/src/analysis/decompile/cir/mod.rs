@@ -187,14 +187,11 @@ impl Reserved {
     }
 }
 
-/// Typedef names end `_t` in every header the export includes.
-const TYPEDEFS: Reserved = Reserved::Affix("", "_t");
-
 /// The headers the export includes, each with the names it reserves.
 ///
 /// Functions and typedefs are not listed: the SDK type library declares
 /// the C runtime's functions ([`crate::analysis::typelib::declared`]), and
-/// every typedef here ends `_t` ([`TYPEDEFS`]). Function-like macros that
+/// every typedef here ends `_t` ([`reserved`]). Function-like macros that
 /// are no function (`isnan`, `offsetof`) are listed with the macros.
 pub(super) const HEADERS: [Header; 6] = [
     Header {
@@ -286,7 +283,7 @@ pub(super) const HEADERS: [Header; 6] = [
 /// * `name` - The identifier.
 pub(super) fn reserved(name: &str) -> bool {
     use crate::program::BinaryFormat;
-    TYPEDEFS.holds(name)
+    name.ends_with("_t")
         || HEADERS
             .iter()
             .any(|h| h.macros.contains(&name) || h.patterns.iter().any(|p| p.holds(name)))
