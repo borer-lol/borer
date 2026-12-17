@@ -1125,7 +1125,8 @@ impl Discovery<'_> {
 
     /// Walks every queued entry once, wave after wave, queueing the callees
     /// each kept walk finds, until the fuel runs out or the cancel flag in
-    /// force is raised.
+    /// force is raised. A single batch can borrow the wave's sets because
+    /// its walks all finish before any new starts or exits are committed.
     ///
     /// # Arguments
     ///
@@ -1143,28 +1144,29 @@ impl Discovery<'_> {
                 self.incomplete = true;
                 return;
             }
-            let starts = self.starts.clone();
-            let noreturn = self.noreturn.clone();
+            let multiple = wave.len() > WAVE_BATCH;
+            let starts = multiple.then(|| self.starts.clone());
+            let noreturn = multiple.then(|| self.noreturn.clone());
             let covered = if wave.iter().any(|e| self.guessed.contains(e)) {
                 self.covered()
             } else {
                 Vec::new()
             };
             let program = self.program;
-            let known = Known {
-                program,
-                text,
-                import_slots: self.import_slots,
-                noreturn_slots: self.noreturn_slots,
-                status_exits: self.status_exits,
-                starts: &starts,
-                noreturn: &noreturn,
-                declared: &program.function_ranges,
-                fragments: &program.headers.chained_chunks,
-                covered: &covered,
-                pads: self.pads,
-            };
             for batch in wave.chunks(WAVE_BATCH) {
+                let known = Known {
+                    program,
+                    text,
+                    import_slots: self.import_slots,
+                    noreturn_slots: self.noreturn_slots,
+                    status_exits: self.status_exits,
+                    starts: starts.as_ref().unwrap_or(&self.starts),
+                    noreturn: noreturn.as_ref().unwrap_or(&self.noreturn),
+                    declared: &program.function_ranges,
+                    fragments: &program.headers.chained_chunks,
+                    covered: &covered,
+                    pads: self.pads,
+                };
                 let guessed = &self.guessed;
                 let cap = |e: u64| {
                     if guessed.contains(&e) {
