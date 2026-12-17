@@ -90,35 +90,33 @@ impl<'a> Streams<'a> {
     }
 
     /// Reads the memory ranges of the `MemoryListStream`: a count, then
-    /// each range's start, size and file offset.
-    fn memory(&self) -> Vec<Range> {
-        let Some((_, at)) = self.first(MEMORY) else {
-            return Vec::new();
-        };
-        let bytes = self.bytes;
-        let Some(count) = u32_le(bytes, usize::try_from(at).ok().unwrap_or(usize::MAX))
-            .and_then(|c| usize::try_from(c).ok())
+    /// each range's start, size and file offset. Reports a partial list when
+    /// the file ends early or the range limit cuts it short.
+    fn memory(&self) -> (Vec<Range>, Option<String>) {
+        let Some(at) = self
+            .first(MEMORY)
+            .and_then(|(_, at)| usize::try_from(at).ok())
         else {
-            return Vec::new();
+            return (Vec::new(), None);
+        };
+        let Some(count) = u32_le(self.bytes, at).and_then(|c| usize::try_from(c).ok()) else {
+            return (Vec::new(), None);
         };
         let mut out = Vec::new();
-        for k in 0..count {
-            let entry = usize::try_from(at)
-                .ok()
-                .and_then(|a| a.checked_add(4 + k * 16));
-            let (Some(entry), true) = (entry, k < 0x1_0000) else {
-                break;
-            };
+        let data = self.bytes.get(at.saturating_add(4)..).unwrap_or_default();
+        for entry in data.chunks_exact(16).take(count.min(0x1_0000)) {
             let (Some(start), Some(size), Some(at)) = (
-                u64_le(bytes, entry),
-                u32_le(bytes, entry + 8).map(u64::from),
-                u32_le(bytes, entry + 12).map(u64::from),
+                u64_le(entry, 0),
+                u32_le(entry, 8).map(u64::from),
+                u32_le(entry, 12).map(u64::from),
             ) else {
                 break;
             };
             out.push(Range { start, size, at });
         }
-        out
+        let read = out.len();
+        let note = (read < count).then(|| format!("read {read} of {count} memory list entries"));
+        (out, note)
     }
 
     /// Reads the memory ranges of the `Memory64ListStream`: a count, the
@@ -471,7 +469,7 @@ fn string_at(bytes: &[u8], at: usize) -> Option<String> {
 pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Program> {
     let streams = Streams::read(&bytes)?;
     let arch = streams.arch();
-    let mut ranges = streams.memory();
+    let (mut ranges, note) = streams.memory();
     ranges.extend(streams.memory64());
     let stacks = streams.stacks();
     let mut reach = Reach::new(ranges.iter().chain(&stacks).map(|r| r.start).collect());
@@ -525,6 +523,7 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
     p.path = path;
     p.symbols = symbols;
     p.headers.kind = Some("minidump");
+    p.headers.lenient.extend(note);
     p.headers.machine = Some(match arch {
         Arch::X86 => "x86".to_owned(),
         Arch::X86_64 => "x86-64".to_owned(),

@@ -841,3 +841,20 @@ fn a_module_name_cannot_forge_a_row() {
         "{listed}"
     );
 }
+
+/// A complete memory list beyond the range limit reports the exact cut.
+#[test]
+fn the_summary_says_when_the_memory_list_hits_its_limit() {
+    let mut d = dump();
+    let count = 0x1_0001;
+    let size = 4 + 16 * count;
+    u32_at(&mut d, 36, size);
+    u32_at(&mut d, 40, 0x400);
+    d.resize(0x400 + usize::try_from(size).expect("fits"), 0);
+    u32_at(&mut d, 0x400, count);
+    let p = Program::from_bytes("many.dmp".into(), d).expect("loads");
+    assert!(
+        p.summary()
+            .contains("read 65536 of 65537 memory list entries")
+    );
+}
