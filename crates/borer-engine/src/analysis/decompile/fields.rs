@@ -593,10 +593,7 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
                 continue;
             }
             for (off, (name, letter)) in names {
-                let swapped = format!("({} + {base})", offset_text(*off));
-                if line.contains(&swapped) {
-                    *line = line.replace(&swapped, &format!("({base} + {})", offset_text(*off)));
-                }
+                order_field(line, base, *off, letter);
                 if *off == 0 {
                     *line = rename_zero_field(line, base, name, Some(letter));
                 }
@@ -610,6 +607,34 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
     let mut out = lines.join("\n");
     out.push('\n');
     (out, LineMap::inserted(old, at, new))
+}
+
+/// Puts the base first only for accesses the layout can name.
+///
+/// # Arguments
+///
+/// * `line` - The line to rewrite.
+/// * `base` - The layout's base variable.
+/// * `off` - Byte offset of the field.
+/// * `letter` - The field's type in the layout.
+fn order_field(line: &mut String, base: &str, off: u64, letter: &str) {
+    let offset = offset_text(off);
+    let swapped = format!("({offset} + {base})");
+    let mut from = 0;
+    while let Some(delta) = line.get(from..).and_then(|s| s.find(&swapped)) {
+        let at = from + delta;
+        from = at + swapped.len();
+        if let Some(cast) = deref_cast_start(&line[..at])
+            && line
+                .get(cast + 2..at.saturating_sub(2))
+                .and_then(layout_type)
+                != Some(letter)
+        {
+            continue;
+        }
+        let ordered = format!("({base} + {offset})");
+        line.replace_range(at..from, &ordered);
+    }
 }
 
 /// Counts assignments to identifiers in one trimmed line, including each

@@ -1126,3 +1126,16 @@ fn naming_locals_preserves_header_notes_and_literals() {
         "{out}"
     );
 }
+
+/// Reversed operands of a load survive when the layout cannot name its cast.
+#[test]
+fn an_unmatched_cast_keeps_the_order_of_its_address() {
+    let text = concat!(
+        "// signature: uint64_t f(uint64_t a1)\n\n",
+        "read_pair(*(char*)(8 + a1), *(uint32_t*)(8 + a1));\n",
+        "return *(uint64_t*)(a1 + 0x10) + *(uint64_t*)a1;\n"
+    );
+    let out = polish(text, 64, &Packs::default());
+    assert!(out.contains("*(char*)(8 + a1)"), "{out}");
+    assert!(out.contains("a1->field_0x8"), "{out}");
+}
