@@ -1594,3 +1594,39 @@ fn a_call_below_the_vtable_agrees_with_the_emulator() {
         replays_clean(&p, &Analysis::compute(&p), &[entry]);
     }
 }
+
+/// A call between a bounds check and an indexed load can invalidate
+/// the check. It cannot be folded into an annotation on that load.
+#[test]
+fn a_bounds_check_does_not_move_past_another_call() {
+    use borer_engine::program::{Symbol, SymbolKind};
+    let mut code = vec![
+        0x48, 0x39, 0xd1, // ASM: cmp rcx,rdx
+        0x73, 0x0a, // ASM: jae fail
+        0xe8, 0x26, 0, 0, 0, // ASM: call observe
+        0x49, 0x8b, 0x04, 0xc8, // ASM: mov rax,[r8+rcx*8]
+        0xc3, // ASM: ret
+        0xe8, 0x0c, 0, 0, 0, // ASM: fail: call panic_bounds_check
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0x48, 0x39, 0xd1, // ASM: cmp rcx,rdx
+        0x0f, 0x0b, // ASM: ud2
+    ]);
+    code.resize(0x30, 0xcc);
+    code.push(0xc3); // ASM: ret
+    let mut p = program64(&code);
+    for (name, addr) in [
+        ("panic_bounds_check", 0x1_4000_1020),
+        ("observe", 0x1_4000_1030),
+    ] {
+        p.symbols.push(Symbol {
+            name: name.to_owned(),
+            addr,
+            kind: SymbolKind::Local,
+        });
+    }
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("observe("), "{text}");
+    assert!(!text.contains("/* bounds-checked */"), "{text}");
+}
