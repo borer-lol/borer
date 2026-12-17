@@ -980,6 +980,23 @@ pub(super) mod tests {
         );
     }
 
+    /// A valid alignment prefix cannot hide a truncated instruction.
+    ///
+    /// # Panics
+    ///
+    /// When a sweep skips undecodable bytes or stops at complete padding.
+    #[test]
+    fn a_sweep_requires_complete_padding_before_the_first_block() {
+        let a = sweep_blocks(&[(0x1002, 0x1003)]);
+        // ASM: nop; int3; ret
+        let aligned = Program::raw_x64(&[0x90, 0xcc, 0xc3]);
+        assert_eq!(sweep_limit(&aligned, &a, 0x1000), Some(0x1003));
+        // ASM: nop; truncated two-byte opcode at the block boundary; ret
+        let truncated = Program::raw_x64(&[0x90, 0x0f, 0xc3]);
+        assert_eq!(sweep_limit(&truncated, &a, 0x1000), None);
+        assert_eq!(sweep_limit(&truncated, &a, 0x1001), None);
+    }
+
     /// Bounds a sweep from an interior instruction or from alignment padding.
     ///
     /// # Panics
