@@ -1352,17 +1352,26 @@ pub(super) fn rebuild_pe(
 ) -> Option<Program> {
     let base = p.image_base;
     let image_end = p.sections.iter().map(|s| s.span().end).max()?;
-    let image_size = usize::try_from(image_end.checked_sub(base)?).ok()?;
-    if image_size == 0 || image_size > 0x8000_0000 {
+    /// Allows eight mapped bytes per input byte, with room for the copy budget.
+    const EXPANSION: u64 = 8;
+    let limit = crate::num::from_usize(p.bytes.len())
+        .saturating_mul(EXPANSION)
+        .max(copy_max)
+        .min(crate::session::MAX_FILE);
+    let extent = image_end.checked_sub(base)?;
+    if extent == 0 || extent > limit {
         return None;
     }
-    let mut buf = vec![0u8; image_size];
+    let image_size = usize::try_from(extent).ok()?;
 
     let first_va = p.sections.iter().map(|s| s.va.0).min()?;
     let headers_len = usize::try_from(first_va.checked_sub(base)?)
         .ok()?
         .min(p.bytes.len())
         .min(image_size);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(image_size).ok()?;
+    buf.resize(image_size, 0);
     buf[..headers_len].copy_from_slice(&p.bytes[..headers_len]);
 
     for s in &p.sections {
@@ -1480,6 +1489,26 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::emulate::Emulator;
     use crate::program::{Arch, Program, Section};
+
+    /// Checks the mapped image budget at and just beyond the expansion limit.
+    ///
+    /// # Panics
+    ///
+    /// If rebuilding accepts an oversized image or refuses the exact limit.
+    #[test]
+    fn mapped_images_respect_the_expansion_limit() {
+        for size in [0x1000, 0x1001] {
+            let section = Section {
+                vsize: size,
+                ..Section::mapped("code", 0x100, 0x100, 0x100, true, false)
+            };
+            let p = Program::raw(vec![0; 0x200], Arch::X86_64, 0x100, None, vec![section]);
+            let mut emu = Emulator::new(&p, 0).expect("an emulator");
+            emu.poke(0x100, 0x90);
+            let image = super::rebuild_pe(&p, &emu, &[(0x100, 1)], 1);
+            assert_eq!(image.is_some(), size == 0x1000);
+        }
+    }
 
     /// A byte the run wrote far into a range whose memory size runs past
     /// what its file offset can add is not copied back, where adding the
