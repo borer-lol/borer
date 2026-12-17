@@ -43,10 +43,54 @@ fn dotted_name(key: &str) -> String {
     name
 }
 
+/// Yields lines that start outside strings and arrays, with their original byte offsets.
+///
+/// # Arguments
+///
+/// * `text` - The TOML configuration.
+fn statements(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut quote: Option<(u8, bool)> = None;
+    let mut depth = 0usize;
+    let mut offset = 0;
+    text.split_inclusive('\n').filter_map(move |line| {
+        let start = (quote.is_none() && depth == 0).then_some((offset, line));
+        offset += line.len();
+        let mut bytes = line.as_bytes();
+        while let Some((&c, rest)) = bytes.split_first() {
+            bytes = rest;
+            if let Some((delimiter, multi)) = quote {
+                if c == b'\\' && delimiter == b'"' {
+                    bytes = bytes.get(1..).unwrap_or_default();
+                } else if c == delimiter && (!multi || rest.starts_with(&[c, c])) {
+                    if multi {
+                        while let Some(tail) = bytes.strip_prefix(&[c]) {
+                            bytes = tail;
+                        }
+                    }
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                b'#' => break,
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b'\'' | b'"' => {
+                    let multi = rest.strip_prefix(&[c, c]);
+                    quote = Some((c, multi.is_some()));
+                    bytes = multi.unwrap_or(rest);
+                }
+                _ => {}
+            }
+        }
+        start
+    })
+}
+
 /// Adds the `[mcp_servers.borer]` table to a `config.toml`'s text by
 /// appending it, without a TOML parser.
 ///
-/// A line is read as a table header when it starts with `[`; a server
+/// Outside strings and arrays a line starting with `[` opens a table. A server
 /// named `borer` is present when a header names `mcp_servers.borer` (or a
 /// table below it), or a `borer` key sits in `[mcp_servers]` or as a
 /// dotted key at the top.
@@ -68,7 +112,7 @@ fn dotted_name(key: &str) -> String {
 pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
     let own = format!("mcp_servers.{NAME}");
     let mut table: Option<String> = None;
-    for line in text.lines() {
+    for (_, line) in statements(text) {
         let line = line.trim();
         if let Some(name) = toml_header(line) {
             if name == own || name.starts_with(&format!("{own}.")) {
@@ -137,7 +181,7 @@ fn toml_header(line: &str) -> Option<String> {
 fn toml_command(text: &str) -> Option<String> {
     let own = format!("mcp_servers.{NAME}");
     let mut inside = false;
-    for line in text.lines() {
+    for (_, line) in statements(text) {
         if let Some(name) = toml_header(line) {
             inside = name == own;
             continue;
@@ -147,6 +191,9 @@ fn toml_command(text: &str) -> Option<String> {
         };
         if inside && key.trim() == "command" {
             let value = value.trim();
+            if value.starts_with("'''") {
+                return None;
+            }
             return match value.strip_prefix('\'') {
                 Some(rest) => rest.strip_suffix('\'').map(str::to_owned),
                 None => serde_json::from_str::<String>(value).ok(),
@@ -173,26 +220,22 @@ fn toml_command(text: &str) -> Option<String> {
 /// `[mcp_servers]` or as a dotted key is left to remove by hand.
 pub(super) fn remove_toml(text: &str) -> Result<String, String> {
     let own = format!("mcp_servers.{NAME}");
-    let ours = |name: &str| name == own || name.starts_with(&format!("{own}."));
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let start = lines
-        .iter()
-        .position(|l| toml_header(l).is_some_and(|n| ours(&n)))
+    let prefix = format!("{own}.");
+    let ours = |name: &str| name == own || name.starts_with(&prefix);
+    let mut headers =
+        statements(text).filter_map(|(at, line)| toml_header(line).map(|name| (at, ours(&name))));
+    let (start, _) = headers
+        .find(|&(_, belongs)| belongs)
         .ok_or_else(|| format!("it has no [{own}] table; remove the {NAME} entry by hand"))?;
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| toml_header(l).is_some_and(|n| !ours(&n)))
-        .map_or(lines.len(), |(i, _)| i);
-    let from = if start > 0 && lines[start - 1].trim().is_empty() {
-        start - 1
-    } else {
-        start
-    };
-    let mut out = lines[..from].concat();
-    out.push_str(&lines[end..].concat());
-    Ok(out)
+    let end = headers
+        .find(|&(_, belongs)| !belongs)
+        .map_or(text.len(), |(at, _)| at);
+    let from = text[..start]
+        .split_inclusive('\n')
+        .next_back()
+        .filter(|line| line.trim().is_empty())
+        .map_or(start, |line| start - line.len());
+    Ok(format!("{}{}", &text[..from], &text[end..]))
 }
 
 #[cfg(test)]
@@ -256,6 +299,31 @@ mod tests {
             changed_text(add_toml("[other]\nborer = 1\n", &Codex.entry("/b"))),
             "[other]\nborer = 1\n\n[mcp_servers.borer]\ncommand = '/b'\nargs = []\nstartup_timeout_sec = 30\ntool_timeout_sec = 600\n"
         );
+    }
+
+    /// Header-shaped text inside client settings cannot select or split a server.
+    ///
+    /// # Panics
+    ///
+    /// When a note is edited, an unrelated table is lost or a nested array is split.
+    #[test]
+    fn multiline_settings_survive_server_edits() {
+        assert_eq!(
+            toml_command("[mcp_servers.borer]\ncommand = '''\nother\n'''\n"),
+            None
+        );
+        for quotes in ["'''", "\"\"\""] {
+            let note = format!(
+                "# [ignored] {quotes}\r\nnote = {quotes}\r\n[mcp_servers.borer]\r\ncommand = 'example'\r\n{quotes}\r\nmode = 'safe'\r\n"
+            );
+            let added = changed_text(add_toml(&note, &Codex.entry("real")));
+            assert_eq!(toml_command(&added).as_deref(), Some("real"));
+            assert_eq!(remove_toml(&added).expect("removed"), note);
+            let inside = format!(
+                "[mcp_servers.borer]\ntext = {quotes}\n[other]\n{quotes}\nargs = [\n['nested'],\n]\n[keep]\nx = 1\n"
+            );
+            assert_eq!(remove_toml(&inside).expect("removed"), "[keep]\nx = 1\n");
+        }
     }
 
     /// Quoted dots and spaces belong to a different server, even beside our table.
