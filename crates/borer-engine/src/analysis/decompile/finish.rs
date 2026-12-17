@@ -1468,7 +1468,9 @@ fn null_compare(line: &str, at: usize, names: &BTreeSet<String>) -> Option<usize
     }
     let before = line.get(..at)?;
     let after = line.get(at + 1..)?;
-    if zero_on_the_right(before, names) || zero_on_the_left(before, after, names) {
+    if boundary_after(after) && zero_on_the_right(before, names)
+        || zero_on_the_left(before, after, names)
+    {
         return Some(at + 1);
     }
     None
@@ -1588,7 +1590,7 @@ fn paren_spans(text: &str) -> bool {
 /// * `text` - The text after `==` or `!=`.
 fn leading_operand(text: &str) -> Option<&str> {
     if let Some(load) = leading_load(text) {
-        return Some(load);
+        return boundary_after(text.get(load.len()..)?).then_some(load);
     }
     let n = ident_len(text);
     let name = text.get(..n)?;
@@ -1671,10 +1673,11 @@ fn take_paren(text: &str) -> Option<&str> {
 /// * `after` - The text after a candidate operand.
 fn boundary_after(after: &str) -> bool {
     let after = after.trim_start();
-    !(after.starts_with("->")
-        || after.starts_with('.')
-        || after.starts_with("::")
-        || after.starts_with(|c: char| is_ident_char(c)))
+    after.is_empty()
+        || after.starts_with([')', ']', ',', ';', '?'])
+        || after.starts_with(':') && !after.starts_with("::")
+        || after.starts_with("&&")
+        || after.starts_with("||")
 }
 
 /// Tells whether `text` ends at an operand boundary.
@@ -1695,7 +1698,7 @@ fn operand_is_whole(text: &str) -> bool {
     }
     if t.ends_with('=') && !t.ends_with("==") && !t.ends_with("<=") && !t.ends_with(">=") {
         let compound = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
-        return !compound.iter().any(|op| t.ends_with(op));
+        return !t.ends_with("!=") && !compound.iter().any(|op| t.ends_with(op));
     }
     trailing_ident(t).is_some_and(|w| matches!(w, "return" | "if" | "while" | "for" | "case"))
 }
