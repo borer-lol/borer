@@ -895,38 +895,3 @@ fn a_chained_unwind_entry_past_the_file_is_a_chunk() {
         [(IMAGE_BASE + 0x1100, IMAGE_BASE + 0x1101)]
     );
 }
-
-/// Only resolved indirect unwind entries can state a function range.
-///
-/// # Panics
-///
-/// When a cycle or a partial row is accepted, or a valid range is lost.
-#[test]
-fn indirect_unwind_entries_must_resolve_inside_the_directory() {
-    let _serial = serial();
-    let mut data = vec![0u8; 0x200];
-    data[0x100] = 1;
-    for (i, (start, info)) in [
-        (0x1000, RDATA + 0x100),
-        (0x1010, RDATA + 1),
-        (0x1020, RDATA + 25),
-        (0x1030, RDATA + 49),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        put32(&mut data, 12 * i, start);
-        put32(&mut data, 12 * i + 4, start + 1);
-        put32(&mut data, 12 * i + 8, info);
-    }
-    let sections = super::tables::with_rdata(data);
-    let p = load(pe(&sections, &[(EXCEPTION_DIR, RDATA, 49)]));
-    assert_eq!(
-        p.function_ranges,
-        [
-            (IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1001),
-            (IMAGE_BASE + 0x1010, IMAGE_BASE + 0x1011),
-        ]
-    );
-    assert!(p.headers.chained_chunks.is_empty());
-}

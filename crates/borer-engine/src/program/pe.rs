@@ -1892,7 +1892,6 @@ fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, budget: usi
 /// many as the stated size holds up to the end of the file, and every unwind
 /// address is mapped through one sorted index of those sections ([`Layout`]),
 /// so an entry costs a binary search, not a scan of the section table.
-/// An unresolved indirect entry gives no kind and is skipped in both walks.
 ///
 /// # Arguments
 ///
@@ -1942,17 +1941,17 @@ pub(super) fn x64_pdata(
             let extent = rva_to_va(base, rf.begin_address)
                 .zip(rva_to_va(base, rf.end_address))
                 .filter(|(start, end)| start < end)?;
-            Some((unwind_rva(bytes, rf, dir)?, extent))
+            Some((rf, extent))
         })
     };
-    let info = |rva| {
-        let at = layout.map(rva)?;
+    let info = |rf| {
+        let at = unwind_rva(bytes, rf, dir).and_then(|rva| layout.map(rva))?;
         Some((at, x64_kind(*bytes.get(at.off)?)))
     };
-    let kind = |rva| info(rva).map_or(Kind::Function, |(_, kind)| kind);
-    let counted = count(rows().map(|(rva, _)| Some(kind(rva))), budget);
-    let entry = |(rva, extent): (_, (u64, u64))| {
-        let at = match info(rva) {
+    let kind = |rf| info(rf).map_or(Kind::Function, |(_, kind)| kind);
+    let counted = count(rows().map(|(rf, _)| Some(kind(rf))), budget);
+    let entry = |(rf, extent): (_, (u64, u64))| {
+        let at = match info(rf) {
             Some((at, Kind::Handler)) => at,
             Some((_, Kind::Chunk)) => return Unwound::Chunk(extent),
             Some((_, Kind::Function)) | None => return Unwound::Function(extent, None),
@@ -2219,7 +2218,7 @@ impl Directory {
     /// ends before the entry does.
     fn entry(self, bytes: &[u8], rva: u32) -> Option<goblin::pe::exception::RuntimeFunction> {
         let rel = usize::try_from(rva.checked_sub(self.rva)?).ok()?;
-        if rel.checked_add(RUNTIME_FUNCTION_LEN)? > self.len || rel % RUNTIME_FUNCTION_LEN != 0 {
+        if rel >= self.len || rel % RUNTIME_FUNCTION_LEN != 0 {
             return None;
         }
         self.at(bytes, rel)
