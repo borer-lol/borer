@@ -542,12 +542,18 @@ pub fn string_rows(
     };
     let lowered = filter.map(Needle::new);
     let needle = lowered.as_ref();
-    let kept = || {
-        rows.iter()
-            .take_while(|_| !crate::cancel::Cancel::raised())
-            .filter(move |row| row_matches(p, row, needle))
-    };
-    let page: Vec<&StringRow> = kept().skip(offset).take(limit).collect();
+    let mut page = Vec::new();
+    let mut total = 0;
+    for row in rows
+        .iter()
+        .take_while(|_| !crate::cancel::Cancel::raised())
+        .filter(|row| row_matches(p, row, needle))
+    {
+        if total >= offset && page.len() < limit {
+            page.push(row);
+        }
+        total += 1;
+    }
     let literals = if page.is_empty() {
         Vec::new()
     } else {
@@ -561,7 +567,7 @@ pub fn string_rows(
     StringRows {
         min,
         encoding,
-        total: kept().count(),
+        total,
         rows: page
             .into_iter()
             .map(|row| StringLine {
@@ -870,6 +876,23 @@ off=0x16 15 utf16 \"wide stringxyzw\"
         assert_eq!(crate::text::aimed_lines(&all), 2, "{all}");
         let last = page(2);
         assert!(last.contains("0x13 9 ascii \"<\\/system>\""), "{last}");
+    }
+
+    /// A filtered total includes matches before and after the requested page.
+    ///
+    /// # Panics
+    ///
+    /// When the middle page has the wrong match or a zero limit drops the count.
+    #[test]
+    fn filtered_pages_count_the_whole_walk_once() {
+        let p = raw(b"match one\0other\0MATCH two\0match three\0".to_vec());
+        let a = Analysis::default();
+        let page = |limit| string_rows(&p, &a, StringEncoding::Ascii, 5, Some("Match"), 1, limit);
+        let middle = page(1);
+        assert_eq!((middle.total, middle.rows.len()), (3, 1));
+        assert_eq!(middle.rows[0].text, "MATCH two");
+        let empty = page(0);
+        assert_eq!((empty.total, empty.rows.len()), (3, 0));
     }
 
     /// Each line reuses only the paired tags of its own literal.
