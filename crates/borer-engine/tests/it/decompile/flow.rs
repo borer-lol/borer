@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod rewrites;
+
 /// A shared return with trailing whitespace becomes a break on the same
 /// pass that recognizes it, so cleanup can advance past the loop.
 #[test]
@@ -2073,39 +2075,4 @@ fn a_global_named_like_a_register_keeps_its_store_under_its_guard() {
         decompiled(&p, 0x1_4000_1000),
         "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint32_t a1)\nuint32_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while ((uint32_t)r8 != a1);\n}\n"
     );
-}
-
-/// Moving a landing pad keeps just one copy of its result inside the handler.
-#[test]
-fn a_wrapped_landing_pad_keeps_its_own_result_once() {
-    let out = decompiled(&crate::lsda::throwing(true), 0x1000);
-    assert_eq!(out.matches("return 1;").count(), 1, "{out}");
-    let handler = out.split_once("catch (foo::Bar) {").map(|(_, rest)| rest);
-    assert!(handler.is_some_and(|s| s.contains("return 1;")), "{out}");
-}
-
-/// A string mentioning the loop header stays intact when the back edge folds.
-#[test]
-fn a_loop_keeps_a_jump_spelled_in_a_string() {
-    let code = [
-        0x48, 0x8d, 0x05, 0xf9, 0x0f, 0, 0, // ASM: lea rax,[rip+0xff9]
-        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
-        0xff, 0xc9, // ASM: dec ecx
-        0x75, 0xf2, // ASM: jnz 0x140001000
-        0xc3, // ASM: ret
-    ];
-    let p = program64_with_data(&code, b"goto L_140001000;\0");
-    let out = decompiled(&p, 0x1_4000_1000);
-    assert!(out.contains("\"goto L_140001000;\""), "{out}");
-}
-
-/// A text with no loop still reaches later passes and a guarded loop still folds.
-#[test]
-fn polishing_checks_for_do_loops_before_the_loop_passes() {
-    let packs = borer_engine::pack::Packs::default();
-    let plain = "// signature: int f(void *p)\n\nreturn p == 0;\n";
-    assert!(polish(plain, 64, &packs).contains("p == nullptr"));
-    let looped = "// signature: void f(uint64_t a1)\n\nif (a1 != 0) {\n  do {\n    a1 = sub_1(a1);\n  } while (0 != a1);\n}\nreturn;\n";
-    let out = polish(looped, 64, &packs);
-    assert!(!out.contains("do {") && out.contains("while ("), "{out}");
 }
