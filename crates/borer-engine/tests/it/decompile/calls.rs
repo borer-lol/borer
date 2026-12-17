@@ -1577,3 +1577,20 @@ fn a_standalone_call_keeps_its_side_effects() {
         "{pair}"
     );
 }
+
+/// Only a nonnegative displacement can select a virtual method.
+#[test]
+fn a_call_below_the_vtable_agrees_with_the_emulator() {
+    let entry = 0x1_4000_1000;
+    for (disp, virtual_call) in [(0xf8, false), (8, true)] {
+        let p = program64(&[
+            0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+            0xff, 0x50, disp, // ASM: call [rax+disp8]
+            0xc3, // ASM: ret
+        ]);
+        let text = decompiled(&p, entry);
+        assert!(!text.is_empty());
+        assert_eq!(text.contains("->vtable["), virtual_call, "{text}");
+        replays_clean(&p, &Analysis::compute(&p), &[entry]);
+    }
+}
