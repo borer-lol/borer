@@ -841,3 +841,44 @@ fn a_module_name_cannot_forge_a_row() {
         "{listed}"
     );
 }
+
+/// The next stream cannot complete a truncated descriptor, even if the
+/// directory entry for the list claims all the remaining bytes.
+#[test]
+fn memory_lists_stop_at_the_next_stream() {
+    for size in [20, 36] {
+        let mut d = dump();
+        u32_at(&mut d, 36, size);
+        u32_at(&mut d, 0x80, 2);
+        let p = Program::from_bytes("short.dmp".into(), d).expect("loads");
+        assert!(p.summary().contains("read 1 of 2 memory list entries"));
+    }
+}
+
+/// A counted list ending exactly at the next stream can be salvaged with a warning.
+#[test]
+fn a_short_directory_size_is_reported_when_the_list_is_intact() {
+    let mut d = dump();
+    set_memory(&mut d, &[(0x1000, &[1]), (0x2000, &[2])]);
+    add_stream(&mut d, 0x1000, &[0; 20]);
+    let p = Program::from_bytes("recovered.dmp".into(), d).expect("loads");
+    assert!(p.section_at(0x2000).is_some());
+    assert!(p.summary().contains("recovered 2 memory list entries"));
+}
+
+/// A complete memory list beyond the range limit reports the exact cut.
+#[test]
+fn the_summary_says_when_the_memory_list_hits_its_limit() {
+    let mut d = dump();
+    let count = 0x1_0001;
+    let size = 4 + 16 * count;
+    u32_at(&mut d, 36, size);
+    u32_at(&mut d, 40, 0x400);
+    d.resize(0x400 + usize::try_from(size).expect("fits"), 0);
+    u32_at(&mut d, 0x400, count);
+    let p = Program::from_bytes("many.dmp".into(), d).expect("loads");
+    assert!(
+        p.summary()
+            .contains("read 65536 of 65537 memory list entries")
+    );
+}
