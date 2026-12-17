@@ -47,21 +47,12 @@ pub(super) fn inline<T: Serialize>(value: &T) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Blanks what a JSON file may hold that strict JSON does not.
-///
-/// That is `//` and `/* */` comments and trailing commas (JSONC, as VS
-/// Code and Zed read it) and a leading byte order mark. Each blanked byte
-/// becomes a space, newlines excepted, so a position in the result is the
-/// same position in the text.
+/// Blanks comments and a leading byte order mark, keeping commas and byte offsets intact.
 ///
 /// # Arguments
 ///
 /// * `text` - The file's text.
-///
-/// # Returns
-///
-/// The text as strict JSON, if the rest of it is.
-pub(super) fn plain_json(text: &str) -> String {
+fn uncommented(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     if let Some(bom) = out.get_mut(..3).filter(|b| *b == b"\xef\xbb\xbf") {
@@ -102,6 +93,20 @@ pub(super) fn plain_json(text: &str) -> String {
             i += 1;
         }
     }
+    out
+}
+
+/// Blanks comments, a leading byte order mark and trailing commas for strict JSON parsing.
+///
+/// # Arguments
+///
+/// * `text` - The file's text.
+///
+/// # Returns
+///
+/// The JSON at its original byte offsets, with newlines preserved.
+pub(super) fn plain_json(text: &str) -> String {
+    let mut out = uncommented(text);
     let mut in_string = false;
     let mut i = 0;
     while let Some(&c) = out.get(i) {
@@ -124,7 +129,7 @@ pub(super) fn plain_json(text: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Finds where the object a top-level member holds opens.
@@ -199,7 +204,7 @@ fn indent_at(text: &str, at: usize) -> &str {
 ///
 /// # Arguments
 ///
-/// * `plain` - The text as strict JSON ([`plain_json`]).
+/// * `plain` - The text with comments blanked and commas intact.
 /// * `open` - The position of the object's `{`.
 /// * `name` - The member's key.
 ///
@@ -275,7 +280,8 @@ fn member_span(plain: &str, open: usize, name: &str) -> Option<(usize, usize)> {
 /// When the text has no servers object naming `borer`, or the text left
 /// is not JSON.
 pub(super) fn remove_json(text: &str, key: &str) -> Result<String, String> {
-    let plain = plain_json(text);
+    let bytes = uncommented(text);
+    let plain = String::from_utf8_lossy(&bytes);
     let open = member_open(&plain, key).ok_or_else(|| format!("it has no {key} object"))?;
     let (start, end) =
         member_span(&plain, open, NAME).ok_or_else(|| format!("its {key} names no {NAME}"))?;
@@ -283,10 +289,7 @@ pub(super) fn remove_json(text: &str, key: &str) -> Result<String, String> {
     let before = plain[..start].trim_end().len();
     let (from, to) = if plain.as_bytes().get(next) == Some(&b',') {
         let after = next + 1;
-        (
-            start,
-            after + plain[after..].len() - plain[after..].trim_start().len(),
-        )
+        (start, text.len() - text[after..].trim_start().len())
     } else if before > 0 && plain.as_bytes().get(before - 1) == Some(&b',') {
         (before - 1, end)
     } else {
@@ -512,6 +515,25 @@ mod tests {
         );
         let parsed: serde_json::Value = serde_json::from_str(&plain_json(&new)).expect("parses");
         assert_eq!(parsed["theme"], "One, Dark");
+    }
+
+    /// Removing the only server takes its trailing comma, even through a comment.
+    ///
+    /// # Panics
+    ///
+    /// When a stray comma remains or a comment on the next entry disappears.
+    #[test]
+    fn removal_keeps_the_next_comment_and_drops_the_servers_comma() {
+        let only = r#"{"servers":{"borer":{} /* old */,}}"#;
+        assert_eq!(
+            remove_json(only, "servers").expect("removed"),
+            r#"{"servers":{}}"#
+        );
+        let first = r#"{"servers":{"borer":{}, /* next */ "other":{},}}"#;
+        assert_eq!(
+            remove_json(first, "servers").expect("removed"),
+            r#"{"servers":{/* next */ "other":{},}}"#
+        );
     }
 
     /// The entry comes out of a servers object with the comma that joined
