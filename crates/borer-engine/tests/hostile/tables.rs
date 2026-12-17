@@ -20,6 +20,7 @@ use super::{
     export_directory, load, measured, pe, pe32, put16, put32, put64, serial, text,
 };
 
+#[path = "tables/delay.rs"]
 mod delay;
 
 /// Where the data of [`behind_empty_rows`] maps.
