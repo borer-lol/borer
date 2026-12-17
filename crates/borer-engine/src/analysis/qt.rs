@@ -130,17 +130,17 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
         let Some(held) = program.section_bytes(s).filter(|b| b.len() >= 16) else {
             continue;
         };
-        let end = s.va.0.saturating_add(from_usize(held.len()));
-        let mut va = s.va.0;
-        while va.saturating_add(16) <= end {
-            match string_table(program, va, word) {
-                Some(names) => {
-                    let span = from_usize(names.len()) * entry_size(word);
-                    tables.push((va, names));
-                    va += span;
-                }
-                None => va += 4,
+        let mut next = s.va.0;
+        for va in table_candidates(held, s.va.0) {
+            if va < next {
+                continue;
             }
+            let Some(names) = string_table(program, va, word) else {
+                continue;
+            };
+            let span = from_usize(names.len()) * entry_size(word);
+            next = va.saturating_add(span);
+            tables.push((va, names));
         }
     }
     let by_table: BTreeMap<u64, usize> = tables
@@ -238,6 +238,21 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
     }
     classes.sort_by(|l, r| l.name.cmp(&r.name));
     analysis.qt = classes;
+}
+
+/// Finds aligned reference counts of -1 with room for a minimum header.
+///
+/// # Arguments
+///
+/// * `bytes` - The section's file-backed bytes.
+/// * `base` - Virtual address of the first byte.
+fn table_candidates(bytes: &[u8], base: u64) -> impl Iterator<Item = u64> {
+    bytes
+        .windows(16)
+        .step_by(4)
+        .enumerate()
+        .filter(|(_, header)| header.starts_with(&u32::MAX.to_le_bytes()))
+        .map_while(move |(i, _)| base.checked_add(from_usize(i * 4)))
 }
 
 /// Size of one `QByteArrayData` header for the word width.
@@ -354,7 +369,8 @@ fn meta_data(
     data: u64,
     names: &[String],
 ) -> Option<(Vec<QtMethod>, Vec<String>)> {
-    let at = |k: u64| read_u32(program, data + 4 * k);
+    let slot = |k: u64| data.checked_add(k.checked_mul(4)?);
+    let at = |k: u64| read_u32(program, slot(k)?);
     let methods = at(4)?;
     let methods_at = u64::from(at(5)?);
     let properties = at(6)?;
@@ -362,6 +378,7 @@ fn meta_data(
     if methods > METHODS_MAX
         || properties > METHODS_MAX
         || (methods > 0 && methods_at < HEADER_WORDS)
+        || (properties > 0 && properties_at < HEADER_WORDS)
     {
         return None;
     }
@@ -382,6 +399,12 @@ fn meta_data(
         });
     }
     let mut props = Vec::new();
+    if properties > 0 {
+        program.read_va(
+            slot(properties_at)?,
+            saturating_usize(12 * u64::from(properties)),
+        )?;
+    }
     for i in 0..u64::from(properties) {
         props.push(name(at(properties_at + 3 * i)?)?);
     }
@@ -861,4 +884,34 @@ fn literal_lambda(program: &Program, bitness: u32, entry: u64) -> Option<String>
     } else {
         format!("{kind}_{ident}")
     })
+}
+
+/// Checks that a property's name alone cannot stand for a complete row.
+#[test]
+fn qt_properties_require_all_three_words_after_the_header() {
+    use crate::program::{Arch, Section};
+
+    let read = |offset, words| {
+        let mut metadata = vec![0u32; words];
+        metadata[6] = 1;
+        metadata[7] = offset;
+        let bytes: Vec<_> = metadata.into_iter().flat_map(u32::to_le_bytes).collect();
+        let data = Section::mapped(".data", 0x1000, 0, from_usize(bytes.len()), false, false);
+        let p = Program::raw(bytes, Arch::X86, 0, None, vec![data]);
+        meta_data(&p, 0x1000, &["width".to_owned()]).map(|(_, names)| names)
+    };
+    assert_eq!(read(14, 17), Some(vec!["width".to_owned()]));
+    assert_eq!(read(14, 15), None);
+    assert_eq!(read(8, 17), None);
+}
+
+/// Checks that candidate probing preserves alignment and the last full header.
+#[test]
+fn qt_table_candidates_need_an_aligned_marker_and_a_header() {
+    let mut bytes = [0u8; 32];
+    for start in [1, 8, 16, 24] {
+        bytes[start..start + 4].fill(0xff);
+    }
+    let candidates: Vec<_> = table_candidates(&bytes, 0x1000).collect();
+    assert_eq!(candidates, [0x1008, 0x1010]);
 }
