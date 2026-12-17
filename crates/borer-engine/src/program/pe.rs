@@ -2214,11 +2214,10 @@ impl Directory {
     ///
     /// # Returns
     ///
-    /// `None` when `rva` is not the start of an entry inside the directory, or the file
-    /// ends before the entry does.
+    /// `None` unless `rva` starts a complete entry in both the directory and the file.
     fn entry(self, bytes: &[u8], rva: u32) -> Option<goblin::pe::exception::RuntimeFunction> {
         let rel = usize::try_from(rva.checked_sub(self.rva)?).ok()?;
-        if rel >= self.len || rel % RUNTIME_FUNCTION_LEN != 0 {
+        if rel.checked_add(RUNTIME_FUNCTION_LEN)? > self.len || rel % RUNTIME_FUNCTION_LEN != 0 {
             return None;
         }
         self.at(bytes, rel)
