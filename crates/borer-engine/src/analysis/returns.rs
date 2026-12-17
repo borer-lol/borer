@@ -1967,9 +1967,30 @@ pub(super) fn lane_before(
             Some(w) => w,
             None => lane_before(p, known, preds, depth - 1),
         };
+        if through == 64 {
+            return 64;
+        }
         lane = lane.max(through);
     }
     lane
+}
+
+/// A cycle reaches the full register at the depth limit, so later
+/// predecessors cannot widen the result.
+///
+/// # Panics
+///
+/// When the walk explores the remaining branches of a dense cycle.
+#[test]
+fn a_full_return_lane_ends_the_predecessor_search() {
+    let preds = vec![vec![0, 1, 2]; 3];
+    let mut visits = 0;
+    let mut known = |_, _| {
+        visits += 1;
+        None
+    };
+    assert_eq!(lane_before(0, &mut known, &preds, RET_LANE_DEPTH), 64);
+    assert_eq!(visits, 2 * RET_LANE_DEPTH + 1);
 }
 
 /// Classifies what the code after the call at `call_va` does with `rax`.
