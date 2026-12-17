@@ -553,6 +553,50 @@ fn loader_reads_dynamic_linking_facts() {
     assert!(summary.contains("locals:  4 named functions"), "{summary}");
 }
 
+/// Only an exact static twin of an export is omitted. Function and data
+/// aliases survive even if all three names have the same displayed head.
+#[test]
+fn elf_symbol_aliases_survive_a_shared_name_head() {
+    use borer_engine::num::from_usize;
+
+    for width in [0, borer_engine::text::OUTSIDE_MAX + 1] {
+        let prefix = "A".repeat(width);
+        let names = format!("\0{prefix}x\0{prefix}y\0{prefix}z\0{prefix}x\0");
+        let step = u32::try_from(prefix.len() + 2).expect("short test name");
+        let mut im = Image(elf_bytes(false));
+        let off = from_usize(im.0.len());
+        im.0.extend_from_slice(names.as_bytes());
+        im.phdr(0x40, 1, 7, 0, BASE, from_usize(im.0.len()));
+        im.dynamic(0x240, 1, 1);
+        im.dynamic(0x270, 5, BASE + off);
+        im.dynamic(0x290, 10, from_usize(names.len()));
+        im.u64(SHOFF + 2 * 64 + 16, BASE + off);
+        im.u64(SHOFF + 2 * 64 + 24, off);
+        im.u64(SHOFF + 2 * 64 + 32, from_usize(names.len()));
+        im.u32(SHOFF + 9 * 64 + 40, 2);
+        im.sym(0x100 + 24, 1, 0x12, 5, HELPER, 4);
+        im.sym(0x300 + 24, 1 + 3 * step, 0x02, 5, HELPER, 4);
+        im.sym(0x300 + 48, 1 + step, 0x12, 5, HELPER, 4);
+        im.sym(0x300 + 72, 1 + 2 * step, 0x11, 5, HELPER, 8);
+        im.sym(0x300 + 96, 1, 0x12, 5, WRAPPER, 7);
+        let p = Program::from_bytes("aliases.elf".into(), im.0).expect("fixture parses");
+        let kinds = |addr| {
+            p.symbols
+                .iter()
+                .filter(|s| s.addr == addr)
+                .map(|s| s.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(HELPER),
+            [SymbolKind::Export, SymbolKind::Local, SymbolKind::Data]
+        );
+        assert_eq!(kinds(WRAPPER), [SymbolKind::Local]);
+        assert!(p.function_ranges.contains(&(HELPER, HELPER + 4)));
+        assert!(!p.function_ranges.contains(&(HELPER, HELPER + 8)));
+    }
+}
+
 /// Discovery finds the four functions, names the PLT stub after its import,
 /// and splits `wrapper` at its tail jump instead of absorbing `helper`.
 #[test]
