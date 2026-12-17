@@ -304,14 +304,11 @@ impl AddrSet {
     ///
     /// The address, or `None` when nothing in the set lies past `va`.
     pub(super) fn next_after(&self, va: u64) -> Option<u64> {
-        let from = va.saturating_add(1);
+        let from = va.checked_add(1)?;
         let spilled = self.spill.range(from..).next().copied();
-        let bit = self.bits.next(from, u64::MAX, true);
-        (bit < u64::MAX)
-            .then_some(bit)
-            .into_iter()
-            .chain(spilled)
-            .min()
+        let end = spilled.unwrap_or(u64::MAX);
+        let bit = self.bits.next(from, end, true);
+        (bit < end).then_some(bit).or(spilled)
     }
 
     /// Adds every address of `iter`.
@@ -864,6 +861,18 @@ mod tests {
             Section::mapped(".b", 0x2000_1000, 0x1000, 0x1000, false, true),
         ];
         Program::raw(vec![0xcc; 0x2000], Arch::X86_64, 0, Some(0x1000), sections)
+    }
+
+    /// Checks the strict successor across a hole and at the final address.
+    #[test]
+    fn the_nearest_spill_bounds_a_successor_search() {
+        let mut set = AddrSet::new(&wide());
+        set.extend([0x1010, 0x3000, 0x2000_1010, u64::MAX]);
+        assert_eq!(set.next_after(0), Some(0x1010));
+        assert_eq!(set.next_after(0x1010), Some(0x3000));
+        assert_eq!(set.next_after(0x3000), Some(0x2000_1010));
+        assert_eq!(set.next_after(u64::MAX - 1), Some(u64::MAX));
+        assert_eq!(set.next_after(u64::MAX), None);
     }
 
     /// A set over two code sections far apart keeps both in bits and
