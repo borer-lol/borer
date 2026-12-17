@@ -85,7 +85,8 @@ pub struct ClassHeaders {
 ///
 /// The shared header, each class's name, header file
 /// ([`crate::analysis::split::header_file`]) and text, and how many
-/// classes were left out.
+/// classes were left out. A cancelled split stops before the next class
+/// and includes the unrendered classes in the count.
 #[must_use]
 pub fn class_headers(sdk: &Sdk) -> ClassHeaders {
     use crate::analysis::split::{SDK_HEADER, header_file, header_names};
@@ -96,7 +97,7 @@ pub fn class_headers(sdk: &Sdk) -> ClassHeaders {
     let mut taken = header_names();
     let mut classes = Vec::new();
     let mut bytes = 0usize;
-    for c in &sdk.classes {
+    for c in live_classes(sdk) {
         let Some(id) = names.structs.get(&c.name) else {
             continue;
         };
@@ -140,6 +141,17 @@ fn declarations(sdk: &Sdk, names: &Names) -> String {
     out
 }
 
+/// Visits classes until the current render is cancelled.
+///
+/// # Arguments
+///
+/// * `sdk` - The classes to name or render.
+fn live_classes(sdk: &Sdk) -> impl Iterator<Item = &Class> {
+    sdk.classes
+        .iter()
+        .take_while(|_| !crate::cancel::Cancel::raised())
+}
+
 /// Gives each class and vtable struct an identifier no other takes.
 ///
 /// # Arguments
@@ -150,14 +162,10 @@ fn names(sdk: &Sdk) -> Names {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let structs: BTreeMap<String, String> = sdk
-        .classes
-        .iter()
+    let structs: BTreeMap<String, String> = live_classes(sdk)
         .map(|c| (c.name.clone(), unique(&mut taken, &ident(&c.name))))
         .collect();
-    let vtables = sdk
-        .classes
-        .iter()
+    let vtables = live_classes(sdk)
         .filter(|c| c.vtable.is_some())
         .map(|c| {
             let want = format!("{}_vftable", structs[&c.name]);
