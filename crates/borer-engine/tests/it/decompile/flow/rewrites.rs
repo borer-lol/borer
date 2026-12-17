@@ -41,6 +41,8 @@ fn an_outer_region_preserves_the_inner_landing_pad() {
     p.bytes[0x50..0x56].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xc3]); // ASM: mov eax,2; ret
     p.bytes[0x209..0x20d].copy_from_slice(&[0, 0x10, 0x50, 1]);
     let out = decompiled(&p, 0x1000);
+    let before_catch = out.split("catch (foo::Bar) {").next().unwrap_or_default();
+    assert_eq!(before_catch.matches("try {").count(), 2, "{out}");
     assert_eq!(out.matches("catch (foo::Bar) {").count(), 2, "{out}");
     let mut bodies = out.split("catch (foo::Bar) {").skip(1);
     assert!(
