@@ -16,6 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use smallvec::SmallVec;
+
 use super::{ArmBody, Body, Else, Handler, Head, Label, Stmt, StmtKind};
 
 /// A guarded region, in the blocks the structurer emitted.
@@ -88,8 +90,8 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
 struct Cut {
     /// Each enclosing statement and the index of the list in it.
     path: Vec<(usize, usize)>,
-    /// Original positions in the list, in order.
-    at: Vec<usize>,
+    /// A handler's start or the ordered positions of dispatch statements.
+    at: SmallVec<[usize; 1]>,
     /// The statements at those positions.
     run: Vec<Stmt>,
 }
@@ -108,7 +110,7 @@ impl Cut {
         let Some(&start) = self.at.first() else {
             return;
         };
-        if self.at.last() == Some(&(start + self.run.len() - 1)) {
+        if self.at.len() == 1 || self.at.last() == Some(&(start + self.run.len() - 1)) {
             list.splice(start..start, self.run);
             return;
         }
@@ -576,13 +578,13 @@ fn detach(
             let end = start + list[start..].iter().take_while(|s| fits(s)).count();
             cuts.push(Cut {
                 path: path.clone(),
-                at: (start..end).collect(),
+                at: SmallVec::from_buf([start]),
                 run: list.drain(start..end).collect(),
             });
             return true;
         }
     } else {
-        let mut at = Vec::new();
+        let mut at = SmallVec::new();
         let mut i = 0;
         let run = list
             .extract_if(.., |s| {
