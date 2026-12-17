@@ -717,6 +717,10 @@ fn neon_logical_immediate_lifting_agrees_with_the_emulator() {
         0x0f00_1428, // ASM: orr v8.2s, #1
         0x0f0d_84c9, // ASM: shrn v9.8b, v6.8h, #3
         0x0f0d_84ea, // ASM: shrn v10.8b, v7.8h, #3
+        0x0f00_1406, // ASM: orr v6.2s, #0
+        0x2f00_1407, // ASM: bic v7.2s, #0
+        0x0f0d_84cb, // ASM: shrn v11.8b, v6.8h, #3
+        0x0f0d_84ec, // ASM: shrn v12.8b, v7.8h, #3
         0xd65f_03c0, // ASM: ret
     ];
     for v in agrees(&words, 1) {

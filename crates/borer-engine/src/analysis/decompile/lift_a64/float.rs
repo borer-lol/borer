@@ -889,16 +889,13 @@ impl Lift<'_, '_> {
             Opnd::Imm(_) => {
                 let a = self.reg_at(vreg(w, 0), 128);
                 let b = vector_immediate(w, false)?;
-                if matches!(b, Expr::Const(_)) {
-                    f(a, b)
+                let op = if i.mnemonic == Mnemonic::Bic {
+                    "bic"
                 } else {
-                    let op = if i.mnemonic == Mnemonic::Bic {
-                        "bic"
-                    } else {
-                        "orr"
-                    };
-                    Expr::Call(packed_name(op, 64, true), vec![a, b])
-                }
+                    "orr"
+                };
+                let whole = (w >> 30) & 1 == 1;
+                Expr::Call(packed_name(op, 64, whole), vec![a, b])
             }
             Opnd::Reg { .. }
             | Opnd::None
