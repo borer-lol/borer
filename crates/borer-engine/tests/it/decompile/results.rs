@@ -850,3 +850,37 @@ fn return_assignments_distinguish_globals_from_similarly_named_locals() {
     let global = "g32_1000 = f();\nreturn g32_1000;\n";
     assert_eq!(cleanup(global), global);
 }
+
+/// Refutations share the report's row limit. Whole disagreements still
+/// come first even if the replay also contains lane differences.
+#[test]
+fn the_replay_report_counts_refutations_toward_its_limit() {
+    use borer_engine::analysis::decompile::replay::{
+        Claim, Disagreement, LISTED_MAX, Replayed, replay_tsv,
+    };
+    let row = |place: &str, lane| Disagreement {
+        function: 1,
+        block: 1,
+        at: 1,
+        claim: Claim::Register,
+        place: place.to_owned(),
+        text: 0,
+        machine: 1,
+        bits: 64,
+        lane,
+        expr: String::new(),
+    };
+    let report = replay_tsv(&Replayed {
+        disagreements: vec![row("partial", true), row("whole", false)],
+        refuted: vec![row("refuted", false); LISTED_MAX],
+        ..Replayed::default()
+    });
+    let rows: Vec<_> = report.lines().filter(|s| s.starts_with("0x")).collect();
+    assert_eq!(rows.len(), LISTED_MAX);
+    assert!(rows[0].contains("\twhole\t"));
+    assert!(rows[1..].iter().all(|s| s.contains("\trefuted\t")));
+    assert!(report.contains(&format!(
+        "# showing {LISTED_MAX} of {} rows",
+        LISTED_MAX + 2
+    )));
+}

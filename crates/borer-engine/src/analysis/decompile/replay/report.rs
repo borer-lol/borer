@@ -8,10 +8,10 @@ use super::{Claim, LISTED_MAX, Replayed, low};
 /// Renders a replay as a report.
 ///
 /// A `#` summary, a line per kind of claim with what was compared, the
-/// reasons blocks were not checked, then a row per disagreement, at most
-/// [`LISTED_MAX`]; rows whose values differ only above the low 32 bits
-/// or whose claim is a lane's say so in their `lane` column and come last,
-/// so the whole disagreements are never cut off behind them.
+/// reasons blocks were not checked, then a row per disagreement or
+/// refutation, at most [`LISTED_MAX`] in total. Rows whose values differ
+/// only above the low 32 bits or whose claim is a lane's say so in their
+/// `lane` column and come last.
 ///
 /// # Arguments
 ///
@@ -54,21 +54,20 @@ pub fn replay_tsv(r: &Replayed) -> String {
     for (reason, n) in &r.unproved {
         let _ = writeln!(out, "# not proved: {n} for {reason}");
     }
-    if r.disagreements.len() > LISTED_MAX {
+    let total = r.disagreements.len().saturating_add(r.refuted.len());
+    if total > LISTED_MAX {
         let _ = writeln!(
             out,
-            "# showing {LISTED_MAX} of {} disagreements",
-            r.disagreements.len()
+            "# showing {LISTED_MAX} of {total} rows ({} disagreements, {} refutations)",
+            r.disagreements.len(),
+            r.refuted.len()
         );
     }
     out.push_str("function\tblock\tat\tclaim\tplace\ttext\tmachine\tbits\tlane\texpression\n");
-    let (whole, lanes): (Vec<_>, Vec<_>) = r.disagreements.iter().partition(|d| !d.lane);
-    for d in whole
-        .into_iter()
-        .chain(&r.refuted)
-        .chain(lanes)
-        .take(LISTED_MAX)
-    {
+    let rows = r.disagreements.iter().chain(&r.refuted);
+    let whole = rows.clone().filter(|d| !d.lane);
+    let lanes = rows.filter(|d| d.lane);
+    for d in whole.chain(lanes).take(LISTED_MAX) {
         let _ = writeln!(
             out,
             "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}",
