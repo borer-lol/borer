@@ -66,9 +66,9 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
     let mut neutral: BTreeSet<u64> = BTreeSet::new();
     let mut failed = 0;
     for r in order {
-        let mut trial = body.clone();
-        if apply(&mut trial, r, &neutral) {
-            body = trial;
+        let mut trial = body.stmts.clone();
+        if apply(&mut trial, &body.prov, r, &neutral) {
+            body.stmts = trial;
             neutral.extend(r.protected.iter().copied());
             neutral.extend(r.dropped.iter().copied());
             for h in &r.handlers {
@@ -86,7 +86,8 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
 ///
 /// # Arguments
 ///
-/// * `body` - The body, changed only when this answers `true`.
+/// * `stmts` - A trial copy of the statements.
+/// * `sets` - The original body's provenance table.
 /// * `r` - The region.
 /// * `neutral` - Blocks of regions already wrapped, whose statements may
 ///   sit inside this one's run.
@@ -95,9 +96,8 @@ pub(in crate::analysis::decompile) fn wrap(mut body: Body, regions: &[Region]) -
 ///
 /// Whether the region wrapped; on `false` the body is partly changed and
 /// must be dropped.
-fn apply(body: &mut Body, r: &Region, neutral: &BTreeSet<u64>) -> bool {
-    let sets = body.prov.clone();
-    let before = dangling(&body.stmts);
+fn apply(stmts: &mut Vec<Stmt>, sets: &[Vec<u64>], r: &Region, neutral: &BTreeSet<u64>) -> bool {
+    let before = dangling(stmts);
     let blocks_of = |s: &Stmt| -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
         each(s, &mut |x| {
@@ -120,22 +120,25 @@ fn apply(body: &mut Body, r: &Region, neutral: &BTreeSet<u64>) -> bool {
         if runs.contains_key(&entry) {
             continue;
         }
-        let total = count(&body.stmts, &|s| own(s, &sets, &h.owned));
-        let Some(run) = take_run(&mut body.stmts, Label(entry), &|s| within(s, &h.owned)) else {
+        let total = count(stmts, &|s| own(s, sets, &h.owned));
+        let Some(run) = take_run(stmts, Label(entry), &|s| within(s, &h.owned)) else {
             return false;
         };
-        if count(&run, &|s| own(s, &sets, &h.owned)) != total {
+        if count(&run, &|s| own(s, sets, &h.owned)) != total {
             return false;
         }
         runs.insert(entry, run);
     }
-    drop_all(&mut body.stmts, &|s| {
-        !blocks_of(s).is_empty() && blocks_of(s).iter().all(|b| r.dropped.contains(b))
-    });
-    if count(&body.stmts, &|s| own(s, &sets, &r.dropped)) != 0 {
-        return false;
+    if !r.dropped.is_empty() {
+        drop_all(stmts, &|s| {
+            let blocks = blocks_of(s);
+            !blocks.is_empty() && blocks.is_subset(&r.dropped)
+        });
+        if count(stmts, &|s| own(s, sets, &r.dropped)) != 0 {
+            return false;
+        }
     }
-    let total = count(&body.stmts, &|s| own(s, &sets, &r.protected));
+    let total = count(stmts, &|s| own(s, sets, &r.protected));
     if total == 0 {
         return false;
     }
@@ -163,14 +166,14 @@ fn apply(body: &mut Body, r: &Region, neutral: &BTreeSet<u64>) -> bool {
         .collect();
     let touches = |s: &Stmt| !blocks_of(s).is_disjoint(&r.protected);
     let fits = |s: &Stmt| within(s, &r.protected);
-    let Some(inside) = enclose(&mut body.stmts, &touches, &fits, r.seh, handlers) else {
+    let Some(inside) = enclose(stmts, &touches, &fits, r.seh, handlers) else {
         return false;
     };
     let StmtKind::Try { body: guarded, .. } = &inside.kind else {
         return false;
     };
-    if count(guarded, &|s| own(s, &sets, &r.protected))
-        != count(&body.stmts, &|s| own(s, &sets, &r.protected))
+    if count(guarded, &|s| own(s, sets, &r.protected))
+        != count(stmts, &|s| own(s, sets, &r.protected))
     {
         return false;
     }
@@ -185,13 +188,13 @@ fn apply(body: &mut Body, r: &Region, neutral: &BTreeSet<u64>) -> bool {
         });
     }
     let mut all = BTreeMap::new();
-    for s in &body.stmts {
+    for s in stmts.iter() {
         each(s, &mut |x| jumps(x, &mut all));
     }
     labels
         .iter()
         .all(|l| all.get(l).copied().unwrap_or(0) == inner.get(l).copied().unwrap_or(0))
-        && dangling(&body.stmts).is_subset(&before)
+        && dangling(stmts).is_subset(&before)
 }
 
 /// Lists the labels a jump names that no statement defines.
