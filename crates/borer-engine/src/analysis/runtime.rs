@@ -646,7 +646,7 @@ pub fn microsoft(arch: Arch, format: BinaryFormat) -> bool {
 /// in a vector register, and a 128-bit integer two positions on System V
 /// and one pointer under the Microsoft convention ([`microsoft`]). On a
 /// 32-bit target the count is the stack words the parameters take: two
-/// for a 64-bit integer or a `double`.
+/// for a 64-bit integer or a `double`, four for a 128-bit integer.
 ///
 /// # Arguments
 ///
@@ -664,7 +664,8 @@ pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
     let mut floats = 0u8;
     for a in h.params {
         let (width, float) = match (bitness, a) {
-            (32, Arg::I64 | Arg::F64 | Arg::I128) => (2, false),
+            (32, Arg::I128) => (4, false),
+            (32, Arg::I64 | Arg::F64) => (2, false),
             (32, Arg::I32 | Arg::Ptr | Arg::F32) => (1, false),
             (_, Arg::I128) if !microsoft => (2, false),
             (_, Arg::F32 | Arg::F64) => (1, true),
@@ -721,6 +722,17 @@ pub fn returns(h: &Helper, bitness: u32, microsoft: bool) -> Option<(u8, bool)> 
 mod tests {
     use super::{HELPERS, helper, prototype, returns};
     use crate::program::{Arch, BinaryFormat};
+
+    /// Two 128-bit operands fill eight 32-bit stack words.
+    ///
+    /// # Panics
+    ///
+    /// When a wide operand is counted like a 64-bit integer.
+    #[test]
+    fn wide_helpers_count_four_stack_words_per_operand() {
+        let h = helper("__umodti3").expect("a helper");
+        assert_eq!(prototype(h, 32, false).params, 8);
+    }
 
     /// The table is sorted, so the lookup finds every row, and the names a
     /// binary spells a helper with all find it.
