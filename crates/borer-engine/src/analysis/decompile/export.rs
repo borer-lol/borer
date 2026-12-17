@@ -365,7 +365,8 @@ impl Hoisted {
     /// tools that read the file one declaration at a time expect. A global
     /// the text declares among its locals (`T g; // @ 0x..`) is hoisted and
     /// also written `extern T g;` in the body, so the definition reads the
-    /// global rather than a local of its name, and compiles alone.
+    /// global rather than a local of its name. A conflicting declaration
+    /// stays in the function as a comment identifying the mismatch.
     ///
     /// # Arguments
     ///
@@ -432,6 +433,8 @@ impl Hoisted {
             {
                 if self.hoist(Kind::Data, line) {
                     let _ = writeln!(out, "  extern {line}");
+                } else {
+                    let _ = writeln!(out, "  // omitted conflicting declaration {line}");
                 }
             } else {
                 let _ = writeln!(out, "  {line}");
