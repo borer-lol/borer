@@ -457,7 +457,7 @@ impl Registers {
     }
 }
 
-/// Settles register facts before recording any votes on a backward path.
+/// Seeds the entry and settles register facts if any edge goes backwards.
 ///
 /// A block runs when reached, then only when it loses at least one
 /// register fact. The register file bounds the number of revisits.
@@ -467,19 +467,30 @@ impl Registers {
 /// * `program` - Bytes and sections.
 /// * `blocks` - Decoded control flow.
 /// * `entry` - The function's entry block index.
-/// * `incoming` - The facts at each block, initially just at entry.
 /// * `bitness` - 32 or 64.
 /// * `conv` - The calling convention's registers.
 /// * `info` - Register-access facts.
-fn settle_registers(
+///
+/// # Returns
+///
+/// The incoming registers and whether the scan still needs to propagate them.
+fn incoming_registers(
     program: &Program,
     blocks: &[Block],
     entry: usize,
-    incoming: &mut [Option<Registers>],
     bitness: u32,
     conv: &Conv,
     info: &mut InstructionInfoFactory,
-) {
+) -> (Vec<Option<Registers>>, bool) {
+    let mut incoming = vec![None; blocks.len()];
+    incoming[entry] = Some(Registers::new(conv));
+    if blocks
+        .iter()
+        .enumerate()
+        .all(|(i, b)| b.next.iter().all(|&s| s > i))
+    {
+        return (incoming, true);
+    }
     let mut work = BTreeSet::from([entry]);
     while let Some(k) = work.pop_first() {
         let block = &blocks[k];
@@ -493,9 +504,90 @@ fn settle_registers(
         for instr in &block.code {
             step(program, instr, bitness, conv, &mut regs, &mut scratch, info);
         }
-        regs.send(&block.next, incoming, |to| {
+        regs.send(&block.next, &mut incoming, |to| {
             work.insert(to);
         });
+    }
+    (incoming, false)
+}
+
+/// Checks that every path to the targets passes the required blocks in order.
+///
+/// The walk stops at each required block. Any later block reached before
+/// its turn has a path bypassing a requirement. Resuming at each stop
+/// visits each block's outgoing edges at most once, even around loops.
+///
+/// # Arguments
+///
+/// * `blocks` - Decoded control flow.
+/// * `entry` - The function's entry block index.
+/// * `required` - Candidate base call or preceding table stores.
+/// * `targets` - Store blocks that require those predecessors.
+fn dominates(blocks: &[Block], entry: usize, required: &[usize], targets: &[usize]) -> bool {
+    let mut reached = vec![false; blocks.len()];
+    let mut work = vec![entry];
+    for &stop in required {
+        if reached[stop] {
+            return false;
+        }
+        while let Some(k) = work.pop() {
+            if k != stop && !reached[k] {
+                reached[k] = true;
+                work.extend_from_slice(&blocks[k].next);
+            }
+        }
+        work.push(stop);
+    }
+    targets.iter().all(|&k| !reached[k])
+}
+
+/// Checks whether distinct table writes could be mistaken for a sequence.
+///
+/// # Arguments
+///
+/// * `blocks` - Decoded control flow.
+/// * `entry` - The function's entry block index.
+/// * `sites` - Blocks with one or more table writes.
+/// * `tables` - Table addresses in instruction order.
+fn conflicting_stores(blocks: &[Block], entry: usize, sites: &[usize], tables: &[u64]) -> bool {
+    let [earlier @ .., last] = sites else {
+        return false;
+    };
+    !earlier.is_empty()
+        && tables.windows(2).any(|w| w[0] != w[1])
+        && !dominates(blocks, entry, earlier, &[*last])
+}
+
+/// Rejects a base call or a table sequence unsupported by control flow.
+///
+/// # Arguments
+///
+/// * `scan` - The collected evidence.
+/// * `blocks` - Decoded control flow.
+/// * `entry` - The function's entry block index.
+/// * `first_call` - Block with the candidate base constructor call.
+/// * `receivers` - Blocks storing tables through the receiver.
+/// * `results` - Blocks storing tables through a call result.
+fn check_construction(
+    scan: &mut Scan,
+    blocks: &[Block],
+    entry: usize,
+    first_call: Option<usize>,
+    receivers: &[usize],
+    results: &[usize],
+) {
+    scan.conflicting_stores = conflicting_stores(blocks, entry, receivers, &scan.stores);
+    if scan.conflicting_stores
+        || first_call.is_some_and(|call| {
+            call != entry
+                && receivers.iter().any(|&k| k != call)
+                && !dominates(blocks, entry, &[call], receivers)
+        })
+    {
+        scan.first_this_call = None;
+    }
+    if conflicting_stores(blocks, entry, results, &scan.result_stores) {
+        scan.result_stores.clear();
     }
 }
 
@@ -544,24 +636,12 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
     };
     let mut info = InstructionInfoFactory::new();
     scan.args_read = entry_reads(entry, &blocks, bitness, conv, &mut info);
-    let mut incoming = vec![None; blocks.len()];
-    incoming[entry] = Some(Registers::new(conv));
-    let backward = blocks
-        .iter()
-        .enumerate()
-        .any(|(i, b)| b.next.iter().any(|&s| s <= i));
-    if backward {
-        settle_registers(
-            program,
-            &blocks,
-            entry,
-            &mut incoming,
-            bitness,
-            conv,
-            &mut info,
-        );
-    }
-    for (k, (b, block)) in f.blocks.iter().zip(blocks).enumerate() {
+    let (mut incoming, propagate) =
+        incoming_registers(program, &blocks, entry, bitness, conv, &mut info);
+    let mut first_call = None;
+    let mut receivers = smallvec::SmallVec::<[usize; 2]>::new();
+    let mut results = smallvec::SmallVec::<[usize; 2]>::new();
+    for (k, (b, block)) in f.blocks.iter().zip(&blocks).enumerate() {
         let Some(mut regs) = incoming[k].take() else {
             continue;
         };
@@ -576,14 +656,15 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
             scan.frame_args.len(),
             scan.frame_copies.len(),
         );
+        let stores = (scan.stores.len(), scan.result_stores.len());
         let mut loaded: BTreeSet<Register> = BTreeSet::new();
-        for instr in block.code {
+        for instr in &block.code {
             let before = scan.data_args.len();
-            if let Some(target) = tail_target(f, &instr) {
+            if let Some(target) = tail_target(f, instr) {
                 pass_args(target, conv.args, (&regs.this, &regs.vals), &mut scan, true);
             }
             step(
-                program, &instr, bitness, conv, &mut regs, &mut scan, &mut info,
+                program, instr, bitness, conv, &mut regs, &mut scan, &mut info,
             );
             let passed = scan.data_args.split_off(before);
             scan.data_args
@@ -592,7 +673,16 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
                         .get(usize::from(p))
                         .is_some_and(|r| loaded.contains(r))
                 }));
-            track_load(&instr, bitness, &mut loaded);
+            track_load(instr, bitness, &mut loaded);
+        }
+        if first_call.is_none() && scan.first_this_call.is_some() {
+            first_call = Some(k);
+        }
+        if stores.0 != scan.stores.len() {
+            receivers.push(k);
+        }
+        if stores.1 != scan.result_stores.len() {
+            results.push(k);
         }
         if early {
             scan.this_calls.truncate(marks.0);
@@ -609,10 +699,11 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
         for copy in &mut scan.frame_copies[marks.6..] {
             copy.2 = start;
         }
-        if !backward {
+        if propagate {
             regs.send(&block.next, &mut incoming, |_| {});
         }
     }
+    check_construction(&mut scan, &blocks, entry, first_call, &receivers, &results);
     scan
 }
 
@@ -1325,12 +1416,17 @@ fn global_target(instr: &Instruction) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{Analysis, Program, Scan, Tracked, conv_of, scan_function};
+    use crate::program::{Arch, Section};
 
     /// Scans the entry of a raw x64 image using the discovered blocks.
     ///
     /// # Arguments
     ///
     /// * `code` - The function and its callee at the end.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the entry function.
     fn scan(code: &[u8]) -> Scan {
         let p = Program::raw_x64(code);
         let a = Analysis::compute(&p);
@@ -1338,6 +1434,10 @@ mod tests {
     }
 
     /// A sibling that returns cannot change the call's arguments.
+    ///
+    /// # Panics
+    ///
+    /// If the call inherits the returning sibling's register copies.
     #[test]
     fn a_returning_sibling_carries_no_argument_facts_to_a_call() {
         let s = scan(&[
@@ -1356,6 +1456,10 @@ mod tests {
     }
 
     /// The call after a diamond receives a copy only if both arms agree.
+    ///
+    /// # Panics
+    ///
+    /// If a conflicting copy survives or an agreed copy is lost.
     #[test]
     fn only_agreed_receivers_and_values_survive_a_join() {
         for (r8, r9, agree) in [(0xc0, 0xc1, false), (0xc8, 0xd1, true)] {
@@ -1377,6 +1481,10 @@ mod tests {
     }
 
     /// A later iteration can invalidate a receiver at an earlier address.
+    ///
+    /// # Panics
+    ///
+    /// If the exit call's receiver ignores the loop's effect.
     #[test]
     fn a_loop_must_preserve_the_receiver_to_pass_it_on_exit() {
         for (src, kept) in [(0xc1, false), (0xc9, true)] {
@@ -1391,6 +1499,83 @@ mod tests {
             ]);
             assert_eq!(s.this_calls.contains(&(0x100f, 0)), kept);
             assert_eq!(s.first_this_call, kept.then_some(0x100f));
+        }
+    }
+
+    /// Scans a small x64 image with a read-only table section at `0x2000`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Up to 32 bytes of code at `0x1000`.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the entry function.
+    fn scan_with_data(mut bytes: Vec<u8>) -> Scan {
+        bytes.resize(64, 0xcc);
+        let text = Section::mapped(".text", 0x1000, 0, 32, false, true);
+        let data = Section::mapped(".rdata", 0x2000, 32, 32, false, false);
+        let p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), vec![text, data]);
+        let a = Analysis::compute(&p);
+        let f = a.function(0x1000).expect("entry");
+        scan_function(&p, f, 64, &conv_of(&p, 64))
+    }
+
+    /// Only a call that dominates the receiver store names a base constructor.
+    ///
+    /// # Panics
+    ///
+    /// If the call or store disappears, or a bypassed call names a base.
+    #[test]
+    fn a_base_call_must_dominate_the_table_store() {
+        for (skip, after, dst, base) in [
+            (7, [0xc3, 0x90], 1, None),
+            (7, [0x74, 10], 3, None),
+            (17, [0x74, 10], 3, Some(0x1019)),
+        ] {
+            let s = scan_with_data(vec![
+                0x48, 0x89, 0xcb, // ASM: mov rbx, rcx
+                0x85, 0xc0, // ASM: test eax, eax
+                0x74, skip, // ASM: je 0x100e or 0x1018
+                0xe8, 13, 0, 0, 0, // ASM: call 0x1019
+                after[0], after[1], // ASM: ret, nop or je 0x1018
+                0x48, 0x8d, 0x05, 0xeb, 0x0f, 0, 0, // ASM: lea rax, [rip + 0xfeb]
+                0x48, 0x89, dst,  // ASM: mov [rcx] or [rbx], rax
+                0xc3, // ASM: ret
+                0xc3, // ASM: ret
+            ]);
+            assert_eq!(s.this_calls, [(0x1019, 0)]);
+            assert_eq!(s.stores, [0x2000]);
+            assert_eq!(s.first_this_call, base);
+        }
+    }
+
+    /// Only ordered writes establish an inlined base constructor.
+    ///
+    /// # Panics
+    ///
+    /// If unrelated stores imply inheritance or a valid sequence is lost.
+    #[test]
+    fn a_base_store_must_dominate_the_derived_store() {
+        let tables = [(0x2000, vec![1]), (0x2008, vec![1, 2])].into();
+        for (skip, after, ordered) in [(12, [0xc3, 0x90], false), (22, [0x74, 10], true)] {
+            let s = scan_with_data(vec![
+                0x85, 0xc0, // ASM: test eax, eax
+                0x74, skip, // ASM: je 0x1010 or 0x101a
+                0x48, 0x8d, 0x05, 0xf5, 0x0f, 0, 0, // ASM: lea rax, [rip + 0xff5]
+                0x48, 0x89, 0x01, // ASM: mov [rcx], rax
+                after[0], after[1], // ASM: ret, nop or je 0x101a
+                0x48, 0x8d, 0x05, 0xf1, 0x0f, 0, 0, // ASM: lea rax, [rip + 0xff1]
+                0x48, 0x89, 0x01, // ASM: mov [rcx], rax
+                0xc3, // ASM: ret
+            ]);
+            assert_eq!(s.stores, [0x2000, 0x2008]);
+            assert_eq!(s.table_vote(false), ordered.then_some(0x2008));
+            assert_eq!(s.table_vote(true), ordered.then_some(0x2000));
+            assert_eq!(
+                s.own_and_base(&tables),
+                ordered.then_some((0x2008, Some(0x2000)))
+            );
         }
     }
 }
