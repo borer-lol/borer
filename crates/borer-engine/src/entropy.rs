@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use crate::analysis::{Analysis, Overlay};
 use crate::num::{from_usize, saturating_usize, usize_f64};
 use crate::program::Program;
 
@@ -532,8 +533,48 @@ pub fn report(
     offset: usize,
     limit: usize,
 ) -> String {
+    report_with_analysis(program, None, window, threshold, offset, limit)
+}
+
+/// Returns one page of entropy regions, sharing the scan when analysis is held.
+///
+/// The caller chooses both scan parameters, so each list counts against the
+/// item budget. Like the index, the scan reads no names and uses the empty
+/// overlay's fingerprint.
+///
+/// # Arguments
+///
+/// * `program` - The file to scan.
+/// * `analysis` - This program's existing analysis, when available.
+/// * `window` - Chunk size in bytes, raised to [`WINDOW_MIN`].
+/// * `threshold` - Checked minimum entropy in bits per byte.
+/// * `offset` - Regions to skip.
+/// * `limit` - Maximum number of regions to print.
+///
+/// # Returns
+///
+/// The same header, notes and rows as [`report`].
+#[must_use]
+pub fn report_with_analysis(
+    program: &Program,
+    analysis: Option<&Analysis>,
+    window: usize,
+    threshold: f64,
+    offset: usize,
+    limit: usize,
+) -> String {
     let window = window.max(WINDOW_MIN);
-    let regions = high_entropy_regions(program, window, threshold);
+    let scan = || high_entropy_regions(program, window, threshold);
+    let regions = match analysis {
+        Some(a) => a.derived.get_or_build_item(
+            "entropy_regions",
+            Overlay::default().fingerprint(),
+            (window, threshold.to_bits()),
+            scan,
+            |rs| rs.capacity() * size_of::<Region>(),
+        ),
+        None => std::sync::Arc::new(scan()),
+    };
     let total = regions.len();
     let start = offset.min(total);
     let end = start.saturating_add(limit).min(total);
@@ -914,6 +955,46 @@ mod tests {
                     assert_eq!(found, [want], "shift {shift}, tail {tail:?}");
                 }
             }
+        }
+    }
+
+    /// Paging shares one scan and changing either input selects a fresh one.
+    ///
+    /// # Panics
+    ///
+    /// If a cached page changes the reported bytes or score.
+    #[test]
+    fn cached_pages_match_the_raw_report() {
+        let mut bytes = noise(1024);
+        bytes.extend_from_slice(&[0; 1024]);
+        bytes.extend_from_slice(&base64(&noise(300)));
+        let p = Program::raw(bytes, Arch::Unknown, 0, None, Vec::new());
+        let a = super::Analysis::default();
+        for (window, threshold, offset) in [
+            (1024, 7.2, 0),
+            (1024, 7.2, 1),
+            (1024, 7.3, 0),
+            (512, 7.2, 0),
+        ] {
+            assert_eq!(
+                super::report_with_analysis(&p, Some(&a), window, threshold, offset, 1),
+                report(&p, window, threshold, offset, 1)
+            );
+        }
+        assert_eq!(a.derived.builds(), 3);
+    }
+
+    /// Short encoded prose still falls below the size-adjusted threshold.
+    ///
+    /// # Panics
+    ///
+    /// If the short paragraph is reported as high entropy.
+    #[test]
+    fn a_minimum_size_decoded_paragraph_stays_out() {
+        for len in [super::ENCODED_MIN, 80, 100] {
+            let bytes = base64(&PROSE.as_bytes()[..len]);
+            let p = Program::raw(bytes, Arch::Unknown, 0, None, Vec::new());
+            assert!(high_entropy_regions(&p, 1024, 7.2).is_empty());
         }
     }
 

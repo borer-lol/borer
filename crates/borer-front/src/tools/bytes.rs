@@ -214,8 +214,9 @@ pub fn entropy(h: &dyn Held, p: &EntropyParams) -> Result<String, Failure> {
         entropy::REGIONS_MAX,
     )?;
     run(h, Need::File, |s| {
-        Ok(entropy::report(
+        Ok(entropy::report_with_analysis(
             s.program(),
+            s.kept(),
             window,
             threshold,
             page.offset,
