@@ -1270,18 +1270,9 @@ mod tests {
         )
         .expect("a script answers");
         assert!(out.starts_with("ret\n1\n"), "{out}");
-        let listed = borer_front::tools::functions(
-            &server,
-            &FunctionsParams {
-                filter: None,
-                sort: None,
-                offset: None,
-                limit: None,
-                count_only: None,
-            },
-        )
-        .map_err(crate::errors::failed)
-        .expect("arm64 functions are discovered");
+        let listed = borer_front::tools::functions(&server, &FunctionsParams::default())
+            .map_err(crate::errors::failed)
+            .expect("arm64 functions are discovered");
         assert!(listed.lines().any(|l| l.starts_with("0x1000 ")), "{listed}");
         let text = borer_front::tools::decompile(
             &server,
@@ -1695,11 +1686,8 @@ mod tests {
             borer_front::tools::functions(
                 &server,
                 &FunctionsParams {
-                    filter: None,
-                    sort: None,
-                    offset: None,
                     limit,
-                    count_only: None,
+                    ..Default::default()
                 },
             )
             .map_err(crate::errors::failed)

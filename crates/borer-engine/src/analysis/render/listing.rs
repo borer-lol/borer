@@ -248,8 +248,28 @@ impl FunctionRows {
     /// callers callees src name` line per row.
     #[must_use]
     pub fn spell(&self) -> String {
+        self.spell_with_ends(None)
+    }
+
+    /// Prints the page with an optional exclusive end address after each entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - The analysis that produced the rows, or `None` for the usual columns.
+    ///
+    /// # Returns
+    ///
+    /// The table as in [`Self::spell`], with `end` from [`function_detail`] when
+    /// requested. A row absent from the supplied analysis shows `?` for its end.
+    #[must_use]
+    pub fn spell_with_ends(&self, analysis: Option<&Analysis>) -> String {
         let mut out = format!("# {}\n{}", self.showing(), incomplete_line(self.incomplete));
-        out.push_str("# entry size blocks instrs callers callees src name\n");
+        out.push_str(if analysis.is_some() {
+            "# entry end"
+        } else {
+            "# entry"
+        });
+        out.push_str(" size blocks instrs callers callees src name\n");
         for source in [NameSource::Signature, NameSource::Trace] {
             if self.rows.iter().any(|r| r.src == RowSource::Found(source)) {
                 let (code, why) = (source.code(), source.describe());
@@ -257,10 +277,17 @@ impl FunctionRows {
             }
         }
         for r in &self.rows {
+            let _ = write!(out, "{:#x}", r.entry);
+            if let Some(a) = analysis {
+                if let Some(f) = a.function(r.entry) {
+                    let _ = write!(out, " {:#x}", f.end);
+                } else {
+                    out.push_str(" ?");
+                }
+            }
             let _ = writeln!(
                 out,
-                "{:#x} {} {} {} {} {} {} {}",
-                r.entry,
+                " {} {} {} {} {} {} {}",
                 r.size,
                 r.blocks,
                 r.instrs,
@@ -1620,6 +1647,29 @@ caller: 0x1030 call
         let mut o = Overlay::default();
         o.names.insert(0x1040, "parse_header".to_owned());
         (a, o)
+    }
+
+    /// The end of a function with a gap agrees with its detail on a sorted page.
+    ///
+    /// # Panics
+    ///
+    /// When the page uses the sum of block sizes to infer the end.
+    #[test]
+    fn function_ends_match_detail_across_gaps() {
+        let (mut a, o) = listed();
+        let f = &mut a.functions[0];
+        f.blocks[1].start = 0x1030;
+        f.blocks[1].end = 0x1040;
+        f.end = 0x1040;
+        let page = function_rows(&a, &o, None, FunctionOrder::Size, 1, 1);
+        let detail = function_detail(&a, &o, 0x1000, 0).expect("listed function");
+        assert!(detail.contains("0x1000..0x1040 (32 bytes)"), "{detail}");
+        let text = page.spell_with_ends(Some(&a));
+        assert!(text.contains("\n0x1000 0x1040 32 2 "), "{text}");
+        assert_eq!(
+            text.replace("entry end", "entry").replace("0x1040 ", ""),
+            page.spell()
+        );
     }
 
     /// The rows are the functions the filter selected, in address order,

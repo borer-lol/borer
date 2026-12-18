@@ -504,7 +504,7 @@ pub const TOOLS: &[Tool] = &[
         functions,
         FunctionsParams,
         &[],
-        "List discovered functions as `entry size blocks instrs callers callees src name` rows, paged; filter on name or entry hex, sort=size for the largest. Not for imports (use symbols)."
+        "List discovered functions, paged. For imports use symbols."
     ),
     row!(
         hexdump,

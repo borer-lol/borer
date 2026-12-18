@@ -597,10 +597,7 @@ mod tests {
                 &server,
                 &FunctionsParams {
                     filter: filter.map(str::to_owned),
-                    sort: None,
-                    offset: None,
-                    limit: None,
-                    count_only: None,
+                    ..Default::default()
                 },
             )
             .map_err(crate::errors::failed)

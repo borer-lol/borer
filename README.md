@@ -226,6 +226,13 @@ $ borer functions notepad.exe "" 0 3
 0x1400011bc 149 3 27 5 2 - sub_1400011bc
 ```
 
+To list function boundaries, run `borer functions notepad.exe "" 0 300 --include-end`
+or pass `include_end: true` to the MCP `functions` tool. This inserts `end` after
+`entry` on each row. It is the exclusive end shown by `borer function`. The entry
+can follow the lowest block address, and `size` counts only block bytes,
+so `entry + size` can be misleading. For a full page of 300 rows, add 300
+to the offset to fetch the next page.
+
 Over MCP an answer can also be asked again as a diff: see "Ask again, get
 only what changed" below. Every answer ends with an evidence id; the session
 keeps the text behind the last 256 ids, so a recent answer can be fetched

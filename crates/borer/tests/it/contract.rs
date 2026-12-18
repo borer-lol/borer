@@ -166,6 +166,31 @@ fn borer(args: &[&str]) -> std::io::Result<Output> {
         .output()
 }
 
+/// Checks that only `functions` accepts `--include-end` and keeps its page arguments.
+///
+/// # Panics
+///
+/// When the fixture cannot be written or the listing disagrees with the function range.
+#[test]
+fn cli_functions_include_end_on_request() {
+    let file = std::env::temp_dir().join(format!("borer_ends_{}.exe", std::process::id()));
+    std::fs::write(&file, tiny_pe()).expect("write fixture");
+    let path = file.to_string_lossy();
+    let (ok, rows) = run_env(
+        None,
+        &[],
+        &["functions", &path, ENTRY, "0", "1", "--include-end"],
+    );
+    let (found, detail) = run_env(None, &[], &["function", &path, ENTRY]);
+    let (accepted, error) = run_env(None, &[], &["symbols", &path, "--include-end"]);
+    std::fs::remove_file(&file).expect("remove fixture");
+    assert!(ok && found, "{rows}\n{detail}");
+    assert!(rows.contains("# entry end size blocks instrs callers callees src name\n"));
+    assert!(rows.contains("\n0x140001000 0x140001001 1 "), "{rows}");
+    assert!(detail.contains("0x140001000..0x140001001"), "{detail}");
+    assert!(!accepted && error.contains("unknown option"), "{error}");
+}
+
 /// An input the CLI cannot answer exits 1 with `Error: ` and the message.
 ///
 /// Each case is one the matrix found answered as a success, or refused

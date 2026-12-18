@@ -2,6 +2,29 @@
 
 #[cfg(test)]
 mod tests {
+    /// Includes the exclusive end on request without changing count-only answers.
+    ///
+    /// # Panics
+    ///
+    /// When the tool refuses the option or prints an unexpected column.
+    #[test]
+    fn functions_include_end_only_for_rows() {
+        let server = field_server("", &[]);
+        let mut params: crate::params::FunctionsParams =
+            serde_json::from_str(r#"{"filter":"Foo::Set","include_end":true}"#).expect("params");
+        let list = |p: &crate::params::FunctionsParams| {
+            borer_front::tools::functions(&server, p).expect("functions")
+        };
+        let rows = list(&params);
+        assert!(rows.contains("\n0x1000 0x1008 8 "), "{rows}");
+        params.count_only = Some(true);
+        let count = list(&params);
+        params.include_end = Some(false);
+        assert_eq!(count, list(&params));
+        params.count_only = None;
+        assert!(list(&params).contains("\n0x1000 8 "));
+    }
+
     /// Before `load_binary`, `functions` refuses the way every other tool
     /// does: invalid params, naming the call to make first.
     ///
@@ -16,18 +39,10 @@ mod tests {
     #[test]
     fn functions_refuses_without_a_binary_like_every_other_tool() {
         let server = crate::BorerServer::default();
-        let refused = borer_front::tools::functions(
-            &server,
-            &crate::params::FunctionsParams {
-                filter: None,
-                sort: None,
-                offset: None,
-                limit: None,
-                count_only: None,
-            },
-        )
-        .map_err(crate::errors::failed)
-        .expect_err("nothing is loaded");
+        let refused =
+            borer_front::tools::functions(&server, &crate::params::FunctionsParams::default())
+                .map_err(crate::errors::failed)
+                .expect_err("nothing is loaded");
         let sibling = borer_front::tools::function(
             &server,
             &crate::params::FunctionDetailParams {

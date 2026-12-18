@@ -350,10 +350,12 @@ impl From<FunctionSort> for render::FunctionOrder {
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FunctionsParams {
-    /// Case-insensitive filter on name or entry hex; `thunk` or `funclet` lists what is otherwise left out.
+    /// Name or entry hex, case-insensitive. Use `thunk` or `funclet` for hidden rows.
     pub filter: Option<String>,
     /// `address` (default) or `size` for the largest first.
     pub sort: Option<FunctionSort>,
+    /// Add exclusive end after entry.
+    pub include_end: Option<bool>,
     /// Matches to skip (paging).
     pub offset: Option<u32>,
     /// Max rows (default 50, max 300).
