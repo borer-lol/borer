@@ -98,7 +98,7 @@ use names::{
     unname_foreign_signatures, unname_inlined_signatures,
 };
 use scan::{
-    Bounded, Inputs, Locals, ancestry, conv_of, ctor_class, member_class, read_counts, scan_all,
+    Bounded, Inputs, Locals, conv_of, ctor_class, lineage, member_class, read_counts, scan_all,
     scan_function, settle_tails,
 };
 /// Most slots read from one vtable.
@@ -912,10 +912,10 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         })
         .map(|&(target, p, _)| (target, p))
         .collect();
-    let mut holders: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut holders: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
     for info in classes.values() {
         for &f in &info.slots {
-            holders.entry(f).or_default().insert(info.name.clone());
+            holders.entry(f).or_default().insert(&info.name);
         }
     }
     holders.retain(|f, _| analysis.function(*f).is_some_and(|x| x.signature.is_none()));
@@ -935,9 +935,8 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     for f in &analysis.functions {
         let named_class = renames
             .get(&f.entry)
-            .cloned()
-            .or_else(|| f.name.clone())
-            .is_some_and(|n| class_of(&n).is_some());
+            .or(f.name.as_ref())
+            .is_some_and(|n| class_of(n).is_some());
         if named_class && !scans.contains_key(&f.entry) {
             scans.insert(f.entry, scan_function(program, f, bitness, &conv));
         }
@@ -945,14 +944,10 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     let held = FirstMembers::gather(analysis, &scans, &renames, &statics, &reads, &classes);
     let locals = Locals::gather(analysis, &scans);
     phases.mark("vtables gather held+locals");
-    let related = |a: &String, b: &String| {
-        a == b
-            || ancestry(&classes, a).contains(b)
-            || ancestry(&classes, b).contains(a)
-            || held.holds(a, b)
-            || held.holds(b, a)
-    };
-    let contradicts = |key: (u64, u8), handed: &BTreeSet<String>| {
+    let descends = |a: &str, b: &str| lineage(&classes, a).any(|p| p == b);
+    let related =
+        |a: &str, b: &str| descends(a, b) || descends(b, a) || held.holds(a, b) || held.holds(b, a);
+    let contradicts = |key: (u64, u8), handed: &BTreeSet<&str>| {
         raw.contains(&key)
             || locals.args.get(&key).into_iter().flatten().any(|local| {
                 locals.copies.get(local).is_some_and(|copied| {
@@ -966,7 +961,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             .firsthand
             .entry((*f, 0))
             .or_default()
-            .extend(set.iter().cloned());
+            .extend(set.iter().copied());
     }
     for f in &analysis.functions {
         if let Some(scan) = scans.get(&f.entry) {
@@ -985,9 +980,8 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             || (!statics.contains(&f.entry)
                 && renames
                     .get(&f.entry)
-                    .cloned()
-                    .or_else(|| f.name.clone())
-                    .is_some_and(|n| class_of(&n).is_some()));
+                    .or(f.name.as_ref())
+                    .is_some_and(|n| class_of(n).is_some()));
         let passed =
             scan.this_calls
                 .iter()
@@ -1005,11 +999,11 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             };
             let read = reads.get(&target).is_none_or(|&k| usize::from(p) < k);
             let own = if p == 0 && read {
-                receiver_class(callee, &renames, &statics, &scans).map(str::to_owned)
+                receiver_class(callee, &renames, &statics, &scans)
             } else {
                 None
             }
-            .or_else(|| param_class(callee, &BTreeMap::new(), p));
+            .or_else(|| param_class(callee, p));
             let bound = match own {
                 Some(class) => Bounded::Used(class),
                 None if read && callee.signature.is_none() => {
@@ -1027,22 +1021,22 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     }
     phases.mark("vtables bounds");
     let resolve = |key: (u64, u8),
-                   inputs: &Inputs,
+                   inputs: &Inputs<'_>,
                    hints: &BTreeMap<u64, BTreeMap<u8, String>>,
                    widened: &BTreeSet<(u64, u8)>|
      -> Option<(String, bool)> {
         let (target, p) = key;
         let hint = |k: &(u64, u8)| hints.get(&k.0).and_then(|h| h.get(&k.1));
         let firsthand = inputs.firsthand.get(&key);
-        let mut voters: BTreeSet<String> = BTreeSet::new();
+        let mut voters: BTreeSet<&str> = BTreeSet::new();
         let mut relayers: BTreeSet<u64> = BTreeSet::new();
         for (caller, class) in inputs.relayed.get(&key).into_iter().flatten() {
-            voters.insert(class.clone());
+            voters.insert(*class);
             relayers.insert(*caller);
         }
         for (caller, from) in inputs.hinted.get(&key).into_iter().flatten() {
             if let Some(class) = hint(from) {
-                voters.insert(class.clone());
+                voters.insert(class);
                 relayers.insert(*caller);
             }
         }
@@ -1050,13 +1044,13 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             voters.clear();
             relayers.clear();
         }
-        voters.extend(firsthand.into_iter().flatten().cloned());
-        let mut bounds: BTreeMap<String, Bound> = BTreeMap::new();
+        voters.extend(firsthand.into_iter().flatten().copied());
+        let mut bounds: BTreeMap<&str, Bound> = BTreeMap::new();
         for bounded in inputs.bounds.get(&key).into_iter().flatten() {
             let (class, wide, used) = match bounded {
-                Bounded::Used(class) => (class.clone(), false, true),
+                Bounded::Used(class) => (*class, false, true),
                 Bounded::Given(from) => match hint(from) {
-                    Some(class) => (class.clone(), widened.contains(from), false),
+                    Some(class) => (class.as_str(), widened.contains(from), false),
                     None => continue,
                 },
             };
@@ -1071,8 +1065,8 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             if !typed_slot(target, p) {
                 return None;
             }
-            let class = deepest_class(&classes, &held.outermost(bounds.keys().cloned().collect()))?;
-            let wide = bounds.get(&class).is_some_and(|b| b.wide);
+            let class = deepest_class(&classes, &held.outermost(bounds.keys().copied().collect()))?;
+            let wide = bounds.get(class.as_str()).is_some_and(|b| b.wide);
             return Some((class, wide));
         }
         let unread = reads.get(&target).is_some_and(|&k| usize::from(p) >= k);
@@ -1087,10 +1081,10 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         });
         let used = (firsthand.is_none() && relayers.len() == 1)
             .then(|| {
-                let used: BTreeSet<String> = bounds
+                let used: BTreeSet<&str> = bounds
                     .iter()
                     .filter(|(_, b)| b.used)
-                    .map(|(c, _)| c.clone())
+                    .map(|(&c, _)| c)
                     .collect();
                 deepest_class(&classes, &held.outermost(used))
             })
@@ -1100,7 +1094,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             (Some(v), Some(u)) if held.holds(u, v) => used.clone(),
             (Some(v), Some(u))
                 if !held.holds(v, u)
-                    && !ancestry(&classes, v).contains(u)
+                    && !descends(v, u)
                     && type_parts(v).is_disjoint(&type_parts(u)) =>
             {
                 used.clone()
@@ -1111,13 +1105,13 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             p == 0
                 && joined.as_ref().is_none_or(|c| {
                     c != *own
-                        && (ancestry(&classes, own).contains(c)
-                            || (!ancestry(&classes, c).contains(own)
-                                && !holders.contains_key(&target)))
+                        && (descends(own, c)
+                            || (!descends(c, own) && !holders.contains_key(&target)))
                 })
         });
         let class = own.cloned().or(joined).filter(|_| fixed_slot(target, p))?;
-        let wide = own.is_none() && !voters.contains(&class) && used.as_ref() != Some(&class);
+        let wide =
+            own.is_none() && !voters.contains(class.as_str()) && used.as_ref() != Some(&class);
         Some((class, wide))
     };
     let mut hints: BTreeMap<u64, BTreeMap<u8, String>> = BTreeMap::new();
@@ -1146,17 +1140,15 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
                 scans.insert(entry, scan);
             }
         }
-        let typed: Vec<_> = dirty
-            .iter()
-            .map(|&key| (key, resolve(key, &inputs, &hints, &widened)))
-            .collect();
+        let keys: Vec<_> = dirty.into_iter().collect();
+        let typed = super::striped(&keys, |&key| resolve(key, &inputs, &hints, &widened));
         let mut changed: BTreeMap<(u64, u8), Option<String>> = BTreeMap::new();
         let mut moved: BTreeSet<(u64, u8)> = BTreeSet::new();
-        for ((entry, p), new) in typed {
+        for ((entry, p), new) in keys.into_iter().zip(typed) {
             let (class, wide) = new.map_or((None, false), |(c, w)| (Some(c), w));
-            let old = hints.get(&entry).and_then(|h| h.get(&p)).cloned();
-            if class != old {
-                changed.insert((entry, p), old);
+            let old = hints.get(&entry).and_then(|h| h.get(&p));
+            if class.as_ref() != old {
+                changed.insert((entry, p), old.cloned());
                 match class {
                     Some(c) => {
                         hints.entry(entry).or_default().insert(p, c);

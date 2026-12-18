@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::members::FirstMembers;
-use super::scan::ancestry;
+use super::scan::lineage;
 use super::{ClassInfo, Scan, Tracked};
 use crate::analysis::classes::class_of;
 use crate::analysis::descriptors::unanimous;
@@ -400,33 +400,23 @@ pub(super) fn named_class(
         .or_else(|| hints.get(&entry)?.get(&0).cloned())
 }
 
-/// The class a function's parameter `n` is known to point at.
+/// The class a declared parameter `n` points at.
 ///
-/// A declared signature names it; otherwise a hint an earlier round
-/// established does. The hidden `this` and return-pointer parameters come
+/// The hidden `this` and return-pointer parameters come
 /// before the declared ones, so the signature is indexed past them.
 ///
 /// # Arguments
 ///
 /// * `f` - The function the parameter belongs to.
-/// * `hints` - Parameter classes established so far.
 /// * `n` - The parameter's position among the argument registers.
-pub(super) fn param_class(
-    f: &Function,
-    hints: &BTreeMap<u64, BTreeMap<u8, String>>,
-    n: u8,
-) -> Option<String> {
-    if let Some(sig) = &f.signature {
-        let lead = usize::from(class_of(&sig.name).is_some()) + usize::from(sig.by_pointer);
-        let at = usize::from(n).checked_sub(lead)?;
-        return sig
-            .params
-            .get(at)
-            .and_then(|t| crate::analysis::decompile::pointee_class(t))
-            .filter(|c| c.contains("::"))
-            .map(str::to_owned);
-    }
-    hints.get(&f.entry)?.get(&n).cloned()
+pub(super) fn param_class(f: &Function, n: u8) -> Option<&str> {
+    let sig = f.signature.as_ref()?;
+    let lead = usize::from(class_of(&sig.name).is_some()) + usize::from(sig.by_pointer);
+    let at = usize::from(n).checked_sub(lead)?;
+    sig.params
+        .get(at)
+        .and_then(|t| crate::analysis::decompile::pointee_class(t))
+        .filter(|c| c.contains("::"))
 }
 
 /// Returns the class every voter is or derives from: the single voter, or
@@ -438,15 +428,22 @@ pub(super) fn param_class(
 /// * `voters` - The classes of the callers.
 pub(super) fn common_class(
     classes: &BTreeMap<String, ClassInfo>,
-    voters: &BTreeSet<String>,
+    voters: &BTreeSet<impl AsRef<str>>,
 ) -> Option<String> {
     let mut it = voters.iter();
-    let mut common = ancestry(classes, it.next()?);
-    for v in it {
-        let theirs = ancestry(classes, v);
-        common.retain(|c| theirs.contains(c));
+    let first = it.next()?.as_ref();
+    if voters.len() == 1 {
+        return Some(first.to_owned());
     }
-    common.into_iter().next()
+    let mut common: Vec<_> = lineage(classes, first).collect();
+    for v in it {
+        let theirs: Vec<_> = lineage(classes, v.as_ref()).collect();
+        common.retain(|c| theirs.contains(c));
+        if common.is_empty() {
+            return None;
+        }
+    }
+    common.into_iter().next().map(str::to_owned)
 }
 
 /// Returns the voter every other voter is or is an ancestor of: the most
@@ -462,15 +459,53 @@ pub(super) fn common_class(
 /// That class, or `None` when two voters lie on separate lines.
 pub(super) fn deepest_class(
     classes: &BTreeMap<String, ClassInfo>,
-    voters: &BTreeSet<String>,
+    voters: &BTreeSet<&str>,
 ) -> Option<String> {
+    if voters.len() == 1 {
+        return voters.first().copied().map(str::to_owned);
+    }
     voters
         .iter()
+        .copied()
         .find(|v| {
-            let line = ancestry(classes, v);
+            let line: Vec<_> = lineage(classes, v).collect();
             voters.iter().all(|w| line.contains(w))
         })
-        .cloned()
+        .map(str::to_owned)
+}
+
+/// Borrowed and owned votes agree, including sibling conflicts and bounds.
+///
+/// # Panics
+///
+/// If borrowed and owned names produce different class votes.
+#[test]
+fn borrowed_class_votes_follow_the_same_parents() {
+    use super::{Bases, ParentEvidence, ParentLink};
+    let classes = ["Left", "Right"]
+        .into_iter()
+        .map(|name| {
+            let parent = ParentLink::at_start("Base", ParentEvidence::Vtable);
+            (
+                name.to_owned(),
+                ClassInfo {
+                    name: name.to_owned(),
+                    bases: Bases::Stated(vec![parent].into()),
+                    ..ClassInfo::default()
+                },
+            )
+        })
+        .collect();
+    let siblings = BTreeSet::from(["Left", "Right"]);
+    let owned = siblings.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(
+        common_class(&classes, &siblings),
+        common_class(&classes, &owned)
+    );
+    assert_eq!(common_class(&classes, &siblings).as_deref(), Some("Base"));
+    assert_eq!(deepest_class(&classes, &siblings), None);
+    let line = BTreeSet::from(["Base", "Left"]);
+    assert_eq!(deepest_class(&classes, &line).as_deref(), Some("Left"));
 }
 
 /// Returns a type and every type its template arguments name, at any
