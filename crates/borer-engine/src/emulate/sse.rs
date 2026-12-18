@@ -617,8 +617,8 @@ impl Emulator<'_> {
             | M::Vsubps
             | M::Vmulps
             | M::Vdivps => self.packed_float(i, m, Width::Single),
-            M::Cmpps | M::Cmpss | M::Vcmpss => self.float_mask(i, Width::Single),
-            M::Cmpsd | M::Vcmpsd if i.op_count() >= 3 => self.float_mask(i, Width::Double),
+            M::Cmpps | M::Vcmpps | M::Cmpss | M::Vcmpss => self.float_mask(i, Width::Single),
+            M::Cmppd | M::Vcmppd | M::Cmpsd | M::Vcmpsd => self.float_mask(i, Width::Double),
             M::Blendps => self.blend_ps(i),
             M::Comisd | M::Ucomisd | M::Vcomisd | M::Vucomisd => {
                 self.float_compare(i, Width::Double)
@@ -741,7 +741,7 @@ impl Emulator<'_> {
         self.vector_store(i, v)
     }
 
-    /// Compares the low scalar lane or all four `cmpps` lanes. Each
+    /// Compares the low scalar lane or every packed lane. Each
     /// matching lane becomes all ones. Legacy SSE reads three predicate
     /// bits, VEX five. A scalar compare preserves the other lanes.
     ///
@@ -774,10 +774,14 @@ impl Emulator<'_> {
             }
         };
         let left = self.vector_operand(i, u32::from(vex))?;
-        let result = if i.mnemonic() == Mnemonic::Cmpps {
-            packed(left, self.vector_operand(i, 1)?, width.bits(), compare)
+        let src = i.op_count() - 2;
+        let result = if matches!(
+            i.mnemonic(),
+            Mnemonic::Cmpps | Mnemonic::Cmppd | Mnemonic::Vcmpps | Mnemonic::Vcmppd
+        ) {
+            packed(left, self.vector_operand(i, src)?, width.bits(), compare)
         } else {
-            let right = self.lane_operand(i, i.op_count() - 2, width.bytes())?;
+            let right = self.lane_operand(i, src, width.bytes())?;
             let low = compare(lo64(left), right);
             (left & !width.lane()) | (u128::from(low) & width.lane())
         };
@@ -1268,6 +1272,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The string and SSE forms of `cmpsd` share a mnemonic, not operands.
+    ///
+    /// # Panics
+    ///
+    /// If the two operand forms execute each other's operation.
+    #[test]
+    fn cmpsd_distinguishes_string_pointers_from_xmm_operands() {
+        let code = [
+            0xbe, 0, 0x20, 0, 0, // ASM: mov esi,0x2000
+            0xbf, 4, 0x20, 0, 0,    // ASM: mov edi,0x2004
+            0xa7, // ASM: cmpsd
+            0x0f, 0x97, 0xc0, // ASM: seta al
+            0xf2, 0x0f, 0xc2, 0xc0, 0,    // ASM: cmpeqsd xmm0,xmm0
+            0xc3, // ASM: ret
+        ];
+        let emu = returned(image(&code, &[10, 0, 0, 0, 9, 0, 0, 0]));
+        assert_eq!(emu.register("rsi"), Some(0x2004));
+        assert_eq!(emu.register("rdi"), Some(0x2008));
+        assert_eq!(emu.register("rax"), Some(1));
+        assert_eq!(emu.xmm()[0], u128::from(u64::MAX));
+    }
+
+    /// VEX compares take both sources before the immediate. Only a
+    /// scalar compare copies the upper lanes from its first source.
+    ///
+    /// # Panics
+    ///
+    /// If any lane uses only part of its inputs.
+    #[test]
+    fn packed_masks_compare_every_lane_of_both_sources() {
+        let data = [1.0, -1.0].map(f64::to_le_bytes);
+        let code = [
+            0x0f, 0x10, 0x0c, 0x25, 0, 0x20, 0, 0, // ASM: movups xmm1,[0x2000]
+            0xc5, 0xf1, 0xc2, 0xd0, 1, // ASM: vcmpltpd xmm2,xmm1,xmm0
+            0xc5, 0xf3, 0xc2, 0xd8, 1, // ASM: vcmpltsd xmm3,xmm1,xmm0
+            0xc5, 0xf8, 0xc2, 0xe1, 1, // ASM: vcmpltps xmm4,xmm0,xmm1
+            0x66, 0x0f, 0xc2, 0xc8, 1,    // ASM: cmpltpd xmm1,xmm0
+            0xc3, // ASM: ret
+        ];
+        let [_, legacy, packed, scalar, singles, ..] =
+            returned(image(&code, data.as_flattened())).xmm();
+        assert_eq!(packed, u128::from(u64::MAX) << 64);
+        assert_eq!(legacy, packed);
+        assert_eq!(scalar, u128::from((-1.0f64).to_bits()) << 64);
+        assert_eq!(singles, u128::from(u32::MAX) << 32);
     }
 
     /// A blend preserves complete lane payloads and ignores high mask bits.
