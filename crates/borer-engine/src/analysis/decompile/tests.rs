@@ -730,6 +730,17 @@ fn clipping_leaves_a_short_statement_alone() {
     assert_eq!(line, "goto L_1000;");
 }
 
+/// Dropping an ignored result preserves a volatile read or a call as
+/// an expression statement while an unqualified load remains pure.
+#[test]
+fn dropping_a_result_keeps_an_explicitly_volatile_read() {
+    let body = "return *(volatile uint32_t*)a1;\nreturn *(uint32_t*)a1;\nreturn f();\n";
+    assert_eq!(
+        super::drop_returned_values(body),
+        "*(volatile uint32_t*)a1;\nreturn;\nreturn;\nf();\nreturn;\n"
+    );
+}
+
 /// A call is impure whether or not its name carries template arguments.
 ///
 /// So `drop_returned_values` keeps it as a statement in a `void` function

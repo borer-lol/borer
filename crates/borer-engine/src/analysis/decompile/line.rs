@@ -1047,11 +1047,15 @@ pub(super) fn takes_address(line: &str, var: &str) -> bool {
 /// `Ptr<T>::operator T *(...)`), so the first `(` after `operator` is one
 /// too. A call through a pointer, `(*rax)(rcx)`, opens its arguments after
 /// the parenthesized pointer read, where a cast's parentheses hold a type.
+/// A cast through a volatile pointer can make the read itself observable.
 ///
 /// # Arguments
 ///
 /// * `rhs` - The right side of an assignment, without its semicolon.
 pub(super) fn impure(rhs: &str) -> bool {
+    if rhs.contains("volatile") && mentions_ident(rhs, "volatile") {
+        return true;
+    }
     let bytes = rhs.as_bytes();
     rhs.char_indices().any(|(i, c)| {
         c == '('

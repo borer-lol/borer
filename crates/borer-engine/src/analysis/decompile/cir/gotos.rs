@@ -92,22 +92,22 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             break;
         }
         let mut refs = BTreeMap::new();
-        let mut notes = Vec::new();
+        let mut handlers = BTreeSet::new();
         for s in &body.stmts {
             each(s, &mut |x| {
                 jumps(x, &mut refs);
-                if let StmtKind::Comment(text) = &x.kind {
-                    notes.push(format!("//{text}"));
+                if let StmtKind::Comment(text) = &x.kind
+                    && let Some(comment) = text.strip_prefix(' ')
+                {
+                    handlers.extend(
+                        crate::analysis::decompile::tidy::handler_addresses(comment)
+                            .filter_map(|hex| u64::from_str_radix(hex, 16).ok()),
+                    );
                 }
             });
         }
-        for name in crate::analysis::decompile::tidy::handler_labels(&notes) {
-            if let Some(va) = name
-                .strip_prefix("L_")
-                .and_then(|h| u64::from_str_radix(h, 16).ok())
-            {
-                *refs.entry(Label(va)).or_default() += 1;
-            }
+        for va in handlers {
+            *refs.entry(Label(va)).or_default() += 1;
         }
         let facts = Facts {
             refs,
