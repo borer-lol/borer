@@ -1,6 +1,8 @@
 //! Shannon entropy and windowed high-entropy region scanning, the packer and
 //! embedded-payload heuristic.
 
+use std::fmt::Write as _;
+
 use crate::num::{from_usize, saturating_usize, usize_f64};
 use crate::program::Program;
 
@@ -578,16 +580,16 @@ pub fn regions_tsv(program: &Program, regions: &[Region]) -> String {
     let mut out = String::from("# off va len entropy [encoding]\n");
     for r in regions {
         let va = r.va.map_or_else(|| "-".to_owned(), |v| format!("{v:#x}"));
-        let row = format!(
-            "{:<10} {va:<12} {:<9} {:.2}",
-            format!("{:#x}", r.off),
-            format!("{:#x}", r.len),
-            r.entropy
+        let _ = write!(
+            out,
+            "{:<#10x} {va:<12} {:<#9x} {:.2}",
+            r.off, r.len, r.entropy
         );
-        match r.encoding {
-            Some(e) => out.push_str(&format!("{row} {}\n", e.name())),
-            None => out.push_str(&format!("{row}\n")),
+        if let Some(e) = r.encoding {
+            out.push(' ');
+            out.push_str(e.name());
         }
+        out.push('\n');
     }
     if let Some((off, len)) = program.headers.certificates
         && regions

@@ -5,6 +5,8 @@
 //! [`disassemble_isa`] picks the decoder an instruction set needs;
 //! [`disassemble`] is the x86 sweep the x86-only passes call directly.
 
+use std::fmt::Write as _;
+
 use crate::isa::Isa;
 use crate::isa::x86::{
     Code, Decoder, DecoderOptions, Formatter, FormatterOutput, FormatterTextKind, Instruction,
@@ -507,20 +509,16 @@ fn sweep(
 /// One row per line, each terminated by a newline.
 pub fn render(lines: &[DisasmLine], with_bytes: bool) -> String {
     let mut s = String::new();
+    let mut hexb = String::new();
     for l in lines {
         if with_bytes {
-            let mut hexb = String::new();
+            hexb.clear();
             for b in &l.bytes {
-                hexb.push_str(&format!("{b:02x} "));
+                let _ = write!(hexb, "{b:02x} ");
             }
-            s.push_str(&format!(
-                "{:#x}  {:<24} {}\n",
-                l.va,
-                hexb.trim_end(),
-                l.text
-            ));
+            let _ = writeln!(s, "{:#x}  {:<24} {}", l.va, hexb.trim_end(), l.text);
         } else {
-            s.push_str(&format!("{:#x}  {}\n", l.va, l.text));
+            let _ = writeln!(s, "{:#x}  {}", l.va, l.text);
         }
     }
     s
@@ -816,6 +814,22 @@ mod tests {
     use super::{disassemble_program, lengths, stack_operand_bits};
     use crate::isa::x86::{Decoder, DecoderOptions};
     use crate::program::{Arch, Program};
+
+    /// Short rows start with clean byte columns after longer rows.
+    #[test]
+    fn disassembly_preserves_column_alignment() {
+        // ASM: xor eax,eax; ret
+        let rows = super::disassemble(&[0x31, 0xc0, 0xc3], 0x1000, 64, 2);
+        let text = super::render(&rows, true);
+        let mut lines = text.lines();
+        assert!(
+            lines
+                .next()
+                .is_some_and(|s| s.starts_with("0x1000  31 c0 "))
+        );
+        assert_eq!(lines.next(), Some("0x1002  c3                       ret"));
+        assert!(super::render(&rows, false).ends_with("0x1002  ret\n"));
+    }
 
     /// Checks that [`lengths`] visits the addresses and lengths
     /// [`disassemble_program`] decodes `code` to, whole and capped.

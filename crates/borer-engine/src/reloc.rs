@@ -31,6 +31,8 @@
 //! through [`settle`] into the same [`Relocs`], so every read of either
 //! format's image goes through one relocated copy.
 
+use std::fmt::Write as _;
+
 use crate::num::{saturating_usize, word_le};
 use crate::program::{Program, Section, SectionRow, section_in};
 
@@ -322,7 +324,7 @@ impl Relocs {
                     (lazy, "lazy"),
                 ] {
                     if n > 0 {
-                        line.push_str(&format!("; {n} {what}"));
+                        let _ = write!(line, "; {n} {what}");
                     }
                 }
                 line

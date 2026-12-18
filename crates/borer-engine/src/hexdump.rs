@@ -1,5 +1,7 @@
 //! Classic 16-bytes-per-row hexdump rendering.
 
+use std::fmt::Write as _;
+
 use crate::num::from_usize;
 use crate::program::BinaryFormat;
 
@@ -39,27 +41,28 @@ pub fn hexdump(bytes: &[u8], base: u64) -> String {
 /// The rendered rows, each terminated by a newline; empty for empty input.
 pub fn hexdump_sparse(bytes: &[Option<u8>], base: u64) -> String {
     let mut out = String::with_capacity(bytes.len() / 16 * 80 + 80);
+    let mut hexpart = String::with_capacity(49);
     for (row, chunk) in bytes.chunks(16).enumerate() {
         let addr = base.wrapping_add(from_usize(row * 16));
-        let mut hexpart = String::with_capacity(49);
+        hexpart.clear();
         for (i, b) in chunk.iter().enumerate() {
             if i == 8 {
                 hexpart.push(' ');
             }
             match b {
-                Some(b) => hexpart.push_str(&format!("{b:02x} ")),
+                Some(b) => {
+                    let _ = write!(hexpart, "{b:02x} ");
+                }
                 None => hexpart.push_str("?? "),
             }
         }
-        let ascii: String = chunk
-            .iter()
-            .map(|b| match *b {
-                Some(b) if (0x20..=0x7e).contains(&b) => b as char,
-                Some(_) => '.',
-                None => ' ',
-            })
-            .collect();
-        out.push_str(&format!("{addr:#012x}  {hexpart:<49} |{ascii}|\n"));
+        let _ = write!(out, "{addr:#012x}  {hexpart:<49} |");
+        out.extend(chunk.iter().map(|b| match *b {
+            Some(b) if (0x20..=0x7e).contains(&b) => b as char,
+            Some(_) => '.',
+            None => ' ',
+        }));
+        out.push_str("|\n");
     }
     out
 }
@@ -165,31 +168,37 @@ pub fn hex_rows(program: &crate::program::Program, va: u64, len: usize) -> HexRo
     let mut left = from_usize(len.min(HEXDUMP_MAX));
     let mut spans = Vec::new();
     let mut at = va;
+    let mut starts = None;
     while left > 0 {
         let want = usize::try_from(left).unwrap_or(HEXDUMP_MAX);
-        let holding = program.declared_at(at);
-        let next = || {
-            program
-                .sections
-                .iter()
-                .map(|s| s.va.0)
-                .chain((program.format == BinaryFormat::Pe).then_some(program.image_base))
-                .filter(|&start| start > at)
-                .map(|start| start - at)
-                .fold(left, u64::min)
-        };
-        let (run, fill, section) = match (program.read_va_upto(at, want), holding) {
-            (Some(bytes), _) => (
+        let (run, fill, section) = if let Some(bytes) = program.read_va_upto(at, want) {
+            (
                 from_usize(bytes.len()),
                 HexFill::Bytes(bytes.to_vec()),
                 program.section_at(at),
-            ),
-            (None, Some(s)) => (
-                s.span().end.saturating_sub(at).min(next()),
-                HexFill::Unbacked,
-                Some(s),
-            ),
-            (None, None) => (next(), HexFill::Unmapped, None),
+            )
+        } else {
+            let boundaries = starts.get_or_insert_with(|| {
+                let mut values: Vec<_> = program
+                    .sections
+                    .iter()
+                    .map(|s| s.va.0)
+                    .chain((program.format == BinaryFormat::Pe).then_some(program.image_base))
+                    .filter(|&start| start > at && start - at < left)
+                    .collect();
+                values.sort_unstable();
+                values
+            });
+            let i = boundaries.partition_point(|&start| start <= at);
+            let next = boundaries.get(i).map_or(left, |&start| start - at);
+            match program.declared_at(at) {
+                Some(s) => (
+                    s.span().end.saturating_sub(at).min(next),
+                    HexFill::Unbacked,
+                    Some(s),
+                ),
+                None => (next, HexFill::Unmapped, None),
+            }
         };
         if run == 0 {
             break;
@@ -319,6 +328,26 @@ mod tests {
                 span(0x1030, 8, None, HexFill::Unmapped),
             ]
         );
+    }
+
+    /// A dump can cross many gaps with sections declared in reverse order.
+    ///
+    /// # Panics
+    ///
+    /// If the dump skips a section after a gap.
+    #[test]
+    fn unsorted_section_starts_break_each_gap() {
+        let sections = (0..32)
+            .rev()
+            .map(|i| Section::mapped(".data", 0x1001 + 2 * i, i, 1, true, false))
+            .collect();
+        let p = Program::raw((0..32).collect(), Arch::X86_64, 0, None, sections);
+        let rows = hex_rows(&p, 0x1000, 64);
+        assert_eq!(rows.spans.len(), 64);
+        for (pair, byte) in rows.spans.chunks_exact(2).zip(0u8..) {
+            assert_eq!(pair[0].fill, HexFill::Unmapped);
+            assert_eq!(pair[1].fill, HexFill::Bytes(vec![byte]));
+        }
     }
 
     /// A run without file bytes stops where a file-backed section begins

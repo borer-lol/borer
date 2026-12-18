@@ -1,5 +1,7 @@
 //! Printable string extraction (ASCII and UTF-16LE) as pure functions.
 
+use std::fmt::Write as _;
+
 use crate::analysis::Analysis;
 use crate::num::saturating_usize;
 use crate::program::Program;
@@ -895,7 +897,7 @@ pub fn escape_text(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             _ if breaks.binary_search(&i).is_ok() => {
-                out.push_str(&format!("\\{:03o}", u32::from(c)));
+                let _ = write!(out, "\\{:03o}", u32::from(c));
             }
             _ => out.push(c),
         }

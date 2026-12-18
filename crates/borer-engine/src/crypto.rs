@@ -5,6 +5,8 @@
 //! candidates are keyed on their first byte, so the pass costs `O(bytes)`
 //! regardless of the table size.
 
+use std::fmt::Write as _;
+
 use std::ops::ControlFlow;
 
 use crate::program::Program;
@@ -578,10 +580,7 @@ pub fn rows(hits: &[CryptoHit]) -> String {
     for h in hits {
         let at =
             h.va.map_or_else(|| format!("off={:#x}", h.file_off), |va| format!("{va:#x}"));
-        out.push_str(&format!(
-            "{at:<12} {:<9} {}{}\n",
-            h.section, h.name, h.storage
-        ));
+        let _ = writeln!(out, "{at:<12} {:<9} {}{}", h.section, h.name, h.storage);
     }
     out
 }
