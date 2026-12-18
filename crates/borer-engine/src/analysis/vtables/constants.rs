@@ -97,7 +97,11 @@ pub struct SlotConstant {
 /// * `program` - The loaded image.
 /// * `entry` - The function's entry.
 /// * `bitness` - Decoder bitness, `32` or `64`.
-pub(super) fn returned_constant(program: &Program, entry: u64, bitness: u32) -> Option<u64> {
+pub(in crate::analysis) fn returned_constant(
+    program: &Program,
+    entry: u64,
+    bitness: u32,
+) -> Option<u64> {
     /// Longest encoding of the two instructions: `mov rax, imm64` and `ret`.
     const MAX_BYTES: usize = 11;
     let bytes = program
