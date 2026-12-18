@@ -220,6 +220,8 @@ pub struct PackScript {
     /// Names it proposed for functions the program or an earlier rule
     /// already names, which stay.
     pub kept: usize,
+    /// Names proposed for addresses that are not function entries.
+    pub skipped: usize,
     /// Comments it proposed, which an analysis does not hold.
     pub comments: usize,
     /// What it printed.
@@ -1019,6 +1021,7 @@ pub fn run_pack_scripts(program: &Program, analysis: Analysis) -> Analysis {
     for (mut report, names) in runs {
         for (entry, name) in names {
             let Some(f) = analysis.function_mut(entry) else {
+                report.skipped += 1;
                 continue;
             };
             if matches!(
@@ -1059,6 +1062,13 @@ pub fn pack_scripts_tsv(scripts: &[PackScript]) -> String {
         "# pack scripts: {} ran, {failed} failed, {named} functions named\n",
         scripts.len()
     );
+    for s in scripts.iter().filter(|s| s.skipped != 0) {
+        let _ = writeln!(
+            out,
+            "# {} {} skipped {} (no function at proposed address)",
+            s.pack, s.file, s.skipped
+        );
+    }
     out.push_str("pack\tscript\tnamed\tkept\tcomments\toperations\tresult\n");
     for s in scripts {
         let result = s.error.as_deref().map_or_else(
@@ -1276,7 +1286,7 @@ mod tests {
         pack.scripts = vec![
             (
                 "a.rhai".to_owned(),
-                "rename(0x1010, \"Mine::Thing\"); rename(0x1010, \"Other\"); print(\"done\");"
+                "rename(0x1010, \"Mine::Thing\"); rename(0x1010, \"Other\"); rename(0x7777, \"Missing\"); print(\"done\");"
                     .to_owned(),
             ),
             (
@@ -1302,6 +1312,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\nmine\ta.rhai\t1\t1\t0\t"), "{text}");
+        assert!(
+            text.contains("mine a.rhai skipped 1 (no function at proposed address)"),
+            "{text}"
+        );
         assert!(text.contains("\tdone\n"), "{text}");
     }
 
