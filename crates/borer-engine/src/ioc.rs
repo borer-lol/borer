@@ -742,11 +742,14 @@ fn ipv6(tok: &str) -> Option<Indicator> {
 ///
 /// * `host` - The host name, lowercase.
 fn benign_host(host: &str) -> bool {
+    /// The table is sorted and searched at whole label boundaries.
+    static HOSTS: std::sync::LazyLock<Vec<&str>> =
+        std::sync::LazyLock::new(|| BENIGN_HOSTS.lines().collect());
     host.starts_with("ocsp.")
         || host.starts_with("crl.")
-        || BENIGN_HOSTS
-            .lines()
-            .any(|b| host == b || host.strip_suffix(b).is_some_and(|head| head.ends_with('.')))
+        || std::iter::once(host)
+            .chain(host.match_indices('.').map(|(at, _)| &host[at + 1..]))
+            .any(|suffix| HOSTS.binary_search(&suffix).is_ok())
 }
 
 /// Tells whether a path is one every program of a toolchain carries.
@@ -890,6 +893,12 @@ mod tests {
     fn the_benign_host_table_is_sorted_and_lowercase() {
         let hosts: Vec<&str> = super::BENIGN_HOSTS.lines().collect();
         assert!(!hosts.is_empty());
+        for host in &hosts {
+            assert!(super::benign_host(host));
+            assert!(super::benign_host(&format!("one.two.{host}")));
+        }
+        assert!(!super::benign_host("fakeadobe.com"));
+        assert!(!super::benign_host("adobe.com.invalid"));
         assert!(hosts.windows(2).all(|w| w[0] < w[1]), "not sorted");
         assert!(
             hosts.iter().all(|h| *h == h.to_ascii_lowercase()),
