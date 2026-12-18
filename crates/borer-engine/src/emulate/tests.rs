@@ -597,6 +597,10 @@ fn a_trace_keeps_the_tail_of_a_loop() {
 
 /// A second entry gets its own observations even when execution resumes
 /// with the same registers and memory.
+///
+/// # Panics
+///
+/// If observation data from the preceding run survives.
 #[test]
 fn a_new_run_starts_a_fresh_trace_and_profile() {
     // ASM: mov eax,42; xor eax,eax; ret
@@ -1769,6 +1773,42 @@ fn a_rep_iteration_spends_a_step() {
     assert_eq!(emu.register("rcx"), Some(0x03ff_fffc));
     assert_eq!(emu.register("rdi"), Some(0x2806));
     assert_eq!(run.history.len(), 6);
+}
+
+/// The address size selects the counter and pointers, including their
+/// write width. A zero count leaves the pointers untouched.
+///
+/// # Panics
+///
+/// If the count or pointers use the wrong address width.
+#[test]
+fn a_repeat_obeys_the_decoded_address_size() {
+    // ASM: rep movsb; ret
+    let x86 = image32(&[0xf3, 0xa4, 0xc3], &[42]);
+    // ASM: addr32 rep movsb; ret
+    let x64 = image(&[0x67, 0xf3, 0xa4, 0xc3], &[42]);
+    for p in [&x86, &x64] {
+        let mut emu = Emulator::new(p, 2).expect("emulator");
+        emu.set_register("rcx", 0x1_0000_0001);
+        emu.set_register("rsi", 0x1_0000_2000);
+        emu.set_register("rdi", 0x1_0000_2100);
+        assert_eq!(emu.run(0x1000).stop, Stop::Returned);
+        assert_eq!(emu.peek(0x2100), Some(42));
+        assert_eq!(emu.register("rcx"), Some(0));
+        assert_eq!(emu.register("rdi"), Some(0x2101));
+    }
+    // ASM: addr16 rep stosb; ret
+    let p = image32(&[0x67, 0xf3, 0xaa, 0xc3], &[]);
+    for (count, dest) in [(0, 0x1_ffff), (1, 0x1_0000)] {
+        let mut emu = Emulator::new(&p, 2).expect("emulator");
+        emu.set_register("ecx", 0x1_0000 + count);
+        emu.set_register("edi", 0x1_ffff);
+        let run = emu.run(0x1000);
+        assert_eq!(run.stop, Stop::Returned);
+        assert_eq!(run.history.len(), usize::from(count != 0));
+        assert_eq!(emu.register("ecx"), Some(0x1_0000));
+        assert_eq!(emu.register("edi"), Some(dest));
+    }
 }
 
 /// In 32-bit code a string instruction's pointer wraps at four

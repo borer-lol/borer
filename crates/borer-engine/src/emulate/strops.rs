@@ -2,7 +2,7 @@
 //! their `rep` prefixes.
 
 use super::{Emulator, Stop, mask, sized_ax, width_bits};
-use crate::isa::x86::{Instruction, Mnemonic, Register};
+use crate::isa::x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::num::from_usize;
 
 /// Most iterations one `rep` string instruction runs before it reads as a
@@ -69,9 +69,9 @@ impl Emulator<'_> {
     /// `rep movs` is how a packer copies its decrypted payload into place, so
     /// modeling the string operations is what lets the run materialize a whole
     /// image rather than a handful of bytes. The direction flag chooses the
-    /// step's sign; `repe`/`repne` forms stop early on the zero flag. In
-    /// 32-bit code the pointers wrap at four gigabytes, as the processor's
-    /// do. An implausibly large count reads as a runaway on uninitialized
+    /// step's sign; `repe`/`repne` forms stop early on the zero flag. The
+    /// decoded address size sets the width of both pointers and the
+    /// counter, including address-size overrides. An implausibly large count reads as a runaway on uninitialized
     /// state and stops the run rather than spinning.
     ///
     /// Each iteration past the first spends a step of the budget (the
@@ -110,7 +110,19 @@ impl Emulator<'_> {
         let repe = zf_sensitive && i.has_repe_prefix();
         let repne = zf_sensitive && i.has_repne_prefix();
         let rep = i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix();
-        let mut count = if rep { self.reg(Register::RCX) } else { 1 };
+        let (counter, src, dst) = i
+            .op_kinds()
+            .find_map(|kind| match kind {
+                OpKind::MemorySegSI | OpKind::MemoryESDI => {
+                    Some((Register::CX, Register::SI, Register::DI))
+                }
+                OpKind::MemorySegESI | OpKind::MemoryESEDI => {
+                    Some((Register::ECX, Register::ESI, Register::EDI))
+                }
+                _ => None,
+            })
+            .unwrap_or((Register::RCX, Register::RSI, Register::RDI));
+        let mut count = if rep { self.reg_sized(counter) } else { 1 };
         if count > REP_MAX {
             return Err(Stop::Unmodeled("rep count too large".to_owned()));
         }
@@ -123,45 +135,42 @@ impl Emulator<'_> {
                 self.steps += 1;
             }
             paid = false;
-            let si = self.reg(Register::RSI);
-            let di = self.reg(Register::RDI);
-            let (next_si, next_di) = (
-                self.narrow(si.wrapping_add(step)),
-                self.narrow(di.wrapping_add(step)),
-            );
+            let si = self.reg_sized(src);
+            let di = self.reg_sized(dst);
+            let (next_si, next_di) = (si.wrapping_add(step), di.wrapping_add(step));
             match op {
                 StringOp::Movs => {
                     let v = self.load(si, bytes)?;
                     self.write(di, v, bytes)?;
-                    self.set_reg(Register::RSI, next_si);
-                    self.set_reg(Register::RDI, next_di);
+                    self.set_reg_sized(src, next_si);
+                    self.set_reg_sized(dst, next_di);
                 }
                 StringOp::Stos => {
                     self.write(di, self.reg(Register::RAX), bytes)?;
-                    self.set_reg(Register::RDI, next_di);
+                    self.set_reg_sized(dst, next_di);
                 }
                 StringOp::Lods => {
                     let v = self.load(si, bytes)?;
                     self.set_reg_sized(sized_ax(bytes), v);
-                    self.set_reg(Register::RSI, next_si);
+                    self.set_reg_sized(src, next_si);
                 }
                 StringOp::Scas => {
                     let a = mask(self.reg(Register::RAX), bits);
                     let b = self.load(di, bytes)?;
                     self.compare(a, b, bits);
-                    self.set_reg(Register::RDI, next_di);
+                    self.set_reg_sized(dst, next_di);
                 }
                 StringOp::Cmps => {
                     let a = self.load(si, bytes)?;
                     let b = self.load(di, bytes)?;
                     self.compare(a, b, bits);
-                    self.set_reg(Register::RSI, next_si);
-                    self.set_reg(Register::RDI, next_di);
+                    self.set_reg_sized(src, next_si);
+                    self.set_reg_sized(dst, next_di);
                 }
             }
             count -= 1;
             if rep {
-                self.set_reg(Register::RCX, count);
+                self.set_reg_sized(counter, count);
                 if repe && !self.flags_zero {
                     break;
                 }
