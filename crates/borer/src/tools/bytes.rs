@@ -9,6 +9,46 @@ mod tests {
 
     use crate::params::{ReadKind, ReadParams};
 
+    /// Checks that bytes stay aligned across instructions of different lengths.
+    ///
+    /// # Panics
+    ///
+    /// If either listing loses a column or includes bytes from an earlier row.
+    #[test]
+    fn disassembly_resets_the_byte_column_between_rows() {
+        let text = Section::mapped(".text", 0x1000, 0, 3, false, true);
+        let server = crate::testing::server_with(Program::raw(
+            vec![0x31, 0xc0, 0xc3],
+            Arch::X86_64,
+            0,
+            None,
+            vec![text],
+        ));
+        let listing = |bytes| {
+            borer_front::tools::disassemble(
+                &server,
+                &crate::params::DisassembleParams {
+                    address: "0x1000".to_owned(),
+                    count: Some(2),
+                    bytes: Some(bytes),
+                },
+            )
+            .map_err(crate::errors::failed)
+            .expect("disassembles")
+        };
+        let plain = listing(false);
+        let raw = listing(true);
+        for (addr, hex) in [("0x1000", "31 c0"), ("0x1002", "c3")] {
+            let prefix = format!("{addr}  ");
+            let text = plain
+                .lines()
+                .find_map(|s| s.strip_prefix(&prefix))
+                .expect("row");
+            let expected = format!("{prefix}{hex:<24} {text}");
+            assert!(raw.lines().any(|line| line == expected), "{raw}");
+        }
+    }
+
     /// Every string longer than a read prints says where the rest of it
     /// reads from, and the read from there is whole.
     ///

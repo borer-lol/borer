@@ -242,9 +242,9 @@ impl BorerServer {
                 err_params("compare=path needs value=<address>[,depth=1..6][,max_offset=..0x10000]")
             })?;
             if let Some(m) = module {
-                spec.push_str(&format!(",module={m}"));
+                let _ = write!(spec, ",module={m}");
             }
-            spec.push_str(&format!(",offset={},limit={}", page.offset, page.limit.n));
+            let _ = write!(spec, ",offset={},limit={}", page.offset, page.limit.n);
             if page.count_only {
                 spec.push_str(",count_only");
             }
