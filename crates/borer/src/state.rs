@@ -19,6 +19,16 @@ use crate::errors::{err_params, failed};
 use crate::handover::Resume;
 use crate::params::{LoadBinaryParams, RawArch};
 
+/// Synchronizes the two test callers after they obtain their pending cells.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ColdProbe {
+    /// Waits outside the server locks before either reader can start computing.
+    ready: std::sync::Barrier,
+    /// Counts actual initializations, excluding waiters and cache hits.
+    starts: std::sync::atomic::AtomicUsize,
+}
+
 /// Links cold readers of one program without retaining a second cache after recovery.
 pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Arc<Analysis>>>;
 
@@ -204,7 +214,17 @@ impl BorerServer {
                 shared,
             )
         };
+        #[cfg(test)]
+        if let Some(probe) = &self.cold_probe {
+            probe.ready.wait();
+        }
         let a = Arc::clone(shared.get_or_init(|| {
+            #[cfg(test)]
+            if let Some(probe) = &self.cold_probe {
+                probe
+                    .starts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Arc::new(
                 borer_engine::cancel::Cancel::new()
                     .within(|| Analysis::compute_with(&program, packs)),
@@ -823,6 +843,43 @@ pub(crate) fn read_packs(files: &[String]) -> anyhow::Result<Arc<Packs>> {
 
 #[cfg(test)]
 mod tests {
+    /// Checks that overlapping requests share exactly one computation per load.
+    ///
+    /// # Panics
+    ///
+    /// If either reader fails, computes twice, or receives a previous load's result.
+    #[test]
+    fn concurrent_cold_readers_initialize_once_per_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let probe = Arc::new(super::ColdProbe {
+            ready: Barrier::new(2),
+            starts: AtomicUsize::new(0),
+        });
+        let mut server = crate::testing::raw_server();
+        server.cold_probe = Some(Arc::clone(&probe));
+        let pair = || {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| server.ensure_analysis().expect("second reader"));
+                let first = server.ensure_analysis().expect("first reader");
+                let second = other.join().expect("worker completed");
+                assert!(Arc::ptr_eq(&first, &second));
+                first
+            })
+        };
+        let before = pair();
+        assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+        let _ = server.install(
+            server.loaded().expect("loaded"),
+            Arc::default(),
+            (false, None, super::RawLoad::default()),
+        );
+        let after = pair();
+        assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&before, &after));
+    }
+
     /// Checks that cold callers join the current load's computation only.
     ///
     /// # Panics
