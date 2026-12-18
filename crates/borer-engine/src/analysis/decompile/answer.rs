@@ -591,37 +591,41 @@ pub fn window(text: &str, filter: Option<&str>, offset: Option<u32>, limit: Opti
         return text.to_owned();
     }
     let needle = crate::text::Filter::new(filter);
-    let mut picked: Vec<usize> = (0..total).filter(|&i| needle.accepts(lines[i])).collect();
     let declared = super::declarations_end(text);
-    let mut left_out = String::new();
-    if let (Some(_), Some(end)) = (needle.needle(), declared) {
-        let declaration = |i: usize| i < end && !lines[i].starts_with("//");
-        let kept: Vec<usize> = picked
-            .iter()
-            .copied()
-            .filter(|&i| !declaration(i))
-            .collect();
-        if !kept.is_empty() && kept.len() < picked.len() {
-            left_out = format!(
-                " ({} more in the declarations, offset=0 limit={end} without filter reads them)",
-                picked.len() - kept.len()
-            );
-            picked = kept;
-        }
-    }
     let from = wide(offset.unwrap_or(0));
-    let shown: Vec<usize> = picked.iter().skip(from).take(take).copied().collect();
+    let cutoff = needle.needle().and(declared).unwrap_or(0);
+    let (mut picked, mut decl_hits) = (0usize, 0usize);
+    let (mut shown, mut fallback) = (Vec::new(), Vec::new());
+    for (i, line) in lines.iter().enumerate().filter(|(_, l)| needle.accepts(l)) {
+        let (count, page) = if i < cutoff && !line.starts_with("//") {
+            (&mut decl_hits, &mut fallback)
+        } else {
+            (&mut picked, &mut shown)
+        };
+        if *count >= from && page.len() < take {
+            page.push(i);
+        }
+        *count += 1;
+    }
+    let mut left_out = String::new();
+    if picked == 0 {
+        picked = decl_hits;
+        shown = fallback;
+    } else if decl_hits > 0 {
+        left_out = format!(
+            " ({decl_hits} more in the declarations, offset=0 limit={cutoff} without filter reads them)"
+        );
+    }
     let context = render::scope_headers(&lines, &shown);
     let next = from + shown.len();
-    let more = if next < picked.len() {
+    let more = if next < picked {
         format!("; offset={next} continues")
     } else {
         String::new()
     };
     let mut out = match needle.needle() {
         Some(n) => format!(
-            "// {} of {total} lines carry {n:?}{left_out}, showing {} from {from}{more}",
-            picked.len(),
+            "// {picked} of {total} lines carry {n:?}{left_out}, showing {} from {from}{more}",
             shown.len()
         ),
         None => {
@@ -662,6 +666,22 @@ mod tests {
     use crate::analysis::decompile::replay::tests::{disagreeing, graded};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program, Section};
+
+    /// Pagination counts all statement matches and falls back to declarations
+    /// only when no statement matched anywhere in the function.
+    ///
+    /// # Panics
+    ///
+    /// When a declaration displaces a statement or the match count is clipped.
+    #[test]
+    fn a_filtered_page_keeps_the_full_count() {
+        let text = "uint64_t item, unused;\n\nitem = 5;\nreturn item;\n";
+        let page = super::window(text, Some("item"), Some(1), Some(1));
+        assert!(page.starts_with("// 2 of 4 lines"), "{page}");
+        assert!(page.ends_with("return item;\n"), "{page}");
+        let page = super::window(text, Some("unused"), None, Some(1));
+        assert!(page.ends_with("uint64_t item, unused;\n"), "{page}");
+    }
 
     /// The index's lines carry the check they are handed: a check that
     /// disagrees at a block gives a check line saying so, and with no

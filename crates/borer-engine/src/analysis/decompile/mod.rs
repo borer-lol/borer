@@ -1048,12 +1048,7 @@ fn name_fields(
         let names = cache
             .entry(class.clone())
             .or_insert_with(|| classes::field_names(program, analysis, overlay, class));
-        if names.is_empty() {
-            continue;
-        }
-        for line in &mut lines {
-            *line = rename_fields(line, var, names);
-        }
+        name_object(&mut lines, var, names);
     }
     let singleton = format!("::{}", analysis.packs.name_for("singleton"));
     let singletons = singleton_classes(&lines, &singleton);
@@ -1061,13 +1056,8 @@ fn name_fields(
         let names = cache
             .entry(class.clone())
             .or_insert_with(|| classes::field_names(program, analysis, overlay, class));
-        if names.is_empty() {
-            continue;
-        }
         let var = format!("{class}{singleton}");
-        for line in &mut lines {
-            *line = rename_fields(line, &var, names);
-        }
+        name_object(&mut lines, &var, names);
     }
     let returns = result_classes(analysis, overlay, f);
     if !returns.is_empty() || !singletons.is_empty() {
@@ -1097,9 +1087,11 @@ fn name_fields(
             if names.is_empty() {
                 continue;
             }
-            for line in lines.iter_mut().take(b.to).skip(b.from) {
-                *line = rename_fields(line, &b.var, names);
-            }
+            name_object(
+                lines.get_mut(b.from..b.to).unwrap_or_default(),
+                &b.var,
+                names,
+            );
             if b.rewritten
                 && let Some(line) = lines.get_mut(b.to)
                 && let Some(eq) = line.find(" = ")

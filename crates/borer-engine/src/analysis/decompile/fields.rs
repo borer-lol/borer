@@ -582,24 +582,17 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
                 (off, (format!("field_neg{off:#x}"), *l))
             })
             .collect();
-        renames.push(((*base).to_owned(), above, below));
+        renames.push(((*base).to_owned(), format!(" + {base})"), above, below));
     }
     if renames.is_empty() {
         return (text.to_owned(), LineMap::inserted(lines.len(), 0, 0));
     }
     for line in &mut lines {
-        for (base, names, below) in &renames {
+        for (base, swapped, names, below) in &renames {
             if !line.contains(base.as_str()) {
                 continue;
             }
-            for (off, (name, letter)) in names {
-                order_field(line, base, *off, letter);
-                if *off == 0 {
-                    *line = rename_zero_field(line, base, name, Some(letter));
-                }
-            }
-            *line = rename_typed_fields(line, base, names, " + ");
-            *line = rename_typed_fields(line, base, below, " - ");
+            name_layout(line, base, swapped, names, below);
         }
     }
     let (at, old, new) = (header_len(&lines), lines.len(), headers.len());
@@ -607,6 +600,40 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
     let mut out = lines.join("\n");
     out.push('\n');
     (out, LineMap::inserted(old, at, new))
+}
+
+/// Names fields of one base on a line mentioning it.
+///
+/// # Arguments
+///
+/// * `line` - The line to rewrite.
+/// * `base` - The base variable.
+/// * `swapped` - The suffix of `(offset + base)`.
+/// * `names` - Fields at or above the base.
+/// * `below` - Fields below it.
+fn name_layout(
+    line: &mut String,
+    base: &str,
+    swapped: &str,
+    names: &TypedFields,
+    below: &TypedFields,
+) {
+    if line.contains(swapped) {
+        for (off, (_, letter)) in names {
+            order_field(line, base, *off, letter);
+        }
+    }
+    if let Some((name, letter)) = names.get(&0)
+        && line.contains("*)")
+    {
+        *line = rename_zero_field(line, base, name, Some(letter));
+    }
+    if !names.is_empty() && line.contains(" + ") {
+        *line = rename_typed_fields(line, base, names, " + ");
+    }
+    if !below.is_empty() && line.contains(" - ") {
+        *line = rename_typed_fields(line, base, below, " - ");
+    }
 }
 
 /// Puts the base first only for accesses the layout can name.
@@ -699,6 +726,23 @@ pub(super) fn rename_zero_field(
 
 /// Most class-typed objects whose fields [`decompile_named`] renders by name.
 pub(super) const NAMED_OBJECTS_MAX: usize = 4;
+
+/// Rewrites only lines containing an address based on this object.
+///
+/// # Arguments
+///
+/// * `lines` - The extent where this object binding applies.
+/// * `var` - The object name.
+/// * `names` - Field names by offset.
+pub(super) fn name_object(lines: &mut [String], var: &str, names: &BTreeMap<u64, String>) {
+    if names.is_empty() {
+        return;
+    }
+    let start = format!("{var} + ");
+    for line in lines.iter_mut().filter(|l| l.contains(&start)) {
+        *line = rename_fields(line, var, names);
+    }
+}
 
 /// Rewrites the field accesses of `var` in one line by name.
 ///
