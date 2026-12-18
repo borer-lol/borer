@@ -33,6 +33,30 @@ struct Chunk {
     patched: u8,
 }
 
+impl Chunk {
+    /// Marks a range held and counts new bytes on each side of the split.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - This chunk's address shifted right three bits.
+    /// * `bits` - The byte positions being held.
+    /// * `split` - The address below which bytes are counted separately.
+    ///
+    /// # Returns
+    ///
+    /// New bytes in all and new bytes below the split.
+    fn hold(&mut self, key: u64, bits: u8, split: u64) -> (usize, usize) {
+        let new = bits & !self.held;
+        self.held |= bits;
+        let under = split.saturating_sub(address(key, 0)).min(8);
+        let below = lo8((1u64 << under) - 1);
+        (
+            saturating_usize(u64::from(new.count_ones())),
+            saturating_usize(u64::from((new & below).count_ones())),
+        )
+    }
+}
+
 /// The bytes a run holds, by address, and which of them it wrote outside
 /// the stack.
 ///
@@ -309,6 +333,45 @@ impl Store {
         self.plant_marked(at, bytes, false);
     }
 
+    /// Plants zeros a chunk at a time without changing dirty or patch marks.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - First address, wrapping at the top of the address space.
+    /// * `span` - Number of bytes to hold.
+    pub(super) fn plant_zeros(&mut self, mut at: u64, mut span: u64) {
+        self.clear_watch_in(at, span);
+        while span != 0 {
+            let (key, k) = place(at);
+            let from = usize::from(k);
+            let n = saturating_usize(span).min(8 - from);
+            let c = own_chunk(
+                (&self.base, &mut self.chunks),
+                (self.run_first, &mut self.run),
+                key,
+            );
+            let bits = lo8(((1u64 << n) - 1) << from);
+            let (added, below) = c.hold(key, bits, self.split);
+            self.len += added;
+            self.below += below;
+            c.bytes[from..from + n].fill(0);
+            at = at.wrapping_add(from_usize(n));
+            span -= from_usize(n);
+        }
+    }
+
+    /// Ends a watch when the next write covers the watched byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - First byte written.
+    /// * `span` - Bytes written, wrapping at the top of the address space.
+    fn clear_watch_in(&mut self, at: u64, span: u64) {
+        if self.watch.is_some_and(|w| w.wrapping_sub(at) < span) {
+            self.watch = None;
+        }
+    }
+
     /// Holds a byte set up before a run: as [`Store::set`] unmarked, and
     /// marked patched.
     ///
@@ -341,12 +404,7 @@ impl Store {
             self.plant_marked(at, bytes.iter().copied(), true);
             return;
         };
-        if self
-            .watch
-            .is_some_and(|w| w.wrapping_sub(at) < from_usize(bytes.len()))
-        {
-            self.watch = None;
-        }
+        self.clear_watch_in(at, from_usize(bytes.len()));
         let (first, _) = place(at);
         let (last, _) = place(end - 1);
         let mut shared = self.base.range(first..=last).peekable();
@@ -362,12 +420,9 @@ impl Store {
                 .next_if(|(s, _)| **s == key)
                 .map_or_else(Chunk::default, |(_, c)| *c);
             let bits = lo8(((1u64 << n) - 1) << from);
-            let new = bits & !c.held;
-            let under = self.split.saturating_sub(address(key, 0)).min(8);
-            let below = lo8((1u64 << under) - 1);
-            self.len += saturating_usize(u64::from(new.count_ones()));
-            self.below += saturating_usize(u64::from((new & below).count_ones()));
-            c.held |= bits;
+            let (added, below) = c.hold(key, bits, self.split);
+            self.len += added;
+            self.below += below;
             c.patched |= bits;
             if let Some(dst) = c.bytes.get_mut(from..from + n) {
                 dst.copy_from_slice(now);
@@ -539,6 +594,29 @@ mod tests {
             s.watch(Some(0x5001));
             s.poke_run(at, &[0; 8]);
             assert_eq!(s.watched().is_some(), kept, "a fresh run of 8 at {at:#x}");
+        }
+    }
+
+    /// Chunk zeroing matches byte planting across the wrap and split.
+    #[test]
+    fn zeroed_spans_keep_marks_counts_and_watches() {
+        let mut bulk = Store::split_at(7);
+        bulk.set(5, 9, true);
+        bulk.poke(6, 8);
+        bulk.freeze();
+        bulk.watch(Some(3));
+        let mut bytes = bulk.clone();
+        let at = u64::MAX - 2;
+        bulk.plant_zeros(at, 21);
+        bytes.plant(at, [0; 21]);
+        assert_eq!(bulk.watched(), None);
+        assert_eq!(bulk.len(), bytes.len());
+        assert_eq!(bulk.held_below(7), bytes.held_below(7));
+        assert!(bulk.is_dirty(5));
+        assert!(bulk.any_patched(6..7));
+        for n in 0..22 {
+            let addr = at.wrapping_add(n);
+            assert_eq!(bulk.get(addr), bytes.get(addr));
         }
     }
 
