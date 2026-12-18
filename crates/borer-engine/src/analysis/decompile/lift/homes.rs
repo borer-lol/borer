@@ -471,7 +471,7 @@ pub(in crate::analysis::decompile) fn vector_saves(
     if !homes.save_area || homes.vectors.is_empty() {
         return None;
     }
-    let (test, walked) = al_test(&mut homes, ctx.bitness, code, (succs, preds), entry)?;
+    let test = al_test(&mut homes, ctx.bitness, code, (succs, preds), entry)?;
     let je = code.get(test)?.last()?;
     let block_at =
         |va: u64| (0..code.len()).find(|&b| code[b].first().is_some_and(|i| i.ip() == va));
@@ -491,15 +491,13 @@ pub(in crate::analysis::decompile) fn vector_saves(
         && (fixed..gprs)
             .all(|k| back(gprs - k).is_some_and(|b| homes.saved.get(&k) == Some(&(base - b))));
     let area = base - back(gprs)?;
-    let mut skip = walked;
-    skip.extend([test, save]);
-    (shaped && after_gprs && area_taken(&mut homes, ctx.bitness, code, &skip, area))
+    (shaped && after_gprs && area_taken(&mut homes, ctx.bitness, code, succs, join, area))
         .then_some((test, save))
 }
 
 /// Returns the block ending in a variadic prologue's `test al, al; je`,
 /// reached from the entry with `al` still the caller's count of vector
-/// arguments, and the blocks walked before it.
+/// arguments.
 ///
 /// # Arguments
 ///
@@ -521,12 +519,12 @@ fn al_test(
     code: &[Vec<Instruction>],
     cfg: (&[Vec<usize>], &[Vec<usize>]),
     entry: usize,
-) -> Option<(usize, Vec<usize>)> {
+) -> Option<usize> {
     /// Most blocks walked from the entry to the test.
     const BLOCKS_MAX: usize = 8;
     let (succs, preds) = cfg;
     let mut info = InstructionInfoFactory::new();
-    let mut walked = Vec::new();
+    let mut walked = 1;
     if !preds.get(entry)?.is_empty() {
         return None;
     }
@@ -555,10 +553,10 @@ fn al_test(
         let [next] = succs.get(test)?.as_slice() else {
             break;
         };
-        if walked.len() + 1 == BLOCKS_MAX || preds.get(*next)?.as_slice() != [test] {
+        if walked == BLOCKS_MAX || preds.get(*next)?.as_slice() != [test] {
             return None;
         }
-        walked.push(test);
+        walked += 1;
         test = *next;
     }
     let [.., cmp, je] = code.get(test)?.as_slice() else {
@@ -569,8 +567,7 @@ fn al_test(
         && cmp.op1_kind() == OpKind::Register
         && cmp.op0_register() == Register::AL
         && cmp.op1_register() == Register::AL;
-    (tests_al && je.mnemonic() == Mnemonic::Je && homes.saved_vectors.is_empty())
-        .then_some((test, walked))
+    (tests_al && je.mnemonic() == Mnemonic::Je && homes.saved_vectors.is_empty()).then_some(test)
 }
 
 /// Returns where a block that only saves the vector argument registers
@@ -625,43 +622,63 @@ fn frame_vectors(homes: &mut Homes, bitness: u32, block: &[Instruction]) -> Opti
 /// register save area's start, as `va_start` does for the list's
 /// `reg_save_area`.
 ///
-/// The blocks are read in address order, each from where the prologue
-/// left the stack pointer, as [`late_fixed`] reads them, at most
-/// [`AREA_INSTRS_MAX`] instructions in all.
+/// Follows the paths from the join after the saves, carrying each path's
+/// stack depth and aliases for at most [`AREA_INSTRS_MAX`] instructions.
 ///
 /// # Arguments
 ///
 /// * `homes` - The save area's tracker, past the prologue.
 /// * `bitness` - 64.
 /// * `code` - Each block's instructions.
-/// * `skip` - The prologue's blocks, already read.
+/// * `succs` - Each block's successors.
+/// * `join` - The first block after the saves.
 /// * `area` - The area's start, in bytes from the entry stack pointer.
 fn area_taken(
     homes: &mut Homes,
     bitness: u32,
     code: &[Vec<Instruction>],
-    skip: &[usize],
+    succs: &[Vec<usize>],
+    join: usize,
     area: i64,
 ) -> bool {
     if homes.taken.contains(&area) {
         return true;
     }
-    let frame = homes.below;
-    let mut seen = 0usize;
-    for (b, block) in code.iter().enumerate() {
-        if skip.contains(&b) {
+    let mut work = vec![(join, homes.below, homes.rax, homes.rbp)];
+    let mut seen = BTreeSet::new();
+    let mut left = AREA_INSTRS_MAX;
+    while let Some(state @ (b, below, rax, rbp)) = work.pop() {
+        if !seen.insert(state) {
             continue;
         }
-        homes.below = frame;
+        let Some(block) = code.get(b) else { continue };
+        if block.is_empty() {
+            left = left.saturating_sub(1);
+        }
+        (homes.below, homes.rax, homes.rbp) = (below, rax, rbp);
         for i in block {
-            if seen == AREA_INSTRS_MAX {
+            if left == 0 {
                 return false;
             }
-            seen += 1;
+            left -= 1;
             homes.step(i, bitness);
             if homes.taken.contains(&area) {
                 return true;
             }
+            if matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                homes.rax = None;
+            }
+        }
+        if let Some(next) = succs.get(b) {
+            let room = left.saturating_sub(work.len());
+            work.extend(
+                next.iter()
+                    .take(room)
+                    .map(|&s| (s, homes.below, homes.rax, homes.rbp)),
+            );
         }
     }
     false
