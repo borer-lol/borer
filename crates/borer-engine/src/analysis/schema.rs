@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::classes::{class_of, deref_call, field_names};
-use super::encode::{literal, packed_components};
+use super::encode::{frame_offsets, literal, packed_components};
 use super::{Analysis, Overlay, name_of, plain_text_cached, resolve};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
@@ -532,7 +532,7 @@ fn sink_of(lines: &[&str], at: usize, local: &str) -> Option<(String, Option<Str
 /// * `bits` - The bit count read.
 fn packed_reads(text: &str, call: &Call, buffer: &str, bits: u64) -> Vec<Field> {
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let parts = packed_components(&lines, buffer, bits);
+    let parts = packed_components(&frame_offsets(&lines), buffer, bits);
     if parts.is_empty() {
         return Vec::new();
     }
@@ -841,6 +841,10 @@ struct Written {
 /// # Arguments
 ///
 /// * `fields` - Reads in order, with their children.
+///
+/// # Returns
+///
+/// The prefix fitting the shared budget, including any truncated child list.
 fn bounded_fields(fields: impl Iterator<Item = Field>) -> Vec<Field> {
     /// Spends one field and as many of its children as fit.
     ///
@@ -848,6 +852,10 @@ fn bounded_fields(fields: impl Iterator<Item = Field>) -> Vec<Field> {
     ///
     /// * `left` - The remaining field budget.
     /// * `field` - The next read.
+    ///
+    /// # Returns
+    ///
+    /// Whether the field itself fits, even if some children had to be dropped.
     fn keep(left: &mut usize, field: &mut Field) -> bool {
         if *left == 0 {
             return false;
@@ -1015,8 +1023,12 @@ impl<'a> Ctx<'a> {
         info.slots
             .iter()
             .filter_map(|&entry| self.schema(entry, Some(class)).map(|s| (entry, s)))
-            .filter(|(_, s)| weight(&s.fields).0 > 0)
-            .max_by_key(|(_, s)| (is_wire(&s.stream, &wire), weight(&s.fields)))
+            .filter_map(|(entry, s)| {
+                let (reads, far, _) = weight(&s.fields);
+                (reads > 0).then(|| ((is_wire(&s.stream, &wire), reads, far), (entry, s)))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, pair)| pair)
     }
 }
 
@@ -1435,14 +1447,14 @@ pub(crate) fn returned_bytes(
 /// * `text` - The reader's pseudo-C.
 /// * `stream` - Its stream parameter.
 fn cursor_step<'t>(text: &'t str, stream: &str) -> Option<&'t str> {
+    let readers = std::cell::LazyCell::new(|| {
+        text.lines()
+            .filter(|l| l.contains(stream) && !l.contains(" += "))
+            .collect::<Vec<_>>()
+    });
     text.lines()
         .filter_map(|l| l.trim().split_once(" += "))
-        .find(|(lhs, _)| {
-            has_word(lhs, stream)
-                && text
-                    .lines()
-                    .any(|l| !l.contains(" += ") && l.contains(lhs.trim()))
-        })
+        .find(|(lhs, _)| has_word(lhs, stream) && readers.iter().any(|l| l.contains(lhs.trim())))
         .map(|(_, step)| step.trim_end_matches(';'))
 }
 
@@ -1452,9 +1464,13 @@ fn cursor_step<'t>(text: &'t str, stream: &str) -> Option<&'t str> {
 /// # Arguments
 ///
 /// * `fields` - The fields to count.
-fn weight(fields: &[Field]) -> (usize, usize) {
-    fields.iter().fold((0, 0), |(n, far), f| {
-        let (below, _) = weight(&f.children);
+///
+/// # Returns
+///
+/// Recognized reads, greatest offset and total fields visited, including unknowns.
+fn weight(fields: &[Field]) -> (usize, usize, usize) {
+    fields.iter().fold((0, 0, 0), |(n, far, seen), f| {
+        let (below, _, children) = weight(&f.children);
         let counted = usize::from(f.bytes > 0 || f.kind != "?") + below;
         let off = f
             .dest
@@ -1462,8 +1478,25 @@ fn weight(fields: &[Field]) -> (usize, usize) {
             .and_then(|(_, o)| super::parse_addr(o.trim()))
             .and_then(|o| usize::try_from(o).ok())
             .unwrap_or(0);
-        (n + counted, far.max(off))
+        (n + counted, far.max(off), seen + 1 + children)
     })
+}
+
+/// Marks a schema whose decoder ranking and read count use a bounded prefix.
+///
+/// # Arguments
+///
+/// * `seen` - Fields visited, including nested and unknown reads.
+///
+/// # Returns
+///
+/// A notice at the field limit, otherwise an empty suffix.
+fn field_notice(seen: usize) -> &'static str {
+    if seen >= FIELDS_MAX {
+        " (field limit reached)"
+    } else {
+        ""
+    }
 }
 
 /// Picks the virtual of a class that reads the most off a stream, and its
@@ -1471,7 +1504,8 @@ fn weight(fields: &[Field]) -> (usize, usize) {
 ///
 /// A base class's slot, shared by every command, reads the header the
 /// derived class's own decoder reads past, so among slots reading the same
-/// number of fields the one landing farthest into the object wins.
+/// number of fields the one landing farthest into the object wins. Both
+/// counts use only the first `FIELDS_MAX` fields across all nesting levels.
 ///
 /// # Arguments
 ///
@@ -1580,11 +1614,12 @@ pub fn schemas_tsv(
         let (value, class) = (row.value, row.class);
         match row.found {
             Some((entry, s)) => {
+                let (reads, _, seen) = weight(&s.fields);
                 let _ = writeln!(
                     out,
-                    "{value:#x}	{class}	{entry:#x}	{}	{}",
-                    weight(&s.fields).0,
-                    compact_fields(&s.fields)
+                    "{value:#x}	{class}	{entry:#x}	{reads}	{}{}",
+                    compact_fields(&s.fields),
+                    field_notice(seen)
                 );
             }
             None => {
@@ -1684,11 +1719,12 @@ fn render_schema(analysis: &Analysis, overlay: &Overlay, s: &Schema, class: &str
     } else {
         format!(" into a {class}")
     };
+    let (reads, _, seen) = weight(&s.fields);
     let mut out = format!(
-        "# schema read by {name} @ {:#x} from {}{object}: {} reads\n",
+        "# schema read by {name} @ {:#x} from {}{object}: {reads} reads{}\n",
         s.entry,
         s.stream,
-        weight(&s.fields).0
+        field_notice(seen)
     );
     out.push_str("order\tdest\tname\tkind\tbytes\tvia\trepeat\n");
     render_fields(&mut out, &s.fields, "");
@@ -1781,6 +1817,10 @@ mod tests {
 
     /// A cut path cannot hide a nested write on a shorter path or borrow
     /// that path's extra depth on a later visit.
+    ///
+    /// # Panics
+    ///
+    /// When a nested read is missing or exceeds the shared field budget.
     #[test]
     fn reader_memo_respects_remaining_depth() {
         let image = Program::raw_x64(&[0xc3]);
@@ -1809,6 +1849,9 @@ mod tests {
         group.children = vec![full.fields[0].clone(); 2];
         let limited = bounded_fields(std::iter::repeat(group));
         assert_eq!(limited.len(), FIELDS_MAX.div_ceil(3));
+        assert_eq!(weight(&limited).2, FIELDS_MAX);
+        assert!(field_notice(weight(&limited).2).contains("limit reached"));
+        assert_eq!(field_notice(weight(&limited[1..]).2), "");
         assert_eq!(limited.last().unwrap().children.len(), (FIELDS_MAX - 1) % 3);
         if usize::BITS == 64 {
             assert_eq!(ctx.written_by("sub_1020", 1, 0).extent, usize::MAX);

@@ -12,7 +12,7 @@
 //! each came from, following helpers into the members they write.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::classes::{FieldLabel, deref_pointee, field_labels};
@@ -293,25 +293,25 @@ fn stream_vars(
         }
         if let Some((lhs, rhs)) = line.split_once(" = ")
             && let Some(rhs) = rhs.strip_suffix(';')
-            && identifiers(lhs).len() == 1
-            && identifiers(rhs).len() == 1
-            && rhs.trim() == identifiers(rhs)[0]
+            && words(lhs).count() == 1
+            && words(rhs).eq([rhs.trim()])
             && vars.iter().any(|v| v == rhs.trim())
             && !vars.iter().any(|v| v == lhs.trim())
         {
             vars.push(lhs.trim().to_owned());
         }
     }
-    if seed.is_some() {
-        let copies = vars.clone();
-        vars.retain(|v| {
-            Some(v.as_str()) == seed
-                || !lines.iter().any(|l| {
-                    l.split_once(" = ").is_some_and(|(lhs, rhs)| {
-                        lhs.trim() == v && !copies.iter().any(|c| c == rhs.trim_end_matches(';'))
-                    })
-                })
-        });
+    if let Some(seed) = seed
+        && vars.len() > 1
+    {
+        let copies = vars.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let reassigned = lines
+            .iter()
+            .filter_map(|line| line.split_once(" = "))
+            .filter(|(_, rhs)| !copies.contains(rhs.trim_end_matches(';')))
+            .map(|(lhs, _)| lhs.trim())
+            .collect::<BTreeSet<_>>();
+        vars.retain(|v| v == seed || !reassigned.contains(v.as_str()));
     }
     (vars, param)
 }
@@ -480,13 +480,26 @@ fn fixed_kind(bits: u64, declared: Option<&str>) -> String {
     }
 }
 
+/// Indexes frame locals once across all wide writes of this function.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines.
+pub(crate) fn frame_offsets(lines: &[&str]) -> BTreeSet<i64> {
+    lines
+        .iter()
+        .flat_map(|line| words(line))
+        .filter_map(crate::analysis::protos::local_depth)
+        .collect()
+}
+
 /// The locals a buffer written whole is made of, in address order, each
 /// with its width: `&local_18` written as 120 bits spans the locals from
 /// `local_18` up to fifteen bytes above it.
 ///
 /// # Arguments
 ///
-/// * `lines` - The function's lines, trimmed.
+/// * `frame` - The offsets found in the function's lines.
 /// * `buffer` - The buffer variable.
 /// * `bits` - The bit count written.
 ///
@@ -494,24 +507,23 @@ fn fixed_kind(bits: u64, declared: Option<&str>) -> String {
 ///
 /// `(local, bytes)` pairs, or none when the buffer is not a frame local
 /// or nothing else lies inside it.
-pub(crate) fn packed_components(lines: &[&str], buffer: &str, bits: u64) -> Vec<(String, u64)> {
+pub(crate) fn packed_components(
+    frame: &BTreeSet<i64>,
+    buffer: &str,
+    bits: u64,
+) -> Vec<(String, u64)> {
     let Some(base) = crate::analysis::protos::local_depth(buffer) else {
         return Vec::new();
     };
     let low = base.saturating_sub_unsigned(bits.div_ceil(8));
-    let mut offsets: Vec<i64> = Vec::new();
-    for line in lines {
-        for word in identifiers(line) {
-            if let Some(off) = crate::analysis::protos::local_depth(word)
-                && off > low
-                && off <= base
-                && !offsets.contains(&off)
-            {
-                offsets.push(off);
-            }
-        }
-    }
-    offsets.sort_unstable_by(|a, b| b.cmp(a));
+    let offsets: Vec<i64> = frame
+        .range((
+            std::ops::Bound::Excluded(low),
+            std::ops::Bound::Included(base),
+        ))
+        .rev()
+        .copied()
+        .collect();
     if offsets.len() < 2 {
         return Vec::new();
     }
@@ -663,18 +675,23 @@ impl<'a> Ctx<'a> {
     ///
     /// # Arguments
     ///
-    /// * `lines` - The function's lines.
+    /// * `frame` - The function's frame offsets, built on first use.
     /// * `buffer` - The local containing the write.
     /// * `bits` - Bits written.
     ///
     /// # Returns
     ///
     /// The components that fit, the first already reserved by the site.
-    fn packed_fields(&self, lines: &[&str], buffer: &str, bits: u64) -> Vec<(String, u64)> {
+    fn packed_fields(
+        &self,
+        frame: &std::cell::LazyCell<BTreeSet<i64>, impl FnOnce() -> BTreeSet<i64>>,
+        buffer: &str,
+        bits: u64,
+    ) -> Vec<(String, u64)> {
         if bits <= 64 {
             return Vec::new();
         }
-        let mut parts = packed_components(lines, buffer, bits);
+        let mut parts = packed_components(frame, buffer, bits);
         let extra = self.reserve_fields(parts.len().saturating_sub(1));
         parts.truncate(1 + extra);
         parts
@@ -689,6 +706,7 @@ impl<'a> Ctx<'a> {
     /// * `depth` - Helpers still allowed below.
     fn writes_of(&self, lines: &[&str], sites: &[Site], depth: usize) -> Vec<Write> {
         let types = declared_types(lines);
+        let frame = std::cell::LazyCell::new(|| frame_offsets(lines));
         let mut out: Vec<Write> = Vec::new();
         for site in sites {
             if self.reserve_fields(1) == 0 {
@@ -696,7 +714,7 @@ impl<'a> Ctx<'a> {
             }
             let mut writes = match &site.raw {
                 Raw::Bits { bits, buffer } => {
-                    let parts = self.packed_fields(lines, buffer, *bits);
+                    let parts = self.packed_fields(&frame, buffer, *bits);
                     if parts.is_empty() {
                         vec![Write {
                             order: String::new(),
@@ -744,14 +762,10 @@ impl<'a> Ctx<'a> {
                 Raw::Run { pointer, count } => {
                     let source = field_of(pointer)
                         .or_else(|| {
-                            identifiers(pointer)
-                                .into_iter()
-                                .find(|w| is_carrier(w))
-                                .and_then(|w| {
-                                    source_of(lines, site.line, w).or_else(|| {
-                                        out_arg_source(lines, site.line, w).map(|(f, _)| f)
-                                    })
-                                })
+                            words(pointer).find(|w| is_carrier(w)).and_then(|w| {
+                                source_of(lines, site.line, w)
+                                    .or_else(|| out_arg_source(lines, site.line, w).map(|(f, _)| f))
+                            })
                         })
                         .unwrap_or_else(|| "?".to_owned());
                     let count = if is_carrier(count) {
@@ -1777,7 +1791,7 @@ return;
     #[test]
     fn a_packed_buffer_spans_the_frame_base() {
         let lines = ["local_8 = local_4 = local_0 = local_m4 = 0;"];
-        let parts = packed_components(&lines, "local_8", 128);
+        let parts = packed_components(&frame_offsets(&lines), "local_8", 128);
         let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -1803,7 +1817,7 @@ return;
         };
         assert_eq!((*bits, buffer.as_str()), (120, "local_18"));
         let lines: Vec<&str> = MOVE.lines().map(str::trim).collect();
-        let parts = packed_components(&lines, buffer, *bits);
+        let parts = packed_components(&frame_offsets(&lines), buffer, *bits);
         let widths: Vec<u64> = parts.iter().map(|(_, w)| *w).collect();
         assert_eq!(widths, [2, 2, 2, 1, 1, 1, 4, 2], "{parts:?}");
         assert_eq!(parts[0].0, "local_18");
