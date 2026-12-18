@@ -424,13 +424,27 @@ pub fn routes(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Vec<
     out
 }
 
-/// Keeps the first message name in display order for each port and id.
+/// Keeps the first resolved name for each port and id, falling back to
+/// generated class and id labels only when no cast names the message.
 ///
 /// # Arguments
 ///
 /// * `routes` - The declarations from all accept methods.
 fn dedup_routes(routes: &mut Vec<Route>) {
-    routes.sort_by(|a, b| (&a.class, a.id, &a.message).cmp(&(&b.class, b.id, &b.message)));
+    /// Sorts generated labels after concrete class names for a route.
+    ///
+    /// # Arguments
+    ///
+    /// * `route` - The declaration to rank.
+    ///
+    /// # Returns
+    ///
+    /// A key that ranks concrete names ahead of positional names within a route.
+    fn key(route: &Route) -> (&str, u64, bool, &str) {
+        let fallback = route.message.starts_with("id@") || route.message.starts_with("class_");
+        (&route.class, route.id, fallback, &route.message)
+    }
+    routes.sort_by(|a, b| key(a).cmp(&key(b)));
     routes.dedup_by(|a, b| a.class == b.class && a.id == b.id);
 }
 
@@ -524,6 +538,9 @@ mod tests {
         assert_eq!(rows[0].accept, 10);
         assert_eq!(rows[1].id, 2);
         assert_eq!(rows[2].class, "B");
+        let mut missing = vec![route("C", 1, "id@0x1", 40), route("C", 1, "z::Real", 50)];
+        dedup_routes(&mut missing);
+        assert_eq!(missing[0].message, "z::Real");
     }
 
     /// One port's accept virtual: two ids, each inserted if absent.
