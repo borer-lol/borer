@@ -4,7 +4,8 @@
 //! An address is the base plus an immediate or an extended, shifted index
 //! register, or a literal's absolute address; a pre-indexed access writes
 //! the address back to the base and a post-indexed one the base plus the
-//! offset, after the access. Ordering does not matter to one thread, so an
+//! offset, after the access. An indexed load writing its own base is
+//! constrained unpredictable and stops unmodeled. Ordering does not matter to one thread, so an
 //! acquire or release form is its plain form, a store-exclusive always
 //! succeeds, and an atomic is a load and a store.
 
@@ -165,6 +166,9 @@ impl Machine<'_> {
     pub(super) fn load_one(&mut self, i: &Insn, width: Width) -> Result<(), Stop> {
         let (rt, bits) = register(i, 0)?;
         let (addr, back) = self.address(i, 1)?;
+        if back.is_some_and(|(base, _)| base == rt) {
+            return Err(unmodeled(i));
+        }
         let v = self.load_as(addr, width, bits)?;
         self.set_reg(rt, bits, v);
         self.write_back(back);
@@ -205,6 +209,9 @@ impl Machine<'_> {
         let (first, bits) = register(i, 0)?;
         let (second, _) = register(i, 1)?;
         let (addr, back) = self.address(i, 2)?;
+        if back.is_some_and(|(base, _)| base == first || base == second) {
+            return Err(unmodeled(i));
+        }
         let step = from_usize(width_bytes(width, bits));
         let a = self.load_as(addr, width, bits)?;
         let b = self.load_as(addr.wrapping_add(step), width, bits)?;

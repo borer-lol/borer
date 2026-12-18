@@ -671,7 +671,7 @@ fn half(h: u64) -> f64 {
     let magnitude = if exp == 0 {
         f64::from(frac) * pow2(24).recip()
     } else if exp == 0x1f {
-        f64::NAN
+        if frac == 0 { f64::INFINITY } else { f64::NAN }
     } else {
         f64::from_bits((u64::from(exp + 1023 - 15) << 52) | (u64::from(frac) << 42))
     };
@@ -710,7 +710,7 @@ fn to_half(x: f64) -> u16 {
         )]
         return sign | u16::try_from(units.round_ties_even() as u64).unwrap_or(0x3ff);
     }
-    let scaled = a / pow2((e - 10).cast_unsigned().into());
+    let scaled = a / 2f64.powi(e - 10);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the scaled magnitude is under 2048, so the rounding keeps every bit"
@@ -721,4 +721,22 @@ fn to_half(x: f64) -> u16 {
         return sign | 0x7c00;
     }
     sign | ((u16::try_from(e + 15).unwrap_or(31)) << 10) | u16::try_from(m - 0x400).unwrap_or(0)
+}
+
+/// Signed powers round-trip every finite half, including subnormals.
+/// Both infinities stay distinct from the NaNs beside them.
+///
+/// # Panics
+///
+/// If re-encoding changes a represented value.
+#[test]
+fn half_precision_round_trips() {
+    for h in 0..=u16::MAX {
+        let v = half(u64::from(h));
+        if h & 0x7fff > 0x7c00 {
+            assert!(v.is_nan());
+        } else {
+            assert_eq!(to_half(v), h);
+        }
+    }
 }
