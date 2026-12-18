@@ -1565,7 +1565,7 @@ struct Places<'g> {
     /// Its graph.
     g: &'g Graph,
     /// What each set of places reaches, computed once.
-    cache: FxHashMap<Vec<u32>, Rc<Reach>>,
+    cache: FxHashMap<Rc<[u32]>, Rc<Reach>>,
 }
 
 impl Places<'_> {
@@ -1583,7 +1583,7 @@ impl Places<'_> {
     /// # Returns
     ///
     /// The reach, or `None` once the fuel runs out.
-    fn reach(&mut self, from: &[u32], fuel: &mut usize) -> Option<Rc<Reach>> {
+    fn reach(&mut self, from: &Rc<[u32]>, fuel: &mut usize) -> Option<Rc<Reach>> {
         if let Some(r) = self.cache.get(from) {
             return Some(Rc::clone(r));
         }
@@ -1615,7 +1615,7 @@ impl Places<'_> {
         r.calls.sort_unstable();
         r.calls.dedup();
         let r = Rc::new(r);
-        self.cache.insert(from.to_vec(), Rc::clone(&r));
+        self.cache.insert(Rc::clone(from), Rc::clone(&r));
         Some(r)
     }
 
@@ -1979,6 +1979,29 @@ mod tests {
         assert_eq!(calls_in("return _set_app_type(a1);", &names), vec![k]);
         assert!(calls_in("return my_set_app_type(a1);", &names).is_empty());
         assert!(calls_in("return x__imp__set_app_type(a1);", &names).is_empty());
+    }
+
+    /// A repeated set of places shares its backing slice and its reach.
+    ///
+    /// # Panics
+    ///
+    /// When a second, equal set spends fuel or misses the saved reach.
+    #[test]
+    fn equal_places_reuse_the_first_reach() {
+        let mut g = Graph::default();
+        let ret = g.add(Node::Ret, 0);
+        let mut places = Places {
+            g: &g,
+            cache: FxHashMap::default(),
+        };
+        let from: Rc<[u32]> = Rc::from([ret]);
+        let mut fuel = 1;
+        let first = places.reach(&from, &mut fuel).expect("return");
+        assert_eq!(Rc::strong_count(&from), 2);
+        let second = places
+            .reach(&Rc::from([ret]), &mut fuel)
+            .expect("cached return");
+        assert!(Rc::ptr_eq(&first, &second) && second.ret);
     }
 
     /// Every chain of silent steps into one cycle stops on the same node.
