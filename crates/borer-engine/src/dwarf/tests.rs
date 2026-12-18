@@ -350,6 +350,30 @@ fn named(dies: &mut Vec<u8>, name: &str) {
     dies.push(0);
 }
 
+/// Appends an enum that mixes valid names with control words and keywords.
+///
+/// # Arguments
+///
+/// * `dies` - The entries in a test unit.
+fn mixed_enum(dies: &mut Vec<u8>) {
+    dies.push(0x05);
+    named(dies, "E");
+    dies.push(4);
+    for (name, value) in [
+        ("A", 0u8),
+        ("if", 1),
+        ("true", 2),
+        ("B", 3u8),
+        ("int", 4),
+        ("retaddr", 5),
+    ] {
+        dies.push(0x06);
+        named(dies, name);
+        dies.push(value);
+    }
+    dies.push(0x00);
+}
+
 /// A struct's members and an enum's constants land as the types the
 /// user-type language spells.
 ///
@@ -378,15 +402,7 @@ fn struct_members_and_enum_constants_land_as_types() {
     dies.push(0x04);
     dies.extend_from_slice(&char_at.to_le_bytes());
     let enum_at = die_at(&dies);
-    dies.push(0x05);
-    named(&mut dies, "E");
-    dies.push(4);
-    for (name, value) in [("A", 0u8), ("B", 3u8)] {
-        dies.push(0x06);
-        named(&mut dies, name);
-        dies.push(value);
-    }
-    dies.push(0x00);
+    mixed_enum(&mut dies);
     dies.push(0x01);
     named(&mut dies, "Point");
     dies.push(16);
