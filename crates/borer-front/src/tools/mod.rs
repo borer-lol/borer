@@ -275,14 +275,27 @@ pub fn slim(mut schema: Map<String, Value>) -> Map<String, Value> {
             }
         }
     }
-    if !defs.is_empty()
-        && Value::Object(schema.clone())
-            .to_string()
-            .contains("\"$ref\"")
-    {
+    if !defs.is_empty() && (schema.contains_key("$ref") || schema.values().any(has_reference)) {
         schema.insert("$defs".to_owned(), Value::Object(defs));
     }
     schema
+}
+
+/// Checks whether a schema still links to another definition.
+///
+/// # Arguments
+///
+/// * `value` - A schema or one of its nested values.
+///
+/// # Returns
+///
+/// Whether any nested object or array contains a reference.
+fn has_reference(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(has_reference),
+        Value::Array(values) => values.iter().any(has_reference),
+        _ => false,
+    }
 }
 
 /// Slims one parameter's schema in place ([`slim`]).
@@ -643,6 +656,38 @@ mod tests {
             refused.message,
             "failed to deserialize parameters: missing field `uri`"
         );
+    }
+
+    /// Locates an invalid optional enum without blaming an accepted alias.
+    ///
+    /// # Panics
+    ///
+    /// If either failure names the wrong argument.
+    #[test]
+    fn deserialization_names_referenced_enums() {
+        use super::params::{FunctionsParams, ReadParams};
+        let args = serde_json::json!({"sort": "unknown", "limit": 1});
+        let err = parse::<FunctionsParams>(args.as_object().expect("map")).expect_err("sort");
+        assert!(err.message.contains("field `sort`"), "{}", err.message);
+        let args = serde_json::json!({"kind": "byte", "address": "0", "count": -1});
+        let err = parse::<ReadParams>(args.as_object().expect("map")).expect_err("count");
+        assert!(err.message.contains("field `count`"), "{}", err.message);
+    }
+
+    /// Distinguishes nested references from text that only spells `$ref`.
+    ///
+    /// # Panics
+    ///
+    /// If unused definitions survive or a nested link loses its definition.
+    #[test]
+    fn definitions_follow_reference_keys() {
+        use serde_json::json;
+        let mut schema = serde_json::Map::new();
+        schema.insert("$defs".to_owned(), json!({"T": {"type": "string"}}));
+        schema.insert("description".to_owned(), json!("$ref"));
+        assert!(!super::slim(schema.clone()).contains_key("$defs"));
+        schema.insert("oneOf".to_owned(), json!([{"$ref":"#/$defs/T"}]));
+        assert!(super::slim(schema).contains_key("$defs"));
     }
 
     /// Every schema the catalog gives has its keys sorted at every level.
