@@ -127,13 +127,19 @@ fn straight_line(instrs: &[Insn]) -> (Vec<Insn>, Option<Insn>, Option<u64>) {
 /// register, which the seeds then start near.
 ///
 /// `cmp`, `cmn`, `tst`, `teq` and a `cbz` or `cbnz` compare; a register
-/// compared with itself starts near zero.
+/// compared with itself starts near zero. Rotate repeated comparisons of
+/// the same register across seeds so earlier tests also get boundary cases.
 ///
 /// # Arguments
 ///
 /// * `instrs` - The block's instructions.
-fn comparands(instrs: &[Insn]) -> BTreeMap<Key, Near> {
-    let mut near = BTreeMap::new();
+/// * `seed` - The verification's seed.
+///
+/// # Returns
+///
+/// A seed-dependent starting point for each compared register.
+fn comparands(instrs: &[Insn], seed: u64) -> BTreeMap<Key, Near> {
+    let mut hints = BTreeMap::<Key, Vec<Near>>::new();
     for i in instrs {
         let (rn, src) = if let Op::Dp {
             kind: kind @ (DpKind::Cmp | DpKind::Cmn | DpKind::Tst | DpKind::Teq),
@@ -161,7 +167,10 @@ fn comparands(instrs: &[Insn]) -> BTreeMap<Key, Near> {
                 } else {
                     k
                 };
-                near.insert(Key::A32(rn), Near::Constant(k));
+                hints
+                    .entry(Key::A32(rn))
+                    .or_default()
+                    .push(Near::Constant(k));
             }
             Operand::Reg {
                 rm: rm @ Reg::R(b),
@@ -169,15 +178,27 @@ fn comparands(instrs: &[Insn]) -> BTreeMap<Key, Near> {
                 ..
             } if b != a => {
                 let (lo, hi) = if a < b { (rn, rm) } else { (rm, rn) };
-                near.insert(Key::A32(hi), Near::Register(Key::A32(lo)));
+                hints
+                    .entry(Key::A32(hi))
+                    .or_default()
+                    .push(Near::Register(Key::A32(lo)));
             }
             Operand::Reg { rm, amount: 0, .. } if rm == rn => {
-                near.insert(Key::A32(rn), Near::Constant(0));
+                hints
+                    .entry(Key::A32(rn))
+                    .or_default()
+                    .push(Near::Constant(0));
             }
             Operand::Reg { .. } | Operand::RegShift { .. } => {}
         }
     }
-    near
+    hints
+        .into_iter()
+        .filter_map(|(key, suggestions)| {
+            let ix = usize::try_from(seed % crate::num::from_usize(suggestions.len())).ok()?;
+            Some((key, *suggestions.get(ix)?))
+        })
+        .collect()
 }
 
 /// Seeds the VFP registers on the machine and in the evaluator's state
@@ -245,7 +266,7 @@ fn run<'p>(
     let mut seeded = Seeded::new(pristine, seed, (entry, start), 32, line.len() + 1);
     let mut all = line;
     all.extend(jcc);
-    seeded.registers(general(), &comparands(&all));
+    seeded.registers(general(), &comparands(&all, seed));
     seeded.stack();
     seed_vfp(&mut seeded.emu, &mut seeded.st, &mut seeded.rng);
     let begin = instrs.first().map_or(start, |i| i.va);
@@ -346,6 +367,30 @@ mod tests {
         let run =
             |seed, out: &mut _| run(&pristine, seed, &mut ctx, AT, AT, &instrs, out).expect("run");
         tried(run, compare, spoil)
+    }
+
+    /// Boundary cases from both comparisons are available across seeds.
+    ///
+    /// # Panics
+    ///
+    /// If either comparison never contributes a seed.
+    #[test]
+    fn repeated_comparisons_seed_both_operands() {
+        // ASM: cmp r1, #5 ; cmp r1, r0 ; bx lr
+        let p = image(Arch::Arm, &[0xe351_0005, 0xe151_0000, 0xe12f_ff1e]);
+        let analysis = Analysis::compute(&p);
+        let f = analysis.function(AT).expect("function");
+        let code = decode_blocks(&p, f).swap_remove(0);
+        let r1 = Key::A32(Reg::R(1));
+        let r0 = Key::A32(Reg::R(0));
+        assert_eq!(
+            super::comparands(&code, 1).get(&r1),
+            Some(&super::Near::Register(r0))
+        );
+        assert_eq!(
+            super::comparands(&code, 2).get(&r1),
+            Some(&super::Near::Constant(5))
+        );
     }
 
     /// An equality test of two registers, or of one with itself, is tried

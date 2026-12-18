@@ -86,9 +86,9 @@ impl Owned {
 /// Looks for a state in which two terms differ in their low bits.
 ///
 /// The variables start next to the constants the terms are built with,
-/// at zero, one and the signed and unsigned limits, or at random; a state
-/// in which one starts inside the function's own frame ([`Owned`]) is not
-/// tried.
+/// at zero, one and the signed and unsigned limits, or at random. Redraw
+/// a variable inside the function's own frame ([`Owned`]) once before
+/// rejecting the state, preserving all the other variables' draws.
 ///
 /// # Arguments
 ///
@@ -114,7 +114,7 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
     near.dedup();
     let len = from_usize(near.len()).max(1);
     for p in 0..SEARCH_POINTS {
-        let ins: FxHashMap<Key, u64> = inputs
+        let Some(ins) = inputs
             .iter()
             .zip(0u64..)
             .map(|((k, bits), j)| {
@@ -125,12 +125,19 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
                     near[usize::try_from((h >> 2) % len).unwrap_or(0)]
                 };
                 let lift = SIGNS[usize::try_from((h >> 3) % from_usize(SIGNS.len())).unwrap_or(0)];
-                (*k, v.wrapping_add(lift) & low(*bits))
+                let mut value = v.wrapping_add(lift) & low(*bits);
+                if owned.holds(value) {
+                    value = splitmix(h) & low(*bits);
+                    if owned.holds(value) {
+                        return None;
+                    }
+                }
+                Some((*k, value))
             })
-            .collect();
-        if ins.values().any(|v| owned.holds(*v)) {
+            .collect::<Option<FxHashMap<Key, u64>>>()
+        else {
             continue;
-        }
+        };
         let at = Point {
             ins: &ins,
             seed: splitmix(p),
@@ -155,4 +162,30 @@ fn splitmix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// Near draws at zero and the sign boundaries all fall inside the frame.
+/// A redraw still finds two distinct input values outside it.
+///
+/// # Panics
+///
+/// When the search loses the counterexample or accepts a frame address.
+#[test]
+fn redraws_frame_addresses_without_admitting_them() {
+    let owned = Owned {
+        lo: 0,
+        len: 200,
+        mask: u64::MAX,
+    };
+    let claim = Claimed {
+        text: term::Term::In(Key::Tmp(0), 8),
+        machine: term::Term::In(Key::Tmp(1), 8),
+        bits: 8,
+    };
+    let point = search(&claim, 64, owned).expect("a counterexample");
+    assert_eq!(point.len(), 2);
+    for k in [Key::Tmp(0), Key::Tmp(1)] {
+        assert!(point.get(&k).is_some_and(|x| (200..=255).contains(x)));
+    }
+    assert_ne!(point.get(&Key::Tmp(0)), point.get(&Key::Tmp(1)));
 }
