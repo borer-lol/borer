@@ -155,7 +155,7 @@ fn saved_timestamp(between: &[Instruction], second: Mnemonic) -> [Register; 6] {
     held[1] = Register::RDX;
     let mut count = 2usize;
     for n in between {
-        if let Some(dest) = copied_timestamp(n, &held[..count]) {
+        if let Some(dest) = copied_register(n, &held[..count], 4) {
             if count < held.len() && !held[..count].contains(&dest) {
                 held[count] = dest;
                 count += 1;
@@ -172,13 +172,23 @@ fn saved_timestamp(between: &[Instruction], second: Mnemonic) -> [Register; 6] {
     held
 }
 
-/// The full register a full-width `mov` copies out of `held`.
-fn copied_timestamp(n: &Instruction, held: &[Register]) -> Option<Register> {
+/// Returns the destination of a copy that preserves the tracked bytes.
+///
+/// # Arguments
+///
+/// * `n` - The candidate move.
+/// * `held` - Full registers holding the original value.
+/// * `width` - Minimum bytes for a timestamp half or a pointer.
+///
+/// # Returns
+///
+/// The full destination register, or `None` for a partial or unrelated copy.
+fn copied_register(n: &Instruction, held: &[Register], width: usize) -> Option<Register> {
     if n.mnemonic() != Mnemonic::Mov
         || n.op_count() != 2
         || n.op0_kind() != OpKind::Register
         || n.op1_kind() != OpKind::Register
-        || n.op0_register().size() < 4
+        || n.op0_register().size() < width
         || !held.contains(&n.op1_register().full_register())
     {
         return None;
@@ -284,7 +294,7 @@ fn difference_checked(instrs: &[Instruction], at: usize) -> bool {
             return true;
         }
         flags &= !n.rflags_modified();
-        if let Some(dest) = copied_timestamp(n, &held[..count]) {
+        if let Some(dest) = copied_register(n, &held[..count], 4) {
             if count < held.len() && !held[..count].contains(&dest) {
                 held[count] = dest;
                 count += 1;
@@ -815,17 +825,19 @@ fn peb_read(instrs: &[Instruction]) -> Option<(u64, &'static str)> {
         }
         let direct = (seg == Register::FS && disp == 0x30) || (seg == Register::GS && disp == 0x60);
         let teb = (seg == Register::FS && disp == 0x18) || (seg == Register::GS && disp == 0x30);
+        let width = if seg == Register::GS { 8 } else { 4 };
+        let origin = pointer_dest(i, width);
         if direct {
             return Some((
                 i.ip(),
-                peb_field(&instrs[at + 1..], pointer_dest(i), Register::None),
+                peb_field(&instrs[at + 1..], origin, Register::None, width),
             ));
         }
-        if teb {
-            let origin = pointer_dest(i);
-            if teb_indexes_peb(&instrs[at + 1..], origin) {
-                return Some((i.ip(), peb_field(&instrs[at + 1..], Register::None, origin)));
-            }
+        if teb && teb_indexes_peb(&instrs[at + 1..], origin, width) {
+            return Some((
+                i.ip(),
+                peb_field(&instrs[at + 1..], Register::None, origin, width),
+            ));
         }
     }
     None
@@ -855,7 +867,12 @@ fn reads_fixed_segment(i: &Instruction) -> bool {
 /// * `rest` - The instructions after the segment read.
 /// * `peb` - The register that read loaded the PEB into, or none.
 /// * `teb` - The register that read loaded the TEB into, or none.
-fn peb_field(rest: &[Instruction], peb: Register, teb: Register) -> &'static str {
+/// * `width` - The pointer width in bytes.
+///
+/// # Returns
+///
+/// A recognized field label, or `peb read` if the read is inconclusive.
+fn peb_field(rest: &[Instruction], peb: Register, teb: Register, width: usize) -> &'static str {
     let mut pebs = [Register::None; 4];
     let mut tebs = [Register::None; 4];
     let (mut np, mut nt) = (0usize, 0usize);
@@ -865,8 +882,9 @@ fn peb_field(rest: &[Instruction], peb: Register, teb: Register) -> &'static str
         if let Some(label) = peb_field_read(n, &pebs[..np], &rest[k + 1..]) {
             return label;
         }
-        let to_peb = copied_timestamp(n, &pebs[..np]).or_else(|| peb_pointer(n, &tebs[..nt]));
-        let to_teb = copied_timestamp(n, &tebs[..nt]);
+        let to_peb =
+            copied_register(n, &pebs[..np], width).or_else(|| peb_pointer(n, &tebs[..nt], width));
+        let to_teb = copied_register(n, &tebs[..nt], width);
         drop_timestamp(n, &mut pebs, &mut np);
         drop_timestamp(n, &mut tebs, &mut nt);
         if let Some(dest) = to_peb {
@@ -888,8 +906,17 @@ fn hold(held: &mut [Register], count: &mut usize, reg: Register) {
 }
 
 /// The register a PEB or TEB read writes.
-fn pointer_dest(i: &Instruction) -> Register {
-    if i.op0_kind() == OpKind::Register {
+///
+/// # Arguments
+///
+/// * `i` - Candidate pointer load.
+/// * `width` - Pointer size in bytes.
+///
+/// # Returns
+///
+/// The full register, or `Register::None` for a partial or non-register write.
+fn pointer_dest(i: &Instruction, width: usize) -> Register {
+    if i.op0_kind() == OpKind::Register && i.op0_register().size() == width {
         i.op0_register().full_register()
     } else {
         Register::None
@@ -979,7 +1006,17 @@ fn other_global_flag(n: &Instruction, after: &[Instruction]) -> bool {
 ///
 /// The base has to be `origin` or a copy of it. Another register is a
 /// different object.
-fn teb_indexes_peb(rest: &[Instruction], origin: Register) -> bool {
+///
+/// # Arguments
+///
+/// * `rest` - Instructions following the initial load.
+/// * `origin` - Register holding the thread pointer.
+/// * `width` - Pointer size in bytes.
+///
+/// # Returns
+///
+/// Whether a tracked register supplies the base of a full pointer load.
+fn teb_indexes_peb(rest: &[Instruction], origin: Register, width: usize) -> bool {
     if origin == Register::None {
         return false;
     }
@@ -987,10 +1024,10 @@ fn teb_indexes_peb(rest: &[Instruction], origin: Register) -> bool {
     held[0] = origin;
     let mut count = 1usize;
     for n in rest.iter().take(4) {
-        if peb_pointer(n, &held[..count]).is_some() {
+        if peb_pointer(n, &held[..count], width).is_some() {
             return true;
         }
-        if let Some(dest) = copied_timestamp(n, &held[..count]) {
+        if let Some(dest) = copied_register(n, &held[..count], width) {
             if count < held.len() && !held[..count].contains(&dest) {
                 held[count] = dest;
                 count += 1;
@@ -1008,7 +1045,17 @@ fn teb_indexes_peb(rest: &[Instruction], origin: Register) -> bool {
 /// at `0x30` (32-bit) or eight at `0x60` (64-bit). An `lea` is an address
 /// inside the TEB, and eight bytes at `0x30` is the 64-bit TEB's self
 /// pointer.
-fn peb_pointer(n: &Instruction, held: &[Register]) -> Option<Register> {
+///
+/// # Arguments
+///
+/// * `n` - Candidate pointer load.
+/// * `held` - Registers that still hold the thread pointer.
+/// * `width` - Pointer size in bytes.
+///
+/// # Returns
+///
+/// The loaded register, or `None` when the address or width does not match.
+fn peb_pointer(n: &Instruction, held: &[Register], width: usize) -> Option<Register> {
     if n.mnemonic() != Mnemonic::Mov
         || n.op0_kind() != OpKind::Register
         || n.memory_index() != Register::None
@@ -1017,11 +1064,37 @@ fn peb_pointer(n: &Instruction, held: &[Register]) -> Option<Register> {
         return None;
     }
     let (_, disp, base) = memory(n)?;
-    let width = n.op0_register().size();
-    if !matches!((disp, width), (0x30, 4) | (0x60, 8)) || !held.contains(&base.full_register()) {
+    if n.op0_register().size() != width
+        || !matches!((disp, width), (0x30, 4) | (0x60, 8))
+        || !held.contains(&base.full_register())
+    {
         return None;
     }
     Some(n.op0_register().full_register())
+}
+
+/// Only a full pointer copy can identify a PEB field through the destination.
+///
+/// # Panics
+///
+/// If a partial register copy still identifies a pointer field.
+#[test]
+fn a_truncated_peb_pointer_loses_its_fields() {
+    let read = |copy: &[u8]| {
+        // ASM: mov rax, gs:[0x60]; mov ecx,eax or mov rcx,rax; mov al,[rcx+2]
+        let mut bytes = vec![0x65, 0x48, 0x8b, 4, 0x25, 0x60, 0, 0, 0];
+        bytes.extend_from_slice(copy);
+        bytes.extend([0x8a, 0x41, 2]);
+        let code: Vec<_> = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        peb_read(&code)
+    };
+    assert_eq!(read(&[0x89, 0xc1]), Some((0, "peb read")));
+    assert_eq!(
+        read(&[0x48, 0x89, 0xc1]),
+        Some((0, "peb read (BeingDebugged)"))
+    );
 }
 
 /// The bare import names this function calls, in lower case.
