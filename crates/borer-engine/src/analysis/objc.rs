@@ -989,13 +989,14 @@ pub fn objc_tsv(a: &Analysis, filter: &str, window: Window<'_>) -> String {
     let q = filter.to_lowercase();
     let mut rows: Vec<String> = Vec::new();
     let mut add = |owner: &str, superclass: &str, list: &[ObjcMethod]| {
-        let matches = |sel: &str| {
-            q.is_empty() || owner.to_lowercase().contains(&q) || sel.to_lowercase().contains(&q)
-        };
-        if list.is_empty() && matches("") {
+        let all = super::render::lower_contains(owner, &q);
+        if list.is_empty() && all {
             rows.push(format!("{owner}\t{superclass}\t\t\t"));
         }
-        for m in list.iter().filter(|m| matches(&m.selector)) {
+        for m in list
+            .iter()
+            .filter(|m| all || super::render::lower_contains(&m.selector, &q))
+        {
             rows.push(format!(
                 "{owner}\t{superclass}\t{}\t{}\t{}",
                 if m.class_method { '+' } else { '-' },
@@ -1059,4 +1060,31 @@ pub fn objc_tsv(a: &Analysis, filter: &str, window: Window<'_>) -> String {
     }
     out.push_str(&window.next_page(total, shown));
     out
+}
+
+/// Owner matches keep all methods, while a selector match keeps its own row.
+///
+/// # Panics
+///
+/// If a filter changes the count across pages.
+#[test]
+fn owner_and_selector_filters_preserve_the_page_total() {
+    let mut a = Analysis::default();
+    a.objc.classes.push(ObjcClass {
+        name: "Window".into(),
+        superclass: None,
+        address: 0x1000,
+        methods: ["close", "open"]
+            .into_iter()
+            .map(|name| ObjcMethod {
+                selector: name.to_owned(),
+                class_method: false,
+                imp: None,
+            })
+            .collect(),
+    });
+    assert!(objc_tsv(&a, "WIN", Window::first(1)).contains("showing 1 of 2 rows"));
+    let selected = objc_tsv(&a, "CLOSE", Window::first(2));
+    assert!(selected.contains("showing 1 of 1 rows"));
+    assert!(selected.contains("\tclose\t"));
 }

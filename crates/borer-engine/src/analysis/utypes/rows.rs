@@ -142,12 +142,17 @@ pub fn type_rows(
 ) -> TypeRows {
     let q = filter.map(str::to_lowercase);
     let all = memo(p, a, o);
-    let kept = all.iter().filter(|r| {
+    let mut total = 0;
+    let mut rows = Vec::new();
+    for r in all.iter().filter(|r| {
         q.as_deref()
-            .is_none_or(|q| r.name.to_lowercase().contains(q))
-    });
-    let total = kept.clone().count();
-    let rows = kept.skip(offset).take(limit).cloned().collect();
+            .is_none_or(|q| crate::analysis::render::lower_contains(&r.name, q))
+    }) {
+        if total >= offset && rows.len() < limit {
+            rows.push(r.clone());
+        }
+        total += 1;
+    }
     TypeRows { rows, total }
 }
 

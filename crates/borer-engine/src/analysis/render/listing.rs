@@ -438,7 +438,7 @@ fn function_matches(f: &Function, o: &Overlay, q: &str, hex_q: &str) -> bool {
 ///
 /// # Returns
 /// Whether `needle` appears in `hay` in any case.
-pub(super) fn lower_contains(hay: &str, needle: &str) -> bool {
+pub(in crate::analysis) fn lower_contains(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }

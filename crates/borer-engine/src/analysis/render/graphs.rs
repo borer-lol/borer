@@ -66,7 +66,8 @@ impl Cut {
 /// # Arguments
 ///
 /// * `n` - The node count.
-/// * `root` - The node the walk starts from.
+/// * `root` - The node the walk starts from. An absent root leaves the
+///   walk in node order, starting at zero for any nonempty graph.
 /// * `edges` - Each edge's source and target node.
 ///
 /// # Returns
@@ -137,6 +138,7 @@ enum Visit {
 /// * `root` - The node on the top layer.
 /// * `edges` - The edges; each `back` is set here.
 pub(super) fn draw<E>(sizes: Vec<(u32, u32)>, root: usize, edges: &mut [Link<E>]) -> Drawing {
+    let root = if root < sizes.len() { root } else { 0 };
     let pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.from, e.to)).collect();
     let back = back_edges(sizes.len(), root, &pairs);
     for (e, &b) in edges.iter_mut().zip(&back) {
@@ -155,6 +157,17 @@ pub(super) fn draw<E>(sizes: Vec<(u32, u32)>, root: usize, edges: &mut [Link<E>]
             .collect(),
         root,
     })
+}
+
+/// Missing roots keep the same cycle orientation as node zero.
+///
+/// # Panics
+///
+/// If the fallback depends on traversal order.
+#[test]
+fn absent_roots_use_node_order() {
+    assert!(back_edges(0, 0, &[]).is_empty());
+    assert_eq!(back_edges(2, 2, &[(0, 1), (1, 0)]), [false, true]);
 }
 
 /// Most nodes a typed graph holds; a larger cap asked for is lowered to

@@ -224,7 +224,9 @@ pub fn callgraph(
         .filter(|t| !drawn.contains(t))
         .collect();
     let mut out = String::from("graph TD\n");
+    let mut indices = BTreeMap::new();
     for (i, &n) in g.nodes.iter().enumerate() {
+        indices.insert(n, i);
         match g.imports.get(&n) {
             Some(name) => {
                 let _ = writeln!(out, "  n{i}([\"{}\"])", sanitize_label(name));
@@ -239,10 +241,7 @@ pub fn callgraph(
         }
     }
     for (from, to) in &g.edges {
-        if let (Some(i), Some(j)) = (
-            g.nodes.iter().position(|n| n == from),
-            g.nodes.iter().position(|n| n == to),
-        ) {
+        if let (Some(i), Some(j)) = (indices.get(from), indices.get(to)) {
             let _ = writeln!(out, "  n{i} --> n{j}");
         }
     }

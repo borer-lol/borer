@@ -172,16 +172,24 @@ pub fn symbol_rows(
         .symbols
         .iter()
         .take_while(|_| !crate::cancel::Cancel::raised())
-        .filter(|s| {
-            kind.is_none_or(|k| s.kind == k)
-                && q.as_ref().is_none_or(|q| {
-                    lower_contains(&s.name, q)
-                        || lower_contains(&demangled_or_raw(bare_name(&s.name)), q)
-                })
-        })
+        .filter(|s| kind.is_none_or(|k| s.kind == k))
     {
+        let mut displayed = None;
+        if let Some(q) = &q
+            && !lower_contains(&s.name, q)
+        {
+            let bare = bare_name(&s.name);
+            if !bare.starts_with(['?', '_']) && !bare.contains('!') {
+                continue;
+            }
+            let name = demangled_or_raw(bare);
+            if !lower_contains(&name, q) {
+                continue;
+            }
+            displayed = Some(name);
+        }
         if total >= offset && matched.len() < limit {
-            matched.push(s);
+            matched.push((s, displayed));
         }
         total += 1;
     }
@@ -195,7 +203,7 @@ pub fn symbol_rows(
     });
     let rows = matched
         .into_iter()
-        .map(|s| {
+        .map(|(s, displayed)| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
             let slot = match held {
@@ -218,7 +226,7 @@ pub fn symbol_rows(
             SymbolRow {
                 kind: s.kind,
                 addr: symbol_addr(s),
-                name: demangled_or_raw(bare),
+                name: displayed.unwrap_or_else(|| demangled_or_raw(bare)),
                 module: module.map(str::to_owned),
                 slot,
                 forward,
