@@ -1010,9 +1010,13 @@ fn a_tail_call_repeats_identically() {
 /// Checks the float argument on both sides of the call after rendering its caller.
 #[test]
 fn a_float_parameter_survives_rendering_the_caller_first() {
-    let caller = dc(0x5590);
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let caller = decompile(&p, &a, &o, 0x5590).expect("caller");
     assert!(caller.contains("sub_5580(a2, *(float*)a2)"), "{caller}");
-    assert!(dc(0x5580).contains("float a2"));
+    let callee = decompile(&p, &a, &o, 0x5580).expect("callee");
+    assert!(callee.contains("float a2"), "{callee}");
 }
 
 /// An unsigned comparison of a sign-extended value compares its unsigned
@@ -1360,6 +1364,10 @@ fn a_library_object_is_declared_at_its_library_type() {
 }
 
 /// Two symbols at one address can describe different views of its bytes.
+///
+/// # Panics
+///
+/// If an unrelated alias supplies the global's type.
 #[test]
 fn a_global_prefers_the_debug_type_of_its_named_alias() {
     use borer_engine::analysis::utypes::TypeExpr;
@@ -1891,6 +1899,17 @@ fn only_an_address_argument_keeps_the_counter_inside_its_guard() {
         let text = cleanup(&body);
         assert_eq!(text.contains("for ("), counted, "{text}");
     }
+}
+
+/// Earlier removals leave the later copy's read positions intact.
+///
+/// # Panics
+///
+/// If a temporary survives solely because of an intermediate copy.
+#[test]
+fn temporary_copies_fold_through_other_copies() {
+    let body = "tmp_1 = rax;\ntmp_2 = tmp_1;\ntmp_3 = rdx;\nsub_1(tmp_1, tmp_2, tmp_3);\n";
+    assert_eq!(cleanup(body), "sub_1(rax, rax, rdx);\n");
 }
 
 /// Assignment text in a message cannot overwrite a copied value. The
