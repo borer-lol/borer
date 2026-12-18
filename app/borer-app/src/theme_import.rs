@@ -21,15 +21,12 @@ use gpui::{
     AsyncApp, AsyncWindowContext, DismissEvent, EventEmitter, FocusHandle, Focusable, Task,
     WeakEntity,
 };
-use settings::Settings as _;
-use theme::{Appearance, SystemAppearance, ThemeFamily};
-use theme_settings::{
-    ThemeFamilyContent, ThemeSettings, deserialize_user_theme, refine_theme_family,
-};
+use theme::{Appearance, ThemeFamily};
+use theme_settings::{ThemeFamilyContent, deserialize_user_theme, refine_theme_family};
 use ui::prelude::*;
 use workspace::{ModalView, Workspace};
 
-use crate::app_settings::{BORER_THEME, choose_theme, save_settings};
+use crate::app_settings::{BORER_THEME, ThemeChange, change_theme};
 use crate::binary::{ONE_FILE, ask_paths};
 use crate::theme_contract::{Failure, check};
 use crate::user_themes::{MAX_THEME_BYTES, claim, parse_theme, read_capped, register};
@@ -437,14 +434,7 @@ impl ImportReport {
             this.update(cx, |this, cx| match done {
                 Ok(_) => {
                     if let Some((name, appearance)) = first.filter(|_| use_it) {
-                        let system = SystemAppearance::global(cx).0;
-                        let current = &ThemeSettings::get_global(cx).theme;
-                        let chosen = choose_theme(current, &name, appearance, system);
-                        save_settings(
-                            "theme",
-                            move |content| content.theme.theme = Some(chosen),
-                            cx,
-                        );
+                        change_theme(ThemeChange::Select { name, appearance }, cx);
                     }
                     theme_settings::reload_theme(cx);
                     cx.emit(DismissEvent);

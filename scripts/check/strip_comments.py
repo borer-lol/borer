@@ -103,7 +103,11 @@ def _block_comment(src: str, i: int, out: list[str]) -> int:
             return end + 1
         return end
     if not _whole_line(src, i):
-        _trim_indent(out)
+        if end == len(src) or src[end].isspace():
+            _trim_indent(out)
+        elif out and not out[-1][-1].isspace():
+            # The comment itself separated two tokens.
+            out.append(" ")
     return end
 
 
@@ -324,6 +328,10 @@ def _self_check() -> None:
         '    let multi = "head\n// kept\n"; // trailing\n'
         "    /* outer /* inner */ still */\n"
         "    let x = 1; /* gone */\n"
+        "    let/* first *//* second */value = x;\n"
+        "    let /* note */ bits = x &/* borrow */&value;\n"
+        "    let ratio = x / /* deref */*divisor;\n"
+        "    fn get(value: u8, returnvalue: u8) -> u8 { return /* note */value }\n"
         "    /** kept doc */\n"
         "    /*** dropped */\n"
         "    let y = 2;\n"
@@ -352,6 +360,10 @@ def _self_check() -> None:
         '";\n'
         '    let multi = "head\n// kept\n";\n'
         "    let x = 1;\n"
+        "    let value = x;\n"
+        "    let bits = x & &value;\n"
+        "    let ratio = x / *divisor;\n"
+        "    fn get(value: u8, returnvalue: u8) -> u8 { return value }\n"
         "    /** kept doc */\n"
         "    let y = 2;\n"
         '    let dash = "em — café";\n'

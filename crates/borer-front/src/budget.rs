@@ -77,10 +77,10 @@ pub fn over_budget(len: usize) -> bool {
 /// Cuts an answer to `budget` bytes at the last whole line, with a note on
 /// what was left out; an answer within the budget is kept whole.
 ///
-/// The answer's `# since=` (or `%% since=`) line stays last, since the
-/// reader passes it back to be told nothing changed: the cut took it with
-/// the rest of the tail. The note says how this reader narrows: a tool by
-/// its parameters, a URI by its suffixes and its filter.
+/// The answer's `# since=` (or `%% since=`) line stays last so the reader
+/// can pass the tag back. Blank lines after a tag stay only when the
+/// tag and its padding fit the longest tag line.
+/// The note says how this reader narrows by tool parameters or URI suffixes.
 ///
 /// # Arguments
 ///
@@ -88,15 +88,30 @@ pub fn over_budget(len: usize) -> bool {
 /// * `budget` - Most bytes kept, the tag line included.
 /// * `narrow` - How its reader asks for less.
 pub fn cut_to(text: String, budget: usize, narrow: Narrow) -> String {
+    /// Longest tag line in bytes, including a CRLF.
+    const TAG_MAX: usize = "%% since=00000000\r\n".len();
     if text.len() <= budget {
         return text;
     }
-    let last_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
-    let last = &text[last_at..];
-    let (body, tag, mark) = if last.starts_with("# since=") {
-        (&text[..last_at], last, "#")
-    } else if last.starts_with("%% since=") {
-        (&text[..last_at], last, "%%")
+    let content = text.trim_end();
+    let last_at = content
+        .bytes()
+        .rev()
+        .take(TAG_MAX + 1)
+        .position(|b| b == b'\n')
+        .map_or(0, |trailing| content.len() - trailing);
+    let last = &content[last_at..];
+    let valid = |value: &str| {
+        let digits = value.trim();
+        (1..=8).contains(&digits.len()) && u32::from_str_radix(digits, 16).is_ok()
+    };
+    let (body, tag, mark) = if last.len() <= TAG_MAX
+        && let Some((mark @ ("#" | "%%"), value)) = last.split_once(" since=")
+        && valid(value)
+    {
+        let tail = &text[last_at..];
+        let tag = if tail.len() <= TAG_MAX { tail } else { last };
+        (&text[..last_at], tag, mark)
     } else {
         (text.as_str(), "", "#")
     };
@@ -118,4 +133,63 @@ pub fn cut_to(text: String, budget: usize, narrow: Narrow) -> String {
         &body[..cut],
         text.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Narrow, cut_to};
+
+    /// A final line that resembles a tag still counts toward the byte budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a non-tag displaces a whole line or survives the cut.
+    #[test]
+    fn a_since_prefix_alone_does_not_keep_a_line() {
+        for line in [
+            "# since=",
+            "# since=today",
+            "%% since=123456789",
+            "# since=0000beef and more",
+        ] {
+            let cut = cut_to(format!("one\n{line}\n"), 4, Narrow::Tool);
+            assert!(cut.starts_with("one\n# cut at 4 of "), "{cut}");
+            assert!(cut.contains("(1 of 2 lines)"), "{cut}");
+            assert!(!cut.contains("since="), "{cut}");
+        }
+    }
+
+    /// A cut preserves the tag line exactly, including its line ending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cut drops a line that fits, changes a tag or counts it as text.
+    #[test]
+    fn a_since_tag_keeps_its_spelling_and_line_ending() {
+        for tag in ["# since=A", "# since=deadbeef\n", "%% since=0000beef\r\n"] {
+            let cut = cut_to(format!("one\né\n{tag}"), 4 + tag.len(), Narrow::Uri);
+            assert!(cut.starts_with("one\n"), "{cut}");
+            assert!(cut.contains("(1 of 2 lines)"), "{cut}");
+            assert!(cut.ends_with(tag), "{cut}");
+        }
+    }
+
+    /// Blank lines leave the last tag visible without keeping excess padding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a cut loses the tag or keeps an oversized tail.
+    #[test]
+    fn a_since_tag_survives_trailing_blank_lines() {
+        let cut = cut_to("one\né\n# since=A\n\n".to_owned(), 15, Narrow::Tool);
+        assert!(
+            cut.starts_with("one\n# cut at 4 of 18 bytes (1 of 2 lines)"),
+            "{cut}"
+        );
+        assert!(cut.ends_with("\n# since=A\n\n"), "{cut}");
+        let padded = format!("one\né\n%% since= +A\r\n{}", " \r\n".repeat(256));
+        let cut = cut_to(padded, 18, Narrow::Uri);
+        assert!(cut.starts_with("one\n%% cut at 4 of "), "{cut}");
+        assert!(cut.ends_with("\n%% since= +A"), "{cut}");
+    }
 }
