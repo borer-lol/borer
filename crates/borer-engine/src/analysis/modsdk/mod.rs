@@ -303,7 +303,13 @@ pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Sdk {
             Some(c) => {
                 let room = stated.size.bytes() >= word
                     && stated.fields.first().is_none_or(|f| f.off >= word);
-                c.fields.retain(|f| room && f.ty == Ty::VTable);
+                if room {
+                    c.fields.retain(|f| f.ty == Ty::VTable);
+                } else {
+                    c.fields.clear();
+                    c.vtable = None;
+                    c.slots.clear();
+                }
                 c.fields.extend(stated.fields);
                 c.size = stated.size;
                 c.notes = vec!["fields as the overlay states them".to_owned()];

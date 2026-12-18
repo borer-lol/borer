@@ -75,7 +75,7 @@ pub fn reclass(sdk: &Sdk) -> anyhow::Result<Vec<u8>> {
 /// # Returns
 ///
 /// The XML; past [`super::FILE_MAX`] bytes, or under a raised
-/// [`crate::cancel::Cancel`], cut at the next class, which [`super::fits`]
+/// [`crate::cancel::Cancel`], cut at the next field or class, which [`super::fits`]
 /// refuses.
 #[must_use]
 pub fn data_xml(sdk: &Sdk) -> String {
@@ -153,6 +153,9 @@ pub fn data_xml(sdk: &Sdk) -> String {
 /// * `parts` - Its bytes in order, up to where the nodes stop.
 fn nodes(out: &mut String, sdk: &Sdk, class: &Class, parts: &[Part<'_>]) {
     for &part in parts {
+        if super::full(out) {
+            break;
+        }
         let Part::Field(f) = part else {
             if let Part::Pad(_, len) = part {
                 hex(out, "", "", len);

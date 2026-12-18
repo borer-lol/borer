@@ -286,10 +286,10 @@ fn signature_rows(p: &Program, a: &Analysis, f: &Function) -> String {
     });
     let refs = crate::analysis::referenced_signatures(p, a, f.entry);
     for l in &refs.lines {
-        rows.push_str(&format!("references the signature of: {l}\n"));
+        let _ = writeln!(rows, "references the signature of: {l}");
     }
     if let Some(more) = refs.showing() {
-        rows.push_str(&format!("signatures referenced: {more}\n"));
+        let _ = writeln!(rows, "signatures referenced: {more}");
     }
     rows
 }

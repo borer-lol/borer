@@ -11,6 +11,7 @@
 //! spell is refused with a message naming it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 mod rows;
 
@@ -408,7 +409,9 @@ impl TypeExpr {
         for s in suffixes.iter().rev() {
             match s {
                 None => out.push_str(if star_run { "*" } else { " *" }),
-                Some(n) => out.push_str(&format!("[{n}]")),
+                Some(n) => {
+                    let _ = write!(out, "[{n}]");
+                }
             }
             star_run = s.is_none();
         }

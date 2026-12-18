@@ -73,8 +73,8 @@ pub struct ClassHeaders {
 /// [`header`]'s opening, forward declarations and addresses; each class's
 /// header includes it and holds the class's vtable struct and packed
 /// struct, so a mod includes only the classes it touches. The classes
-/// stop once their text passes [`super::FILE_MAX`] bytes, as the single
-/// header's do, or they reach [`HEADERS_MAX`] files, and the rest are
+/// stop once the shared header or their own text passes [`super::FILE_MAX`]
+/// bytes, as the single header's do, or they reach [`HEADERS_MAX`] files, and the rest are
 /// counted as left out.
 ///
 /// # Arguments
@@ -101,7 +101,8 @@ pub fn class_headers(sdk: &Sdk) -> ClassHeaders {
         let Some(id) = names.structs.get(&c.name) else {
             continue;
         };
-        if bytes > super::FILE_MAX || classes.len() >= HEADERS_MAX {
+        if shared.len() > super::FILE_MAX || bytes > super::FILE_MAX || classes.len() >= HEADERS_MAX
+        {
             break;
         }
         let text = format!(

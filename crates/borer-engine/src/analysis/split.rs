@@ -725,6 +725,24 @@ mod tests {
         );
     }
 
+    /// Builds a function with one source citation per call.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The function's name.
+    /// * `cites` - Source paths in call order.
+    ///
+    /// # Returns
+    ///
+    /// The synthetic source text, with the citations in input order.
+    fn head(name: &str, cites: &[&str]) -> String {
+        let mut text = format!("// {name} @ 0x1000: 9 instructions\n");
+        for (line, path) in cites.iter().enumerate() {
+            let _ = writeln!(text, "  f(\"x\", \"{path}\", {line});");
+        }
+        text
+    }
+
     /// A function's source file is the one its `// source:` line names.
     ///
     /// The only file cited wins, then the one its class names among two or
@@ -737,13 +755,6 @@ mod tests {
     #[test]
     fn a_function_is_filed_as_its_source_line_names_it_and_a_tie_is_not() {
         use crate::analysis::decompile::unit_of;
-        let head = |name: &str, cites: &[&str]| {
-            let mut text = format!("// {name} @ 0x1000: 9 instructions\n");
-            for (line, path) in cites.iter().enumerate() {
-                text.push_str(&format!("  f(\"x\", \"{path}\", {line});\n"));
-            }
-            text
-        };
         let class = head("Vec::Push", &["inc/vec.h", "net/a.cpp", "net/a.cpp"]);
         assert_eq!(unit_of(&class).as_deref(), Some("inc/vec.h"));
         let skill = head(
@@ -805,13 +816,7 @@ mod tests {
             .collect(),
             ..Sources::default()
         };
-        let text = |cites: &[&str]| {
-            let mut t = "// f @ 0x1000: 9 instructions\n".to_owned();
-            for (line, p) in cites.iter().enumerate() {
-                t.push_str(&format!("  f(\"x\", \"{p}\", {line});\n"));
-            }
-            t
-        };
+        let text = |cites: &[&str]| head("f", cites);
         assert_eq!(s.filed(1, &text(&["a/x.cpp", "a/y.cpp"])), Filed::Tie);
         assert_eq!(s.filed(2, &text(&["x.cpp"])), Filed::Ambiguous);
         assert_eq!(s.filed(3, &text(&["q/other.cpp"])), Filed::Unmatched);
