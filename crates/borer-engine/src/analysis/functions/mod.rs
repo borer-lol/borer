@@ -1694,7 +1694,7 @@ pub(crate) fn string_at(program: &Program, va: u64) -> bool {
 /// * `entry` - The function's entry address.
 /// * `recs` - The decoded instructions in address order.
 /// * `tables` - Resolved jump tables.
-/// * `tail_nops` - The `nop`s that end the function after such a call.
+/// * `tail_nops` - The `nop`s that end the function after such a call, sorted.
 /// * `ended` - The calls the walk found never return, sorted: each ends
 ///   its block with no successor, though the instruction after it may
 ///   start a block other paths reach.
@@ -1716,7 +1716,7 @@ fn build_blocks(
     for (_, rec) in recs {
         match rec.flow {
             FlowControl::Next => {}
-            FlowControl::ConditionalBranch => {
+            FlowControl::ConditionalBranch | FlowControl::XbeginXabortXend => {
                 leaders.extend(rec.target);
                 leaders.push(rec.next);
             }
@@ -1724,13 +1724,9 @@ fn build_blocks(
                 leaders.extend(rec.target);
             }
             FlowControl::Call | FlowControl::IndirectCall => {
-                if !tail_nops.contains(&rec.next) {
+                if tail_nops.binary_search(&rec.next).is_err() {
                     leaders.push(rec.land.unwrap_or(rec.next));
                 }
-            }
-            FlowControl::XbeginXabortXend => {
-                leaders.extend(rec.target);
-                leaders.push(rec.next);
             }
             FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => {}
         }
@@ -1744,9 +1740,10 @@ fn build_blocks(
         while leaders.get(next_leader).is_some_and(|&l| l < addr) {
             next_leader += 1;
         }
-        let falls_in = current.as_ref().is_some_and(|b| {
-            b.end == addr && (b.term == BlockTerm::Fall || tail_nops.contains(&addr))
-        });
+        let tail = rec.flow == FlowControl::Next && tail_nops.binary_search(&addr).is_ok();
+        let falls_in = current
+            .as_ref()
+            .is_some_and(|b| b.end == addr && (b.term == BlockTerm::Fall || tail));
         if leaders.get(next_leader) == Some(&addr) || !falls_in {
             if let Some(mut b) = current.take() {
                 if b.term == BlockTerm::Fall && (b.end == addr || gap_jump(b.end, addr, rec.flow)) {
@@ -1766,7 +1763,7 @@ fn build_blocks(
         };
         block.end = rec.next;
         match rec.flow {
-            FlowControl::Next if tail_nops.contains(&addr) => {
+            FlowControl::Next if tail => {
                 block.successors.retain(|s| *s != addr);
             }
             FlowControl::Next => {}
