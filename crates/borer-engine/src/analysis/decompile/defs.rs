@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use crate::analysis::utypes::{TypeExpr, UserType, width_of};
 use crate::program::Program;
 
-use super::line::is_ident_char;
+use super::line::{WordLines, is_ident, is_ident_char};
 
 /// Most structs one text defines.
 const STRUCTS_MAX: usize = 16;
@@ -64,8 +64,9 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
         .lines()
         .filter(|l| !l.trim_start().starts_with("//") || l.starts_with("// signature: "))
         .collect();
-    let fields = member_names(&code);
+    let fields = member_names(&code, text, types);
     let words = words_of(&code);
+    let index = std::cell::LazyCell::new(|| WordLines::of(&code));
     let mut tables: Vec<String> = Vec::new();
     let mut out = Defs {
         types,
@@ -75,6 +76,10 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
         lines: Vec::new(),
     };
     for g in &program.debug_globals {
+        let plain = is_ident(&g.name) && !g.name.starts_with(|c: char| c.is_ascii_digit());
+        if plain && !words.contains(g.name.as_str()) {
+            continue;
+        }
         let Some(t) = g
             .addr
             .and_then(|at| super::globals::table_holding(program, at))
@@ -82,10 +87,16 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
         else {
             continue;
         };
-        if !code.iter().any(|l| indexes(l, &g.name)) {
+        let (hits, other): (&[usize], &[&str]) = if plain {
+            (index.on(&g.name), &[])
+        } else {
+            (&[], &code)
+        };
+        let mut candidates = hits.iter().filter_map(|&i| code.get(i)).chain(other);
+        if !candidates.clone().any(|l| indexes(l, &g.name)) {
             continue;
         }
-        let declaration = code.iter().find(|l| declares(l, &g.name));
+        let declaration = candidates.find(|l| declares(l, &g.name));
         if declaration.is_none() && tables.len() >= TABLES_MAX {
             continue;
         }
@@ -120,7 +131,7 @@ struct Defs<'t> {
     /// The debug information's types.
     types: &'t BTreeMap<String, UserType>,
     /// The field names the text uses.
-    fields: &'t BTreeSet<&'t str>,
+    fields: &'t Members<'t>,
     /// The image's pointer width in bytes.
     word: u64,
     /// The struct tags already defined, or being defined.
@@ -149,7 +160,14 @@ impl Defs<'_> {
         let named: Vec<(u64, &str, &TypeExpr)> = s
             .fields
             .iter()
-            .filter(|(_, f)| self.fields.contains(f.name.as_str()))
+            .filter(|(_, f)| {
+                self.fields.unbound.contains(f.name.as_str())
+                    || self
+                        .fields
+                        .bound
+                        .get(tag)
+                        .is_some_and(|s| s.contains(f.name.as_str()))
+            })
             .map(|(off, f)| (*off, f.name.as_str(), &f.ty))
             .collect();
         if named.is_empty() && !whole {
@@ -312,14 +330,43 @@ fn spell(types: &BTreeMap<String, UserType>, ty: &TypeExpr, decl: &str) -> Optio
     Some(format!("{base} {decl}"))
 }
 
+/// Fields read through a known pointer parameter, or an unknown base.
+#[derive(Default)]
+struct Members<'a> {
+    /// Direct reads grouped by the parameter's struct tag.
+    bound: BTreeMap<String, BTreeSet<&'a str>>,
+    /// Chained, indexed and other accesses without a known type.
+    unbound: BTreeSet<&'a str>,
+}
+
 /// The names the text reads as fields: each word after `->`, or after a
 /// `.` that follows a name, a `]` or a `)`.
 ///
 /// # Arguments
 ///
 /// * `code` - The text's lines, comments left out.
-fn member_names<'t>(code: &[&'t str]) -> BTreeSet<&'t str> {
-    let mut out = BTreeSet::new();
+/// * `text` - The function with its signature.
+/// * `types` - Debug types the signature can name.
+///
+/// # Returns
+///
+/// The observed fields and the names that their types can explain.
+fn member_names<'t>(
+    code: &[&'t str],
+    text: &str,
+    types: &BTreeMap<String, UserType>,
+) -> Members<'t> {
+    let pointers: BTreeMap<String, String> = super::signature::signature_params(text)
+        .into_iter()
+        .filter_map(|(name, ty)| {
+            let ty = ty.strip_suffix('*')?.trim_end();
+            Some((
+                name,
+                resolve(types, ty.strip_prefix("struct ").unwrap_or(ty))?,
+            ))
+        })
+        .collect();
+    let mut out = Members::default();
     for line in code {
         let bytes = line.as_bytes();
         for (i, _) in line.match_indices("->").chain(line.match_indices('.')) {
@@ -338,7 +385,21 @@ fn member_names<'t>(code: &[&'t str]) -> BTreeSet<&'t str> {
             let rest = line.get(start..).unwrap_or("");
             let len = rest.find(|c: char| !is_ident_char(c)).unwrap_or(rest.len());
             if let Some(name) = rest.get(..len).filter(|n| !n.is_empty()) {
-                out.insert(name);
+                let head = line.get(..i).unwrap_or("");
+                let base = head
+                    .rsplit(|c: char| !is_ident_char(c))
+                    .next()
+                    .unwrap_or("");
+                let prefix = head.strip_suffix(base).unwrap_or("");
+                if start == i + 2
+                    && !prefix.ends_with('.')
+                    && !prefix.ends_with("->")
+                    && let Some(tag) = pointers.get(base)
+                {
+                    out.bound.entry(tag.clone()).or_default().insert(name);
+                } else {
+                    out.unbound.insert(name);
+                }
             }
         }
     }
@@ -458,6 +519,23 @@ mod tests {
             )),
         }];
         p
+    }
+
+    /// Only the pointer through which a shared field was read needs its
+    /// struct definition.
+    ///
+    /// # Panics
+    ///
+    /// If unrelated structures acquire each other's fields.
+    #[test]
+    fn a_shared_field_name_does_not_define_unrelated_structs() {
+        let mut p = program();
+        let pair = p.debug_types.get("pair").expect("pair").clone();
+        p.debug_types.insert("other".to_owned(), pair);
+        let text = "// signature: int f(PAIR *p, struct other *q)\n\nreturn p->key;\n";
+        let out = declare(text, &p);
+        assert!(out.contains("struct pair { int16_t key;"), "{out}");
+        assert!(!out.contains("struct other {"), "{out}");
     }
 
     /// A declared table still needs its element type after the extern limit.
