@@ -957,13 +957,10 @@ pub fn grep(index: &CodeIndex, matcher: &Matcher, function_filter: &str) -> Vec<
         .par_iter()
         .enumerate()
         .filter(|(i, f)| {
-            (q.is_empty() || f.name.to_lowercase().contains(&q))
-                && scope.as_ref().is_none_or(|m| m[*i])
+            scope.as_ref().is_none_or(|m| m[*i])
+                && (q.is_empty() || f.name.to_lowercase().contains(&q))
         })
-        .map(|(_, f)| function_hits(f, matcher))
-        .collect::<Vec<Vec<GrepHit>>>()
-        .into_iter()
-        .flatten()
+        .flat_map_iter(|(_, f)| function_hits(f, matcher))
         .collect()
 }
 

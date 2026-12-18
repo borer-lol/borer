@@ -68,23 +68,24 @@ pub fn disassemble(h: &dyn Held, p: &DisassembleParams) -> Result<String, Failur
             lines.len(),
             va
         );
+        let mut hexb = String::new();
         for l in &lines {
             if let Some(n) = o.names.get(&l.va) {
-                out.push_str(&format!("            ; = {n} =\n"));
+                let _ = writeln!(out, "            ; = {n} =");
             }
-            let mut text = l.text.clone();
-            if let Some(c) = o.comments.get(&l.va) {
-                text.push_str(&format!("  // {c}"));
-            }
+            let _ = write!(out, "{:#x}  ", l.va);
             if with_bytes {
-                let mut hexb = String::new();
+                hexb.clear();
                 for b in &l.bytes {
-                    hexb.push_str(&format!("{b:02x} "));
+                    let _ = write!(hexb, "{b:02x} ");
                 }
-                out.push_str(&format!("{:#x}  {:<24} {text}\n", l.va, hexb.trim_end()));
-            } else {
-                out.push_str(&format!("{:#x}  {text}\n", l.va));
+                let _ = write!(out, "{:<24} ", hexb.trim_end());
             }
+            out.push_str(&l.text);
+            if let Some(c) = o.comments.get(&l.va) {
+                let _ = write!(out, "  // {c}");
+            }
+            out.push('\n');
         }
         Ok(out)
     })
@@ -168,23 +169,23 @@ pub fn read(h: &dyn Held, p: &ReadParams) -> Result<String, Failure> {
         }
         out.push('\n');
         for v in &values {
-            let mut text = v.text.clone();
+            let _ = write!(out, "{:<#12x} {}", v.at, v.text);
             if let Some(name) = v
                 .target
                 .and_then(|t| render::pointee_name(prog, s.kept(), o, t))
             {
-                text.push_str(&format!(" -> {name}"));
+                let _ = write!(out, " -> {name}");
             }
             if let Some(s) = prog
                 .signing(v.at)
                 .filter(|_| place.is_empty() && v.size == 8)
             {
-                text.push_str(&format!(" signed {s}"));
+                let _ = write!(out, " signed {s}");
             }
             if let Some(rest) = memory::rest_of_cut(v, kind) {
-                text.push_str(&format!(", cut: the rest reads from {place}{rest:#x}"));
+                let _ = write!(out, ", cut: the rest reads from {place}{rest:#x}");
             }
-            out.push_str(&format!("{:<12} {text}\n", format!("{:#x}", v.at)));
+            out.push('\n');
         }
         Ok(out)
     })
