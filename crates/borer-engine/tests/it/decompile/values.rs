@@ -1359,6 +1359,31 @@ fn a_library_object_is_declared_at_its_library_type() {
     assert!(text.contains("return stdout;"), "{text}");
 }
 
+/// Two symbols at one address can describe different views of its bytes.
+#[test]
+fn a_global_prefers_the_debug_type_of_its_named_alias() {
+    use borer_engine::analysis::utypes::TypeExpr;
+    use borer_engine::dwarf::Global;
+    let addr = 0x1_4000_3000;
+    let mut p = program64_with_globals(&READ_GLOBAL, false, &[("message", addr)]);
+    p.debug_globals = vec![
+        Global {
+            name: "bits".to_owned(),
+            addr: Some(addr),
+            type_name: None,
+            ty: Some(TypeExpr::U64),
+        },
+        Global {
+            name: "message".to_owned(),
+            addr: Some(addr),
+            type_name: Some("char *".to_owned()),
+            ty: Some(TypeExpr::Ptr(Box::new(TypeExpr::Char))),
+        },
+    ];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("char *message;"), "{text}");
+}
+
 /// A global in `.bss` is a declared variable like one in `.data`.
 ///
 /// `mov rax,[rip+stdout]; ret` where the copy of `stdout` sits in a

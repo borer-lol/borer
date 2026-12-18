@@ -30,7 +30,8 @@ pub(super) struct Stated {
 
 /// Returns the type the binary states for the global at `addr`.
 ///
-/// The debug information's variable at that address comes first, then its
+/// The debug information's variable at that address comes first (the one
+/// matching the rendered name when several share an address), then its
 /// declaration of a variable by the global's name (a copy-relocated
 /// `stdout` is defined in the C library, and only declared in the
 /// program's own units), then the C library's data object of that name
@@ -48,18 +49,18 @@ pub(super) struct Stated {
 /// scalar, or a pointer to one, to a named type or to a pointer.
 pub(super) fn stated(program: &Program, addr: u64, name: &str) -> Option<Stated> {
     let globals = &program.debug_globals;
-    let declared = globals
-        .get(..globals.partition_point(|g| g.addr.is_none()))
-        .unwrap_or(&[]);
-    let debug = globals
-        .get(globals.partition_point(|g| g.addr < Some(addr)))
-        .filter(|g| g.addr == Some(addr))
-        .or_else(|| {
-            declared
-                .binary_search_by(|g| g.name.as_str().cmp(name))
-                .ok()
-                .and_then(|i| declared.get(i))
-        });
+    let start = globals.partition_point(|g| g.addr < Some(addr));
+    let aliases = &globals[start..globals.partition_point(|g| g.addr <= Some(addr))];
+    let named = |g: &Global| g.name.as_str().cmp(name);
+    let debug = if aliases.is_empty() {
+        let declared = &globals[..globals.partition_point(|g| g.addr.is_none())];
+        declared
+            .binary_search_by(named)
+            .ok()
+            .and_then(|i| declared.get(i))
+    } else {
+        aliases.get(aliases.binary_search_by(named).unwrap_or(0))
+    };
     let word = crate::analysis::pointer_size(program);
     match debug {
         Some(g) => from_debug(g, word),
