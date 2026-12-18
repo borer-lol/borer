@@ -5,6 +5,8 @@
 //! annotations (renames, comments, types) live in a separate overlay, so
 //! analysis stays a pure function of the input.
 
+use std::fmt::Write as _;
+
 use std::path::{Path, PathBuf};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2378,7 +2380,7 @@ impl Program {
             out.push_str("# warning: section table corrupt; using a flat file mapping\n");
         }
         for note in &self.headers.lenient {
-            out.push_str(&format!("# warning: {note}\n"));
+            let _ = writeln!(out, "# warning: {note}");
         }
         if self.format == BinaryFormat::Elf
             && self.sections.is_empty()
@@ -2407,24 +2409,25 @@ impl Program {
         }
         out.push_str("  name           va            vsize     file_off  size      rwx  entropy\n");
         for s in self.sections.iter().take(SECTIONS_SHOWN) {
-            let guess = if s.name.starts_with('/') {
-                self.section_bytes(s)
-                    .and_then(crate::headers::sniff_section)
-                    .map_or_else(String::new, |g| format!("  looks like {g}"))
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "  {:<14} {:<12} {:<9} {:<9} {:<9} {}  {:>5.2}{}\n",
+            let guess = s
+                .name
+                .starts_with('/')
+                .then(|| self.section_bytes(s))
+                .flatten()
+                .and_then(crate::headers::sniff_section)
+                .map_or_else(String::new, |g| format!("  looks like {g}"));
+            let _ = writeln!(
+                out,
+                "  {:<14} {:<#12x} {:<#9x} {:<#9x} {:<#9x} {}  {:>5.2}{}",
                 s.name,
-                format!("{:#x}", s.va.0),
-                format!("{:#x}", s.vsize),
-                format!("{:#x}", s.file_off.0),
-                format!("{:#x}", s.file_size),
+                s.va.0,
+                s.vsize,
+                s.file_off.0,
+                s.file_size,
                 s.perms(),
                 self.section_entropy(s),
                 guess
-            ));
+            );
         }
         let imports: Vec<&Symbol> = self
             .symbols
