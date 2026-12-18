@@ -101,6 +101,7 @@ impl Held for Keeping<'_> {
         force: Force,
         apply: Apply,
     ) -> anyhow::Result<Edited> {
+        self.kept.take();
         for edit in edits {
             if let Edit::Name { name, .. } = edit {
                 shows_whole(name).map_err(anyhow::Error::msg)?;
@@ -373,6 +374,7 @@ mod tests {
     use serde_json::json;
 
     use super::propose;
+
     use crate::tools::{Loaded, tool};
 
     /// Where the caller enters; the callee is 0x10 past it.
@@ -412,6 +414,34 @@ mod tests {
             program: Arc::new(program),
             overlay: Arc::new(overlay),
         }
+    }
+
+    /// Checks that a rejected name cannot leave a previous proposal visible.
+    ///
+    /// # Panics
+    ///
+    /// If planning fails, an invisible name is accepted or the old plan survives.
+    #[test]
+    fn a_failed_second_edit_clears_the_first_plan() {
+        use borer_engine::analysis::edit::{Edit, Force};
+        use borer_engine::answer::Need;
+        use borer_engine::program::Feature;
+
+        use super::{Apply, Held, Keeping};
+        let loaded = face();
+        let keeping = Keeping::new(&loaded);
+        let s = crate::tools::snapshot(&loaded, Need::Code(Feature::Discover)).expect("snapshot");
+        let rename = |name: &str| {
+            let edit = Edit::Name {
+                at: TEXT,
+                name: name.to_owned(),
+            };
+            keeping.edit(&s, &[edit], Force::Refuse, Apply::Commit)
+        };
+        assert!(rename("first").is_ok());
+        assert!(keeping.kept.borrow().is_some());
+        assert!(rename("a\u{202e}b").is_err());
+        assert!(keeping.into_kept().is_none());
     }
 
     /// Each form plans through the row an agent would call for it: the
