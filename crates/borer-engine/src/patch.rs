@@ -139,8 +139,11 @@ pub fn plan_tsv(
         assembled.len()
     );
     out.push_str(&references(&new_instrs, "new code"));
-    let detour = spec.detour || coverage(program, at, assembled.len()).is_none();
-    let regions = if detour {
+    let regions = if !spec.detour
+        && let Some(window) = coverage(program, at, assembled.len())
+    {
+        plan_in_place(program, at, assembled, window, &mut out)?
+    } else {
         plan_detour(
             program,
             analysis,
@@ -150,8 +153,6 @@ pub fn plan_tsv(
             spec.cave,
             &mut out,
         )?
-    } else {
-        plan_in_place(program, at, &assembled, &mut out)?
     };
     let shown = program.shown_path(overlay.file_shown);
     out.push_str(&patch_file(&shown, &regions));
@@ -340,7 +341,8 @@ fn coverage(program: &Program, at: u64, need: usize) -> Option<(Vec<DisasmLine>,
 ///
 /// * `program` - The image.
 /// * `at` - The target address.
-/// * `assembled` - The replacement bytes.
+/// * `new` - The replacement bytes.
+/// * `(orig, covered)` - The complete instructions covered and their byte length.
 /// * `out` - The plan being built.
 ///
 /// # Returns
@@ -353,12 +355,11 @@ fn coverage(program: &Program, at: u64, need: usize) -> Option<(Vec<DisasmLine>,
 fn plan_in_place(
     program: &Program,
     at: u64,
-    assembled: &[u8],
+    mut new: Vec<u8>,
+    (orig, covered): (Vec<DisasmLine>, usize),
     out: &mut String,
 ) -> Result<Vec<Region>, String> {
-    let (orig, covered) = coverage(program, at, assembled.len())
-        .ok_or_else(|| format!("whole instructions at {at:#x} cannot cover the replacement"))?;
-    let pad = covered.saturating_sub(assembled.len());
+    let pad = covered.saturating_sub(new.len());
     let _ = write!(
         out,
         "# fit: in place, overwriting {covered} bytes ({} instructions), {pad} nop padding\n# overwrites: va bytes text\n",
@@ -366,7 +367,6 @@ fn plan_in_place(
     );
     out.push_str(&render(&orig, true));
     let (off, old) = file_bytes(program, at, covered, out)?;
-    let mut new = assembled.to_vec();
     new.resize(covered, NOP);
     Ok(vec![Region {
         va: at,
@@ -606,7 +606,7 @@ fn find_caves(
     avoid: (u64, u64),
     fits: impl Fn(&Cave) -> bool,
 ) -> Vec<Cave> {
-    let mut caves = Vec::new();
+    let mut caves: Vec<Cave> = Vec::with_capacity(MAX_CAVES);
     for s in program.sections.iter().filter(|s| s.executable) {
         let Some(bytes) = program.section_bytes(s) else {
             continue;
@@ -632,28 +632,18 @@ fn find_caves(
                     len,
                     byte,
                 };
-                if fits(&cave) {
-                    caves.push(cave);
-                }
-                if caves.len() >= MAX_CAVES * 2 {
-                    keep_best(&mut caves);
+                let rank = caves.partition_point(|c| c.len > len || (c.len == len && c.va <= va));
+                if rank < MAX_CAVES && fits(&cave) {
+                    if caves.len() == MAX_CAVES {
+                        caves.pop();
+                    }
+                    caves.insert(rank, cave);
                 }
             }
             i = j;
         }
     }
-    keep_best(&mut caves);
     caves
-}
-
-/// Keeps the [`MAX_CAVES`] longest caves, ties by address.
-///
-/// # Arguments
-///
-/// * `caves` - The caves found so far.
-fn keep_best(caves: &mut Vec<Cave>) {
-    caves.sort_by(|a, b| b.len.cmp(&a.len).then(a.va.cmp(&b.va)));
-    caves.truncate(MAX_CAVES);
 }
 
 /// Tells whether the trampoline's relative jump at `at` reaches `va`: its
@@ -914,6 +904,47 @@ mod tests {
             cave_line.contains("31c0"),
             "cave begins with the new code: {cave_line}"
         );
+    }
+
+    /// Coverage stops at the last byte backed by the selected section.
+    ///
+    /// # Panics
+    ///
+    /// If coverage extends beyond the selected section.
+    #[test]
+    fn coverage_does_not_spill_into_the_next_section() {
+        let sections = vec![
+            Section::mapped(".first", 0x1000, 0, 1, false, true),
+            Section::mapped(".next", 0x1001, 1, 1, false, true),
+        ];
+        let p = Program::raw(vec![0x90, 0xc3], Arch::X86_64, 0, None, sections);
+        assert!(super::coverage(&p, 0x1000, 1).is_some());
+        assert!(super::coverage(&p, 0x1000, 2).is_none());
+    }
+
+    /// Lower ranked runs cannot displace an accepted candidate. The
+    /// longest run still wins when it appears last.
+    ///
+    /// # Panics
+    ///
+    /// If a discarded run can beat the chosen one.
+    #[test]
+    fn only_competitive_runs_need_a_fit_check() {
+        let bytes = [0x90; 8]
+            .into_iter()
+            .chain([0xc3])
+            .cycle()
+            .take(900)
+            .collect::<Vec<_>>();
+        let p = Program::raw_x64(&bytes);
+        let checked = std::cell::Cell::new(0);
+        let caves = super::find_caves(&p, 0x1000, (0, 0), |_| {
+            checked.set(checked.get() + 1);
+            true
+        });
+        assert_eq!(checked.get(), super::MAX_CAVES + 1);
+        assert_eq!(caves[0].va, 0x1000 + 900);
+        assert_eq!(caves[1].va, 0x1000);
     }
 
     /// A named cave that overlaps the bytes the jump overwrites is refused, so
