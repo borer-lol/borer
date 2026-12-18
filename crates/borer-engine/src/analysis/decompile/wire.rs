@@ -111,7 +111,7 @@ pub(super) fn stream_field(lines: &[&str], at: usize, call: &str) -> Option<Stri
     if !matches!(base, "this" | "a1" | "a2") {
         return None;
     }
-    let (off, _) = number(off)?;
+    let off = parse_const(off.split(',').next()?)?;
     Some(format!("{base}+{} via {name}", offset_text(off)))
 }
 
@@ -280,6 +280,14 @@ mod tests {
                 Some("this+0x24")
             );
         }
+        assert_eq!(
+            super::stream_field(&[], 0, "WriteThing(stream, this + 0x24);").as_deref(),
+            Some("this+0x24 via WriteThing")
+        );
+        assert_eq!(
+            super::stream_field(&[], 0, "WriteThing(stream, this + 8 + rax);"),
+            None
+        );
         let lines = ["rax = *(uint32_t*)(this + 0x24);", "v = a1 + 8 + rax;"];
         assert_eq!(super::source_of(&lines, 2, "v"), None);
         for rhs in [
