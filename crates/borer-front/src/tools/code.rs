@@ -77,7 +77,7 @@ pub fn functions(h: &dyn Held, p: &FunctionsParams) -> Result<String, Failure> {
         Ok(if page.count_only {
             rows.counted()
         } else {
-            rows.spell()
+            rows.spell_with_ends(p.include_end.unwrap_or(false).then_some(a))
         })
     })
     .map(|text| page.limit.noted(text))

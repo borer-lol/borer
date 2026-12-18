@@ -99,8 +99,8 @@ pub(crate) fn cli(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     let (args, raw) = RawFlags::split(args)?;
-    let (owned, mut load) = split_pack_args(&args)?;
-    let args = owned.as_slice();
+    let (mut owned, mut load) = split_pack_args(&args)?;
+    let (command, args) = Command::split(&mut owned);
     let Some(word) = args.first() else {
         bail!("an option was given but no command; `borer help` lists the commands");
     };
@@ -120,7 +120,7 @@ pub(crate) fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let command = Command::parse(word).with_context(|| unknown_word(word))?;
+    let command = command.with_context(|| unknown_word(word))?;
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         println!(
             "{}",
@@ -327,7 +327,7 @@ fn search_hits(
 fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
     match cmd {
         Query::Info => print!("{}", s.program.summary()),
-        Query::Functions => {
+        Query::Functions { include_end } => {
             let a = s.analysis(Feature::Discover)?;
             let (offset, limit) = cli_page(args, 3, 100, 300)?;
             let rows = render::function_rows(
@@ -338,7 +338,7 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
                 offset,
                 limit,
             );
-            print!("{}", rows.spell());
+            print!("{}", rows.spell_with_ends(include_end.then_some(&a)));
         }
         Query::Function => print!("{}", s.function_text(args)?),
         Query::Summary => {

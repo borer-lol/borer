@@ -15,7 +15,7 @@ use crate::state::env_pack_files;
 pub(super) const USAGE: &str = "usage: borer <command> <binary> [args...]
 commands:
   info <binary>                            summary: format, arch, sections, symbols
-  functions <binary> [filter] [offset] [limit]  discovered functions (100 a page, max 300; \"\" for no filter)
+  functions <binary> [filter] [offset] [limit] [--include-end]  list functions, optionally with exclusive end after entry (100 a page, max 300; \"\" for no filter)
   function <binary> <address|name>         one function's ranges, blocks and edges
   summary <binary> <address|name>          one-call function triage
   symbols <binary> [filter] [offset] [limit]  imports, exports and locals (50 a page, max 1000)
@@ -141,6 +141,30 @@ pub(super) enum Command {
 }
 
 impl Command {
+    /// Takes the listing flag out before checking positional arguments.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The command line with global options already removed.
+    ///
+    /// # Returns
+    ///
+    /// The command if recognized, and the remaining words including the command.
+    pub(super) fn split(args: &mut Vec<String>) -> (Option<Self>, &[String]) {
+        let mut command = args.first().and_then(|word| Self::parse(word));
+        if let Some(Self::Query(Query::Functions { include_end })) = &mut command
+            && let Some(at) = args
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find_map(|(i, a)| (a == "--include-end").then_some(i))
+        {
+            args.remove(at);
+            *include_end = true;
+        }
+        (command, args)
+    }
+
     /// Parses a command word.
     ///
     /// # Arguments
@@ -209,7 +233,10 @@ pub(super) enum Query {
     /// `info`: format, arch, sections, symbols.
     Info,
     /// `functions [filter] [offset] [limit]`: the discovered functions, a page at a time.
-    Functions,
+    Functions {
+        /// Show the same exclusive end as the single-function range.
+        include_end: bool,
+    },
     /// `function <address|name>`: one function's ranges, blocks and edges.
     Function,
     /// `summary <address|name>`: one-call function triage.
@@ -340,7 +367,7 @@ impl Query {
     pub(super) fn parse(word: &str) -> Option<Self> {
         Some(match word {
             "info" => Self::Info,
-            "functions" => Self::Functions,
+            "functions" => Self::Functions { include_end: false },
             "function" => Self::Function,
             "summary" => Self::Summary,
             "symbols" => Self::Symbols,
@@ -448,7 +475,7 @@ impl Query {
             | Self::Unpack
             | Self::Scenario
             | Self::Scenarios => 2,
-            Self::Functions
+            Self::Functions { .. }
             | Self::Search
             | Self::Vslot
             | Self::Strings
@@ -476,7 +503,7 @@ impl Query {
             Self::Export => Some(2),
             Self::Script => Some(3),
             Self::Info
-            | Self::Functions
+            | Self::Functions { .. }
             | Self::Function
             | Self::Summary
             | Self::Symbols
