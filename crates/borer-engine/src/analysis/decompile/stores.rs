@@ -312,11 +312,14 @@ fn frame_array(
         .enumerate()
         .filter(|(k, _)| *k < from || *k >= to);
     for (_, line) in outside {
-        if covered
-            .iter()
-            .any(|o| *o != name && !word_positions(line, o).is_empty())
-        {
+        if !line.contains("local_") {
+            continue;
+        }
+        if tokens(line).any(|word| word != name && covered.contains(&word)) {
             return None;
+        }
+        if !line.contains(name) {
+            continue;
         }
         let taken = word_positions(line, name)
             .into_iter()

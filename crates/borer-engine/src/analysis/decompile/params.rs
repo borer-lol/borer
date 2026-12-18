@@ -1532,12 +1532,6 @@ pub(super) fn detect_params(
     let mut found = Found::default();
     let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
-    type Path = (
-        usize,
-        BTreeSet<Register>,
-        Vec<Option<(Register, bool)>>,
-        Homes,
-    );
     let mut seen: BTreeSet<(usize, BTreeSet<Register>)> = BTreeSet::new();
     let start = (
         entry,
@@ -1545,7 +1539,7 @@ pub(super) fn detect_params(
         Vec::new(),
         Homes::new(ctx.bitness, ctx.conv),
     );
-    let mut work: Vec<Path> = vec![start];
+    let mut work = vec![start];
     while let Some((b, mut written, mut pushed, mut homes)) = work.pop() {
         if !seen.insert((b, written.clone())) {
             continue;

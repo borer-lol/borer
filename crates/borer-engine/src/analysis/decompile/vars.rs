@@ -37,7 +37,7 @@ const WORK_MAX: usize = 4_000_000;
 
 /// Most rounds of dropping dead definitions: a dropped line can leave the
 /// definitions it read dead in turn.
-const ROUNDS: usize = 8;
+const ROUNDS: u8 = 8;
 
 /// The name every new variable is numbered under: `var1`, `var2`, ...
 ///
@@ -1009,8 +1009,9 @@ const REACH: usize = 8;
 /// * `text` - A decompiled function.
 fn split(text: &str) -> Option<String> {
     let mut t = Text::read(text, splits)?;
-    for _ in 0..ROUNDS {
-        if !t.drop_dead() {
+    let mut last_change = vec![0; t.graph.nodes.len()];
+    for round in 1..=ROUNDS {
+        if !t.drop_dead(round, &mut last_change) {
             break;
         }
     }
@@ -1477,18 +1478,24 @@ impl<'t> Text<'t> {
     /// when its line is pure. A statement inside a one-line `if` or after
     /// a `case` label keeps its line.
     ///
+    /// # Arguments
+    ///
+    /// * `round` - The current round, starting at one.
+    /// * `last_change` - The last round each node changed. A variable
+    ///   untouched since the previous round still has the same webs.
+    ///
     /// # Returns
     ///
     /// Whether anything was dropped, which can leave more dead.
-    fn drop_dead(&mut self) -> bool {
+    fn drop_dead(&mut self, round: u8, last_change: &mut [u8]) -> bool {
         let mut changed = false;
-        for at in 0..self.tracked.len() {
-            let Some(&v) = self.tracked.get(at) else {
+        for &v in &self.tracked {
+            let touch = &self.touch[v];
+            if round > 1 && !touch.iter().any(|&i| last_change[i] >= round - 1) {
                 continue;
-            };
+            }
             let mut w = self.webs(v);
-            let touch = std::mem::take(self.touch.get_mut(v).unwrap_or(&mut Vec::new()));
-            for &i in &touch {
+            for &i in touch {
                 let (Some(node), Some(o)) = (self.graph.nodes.get(i), self.occs.get(i)) else {
                     continue;
                 };
@@ -1501,15 +1508,13 @@ impl<'t> Text<'t> {
                 let dead_defs: Vec<usize> = o
                     .defs
                     .iter()
-                    .filter(|(d, _)| *d == v && dead)
-                    .map(|(_, k)| *k)
+                    .filter_map(|&(d, k)| (dead && d == v).then_some(k))
                     .collect();
                 let dead_rmw = dead && o.rmw.iter().any(|(d, _)| *d == v);
                 let mut drop_line = false;
-                if let (false, Some(a)) = (
-                    dead_defs.is_empty(),
-                    self.assigns.get(i).and_then(Option::as_ref),
-                ) {
+                if !dead_defs.is_empty()
+                    && let Some(a) = self.assigns.get(i).and_then(Option::as_ref)
+                {
                     let rhs = span_text(l, a.rhs);
                     let prev = node
                         .line
@@ -1526,9 +1531,10 @@ impl<'t> Text<'t> {
                         drop_line = true;
                     } else if !all || (!pure && lone_call(rhs)) {
                         self.gone.extend(dead_defs.iter().map(|k| (i, *k)));
-                        if let Some(o) = self.occs.get_mut(i) {
-                            o.defs.retain(|(d, k)| !(*d == v && dead_defs.contains(k)));
-                        }
+                        self.occs[i]
+                            .defs
+                            .retain(|(d, k)| !(*d == v && dead_defs.contains(k)));
+                        last_change[i] = round;
                         changed = true;
                     }
                 } else if dead_rmw && whole && !impure(span_text(l, node.span)) {
@@ -1536,14 +1542,10 @@ impl<'t> Text<'t> {
                 }
                 if drop_line {
                     self.dropped.insert(i);
-                    if let Some(o) = self.occs.get_mut(i) {
-                        *o = Occs::default();
-                    }
+                    self.occs[i] = Occs::default();
+                    last_change[i] = round;
                     changed = true;
                 }
-            }
-            if let Some(slot) = self.touch.get_mut(v) {
-                *slot = touch;
             }
         }
         changed
