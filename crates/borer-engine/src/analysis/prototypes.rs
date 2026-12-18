@@ -189,7 +189,8 @@ pub fn arity(name: &str) -> Option<u8> {
 /// for that target.
 pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
     let i = TABLE.binary_search_by_key(&name, |row| row.0).ok()?;
-    let &(_, kinds, words, flags) = TABLE.get(i)?;
+    let mut cols = TABLE.get(i)?.1.split('\t');
+    let (kinds, words, flags) = (cols.next()?, cols.next()?, cols.next()?);
     let variadic = flags.ends_with('v');
     let (params, pops) = if bitness == 32 {
         let pops = match flags.chars().next()? {
@@ -220,7 +221,8 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
     })
 }
 
-/// The SDK prototype table, sorted by name.
+/// The SDK prototype table, sorted by name. Keep the remaining columns
+/// together and split only the selected row on lookup.
 ///
 /// Per function: one letter per
 /// declared parameter as the 64-bit convention passes it (`p` a pointer,
@@ -231,13 +233,10 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
 /// headers do not declare it), and the flags: the 32-bit convention (`s`
 /// `__stdcall`, `c` `__cdecl`, `f` `__fastcall`, `-` undeclared), then `v`
 /// for a variadic list.
-static TABLE: LazyLock<Vec<(&str, &str, &str, &str)>> = LazyLock::new(|| {
+static TABLE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
     include_str!("prototypes.tsv")
         .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\t');
-            Some((cols.next()?, cols.next()?, cols.next()?, cols.next()?))
-        })
+        .filter_map(|line| line.split_once('\t'))
         .collect()
 });
 
@@ -258,7 +257,12 @@ mod tests {
             TABLE.windows(2).all(|w| w[0].0 < w[1].0),
             "prototype table is not sorted by name"
         );
-        for (name, kinds, words, flags) in TABLE.iter() {
+        assert_eq!(TABLE.len(), include_str!("prototypes.tsv").lines().count());
+        for &(name, row) in TABLE.iter() {
+            let columns = row.split('\t').collect::<Vec<_>>();
+            let [kinds, words, flags] = columns.as_slice() else {
+                panic!("unexpected columns for {name}");
+            };
             assert!(!name.is_empty(), "{name}");
             assert!(
                 *kinds == "-" || kinds.bytes().all(|k| b"pif".contains(&k)),
@@ -281,8 +285,9 @@ mod tests {
     #[test]
     fn the_lookup_agrees_with_a_scan_of_the_table() {
         let scan = |name: &str| TABLE.iter().any(|row| row.0 == name);
-        for (name, kinds, ..) in TABLE.iter().step_by(7) {
-            assert_eq!(declared(name, 64).is_some(), *kinds != "-", "{name}");
+        for (name, row) in TABLE.iter().step_by(7) {
+            let kinds = row.split('\t').next().unwrap_or_default();
+            assert_eq!(declared(name, 64).is_some(), kinds != "-", "{name}");
             let decorated = [
                 format!("_{name}@{}", kinds.len() * 4),
                 format!("__imp_{name}"),

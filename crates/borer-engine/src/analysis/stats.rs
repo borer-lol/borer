@@ -570,7 +570,7 @@ pub fn section_millibits(p: &Program, a: &Analysis) -> Arc<Vec<Option<u16>>> {
     let make = || {
         let mut budget = from_usize(p.bytes.len()).saturating_mul(SECTION_READ_PASSES);
         let largest = p.sections.iter().map(|s| s.file_size).max().unwrap_or(0);
-        let terms = Terms::upto(largest);
+        let terms = Terms::upto(largest.min(256));
         p.sections
             .iter()
             .map(|s| {

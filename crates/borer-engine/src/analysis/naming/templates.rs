@@ -65,7 +65,8 @@ impl Referenced {
 
 /// Returns whose template signatures the function at `entry` references.
 ///
-/// Every string of the program is read and parsed once, on the first ask,
+/// Every string of the program is read and parsed once, on the first ask
+/// with a data reference,
 /// into one map of the template signatures it holds ([`signatures`]); a
 /// function's references to data are then looked up in it.
 ///
@@ -81,13 +82,19 @@ impl Referenced {
 /// template signature.
 #[must_use]
 pub fn referenced_signatures(program: &Program, analysis: &Analysis, entry: u64) -> Referenced {
-    let all = signatures(program, analysis);
     let targets: BTreeSet<u64> = analysis
         .refs_from(entry)
         .into_iter()
         .filter(|(_, s)| s.kind == RefKind::Data)
         .map(|(t, _)| t)
         .collect();
+    if targets.is_empty() {
+        return Referenced {
+            lines: Vec::new(),
+            total: 0,
+        };
+    }
+    let all = signatures(program, analysis);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut lines = Vec::new();
     for (t, name) in targets.iter().filter_map(|t| all.get_key_value(t)) {
