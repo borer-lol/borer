@@ -83,23 +83,26 @@ impl Exec<'_, '_> {
             Some((a, b)) => o < b && a < end,
             None => below || end > lo,
         };
-        if writes {
-            let word = self.ctx.conv.word;
-            let held: Vec<i64> = self.env.slot_types.keys().copied().collect();
-            for o in held
-                .into_iter()
-                .filter(|o| covers(*o, o.saturating_add(word)))
-            {
-                self.forget_interface(o);
-            }
-        }
         let width = |bits: u8| i64::from(bits / 8).max(1);
-        let stored = |o: i64, bits: u8| covers(o, o + width(bits));
+        let stored = |o: i64, bits: u8| covers(o, o.saturating_add(width(bits)));
         let first = match span {
             None if below => i64::MIN,
             _ => lo.saturating_sub(width(u8::MAX)),
         };
         let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
+        let range = (Bound::Included(first), end);
+        if writes {
+            let word = self.ctx.conv.word;
+            let held: Vec<i64> = self
+                .env
+                .slot_types
+                .range(range)
+                .filter_map(|(&o, _)| covers(o, o.saturating_add(word)).then_some(o))
+                .collect();
+            for o in held {
+                self.forget_interface(o);
+            }
+        }
         self.write_out_slots(first, end, &stored);
         if !writes {
             return;
@@ -107,7 +110,7 @@ impl Exec<'_, '_> {
         let stores: Vec<i64> = self
             .env
             .slot_bits
-            .iter()
+            .range(range)
             .filter(|(o, bits)| stored(**o, **bits))
             .map(|(o, _)| *o)
             .collect();
@@ -118,13 +121,16 @@ impl Exec<'_, '_> {
             }
             return;
         }
-        let reads =
-            |e: &Expr| e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o + SLOT_BYTES_MAX)));
+        let reads = |e: &Expr| {
+            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(SLOT_BYTES_MAX))))
+        };
         let readers: Vec<Key> = self
             .env
             .vals
             .iter()
-            .filter(|(k, v)| !matches!(k, Key::Slot(o) if stores.contains(o)) && reads(v))
+            .filter(|(k, v)| {
+                !matches!(k, Key::Slot(o) if stores.binary_search(o).is_ok()) && reads(v)
+            })
             .map(|(k, _)| *k)
             .collect();
         for r in readers {
