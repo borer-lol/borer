@@ -333,6 +333,28 @@ impl BlockRows {
         offs.chain(self.cut)
     }
 
+    /// An ARM IT block can precede a known instruction. A stretch entered
+    /// between table rows instead starts a fresh decode at its own address.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The block start.
+    /// * `va` - The requested row.
+    ///
+    /// # Returns
+    ///
+    /// The decode start and the number of earlier instructions to skip.
+    fn arm_window(&self, base: u64, va: u64) -> (u64, usize) {
+        let Ok(k) = self
+            .offs
+            .binary_search_by_key(&va, |&o| base.saturating_add(u64::from(o)))
+        else {
+            return (va, 0);
+        };
+        let back = IT_REACH.min(k);
+        (base.saturating_add(u64::from(self.offs[k - back])), back)
+    }
+
     /// Returns the last row start at or before `va`.
     ///
     /// # Arguments
@@ -1330,15 +1352,11 @@ impl Cx<'_> {
                 });
             }
             isa @ (Isa::A64 | Isa::A32 | Isa::Rv(_)) => {
-                let k = rows
-                    .offs
-                    .partition_point(|&o| b.start.saturating_add(u64::from(o)) < va);
-                let back = if matches!(isa, Isa::A32) {
-                    IT_REACH.min(k)
+                let (from, back) = if matches!(isa, Isa::A32) {
+                    rows.arm_window(b.start, va)
                 } else {
-                    0
+                    (va, 0)
                 };
-                let from = rows.starts(b.start).nth(k - back).unwrap_or(va);
                 let len = usize::try_from(b.end.saturating_sub(from)).unwrap_or(0);
                 let code = self.p.read_va_upto(from, len.max(1)).unwrap_or_default();
                 let lines = disasm::disassemble_program(self.p, code, from, isa, back + 1);
@@ -1918,6 +1936,21 @@ mod tests {
     use super::{Stretch, stretches};
     use crate::analysis::render::listing::tests::bare;
     use crate::analysis::{Analysis, BasicBlock, BlockTerm};
+
+    /// A re-entry between instructions has no prior IT context.
+    ///
+    /// # Panics
+    ///
+    /// If decoding starts before a fresh address or misses prior state.
+    #[test]
+    fn only_known_arm_rows_look_back() {
+        let rows = super::BlockRows {
+            offs: vec![0, 4, 6],
+            cut: None,
+        };
+        assert_eq!(rows.arm_window(0x10, 0x12), (0x12, 0));
+        assert_eq!(rows.arm_window(0x10, 0x14), (0x10, 1));
+    }
 
     /// Returns a block over `start..end`.
     ///

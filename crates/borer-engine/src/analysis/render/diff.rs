@@ -484,22 +484,99 @@ pub(super) fn pair<'a>(
     new_name: &str,
 ) -> Result<Paired<'a>, String> {
     let entry = old_f.entry;
-    let new_prints = prints_of(new_a);
-    let taken = vec![false; new_prints.len()];
-    let old_print = FuncPrint::from(old_f);
-    let found = PrintIndex::new(&new_prints)
-        .matching(&old_print, &new_prints, &taken)
-        .ok_or_else(|| {
-            format!(
-                "# {}: no match in {new_name} (removed, or changed past recognition)\n",
-                name_of(old_a, old_o, entry)
-            )
-        })?;
+    let found = single_match(old_f, &new_a.functions).ok_or_else(|| {
+        format!(
+            "# {}: no match in {new_name} (removed, or changed past recognition)\n",
+            name_of(old_a, old_o, entry)
+        )
+    })?;
     Ok(Paired {
         entry,
         new: &new_a.functions[found.index],
         found,
     })
+}
+
+/// Matches one baseline function with no taken candidates, in the same
+/// priority and file order as [`PrintIndex::matching`].
+///
+/// # Arguments
+///
+/// * `old` - The baseline function.
+/// * `new` - The candidate functions.
+///
+/// # Returns
+///
+/// The preferred match, or `None` if no candidate qualifies unambiguously.
+fn single_match(old: &Function, new: &[Function]) -> Option<Match> {
+    let mut body = None;
+    let mut shape = None;
+    let mut ambiguous = false;
+    for (index, f) in new.iter().enumerate() {
+        let identical = f.body_hash == old.body_hash;
+        if old.name.is_some() && f.name == old.name {
+            return Some(Match {
+                index,
+                identical,
+                why: "by name",
+            });
+        }
+        if identical && body.is_none() {
+            body = Some(Match {
+                index,
+                identical,
+                why: "identical body",
+            });
+        }
+        if f.shape_hash == old.shape_hash {
+            ambiguous = shape.is_some();
+            shape = Some(Match {
+                index,
+                identical,
+                why: "same shape, body differs",
+            });
+        }
+    }
+    body.or(shape.filter(|_| !ambiguous))
+}
+
+/// A later body match frees the other shape candidate after an ambiguous
+/// probe. The unpaired single lookup agrees with a fresh index.
+///
+/// # Panics
+///
+/// If matching order or ambiguity changes the selected pair.
+#[test]
+fn pairing_preserves_priority_and_ambiguous_shape_candidates() {
+    use crate::analysis::render::listing::tests::bare;
+    let mut old = bare(0, None);
+    old.body_hash = 9;
+    let mut first = old.clone();
+    first.body_hash = 1;
+    let mut second = old.clone();
+    second.body_hash = 2;
+    let new = [first, second];
+    let prints: Vec<_> = new.iter().map(FuncPrint::from).collect();
+    let mut index = PrintIndex::new(&prints);
+    let old_print = FuncPrint::from(&old);
+    assert_eq!(
+        single_match(&old, &new),
+        index.matching(&old_print, &prints, &[false; 2])
+    );
+    assert!(single_match(&old, &new).is_none());
+    assert_eq!(
+        index
+            .matching(&prints[0], &prints, &[false; 2])
+            .map(|m| m.index),
+        Some(0)
+    );
+    assert_eq!(
+        index
+            .matching(&old_print, &prints, &[true, false])
+            .map(|m| m.index),
+        Some(1)
+    );
+    assert_eq!(single_match(&new[1], &new).map(|m| m.index), Some(1));
 }
 
 /// Shows how one function changed between two versions, as a diff of its C.
