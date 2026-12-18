@@ -49,8 +49,23 @@ pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> 
             }
         }
     }
-    let sig_changed = propagate_char_ptr_params(lines, &index, &ptrs.found);
-    copied_pointers(lines, &words, &mut ptrs, sig_changed);
+    let signature = propagate_char_ptr_params(lines, &index, &ptrs.found);
+    let sig_changed = signature.is_some();
+    if let Some((at, updated)) = signature {
+        drop((definers, chains));
+        lines[at] = updated;
+        if !words.is_empty() {
+            copied_pointers(
+                &Definers::new(lines),
+                &ChainWrites::of(lines),
+                &words,
+                &mut ptrs,
+                true,
+            );
+        }
+    } else if !words.is_empty() {
+        copied_pointers(&definers, &chains, &words, &mut ptrs, false);
+    }
     if ptrs.found.is_empty() && arrays.is_empty() && bools.is_empty() {
         return sig_changed;
     }
@@ -142,8 +157,8 @@ impl Pointers {
 /// No copy passes a ruled out local's value on, whatever it holds.
 ///
 /// Each edge of the graph is followed once and no type depends on the
-/// order the locals are declared in. The chain writes are parsed twice,
-/// once for [`refine_locals`]'s first pass and once here ([`ChainWrites`]).
+/// order the locals are declared in. The first pass's indexes are reused
+/// unless changing the signature invalidates them.
 /// Each local scans every line that names it, so a line naming m locals
 /// is read m times, and each copy from a ruled out local looks up that
 /// local's sole assignment ([`rule_out_copies`]).
@@ -155,40 +170,37 @@ impl Pointers {
 ///
 /// # Arguments
 ///
-/// * `lines` - The function, its signature already retyped.
+/// * `definers` - Definitions with the current signature.
+/// * `chains` - Assignments in the same text.
 /// * `words` - The stack word locals still untyped and no byte buffer,
 ///   each with the lines that hold it ([`LocalLines::on`]), in the order
 ///   declared.
 /// * `ptrs` - The locals typed so far, extended in place.
 /// * `sig_changed` - Whether the signature was retyped.
 fn copied_pointers(
-    lines: &[String],
+    definers: &Definers<'_>,
+    chains: &ChainWrites<'_>,
     words: &[(String, Vec<usize>)],
     ptrs: &mut Pointers,
     sig_changed: bool,
 ) {
-    if words.is_empty() {
-        return;
-    }
-    let definers = Definers::new(lines);
-    let chains = ChainWrites::of(lines);
     let index: BTreeMap<&str, Local> = (words.iter().enumerate().rev())
         .map(|(k, (name, _))| (name.as_str(), Local(k)))
         .collect();
     let api = |Local(k): Local| {
         let (name, at) = words.get(k)?;
         sig_changed
-            .then(|| local_api_pointer(&definers, &chains, at, name))
+            .then(|| local_api_pointer(definers, chains, at, name))
             .flatten()
     };
     let shared = chains.shared(ptrs);
     let mut state: Vec<Word> = (words.iter().enumerate())
         .map(|(k, (name, at))| {
-            local_copies(&definers, &chains, &shared, at, name, ptrs, &index)
+            local_copies(definers, chains, &shared, at, name, ptrs, &index)
                 .map_or_else(|| Word::RuledOut(api(Local(k))), Word::Member)
         })
         .collect();
-    rule_out_copies(&definers, words, &mut state, api);
+    rule_out_copies(definers, words, &mut state, api);
     let siblings = chains.siblings(&index);
     let feeds = copy_graph(&state, &siblings);
     let group: Vec<Group> = components(&feeds).into_iter().map(Group).collect();
@@ -874,17 +886,17 @@ fn rewrite_local_declarations(
 /// Retypes an untyped word parameter in `// signature:` to `char *` when it is
 /// copied into a `char*` stack local and only used in byte-offset sums.
 ///
-/// The first copy must name the local. Only the signature changes, so the
-/// index keeps every candidate copy in source order.
+/// Returns the signature's line and replacement only if it changes.
 fn propagate_char_ptr_params(
-    lines: &mut [String],
+    lines: &[String],
     index: &LocalLines,
     ptrs: &[(String, &'static str)],
-) -> bool {
-    let Some(sig_idx) = lines.iter().position(|l| l.starts_with("// signature: ")) else {
-        return false;
-    };
-    let mut changed = false;
+) -> Option<(usize, String)> {
+    let (sig_idx, signature) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.starts_with("// signature: "))?;
+    let mut updated: Option<String> = None;
     for (local, ty) in ptrs {
         if *ty != "char*" {
             continue;
@@ -897,7 +909,7 @@ fn propagate_char_ptr_params(
         }) else {
             continue;
         };
-        if assigned_values(&*lines, &param) > 0 {
+        if assigned_values(lines, &param) > 0 {
             continue;
         }
         let copy_stmt = format!("{local} = {param};");
@@ -920,13 +932,13 @@ fn propagate_char_ptr_params(
         }
         for suf in [",", ")"] {
             let old = format!("uint64_t {param}{suf}");
-            if lines[sig_idx].contains(&old) {
-                lines[sig_idx] = lines[sig_idx].replace(&old, &format!("char *{param}{suf}"));
-                changed = true;
+            let current = updated.as_deref().unwrap_or(signature);
+            if current.contains(&old) {
+                updated = Some(current.replace(&old, &format!("char *{param}{suf}")));
             }
         }
     }
-    changed
+    updated.map(|s| (sig_idx, s))
 }
 
 /// Returns the stack byte span of `name` when it is an address-only stack buffer

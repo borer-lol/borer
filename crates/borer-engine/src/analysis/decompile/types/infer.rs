@@ -448,7 +448,7 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
     param: &str,
 ) -> Option<&'static str> {
     let lines = casts.text.indexed.lines();
-    let has_cast32 = casts.cast32(param);
+    let has_cast32 = casts.narrows(param);
     let mut ty: Option<&'static str> = None;
     for line in uses.filter(|l| !l.starts_with("//")) {
         let l = LazyCell::new(|| Line::of(line));
@@ -1496,20 +1496,21 @@ fn api_pointer(text: &Text<'_>, param: &str) -> Option<String> {
             }
         }
     }
-    let mut may_call = BTreeMap::new();
+    let mut calls = BTreeMap::new();
     for copy in copies(indexed, param)
         .into_iter()
         .chain(for_init_copies(indexed, param))
     {
-        for (before, line) in indexed.naming_at(&copy).filter(|&(k, l)| {
-            !l.starts_with("//") && *may_call.entry(k).or_insert_with(|| l.contains('('))
-        }) {
-            let l = Line::of(line);
+        for (before, line) in indexed
+            .naming_at(&copy)
+            .filter(|(_, l)| !l.starts_with("//") && l.contains('('))
+        {
+            let l = calls.entry(before).or_insert_with(|| Line::of(line));
             for at in word_positions(line, &copy) {
                 let elem_deref = line
                     .get(..at)
                     .is_some_and(|h| h.ends_with("*(uint64_t*)") || h.ends_with("((uint64_t*)"));
-                match l.token_at(at).and_then(|k| known_slot(text, &l, k, before)) {
+                match l.token_at(at).and_then(|k| known_slot(text, l, k, before)) {
                     Some(Slot::Narrow(_)) => return None,
                     Some(Slot::Pointer(mut t)) => {
                         if elem_deref && t == "char *" {
