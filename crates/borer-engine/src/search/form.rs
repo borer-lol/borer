@@ -705,13 +705,12 @@ fn walk_needle(
         for span in piece.chunks(reach) {
             let room = sink.room();
             let from = span.off.saturating_sub(piece.off);
-            let also: Vec<u64> = piece.also.iter().map(|b| b.saturating_add(from)).collect();
             let mut at = |i: u64, matched| {
                 let off = Some(span.off.saturating_add(i));
                 let va = span.va.map(|va| va.saturating_add(i));
                 sink.push(Found { va, off, matched });
-                for b in &also {
-                    let va = Some(b.saturating_add(i));
+                for b in &piece.also {
+                    let va = Some(b.saturating_add(from).saturating_add(i));
                     sink.push(Found { va, off, matched });
                 }
             };
