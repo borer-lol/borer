@@ -204,6 +204,35 @@ fn line_scope(
     })
 }
 
+/// Indexes all names for a slot and all slots for a name once per program.
+#[derive(Default)]
+pub(super) struct Imports<'a> {
+    /// Names by imported address.
+    names: BTreeMap<u64, Vec<&'a str>>,
+    /// Addresses by original import name.
+    slots: BTreeMap<&'a str, Vec<u64>>,
+}
+
+impl<'a> Imports<'a> {
+    /// Builds both directions without copying names.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The program whose views are being checked.
+    ///
+    /// # Returns
+    ///
+    /// The forward and reverse indexes borrowing the program's import names.
+    pub(super) fn new(p: &'a Program) -> Self {
+        let mut index = Self::default();
+        for y in p.symbols.iter().filter(|y| y.kind == SymbolKind::Import) {
+            index.names.entry(y.addr).or_default().push(&y.name);
+            index.slots.entry(&y.name).or_default().push(y.addr);
+        }
+        index
+    }
+}
+
 /// Checks whether one linked token `(tok, r)` on line `i` is borne out by
 /// facts outside the view.
 ///
@@ -219,6 +248,7 @@ fn line_scope(
 /// * `r` - Linked target.
 /// * `referenced` - Reference-target predicate for `scope`.
 /// * `virtuals` - Lazily populated virtual callees of `entry`.
+/// * `imports` - Slot and name index for this program.
 #[expect(
     clippy::too_many_arguments,
     reason = "shares per-function caches across every token of the view"
@@ -234,6 +264,7 @@ fn link_ok(
     r: &Ref,
     referenced: &dyn Fn(u64) -> bool,
     virtuals: &mut Option<Vec<u64>>,
+    imports: &Imports<'_>,
 ) -> bool {
     let f = scope.and_then(|s| a.function(s));
     match r {
@@ -255,11 +286,9 @@ fn link_ok(
                             .contains(e)))
         }
         Ref::Import(s) => {
-            let imports = || p.symbols.iter().filter(|y| y.kind == SymbolKind::Import);
-            let names: BTreeSet<&str> = imports()
-                .filter(|y| y.addr == *s)
-                .map(|y| y.name.as_str())
-                .collect();
+            let Some(names) = imports.names.get(s) else {
+                return false;
+            };
             let spelling = tok.strip_prefix("__imp_").unwrap_or(tok);
             let held = |slot: u64| {
                 referenced(slot)
@@ -272,7 +301,12 @@ fn link_ok(
             names
                 .iter()
                 .any(|n| spelled(&borer_engine::search::demangled_name(n)) == spelling)
-                && imports().any(|y| names.contains(y.name.as_str()) && held(y.addr))
+                && names
+                    .iter()
+                    .filter_map(|&n| imports.slots.get(n))
+                    .flatten()
+                    .copied()
+                    .any(held)
         }
         Ref::Address(va) => f.is_some_and(|f| {
             f.blocks.iter().any(|b| {
@@ -333,7 +367,19 @@ fn link_ok(
 /// * `entry` - The function the view is of.
 /// * `v` - The view.
 /// * `text` - The text it read.
-pub(super) fn unborne(p: &Program, a: &Analysis, entry: u64, v: &View, text: &str) -> Vec<String> {
+/// * `imports` - The program's imports indexed once across the sweep.
+///
+/// # Returns
+///
+/// The unsupported identifiers for this view, in report order.
+pub(super) fn unborne(
+    p: &Program,
+    a: &Analysis,
+    entry: u64,
+    v: &View,
+    text: &str,
+    imports: &Imports<'_>,
+) -> Vec<String> {
     let decls = declarations_end(text).unwrap_or(0);
     let targets =
         |f: u64| -> BTreeSet<u64> { a.refs_from(f).into_iter().map(|(t, _)| t).collect() };
@@ -364,8 +410,9 @@ pub(super) fn unborne(p: &Program, a: &Analysis, entry: u64, v: &View, text: &st
                 r,
                 &referenced,
                 &mut virtuals,
+                imports,
             ) {
-                bad.push(format!("{entry:#x} line {i}: {tok} {r:?}"));
+                bad.push(format!("{entry:#x} line {}: {tok} {r:?}", i + 1));
             }
         }
     }
@@ -542,12 +589,28 @@ fn classify_unlinked_string(
 
 #[cfg(test)]
 mod tests {
-    use super::unborne;
     use borer_engine::analysis::decompile::view::view_of;
     use borer_engine::analysis::utypes::{TypeExpr, UserField, UserStruct, UserType};
     use borer_engine::analysis::{Analysis, Overlay};
     use borer_engine::program::{Arch, BinaryFormat, Program, Section};
     use std::collections::BTreeMap;
+
+    /// Checks an isolated view with its own image's import index.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The test image.
+    /// * `a` - Its analysis.
+    /// * `entry` - Function address.
+    /// * `v` - Rendered view.
+    /// * `text` - Input to the view.
+    ///
+    /// # Returns
+    ///
+    /// The identifiers that could not be substantiated by the test image.
+    fn unborne(p: &Program, a: &Analysis, entry: u64, v: &super::View, text: &str) -> Vec<String> {
+        super::unborne(p, a, entry, v, text, &super::Imports::new(p))
+    }
 
     /// Where [`ret_image`] maps its one instruction.
     const ENTRY: u64 = 0x1_4000_1000;
@@ -594,6 +657,7 @@ mod tests {
         let v_sdk = view_of(&p, &a, &Overlay::default(), ENTRY, sdk_src).expect("sdk view");
         let bad_sdk = unborne(&p, &a, ENTRY, &v_sdk, sdk_src);
         assert_eq!(bad_sdk.len(), 1, "{bad_sdk:?}");
+        assert!(bad_sdk[0].contains(" line 4:"), "{bad_sdk:?}");
 
         const RDATA: u64 = 0x1_4000_2000;
         let expr_va = RDATA + 0x10;

@@ -149,6 +149,7 @@ fn a_rename_rebuilds_only_what_read_the_name() {
         )
         .map(|t| (t, callers(t)))
         .collect();
+    let renames = targets.len();
     let (mut forget_builds, mut carry_builds) = (0, 0);
     let (mut forget_time, mut carry_time) = (Duration::ZERO, Duration::ZERO);
     for (target, refs) in targets {
@@ -177,9 +178,9 @@ fn a_rename_rebuilds_only_what_read_the_name() {
         forget_time += forget.replay;
         carry_time += carry.replay;
     }
-    let per = |d: Duration| d / u32::try_from(RENAMES * SLICE).expect("fits");
+    let per = |d: Duration| d / u32::try_from(renames * entries.len()).expect("fits");
     println!(
-        "  over {RENAMES} renames: forget {forget_builds} builds, {:?} a decompile; carry {carry_builds} builds, {:?} a decompile",
+        "  over {renames} renames: forget {forget_builds} builds, {:?} a decompile; carry {carry_builds} builds, {:?} a decompile",
         per(forget_time),
         per(carry_time)
     );

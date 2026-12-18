@@ -136,6 +136,7 @@ fn every_view_reads_the_same_at_any_thread_count() {
 fn every_view_spells_its_text_and_links_only_what_the_code_shows() {
     let c = &*CORPUS;
     let (p, a) = (&c.program, &c.analysis);
+    let imports = view_sweep::Imports::new(p);
     let by = view_sweep::spellings(p, a);
     let (mut census, mut misspelled, mut bad) =
         (view_sweep::Census::default(), Vec::new(), Vec::new());
@@ -148,7 +149,7 @@ fn every_view_spells_its_text_and_links_only_what_the_code_shows() {
         if v.spell() != text && misspelled.len() < 10 {
             misspelled.push(format!("{entry:#x}"));
         }
-        bad.extend(view_sweep::unborne(p, a, entry, &v, text));
+        bad.extend(view_sweep::unborne(p, a, entry, &v, text, &imports));
         census.add(p, a, entry, &v, &by);
     }
     let share = |(n, k): (usize, usize)| format!("{k} of {n}");

@@ -1090,18 +1090,25 @@ fn the_text_agrees_with_the_emulator_on_every_block() {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let started = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut each: Vec<(u64, std::time::Duration, Replayed)> = std::thread::scope(|scope| {
+    let chunks: Vec<_> = entries.chunks(16).collect();
+    let mut parts = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
-                let (p, a, entries, next) = (&p, &a, &entries, &next);
+                let (chunks, next) = (&chunks, &next);
                 scope.spawn(move || {
                     let mut done = Vec::new();
-                    while let Some(&e) =
-                        entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        let t0 = std::time::Instant::now();
-                        let r = replay_function(p, a, e, seed);
-                        done.push((e, t0.elapsed(), r));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&chunk) = chunks.get(i) else { break };
+                        let mut part = Replayed::default();
+                        let mut times = Vec::with_capacity(chunk.len());
+                        for &e in chunk {
+                            let t0 = std::time::Instant::now();
+                            let r = replay_function(p, a, e, seed);
+                            times.push((t0.elapsed(), e));
+                            part.merge(r);
+                        }
+                        done.push((i, times, part));
                     }
                     done
                 })
@@ -1110,17 +1117,17 @@ fn the_text_agrees_with_the_emulator_on_every_block() {
         handles
             .into_iter()
             .flat_map(|h| h.join().expect("a replay thread"))
-            .collect()
+            .collect::<Vec<_>>()
     });
     let took = started.elapsed();
-    each.sort_by_key(|(e, ..)| *e);
-    let mut times: Vec<(std::time::Duration, u64)> =
-        each.iter().map(|(e, t, _)| (*t, *e)).collect();
-    times.sort_unstable();
+    parts.sort_unstable_by_key(|(i, ..)| *i);
+    let mut times = Vec::with_capacity(entries.len());
     let mut total = Replayed::default();
-    for (_, _, r) in each {
+    for (_, chunk, r) in parts {
+        times.extend(chunk);
         total.merge(r);
     }
+    times.sort_unstable();
     let text = replay_tsv(&total);
     for line in text.lines().take_while(|l| l.starts_with('#')) {
         eprintln!("{line}");
@@ -1185,14 +1192,25 @@ fn every_block_keeps_the_disagreements_its_check_found() {
             .map(|fs| {
                 scope.spawn(move || {
                     fs.iter()
-                        .filter_map(|f| misgraded(p, a, o, f))
+                        .filter_map(|f| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                misgraded(p, a, o, f)
+                            }))
+                            .unwrap_or_else(|fault| {
+                                eprintln!("grading function {:#x} failed", f.entry);
+                                std::panic::resume_unwind(fault)
+                            })
+                        })
                         .collect::<Vec<_>>()
                 })
             })
             .collect();
         parts
             .into_iter()
-            .flat_map(|h| h.join().expect("a grading thread"))
+            .flat_map(|h| {
+                h.join()
+                    .unwrap_or_else(|fault| std::panic::resume_unwind(fault))
+            })
             .collect()
     });
     assert!(bad.is_empty(), "{} functions: {bad:#?}", bad.len());
@@ -1434,28 +1452,29 @@ run {took:.1?}; one function: p50 {:.1?}, p90 {:.1?}, p99 {:.1?}, most {:.1?} at
 #[ignore = "set BORER_DOGFOOD to a binary path to run this sweep"]
 fn every_value_the_text_reads_is_set_or_an_input() {
     use borer_engine::analysis::decompile;
-    let path = std::env::var("BORER_DOGFOOD").expect("BORER_DOGFOOD env var");
+    let c = &*CORPUS;
+    let (path, p, a) = (&c.path, &c.program, &c.analysis);
     let show: usize = std::env::var("BORER_DOGFOOD_SHOW")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(40);
-    let p = Program::load_with(std::path::Path::new(&path), false).expect("load");
-    let a = Analysis::compute(&p);
     let o = Overlay::default();
-    let entries: Vec<u64> = a
+    let entries: Vec<_> = a
         .functions
         .iter()
-        .filter(|f| f.thunk.is_none() && f.funclet.is_none())
-        .map(|f| f.entry)
+        .zip(c.swept())
+        .filter(|(f, _)| f.thunk.is_none() && f.funclet.is_none())
         .collect();
-    let texts = decompile_named_all(&p, &a, &o, &entries);
     let started = std::time::Instant::now();
     let (mut read, mut flagged) = (0usize, Vec::new());
     let mut unread: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
-    for (e, text) in entries.iter().zip(&texts) {
-        let Some(text) = text else { continue };
-        match decompile::unset_reads(&p, &a, &o, *e, text) {
+    for &(f, swept) in &entries {
+        let Some(text) = swept.as_ref().and_then(|s| s.named.as_deref()) else {
+            continue;
+        };
+        let e = f.entry;
+        match decompile::unset_reads(p, a, &o, e, text) {
             Ok(rows) => {
                 read += 1;
                 for (line, names) in rows {
