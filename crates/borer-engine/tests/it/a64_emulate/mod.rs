@@ -118,6 +118,31 @@ struct Case {
     vregs: &'static [(usize, u128)],
 }
 
+/// An indexed load cannot promise a result when the write-back aliases
+/// a destination. A distinct base and destination both receive values.
+///
+/// # Panics
+///
+/// If the base and result can both update the same register.
+#[test]
+fn an_indexed_load_refuses_overlapping_write_back() {
+    // ASM: ldr x0,[x0,#8]! and ldp x0,x1,[x0],#16
+    for word in [0xf840_8c00, 0xa8c1_0400] {
+        let p = image(&[word, RET]);
+        let mut m = machine(&p);
+        m.set_register("x0", DATA_AT);
+        assert!(matches!(m.run(BASE).stop, Stop::Unmodeled(_)));
+        assert_eq!(m.register("x0"), Some(DATA_AT));
+    }
+    // ASM: ldr x1,[x0,#8]!
+    let p = image(&[0xf840_8c01, RET]);
+    let mut m = machine(&p);
+    m.set_register("x0", DATA_AT);
+    assert_eq!(m.run(BASE).stop, Stop::Returned);
+    assert_eq!(m.register("x0"), Some(DATA_AT + 8));
+    assert_eq!(m.register("x1"), Some(0xffff_fffe_8001_ff80));
+}
+
 /// Every routine of the table returns and leaves the registers, memory and
 /// vector registers the architecture says it does.
 #[test]
