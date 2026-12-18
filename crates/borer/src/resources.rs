@@ -454,20 +454,30 @@ impl BorerServer {
     /// When no binary is loaded.
     pub(crate) fn bench_text(&self) -> Result<String, ErrorData> {
         self.with_program(|p| {
-            /// Runs `op` `runs` times, returning the fastest elapsed.
+            /// Runs `op` three times, returning the fastest elapsed time and last result.
+            ///
+            /// # Arguments
+            ///
+            /// * `op` - Operation to sample.
+            ///
+            /// # Returns
+            ///
+            /// The shortest of the three durations and the last call's output.
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the bench resource is a benchmark: wall time is its answer, never another's"
             )]
-            fn fastest(runs: usize, op: impl Fn()) -> std::time::Duration {
-                (0..runs)
-                    .map(|_| {
-                        let t = std::time::Instant::now();
-                        op();
-                        t.elapsed()
-                    })
-                    .min()
-                    .unwrap_or_default()
+            fn fastest<T>(mut op: impl FnMut() -> T) -> (std::time::Duration, T) {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..2 {
+                    let t = std::time::Instant::now();
+                    let value = std::hint::black_box(op());
+                    best = best.min(t.elapsed());
+                    drop(value);
+                }
+                let t = std::time::Instant::now();
+                let result = op();
+                (best.min(t.elapsed()), result)
             }
             let mut out = String::from("# bench: op rows elapsed throughput\n");
             let va = p.entry.unwrap_or(p.image_base);
@@ -481,11 +491,8 @@ impl BorerServer {
             });
             if let Some((a, b, pattern)) = lanes {
                 let needle = borer_engine::search::form::Needle::Bytes(&pattern);
-                let found = std::cell::RefCell::new(Ok(borer_engine::search::Hits::default()));
-                let scan = fastest(3, || {
-                    *found.borrow_mut() = borer_engine::search::find(p, needle, 0);
-                });
-                let total = found.into_inner()?.total;
+                let (scan, found) = fastest(|| borer_engine::search::find(p, needle, 0));
+                let total = found?.total;
                 let gb =
                     borer_engine::num::as_f64(u64::try_from(p.bytes.len()).unwrap_or(u64::MAX))
                         / scan.as_secs_f64()
@@ -495,27 +502,19 @@ impl BorerServer {
                     "aob {a:02x} {b:02x} ?? ??\t{total}\t{scan:.2?}\t{gb:.1} GB/s"
                 );
             }
-            let walk = fastest(3, || {
-                let _ = borer_engine::strings::find_ascii_spans(&p.bytes, 5);
-            });
-            let spans = borer_engine::strings::find_ascii_spans(&p.bytes, 5);
+            let (walk, spans) = fastest(|| borer_engine::strings::find_ascii_spans(&p.bytes, 5));
             let gb = borer_engine::num::as_f64(u64::try_from(p.bytes.len()).unwrap_or(u64::MAX))
                 / walk.as_secs_f64()
                 / 1e9;
             let _ = writeln!(out, "strings\t{}\t{walk:.2?}\t{gb:.1} GB/s", spans.len());
             let e = Needle::new("e");
             let needle = Some(&e);
-            let filtered = spans
-                .iter()
-                .filter(|&s| row_matches(p, &StringRow::Span(*s), needle));
-            let scan = fastest(3, || {
-                let n = spans
+            let (scan, rows) = fastest(|| {
+                spans
                     .iter()
                     .filter(|&s| row_matches(p, &StringRow::Span(*s), needle))
-                    .count();
-                let _ = n;
+                    .count()
             });
-            let rows = filtered.count();
             let _ = writeln!(out, "strings filter=e\t{rows}\t{scan:.2?}\t0 allocs");
             let analysis = read_lock(&self.analysis).as_ref().map(Arc::clone);
             let cached = analysis
@@ -523,10 +522,7 @@ impl BorerServer {
                 .and_then(|a| borer::index::load_cached(p, &a.packs));
             if let Some((index, _)) = cached {
                 let matcher = borer::index::Matcher::parse("return")?;
-                let scan = fastest(3, || {
-                    let _ = borer::index::grep(&index, &matcher, "");
-                });
-                let lines = borer::index::grep(&index, &matcher, "").len();
+                let (scan, lines) = fastest(|| borer::index::grep(&index, &matcher, "").len());
                 let mb = borer_engine::num::as_f64(
                     u64::try_from(index.text_bytes()).unwrap_or(u64::MAX),
                 ) / scan.as_secs_f64()

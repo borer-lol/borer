@@ -290,10 +290,10 @@ impl Recall {
                 return note;
             }
         }
-        if let Some(old) = self.texts.remove(request) {
-            self.bytes -= old.text.len();
-        }
         if text.len() <= DELTA_TEXT_MAX {
+            if let Some(old) = self.texts.remove(request) {
+                self.bytes -= old.text.len();
+            }
             self.bytes += text.len();
             self.texts.insert(
                 request.to_owned(),
@@ -569,6 +569,9 @@ mod tests {
             sent.starts_with("line 00000 "),
             "a text past the kept size went out as a delta"
         );
+        let smaller = near.replacen("line 00000", "line short", 1);
+        let sent = r.answer("near", Some(held), AGAIN, smaller);
+        assert!(sent.starts_with("# changed since the answer tagged "));
     }
 
     /// The texts kept to diff against stay within a byte budget, least
