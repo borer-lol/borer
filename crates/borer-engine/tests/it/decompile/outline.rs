@@ -29,6 +29,19 @@ fn the_skeleton_compares_calls_before_clipping_their_arguments() {
     );
 }
 
+/// A repeat count shares the statement's line budget and stays whole.
+///
+/// # Panics
+///
+/// If a repeated call overruns the line budget or loses its count.
+#[test]
+fn a_repeated_call_fits_with_its_count() {
+    let call = format!("show({});\n", "x".repeat(110));
+    let text = skeleton(&call.repeat(3));
+    assert_eq!(text.trim_end().len(), 120);
+    assert!(text.ends_with("...;   // and 2 more the same\n"), "{text}");
+}
+
 /// A quote in a comment or character literal stays as written. A clip
 /// keeps whole characters and leaves no half of an escaped quote.
 #[test]
