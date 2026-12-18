@@ -55,6 +55,66 @@ pub(crate) fn truncated(text: &str, cap: usize, entry: u64, header: usize) -> St
     )
 }
 
+/// Returns the visible prefix and the number of functions actually rendered.
+///
+/// Finish the current parallel group in discovery order. Once the output
+/// fills, no later group is started.
+///
+/// # Arguments
+///
+/// * `entries` - Selected addresses in discovery order.
+/// * `per_fn` - Most bytes charged for one function.
+/// * `total` - Budget before the last visible function.
+/// * `render` - Decompiles one selected address.
+///
+/// # Returns
+///
+/// Pairs in discovery order and the total work including the last partial group.
+fn visible_batch(
+    entries: &[u64],
+    per_fn: usize,
+    total: usize,
+    render: impl Fn(u64) -> String + Sync,
+) -> (Vec<(u64, String)>, usize) {
+    let mut remaining = total;
+    let mut shown = Vec::new();
+    let mut rendered = 0;
+    for group in entries.chunks(16) {
+        if remaining == 0 {
+            break;
+        }
+        rendered += group.len();
+        let rows: Vec<_> = group
+            .par_iter()
+            .map(|&entry| (entry, render(entry)))
+            .collect();
+        for (entry, text) in rows {
+            if remaining == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(text.len().min(per_fn));
+            shown.push((entry, text));
+        }
+    }
+    (shown, rendered)
+}
+
+/// Checks the cap across worker groups and a final partial function.
+///
+/// # Panics
+///
+/// If the batch drops a visible function or launches a group past the cap.
+#[test]
+fn the_batch_keeps_only_the_visible_prefix() {
+    let entries: Vec<_> = (0..50).collect();
+    let (rows, rendered) = visible_batch(&entries, 3, 49, |entry| {
+        assert!(entry < 32);
+        "long".to_owned()
+    });
+    assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), entries[..17]);
+    assert_eq!(rendered, 32);
+}
+
 #[tool_router(router = decompile_tools, vis = "pub(crate)")]
 impl BorerServer {
     /// Returns the pseudo-C of several functions, decompiled in parallel and
@@ -121,24 +181,11 @@ impl BorerServer {
             let matched: Vec<u64> = classes.iter().map(|(e, _)| *e).collect();
             let skipped: std::collections::BTreeMap<u64, Vec<u64>> = classes.into_iter().collect();
             let flag = borer_engine::cancel::Cancel::current().unwrap_or_default();
-            let texts: Vec<(u64, String)> = matched
-                .par_iter()
-                .map(|&entry| {
-                    let text = flag.within(|| decompile_named(p, &a, &o, entry));
-                    let failed = || format!("// decompilation failed at {entry:#x}");
-                    (entry, text.unwrap_or_else(failed))
-                })
-                .collect();
-            let mut spent = 0usize;
-            let printed = texts
-                .iter()
-                .take_while(|(_, text)| {
-                    let room = spent < TOTAL;
-                    spent += text.len().min(PER_FN);
-                    room
-                })
-                .count();
-            let headers: std::collections::BTreeMap<u64, usize> = texts[..printed]
+            let (texts, rendered) = visible_batch(&matched, PER_FN, TOTAL, |entry| {
+                flag.within(|| decompile_named(p, &a, &o, entry))
+                    .unwrap_or_else(|| format!("// decompilation failed at {entry:#x}"))
+            });
+            let headers: std::collections::BTreeMap<u64, usize> = texts
                 .par_iter()
                 .filter(|(_, text)| text.len() > PER_FN)
                 .map(|(entry, _)| {
@@ -148,7 +195,7 @@ impl BorerServer {
                 .collect();
             let mut body = String::new();
             let (mut shown, mut folded) = (0usize, 0usize);
-            for (entry, text) in &texts[..printed] {
+            for (entry, text) in &texts {
                 let name = borer_engine::analysis::name_of(&a, &o, *entry);
                 let same = skipped.get(entry).filter(|c| !c.is_empty());
                 let clones = same.map_or(String::new(), |c| {
@@ -192,11 +239,16 @@ impl BorerServer {
                 picked.left_out
             );
             out.push_str(&body);
-            let cut = texts.len().saturating_sub(shown);
-            if let Some((first, _)) = texts.get(shown) {
+            let cut = matched.len().saturating_sub(shown);
+            if let Some(first) = matched.get(shown) {
+                let status = if rendered == matched.len() {
+                    "decompiled"
+                } else {
+                    "matched"
+                };
                 let _ = writeln!(
                     out,
-                    "# total output cap of {TOTAL} chars reached: {cut} more decompiled, not shown, the first {} @ {first:#x}; narrow the filter or lower max_functions",
+                    "# total output cap of {TOTAL} chars reached: {cut} more {status}, not shown, the first {} @ {first:#x}; narrow the filter or lower max_functions",
                     borer_engine::analysis::name_of(&a, &o, *first)
                 );
             }
