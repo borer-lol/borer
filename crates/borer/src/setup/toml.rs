@@ -124,7 +124,7 @@ pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
     for statement in statements(text) {
         let (_, line) = statement?;
         let line = line.trim();
-        if let Some(name) = toml_header(line) {
+        if let Some(name) = toml_header(line)? {
             if name == own || name.starts_with(&format!("{own}.")) {
                 return Ok(Change::Present(toml_command(text)));
             }
@@ -172,10 +172,28 @@ pub(super) fn add_toml(text: &str, body: &str) -> Result<Change, String> {
 /// # Arguments
 ///
 /// * `line` - One line of the file.
-fn toml_header(line: &str) -> Option<String> {
-    let header = line.trim().strip_prefix('[')?;
-    let (name, _) = header.trim_start_matches('[').split_once(']')?;
-    Some(dotted_name(name))
+///
+/// # Returns
+///
+/// The table path, or `None` for a line without a table header.
+///
+/// # Errors
+///
+/// When the server or its parent is an array of tables instead of a table.
+fn toml_header(line: &str) -> Result<Option<String>, String> {
+    let Some(header) = line.trim().strip_prefix('[') else {
+        return Ok(None);
+    };
+    let array = header.strip_prefix('[');
+    let (name, _) = array
+        .unwrap_or(header)
+        .split_once(']')
+        .ok_or("unfinished TOML table")?;
+    let name = dotted_name(name);
+    if array.is_some() && (name == "mcp_servers" || name == format!("mcp_servers.{NAME}")) {
+        return Err(format!("its {name} is an array of tables; edit it by hand"));
+    }
+    Ok(Some(name))
 }
 
 /// Reads the program the `[mcp_servers.borer]` table runs.
@@ -195,7 +213,7 @@ fn toml_command(text: &str) -> Option<String> {
         let Ok((_, line)) = statement else {
             return None;
         };
-        if let Some(name) = toml_header(line) {
+        if let Some(name) = toml_header(line).ok()? {
             inside = name == own;
             continue;
         }
@@ -239,7 +257,7 @@ pub(super) fn remove_toml(text: &str) -> Result<String, String> {
     let mut end = None;
     for statement in statements(text) {
         let (at, line) = statement?;
-        let Some(name) = toml_header(line) else {
+        let Some(name) = toml_header(line)? else {
             continue;
         };
         if name == own || name.starts_with(&prefix) {
@@ -365,6 +383,21 @@ mod tests {
         }
         let split = "[mcp_servers.borer]\n[keep]\n[mcp_servers.borer.env]\n";
         assert!(remove_toml(split).is_err());
+    }
+
+    /// Refuses to edit a server declared as an array of tables.
+    ///
+    /// # Panics
+    ///
+    /// If setup treats one array element as the registered server.
+    #[test]
+    fn server_arrays_are_left_for_manual_editing() {
+        for name in ["mcp_servers", "mcp_servers.borer", "mcp_servers.'borer'"] {
+            let text = format!("[[{name}]]\ncommand = 'other'\n");
+            assert!(add_toml(&text, &Codex.entry("ours")).is_err());
+            assert!(remove_toml(&text).is_err());
+            assert_eq!(toml_command(&text), None);
+        }
     }
 
     /// Quoted dots and spaces belong to a different server, even beside our table.
