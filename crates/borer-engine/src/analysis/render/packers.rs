@@ -348,8 +348,7 @@ pub fn packer_marks(p: &Program) -> BTreeMap<&'static str, Vec<String>> {
         let header_end = usize::try_from(first).unwrap_or(0).min(p.bytes.len());
         if let Some(header) = p.bytes.get(..header_end) {
             for (needle, family) in HEADER_MARKS {
-                let bytes = needle.as_bytes();
-                if header.windows(bytes.len()).any(|w| w == bytes) {
+                if crate::fileinfo::find(header, needle.as_bytes()).is_some() {
                     names
                         .entry(family)
                         .or_default()

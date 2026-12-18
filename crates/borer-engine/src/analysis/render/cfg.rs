@@ -15,8 +15,8 @@ use std::ops::Range;
 pub const CFG_NODES_MAX: usize = 2048;
 
 /// Most edges a [`Cfg`] holds, a jump table's entries to one block counting
-/// as one; past it the edges of the last blocks are left out and the graph
-/// says so ([`Cut`]).
+/// as one. Each source with a drawn successor keeps its first edge before
+/// earlier sources use the remaining slots ([`Cut`]).
 pub const CFG_EDGES_MAX: usize = 4 * CFG_NODES_MAX;
 
 /// Most instructions a [`Cfg`] lists of one block; a longer block ends in a
@@ -254,27 +254,33 @@ pub(crate) fn block_edges(p: &Program, a: &Analysis, b: &BasicBlock) -> Vec<(u64
 ///
 /// Every block of a function of at most [`CFG_NODES_MAX`], else that many:
 /// those the entry reaches first breadth first, then the rest in address
-/// order.
+/// order. A missing entry falls back to the first block, as layout does.
 ///
 /// # Arguments
 ///
-/// * `f` - The function.
-fn drawn(f: &Function) -> Vec<&BasicBlock> {
-    let at = |va: u64| f.blocks.binary_search_by_key(&va, |b| b.start).ok();
-    let mut keep = vec![f.blocks.len() <= CFG_NODES_MAX; f.blocks.len()];
+/// * `entry` - The function entry.
+/// * `blocks` - Its blocks in address order.
+///
+/// # Returns
+///
+/// The visible blocks, keeping their original addresses.
+fn drawn(entry: u64, blocks: &[BasicBlock]) -> Vec<&BasicBlock> {
+    let at = |va: u64| blocks.binary_search_by_key(&va, |b| b.start).ok();
+    let mut keep = vec![blocks.len() <= CFG_NODES_MAX; blocks.len()];
     let mut kept = if keep.first() == Some(&true) {
         keep.len()
     } else {
         0
     };
     let mut queue = std::collections::VecDeque::new();
-    if let Some(i) = at(f.entry).filter(|_| kept == 0) {
+    if kept == 0 && !blocks.is_empty() {
+        let i = at(entry).unwrap_or(0);
         keep[i] = true;
         kept = 1;
         queue.push_back(i);
     }
     while let Some(i) = queue.pop_front() {
-        for &s in &f.blocks[i].successors {
+        for &s in &blocks[i].successors {
             if let Some(j) = at(s).filter(|&j| kept < CFG_NODES_MAX && !keep[j]) {
                 keep[j] = true;
                 kept += 1;
@@ -289,11 +295,35 @@ fn drawn(f: &Function) -> Vec<&BasicBlock> {
         *k = true;
         kept += 1;
     }
-    f.blocks
+    blocks
         .iter()
         .zip(&keep)
         .filter_map(|(b, &k)| k.then_some(b))
         .collect()
+}
+
+/// The first block jumps past the address-ordered prefix.
+///
+/// # Panics
+///
+/// If a fallback root cannot reach its own blocks.
+#[test]
+fn a_missing_entry_still_walks_the_fallback_root() {
+    let last = from_usize(CFG_NODES_MAX);
+    let mut blocks: Vec<_> = (0..=last)
+        .map(|start| BasicBlock {
+            start,
+            end: start + 1,
+            term: BlockTerm::Ret,
+            successors: smallvec::SmallVec::new(),
+        })
+        .collect();
+    blocks[0].term = BlockTerm::Jmp;
+    blocks[0].successors.push(last);
+    let shown = drawn(last + 1, &blocks);
+    assert_eq!(shown.len(), CFG_NODES_MAX);
+    assert_eq!(shown.last().map(|b| b.start), Some(last));
+    assert!(drawn(0, &[]).is_empty());
 }
 
 /// Returns a function's control-flow graph: its blocks as rows of their
@@ -349,7 +379,7 @@ fn build(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> anyhow::Result<A
     let f = a
         .function(entry)
         .with_context(|| format!("no function starts at {entry:#x}"))?;
-    let shown = drawn(f);
+    let shown = drawn(f.entry, &f.blocks);
     let starts: Vec<u64> = shown.iter().map(|b| b.start).collect();
     let rows = (CFG_ROWS_MAX, CFG_LISTED_MAX);
     let (listing, short) = blocks_view(p, a, o, entry, Bytes::Shown, &starts, rows)
@@ -380,20 +410,30 @@ fn build(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> anyhow::Result<A
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let index = |va: u64| starts.binary_search(&va).ok();
-    let (mut edges, mut edges_total) = (Vec::new(), 0usize);
+    let (mut edges, mut edges_total) = (Vec::<Edge>::new(), 0usize);
+    let mut spare = (1..CFG_EDGES_MAX).rev();
     for (from, b) in shown.iter().enumerate() {
+        let before = edges_total;
         for (s, kind) in block_edges(p, a, b) {
             let Some(to) = index(s) else { continue };
-            edges_total += 1;
+            let edge = Edge {
+                from,
+                to,
+                kind,
+                back: false,
+            };
             if edges.len() < CFG_EDGES_MAX {
-                edges.push(Edge {
-                    from,
-                    to,
-                    kind,
-                    back: false,
-                });
+                edges.push(edge);
+            } else if before == edges_total
+                && let Some(i) = spare.find(|&i| edges[i].from == edges[i - 1].from)
+            {
+                edges[i] = edge;
             }
+            edges_total += 1;
         }
+    }
+    if edges_total > CFG_EDGES_MAX {
+        edges.sort_by_key(|edge| edge.from);
     }
     let root = index(entry).unwrap_or(0);
     let drawing = draw(nodes.iter().map(|n| n.size).collect(), root, &mut edges);

@@ -13,11 +13,11 @@
 //! is a table of contents for the whole program, read from what the
 //! analysis already holds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::classes::class_of;
-use super::{Analysis, Overlay, name_of};
+use super::{Analysis, Overlay};
 
 /// Ancestors walked for a class's role.
 const LINEAGE_MAX: usize = 16;
@@ -216,11 +216,10 @@ fn namespace_of(class: &str) -> &str {
 /// * `overlay` - Names in force.
 #[must_use]
 pub fn classes(analysis: &Analysis, overlay: &Overlay) -> Vec<MapClass> {
-    let mut methods: BTreeMap<String, usize> = BTreeMap::new();
+    let mut methods: BTreeMap<&str, usize> = BTreeMap::new();
     for f in &analysis.functions {
-        let name = name_of(analysis, overlay, f.entry);
-        if let Some(class) = class_of(&name) {
-            *methods.entry(class.to_owned()).or_default() += 1;
+        if let Some(class) = f.name_in_force(overlay).and_then(class_of) {
+            *methods.entry(class).or_default() += 1;
         }
     }
     let mut instance: BTreeMap<&str, String> = BTreeMap::new();
@@ -234,20 +233,17 @@ pub fn classes(analysis: &Analysis, overlay: &Overlay) -> Vec<MapClass> {
             .entry(class.as_str())
             .or_insert_with(|| format!("{addr:#x}"));
     }
-    let names: BTreeSet<&String> = analysis.classes.by_name.keys().collect();
     let roles = Roles::of(analysis);
-    names
-        .into_iter()
-        .filter(|n| !n.starts_with("class_"))
-        .map(|name| MapClass {
+    analysis
+        .classes
+        .by_name
+        .iter()
+        .filter(|(n, _)| !n.starts_with("class_"))
+        .map(|(name, info)| MapClass {
             name: name.clone(),
             role: role_of(analysis, &roles, name),
-            parent: analysis
-                .classes
-                .by_name
-                .get(name)
-                .and_then(|c| c.parent_name().map(str::to_owned)),
-            methods: methods.get(name).copied().unwrap_or(0),
+            parent: info.parent_name().map(str::to_owned),
+            methods: methods.get(name.as_str()).copied().unwrap_or(0),
             instance: instance.get(name.as_str()).cloned(),
         })
         .collect()
@@ -265,13 +261,16 @@ pub fn classes(analysis: &Analysis, overlay: &Overlay) -> Vec<MapClass> {
 /// * `limit` - Rows shown at most.
 #[must_use]
 pub fn map_tsv(analysis: &Analysis, overlay: &Overlay, namespace: &str, limit: usize) -> String {
-    let all = classes(analysis, overlay);
-    let rules = Roles::of(analysis);
+    let all = analysis
+        .derived
+        .get_or_build_named("map_classes", overlay.fingerprint(), (), || {
+            classes(analysis, overlay)
+        });
     let mut out = String::new();
     if namespace.is_empty() {
         let mut by_ns: BTreeMap<&str, NsTally<'_>> = BTreeMap::new();
         let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
-        for c in &all {
+        for c in all.iter() {
             let e = by_ns.entry(namespace_of(&c.name)).or_default();
             e.classes += 1;
             *e.by_role.entry(c.role.as_str()).or_default() += 1;
@@ -340,6 +339,7 @@ pub fn map_tsv(analysis: &Analysis, overlay: &Overlay, namespace: &str, limit: u
         picked.len().min(limit)
     );
     out.push_str("class\trole\tparent\tmethods\tinstance\n");
+    let rules = Roles::of(analysis);
     let mut sorted = picked;
     sorted.sort_by(|a, b| {
         rules
@@ -385,6 +385,23 @@ mod tests {
             ),
             ..ClassInfo::default()
         }
+    }
+
+    /// Browsing a second namespace reuses the map, while a rename changes
+    /// the counts in both namespaces.
+    #[test]
+    fn a_map_tracks_the_names_in_force() {
+        let p = crate::program::Program::raw_x64(&[0xc3]);
+        let mut a = Analysis::compute(&p);
+        for name in ["A::Left", "B::Right"] {
+            a.classes.by_name.insert(name.into(), class(name, None));
+        }
+        let mut o = Overlay::default();
+        o.names.insert(0x1000, "A::Left::foo".into());
+        assert!(map_tsv(&a, &o, "A", 2).contains("\t1\t-\n"));
+        assert!(map_tsv(&a, &o, "B", 2).contains("\t0\t-\n"));
+        o.names.insert(0x1000, "B::Right::foo".into());
+        assert!(map_tsv(&a, &o, "B", 2).contains("\t1\t-\n"));
     }
 
     /// An ancestor's role word outranks the class's own name, and a word
