@@ -416,15 +416,20 @@ fn clause(body: &str, at: usize) -> Result<Clause, Fault> {
     }
     let (mode, rest) = body.split_once(':').unwrap_or((body, ""));
     let from = at.saturating_add(mode.len()).saturating_add(1);
-    let text = match rest.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
-        Some(inner) if mode == "text" => inner.replace("\"\"", "\""),
-        _ => rest.to_owned(),
-    };
     match mode {
+        "bytes" | "value" if rest.starts_with('"') => {
+            Err((from, "only text: accepts quoted input".to_owned()))
+        }
         "bytes" => Ok(Clause::Find(Find::Bytes(masked_at(rest, from)?))),
-        "text" => Text::new(&text)
-            .map(|t| Clause::Find(Find::Text(t)))
-            .ok_or((from, "text: names no text".to_owned())),
+        "text" => {
+            let quoted = rest
+                .strip_prefix('"')
+                .and_then(|q| q.strip_suffix('"'))
+                .map(|inner| inner.replace("\"\"", "\""));
+            Text::new(quoted.as_deref().unwrap_or(rest))
+                .map(|t| Clause::Find(Find::Text(t)))
+                .ok_or((from, "text: names no text".to_owned()))
+        }
         "value" => Ok(Clause::Find(Find::Value(value(rest, from)?))),
         _ => Err((
             at,
@@ -595,4 +600,21 @@ fn fits(n: i128, width: Width, sign: Sign) -> bool {
         Sign::Unsigned => (0..1i128 << bits).contains(&n),
         Sign::Signed => (-(1i128 << (bits - 1))..1i128 << (bits - 1)).contains(&n),
     }
+}
+
+/// Invalid quoted inputs point at the opening quote.
+///
+/// # Panics
+///
+/// If an error points past the start of the quoted string.
+#[test]
+fn quote_errors_use_the_opening_column() {
+    assert_eq!(
+        parse("text:\"\"").err().as_deref(),
+        Some("column 6: text: names no text")
+    );
+    assert_eq!(
+        parse("bytes:\"48 8b\"").err().as_deref(),
+        Some("column 7: only text: accepts quoted input")
+    );
 }
