@@ -34,6 +34,8 @@ pub const FOUND_MAX: usize = 4096;
 /// end, an xz footer, a cpio trailer) may read in one scan, all together, so
 /// a file of many headers cannot make the scan quadratic.
 pub const SEARCH_FUEL: usize = 64 << 20;
+/// Why a container's extent can be unknown even when its footer is present.
+const SEARCH_LIMIT: &str = "size unknown, search budget exhausted";
 /// Rows the listing shows before the rest are counted.
 const ROWS_SHOWN: usize = 200;
 /// Entropy window of the profile, in bytes.
@@ -244,12 +246,22 @@ fn u16_in(b: &[u8], at: usize, big: bool) -> Option<u16> {
 /// * `data` - The bytes the CRC covers.
 #[must_use]
 pub(crate) fn crc32(data: &[u8]) -> u32 {
+    /// The eight polynomial steps for each possible low byte.
+    static TABLE: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| {
+        let mut table = [0; 256];
+        for (slot, mut value) in table.iter_mut().zip(0u32..) {
+            for _ in 0..8 {
+                value = (value >> 1) ^ (CRC32_POLY & (value & 1).wrapping_neg());
+            }
+            *slot = value;
+        }
+        table
+    });
+    let table = &*TABLE;
     let mut crc = u32::MAX;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (CRC32_POLY & (crc & 1).wrapping_neg());
-        }
+        let index = crc.to_le_bytes()[0] ^ byte;
+        crc = (crc >> 8) ^ table[usize::from(index)];
     }
     !crc
 }
@@ -633,6 +645,7 @@ fn zip(b: &[u8], start: usize, fuel: &mut usize) -> Option<Found> {
     }
     let first = header_name(name).unwrap_or_else(|| "a name that is not text".to_owned());
     let mut at = 30 + name_len;
+    let mut limited = false;
     let close = loop {
         let window = b.get(at..)?;
         let budget = window.len().min(*fuel);
@@ -641,6 +654,7 @@ fn zip(b: &[u8], start: usize, fuel: &mut usize) -> Option<Found> {
             .windows(4)
             .position(|w| w == b"PK\x05\x06")
         else {
+            limited = budget < window.len();
             *fuel -= budget;
             break None;
         };
@@ -674,9 +688,13 @@ fn zip(b: &[u8], start: usize, fuel: &mut usize) -> Option<Found> {
         None => Found {
             kind: Kind::Zip,
             len: None,
-            identity: format!(
-                "zip local header {first} with no end record after it: a fragment or a truncated archive"
-            ),
+            identity: if limited {
+                format!("zip local header {first}, {SEARCH_LIMIT}")
+            } else {
+                format!(
+                    "zip local header {first} with no end record after it: a fragment or a truncated archive"
+                )
+            },
         },
     })
 }
@@ -750,10 +768,12 @@ fn xz(b: &[u8], fuel: &mut usize) -> Option<Found> {
         _ => "a reserved check",
     };
     let mut at = 12usize;
+    let mut limited = false;
     let end = loop {
         let window = b.get(at..)?;
         let budget = window.len().min(*fuel);
         let Some(hit) = window.get(..budget)?.windows(2).position(|w| w == b"YZ") else {
+            limited = budget < window.len();
             *fuel -= budget;
             break None;
         };
@@ -773,6 +793,7 @@ fn xz(b: &[u8], fuel: &mut usize) -> Option<Found> {
         len: end.map(from_usize),
         identity: match end {
             Some(_) => format!("xz stream, {check}"),
+            None if limited => format!("xz stream, {check}, {SEARCH_LIMIT}"),
             None => format!("xz stream, {check}, no footer found"),
         },
     })
@@ -915,16 +936,23 @@ fn cpio_entry(b: &[u8]) -> Option<(&[u8], usize)> {
 ///
 /// * `b` - The bytes from the candidate offset.
 /// * `fuel` - The scan's search budget, spent here.
-fn cpio(b: &[u8], fuel: &mut usize) -> Option<Found> {
+/// * `limit` - Maximum number of file entries, excluding the trailer.
+///
+/// # Returns
+///
+/// The archive description or `None` if the first entry is invalid.
+fn cpio(b: &[u8], fuel: &mut usize, limit: u64) -> Option<Found> {
     let (first, _) = cpio_entry(b)?;
     let first = header_name(first).unwrap_or_else(|| "a name that is not text".to_owned());
     let mut at = 0usize;
     let mut entries = 0u64;
+    let mut limited = false;
     let end = loop {
         let Some((name, step)) = b.get(at..).and_then(cpio_entry) else {
             break None;
         };
-        if step > *fuel || entries >= from_usize(CPIO_ENTRIES_MAX) {
+        if step > *fuel || (entries >= limit && name != b"TRAILER!!!") {
+            limited = true;
             break None;
         }
         *fuel -= step;
@@ -945,6 +973,7 @@ fn cpio(b: &[u8], fuel: &mut usize) -> Option<Found> {
                 "cpio archive (newc), {entries} entr{}, first {first}",
                 if entries == 1 { "y" } else { "ies" }
             ),
+            None if limited => format!("cpio archive (newc), first {first}, {SEARCH_LIMIT}"),
             None => format!("cpio archive (newc), first {first}, no trailer found"),
         },
     })
@@ -1105,7 +1134,7 @@ fn check_at(bytes: &[u8], off: usize, fuel: &mut usize) -> Option<Child> {
         0xfd => xz(b, fuel),
         b'7' => seven_zip(b),
         b'h' => squashfs(b),
-        b'0' => cpio(b, fuel),
+        b'0' => cpio(b, fuel, from_usize(CPIO_ENTRIES_MAX)),
         0x27 => uimage(b),
         0x45 | 0x28 => cramfs(b),
         b'A' => android_boot(b),
@@ -1327,6 +1356,56 @@ mod tests {
     #[test]
     fn crc32_matches_the_check_value() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(&[]), 0);
+        assert_eq!(crc32(&(0..=255).collect::<Vec<_>>()), 0x2905_8c73);
+    }
+
+    /// Distinguishes a capped archive from one with a trailer at the limit.
+    ///
+    /// # Panics
+    ///
+    /// If either archive is missed or the trailer is counted as a file.
+    #[test]
+    fn cpio_limit_counts_files_without_charging_the_trailer() {
+        let mut bytes = vec![b'0'; 110];
+        bytes[..6].copy_from_slice(b"070701");
+        bytes[101] = b'2';
+        bytes.extend_from_slice(b"a\0");
+        bytes.extend_from_within(..);
+        let mut fuel = 1024;
+        let found = super::cpio(&bytes, &mut fuel, 1).expect("two files");
+        assert!(found.identity.contains(super::SEARCH_LIMIT));
+        bytes.truncate(222);
+        bytes[213] = b'b';
+        bytes.extend_from_slice(b"TRAILER!!!\0");
+        bytes.resize(236, 0);
+        let found = super::cpio(&bytes, &mut fuel, 1).expect("one file");
+        assert_eq!(found.len, Some(236));
+    }
+
+    /// A shared search limit leaves a later zip size unknown even with a footer.
+    ///
+    /// # Panics
+    ///
+    /// If reaching the search cap is confused with a missing footer.
+    #[test]
+    fn zip_reports_a_limited_search_instead_of_claiming_a_missing_footer() {
+        let mut bytes = vec![0; 31];
+        bytes[..4].copy_from_slice(b"PK\x03\x04");
+        bytes[26] = 1;
+        bytes[30] = b'a';
+        bytes.extend_from_within(..);
+        let mut footer = [0; 22];
+        footer[..4].copy_from_slice(b"PK\x05\x06");
+        footer[16] = 31;
+        bytes.extend_from_slice(&footer);
+        let mut fuel = 31;
+        for off in [0, 31] {
+            let item = super::check_at(&bytes, off, &mut fuel).expect("zip header");
+            assert_eq!(item.size, Size::Unknown);
+            assert!(item.identity.contains(super::SEARCH_LIMIT));
+        }
+        assert_eq!(at(&bytes, 31).expect("fresh search").size, Size::Stated(53));
     }
 
     /// An xz header whose CRC holds is listed with its footer's extent; the
