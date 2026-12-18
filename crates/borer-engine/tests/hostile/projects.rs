@@ -4,6 +4,7 @@
 //! Those held to a bound on heap measure it (`measured`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -255,7 +256,7 @@ fn a_file_of_half_a_million_tables_of_variables_is_refused_as_it_is_read() {
         if k > 0 {
             text.push(',');
         }
-        text.push_str(&format!(r#""{k:#x}":{{"a":""}}"#));
+        let _ = write!(text, r#""{k:#x}":{{"a":""}}"#);
         k += 1;
     }
     text.push_str("}}");

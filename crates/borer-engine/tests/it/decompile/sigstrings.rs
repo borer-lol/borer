@@ -14,6 +14,8 @@
 //! other function references it and no full signature or second such
 //! string competes.
 
+use std::fmt::Write as _;
+
 use borer_engine::analysis::decompile::{answer_header, decompile};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
@@ -462,7 +464,7 @@ fn with_pack(p: &Program, lines: &[(&str, &str)]) -> Analysis {
     use borer_engine::pack::{Pack, Packs};
     let mut text = "pack probe 1\nabout names by first bytes\n\n[names]\n".to_owned();
     for (bytes, name) in lines {
-        text.push_str(&format!("fn {bytes} {name}\n"));
+        let _ = writeln!(text, "fn {bytes} {name}");
     }
     let pack = Pack::parse(&text, "probe.borer").map_or_else(|_| None, |(pack, _)| Some(pack));
     let packs = Packs {

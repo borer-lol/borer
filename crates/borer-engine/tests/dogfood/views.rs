@@ -2,6 +2,8 @@
 //! linear listing and control-flow graph read as a view, each answering
 //! what its code shows, the same on any thread count.
 
+use std::fmt::Write as _;
+
 use super::{CORPUS, Corpus, drawn, view_sweep};
 use borer_engine::analysis::decompile::view::view_of;
 use borer_engine::analysis::{Analysis, Overlay, render};
@@ -49,7 +51,7 @@ fn view_dumps(p: &Program, a: &Analysis, texts: &[(u64, &str)], threads: usize) 
         if let Some(v) = view_of(p, a, &Overlay::default(), entry, text) {
             for i in 0..v.lines() {
                 for (span, kind, link) in v.tokens(i) {
-                    out.push_str(&format!("{i}\t{}\t{kind:?}\t{link:?}\n", span.end));
+                    let _ = writeln!(out, "{i}\t{}\t{kind:?}\t{link:?}", span.end);
                 }
             }
         }
