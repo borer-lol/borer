@@ -499,17 +499,16 @@ fn seh_guards(program: &Program, parent: u64, data: u64) -> Option<Vec<Guard>> {
     let count = read_u32(program, data)?;
     let base = program.image_base;
     let end = parent_end(program, parent);
-    let mut out: Vec<(u32, u32, Guard)> = Vec::new();
+    let mut out: Vec<Guard> = Vec::new();
+    let mut by_handler = FxHashMap::<(u32, u32), usize>::default();
     for i in 0..u64::from(count) {
         let rec = data.wrapping_add(4 + i * 16);
         let begin = base.wrapping_add(u64::from(read_u32(program, rec)?));
         let stop = base.wrapping_add(u64::from(read_u32(program, rec.wrapping_add(4))?));
         let handler = read_u32(program, rec.wrapping_add(8))?;
         let target = read_u32(program, rec.wrapping_add(12))?;
-        if let Some((.., g)) = out
-            .iter_mut()
-            .find(|(h, t, _)| *h == handler && *t == target)
-        {
+        let index = *by_handler.entry((handler, target)).or_insert(out.len());
+        if let Some(g) = out.get_mut(index) {
             g.ranges.push((begin, stop));
             continue;
         }
@@ -531,24 +530,16 @@ fn seh_guards(program: &Program, parent: u64, data: u64) -> Option<Vec<Guard>> {
                 selector: None,
             }
         };
-        out.push((
-            handler,
-            target,
-            Guard {
-                dialect: Dialect::Seh,
-                ranges: vec![(begin, stop)],
-                clauses: vec![clause],
-            },
-        ));
+        out.push(Guard {
+            dialect: Dialect::Seh,
+            ranges: vec![(begin, stop)],
+            clauses: vec![clause],
+        });
     }
-    Some(
-        out.into_iter()
-            .map(|(.., mut g)| {
-                g.ranges = crate::analysis::guards::merged(g.ranges);
-                g
-            })
-            .collect(),
-    )
+    for g in &mut out {
+        g.ranges = crate::analysis::guards::merged(std::mem::take(&mut g.ranges));
+    }
+    Some(out)
 }
 
 /// Whether a funclet is an `__except` body inside the range the exception
@@ -1089,6 +1080,33 @@ mod tests {
             d.extend_from_slice(&v.to_le_bytes());
         }
         d
+    }
+
+    /// Nonadjacent records with the same handler and target share the
+    /// first guard without changing the order of the other guards.
+    ///
+    /// # Panics
+    ///
+    /// If repeated handler ranges are lost or reordered.
+    #[test]
+    fn repeated_handlers_merge_in_table_order() {
+        let mut data = scope_table();
+        data[0] = 3;
+        for v in [0x1020u32, 0x1030, 0x1100, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let p = image(&data, Some("__C_specific_handler"));
+        let found = guards(&p);
+        let rows = &found[&(BASE + 0x1000)];
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].ranges,
+            [
+                (BASE + 0x1000, BASE + 0x1010),
+                (BASE + 0x1020, BASE + 0x1030)
+            ]
+        );
+        assert_eq!(rows[1].ranges, [(BASE + 0x1010, BASE + 0x1020)]);
     }
 
     /// A scope table names the `__finally`, the filter and the `__except` body.

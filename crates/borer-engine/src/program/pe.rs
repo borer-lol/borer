@@ -732,8 +732,13 @@ fn read_imports(
         return Some(n);
     }
     symbols.reserve_exact(entries);
-    tables.marks.made_name.reserve_exact(entries);
-    tables.marks.made_module.reserve_exact(entries);
+    let end = symbols.len().saturating_add(entries);
+    let mark = |marks: &mut Vec<usize>, index| {
+        if marks.len() == marks.capacity() {
+            marks.reserve_exact(end.saturating_sub(index));
+        }
+        marks.push(index);
+    };
     let bytes = walk.bytes;
     let mut module = (String::new(), false);
     walk.walk(&mut |step| match step {
@@ -760,10 +765,10 @@ fn read_imports(
             let name = names.joined(&module.0, '!', import.as_deref().unwrap_or("(unnamed)"));
             let spent = names.cut() > cut;
             if import.is_none() || spent {
-                tables.marks.made_name.push(symbols.len());
+                mark(&mut tables.marks.made_name, symbols.len());
             }
             if module.1 || spent {
-                tables.marks.made_module.push(symbols.len());
+                mark(&mut tables.marks.made_module, symbols.len());
             }
             symbols.push(Symbol {
                 name,
