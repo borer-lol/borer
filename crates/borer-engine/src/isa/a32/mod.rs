@@ -1707,14 +1707,44 @@ impl Insn {
             }
         }
         if self.predicated() {
-            let kept: Vec<_> = r.writes.iter().filter(|x| !r.reads.contains(x)).collect();
-            r.reads.extend(kept);
+            r.reads.extend_from_slice(&r.writes);
         }
-        r.reads.retain(|x| *x != PC);
-        r.writes.retain(|x| *x != PC);
-        r.reads.dedup();
+        unique_registers(&mut r.reads);
+        unique_registers(&mut r.writes);
         r
     }
+}
+
+/// Keeps the first mention of each register in operand order, omitting
+/// the program counter.
+///
+/// # Arguments
+///
+/// * `regs` - One instruction's reads or writes.
+fn unique_registers(regs: &mut Vec<Reg>) {
+    let mut seen = 1u128 << code(PC);
+    regs.retain(|&r| {
+        let bit = 1u128 << code(r);
+        let fresh = seen & bit == 0;
+        seen |= bit;
+        fresh
+    });
+}
+
+/// Non-adjacent mentions of a base register count once, including
+/// the write-back of a load.
+///
+/// # Panics
+///
+/// If the first mention of a register changes.
+#[test]
+fn block_transfers_keep_the_first_register_mention() {
+    // ASM: stmia r2,{r0,r2}
+    let store = arm::decode(0xe882_0005, 0).registers();
+    assert_eq!(store.reads, [Reg::R(2), Reg::R(0)]);
+    // ASM: ldr r2,[r2],#4
+    let load = arm::decode(0xe492_2004, 0).registers();
+    assert_eq!(load.writes, [Reg::R(2)]);
 }
 
 /// The registers of a block transfer of VFP registers: `count` of them

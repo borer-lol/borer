@@ -312,6 +312,9 @@ fn multiply_or_extra(w: u32) -> Op {
         };
     }
     let (p, u, i, wb, l) = (bit(w, 24), bit(w, 23), bit(w, 22), bit(w, 21), bit(w, 20));
+    if !i && (w >> 8) & 0xf != 0 {
+        return Op::Unknown;
+    }
     let offset = if i {
         let v = i32::try_from(((w >> 4) & 0xf0) | (w & 0xf)).unwrap_or(0);
         Offset::Imm(if u { v } else { -v })
@@ -329,10 +332,17 @@ fn multiply_or_extra(w: u32) -> Op {
         index: index(p, wb),
     };
     let rt = reg(w, 12);
-    let rt2 = match rt {
-        Reg::R(n) => Reg::R(n.saturating_add(1)),
-        Reg::S(_) | Reg::D(_) => rt,
-    };
+    if !l && op2 >= 2 {
+        let Reg::R(n @ (0 | 2 | 4 | 6 | 8 | 10 | 12)) = rt else {
+            return Op::Unknown;
+        };
+        let rt2 = Reg::R(n + 1);
+        return if op2 == 2 {
+            Op::LoadDual { rt, rt2, addr }
+        } else {
+            Op::StoreDual { rt, rt2, addr }
+        };
+    }
     match (op2, l) {
         (1, false) => Op::Store {
             width: Width::Half,
@@ -344,14 +354,12 @@ fn multiply_or_extra(w: u32) -> Op {
             rt,
             addr,
         },
-        (2, false) => Op::LoadDual { rt, rt2, addr },
         (2, true) => Op::Load {
             width: Width::SByte,
             rt,
             addr,
         },
-        (_, false) => Op::StoreDual { rt, rt2, addr },
-        (_, true) => Op::Load {
+        _ => Op::Load {
             width: Width::SHalf,
             rt,
             addr,
@@ -621,4 +629,33 @@ fn coprocessor(w: u32) -> Op {
         return Op::Svc { imm: w & 0xff_ffff };
     }
     vfp::decode(w)
+}
+
+/// Register offsets reserve bits 11..8. Dual transfers require a pair
+/// starting at an even register and ending below the program counter.
+///
+/// # Panics
+///
+/// If an invalid transfer acquires normal operands.
+#[test]
+fn extra_transfers_reject_reserved_fields_and_bad_pairs() {
+    // ASM: strh r0,[r1,r2] and strh r0,[r1,#18]
+    assert!(matches!(decode(0xe181_00b2, 0).op, Op::Store { .. }));
+    assert!(matches!(decode(0xe181_01b2, 0).op, Op::Unknown));
+    assert!(matches!(decode(0xe1c1_01b2, 0).op, Op::Store { .. }));
+    // ASM: ldrd r12,r13,[r1] and strd r12,r13,[r1]
+    assert!(matches!(
+        decode(0xe1c1_c0d0, 0).op,
+        Op::LoadDual {
+            rt2: Reg::R(13),
+            ..
+        }
+    ));
+    assert!(matches!(decode(0xe1c1_c0f0, 0).op, Op::StoreDual { .. }));
+    for pair in [1, 13, 14, 15] {
+        assert!(matches!(
+            decode(0xe1c1_00d0 | pair << 12, 0).op,
+            Op::Unknown
+        ));
+    }
 }
