@@ -1125,6 +1125,9 @@ thread_local! {
 /// Records a write of `len` bytes at `va` in the claim map, refusing an
 /// overlap with a claim already there.
 ///
+/// The spans are disjoint, so only the last start before `end` needs
+/// checking. If it ends before this write, all earlier ones do too.
+///
 /// # Panics
 ///
 /// When another write of the same build already covers any byte of the
@@ -1141,12 +1144,17 @@ fn claim(va: u64, len: usize, kind: &str) {
         let Some(map) = claims.as_mut() else {
             return;
         };
-        for (&(start, stop), first) in map.range(..(end, u64::MAX)) {
-            if start < end && stop > va && (start, stop) != (va, end) {
-                panic!(
-                    "the fixture writes {kind} at {va:#x}..{end:#x} ({here}) over                      {start:#x}..{stop:#x} ({first}); two fixtures claim one span"
-                );
-            }
+        if len == 0 {
+            return;
+        }
+        if let Some((&(start, stop), first)) = map.range(..(end, 0)).next_back()
+            && stop > va
+            && (start, stop) != (va, end)
+        {
+            panic!(
+                "the fixture writes {kind} at {va:#x}..{end:#x} ({here}) over \
+                 {start:#x}..{stop:#x} ({first}); two fixtures claim one span"
+            );
         }
         map.insert((va, end), here);
     });
