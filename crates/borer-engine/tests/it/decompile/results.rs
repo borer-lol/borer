@@ -1,5 +1,7 @@
 //! Results: what a function hands back, in which register and at what width.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 /// A callee some caller reads `rdx` after is noted as handing a second
@@ -521,10 +523,11 @@ fn many_return_assignments_keep_their_values_and_order() {
     let mut text = String::new();
     let mut expected = String::new();
     for i in 1..=256 {
-        text.push_str(&format!(
-            "if (a1 == {i}) {{\n  var1 = f({i});\n  return var1;\n}}\n"
-        ));
-        expected.push_str(&format!("if (a1 == {i}) {{\n  return f({i});\n}}\n"));
+        let _ = writeln!(
+            text,
+            "if (a1 == {i}) {{\n  var1 = f({i});\n  return var1;\n}}"
+        );
+        let _ = writeln!(expected, "if (a1 == {i}) {{\n  return f({i});\n}}");
     }
     let global = "if (a1 == 0) {\n  g32_1000 = 5;\n  return g32_1000;\n}\n";
     text.push_str(global);

@@ -11,6 +11,7 @@
     reason = "assertions are the point of a test"
 )]
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use borer_engine::carve::{Kind, Size, at, children_tsv, scan};
@@ -346,9 +347,9 @@ fn firmware_containers_are_identified() {
     let mut cpio = Vec::new();
     for (name, size) in [(&b"init"[..], 3usize), (&b"TRAILER!!!"[..], 0)] {
         let mut h = format!("070701{}", "00000000".repeat(6));
-        h.push_str(&format!("{size:08x}"));
+        let _ = write!(h, "{size:08x}");
         h.push_str(&"00000000".repeat(4));
-        h.push_str(&format!("{:08x}", name.len() + 1));
+        let _ = write!(h, "{:08x}", name.len() + 1);
         h.push_str("00000000");
         cpio.extend_from_slice(h.as_bytes());
         cpio.extend_from_slice(name);

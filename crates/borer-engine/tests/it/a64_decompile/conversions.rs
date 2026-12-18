@@ -1,5 +1,7 @@
 //! Float conversions, casts and conditions against the machine.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 /// A conditional compare read back by `mrs NZCV` is the compare's flags
@@ -662,6 +664,54 @@ fn a_float_positive_condition_is_not_the_less_than() {
     }
 }
 
+/// Checks eight seeds of verification and replay, recording the first disagreement.
+///
+/// # Arguments
+///
+/// * `failures` - Diagnostics collected across probes.
+/// * `label` - The instruction sequence under test.
+/// * `words` - Encoded instructions for the sequence.
+fn check_condition(failures: &mut String, label: &str, words: &[u32]) {
+    let (p, a, text) = decompiled_words(words);
+    if text.contains("/* asm") {
+        let _ = writeln!(failures, "{label}: asm\n{text}");
+        return;
+    }
+    let entry = p.entry.expect("entry");
+    if label == "fcmp d b.hs" || label == "fcmp d b.pl" {
+        let want = "if (!(*(double*)&a1 < *(double*)&a2)) {";
+        if !text.contains(want) {
+            let _ = writeln!(failures, "{label} prints\n{text}");
+        }
+    }
+    if label == "fcmp d b.lo" || label == "fcmp d b.mi" {
+        let want = "if (*(double*)&a1 < *(double*)&a2) {";
+        if !text.contains(want) {
+            let _ = writeln!(failures, "{label} prints\n{text}");
+        }
+    }
+    for seed in 1..=8 {
+        let v = verify(&p, &a, &[entry], seed);
+        if v.checked == 0 || v.unreadable != 0 || !v.mismatches.is_empty() {
+            let _ = writeln!(
+                failures,
+                "{label} verify seed {seed}\n{text}\n{}",
+                verify_tsv(&v)
+            );
+            return;
+        }
+        let r = replay_function(&p, &a, entry, seed);
+        if r.checked == 0 || !r.wrong().is_empty() {
+            let _ = writeln!(
+                failures,
+                "{label} replay seed {seed}\n{text}\n{}",
+                replay_tsv(&r)
+            );
+            return;
+        }
+    }
+}
+
 /// One scalar float condition, single and double, against the machine.
 ///
 /// The bits moved in with `fmov` are the operands, so a seed can be a NaN,
@@ -670,46 +720,6 @@ fn a_float_positive_condition_is_not_the_less_than() {
 /// uses the compare only when its predicate holds.
 #[test]
 fn scalar_float_conditions_match_the_machine() {
-    /// Checks eight seeds of verify and one replay, recording a disagreement.
-    fn check(failures: &mut String, label: &str, words: &[u32]) {
-        let (p, a, text) = decompiled_words(words);
-        if text.contains("/* asm") {
-            failures.push_str(&format!("{label}: asm\n{text}\n"));
-            return;
-        }
-        let entry = p.entry.expect("entry");
-        if label == "fcmp d b.hs" || label == "fcmp d b.pl" {
-            let want = "if (!(*(double*)&a1 < *(double*)&a2)) {";
-            if !text.contains(want) {
-                failures.push_str(&format!("{label} prints\n{text}\n"));
-            }
-        }
-        if label == "fcmp d b.lo" || label == "fcmp d b.mi" {
-            let want = "if (*(double*)&a1 < *(double*)&a2) {";
-            if !text.contains(want) {
-                failures.push_str(&format!("{label} prints\n{text}\n"));
-            }
-        }
-        for seed in 1..=8 {
-            let v = verify(&p, &a, &[entry], seed);
-            if v.checked == 0 || v.unreadable != 0 || !v.mismatches.is_empty() {
-                failures.push_str(&format!(
-                    "{label} verify seed {seed}\n{text}\n{}\n",
-                    verify_tsv(&v)
-                ));
-                return;
-            }
-            let r = replay_function(&p, &a, entry, seed);
-            if r.checked == 0 || !r.wrong().is_empty() {
-                failures.push_str(&format!(
-                    "{label} replay seed {seed}\n{text}\n{}\n",
-                    replay_tsv(&r)
-                ));
-                return;
-            }
-        }
-    }
-
     let conds: &[(&str, u32)] = &[
         ("eq", 0),
         ("ne", 1),
@@ -748,7 +758,7 @@ fn scalar_float_conditions_match_the_machine() {
         ] {
             let branch = 0x5400_0060 | cond;
             let mov = |d: u32, n: u32| fmov | (n << 5) | d;
-            check(
+            check_condition(
                 &mut failures,
                 &format!("fcmp {width} b.{name}"),
                 &[
@@ -762,7 +772,7 @@ fn scalar_float_conditions_match_the_machine() {
                     0xd65f_03c0,
                 ],
             );
-            check(
+            check_condition(
                 &mut failures,
                 &format!("fcmpe {width} b.{name}"),
                 &[
@@ -776,7 +786,7 @@ fn scalar_float_conditions_match_the_machine() {
                     0xd65f_03c0,
                 ],
             );
-            check(
+            check_condition(
                 &mut failures,
                 &format!("fcmp {width} self b.{name}"),
                 &[
@@ -789,7 +799,7 @@ fn scalar_float_conditions_match_the_machine() {
                     0xd65f_03c0,
                 ],
             );
-            check(
+            check_condition(
                 &mut failures,
                 &format!("fcmp {width} +0 b.{name}"),
                 &[
@@ -805,7 +815,7 @@ fn scalar_float_conditions_match_the_machine() {
             );
             let select = fcsel | (3 << 16) | (cond << 12) | (2 << 5) | 4;
             let back = fmov_back | (4 << 5);
-            check(
+            check_condition(
                 &mut failures,
                 &format!("fcsel {width} {name}"),
                 &[
@@ -827,7 +837,7 @@ fn scalar_float_conditions_match_the_machine() {
                         0x1e20_0400u32
                     };
                     let fccmp = pred | (3 << 16) | (cond << 12) | (2 << 5) | nzcv;
-                    check(
+                    check_condition(
                         &mut failures,
                         &format!("fccmp {width} {name} #{nzcv:x} b.{ask}"),
                         &[

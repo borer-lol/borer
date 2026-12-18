@@ -13,6 +13,8 @@
     reason = "assertions are the point of a test"
 )]
 
+use std::fmt::Write as _;
+
 use borer_engine::analysis::decompile::{cleanup, decompile, decompile_raw};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::isa::a32::{Mode, Modes};
@@ -1956,14 +1958,12 @@ fn a_latch_is_not_copied_into_a_try() {
 fn every_arm_of_a_big_switch_takes_its_block() {
     let mut text = String::from("if (0x12b >= a1) {\n  switch (a1) {\n");
     for k in 0..300 {
-        text.push_str(&format!("  case {k}: goto L_{:x};\n", 0x1000 + k));
+        let _ = writeln!(text, "  case {k}: goto L_{:x};", 0x1000 + k);
     }
     text.push_str("  }\n");
     for k in (1..300).rev() {
         let (at, value) = (0x1000 + k, 50000 + k);
-        text.push_str(&format!(
-            "  L_{at:x}:\n  local_18 = {value};\n  goto L_9000;\n"
-        ));
+        let _ = writeln!(text, "  L_{at:x}:\n  local_18 = {value};\n  goto L_9000;");
     }
     text.push_str("  L_1000:\n  local_18 = 50000;\n  return local_18;\n}\ngoto L_8000;\n");
     text.push_str("L_8000:\nlocal_18 = -7;\ngoto L_9000;\nL_9000:\nreturn local_18;\n");

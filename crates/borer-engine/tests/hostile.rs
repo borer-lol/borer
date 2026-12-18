@@ -18,6 +18,7 @@
     reason = "assertions are the point of a test"
 )]
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use borer_engine::program::{FileOff, Program, Section, SymbolKind, read_regular};
@@ -1418,12 +1419,13 @@ fn a_deep_text_is_warned_about_on_a_small_stack() {
     let a = Analysis::compute(&p);
     let depth = 199;
     let mut body = String::from("// signature: uint32_t f(uint32_t a1)\n\n");
+    let empty = "";
     for d in 0..depth {
-        body.push_str(&format!("{}if (a1 == {d}) {{\n", "  ".repeat(d)));
+        let _ = writeln!(body, "{empty:width$}if (a1 == {d}) {{", width = d * 2);
     }
-    body.push_str(&format!("{}return 1;\n", "  ".repeat(depth)));
+    let _ = writeln!(body, "{empty:width$}return 1;", width = depth * 2);
     for d in (0..depth).rev() {
-        body.push_str(&format!("{}}}\n", "  ".repeat(d)));
+        let _ = writeln!(body, "{empty:width$}}}", width = d * 2);
     }
     body.push_str("return 0;\n");
     let warned = std::thread::Builder::new()
