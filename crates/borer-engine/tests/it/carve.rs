@@ -277,6 +277,36 @@ fn the_listing_flags_the_random_block_and_repeats() {
     assert_eq!(out, children_tsv(&p, FileShown::Path));
 }
 
+/// A nested offset counts from its immediate parent and cannot reach
+/// another valid PE just beyond that parent's section.
+///
+/// # Panics
+///
+/// If an inner object extends past its enclosing slice.
+#[test]
+fn nested_carves_stay_within_their_parent() {
+    let child = tiny_pe();
+    let mut parent = child.clone();
+    put(&mut parent, 0x80 + 24 + 0xf0 + 16, &0x400u32.to_le_bytes());
+    parent.resize(0x600, 0);
+    put(&mut parent, 0x200, &child);
+    let mut bytes = vec![0; 0x20];
+    bytes.extend_from_slice(&parent);
+    bytes.extend_from_slice(&child);
+    let path = written(&bytes, "nested");
+    let middle = format!("{}@0x20", path.display());
+    let nested = Program::load(&PathBuf::from(format!("{middle}@0x200")));
+    let outside = Program::load(&PathBuf::from(format!("{middle}@0x600")));
+    drop(std::fs::remove_file(&path));
+    let nested = nested.expect("the inner PE loads");
+    assert_eq!(nested.bytes, child);
+    let origin = nested.parent.expect("the middle program");
+    assert_eq!(origin.path, PathBuf::from(middle));
+    assert_eq!((origin.off, origin.len), (0x200, 0x400));
+    let why = format!("{:#}", outside.expect_err("the adjacent PE is outside"));
+    assert!(why.contains("offset 0x600 is past the end"), "{why}");
+}
+
 /// `<file>@<offset>` opens the embedded PE as a program with its parent
 /// recorded and said by the summary; an offset holding a container, or
 /// nothing, is refused with what is there.

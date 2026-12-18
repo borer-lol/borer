@@ -705,7 +705,10 @@ fn child_path(path: &Path) -> Option<(PathBuf, u64)> {
 /// names the bytes at that file offset ([`child_path`]): the program its
 /// headers say starts there, as far as they state ([`crate::carve::at`]),
 /// or for a stated layout every byte from there on. The file part may
-/// itself be `<file>@<offset>`, up to [`NESTING_MAX`] deep.
+/// itself be `<file>@<offset>`, up to [`NESTING_MAX`] deep. Each offset
+/// is relative to the preceding program and bounded by its stated extent.
+/// Only the final suffix takes the caller's layout. [`Parent`] keeps the
+/// complete preceding path, including any earlier suffixes.
 ///
 /// # Arguments
 ///
@@ -735,24 +738,24 @@ pub(super) fn read_program_bytes(
     let Some((file, off)) = child_path(path).filter(|_| depth < NESTING_MAX) else {
         return Ok((read_program_file(path, max)?, None));
     };
-    let (outer, _) = read_program_bytes(&file, Take::Program, max, depth + 1)?;
+    let (mut outer, _) = read_program_bytes(&file, Take::Program, max, depth + 1)?;
     let shown = crate::text::short_path(&file.display().to_string());
-    let rest = usize::try_from(off)
+    let start = usize::try_from(off)
         .ok()
-        .and_then(|start| outer.get(start..))
-        .filter(|rest| !rest.is_empty())
+        .filter(|&start| start < outer.len())
         .ok_or_else(|| {
             anyhow!(
                 "offset {off:#x} is past the end of {shown} ({:#x} bytes)",
                 outer.len()
             )
         })?;
+    let remaining = outer.len() - start;
     let len = match take {
-        Take::Rest => rest.len(),
+        Take::Rest => remaining,
         Take::Program => match crate::carve::at(&outer, off) {
             Some(child) if child.kind.is_program() => match child.size {
-                crate::carve::Size::Stated(n) => saturating_usize(n),
-                crate::carve::Size::Run(_) | crate::carve::Size::Unknown => rest.len(),
+                crate::carve::Size::Stated(n) => saturating_usize(n).min(remaining),
+                crate::carve::Size::Run(_) | crate::carve::Size::Unknown => remaining,
             },
             Some(child) => {
                 return Err(anyhow!(
@@ -768,9 +771,13 @@ pub(super) fn read_program_bytes(
             }
         },
     };
-    let bytes = rest.get(..len).unwrap_or(rest).to_vec();
+    outer.copy_within(start..start + len, 0);
+    outer.truncate(len);
+    if depth == 0 {
+        outer.shrink_to_fit();
+    }
     Ok((
-        bytes,
+        outer,
         Some(Parent {
             path: file,
             off,
