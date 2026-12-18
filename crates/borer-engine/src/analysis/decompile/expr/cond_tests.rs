@@ -119,12 +119,12 @@ impl P<'_> {
             while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
                 self.i += 1;
             }
-            if self.s[self.i..].starts_with(b"/*") {
-                let end = self.s[self.i..]
+            if let Some(comment) = self.s[self.i..].strip_prefix(b"/*") {
+                let end = comment
                     .windows(2)
                     .position(|w| w == b"*/")
-                    .unwrap_or(0);
-                self.i += end + 2;
+                    .expect("unterminated condition comment");
+                self.i += end + 4;
             } else {
                 return;
             }
@@ -397,6 +397,17 @@ fn apply(op: &str, l: V, r: V) -> V {
     if op == "||" {
         return V::of(l.truth() || r.truth());
     }
+    if matches!(op, "<<" | ">>") {
+        let (V::I(a, bits, signed), V::I(b, ..)) = (promote(l), promote(r)) else {
+            panic!("non-integer shift");
+        };
+        assert!(
+            (0..i128::from(bits)).contains(&b),
+            "invalid shift count {b}"
+        );
+        let value = if op == "<<" { a << b } else { a >> b };
+        return V::I(value, bits, signed).to_int(bits, signed);
+    }
     let (l, r) = common(l, r);
     match (l, r) {
         (V::F(a), V::F(b)) => match op {
@@ -425,8 +436,6 @@ fn apply(op: &str, l: V, r: V) -> V {
                 "&" => a & b,
                 "|" => a | b,
                 "^" => a ^ b,
-                "<<" => a << (b & 63),
-                ">>" => a >> (b & 63),
                 _ => panic!("int {op}"),
             };
             V::I(v, bits, signed).to_int(bits, signed)
@@ -453,6 +462,29 @@ fn eval(text: &str, ints: (u32, u32), floats: (f64, f64)) -> bool {
     p.ws();
     assert_eq!(p.i, text.len(), "unread text in {text:?}");
     v.truth()
+}
+
+/// A comment can end only after its opening delimiter.
+///
+/// # Panics
+///
+/// On purpose when the comment never closes.
+#[test]
+#[should_panic(expected = "unterminated condition comment")]
+fn an_unterminated_comment_rejects_the_condition() {
+    eval("/*/ 1", (0, 0), (0.0, 0.0));
+}
+
+/// A wider count does not widen the shifted left operand.
+///
+/// # Panics
+///
+/// On purpose when the shift reaches the operand width.
+#[test]
+#[should_panic(expected = "invalid shift count 32")]
+fn a_shift_rejects_the_promoted_operands_width() {
+    assert!(eval("rax /* sign */ >> 31", (u32::MAX, 0), (0.0, 0.0)));
+    apply("<<", V::I(1, 32, false), V::I(32, 64, false));
 }
 
 /// The flags x86 leaves, as a condition reads them.
@@ -725,6 +757,23 @@ fn names<'a>(p: &'a Program, a: &'a Analysis, o: &'a Overlay) -> Names<'a> {
         global_types: Arc::default(),
         float_params: Arc::default(),
     }
+}
+
+/// An oversized stack offset cannot wrap back to a named parameter.
+///
+/// # Panics
+///
+/// If a valid parameter is lost or an invalid index wraps.
+#[test]
+fn a_stack_index_includes_the_register_parameters_without_wrapping() {
+    let p = empty_image();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let mut n = names(&p, &a, &o);
+    n.reg_params = 4;
+    n.stack_params = u32::MAX;
+    assert_eq!(n.stack_param(8), Some(4));
+    assert_eq!(n.stack_param(8 * i64::from(u32::MAX)), None);
 }
 
 /// Every condition renders as C that means what the flags mean, and

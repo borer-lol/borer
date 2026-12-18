@@ -690,9 +690,8 @@ impl Names<'_> {
             return None;
         }
         let nth = u32::try_from(past / self.word).ok()?;
-        (nth < self.stack_params)
-            .then(|| u8::try_from(self.reg_params + nth).ok())
-            .flatten()
+        (nth < self.stack_params).then_some(())?;
+        u8::try_from(self.reg_params.checked_add(nth)?).ok()
     }
 }
 
