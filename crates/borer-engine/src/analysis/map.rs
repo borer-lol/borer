@@ -311,7 +311,7 @@ pub fn map_tsv(analysis: &Analysis, overlay: &Overlay, namespace: &str, limit: u
     } else {
         format!("{namespace}::")
     };
-    let picked: Vec<&MapClass> = all
+    let mut picked: Vec<&MapClass> = all
         .iter()
         .filter(|c| {
             if prefix == GLOBAL {
@@ -340,15 +340,14 @@ pub fn map_tsv(analysis: &Analysis, overlay: &Overlay, namespace: &str, limit: u
     );
     out.push_str("class\trole\tparent\tmethods\tinstance\n");
     let rules = Roles::of(analysis);
-    let mut sorted = picked;
-    sorted.sort_by(|a, b| {
+    picked.sort_by(|a, b| {
         rules
             .rank(&a.role)
             .cmp(&rules.rank(&b.role))
             .then(b.methods.cmp(&a.methods))
             .then(a.name.cmp(&b.name))
     });
-    for c in sorted.into_iter().take(limit) {
+    for c in picked.into_iter().take(limit) {
         let _ = writeln!(
             out,
             "{}\t{}\t{}\t{}\t{}",
@@ -389,6 +388,10 @@ mod tests {
 
     /// Browsing a second namespace reuses the map, while a rename changes
     /// the counts in both namespaces.
+    ///
+    /// # Panics
+    ///
+    /// If a previous name survives an overlay change.
     #[test]
     fn a_map_tracks_the_names_in_force() {
         let p = crate::program::Program::raw_x64(&[0xc3]);

@@ -27,6 +27,68 @@ pub(super) fn is_carrier(word: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Indexes frame locals once across all wide writes of this function.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines.
+///
+/// # Returns
+///
+/// The distinct byte offsets needed to identify frame locals.
+pub(crate) fn frame_offsets(lines: &[&str]) -> BTreeSet<i64> {
+    lines
+        .iter()
+        .flat_map(|line| words(line))
+        .filter_map(crate::analysis::protos::local_depth)
+        .collect()
+}
+
+/// The locals a buffer written whole is made of, in address order, each
+/// with its width: `&local_18` written as 120 bits spans the locals from
+/// `local_18` up to fifteen bytes above it.
+///
+/// # Arguments
+///
+/// * `frame` - The offsets found in the function's lines.
+/// * `buffer` - The buffer variable.
+/// * `bits` - The bit count written.
+///
+/// # Returns
+///
+/// `(local, bytes)` pairs, or none when the buffer is not a frame local
+/// or nothing else lies inside it.
+pub(crate) fn packed_components(
+    frame: &BTreeSet<i64>,
+    buffer: &str,
+    bits: u64,
+) -> Vec<(String, u64)> {
+    let Some(base) = crate::analysis::protos::local_depth(buffer) else {
+        return Vec::new();
+    };
+    let low = base.saturating_sub_unsigned(bits.div_ceil(8));
+    let offsets: Vec<i64> = frame
+        .range((
+            std::ops::Bound::Excluded(low),
+            std::ops::Bound::Included(base),
+        ))
+        .rev()
+        .copied()
+        .collect();
+    if offsets.len() < 2 {
+        return Vec::new();
+    }
+    offsets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &off)| {
+            let next = offsets.get(i + 1).copied().unwrap_or(low);
+            let bytes = u64::try_from(off.saturating_sub(next)).ok()?;
+            Some((crate::analysis::protos::local_name(off), bytes))
+        })
+        .collect()
+}
+
 /// Every identifier in `expr`, in order.
 ///
 /// # Arguments
@@ -41,6 +103,10 @@ pub(super) fn identifiers(expr: &str) -> Vec<&str> {
 /// # Arguments
 ///
 /// * `expr` - The text.
+///
+/// # Returns
+///
+/// Identifier slices in source order.
 pub(super) fn words(expr: &str) -> impl Iterator<Item = &str> {
     expr.split(|c| !ident_char(c))
         .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))

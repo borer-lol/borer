@@ -1630,7 +1630,7 @@ pub(super) fn agreed_values(
 /// # Returns
 ///
 /// The record.
-fn fall_rec(next: u64, print: u64, shape: u64) -> InstrRec {
+pub(super) fn fall_rec(next: u64, print: u64, shape: u64) -> InstrRec {
     InstrRec {
         next,
         flow: FlowControl::Next,
@@ -1638,25 +1638,6 @@ fn fall_rec(next: u64, print: u64, shape: u64) -> InstrRec {
         land: None,
         print,
         shape,
-    }
-}
-
-/// Sorted tail padding merges only with the calls immediately before it.
-#[test]
-fn tail_nops_belong_to_their_calls() {
-    let tails: Vec<_> = (1..128).step_by(2).collect();
-    let mut recs = Vec::new();
-    for &tail in &tails {
-        let mut call = fall_rec(tail, 0, 0);
-        call.flow = FlowControl::Call;
-        recs.push((tail - 1, call));
-        recs.push((tail, fall_rec(tail + 1, 0, 0)));
-    }
-    let blocks = build_blocks(0, &recs, &[], &tails, &[]);
-    assert_eq!(blocks.len(), tails.len());
-    for (block, tail) in blocks.iter().zip(tails) {
-        assert_eq!((block.start, block.end), (tail - 1, tail + 1));
-        assert!(block.successors.is_empty());
     }
 }
 
