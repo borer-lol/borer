@@ -1803,7 +1803,12 @@ impl<'a> Exec<'_, 'a> {
     ) {
         /// The first marker id, counted down: far above any temporary.
         const MARK: u32 = u32::MAX - 1;
-        if !self.emit || self.ctx.symbolic_only {
+        if !self.emit
+            || self.ctx.symbolic_only
+            || !flight
+                .iter()
+                .any(|(e, _)| e.any_var(&|k| self.env.vals.contains_key(&k)))
+        {
             self.protect_memory();
             return;
         }
