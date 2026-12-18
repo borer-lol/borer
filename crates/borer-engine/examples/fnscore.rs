@@ -349,6 +349,76 @@ fn short(name: &str, n: usize) -> String {
     name.chars().take(n).collect()
 }
 
+/// Indexes each declared start by the farthest end reached through that start.
+///
+/// # Arguments
+///
+/// * `ranges` - Unsorted, possibly nested half-open address ranges.
+///
+/// # Returns
+///
+/// The maximum enclosing end at each distinct start, including earlier ranges.
+fn declared_ends(ranges: &[(u64, u64)]) -> BTreeMap<u64, u64> {
+    let mut ends = BTreeMap::new();
+    for &(start, end) in ranges {
+        let slot = ends.entry(start).or_insert(end);
+        *slot = (*slot).max(end);
+    }
+    let mut farthest = 0;
+    for end in ends.values_mut() {
+        farthest = farthest.max(*end);
+        *end = farthest;
+    }
+    ends
+}
+
+/// Collects the addresses at which the mapped section can change.
+///
+/// # Arguments
+///
+/// * `program` - The scored binary.
+///
+/// # Returns
+///
+/// Sorted boundaries, including the image base for mapped headers.
+fn section_edges(program: &Program) -> BTreeSet<u64> {
+    program
+        .sections
+        .iter()
+        .flat_map(|s| [s.span().start, s.span().end])
+        .chain([program.image_base])
+        .collect()
+}
+
+/// Counts bytes other than int3 in one gap, including unreadable addresses.
+///
+/// # Arguments
+///
+/// * `program` - The scored binary.
+/// * `edges` - Every section start and end, including overlapping sections.
+/// * `lo` - The first address of the gap.
+/// * `hi` - The first address after it.
+///
+/// # Returns
+///
+/// The number of non-padding or missing bytes in the half-open interval.
+fn non_padding(program: &Program, edges: &BTreeSet<u64>, lo: u64, hi: u64) -> u64 {
+    if lo >= hi {
+        return 0;
+    }
+    let mut start = lo;
+    let mut count = 0;
+    for end in edges.range(lo + 1..hi).copied().chain([hi]) {
+        let bytes = program
+            .read_va_upto(start, saturating_usize(end - start))
+            .unwrap_or_default();
+        let padding = bytes.iter().filter(|&&b| b == 0xcc).count();
+        count += end - start - borer_engine::num::from_usize(padding);
+        start = end;
+    }
+    count
+}
+
 /// Scores one binary and prints the report.
 ///
 /// # Errors
@@ -417,7 +487,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .filter(|(_, (end, _))| va < *end)
             .map(|(_, (_, e))| *e)
     };
-    let declared: BTreeSet<u64> = program.function_ranges.iter().map(|r| r.0).collect();
+    let declared = declared_ends(&program.function_ranges);
 
     let hit = truth.keys().filter(|va| found.contains_key(va)).count();
     let recall = 100.0 * usize_f64(hit) / usize_f64(truth.len().max(1));
@@ -443,7 +513,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let class = match owner(va) {
             Some(_) => "absorbed into another function",
             None if size <= 2 => "undecoded, tiny (<=2 bytes)",
-            None if declared.contains(&va) => "undecoded, with an exception-table entry",
+            None if declared.contains_key(&va) => "undecoded, with an exception-table entry",
             None => "undecoded",
         };
         misses.entry(class).or_default().push(va);
@@ -461,7 +531,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         extras.entry(class).or_default().push(va);
     }
 
-    let is_pad = |va: u64| program.read_va(va, 1) == Some(&[0xcc][..]);
+    let edges = section_edges(&program);
     let bitness = if program.is_64 { 64 } else { 32 };
     let nop_run = |lo: u64, hi: u64| -> bool {
         let Some(bytes) = program.read_va(lo, saturating_usize(hi - lo)) else {
@@ -507,7 +577,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut first_gap: Option<u64> = None;
         for (lo, hi) in inside {
             if lo > cur && !nop_run(cur, lo) {
-                let m = (cur..lo).filter(|&x| !is_pad(x)).count() as u64;
+                let m = non_padding(&program, &edges, cur, lo);
                 if m > 0 {
                     first_gap = first_gap.or(Some(cur));
                 }
@@ -520,7 +590,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|b| b.term == BlockTerm::Indirect && !b.successors.is_empty());
         if !has_switch {
-            let m = (cur..end).filter(|&x| !is_pad(x)).count() as u64;
+            let m = non_padding(&program, &edges, cur, end);
             if m > 0 {
                 first_gap = first_gap.or(Some(cur));
             }
@@ -558,12 +628,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !found.is_empty() {
         let (mut begins, mut inside, mut undeclared) = (0, 0, 0);
         for &va in found.keys().filter(|va| !truth.contains_key(va)) {
-            if declared.contains(&va) {
+            if declared.contains_key(&va) {
                 begins += 1;
-            } else if program
-                .function_ranges
-                .iter()
-                .any(|&(s, e)| s < va && va < e)
+            } else if declared
+                .range(..va)
+                .next_back()
+                .is_some_and(|(_, &end)| va < end)
             {
                 inside += 1;
             } else {
@@ -662,4 +732,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+/// Checks nested declarations, duplicate starts, section crossings and holes.
+///
+/// # Panics
+///
+/// If the index loses the longest containing function or a gap count changes.
+#[test]
+fn score_keeps_overlaps_and_unmapped_bytes() {
+    use borer_engine::program::{Arch, Section};
+    let ends = declared_ends(&[(7, 8), (2, 15), (2, 6), (19, 20)]);
+    assert_eq!(ends.values().copied().collect::<Vec<_>>(), [15, 15, 20]);
+    let program = Program::raw(
+        vec![0xcc, 1, 0xcc, 0xcc],
+        Arch::X86_64,
+        0,
+        None,
+        vec![
+            Section::mapped(".a", 16, 0, 2, false, true),
+            Section::mapped(".b", 19, 2, 2, false, true),
+        ],
+    );
+    let edges = section_edges(&program);
+    assert_eq!(non_padding(&program, &edges, 16, 21), 2);
+    assert_eq!(non_padding(&program, &edges, 21, 20), 0);
 }
