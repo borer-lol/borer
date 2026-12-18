@@ -992,23 +992,27 @@ fn shift_carry_and_rotate_through_carry_lift() {
     assert!(rr.contains("!(a3 & 1)"), "{rr}");
 }
 
-/// Scratch.
+/// Checks the tail call and its caller even when the caller ignores the result.
 #[test]
-fn scratch_tr() {
-    println!("TR:\n{}", dc(0x5550));
-    println!("TC:\n{}", dc(0x5570));
+fn the_tail_call_remains_visible_to_its_caller() {
+    let tail = dc(0x5550);
+    let caller = dc(0x5570);
+    assert!(tail.contains("sub_5560("), "{tail}");
+    assert!(caller.contains("sub_5550("), "{caller}");
 }
 
-/// Scratch.
+/// Checks repeat rendering of an ignored tail result.
 #[test]
-fn scratch_tr2() {
-    println!("TR:\n{}", dc(0x5550));
+fn a_tail_call_repeats_identically() {
+    assert_eq!(dc(0x5550), dc(0x5550));
 }
 
-/// Scratch.
+/// Checks the float argument on both sides of the call after rendering its caller.
 #[test]
-fn scratch_fp() {
-    println!("FP:\n{}\nFC:\n{}", dc(0x5580), dc(0x5590));
+fn a_float_parameter_survives_rendering_the_caller_first() {
+    let caller = dc(0x5590);
+    assert!(caller.contains("sub_5580(a2, *(float*)a2)"), "{caller}");
+    assert!(dc(0x5580).contains("float a2"));
 }
 
 /// An unsigned comparison of a sign-extended value compares its unsigned
