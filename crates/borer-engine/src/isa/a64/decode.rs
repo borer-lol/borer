@@ -39,12 +39,53 @@ const BTI_HINTS: [u16; 4] = [0x20, 0x22, 0x24, 0x26];
 /// the branch group included, with no operands.
 #[must_use]
 pub fn decode(word: u32, va: u64) -> Insn {
+    raw(word).map_or_else(|| undecoded(word, va), |inst| modeled(&inst, word, va))
+}
+
+/// Returns the decoder instruction shared by modeling and listing.
+///
+/// # Arguments
+///
+/// * `word` - The encoded instruction.
+///
+/// # Returns
+///
+/// The instruction, or `None` if the decoder rejected it.
+pub(super) fn raw(word: u32) -> Option<Instruction> {
     let bytes = word.to_le_bytes();
-    let inst = match InstDecoder::default().decode(&mut U8Reader::new(&bytes)) {
-        Ok(inst) if inst.opcode != Opcode::Invalid => inst,
-        Ok(_) | Err(_) => return undecoded(word, va),
-    };
-    let op = class(&inst);
+    InstDecoder::default()
+        .decode(&mut U8Reader::new(&bytes))
+        .ok()
+        .filter(|inst| inst.opcode != Opcode::Invalid)
+}
+
+/// Reads constants in the listing's syntax from one decode.
+///
+/// # Arguments
+///
+/// * `word` - The instruction word.
+/// * `va` - Its address.
+/// * `f` - Receives constants in [`Insn::constants`] order.
+pub(crate) fn constants(word: u32, va: u64, f: impl FnMut(crate::isa::Constant)) {
+    if let Some(inst) = raw(word) {
+        let insn = modeled(&inst, word, va);
+        insn.constants_in(&super::fmt::render(&insn, Some(&inst)), f);
+    }
+}
+
+/// Models the operands, opcode and flow of a decoded instruction.
+///
+/// # Arguments
+///
+/// * `inst` - The decoder's instruction.
+/// * `word` - Its encoding.
+/// * `va` - Its address.
+///
+/// # Returns
+///
+/// The instruction model used by the listing and analysis.
+fn modeled(inst: &Instruction, word: u32, va: u64) -> Insn {
+    let op = class(inst);
     Insn {
         va,
         word,
