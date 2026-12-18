@@ -270,7 +270,7 @@ pub(super) fn fold_elided_blocks(lines: &mut Vec<String>) {
     }
 }
 
-/// Cuts an over-long skeleton statement in place, keeping a trailing `goto`.
+/// Cuts an over-long statement, keeping a trailing `goto` or repeat count.
 ///
 /// A plain cut takes the tail, and on a conditional jump the tail is the
 /// destination, so `goto L_14000a58f;` becomes `goto L_140...;` and names
@@ -280,27 +280,23 @@ pub(super) fn fold_elided_blocks(lines: &mut Vec<String>) {
 /// # Arguments
 ///
 /// * `line` - The rendered statement; untouched unless it is over
-///   [`SKELETON_LINE_MAX`] and ends in `;`.
+///   [`SKELETON_LINE_MAX`] and ends in `;` or a repeat annotation.
 pub(super) fn clip_statement(line: &mut String) {
-    if line.len() <= SKELETON_LINE_MAX || !line.ends_with(';') {
+    if line.len() <= SKELETON_LINE_MAX {
         return;
     }
-    let goto = line.rfind(" goto ").map(|i| line[i..].to_owned());
-    let budget = SKELETON_LINE_MAX.saturating_sub(goto.as_ref().map_or(0, String::len) + 4);
-    let cut = line
-        .char_indices()
-        .map(|(i, _)| i)
-        .take_while(|i| *i <= budget)
-        .last()
-        .unwrap_or(0);
-    line.truncate(cut);
-    match &goto {
-        Some(g) => {
-            line.push_str("...");
-            line.push_str(g);
-        }
-        None => line.push_str("...;"),
-    }
+    let tail = if line.ends_with(';') {
+        line.rfind(" goto ").unwrap_or(line.len() - 1)
+    } else if line.ends_with(" more the same")
+        && let Some(at) = line.rfind(";   // and ")
+    {
+        at
+    } else {
+        return;
+    };
+    let budget = SKELETON_LINE_MAX.saturating_sub(line.len() - tail + 3);
+    let cut = line.floor_char_boundary(budget);
+    line.replace_range(cut..tail, "...");
 }
 
 /// Longest string literal a skeleton line keeps in full.
