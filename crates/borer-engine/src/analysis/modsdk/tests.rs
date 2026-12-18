@@ -350,6 +350,37 @@ fn a_stated_struct_wins_over_the_recovered_class_of_its_name() {
     assert_eq!(build(&p, &a, &o), sdk, "the same inputs build the same SDK");
 }
 
+/// A stated field occupying the first word also replaces the recovered
+/// vtable metadata.
+///
+/// # Panics
+///
+/// When the SDK loses the class or retains obsolete vtable metadata.
+#[test]
+fn an_overridden_first_word_has_no_vtable_slots() {
+    let (p, mut a) = tiny();
+    let info = a.classes.by_name.entry("C".to_owned()).or_default();
+    info.vtable = Some(0x5000);
+    info.slots.push(0x1000);
+    let mut o = Overlay::default();
+    let field = UserField {
+        name: "count".to_owned(),
+        ty: TypeExpr::U64,
+    };
+    o.types.insert(
+        "C".to_owned(),
+        UserType::Struct(UserStruct {
+            size: 8,
+            fields: BTreeMap::from([(0, field)]),
+        }),
+    );
+    let sdk = build(&p, &a, &o);
+    let class = sdk.class("C").unwrap();
+    assert_eq!(class.vtable, None);
+    assert!(class.slots.is_empty());
+    assert_eq!(class.fields[0].name, "count");
+}
+
 /// The header lays each class out exactly.
 ///
 /// It pads between the fields, asserts each offset and the size, writes
@@ -986,6 +1017,9 @@ fn class_headers_past_the_cap_are_counted_as_left_out() {
     let split = class_headers(&sdk);
     assert!(split.left_out > 0, "{} written", split.classes.len());
     assert_eq!(split.classes.len() + split.left_out, sdk.classes.len());
+    assert!(split.shared.len() > super::FILE_MAX);
+    assert!(split.classes.is_empty());
+    assert!(super::fits(&sdk, "shared header", split.shared.into_bytes()).is_err());
 }
 
 /// Class headers past the files one split writes are counted as left out,
