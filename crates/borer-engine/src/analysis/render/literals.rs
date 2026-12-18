@@ -318,22 +318,46 @@ fn whole_matches(p: &Program, a: &Analysis, q: &str) -> Option<(usize, Vec<(u64,
         return None;
     }
     let n = q.chars().count().min(STRING_MATCH_CAP);
-    let mut read = 0usize;
-    let mut found = Vec::new();
-    for &t in a.xrefs.keys() {
-        let Some(raw) = literal_section(p, t, a.function_at(t).is_none())
-            .and_then(|_| p.read_va_upto(t, 2 * (n + 1)))
-        else {
-            continue;
-        };
-        read += 1;
-        if let Some(lit) = whole_text(raw, n)
-            && unquoted(&lit).to_lowercase() == q
-        {
-            found.push((t, lit));
+    let make = || {
+        let mut read = 0usize;
+        let mut found = Vec::new();
+        for &t in a.xrefs.keys() {
+            let Some(raw) = literal_section(p, t, a.function_at(t).is_none())
+                .and_then(|_| p.read_va_upto(t, 2 * (n + 1)))
+            else {
+                continue;
+            };
+            read += 1;
+            if let Some(lit) = whole_text(raw, n) {
+                found.push((t, lit));
+            }
         }
-    }
-    Some((read, found))
+        (read, found)
+    };
+    let index = a.derived.get_or_build_item(
+        "whole_literals",
+        Overlay::default().fingerprint(),
+        n,
+        make,
+        |(_, hits)| {
+            hits.capacity() * size_of::<(u64, String)>()
+                + hits.iter().map(|(_, lit)| lit.capacity()).sum::<usize>()
+        },
+    );
+    let matches = index
+        .1
+        .iter()
+        .filter(|(_, lit)| {
+            let text = unquoted(lit);
+            if text.is_ascii() {
+                text.eq_ignore_ascii_case(q)
+            } else {
+                text.to_lowercase() == q
+            }
+        })
+        .cloned()
+        .collect();
+    Some((index.0, matches))
 }
 
 /// Returns the fewest printable characters of a text whose literal, as
@@ -704,11 +728,13 @@ pub fn generated_strings(p: &Program, a: &Analysis, filter: &str) -> Recovery {
     }
     emulated.sort_by(|l, r| (&l.text, l.at, &l.api).cmp(&(&r.text, r.at, &r.api)));
     emulated.dedup();
-    let texts: Vec<String> = found.iter().map(|g| g.text.clone()).collect();
+    let mut texts: Vec<&str> = seen.iter().map(String::as_str).collect();
+    texts.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
     found.retain(|g| {
         !texts
             .iter()
-            .any(|other| other.len() > g.text.len() && other.contains(g.text.as_str()))
+            .take_while(|other| other.len() > g.text.len())
+            .any(|other| other.contains(g.text.as_str()))
     });
     Recovery {
         found,
