@@ -1629,7 +1629,7 @@ impl Program {
                 return;
             }
         };
-        let named = crate::go::symbols(&funcs, &self.symbols, names);
+        let named = crate::go::symbols(&table, &funcs, &self.symbols, names);
         self.symbols.extend(named);
         self.go = Some(table);
     }
