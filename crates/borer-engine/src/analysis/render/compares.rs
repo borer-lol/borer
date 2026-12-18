@@ -300,6 +300,7 @@ pub(super) fn compared_source(instrs: &[Instruction], at: usize, conv: &Conv) ->
     let need = compared.size();
     let mut reg = compared.full_register();
     let mut traced = vec![reg];
+    let mut factory = InstructionInfoFactory::new();
     let found = 'walk: {
         for n in instrs[..at].iter().rev() {
             if matches!(
@@ -322,7 +323,7 @@ pub(super) fn compared_source(instrs: &[Instruction], at: usize, conv: &Conv) ->
                 traced.push(src);
                 continue;
             }
-            if reg_touch(&mut InstructionInfoFactory::new(), n, reg).1 {
+            if reg_touch(&mut factory, n, reg).1 {
                 return Compared::Other;
             }
         }
