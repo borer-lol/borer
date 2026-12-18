@@ -17,6 +17,29 @@
 use crate::num::{u16_le, u32_le, u64_le};
 use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
 
+/// Most entries read from one list stream.
+const ENTRIES_MAX: usize = 0x1_0000;
+
+/// Limits a list to the supported prefix, recording any truncation.
+///
+/// # Arguments
+///
+/// * `count` - The declared length.
+/// * `available` - Entries whose required fields fit in the stream.
+/// * `name` - The stream's display name.
+/// * `notes` - The warnings shown in the file summary.
+///
+/// # Returns
+///
+/// The number of entries to read after applying the list cap.
+fn limited(count: u64, available: usize, name: &str, notes: &mut Vec<String>) -> usize {
+    let n = available.min(ENTRIES_MAX);
+    if count > crate::num::from_usize(n) {
+        notes.push(format!("{name} limited to {n} of {count} entries"));
+    }
+    crate::num::saturating_usize(count).min(n)
+}
+
 /// The stream directory entry size: type, size, rva.
 const DIR_ENTRY: usize = 12;
 /// `ThreadListStream`: the threads the dump holds, with their stacks.
@@ -61,24 +84,27 @@ struct Streams<'a> {
     bytes: &'a [u8],
     /// Each entry's `(type, size, rva)`.
     dir: Vec<(u32, u32, u32)>,
+    /// Bytes occupied by the directory itself, never a reliable stream boundary.
+    directory: std::ops::Range<usize>,
 }
 
 impl<'a> Streams<'a> {
     /// Reads the dump's stream directory, or `None` when the header or
     /// the directory does not sit in the file.
     fn read(bytes: &'a [u8]) -> Option<Streams<'a>> {
-        let count = u32_le(bytes, 8)?;
-        let rva = u32_le(bytes, 12)?;
-        let mut dir = Vec::new();
-        for k in 0..usize::try_from(count).ok()? {
-            let at = usize::try_from(rva).ok()?.checked_add(k * DIR_ENTRY)?;
-            dir.push((
-                u32_le(bytes, at)?,
-                u32_le(bytes, at.checked_add(4)?)?,
-                u32_le(bytes, at.checked_add(8)?)?,
-            ));
+        let count = usize::try_from(u32_le(bytes, 8)?).ok()?;
+        let start = usize::try_from(u32_le(bytes, 12)?).ok()?;
+        let directory = start..start.checked_add(count.checked_mul(DIR_ENTRY)?)?;
+        let entries = bytes.get(directory.clone())?.as_chunks::<DIR_ENTRY>().0;
+        let mut dir = Vec::with_capacity(entries.len());
+        for entry in entries {
+            dir.push((u32_le(entry, 0)?, u32_le(entry, 4)?, u32_le(entry, 8)?));
         }
-        Some(Streams { bytes, dir })
+        Some(Streams {
+            bytes,
+            dir,
+            directory,
+        })
     }
 
     /// The first stream of `want`, as `(size, rva)`.
@@ -87,6 +113,50 @@ impl<'a> Streams<'a> {
             .iter()
             .find(|(t, ..)| *t == want)
             .map(|&(_, size, rva)| (size, rva))
+    }
+
+    /// Bounds stream data at the next credible stream address or end of file.
+    ///
+    /// A damaged directory can overlap the header and point back into itself.
+    /// Such offsets cannot establish where a neighboring stream begins.
+    ///
+    /// # Arguments
+    ///
+    /// * `rva` - File offset of the stream.
+    ///
+    /// # Returns
+    ///
+    /// The available bytes, or `None` if the offset is out of bounds.
+    fn extent(&self, rva: u32) -> Option<&'a [u8]> {
+        let end = self
+            .dir
+            .iter()
+            .filter(|&&(_, size, offset)| size != 0 && offset > rva)
+            .filter_map(|&(_, _, offset)| usize::try_from(offset).ok())
+            .filter(|at| !self.directory.contains(at))
+            .min()
+            .unwrap_or(self.bytes.len())
+            .min(self.bytes.len());
+        self.bytes.get(usize::try_from(rva).ok()?..end)
+    }
+
+    /// Reads a stream without crossing its size or the next stream.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The requested stream type.
+    ///
+    /// # Returns
+    ///
+    /// The declared bytes available, or `None` if absent or out of bounds.
+    fn data(&self, kind: u32) -> Option<&'a [u8]> {
+        let (size, rva) = self.first(kind)?;
+        let bytes = self.extent(rva)?;
+        Some(
+            &bytes[..bytes
+                .len()
+                .min(crate::num::saturating_usize(u64::from(size)))],
+        )
     }
 
     /// Reads the memory ranges of the `MemoryListStream`: a count, then
@@ -98,18 +168,7 @@ impl<'a> Streams<'a> {
         let Some((size, rva)) = self.first(MEMORY) else {
             return (Vec::new(), None);
         };
-        let end = self
-            .dir
-            .iter()
-            .filter_map(|&(_, _, offset)| (offset > rva).then_some(offset))
-            .min()
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(self.bytes.len())
-            .min(self.bytes.len());
-        let stream = usize::try_from(rva)
-            .ok()
-            .and_then(|at| self.bytes.get(at..end))
-            .unwrap_or_default();
+        let stream = self.extent(rva).unwrap_or_default();
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let Some(count) =
             u32_le(&stream[..size.min(stream.len())], 0).and_then(|c| usize::try_from(c).ok())
@@ -125,7 +184,7 @@ impl<'a> Streams<'a> {
             &available[..declared.min(available.len())]
         };
         let mut out = Vec::new();
-        for entry in data.as_chunks::<16>().0.iter().take(count.min(0x1_0000)) {
+        for entry in data.as_chunks::<16>().0.iter().take(count.min(ENTRIES_MAX)) {
             let (Some(start), Some(size), Some(at)) = (
                 u64_le(entry, 0),
                 u32_le(entry, 8).map(u64::from),
@@ -149,29 +208,25 @@ impl<'a> Streams<'a> {
     /// Reads the memory ranges of the `Memory64ListStream`: a count, the
     /// file offset the ranges are packed from, then each range's start
     /// and size.
-    fn memory64(&self) -> Vec<Range> {
-        let Some((_, at)) = self.first(MEMORY64) else {
+    ///
+    /// # Arguments
+    ///
+    /// * `notes` - Receives a diagnostic if the list exceeds the supported count.
+    ///
+    /// # Returns
+    ///
+    /// The readable prefix of the packed memory range list.
+    fn memory64(&self, notes: &mut Vec<String>) -> Vec<Range> {
+        let bytes = self.data(MEMORY64).unwrap_or_default();
+        let (Some(count), Some(base)) = (u64_le(bytes, 0), u64_le(bytes, 8)) else {
             return Vec::new();
         };
-        let bytes = self.bytes;
-        let at = usize::try_from(at).ok().unwrap_or(usize::MAX);
-        let base = at.checked_add(8).and_then(|b| u64_le(bytes, b));
-        let (Some(count), Some(base)) = (u64_le(bytes, at), base) else {
-            return Vec::new();
-        };
-        let count = usize::try_from(count)
-            .ok()
-            .unwrap_or(usize::MAX)
-            .min(0x1_0000);
+        let count = limited(count, (bytes.len() - 16) / 16, "memory64 list", notes);
         let mut out = Vec::new();
         let mut cursor = base;
         for k in 0..count {
-            let entry = at.checked_add(16).and_then(|e| e.checked_add(k * 16));
-            let Some(entry) = entry else {
-                break;
-            };
-            let size = entry.checked_add(8).and_then(|e| u64_le(bytes, e));
-            let (Some(start), Some(size)) = (u64_le(bytes, entry), size) else {
+            let entry = 16 + k * 16;
+            let (Some(start), Some(size)) = (u64_le(bytes, entry), u64_le(bytes, entry + 8)) else {
                 break;
             };
             out.push(Range {
@@ -186,26 +241,25 @@ impl<'a> Streams<'a> {
 
     /// Reads the thread stacks of the `ThreadListStream`, which a dump
     /// without the memory lists still holds.
-    fn stacks(&self) -> Vec<Range> {
-        let Some((_, at)) = self.first(THREADS) else {
-            return Vec::new();
-        };
-        let bytes = self.bytes;
-        let Some(count) = u32_le(bytes, usize::try_from(at).ok().unwrap_or(usize::MAX))
-            .and_then(|c| usize::try_from(c).ok())
-        else {
-            return Vec::new();
-        };
+    ///
+    /// # Arguments
+    ///
+    /// * `notes` - Receives a diagnostic if the list exceeds the supported count.
+    ///
+    /// # Returns
+    ///
+    /// The readable stack ranges in thread order.
+    fn stacks(&self, notes: &mut Vec<String>) -> Vec<Range> {
+        let bytes = self.data(THREADS).unwrap_or_default();
+        let count = u32_le(bytes, 0).unwrap_or_default();
         let mut out = Vec::new();
-        for k in 0..count.min(0x1_0000) {
-            // ASM: MINIDUMP_THREAD: ThreadId, Suspend, PriorityClass,
-            // Priority, Teb (24 bytes in), then the stack's descriptor.
-            let Some(entry) = usize::try_from(at)
-                .ok()
-                .and_then(|a| a.checked_add(4 + k * 48))
-            else {
-                break;
-            };
+        for k in 0..limited(
+            u64::from(count),
+            bytes.len().saturating_sub(4) / 48,
+            "thread list",
+            notes,
+        ) {
+            let entry = 4 + k * 48;
             let (Some(start), Some(size), Some(at)) = (
                 u64_le(bytes, entry + 24),
                 u32_le(bytes, entry + 32).map(u64::from),
@@ -220,26 +274,22 @@ impl<'a> Streams<'a> {
 
     /// Reads the loaded images of the `ModuleListStream`: each module's
     /// base, size and name.
-    fn modules(&self) -> Vec<(u64, u64, String)> {
-        let Some((_, at)) = self.first(MODULES) else {
-            return Vec::new();
-        };
-        let bytes = self.bytes;
-        let Some(count) = u32_le(bytes, usize::try_from(at).ok().unwrap_or(usize::MAX))
-            .and_then(|c| usize::try_from(c).ok())
-        else {
-            return Vec::new();
-        };
+    ///
+    /// # Arguments
+    ///
+    /// * `notes` - Receives a diagnostic if the list exceeds the supported count.
+    ///
+    /// # Returns
+    ///
+    /// Each available image's base address, byte size and name.
+    fn modules(&self, notes: &mut Vec<String>) -> Vec<(u64, u64, String)> {
+        let bytes = self.data(MODULES).unwrap_or_default();
+        let count = u32_le(bytes, 0).unwrap_or_default();
         let mut out = Vec::new();
-        for k in 0..count.min(0x1_0000) {
-            // ASM: MINIDUMP_MODULE: BaseOfImage, SizeOfImage, CheckSum,
-            // TimeDateStamp, ModuleNameRva, then the versions.
-            let Some(entry) = usize::try_from(at)
-                .ok()
-                .and_then(|a| a.checked_add(4 + k * 108))
-            else {
-                break;
-            };
+        // ASM: only the first 24 bytes of each 108-byte module are read.
+        let entries = bytes.len().checked_sub(4 + 24).map_or(0, |n| 1 + n / 108);
+        for k in 0..limited(u64::from(count), entries, "module list", notes) {
+            let entry = 4 + k * 108;
             let (Some(base), Some(size), Some(name_at)) = (
                 u64_le(bytes, entry),
                 u32_le(bytes, entry + 8).map(u64::from),
@@ -249,7 +299,7 @@ impl<'a> Streams<'a> {
             };
             let name = usize::try_from(name_at)
                 .ok()
-                .and_then(|n| string_at(bytes, n))
+                .and_then(|n| string_at(self.bytes, n))
                 .unwrap_or_default();
             out.push((base, size, name));
         }
@@ -258,10 +308,7 @@ impl<'a> Streams<'a> {
 
     /// The architecture the `SystemInfoStream` states.
     fn arch(&self) -> Arch {
-        let Some((_, at)) = self.first(SYSTEM) else {
-            return Arch::Unknown;
-        };
-        match u16_le(self.bytes, usize::try_from(at).unwrap_or(usize::MAX)) {
+        match self.data(SYSTEM).and_then(|b| u16_le(b, 0)) {
             Some(ARCH_X86) => Arch::X86,
             Some(ARCH_X64) => Arch::X86_64,
             Some(ARCH_ARM64) => Arch::Arm64,
@@ -275,12 +322,11 @@ impl<'a> Streams<'a> {
     /// A context too small to hold the architecture's stop register, or
     /// one whose bytes do not sit in the file, states nothing.
     fn stopped_at(&self, arch: Arch) -> Option<u64> {
-        let (_, at) = self.first(EXCEPTION)?;
+        let stream = self.data(EXCEPTION)?;
         let bytes = self.bytes;
-        let at = usize::try_from(at).ok()?;
         // ASM: MINIDUMP_EXCEPTION_STREAM: ThreadId, alignment, the
         // exception record, then the context location.
-        let (size, rva) = (u32_le(bytes, at + 160)?, u32_le(bytes, at + 164)?);
+        let (size, rva) = (u32_le(stream, 160)?, u32_le(stream, 164)?);
         let rva = usize::try_from(rva).ok()?;
         let (rip, width) = match arch {
             Arch::X86_64 => (X64_RIP, 8),
@@ -301,12 +347,16 @@ impl<'a> Streams<'a> {
     /// sorted by base so each range finds its own by a binary search
     /// ([`protection_at`]) rather than a scan of every entry.
     ///
+    /// # Arguments
+    ///
+    /// * `notes` - Receives a diagnostic if the list exceeds the supported count.
+    ///
     /// # Returns
     ///
     /// Each entry as `(base, end, executable, writable)`, by base and then
     /// list order; empty when the stream is missing or does not read.
-    fn protections(&self) -> Vec<(u64, u64, bool, bool)> {
-        let mut out = self.protection_list().unwrap_or_default();
+    fn protections(&self, notes: &mut Vec<String>) -> Vec<(u64, u64, bool, bool)> {
+        let mut out = self.protection_list(notes).unwrap_or_default();
         out.sort_by_key(|&(base, ..)| base);
         out
     }
@@ -314,33 +364,28 @@ impl<'a> Streams<'a> {
     /// Reads the `MemoryInfoListStream`'s entries in list order, stopping
     /// at the first that does not sit in the file.
     ///
+    /// # Arguments
+    ///
+    /// * `notes` - Receives a diagnostic if the list exceeds the supported count.
+    ///
     /// # Returns
     ///
     /// The entries as [`Streams::protections`] states them, or `None` when
     /// the stream's header does not read.
-    fn protection_list(&self) -> Option<Vec<(u64, u64, bool, bool)>> {
-        let (_, at) = self.first(MEMORY_INFO)?;
-        let bytes = self.bytes;
-        let at = usize::try_from(at).ok()?;
-        let (header, entry, count) = (
-            u32_le(bytes, at)?,
-            u32_le(bytes, at + 4)?,
-            u64_le(bytes, at + 8)?,
-        );
+    fn protection_list(&self, notes: &mut Vec<String>) -> Option<Vec<(u64, u64, bool, bool)>> {
+        let bytes = self.data(MEMORY_INFO)?;
+        let (header, entry, count) = (u32_le(bytes, 0)?, u32_le(bytes, 4)?, u64_le(bytes, 8)?);
         let entry = usize::try_from(entry).ok()?;
-        if entry == 0 || entry > 64 {
+        let header = usize::try_from(header).ok()?;
+        if !(40..=64).contains(&entry) || !(16..=bytes.len()).contains(&header) {
+            notes.push("invalid memory info list header or entry size".to_owned());
             return None;
         }
-        let count = usize::try_from(count).ok()?.min(0x1_0000);
-        let header = usize::try_from(header).ok()?;
+        let bytes = &bytes[header..];
+        let count = limited(count, bytes.len() / entry, "memory info list", notes);
         let mut out = Vec::with_capacity(count);
         for k in 0..count {
-            let Some(e) = at
-                .checked_add(header)
-                .and_then(|h| h.checked_add(k * entry))
-            else {
-                break;
-            };
+            let e = k * entry;
             let (Some(base), Some(size), Some(protect)) = (
                 u64_le(bytes, e),
                 u64_le(bytes, e + 24),
@@ -456,12 +501,14 @@ fn string_at(bytes: &[u8], at: usize) -> Option<String> {
     if len > 0x1000 || len % 2 != 0 {
         return None;
     }
-    let units: Vec<u16> = (0..len / 2)
-        .map(|k| u16_le(bytes, at + 4 + k * 2))
-        .collect::<Option<Vec<u16>>>()?
-        .into_iter()
-        .take_while(|&u| u != 0)
-        .collect();
+    let units = bytes
+        .get(at.checked_add(4)?..)?
+        .get(..len)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .take_while(|&u| u != 0);
     Some(
         char::decode_utf16(units)
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -497,8 +544,9 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
     let streams = Streams::read(&bytes)?;
     let arch = streams.arch();
     let (mut ranges, note) = streams.memory();
-    ranges.extend(streams.memory64());
-    let stacks = streams.stacks();
+    let mut notes: Vec<_> = note.into_iter().collect();
+    ranges.extend(streams.memory64(&mut notes));
+    let stacks = streams.stacks(&mut notes);
     let mut reach = Reach::new(ranges.iter().chain(&stacks).map(|r| r.start).collect());
     for r in &ranges {
         reach.add(r.start, r.start.saturating_add(r.size));
@@ -511,7 +559,7 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
         }
     }
     ranges.sort_unstable_by_key(|r| r.start);
-    let protections = streams.protections();
+    let protections = streams.protections(&mut notes);
     let file_len = crate::num::from_usize(bytes.len());
     let mut sections: Vec<Section> = Vec::new();
     for (k, r) in ranges.iter().enumerate() {
@@ -534,7 +582,7 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
             executable: exec,
         });
     }
-    let modules = streams.modules();
+    let modules = streams.modules(&mut notes);
     let symbols: Vec<Symbol> = modules
         .iter()
         .filter(|(base, ..)| *base != 0)
@@ -550,7 +598,7 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
     p.path = path;
     p.symbols = symbols;
     p.headers.kind = Some("minidump");
-    p.headers.lenient.extend(note);
+    p.headers.lenient.extend(notes);
     p.headers.machine = Some(match arch {
         Arch::X86 => "x86".to_owned(),
         Arch::X86_64 => "x86-64".to_owned(),
@@ -562,4 +610,86 @@ pub(crate) fn program(path: std::path::PathBuf, bytes: Vec<u8>) -> Option<Progra
     });
     crate::text::adopt(&mut p);
     Some(p)
+}
+
+/// A stream beyond the file cannot wrap back into the header. Each
+/// auxiliary list reports its cap even when the first record is missing.
+///
+/// # Panics
+///
+/// If a bad offset is read or a capped list goes unreported.
+#[test]
+fn stream_offsets_and_list_limits_are_checked() {
+    let count = (crate::num::from_usize(ENTRIES_MAX) + 1).to_le_bytes();
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&count);
+    bytes[4] = 48;
+    bytes[8..].copy_from_slice(&count);
+    let streams = Streams {
+        bytes: &bytes,
+        directory: 0..0,
+        dir: vec![
+            (EXCEPTION, 168, u32::MAX),
+            (MEMORY, 3, 0),
+            (THREADS, 4, 0),
+            (MODULES, 4, 0),
+            (MEMORY64, 16, 0),
+            (MEMORY_INFO, 16, 0),
+        ],
+    };
+    assert_eq!(streams.stopped_at(Arch::X86_64), None);
+    assert!(streams.memory().1.is_some());
+    let mut notes = Vec::new();
+    assert!(streams.stacks(&mut notes).is_empty());
+    assert!(streams.modules(&mut notes).is_empty());
+    assert!(streams.memory64(&mut notes).is_empty());
+    assert!(streams.protections(&mut notes).is_empty());
+    assert_eq!(notes.len(), 4);
+}
+
+/// Checks that a pointer into the directory cannot cut a readable stream short.
+///
+/// # Panics
+///
+/// If the directory is lost or the next real stream fails to bound the read.
+#[test]
+fn stream_boundaries_skip_directory_bytes() {
+    let mut bytes = [0; 128];
+    bytes[8] = 3;
+    bytes[12] = 32;
+    bytes[32] = 3;
+    bytes[36] = 96;
+    bytes[40] = 24;
+    bytes[44] = 7;
+    bytes[48] = 2;
+    bytes[52] = 48;
+    bytes[56] = 4;
+    bytes[60] = 8;
+    bytes[64] = 96;
+    let streams = Streams::read(&bytes).expect("three streams");
+    assert_eq!(streams.data(THREADS), Some(&bytes[24..96]));
+}
+
+/// Checks declared stream bounds separately from file bounds.
+///
+/// # Panics
+///
+/// If the next stream supplies a missing record or an invalid stride is used.
+#[test]
+fn adjacent_streams_cannot_supply_missing_records() {
+    let mut bytes = [0; 112];
+    bytes[0] = 1;
+    bytes[16] = 16;
+    bytes[20] = 8;
+    bytes[24] = 1;
+    let streams = Streams {
+        bytes: &bytes,
+        directory: 0..0,
+        dir: vec![(THREADS, 52, 0), (MODULES, 4, 0), (MEMORY_INFO, 64, 16)],
+    };
+    let mut notes = Vec::new();
+    assert!(streams.stacks(&mut notes).is_empty());
+    assert!(streams.modules(&mut notes).is_empty());
+    assert!(streams.protections(&mut notes).is_empty());
+    assert_eq!(notes.len(), 3);
 }
