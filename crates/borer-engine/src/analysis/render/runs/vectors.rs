@@ -870,9 +870,8 @@ static void changed(int vector, int arg) {
 }
 ";
 
-/// Writes a C program asserting the vectors that returned, a line each:
-/// the call's result at its declared width and the bytes it left in each
-/// buffer it changed.
+/// Writes C assertions for integer results, floating result bits and
+/// changed buffers. Returns empty text if no vector has a check.
 ///
 /// # Arguments
 ///
@@ -901,35 +900,39 @@ pub(super) fn harness(
     } else {
         params.join(", ")
     };
-    let (ret_type, got) = match ret {
-        None => ("void".to_owned(), None),
-        Some((Kind::Int(bits, signed), _)) => (
-            c_type(Kind::Int(bits, signed)),
-            Some(if signed {
-                format!("({})got", c_type(Kind::Int(bits, false)))
-            } else {
-                "got".to_owned()
-            }),
-        ),
-        Some((kind @ (Kind::Pointer | Kind::Float(_) | Kind::Other), _)) => (c_type(kind), None),
+    let ret_type = ret.map_or_else(|| "void".to_owned(), |(kind, _)| c_type(kind));
+    let got = match ret {
+        Some((Kind::Int(bits, true), _)) => {
+            Some(format!("({})got", c_type(Kind::Int(bits, false))))
+        }
+        Some((Kind::Int(_, false), _)) => Some("got".to_owned()),
+        Some((Kind::Float(32 | 64), _)) => Some("bits".to_owned()),
+        Some((Kind::Pointer | Kind::Float(_) | Kind::Other, _)) | None => None,
     };
-    let returned: Vec<usize> = (0..outcomes.len())
-        .filter(|&n| outcomes.get(n).is_some_and(|x| x.value.is_some()))
-        .collect();
+    let returned = outcomes.iter().filter(|x| x.value.is_some()).count();
+    let checks = inputs
+        .iter()
+        .zip(outcomes)
+        .enumerate()
+        .filter_map(|(n, (input, x))| {
+            let value = x.value?;
+            (got.is_some() || !x.writes.is_empty()).then_some((n + 1, input, x, value))
+        })
+        .take(HARNESS_MAX)
+        .collect::<Vec<_>>();
+    if checks.is_empty() {
+        return String::new();
+    }
     let mut out = format!(
         "/* {} of the {} vectors that returned, for {}, as borer's emulator ran the binary.\n   Link with a reimplementation of {name}: the run prints each vector that differs and exits 1 if any did. */\n{HARNESS_HEAD}\n{ret_type} {name}({params});\n\nint main(void) {{\n",
-        returned.len().min(HARNESS_MAX),
-        returned.len(),
+        checks.len(),
+        returned,
         sig.text
     );
     if got.is_none() && ret.is_some() {
-        out.push_str("    /* the result is not an integer, so only the buffers are compared */\n");
+        out.push_str("    /* compare only changed buffers for this return type */\n");
     }
-    for &n in returned.iter().take(HARNESS_MAX) {
-        let (Some(input), Some(x)) = (inputs.get(n), outcomes.get(n)) else {
-            continue;
-        };
-        let vector = n + 1;
+    for (vector, input, x, v) in checks {
         let mut line = String::from("    {");
         let mut args = Vec::with_capacity(input.len());
         for (k, arg) in input.iter().enumerate() {
@@ -950,16 +953,20 @@ pub(super) fn harness(
             }
         }
         let call = format!("{name}({})", args.join(", "));
-        match (&got, x.value) {
-            (Some(got), Some(v)) => {
+        if let Some(got) = &got {
+            let _ = write!(line, " {ret_type} got = {call};");
+            if let Some((Kind::Float(bits), _)) = ret {
                 let _ = write!(
                     line,
-                    " {ret_type} got = {call}; if ({got} != {v:#x}) differs({vector}, {got}, {v:#x});"
+                    " uint{bits}_t bits; memcpy(&bits, &got, sizeof bits);"
                 );
             }
-            (Some(_) | None, _) => {
-                let _ = write!(line, " {call};");
-            }
+            let _ = write!(
+                line,
+                " if ({got} != {v:#x}) differs({vector}, {got}, {v:#x});"
+            );
+        } else {
+            let _ = write!(line, " {call};");
         }
         for (k, after, _) in &x.writes {
             let _ = write!(
@@ -987,8 +994,7 @@ pub(super) fn harness(
 /// a fixed seed, so the same request answers the same, byte for byte. Each
 /// runs as [`run_tsv`] runs it, through the same memo. The table gives a
 /// row per input; the harness asserts the first [`HARNESS_MAX`] that
-/// returned: the result at its declared width, and the bytes each changed
-/// buffer holds after.
+/// returned with a checkable scalar result or changed buffer.
 ///
 /// # Arguments
 ///
@@ -1092,13 +1098,13 @@ pub fn vectors_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
         out.push_str("# harness: none, since no vector returned\n");
         return Ok(out);
     }
-    out.push_str("# harness: C, asserting the vectors that returned\n");
-    out.push_str(&harness(
-        &c_name(&short_name(a, o, entry)),
-        &sig,
-        &inputs,
-        &outcomes,
-    ));
+    let code = harness(&c_name(&short_name(a, o, entry)), &sig, &inputs, &outcomes);
+    if code.is_empty() {
+        out.push_str("# harness: none, no scalar result or changed buffer to check\n");
+    } else {
+        out.push_str("# harness: C, checking returned scalars and changed buffers\n");
+        out.push_str(&code);
+    }
     Ok(out)
 }
 
@@ -1111,6 +1117,39 @@ mod tests {
     use crate::analysis::decompile::{Pass, Passes};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
+
+    /// Floating results compare as bits, and no buffer-only check means
+    /// no harness for a pointer or void result.
+    ///
+    /// # Panics
+    ///
+    /// When the sample signature fails to parse or the emitted checks differ.
+    #[test]
+    fn harness_counts_only_vectors_it_checks() {
+        let run = super::Arc::new(super::Outcome {
+            stop: "returned".into(),
+            steps: 1,
+            value: Some(0x8000_0000),
+            writes: Vec::new(),
+            verdict: super::Verdict::Agrees,
+            text_steps: 1,
+            call_lines: Vec::new(),
+            defaulted: Vec::new(),
+            reached: Vec::new(),
+        });
+        let code = |result: &str| {
+            let sig = super::printed(&format!("// signature: {result} f(void)"), 64).unwrap();
+            super::harness("f", &sig, &[vec![]], std::slice::from_ref(&run))
+        };
+        assert!(
+            code("float").contains(
+                "uint32_t bits; memcpy(&bits, &got, sizeof bits); if (bits != 0x80000000)"
+            )
+        );
+        assert!(code("double").contains("uint64_t bits;"));
+        assert!(code("uint8_t *").is_empty());
+        assert!(code("void").is_empty());
+    }
 
     /// A text held to an input it left unchecked is unchecked, whatever
     /// else it agreed on.

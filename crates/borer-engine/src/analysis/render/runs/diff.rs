@@ -144,6 +144,50 @@ fn short_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Lists differing serviced calls at each position, including an unmatched tail.
+///
+/// # Arguments
+///
+/// * `out` - The diff so far.
+/// * `one` - The first run's calls.
+/// * `two` - The second run's calls.
+fn call_differences(out: &mut String, one: &[String], two: &[String]) {
+    for (i, (left, right)) in one.iter().zip(two).enumerate() {
+        if left != right {
+            let _ = writeln!(out, "# serviced call {} differs", i + 1);
+            let _ = writeln!(out, "#   1 {left}\n#   2 {right}");
+        }
+    }
+    let (longer, n) = if one.len() > two.len() {
+        (one, 1)
+    } else {
+        (two, 2)
+    };
+    for line in longer.iter().skip(one.len().min(two.len())) {
+        let _ = writeln!(out, "# only input {n} serviced: {line}");
+    }
+}
+
+/// A mismatch in the common prefix cannot hide calls after it.
+///
+/// # Panics
+///
+/// If a mismatch or unmatched tail goes unreported.
+#[test]
+fn serviced_calls_include_mismatches_and_the_longer_tail() {
+    let mut out = String::new();
+    let short = ["A".into(), "B".into()];
+    let long = ["A".into(), "C".into(), "D".into()];
+    call_differences(&mut out, &short, &long);
+    assert_eq!(
+        out,
+        "# serviced call 2 differs\n#   1 B\n#   2 C\n# only input 2 serviced: D\n"
+    );
+    out.clear();
+    call_differences(&mut out, &short, &long[..1]);
+    assert_eq!(out, "# only input 1 serviced: B\n");
+}
+
 /// Answers where two runs of one function part ways.
 ///
 /// The first step whose instructions differ names the comparison that
@@ -248,31 +292,7 @@ pub fn run_diff_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Resul
             let _ = writeln!(out, "# input {} then called: {}", n + 1, calls.join(", "));
         }
     }
-    let split = one
-        .call_lines
-        .iter()
-        .zip(&two.call_lines)
-        .position(|(l, r)| l != r);
-    match split {
-        Some(at) => {
-            let _ = writeln!(out, "# serviced call {} differs", at + 1);
-            let _ = writeln!(out, "#   1 {}", one.call_lines[at]);
-            let _ = writeln!(out, "#   2 {}", two.call_lines[at]);
-        }
-        None => {
-            let (longer, n) = if one.call_lines.len() > two.call_lines.len() {
-                (&one.call_lines, 1)
-            } else {
-                (&two.call_lines, 2)
-            };
-            for line in longer
-                .iter()
-                .skip(two.call_lines.len().min(one.call_lines.len()))
-            {
-                let _ = writeln!(out, "# only input {n} serviced: {line}");
-            }
-        }
-    }
+    call_differences(&mut out, &one.call_lines, &two.call_lines);
     let mut buffers: Vec<usize> = one
         .writes
         .iter()
