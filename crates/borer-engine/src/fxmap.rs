@@ -49,6 +49,7 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
+        self.write_usize(bytes.len());
         let (chunks, rest) = bytes.as_chunks::<8>();
         for c in chunks {
             self.add(u64::from_le_bytes(*c));
@@ -124,6 +125,23 @@ mod tests {
         };
         assert_eq!(once, twice);
         assert_ne!(once, 0);
+    }
+
+    /// Trailing zeros in a key are distinct from padding in a hash word.
+    ///
+    /// # Panics
+    ///
+    /// If distinct lengths give the same result for the chosen keys.
+    #[test]
+    fn zero_padded_keys_include_the_byte_count() {
+        let hash = |input: &[u8]| {
+            let mut h = FxHasher::default();
+            h.write(input);
+            h.finish()
+        };
+        assert_ne!(hash(&[0]), hash(&[0, 0]));
+        assert_ne!(hash(&[0; 8]), hash(&[0; 16]));
+        assert_ne!(hash(b"word"), hash(b"word\0"));
     }
 
     /// Distinct keys reach distinct slots, and the map round-trips.
