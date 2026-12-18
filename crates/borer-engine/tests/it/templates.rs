@@ -115,9 +115,18 @@ fn image(elf: bool, funs: &[Fun], sigs: &[(u64, &str)]) -> Program {
         }
         text.extend_from_slice(&f.post);
     }
+    assert!(text.len() <= 0x1000, "code spills into rodata");
     text.resize(0x2000, 0);
     for &(at, sig) in sigs {
+        assert!(
+            (0x2000..0x3000).contains(&at),
+            "string at {at:#x} outside rodata"
+        );
         let off = saturating_usize(at - 0x1000);
+        assert!(
+            sig.len() < text.len() - off,
+            "string at {at:#x} exceeds rodata"
+        );
         text[off..off + sig.len()].copy_from_slice(sig.as_bytes());
     }
     let mut p = Program::raw(
@@ -470,6 +479,7 @@ fn signature_lines_are_deterministic() {
             .collect::<Vec<_>>()
     };
     let first = answer();
+    assert!(first.iter().any(|rows| !rows.is_empty()));
     assert_eq!(first, answer());
     let one = Workers(std::num::NonZeroUsize::MIN).within(answer);
     assert_eq!(first, one);

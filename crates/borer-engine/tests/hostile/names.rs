@@ -1282,6 +1282,12 @@ fn hostile_template_signatures_give_no_line() {
     let (p, entries) = paged_signers(texts.len(), |k| texts.get(k).cloned().unwrap_or_default());
     let a = Analysis::compute(&p);
     let shown = lines_of(&p, &a, &entries);
+    let rdata = (entries.last().expect("a signer") + 16).next_multiple_of(0x1000);
+    assert_eq!(shown.len(), texts.len());
+    for (i, text) in texts.iter().enumerate() {
+        let address = rdata + from_usize(i * 4096);
+        assert_eq!(p.read_va(address, text.len()), Some(text.as_bytes()));
+    }
     let first = shown.first().cloned().unwrap_or_default();
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(first[0].starts_with("A<int>::f (string at "), "{first:?}");
