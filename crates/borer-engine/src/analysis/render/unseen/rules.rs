@@ -131,12 +131,15 @@ fn by_slot(a: &Analysis, sites: &[Site]) -> BTreeMap<usize, BTreeMap<u64, Arc<st
     out
 }
 
+/// A store's instruction address, destination slot and function address.
+type CandidateStore = (u64, u64, u64);
+
 /// A census charges each block once, retaining only its candidate stores.
 struct StoreScan {
     /// Bytes of code remaining.
     fuel: usize,
-    /// Store address, destination and function by block extent.
-    blocks: BTreeMap<(u64, u64), Vec<(u64, u64, u64)>>,
+    /// Candidate stores by block extent.
+    blocks: BTreeMap<(u64, u64), Vec<CandidateStore>>,
 }
 
 /// Returns the functions whose address a store into exactly `slot`
