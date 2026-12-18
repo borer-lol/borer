@@ -544,9 +544,23 @@ fn prototypes_and_variables_round_trip_through_json() {
 ///
 /// What the load answered, or `None` when it took over ten seconds.
 fn loaded_in_time(pf: ProjectFile) -> Option<Result<Overlay, String>> {
+    use std::time::Duration;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(pf.to_overlay().map(|(o, _)| o)).is_ok());
-    rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    let stop = borer_engine::cancel::Cancel::new();
+    let flag = stop.clone();
+    let worker = std::thread::spawn(move || {
+        let result = flag.within(|| pf.to_overlay().map(|(o, _)| o));
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(Duration::from_secs(10)).ok();
+    if result.is_none() {
+        stop.raise();
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+    if result.is_some() || worker.is_finished() {
+        worker.join().expect("the project load finishes");
+    }
+    result
 }
 
 /// Returns a project of classes `C0` on, each stating `fields` fields

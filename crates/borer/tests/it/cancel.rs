@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 use crate::contract::tiny_pe;
 use crate::reload::Client;
 
+/// Removes the fixture on early returns and assertion failures.
+struct Fixture(std::path::PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Requests a session sends and then cancels: each emulates a spin for
 /// two seconds or more, two at a time, so run to their end they would hold
 /// the permits for many times [`PROMPT`].
@@ -36,6 +45,7 @@ fn cancelled_requests_stop_and_answer_nothing() {
     let mut pe = tiny_pe();
     pe.splice(0x200..0x202, [0xeb, 0xfe]); // ASM: jmp $
     std::fs::write(&file, pe).expect("the fixture is writable");
+    let _fixture = Fixture(file.clone());
     let mut client = Client::start(&file.to_string_lossy());
     let ids = 1000..1000 + LONG;
     let requests: Vec<String> = ids

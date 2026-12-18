@@ -37,9 +37,18 @@ const X64: Abi = Abi {
 /// When the work takes over ten seconds.
 fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(work()));
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("the work ends within ten seconds")
+    let stop = borer_engine::cancel::Cancel::new();
+    let flag = stop.clone();
+    let worker = std::thread::spawn(move || tx.send(flag.within(work)).is_ok());
+    let result = rx.recv_timeout(Duration::from_secs(10));
+    if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+        stop.raise();
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+    if result.is_ok() || worker.is_finished() {
+        worker.join().expect("the project worker finishes");
+    }
+    result.expect("the work ends within ten seconds")
 }
 
 /// Returns typedefs `A0` to `A4094`, each naming the next, the last a
