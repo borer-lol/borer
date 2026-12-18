@@ -146,19 +146,16 @@ fn apply(
     neutral: &BTreeSet<u64>,
     cuts: &mut Vec<Cut>,
 ) -> bool {
-    let blocks_of = |s: &Stmt| -> BTreeSet<u64> {
-        let mut out = BTreeSet::new();
-        each(s, &mut |x| {
-            if let Some(set) = usize::try_from(x.prov.0).ok().and_then(|p| sets.get(p)) {
-                out.extend(set.iter().copied());
-            }
-        });
-        out
+    let any_block = |s: &Stmt, matches: &mut dyn FnMut(&u64) -> bool| {
+        each_until(s, &mut |x| {
+            usize::try_from(x.prov.0)
+                .ok()
+                .and_then(|p| sets.get(p))
+                .is_some_and(|set| set.iter().any(&mut *matches))
+        })
     };
     let within = |s: &Stmt, allowed: &BTreeSet<u64>| {
-        blocks_of(s)
-            .iter()
-            .all(|b| allowed.contains(b) || neutral.contains(b))
+        !any_block(s, &mut |b| !allowed.contains(b) && !neutral.contains(b))
     };
     let mut runs = BTreeMap::new();
     for (k, h) in r.handlers.iter().enumerate() {
@@ -189,8 +186,11 @@ fn apply(
             stmts,
             None,
             &|s| {
-                let blocks = blocks_of(s);
-                !blocks.is_empty() && blocks.is_subset(&r.dropped)
+                let mut seen = false;
+                !any_block(s, &mut |b| {
+                    seen = true;
+                    !r.dropped.contains(b)
+                }) && seen
             },
             &mut Vec::new(),
             cuts,
@@ -205,7 +205,7 @@ fn apply(
     if all.protected == 0 {
         return false;
     }
-    let touches = |s: &Stmt| !blocks_of(s).is_disjoint(&r.protected);
+    let touches = |s: &Stmt| any_block(s, &mut |b| r.protected.contains(b));
     let fits = |s: &Stmt| within(s, &r.protected);
     let Some((list, range)) = guarded_run(stmts, &touches, &fits) else {
         return false;

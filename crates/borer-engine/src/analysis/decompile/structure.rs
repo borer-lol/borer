@@ -1875,7 +1875,11 @@ pub(super) struct Base {
 /// Everything `start` reaches without leaving through a header, the stop
 /// block, the bound or written text; blocks entered from outside (and what
 /// only they reached) are shed until the rest is entered only from the
-/// headers or from inside.
+/// headers or from inside. Removing a block makes each remaining successor
+/// other than the start externally entered, even if another path still
+/// reaches it. Propagate those removals before checking reachability
+/// again, since rewiring can leave successor and predecessor lists out
+/// of agreement.
 ///
 /// # Arguments
 ///
@@ -1898,47 +1902,43 @@ pub(super) fn base_of<L: Lifter>(
     let allowed =
         |s: usize| !headers.contains(&s) && Some(s) != stop_at && !st.outside(s) && !st.emitted[s];
     let mut reached = vec![false; n];
-    let mut kept = vec![false; n];
-    let mut members: Vec<usize> = Vec::new();
-    let mut kept_members: Vec<usize> = Vec::new();
-    let mut work: Vec<usize> = Vec::new();
-    let reach = |within: &dyn Fn(usize) -> bool,
-                 reached: &mut [bool],
-                 members: &mut Vec<usize>,
-                 work: &mut Vec<usize>| {
+    let mut blocked = vec![false; n];
+    let mut members = Vec::new();
+    let mut work = Vec::new();
+    loop {
+        for b in members.drain(..) {
+            reached[b] = false;
+        }
         reached[start] = true;
         members.push(start);
         work.push(start);
         while let Some(b) = work.pop() {
             for &s in &st.succs[b] {
-                if s != start && within(s) && !reached[s] {
+                if !reached[s] && !blocked[s] && allowed(s) {
                     reached[s] = true;
                     members.push(s);
                     work.push(s);
                 }
             }
         }
-    };
-    reach(&allowed, &mut reached, &mut members, &mut work);
-    loop {
-        let shed: Vec<usize> = members
-            .iter()
-            .copied()
-            .filter(|&b| b != start && !inside(&reached, b))
-            .collect();
-        if shed.is_empty() {
+        for &b in &members {
+            if b != start && !inside(&reached, b) {
+                reached[b] = false;
+                work.push(b);
+            }
+        }
+        if work.is_empty() {
             break;
         }
-        for m in kept_members.drain(..) {
-            kept[m] = false;
+        while let Some(b) = work.pop() {
+            blocked[b] = true;
+            for &s in &st.succs[b] {
+                if s != start && reached[s] && !inside(&reached, s) {
+                    reached[s] = false;
+                    work.push(s);
+                }
+            }
         }
-        for &b in &shed {
-            reached[b] = false;
-        }
-        std::mem::swap(&mut reached, &mut kept);
-        kept_members.extend(members.iter().copied().filter(|&m| kept[m]));
-        members.clear();
-        reach(&|s| kept[s], &mut reached, &mut members, &mut work);
     }
     members.sort_unstable();
     let closed = members.iter().all(|&b| inside(&reached, b));

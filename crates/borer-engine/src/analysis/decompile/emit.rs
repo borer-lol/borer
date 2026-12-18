@@ -2,6 +2,47 @@
 
 use super::*;
 
+/// Forbids further copies of blocks that neither arm owns.
+///
+/// # Arguments
+///
+/// * `st` - The emission state.
+/// * `i` - The branch heading both arms.
+/// * `then` - The first arm.
+/// * `els` - The second arm.
+///
+/// # Returns
+///
+/// Whether the region gained any new restrictions on copied blocks.
+fn forbid_borrowed<L: Lifter>(st: &mut Emit<'_, L>, i: usize, then: &Region, els: &Region) -> bool {
+    let owned = std::cell::LazyCell::new(|| {
+        then.order
+            .iter()
+            .chain(els.order.iter())
+            .copied()
+            .chain([i])
+            .collect::<BTreeSet<usize>>()
+    });
+    let contained = |dups: &BTreeSet<usize>, d: usize| {
+        dups.contains(&d)
+            && st.succs[d]
+                .iter()
+                .all(|s| dups.contains(s) || st.guards.get(&d) == Some(s))
+    };
+    let borrowed = then
+        .dups
+        .iter()
+        .chain(els.dups.iter())
+        .copied()
+        .filter(|&d| !st.succs[d].is_empty())
+        .filter(|&d| !contained(&then.dups, d) && !contained(&els.dups, d))
+        .filter(|&d| !st.dup_stack.iter().any(|owner| owner.contains(&d)))
+        .filter(|&d| st.preds[d].iter().any(|p| !owned.contains(p)));
+    let before = st.no_dup.len();
+    st.no_dup.extend(borrowed);
+    st.no_dup.len() > before
+}
+
 /// Emits block `i` and any structured region it heads.
 ///
 /// A block on a cycle entered elsewhere is handed to that entry first, since
@@ -303,33 +344,9 @@ pub(super) fn emit_block<L: Lifter>(
             let (then, els) = loop {
                 let then = closed_run_with(st, t, &headers, Some(f), Some(base_t));
                 let els = closed_run_with(st, f, &headers, Some(t), Some(base_f));
-                let owned: BTreeSet<usize> = then
-                    .order
-                    .iter()
-                    .chain(els.order.iter())
-                    .copied()
-                    .chain([i])
-                    .collect();
-                let contained = |dups: &BTreeSet<usize>, d: usize| {
-                    dups.contains(&d)
-                        && st.succs[d]
-                            .iter()
-                            .all(|s| dups.contains(s) || st.guards.get(&d) == Some(s))
-                };
-                let borrowed: Vec<usize> = then
-                    .dups
-                    .iter()
-                    .chain(els.dups.iter())
-                    .copied()
-                    .filter(|&d| !st.succs[d].is_empty())
-                    .filter(|&d| !contained(&then.dups, d) && !contained(&els.dups, d))
-                    .filter(|&d| !st.dup_stack.iter().any(|owner| owner.contains(&d)))
-                    .filter(|&d| st.preds[d].iter().any(|p| !owned.contains(p)))
-                    .collect();
-                if borrowed.is_empty() {
+                if !forbid_borrowed(st, i, &then, &els) {
                     break (then, els);
                 }
-                st.no_dup.extend(borrowed);
             };
             st.no_dup = saved_no_dup;
             st.copy_calls = false;
