@@ -836,6 +836,39 @@ struct Written {
     fields: Vec<Field>,
 }
 
+/// Keeps the first fields in read order, charging nested reads to the same limit.
+///
+/// # Arguments
+///
+/// * `fields` - Reads in order, with their children.
+fn bounded_fields(fields: impl Iterator<Item = Field>) -> Vec<Field> {
+    /// Spends one field and as many of its children as fit.
+    ///
+    /// # Arguments
+    ///
+    /// * `left` - The remaining field budget.
+    /// * `field` - The next read.
+    fn keep(left: &mut usize, field: &mut Field) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        field.children.retain_mut(|f| keep(left, f));
+        true
+    }
+
+    let mut left = FIELDS_MAX;
+    let mut out = Vec::new();
+    for mut field in fields {
+        keep(&mut left, &mut field);
+        out.push(field);
+        if left == 0 {
+            break;
+        }
+    }
+    out
+}
+
 /// Where the names of an object's fields come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ObjectNames {
@@ -853,10 +886,8 @@ type SchemaKey = (u64, Option<String>);
 
 /// One recovery's inputs, and the readers it has already followed.
 ///
-/// It answers one question, a decoder's or a class's: what it keeps of a
-/// reader is cut where that question's depth ran out ([`DEPTH_MAX`]), so a
-/// second question read from the same context would be answered from the
-/// first one's cuts.
+/// A reader reached along two paths can expose different fields depending
+/// on how many more readers each path is allowed to follow.
 struct Ctx<'a> {
     /// The loaded image.
     program: &'a Program,
@@ -864,9 +895,8 @@ struct Ctx<'a> {
     analysis: &'a Analysis,
     /// Names in force.
     overlay: &'a Overlay,
-    /// Readers followed so far, by callee and out index, so a primitive
-    /// called from every field is decompiled once.
-    memo: RefCell<FxHashMap<(String, usize), Written>>,
+    /// Readers followed so far by callee, out index and remaining depth.
+    memo: RefCell<FxHashMap<(String, usize, usize), Written>>,
     /// Schemas recovered so far by entry and the class named for, so a
     /// base class's slot shared by every command is read once per class
     /// and named for each.
@@ -992,7 +1022,7 @@ impl<'a> Ctx<'a> {
 
 impl Ctx<'_> {
     /// Follows a reader to what it writes through parameter `out`, once per
-    /// reader and parameter.
+    /// reader, parameter and remaining depth.
     ///
     /// # Arguments
     ///
@@ -1000,7 +1030,7 @@ impl Ctx<'_> {
     /// * `out` - Index of its out parameter (0-based, as passed).
     /// * `depth` - Readers still allowed below this one.
     fn written_by(&self, callee: &str, out: usize, depth: usize) -> Written {
-        let key = (callee.to_owned(), out);
+        let key = (callee.to_owned(), out, depth);
         if let Some(w) = self.memo.borrow().get(&key) {
             return w.clone();
         }
@@ -1070,54 +1100,54 @@ impl Ctx<'_> {
             return Vec::new();
         };
         let mut into_object = 0usize;
-        calls
-            .iter()
-            .filter(|c| {
-                c.args.first().is_some_and(|a| a == stream)
-                    && c.args.len() >= 2
-                    && !c.callee.starts_with("(*")
-            })
-            .take(FIELDS_MAX)
-            .flat_map(|c| {
-                let dest = c.args.get(1).map_or("", String::as_str);
-                let under = self.written_by(&c.callee, 1, below);
-                if under.extent == 0
-                    && under.fields.is_empty()
-                    && let Some(buffer) = dest.strip_prefix("&local_")
-                    && let Some(bits) = c.args.get(2).and_then(|n| super::parse_addr(n))
-                    && (65..=PACKED_BITS_MAX).contains(&bits)
-                {
-                    let parts = packed_reads(text, c, &format!("local_{buffer}"), bits);
-                    if !parts.is_empty() {
-                        return parts;
-                    }
-                }
-                let name = object_offset(dest)
-                    .and_then(|off| {
-                        let k = into_object;
-                        into_object += 1;
-                        match names {
-                            ObjectNames::None => None,
-                            ObjectNames::Own(by_offset) => by_offset.get(&off),
-                            ObjectNames::Borrowed(in_order) => in_order.get(k),
+        bounded_fields(
+            calls
+                .iter()
+                .filter(|c| {
+                    c.args.first().is_some_and(|a| a == stream)
+                        && c.args.len() >= 2
+                        && !c.callee.starts_with("(*")
+                })
+                .flat_map(|c| {
+                    let dest = c.args.get(1).map_or("", String::as_str);
+                    let under = self.written_by(&c.callee, 1, below);
+                    if under.extent == 0
+                        && under.fields.is_empty()
+                        && let Some(buffer) = dest.strip_prefix("&local_")
+                        && let Some(bits) = c.args.get(2).and_then(|n| super::parse_addr(n))
+                        && (65..=PACKED_BITS_MAX).contains(&bits)
+                    {
+                        let parts = packed_reads(text, c, &format!("local_{buffer}"), bits);
+                        if !parts.is_empty() {
+                            return parts;
                         }
-                    })
-                    .cloned()
-                    .unwrap_or_default();
-                vec![Field {
-                    order: String::new(),
-                    dest: out
-                        .and_then(|p| offset_from(dest, p))
-                        .map_or_else(|| dest.to_owned(), |off| format!("[+{off:#x}]")),
-                    kind: kind_name(&under),
-                    bytes: under.extent,
-                    via: c.callee.clone(),
-                    repeat: c.repeat.clone(),
-                    children: under.fields,
-                    name,
-                }]
-            })
-            .collect()
+                    }
+                    let name = object_offset(dest)
+                        .and_then(|off| {
+                            let k = into_object;
+                            into_object += 1;
+                            match names {
+                                ObjectNames::None => None,
+                                ObjectNames::Own(by_offset) => by_offset.get(&off),
+                                ObjectNames::Borrowed(in_order) => in_order.get(k),
+                            }
+                        })
+                        .cloned()
+                        .unwrap_or_default();
+                    vec![Field {
+                        order: String::new(),
+                        dest: out
+                            .and_then(|p| offset_from(dest, p))
+                            .map_or_else(|| dest.to_owned(), |off| format!("[+{off:#x}]")),
+                        kind: kind_name(&under),
+                        bytes: under.extent,
+                        via: c.callee.clone(),
+                        repeat: c.repeat.clone(),
+                        children: under.fields,
+                        name,
+                    }]
+                }),
+        )
     }
 
     /// Reads a reader's text for what it writes through parameter `out`.
@@ -1153,7 +1183,7 @@ impl Ctx<'_> {
         }
         for line in text.lines() {
             if let Some((off, width)) = store_through(line.trim(), param) {
-                w.extent = w.extent.max(off + width);
+                w.extent = w.extent.max(off.saturating_add(width));
             }
         }
         let calls = calls_in_order(&text);
@@ -1162,7 +1192,9 @@ impl Ctx<'_> {
                 && let Some(off) = c.args.first().and_then(|a| offset_from(a, param))
                 && let Some(n) = c.args.get(2).and_then(|n| super::parse_addr(n))
             {
-                w.extent = w.extent.max(off + usize::try_from(n).unwrap_or(0));
+                w.extent = w
+                    .extent
+                    .max(off.saturating_add(usize::try_from(n).unwrap_or(0)));
                 continue;
             }
             let Some(pos) = c.args.iter().position(|a| offset_from(a, param).is_some()) else {
@@ -1180,7 +1212,7 @@ impl Ctx<'_> {
                 .and_then(|a| offset_from(a, param))
                 .unwrap_or(0);
             let under = self.written_by(&c.callee, pos, below);
-            w.extent = w.extent.max(off + under.extent);
+            w.extent = w.extent.max(off.saturating_add(under.extent));
             if w.hint.is_none() {
                 w.hint.clone_from(&under.hint);
             }
@@ -1315,19 +1347,15 @@ pub(crate) fn reads_in(
             name: String::new(),
         })
     };
-    calls
-        .iter()
-        .flat_map(|c| {
-            returned(c).map_or_else(
-                || {
-                    let one = std::slice::from_ref(c);
-                    ctx.reads_of(text, one, stream, None, &ObjectNames::None, DEPTH_MAX)
-                },
-                |f| vec![f],
-            )
-        })
-        .take(FIELDS_MAX)
-        .collect()
+    bounded_fields(calls.iter().flat_map(|c| {
+        returned(c).map_or_else(
+            || {
+                let one = std::slice::from_ref(c);
+                ctx.reads_of(text, one, stream, None, &ObjectNames::None, DEPTH_MAX)
+            },
+            |f| vec![f],
+        )
+    }))
 }
 
 /// Tells whether `expr` is one call of `callee` and nothing else: `f(a1)`,
@@ -1750,6 +1778,42 @@ pub fn named_field_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cut path cannot hide a nested write on a shorter path or borrow
+    /// that path's extra depth on a later visit.
+    #[test]
+    fn reader_memo_respects_remaining_depth() {
+        let image = Program::raw_x64(&[0xc3]);
+        let analysis = Analysis::default();
+        let names = Overlay::default();
+        let key = names.fingerprint();
+        let ctx = Ctx::new(&image, &analysis, &names, key);
+        for (entry, text) in [
+            (0x1000u64, "sub_1010(a1, a2 + 8);"),
+            (0x1010, "*(uint32_t*)a2 = 1;"),
+            (0x1020, "*(uint32_t*)(a2 + 0xffffffffffffffff) = 1;"),
+        ] {
+            let mut reader = crate::analysis::decompile::Decompiled::default();
+            reader.text.push_str(text);
+            analysis
+                .derived
+                .get_or_build_item("plain_text", key, entry, || Some(reader), |_| 0);
+        }
+        let cut = ctx.written_by("sub_1000", 1, 0);
+        assert_eq!(cut, Written::default());
+        let full = ctx.written_by("sub_1000", 1, 1);
+        assert_eq!(full.extent, 12);
+        assert_eq!(full.fields[0].bytes, 4);
+        assert_eq!(ctx.written_by("sub_1000", 1, 0), cut);
+        let mut group = full.fields[0].clone();
+        group.children = vec![full.fields[0].clone(); 2];
+        let limited = bounded_fields(std::iter::repeat(group));
+        assert_eq!(limited.len(), FIELDS_MAX.div_ceil(3));
+        assert_eq!(limited.last().unwrap().children.len(), (FIELDS_MAX - 1) % 3);
+        if usize::BITS == 64 {
+            assert_eq!(ctx.written_by("sub_1020", 1, 0).extent, usize::MAX);
+        }
+    }
 
     /// The game's packed wire decoder: one 120-bit read into a local, then
     /// every part unpacked into a field or handed to a helper.
