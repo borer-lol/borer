@@ -66,12 +66,20 @@ fn every_function_decompiles_to_the_recorded_bytes() {
         let a = Analysis::compute(&p);
         let o = Overlay::default();
         let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
+        let hashed = |text: Option<String>| {
+            (
+                fnv(text.as_deref()),
+                if dump.is_some() { text } else { None },
+            )
+        };
         let t0 = std::time::Instant::now();
         let plain = decompile_all(&p, &a, &o, &entries);
         let plain_t = t0.elapsed();
+        let plain: Vec<_> = plain.into_iter().map(hashed).collect();
         let t1 = std::time::Instant::now();
         let named = decompile_named_all(&p, &a, &o, &entries);
         let named_t = t1.elapsed();
+        let named: Vec<_> = named.into_iter().map(hashed).collect();
         let t2 = std::time::Instant::now();
         let listed: Vec<Option<String>> = entries
             .iter()
@@ -85,23 +93,22 @@ fn every_function_decompiles_to_the_recorded_bytes() {
             "{name}: {} functions, decompile-all {plain_t:?}, named {named_t:?}, listing {listed_t:?}",
             entries.len()
         );
+        let listed = listed.into_iter().map(hashed);
         let mut texts = String::new();
-        for (((entry, one), two), three) in entries.iter().zip(&plain).zip(&named).zip(&listed) {
+        for (((entry, one), two), three) in entries.iter().zip(&plain).zip(&named).zip(listed) {
             writeln!(
                 rows,
                 "{name}\t{entry:#x}\t{:016x}\t{:016x}\t{:016x}",
-                fnv(one.as_deref()),
-                fnv(two.as_deref()),
-                fnv(three.as_deref()),
+                one.0, two.0, three.0,
             )
             .expect("write to a string");
             if dump.is_some() {
                 writeln!(
                     texts,
                     "===== {entry:#x}\n{}\n===== named\n{}\n===== listing\n{}",
-                    one.as_deref().unwrap_or(""),
-                    two.as_deref().unwrap_or(""),
-                    three.as_deref().unwrap_or(""),
+                    one.1.as_deref().unwrap_or(""),
+                    two.1.as_deref().unwrap_or(""),
+                    three.1.as_deref().unwrap_or(""),
                 )
                 .expect("write to a string");
             }
@@ -122,22 +129,22 @@ fn every_function_decompiles_to_the_recorded_bytes() {
         reason = "the sweep reads the rows its caller names"
     )]
     let base = std::fs::read_to_string(base).expect("read the base rows");
-    let differ: Vec<String> = base
-        .lines()
-        .zip(rows.lines())
-        .filter(|(a, b)| a != b)
-        .map(|(a, b)| format!("{a}  ->  {b}"))
-        .collect();
     assert_eq!(
         base.lines().count(),
         rows.lines().count(),
         "the sweep found a different set of functions"
     );
+    let mut differences = base.lines().zip(rows.lines()).filter(|(a, b)| a != b);
+    let differ: Vec<_> = differences
+        .by_ref()
+        .take(20)
+        .map(|(a, b)| format!("{a}  ->  {b}"))
+        .collect();
     assert!(
         differ.is_empty(),
         "{} functions differ, first: {:#?}",
-        differ.len(),
-        differ.iter().take(20).collect::<Vec<_>>()
+        differ.len() + differences.count(),
+        differ
     );
 }
 
