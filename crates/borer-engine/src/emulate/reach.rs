@@ -1,9 +1,51 @@
 //! Where a run went: the landings a profile counts, and which of the block
 //! starts it was watched for it executed.
 
-use super::Emulator;
+use super::{Emulator, Run};
 
 impl Emulator<'_> {
+    /// Runs from `entry` with fresh observations, keeping registers, memory,
+    /// watched block coverage and the configured watches.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The routine's first instruction.
+    ///
+    /// # Returns
+    ///
+    /// The stop reason, step count, writes and recorded history.
+    pub fn run(&mut self, entry: u64) -> Run {
+        self.last_ip = 0;
+        self.fall_through = 0;
+        self.calls.clear();
+        self.defaulted.clear();
+        self.neutralized.clear();
+        self.jumps.clear();
+        self.skipped = 0;
+        self.oep = None;
+        self.origin_at = None;
+        self.trace.clear();
+        if self.profiling {
+            self.set_profile(true);
+        }
+        self.run_inner(entry)
+    }
+
+    /// Runs an interpreted callee without discarding earlier calls. A fault
+    /// before the first instruction belongs to this callee's entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The callee's first instruction.
+    ///
+    /// # Returns
+    ///
+    /// The stop reason, step count, writes and recorded history.
+    pub(crate) fn run_segment(&mut self, entry: u64) -> Run {
+        self.last_ip = entry;
+        self.run_inner(entry)
+    }
+
     /// Notes the instruction at `ip` as the run is about to execute it: a
     /// landing a profile counts, and a watched block start reached.
     ///
