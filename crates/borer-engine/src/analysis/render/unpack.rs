@@ -1033,7 +1033,7 @@ pub fn unpack_tsv(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Resul
         out.push_str(
             "# not re-analyzed: every byte the run wrote is data, outside the image's executable sections, and none of it ran\n",
         );
-    } else if let Some(after) = reanalyzed(p, &emu, &regions) {
+    } else if let Some(after) = reanalyzed(p, emu, &regions) {
         reanalysis_lines(&mut out, a, &after, entry, spec.budget);
     }
     Ok(out)
@@ -1122,8 +1122,10 @@ fn writes_code(p: &Program, regions: &[(u64, u64)], oep: Option<u64>) -> bool {
 /// The analysis, or `None` when nothing landed inside the file or the flag
 /// was raised before the analysis was whole
 /// ([`Analysis::try_compute_with`]).
-fn reanalyzed(p: &Program, emu: &Emulator<'_>, regions: &[(u64, u64)]) -> Option<Analysis> {
-    Analysis::try_compute_with(&rebuild(p, emu, regions)?, Arc::default())
+fn reanalyzed(p: &Program, emu: Emulator<'_>, regions: &[(u64, u64)]) -> Option<Analysis> {
+    let materialized = rebuild(p, &emu, regions)?;
+    drop(emu);
+    Analysis::try_compute_with(&materialized, Arc::default())
 }
 
 /// Runs a program's unpacking and returns the image it materialized.
@@ -1288,32 +1290,57 @@ pub(super) fn rebuild(p: &Program, emu: &Emulator<'_>, regions: &[(u64, u64)]) -
     }
     let mut bytes = p.bytes.clone();
     p.relocs.bake(&mut bytes);
-    let mut written = 0u64;
-    'regions: for (start, len) in regions {
-        for k in 0..*len {
-            if written >= COPY_MAX {
-                break 'regions;
-            }
-            let va = start.wrapping_add(k);
-            let Some(byte) = emu.peek(va) else {
+    let written = overlay_regions(emu, regions, &mut bytes, COPY_MAX, |va| {
+        let (s, end) = crate::program::stretch_at(&p.sections, &p.section_index, va)?;
+        let rel = va.checked_sub(s.va.0)?;
+        let room = s.file_size.checked_sub(rel)?.min(end.checked_sub(va)?);
+        Some((s.file_off.0.checked_add(rel)?, room))
+    });
+    (written > 0).then(|| materialized(p, bytes, emu.oep(), p.sections.clone()))
+}
+
+/// Copies held bytes a contiguous destination stretch at a time, keeping
+/// the existing image at holes and charging only actual copies.
+///
+/// # Arguments
+///
+/// * `emu` - The finished run.
+/// * `regions` - The source regions as addresses and lengths.
+/// * `out` - The file or mapped image.
+/// * `limit` - Maximum number of held bytes to copy.
+/// * `destination` - File offset and bytes until the next mapping boundary.
+///
+/// # Returns
+///
+/// The number of bytes copied, excluding gaps and virtual tails.
+fn overlay_regions(
+    emu: &Emulator<'_>,
+    regions: &[(u64, u64)],
+    out: &mut [u8],
+    limit: u64,
+    destination: impl Fn(u64) -> Option<(u64, u64)>,
+) -> u64 {
+    let mut written = 0;
+    for &(start, len) in regions {
+        let mut k = 0;
+        while k < len && written < limit {
+            let Some(va) = start.checked_add(k) else {
+                break;
+            };
+            let Some((off, room)) =
+                destination(va).filter(|&(off, room)| off < from_usize(out.len()) && room > 0)
+            else {
+                k += 1;
                 continue;
             };
-            let Some(off) = p.section_at(va).and_then(|s| {
-                s.file_off
-                    .0
-                    .checked_add(va - s.va.0)
-                    .and_then(|o| usize::try_from(o).ok())
-                    .filter(|o| *o < bytes.len())
-            }) else {
-                continue;
-            };
-            if let Some(slot) = bytes.get_mut(off) {
-                *slot = byte;
-                written += 1;
-            }
+            let dst = &mut out[crate::num::saturating_usize(off)..];
+            let take = crate::num::saturating_usize((len - k).min(room).min(limit - written))
+                .min(dst.len());
+            written += emu.copy_held(va, &mut dst[..take]);
+            k += from_usize(take);
         }
     }
-    (written > 0).then(|| materialized(p, bytes, emu.oep(), p.sections.clone()))
+    written
 }
 
 /// Rebuilds a PE in memory layout, so an unpacked payload lands in the file.
@@ -1387,25 +1414,9 @@ pub(super) fn rebuild_pe(
         }
     }
 
-    let mut written = 0u64;
-    'regions: for (start, len) in regions {
-        for k in 0..*len {
-            if written >= copy_max {
-                break 'regions;
-            }
-            let va = start.wrapping_add(k);
-            let Some(byte) = emu.peek(va) else {
-                continue;
-            };
-            let Ok(off) = usize::try_from(va.wrapping_sub(base)) else {
-                continue;
-            };
-            if let Some(slot) = buf.get_mut(off) {
-                *slot = byte;
-                written += 1;
-            }
-        }
-    }
+    let written = overlay_regions(emu, regions, &mut buf, copy_max, |va| {
+        Some((va.checked_sub(base)?, extent))
+    });
     if written == 0 {
         return None;
     }
@@ -1489,6 +1500,57 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::emulate::Emulator;
     use crate::program::{Arch, Program, Section};
+
+    /// Overlaps change file destinations midway through a run. Gaps in
+    /// held bytes preserve the original file and consume no copy budget.
+    ///
+    /// # Panics
+    ///
+    /// When the test run fails to start or its writes land in the wrong bytes.
+    #[test]
+    fn overlays_respect_holes_and_mapping_boundaries() {
+        let preferred = Section::mapped("middle", 0x1008, 32, 8, true, false);
+        let full = Section::mapped("outer", 0x1000, 0, 24, true, false);
+        let p = Program::raw(vec![0xaa; 40], Arch::X86_64, 0, None, vec![preferred, full]);
+        let mut emu = Emulator::new(&p, 0).expect("an emulator");
+        for i in 1u8..=18 {
+            if i != 5 {
+                emu.poke(0x1000 + u64::from(i), i);
+            }
+        }
+        let regions = [(0x1001, 18)];
+        let image = rebuild(&p, &emu, &regions).expect("a materialized image");
+        assert_eq!(&image.bytes[1..8], &[1, 2, 3, 4, 0xaa, 6, 7]);
+        assert_eq!(&image.bytes[8..16], &[0xaa; 8]);
+        assert_eq!(&image.bytes[32..40], &[8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(&image.bytes[16..19], &[16, 17, 18]);
+        let mut out = [0xaa; 24];
+        let count =
+            super::overlay_regions(&emu, &regions, &mut out, 5, |va| Some((va - 0x1000, 24)));
+        assert_eq!(count, 5);
+        assert_eq!(&out[1..8], &[1, 2, 3, 4, 0xaa, 6, 0xaa]);
+    }
+
+    /// Checks that virtual zero fill cannot overwrite the next file section.
+    ///
+    /// # Panics
+    ///
+    /// If a file-backed byte is lost or a virtual tail is materialized.
+    #[test]
+    fn virtual_tails_do_not_alias_other_file_bytes() {
+        let first = Section {
+            vsize: 16,
+            ..Section::mapped("first", 0x1000, 0, 8, true, false)
+        };
+        let next = Section::mapped("next", 0x2000, 8, 8, true, false);
+        let p = Program::raw(vec![0xaa; 16], Arch::X86_64, 0, None, vec![first, next]);
+        let mut emu = Emulator::new(&p, 0).expect("an emulator");
+        emu.poke(0x1007, 1);
+        emu.poke(0x1008, 2);
+        let image = rebuild(&p, &emu, &[(0x1007, 2)]).expect("one backed byte");
+        assert_eq!(&image.bytes[7..9], &[1, 0xaa]);
+        assert!(rebuild(&p, &emu, &[(0x1008, 1)]).is_none());
+    }
 
     /// Checks the mapped image budget at and just beyond the expansion limit.
     ///
