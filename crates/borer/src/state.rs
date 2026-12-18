@@ -19,6 +19,9 @@ use crate::errors::{err_params, failed};
 use crate::handover::Resume;
 use crate::params::{LoadBinaryParams, RawArch};
 
+/// Links cold readers of one program without retaining a second cache after recovery.
+pub(crate) type PendingAnalysis = std::sync::Weak<std::sync::OnceLock<Arc<Analysis>>>;
+
 /// The raw layout `load_binary` was asked to map a file by (its `arch`,
 /// `base`, `entry` and `regions`, as given); all `None` when the file's
 /// own headers were read.
@@ -180,18 +183,38 @@ impl BorerServer {
         if let Some(a) = read_lock(&self.analysis).clone() {
             return Ok(a);
         }
-        let program = self.loaded().ok_or(NO_BINARY)?;
-        if let Some(why) = program.refuses(Feature::Discover) {
-            return Err(why);
-        }
-        let packs = Arc::clone(&read_lock(&self.program_packs));
-        let a = Arc::new(
-            borer_engine::cancel::Cancel::new().within(|| Analysis::compute_with(&program, packs)),
-        );
+        let (program, packs, shared) = {
+            let loaded = read_lock(&self.program);
+            let program = loaded.as_ref().ok_or(NO_BINARY)?;
+            if let Some(why) = program.refuses(Feature::Discover) {
+                return Err(why);
+            }
+            let mut pending = lock(&self.pending_analysis);
+            if let Some(a) = read_lock(&self.analysis).clone() {
+                return Ok(a);
+            }
+            let shared = pending.upgrade().unwrap_or_else(|| {
+                let fresh = Arc::default();
+                *pending = Arc::downgrade(&fresh);
+                fresh
+            });
+            (
+                Arc::clone(program),
+                Arc::clone(&read_lock(&self.program_packs)),
+                shared,
+            )
+        };
+        let a = Arc::clone(shared.get_or_init(|| {
+            Arc::new(
+                borer_engine::cancel::Cancel::new()
+                    .within(|| Analysis::compute_with(&program, packs)),
+            )
+        }));
         let loaded = read_lock(&self.program);
         if loaded
             .as_ref()
             .is_some_and(|now| Arc::ptr_eq(now, &program))
+            && lock(&self.pending_analysis).ptr_eq(&Arc::downgrade(&shared))
         {
             let mut slot = write_lock(&self.analysis);
             if let Some(kept) = slot.as_ref() {
@@ -387,6 +410,7 @@ impl BorerServer {
         *write_lock(&self.entry_file_offset) = entry_file_offset;
         *write_lock(&self.raw_load) = raw;
         *write_lock(&self.program_packs) = packs;
+        *lock(&self.pending_analysis) = PendingAnalysis::new();
         *write_lock(&self.analysis) = None;
         *write_lock(&self.no_code) = None;
         (loaded.replace(program), dropped)
@@ -799,6 +823,33 @@ pub(crate) fn read_packs(files: &[String]) -> anyhow::Result<Arc<Packs>> {
 
 #[cfg(test)]
 mod tests {
+    /// Checks that cold callers join the current load's computation only.
+    ///
+    /// # Panics
+    ///
+    /// If a concurrent result is ignored or a replacement reuses it.
+    #[test]
+    fn cold_analysis_is_shared_until_the_next_load() {
+        use std::sync::{Arc, OnceLock};
+
+        use borer_engine::analysis::Analysis;
+        use borer_engine::program::Arch;
+        let server = crate::testing::code_server(Arch::X86_64, &[0xc3]);
+        let program = server.loaded().expect("loaded");
+        let computed = Arc::new(Analysis::compute(&program));
+        let shared = Arc::new(OnceLock::from(Arc::clone(&computed)));
+        *super::lock(&server.pending_analysis) = Arc::downgrade(&shared);
+        let first = server.ensure_analysis().expect("cold reader");
+        assert!(Arc::ptr_eq(&computed, &first));
+        let _ = server.install(
+            program,
+            Arc::default(),
+            (false, None, super::RawLoad::default()),
+        );
+        let second = server.ensure_analysis().expect("fresh load");
+        assert!(!Arc::ptr_eq(&computed, &second));
+    }
+
     /// A program whose architecture has no analysis is answered from one
     /// empty analysis per load, so two string pages share one walk.
     ///
