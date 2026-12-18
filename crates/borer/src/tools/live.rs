@@ -1560,7 +1560,7 @@ mod tests {
     /// When the refusal names the process's modules.
     #[cfg(windows)]
     #[test]
-    fn a_refused_attach_reads_no_module_of_the_process() {
+    fn a_refused_attach_does_not_disclose_the_module_list() {
         use crate::params::LiveAttachParams;
         use rmcp::handler::server::wrapper::Parameters;
         let refused = raw_server()

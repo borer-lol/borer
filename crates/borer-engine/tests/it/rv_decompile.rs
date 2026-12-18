@@ -77,7 +77,7 @@ fn a_call_passes_and_returns_in_a0() {
     let texts = decompiled(&code, Arch::RiscV64);
     let caller = texts.first().expect("the caller");
     assert!(caller.contains("return sub_10020(a1 + 5);"), "{caller}");
-    let mut words = caller.split(|c: char| !c.is_ascii_alphanumeric());
+    let mut words = caller.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
     assert!(!words.any(|w| w == "ra"), "{caller}");
     let callee = texts.get(1).expect("the callee");
     assert!(callee.contains("sub_10020(void *a1)"), "{callee}");
@@ -146,7 +146,6 @@ fn a_slot_read_before_a_call_keeps_its_value() {
     ];
     let texts = decompiled(&code, Arch::RiscV64);
     let caller = texts.first().expect("the caller");
-    eprintln!("{caller}");
     assert!(
         caller.contains("return a1;") || caller.contains("return s0;"),
         "{caller}"

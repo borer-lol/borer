@@ -162,7 +162,7 @@ fn carry_selects_after_ands_keep_every_arm_and_each_agrees_with_the_emulator() {
         0x4628, // ASM: mov r0, r5
         0x4770, // ASM: bx lr
     ]);
-    for k in ["r5 = 1;", "r5 = 2;", "r5 = 3;", "? 4"] {
+    for k in ["r5 = 1;", "r5 = 2;", "r5 = 3;", "? 4 :"] {
         assert!(text.contains(k), "{text}");
     }
 }

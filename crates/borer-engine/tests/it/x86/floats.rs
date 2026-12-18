@@ -55,6 +55,15 @@ fn a_32_bit_double_returned_in_xmm0_is_its_result() {
     assert!(text.contains("return 0;"), "{text}");
 }
 
+/// A global singleton's loaded pointer resolves the virtual call made
+/// through it, and a global nothing registered does not.
+///
+/// The constructor at 0x401000 stores the RTTI-named table of `G2` at
+/// `[ecx]` and registers `this` in the global at 0x4020e0, the only
+/// global-addressing form 32-bit code has; `GU2` 0x401030 loads that
+/// global's word and calls slot 1, which resolves to `G2::vfunc_1`.
+/// `GU3` 0x401040 does the same through 0x4020e4, which no constructor
+/// registered, so its call names the slot only.
 #[test]
 fn global_singleton_receivers_resolve_their_calls() {
     let mut code = vec![

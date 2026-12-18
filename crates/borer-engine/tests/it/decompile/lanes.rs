@@ -797,6 +797,35 @@ fn a_broadcast_sign_mask_keeps_the_high_bit() {
     }
 }
 
+/// A scalar minimum or maximum case with the expected and forbidden output fragments.
+type MinMaxCase = (
+    u8,
+    u32,
+    u32,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// Returns the same signed-zero and NaN probes for stores and returns.
+///
+/// # Returns
+///
+/// Six operand pairs and their expected results.
+fn min_max_cases() -> [MinMaxCase; 6] {
+    let nan = 0x7fc0_0000u32;
+    let pos = 0u32;
+    let neg = 0x8000_0000u32;
+    let one = 0x3f80_0000u32;
+    [
+        (0x5d, pos, neg, &["?", "<"], &["fmin"]),
+        (0x5d, neg, pos, &["?", "<"], &["fmin"]),
+        (0x5d, one, nan, &["?", "<", "NAN"], &["fmin"]),
+        (0x5d, nan, one, &["?", "<"], &["fmin"]),
+        (0x5f, pos, neg, &["?", ">"], &["fmax"]),
+        (0x5f, one, nan, &["?", ">", "NAN"], &["fmax"]),
+    ]
+}
+
 /// `minss` and `maxss` keep the second operand when the compare does not hold.
 ///
 /// C's `fmin` returns the number and prefers `-0`. The machine returns the
@@ -819,22 +848,7 @@ fn a_scalar_min_or_max_keeps_the_operand_the_compare_misses() {
         ]);
         code
     };
-    let nan = 0x7fc0_0000u32;
-    let pos = 0u32;
-    let neg = 0x8000_0000u32;
-    let one = 0x3f80_0000u32;
-    /// The opcode, the two operands' bits, the spellings the text must
-    /// hold and those it must not.
-    type Case<'a> = (u8, u32, u32, &'a [&'a str], &'a [&'a str]);
-    let cases: &[Case<'_>] = &[
-        (0x5d, pos, neg, &["?", "<"], &["fmin"]),
-        (0x5d, neg, pos, &["?", "<"], &["fmin"]),
-        (0x5d, one, nan, &["?", "<", "NAN"], &["fmin"]),
-        (0x5d, nan, one, &["?", "<"], &["fmin"]),
-        (0x5f, pos, neg, &["?", ">"], &["fmax"]),
-        (0x5f, one, nan, &["?", ">", "NAN"], &["fmax"]),
-    ];
-    for (op, left, right, has, has_not) in cases {
+    for (op, left, right, has, has_not) in &min_max_cases() {
         let mut data = Vec::new();
         data.extend_from_slice(&left.to_le_bytes());
         data.extend_from_slice(&right.to_le_bytes());
@@ -920,20 +934,7 @@ fn a_minss_return_keeps_the_operand_the_compare_misses() {
         ]);
         code
     };
-    let nan = 0x7fc0_0000u32;
-    let pos = 0u32;
-    let neg = 0x8000_0000u32;
-    let one = 0x3f80_0000u32;
-    type Case<'a> = (u8, u32, u32, &'a [&'a str], &'a [&'a str]);
-    let cases: &[Case<'_>] = &[
-        (0x5d, pos, neg, &["?", "<"], &["fmin"]),
-        (0x5d, neg, pos, &["?", "<"], &["fmin"]),
-        (0x5d, one, nan, &["?", "<", "NAN"], &["fmin"]),
-        (0x5d, nan, one, &["?", "<"], &["fmin"]),
-        (0x5f, pos, neg, &["?", ">"], &["fmax"]),
-        (0x5f, one, nan, &["?", ">", "NAN"], &["fmax"]),
-    ];
-    for (op, left, right, has, has_not) in cases {
+    for (op, left, right, has, has_not) in &min_max_cases() {
         let mut data = Vec::new();
         data.extend_from_slice(&left.to_le_bytes());
         data.extend_from_slice(&right.to_le_bytes());

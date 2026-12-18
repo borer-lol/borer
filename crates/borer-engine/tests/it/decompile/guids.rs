@@ -196,13 +196,7 @@ fn an_iid_name_reads_back_to_the_address_it_prints_for() {
     assert!(text.contains("&g64_140003000"), "{text}");
     let a = Analysis::compute(&p);
     let page = certify_tsv(&p, &a, &Overlay::default(), "0x140001000").expect("a page");
-    assert!(
-        page.contains(
-            "
-text	64 of 64 inputs agree"
-        ),
-        "{page}"
-    );
+    assert!(page.contains("\ntext\t64 of 64 inputs agree"), "{page}");
 }
 
 /// A `borer://calls` row shows the same arguments as the text.

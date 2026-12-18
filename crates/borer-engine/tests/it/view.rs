@@ -476,10 +476,6 @@ fn a_rename_lets_go_of_only_the_views_that_name_it() {
         answer(&p, &a, &far, e, Detail::Full).expect("an answer");
         let carried = a.derived.builds() == builds;
         let now = view(&p, &a, &far, e).expect("a view");
-        println!(
-            "{e:#x}: answer carried {carried}; {:?}",
-            a.derived.read_stats()
-        );
         assert_eq!(Arc::ptr_eq(was, &now), carried, "{e:#x}");
     }
 }
