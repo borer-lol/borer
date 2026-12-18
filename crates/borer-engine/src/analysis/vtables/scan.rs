@@ -245,20 +245,23 @@ pub(super) fn member_class<'a>(
 /// * `classes` - Classes with their parents.
 /// * `class` - The class to start from.
 pub(super) fn ancestry(classes: &BTreeMap<String, ClassInfo>, class: &str) -> Vec<String> {
-    let mut out = vec![class.to_owned()];
-    let mut at = classes
-        .get(class)
-        .and_then(|i| i.parent_name().map(str::to_owned));
-    for _ in 0..ANCESTORS_MAX {
-        let Some(p) = at else {
-            break;
-        };
-        out.push(p.clone());
-        at = classes
-            .get(&p)
-            .and_then(|i| i.parent_name().map(str::to_owned));
-    }
-    out
+    lineage(classes, class).map(str::to_owned).collect()
+}
+
+/// Borrows a class and its parent names, bounding cyclic hierarchies.
+///
+/// # Arguments
+///
+/// * `classes` - The available parent links.
+/// * `class` - The class to start from.
+pub(super) fn lineage<'a>(
+    classes: &'a BTreeMap<String, ClassInfo>,
+    class: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(class), move |name| {
+        classes.get(*name).and_then(ClassInfo::parent_name)
+    })
+    .take(ANCESTORS_MAX + 1)
 }
 
 /// Picks the calling convention's registers: where `this` arrives, what a
@@ -666,13 +669,21 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
             step(
                 program, instr, bitness, conv, &mut regs, &mut scan, &mut info,
             );
-            let passed = scan.data_args.split_off(before);
-            scan.data_args
-                .extend(passed.into_iter().filter(|&(_, p, _)| {
-                    conv.args
-                        .get(usize::from(p))
-                        .is_some_and(|r| loaded.contains(r))
-                }));
+            let mut kept = before;
+            for k in before..scan.data_args.len() {
+                let p = scan.data_args[k].1;
+                if conv
+                    .args
+                    .get(usize::from(p))
+                    .is_some_and(|r| loaded.contains(r))
+                {
+                    if kept != k {
+                        scan.data_args[kept] = scan.data_args[k];
+                    }
+                    kept += 1;
+                }
+            }
+            scan.data_args.truncate(kept);
             track_load(instr, bitness, &mut loaded);
         }
         if first_call.is_none() && scan.first_this_call.is_some() {
@@ -1519,6 +1530,18 @@ mod tests {
         let a = Analysis::compute(&p);
         let f = a.function(0x1000).expect("entry");
         scan_function(&p, f, 64, &conv_of(&p, 64))
+    }
+
+    /// Two data arguments loaded in order survive the same call.
+    #[test]
+    fn data_arguments_stay_in_call_order() {
+        let scan = scan_with_data(vec![
+            0x48, 0x8d, 0x0d, 0xf9, 0x0f, 0, 0, // ASM: lea rcx,[rip+0xff9]
+            0x48, 0x8d, 0x15, 0xfa, 0x0f, 0, 0, // ASM: lea rdx,[rip+0xffa]
+            0xe8, 1, 0, 0, 0, // ASM: call 0x1014
+            0xc3, 0xc3, // ASM: ret; ret
+        ]);
+        assert_eq!(scan.data_args, [(0x1014, 0, 0x2000), (0x1014, 1, 0x2008)]);
     }
 
     /// Only a call that dominates the receiver store names a base constructor.

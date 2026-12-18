@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::scan::ctor_class;
+use super::scan::{ctor_class, lineage};
 use super::{ANCESTORS_MAX, ClassInfo, MS_VOLATILE};
 use crate::analysis::classes::class_of;
 use crate::analysis::{Analysis, Function, NameSource, single, unique_name};
@@ -450,20 +450,6 @@ pub(super) fn unname_foreign_signatures(
             holders.entry(f).or_default().insert(name.as_str());
         }
     }
-    let lineage = |class: &str| -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        let mut at = Some(class.to_owned());
-        for _ in 0..ANCESTORS_MAX {
-            let Some(c) = at.take() else {
-                break;
-            };
-            at = classes
-                .get(&c)
-                .and_then(|i| i.parent_name().map(str::to_owned));
-            out.insert(c);
-        }
-        out
-    };
     for f in functions.iter_mut() {
         if !matches!(f.name_source, NameSource::Signature | NameSource::Trace) {
             continue;
@@ -477,9 +463,14 @@ pub(super) fn unname_foreign_signatures(
         if !classes.contains_key(claimed) {
             continue;
         }
-        let related = held
-            .iter()
-            .any(|h| lineage(h).contains(claimed) || lineage(claimed).contains(*h));
+        let related = lineage(classes, claimed)
+            .take(ANCESTORS_MAX)
+            .any(|c| held.contains(c))
+            || held.iter().any(|h| {
+                lineage(classes, h)
+                    .take(ANCESTORS_MAX)
+                    .any(|p| p == claimed)
+            });
         if !related {
             f.name = None;
             f.name_inferred = false;
@@ -752,6 +743,19 @@ pub(super) fn propagate_slot_names(
     renames: &mut BTreeMap<u64, String>,
 ) {
     let dominant = dominant_shapes(analysis, classes);
+    let hierarchies: Vec<_> = classes
+        .values()
+        .filter(|c| !c.slots.is_empty())
+        .map(|info| {
+            let ancestors =
+                std::iter::successors(info.parent_name().and_then(|p| classes.get(p)), |a| {
+                    a.parent_name().and_then(|p| classes.get(p))
+                })
+                .take(ANCESTORS_MAX)
+                .collect::<Vec<_>>();
+            (info, ancestors)
+        })
+        .collect();
     loop {
         let names = &*renames;
         let method = |e: u64| {
@@ -779,22 +783,12 @@ pub(super) fn propagate_slot_names(
                 .is_some_and(|&slot| slot != Some(i))
         };
         let mut proposals: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-        for info in classes.values() {
-            let mut ancestors: Vec<&ClassInfo> = Vec::new();
-            let mut at = info.parent_name();
-            for _ in 0..ANCESTORS_MAX {
-                let Some(a) = at.and_then(|p| classes.get(p)) else {
-                    break;
-                };
-                ancestors.push(a);
-                at = a.parent_name();
-            }
+        for (info, ancestors) in &hierarchies {
             for (i, &f) in info.slots.iter().enumerate() {
-                let chain: Vec<(&ClassInfo, u64)> = ancestors
+                let mut chain = ancestors
                     .iter()
                     .filter_map(|a| a.slots.get(i).map(|&g| (*a, g)))
-                    .filter(|(_, g)| *g != f)
-                    .collect();
+                    .filter(|(_, g)| *g != f);
                 if let Some(m) = method(f) {
                     let odd_one = dominant
                         .get(&(introducer(classes, &info.name, i), i))
@@ -808,17 +802,17 @@ pub(super) fn propagate_slot_names(
                         continue;
                     }
                     let mut done: BTreeSet<u64> = BTreeSet::new();
-                    for (a, g) in &chain {
-                        if !done.insert(*g) || method(*g).is_some() {
+                    for (a, g) in chain {
+                        if !done.insert(g) || method(g).is_some() {
                             continue;
                         }
                         let top = owner(classes, &a.name, i);
                         proposals
-                            .entry(*g)
+                            .entry(g)
                             .or_default()
                             .insert(format!("{top}::{m}"));
                     }
-                } else if let Some(mg) = chain.iter().find_map(|(_, g)| method(*g))
+                } else if let Some(mg) = chain.find_map(|(_, g)| method(g))
                     && !elsewhere(info, mg, i)
                 {
                     proposals
