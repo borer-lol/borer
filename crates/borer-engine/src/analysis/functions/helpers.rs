@@ -556,8 +556,9 @@ pub(crate) fn frame_helper_name(program: &Program, bitness: u32, va: u64) -> Opt
         && second.segment_prefix() == Register::FS
         && second.memory_base() == Register::None
         && second.memory_displacement64() == 0;
-    let pushes_handler =
-        first.mnemonic() == Mnemonic::Push && first.op0_kind() == OpKind::Immediate32;
+    let pushes_handler = first.mnemonic() == Mnemonic::Push
+        && first.op0_kind() == OpKind::Immediate32
+        && crate::analysis::is_executable_va(program, first.immediate(0));
     if (pushes_minus_one && pushes_reg(&second, Register::RAX)) || (pushes_handler && pushes_fs0) {
         Some("__SEH_prolog4")
     } else if pushes_reg(&first, Register::RAX) && pushes_fs0 {
@@ -565,6 +566,24 @@ pub(crate) fn frame_helper_name(program: &Program, bitness: u32, va: u64) -> Opt
     } else {
         None
     }
+}
+
+/// A constant pushed before the exception chain must point to a handler.
+///
+/// # Panics
+///
+/// If a non-executable handler is accepted.
+#[test]
+fn handler_prologue_needs_executable_code() {
+    let helper = |target: u32| {
+        // ASM: push target; push dword fs:[0]; ret
+        let mut code = vec![0x68];
+        code.extend(target.to_le_bytes());
+        code.extend([0x64, 0xff, 0x35, 0, 0, 0, 0, 0xc3]);
+        frame_helper_name(&Program::raw_x64(&code), 32, 0x1000)
+    };
+    assert_eq!(helper(42), None);
+    assert_eq!(helper(0x100c), Some("__SEH_prolog4"));
 }
 
 /// Names the MSVC epilogue helper at `va` by its first two instructions.
