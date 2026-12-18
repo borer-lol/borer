@@ -70,8 +70,8 @@ fn arg_bits(r: Reg) -> u32 {
     }
 }
 
-/// Walks a function's paths from its entry and finds the argument
-/// registers read before being written on one that no call precedes.
+/// Finds incoming argument registers read before a write or call on any path.
+///
 /// Reading a double after writing one half reads the other incoming single.
 ///
 /// A call ends a path. When `follow` is set, it reads the registers its
