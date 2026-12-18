@@ -9,8 +9,8 @@
 //! read-only files it maps (a game's asset archives): the words that
 //! point at most `max_offset` bytes below an address of the level are the
 //! next level's addresses, and one inside a base ends a chain. A level
-//! keeps at most [`FRONTIER_MAX`] addresses, smallest offset first, and
-//! says how many it set aside, so the answer may miss chains but never
+//! keeps at most [`FRONTIER_MAX`] addresses from its scanned prefix,
+//! smallest offset first, and says how many it set aside, so the answer may miss chains but never
 //! claims one it did not read; every chain is walked again before it is
 //! shown ([`follow`]).
 
@@ -154,7 +154,8 @@ pub struct Chain {
 /// What a search for chains found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Paths {
-    /// The chains, shortest first, then by smaller offsets.
+    /// The chains kept, shortest first, then by smallest offset sum.
+    /// The cap selects by the newest link's offset within a level.
     pub chains: Vec<Chain>,
     /// What the sweeps read, over every level.
     pub swept: Swept,
@@ -528,6 +529,14 @@ pub fn paths_page(
         format!("# showing {shown} of {total} chains, shortest first, each walked again\n")
     };
     out.push_str(notes);
+    if paths.swept.stop == Some(Stop::Crowded) {
+        out.push_str(
+            "# rough: offsets ranked only within the scanned prefix of the crowded level\n",
+        );
+    }
+    if paths.chains.len().saturating_add(paths.dropped) >= CHAINS_MAX {
+        out.push_str("# rough: the chain cap selects by the newest link's offset, before sorting by total offset\n");
+    }
     if paths.dropped > 0 {
         let _ = writeln!(
             out,
@@ -726,5 +735,19 @@ mod tests {
         let bases = game();
         let found = paths(&mem, 0x11040, &bases, 2, 0x100, 4);
         assert_eq!(spell(&found.chains[0], &bases), "[game.exe+0x200]+0x40");
+    }
+    /// A crowded level only ranks the prefix read before the sweep stopped.
+    ///
+    /// # Panics
+    ///
+    /// If the result omits the limit on its ordering.
+    #[test]
+    fn a_crowded_page_qualifies_its_ordering() {
+        let mut paths = Paths::default();
+        paths.swept.stop = Some(Stop::Crowded);
+        paths.dropped = CHAINS_MAX;
+        let page = paths_page(&paths, &[], &|_| None, "", 0, 1, false);
+        assert!(page.contains("scanned prefix"));
+        assert!(page.contains("before sorting by total offset"));
     }
 }

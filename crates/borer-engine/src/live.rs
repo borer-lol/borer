@@ -486,6 +486,13 @@ fn pointee(
         return None;
     }
     if let Some(what) = rebase.describe(program, analysis, overlay, ptr) {
+        if !analysis.classes.vtables.is_empty()
+            && let Some(section) = rebase.to_static(ptr).and_then(|at| program.declared_at(at))
+            && !section.executable
+            && let Some(class) = class_at(mem, rebase, analysis, ptr, word)
+        {
+            return Some(format!("-> {what} ({class} object)"));
+        }
         return Some(format!("-> {what}"));
     }
     if let Some(class) = class_at(mem, rebase, analysis, ptr, word) {
@@ -1563,5 +1570,14 @@ mod tests {
         assert_eq!(note(0x7000_2040).as_deref(), Some("g_state"));
         assert_eq!(note(0x7000_2010).as_deref(), Some(".data+0x10"));
         assert_eq!(note(0x7000_0040).as_deref(), Some("image+0x40"));
+        let mut analysis = analysis;
+        analysis.classes.vtables.insert(0x2010, "Item".to_owned());
+        let mem = Fake::new(0x7000_2040, 0x7000_2010u64.to_le_bytes().to_vec());
+        let field = |at| pointee(&mem, &r, &program, &analysis, &overlay, at, 8);
+        assert_eq!(
+            field(0x7000_2040).as_deref(),
+            Some("-> g_state (Item object)")
+        );
+        assert_eq!(field(0x7000_2050).as_deref(), Some("-> .data+0x50"));
     }
 }
