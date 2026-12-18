@@ -93,22 +93,37 @@ fn parse(name: &str) -> Option<Reg> {
     if name == "fp" {
         return Some(Reg::X(8));
     }
-    (0u8..32)
-        .flat_map(|n| [Reg::X(n), Reg::F(n)])
-        .find(|&r| rv::name(r) == name)
-        .or_else(|| {
-            let numbered = |digits: &str| {
-                digits
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&n| n < 32 && (digits == "0" || !digits.starts_with('0')))
-            };
-            match name.split_at_checked(1)? {
-                ("x", d) => numbered(d).map(Reg::X),
-                ("f", d) => numbered(d).map(Reg::F),
-                _ => None,
-            }
-        })
+    let numbered = |digits: &str| {
+        digits
+            .parse::<u8>()
+            .ok()
+            .filter(|&n| n < 32 && (digits == "0" || !digits.starts_with('0')))
+    };
+    match name.split_at_checked(1)? {
+        ("x", digits) => numbered(digits).map(Reg::X),
+        ("f", digits) => numbered(digits)
+            .map(Reg::F)
+            .or_else(|| (0..32).map(Reg::F).find(|&r| rv::name(r) == name)),
+        _ => (0..32).map(Reg::X).find(|&r| rv::name(r) == name),
+    }
+}
+
+/// A numbered register and its ABI spelling name the same register.
+///
+/// # Panics
+///
+/// If an alias points to the wrong register.
+#[test]
+fn register_aliases_agree() {
+    for n in 0..32 {
+        for (prefix, r) in [('x', Reg::X(n)), ('f', Reg::F(n))] {
+            assert_eq!(parse(rv::name(r)), Some(r));
+            assert_eq!(parse(&format!("{prefix}{n}")), Some(r));
+        }
+    }
+    assert_eq!(parse("fp"), Some(Reg::X(8)));
+    assert_eq!(parse("f01"), None);
+    assert_eq!(parse("x32"), None);
 }
 
 impl<'a> Machine<'a> {
