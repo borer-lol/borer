@@ -220,6 +220,38 @@ pub struct Subprogram {
     pub locals: BTreeMap<i64, String>,
 }
 
+/// Whether the text reads a word as control flow or a built-in value.
+///
+/// # Arguments
+///
+/// * `name` - The debug entry's name.
+///
+/// # Returns
+///
+/// Whether the word has a reserved meaning in the emitted language.
+fn reserved_word(name: &str) -> bool {
+    CONTROL_WORDS.contains(&name) || matches!(name, "retaddr" | "true" | "false" | "sizeof")
+}
+
+/// Whether a member or enumerator name can be printed as given.
+///
+/// Enumerators appear as bare constants, so a keyword there changes
+/// the meaning of the expression.
+///
+/// # Arguments
+///
+/// * `name` - The debug entry's name.
+/// * `tag` - The member or enumerator tag.
+///
+/// # Returns
+///
+/// Whether the identifier is valid in this particular declaration.
+fn member_name_ok(name: &str, tag: u64) -> bool {
+    is_ident(name)
+        && (tag == TAG_MEMBER
+            || (!reserved_word(name) && !crate::analysis::utypes::KEYWORDS.contains(&name)))
+}
+
 /// Whether a local's name can stand as a variable in the decompiled text.
 ///
 /// The name renders verbatim where `local_N` otherwise would, so one that
@@ -239,8 +271,7 @@ pub(crate) fn local_name_ok(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !CONTROL_WORDS.contains(&name)
-        && !matches!(name, "retaddr" | "true" | "false" | "sizeof")
+        && !reserved_word(name)
         && !name.starts_with("local_")
         && !name.starts_with("home_")
         && !name.starts_with("arg_")
@@ -1437,7 +1468,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && let (Some(name), Some(owner)) =
                     (&entry.name, type_scopes.last().copied().flatten())
                 && let Some(s) = stated.get_mut(owner)
-                && is_ident(name)
+                && member_name_ok(name, abbreviation.tag)
             {
                 if abbreviation.tag == TAG_MEMBER
                     && let Some(off) = entry.member_off
