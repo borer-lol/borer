@@ -473,8 +473,15 @@ fn a_refused_reload_leaves_the_session_served() {
     client.write(&format!(
         r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"binary_info","arguments":{{}}}}}}"#
     ));
-    let answered = std::iter::from_fn(|| client.lines.recv_timeout(Duration::from_secs(30)).ok())
-        .any(|line| line.contains(&format!("\"id\":{id},")));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let answered = std::iter::from_fn(|| {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        client.lines.recv_timeout(remaining).ok()
+    })
+    .any(|line| {
+        let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply");
+        reply["id"] == id && reply.get("result").is_some()
+    });
     std::fs::remove_file(&path).expect("the file is removed");
     assert!(
         answered,
@@ -519,6 +526,13 @@ fn an_edit_answered_before_the_hand_over_survives_the_reload() {
             .recv_timeout(Client::REPLY)
             .expect("both replies arrive");
         if line.contains(&format!("\"id\":{reload_id},")) {
+            let reply: serde_json::Value = serde_json::from_str(&line).expect("a reply");
+            assert!(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("reloading borer")),
+                "{line}"
+            );
             reloaded = true;
         } else if line.contains(&format!("\"id\":{script_id},")) {
             applied = Some(line);
