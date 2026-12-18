@@ -215,11 +215,30 @@ fn ended(pump: JoinHandle<()>) -> anyhow::Result<()> {
 ///
 /// * `line` - One line from the host, newline included.
 fn is_reload(line: &[u8]) -> bool {
+    if !line.contains(&b'\\') && !line.windows(6).any(|s| s == b"reload") {
+        return false;
+    }
     matches!(
         serde_json::from_slice::<ClientJsonRpcMessage>(line),
         Ok(ClientJsonRpcMessage::Request(r))
             if matches!(&r.request, ClientRequest::CallToolRequest(c) if c.params.name == "reload")
     )
+}
+
+/// Checks the fast rejection path against encoded tool names and argument text.
+///
+/// # Panics
+///
+/// If the relay ignores a reload or stops on a different call.
+#[test]
+fn reload_uses_the_decoded_tool_name() {
+    for (name, expected) in [("other", false), (r"re\u006coad", true), ("reload", true)] {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}"}}}}"#
+        );
+        assert_eq!(is_reload(request.as_bytes()), expected);
+    }
+    assert!(!is_reload(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other","arguments":{"value":"reload"}}}"#));
 }
 
 /// Relays the host's session to a worker, and starts the next worker each
