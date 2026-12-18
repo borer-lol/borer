@@ -57,7 +57,7 @@ pub(crate) fn st_depth_mod8(r: Register) -> usize {
 ///
 /// `0` for `st0` through `7` for `st7`, or `None` for any other register.
 pub(crate) fn st_depth(r: Register) -> Option<usize> {
-    (r >= Register::ST0 && r <= Register::ST7).then(|| r.number() - Register::ST0.number())
+    r.is_st().then(|| r.number())
 }
 
 /// Returns the x87 register `depth` below the stack's top.
@@ -132,4 +132,21 @@ pub(crate) fn sized_register(full: Register, bits: u8) -> Register {
 /// ones x86 code names without an `evex` prefix.
 pub(crate) fn xmm_slot(r: Register) -> Option<usize> {
     (r >= Register::XMM0 && r <= Register::XMM15).then(|| r as usize - Register::XMM0 as usize)
+}
+
+/// The decoder numbers only the x87 bank as checked stack depths.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If a depth past the last register resolves.
+#[test]
+fn x87_depths_stop_at_the_bank_edges() {
+    for depth in 0..8 {
+        let reg = st_register(depth);
+        assert_eq!(st_depth(reg), Some(depth));
+        assert_eq!(st_depth_mod8(reg), depth);
+    }
+    assert_eq!(st_depth(Register::DR15), None);
+    assert_eq!(st_depth(Register::MM0), None);
 }
