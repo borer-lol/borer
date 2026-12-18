@@ -907,7 +907,7 @@ pub fn misfit(
             props
                 .get(key.as_str())
                 .and_then(Value::as_object)
-                .is_some_and(|prop| !admits(prop, value, required.contains(&key.as_str())))
+                .is_some_and(|prop| !admits(schema, prop, value, required.contains(&key.as_str())))
         })
         .map(|(key, _)| key.clone())
 }
@@ -916,11 +916,13 @@ pub fn misfit(
 ///
 /// # Arguments
 ///
+/// * `schema` - The root with the definitions of referenced parameters.
 /// * `prop` - The property's schema.
 /// * `value` - The value passed.
 /// * `required` - The property must be present, so null is no value for
 ///   it.
 fn admits(
+    schema: &serde_json::Map<String, serde_json::Value>,
     prop: &serde_json::Map<String, serde_json::Value>,
     value: &serde_json::Value,
     required: bool,
@@ -928,6 +930,33 @@ fn admits(
     use serde_json::Value;
     if value.is_null() {
         return !required;
+    }
+    let prop = prop
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .and_then(|choices| {
+            let mut choices = choices
+                .iter()
+                .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"));
+            let only = choices.next()?.as_object()?;
+            choices.next().is_none().then_some(only)
+        })
+        .unwrap_or(prop);
+    let name = prop
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"));
+    let prop = name
+        .and_then(|key| schema.get("$defs")?.get(key)?.as_object())
+        .unwrap_or(prop);
+    if let Some(choices) = prop.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        return match name {
+            Some("ReadKind") => <ReadKind as serde::Deserialize>::deserialize(value).is_ok(),
+            Some("SymbolKind") => <SymbolKind as serde::Deserialize>::deserialize(value).is_ok(),
+            _ => false,
+        };
     }
     let kinds: Vec<&str> = match prop.get("type") {
         Some(Value::String(kind)) => vec![kind.as_str()],
