@@ -1083,6 +1083,21 @@ fn on_bare_emit(
     });
 }
 
+/// A shared loop leaves the region even when a separate internal path
+/// enters it downstream of the externally reached block.
+#[test]
+fn region_shedding_propagates_through_a_shared_loop() {
+    let succs = vec![vec![1, 2], vec![3], vec![3], vec![4], vec![3], vec![1]];
+    let preds = preds_per_edge(&succs);
+    on_bare_emit(succs, preds, |st| {
+        st.no_dup.extend(0..6);
+        let region = super::closed_run_from(st, 0, &std::collections::BTreeSet::new(), None);
+        assert_eq!(region.order, [0, 2]);
+        assert_eq!(region.exits, [1, 3].into());
+        assert!(region.closed);
+    });
+}
+
 /// A trampoline whose one predecessor is not the header is not followed,
 /// and nothing is rewired: its predecessor still jumps to it.
 ///
