@@ -569,6 +569,8 @@ fn object_functions(
 ///
 /// A function runs from its symbol to the next function symbol in its
 /// section, or the section's end; `int3` padding after it is not its.
+/// Aliases at one offset share one body and its relocations. The first
+/// usable name in lexical order represents that body.
 ///
 /// # Arguments
 ///
@@ -1286,6 +1288,25 @@ mod tests {
         assert!(read_pat(b"not a pattern file").is_none());
         assert!(read_pat(b"").is_none());
         assert!(read_pat("558BEC83EC0C535657E8000000005DC3EXTRA name".as_bytes()).is_none());
+    }
+
+    /// Two external names for one body produce a single stable signature.
+    ///
+    /// # Panics
+    ///
+    /// If a different alias wins the tie.
+    #[test]
+    fn coff_aliases_use_the_first_name_in_lexical_order() {
+        let obj = object(
+            0x8664,
+            &[0x48, 0x89, 0xc8, 0xc3],
+            &[],
+            &[("z_alias", 1, 0, 0x20, 2), ("a_alias", 1, 0, 0x20, 2)],
+        );
+        let (found, damaged) = read(&obj).expect("reads");
+        assert!(damaged.is_empty());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "a_alias");
     }
 
     /// A COFF object whose function symbol names exceed `SYMBOL_NAME_MAX`
