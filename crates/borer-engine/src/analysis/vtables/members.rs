@@ -148,16 +148,20 @@ impl FirstMembers {
     /// # Arguments
     ///
     /// * `candidates` - Classes voted for a parameter or bounding it.
-    pub(super) fn outermost(&self, candidates: BTreeSet<String>) -> BTreeSet<String> {
+    pub(super) fn outermost<T: AsRef<str> + Ord>(
+        &self,
+        mut candidates: BTreeSet<T>,
+    ) -> BTreeSet<T> {
         if candidates.len() < 2 || self.direct.is_empty() {
             return candidates;
         }
-        let held: BTreeSet<String> = candidates.iter().flat_map(|c| self.inside(c)).collect();
-        let outer: BTreeSet<String> = candidates
+        let held: BTreeSet<String> = candidates
             .iter()
-            .filter(|c| !held.contains(*c))
-            .cloned()
+            .flat_map(|c| self.inside(c.as_ref()))
             .collect();
-        if outer.is_empty() { candidates } else { outer }
+        if candidates.iter().any(|c| !held.contains(c.as_ref())) {
+            candidates.retain(|c| !held.contains(c.as_ref()));
+        }
+        candidates
     }
 }

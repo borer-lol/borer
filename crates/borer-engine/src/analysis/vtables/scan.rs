@@ -36,23 +36,23 @@ pub(super) type ParamKey = (u64, u8);
 /// the rounds of [`infer`](super::infer) type the parameters, by function entry and
 /// argument position.
 #[derive(Default)]
-pub(super) struct Inputs {
+pub(super) struct Inputs<'a> {
     /// First-hand votes: the tables holding a function, a named member
     /// handing on its `this`, a singleton's slot.
-    pub(super) firsthand: BTreeMap<ParamKey, BTreeSet<String>>,
+    pub(super) firsthand: BTreeMap<ParamKey, BTreeSet<&'a str>>,
     /// Second-hand votes of a fixed class: a caller handing on a parameter
     /// its signature declares, with the caller.
-    pub(super) relayed: BTreeMap<ParamKey, Vec<(u64, String)>>,
+    pub(super) relayed: BTreeMap<ParamKey, Vec<(u64, &'a str)>>,
     /// Second-hand votes of whatever class a caller's own parameter has,
     /// with the caller and that parameter.
     pub(super) hinted: BTreeMap<ParamKey, Vec<(u64, ParamKey)>>,
     /// Bounds from the callees a parameter is handed to.
-    pub(super) bounds: BTreeMap<ParamKey, Vec<Bounded>>,
+    pub(super) bounds: BTreeMap<ParamKey, Vec<Bounded<'a>>>,
     /// The parameters whose class each parameter's class goes into.
     pub(super) readers: BTreeMap<ParamKey, BTreeSet<ParamKey>>,
 }
 
-impl Inputs {
+impl<'a> Inputs<'a> {
     /// Adds what `f` hands its callees: its `this`, first-hand when its name
     /// makes it a member of a class, else the class it has itself; and the
     /// parameters it passes on untouched.
@@ -63,14 +63,16 @@ impl Inputs {
     /// * `scan` - Its scan.
     /// * `named` - The class its name gives, and whether it is a member of
     ///   it ([`member_class`]); `None` for a function its name gives none.
-    pub(super) fn add_caller(&mut self, f: &Function, scan: &Scan, named: Option<(&str, bool)>) {
+    pub(super) fn add_caller(
+        &mut self,
+        f: &'a Function,
+        scan: &Scan,
+        named: Option<(&'a str, bool)>,
+    ) {
         match named {
             Some((class, true)) => {
                 for &(target, p) in &scan.this_calls {
-                    self.firsthand
-                        .entry((target, p))
-                        .or_default()
-                        .insert(class.to_owned());
+                    self.firsthand.entry((target, p)).or_default().insert(class);
                 }
             }
             Some((_, false)) => {}
@@ -92,7 +94,7 @@ impl Inputs {
                 continue;
             };
             if f.signature.is_some() {
-                if let Some(class) = param_class(f, &BTreeMap::new(), *n) {
+                if let Some(class) = param_class(f, *n) {
                     self.relayed
                         .entry((*target, *p))
                         .or_default()
@@ -117,7 +119,7 @@ impl Inputs {
     ///
     /// * `scan` - The caller's scan.
     /// * `tls_slots` - Singleton classes by TLS slot.
-    pub(super) fn add_slots(&mut self, scan: &Scan, tls_slots: &BTreeMap<u64, String>) {
+    pub(super) fn add_slots(&mut self, scan: &Scan, tls_slots: &'a BTreeMap<u64, String>) {
         for (target, p, val) in &scan.calls {
             if let Tracked::TlsSlot(off) = val
                 && let Some(class) = tls_slots.get(off)
@@ -125,7 +127,7 @@ impl Inputs {
                 self.firsthand
                     .entry((*target, *p))
                     .or_default()
-                    .insert(class.clone());
+                    .insert(class);
             }
         }
     }
@@ -178,11 +180,11 @@ impl Locals {
                 continue;
             };
             for &(at, n, block) in &scan.frame_copies {
-                if let Some(class) = param_class(f, &BTreeMap::new(), n) {
+                if let Some(class) = param_class(f, n) {
                     out.copies
                         .entry((entry, block, at))
                         .or_default()
-                        .insert(class);
+                        .insert(class.to_owned());
                 }
             }
         }
@@ -191,9 +193,9 @@ impl Locals {
 }
 
 /// A callee's bound on a parameter handed to it.
-pub(super) enum Bounded {
+pub(super) enum Bounded<'a> {
     /// The class the callee's name or declared signature gives.
-    Used(String),
+    Used(&'a str),
     /// Whatever class the callee's parameter has.
     Given(ParamKey),
 }
@@ -235,17 +237,6 @@ pub(super) fn member_class<'a>(
             None => true,
         };
     Some((class, member))
-}
-
-/// Returns a class and its ancestors, nearest first, up to
-/// [`ANCESTORS_MAX`] parent links.
-///
-/// # Arguments
-///
-/// * `classes` - Classes with their parents.
-/// * `class` - The class to start from.
-pub(super) fn ancestry(classes: &BTreeMap<String, ClassInfo>, class: &str) -> Vec<String> {
-    lineage(classes, class).map(str::to_owned).collect()
 }
 
 /// Borrows a class and its parent names, bounding cyclic hierarchies.
@@ -669,21 +660,11 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
             step(
                 program, instr, bitness, conv, &mut regs, &mut scan, &mut info,
             );
-            let mut kept = before;
-            for k in before..scan.data_args.len() {
-                let p = scan.data_args[k].1;
-                if conv
-                    .args
-                    .get(usize::from(p))
-                    .is_some_and(|r| loaded.contains(r))
-                {
-                    if kept != k {
-                        scan.data_args[kept] = scan.data_args[k];
-                    }
-                    kept += 1;
-                }
-            }
-            scan.data_args.truncate(kept);
+            for _ in scan.data_args.extract_if(before.., |(_, p, _)| {
+                conv.args
+                    .get(usize::from(*p))
+                    .is_none_or(|r| !loaded.contains(r))
+            }) {}
             track_load(instr, bitness, &mut loaded);
         }
         if first_call.is_none() && scan.first_this_call.is_some() {
@@ -1533,6 +1514,10 @@ mod tests {
     }
 
     /// Two data arguments loaded in order survive the same call.
+    ///
+    /// # Panics
+    ///
+    /// If either argument is lost or appears in the wrong position.
     #[test]
     fn data_arguments_stay_in_call_order() {
         let scan = scan_with_data(vec![
