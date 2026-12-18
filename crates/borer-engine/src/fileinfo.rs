@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use crate::analysis::Analyzed;
 use crate::analysis::{after_prefix, hex_prefixed, image_miss, parse_addr, relative_va};
-use crate::hashing::{imphash, md5, paired, sha256, tlsh};
+use crate::hashing::{imphash, md5, paired, tlsh};
 use crate::program::Program;
 use crate::text::hex;
 
@@ -33,7 +33,7 @@ pub fn hashes_line(program: &Program) -> String {
     let bytes = &program.bytes;
     let ((md5_sum, sha_sum), tlsh_sum) = paired(
         bytes.len(),
-        || paired(bytes.len(), || md5(bytes), || sha256(bytes)),
+        || paired(bytes.len(), || md5(bytes), || program.digest()),
         || tlsh(bytes),
     );
     let mut out = format!("hashes:  md5 {}  sha256 {}", hex(&md5_sum), hex(&sha_sum));
@@ -466,6 +466,25 @@ mod tests {
     use super::{has_mark, locate, reversed};
     use crate::analysis::{Analysis, Analyzed, NOT_YET, Overlay};
     use crate::program::{Arch, Program, Section};
+
+    /// Summaries and project identities share the file's SHA-256 digest.
+    ///
+    /// # Panics
+    ///
+    /// If a summary fails to populate or reuse the digest.
+    #[test]
+    fn summaries_fill_and_reuse_the_program_digest() {
+        let p = Program::raw(b"abc".to_vec(), Arch::Unknown, 0, None, Vec::new());
+        assert!(p.digest.get().is_none());
+        let line = super::hashes_line(&p);
+        assert!(p.digest.get().is_some());
+        assert!(
+            line.contains(
+                "sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            )
+        );
+        assert_eq!(super::hashes_line(&p), line);
+    }
 
     /// A reversed mark is found forward in a file, and borer's own copy of
     /// it is not the forward bytes.
