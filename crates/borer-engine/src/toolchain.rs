@@ -279,11 +279,17 @@ fn first_offsets(hay: &[u8], needles: &[Vec<u8>]) -> Vec<Option<usize>> {
         if left == 0 {
             break;
         }
-        for &i in by_first.get(usize::from(b)).map_or(&[][..], Vec::as_slice) {
-            if found[i].is_none() && hay.get(at..).is_some_and(|h| h.starts_with(&needles[i])) {
-                found[i] = Some(at);
-                left -= 1;
-            }
+        let candidates = &mut by_first[usize::from(b)];
+        if !candidates.is_empty() {
+            candidates.retain(|&i| {
+                if hay[at..].starts_with(&needles[i]) {
+                    found[i] = Some(at);
+                    left -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
     found
@@ -1281,5 +1287,10 @@ mod tests {
             &[b"ab".to_vec(), b"abz".to_vec(), Vec::new(), b"q".to_vec()],
         );
         assert_eq!(found, [Some(2), Some(5), None, None]);
+        let repeated = [b"a".to_vec(), b"a".to_vec(), b"ab".to_vec()];
+        assert_eq!(
+            first_offsets(b"aaab", &repeated),
+            [Some(0), Some(0), Some(2)]
+        );
     }
 }

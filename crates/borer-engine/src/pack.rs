@@ -452,35 +452,11 @@ impl Pack {
 /// * `bytes` - The file.
 /// * `text` - The text.
 fn file_holds(bytes: &[u8], text: &str) -> bool {
-    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    !text.is_empty() && (holds(bytes, text.as_bytes()) || holds(bytes, &wide))
-}
-
-/// Tells whether `needle` occurs in `hay`.
-///
-/// # Arguments
-///
-/// * `hay` - Where to look.
-/// * `needle` - What to find.
-fn holds(hay: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
-        return false;
-    };
-    let mut at = 0;
-    while let Some(i) = hay
-        .get(at..)
-        .and_then(|h| h.iter().position(|&b| b == first))
-    {
-        let start = at + i;
-        if hay
-            .get(start + 1..start + needle.len())
-            .is_some_and(|w| w == rest)
-        {
-            return true;
-        }
-        at = start + 1;
+    if crate::fileinfo::find(bytes, text.as_bytes()).is_some() {
+        return true;
     }
-    false
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    crate::fileinfo::find(bytes, &wide).is_some()
 }
 
 /// The packs one analysis runs with, in load order.
@@ -692,6 +668,8 @@ mod tests {
         assert_eq!(packs.packs[0].fit(&program), Fit::Unconditional);
         assert!(file_holds(b"a\0b\0c\0", "abc"));
         assert!(!file_holds(b"ab", "abc"));
+        assert!(file_holds(b"abcd", "abc"));
+        assert!(!file_holds(b"abcd", ""));
         assert!(Pack::parse("[naming]\nsingleton x\n", "x").is_err());
         assert!(Pack::parse("singleton x\n", "x").is_err());
         assert!(Pack::parse("# nothing\n", "x").is_err());
