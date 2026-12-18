@@ -94,8 +94,9 @@ fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
     if untyped.is_empty() {
         return Vec::new();
     }
-    let mut named: Vec<(String, u64)> = Vec::new();
-    for line in text.lines().filter(|l| !l.starts_with("//")) {
+    let mut named = Vec::new();
+    let mut seen = BTreeSet::new();
+    'lines: for line in text.lines().filter(|l| !l.starts_with("//")) {
         let l = Line::of(line);
         for k in 0..l.toks.len() {
             if l.toks.get(k).is_none_or(|t| t.lex != Lex::Name)
@@ -106,24 +107,21 @@ fn callee_lines(text: &str, word: &str, scope: Subject<'_>) -> Vec<String> {
             let Some((callee, _, _)) = evidence::argument_of(&l, k) else {
                 continue;
             };
-            if named.iter().any(|(n, _)| n == callee)
-                || typelib::declared(callee, program.format).is_some()
-            {
+            if !seen.insert(callee) || typelib::declared(callee, program.format).is_some() {
                 continue;
             }
             if let Some(g) =
                 unit::function_named(program, analysis, overlay, callee).filter(|&g| g != entry)
             {
-                named.push((callee.to_owned(), g));
+                named.push((callee, g));
+                if named.len() == CALLEES_MAX {
+                    break 'lines;
+                }
             }
-        }
-        if named.len() >= CALLEES_MAX {
-            break;
         }
     }
     named
         .into_iter()
-        .take(CALLEES_MAX)
         .filter_map(|(name, g)| {
             let types = pointer_params(program, analysis, overlay, g);
             types.iter().any(Option::is_some).then(|| {
