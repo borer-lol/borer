@@ -425,6 +425,27 @@ fn saves_with_no_list_pointing_at_them_keep_their_branch() {
     });
 }
 
+/// A push before a jump changes which slot the following address names.
+///
+/// # Panics
+///
+/// If a shifted base hides the saved vector registers.
+#[test]
+fn a_shifted_address_after_a_jump_keeps_the_vector_saves() {
+    let mut before_call = vec![
+        0x50, // ASM: push rax
+        0xeb, 0x01, // ASM: jmp over nop
+        0x90, // ASM: nop
+    ];
+    before_call.extend(lea(1, 0x20));
+    before_call.push(0x58); // ASM: pop rax
+    kept(&Shape {
+        before_call,
+        takes_area: false,
+        ..Shape::default()
+    });
+}
+
 /// An `al` copied from an argument before the test is no count of vector
 /// arguments either, though nothing folds the branch.
 #[test]
