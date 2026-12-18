@@ -554,6 +554,47 @@ impl Store {
     }
 }
 
+impl super::Emulator<'_> {
+    /// Copies the bytes held by the emulator over a destination slice.
+    /// Missing bytes keep their existing value, as for individual peeks.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The address corresponding to the first destination byte.
+    /// * `out` - The bytes to overlay.
+    ///
+    /// # Returns
+    ///
+    /// How many bytes were copied, excluding holes.
+    pub(crate) fn copy_held(&self, from: u64, out: &mut [u8]) -> u64 {
+        let Some(last) = out.len().checked_sub(1) else {
+            return 0;
+        };
+        let mut copied = 0;
+        let keys = place(from).0..=place(from.saturating_add(from_usize(last))).0;
+        for (key, chunk) in self.mem.shown(keys) {
+            let base = address(key, 0);
+            let skip = saturating_usize(from.saturating_sub(base));
+            let offset = saturating_usize(base.saturating_sub(from));
+            let src = &chunk.bytes[skip..];
+            let dst = &mut out[offset..];
+            let n = src.len().min(dst.len());
+            if chunk.held == u8::MAX {
+                dst[..n].copy_from_slice(&src[..n]);
+                copied += from_usize(n);
+            } else {
+                for k in 0..n {
+                    if chunk.held & (1 << (skip + k)) != 0 {
+                        dst[k] = src[k];
+                        copied += 1;
+                    }
+                }
+            }
+        }
+        copied
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::missing_panics_doc,
@@ -598,6 +639,10 @@ mod tests {
     }
 
     /// Chunk zeroing matches byte planting across the wrap and split.
+    ///
+    /// # Panics
+    ///
+    /// If a bulk write loses a mark, byte count or watch event.
     #[test]
     fn zeroed_spans_keep_marks_counts_and_watches() {
         let mut bulk = Store::split_at(7);

@@ -655,7 +655,7 @@ fn declared_in<'s>(sections: &'s [Section], index: &[SectionRow], va: u64) -> Op
 /// The section the stretch belongs to and one past the stretch's last
 /// address, which `va` may lie past; `None` when every stretch starts above
 /// `va`.
-fn stretch_at<'s>(
+pub(crate) fn stretch_at<'s>(
     sections: &'s [Section],
     index: &[SectionRow],
     va: u64,
