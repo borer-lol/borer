@@ -1375,7 +1375,7 @@ mod tests {
     use crate::dwarf::{frame_slot, local_name_ok};
     use crate::program::{Program, Section, Symbol, SymbolKind};
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// Parses the test binary's bytes as a PE with the options a load uses.
     ///
@@ -1385,6 +1385,31 @@ mod tests {
     fn parsed(bytes: &[u8]) -> goblin::pe::PE<'_> {
         goblin::pe::PE::parse_with_opts(bytes, &crate::program::file::pe_options())
             .expect("the test binary is a parseable PE")
+    }
+
+    /// Finds the running image's debug record and first PDB candidate.
+    ///
+    /// # Returns
+    ///
+    /// The executable, record and optional path, or `None` for a non-PE or
+    /// an image without a debug record.
+    ///
+    /// # Panics
+    ///
+    /// If this test binary cannot be read or its PE headers are malformed.
+    fn own_record() -> Option<(PathBuf, Record, Option<PathBuf>)> {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let bytes = std::fs::read(&exe).expect("the test binary is readable");
+        if bytes.first_chunk::<2>() != Some(b"MZ") {
+            return None;
+        }
+        let pe = parsed(&bytes);
+        let cv = pe.debug_data.as_ref()?.codeview_pdb70_debug_info.as_ref()?;
+        let record = Record::from_debug_info(cv);
+        let resolved = candidates(&record, &exe, None)
+            .into_iter()
+            .find(|p| p.is_file());
+        Some((exe, record, resolved))
     }
 
     /// Makes the [`pdb::RawString`] the gather tests feed, from a name.
@@ -1688,23 +1713,9 @@ mod tests {
     /// the exception table's are all still there.
     #[test]
     fn the_test_binaries_own_pdb_names_its_functions() {
-        let exe = std::env::current_exe().expect("the test binary has a path");
-        let bytes = std::fs::read(&exe).expect("the test binary is readable");
-        if bytes.first_chunk::<2>() != Some(b"MZ") {
-            return;
-        }
-        let pe = parsed(&bytes);
-        let Some(cv) = pe
-            .debug_data
-            .as_ref()
-            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-        else {
+        let Some((exe, record, resolved)) = own_record() else {
             return;
         };
-        let record = Record::from_debug_info(cv);
-        let resolved = candidates(&record, &exe, None)
-            .into_iter()
-            .find(|p| p.is_file());
         let program = Program::load(&exe).expect("the test binary loads");
         let kept = program
             .pdb_record
@@ -1751,25 +1762,10 @@ mod tests {
     /// asserted.
     #[test]
     fn downloaded_bytes_identify_only_their_own_build() {
-        let exe = std::env::current_exe().expect("the test binary has a path");
-        let bytes = std::fs::read(&exe).expect("the test binary is readable");
-        if bytes.first_chunk::<2>() != Some(b"MZ") {
-            return;
-        }
-        let pe = parsed(&bytes);
-        let Some(cv) = pe
-            .debug_data
-            .as_ref()
-            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-        else {
+        let Some((_, mut record, Some(path))) = own_record() else {
             return;
         };
-        let mut record = Record::from_debug_info(cv);
-        let Some(own) = candidates(&record, &exe, None)
-            .into_iter()
-            .find(|p| p.is_file())
-            .and_then(|p| std::fs::read(p).ok())
-        else {
+        let Ok(own) = std::fs::read(path) else {
             return;
         };
         assert_eq!(identifies(&own, &record), Some(true));
@@ -1835,26 +1831,9 @@ mod tests {
     fn the_test_binaries_own_pdb_states_a_known_signature() {
         let probe = gap022_probe(std::hint::black_box(7), std::hint::black_box(0.5));
         assert!(probe >= 7, "the probe ran: {probe}");
-        let exe = std::env::current_exe().expect("the test binary has a path");
-        let bytes = std::fs::read(&exe).expect("the test binary is readable");
-        if bytes.first_chunk::<2>() != Some(b"MZ") {
-            return;
-        }
-        let pe = parsed(&bytes);
-        let Some(cv) = pe
-            .debug_data
-            .as_ref()
-            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-        else {
+        let Some((exe, _, Some(_))) = own_record() else {
             return;
         };
-        let record = Record::from_debug_info(cv);
-        let resolved = candidates(&record, &exe, None)
-            .into_iter()
-            .find(|p| p.is_file());
-        if resolved.is_none() {
-            return;
-        }
         let program = Program::load(&exe).expect("the test binary loads");
         let Some(super::Outcome::Applied { .. }) = program.pdb else {
             panic!("a matching PDB was not applied: {:?}", program.pdb)
@@ -1894,26 +1873,9 @@ mod tests {
     fn the_test_binaries_own_pdb_states_a_known_source() {
         let read = gap022_data_probe(std::hint::black_box(5));
         assert!(read >= 5, "the probe ran: {read}");
-        let exe = std::env::current_exe().expect("the test binary has a path");
-        let bytes = std::fs::read(&exe).expect("the test binary is readable");
-        if bytes.first_chunk::<2>() != Some(b"MZ") {
-            return;
-        }
-        let pe = parsed(&bytes);
-        let Some(cv) = pe
-            .debug_data
-            .as_ref()
-            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-        else {
+        let Some((exe, record, Some(_))) = own_record() else {
             return;
         };
-        let record = Record::from_debug_info(cv);
-        let resolved = candidates(&record, &exe, None)
-            .into_iter()
-            .find(|p| p.is_file());
-        if resolved.is_none() {
-            return;
-        }
         let program = Program::load(&exe).expect("the test binary loads");
         let Some(super::Outcome::Applied { .. }) = program.pdb else {
             panic!("a matching PDB was not applied: {:?}", program.pdb)
@@ -2045,26 +2007,9 @@ mod tests {
     fn the_test_binaries_own_pdb_names_its_data() {
         let read = gap022_data_probe(std::hint::black_box(3));
         assert!(read >= 3, "the probe ran: {read}");
-        let exe = std::env::current_exe().expect("the test binary has a path");
-        let bytes = std::fs::read(&exe).expect("the test binary is readable");
-        if bytes.first_chunk::<2>() != Some(b"MZ") {
-            return;
-        }
-        let pe = parsed(&bytes);
-        let Some(cv) = pe
-            .debug_data
-            .as_ref()
-            .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-        else {
+        let Some((exe, _, Some(_))) = own_record() else {
             return;
         };
-        let record = Record::from_debug_info(cv);
-        let resolved = candidates(&record, &exe, None)
-            .into_iter()
-            .find(|p| p.is_file());
-        if resolved.is_none() {
-            return;
-        }
         let program = Program::load(&exe).expect("the test binary loads");
         let Some(super::Outcome::Applied { .. }) = program.pdb else {
             panic!("a matching PDB was not applied: {:?}", program.pdb)

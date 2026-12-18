@@ -194,18 +194,78 @@ pub(super) fn resolve_lines<'s>(
     db: &mut pdb::PDB<'s, Cursor<&'s [u8]>>,
     lines: &BTreeMap<u32, (u32, pdb::StringRef, u32)>,
 ) -> BTreeMap<u32, (String, u32)> {
-    let mut out = BTreeMap::new();
     if lines.is_empty() || !super::streams::names_table_ok(db) {
-        return out;
+        return BTreeMap::new();
     }
     let Ok(table) = db.string_table() else {
-        return out;
+        return BTreeMap::new();
     };
-    for (start, (_, file, line)) in lines {
-        let name = table.get(*file).map_or_default(|n| n.to_string());
+    named_rows(lines, |file| {
+        let name = table.get(file).map_or_default(|n| n.to_string());
+        crate::text::one_line(&name)
+    })
+}
+
+/// Resolves consecutive rows from one file with one string-table lookup.
+///
+/// # Arguments
+///
+/// * `lines` - The winning line row for each procedure.
+/// * `resolve` - Gives the normalized source name or an empty string on a miss.
+///
+/// # Returns
+///
+/// The procedure rows whose source names were present.
+fn named_rows(
+    lines: &BTreeMap<u32, (u32, pdb::StringRef, u32)>,
+    mut resolve: impl FnMut(pdb::StringRef) -> String,
+) -> BTreeMap<u32, (String, u32)> {
+    let mut out: BTreeMap<u32, (String, u32)> = BTreeMap::new();
+    let mut previous = None;
+    for (&start, &(_, file, line)) in lines {
+        if let Some((last, first)) = previous
+            && last == file
+        {
+            if let Some((name, _)) = out.get(&first) {
+                out.insert(start, (name.clone(), line));
+            }
+            continue;
+        }
+        previous = Some((file, start));
+        let name = resolve(file);
         if !name.is_empty() {
-            out.insert(*start, (crate::text::one_line(&name), *line));
+            out.insert(start, (name, line));
         }
     }
     out
+}
+
+/// Consecutive procedures reuse successful and missing source references.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If the same adjacent names require repeated lookups.
+#[test]
+fn adjacent_procedures_share_name_lookups() {
+    let lines = BTreeMap::from([
+        (1, (1, pdb::StringRef(4), 12)),
+        (2, (2, pdb::StringRef(4), 18)),
+        (3, (3, pdb::StringRef(0), 20)),
+        (4, (4, pdb::StringRef(0), 21)),
+    ]);
+    let mut lookups = 0;
+    let rows = named_rows(&lines, |file| {
+        lookups += 1;
+        if file.0 == 4 {
+            "code.rs".into()
+        } else {
+            String::new()
+        }
+    });
+    assert_eq!(lookups, 2);
+    assert_eq!(
+        rows,
+        BTreeMap::from([(1, ("code.rs".into(), 12)), (2, ("code.rs".into(), 18))])
+    );
 }
