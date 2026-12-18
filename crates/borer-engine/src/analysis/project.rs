@@ -1201,13 +1201,11 @@ pub fn admit(
     let skipped = placed.saturating_add(settable::keep_settable(&mut loaded, room, &mut left_out));
     let mut unsettled = super::stated::Unsettled::default();
     if !loaded.fields.is_empty() {
-        let tabled = Overlay {
-            enum_source: EnumSource::Binary,
-            ..loaded.clone()
-        };
         let analysis = analysis().map_err(anyhow::Error::msg)?;
+        let source = std::mem::replace(&mut loaded.enum_source, EnumSource::Binary);
         unsettled =
-            super::stated::settled(program, &analysis, &tabled).map_err(anyhow::Error::msg)?;
+            super::stated::settled(program, &analysis, &loaded).map_err(anyhow::Error::msg)?;
+        loaded.enum_source = source;
     }
     let gone = unsettled.leave_out(&mut loaded);
     let stated = stated_counts(
@@ -1475,6 +1473,34 @@ mod tests {
                 .to_string();
             assert!(refused.contains("duplicate key"), "{tail}: {refused}");
         }
+    }
+
+    /// Consulting the binary for class fields does not change the loaded
+    /// overlay's source of enum tables.
+    ///
+    /// # Panics
+    ///
+    /// If subsequent declarations use the wrong source.
+    #[test]
+    fn admit_restores_the_enum_source_after_checking_fields() {
+        let p = super::Program::raw_x64(&[0xc3]);
+        let file = Project {
+            fields: [("Thing".into(), [("0x8".into(), "id".into())].into())].into(),
+            ..Project::default()
+        };
+        let admitted = super::admit(
+            &p,
+            || Ok(super::Arc::default()),
+            &super::Overlay::default(),
+            &file,
+            true,
+        )
+        .unwrap();
+        let (_, edit, _) = admitted.into_parts();
+        let super::Edit::Project(loaded) = edit else {
+            panic!("expected a project edit");
+        };
+        assert_eq!(loaded.enum_source, super::EnumSource::Given);
     }
 
     /// A refusal names the first eight bad comment keys and counts the rest.

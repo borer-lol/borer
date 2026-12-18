@@ -252,21 +252,28 @@ fn diff<K: Ord + Clone, V: PartialEq + Clone>(
     }));
 }
 
-/// Returns a map of maps as one map by the outer then the inner key.
+/// Diffs nested maps in key order without copying unchanged entries.
 ///
 /// # Arguments
 ///
-/// * `map` - The map of maps.
-fn flat<K: Ord + Clone, J: Ord + Clone, V: Clone>(
-    map: &BTreeMap<K, BTreeMap<J, V>>,
-) -> BTreeMap<(K, J), V> {
-    map.iter()
-        .flat_map(|(k, inner)| {
-            inner
-                .iter()
-                .map(|(j, v)| ((k.clone(), j.clone()), v.clone()))
-        })
-        .collect()
+/// * `out` - Changes to extend.
+/// * `before` - Previous entries.
+/// * `after` - New entries.
+/// * `change` - Builds a change with both keys.
+fn diff_nested<K: Ord + Clone, J: Ord + Clone, V: PartialEq + Clone>(
+    out: &mut Vec<Change>,
+    before: &BTreeMap<K, BTreeMap<J, V>>,
+    after: &BTreeMap<K, BTreeMap<J, V>>,
+    change: impl Fn(K, J, Swap<V>) -> Change,
+) {
+    let empty = BTreeMap::new();
+    for k in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        let pair = (
+            before.get(k).unwrap_or(&empty),
+            after.get(k).unwrap_or(&empty),
+        );
+        diff(out, pair, |j, swap| change(k.clone(), j, swap));
+    }
 }
 
 impl Overlay {
@@ -343,9 +350,10 @@ impl Overlay {
     ///
     /// The changes written, in offset order.
     pub(crate) fn restate(&mut self, class: &str, fields: &BTreeMap<u64, Field>) -> Vec<Change> {
-        let was = self.fields.raw().get(class).cloned().unwrap_or_default();
+        let empty = BTreeMap::new();
+        let was = self.fields.raw().get(class).unwrap_or(&empty);
         let mut out = Vec::new();
-        diff(&mut out, (&was, fields), |off, s| {
+        diff(&mut out, (was, fields), |off, s| {
             Change::Field(class.to_owned(), off, s)
         });
         out.into_iter().map(|c| self.assign(c)).collect()
@@ -373,14 +381,13 @@ impl Overlay {
         diff(&mut out, applied, Change::Applied);
         let protos = (self.prototypes.raw(), after.prototypes.raw());
         diff(&mut out, protos, Change::Proto);
-        let vars = (flat(self.vars.raw()), flat(after.vars.raw()));
-        diff(&mut out, (&vars.0, &vars.1), |(at, key), s| {
-            Change::Var(at, key, s)
-        });
-        let fields = (flat(self.fields.raw()), flat(after.fields.raw()));
-        diff(&mut out, (&fields.0, &fields.1), |(class, off), s| {
-            Change::Field(class, off, s)
-        });
+        diff_nested(&mut out, self.vars.raw(), after.vars.raw(), Change::Var);
+        diff_nested(
+            &mut out,
+            self.fields.raw(),
+            after.fields.raw(),
+            Change::Field,
+        );
         out
     }
 }
@@ -1664,6 +1671,45 @@ pub fn revert(
 #[must_use]
 pub fn open_question(comment: &str) -> Option<&str> {
     comment.trim_start().strip_prefix('?')
+}
+
+/// Class additions, removals and changed members sort by class then offset.
+///
+/// # Panics
+///
+/// If the diff repeats unchanged fields or changes key order.
+#[test]
+fn nested_changes_keep_their_order_and_skip_unchanged_fields() {
+    let field = |name: &str| Field {
+        name: name.to_owned(),
+        ty: None,
+    };
+    let mut before = Overlay::default();
+    before.restate("B", &BTreeMap::from([(8, field("b")), (4, field("c"))]));
+    before.restate("C", &BTreeMap::from([(0, field("d"))]));
+    let mut after = Overlay::default();
+    after.restate("A", &BTreeMap::from([(4, field("a"))]));
+    after.restate(
+        "B",
+        &BTreeMap::from([(8, field("b")), (0, field("e")), (4, field("f"))]),
+    );
+    let changes = before.changes(&after);
+    let keys: Vec<_> = changes
+        .iter()
+        .filter_map(|change| {
+            if let Change::Field(class, off, _) = change {
+                Some((class.as_str(), *off))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(keys, [("A", 4), ("B", 0), ("B", 4), ("C", 0)]);
+    for change in changes {
+        assert!(before.holds(&change));
+        before.assign(change);
+    }
+    assert!(before.changes(&after).is_empty());
 }
 
 /// Checks that a variable name stands alone even beside Unicode letters.
