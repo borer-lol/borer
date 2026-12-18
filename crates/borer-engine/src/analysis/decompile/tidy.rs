@@ -943,8 +943,7 @@ pub(super) fn refold_jumps(text: &str) -> String {
         changed |= drop_fallthrough_gotos(&mut lines);
         let handlers = handler_labels(&lines);
         changed |= thread_label_gotos(&mut lines, &handlers);
-        let mut referenced: BTreeSet<String> = goto_index(&lines).into_keys().collect();
-        referenced.extend(handlers);
+        let referenced = referenced_labels(&lines, handlers);
         let before = lines.len();
         lines.retain(|l| label_name(l).is_none_or(|name| referenced.contains(name)));
         changed |= lines.len() != before;
@@ -1048,8 +1047,7 @@ pub(super) fn cleanup_passes(
         changed |= round.run(Pass::UnnamedLabels, lines, |lines| {
             let handlers = handler_labels(lines);
             let threaded = thread_label_gotos(lines, &handlers);
-            let mut referenced: BTreeSet<String> = goto_index(lines).into_keys().collect();
-            referenced.extend(handlers);
+            let referenced = referenced_labels(lines, handlers);
             let before = lines.len();
             lines.retain(|l| match label_name(l) {
                 Some(name) => referenced.contains(name),
@@ -1096,6 +1094,46 @@ pub(super) fn cleanup_passes(
     }
 }
 
+/// Adds goto targets to the handler labels, without indexing every jump.
+///
+/// # Arguments
+///
+/// * `lines` - The lines after threading.
+/// * `labels` - The labels reached by the exception runtime.
+///
+/// # Returns
+///
+/// All labels that must survive the cleanup pass.
+fn referenced_labels(lines: &[String], mut labels: BTreeSet<String>) -> BTreeSet<String> {
+    for target in lines.iter().filter_map(|line| goto_target(line)) {
+        if !labels.contains(target) {
+            labels.insert(target.to_owned());
+        }
+    }
+    labels
+}
+
+/// Reads the handler entry points in an unstructured region comment.
+///
+/// # Arguments
+///
+/// * `comment` - The text following `// `.
+///
+/// # Returns
+///
+/// The handler addresses in comment order.
+pub(super) fn handler_addresses(comment: &str) -> impl Iterator<Item = &str> {
+    let region = (comment.starts_with("try ") || comment.starts_with("__try "))
+        && comment.contains(" not structured, ");
+    let text = if region { comment } else { "" };
+    text.split(" at 0x").skip(1).map(|rest| {
+        let n = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        &rest[..n]
+    })
+}
+
 /// Lists the labels of the handler code a guarded region left unwrapped
 /// runs: the entries its comment names (`catch (...) at 0x1000`), which
 /// only the runtime enters, so no `goto` names them.
@@ -1115,14 +1153,8 @@ pub(super) fn handler_labels(lines: &[String]) -> BTreeSet<String> {
     lines
         .iter()
         .filter_map(|l| l.trim_start().strip_prefix("// "))
-        .filter(|c| {
-            (c.starts_with("try ") || c.starts_with("__try ")) && c.contains(" not structured, ")
-        })
-        .flat_map(|c| c.split(" at 0x").skip(1))
-        .map(|rest| {
-            let hex: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-            format!("L_{hex}")
-        })
+        .flat_map(handler_addresses)
+        .map(|hex| format!("L_{hex}"))
         .collect()
 }
 
