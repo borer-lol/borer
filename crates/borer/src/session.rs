@@ -154,7 +154,10 @@ impl Evidence {
                 "#"
             }
         );
-        self.kept.push_back((id, format!("{text}{line}")));
+        let mut answer = String::with_capacity(text.len() + line.len());
+        answer.push_str(text);
+        answer.push_str(&line);
+        self.kept.push_back((id, answer));
         line
     }
 
@@ -431,7 +434,9 @@ impl BorerServer {
                 if aimed == 1 { "line here holds" } else { "lines here hold" }
             ));
         }
-        text.push_str(&lock(&self.ledger).evidence_line(&text));
+        let line = lock(&self.ledger).evidence_line(&text);
+        text.reserve_exact(line.len());
+        text.push_str(&line);
         text
     }
 
