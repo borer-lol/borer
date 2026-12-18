@@ -176,19 +176,33 @@ pub(super) fn source_of(lines: &[&str], at: usize, var: &str) -> Option<String> 
         let mut found = None;
         for (k, line) in lines[..end].iter().enumerate().rev().take(WIRE_SOURCE_MAX) {
             if let Some(rest) = line.trim().strip_prefix(&head) {
-                found = Some((k, rest.trim_end_matches(';').to_owned()));
+                found = Some((k, rest.trim_end_matches(';')));
                 break;
             }
         }
         let (k, rest) = found?;
-        if let Some((base, off)) = rest.rsplit_once(" + ")
-            && let Some(base) = base.rsplit('(').next()
-            && let Some((off, _)) = number(off.trim_end_matches(')'))
-            && matches!(base, "this" | "a1" | "a2")
-        {
+        if tokens(rest).any(|w| matches!(w, "this" | "a1" | "a2")) {
+            let (head, tail) = rest.split_once(" + ")?;
+            let head = head.trim_end_matches(')');
+            let base = head.rsplit(['(', ')']).next()?;
+            if !matches!(base, "this" | "a1" | "a2") {
+                return None;
+            }
+            let prefix = head.strip_suffix(base)?.trim_end_matches('(');
+            if !prefix.is_empty() {
+                let cast = prefix.strip_prefix('*').unwrap_or(prefix);
+                let ty = cast.strip_prefix('(')?.strip_suffix(')')?;
+                if !ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'*' | b' '))
+                {
+                    return None;
+                }
+            }
+            let off = parse_const(tail.trim_end_matches(')'))?;
             return Some(format!("{base}+{}", offset_text(off)));
         }
-        want = one_register(&rest, &want)?;
+        want = one_register(rest, &want)?;
         end = k;
     }
     None
@@ -246,6 +260,38 @@ pub(super) const WIRE_CALL_MAX: usize = 4;
 #[cfg(test)]
 mod tests {
     use super::stream_write;
+
+    /// A cast around a base or address keeps a direct field. A computed
+    /// address cannot inherit a different register's earlier field.
+    ///
+    /// # Panics
+    ///
+    /// When a direct offset is lost or a computed one is invented.
+    #[test]
+    fn a_serialized_field_needs_a_direct_base() {
+        for rhs in [
+            "this + 0x24",
+            "(uint32_t)(this + 0x24)",
+            "*(uint32_t*)((this) + 0x24)",
+        ] {
+            let line = format!("v = {rhs};");
+            assert_eq!(
+                super::source_of(&[&line], 1, "v").as_deref(),
+                Some("this+0x24")
+            );
+        }
+        let lines = ["rax = *(uint32_t*)(this + 0x24);", "v = a1 + 8 + rax;"];
+        assert_eq!(super::source_of(&lines, 2, "v"), None);
+        for rhs in [
+            "(this + 0x24) + rax",
+            "(this + 0x24) + 8",
+            "get_data(this) + 0x24",
+            "rax * (this) + 0x24",
+        ] {
+            let line = format!("v = *(uint32_t*)({rhs});");
+            assert_eq!(super::source_of(&[&line], 1, "v"), None);
+        }
+    }
 
     /// A width is a bit count spelled in decimal, whatever its value.
     ///

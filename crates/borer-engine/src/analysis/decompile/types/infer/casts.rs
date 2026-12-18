@@ -98,6 +98,24 @@ impl<'a> Casts<'a> {
             .get_or_init(|| CastWords::of(self.text.indexed.lines()))
     }
 
+    /// Checks casts of a particular variable. Only a nonidentifier
+    /// expression needs the more general text search.
+    ///
+    /// # Arguments
+    ///
+    /// * `param` - The operand whose width is being inferred.
+    ///
+    /// # Returns
+    ///
+    /// Whether a narrowing cast applies to this exact identifier.
+    pub(super) fn narrows(&self, param: &str) -> bool {
+        if !is_ident(param) {
+            return self.cast32(param);
+        }
+        let words = self.words();
+        words.narrowed.contains(param) && !words.widened.contains(param)
+    }
+
     /// Tells whether the text casts `param` to 32 bits and never sign
     /// extends it back to 64: some line not a comment holds `(int32_t)` or
     /// `(uint32_t)` right before the text `param`, and none

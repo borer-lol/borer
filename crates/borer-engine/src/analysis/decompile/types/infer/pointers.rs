@@ -168,7 +168,7 @@ fn accesses(
             if NARROW_CASTS.iter().any(|c| head.ends_with(c)) {
                 return None;
             }
-            for (ty, width) in LOAD_TYPES {
+            if let Some((ty, width)) = load_cast(head) {
                 let into_sum = ends_with_cast(head, "*(", ty, "(");
                 let field = into_sum
                     .then(|| {
@@ -203,6 +203,27 @@ fn accesses(
         }
     }
     Some(walked)
+}
+
+/// Finds the possible load type once per base, including a load that
+/// puts its index before the base. The caller still checks the exact
+/// opening and closing delimiters.
+///
+/// # Arguments
+///
+/// * `head` - The text before the base.
+///
+/// # Returns
+///
+/// The recognized type and width, or `None` if the prefix has no supported cast.
+fn load_cast(head: &str) -> Option<(&'static str, usize)> {
+    let before = if let Some(indexed) = head.strip_suffix(" + ") {
+        indexed.rsplit_once("*)(")?.0
+    } else {
+        head.strip_suffix('(').unwrap_or(head).strip_suffix("*)")?
+    };
+    let ty = before.rsplit_once('(')?.1;
+    LOAD_TYPES.into_iter().find(|&(name, _)| ty == name)
 }
 
 /// Tells whether `head` ends with a cast to a pointer to `ty`, spelled
@@ -465,6 +486,23 @@ mod tests {
         assert_eq!(steps(&text, "local_10"), [Some(4)]);
         assert_eq!(steps(&text, "local_200"), [Some(-2)]);
         assert_eq!(steps(&text, "i"), [Some(1)]);
+    }
+
+    /// Direct and reversed indexed loads identify the same pointee.
+    ///
+    /// # Panics
+    ///
+    /// When a supported spelling loses its type or a longer name matches.
+    #[test]
+    fn a_load_yields_one_complete_cast_type() {
+        for head in [
+            "x = *(int32_t*)",
+            "x = ((int32_t*)(",
+            "x = *(int32_t*)((int64_t)(int32_t)i + ",
+        ] {
+            assert_eq!(super::load_cast(head), Some(("int32_t", 4)));
+        }
+        assert_eq!(super::load_cast("x = *(sint32_t*)"), None);
     }
 
     /// A cast is read off the end of the text as the spelled cast would be

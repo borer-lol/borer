@@ -618,6 +618,26 @@ return (uint32_t)a1;
     assert!(typed.contains("return (uint32_t)a1;"), "{typed}");
 }
 
+/// A cast or sign extension of a longer name must not change how a
+/// masked comparison of the shorter name contributes to its type.
+///
+/// # Panics
+///
+/// If a longer identifier inherits another variable's cast.
+#[test]
+fn narrow_inference_uses_the_entire_cast_operand() {
+    let text = lines("v = (int32_t)x1;\nif ((x & 0xff) == 3) {");
+    assert_eq!(
+        inferred_type_on(&Casts::of(&text), text.iter(), "x"),
+        Some("uint8_t")
+    );
+    let text = lines("v = (int64_t)(int32_t)x1;\nw = (int32_t)x;\nif ((x & 0xff) == 3) {");
+    assert_eq!(
+        inferred_type_on(&Casts::of(&text), text.iter(), "x"),
+        Some("int32_t")
+    );
+}
+
 /// A parameter only passed to `exit` and stored to a 32-bit global is
 /// an `int`; one compared unsigned and closed as a descriptor is too.
 #[test]
