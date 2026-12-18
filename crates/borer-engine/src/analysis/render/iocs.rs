@@ -7,7 +7,7 @@
 
 use super::calls::{Cap, Reach, gather, listed_args};
 use super::coverage::{Caller, Coverage};
-use super::triage::call_sites;
+use super::triage::{call_sites, import_calls};
 use super::*;
 use crate::analysis::decompile::CallArg;
 use crate::cancel::Cancel;
@@ -345,8 +345,11 @@ fn stored_rows(p: &Program, a: &Analysis, rows: &mut Vec<Row>) {
                 region: place,
             });
         }
-        if rows.len() >= IOCS_MAX {
-            break;
+        if rows.len() > IOCS_MAX {
+            order_rows(rows);
+            if rows.len() > IOCS_MAX {
+                break;
+            }
         }
     }
 }
@@ -375,7 +378,7 @@ fn stored_rows(p: &Program, a: &Analysis, rows: &mut Vec<Row>) {
 fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
     let mut rows: Vec<Row> = Vec::new();
     stored_rows(p, a, &mut rows);
-    for s in stack_strings(p, a, "") {
+    for s in stack_strings(p, a).iter() {
         for found in classify(&s.text) {
             rows.push(Row {
                 found,
@@ -425,8 +428,45 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
     } else {
         Coverage::default()
     };
-    let full = rows.len() >= IOCS_MAX;
+    let full = cap_rows(&mut rows);
+    Collected {
+        rows,
+        full,
+        callers,
+    }
+}
+
+/// Deduplicates before applying the reporting budget. Direct call arguments
+/// take priority, then other code evidence, then stored data.
+///
+/// # Arguments
+///
+/// * `rows` - The collected indicators, restored to listing order.
+///
+/// # Returns
+///
+/// Whether any distinct indicator was left out.
+fn cap_rows(rows: &mut Vec<Row>) -> bool {
+    order_rows(rows);
+    if rows.len() <= IOCS_MAX {
+        return false;
+    }
+    rows.sort_by_key(|r| match &r.source {
+        Source::Call(..) | Source::Emulated(_) => 0,
+        Source::Decoded | Source::Stack | Source::Generated => 1,
+        Source::Static | Source::DecodedB64 | Source::DotnetUs => 2,
+    });
     rows.truncate(IOCS_MAX);
+    order_rows(rows);
+    true
+}
+
+/// Sorts and deduplicates indicators in their normal listing order.
+///
+/// # Arguments
+///
+/// * `rows` - The indicators.
+fn order_rows(rows: &mut Vec<Row>) {
     rows.sort_by(|l, r| {
         (
             l.found.benign,
@@ -444,11 +484,6 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Collected {
             ))
     });
     rows.dedup();
-    Collected {
-        rows,
-        full,
-        callers,
-    }
 }
 
 /// Reads the indicators the naming APIs are handed, from the recorded
@@ -895,7 +930,14 @@ pub(super) fn settings_keys(p: &Program, a: Option<&Analysis>, apis: &[String]) 
             || s.contains("shell folders")
             || s.contains("exefile\\shell\\open\\command")
     };
-    if program_strings(p).iter().any(|s| run(s)) {
+    if *a.derived.get_or_build("run_key_strings", (), || {
+        crate::strings::find_strings(&p.bytes, 4)
+            .iter()
+            .any(|hit| run(&hit.text))
+            || crate::strings::find_wide_strings(&p.bytes, 4)
+                .iter()
+                .any(|hit| run(&hit.text))
+    }) {
         return false;
     }
     let keyed: BTreeSet<u64> = referenced_strings(p, a)
@@ -903,29 +945,15 @@ pub(super) fn settings_keys(p: &Program, a: Option<&Analysis>, apis: &[String]) 
         .filter(|r| r.folded.contains("software\\"))
         .flat_map(|r| a.xrefs_to(r.target).iter().filter_map(|s| s.from_entry))
         .collect();
+    let calls = import_calls(p, a);
     apis.iter().all(|api| {
         let stem = api.to_lowercase();
-        let mut callers = a
-            .functions
+        let mut callers = calls
             .iter()
-            .filter(|f| !call_sites(p, a, f.entry, &stem).is_empty())
+            .filter(|(_, sites)| call_sites(sites, &stem).next().is_some())
             .peekable();
-        callers.peek().is_some() && callers.all(|f| keyed.contains(&f.entry))
+        callers.peek().is_some() && callers.all(|(entry, _)| keyed.contains(entry))
     })
-}
-
-/// The ASCII and wide strings in the image.
-fn program_strings(p: &Program) -> Vec<String> {
-    let mut out: Vec<String> = crate::strings::find_strings(&p.bytes, 4)
-        .into_iter()
-        .map(|hit| hit.text)
-        .collect();
-    out.extend(
-        crate::strings::find_wide_strings(&p.bytes, 4)
-            .into_iter()
-            .map(|hit| hit.text),
-    );
-    out
 }
 
 #[cfg(test)]
@@ -933,6 +961,41 @@ mod tests {
     use super::{IOC_CALLERS_MAX, IOCS_MAX, argument_text, unescaped};
     use crate::analysis::decompile::CallArg;
     use crate::program::{Arch, Program, Section};
+
+    /// A duplicate at the cap is free. One more call argument displaces
+    /// stored data without changing how the rows are displayed.
+    ///
+    /// # Panics
+    ///
+    /// When the sample mutex or the call row is missing.
+    #[test]
+    fn direct_calls_survive_a_full_stored_pass() {
+        use super::{Kind, Region, Row, Site, Source, cap_rows, named};
+        let row = Row {
+            source: Source::Static,
+            site: Site::Va(0),
+            region: Region::Loaded,
+            function: None,
+            found: named(Kind::Mutex, "demo_mutex_7").expect("mutex"),
+        };
+        let mut rows: Vec<_> = (0..IOCS_MAX)
+            .map(|i| Row {
+                site: Site::Va(crate::num::from_usize(i)),
+                ..row.clone()
+            })
+            .collect();
+        rows.push(row.clone());
+        assert!(!cap_rows(&mut rows));
+        assert_eq!(rows.len(), IOCS_MAX);
+        rows.push(Row {
+            source: Source::Call("CreateMutexA".to_owned(), 3),
+            region: Region::Code,
+            ..row
+        });
+        assert!(cap_rows(&mut rows));
+        assert_eq!(rows.len(), IOCS_MAX);
+        assert!(rows.iter().any(|r| matches!(r.source, Source::Call(..))));
+    }
 
     /// The catalog's description of `borer://iocs` states the bounds the
     /// API call arguments are read under (the callers in all, and each

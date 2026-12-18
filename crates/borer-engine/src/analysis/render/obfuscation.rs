@@ -406,6 +406,13 @@ pub(super) fn dispatch_loops(p: &Program, a: &Analysis) -> Vec<DispatchLoop> {
 /// Its loops, none for an ordinary function.
 pub(super) fn dispatch_loops_in(p: &Program, a: &Analysis, f: &Function) -> Vec<DispatchLoop> {
     let bits = p.arch.bitness();
+    let fall_in = std::cell::LazyCell::new(|| {
+        let mut ends = BTreeMap::new();
+        for block in f.blocks.iter().filter(|b| b.start != b.end) {
+            ends.entry(block.end).or_insert(block.start);
+        }
+        ends
+    });
     let mut found: Vec<DispatchLoop> = Vec::new();
     for b in &f.blocks {
         if b.term != BlockTerm::Indirect {
@@ -429,7 +436,7 @@ pub(super) fn dispatch_loops_in(p: &Program, a: &Analysis, f: &Function) -> Vec<
             continue;
         }
         if handlers.len() < VM_MIN_HANDLERS
-            && !bits.is_some_and(|bits| fetches_index_from_memory(p, f, b, bits))
+            && !bits.is_some_and(|bits| fetches_index_from_memory(p, f, b, bits, &fall_in))
         {
             continue;
         }
@@ -1100,6 +1107,7 @@ pub(super) const FETCH_WALK_MAX: usize = 16;
 /// * `f` - The function holding the dispatch.
 /// * `b` - The block that ends in the indirect jump.
 /// * `bits` - The decoder bitness of the program.
+/// * `fall_in` - First nonempty block ending at each address.
 ///
 /// # Returns
 /// Whether a load of the indexing register from non-stack memory is what
@@ -1109,6 +1117,7 @@ pub(super) fn fetches_index_from_memory(
     f: &Function,
     b: &BasicBlock,
     bits: u32,
+    fall_in: &BTreeMap<u64, u64>,
 ) -> bool {
     let own = block_instructions(p, f, b.start, bits);
     let Some((read, idx)) = table_index_register(&own) else {
@@ -1126,12 +1135,7 @@ pub(super) fn fetches_index_from_memory(
     }
     let mut at = b.start;
     for _ in 0..FETCH_WALK_MAX {
-        let Some(prev) = f
-            .blocks
-            .iter()
-            .find(|x| x.end == at && x.start != x.end)
-            .map(|x| x.start)
-        else {
+        let Some(&prev) = fall_in.get(&at) else {
             return false;
         };
         let block = block_instructions(p, f, prev, bits);
@@ -1432,13 +1436,27 @@ pub(super) struct StackString {
 ///
 /// * `p` - The loaded image.
 /// * `a` - The analysis: functions and their blocks.
-/// * `want` - Lowercase substring the text must contain, or empty.
 ///
 /// # Returns
 ///
 /// The strings by function in address order, each function's by base
 /// register and offset; empty for an architecture with no decoder width.
-pub(super) fn stack_strings(p: &Program, a: &Analysis, want: &str) -> Vec<StackString> {
+pub(super) fn stack_strings(p: &Program, a: &Analysis) -> Arc<Vec<StackString>> {
+    a.derived
+        .get_or_build("stack_strings", (), || read_stack_strings(p, a))
+}
+
+/// Decodes stack stores independently of the listing filter.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its functions.
+///
+/// # Returns
+///
+/// The recovered strings before text filtering.
+fn read_stack_strings(p: &Program, a: &Analysis) -> Vec<StackString> {
     let Some(bitness) = p.arch.bitness() else {
         return Vec::new();
     };
@@ -1466,10 +1484,7 @@ pub(super) fn stack_strings(p: &Program, a: &Analysis, want: &str) -> Vec<StackS
                     .filter_map(|(off, _)| store_of.get(&(*base, *off)))
                     .collect::<BTreeSet<_>>()
                     .len();
-                if text.chars().count() >= STACK_STRING_LEN
-                    && used >= STACK_STRING_STORES
-                    && text.to_lowercase().contains(want)
-                {
+                if text.chars().count() >= STACK_STRING_LEN && used >= STACK_STRING_STORES {
                     let first = store_of
                         .get(&(*base, start.cast_signed()))
                         .and_then(|n| stores.get(*n));
@@ -1508,7 +1523,12 @@ pub fn stack_strings_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str) -
     if p.arch.bitness().is_none() {
         return "# unknown architecture\n".to_owned();
     }
-    let rows = stack_strings(p, a, &filter.to_lowercase());
+    let strings = stack_strings(p, a);
+    let want = filter.to_lowercase();
+    let rows: Vec<_> = strings
+        .iter()
+        .filter(|s| lower_contains(&s.text, &want))
+        .collect();
     let mut out = format!(
         "# {} stack string{}{}\n",
         rows.len().min(STACK_STRINGS_MAX),

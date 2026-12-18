@@ -524,12 +524,19 @@ fn called_as_check(p: &Program, a: &Analysis, api: &str) -> bool {
     let Some(bits) = p.arch.bitness() else {
         return true;
     };
-    a.functions.iter().any(|f| {
-        let mut sites = call_sites(p, a, f.entry, stem);
-        if crt_failure(p, a, f.entry) {
+    import_calls(p, a).iter().any(|(&entry, calls)| {
+        let mut sites = call_sites(calls, stem).collect::<Vec<_>>();
+        if sites.is_empty()
+            || *a
+                .derived
+                .get_or_build("crt_failure", entry, || crt_failure(p, a, entry))
+        {
             return false;
         }
-        if !call_sites(p, a, f.entry, "isprocessorfeaturepresent").is_empty() {
+        if call_sites(calls, "isprocessorfeaturepresent")
+            .next()
+            .is_some()
+        {
             sites.retain(|va| !int29_follows(p, bits, *va));
         }
         sites.retain(|va| !breaks_into_debugger(p, bits, *va));
@@ -543,18 +550,18 @@ fn called_as_check(p: &Program, a: &Analysis, api: &str) -> bool {
                 .get("hardware breakpoint (GetThreadContext)")
                 .is_some_and(|at| {
                     at.iter()
-                        .any(|&va| a.function_at(va).is_some_and(|g| g.entry == f.entry))
+                        .any(|&va| a.function_at(va).is_some_and(|g| g.entry == entry))
                 });
             requested
                 || ["=getcurrentthread", "=openthread"]
                     .iter()
-                    .any(|own| !call_sites(p, a, f.entry, own).is_empty())
+                    .any(|own| call_sites(calls, own).next().is_some())
         } else if stem == "outputdebugstring" {
             true
         } else {
             sites
                 .iter()
-                .any(|va| result_tested(p, *va) || returned_to_a_check(p, a, f.entry, *va))
+                .any(|va| result_tested(p, *va) || returned_to_a_check(p, a, entry, *va))
         }
     })
 }
@@ -574,25 +581,105 @@ fn crt_stem(api: &str) -> Option<&'static str> {
     .find(|stem| name.starts_with(stem))
 }
 
-/// Call sites in `entry` whose import name starts with `stem`, or equals
-/// it when `stem` is written `=name`.
-pub(super) fn call_sites(p: &Program, a: &Analysis, entry: u64, stem: &str) -> Vec<u64> {
-    a.refs_from(entry)
-        .into_iter()
-        .filter_map(|(target, site)| {
-            if site.kind != RefKind::Call {
-                return None;
+/// Pairs an instruction address with a shared normalized import name.
+pub(super) type ImportCall = (u64, Arc<str>);
+
+/// Shares the normalized spelling among all references to an import.
+///
+/// # Arguments
+///
+/// * `names` - Import names already normalized during this scan.
+/// * `slot` - Address after resolving any thunk.
+/// * `name` - Original symbol name.
+///
+/// # Returns
+///
+/// A shared reference to the name used for comparison.
+fn import_name(names: &mut BTreeMap<u64, Arc<str>>, slot: u64, name: &str) -> Arc<str> {
+    Arc::clone(
+        names
+            .entry(slot)
+            .or_insert_with(|| Arc::from(bare_name(name).to_lowercase())),
+    )
+}
+
+/// Imported calls in each function, resolving thunks and folding names
+/// once across the capability checks.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its analysis.
+///
+/// # Returns
+///
+/// Call sites and normalized import names grouped by function entry.
+pub(super) fn import_calls(p: &Program, a: &Analysis) -> Arc<BTreeMap<u64, Vec<ImportCall>>> {
+    a.derived.get_or_build("import_call_names", (), || {
+        let mut names = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        for f in &a.functions {
+            let calls = a
+                .refs_from(f.entry)
+                .into_iter()
+                .filter_map(|(target, site)| {
+                    if site.kind != RefKind::Call {
+                        return None;
+                    }
+                    let slot = a.function(target).and_then(|g| g.thunk).unwrap_or(target);
+                    let sym = a
+                        .symbol_at(p, slot)
+                        .filter(|s| s.kind == SymbolKind::Import)?;
+                    Some((site.va, import_name(&mut names, slot, &sym.name)))
+                })
+                .collect::<Vec<_>>();
+            if !calls.is_empty() {
+                out.insert(f.entry, calls);
             }
-            let slot = a.function(target).and_then(|g| g.thunk).unwrap_or(target);
-            let sym = a
-                .symbol_at(p, slot)
-                .filter(|s| s.kind == SymbolKind::Import)?;
-            let name = bare_name(&sym.name).to_lowercase();
-            stem.strip_prefix('=')
-                .map_or_else(|| name.starts_with(stem), |exact| name == exact)
-                .then_some(site.va)
-        })
-        .collect()
+        }
+        out
+    })
+}
+
+/// Call sites matching one API prefix or an exact name.
+///
+/// # Arguments
+///
+/// * `calls` - A function's resolved import calls.
+/// * `stem` - Lowercase prefix, or `=name` for an exact match.
+///
+/// # Returns
+///
+/// Addresses whose folded name matches the requested pattern.
+pub(super) fn call_sites<'a>(
+    calls: &'a [ImportCall],
+    stem: &'a str,
+) -> impl Iterator<Item = u64> + 'a {
+    calls.iter().filter_map(move |(va, name)| {
+        stem.strip_prefix('=')
+            .map_or_else(|| name.starts_with(stem), |exact| name.as_ref() == exact)
+            .then_some(*va)
+    })
+}
+
+/// Prefix tests include decorated variants while an exact match excludes them.
+///
+/// # Panics
+///
+/// If an exact name accepts a suffix or a prefix misses one.
+#[test]
+fn import_call_matching_preserves_exact_and_prefix_modes() {
+    let mut names = BTreeMap::new();
+    let calls = [
+        (1, import_name(&mut names, 100, "Api")),
+        (2, import_name(&mut names, 200, "ApiA")),
+    ];
+    assert!(Arc::ptr_eq(
+        &calls[0].1,
+        &import_name(&mut names, 100, "Api")
+    ));
+    assert_eq!(call_sites(&calls, "api").collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(call_sites(&calls, "=api").collect::<Vec<_>>(), [1]);
 }
 
 /// Whether `entry` is the C runtime's failure path.
