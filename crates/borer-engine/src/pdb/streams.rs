@@ -613,6 +613,9 @@ fn c13_lines_ok(data: &[u8]) -> Option<Vec<(u16, u32)>> {
 
 /// Validates a single `DEBUG_S_LINES` (`0xf2`) subsection body.
 ///
+/// C13 stores the eight-byte line records in one array followed by
+/// the optional four-byte column records in a separate array.
+///
 /// # Arguments
 ///
 /// * `body` - Subsection payload starting with the 12-byte `DebugLinesHeader`.
@@ -673,6 +676,37 @@ fn lines_subsection_ok(body: &[u8]) -> bool {
         pos = block_end;
     }
     true
+}
+
+/// Column data follows all line offsets and cannot hide a descending one.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If a line is paired with the wrong column.
+#[test]
+fn columns_follow_the_line_array() {
+    let words = [
+        0u32,
+        0x0001_0001,
+        16,
+        0,
+        3,
+        48,
+        0,
+        1,
+        4,
+        2,
+        8,
+        3,
+        0x0005_0001,
+        0x0006_0002,
+        0x0007_0003,
+    ];
+    let mut body: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(lines_subsection_ok(&body));
+    body[40] = 2;
+    assert!(!lines_subsection_ok(&body));
 }
 
 /// Checks Stream 1's named-stream map offsets before `db.string_table()` slices `&names_buf[off..]`.
