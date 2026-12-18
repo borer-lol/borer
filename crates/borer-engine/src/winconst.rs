@@ -10,6 +10,9 @@
 //! security and trust facilities, `NTSTATUS`, and the exception codes the
 //! C++ and CLR runtimes raise.
 
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
 /// The named codes, sorted by value for the binary search.
 const CODES: &[(u32, &str)] = &[
     (0x00090312, "SEC_I_CONTINUE_NEEDED"),
@@ -307,6 +310,24 @@ pub fn name(v: u64) -> Option<&'static str> {
     CODES.get(i).map(|&(_, n)| n)
 }
 
+/// The reverse lookup also recognizes plain symbols inside `HRESULT_FROM_WIN32`.
+/// Those symbols alone do not stand for the wrapped status value.
+static NAMES: LazyLock<BTreeMap<&str, Option<u32>>> = LazyLock::new(|| {
+    let mut names = BTreeMap::new();
+    for &(code, full) in CODES {
+        names.entry(full).or_insert(Some(code));
+    }
+    for &(_, full) in CODES {
+        if let Some(inner) = full
+            .strip_prefix("HRESULT_FROM_WIN32(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            names.entry(inner).or_insert(None);
+        }
+    }
+    names
+});
+
 /// Returns the code a name stands for: the inverse of [`name`].
 ///
 /// # Arguments
@@ -318,7 +339,7 @@ pub fn name(v: u64) -> Option<&'static str> {
 ///
 /// The 32-bit code, or `None` for a name the table does not hold.
 pub fn value(name: &str) -> Option<u32> {
-    CODES.iter().find(|&&(_, n)| n == name).map(|&(c, _)| c)
+    NAMES.get(name).copied().flatten()
 }
 
 /// Tells whether `name` is a status code or inner `HRESULT_FROM_WIN32` symbol
@@ -331,12 +352,7 @@ pub(crate) fn is_constant(name: &str) -> bool {
     if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
         return false;
     }
-    CODES.iter().any(|&(_, n)| {
-        n == name
-            || n.strip_prefix("HRESULT_FROM_WIN32(")
-                .and_then(|s| s.strip_suffix(')'))
-                == Some(name)
-    })
+    NAMES.contains_key(name)
 }
 
 #[cfg(test)]
@@ -367,6 +383,29 @@ mod tests {
         assert_eq!(name(0xc000_0005), Some("STATUS_ACCESS_VIOLATION"));
         assert_eq!(name(0x1234), None);
         assert_eq!(name(0x1_800b_0100), None);
+    }
+
+    /// Inner names are valid identifiers but do not inherit wrapped values.
+    ///
+    /// # Panics
+    ///
+    /// If either spelling fails to resolve.
+    #[test]
+    fn the_reverse_index_recognizes_status_names_and_inner_symbols() {
+        for &(_, full) in CODES {
+            assert!(super::is_constant(full), "{full}");
+            assert_eq!(value(full), CODES.iter().find(|c| c.1 == full).map(|c| c.0));
+            if let Some((_, tail)) = full.split_once('(') {
+                let inner = tail.trim_end_matches(')');
+                assert!(super::is_constant(inner), "{inner}");
+                assert_eq!(
+                    value(inner),
+                    CODES.iter().find(|c| c.1 == inner).map(|c| c.0)
+                );
+            }
+        }
+        assert!(!super::is_constant("status_access_violation"));
+        assert!(!super::is_constant("NOT_A_CODE"));
     }
 
     /// A name reads back as its code, and a name the table lacks as none.
