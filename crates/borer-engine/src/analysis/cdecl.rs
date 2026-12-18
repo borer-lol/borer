@@ -1313,9 +1313,8 @@ impl<'t> Reader<'t> {
             .clone()
             .or_else(|| fallback.map(str::to_owned))
             .ok_or_else(|| anyhow::anyhow!("line {line}: an untagged enum needs a typedef name"))?;
-        let fits32 = values
-            .iter()
-            .all(|(v, _)| (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(v));
+        let fits32 = values.iter().all(|&(v, _)| i32::try_from(v).is_ok())
+            || values.iter().all(|&(v, _)| u32::try_from(v).is_ok());
         let size = width.unwrap_or(if fits32 { 4 } else { 8 });
         let mut stated: Vec<(u64, String)> = Vec::with_capacity(values.len());
         for (v, n) in values {
@@ -1844,6 +1843,20 @@ mod tests {
         .unwrap();
         assert_eq!(layout(&two, "P"), (vec![0, 2], 6, 2));
         assert_eq!(layout(&two, "N"), (vec![0, 4], 8, 4));
+    }
+
+    /// An implicit enum needs a single integer type that holds every value.
+    ///
+    /// # Panics
+    ///
+    /// If the inferred width loses either extreme.
+    #[test]
+    fn enum_width_accounts_for_signed_and_unsigned_extremes_together() {
+        let text = "enum E { A = -1, B = 0x80000000 };
+                    enum U { C = 0, D = 0xffffffff };
+                    struct S { enum E mixed; enum U high; char end; };";
+        let got = parse(text, &BTreeMap::new(), X64).unwrap();
+        assert_eq!(layout(&got, "S"), (vec![0, 8, 12], 16, 8));
     }
 
     /// Nested structs, arrays, enums, typedefs and function pointers read
