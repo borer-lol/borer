@@ -1395,7 +1395,8 @@ impl<'a> Emulator<'a> {
         }
     }
 
-    /// Runs from `entry` until it returns, exhausts the budget, or stops.
+    /// Runs a segment with its own step count. Interpreted calls in one
+    /// comparison share the ordered import log and its record limit.
     ///
     /// # Arguments
     ///
@@ -1405,7 +1406,7 @@ impl<'a> Emulator<'a> {
     ///
     /// The stop reason, the step count, and every byte written, in address
     /// order.
-    pub fn run(&mut self, entry: u64) -> Run {
+    fn run_inner(&mut self, entry: u64) -> Run {
         let mut ip = entry;
         self.steps = 0;
         let stop = loop {

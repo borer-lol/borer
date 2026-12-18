@@ -3013,7 +3013,7 @@ impl Running<'_, '_> {
         self.emu.set_budget(self.fuel);
         let imports = self.emu.api_calls().len();
         self.called = true;
-        let run = self.emu.run(target);
+        let run = self.emu.run_segment(target);
         if self.emu.api_calls().len() > imports
             && let Some(low) = args
                 .iter()
@@ -3023,7 +3023,7 @@ impl Running<'_, '_> {
         {
             self.handed = Some(self.handed.map_or(low, |h| h.min(low)));
         }
-        if self.emu.defaulted_calls().iter().any(|&k| k >= imports) {
+        if matches!(self.emu.defaulted_calls().last(), Some(&k) if k >= imports) {
             let (lo, hi) = s.objects;
             for v in args.iter().filter(|v| (lo..hi).contains(*v)) {
                 self.unfilled

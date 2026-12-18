@@ -595,6 +595,50 @@ fn a_trace_keeps_the_tail_of_a_loop() {
     );
 }
 
+/// A second entry gets its own observations even when execution resumes
+/// with the same registers and memory.
+#[test]
+fn a_new_run_starts_a_fresh_trace_and_profile() {
+    // ASM: mov eax,42; xor eax,eax; ret
+    let p = image(&[0xb8, 42, 0, 0, 0, 0x31, 0xc0, 0xc3], &[]);
+    let mut emu = Emulator::new(&p, 10).expect("emulator");
+    emu.set_profile(true);
+    emu.set_trace(10);
+    emu.set_origin(Some(42));
+    emu.stop_at(Some(0x1005));
+    assert_eq!(emu.run(0x1000).stop, Stop::Stopped(0x1005));
+    assert!(emu.origin().is_some());
+    assert_eq!(emu.register("rax"), Some(42));
+    emu.stop_at(None);
+    assert_eq!(emu.run(0x1005).stop, Stop::Returned);
+    assert_eq!(emu.origin(), None);
+    assert_eq!(emu.trace().len(), 2);
+    assert_eq!(emu.profile(10).0, [(0x1005, 1)]);
+}
+
+/// Checks that segments share calls but have separate step counts.
+///
+/// # Panics
+///
+/// If a segment loses calls, inherits steps or leaks calls into a new run.
+#[test]
+fn segments_keep_calls_until_the_next_run() {
+    // ASM: mov eax,39; syscall; ret
+    let p = image(&[0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3], &[]);
+    let mut emu = Emulator::new(&p, 2).expect("emulator");
+    emu.stop_at(Some(0x1007));
+    for count in 1..=2 {
+        let segment = emu.run_segment(0x1000);
+        assert_eq!(segment.stop, Stop::Stopped(0x1007));
+        assert_eq!(segment.steps, 2);
+        assert_eq!(emu.api_calls().len(), count);
+    }
+    assert_eq!(emu.run_segment(0x8000).stop, Stop::Fault(0x8000));
+    assert_eq!(emu.last_ip(), 0x8000);
+    assert_eq!(emu.run(0x1000).stop, Stop::Stopped(0x1007));
+    assert_eq!(emu.api_calls().len(), 1);
+}
+
 /// The origin watch names the instruction that first produced a value.
 ///
 /// A run's result names a value the analyst did not expect; the watch
