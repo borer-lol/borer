@@ -72,6 +72,7 @@ fn arg_bits(r: Reg) -> u32 {
 
 /// Walks a function's paths from its entry and finds the argument
 /// registers read before being written on one that no call precedes.
+/// Reading a double after writing one half reads the other incoming single.
 ///
 /// A call ends a path. When `follow` is set, it reads the registers its
 /// callee takes ([`forwarded`]), as a jump or a conditional branch out of
@@ -102,7 +103,20 @@ fn walk(
     let mut work = vec![(entry, 0u32)];
     let take = |found: &mut BTreeSet<Reg>, written: u32, r: Reg| {
         let bits = arg_bits(r);
-        if bits != 0 && bits & !written == bits {
+        let incoming = bits & !written;
+        if incoming == 0 {
+            return;
+        }
+        if let Reg::D(n) = r
+            && incoming != bits
+        {
+            let lo = Reg::S(2 * n);
+            found.insert(if incoming == arg_bits(lo) {
+                lo
+            } else {
+                Reg::S(2 * n + 1)
+            });
+        } else {
             found.insert(r);
         }
     };

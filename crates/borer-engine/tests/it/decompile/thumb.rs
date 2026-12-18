@@ -45,6 +45,21 @@ pub(super) fn agreed_in(code: Code<'_>) -> String {
     decompile(&p, &a, &Overlay::default(), AT).unwrap_or_default()
 }
 
+/// Reading `d0` after replacing `s1` still consumes the incoming `s0`.
+///
+/// # Panics
+///
+/// If the emulator and the lifted code read different values.
+#[test]
+fn reading_a_partly_written_double_agrees_with_the_emulator() {
+    let text = agreed(&[
+        0xee00, 0x0a90, // ASM: vmov s1, r0
+        0xec51, 0x0b10, // ASM: vmov r0, r1, d0
+        0x4770, // ASM: bx lr
+    ]);
+    assert!(text.contains("float a2"), "{text}");
+}
+
 /// `ite ne; movne; moveq` setting 1 or 0 is the compare itself, and agrees
 /// with the emulator.
 ///
