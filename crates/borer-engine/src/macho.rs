@@ -1142,6 +1142,57 @@ mod tests {
 
     use super::{Names, SymbolKind, image};
 
+    /// Reads the starts of a synthetic unwind table at a chosen section size.
+    ///
+    /// # Arguments
+    ///
+    /// * `words` - The table as little-endian words.
+    /// * `size` - Number of bytes visible to the reader.
+    ///
+    /// # Returns
+    ///
+    /// The function addresses recovered from the generated table.
+    fn starts(words: &[u32], size: u64) -> Vec<u64> {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let sec = super::RawSection {
+            name: "__TEXT,__unwind_info".to_owned(),
+            addr: 0,
+            size,
+            offset: 0,
+            flags: 0,
+            reserved1: 0,
+            prot: 0,
+        };
+        super::unwind_starts(&bytes, &[sec], 0)
+    }
+
+    /// A compressed page's deltas use its index entry, even for a nonzero first delta.
+    ///
+    /// # Panics
+    ///
+    /// If a nonzero delta is applied to the wrong base.
+    #[test]
+    fn compressed_offsets_use_the_index_as_their_base() {
+        let words = [
+            1,
+            0,
+            0,
+            0,
+            0,
+            28,
+            1,
+            0x100,
+            40,
+            0,
+            3,
+            12 | (2 << 16),
+            0,
+            0x3500_0004,
+            0x7800_001c,
+        ];
+        assert_eq!(starts(&words, 60), [0x100, 0x104, 0x11c]);
+    }
+
     /// A regular page repeats its first function and needs both words of
     /// each later entry to contribute another start.
     ///
@@ -1168,21 +1219,8 @@ mod tests {
             0x18,
             0,
         ];
-        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        let starts = |size| {
-            let sec = super::RawSection {
-                name: "__TEXT,__unwind_info".to_owned(),
-                addr: 0,
-                size,
-                offset: 0,
-                flags: 0,
-                reserved1: 0,
-                prot: 0,
-            };
-            super::unwind_starts(&bytes, &[sec], 0)
-        };
-        assert_eq!(starts(60), [0x10]);
-        assert_eq!(starts(64), [0x10, 0x18]);
+        assert_eq!(starts(&words, 60), [0x10]);
+        assert_eq!(starts(&words, 64), [0x10, 0x18]);
     }
 
     /// Builds a 64-bit Mach-O image whose one `__DATA,__got` section sits
