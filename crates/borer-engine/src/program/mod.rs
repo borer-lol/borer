@@ -1740,21 +1740,18 @@ impl Program {
         };
         let wanted = if self.is_64 { DIR64 } else { HIGHLOW };
         let word = if self.is_64 { 8 } else { 4 };
-        let words = || {
-            base_reloc_blocks(table)
-                .flat_map(move |(page, entries)| {
-                    let page = rva_to_va(self.image_base, page);
-                    entries.as_chunks::<2>().0.iter().filter_map(move |e| {
-                        let entry = u16::from_le_bytes([e[0], e[1]]);
-                        (entry >> 12 == wanted)
-                            .then(|| page?.checked_add(u64::from(entry & 0xfff)))
-                            .flatten()
-                    })
+        let words = base_reloc_blocks(table)
+            .flat_map(move |(page, entries)| {
+                let page = rva_to_va(self.image_base, page);
+                entries.as_chunks::<2>().0.iter().filter_map(move |e| {
+                    let entry = u16::from_le_bytes([e[0], e[1]]);
+                    (entry >> 12 == wanted)
+                        .then(|| page?.checked_add(u64::from(entry & 0xfff)))
+                        .flatten()
                 })
-                .filter(|&va| self.read_va(va, word).is_some())
-        };
-        out.reserve_exact(words().count());
-        out.extend(words());
+            })
+            .filter(|&va| self.read_va(va, word).is_some());
+        out.extend(words);
         out.sort_unstable();
         out.dedup();
         out
@@ -2400,35 +2397,7 @@ impl Program {
                 self.bytes.len()
             ));
         }
-        out.push_str(&format!("sections ({}):\n", self.sections.len()));
-        if self.sections.len() > SECTIONS_SHOWN {
-            out.push_str(&format!(
-                "# showing {SECTIONS_SHOWN} of {} sections\n",
-                self.sections.len()
-            ));
-        }
-        out.push_str("  name           va            vsize     file_off  size      rwx  entropy\n");
-        for s in self.sections.iter().take(SECTIONS_SHOWN) {
-            let guess = s
-                .name
-                .starts_with('/')
-                .then(|| self.section_bytes(s))
-                .flatten()
-                .and_then(crate::headers::sniff_section)
-                .map_or_else(String::new, |g| format!("  looks like {g}"));
-            let _ = writeln!(
-                out,
-                "  {:<14} {:<#12x} {:<#9x} {:<#9x} {:<#9x} {}  {:>5.2}{}",
-                s.name,
-                s.va.0,
-                s.vsize,
-                s.file_off.0,
-                s.file_size,
-                s.perms(),
-                self.section_entropy(s),
-                guess
-            );
-        }
+        self.write_sections(&mut out);
         let imports: Vec<&Symbol> = self
             .symbols
             .iter()
@@ -2502,6 +2471,43 @@ impl Program {
             out.push_str(&format!("pdb:     {}\n", outcome.render()));
         }
         out + crate::fileinfo::summary_lines(self).as_str()
+    }
+
+    /// Appends the bounded section table and its entropy column.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - The file summary being written.
+    fn write_sections(&self, out: &mut String) {
+        out.push_str(&format!("sections ({}):\n", self.sections.len()));
+        if self.sections.len() > SECTIONS_SHOWN {
+            out.push_str(&format!(
+                "# showing {SECTIONS_SHOWN} of {} sections\n",
+                self.sections.len()
+            ));
+        }
+        out.push_str("  name           va            vsize     file_off  size      rwx  entropy\n");
+        for s in self.sections.iter().take(SECTIONS_SHOWN) {
+            let guess = s
+                .name
+                .starts_with('/')
+                .then(|| self.section_bytes(s))
+                .flatten()
+                .and_then(crate::headers::sniff_section)
+                .map_or_else(String::new, |g| format!("  looks like {g}"));
+            let _ = writeln!(
+                out,
+                "  {:<14} {:<#12x} {:<#9x} {:<#9x} {:<#9x} {}  {:>5.2}{}",
+                s.name,
+                s.va.0,
+                s.vsize,
+                s.file_off.0,
+                s.file_size,
+                s.perms(),
+                self.section_entropy(s),
+                guess
+            );
+        }
     }
 
     /// Computes a section's entropy for the summary.

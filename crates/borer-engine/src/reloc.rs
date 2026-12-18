@@ -620,10 +620,11 @@ fn relr(
             next = e.wrapping_add(word);
             continue;
         }
-        for i in 0..bits {
-            if (e >> (i + 1)) & 1 != 0 {
-                record(next.wrapping_add(i.wrapping_mul(word)), relocs);
-            }
+        let mut bitmap = e >> 1;
+        while bitmap != 0 {
+            let i = u64::from(bitmap.trailing_zeros());
+            record(next.wrapping_add(i.wrapping_mul(word)), relocs);
+            bitmap &= bitmap - 1;
         }
         next = next.wrapping_add(bits.wrapping_mul(word));
     }
