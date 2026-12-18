@@ -81,6 +81,7 @@ mod names;
 mod scan;
 
 use constants::read_slots;
+pub(super) use constants::returned_constant;
 pub(crate) use constants::slot_rows;
 pub use constants::{SlotConstant, slot_constants, slot_constants_tsv};
 pub use family::{Family, SlotName, Spellers, family_of, render_slots};

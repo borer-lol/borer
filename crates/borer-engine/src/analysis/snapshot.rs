@@ -49,14 +49,19 @@ pub struct Fact {
 /// * `program` - The loaded image.
 /// * `analysis` - Discovery results with the recovered classes.
 fn protocol_slot(program: &Program, analysis: &Analysis) -> Option<usize> {
-    (0..SLOTS_TRIED)
-        .map(|slot| {
-            let values: BTreeSet<u64> = slot_constants(program, analysis, slot)
-                .into_iter()
-                .map(|c| c.value)
-                .collect();
-            (values.len(), slot)
-        })
+    let bits = program.arch.bitness()?;
+    let mut values: [BTreeSet<u64>; SLOTS_TRIED] = std::array::from_fn(|_| BTreeSet::new());
+    for class in analysis.classes.by_name.values() {
+        for (seen, &entry) in values.iter_mut().zip(&class.slots) {
+            if let Some(value) = super::vtables::returned_constant(program, entry, bits) {
+                seen.insert(value);
+            }
+        }
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(slot, seen)| (seen.len(), slot))
         .filter(|&(n, _)| n >= PROTOCOL_MIN)
         .max_by_key(|&(n, slot)| (n, std::cmp::Reverse(slot)))
         .map(|(_, slot)| slot)
@@ -69,8 +74,7 @@ fn protocol_slot(program: &Program, analysis: &Analysis) -> Option<usize> {
 ///
 /// * `name` - The name.
 fn stable(name: &str) -> String {
-    let own = name.rsplit("::").next().unwrap_or(name);
-    if own.starts_with("sub_") || own.starts_with("vfunc_") || name.starts_with("class_") {
+    if super::sigs::positional(name) {
         "-".to_owned()
     } else {
         name.to_owned()
@@ -375,6 +379,41 @@ pub fn changes_tsv(before: &[Fact], after: &[Fact]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generated names at any nesting level can change across builds.
+    ///
+    /// # Panics
+    ///
+    /// If an address or slot label is treated as a class name.
+    #[test]
+    fn handler_paths_ignore_address_and_slot_components() {
+        assert_eq!(stable("Mover::class_1411c10b0"), "-");
+        assert_eq!(stable("Net::vfunc_3::Tick"), "-");
+        assert_eq!(stable("Net::sub_1000::Tick"), "-");
+        assert_eq!(stable("Net::Tick"), "Net::Tick");
+    }
+
+    /// Protocol discovery counts distinct constants and favors the first
+    /// slot on a tie.
+    ///
+    /// # Panics
+    ///
+    /// When the protocol threshold exceeds a 32-bit immediate or the slot differs.
+    #[test]
+    fn protocol_slot_needs_distinct_constants() {
+        let mut a = Analysis::default();
+        let mut code = Vec::new();
+        for n in 0..PROTOCOL_MIN {
+            let entry = 0x1000 + crate::num::from_usize(code.len());
+            // ASM: mov eax, n; ret
+            code.push(0xb8);
+            code.extend(u32::try_from(n).unwrap().to_le_bytes());
+            code.push(0xc3);
+            a.classes.by_name.entry(format!("C{n}")).or_default().slots =
+                vec![0x1000, entry, entry];
+        }
+        assert_eq!(protocol_slot(&Program::raw_x64(&code), &a), Some(1));
+    }
 
     /// A snapshot reads back as written, refuses what is not one, and two
     /// builds compare to their additions, removals and changes.

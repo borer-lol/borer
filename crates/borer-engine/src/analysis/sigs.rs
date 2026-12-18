@@ -403,7 +403,11 @@ pub(crate) fn apply_names(
 /// # Arguments
 ///
 /// * `name` - The name.
-fn positional(name: &str) -> bool {
+///
+/// # Returns
+///
+/// Whether the name describes a position instead of a stable identity.
+pub(super) fn positional(name: &str) -> bool {
     name.split("::").any(|part| {
         ["sub_", "class_", "vfunc_"].iter().any(|p| {
             part.strip_prefix(p)
