@@ -1641,6 +1641,25 @@ fn fall_rec(next: u64, print: u64, shape: u64) -> InstrRec {
     }
 }
 
+/// Sorted tail padding merges only with the calls immediately before it.
+#[test]
+fn tail_nops_belong_to_their_calls() {
+    let tails: Vec<_> = (1..128).step_by(2).collect();
+    let mut recs = Vec::new();
+    for &tail in &tails {
+        let mut call = fall_rec(tail, 0, 0);
+        call.flow = FlowControl::Call;
+        recs.push((tail - 1, call));
+        recs.push((tail, fall_rec(tail + 1, 0, 0)));
+    }
+    let blocks = build_blocks(0, &recs, &[], &tails, &[]);
+    assert_eq!(blocks.len(), tails.len());
+    for (block, tail) in blocks.iter().zip(tails) {
+        assert_eq!((block.start, block.end), (tail - 1, tail + 1));
+        assert!(block.successors.is_empty());
+    }
+}
+
 /// Returns the control flow the walk follows from `instr`.
 ///
 /// It is the decoder's, except that a system call (`int 0x80`, `int 0x2d`)
@@ -1925,7 +1944,7 @@ pub(super) fn walk_function(
                 chkstk = Some(callee);
             }
             if flow == FlowControl::Call
-                && let Some(callee) = target
+                && let Some(callee) = target.filter(|&t| chkstk != Some(t))
                 && program.read_va(callee, CHKSTK_X86.len()) == Some(&CHKSTK_X86[..])
             {
                 chkstk = Some(callee);

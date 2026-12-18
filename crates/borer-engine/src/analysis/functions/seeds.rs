@@ -190,36 +190,65 @@ pub(super) fn reloc_seeds(program: &Program, sites: &RelocWords, covered: &Cover
         .copied()
         .filter(|&va| crate::analysis::is_executable_va(program, va) && !covered.contains(va));
     let mut out = Vec::new();
-    let mut run: Vec<(u64, u64)> = Vec::new();
-    let flush = |run: &mut Vec<(u64, u64)>, out: &mut Vec<u64>| {
-        let Some(&(first, _)) = run.first() else {
-            return;
-        };
-        let cases = run
-            .iter()
-            .all(|&(_, t)| t < first && first - t <= CASES_REACH);
-        if !cases {
-            out.extend(run.iter().map(|&(_, t)| t).filter(|&t| {
-                crate::analysis::is_executable_va(program, t) && !covered.contains(t)
-            }));
-        }
-        run.clear();
-    };
+    let mut next = None;
+    let mut first = 0;
+    let mut mark = 0;
+    let mut cases = false;
     for va in sites {
         let Some(target) = read_word(program, va) else {
             continue;
         };
-        if run.last().is_some_and(|&(prev, _)| prev + word != va) {
-            flush(&mut run, &mut out);
+        if next != Some(va) {
+            if cases {
+                out.truncate(mark);
+            }
+            mark = out.len();
+            first = va;
+            cases = true;
         }
-        run.push((va, target));
-        if out.len() >= SEEDS_MAX {
-            break;
+        next = va.checked_add(word);
+        cases &= target < first && first - target <= CASES_REACH;
+        if out.len() < SEEDS_MAX
+            && crate::analysis::is_executable_va(program, target)
+            && !covered.contains(target)
+        {
+            out.push(target);
+        }
+        if !cases && out.len() == SEEDS_MAX {
+            return out;
         }
     }
-    flush(&mut run, &mut out);
-    out.truncate(SEEDS_MAX);
+    if cases {
+        out.truncate(mark);
+    }
     out
+}
+
+/// A full run can still be a table of cases. Only a later non-case
+/// commits its first seeds and keeps the following run out of the result.
+///
+/// # Panics
+///
+/// If a partial relocation group is admitted at the limit.
+#[test]
+fn classify_the_whole_relocation_run_before_committing_the_cap() {
+    let end = (SEEDS_MAX + 2) * 8;
+    let mut bytes = 0x1000u64.to_le_bytes().repeat(SEEDS_MAX + 5);
+    let last = end + 16;
+    let dest = 0x1000 + from_usize(last);
+    bytes[last..last + 8].copy_from_slice(&dest.to_le_bytes());
+    let section = Section::mapped(".text", 0x1000, 0, from_usize(bytes.len()), false, true);
+    let mut image = Program::raw(bytes, crate::program::Arch::X86_64, 0, None, vec![section]);
+    let mut words: Vec<_> = (0x1008..=dest - 16).step_by(8).collect();
+    words.push(dest);
+    let sites = RelocWords::new(words);
+    let covered = Covered::new(&image, &[]);
+    assert_eq!(reloc_seeds(&image, &sites, &covered), [dest]);
+    image.bytes[end..end + 8].copy_from_slice(&dest.to_le_bytes());
+    assert_eq!(
+        reloc_seeds(&image, &sites, &covered),
+        vec![0x1000; SEEDS_MAX]
+    );
 }
 
 /// Whether the `len` bytes at `at` lie inside text: a run of six or more
