@@ -301,13 +301,12 @@ impl Pass {
     }
 
     /// The pass's bit in a [`Passes`] set: its position in [`Pass::ALL`].
-    fn bit(self) -> u128 {
-        Self::ALL
-            .iter()
-            .position(|p| *p == self)
-            .and_then(|k| u32::try_from(k).ok())
-            .and_then(|k| 1u128.checked_shl(k))
-            .unwrap_or(0)
+    ///
+    /// # Returns
+    ///
+    /// A one-hot mask for testing membership in a pass set.
+    const fn bit(self) -> u128 {
+        1u128 << self as usize
     }
 }
 
@@ -407,7 +406,8 @@ mod tests {
     #[test]
     fn every_pass_is_listed_once() {
         let mut seen = Passes::NONE;
-        for p in Pass::ALL {
+        for (i, p) in Pass::ALL.into_iter().enumerate() {
+            assert_eq!(p.bit(), 1u128 << i, "{}", p.name());
             assert!(seen.runs(p), "{} is listed twice", p.name());
             seen = seen.without(p);
         }

@@ -439,11 +439,11 @@ impl Iso<'_> {
                 (true, Kind::Pointer) => {
                     difference = true;
                     let text = self.rewrite(operand);
-                    terms.push_str(&format!(" - (char *){}", whole(&text)));
+                    let _ = write!(terms, " - (char *){}", whole(&text));
                 }
                 (_, Kind::Number) => {
                     let text = self.rewrite(operand);
-                    terms.push_str(&format!(" {} {text}", if minus { '-' } else { '+' }));
+                    let _ = write!(terms, " {} {text}", if minus { '-' } else { '+' });
                 }
                 (false, Kind::Pointer) | (_, Kind::Unknown) => typed = false,
             }

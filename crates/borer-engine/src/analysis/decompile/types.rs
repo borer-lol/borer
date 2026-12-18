@@ -689,7 +689,7 @@ fn char_indexes(line: &str, chars: &BTreeMap<String, &'static str>) -> String {
         if reads == read || stored || zero_test {
             out.push_str(&element);
         } else {
-            out.push_str(&format!("({read}){element}"));
+            let _ = write!(out, "({read}){element}");
         }
         from = end;
         search = end;

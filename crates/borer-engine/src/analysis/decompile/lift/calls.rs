@@ -2980,7 +2980,7 @@ fn reads_whole(ctx: &Ctx<'_>, target: u64, r: Register) -> bool {
 /// * `name` - The variable's rendered name.
 fn names_variable(args: &[String], name: &str) -> bool {
     args.iter().any(|a| {
-        a.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        a.split(|c: char| !super::super::is_ident_char(c))
             .any(|w| w == name)
     })
 }

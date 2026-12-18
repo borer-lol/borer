@@ -944,9 +944,10 @@ pub(super) fn normalize_temps(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if let Some((id, len)) = temp_token(bytes, i) {
-            match remap.get(&id) {
-                Some(new) => out.push_str(&format!("tmp_{new}")),
-                None => out.push_str(&text[i..i + len]),
+            if let Some(new) = remap.get(&id) {
+                let _ = write!(out, "tmp_{new}");
+            } else {
+                out.push_str(&text[i..i + len]);
             }
             i += len;
         } else {
