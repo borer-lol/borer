@@ -124,7 +124,8 @@ pub(super) struct Asserted {
 /// ([`bare_members`]).
 pub fn asserted_fields_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str) -> String {
     let want = filter.to_lowercase();
-    let (fields, members) = asserted_members(p, a, o);
+    let assertions = asserted_members(p, a, o);
+    let (fields, members) = assertions.as_ref();
     let total = fields.len();
     let mut rows: Vec<(&String, &Asserted)> = fields
         .iter()
@@ -178,8 +179,12 @@ pub fn asserted_fields_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str)
         .take(FIELDS_MAX)
         .map(|(name, _)| name.as_str())
         .collect();
-    out.push_str(&pairs_tsv(p, a, o, &members, &shown, &want, Receiver::This));
-    let bare = bare_members(p, a, o);
+    out.push_str(&pairs_tsv(p, a, o, members, &shown, &want, Receiver::This));
+    let bare = a
+        .derived
+        .get_or_build_named("bare_members", o.fingerprint(), (), || {
+            bare_members(p, a, o)
+        });
     let names: BTreeSet<&str> = bare.keys().map(|(_, m)| m.as_str()).collect();
     out.push_str(&pairs_tsv(p, a, o, &bare, &names, &want, Receiver::Bare));
     out
@@ -204,7 +209,33 @@ pub fn asserted_fields_tsv(p: &Program, a: &Analysis, o: &Overlay, filter: &str)
 /// * `p` - The loaded image, for reading the strings.
 /// * `a` - Cross-references and functions.
 /// * `o` - User names, for each function's class.
-fn asserted_members(p: &Program, a: &Analysis, o: &Overlay) -> (BTreeMap<String, Asserted>, Named) {
+///
+/// # Returns
+///
+/// The shared field evidence and named member associations.
+fn asserted_members(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+) -> Arc<(BTreeMap<String, Asserted>, Named)> {
+    a.derived
+        .get_or_build_named("asserted_members", o.fingerprint(), (), || {
+            read_asserted(p, a, o)
+        })
+}
+
+/// Reads the assertion fields and class-member pairings together.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its analysis.
+/// * `o` - The names in force.
+///
+/// # Returns
+///
+/// The collected fields together with the names found in the same scan.
+fn read_asserted(p: &Program, a: &Analysis, o: &Overlay) -> (BTreeMap<String, Asserted>, Named) {
     use crate::analysis::members::{MEMBER_STRING_CAP, Spelled, this_members};
     let mut fields: BTreeMap<String, Asserted> = BTreeMap::new();
     let mut members = Named::new();
@@ -319,12 +350,12 @@ fn bare_members(p: &Program, a: &Analysis, o: &Overlay) -> Named {
             .filter_map(|s| s.from_entry)
             .collect();
         for entry in entries {
-            let passed = assert_conditions(p, a, entry).contains_key(target);
+            if !assert_conditions(p, a, entry).contains_key(target) {
+                continue;
+            }
             let name = name_of(a, o, entry);
-            let Some(class) = passed
-                .then(|| crate::analysis::classes::class_of(&name))
-                .flatten()
-                .filter(|c| !this.contains(*c))
+            let Some(class) =
+                crate::analysis::classes::class_of(&name).filter(|c| !this.contains(*c))
             else {
                 continue;
             };
@@ -348,8 +379,11 @@ fn bare_members(p: &Program, a: &Analysis, o: &Overlay) -> Named {
 pub(super) fn this_classes(p: &Program, a: &Analysis, o: &Overlay) -> Arc<BTreeSet<String>> {
     a.derived
         .get_or_build_named("this_classes", o.fingerprint(), (), || {
-            let (fields, _) = asserted_members(p, a, o);
-            fields.into_values().flat_map(|f| f.classes).collect()
+            asserted_members(p, a, o)
+                .0
+                .values()
+                .flat_map(|f| f.classes.iter().cloned())
+                .collect()
         })
 }
 
@@ -1292,8 +1326,13 @@ pub fn singletons_tsv(a: &Analysis, o: &Overlay, filter: &str) -> String {
         .iter()
         .filter(|(_, c)| keep(c))
         .collect();
+    let shown = if globals.len() > SINGLETONS_MAX {
+        format!(", showing {SINGLETONS_MAX} of {} globals", globals.len())
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "# {} thread-local + {} global singletons{}\n",
+        "# {} thread-local + {} global singletons{shown}{}\n",
         tls.len(),
         globals.len(),
         narrows(globals.len(), SINGLETONS_MAX, "singletons")
@@ -1319,6 +1358,29 @@ mod tests {
     use super::{Receiver, Tier, budgeted, render_pairs, site_list};
     use crate::analysis::Overlay;
     use crate::analysis::stated::Field;
+
+    /// Only global rows consume the cap reported in the heading.
+    ///
+    /// # Panics
+    ///
+    /// If the visible and total counts are confused.
+    #[test]
+    fn capped_singletons_show_both_counts() {
+        let mut a = crate::analysis::Analysis::default();
+        a.classes.tls_slots.insert(1, "T".to_owned());
+        for i in 0..=super::SINGLETONS_MAX {
+            a.classes
+                .global_hints
+                .insert(crate::num::from_usize(i), "G".to_owned());
+        }
+        let rows = super::singletons_tsv(&a, &Overlay::default(), "");
+        assert!(rows.contains("showing 400 of 401 globals"));
+        assert_eq!(
+            rows.lines().filter(|l| l.starts_with("global\t")).count(),
+            super::SINGLETONS_MAX
+        );
+        assert!(rows.contains("tls\t0x1"));
+    }
 
     /// Keeps a member at an interior reference beyond the displayed literal.
     #[test]
@@ -1349,7 +1411,12 @@ mod tests {
         );
         let mut o = Overlay::default();
         o.names.insert(0x1000, "Box::check".to_owned());
-        let (fields, members) = super::asserted_members(&p, &a, &o);
+        let assertions = super::asserted_members(&p, &a, &o);
+        assert!(std::sync::Arc::ptr_eq(
+            &assertions,
+            &super::asserted_members(&p, &a, &o)
+        ));
+        let (fields, members) = assertions.as_ref();
         assert!(fields.is_empty());
         assert_eq!(
             members[&("Box".to_owned(), "width".to_owned())],
