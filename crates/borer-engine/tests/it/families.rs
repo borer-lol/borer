@@ -45,17 +45,21 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The string literals on one line of code, up to a `//` comment.
+/// Scans one line of code up to a `//` comment.
 ///
 /// # Arguments
 ///
 /// * `line` - The line.
-fn literals(line: &str) -> Vec<String> {
+/// * `current` - The literal still open across a line break.
+///
+/// # Returns
+///
+/// The literals closed on this line.
+fn literals(line: &str, current: &mut Option<String>) -> Vec<String> {
     let mut out = Vec::new();
-    let mut current: Option<String> = None;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        match (&mut current, c) {
+        match (&mut *current, c) {
             (Some(s), '\\') => {
                 s.push(c);
                 if let Some(next) = chars.next() {
@@ -64,10 +68,10 @@ fn literals(line: &str) -> Vec<String> {
             }
             (Some(s), '"') => {
                 out.push(std::mem::take(s));
-                current = None;
+                *current = None;
             }
             (Some(s), _) => s.push(c),
-            (None, '"') => current = Some(String::new()),
+            (None, '"') => *current = Some(String::new()),
             (None, '/') if chars.peek() == Some(&'/') => break,
             (None, '\'') => {
                 let rest: String = chars.clone().take(2).collect();
@@ -82,17 +86,79 @@ fn literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Tells whether the item after a `#[cfg(test)]` is a module: the first
-/// line past its other attributes starts with `mod `.
+/// Skips a top-level test module through its unindented closing brace.
 ///
 /// # Arguments
 ///
-/// * `after` - The lines after the `#[cfg(test)]`.
-fn opens_test_module(after: &[&str]) -> bool {
-    after
+/// * `lines` - Rust source lines, starting at an outer attribute.
+///
+/// # Returns
+///
+/// The lines to skip, or zero for a production item.
+fn test_module_lines(lines: &[&str]) -> usize {
+    if lines.first() != Some(&"#[cfg(test)]") {
+        return 0;
+    }
+    let Some((at, line)) = lines.iter().enumerate().find(|(_, l)| {
+        !(l.starts_with("#[") || l.starts_with(' ') || l.starts_with(')') || l.trim().is_empty())
+    }) else {
+        return 0;
+    };
+    if !line.starts_with("mod ") {
+        return 0;
+    }
+    if line.ends_with(';') || line.ends_with('}') {
+        return at + 1;
+    }
+    let mut current = None;
+    lines[at + 1..]
         .iter()
-        .find(|l| !(l.starts_with("#[") || l.starts_with(' ') || l.starts_with(')')))
-        .is_some_and(|l| l.starts_with("mod "))
+        .position(|line| {
+            if *line == "}" && current.is_none() {
+                return true;
+            }
+            drop(literals(line, &mut current));
+            false
+        })
+        .map_or(0, |end| at + end + 2)
+}
+
+/// Checks that inline and external test modules do not hide later production items.
+///
+/// # Panics
+///
+/// If production items after a test module escape the check.
+#[test]
+fn production_resumes_after_test_modules() {
+    assert_eq!(
+        test_module_lines(&["#[cfg(test)]", "mod tests;", "fn kept() {}"]),
+        2
+    );
+    assert_eq!(
+        test_module_lines(&[
+            "#[cfg(test)]",
+            "mod tests {",
+            "    fn f() {",
+            "    }",
+            "}",
+            "fn kept() {}"
+        ]),
+        5
+    );
+    assert_eq!(
+        test_module_lines(&[
+            "#[cfg(test)]",
+            "mod tests {",
+            "    const CODE: &str = \"void run() {",
+            "}",
+            "\";",
+            "    const NAME: &str = \"Network::\";",
+            "}",
+            "fn kept() {}",
+        ]),
+        7
+    );
+    assert_eq!(test_module_lines(&["#[cfg(test)]", "fn helper() {}"]), 0);
 }
 
 /// No engine source spells a family's class or namespace in code.
@@ -111,15 +177,20 @@ fn engine_code_names_no_family() {
     for file in files {
         let text = fs::read_to_string(&file).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
+        let mut resume = 0;
         for (n, line) in lines.iter().enumerate() {
-            if line.starts_with("#[cfg(test)]") && opens_test_module(&lines[n + 1..]) {
-                break;
+            if n < resume {
+                continue;
+            }
+            resume = n + test_module_lines(&lines[n..]);
+            if n < resume {
+                continue;
             }
             let code = line.trim_start();
             if code.starts_with("//") {
                 continue;
             }
-            for lit in literals(code) {
+            for lit in literals(code, &mut None) {
                 if let Some(term) = FAMILY.iter().find(|t| lit.contains(**t)) {
                     hits.push(format!("{}:{}: {term} in \"{lit}\"", file.display(), n + 1));
                 }
@@ -140,6 +211,7 @@ fn engine_code_names_no_family() {
 /// When a literal is misread.
 #[test]
 fn literals_are_read_from_code_only() {
+    let literals = |line: &str| literals(line, &mut None);
     assert_eq!(literals(r#"let a = "x::y"; // "Game::""#), vec!["x::y"]);
     assert_eq!(literals(r#"f('"', "a\"b")"#), vec![r#"a\"b"#]);
     assert!(literals("let x = 1;").is_empty());
