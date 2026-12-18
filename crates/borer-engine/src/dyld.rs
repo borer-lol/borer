@@ -597,6 +597,9 @@ impl Walk<'_, '_> {
 
     /// Reads the imports table of a chained fixups payload.
     ///
+    /// A small table indexed by name offset remembers the whole first
+    /// word, including ordinal and weak flag. The addend is separate.
+    ///
     /// # Arguments
     ///
     /// * `data` - The payload.
@@ -633,6 +636,7 @@ impl Walk<'_, '_> {
             .min(ENTRIES_MAX);
         self.refused += usize::from(held < count);
         let mut out = Vec::with_capacity(held);
+        let mut recent = [None; 64];
         for k in 0..held {
             let entry = at.saturating_add(k * size);
             let raw = if size == 16 {
@@ -665,13 +669,21 @@ impl Walk<'_, '_> {
                     },
                 ),
             };
-            let named = (packed == 0)
-                .then(|| usize::try_from(name).ok())
-                .flatten()
-                .and_then(|n| symbols.checked_add(n))
-                .and_then(|n| name_at(data, n))
-                .filter(|_| self.known(ordinal));
-            out.push(named.map(|(n, _)| (self.intern(&n, ordinal, weak), addend)));
+            let slot = usize::from(name.to_le_bytes()[0]) % recent.len();
+            let index = match recent[slot] {
+                Some((word, index)) if word == raw => index,
+                _ => {
+                    let index = (packed == 0 && self.known(ordinal))
+                        .then(|| usize::try_from(name).ok())
+                        .flatten()
+                        .and_then(|n| symbols.checked_add(n))
+                        .and_then(|n| name_at(data, n))
+                        .map(|(n, _)| self.intern(&n, ordinal, weak));
+                    recent[slot] = Some((raw, index));
+                    index
+                }
+            };
+            out.push(index.map(|k| (k, addend)));
         }
         out
     }
@@ -1156,4 +1168,43 @@ pub(crate) fn read(
     let pic = m.header.flags & MH_PIE != 0 || SLID.contains(&m.header.filetype);
     settle(file, walk.claims, word, pic, &mut relocs);
     relocs
+}
+
+/// Repeated import words share names while each slot keeps its own addend.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If repeated import metadata overwrites per-entry attributes.
+#[test]
+fn repeated_import_words_keep_their_addends_and_weak_flags() {
+    let mut names = Names::for_file(1024);
+    let mut walk = Walk {
+        file: &[],
+        sections: &[],
+        index: Vec::new(),
+        segments: &[],
+        base: 0,
+        libraries: 1,
+        names: &mut names,
+        claims: Vec::new(),
+        taken: FxHashSet::default(),
+        imports: Vec::new(),
+        interned: BTreeMap::new(),
+        refused: 0,
+        fuel: ENTRIES_MAX,
+    };
+    let mut data = Vec::new();
+    for (word, addend) in [(1u32, 4i32), (1, -8), (0x101, 2), (2, 0), (2, 1)] {
+        data.extend_from_slice(&word.to_le_bytes());
+        data.extend_from_slice(&addend.to_le_bytes());
+    }
+    let symbols = data.len();
+    data.extend_from_slice(b"_sample\0");
+    assert_eq!(
+        walk.import_table(&data, 0, symbols, 5, 2, 0),
+        [Some((0, 4)), Some((0, -8)), Some((1, 2)), None, None]
+    );
+    assert_eq!(walk.imports.len(), 2);
+    assert!(walk.imports[1].weak);
 }
