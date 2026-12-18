@@ -226,6 +226,32 @@ fn constant_value(program: &Program, ty: &str, addr: u64) -> Option<String> {
     }
 }
 
+/// The table casts on a line, by element priority then position. An
+/// address cast to different types keeps the first qualifying type.
+///
+/// # Arguments
+///
+/// * `line` - One line of the decompilation.
+///
+/// # Returns
+///
+/// Each element index paired with the text after the hexadecimal prefix.
+fn table_casts(line: &str) -> Vec<(usize, &str)> {
+    let mut hits = Vec::new();
+    for (at, marker) in line.match_indices("*)0x") {
+        let before = &line[..at];
+        if let Some(kind) = ELEMENTS.iter().position(|&(ty, _, _)| {
+            before
+                .strip_suffix(ty)
+                .is_some_and(|head| head.ends_with("(("))
+        }) {
+            hits.push((kind, &line[at + marker.len()..]));
+        }
+    }
+    hits.sort_by_key(|&(kind, _)| kind);
+    hits
+}
+
 /// The tables the text indexes with a bound, each once, in address order.
 ///
 /// # Arguments
@@ -235,52 +261,48 @@ fn constant_value(program: &Program, ty: &str, addr: u64) -> Option<String> {
 fn find_tables(text: &str, program: &Program) -> Vec<Table> {
     let mut found: BTreeMap<u64, Table> = BTreeMap::new();
     let mut bounds: BTreeMap<&str, Option<u64>> = BTreeMap::new();
-    let heads: Vec<String> = ELEMENTS
-        .iter()
-        .map(|(ty, _, _)| format!("(({ty}*)0x"))
-        .collect();
-    for line in text
-        .lines()
-        .filter(|l| !l.starts_with("//") && l.contains("*)0x"))
-    {
-        for (&(ty, size, signed), head) in ELEMENTS.iter().zip(&heads) {
-            let mut rest = line;
-            while let Some(k) = rest.find(head.as_str()) {
-                let after = rest.get(k + head.len()..).unwrap_or("");
-                rest = after;
-                let digits = after
-                    .find(|c: char| !c.is_ascii_hexdigit())
-                    .unwrap_or(after.len());
-                let Some(index) = after
-                    .get(digits..)
-                    .and_then(|t| t.strip_prefix(")["))
-                    .and_then(bracketed)
-                else {
-                    continue;
-                };
-                let Ok(addr) = u64::from_str_radix(after.get(..digits).unwrap_or(""), 16) else {
-                    continue;
-                };
-                let Some(len) = *bounds.entry(index).or_insert_with(|| bound(text, index)) else {
-                    continue;
-                };
-                let readonly = program
-                    .section_at(addr)
-                    .is_some_and(|s| s.readable && !s.writable && !s.executable);
-                let held = program
+    for line in text.lines().filter(|l| !l.starts_with("//")) {
+        for (kind, after) in table_casts(line) {
+            let (ty, size, signed) = ELEMENTS[kind];
+            let digits = after
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(after.len());
+            let Some(index) = after
+                .get(digits..)
+                .and_then(|t| t.strip_prefix(")["))
+                .and_then(bracketed)
+            else {
+                continue;
+            };
+            let hex = &after[..digits];
+            let Ok(addr) = u64::from_str_radix(hex, 16) else {
+                continue;
+            };
+            let Some(len) = *bounds.entry(index).or_insert_with(|| bound(text, index)) else {
+                continue;
+            };
+            if len > ENTRIES_MAX || found.contains_key(&addr) {
+                continue;
+            }
+            let readonly = program
+                .section_at(addr)
+                .is_some_and(|s| s.readable && !s.writable && !s.executable);
+            if readonly
+                && program
                     .read_va(addr, usize::try_from(len * size).unwrap_or(usize::MAX))
-                    .is_some();
-                if readonly && held && len <= ENTRIES_MAX {
-                    let spelled = format!("{head}{})", after.get(..digits).unwrap_or(""));
-                    found.entry(addr).or_insert(Table {
-                        spelled,
+                    .is_some()
+            {
+                found.insert(
+                    addr,
+                    Table {
+                        spelled: format!("(({ty}*)0x{hex})"),
                         ty,
                         size,
                         signed,
                         addr,
                         len,
-                    });
-                }
+                    },
+                );
             }
         }
     }
@@ -411,6 +433,22 @@ fn entry(v: u64, size: u64, signed: bool) -> String {
     } else {
         format!("{v:#x}")
     }
+}
+
+/// Casts on the same line retain element priority, even inside another
+/// pair of parentheses, while an unrelated cast is ignored.
+///
+/// # Panics
+///
+/// When either supported cast is missed or they are returned out of order.
+#[test]
+fn mixed_table_casts_preserve_element_priority() {
+    let line = "f(((int32_t*)0x100)[i], ((uint8_t*)0x200)[i], ((char*)0x300)[i]);";
+    let casts: Vec<_> = table_casts(line)
+        .into_iter()
+        .map(|(kind, tail)| (ELEMENTS[kind].0, tail.split(')').next()))
+        .collect();
+    assert_eq!(casts, [("uint8_t", Some("200")), ("int32_t", Some("100"))]);
 }
 
 /// The sign of a C decimal literal is a separate operator. Its positive
