@@ -344,7 +344,7 @@ mod tests {
         let p = Program::raw((0..32).collect(), Arch::X86_64, 0, None, sections);
         let rows = hex_rows(&p, 0x1000, 64);
         assert_eq!(rows.spans.len(), 64);
-        for (pair, byte) in rows.spans.chunks_exact(2).zip(0u8..) {
+        for (pair, byte) in rows.spans.as_chunks::<2>().0.iter().zip(0u8..) {
             assert_eq!(pair[0].fill, HexFill::Unmapped);
             assert_eq!(pair[1].fill, HexFill::Bytes(vec![byte]));
         }
