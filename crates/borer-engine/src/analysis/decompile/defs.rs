@@ -11,6 +11,7 @@
 //! the text indexes is declared `extern` at its stated length.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::analysis::utypes::{TypeExpr, UserType, width_of};
 use crate::program::Program;
@@ -175,13 +176,13 @@ impl Defs<'_> {
                 continue;
             }
             if off > at {
-                body.push_str(&format!("uint8_t pad_{at:x}[{:#x}]; ", off - at));
+                let _ = write!(body, "uint8_t pad_{at:x}[{:#x}]; ", off - at);
             }
-            body.push_str(&format!("{spelled}; "));
+            let _ = write!(body, "{spelled}; ");
             at = off + width;
         }
         if s.size > at {
-            body.push_str(&format!("uint8_t pad_{at:x}[{:#x}]; ", s.size - at));
+            let _ = write!(body, "uint8_t pad_{at:x}[{:#x}]; ", s.size - at);
         }
         self.lines.push(format!("struct {tag} {{ {body}}};"));
     }
@@ -404,6 +405,7 @@ mod tests {
     use crate::analysis::utypes::{TypeExpr, UserField, UserStruct, UserType};
     use crate::dwarf::Global;
     use crate::program::{Arch, Program};
+    use std::fmt::Write as _;
 
     /// Builds an image whose debug information states `struct pair { short
     /// key; char *name; }`, the typedef `PAIR` of it, `struct node` holding
@@ -465,7 +467,7 @@ mod tests {
         let mut text = String::from("struct pair table[4];\n\n");
         for i in 0..=super::TABLES_MAX {
             let name = format!("values{i}");
-            text.push_str(&format!("use_item({name}[0]);\n"));
+            writeln!(text, "use_item({name}[0]);").unwrap();
             p.debug_globals.insert(
                 i,
                 Global {

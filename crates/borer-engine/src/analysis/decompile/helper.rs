@@ -10,7 +10,7 @@
 //! needs no definition.
 
 use std::collections::BTreeSet;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use super::expr::{Expr, Op, UnOp, fold, mask_bits, sext, unary};
 use super::expr::{
@@ -901,7 +901,7 @@ impl Helper {
                     (4, 0x0f0f_0f0f_0f0f_0f0f),
                 ] {
                     let m = m & mask_bits(w);
-                    steps.push_str(&format!("x = ((x >> {k}) & {m:#x}) | ((x & {m:#x}) << {k}), "));
+                    let _ = write!(steps, "x = ((x >> {k}) & {m:#x}) | ((x & {m:#x}) << {k}), ");
                 }
                 format!("({steps}__builtin_bswap{w}(x))")
             }),
@@ -1100,9 +1100,10 @@ fn generic(h: Helper, widths: &[u8], ret: Option<u8>, body: impl Fn(u8) -> Strin
         } else {
             String::new()
         };
-        picks.push_str(&format!(
+        let _ = write!(
+            picks,
             "int{w}_t: {back}{h}{w}((uint{w}_t)(x)), uint{w}_t: {h}{w}(x), "
-        ));
+        );
     }
     lines.push(format!(
         "#define {h}(x) _Generic((x), {picks}default: {h}{widest}(x))"

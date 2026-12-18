@@ -41,7 +41,7 @@ use crate::program::SymbolKind;
 use cir::{CTy, Item, Name, Proto};
 use helper::Helper;
 use lift::{Declared::Stated, declared_at, import_tables};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Most bytes a function's body may take on its one line to be defined in
 /// a unit that calls it.
@@ -132,6 +132,9 @@ const LIBC: &str = "\
      wcslen wcsncat wcsncmp wcsncpy wcspbrk wcsrchr wcsrtombs wcsspn wcsstr wcstod wcstok \
      wcstol wcstombs wcstoul wcsxfrm wctob wctomb wmemchr wmemcmp wmemcpy wmemmove wmemset \
      wprintf wscanf";
+
+/// C library names shared by function and object declaration checks.
+static LIBC_NAMES: LazyLock<BTreeSet<&str>> = LazyLock::new(|| LIBC.split_whitespace().collect());
 
 /// The segment registers a Linux text reads its thread block through,
 /// with the width of the block's first word: `fs` on x86-64, `gs` on x86.
@@ -858,7 +861,7 @@ fn stated_words(t: &crate::analysis::protos::CType, program: &Program) -> Option
 /// * `format` - The binary's format, which picks the platform.
 pub(super) fn implementation_named(name: &str, format: crate::program::BinaryFormat) -> bool {
     name.starts_with('_')
-        || LIBC.split_whitespace().any(|n| n == name)
+        || LIBC_NAMES.contains(name)
         || crate::analysis::typelib::declared(name, format).is_some()
 }
 
@@ -1755,7 +1758,7 @@ pub(super) fn declarable(name: &str, ix: &Index) -> bool {
         || name.starts_with("PTRDIFF_")
         || name.starts_with("M_")
         || standard_type(name)
-        || LIBC.split_whitespace().any(|n| n == name);
+        || LIBC_NAMES.contains(name);
     let ambiguous = ix.functions.contains_key(name) && ix.data.contains_key(name);
     !reserved && !ambiguous
 }
