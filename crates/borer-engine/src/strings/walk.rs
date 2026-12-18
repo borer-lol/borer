@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{
     Encoding, RawStringSpan, StringHit, drop_code_runs, find_ascii_spans, find_wide_spans,
@@ -169,6 +169,8 @@ pub(crate) struct StringWalks {
     /// A .NET assembly's user strings in place of the runs walked in its
     /// `#US`; empty for every other program.
     user: Vec<StringHit>,
+    /// Default literal boundaries, grouped lazily per encoding on the first visible page.
+    literals: [OnceLock<Vec<RawStringSpan>>; 3],
 }
 
 impl StringWalks {
@@ -239,6 +241,7 @@ pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
             ascii: drop_code_runs(p, a, find_ascii_spans(&p.bytes, WALK_MIN), WALK_MIN),
             utf16: drop_code_runs(p, a, utf16, WALK_MIN),
             user,
+            literals: std::array::from_fn(|_| OnceLock::new()),
         }
     })
 }
@@ -535,11 +538,10 @@ pub fn string_rows(
     offset: usize,
     limit: usize,
 ) -> StringRows {
-    let rows = if min >= WALK_MIN {
-        walks(p, a).rows(encoding, min)
-    } else {
-        walk_rows(p, a, encoding, min)
-    };
+    let held = (min >= WALK_MIN).then(|| walks(p, a));
+    let rows = held
+        .as_ref()
+        .map_or_else(|| walk_rows(p, a, encoding, min), |w| w.rows(encoding, min));
     let lowered = filter.map(Needle::new);
     let needle = lowered.as_ref();
     let mut page = Vec::new();
@@ -554,14 +556,23 @@ pub fn string_rows(
         }
         total += 1;
     }
-    let literals = if page.is_empty() {
-        Vec::new()
-    } else {
+    let grouped = || {
         let spans = rows.iter().filter_map(|row| match row {
             StringRow::Span(s) => Some(*s),
             StringRow::Hit(_) => None,
         });
         super::literals(&p.bytes, spans.collect())
+    };
+    let local;
+    let literals: &[RawStringSpan] = if page.is_empty() {
+        &[]
+    } else if let Some(walk) = &held
+        && min == WALK_MIN
+    {
+        walk.literals[encoding as usize].get_or_init(grouped)
+    } else {
+        local = grouped();
+        &local
     };
     let mut last = None;
     StringRows {
@@ -575,7 +586,7 @@ pub fn string_rows(
                 va: p.offset_to_va(row.off()),
                 len: row.char_len(),
                 encoding: row.encoding(),
-                text: row.display_on_page(&p.bytes, &literals, &mut last),
+                text: row.display_on_page(&p.bytes, literals, &mut last),
             })
             .collect(),
     }
@@ -641,6 +652,7 @@ mod tests {
             ascii: find_ascii_spans(&p.bytes, WALK_MIN),
             utf16: find_wide_spans(&p.bytes, WALK_MIN),
             user: Vec::new(),
+            literals: std::array::from_fn(|_| OnceLock::new()),
         };
         for encoding in [
             StringEncoding::Ascii,
@@ -876,6 +888,36 @@ off=0x16 15 utf16 \"wide stringxyzw\"
         assert_eq!(crate::text::aimed_lines(&all), 2, "{all}");
         let last = page(2);
         assert!(last.contains("0x13 9 ascii \"<\\/system>\""), "{last}");
+    }
+
+    /// Repeated default pages reuse literal boundaries across filters.
+    /// The encoding changes which runs may join, so each groups separately.
+    ///
+    /// # Panics
+    ///
+    /// If changing pages repeats the literal grouping.
+    #[test]
+    fn default_pages_share_their_literal_groups() {
+        let p = program();
+        let a = Analysis::default();
+        for filter in [None, Some("abc")] {
+            let page = string_rows(&p, &a, StringEncoding::Both, WALK_MIN, filter, 0, 10);
+            assert!(page.total > 0);
+        }
+        let held = walks(&p, &a);
+        let groups = || held.literals.iter().filter(|l| l.get().is_some()).count();
+        assert_eq!(groups(), 1);
+        assert!(held.literals[StringEncoding::Both as usize].get().is_some());
+        let builds = a.derived.builds();
+        let page = string_rows(&p, &a, StringEncoding::Ascii, WALK_MIN, None, 0, 10);
+        assert!(page.total > 0);
+        assert_eq!(groups(), 2);
+        assert!(
+            held.literals[StringEncoding::Ascii as usize]
+                .get()
+                .is_some()
+        );
+        assert_eq!(a.derived.builds(), builds);
     }
 
     /// A filtered total includes matches before and after the requested page.
