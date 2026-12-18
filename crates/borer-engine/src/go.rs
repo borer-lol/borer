@@ -400,8 +400,10 @@ struct Parsed<'a> {
     /// The file and line sub-tables the header named, `None` for the
     /// 1.2 layout, which carries none.
     lines: Option<Lines>,
-    /// Every function's `(entry, name)`, in table order.
-    funcs: Vec<(u64, &'a str)>,
+    /// Every function's entry in table order, without the end sentinel.
+    entries: Vec<u64>,
+    /// One name per entry, borrowed until the loader makes symbols.
+    funcs: Vec<&'a str>,
 }
 
 /// Reads the fixed fields of a table header that starts at `head` in a view.
@@ -507,13 +509,13 @@ fn parse<'a>(
         Some(t) => t.checked_add(u64::from(v.u32(at)?)),
         None => v.word(at),
     };
+    let mut entries = Vec::with_capacity(nfunc);
     let mut funcs = Vec::with_capacity(nfunc);
-    for k in 0..=nfunc {
+    for k in 0..nfunc {
         let row = table.checked_add(k.checked_mul(stride)?)?;
         let entry = entry_at(row)?;
-        if k == nfunc {
-            funcs.push((entry, ""));
-            break;
+        if entries.last().is_some_and(|&last| last >= entry) {
+            return None;
         }
         let off = match text {
             Some(_) => saturating_usize(u64::from(v.u32(row.checked_add(4)?)?)),
@@ -524,14 +526,14 @@ fn parse<'a>(
             return None;
         }
         let name_off = saturating_usize(u64::from(v.u32(record.checked_add(half)?)?));
-        funcs.push((entry, v.name(names.checked_add(name_off)?)?));
+        entries.push(entry);
+        funcs.push(v.name(names.checked_add(name_off)?)?);
     }
-    let end = funcs.pop()?.0;
-    let ordered =
-        funcs.windows(2).all(|p| p[0].0 < p[1].0) && funcs.last().is_some_and(|last| last.0 <= end);
-    (ordered && funcs.iter().all(|(entry, _)| code(*entry))).then_some(Parsed {
+    let end = entry_at(table.checked_add(nfunc.checked_mul(stride)?)?)?;
+    (*entries.last()? <= end && entries.iter().copied().all(code)).then_some(Parsed {
         version,
         lines,
+        entries,
         funcs,
     })
 }
@@ -635,9 +637,8 @@ fn module_text<'a>(
     ))
 }
 
-/// A function table found, with its functions as `(entry, name)` in
-/// address order.
-type Found<'a> = (Pclntab, Vec<(u64, &'a str)>);
+/// A function table with one borrowed name for each entry.
+type Found<'a> = (Pclntab, Vec<&'a str>);
 
 /// Finds and reads the Go function table of an image.
 ///
@@ -655,7 +656,7 @@ type Found<'a> = (Pclntab, Vec<(u64, &'a str)>);
 ///
 /// # Returns
 ///
-/// The table and its functions as `(entry, name)` in address order.
+/// The table and its matching function names in address order.
 ///
 /// # Errors
 ///
@@ -700,7 +701,7 @@ pub(crate) fn find<'a>(
         let table = Pclntab {
             version: parsed.version,
             at,
-            entries: parsed.funcs.iter().map(|f| f.0).collect(),
+            entries: parsed.entries,
             lines: parsed.lines,
         };
         Some((table, parsed.funcs))
@@ -740,7 +741,8 @@ pub(crate) fn find<'a>(
 ///
 /// # Arguments
 ///
-/// * `funcs` - The table's `(entry, name)` pairs.
+/// * `table` - The function table.
+/// * `funcs` - One name for each entry of `table`.
 /// * `symbols` - The symbols the file states, which win.
 /// * `names` - The load's name budget, charged with each name copied.
 ///
@@ -748,18 +750,57 @@ pub(crate) fn find<'a>(
 ///
 /// The new symbols, as local functions, in address order.
 pub(crate) fn symbols(
-    funcs: &[(u64, &str)],
+    table: &Pclntab,
+    funcs: &[&str],
     symbols: &[Symbol],
     names: &mut crate::text::Names,
 ) -> Vec<Symbol> {
     let named = crate::program::named_code(symbols);
-    funcs
+    table
+        .entries
         .iter()
+        .copied()
+        .zip(funcs)
         .filter(|(entry, _)| !named.contains(entry))
         .map(|(entry, name)| Symbol {
             name: names.take_line(name),
-            addr: *entry,
+            addr: entry,
             kind: SymbolKind::Local,
         })
         .collect()
+}
+
+/// The terminal address can equal the last entry and carries no name.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If the final boundary is reported as an entry.
+#[test]
+fn the_end_sentinel_never_becomes_a_function() {
+    let words = [
+        0xffff_fffbu32,
+        0x0401_0000,
+        2,
+        0x1000,
+        32,
+        0x1010,
+        40,
+        0x1010,
+        0x1000,
+        48,
+        0x1010,
+        50,
+    ];
+    let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    bytes.extend_from_slice(b"a\0b\0");
+    let table = |bytes: &[u8]| {
+        parse(View { bytes, word: 4 }, 0, &|_| true, None).map(|p| {
+            assert_eq!(p.funcs, ["a", "b"]);
+            p.entries
+        })
+    };
+    assert_eq!(table(&bytes), Some(vec![0x1000, 0x1010]));
+    bytes[28] = 0x0f;
+    assert!(table(&bytes).is_none());
 }
