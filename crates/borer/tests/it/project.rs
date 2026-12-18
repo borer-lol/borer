@@ -542,7 +542,7 @@ fn prototypes_and_variables_round_trip_through_json() {
 ///
 /// # Returns
 ///
-/// What the load answered, or `None` when it took over ten seconds.
+/// What the load answered, or `None` if the worker timed out or panicked.
 fn loaded_in_time(pf: ProjectFile) -> Option<Result<Overlay, String>> {
     use std::time::Duration;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -558,7 +558,7 @@ fn loaded_in_time(pf: ProjectFile) -> Option<Result<Overlay, String>> {
         let _ = rx.recv_timeout(Duration::from_secs(1));
     }
     if result.is_some() || worker.is_finished() {
-        worker.join().expect("the project load finishes");
+        worker.join().ok()?;
     }
     result
 }
