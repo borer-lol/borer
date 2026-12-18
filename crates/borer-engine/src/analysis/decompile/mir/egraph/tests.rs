@@ -604,6 +604,26 @@ fn is_udiv(n: &Inst) -> bool {
     )
 }
 
+/// Lowering the eight-bit multiplier for three by one gives zero at
+/// three and two at seven. No positive integer divisor has both results.
+///
+/// # Panics
+///
+/// If either rounded multiplier is treated as exact division.
+#[test]
+fn division_rejects_an_inexact_third() {
+    let unsigned = udiv_case(8, 3, u64::MAX);
+    assert!(!makes(&unsigned, Rule::UDivMagic, is_udiv));
+    let signed = sdiv_case(8, 3, Fix::DividendBit, u64::MAX);
+    assert!(!makes(&signed, Rule::SDivMagic, |node| matches!(
+        node,
+        Inst::Bin {
+            op: BinOp::SDiv,
+            ..
+        }
+    )));
+}
+
 /// An unsigned multiply-high and shift by a compiler's constant is the
 /// quotient at every width, with and without the add fix; a constant one
 /// off is never taken for a quotient it does not compute.

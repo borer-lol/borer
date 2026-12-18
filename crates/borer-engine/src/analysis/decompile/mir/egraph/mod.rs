@@ -526,18 +526,25 @@ impl EGraph {
     ///
     /// Each round reads the forms as they stood at its start, applies the
     /// rules in their order to each in class order, and joins what they
-    /// found at its end.
+    /// found at its end. No rule matches a helper at the root, so helpers
+    /// stay visible as operands without copying their argument vectors.
     ///
     /// # Arguments
     ///
     /// * `rules` - The rules, applied in this order.
     pub(in super::super) fn saturate(&mut self, rules: &[Rule]) {
+        let mut snapshot = Vec::with_capacity(self.count);
         for _ in 0..ITERATIONS {
-            let snapshot: Vec<(Val, Inst)> = (0..self.classes.len())
-                .map(val)
-                .filter(|&id| self.find(id) == id)
-                .flat_map(|id| self.nodes(id).iter().map(move |n| (id, n.clone())))
-                .collect::<Vec<_>>();
+            snapshot.clear();
+            for id in (0..self.classes.len()).map(val) {
+                if self.find(id) == id && matches!(self.ty(id), MTy::I(_)) {
+                    for node in self.nodes(id) {
+                        if !matches!(node, Inst::Helper { .. }) {
+                            snapshot.push((id, node.clone()));
+                        }
+                    }
+                }
+            }
             let before = self.count;
             let mut found = Vec::new();
             'rules: for rule in rules {
