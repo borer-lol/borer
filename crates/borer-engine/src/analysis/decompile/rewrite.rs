@@ -146,6 +146,9 @@ pub(super) fn merge_chains(lines: &mut Vec<String>) -> bool {
 /// read, and nothing in between leaves the block, opens a loop or is a
 /// label another path could enter by.
 ///
+/// A fold introduces no temporary and removes only its own name. Keep
+/// line numbers stable until all indexed reads have been rewritten.
+///
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
@@ -156,20 +159,18 @@ pub(super) fn merge_chains(lines: &mut Vec<String>) -> bool {
 pub(super) fn fold_temp_copies(lines: &mut Vec<String>) -> bool {
     let is_param = |w: &str| w == "this" || is_param_name(w);
     let mut changed = false;
-    let mut uses = temp_uses(lines);
+    let uses = temp_uses(lines);
     if uses.is_empty() {
         return false;
     }
-    let mut i = 0;
-    while i < lines.len() {
+    let mut dropped = Vec::new();
+    for i in 0..lines.len() {
         let t = lines[i].trim();
         let Some(stmt) = t.strip_suffix(';') else {
-            i += 1;
             continue;
         };
         let parts: Vec<&str> = stmt.split(" = ").collect();
         let Some((value, targets)) = parts.split_last() else {
-            i += 1;
             continue;
         };
         let tmp = targets.iter().copied().find(|w| is_temp_name(w));
@@ -181,7 +182,6 @@ pub(super) fn fold_temp_copies(lines: &mut Vec<String>) -> bool {
                 (targets.len() == 1 && is_ident(value) && !is_temp_name(value)).then_some(*value)
             });
         let (Some(tmp), Some(var)) = (tmp, var) else {
-            i += 1;
             continue;
         };
         let plain_targets = targets.iter().all(|w| is_ident(w));
@@ -193,7 +193,6 @@ pub(super) fn fold_temp_copies(lines: &mut Vec<String>) -> bool {
                 .all(|&j| j == i || !writes_var(lines[j].trim(), tmp))
             && named.first().is_none_or(|&j| j >= i);
         if !fits {
-            i += 1;
             continue;
         }
         let last = named.last().copied().filter(|&j| j > i);
@@ -210,7 +209,6 @@ pub(super) fn fold_temp_copies(lines: &mut Vec<String>) -> bool {
             })
         });
         if !clear {
-            i += 1;
             continue;
         }
         let (tmp, var) = (tmp.to_owned(), var.to_owned());
@@ -221,22 +219,23 @@ pub(super) fn fold_temp_copies(lines: &mut Vec<String>) -> bool {
         } else {
             Some(format!("{pad}{} = {value};", kept.join(" = ")))
         };
-        for line in lines.iter_mut().skip(i + 1) {
-            if mentions_ident(line, &tmp) {
-                *line = rename_word(line, &tmp, &var);
-            }
+        for &j in named.iter().filter(|&&j| j > i) {
+            lines[j] = rename_word(&lines[j], &tmp, &var);
         }
         match rewritten {
-            Some(r) => {
-                lines[i] = r;
-                i += 1;
-            }
-            None => {
-                lines.remove(i);
-            }
+            Some(r) => lines[i] = r,
+            None => dropped.push(i),
         }
-        uses = temp_uses(lines);
         changed = true;
+    }
+    if !dropped.is_empty() {
+        let mut dropped = dropped.into_iter().peekable();
+        let mut i = 0;
+        lines.retain(|_| {
+            let keep = dropped.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
     }
     changed
 }
