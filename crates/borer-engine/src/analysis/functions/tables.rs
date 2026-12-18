@@ -95,20 +95,25 @@ fn prev_instructions(
     want: usize,
 ) -> Option<Vec<Instruction>> {
     /// How far back a chain may start, in bytes.
-    const MAX_BACK: u64 = 64;
-    let mut best: Option<Vec<Instruction>> = None;
-    for back in 1..=MAX_BACK.min(va) {
+    const MAX_BACK: usize = 64;
+    let decoded = [const { std::cell::OnceCell::new() }; MAX_BACK];
+    let mut best = Vec::new();
+    let mut chain = Vec::new();
+    for back in 1..=from_usize(MAX_BACK).min(va) {
         let start = va - back;
         if !crate::analysis::is_executable_va(program, start) {
             continue;
         }
-        let mut chain = Vec::new();
+        chain.clear();
         let mut cur = start;
         while cur < va {
-            let Some(instr) = decode_at(program, bitness, cur) else {
+            let Some(cell) = decoded.get(usize::try_from(va - cur - 1).ok()?) else {
                 break;
             };
-            if instr.code() == Code::INVALID {
+            let Some(instr) = *cell.get_or_init(|| decode_at(program, bitness, cur)) else {
+                break;
+            };
+            if instr.code() == Code::INVALID || instr.next_ip() <= cur {
                 break;
             }
             cur = instr.next_ip();
@@ -118,12 +123,28 @@ fn prev_instructions(
             if chain.len() >= want {
                 return Some(chain);
             }
-            if chain.len() > best.as_ref().map_or(0, Vec::len) {
-                best = Some(chain);
+            if chain.len() > best.len() {
+                std::mem::swap(&mut best, &mut chain);
             }
         }
     }
-    best
+    (!best.is_empty()).then_some(best)
+}
+
+/// Overlapping decodes keep the first sufficient chain and fall back to
+/// the longest one when the target length is unavailable.
+///
+/// # Panics
+///
+/// When the three adjacent no-ops cannot be decoded in order.
+#[test]
+fn previous_instructions_reuse_the_suffix() {
+    let p = Program::raw_x64(&[0x90, 0x90, 0x90, 0xc3]);
+    for (want, start) in [(2, 0x1001), (4, 0x1000)] {
+        let got = prev_instructions(&p, 64, 0x1003, want).expect("a suffix");
+        assert_eq!(got.first().map(Instruction::ip), Some(start));
+        assert_eq!(got.last().map(Instruction::next_ip), Some(0x1003));
+    }
 }
 
 /// Resolves the bounded jump table feeding the indirect jump at `jmp_va`.

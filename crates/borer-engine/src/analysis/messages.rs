@@ -181,8 +181,15 @@ fn code_referrers(
     analysis: &Analysis,
     codes: &[u32],
 ) -> FxHashMap<u32, Vec<u64>> {
-    let wanted: FxHashSet<u32> = codes.iter().copied().collect();
     let mut out: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
+    if codes.is_empty() {
+        return out;
+    }
+    let wanted: FxHashSet<u32> = codes.iter().copied().collect();
+    let mut first = [false; 256];
+    for &code in codes {
+        first[usize::from(code.to_le_bytes()[0])] = true;
+    }
     for section in program.sections.iter().filter(|s| s.executable) {
         let start = usize::try_from(section.file_off.0).unwrap_or(usize::MAX);
         let len = usize::try_from(section.file_size).unwrap_or(0);
@@ -190,6 +197,9 @@ fn code_referrers(
             continue;
         };
         for (i, window) in bytes.windows(4).enumerate() {
+            if !first[usize::from(window[0])] {
+                continue;
+            }
             let Ok(word) = <[u8; 4]>::try_from(window) else {
                 continue;
             };
@@ -208,6 +218,28 @@ fn code_referrers(
         dedup_sorted(list);
     }
     out
+}
+
+/// Shares referrers between accessor discovery and catalog reads.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its registered classes and functions.
+///
+/// # Returns
+///
+/// The registered identifiers and the addresses that reference them.
+fn registered_referrers(
+    program: &Program,
+    analysis: &Analysis,
+) -> std::sync::Arc<FxHashMap<u32, Vec<u64>>> {
+    let codes: Vec<_> = analysis.classes.ids.values().copied().collect();
+    analysis
+        .derived
+        .get_or_build("message_referrers", codes.clone(), || {
+            code_referrers(program, analysis, &codes)
+        })
 }
 
 /// The catalog: every registered class whose name contains `filter`, with
@@ -233,9 +265,10 @@ pub fn catalog(
         .iter()
         .filter(|(class, _)| q.is_empty() || class.to_lowercase().contains(&q))
         .collect();
-    let codes: Vec<u32> = picked.iter().map(|(_, c)| **c).collect();
-    let referrers = code_referrers(program, analysis, &codes);
-    let referrers = &referrers;
+    if picked.is_empty() {
+        return Vec::new();
+    }
+    let referrers = registered_referrers(program, analysis);
     super::striped_with(
         &picked,
         PAR_MIN,
@@ -275,8 +308,7 @@ pub fn catalog(
 /// * `program` - The loaded image.
 /// * `analysis` - Discovery results with the registered codes and classes.
 fn id_accessors(program: &Program, analysis: &Analysis) -> Vec<(String, IdHome)> {
-    let codes: Vec<u32> = analysis.classes.ids.values().copied().collect();
-    let referrers = code_referrers(program, analysis, &codes);
+    let referrers = registered_referrers(program, analysis);
     analysis
         .classes
         .ids
