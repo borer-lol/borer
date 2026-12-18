@@ -537,24 +537,23 @@ impl Lift<'_, '_> {
         if i.sets && self.ex.flags_needed == 0 {
             self.ex.flags = Flags::Unknown;
         } else if i.sets {
-            let asked = next_reader(later);
             let (readers, reset) = flags::readers(later);
             let zero_sign = |c: &Cond| matches!(c, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl);
             let only_zero_sign = (reset || !self.flags_out) && readers.iter().all(zero_sign);
-            let kept = asked.filter(|c| only_zero_sign || !zero_sign(c));
+            let kept = readers
+                .first()
+                .copied()
+                .filter(|c| only_zero_sign || !zero_sign(c));
             let old = self.ex.flags.clone();
             self.ex.flags = match kind {
                 DpKind::Add | DpKind::Cmn => Flags::Add(a, b, 32),
                 DpKind::Sub | DpKind::Cmp => Flags::Cmp(a, b, 32),
                 DpKind::Rsb => Flags::Cmp(b, a, 32),
                 DpKind::Adc => flags::with_carry(&a, &b, &carry(), &r),
-                DpKind::Sbc => {
-                    let (readers, reset) = flags::readers(later);
-                    (reset || !self.flags_out)
-                        .then(|| flags::wide_compare(&old, &a, &b, &readers))
-                        .flatten()
-                        .unwrap_or_else(|| flags::with_carry(&a, &not(b.clone()), &carry(), &r))
-                }
+                DpKind::Sbc => (reset || !self.flags_out)
+                    .then(|| flags::wide_compare(&old, &a, &b, &readers))
+                    .flatten()
+                    .unwrap_or_else(|| flags::with_carry(&a, &not(b.clone()), &carry(), &r)),
                 DpKind::Rsc => flags::with_carry(&b, &not(a), &carry(), &r),
                 DpKind::And
                 | DpKind::Tst
