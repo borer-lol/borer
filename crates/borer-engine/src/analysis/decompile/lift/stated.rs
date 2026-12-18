@@ -799,6 +799,102 @@ impl Popped {
     }
 }
 
+/// Returns the bytes of arguments a callee is known to pop on return.
+///
+/// A function states it with its own `ret imm16`, an import with its
+/// prototype, and a C runtime import pops nothing. On a 32-bit target a
+/// function with no `ret` of its own (one that ends in a jump to
+/// another, `jmp [edx+0x50]` passing its own argument on) states
+/// nothing, nor does an import of another library without a prototype
+/// or with one stated without a convention ([`Pops::Unstated`]), or a
+/// callee the call does not name. A 64-bit callee pops what its
+/// `ret` says, nothing when it has none.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the target.
+/// * `target` - The callee's entry, when the call names it.
+/// * `reached` - The callee's entry or the import slot the call goes
+///   through.
+///
+/// # Returns
+///
+/// The bytes, or `None` when nothing states them.
+pub(in crate::analysis::decompile) fn stated_pop(
+    ctx: &Ctx<'_>,
+    target: Option<u64>,
+    reached: Option<u64>,
+) -> Option<u32> {
+    pop_evidence(ctx, target, reached).bytes
+}
+
+/// The count and its evidence from a single callee lookup.
+#[derive(Default)]
+pub(super) struct PopEvidence {
+    /// The bytes the callee pops, when known.
+    pub(super) bytes: Option<u32>,
+    /// Its own 32-bit code proves the count.
+    pub(super) proved: bool,
+    /// A stated import declaration supplies a checkable 32-bit count.
+    pub(super) claimed: bool,
+}
+
+/// Looks up the pop and its source together for call-site checks.
+///
+/// # Arguments
+///
+/// * `ctx` - The function being lifted.
+/// * `target` - The callee's entry when named directly.
+/// * `reached` - The callee's entry or the import slot.
+///
+/// # Returns
+///
+/// The stack adjustment and the evidence available for that callee.
+pub(super) fn pop_evidence(
+    ctx: &Ctx<'_>,
+    target: Option<u64>,
+    reached: Option<u64>,
+) -> PopEvidence {
+    let bits32 = ctx.bitness == 32;
+    if let Some(f) = target.and_then(|t| ctx.analysis.function(t)) {
+        if !bits32 {
+            return PopEvidence {
+                bytes: Some(f.stack_pop),
+                ..PopEvidence::default()
+            };
+        }
+        if let Some(pop) = function_pop(ctx, f, TAIL_DEPTH) {
+            return PopEvidence {
+                bytes: Some(pop),
+                proved: true,
+                claimed: false,
+            };
+        }
+    }
+    let word = u32::try_from(ctx.conv.word).unwrap_or(0);
+    let (proto, stated) = reached.map_or((None, false), |at| {
+        prototype_source(
+            ctx.program,
+            ctx.analysis,
+            ctx.overlay,
+            import_names(ctx),
+            &ctx.imports.1,
+            ctx.bitness,
+            at,
+        )
+    });
+    let bytes = match proto.map(|p| (p.pops, p)) {
+        Some((Pops::Callee, p)) if bits32 => Some(u32::from(p.stack_params()) * word),
+        Some((Pops::Callee | Pops::Caller, _)) => Some(0),
+        Some((Pops::Unstated, _)) | None => (!bits32 || runtime_import(ctx, reached)).then_some(0),
+    };
+    PopEvidence {
+        bytes,
+        proved: false,
+        claimed: bits32 && bytes.is_some() && stated,
+    }
+}
+
 impl Exec<'_, '_> {
     /// Returns what a call pops: the bytes its callee is stated to pop
     /// ([`stated_pop`]), else the words the code after it shows
@@ -838,18 +934,13 @@ impl Exec<'_, '_> {
         target: Option<u64>,
         reached: Option<u64>,
     ) -> (Option<u32>, Option<u32>) {
-        let stated = stated_pop(self.ctx, target, reached);
-        let x86 = self.ctx.bitness == 32;
-        let proved = x86 && self.pop_proved(target);
+        let PopEvidence {
+            bytes: stated,
+            proved,
+            claimed,
+        } = pop_evidence(self.ctx, target, reached);
         let alone = self.entry && !self.pop_unproved;
         self.pop_unproved |= !proved;
-        let claimed = stated.is_some()
-            && x86
-            && !proved
-            && matches!(
-                callee_declared(self.ctx, reached),
-                Some(Declared::Stated(_))
-            );
         let after = (stated.is_none() || claimed).then(|| self.stack_after(instr));
         let word = u32::try_from(self.ctx.conv.word).unwrap_or(4);
         match (stated, after) {
@@ -867,18 +958,6 @@ impl Exec<'_, '_> {
             }
             (None, None) => (None, None),
         }
-    }
-
-    /// Tells whether a callee's own code proves what it pops: it is a
-    /// function of the program whose `ret` says ([`function_pop`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry, when the call names it.
-    pub(super) fn pop_proved(&self, target: Option<u64>) -> bool {
-        target
-            .and_then(|t| self.ctx.analysis.function(t))
-            .is_some_and(|f| function_pop(self.ctx, f, TAIL_DEPTH).is_some())
     }
 
     /// Notes the type a declared callee whose result the text binds

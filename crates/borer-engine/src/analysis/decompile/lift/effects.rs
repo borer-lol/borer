@@ -4,7 +4,6 @@
 use super::*;
 use crate::analysis::decompile::liveness::settle_backward;
 use crate::analysis::predecessors;
-use crate::analysis::prototypes::Pops;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -267,6 +266,34 @@ pub(crate) fn prototype_at<'a>(
     bitness: u32,
     reached: u64,
 ) -> Option<crate::analysis::prototypes::Prototype> {
+    prototype_source(program, analysis, overlay, names, memo, bitness, reached).0
+}
+
+/// Resolves the prototype and records whether the import has a stated
+/// declaration. Both decisions must use the same import and overlay.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
+/// * `overlay` - The stated declarations.
+/// * `names` - The import name tables.
+/// * `memo` - Project declarations by slot.
+/// * `bitness` - The register width.
+/// * `reached` - The callee or import slot.
+///
+/// # Returns
+///
+/// The prototype, if known, and whether an explicit import declaration applies.
+pub(super) fn prototype_source<'a>(
+    program: &Program,
+    analysis: &'a crate::analysis::Analysis,
+    overlay: &'a crate::analysis::Overlay,
+    names: &ImportNames,
+    memo: &ImportsStated<'a>,
+    bitness: u32,
+    reached: u64,
+) -> (Option<crate::analysis::prototypes::Prototype>, bool) {
     use crate::analysis::prototypes::{declared, msvc_prototype};
     let format = program.format;
     let raw = import_raw(analysis, names, reached);
@@ -278,7 +305,9 @@ pub(crate) fn prototype_at<'a>(
                     .map(|d| library_prototype(d, bitness, format))
             })
     });
-    match raw.and_then(|r| stated_import(program, analysis, overlay, names, memo, r, reached)) {
+    let stated =
+        raw.and_then(|r| stated_import(program, analysis, overlay, names, memo, r, reached));
+    let prototype = match stated {
         Some(p) => stated_prototype(p, &overlay.types, bitness, format, base),
         None => base,
     }
@@ -290,7 +319,8 @@ pub(crate) fn prototype_at<'a>(
                 crate::analysis::runtime::microsoft(program.arch, format),
             )
         })
-    })
+    });
+    (prototype, stated.is_some())
 }
 
 /// Returns the compiler runtime helper a call or jump reaches in the
@@ -351,49 +381,6 @@ pub(in crate::analysis::decompile) fn runtime_import(ctx: &Ctx<'_>, target: Opti
         .is_some_and(|raw| {
             crate::analysis::prototypes::is_c_runtime(raw.split_once('!').map_or("", |(d, _)| d))
         })
-}
-
-/// Returns the bytes of arguments a callee is known to pop on return.
-///
-/// A function states it with its own `ret imm16`, an import with its
-/// prototype, and a C runtime import pops nothing. On a 32-bit target a
-/// function with no `ret` of its own (one that ends in a jump to
-/// another, `jmp [edx+0x50]` passing its own argument on) states
-/// nothing, nor does an import of another library without a prototype
-/// or with one stated without a convention ([`Pops::Unstated`]), or a
-/// callee the call does not name. A 64-bit callee pops what its
-/// `ret` says, nothing when it has none.
-///
-/// # Arguments
-///
-/// * `ctx` - The program, its analysis and the target.
-/// * `target` - The callee's entry, when the call names it.
-/// * `reached` - The callee's entry or the import slot the call goes
-///   through.
-///
-/// # Returns
-///
-/// The bytes, or `None` when nothing states them.
-pub(in crate::analysis::decompile) fn stated_pop(
-    ctx: &Ctx<'_>,
-    target: Option<u64>,
-    reached: Option<u64>,
-) -> Option<u32> {
-    let bits32 = ctx.bitness == 32;
-    if let Some(f) = target.and_then(|t| ctx.analysis.function(t)) {
-        if !bits32 {
-            return Some(f.stack_pop);
-        }
-        if let Some(pop) = function_pop(ctx, f, TAIL_DEPTH) {
-            return Some(pop);
-        }
-    }
-    let word = u32::try_from(ctx.conv.word).unwrap_or(0);
-    match import_prototype(ctx, reached).map(|p| (p.pops, p)) {
-        Some((Pops::Callee, p)) if bits32 => Some(u32::from(p.stack_params()) * word),
-        Some((Pops::Callee | Pops::Caller, _)) => Some(0),
-        Some((Pops::Unstated, _)) | None => (!bits32 || runtime_import(ctx, reached)).then_some(0),
-    }
 }
 
 /// Most tail jumps followed to the `ret` that pops for a function

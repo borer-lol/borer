@@ -1618,10 +1618,11 @@ pub(super) fn detect_params(
             here.extend(writes.iter().copied());
             written.extend(writes);
         }
-        if !stopped {
-            for &next in succs.get(b).into_iter().flatten() {
+        if !stopped && let Some((&last, others)) = succs.get(b).and_then(|v| v.split_last()) {
+            for &next in others {
                 work.push((next, written.clone(), pushed.clone(), homes.clone()));
             }
+            work.push((last, written, pushed, homes));
         }
     }
     one_per_slot(ctx, &mut found.regs, &valued);

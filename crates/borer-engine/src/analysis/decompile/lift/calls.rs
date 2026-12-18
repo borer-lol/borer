@@ -850,8 +850,7 @@ impl Exec<'_, '_> {
         const ADJUST_MAX: u32 = 0x1000;
         let word = u32::try_from(self.ctx.conv.word).unwrap_or(4).max(1);
         let (mut pushed, mut stated, mut cleaned) = (0u32, 0u32, 0u32);
-        let mut moved_by: i64 = 0;
-        let (mut guessed, mut unproved) = (false, false);
+        let (mut moved_by, mut guessed, mut unproved) = (0i64, false, false);
         let take = |n: u32, pushed: &mut u32| {
             let beyond = n.saturating_sub(*pushed);
             *pushed = pushed.saturating_sub(n);
@@ -872,8 +871,9 @@ impl Exec<'_, '_> {
                 (FlowControl::Call | FlowControl::IndirectCall, _, _) => {
                     let target = near_target(&i);
                     let reached = target.or_else(|| static_target(&i));
-                    unproved |= !self.pop_proved(target);
-                    match stated_pop(self.ctx, target, reached) {
+                    let pop = pop_evidence(self.ctx, target, reached);
+                    unproved |= !pop.proved;
+                    match pop.bytes {
                         Some(0) => {
                             let wants = self.callee_stack_args(reached).unwrap_or(0);
                             let beyond = wants.saturating_sub(pushed);
