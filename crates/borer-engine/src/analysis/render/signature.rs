@@ -206,7 +206,9 @@ fn decode_masked(
 /// the image once.
 ///
 /// It reads no further than `end`: a function's signature is its own
-/// bytes, never the code that happens to follow it.
+/// bytes, never the code that happens to follow it. Extending a prefix
+/// cannot gain matches. Probe geometrically until the first unique bound,
+/// then bisect at instruction ends to recover the shortest such prefix.
 ///
 /// # Arguments
 ///
@@ -233,39 +235,45 @@ pub fn signature(p: &Program, va: u64, end: Option<u64>) -> Result<Signature, St
         .filter(|b| !b.is_empty())
         .ok_or_else(|| p.no_bytes_at(va))?;
     let mut pattern: Vec<Option<u8>> = Vec::new();
-    let mut best = Signature {
-        pattern: Vec::new(),
-        matches: 0,
-    };
+    let mut lengths = Vec::new();
+    let mut fixed = 0usize;
     for (_, masked) in decode_masked(p, bitness, va, bytes) {
+        fixed += masked.iter().flatten().count();
         pattern.extend(masked);
-        if pattern.iter().flatten().count() < FIXED_MIN {
-            continue;
-        }
-        let mut trimmed = pattern.clone();
-        while trimmed.last().is_some_and(Option::is_none) {
-            trimmed.pop();
-        }
-        let matches = search::find_bytes(p, &trimmed, 0)?.total;
-        best = Signature {
-            pattern: trimmed,
-            matches,
-        };
-        if matches <= 1 {
-            break;
+        if fixed >= FIXED_MIN
+            && let Some(last) = pattern.iter().rposition(Option::is_some)
+        {
+            lengths.push(last + 1);
         }
     }
-    if best.pattern.is_empty() {
-        while pattern.last().is_some_and(Option::is_none) {
-            pattern.pop();
-        }
-        if pattern.is_empty() {
-            return Err(format!("no instruction decodes at {va:#x}"));
-        }
-        let matches = search::find_bytes(p, &pattern, 0)?.total;
-        return Ok(Signature { pattern, matches });
+    let Some(last) = pattern.iter().rposition(Option::is_some) else {
+        return Err(format!("no instruction decodes at {va:#x}"));
+    };
+    if lengths.is_empty() {
+        lengths.push(last + 1);
     }
-    Ok(best)
+    lengths.dedup();
+    let count = |k: usize| search::find_bytes(p, &pattern[..lengths[k]], 0).map(|hits| hits.total);
+    let mut lo = 0;
+    let mut hi = 0;
+    let mut matches = count(hi)?;
+    while matches > 1 && hi + 1 < lengths.len() {
+        lo = hi + 1;
+        hi = (hi * 2 + 1).min(lengths.len() - 1);
+        matches = count(hi)?;
+    }
+    while matches <= 1 && lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let n = count(mid)?;
+        if n <= 1 {
+            hi = mid;
+            matches = n;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    pattern.truncate(lengths[hi]);
+    Ok(Signature { pattern, matches })
 }
 
 /// Renders a function's signature in the forms tools take, and whether it
@@ -1338,6 +1346,23 @@ mod tests {
         let sig = signature(&p, 0x1000, None).expect("a signature");
         assert_eq!(sig.spaced(), "55 48 89 E5 48 8B 05 ?? ?? ?? ?? E8");
         assert_eq!(sig.matches, 1);
+    }
+
+    /// Bisection finds the first discriminating byte even between probes.
+    ///
+    /// # Panics
+    ///
+    /// When a prefix is missing or its count differs from the known runs.
+    #[test]
+    fn a_long_shared_run_uses_the_first_unique_boundary() {
+        let mut code = vec![0x90; 130];
+        code[35] = 0xc3;
+        let text = Section::mapped(".text", 0x1000, 0, 130, false, true);
+        let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let sig = signature(&p, 0x1000, None).expect("a signature");
+        assert_eq!((sig.pattern.len(), sig.matches), (36, 1));
+        let short = signature(&p, 0x1000, Some(0x1018)).expect("a bounded prefix");
+        assert_eq!((short.pattern.len(), short.matches), (24, 83));
     }
 
     /// Backslashes, quotes and bytes past ASCII are escaped as YARA reads
