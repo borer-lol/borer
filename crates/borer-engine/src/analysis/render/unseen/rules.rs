@@ -38,13 +38,16 @@ pub(super) fn fill(p: &Program, a: &Analysis, sites: &mut [Site]) -> bool {
         })
         .collect();
     let mut stored: BTreeMap<u64, Admitted> = BTreeMap::new();
-    let mut fuel = STORE_CODE_MAX;
+    let mut scan = StoreScan {
+        fuel: STORE_CODE_MAX,
+        blocks: BTreeMap::new(),
+    };
     let mut truncated = false;
     for site in sites.iter_mut() {
         let admitted = match site.form {
             Form::VtableSlot { slot } => slots.get(&slot),
             Form::Global { slot } => Some(&*stored.entry(slot).or_insert_with(|| {
-                let (m, partial) = stores_into(p, a, slot, &mut fuel);
+                let (m, partial) = stores_into(p, a, slot, &mut scan);
                 truncated |= partial;
                 (m.len(), kept(&m, |&store| Rule::StoredSlot { store }))
             })),
@@ -128,25 +131,33 @@ fn by_slot(a: &Analysis, sites: &[Site]) -> BTreeMap<usize, BTreeMap<u64, Arc<st
     out
 }
 
+/// A census charges each block once, retaining only its candidate stores.
+struct StoreScan {
+    /// Bytes of code remaining.
+    fuel: usize,
+    /// Store address, destination and function by block extent.
+    blocks: BTreeMap<(u64, u64), Vec<(u64, u64, u64)>>,
+}
+
 /// Returns the functions whose address a store into exactly `slot`
 /// writes, each with its first store, and whether the scan was cut short.
 ///
 /// A store counts when its own block loads the address it writes, within
 /// [`STORE_WINDOW`] instructions: `lea r, [f]` or `mov r, f` before `mov
 /// [slot], r`, or `mov [slot], f` itself. Only x86 stores are read, each
-/// block once per slot, while `fuel` (bytes of code) lasts.
+/// block once per census while the code budget lasts.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
 /// * `a` - The analysis.
 /// * `slot` - The slot's address.
-/// * `fuel` - Bytes of code left to decode, spent here.
+/// * `scan` - Shared code budget and stores from blocks already read.
 fn stores_into(
     p: &Program,
     a: &Analysis,
     slot: u64,
-    fuel: &mut usize,
+    scan: &mut StoreScan,
 ) -> (BTreeMap<u64, u64>, bool) {
     let mut out = BTreeMap::new();
     let Some(crate::isa::Isa::X86 { bits }) = p.arch.isa() else {
@@ -161,29 +172,42 @@ fn stores_into(
         .filter_map(|s| Some((a.block_at(s.va)?.1.start, s.va)))
         .collect();
     at.sort_unstable();
+    let mut partial = false;
     for run in at.chunk_by(|x, y| x.0 == y.0) {
         let Some((_, b)) = run.first().and_then(|&(_, va)| a.block_at(va)) else {
             continue;
         };
-        let len = usize::try_from(b.end.saturating_sub(b.start)).unwrap_or(usize::MAX);
-        let Some(left) = fuel.checked_sub(len) else {
-            return (out, true);
+        let stores = match scan.blocks.entry((b.start, b.end)) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let len = usize::try_from(b.end.saturating_sub(b.start)).unwrap_or(usize::MAX);
+                let Some(left) = scan.fuel.checked_sub(len) else {
+                    partial = true;
+                    continue;
+                };
+                scan.fuel = left;
+                let insns = crate::analysis::functions::decode_block(p, bits, b);
+                let stores = insns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, insn)| {
+                        let before = &insns[i.saturating_sub(STORE_WINDOW)..i];
+                        let (slot, f) = stored(before, insn)?;
+                        a.function(f).map(|_| (insn.ip(), slot, f))
+                    })
+                    .collect();
+                e.insert(stores)
+            }
         };
-        *fuel = left;
-        let insns = crate::analysis::functions::decode_block(p, bits, b);
         for &(_, va) in run {
-            let Ok(i) = insns.binary_search_by_key(&va, Instruction::ip) else {
-                continue;
-            };
-            let before = &insns[i.saturating_sub(STORE_WINDOW)..i];
-            if let Some(f) = stored(before, &insns[i], slot)
-                && a.function(f).is_some()
+            if let Ok(i) = stores.binary_search_by_key(&va, |s| s.0)
+                && stores[i].1 == slot
             {
-                out.entry(f).or_insert(va);
+                out.entry(stores[i].2).or_insert(va);
             }
         }
     }
-    (out, false)
+    (out, partial)
 }
 
 /// Distinguishes an empty scan from one that could not inspect the last block.
@@ -203,36 +227,78 @@ fn stored_slot_scans_report_a_short_budget() {
             from_entry: Some(0x1000),
         }],
     );
-    for mut bytes in [0, 1] {
+    for bytes in [0, 1] {
         let expected = bytes == 0;
-        let (found, partial) = stores_into(&p, &a, 0x2000, &mut bytes);
+        let mut scan = StoreScan {
+            fuel: bytes,
+            blocks: BTreeMap::new(),
+        };
+        let (found, partial) = stores_into(&p, &a, 0x2000, &mut scan);
         assert!(found.is_empty());
         assert_eq!(partial, expected);
     }
 }
 
-/// Returns the address an x86 store into `slot` writes, when its block
-/// shows it.
+/// Two distinct slots in one block consume a single block of fuel.
+///
+/// # Panics
+///
+/// If reusing a block prevents the second slot from being checked.
+#[test]
+fn a_second_slot_can_reuse_a_fully_charged_block() {
+    let p = Program::raw_x64(&[
+        0xc7, 5, 0xf6, 0x0f, 0, 0, 0, 0x10, 0, 0, // ASM: mov dword ptr [rip+0xff6],0x1000
+        0xc7, 5, 0xf4, 0x0f, 0, 0, 0, 0x10, 0, 0, // ASM: mov dword ptr [rip+0xff4],0x1000
+        0xc3,
+    ]);
+    let mut a = Analysis::compute(&p);
+    let mut scan = StoreScan {
+        fuel: 21,
+        blocks: BTreeMap::new(),
+    };
+    for (slot, va) in [(0x2000, 0x1000), (0x2008, 0x100a)] {
+        a.xrefs.insert(
+            slot,
+            vec![RefSite {
+                va,
+                kind: RefKind::Data,
+                from_entry: Some(0x1000),
+            }],
+        );
+        let (found, partial) = stores_into(&p, &a, slot, &mut scan);
+        assert!(!partial);
+        assert_eq!(found.get(&0x1000), Some(&va));
+        assert_eq!(scan.fuel, 0);
+    }
+}
+
+/// Returns the global slot and address an x86 store writes, when its block
+/// shows them.
 ///
 /// # Arguments
 ///
 /// * `before` - The instructions before the store in its block, in order.
 /// * `i` - The store.
-/// * `slot` - The slot's address.
-fn stored(before: &[Instruction], i: &Instruction, slot: u64) -> Option<u64> {
-    let into = i.mnemonic() == Mnemonic::Mov
-        && i.op0_kind() == OpKind::Memory
-        && i.memory_index() == Register::None
-        && if i.is_ip_rel_memory_operand() {
-            i.ip_rel_memory_address() == slot
-        } else {
-            i.memory_base() == Register::None && i.memory_displacement64() == slot
-        };
-    if !into {
+///
+/// # Returns
+///
+/// The slot and stored address, or `None` if either value is unknown.
+fn stored(before: &[Instruction], i: &Instruction) -> Option<(u64, u64)> {
+    if i.mnemonic() != Mnemonic::Mov
+        || i.op0_kind() != OpKind::Memory
+        || i.memory_index() != Register::None
+    {
         return None;
     }
+    let slot = if i.is_ip_rel_memory_operand() {
+        i.ip_rel_memory_address()
+    } else if i.memory_base() == Register::None {
+        i.memory_displacement64()
+    } else {
+        return None;
+    };
     if crate::analysis::is_imm(i.op1_kind()) {
-        return Some(i.immediate(1));
+        return Some((slot, i.immediate(1)));
     }
     if i.op1_kind() != OpKind::Register {
         return None;
@@ -252,4 +318,5 @@ fn stored(before: &[Instruction], i: &Instruction, slot: u64) -> Option<u64> {
         (Mnemonic::Mov, kind) if crate::analysis::is_imm(kind) => Some(w.immediate(1)),
         _ => None,
     }
+    .map(|value| (slot, value))
 }
