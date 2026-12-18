@@ -772,6 +772,25 @@ impl Reader<'_> {
         self.expr().map(Box::new)
     }
 
+    /// Reads a list count, requiring room for at least each element's tag.
+    ///
+    /// # Returns
+    ///
+    /// The count, or `None` if it would overrun the remaining input.
+    fn count(&mut self) -> Option<usize> {
+        let n = self.len()?;
+        (n <= self.bytes.len()).then_some(n)
+    }
+
+    /// Reads a call or helper's expression operands.
+    ///
+    /// # Returns
+    ///
+    /// The decoded arguments, or `None` for a malformed count or operand.
+    fn operands(&mut self) -> Option<Vec<Expr>> {
+        (0..self.count()?).map(|_| self.expr()).collect()
+    }
+
     /// Reads an expression.
     fn expr(&mut self) -> Option<Expr> {
         Some(match self.byte()? {
@@ -814,21 +833,14 @@ impl Reader<'_> {
                 let ty = self.ty()?;
                 Expr::Bitcast(self.boxed()?, ty)
             }
-            11 => {
-                let name = self.text()?;
-                let n = self.len()?;
-                let args = (0..n).map(|_| self.expr()).collect::<Option<Vec<_>>>()?;
-                Expr::Call(name, args)
-            }
+            11 => Expr::Call(self.text()?, self.operands()?),
             12 => {
                 let ty = self.ty()?;
                 Expr::FConst(self.num()?, ty)
             }
             13 => {
                 let h = Helper::parse(&self.text()?)?;
-                let n = self.len()?;
-                let args = (0..n).map(|_| self.expr()).collect::<Option<Vec<_>>>()?;
-                Expr::Helper(h, args)
+                Expr::Helper(h, self.operands()?)
             }
             _ => return None,
         })
@@ -895,7 +907,7 @@ impl Reader<'_> {
             }
             _ => return None,
         };
-        let n = self.len()?;
+        let n = self.count()?;
         let mut args = Vec::new();
         for _ in 0..n {
             let at = match self.byte()? {
@@ -981,6 +993,21 @@ mod tests {
     use crate::analysis::decompile::lift::{
         ArgAt, Call, Callee, Effect, EffectKind, Routine, Shown,
     };
+
+    /// An impossible count fails before the reader touches an argument.
+    ///
+    /// # Panics
+    ///
+    /// If an incomplete list is accepted.
+    #[test]
+    fn a_truncated_argument_list_stops_at_its_count() {
+        let mut reader = super::Reader {
+            bytes: &[3, 0, 7],
+            at: 0,
+        };
+        assert!(reader.operands().is_none());
+        assert_eq!(reader.bytes, &[0, 7]);
+    }
 
     /// Every code a type, a conversion, an operator or a call's showing
     /// packs to reads back as itself.
