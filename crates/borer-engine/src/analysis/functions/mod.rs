@@ -1969,6 +1969,31 @@ mod tests {
     use crate::headers::ExceptionHandler;
     use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
 
+    /// Sorted tail padding merges only with the calls immediately before it.
+    ///
+    /// # Panics
+    ///
+    /// If padding changes the reported call site.
+    #[test]
+    fn tail_nops_belong_to_their_calls() {
+        use super::walk::fall_rec;
+        use super::{FlowControl, build_blocks};
+        let tails: Vec<_> = (1..128).step_by(2).collect();
+        let mut recs = Vec::new();
+        for &tail in &tails {
+            let mut call = fall_rec(tail, 0, 0);
+            call.flow = FlowControl::Call;
+            recs.push((tail - 1, call));
+            recs.push((tail, fall_rec(tail + 1, 0, 0)));
+        }
+        let blocks = build_blocks(0, &recs, &[], &tails, &[]);
+        assert_eq!(blocks.len(), tails.len());
+        for (block, tail) in blocks.iter().zip(tails) {
+            assert_eq!((block.start, block.end), (tail - 1, tail + 1));
+            assert!(block.successors.is_empty());
+        }
+    }
+
     /// A one-function x64 image: `code` at `0x1000` in a `.text` page and
     /// `data` at `0x2000` in a read-only `.rdata` page.
     ///
