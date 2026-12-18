@@ -530,7 +530,7 @@ fn jump_kind(known: &Known<'_>, entry: u64, t: u64, torn_down: bool) -> Jump {
 ///   kept function covers ([`Walked::enters_covered`]).
 fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
     let mut seen: FxHashSet<u64> = FxHashSet::default();
-    let mut words: Vec<(u64, u32)> = Vec::new();
+    let mut insns: Vec<Insn> = Vec::new();
     let mut pending: Vec<(u64, Via)> = vec![(entry, Via::Fall)];
     pending.extend(
         known
@@ -559,7 +559,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             if seen.contains(&va) {
                 continue;
             }
-            if from_usize(words.len()) >= cap {
+            if from_usize(insns.len()) >= cap {
                 overlong = true;
                 break;
             }
@@ -571,11 +571,11 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
                 .filter(|i| i.op != Op::Invalid);
             let Some(insn) = insn else {
                 junk |= via == Via::Fall;
-                bad_entry |= words.is_empty();
+                bad_entry |= insns.is_empty();
                 continue;
             };
             seen.insert(va);
-            words.push((va, insn.word));
+            insns.push(insn);
             let next = va.wrapping_add(STEP);
             if prologue::tears_down(insn.word) {
                 torn_down.insert(next);
@@ -660,9 +660,7 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
             break;
         }
         rounds += 1;
-        let mut sorted = words.clone();
-        sorted.sort_unstable_by_key(|w| w.0);
-        let insns: Vec<Insn> = sorted.iter().map(|&(va, w)| a64::decode(w, va)).collect();
+        insns.sort_unstable_by_key(|i| i.va);
         let present = |va: u64| insns.binary_search_by_key(&va, |i| i.va).is_ok();
         let graph = blocks(entry, &insns, &present, &tables);
         let tracker = Tracker::new(&insns, &graph);
@@ -692,8 +690,8 @@ fn walk(known: &Known<'_>, entry: u64, cap: u64, guess: bool) -> Walked {
         tables.sort_unstable_by_key(|t| t.site);
     }
     callees.extend(unless_reached.into_iter().filter(|t| !seen.contains(t)));
-    let spent = from_usize(words.len());
-    let (func, sites) = assemble(entry, words, callees, &tables);
+    let spent = from_usize(insns.len());
+    let (func, sites) = assemble(entry, insns, callees, &tables);
     Walked {
         func,
         sites,
@@ -749,7 +747,7 @@ fn merged(mut extents: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// # Arguments
 ///
 /// * `entry` - The function's entry.
-/// * `words` - The decoded words and their addresses, in walk order.
+/// * `insns` - The walk's instructions, including newly visited targets.
 /// * `callees` - The functions it calls or tail-calls.
 /// * `tables` - The jump tables its `br`s dispatch through, by site.
 ///
@@ -758,12 +756,11 @@ fn merged(mut extents: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// The function (callers empty, name unset) and its references.
 fn assemble(
     entry: u64,
-    mut words: Vec<(u64, u32)>,
+    mut insns: Vec<Insn>,
     callees: BTreeSet<u64>,
     tables: &[Table],
 ) -> (Function, Vec<(u64, u64, RefKind)>) {
-    words.sort_unstable_by_key(|w| w.0);
-    let insns: Vec<Insn> = words.iter().map(|&(va, w)| a64::decode(w, va)).collect();
+    insns.sort_unstable_by_key(|i| i.va);
     let present = |va: u64| insns.binary_search_by_key(&va, |i| i.va).is_ok();
     let start = insns.first().map_or(entry, |i| i.va);
     let end = insns.last().map_or(entry, |i| i.va.wrapping_add(STEP));
@@ -1125,8 +1122,9 @@ impl Discovery<'_> {
 
     /// Walks every queued entry once, wave after wave, queueing the callees
     /// each kept walk finds, until the fuel runs out or the cancel flag in
-    /// force is raised. A single batch can borrow the wave's sets because
-    /// its walks all finish before any new starts or exits are committed.
+    /// force is raised. All batches see the same starts and exits. New
+    /// starts become visible together at the end of their wave, and exits
+    /// change only when the caller promotes them.
     ///
     /// # Arguments
     ///
@@ -1144,9 +1142,6 @@ impl Discovery<'_> {
                 self.incomplete = true;
                 return;
             }
-            let multiple = wave.len() > WAVE_BATCH;
-            let starts = multiple.then(|| self.starts.clone());
-            let noreturn = multiple.then(|| self.noreturn.clone());
             let covered = if wave.iter().any(|e| self.guessed.contains(e)) {
                 self.covered()
             } else {
@@ -1160,8 +1155,8 @@ impl Discovery<'_> {
                     import_slots: self.import_slots,
                     noreturn_slots: self.noreturn_slots,
                     status_exits: self.status_exits,
-                    starts: starts.as_ref().unwrap_or(&self.starts),
-                    noreturn: noreturn.as_ref().unwrap_or(&self.noreturn),
+                    starts: &self.starts,
+                    noreturn: &self.noreturn,
                     declared: &program.function_ranges,
                     fragments: &program.headers.chained_chunks,
                     covered: &covered,
@@ -1181,15 +1176,17 @@ impl Discovery<'_> {
                     self.commit(e, w);
                 }
                 if self.fuel == 0 || crate::cancel::Cancel::raised() {
+                    self.starts.extend(self.queue.iter().copied());
                     self.incomplete = true;
                     return;
                 }
             }
+            self.starts.extend(self.queue.iter().copied());
         }
     }
 
-    /// Records one walk: rejected, or kept with its callees made starts
-    /// and queued. A guess is rejected too when it lies inside a guess
+    /// Records one walk: rejected, or kept with its callees queued for
+    /// the next wave. A guess is rejected too when it lies inside a guess
     /// kept before it in the round ([`Discovery::guessed_blocks`]); the
     /// guesses commit in address order, so a function's own start comes
     /// first.
@@ -1217,10 +1214,7 @@ impl Discovery<'_> {
         self.incomplete |= w.overlong;
         self.done.insert(entry);
         self.claimed.extend(w.found_noreturn);
-        for &c in &w.func.callees {
-            self.starts.insert(c);
-            self.queue.push(c);
-        }
+        self.queue.extend(w.func.callees.iter().copied());
         self.walked.insert(
             entry,
             Kept {
