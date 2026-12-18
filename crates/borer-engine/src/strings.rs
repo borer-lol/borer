@@ -747,8 +747,7 @@ fn is_code_run(
 /// least ([`ascii_tail`]).
 pub const WIDE_ALIGN: usize = 4;
 
-/// Shortest ASCII string, in bytes before its last character, whose tail
-/// an aligned UTF-16 run is taken to start on ([`ascii_tail`]).
+/// Minimum ASCII prefix length when alignment and string boundaries disagree.
 const TAIL_MIN: usize = 4;
 
 /// Most bytes before a UTF-16 run [`ascii_tail`] looks at.
@@ -757,10 +756,10 @@ const TAIL_SCAN_MAX: usize = 256;
 /// Tells whether a UTF-16 run's first unit is the last character of an
 /// ASCII string and that string's terminator, and not text of its own.
 ///
-/// The byte before the unit must be printable. Off [`WIDE_ALIGN`] that is
-/// enough, since no compiler places a wide literal there. On it, the bytes
-/// before must also be a string: at least [`TAIL_MIN`] printable bytes
-/// after a terminator. What sits before an aligned wide literal is often a
+/// Off [`WIDE_ALIGN`], a preceding printable run must either start at a
+/// string boundary or contain at least [`TAIL_MIN`] bytes. This keeps short
+/// ASCII strings intact but rejects a stray printable byte inside binary
+/// data. On alignment both conditions apply. An aligned literal often follows a
 /// short run or binary data instead: `L"Unknown Region"` follows the
 /// double 25.4 (`ffffff9@`) and notepad's registry key a GUID ending in
 /// `F`, and trimming listed both from their second character.
@@ -772,18 +771,39 @@ const TAIL_SCAN_MAX: usize = 256;
 /// * `aligned` - Whether the unit's offset is a multiple of [`WIDE_ALIGN`].
 #[must_use]
 pub fn ascii_tail(before: &[u8], aligned: bool) -> bool {
-    if !before.last().is_some_and(|&b| printable(b)) {
+    let run = before.iter().rev().take_while(|&&b| printable(b)).count();
+    if run == 0 {
         return false;
     }
-    if !aligned {
-        return true;
+    let boundary = before
+        .len()
+        .checked_sub(run + 1)
+        .is_none_or(|k| before[k] == 0);
+    if aligned {
+        run >= TAIL_MIN && boundary
+    } else {
+        run >= TAIL_MIN || boundary
     }
-    let run = before.iter().rev().take_while(|&&b| printable(b)).count();
-    run >= TAIL_MIN
-        && before
-            .len()
-            .checked_sub(run + 1)
-            .is_none_or(|k| before.get(k) == Some(&0))
+}
+
+/// Distinguishes a stray printable byte in binary data from a short
+/// terminated ASCII string at a string boundary.
+///
+/// # Panics
+///
+/// If a short binary prefix removes the first wide character.
+#[test]
+fn an_unaligned_wide_literal_keeps_its_first_character() {
+    for pad in 1..=4 {
+        let mut bytes = vec![0xff; pad];
+        bytes.extend_from_slice(b"xA\0B\0C\0D\0E\0F\0");
+        let hits = find_wide_strings(&bytes, 6);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].off, crate::num::from_usize(pad + 1));
+        assert_eq!(hits[0].text, "ABCDEF");
+    }
+    assert!(find_wide_spans(b"XA\0\xff", 0).is_empty());
+    assert!(find_wide_spans(b"\xff\0XA\0\xff", 0).is_empty());
 }
 
 /// Tells whether the two bytes at `i` form a printable UTF-16LE ASCII unit.
@@ -983,16 +1003,16 @@ const LITERAL_MAX: u64 = 4096;
 /// The literals in offset order, each run inside exactly one: a run no
 /// other joins is a literal of its own.
 #[must_use]
-pub fn literals(bytes: &[u8], spans: Vec<RawStringSpan>) -> Vec<RawStringSpan> {
-    let mut out: Vec<RawStringSpan> = Vec::with_capacity(spans.len());
-    for s in spans {
-        let len = out.last().and_then(|last| joined(bytes, *last, s));
-        match (len, out.last_mut()) {
-            (Some(len), Some(last)) => last.len = len,
-            _ => out.push(s),
+pub fn literals(bytes: &[u8], mut spans: Vec<RawStringSpan>) -> Vec<RawStringSpan> {
+    spans.dedup_by(|next, first| {
+        if let Some(len) = joined(bytes, *first, *next) {
+            first.len = len;
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    spans
 }
 
 /// Returns the length, in characters, of `first` stretched to the end of
@@ -1243,17 +1263,26 @@ pub fn injection_tsv(p: &Program, spec: &str) -> Result<String, String> {
     spans.extend(find_wide_spans(&p.bytes, 6));
     spans.sort_by_key(|s| s.off);
     let (mut total, mut page) = (0usize, Vec::new());
+    let mut wide = String::new();
     for s in literals(&p.bytes, spans) {
-        let text = s.whole_text(&p.bytes);
+        let text = if s.encoding == Encoding::Ascii {
+            s.whole_text(&p.bytes)
+        } else {
+            wide.clear();
+            s.push_text(&p.bytes, &mut wide);
+            std::borrow::Cow::Borrowed(wide.as_str())
+        };
         let Some(mark) = crate::text::aimed(&text).map(crate::text::Aimed::word) else {
             continue;
         };
-        let lower = text.to_lowercase();
-        if !words
-            .iter()
-            .all(|w| mark.contains(w.as_str()) || lower.contains(w.as_str()))
-        {
-            continue;
+        if !words.is_empty() {
+            let lower = text.to_lowercase();
+            if !words
+                .iter()
+                .all(|w| mark.contains(w.as_str()) || lower.contains(w.as_str()))
+            {
+                continue;
+            }
         }
         if total >= offset && page.len() < limit {
             let site = p
