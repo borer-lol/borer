@@ -22,6 +22,7 @@ mod fmt;
 mod roles;
 mod structure;
 
+pub(crate) use decode::constants;
 pub use decode::{decode, is_register};
 pub use fmt::text;
 pub use roles::Registers;
@@ -760,7 +761,17 @@ impl Insn {
     /// # Arguments
     ///
     /// * `f` - Called with each constant, in operand order.
-    pub fn constants(&self, mut f: impl FnMut(super::Constant)) {
+    pub fn constants(&self, f: impl FnMut(super::Constant)) {
+        self.constants_in(&text(self), f);
+    }
+
+    /// Reads constants from a listing and the modeled memory operands.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The listing for this instruction.
+    /// * `f` - Receives each constant.
+    fn constants_in(&self, line: &str, mut f: impl FnMut(super::Constant)) {
         let bits = self
             .operands
             .iter()
@@ -775,7 +786,7 @@ impl Insn {
             })
             .unwrap_or(64);
         let wide_shift = (self.word >> 23) & 0x3f == 0b10_0101 && (self.word >> 21) & 3 != 0;
-        for (k, (n, value, shifted)) in printed_immediates(&text(self)).into_iter().enumerate() {
+        for (k, (n, value, shifted)) in printed_immediates(line).into_iter().enumerate() {
             let shifted = shifted || (wide_shift && k == 0);
             let raw = u64::try_from(value)
                 .or_else(|_| i64::try_from(value).map(i64::cast_unsigned))
@@ -814,25 +825,23 @@ impl Insn {
 /// * `line` - The instruction's text ([`text`]).
 fn printed_immediates(line: &str) -> Vec<(usize, i128, bool)> {
     let operands = line.split_once(' ').map_or("", |(_, o)| o);
-    let (mut parts, mut depth, mut from) = (Vec::new(), 0usize, 0);
-    for (i, c) in operands.char_indices() {
+    if !operands.contains('#') {
+        return Vec::new();
+    }
+    let mut depth = 0usize;
+    let parts = operands.split(|c| {
         match c {
             '[' => depth += 1,
             ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(operands.get(from..i).unwrap_or_default().trim());
-                from = i + 1;
-            }
             _ => {}
         }
-    }
-    parts.push(operands.get(from..).unwrap_or_default().trim());
+        c == ',' && depth == 0
+    });
     let mut out: Vec<(usize, i128, bool)> = Vec::new();
-    for (n, part) in parts.iter().enumerate() {
-        let after_memory = n
-            .checked_sub(1)
-            .and_then(|k| parts.get(k))
-            .is_some_and(|p| p.ends_with(']') || p.ends_with("]!"));
+    let mut previous_memory = false;
+    for (n, part) in parts.map(str::trim).enumerate() {
+        let after_memory = previous_memory;
+        previous_memory = part.ends_with(']') || part.ends_with("]!");
         if let Some(shift) = part.strip_prefix("lsl #").and_then(crate::text::number)
             && let Some(last) = out.last_mut().filter(|l| l.0 + 1 == n)
         {
@@ -864,4 +873,34 @@ fn printed_immediates(line: &str) -> Vec<(usize, i128, bool)> {
         }
     }
     out
+}
+
+/// Constant searches use the same aliases, shifts and addresses as listings.
+#[cfg(test)]
+///
+/// # Panics
+///
+/// If the decoded arguments and displayed constants disagree.
+#[test]
+fn constants_from_one_decode_match_the_listing() {
+    // ASM: mov x0,#1; movz x0,#1,lsl #16; ldr x1,[x0,#8]; tbz x0,#1,.+4; bti c; invalid
+    for word in [
+        0xd280_0020,
+        0xd2a0_0020,
+        0xf940_0401,
+        0x3608_0020,
+        0xd503_245f,
+        u32::MAX,
+    ] {
+        let mut expected = Vec::new();
+        decode(word, 0x1000).constants(|c| expected.push(c));
+        let mut found = Vec::new();
+        constants(word, 0x1000, |c| found.push(c));
+        assert_eq!(found, expected, "{word:#x}");
+    }
+    assert!(printed_immediates("ldr x1, [x2, #8], #4").is_empty());
+    assert_eq!(
+        printed_immediates("movi v0.4s, #2, msl #8"),
+        [(1, 767, true)]
+    );
 }

@@ -341,7 +341,7 @@ impl Decoded<'_> {
     pub(crate) fn constants(self, f: impl FnMut(crate::isa::Constant)) {
         match self {
             Decoded::X86(i, bits) => crate::isa::x86::constants(i, bits, f),
-            Decoded::A64(word, at) => a64::decode(word, at).constants(f),
+            Decoded::A64(word, at) => a64::constants(word, at, f),
             Decoded::A32(i) => i.constants(f),
             Decoded::Rv(i, xlen) => i.constants(xlen, f),
             Decoded::Bad => {}
@@ -816,6 +816,10 @@ mod tests {
     use crate::program::{Arch, Program};
 
     /// Short rows start with clean byte columns after longer rows.
+    ///
+    /// # Panics
+    ///
+    /// If a column moves when its contents change width.
     #[test]
     fn disassembly_preserves_column_alignment() {
         // ASM: xor eax,eax; ret

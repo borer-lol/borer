@@ -2,8 +2,7 @@
 
 use std::fmt::Write as _;
 
-use yaxpeax_arch::{Decoder as _, U8Reader};
-use yaxpeax_arm::armv8::a64::{InstDecoder, Operand};
+use yaxpeax_arm::armv8::a64::{Instruction, Operand};
 
 use super::{Insn, Op, Opnd};
 
@@ -30,6 +29,20 @@ const BAD: &str = "(bad)";
 /// decodes to no instruction.
 #[must_use]
 pub fn text(insn: &Insn) -> String {
+    render(insn, super::decode::raw(insn.word).as_ref())
+}
+
+/// Renders the listing from the model and the decoder's original operands.
+///
+/// # Arguments
+///
+/// * `insn` - The instruction as modeled.
+/// * `inst` - The decoder's instruction, absent for rejected words.
+///
+/// # Returns
+///
+/// The listing text, falling back to the model when decoding is unavailable.
+pub(super) fn render(insn: &Insn, inst: Option<&Instruction>) -> String {
     match insn.op {
         Op::Sve => return format!(".inst {:#010x} ; sve", insn.word),
         Op::Sme => return format!(".inst {:#010x} ; sme", insn.word),
@@ -62,8 +75,7 @@ pub fn text(insn: &Insn) -> String {
         | Op::Pac
         | Op::Other => {}
     }
-    let bytes = insn.word.to_le_bytes();
-    let Ok(inst) = InstDecoder::default().decode(&mut U8Reader::new(&bytes)) else {
+    let Some(inst) = inst else {
         return BAD.to_owned();
     };
     let mut out = String::new();
