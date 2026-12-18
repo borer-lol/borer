@@ -303,7 +303,11 @@ fn write_finished(
         .with_context(|| format!("writing {}", shown(staged)))
 }
 
-/// Returns one part line's record with its C file line set.
+/// Returns one part line's JSON with its C file line set.
+///
+/// The generated object has a handful of fields, but its values can
+/// contain many thousands of blocks and variables. Keep them as validated
+/// slices of the input instead of allocating a tree for the whole row.
 ///
 /// # Arguments
 ///
@@ -311,22 +315,25 @@ fn write_finished(
 ///   definitions, a tab, the record's JSON object.
 /// * `head` - How many lines the C file holds above its first definition.
 ///
+/// # Returns
+///
+/// The serialized row with the adjusted line number.
+///
 /// # Errors
 ///
 /// When the row has no tab, its line is no number or its record is no
 /// JSON object.
-fn placed(row: &str, head: usize) -> anyhow::Result<Value> {
+fn placed(row: &str, head: usize) -> anyhow::Result<String> {
     let (at, rest) = row
         .split_once('\t')
         .with_context(|| format!("a record line without its head line: {row:.80}"))?;
     let at: usize = at.parse().context("a record's head line is no number")?;
-    let mut v: Value = serde_json::from_str(rest).context("a record is no JSON")?;
-    let Value::Object(m) = &mut v else {
-        bail!("a record is no JSON object");
-    };
+    let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_str(rest).context("a record is no JSON object")?;
     let line = FileLine(at.saturating_add(head).saturating_add(1));
-    m.insert("line".to_owned(), json!(line.0));
-    Ok(v)
+    let number = serde_json::value::to_raw_value(&line.0)?;
+    fields.insert("line".to_owned(), &number);
+    Ok(serde_json::to_string(&fields)?)
 }
 
 /// Returns an address as borer writes one, `0x` and lowercase hex.
@@ -571,6 +578,11 @@ mod tests {
         assert!(placed(r#"x	{"name":"f"}"#, 3).is_err());
         assert!(placed("4\t[1]", 3).is_err());
         let v = placed("4\t{\"name\":\"f\"}", 3).expect("a row");
+        let v: serde_json::Value = serde_json::from_str(&v).expect("a placed record");
         assert_eq!(v["line"], 8);
+        assert_eq!(v["name"], "f");
+        assert!(placed("4\t{\"blocks\":[}", 3).is_err());
+        let row = placed("8\t{\"lines\":[{\"line\":2}],\"line\":5}", 2).expect("nested lines");
+        assert_eq!(row, r#"{"line":11,"lines":[{"line":2}]}"#);
     }
 }
