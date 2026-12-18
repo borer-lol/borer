@@ -70,7 +70,7 @@ fn rtti_classes(entries: u32, spread: Spread) -> Program {
         Spread::Sliding => RTTI_CLASSES + 64,
     };
     let names_at = SLIDING_BASES_AT + 0x20 * slid;
-    let mut rdata = vec![0u8; shared + names_at + 0x20 * slid + BASE_NAMES_AT + 0x20 * 64];
+    let mut rdata = vec![0u8; shared + (names_at + 0x20 * slid).max(BASE_NAMES_AT + 0x20 * 64)];
     let mut words = |off: usize, words: &[u32]| {
         for (k, w) in words.iter().enumerate() {
             put32(&mut rdata, off + 4 * k, *w);
