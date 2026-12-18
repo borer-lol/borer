@@ -730,8 +730,25 @@ fn clipping_leaves_a_short_statement_alone() {
     assert_eq!(line, "goto L_1000;");
 }
 
+/// Removing the last consumer exposes dead definitions on earlier
+/// registers in later rounds. A separate observable call must survive.
+///
+/// # Panics
+///
+/// If a dead source survives its last use.
+#[test]
+fn dead_register_chains_revisit_their_sources() {
+    let text = "// f @ 0x1000: 9 instructions, 1 blocks\n// signature: uint64_t f(uint64_t a1)\nuint64_t rax, rcx, rdx;\n\nrax = a1 + 1;\nrcx = rax + 2;\nrdx = rcx + 3;\nsub_1(a1);\nreturn 0;\n";
+    let out = super::vars::split_webs(text);
+    assert!(out.ends_with("\n\nsub_1(a1);\nreturn 0;\n"), "{out}");
+}
+
 /// Dropping an ignored result preserves a volatile read or a call as
 /// an expression statement while an unqualified load remains pure.
+///
+/// # Panics
+///
+/// If eliminating the result also removes the volatile access.
 #[test]
 fn dropping_a_result_keeps_an_explicitly_volatile_read() {
     let body = "return *(volatile uint32_t*)a1;\nreturn *(uint32_t*)a1;\nreturn f();\n";
@@ -1096,6 +1113,10 @@ fn on_bare_emit(
 
 /// A shared loop leaves the region even when a separate internal path
 /// enters it downstream of the externally reached block.
+///
+/// # Panics
+///
+/// If a surviving loop loses its shared region.
 #[test]
 fn region_shedding_propagates_through_a_shared_loop() {
     let succs = vec![vec![1, 2], vec![3], vec![3], vec![4], vec![3], vec![1]];
