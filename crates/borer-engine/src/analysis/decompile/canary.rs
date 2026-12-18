@@ -11,6 +11,8 @@
 //! checks are still compared with the binary. The slot must leave with
 //! them: a function that reads it anywhere else keeps its text.
 
+use std::borrow::Cow;
+
 use super::line::{if_opener, indent_of, is_global_name, is_ident_char, mentions_ident};
 
 /// The checking calls `/GS` makes, by the names a binary or the analysis
@@ -270,29 +272,32 @@ pub(super) fn fold(body: &str) -> (String, Option<Folded>) {
     let Some((gone, inside, folded)) = found else {
         return (body.to_owned(), None);
     };
-    let kept: Vec<(usize, &str)> = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !gone.iter().any(|(a, b)| (a..=b).contains(&i)))
-        .map(|(i, l)| {
-            let deeper = inside.iter().filter(|(a, b)| (a..=b).contains(&&i)).count();
-            (
-                i,
-                (0..deeper).fold(*l, |l, _| l.strip_prefix("  ").unwrap_or(l)),
-            )
-        })
-        .collect();
+    let mut kept: Vec<_> = lines.into_iter().map(Some).collect();
+    for (a, b) in gone {
+        kept[a..=b].fill(None);
+    }
+    for (a, b) in inside {
+        for line in kept[a..=b].iter_mut().flatten() {
+            if let Some(stripped) = line.strip_prefix("  ") {
+                *line = stripped;
+            }
+        }
+    }
     let zeroed = |l: &str| -> Option<String> {
         let diff = l.trim_start().strip_prefix("return ")?.strip_suffix(';')?;
         let (a, b) = diff.split_once(" - ")?;
         (Some(a) == folded.slot.as_deref() && is_guard(b))
             .then(|| format!("{}return 0;", &l[..indent_of(l)]))
     };
-    let owned: Vec<(usize, String)> = kept
-        .iter()
-        .map(|(i, l)| (*i, zeroed(l).unwrap_or_else(|| (*l).to_owned())))
+    let owned: Vec<_> = kept
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let l = line?;
+            Some((i, zeroed(l).map_or(Cow::Borrowed(l), Cow::Owned)))
+        })
         .collect();
-    let kept: Vec<(usize, &str)> = owned.iter().map(|(i, l)| (*i, l.as_str())).collect();
+    let kept: Vec<(usize, &str)> = owned.iter().map(|(i, l)| (*i, l.as_ref())).collect();
     if let Some(slot) = &folded.slot
         && kept.iter().any(|(_, l)| mentions_ident(l, slot))
     {
@@ -507,6 +512,20 @@ mod tests {
             out,
             "if (a1 != 0) {\n  var1 = f(a1);\n}\nreturn var1;\nL_10:\nreturn 0;\n"
         );
+    }
+
+    /// Each copied inverted check unindents only its own return.
+    ///
+    /// # Panics
+    ///
+    /// If a branch or its return disappears.
+    #[test]
+    fn many_inverted_checks_keep_every_return() {
+        let check =
+            "if (*(uint64_t*)(fs + 0x28) == local_10) {\n  return var1;\n}\n__stack_chk_fail();\n";
+        let (out, folded) = fold(&check.repeat(512));
+        assert_eq!(folded.map(|f| f.checks), Some(512));
+        assert_eq!(out, "return var1;\n".repeat(512));
     }
 
     /// A function whose result register still holds the checked
