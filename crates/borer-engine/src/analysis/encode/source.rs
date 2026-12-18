@@ -33,22 +33,17 @@ pub(super) fn is_carrier(word: &str) -> bool {
 ///
 /// * `expr` - The text.
 pub(super) fn identifiers(expr: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < expr.len() {
-        let rest = &expr[at..];
-        let len = rest.find(|c: char| !ident_char(c)).unwrap_or(rest.len());
-        if len == 0 {
-            at += rest.chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        let word = &rest[..len];
-        if word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-            out.push(word);
-        }
-        at += len;
-    }
-    out
+    words(expr).collect()
+}
+
+/// Iterates whole identifiers on character boundaries, skipping numbers.
+///
+/// # Arguments
+///
+/// * `expr` - The text.
+pub(super) fn words(expr: &str) -> impl Iterator<Item = &str> {
+    expr.split(|c| !ident_char(c))
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
 }
 
 /// Parses a decimal or `0x` hexadecimal number at the start of `s`.
@@ -125,22 +120,14 @@ pub(super) fn offset_text(off: u64) -> String {
 /// * `expr` - The text.
 pub(super) fn field_tokens(expr: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let bytes = expr.as_bytes();
-    let mut at = 0;
-    while at < expr.len() {
-        let rest = &expr[at..];
-        let len = rest.find(|c: char| !ident_char(c)).unwrap_or(rest.len());
-        if len == 0 {
-            at += 1;
+    for word in words(expr) {
+        if !BASES.contains(&word) {
             continue;
         }
-        let word = &rest[..len];
-        let bounded = at == 0 || !ident_char(char::from(bytes[at - 1]));
-        at += len;
-        if !bounded || !BASES.contains(&word) {
+        let Some(range) = expr.substr_range(word) else {
             continue;
-        }
-        let after = &expr[at..];
+        };
+        let after = &expr[range.end..];
         if let Some(tail) = after.strip_prefix(" + ") {
             if let Some((off, _)) = number(tail) {
                 out.push(format!("{word}+{}", offset_text(off)));

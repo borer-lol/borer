@@ -1696,6 +1696,7 @@ return;
     /// When a spelling is read wrongly.
     #[test]
     fn field_tokens_normalise_spellings() {
+        assert_eq!(field_tokens("π ×this->id + 1this->fake"), ["this->id"]);
         assert_eq!(field_tokens("*(uint16_t*)(this + 0x58)"), ["this+0x58"]);
         assert_eq!(field_tokens("this + 48"), ["this+0x30"]);
         assert_eq!(field_tokens("this->field_0xe0"), ["this+0xe0"]);
