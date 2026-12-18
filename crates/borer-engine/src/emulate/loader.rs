@@ -263,11 +263,11 @@ fn modules_of(p: &Program) -> Vec<Module> {
         merge_baseline(&mut m);
         out.push(m);
     }
-    for (_, mut m) in grouped {
+    let room = MODULES_MAX.saturating_sub(out.len() + 1);
+    for mut m in grouped.into_values().take(room) {
         m.exports.truncate(EXPORTS_MAX);
         out.push(m);
     }
-    out.truncate(MODULES_MAX.saturating_sub(1));
     out
 }
 
@@ -300,8 +300,9 @@ impl Emulator<'_> {
     /// Plants the loader environment the process block points at.
     ///
     /// The process block's `Ldr` field leads to a loader block whose three
-    /// module lists link the image, the two system dlls and every dll the
-    /// image imports; each dll's entry names it (uppercase, as the loader
+    /// module lists link the image, the two system dlls and imported dlls
+    /// up to [`MODULES_MAX`] entries including the image. Each dll's entry
+    /// names it (uppercase, as the loader
     /// writes it) and points at a small image whose export directory holds
     /// that dll's imported names, each name's function a cell registered as
     /// its API stub. A hash-resolving walk then reads what a real process
@@ -321,8 +322,8 @@ impl Emulator<'_> {
         let mut at = base + 0x40 + from_usize(count) * layout.entry_span;
         let mut entries: Vec<u64> = Vec::with_capacity(count);
 
-        self.zero(base, 0x40);
-        self.zero(base + 0x40, layout.entry_span);
+        self.mem.plant_zeros(base, 0x40);
+        self.mem.plant_zeros(base + 0x40, layout.entry_span);
         entries.push(base + 0x40);
         self.plant(base + 0x40 + layout.dll_base, self.program.image_base, word);
         self.plant(
@@ -349,7 +350,7 @@ impl Emulator<'_> {
         for m in &modules {
             let entry = at;
             at += layout.entry_span;
-            self.zero(entry, layout.entry_span);
+            self.mem.plant_zeros(entry, layout.entry_span);
             entries.push(entry);
             let start = align16(at);
             let end = self.plant_dll_image(start, m, &layout);
@@ -563,7 +564,7 @@ impl Emulator<'_> {
         strings += from_usize(m.dll.len()) + 1;
         let cells = align16(strings);
         let end = align16(cells + 8 * from_usize(m.exports.len().max(1)));
-        self.zero(at, end.wrapping_sub(at));
+        self.mem.plant_zeros(at, end.wrapping_sub(at));
 
         for (name, rva) in m.exports.iter().zip(name_rvas.iter()) {
             self.mem.plant(at + *rva, name.bytes());
@@ -604,17 +605,6 @@ impl Emulator<'_> {
             self.plant(ords + from_usize(i) * 2, from_usize(i), 2);
         }
         end
-    }
-
-    /// Plants zeros over a span, so a field this environment does not fill
-    /// reads as zero rather than faulting as unmapped.
-    ///
-    /// # Arguments
-    ///
-    /// * `at` - The span's start.
-    /// * `span` - The span's bytes.
-    fn zero(&mut self, at: u64, span: u64) {
-        self.mem.plant(at, (0..span).map(|_| 0));
     }
 }
 
@@ -698,6 +688,28 @@ mod tests {
             kind: SymbolKind::Import,
         });
         p
+    }
+
+    /// The initial list includes the image and reserves both system slots.
+    ///
+    /// # Panics
+    ///
+    /// When a dll omitted by the cap cannot be loaded by name.
+    #[test]
+    fn the_module_limit_leaves_later_dlls_loadable_by_name() {
+        let mut p = image(Arch::X86_64);
+        p.symbols.extend((0..70).map(|k| Symbol {
+            name: format!("extra{k:02}.dll!call"),
+            addr: 0x1_4000_2000 + k * 8,
+            kind: SymbolKind::Import,
+        }));
+        let mut emu = Emulator::new(&p, 1000).expect("x64 emulates");
+        assert_eq!(emu.modules.len() + 1, MODULES_MAX);
+        assert!(emu.modules.values().any(|name| name == "extra60.dll"));
+        assert!(!emu.modules.values().any(|name| name == "extra61.dll"));
+        let handle = emu.module_handle("extra69.dll");
+        assert_ne!(handle, 0);
+        assert_eq!(emu.module_named(handle), Some("extra69.dll"));
     }
 
     /// Reads `bytes` planted bytes at `at` as a little-endian integer.
