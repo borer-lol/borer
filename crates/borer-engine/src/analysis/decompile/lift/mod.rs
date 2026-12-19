@@ -837,9 +837,9 @@ pub(super) struct Exec<'c, 'a> {
     /// contradicts the code around it, which the next recorded call
     /// carries ([`Call::contradicted`]).
     stated_contradicted: bool,
-    /// A call earlier in this block pops a count its callee's own code
-    /// does not prove ([`Exec::pop_proved`]), so the `ret` cannot blame a
-    /// later call's stated pop alone ([`Exec::call_pops`]).
+    /// An earlier call in this block lacks proof of its stack adjustment
+    /// ([`stated::pop_evidence`]). The `ret` therefore cannot blame a later
+    /// call's stated pop alone ([`Exec::call_pops`]).
     pop_unproved: bool,
     /// A tail jump is being lifted: the callee's stack arguments are the
     /// caller's own, above the return address the jump leaves in place.
