@@ -3,13 +3,10 @@
 
     python scripts/dev/refresh_mcp.py
 
-The server a client launches is a file on disk, and a client holds it open
-for as long as the session lives, so a build cannot overwrite it while
-anything is connected. It can be moved aside, which this does, so a refresh
-works without closing the client. The `dist` profile is the shipped one:
-release plus no unwinding tables and no symbols. Building into a side target
-directory and copying the result keeps one stable path in .mcp.json that
-never has to change, and leaves the main target directory alone.
+Builds the server with the shipped `dist` profile in a side target directory.
+The new copy replaces `target/mcp/borer` (`borer.exe` on Windows) once it is
+complete. On Windows a connected client can keep the old copy locked, so
+the script moves it aside if needed.
 
 Restart the MCP client afterwards: a running session keeps the binary it
 launched, whatever the file on disk now holds.
@@ -17,22 +14,20 @@ launched, whatever the file on disk now holds.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from harness.root import ROOT  # noqa: E402
 
-BUILD_DIR = os.path.join(ROOT, "target", "mcpbuild")
-BUILT = os.path.join(BUILD_DIR, "dist", "borer.exe")
-INSTALLED = os.path.join(ROOT, "target", "mcp", "borer.exe")
 
-
-def displace(path: str) -> bool:
+def displace(path: Path) -> str | None:
     """Moves a running server out of the way so a new one can take its path.
 
     Windows refuses to overwrite the image of a running process but allows
@@ -44,8 +39,10 @@ def displace(path: str) -> bool:
         path: The pinned server path.
 
     Returns:
-        Whether the path was freed.
+        The old server's new path, or None if it could not be moved.
     """
+    if path.is_symlink() or not path.is_file():
+        return None
     for n in range(64):
         stale = f"{path}.old{n}"
         if os.path.exists(stale):
@@ -57,33 +54,48 @@ def displace(path: str) -> bool:
             os.replace(path, stale)
         except OSError:
             continue
-        return True
-    return False
+        return stale
+    return None
 
 
 def main() -> int:
     """Build the release server and copy it to the pinned path."""
-    cmd = ["cargo", "build", "--profile", "dist", "--target-dir", BUILD_DIR]
+    exe = "borer.exe" if sys.platform == "win32" else "borer"
+    build_dir = ROOT / "target" / "mcpbuild"
+    built = build_dir / "dist" / exe
+    installed = ROOT / "target" / "mcp" / exe
+    cmd = ["cargo", "build", "-p", "borer", "--profile", "dist", "--target-dir", str(build_dir)]
     print(f"[run ] {' '.join(cmd)}", flush=True)
     if subprocess.run(cmd, cwd=ROOT).returncode != 0:
         return 1
-    if not os.path.exists(BUILT):
-        print(f"[FAIL] {BUILT} was not produced")
+    if not built.is_file():
+        print(f"[FAIL] {built} was not produced")
         return 1
-    os.makedirs(os.path.dirname(INSTALLED), exist_ok=True)
-    try:
-        shutil.copy2(BUILT, INSTALLED)
-    except PermissionError:
-        if not displace(INSTALLED):
-            print(f"[FAIL] {INSTALLED} is in use and could not be moved aside")
-            return 1
-        shutil.copy2(BUILT, INSTALLED)
-        print("[note] a connected client held the old server; it was moved aside")
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=installed.parent) as tmp:
+        staged = shutil.copy2(built, tmp)
+        try:
+            os.replace(staged, installed)
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            old = displace(installed)
+            if old is None:
+                print(f"[FAIL] {installed} could not be moved aside")
+                return 1
+            # On Windows neither rename overwrites a concurrent installation.
+            try:
+                os.rename(staged, installed)
+            except OSError:
+                with contextlib.suppress(FileExistsError):
+                    os.rename(old, installed)
+                raise
+            print("[note] a connected client held the old server; it was moved aside")
     head = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True
     )
     stamp = head.stdout.strip() or "unknown"
-    print(f"[ok  ] installed {INSTALLED} at {stamp}")
+    print(f"[ok  ] installed {installed} at {stamp}")
     print("restart the MCP client to pick it up")
     return 0
 
