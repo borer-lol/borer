@@ -892,9 +892,9 @@ pub const DESERIALIZE_PREFIX: &str = "failed to deserialize parameters:";
 /// every argument (the message then names its own culprit, an unknown
 /// field or a missing one).
 #[must_use]
-pub fn misfit(
+pub fn misfit<'a>(
     schema: &serde_json::Map<String, serde_json::Value>,
-    args: &serde_json::Map<String, serde_json::Value>,
+    args: impl IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
 ) -> Option<String> {
     use serde_json::Value;
     let props = schema.get("properties")?.as_object()?;
@@ -902,7 +902,7 @@ pub fn misfit(
         .get("required")
         .and_then(Value::as_array)
         .map_or_default(|r| r.iter().filter_map(Value::as_str).collect());
-    args.iter()
+    args.into_iter()
         .find(|(key, value)| {
             props
                 .get(key.as_str())
