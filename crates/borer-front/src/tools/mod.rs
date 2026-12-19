@@ -674,6 +674,32 @@ mod tests {
         assert!(err.message.contains("field `count`"), "{}", err.message);
     }
 
+    /// Accepts documented constants and read aliases when locating a bad field.
+    ///
+    /// # Panics
+    ///
+    /// If either schema blames a valid argument.
+    #[test]
+    fn valid_enum_values_are_not_misfits() {
+        use super::params::{FunctionsParams, ReadParams};
+        let args = serde_json::json!({"sort": "size"});
+        assert_eq!(
+            super::misfit(
+                &super::schema::<FunctionsParams>(),
+                args.as_object().expect("map")
+            ),
+            None
+        );
+        let args = serde_json::json!({"kind": "byte", "address": "0"});
+        assert_eq!(
+            super::misfit(
+                &super::schema::<ReadParams>(),
+                args.as_object().expect("map")
+            ),
+            None
+        );
+    }
+
     /// Distinguishes nested references from text that only spells `$ref`.
     ///
     /// # Panics

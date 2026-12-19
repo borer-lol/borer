@@ -949,6 +949,14 @@ fn admits(
     let prop = name
         .and_then(|key| schema.get("$defs")?.get(key)?.as_object())
         .unwrap_or(prop);
+    if let Some(variants) = prop.get("oneOf").and_then(Value::as_array)
+        && !variants.is_empty()
+        && variants
+            .iter()
+            .all(|v| v.get("const").is_some_and(|c| c != value))
+    {
+        return false;
+    }
     if let Some(choices) = prop.get("enum").and_then(Value::as_array)
         && !choices.contains(value)
     {
