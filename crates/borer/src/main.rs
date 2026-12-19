@@ -560,7 +560,7 @@ fn field_named(text: String, (name, args): &(Cow<'static, str>, Option<JsonObjec
         .zip(args.as_ref())
         .and_then(|(rest, args)| {
             let tool = BorerServer::tool_router().get(name).cloned()?;
-            Some((rest, params::misfit(&tool.input_schema, args)?))
+            Some((rest, params::server_misfit(name, &tool.input_schema, args)?))
         });
     match field {
         Some((rest, field)) => format!("{} field `{field}`:{rest}", params::DESERIALIZE_PREFIX),

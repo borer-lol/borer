@@ -311,6 +311,36 @@ pub(crate) struct LiveScanParams {
     pub(crate) count_only: Option<bool>,
 }
 
+/// Locates a refused server argument while respecting aliases omitted from
+/// the published enum choices.
+///
+/// # Arguments
+///
+/// * `tool` - The server tool accepting the arguments.
+/// * `schema` - Its input schema.
+/// * `args` - The arguments sent by the caller.
+///
+/// # Returns
+///
+/// The first argument the tool cannot read, if the schema identifies one.
+pub(crate) fn server_misfit(
+    tool: &str,
+    schema: &rmcp::model::JsonObject,
+    args: &rmcp::model::JsonObject,
+) -> Option<String> {
+    use serde::Deserialize;
+    misfit(
+        schema,
+        args.iter()
+            .filter(|&(key, value)| match (tool, key.as_str()) {
+                ("load_binary", "arch") => RawArch::deserialize(value).is_err(),
+                ("live_scan", "kind") => ScanKind::deserialize(value).is_err(),
+                ("live_read", "kind") => ReadKind::deserialize(value).is_err(),
+                _ => true,
+            }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -381,6 +411,49 @@ mod tests {
             named(serde_json::json!({"address": "f", "offset": 5, "count_only": null})),
             None
         );
+    }
+
+    /// Checks that valid aliases do not obscure a second bad parameter.
+    ///
+    /// # Panics
+    ///
+    /// If a valid alias is blamed or an invalid architecture is missed.
+    #[test]
+    fn server_errors_respect_enum_aliases() {
+        use borer_front::tools::schema;
+        use serde_json::json;
+        let load = schema::<super::LoadBinaryParams>();
+        let scan = schema::<super::LiveScanParams>();
+        let read = schema::<super::LiveReadParams>();
+        for (tool, input, args, expected) in [
+            (
+                "load_binary",
+                &load,
+                json!({"arch":"amd64", "path":42}),
+                Some("path"),
+            ),
+            (
+                "load_binary",
+                &load,
+                json!({"arch":"unknown", "path":"file"}),
+                Some("arch"),
+            ),
+            (
+                "live_scan",
+                &scan,
+                json!({"kind":"aob", "name":false}),
+                Some("name"),
+            ),
+            (
+                "live_read",
+                &read,
+                json!({"kind":"byte", "address":"0"}),
+                None,
+            ),
+        ] {
+            let field = super::server_misfit(tool, input, args.as_object().expect("map"));
+            assert_eq!(field.as_deref(), expected, "{tool}");
+        }
     }
 
     /// An annotation that a listing row could not show is refused.
