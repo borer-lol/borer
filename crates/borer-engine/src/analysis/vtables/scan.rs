@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::hints::param_class;
+use super::hints::told_class;
 use super::{
     ANCESTORS_MAX, ClassInfo, Conv, MS_ARGS, MS_VOLATILE, PROLOGUE_MAX, READ_LINKS_MAX, SYSV_ARGS,
     SYSV_VOLATILE, Scan, Tracked, X86_ARGS, X86_VOLATILE,
 };
 use crate::analysis::classes::class_of;
-use crate::analysis::decompile::abi::ArgReads;
+use crate::analysis::decompile::abi::{ArgReads, Elsewhere};
 use crate::analysis::functions::decode_block;
 use crate::analysis::naming::in_data;
 use crate::analysis::{Analysis, Function, striped};
@@ -95,7 +95,7 @@ impl<'a> Inputs<'a> {
                 continue;
             };
             if f.signature.is_some() {
-                if let Some(class) = param_class(f, *n) {
+                if let Some(class) = told_class(f, Some(scan), *n) {
                     self.relayed
                         .entry((*target, *p))
                         .or_default()
@@ -181,7 +181,7 @@ impl Locals {
                 continue;
             };
             for &(at, n, block) in &scan.frame_copies {
-                if let Some(class) = param_class(f, n) {
+                if let Some(class) = told_class(f, Some(scan), n) {
                     out.copies
                         .entry((entry, block, at))
                         .or_default()
@@ -629,7 +629,7 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
     };
     let mut info = InstructionInfoFactory::new();
     scan.args_read = entry_reads(entry, &blocks, bitness, conv, &mut info);
-    scan.shows_object = shows_object(program, f, conv, scan.args_read);
+    read_signature(program, f, conv, &mut scan);
     let (mut incoming, propagate) =
         incoming_registers(program, &blocks, entry, bitness, conv, &mut info);
     let mut first_call = None;
@@ -803,23 +803,32 @@ fn entry_reads(
     read
 }
 
-/// Tells whether the arguments a function reads show an object before the
-/// parameters its signature declares ([`ArgReads::show_object`]).
+/// Reads what a function's signature says of the arguments it reads: whether
+/// they show an object, and which registers hold the declared parameters.
+///
+/// The scan counts neither vector registers nor stack words, so a class passed
+/// in them is not told from one in an integer register.
 ///
 /// # Arguments
 ///
 /// * `program` - Its format sizes the C types.
 /// * `f` - The function.
 /// * `conv` - The calling convention's registers.
-/// * `args_read` - One past the highest argument register it reads.
-fn shows_object(program: &Program, f: &Function, conv: &Conv, args_read: usize) -> bool {
-    let reads = if conv.args == SYSV_ARGS {
-        ArgReads::SysvInts(args_read)
-    } else {
-        ArgReads::Places(args_read)
+/// * `scan` - Its scan, with the registers it reads.
+fn read_signature(program: &Program, f: &Function, conv: &Conv, scan: &mut Scan) {
+    let Some(sig) = &f.signature else {
+        return;
     };
-    let sig = f.signature.as_ref();
-    sig.is_some_and(|sig| reads.show_object(sig, program))
+    let splits = conv.args == SYSV_ARGS;
+    let reads = if splits {
+        ArgReads::SysvInts(scan.args_read)
+    } else {
+        ArgReads::Places(scan.args_read)
+    };
+    scan.shows_object = reads.show_object(sig, program);
+    let object = sig.object_when(|| scan.shows_object);
+    let elsewhere = Elsewhere::default();
+    scan.placement = splits.then(|| reads.place(sig, program, object, None, elsewhere));
 }
 
 /// Returns the function a jump leaves `f` for: a direct `jmp` or `jcc` to

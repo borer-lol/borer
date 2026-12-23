@@ -67,6 +67,7 @@ use std::sync::Arc;
 use crate::isa::x86::Register;
 
 use super::classes::class_of;
+use super::decompile::abi::Placement;
 use super::descriptors::unanimous;
 use super::functions::string_at;
 use super::naming::in_data;
@@ -88,8 +89,8 @@ pub use family::{Family, SlotName, Spellers, family_of, render_slots};
 pub(crate) use family::{reports_pure_call, slot_stubs};
 pub(in crate::analysis) use hints::object_type;
 use hints::{
-    Bound, ValueHints, common_class, deepest_class, named_class, param_class, receiver_class,
-    return_summaries, type_parts, value_hints,
+    Bound, ValueHints, common_class, deepest_class, named_class, receiver_class, return_summaries,
+    told_class, type_parts, value_hints,
 };
 use members::FirstMembers;
 use names::{
@@ -436,6 +437,9 @@ struct Scan {
     /// The arguments it reads show an object before the parameters its
     /// signature declares ([`super::decompile::abi::ArgReads::show_object`]).
     shows_object: bool,
+    /// Which registers hold the parameters its signature declares, where one
+    /// may take two ([`super::decompile::abi::ArgReads::place`]).
+    placement: Option<Placement>,
     /// How many arguments are fixed when the function takes a variable
     /// list ([`super::decompile::lift::vararg_fixed`]); the rest are no
     /// typed slots.
@@ -1006,7 +1010,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             } else {
                 None
             }
-            .or_else(|| param_class(callee, p));
+            .or_else(|| told_class(callee, scans.get(&target), p));
             let bound = match own {
                 Some(class) => Bounded::Used(class),
                 None if read && callee.signature.is_none() => {

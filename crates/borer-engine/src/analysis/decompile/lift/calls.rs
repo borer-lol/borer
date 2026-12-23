@@ -2742,7 +2742,7 @@ impl Exec<'_, '_> {
     pub(super) fn returned_class(&self, target: u64, arg0_class: Option<&str>) -> Option<String> {
         let f = self.ctx.analysis.function(target)?;
         match f.signature.as_ref() {
-            Some(sig) if sig.by_pointer => Some(sig.ret.clone()),
+            Some(sig) if self.ctx.returns_address(f) => Some(sig.ret.clone()),
             Some(sig) => crate::analysis::decompile::pointee_class(&sig.ret).map(str::to_owned),
             None => f
                 .ret_hint

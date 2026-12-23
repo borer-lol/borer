@@ -8,7 +8,7 @@ use super::scan::lineage;
 use super::{ClassInfo, Scan, Tracked};
 use crate::analysis::classes::class_of;
 use crate::analysis::descriptors::unanimous;
-use crate::analysis::{Analysis, Function, single};
+use crate::analysis::{Analysis, Function, Signature, single};
 
 /// Classes found by [`return_summaries`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,7 +131,8 @@ pub(super) fn return_summaries(
 /// field address is the parameter's object type. Votes resolve like
 /// parameter hints: classes to the nearest common ancestor, object types
 /// when unanimous, and of an object and the member it starts with, the
-/// object ([`FirstMembers`]).
+/// object ([`FirstMembers`]). A register whose declared type the callee's
+/// signature leaves open ([`Scan::placement`]) casts none.
 ///
 /// # Arguments
 ///
@@ -176,10 +177,14 @@ pub(super) fn value_hints(
             let sig = callee.and_then(|c| c.signature.as_ref());
             let lead =
                 usize::from(member.is_some()) + usize::from(sig.is_some_and(|s| s.by_pointer));
+            let placement = scans.get(&target).and_then(|s| s.placement);
             for (_, pos, val) in group {
                 let pos = usize::from(*pos);
-                let declared =
-                    sig.and_then(|s| pos.checked_sub(lead).and_then(|i| s.params.get(i)));
+                let at = match placement {
+                    Some(placement) => placement.at(pos),
+                    None => pos.checked_sub(lead),
+                };
+                let declared = sig.zip(at).and_then(|(s, i)| s.params.get(i));
                 let (points_at, embedded) = if pos == 0 {
                     let recv = member
                         .map(str::to_owned)
@@ -282,7 +287,7 @@ fn adjacent_arguments_keep_their_declared_types() {
     let mut a = Analysis::compute(&crate::program::Program::raw_x64(&[0xc3]));
     let f = a.function_mut(0x1000).expect("entry");
     f.name = Some("Owner::read".to_owned());
-    f.signature = Some(crate::analysis::Signature {
+    f.signature = Some(Signature {
         ret: "void".to_owned(),
         name: "Owner::read".to_owned(),
         params: vec!["Left &".to_owned(), "Right &".to_owned()],
@@ -432,14 +437,38 @@ pub(super) fn named_class(
 ///
 /// * `f` - The function the parameter belongs to.
 /// * `n` - The parameter's position among the argument registers.
-pub(super) fn param_class(f: &Function, n: u8) -> Option<&str> {
+fn param_class(f: &Function, n: u8) -> Option<&str> {
     let sig = f.signature.as_ref()?;
     let lead = usize::from(sig.may_take_object()) + usize::from(sig.by_pointer);
-    let at = usize::from(n).checked_sub(lead)?;
-    sig.params
-        .get(at)
-        .and_then(|t| crate::analysis::decompile::pointee_class(t))
-        .filter(|c| c.contains("::"))
+    declared_class(sig, usize::from(n).checked_sub(lead)?)
+}
+
+/// The class a declared parameter points at, when a qualifier names it.
+///
+/// # Arguments
+///
+/// * `sig` - The signature.
+/// * `at` - The parameter's index in it.
+fn declared_class(sig: &Signature, at: usize) -> Option<&str> {
+    let class = crate::analysis::decompile::pointee_class(sig.params.get(at)?);
+    class.filter(|c| c.contains("::"))
+}
+
+/// The class a declared parameter `n` points at, by the place the function's
+/// scan gives it, else by order ([`param_class`]).
+///
+/// # Arguments
+///
+/// * `f` - The function the parameter belongs to.
+/// * `scan` - Its scan, if it has one.
+/// * `n` - The parameter's position among the argument registers.
+pub(super) fn told_class<'a>(f: &'a Function, scan: Option<&Scan>, n: u8) -> Option<&'a str> {
+    let sig = f.signature.as_ref()?;
+    let placement = scan.and_then(|s| s.placement);
+    match placement.filter(|p| !p.is_in_order() || p.lists_result() != sig.by_pointer) {
+        Some(placement) => declared_class(sig, placement.at(usize::from(n))?),
+        None => param_class(f, n),
+    }
 }
 
 /// Returns the class every voter is or derives from: the single voter, or

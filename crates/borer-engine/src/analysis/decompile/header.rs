@@ -98,7 +98,7 @@ pub(super) fn params<L: Lifter>(
 ) -> Params {
     let typed = L::param_types(ctx, code, succs, ctx.entry_block);
     let name = name_of(ctx.analysis, ctx.overlay, f.entry);
-    let declared = declared(ctx, f);
+    let declared = declared(ctx, f, shape);
     let (list, floats) = param_list(ctx, f, shape, &typed, &name, &declared);
     let floats = if ctx.overlay.passes.runs(Pass::FloatParamBits) {
         floats
@@ -129,7 +129,7 @@ fn param_list(
     shape: &Shape,
     typed: &BTreeMap<usize, String>,
     name: &str,
-    declared: &[String],
+    declared: &BTreeMap<usize, String>,
 ) -> (Vec<String>, BTreeMap<u8, Ty>) {
     let names = ctx.names();
     let var_typed: BTreeSet<usize> = ctx
@@ -179,7 +179,7 @@ fn param_list(
             let ty = match (
                 stated_ty
                     .as_ref()
-                    .or_else(|| i.checked_sub(lead).and_then(|j| declared.get(j))),
+                    .or_else(|| i.checked_sub(lead).and_then(|j| declared.get(&j))),
                 hint,
                 recorded,
             ) {
@@ -212,6 +212,22 @@ pub(super) struct Library {
 }
 
 impl Ctx<'_> {
+    /// Tells whether a callee hands back the address of a class
+    /// ([`abi::returns_address`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - The callee.
+    pub(super) fn returns_address(&self, callee: &Function) -> bool {
+        abi::returns_address(
+            self.program,
+            self.analysis,
+            self.overlay,
+            self.overlay_key,
+            callee,
+        )
+    }
+
     /// Tells whether the library prototype the function follows returns
     /// nothing ([`Ctx::library`]).
     pub(super) fn library_void(&self) -> bool {
@@ -388,22 +404,26 @@ pub(super) fn returns(
 ///
 /// * `ctx` - The function's state.
 /// * `f` - The function.
+/// * `shape` - What it takes ([`Shape`]).
 ///
 /// # Returns
 ///
-/// The declared types, from the first parameter after `this` and the
-/// hidden result pointer.
-fn declared(ctx: &Ctx<'_>, f: &Function) -> Vec<String> {
+/// The declared types by position, counted from the first parameter after
+/// `this` and the hidden result pointer, the ones whose place is open
+/// ([`abi::Placement`]) left out.
+fn declared(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> BTreeMap<usize, String> {
+    let owned = |(slot, ty): (usize, &str)| (slot, ty.to_owned());
     match (ctx.stated, &f.signature, &ctx.library) {
         (Some(_), _, _) => ctx
             .vars
             .params
             .iter()
             .map(|p| p.type_name.clone().unwrap_or_default())
+            .enumerate()
             .collect(),
-        (None, Some(s), _) => s.params.clone(),
-        (None, None, Some(l)) => l.params.iter().map(|p| (*p).to_owned()).collect(),
-        (None, None, None) => Vec::new(),
+        (None, Some(s), _) => shape.placement.types(s).map(owned).collect(),
+        (None, None, Some(l)) => l.params.iter().copied().enumerate().map(owned).collect(),
+        (None, None, None) => BTreeMap::new(),
     }
 }
 
@@ -469,31 +489,39 @@ pub(super) fn lists_result(program: &Program, sig: &Signature) -> bool {
     sig.by_pointer && abi::result_at(program).takes_place()
 }
 
-/// Returns how many positions come before the parameters a function's
-/// signature declares.
+/// Returns the objects a function's signature declares, each the name its
+/// text gives the pointer and the class.
 ///
-/// A stated prototype says it ([`stated_lead`]). Without one they are its
-/// object and the hidden result ([`lists_result`]).
+/// They are the hidden `result` and the parameters that stand at a position
+/// of their own ([`abi::Placement::types`]).
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - Discovery results.
 /// * `overlay` - The stated prototypes.
 /// * `f` - The function.
 /// * `this` - Its first parameter is `this`.
-pub(super) fn declared_lead(
+pub(super) fn declared_objects(
     program: &Program,
+    analysis: &Analysis,
     overlay: &Overlay,
     f: &Function,
     this: bool,
-) -> usize {
-    stated_lead(overlay, f).unwrap_or_else(|| {
-        let result = f
-            .signature
-            .as_ref()
-            .is_some_and(|s| lists_result(program, s));
-        usize::from(this) + usize::from(result)
-    })
+) -> Vec<(String, String)> {
+    let Some(sig) = &f.signature else {
+        return Vec::new();
+    };
+    let shape = abi::own_shape(program, analysis, overlay, f);
+    let listed = shape.placement.lists_result();
+    let lead = stated_lead(overlay, f).unwrap_or(usize::from(this) + usize::from(listed));
+    let params = shape.placement.types(sig).filter_map(|(j, ty)| {
+        let class = pointee_class(ty)?;
+        Some((format!("a{}", lead + j + 1), class.to_owned()))
+    });
+    let result = abi::returns_address(program, analysis, overlay, overlay.fingerprint(), f)
+        .then(|| ("result".to_owned(), sig.ret.clone()));
+    result.into_iter().chain(params).collect()
 }
 
 /// Returns a declaration's parameter types in the order of the header
