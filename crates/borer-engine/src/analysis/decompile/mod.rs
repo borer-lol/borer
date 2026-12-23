@@ -1022,7 +1022,7 @@ fn name_fields(
         if sig.by_pointer {
             objects.push(("result".to_owned(), sig.ret.clone()));
         }
-        let lead = usize::from(has_this) + usize::from(sig.by_pointer);
+        let lead = header::stated_lead(overlay, f).unwrap_or(objects.len());
         for (j, ty) in sig.params.iter().enumerate() {
             if let Some(c) = pointee_class(ty) {
                 objects.push((format!("a{}", lead + j + 1), c.to_owned()));
@@ -1400,8 +1400,6 @@ fn decompile_in<L: Lifter>(
             Some(lift::Returns::Int(_))
         );
     let word = u8::try_from(bitness).unwrap_or(64);
-    let hidden =
-        usize::from(ctx.stated.is_none() && f.signature.as_ref().is_some_and(|s| s.by_pointer));
     ctx.ret_lane = match stated_returns {
         Some(lift::Returns::Int(bits @ (8 | 16))) => bits,
         Some(_) => 64,
@@ -1444,12 +1442,14 @@ fn decompile_in<L: Lifter>(
     ctx.lanes = L::lanes(&code, ret_width);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
-        if ctx.this_param
+        let hidden = usize::from(ctx.stated.is_none() && sig.by_pointer);
+        let stated = header::stated_lead(overlay, f);
+        if (ctx.this_param || stated.is_some())
             && let Some(c) = classes::class_of(&sig.name)
         {
             ctx.param_class.insert(0, c.to_owned());
         }
-        let lead = usize::from(ctx.this_param) + hidden;
+        let lead = stated.unwrap_or(usize::from(ctx.this_param) + hidden);
         for (j, ty) in sig.params.iter().enumerate() {
             if let (Some(c), Ok(i)) = (pointee_class(ty), u8::try_from(lead + j)) {
                 ctx.param_class.insert(i, c.to_owned());

@@ -244,6 +244,152 @@ fn virtual_calls_resolve_through_the_receiver_class() {
     assert!(pu.contains(&format!("var1->{callee}(")), "{pu}");
 }
 
+/// States the fields the tests below name: `width` of `ns::Box` at 8 and
+/// `tint` of `ns::Color` at 0xc.
+fn box_and_color() -> Overlay {
+    use borer_engine::analysis::stated::Field;
+    let mut o = Overlay::default();
+    for (class, off, name) in [("ns::Box", 8, "width"), ("ns::Color", 0xc, "tint")] {
+        let field = Field {
+            name: name.to_owned(),
+            ty: None,
+        };
+        let fields = o.fields.entry(class.to_owned()).or_default();
+        fields.insert(off, field);
+    }
+    o
+}
+
+/// A class layout applied to a method states its prototype with `this`
+/// first, and the classes its signature declares keep their places after it,
+/// in virtual calls and in field names.
+///
+/// Under a prototype whose first parameter has another name they start at
+/// the first position, which here names nothing.
+#[test]
+fn an_applied_layout_keeps_the_declared_classes_in_their_places() {
+    use borer_engine::analysis::decompile::decompile_named;
+    use borer_engine::analysis::edit::{self, Edit, Force, Laid};
+    use borer_engine::analysis::protos::Proto;
+    use borer_engine::analysis::vtables::ClassInfo;
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x4c, 0x89, 0xc3, // ASM: mov rbx,r8
+        0x8b, 0x42, 0x08, // ASM: mov eax,[rdx+8]
+        0x89, 0x41, 0x30, // ASM: mov [rcx+0x30],eax
+        0x41, 0x8b, 0x40, 0x0c, // ASM: mov eax,[r8+0xc]
+        0x89, 0x41, 0x34, // ASM: mov [rcx+0x34],eax
+        0x4c, 0x8d, 0x15, 0xe4, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xfe4]
+        0x48, 0x8b, 0x02, // ASM: mov rax,[rdx]
+        0x48, 0x89, 0xd1, // ASM: mov rcx,rdx
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x8b, 0x03, // ASM: mov rax,[rbx]
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0xff, 0x10, // ASM: call [rax]
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0xe8, 0xcb, 0x00, 0x00, 0x00, // ASM: call 0x140001100
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x100, 0xcc);
+    code.extend_from_slice(&[
+        0xff, 0x41, 0x10, // ASM: inc dword [rcx+0x10]
+        0xc3, // ASM: ret
+    ]);
+    let (entry, method) = (0x1_4000_1000, 0x1_4000_1100);
+    let sig = b"void __cdecl ns::Grid::Blend(const ns::Box *,const ns::Color *)\0";
+    let p = program64_with_data(&code, sig);
+    let mut a = Analysis::compute(&p);
+    for (class, slots) in [("ns::Box", vec![0, method]), ("ns::Color", vec![method])] {
+        let info = ClassInfo {
+            name: class.to_owned(),
+            slots,
+            ..ClassInfo::default()
+        };
+        a.classes.by_name.insert(class.to_owned(), info);
+    }
+    let text = |o: &Overlay| decompile_named(&p, &a, o, entry).unwrap_or_default();
+    let callee = borer_engine::analysis::name_of(&a, &Overlay::default(), method);
+    let named = [
+        "a2->width".to_owned(),
+        "a3->tint".to_owned(),
+        format!("a2->{callee}("),
+        format!("a3->{callee}("),
+    ];
+    let plain = box_and_color();
+    let mut laid = box_and_color();
+    let edits = [Edit::Layout {
+        from: Laid::Class("ns::Grid".to_owned()),
+        name: "GridS".to_owned(),
+    }];
+    let made = edit::plan(&p, &a, &laid, &edits, Force::Refuse).expect("planned");
+    edit::commit(&p, &a, &mut laid, &made).expect("committed");
+    let applied = text(&laid);
+    assert!(applied.contains("GridS *this"), "{applied}");
+    for text in [text(&plain), applied] {
+        for name in &named {
+            assert!(text.contains(name), "{name}: {text}");
+        }
+    }
+    let mut other = box_and_color();
+    let proto = Proto::parse("void (void *self, uint64_t, uint64_t)").expect("a prototype");
+    other.prototypes.insert(entry, proto);
+    let other = text(&other);
+    assert!(other.contains("*(uint32_t*)(a2 + 8)"), "{other}");
+    for name in &named {
+        assert!(!other.contains(name), "{name}: {other}");
+    }
+}
+
+/// On arm64, whose header tells no `this`, the declared classes start at the
+/// first position, without a stated prototype and under one that names no
+/// `this`; a stated `this` moves them by one there too.
+#[test]
+fn an_arm64_function_s_declared_classes_move_for_a_stated_this_alone() {
+    use borer_engine::analysis::decompile::decompile_named;
+    use borer_engine::analysis::protos::Proto;
+    use borer_engine::analysis::{ObjectClaim, Signature};
+    use borer_engine::program::Arch;
+    let code: Vec<u8> = [
+        0xb940_0809_u32, // ASM: ldr w9, [x0, #0x8]
+        0xb900_0c29,     // ASM: str w9, [x1, #0xc]
+        0xd65f_03c0,     // ASM: ret
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let p = crate::raw::image(Arch::Arm64, &code, &[]);
+    let mut a = Analysis::compute(&p);
+    let f = a.functions.first_mut().expect("a function at the entry");
+    let entry = f.entry;
+    f.name = Some("ns::Mix".to_owned());
+    f.signature = Some(Signature {
+        ret: "void".to_owned(),
+        name: "ns::Mix".to_owned(),
+        params: vec!["const ns::Box *".to_owned(), "ns::Color *".to_owned()],
+        is_const: false,
+        by_pointer: false,
+        object: ObjectClaim::Unsaid,
+    });
+    let text = |stated: Option<&str>| {
+        let mut o = box_and_color();
+        if let Some(decl) = stated {
+            let proto = Proto::parse(decl).expect("a prototype");
+            o.prototypes.insert(entry, proto);
+        }
+        decompile_named(&p, &a, &o, entry).unwrap_or_default()
+    };
+    for stated in [None, Some("void (uint64_t, uint64_t)")] {
+        let text = text(stated);
+        assert!(text.contains("a2->tint = a1->width;"), "{stated:?}: {text}");
+    }
+    let method = text(Some("void (void *this, uint64_t, uint64_t)"));
+    assert!(!method.contains("->tint"), "{method}");
+    assert!(!method.contains("->width"), "{method}");
+}
+
 /// A word of data between a vtable's methods does not end the table: the
 /// methods after it stay at the indexes their byte offsets give, and a
 /// virtual call through them still resolves.
