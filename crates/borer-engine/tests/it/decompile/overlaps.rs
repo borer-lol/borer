@@ -428,6 +428,65 @@ fn a_wide_store_keeps_its_bytes_below_an_escaped_address() {
     );
 }
 
+/// A store the atomic after it reads is written before it.
+#[test]
+fn a_store_is_written_before_the_atomic_that_reads_it() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xc7, 0x44, 0x24, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+8],5
+            0xf0, 0xff, 0x44, 0x24, 0x08, // ASM: lock inc dword [rsp+8]
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_8 = 5;", "atomic_add32(");
+}
+
+/// The high dword of a slot read before an atomic on the slot is read
+/// before it.
+#[test]
+fn a_high_half_is_read_before_the_atomic_that_covers_it() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+            0x4d, 0x85, 0xc0, // ASM: test r8,r8
+            0x74, 0x05, // ASM: je 0x140001013
+            0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+            0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[rsp+0xc]
+            0xf0, 0x48, 0x0f, 0xc1, 0x4c, 0x24, 0x08, // ASM: lock xadd [rsp+8],rcx
+            0x48, 0x01, 0xc8, // ASM: add rax,rcx
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "= local_4;", "= xadd64(");
+}
+
+/// A slot an atomic at a computed address may write is written before it,
+/// and is not the constant it held.
+#[test]
+fn an_atomic_at_a_computed_address_ends_the_constant_it_may_overwrite() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0x0f, 0xb6, 0xc9, // ASM: movzx ecx,cl
+            0xc7, 0x44, 0x24, 0x10, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x10],5
+            0xf0, 0xff, 0x44, 0x8c, 0x08, // ASM: lock inc dword [rsp+rcx*4+8]
+            0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[rsp+0x10]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_0 = 5;", "atomic_add32(");
+    assert!(!text.contains("return 5;"), "{text}");
+}
+
 /// A store only the upper half of a 32-byte load reads is no dead store.
 #[test]
 fn a_wide_load_reads_the_store_in_its_upper_half() {
