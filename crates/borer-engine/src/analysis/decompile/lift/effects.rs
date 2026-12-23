@@ -394,6 +394,11 @@ pub(in crate::analysis::decompile) const TAIL_DEPTH: u8 = 4;
 /// `ret` then pops for both; a jump through a register or a table names
 /// no function, and functions that disagree state nothing.
 ///
+/// The tail jumps are followed a level at a time, each function once per
+/// level however many jumps reach it there: a query reads a block at most
+/// `depth + 1` times. A function met again at a deeper level is read again,
+/// as fewer jumps may be followed from it there.
+///
 /// # Arguments
 ///
 /// * `ctx` - The program and its analysis.
@@ -409,25 +414,40 @@ pub(in crate::analysis::decompile) fn function_pop(
     depth: u8,
 ) -> Option<u32> {
     use crate::analysis::BlockTerm;
-    if f.blocks.iter().any(|b| b.term == BlockTerm::Ret) {
-        return Some(f.stack_pop);
-    }
-    let depth = depth.checked_sub(1)?;
     let mut pop = None;
-    for s in f
-        .blocks
-        .iter()
-        .filter(|b| b.term == BlockTerm::Jmp)
-        .flat_map(|b| &b.successors)
-        .filter(|s| f.blocks.binary_search_by_key(*s, |b| b.start).is_err())
-    {
-        let tail = function_pop(ctx, ctx.analysis.function(*s)?, depth)?;
-        if pop.is_some_and(|p| p != tail) {
-            return None;
+    let mut level = vec![f];
+    for _ in 0..=depth {
+        let mut tails: Vec<u64> = Vec::new();
+        for f in level {
+            if f.blocks.iter().any(|b| b.term == BlockTerm::Ret) {
+                if pop.is_some_and(|p| p != f.stack_pop) {
+                    return None;
+                }
+                pop = Some(f.stack_pop);
+                continue;
+            }
+            let before = tails.len();
+            tails.extend(
+                f.blocks
+                    .iter()
+                    .filter(|b| b.term == BlockTerm::Jmp)
+                    .flat_map(|b| &b.successors)
+                    .filter(|s| f.blocks.binary_search_by_key(*s, |b| b.start).is_err()),
+            );
+            if tails.len() == before {
+                return None;
+            }
         }
-        pop = Some(tail);
+        if tails.is_empty() {
+            return pop;
+        }
+        crate::analysis::dedup_sorted(&mut tails);
+        level = tails
+            .into_iter()
+            .map(|t| ctx.analysis.function(t))
+            .collect::<Option<_>>()?;
     }
-    pop
+    None
 }
 
 /// Returns the raw symbol name of the import at `t`: the address table
