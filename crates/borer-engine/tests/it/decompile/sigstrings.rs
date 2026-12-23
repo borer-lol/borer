@@ -490,7 +490,7 @@ fn a_caller_passes_arguments_to_a_parenthesized_name() {
     }
 }
 
-/// The trace-like string at offset 0x240 of the data page.
+/// The trace-like string at offset 0x260 of the data page.
 ///
 /// A second candidate beside [`COND1`]; name words follow it,
 /// `audio::Store` at 0x280, `audio::Load` at 0x2c0, `Load` at 0x300 and
@@ -527,7 +527,7 @@ fn reporters(funcs: &[&[u64]]) -> Program {
     bytes[..main.len()].copy_from_slice(&main);
     let mut page = strings(PRETTY);
     for (off, text) in [
-        (0x240, OTHER),
+        (0x260, OTHER),
         (0x280, "audio::Store"),
         (0x2c0, "audio::Load"),
         (0x300, "Load"),
@@ -582,8 +582,8 @@ fn a_trace_names_only_the_one_function_with_no_better_evidence() {
         names(&[&[0x140, 0x200]]),
         [Some("audio::GetDefaultSourceArray".to_owned())]
     );
-    assert_eq!(names(&[&[0x140, 0x240]]), [None]);
-    assert_eq!(names(&[&[0x240]]), [Some("audio::Load".to_owned())]);
+    assert_eq!(names(&[&[0x140, 0x260]]), [None]);
+    assert_eq!(names(&[&[0x260]]), [Some("audio::Load".to_owned())]);
 }
 
 /// Prose that calls or counts something declares nothing, so the trace
@@ -591,7 +591,7 @@ fn a_trace_names_only_the_one_function_with_no_better_evidence() {
 #[test]
 fn prose_beside_a_trace_keeps_its_name() {
     for prose in [0x400, 0x440, 0x480] {
-        let got = names(&[&[0x240, prose]]);
+        let got = names(&[&[0x260, prose]]);
         assert_eq!(got, [Some("audio::Load".to_owned())], "{prose:#x}");
     }
 }
@@ -600,11 +600,11 @@ fn prose_beside_a_trace_keeps_its_name() {
 /// differs from the trace blocks it, and one that agrees keeps it.
 #[test]
 fn a_bare_function_name_decides_a_trace() {
-    assert_eq!(names(&[&[0x240, 0x280]]), [None]);
-    assert_eq!(names(&[&[0x240, 0x2c0]]), [Some("audio::Load".to_owned())]);
+    assert_eq!(names(&[&[0x260, 0x280]]), [None]);
+    assert_eq!(names(&[&[0x260, 0x2c0]]), [Some("audio::Load".to_owned())]);
     assert_eq!(names(&[&[0x280]]), [None]);
-    assert_eq!(names(&[&[0x240, 0x320]]), [None]);
-    assert_eq!(names(&[&[0x240, 0x300]]), [Some("audio::Load".to_owned())]);
+    assert_eq!(names(&[&[0x260, 0x320]]), [None]);
+    assert_eq!(names(&[&[0x260, 0x300]]), [Some("audio::Load".to_owned())]);
 }
 
 /// A full signature of the trace's name anywhere proves the trace a call:
@@ -613,8 +613,8 @@ fn a_bare_function_name_decides_a_trace() {
 #[test]
 fn a_full_signature_elsewhere_outranks_a_trace() {
     let load = Some("audio::Load".to_owned());
-    assert_eq!(names(&[&[0x240], &[0x340]]), [None, load.clone()]);
-    assert_eq!(names(&[&[0x340], &[0x240]]), [load, None]);
+    assert_eq!(names(&[&[0x260], &[0x340]]), [None, load.clone()]);
+    assert_eq!(names(&[&[0x340], &[0x260]]), [load, None]);
 }
 
 /// An exported pack leaves a trace name out and says so, so loading the
@@ -624,7 +624,7 @@ fn a_trace_name_stays_out_of_an_exported_pack() {
     use borer_engine::analysis::NameSource;
     use borer_engine::analysis::sigs::export_pack;
     use borer_engine::pack::{Pack, Packs};
-    let p = reporters(&[&[0x240]]);
+    let p = reporters(&[&[0x260]]);
     let a = Analysis::compute(&p);
     let f = a.function(0x1100).expect("a function");
     assert_eq!(f.name_source, NameSource::Trace);
@@ -672,14 +672,14 @@ fn with_pack(p: &Program, lines: &[(&str, &str)]) -> Analysis {
 #[test]
 fn a_later_name_outranks_a_trace() {
     use borer_engine::analysis::NameSource;
-    let p = reporters(&[&[0x240]]);
+    let p = reporters(&[&[0x260]]);
     let a = with_pack(&p, &[(ONE_CALL, "audio::Real")]);
     let f = a.function(0x1100).expect("a function");
     assert_eq!(
         (f.name.as_deref(), f.name_source),
         (Some("audio::Real"), NameSource::Pack)
     );
-    let p = reporters(&[&[0x240], &[0x2c0, 0x320]]);
+    let p = reporters(&[&[0x260], &[0x2c0, 0x320]]);
     let a = with_pack(&p, &[(TWO_CALLS, "audio::Load")]);
     let names = |e: u64| a.function(e).and_then(|f| f.name.clone());
     assert_eq!(names(0x1140).as_deref(), Some("audio::Load"));
@@ -695,11 +695,11 @@ fn a_symbol_or_function_name_outranks_a_trace() {
         addr,
         kind: SymbolKind::Local,
     };
-    let mut p = reporters(&[&[0x240]]);
+    let mut p = reporters(&[&[0x260]]);
     p.symbols.push(symbol(0x2400));
     let a = Analysis::compute(&p);
     assert_eq!(a.function(0x1100).and_then(|f| f.name.clone()), None);
-    let mut p = reporters(&[&[0x240], &[0x320]]);
+    let mut p = reporters(&[&[0x260], &[0x320]]);
     p.symbols.push(symbol(0x1140));
     let a = Analysis::compute(&p);
     let names = |e: u64| a.function(e).and_then(|f| f.name.clone());
