@@ -837,7 +837,8 @@ impl WalkState<'_> {
     /// thunk chain it opens with, has a `ret`, or when the chain ends in an
     /// indirect jump that is not through a no-return import's slot: a
     /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
-    /// handed does. Each link may open with an `endbr`, as a procedure
+    /// handed does. A function whose own `catch` or `__except` may resume it
+    /// returns too, however its walked paths end. Each link may open with an `endbr`, as a procedure
     /// linkage table built for indirect-branch tracking does (`endbr64;
     /// bnd jmp [slot]`). What cannot be seen, a callee not walked or one
     /// whose every way out is another call, is left to the evidence.
@@ -852,7 +853,7 @@ impl WalkState<'_> {
         let bitness = self.worker.cursors.bitness;
         let mut va = t;
         for _ in 0..CHAIN_MAX {
-            if self.returning.contains(&va) {
+            if self.returning.contains(&va) || self.split.catching.contains(&va) {
                 return true;
             }
             let Some(i) = past_endbr(program, bitness, va) else {

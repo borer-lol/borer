@@ -522,7 +522,7 @@ fn a_closed_loop_under_an_fs_frame_leaves_its_caller_going_on() {
 /// The thrower is `sub rsp, 28h; call _CxxThrowException; int3`, then
 /// `add rsp, 28h; ret` at 0x130a. Its `FuncInfo` at 0x2110 names a cleanup
 /// (0x1700) and a map of one try block, whose `catch (...)` (0x1600) returns
-/// 0x130a.
+/// 0x130a. `call 0x1300; ret` lies at 0x1800, which nothing names.
 ///
 /// # Arguments
 ///
@@ -541,7 +541,8 @@ fn thrower(try_blocks: u32) -> Program {
             0x1600,
             [rel32(0x1600, &[0x48, 0x8d, 0x05], 0x130a), vec![0xc3]].concat(), // ASM: lea rax, [0x130a]; ret
         ),
-        (0x1700, vec![0xc3]), // ASM: ret
+        (0x1700, vec![0xc3]),                                  // ASM: ret
+        (0x1800, [call(0x1800, 0x1300), vec![0xc3]].concat()), // ASM: ret
         (0x2100, words(&[0x2110])),
         (
             0x2110,
@@ -577,6 +578,20 @@ fn thrower(try_blocks: u32) -> Program {
 #[test]
 fn a_throw_the_function_may_catch_leaves_its_caller_going_on() {
     let a = Analysis::compute(&thrower(1));
+    assert!(!a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
+    let f = a.function(0x1200).unwrap();
+    assert_eq!(f.end, 0x120b, "the caller ended at its call: {f:?}");
+}
+
+/// Another call to that function that a declared start follows proves only
+/// that call site never goes on, not that the function never returns.
+#[test]
+fn a_start_after_a_call_does_not_end_the_callers_of_a_catching_function() {
+    let mut p = thrower(1);
+    p.function_ranges
+        .extend([(0x1800, 0x1805), (0x1805, 0x1806)]);
+    let a = Analysis::compute(&p);
+    assert!(a.function(0x1800).is_some(), "{:?}", a.functions);
     assert!(!a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
     let f = a.function(0x1200).unwrap();
     assert_eq!(f.end, 0x120b, "the caller ended at its call: {f:?}");
