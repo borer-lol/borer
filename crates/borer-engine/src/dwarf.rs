@@ -1037,6 +1037,17 @@ struct Strings<'a> {
     lines: &'a [u8],
 }
 
+/// How many bytes the forms a unit's header sizes take.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// `DW_FORM_addr`: the target's address.
+    address: usize,
+    /// An offset into another section: four in 32-bit DWARF, eight in 64-bit.
+    offset: usize,
+    /// `DW_FORM_ref_addr`: an address in DWARF 2, an offset from 3 on.
+    ref_addr: usize,
+}
+
 /// Reads one attribute's value, or passes over it by form.
 ///
 /// A form this does not interpret still has a known length, which is what
@@ -1049,8 +1060,7 @@ struct Strings<'a> {
 /// * `c` - The cursor, at the value.
 /// * `form` - `DW_FORM_*`.
 /// * `implicit` - The value for `DW_FORM_implicit_const`.
-/// * `address_size` - The unit's address size in bytes.
-/// * `offset_size` - Four for 32-bit DWARF, eight for 64-bit.
+/// * `sizes` - How wide the unit's sized forms are.
 /// * `strings` - The string sections.
 /// * `text` - The file's strings read so far, and the budget for more.
 ///
@@ -1061,13 +1071,12 @@ fn value(
     c: &mut Cursor<'_>,
     form: u64,
     implicit: i64,
-    address_size: usize,
-    offset_size: usize,
+    sizes: Sizes,
     strings: &Strings<'_>,
     text: &mut Text,
 ) -> Option<Value> {
     Some(match form {
-        0x01 => Value::Int(c.uint(address_size)?),
+        0x01 => Value::Int(c.uint(sizes.address)?),
         0x09 | 0x18 => {
             let n = usize::try_from(c.uleb()?).ok()?;
             let end = c.at.checked_add(n)?;
@@ -1099,12 +1108,13 @@ fn value(
             c.skip(16)?;
             Value::Skipped
         }
-        0x10 | 0x17 | 0x1d => Value::Int(c.uint(offset_size)?),
+        FORM_REF_ADDR => Value::Int(c.uint(sizes.ref_addr)?),
+        0x17 | 0x1d => Value::Int(c.uint(sizes.offset)?),
         0x0d => Value::Int(c.sleb()?.cast_unsigned()),
         0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => Value::Int(c.uleb()?),
         0x08 => c.cstr()?.map_or(Value::Skipped, Value::Text),
         0x0e | 0x1f => {
-            let at = usize::try_from(c.uint(offset_size)?).ok()?;
+            let at = usize::try_from(c.uint(sizes.offset)?).ok()?;
             text.at(strings, form == 0x1f, at)
                 .map_or(Value::Skipped, Value::Text)
         }
@@ -1475,13 +1485,13 @@ struct Stated {
 ///
 /// # Returns
 ///
-/// `(end offset, address size, abbreviation offset, offset size)`, or `None`
-/// when the header does not parse or the version is not read.
-fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
+/// `(end offset, abbreviation offset, sizes)`, or `None` when the header does
+/// not parse or the version is not read.
+fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
     let mut length = c.uint(4)?;
-    let mut offset_size = 4usize;
+    let mut offset = 4usize;
     if length == 0xffff_ffff {
-        offset_size = 8;
+        offset = 8;
         length = c.uint(8)?;
     }
     if length == 0 {
@@ -1489,17 +1499,23 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
     }
     let end = usize::try_from(length).ok()?.checked_add(c.at)?;
     let version = c.uint(2)?;
-    let (address_size, abbrev_offset) = if version >= 5 {
+    let (address, abbrev_offset) = if version >= 5 {
         c.skip(1)?;
         let size = c.u8()?;
-        (usize::from(size), c.uint(offset_size)?)
+        (usize::from(size), c.uint(offset)?)
     } else if version >= 2 {
-        let off = c.uint(offset_size)?;
+        let off = c.uint(offset)?;
         (usize::from(c.u8()?), off)
     } else {
         return None;
     };
-    Some((end, address_size, abbrev_offset, offset_size))
+    let ref_addr = if version == 2 { address } else { offset };
+    let sizes = Sizes {
+        address,
+        offset,
+        ref_addr,
+    };
+    Some((end, abbrev_offset, sizes))
 }
 
 /// Reads the named functions out of a program's debug information.
@@ -1535,7 +1551,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         units += 1;
         let at_start = at;
         let mut c = Cursor::new(info, at);
-        let Some((body_end, address_size, abbrev_offset, offset_size)) = unit_header(&mut c) else {
+        let Some((body_end, abbrev_offset, sizes)) = unit_header(&mut c) else {
             break;
         };
         at = body_end;
@@ -1577,15 +1593,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             let mut entry = Entry::default();
             let mut read = true;
             for a in &abbreviation.attributes {
-                let Some(v) = value(
-                    &mut c,
-                    a.form,
-                    a.implicit,
-                    address_size,
-                    offset_size,
-                    strings,
-                    text,
-                ) else {
+                let Some(v) = value(&mut c, a.form, a.implicit, sizes, strings, text) else {
                     read = false;
                     break;
                 };
@@ -1618,7 +1626,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && globals.len() + unit_globals.len() < GLOBALS_MAX
                 && text.copy_above(name.len(), reserve)
             {
-                let word = address_size;
+                let word = sizes.address;
                 let addr = entry
                     .location
                     .as_deref()
@@ -1663,7 +1671,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     open_level.extend(abbreviation.children.then_some(depth.len()));
                 }
                 if let Some(name) = name {
-                    keep(&mut out, Walked::read(here, name, &entry, address_size));
+                    keep(&mut out, Walked::read(here, name, &entry, sizes.address));
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && let Some(name) = entry.name.clone()
@@ -1684,7 +1692,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
                 && let Some(owner) = open.last().copied()
             {
-                let word = i64::try_from(address_size).unwrap_or(8);
+                let word = i64::try_from(sizes.address).unwrap_or(8);
                 let slot = out
                     .get(owner)
                     .and_then(|f| f.frame_base)
