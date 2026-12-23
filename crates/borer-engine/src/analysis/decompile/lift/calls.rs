@@ -1363,9 +1363,8 @@ impl Exec<'_, '_> {
         self.args_short = false;
         self.stated_contradicted = false;
         for k in self.clobbered(keep_rax) {
-            self.env.vals.remove(&k);
+            self.env.clobber(k);
             self.env.narrow.remove(&k);
-            self.env.clobbered.insert(k);
         }
         self.flags = Flags::Unknown;
         let sp = self.env.sp;
@@ -2254,6 +2253,7 @@ impl Exec<'_, '_> {
             });
         let result2 = second.is_some().then(|| {
             self.declare(rdxk, self.word_ty());
+            self.env.classes.remove(&rdxk);
             rdxk
         });
         let call = abi::call_text(&callee, &args);
@@ -2319,14 +2319,6 @@ impl Exec<'_, '_> {
                     _ => format!("{} = {call};", n.key(rax)),
                 }
             );
-            match self.result_class(target, reached, arg0_class.as_deref()) {
-                Some(c) => {
-                    self.env.classes.insert(rax, c);
-                }
-                None => {
-                    self.env.classes.remove(&rax);
-                }
-            }
         } else {
             emit_line!(self, format!("{call};"));
         }
@@ -2342,6 +2334,11 @@ impl Exec<'_, '_> {
             None
         };
         self.after_call(preserves);
+        if result == Some(rax)
+            && let Some(c) = self.result_class(target, reached, arg0_class.as_deref())
+        {
+            self.env.classes.insert(rax, c);
+        }
         if let Some(k) = result2.filter(|_| self.bitness() == 64) {
             self.env.clobbered.remove(&k);
             self.env.touched.insert(k);

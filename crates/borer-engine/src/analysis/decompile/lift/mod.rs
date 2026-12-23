@@ -402,6 +402,18 @@ impl Env {
         self
     }
 
+    /// Forgets the value and the class of a register a call may change: its
+    /// text variable names no value the machine holds ([`Env::clobbered`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn clobber(&mut self, k: Key) {
+        self.vals.remove(&k);
+        self.classes.remove(&k);
+        self.clobbered.insert(k);
+    }
+
     /// Returns the value of a variable, its own text value when unknown.
     ///
     /// # Arguments

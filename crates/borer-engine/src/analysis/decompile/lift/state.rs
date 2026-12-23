@@ -2224,8 +2224,8 @@ impl<'a> Exec<'_, 'a> {
 
     /// Forgets `key` because it is about to change without a modeled value,
     /// ending the block's equality assumption when it is about `key`, and
-    /// the expression it was written out as ([`Self::early_value`]): its
-    /// name no longer stands for that value.
+    /// the expression it was written out as ([`Self::early_value`]) with
+    /// the class it had: its name no longer stands for that value.
     ///
     /// # Arguments
     ///
@@ -2235,6 +2235,7 @@ impl<'a> Exec<'_, 'a> {
         self.protect_readers(key, &mut Vec::new(), None);
         self.protect_flags(&|e: &Expr| e.mentions(key));
         self.env.vals.remove(&key);
+        self.env.classes.remove(&key);
         self.env.narrow.remove(&key);
         self.env.unset.remove(&key);
         self.big_written.remove(&key);
