@@ -1922,6 +1922,7 @@ fn an_applied_class_layout_leaves_a_parameter_that_is_no_object() {
         0x03, 0x46, 0x08, // ASM: add eax,[rsi+8]
         0x89, 0x07, // ASM: mov [rdi],eax
         0x4c, 0x8d, 0x15, 0xf0, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff0]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
         0xc3, // ASM: ret
     ];
     let (pe, elf) = (BinaryFormat::Pe, BinaryFormat::Elf);
