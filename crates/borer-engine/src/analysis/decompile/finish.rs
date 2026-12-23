@@ -291,7 +291,7 @@ fn stated_types(callers: Option<Subject<'_>>) -> words::Stated {
             locals: true,
         };
     };
-    let debug = program.debug_function(entry).is_some();
+    let debug = program.debug_describes(entry);
     let typed = |slot: bool| {
         overlay.vars.get(&entry).is_some_and(|vars| {
             vars.iter()

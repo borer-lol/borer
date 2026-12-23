@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::abi;
+use crate::dwarf::{Extent, Subprogram};
 
 /// Where a value pass starts and what it follows: `<address>[,<register>]`.
 #[derive(Debug, Clone)]
@@ -815,6 +816,37 @@ pub(super) fn function_instructions(p: &Program, a: &Analysis, entry: u64) -> Ve
     instrs
 }
 
+/// Spells the signature the debug information states for a function, saying
+/// which of its parts were not read.
+///
+/// # Arguments
+///
+/// * `d` - The function's record.
+fn debug_signature(d: &Subprogram) -> String {
+    let (returns, params) = match d.extent {
+        Extent::NameOnly => (
+            d.return_type.as_deref().unwrap_or("(return unresolved)"),
+            "parameters unread".to_owned(),
+        ),
+        Extent::Whole => {
+            let params: Vec<String> = d
+                .parameters
+                .iter()
+                .map(|q| match &q.type_name {
+                    Some(t) if t.ends_with(['*', '&']) => format!("{t}{}", q.name),
+                    Some(t) => format!("{t} {}", q.name),
+                    None => q.name.clone(),
+                })
+                .collect();
+            (
+                d.return_type.as_deref().unwrap_or("void"),
+                params.join(", "),
+            )
+        }
+    };
+    format!("{returns} {}({params})", d.name)
+}
+
 /// Says what is at an address, and how borer knows.
 ///
 /// Every other tool answers with a fact and leaves its origin implicit, so a
@@ -954,23 +986,10 @@ pub fn why_tsv(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Result<S
     };
     let _ = writeln!(out, "# name: {origin}");
     if let Some(d) = debug {
-        let params: Vec<String> = d
-            .parameters
-            .iter()
-            .map(|q| match &q.type_name {
-                Some(t) if t.ends_with(['*', '&']) => format!("{t}{}", q.name),
-                Some(t) => format!("{t} {}", q.name),
-                None => q.name.clone(),
-            })
-            .collect();
         let _ = writeln!(
             out,
-            "# signature, from the debug information: {} {}({})",
-            d.return_type
-                .clone()
-                .unwrap_or_else(|| String::from("void")),
-            d.name,
-            params.join(", ")
+            "# signature, from the debug information: {}",
+            debug_signature(d)
         );
     }
 

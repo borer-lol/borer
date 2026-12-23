@@ -154,6 +154,120 @@ fn a_name_resolves_through_the_string_section() {
     assert_eq!(found[0].name, "resolved");
 }
 
+/// Returns the functions of a second unit that declares `late` in its first
+/// entry, at offset 12, and defines it at `0x2000` by a
+/// `DW_AT_specification`.
+///
+/// Abbreviations: 1 a subprogram with a name only, 2 a definition with an
+/// address and the reference.
+///
+/// # Arguments
+///
+/// * `form` - `DW_FORM_*` of the reference.
+/// * `reference` - The reference's bytes.
+fn late_definition(form: u8, reference: &[u8]) -> Vec<(u64, String)> {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x01, 0x47, form, 0x00,
+        0x00, 0x00,
+    ];
+    let mut info = unit(b"\x01decoy\0");
+    let mut dies = b"\x01late\0\x02".to_vec();
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(reference);
+    info.extend_from_slice(&unit(&dies));
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&info, &abbrev, &strings).subprograms;
+    found.into_iter().map(|f| (f.low_pc, f.name)).collect()
+}
+
+/// A definition in a unit after the first takes the name of the entry it
+/// refers to by an offset in its own unit.
+///
+/// An entry of another unit gives no name, nor does one that only refers to
+/// a named one in turn.
+#[test]
+fn a_definition_in_a_later_unit_takes_its_declaration_s_name() {
+    let named = late_definition(0x13, &12u32.to_le_bytes());
+    assert_eq!(named, [(0x2000, "late".to_owned())]);
+}
+
+/// A `DW_FORM_ref_addr` takes an address in DWARF 2 and an offset from
+/// DWARF 3 on, so what follows it still reads.
+///
+/// The unit's first entry, at offset 11, declares `far`. Abbreviations: 1 a
+/// subprogram with a name only, 2 a definition with a `DW_AT_specification`
+/// and then an address, 3 a definition with its own name.
+#[test]
+fn a_section_reference_is_as_wide_as_its_version_says() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x47, 0x10, 0x11, 0x01, 0x00,
+        0x00, 0x03, 0x2e, 0x00, 0x11, 0x01, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (version, reference) in [
+        (2u8, &[11, 0, 0, 0, 0, 0, 0, 0][..]),
+        (3, &[11, 0, 0, 0][..]),
+    ] {
+        let mut body = vec![version, 0, 0, 0, 0, 0, 8];
+        body.extend_from_slice(b"\x01far\0\x02");
+        body.extend_from_slice(reference);
+        body.extend_from_slice(&0x2000u64.to_le_bytes());
+        body.push(0x03);
+        body.extend_from_slice(&0x3000u64.to_le_bytes());
+        body.extend_from_slice(b"near\0");
+        let length = u32::try_from(body.len()).expect("fits");
+        let info = [&length.to_le_bytes()[..], &body].concat();
+        let found = read_in(&info, &abbrev, &strings).subprograms;
+        let named: Vec<(u64, &str)> = found.iter().map(|f| (f.low_pc, f.name.as_str())).collect();
+        assert_eq!(
+            named,
+            [(0x2000, "far"), (0x3000, "near")],
+            "DWARF {version}"
+        );
+    }
+}
+
+/// A signature or an offset into a supplementary file names no entry of the
+/// unit, though its value is the offset of one.
+///
+/// Forms: `0x1c` `DW_FORM_ref_sup4`, `0x20` `DW_FORM_ref_sig8`, `0x24`
+/// `DW_FORM_ref_sup8`.
+#[test]
+fn a_reference_out_of_the_section_names_nothing() {
+    assert!(late_definition(0x1c, &12u32.to_le_bytes()).is_empty());
+    assert!(late_definition(0x20, &12u64.to_le_bytes()).is_empty());
+    assert!(late_definition(0x24, &12u64.to_le_bytes()).is_empty());
+}
+
+/// A return type stated by an offset into a supplementary file is
+/// unresolved, not the type at that offset of the unit.
+///
+/// Abbreviations: 1 a base type, 2 a subprogram whose `DW_AT_type` is a
+/// `DW_FORM_ref_sup4`.
+#[test]
+fn a_type_out_of_the_section_is_unresolved() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x49,
+        0x1c, 0x00, 0x00, 0x00,
+    ];
+    let mut dies = b"\x01int\0\x02f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&unit(&dies), &abbrev, &strings).subprograms;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].return_type, None);
+}
+
 /// A type is read by following the chain of entries that build it.
 ///
 /// A parameter points at a pointer, which points at a const, which points
@@ -292,6 +406,35 @@ fn fbreg_locals_land_by_their_frame_base() {
         [(-0x18i64, "c".to_owned())].into_iter().collect()
     );
     assert!(locals("odd_fn").is_empty(), "an unread base names nothing");
+}
+
+/// A function of a later unit counts its locals from its own frame base.
+///
+/// The first unit's function counts from the caller's frame and the
+/// second's from the frame pointer, so one offset is two slots.
+#[test]
+fn a_later_unit_s_locals_count_from_their_own_frame_base() {
+    let mut info: Vec<u8> = Vec::new();
+    for (name, low_pc, base) in [("first", 0x1000u64, 0x9c), ("second", 0x2000, 0x56)] {
+        let mut dies = vec![0x01];
+        dies.extend_from_slice(name.as_bytes());
+        dies.push(0);
+        dies.extend_from_slice(&low_pc.to_le_bytes());
+        dies.extend_from_slice(&[1, base]);
+        variable(&mut dies, 0x02, "v", &[0x91, 0x70]);
+        dies.push(0x00);
+        info.extend(unit(&dies));
+    }
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&info, &locals_abbrev(), &strings).subprograms;
+    let slots: Vec<(&str, Vec<i64>)> = found
+        .iter()
+        .map(|f| (f.name.as_str(), f.locals.keys().copied().collect()))
+        .collect();
+    assert_eq!(slots, [("first", vec![-0x08]), ("second", vec![-0x18])]);
 }
 
 /// A 32-bit unit's frame pointer is `ebp`, register 5, and its caller
@@ -673,6 +816,9 @@ fn a_name_past_the_string_cap_names_nothing() {
 
 /// Entries that all name one long string stop at the copy budget.
 ///
+/// The file is 64 times the entries, so the cap on its functions is not what
+/// stops them.
+///
 /// The string is not copied once per entry past it, and offsets into
 /// the middle of one string read no more than the budget for distinct
 /// strings allows.
@@ -699,7 +845,8 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
         text: &section,
         lines: &[],
     };
-    let found = read_in(&info, &abbrev, &strings).subprograms;
+    let mut text = super::Text::new(&strings, info.len() * 64);
+    let found = super::read_in(&info, &abbrev, &strings, &mut text).subprograms;
     assert!(!found.is_empty());
     assert!(
         found.len() <= super::TEXT_MAX / name_len,
@@ -876,6 +1023,45 @@ fn a_dense_unit_in_a_larger_file_keeps_its_types() {
     assert_eq!(debug.note(), None);
 }
 
+/// A function past the file's cap is left out with its parameters and its
+/// locals, and none of them lands on another function or as a global.
+///
+/// The file is too small for more than the 32 functions every file may
+/// state. Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
+/// variable with no location. Each function's one parameter has its
+/// function's name, and each function's variable is called `gone`.
+#[test]
+fn a_function_past_the_file_s_cap_leaves_nothing_behind() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x03, 0x34, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    let mut dies: Vec<u8> = Vec::new();
+    for k in 0..40u64 {
+        let name = format!("f{k}");
+        dies.push(0x01);
+        named(&mut dies, &name);
+        dies.extend_from_slice(&(0x1000 + k).to_le_bytes());
+        dies.push(0x02);
+        named(&mut dies, &name);
+        dies.push(0x03);
+        named(&mut dies, "gone");
+        dies.push(0x00);
+    }
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let debug = read_in(&unit(&dies), &abbrev, &strings);
+    assert_eq!(debug.subprograms.len(), 32);
+    for f in &debug.subprograms {
+        let parameters: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(parameters, [f.name.as_str()]);
+    }
+    assert!(debug.globals.is_empty(), "{:?}", debug.globals);
+    assert_eq!(debug.skipped, 8);
+}
+
 /// A unit that states more types than its file's size allows one unit to
 /// hold says so: the entries past the cap are counted, and the note names
 /// what reads as unknown because of them.
@@ -891,11 +1077,124 @@ fn a_unit_past_the_file_s_cap_says_what_it_left_out() {
     let note = debug.note().expect("the cap tripped");
     assert!(
         note.starts_with(&format!(
-            "{} debug info entries past a unit's memory cap",
+            "{} debug info entries past the memory a file of this size may take",
             debug.skipped
         )),
         "{note}"
     );
     let last = debug.globals.iter().find(|g| g.name == "last");
     assert_eq!(last.and_then(|g| g.type_name.as_deref()), None);
+}
+
+/// Entries that are no type take none of the heap a unit's types may hold.
+///
+/// The file may hold 88 types, and between `int` and the pointer to it stand
+/// 100 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
+/// a variable, then one with no attribute for each tag: an imported
+/// declaration and module, a template's type and value parameter, and a call
+/// site and its parameter in both spellings.
+#[test]
+fn entries_that_are_no_type_take_none_of_the_types_heap() {
+    let mut abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x0f, 0x00, 0x49, 0x13, 0x00, 0x00, 0x03,
+        0x34, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00,
+    ];
+    for (code, tag) in (4u8..).zip([
+        &[0x08][..],
+        &[0x3a],
+        &[0x2f],
+        &[0x30],
+        &[0x48],
+        &[0x49],
+        &[0x89, 0x82, 0x01],
+        &[0x8a, 0x82, 0x01],
+    ]) {
+        abbrev.push(code);
+        abbrev.extend_from_slice(tag);
+        abbrev.extend_from_slice(&[0x00, 0x00, 0x00]);
+    }
+    abbrev.push(0x00);
+    let mut dies = b"\x01int\0".to_vec();
+    dies.extend([4, 5, 6, 7, 8, 9, 10, 11].repeat(100));
+    let pointer = u32::try_from(12 + dies.len()).expect("fits");
+    dies.extend_from_slice(&[0x02, 12, 0, 0, 0, 0x03]);
+    named(&mut dies, "last");
+    dies.extend_from_slice(&pointer.to_le_bytes());
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    assert_eq!(debug.skipped, 0);
+    assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
+}
+
+/// Parameters a unit drops leave their heap to the units after it.
+///
+/// The smallest file's heap holds one function and 60 parameters, or 66
+/// functions. The first unit's function has too many parameters, or is a
+/// declaration with nearly as many as fit; the second unit names 40.
+/// Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
+/// declaration with children.
+#[test]
+fn dropped_parameters_leave_their_heap_to_later_units() {
+    let mut abbrev = abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[0x03, 0x2e, 0x01, 0x03, 0x08, 0x3c, 0x19, 0x00, 0x00, 0x00]);
+    let mut defined = b"\x01f\0".to_vec();
+    defined.extend_from_slice(&0x1000u64.to_le_bytes());
+    for (function, count, kept) in [(defined, 70, 41), (b"\x03f\0".to_vec(), 58, 40)] {
+        let mut first = function;
+        first.extend(b"\x02p\0".repeat(count));
+        first.push(0x00);
+        let mut second: Vec<u8> = Vec::new();
+        for k in 0..40u64 {
+            second.extend_from_slice(b"\x01g\0");
+            second.extend_from_slice(&(0x2000 + k * 16).to_le_bytes());
+            second.push(0x00);
+        }
+        let strings = Strings {
+            text: &[],
+            lines: &[],
+        };
+        let info = [unit(&first), unit(&second)].concat();
+        let mut text = super::Text::new(&strings, 0);
+        let debug = super::read_in(&info, &abbrev, &strings, &mut text);
+        assert_eq!(debug.subprograms.len(), kept);
+    }
+}
+
+/// A function whose parameters do not all fit the walk's heap lists none, and
+/// says so, rather than the ones read first.
+///
+/// The smallest file's heap holds 59 beside the function and the type it
+/// returns. Abbreviations: 1 a base type, 2 a
+/// subprogram with children that returns it, 3 a parameter.
+#[test]
+fn parameters_past_the_file_s_cap_are_all_left_out() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49,
+        0x13, 0x00, 0x00, 0x03, 0x05, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    for (count, extent, listed, skipped) in [
+        (50, super::Extent::Whole, 50, 0),
+        (70, super::Extent::NameOnly, 0, 11),
+    ] {
+        let mut dies = b"\x01int\0\x02f\0".to_vec();
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(&12u32.to_le_bytes());
+        dies.extend(b"\x03p\0".repeat(count));
+        dies.push(0x00);
+        let strings = Strings {
+            text: &[],
+            lines: &[],
+        };
+        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        assert_eq!(debug.subprograms.len(), 1);
+        let f = &debug.subprograms[0];
+        assert_eq!((f.extent, f.parameters.len()), (extent, listed));
+        assert_eq!(f.return_type.as_deref(), Some("int"));
+        assert_eq!(debug.skipped, skipped);
+    }
 }

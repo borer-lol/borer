@@ -53,16 +53,38 @@ const ABBREV_SLACK: usize = 1 << 16;
 /// entries times length.
 const TEXT_MAX: usize = 1 << 28;
 
-/// File bytes per entry each of one unit's maps may hold.
+/// Heap bytes the walk may hold per byte of the file, in the functions it
+/// keeps and the current unit's maps together.
 ///
-/// The maps are the unit's types, names, array lengths and origins. An entry
-/// costs about a hundred bytes of map, so one per 24 bytes of the file keeps
-/// a unit's maps near 5 bytes of heap per file byte, inside the load's 8,
-/// however dense the unit is.
-const FILE_BYTES_PER_NODE: usize = 24;
+/// A load takes at most 8. The rest is left for the names, which have a
+/// budget of their own, and for the list of [`Subprogram`]s made while the
+/// walk's own still stands: at one function in 32 bytes of file the two take
+/// 6.3 together, when the maps are gone.
+const HEAP_PER_FILE_BYTE: usize = 6;
 
-/// Entries one unit's maps may hold however small the file.
-const NODES_MIN: usize = 32;
+/// Heap bytes one function costs the walk at its highest: 72 for the
+/// [`Walked`], 162 while the list grows by a quarter, and the shared copy of
+/// a name the entry holds itself.
+const SUBPROGRAM_HEAP: usize = 192;
+
+/// Heap bytes one type costs a unit's map: 137 for a map filled in order.
+const NODE_HEAP: usize = 144;
+
+/// Heap bytes one array's length costs a unit's map, 34 for a map filled in
+/// order.
+const COUNT_HEAP: usize = 48;
+
+/// Heap bytes one parameter costs the walk at its highest: 48 for the
+/// [`Parameter`], three times over while the list doubles, and 32 for the
+/// type it waits on, in a list up to half empty.
+const PARAMETER_HEAP: usize = 208;
+
+/// Heap bytes one interned string costs beside its text: 61 for a map filled
+/// in order, and the shared string's two counts.
+const STRING_HEAP: usize = 80;
+
+/// Heap bytes the walk may hold however small the file.
+const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 
 /// `DW_TAG_subprogram`: a function.
 const TAG_SUBPROGRAM: u64 = 0x2e;
@@ -81,9 +103,16 @@ const AT_SPECIFICATION: u64 = 0x47;
 const FORM_IMPLICIT_CONST: u64 = 0x21;
 /// `DW_AT_type`: the entry describing this one's type.
 const AT_TYPE: u64 = 0x49;
-/// `DW_FORM_ref_addr`, the one reference form that is section-relative; every
-/// other is relative to its own unit.
+/// `DW_FORM_ref_addr`: a reference that counts from the section's start.
 const FORM_REF_ADDR: u64 = 0x10;
+/// `DW_FORM_ref1`: a one-byte reference that counts from its own unit, as
+/// `DW_FORM_ref2` to `DW_FORM_ref_udata` do.
+const FORM_REF1: u64 = 0x11;
+/// `DW_FORM_ref_udata`: the last of the references that count from their unit.
+const FORM_REF_UDATA: u64 = 0x15;
+/// A section offset no entry sits at, since every unit opens with a header:
+/// where a reference in a form this does not follow goes.
+const NOWHERE: u64 = 0;
 /// `DW_TAG_pointer_type`.
 const TAG_POINTER: u64 = 0x0f;
 /// `DW_TAG_reference_type`.
@@ -118,6 +147,23 @@ const TAG_ENUMERATOR: u64 = 0x28;
 const TAG_TYPEDEF: u64 = 0x16;
 /// `DW_TAG_subrange_type`: the index range of an array, a child of it.
 const TAG_SUBRANGE: u64 = 0x21;
+/// `DW_TAG_imported_declaration`: a C++ `using` of one name.
+const TAG_IMPORTED_DECLARATION: u64 = 0x08;
+/// `DW_TAG_imported_module`: a C++ `using namespace`.
+const TAG_IMPORTED_MODULE: u64 = 0x3a;
+/// `DW_TAG_template_type_parameter`: a type a template was given.
+const TAG_TEMPLATE_TYPE: u64 = 0x2f;
+/// `DW_TAG_template_value_parameter`: a value a template was given.
+const TAG_TEMPLATE_VALUE: u64 = 0x30;
+/// `DW_TAG_call_site`: a call in a function's body.
+const TAG_CALL_SITE: u64 = 0x48;
+/// `DW_TAG_call_site_parameter`: what one call passes.
+const TAG_CALL_SITE_PARAMETER: u64 = 0x49;
+/// `DW_TAG_GNU_call_site`: [`TAG_CALL_SITE`] as GCC wrote it before DWARF 5.
+const TAG_GNU_CALL_SITE: u64 = 0x4109;
+/// `DW_TAG_GNU_call_site_parameter`: [`TAG_CALL_SITE_PARAMETER`] as GCC wrote
+/// it before DWARF 5.
+const TAG_GNU_CALL_SITE_PARAMETER: u64 = 0x410a;
 /// `DW_AT_upper_bound`: a subrange's last index.
 const AT_UPPER_BOUND: u64 = 0x2f;
 /// `DW_AT_count`: a subrange's element count.
@@ -139,6 +185,8 @@ const AT_CONST_VALUE: u64 = 0x1c;
 const AT_MEMBER_LOCATION: u64 = 0x38;
 /// `DW_AT_encoding`: how a base type's bits are read.
 const AT_ENCODING: u64 = 0x3e;
+/// `DW_AT_prototyped`: the declaration is a C prototype.
+const AT_PROTOTYPED: u64 = 0x27;
 /// `DW_AT_frame_base`: the base a subprogram's `DW_OP_fbreg` offsets
 /// count from.
 const AT_FRAME_BASE: u64 = 0x40;
@@ -201,6 +249,18 @@ pub struct Global {
     pub ty: Option<TypeExpr>,
 }
 
+/// How much of a function's debug entry was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Extent {
+    /// The entry and its children, so what they do not list, such as a
+    /// parameter, the compiler states is not there.
+    Whole,
+    /// Not its parameters: the entry only refers to the one with the name, its
+    /// unit states no signatures, or they did not fit the walk's heap.
+    /// Nothing listed says nothing about the function.
+    NameOnly,
+}
+
 /// One function the debug information names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subprogram {
@@ -208,6 +268,8 @@ pub struct Subprogram {
     pub low_pc: u64,
     /// The name the compiler recorded.
     pub name: String,
+    /// How much of its entry the rest comes from.
+    pub extent: Extent,
     /// Declared parameters in order; empty when none were recorded.
     pub parameters: Vec<Parameter>,
     /// The return type as C source, `None` for `void` or when unresolved.
@@ -218,6 +280,252 @@ pub struct Subprogram {
     /// stated; every reader inserts through [`take_local`], which keeps
     /// one slot and one name for one local.
     pub locals: BTreeMap<i64, String>,
+}
+
+/// Where the walk stands on the name of a subprogram's entry.
+enum Naming {
+    /// The entry's own name, or the one its origin has.
+    Is(Arc<str>),
+    /// The name of the entry at this section offset, not looked up yet.
+    Of(u64),
+}
+
+/// Where the walk stands on what a subprogram returns.
+enum Returning {
+    /// The type at this section offset, `None` for an entry that states none.
+    At(Option<u64>),
+    /// What [`Subprogram::return_type`] says.
+    Is(Option<String>),
+}
+
+/// What a function's children state. Most entries of a file built for line
+/// tables have none, so it is allocated on the first.
+#[derive(Default)]
+struct Children {
+    /// [`Subprogram::parameters`].
+    parameters: Vec<Parameter>,
+    /// Whether the parameters are left out because one did not fit the heap:
+    /// a list missing one would state the rest at the wrong places.
+    cut: bool,
+    /// [`Subprogram::locals`].
+    locals: BTreeMap<i64, String>,
+}
+
+/// A subprogram's entry as the walk holds it, smaller than a [`Subprogram`]
+/// so that growing the list stays inside [`SUBPROGRAM_HEAP`].
+struct Walked {
+    /// The entry's section offset, which grows along the list.
+    at: u64,
+    /// `DW_AT_low_pc`, 0 for a declaration.
+    low_pc: u64,
+    /// The name.
+    name: Naming,
+    /// What it returns.
+    returns: Returning,
+    /// Its parameters and locals.
+    children: Option<Box<Children>>,
+    /// The base its locals count from.
+    frame_base: Option<FrameBase>,
+    /// How much of the entry is read.
+    extent: Extent,
+    /// Whether the entry has an address. One without is a declaration, kept
+    /// until its unit ends for the definitions that take its name.
+    defined: bool,
+}
+
+impl Walked {
+    /// Returns a subprogram's entry as the walk first holds it, its children
+    /// unread.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The entry's section offset.
+    /// * `name` - Its name, or where it is.
+    /// * `entry` - Its attributes.
+    /// * `address_size` - The unit's address size in bytes.
+    fn read(at: u64, name: Naming, entry: &Entry, address_size: usize) -> Self {
+        Self {
+            at,
+            low_pc: entry.low_pc.unwrap_or(0),
+            extent: match name {
+                Naming::Is(_) => Extent::Whole,
+                Naming::Of(_) => Extent::NameOnly,
+            },
+            name,
+            returns: Returning::At(entry.type_ref),
+            children: None,
+            frame_base: entry
+                .frame_base
+                .as_deref()
+                .and_then(|expr| frame_base(expr, i64::try_from(address_size).ok()?)),
+            defined: entry.low_pc.is_some(),
+        }
+    }
+
+    /// Returns the name, or `None` while it is another entry's.
+    fn name(&self) -> Option<&Arc<str>> {
+        match &self.name {
+            Naming::Is(name) => Some(name),
+            Naming::Of(_) => None,
+        }
+    }
+
+    /// Returns the function as the file states it.
+    fn finish(self) -> Subprogram {
+        let children = self.children.map_or_default(|c| *c);
+        Subprogram {
+            low_pc: self.low_pc,
+            name: match &self.name {
+                Naming::Is(name) => name.to_string(),
+                Naming::Of(_) => String::new(),
+            },
+            extent: self.extent,
+            parameters: children.parameters,
+            return_type: match self.returns {
+                Returning::Is(ty) => ty,
+                Returning::At(_) => None,
+            },
+            locals: children.locals,
+        }
+    }
+}
+
+/// Adds an entry to the walk's list, growing it by a quarter: doubling would
+/// hold three times the list at once.
+///
+/// # Arguments
+///
+/// * `list` - The file's entries so far.
+/// * `entry` - The next one.
+fn keep(list: &mut Vec<Walked>, entry: Walked) {
+    /// Entries added to a list too short for a quarter to matter.
+    const STEP: usize = 32;
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 4 + STEP);
+    }
+    list.push(entry);
+}
+
+/// Adds a parameter to a function, or drops all of them when the walk's heap
+/// has no room for it ([`Children::cut`]).
+///
+/// The heap of the dropped ones comes back when the unit ends, with the list
+/// of types they wait on.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `name` - The parameter's name.
+/// * `text` - The walk's budgets.
+///
+/// # Returns
+///
+/// Its position, or `None` when it did not fit.
+fn take_parameter(f: &mut Walked, name: &str, text: &mut Text) -> Option<usize> {
+    let children = f.children.get_or_insert_default();
+    if !text.holds(PARAMETER_HEAP) {
+        text.unit_heap += parameters_heap(children);
+        children.parameters = Vec::new();
+        children.cut = true;
+        return None;
+    }
+    children.parameters.push(Parameter {
+        name: name.to_owned(),
+        type_name: None,
+    });
+    Some(children.parameters.len() - 1)
+}
+
+/// Returns the heap bytes charged for the parameters a function holds.
+///
+/// # Arguments
+///
+/// * `children` - What the function's children state.
+fn parameters_heap(children: &Children) -> usize {
+    children.parameters.len() * PARAMETER_HEAP
+}
+
+/// Returns the entry of a unit at a section offset, when it states its own
+/// name.
+///
+/// # Arguments
+///
+/// * `unit` - The unit's entries, by offset.
+/// * `at` - The section offset.
+fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
+    let k = unit.binary_search_by_key(&at, |f| f.at).ok()?;
+    unit.get(k).filter(|f| f.extent == Extent::Whole)
+}
+
+/// Gives a unit's definitions the names their origins state and the types
+/// their own entries do, then marks the ones whose parameters are unread.
+///
+/// A compiler told to write line tables only (`-g1`), an assembler and Go
+/// name a function and leave its signature out. None of them states a type or
+/// a prototype on any subprogram, so in such a unit a function that lists no
+/// parameters may still take some.
+///
+/// # Arguments
+///
+/// * `unit` - The unit's entries, by offset.
+/// * `nodes` - Every type entry of the unit, by section offset.
+/// * `signed` - Some subprogram of the unit states a type or a prototype.
+/// * `text` - Budget charged for the names and the types' spelling.
+fn resolve_unit(
+    unit: &mut [Walked],
+    nodes: &BTreeMap<u64, TypeNode>,
+    signed: bool,
+    text: &mut Text,
+) {
+    for k in 0..unit.len() {
+        if let Some(Naming::Of(origin)) = unit.get(k).map(|f| &f.name)
+            && let Some(name) = stated_at(unit, *origin).and_then(Walked::name).cloned()
+            && text.copy(name.len())
+            && let Some(f) = unit.get_mut(k)
+        {
+            f.name = Naming::Is(name);
+        }
+    }
+    for f in unit.iter_mut() {
+        if let Returning::At(ty) = f.returns {
+            let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
+            let spelled = stated.then(|| type_name(nodes, ty, TYPE_DEPTH)).flatten();
+            f.returns = Returning::Is(spelled.filter(|t| t != "void" && text.copy(t.len())));
+        }
+    }
+    for f in unit {
+        let whole = f
+            .children
+            .as_deref()
+            .map_or(signed, |c| !c.cut && (signed || !c.parameters.is_empty()));
+        if !whole {
+            f.extent = Extent::NameOnly;
+        }
+    }
+}
+
+/// Drops a unit's declarations and the definitions nothing named, keeping
+/// the order of the rest.
+///
+/// # Arguments
+///
+/// * `list` - The file's entries so far.
+/// * `first` - Where the unit's begin.
+///
+/// # Returns
+///
+/// The heap bytes charged for the dropped ones.
+fn drop_undefined(list: &mut Vec<Walked>, first: usize) -> usize {
+    let mut end = first;
+    for k in first..list.len() {
+        if list.get(k).is_some_and(|f| f.defined && f.name().is_some()) {
+            list.swap(end, k);
+            end += 1;
+        }
+    }
+    list.drain(end..)
+        .map(|f| SUBPROGRAM_HEAP + f.children.as_deref().map_or(0, parameters_heap))
+        .sum()
 }
 
 /// Whether the text reads a word as control flow or a built-in value.
@@ -516,10 +824,12 @@ struct Text {
     copy_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     stopped: bool,
-    /// Most entries each of one unit's maps may hold, from the file's
-    /// length ([`FILE_BYTES_PER_NODE`]).
-    node_cap: usize,
-    /// Entries left out because their unit's map was full.
+    /// Heap bytes the kept functions and the unit's maps may still take, from
+    /// the file's length ([`HEAP_PER_FILE_BYTE`]).
+    heap_left: usize,
+    /// Heap bytes the current unit's maps took, given back at its end.
+    unit_heap: usize,
+    /// Entries left out because that heap was spent.
     skipped: usize,
 }
 
@@ -529,7 +839,8 @@ impl Text {
     /// # Arguments
     ///
     /// * `strings` - The file's string sections.
-    /// * `file_len` - Bytes in the whole file, which bound each unit's maps.
+    /// * `file_len` - Bytes in the whole file, which bound the heap the
+    ///   walk may hold.
     fn new(strings: &Strings<'_>, file_len: usize) -> Self {
         Text {
             interned: BTreeMap::new(),
@@ -540,25 +851,55 @@ impl Text {
                 .saturating_mul(2),
             copy_left: TEXT_MAX,
             stopped: false,
-            node_cap: (file_len / FILE_BYTES_PER_NODE).max(NODES_MIN),
+            heap_left: file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN),
+            unit_heap: 0,
             skipped: 0,
         }
     }
 
-    /// Whether a unit's map holding `len` entries may take one more,
-    /// counting the entry left out when it may not.
+    /// Takes the heap of an entry the walk is about to keep, counting the
+    /// entry left out when it does not fit.
     ///
     /// # Arguments
     ///
-    /// * `len` - Entries the map holds.
+    /// * `heap` - Bytes the entry costs.
     ///
     /// # Returns
     ///
-    /// `true` while the map is under [`Text::node_cap`].
-    fn room(&mut self, len: usize) -> bool {
-        let fits = len < self.node_cap;
-        self.skipped = self.skipped.saturating_add(usize::from(!fits));
+    /// Whether it fits.
+    fn holds(&mut self, heap: usize) -> bool {
+        let left = self.heap_left.checked_sub(heap);
+        self.skipped = self.skipped.saturating_add(usize::from(left.is_none()));
+        self.heap_left = left.unwrap_or(self.heap_left);
+        left.is_some()
+    }
+
+    /// Takes the heap of an entry of the current unit's maps
+    /// ([`Text::holds`]), to be given back when the unit ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `heap` - Bytes the entry costs.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits.
+    fn maps(&mut self, heap: usize) -> bool {
+        let fits = self.holds(heap);
+        self.unit_heap += if fits { heap } else { 0 };
         fits
+    }
+
+    /// Gives back the heap of a unit's maps and of the entries dropped with
+    /// them.
+    ///
+    /// # Arguments
+    ///
+    /// * `dropped` - Heap bytes of the subprogram entries the unit no longer
+    ///   needs.
+    fn end_unit(&mut self, dropped: usize) {
+        let freed = std::mem::take(&mut self.unit_heap) + dropped;
+        self.heap_left = self.heap_left.saturating_add(freed);
     }
 
     /// Reads the string at an offset of a string section, once.
@@ -580,6 +921,9 @@ impl Text {
         let section = if lines { strings.lines } else { strings.text };
         let s: Arc<str> = Arc::from(string_at(section, at)?);
         self.intern_left = self.intern_left.checked_sub(s.len())?;
+        if !self.holds(STRING_HEAP.saturating_add(s.len())) {
+            return None;
+        }
         self.interned.insert((lines, at), Arc::clone(&s));
         Some(s)
     }
@@ -788,6 +1132,17 @@ struct Strings<'a> {
     lines: &'a [u8],
 }
 
+/// How many bytes the forms a unit's header sizes take.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// `DW_FORM_addr`: the target's address.
+    address: usize,
+    /// An offset into another section: four in 32-bit DWARF, eight in 64-bit.
+    offset: usize,
+    /// `DW_FORM_ref_addr`: an address in DWARF 2, an offset from 3 on.
+    ref_addr: usize,
+}
+
 /// Reads one attribute's value, or passes over it by form.
 ///
 /// A form this does not interpret still has a known length, which is what
@@ -800,8 +1155,7 @@ struct Strings<'a> {
 /// * `c` - The cursor, at the value.
 /// * `form` - `DW_FORM_*`.
 /// * `implicit` - The value for `DW_FORM_implicit_const`.
-/// * `address_size` - The unit's address size in bytes.
-/// * `offset_size` - Four for 32-bit DWARF, eight for 64-bit.
+/// * `sizes` - How wide the unit's sized forms are.
 /// * `strings` - The string sections.
 /// * `text` - The file's strings read so far, and the budget for more.
 ///
@@ -812,13 +1166,12 @@ fn value(
     c: &mut Cursor<'_>,
     form: u64,
     implicit: i64,
-    address_size: usize,
-    offset_size: usize,
+    sizes: Sizes,
     strings: &Strings<'_>,
     text: &mut Text,
 ) -> Option<Value> {
     Some(match form {
-        0x01 => Value::Int(c.uint(address_size)?),
+        0x01 => Value::Int(c.uint(sizes.address)?),
         0x09 | 0x18 => {
             let n = usize::try_from(c.uleb()?).ok()?;
             let end = c.at.checked_add(n)?;
@@ -850,12 +1203,13 @@ fn value(
             c.skip(16)?;
             Value::Skipped
         }
-        0x10 | 0x17 | 0x1d => Value::Int(c.uint(offset_size)?),
+        FORM_REF_ADDR => Value::Int(c.uint(sizes.ref_addr)?),
+        0x17 | 0x1d => Value::Int(c.uint(sizes.offset)?),
         0x0d => Value::Int(c.sleb()?.cast_unsigned()),
         0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => Value::Int(c.uleb()?),
         0x08 => c.cstr()?.map_or(Value::Skipped, Value::Text),
         0x0e | 0x1f => {
-            let at = usize::try_from(c.uint(offset_size)?).ok()?;
+            let at = usize::try_from(c.uint(sizes.offset)?).ok()?;
             text.at(strings, form == 0x1f, at)
                 .map_or(Value::Skipped, Value::Text)
         }
@@ -872,11 +1226,12 @@ struct Entry {
     name: Option<Arc<str>>,
     /// `DW_AT_low_pc`.
     low_pc: Option<u64>,
-    /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is.
+    /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is,
+    /// absolute in the section.
     origin: Option<u64>,
-    /// `DW_AT_type`: the entry describing this one's type, and whether the
-    /// reference was relative to its unit.
-    type_ref: Option<(u64, bool)>,
+    /// `DW_AT_type`: the entry describing this one's type, absolute in the
+    /// section.
+    type_ref: Option<u64>,
     /// `DW_AT_frame_base`: where a subprogram's locals count from.
     frame_base: Option<Vec<u8>>,
     /// `DW_AT_location`: where a variable lives.
@@ -891,6 +1246,58 @@ struct Entry {
     const_value: Option<u64>,
     /// `DW_AT_upper_bound` plus one, or `DW_AT_count`: a subrange's length.
     count: Option<u64>,
+    /// `DW_AT_prototyped`.
+    prototyped: bool,
+}
+
+impl Entry {
+    /// Takes one attribute's value, when it is one an entry keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The attribute.
+    /// * `v` - Its value.
+    /// * `unit_base` - The section offset of the unit's header.
+    fn take(&mut self, a: &Attribute, v: Value, unit_base: u64) {
+        match (a.at, v) {
+            (AT_NAME, Value::Text(t)) => self.name = Some(t),
+            (AT_LOW_PC, Value::Int(v)) => self.low_pc = Some(v),
+            (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
+                self.origin = Some(referred(a.form, v, unit_base));
+            }
+            (AT_TYPE, Value::Int(v)) => self.type_ref = Some(referred(a.form, v, unit_base)),
+            (AT_FRAME_BASE, Value::Expr(b)) => self.frame_base = Some(b),
+            (AT_LOCATION, Value::Expr(b)) => self.location = Some(b),
+            (AT_BYTE_SIZE, Value::Int(v)) => self.byte_size = Some(v),
+            (AT_ENCODING, Value::Int(v)) => self.encoding = Some(v),
+            (AT_MEMBER_LOCATION, Value::Int(v)) => self.member_off = Some(v),
+            (AT_CONST_VALUE, Value::Int(v)) => self.const_value = Some(v),
+            (AT_UPPER_BOUND, Value::Int(v)) => self.count = v.checked_add(1),
+            (AT_COUNT, Value::Int(v)) => self.count = Some(v),
+            (AT_PROTOTYPED, Value::Int(v)) => self.prototyped = v != 0,
+            _ => {}
+        }
+    }
+}
+
+/// Returns the section offset a reference names.
+///
+/// A signature (`DW_FORM_ref_sig8`) and an offset into a supplementary file
+/// (`DW_FORM_ref_sup4`, `DW_FORM_ref_sup8`) name no entry of this section, so
+/// they go to [`NOWHERE`] and read as unresolved, never as the entry that
+/// happens to sit at their value.
+///
+/// # Arguments
+///
+/// * `form` - `DW_FORM_*` of the reference.
+/// * `v` - The value as stored.
+/// * `unit_base` - The section offset of the unit's header.
+fn referred(form: u64, v: u64, unit_base: u64) -> u64 {
+    match form {
+        FORM_REF_ADDR => v,
+        FORM_REF1..=FORM_REF_UDATA => unit_base.saturating_add(v),
+        _ => NOWHERE,
+    }
 }
 
 /// What one entry contributes to reading a type: its kind, its name, and
@@ -908,23 +1315,21 @@ struct TypeNode {
 }
 
 /// Inserts a type-bearing DIE into `nodes` while skipping non-type tags and
-/// holding the unit's type map within [`Text::room`].
+/// holding the unit's type map within [`Text::maps`].
 ///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - The walk's budgets, whose cap bounds `nodes`.
+/// * `text` - The walk's budgets, which bound `nodes`.
 /// * `here` - Section offset of the current DIE.
 /// * `tag` - `DW_TAG_*` of the current DIE.
 /// * `entry` - Parsed attributes of the current DIE.
-/// * `inner` - Resolved `DW_AT_type` section offset, if any.
 fn record_type_node(
     nodes: &mut BTreeMap<u64, TypeNode>,
     text: &mut Text,
     here: u64,
     tag: u64,
     entry: &Entry,
-    inner: Option<u64>,
 ) {
     if !matches!(
         tag,
@@ -932,21 +1337,28 @@ fn record_type_node(
             | 0x1d
             | 0x39
             | 0x3c
-            | 0x48
+            | TAG_IMPORTED_DECLARATION
+            | TAG_IMPORTED_MODULE
+            | TAG_TEMPLATE_TYPE
+            | TAG_TEMPLATE_VALUE
+            | TAG_CALL_SITE
+            | TAG_CALL_SITE_PARAMETER
+            | TAG_GNU_CALL_SITE
+            | TAG_GNU_CALL_SITE_PARAMETER
             | TAG_SUBPROGRAM
             | TAG_FORMAL_PARAMETER
             | TAG_VARIABLE
             | TAG_MEMBER
             | TAG_ENUMERATOR
             | TAG_SUBRANGE
-    ) && text.room(nodes.len())
+    ) && text.maps(NODE_HEAP)
     {
         nodes.insert(
             here,
             TypeNode {
                 tag,
                 name: entry.name.clone(),
-                inner,
+                inner: entry.type_ref,
                 scalar: entry.encoding.zip(entry.byte_size),
             },
         );
@@ -1207,13 +1619,13 @@ struct Stated {
 ///
 /// # Returns
 ///
-/// `(end offset, address size, abbreviation offset, offset size)`, or `None`
-/// when the header does not parse or the version is not read.
-fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
+/// `(end offset, abbreviation offset, sizes)`, or `None` when the header does
+/// not parse or the version is not read.
+fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
     let mut length = c.uint(4)?;
-    let mut offset_size = 4usize;
+    let mut offset = 4usize;
     if length == 0xffff_ffff {
-        offset_size = 8;
+        offset = 8;
         length = c.uint(8)?;
     }
     if length == 0 {
@@ -1221,17 +1633,23 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
     }
     let end = usize::try_from(length).ok()?.checked_add(c.at)?;
     let version = c.uint(2)?;
-    let (address_size, abbrev_offset) = if version >= 5 {
+    let (address, abbrev_offset) = if version >= 5 {
         c.skip(1)?;
         let size = c.u8()?;
-        (usize::from(size), c.uint(offset_size)?)
+        (usize::from(size), c.uint(offset)?)
     } else if version >= 2 {
-        let off = c.uint(offset_size)?;
+        let off = c.uint(offset)?;
         (usize::from(c.u8()?), off)
     } else {
         return None;
     };
-    Some((end, address_size, abbrev_offset, offset_size))
+    let ref_addr = if version == 2 { address } else { offset };
+    let sizes = Sizes {
+        address,
+        offset,
+        ref_addr,
+    };
+    Some((end, abbrev_offset, sizes))
 }
 
 /// Reads the named functions out of a program's debug information.
@@ -1256,7 +1674,7 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
 ///
 /// The named functions, and the stated types by name.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -> Debug {
-    let mut out: Vec<Subprogram> = Vec::new();
+    let mut out: Vec<Walked> = Vec::new();
     let mut types: BTreeMap<String, UserType> = BTreeMap::new();
     let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
     let mut globals: Vec<Global> = Vec::new();
@@ -1267,7 +1685,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         units += 1;
         let at_start = at;
         let mut c = Cursor::new(info, at);
-        let Some((body_end, address_size, abbrev_offset, offset_size)) = unit_header(&mut c) else {
+        let Some((body_end, abbrev_offset, sizes)) = unit_header(&mut c) else {
             break;
         };
         at = body_end;
@@ -1278,16 +1696,14 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         else {
             continue;
         };
-        let mut by_offset: BTreeMap<u64, Arc<str>> = BTreeMap::new();
+        let first = out.len();
+        let mut signed = false;
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
-        let mut bases: Vec<Option<FrameBase>> = Vec::new();
-        let mut pending: Vec<(u64, u64)> = Vec::new();
         let mut stated: Vec<Stated> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
-        let mut unresolved: Vec<(usize, Option<u64>)> = Vec::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
         let mut array_scopes: Vec<Option<u64>> = Vec::new();
@@ -1312,70 +1728,22 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             let mut entry = Entry::default();
             let mut read = true;
             for a in &abbreviation.attributes {
-                let Some(v) = value(
-                    &mut c,
-                    a.form,
-                    a.implicit,
-                    address_size,
-                    offset_size,
-                    strings,
-                    text,
-                ) else {
+                let Some(v) = value(&mut c, a.form, a.implicit, sizes, strings, text) else {
                     read = false;
                     break;
                 };
-                match (a.at, v) {
-                    (AT_NAME, Value::Text(t)) => entry.name = Some(t),
-                    (AT_LOW_PC, Value::Int(v)) => entry.low_pc = Some(v),
-                    (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
-                        entry.origin = Some(v);
-                    }
-                    (AT_TYPE, Value::Int(v)) => {
-                        entry.type_ref = Some((v, a.form != FORM_REF_ADDR));
-                    }
-                    (AT_FRAME_BASE, Value::Expr(b)) => entry.frame_base = Some(b),
-                    (AT_LOCATION, Value::Expr(b)) => entry.location = Some(b),
-                    (AT_BYTE_SIZE, Value::Int(v)) => entry.byte_size = Some(v),
-                    (AT_ENCODING, Value::Int(v)) => entry.encoding = Some(v),
-                    (AT_MEMBER_LOCATION, Value::Int(v)) => entry.member_off = Some(v),
-                    (AT_CONST_VALUE, Value::Int(v)) => entry.const_value = Some(v),
-                    (AT_UPPER_BOUND, Value::Int(v)) => entry.count = v.checked_add(1),
-                    (AT_COUNT, Value::Int(v)) => entry.count = Some(v),
-                    _ => {}
-                }
+                entry.take(a, v, unit_base);
             }
             if !read {
                 break;
             }
-            if abbreviation.tag == TAG_SUBPROGRAM
-                && let Some(n) = &entry.name
-                && text.room(by_offset.len())
-            {
-                by_offset.insert(here, n.clone());
-            }
-            let absolute = |r: Option<(u64, bool)>| {
-                r.map(|(v, unit_relative)| {
-                    if unit_relative {
-                        unit_base.saturating_add(v)
-                    } else {
-                        v
-                    }
-                })
-            };
-            record_type_node(
-                &mut nodes,
-                text,
-                here,
-                abbreviation.tag,
-                &entry,
-                absolute(entry.type_ref),
-            );
+            record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && globals.len() + unit_globals.len() < GLOBALS_MAX
                 && text.copy_above(name.len(), reserve)
             {
-                let word = address_size;
+                let word = sizes.address;
                 let addr = entry
                     .location
                     .as_deref()
@@ -1386,46 +1754,42 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                         Some(_) | None => None,
                     });
                 if addr.is_some() || (open.is_empty() && entry.location.is_none()) {
-                    unit_globals.push((name.to_string(), addr, absolute(entry.type_ref)));
+                    unit_globals.push((name.to_string(), addr, entry.type_ref));
                 }
             }
             if abbreviation.tag == TAG_SUBRANGE
                 && let (Some(Some(array)), Some(n)) = (array_scopes.last(), entry.count)
-                && text.room(counts.len())
+                && text.maps(COUNT_HEAP)
             {
                 counts.insert(*array, n);
             }
             let named_function = abbreviation.tag == TAG_SUBPROGRAM
                 && entry.low_pc.is_some()
                 && entry.name.is_some();
-            if abbreviation.tag == TAG_SUBPROGRAM
-                && let Some(low_pc) = entry.low_pc
-            {
-                match (&entry.name, entry.origin) {
-                    (Some(name), _) => {
-                        if !text.copy_above(name.len(), reserve) {
-                            break;
-                        }
-                        open.extend(abbreviation.children.then_some(out.len()));
-                        open_level.extend(abbreviation.children.then_some(depth.len()));
-                        unresolved.push((out.len(), absolute(entry.type_ref)));
-                        bases.push(
-                            entry.frame_base.as_deref().and_then(|expr| {
-                                frame_base(expr, i64::try_from(address_size).ok()?)
-                            }),
-                        );
-                        out.push(Subprogram {
-                            low_pc,
-                            name: name.to_string(),
-                            parameters: Vec::new(),
-                            return_type: None,
-                            locals: BTreeMap::new(),
-                        });
+            if abbreviation.tag == TAG_SUBPROGRAM {
+                signed |= entry.prototyped || entry.type_ref.is_some();
+                let name = match (&entry.name, entry.origin) {
+                    (Some(name), _) => Some(Naming::Is(Arc::clone(name))),
+                    (None, Some(origin)) if entry.low_pc.is_some() => Some(Naming::Of(origin)),
+                    (None, _) => None,
+                };
+                let name = name.filter(|_| text.holds(SUBPROGRAM_HEAP));
+                if named_function {
+                    if let Some(Naming::Is(name)) = &name
+                        && !text.copy_above(name.len(), reserve)
+                    {
+                        break;
                     }
-                    (None, Some(origin)) if text.room(pending.len()) => {
-                        pending.push((low_pc, origin));
-                    }
-                    (None, _) => {}
+                    let owner = if name.is_some() {
+                        out.len()
+                    } else {
+                        usize::MAX
+                    };
+                    open.extend(abbreviation.children.then_some(owner));
+                    open_level.extend(abbreviation.children.then_some(depth.len()));
+                }
+                if let Some(name) = name {
+                    keep(&mut out, Walked::read(here, name, &entry, sizes.address));
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && let Some(name) = entry.name.clone()
@@ -1436,20 +1800,17 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 if !text.copy_above(name.len(), reserve) {
                     break;
                 }
-                unresolved_params.push((owner, f.parameters.len(), absolute(entry.type_ref)));
-                f.parameters.push(Parameter {
-                    name: name.to_string(),
-                    type_name: None,
-                });
+                if let Some(slot) = take_parameter(f, &name, text) {
+                    unresolved_params.push((owner, slot, entry.type_ref));
+                }
             } else if abbreviation.tag == TAG_VARIABLE
                 && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
                 && let Some(owner) = open.last().copied()
             {
-                let word = i64::try_from(address_size).unwrap_or(8);
-                let slot = bases
+                let word = i64::try_from(sizes.address).unwrap_or(8);
+                let slot = out
                     .get(owner)
-                    .copied()
-                    .flatten()
+                    .and_then(|f| f.frame_base)
                     .zip(fbreg(expr))
                     .and_then(|(base, off)| match base {
                         FrameBase::Caller => slot_held(off.checked_add(word)?),
@@ -1461,7 +1822,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     && text.copy_above(name.len(), reserve)
                     && let Some(f) = out.get_mut(owner)
                 {
-                    take_local(&mut f.locals, slot, name);
+                    take_local(&mut f.children.get_or_insert_default().locals, slot, name);
                 }
             } else if matches!(abbreviation.tag, TAG_MEMBER | TAG_ENUMERATOR)
                 && !text.spent()
@@ -1475,8 +1836,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     && s.members.len() < FIELDS_MAX
                     && text.copy_above(name.len(), reserve)
                 {
-                    s.members
-                        .push((name.to_string(), off, absolute(entry.type_ref)));
+                    s.members.push((name.to_string(), off, entry.type_ref));
                 } else if abbreviation.tag == TAG_ENUMERATOR
                     && let Some(value) = entry.const_value
                     && s.values.len() < ENUM_VALUES_MAX
@@ -1515,31 +1875,12 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
-        for (low_pc, origin) in pending {
-            if let Some(name) = by_offset.get(&origin)
-                && text.copy(name.len())
-            {
-                bases.push(None);
-                out.push(Subprogram {
-                    low_pc,
-                    name: name.to_string(),
-                    parameters: Vec::new(),
-                    return_type: None,
-                    locals: BTreeMap::new(),
-                });
-            }
-        }
-        for (index, type_ref) in unresolved {
-            if let Some(f) = out.get_mut(index)
-                && text.has_copy()
-            {
-                f.return_type = type_name(&nodes, type_ref, TYPE_DEPTH)
-                    .filter(|t| t != "void" && text.copy(t.len()));
-            }
-        }
+        resolve_unit(&mut out[first..], &nodes, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
-            if let Some(p) = out.get_mut(owner).and_then(|f| f.parameters.get_mut(slot))
+            if let Some(p) = out
+                .get_mut(owner)
+                .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
                 && text.has_copy()
             {
                 p.type_name =
@@ -1573,6 +1914,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             });
         }
         collect_user_types(stated, &nodes, text, &mut types);
+        text.end_unit(drop_undefined(&mut out, first));
     }
     for (name, to) in &typedefs {
         if text.has_copy()
@@ -1588,12 +1930,18 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             );
         }
     }
-    out.sort_by(|l, r| l.low_pc.cmp(&r.low_pc).then_with(|| l.name.cmp(&r.name)));
+    out.sort_unstable_by(|l, r| {
+        let key = |f: &Walked| (f.extent, f.at);
+        l.low_pc
+            .cmp(&r.low_pc)
+            .then_with(|| l.name().cmp(&r.name()))
+            .then_with(|| key(l).cmp(&key(r)))
+    });
     out.dedup_by(|l, r| l.low_pc == r.low_pc);
     globals.sort_by(|l, r| l.addr.cmp(&r.addr).then_with(|| l.name.cmp(&r.name)));
     globals.dedup_by(|l, r| l.addr == r.addr && l.name == r.name);
     Debug {
-        subprograms: out,
+        subprograms: out.into_iter().map(Walked::finish).collect(),
         types,
         typedefs,
         globals,
@@ -1738,13 +2086,13 @@ pub struct Debug {
     /// The variables of static storage: the declarations of ones defined
     /// elsewhere first, by name, then the defined ones by address.
     pub globals: Vec<Global>,
-    /// Entries left out because a unit stated more than the file's size
-    /// allows one unit to hold ([`FILE_BYTES_PER_NODE`]).
+    /// Entries left out because the file stated more than its size allows the
+    /// walk to hold ([`HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
 }
 
 impl Debug {
-    /// Returns the load warning for the entries a unit's cap left out.
+    /// Returns the load warning for the entries a memory cap left out.
     ///
     /// # Returns
     ///
@@ -1753,7 +2101,7 @@ impl Debug {
     pub(crate) fn note(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "{} debug info entr{} past a unit's memory cap left out, so some types, array lengths and inlined names read as unknown",
+                "{} debug info entr{} past the memory a file of this size may take left out, so some functions, parameters, types, array lengths and inlined names read as unknown",
                 self.skipped,
                 if self.skipped == 1 { "y" } else { "ies" }
             )

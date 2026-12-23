@@ -3,7 +3,7 @@
 //! says otherwise.
 
 use super::*;
-use borer_engine::dwarf::Subprogram;
+use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 
 /// Builds the image of `code` at 0x401000 for `arch` in `format`, a
@@ -232,6 +232,7 @@ fn a_debug_entry_rules_out_the_library() {
     p.debug_functions.push(Subprogram {
         low_pc: T,
         name: "clock".to_owned(),
+        extent: Extent::Whole,
         parameters: Vec::new(),
         return_type: None,
         locals: std::collections::BTreeMap::new(),

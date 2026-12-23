@@ -368,6 +368,7 @@ mod tests {
         p.debug_functions.push(crate::dwarf::Subprogram {
             low_pc: 0x1000,
             name: "get_y".to_owned(),
+            extent: crate::dwarf::Extent::Whole,
             parameters: vec![crate::dwarf::Parameter {
                 name: "pt".to_owned(),
                 type_name: Some("struct Point *".to_owned()),

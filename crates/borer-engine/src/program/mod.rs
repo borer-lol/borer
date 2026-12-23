@@ -901,6 +901,17 @@ impl Program {
         self.debug_functions.iter().find(|d| d.low_pc == entry)
     }
 
+    /// Whether the debug information describes the function at an entry, not
+    /// only names it, so what its record leaves out is stated absent.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry, as linked.
+    pub(crate) fn debug_describes(&self, entry: u64) -> bool {
+        self.debug_function(entry)
+            .is_some_and(|d| d.extent == crate::dwarf::Extent::Whole)
+    }
+
     /// Returns the SHA-256 of the file's bytes, hashed once per program.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
@@ -1566,15 +1577,15 @@ impl Program {
             _ => None,
         };
         let already = named_code(&symbols);
-        for sub in &named {
-            if sub.low_pc != 0 && !already.contains(&sub.low_pc) {
-                symbols.push(Symbol {
-                    name: names.take(&sub.name),
-                    addr: sub.low_pc,
-                    kind: SymbolKind::Local,
-                });
-            }
-        }
+        let unnamed: Vec<&crate::dwarf::Subprogram> = named
+            .iter()
+            .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
+            .collect();
+        symbols.extend(unnamed.into_iter().map(|sub| Symbol {
+            name: names.take(&sub.name),
+            addr: sub.low_pc,
+            kind: SymbolKind::Local,
+        }));
         function_ranges.sort_unstable();
         function_ranges.dedup();
         phases.mark("load finish");

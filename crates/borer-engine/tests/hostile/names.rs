@@ -647,6 +647,149 @@ fn dwarf_struct_member_names_stay_within_the_heap_bar() {
     assert!(p.debug_types.len() < STRUCTS, "excess structs skipped");
 }
 
+/// Functions stated in four or five bytes each, and a unit of types stated in
+/// two, together stay within `LOAD_HEAP_PER_BYTE`, and the load says some
+/// were left out.
+///
+/// Each function has an address of its own, so each is also a symbol. In the
+/// file of little code the functions alone spend the walk's heap, and one is
+/// kept for each 32 bytes of the file. The other's code leaves them room, and
+/// the types take what is left. Abbreviations: 1 a subprogram with a name
+/// only, 2 a definition with a `DW_AT_specification`, 3 a definition with its
+/// own name, 4 a pointer. One file repeats 2, the other 3.
+#[test]
+fn dwarf_functions_and_types_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Units of functions in the file.
+    const UNITS: u16 = 24;
+    /// Definitions in each unit.
+    const FUNCTIONS: u16 = 2000;
+    /// Pointer types in the last unit.
+    const TYPES: usize = 60_000;
+    let abbrev = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x05, 0x47, 0x11, 0x00,
+        0x00, 0x03, 0x2e, 0x00, 0x11, 0x05, 0x03, 0x08, 0x00, 0x00, 0x04, 0x0f, 0x00, 0x49, 0x11,
+        0x00, 0x00, 0x00,
+    ];
+    let unit = |dies: &[u8]| {
+        let length = u32::try_from(dies.len() + 8).expect("fits");
+        let header = [0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00];
+        [&length.to_le_bytes()[..], &header, dies].concat()
+    };
+    for (code, rest) in [(0x02, &[12][..]), (0x03, &b"g\0"[..])] {
+        let mut info = Vec::new();
+        for u in 0..UNITS {
+            let mut dies = b"\x01f\0".to_vec();
+            for k in 0..FUNCTIONS {
+                dies.push(code);
+                dies.extend_from_slice(&(u * FUNCTIONS + k + 1).to_le_bytes());
+                dies.extend_from_slice(rest);
+            }
+            info.extend(unit(&dies));
+        }
+        info.extend(unit(&[0x04, 12].repeat(TYPES)));
+        for text in [0x1000, 0x20_0000] {
+            let section =
+                |name, flags, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, flags, va, bytes);
+            let debug = 0x1000 + from_usize(text);
+            let bytes = elfgen::build(
+                elfgen::ET_EXEC,
+                elfgen::EM_X86_64,
+                0x1000,
+                &[
+                    section(".text", elfgen::AX, 0x1000, vec![0xc3; text]),
+                    section(".debug_abbrev", 0, debug, abbrev.clone()),
+                    section(".debug_info", 0, debug + 0x1000, info.clone()),
+                ],
+            );
+            let size = bytes.len();
+            let (loaded, extra) =
+                measured(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+            let p = loaded.expect("the ELF loads");
+            assert!(
+                extra <= LOAD_HEAP_PER_BYTE * size,
+                "a {size} byte DWARF ELF took {extra} bytes of heap"
+            );
+            let all = usize::from(UNITS * FUNCTIONS);
+            assert!(
+                p.debug_functions.len() + 1 >= all.min(size / 32),
+                "{} functions kept of a {size} byte file",
+                p.debug_functions.len()
+            );
+            let note = "debug info entries past";
+            assert!(
+                p.headers.lenient.iter().any(|l| l.contains(note)),
+                "{:?}",
+                p.headers.lenient
+            );
+        }
+    }
+}
+
+/// Parameters and strings stay within `LOAD_HEAP_PER_BYTE`, and the load
+/// says entries were left out.
+///
+/// One file states a function of a million parameters in three bytes each,
+/// the other a quarter of a million names at as many offsets of a string
+/// section of zeros.
+///
+/// Abbreviations: 1 a subprogram with children, 2 a parameter named in place,
+/// 3 a parameter named by its offset in `.debug_str`.
+#[test]
+fn dwarf_parameters_and_strings_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Parameters of the one function.
+    const PARAMETERS: usize = 1_000_000;
+    /// Bytes of `.debug_str`, and entries that name one each.
+    const STRINGS: u32 = 250_000;
+    let abbrev = vec![
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x03, 0x05, 0x00, 0x03, 0x0e, 0x00, 0x00, 0x00,
+    ];
+    let mut crowded = b"\x01f\0\x00\x10\0\0\0\0\0\0".to_vec();
+    crowded.extend(b"\x02p\0".repeat(PARAMETERS));
+    crowded.push(0x00);
+    let mut spread = Vec::new();
+    for at in 0..STRINGS {
+        spread.push(0x03);
+        spread.extend_from_slice(&at.to_le_bytes());
+    }
+    let zeros = usize::try_from(STRINGS).expect("fits");
+    for (dies, text, functions) in [(crowded, 1, 1), (spread, zeros, 0)] {
+        let length = u32::try_from(dies.len() + 8).expect("fits");
+        let header = [0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00];
+        let info = [&length.to_le_bytes()[..], &header, &dies].concat();
+        let debug = |name, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, 0, va, bytes);
+        let code = vec![0xc3; 16];
+        let bytes = elfgen::build(
+            elfgen::ET_EXEC,
+            elfgen::EM_X86_64,
+            0x1000,
+            &[
+                elfgen::Sec::new(".text", elfgen::PROGBITS, elfgen::AX, 0x1000, code),
+                debug(".debug_abbrev", 0x2000, abbrev.clone()),
+                debug(".debug_str", 0x3000, vec![0; text]),
+                debug(".debug_info", 0x3000 + from_usize(text), info),
+            ],
+        );
+        let size = bytes.len();
+        let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+        let p = loaded.expect("the ELF loads");
+        assert!(
+            extra <= LOAD_HEAP_PER_BYTE * size,
+            "a {size} byte DWARF ELF took {extra} bytes of heap"
+        );
+        assert_eq!(p.debug_functions.len(), functions);
+        assert!(p.debug_functions.iter().all(|f| f.parameters.is_empty()));
+        let note = "debug info entries past";
+        assert!(
+            p.headers.lenient.iter().any(|l| l.contains(note)),
+            "{:?}",
+            p.headers.lenient
+        );
+    }
+}
+
 /// Long `_`-prefixed Mach-O `LC_DYLD_INFO` bind names preserve `...` after
 /// stripping `_` and still deduplicate repeated binds after the `Names`
 /// budget is spent.
