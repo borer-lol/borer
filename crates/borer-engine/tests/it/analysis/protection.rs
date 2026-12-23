@@ -1120,25 +1120,40 @@ fn an_input_reader_over_the_budget_is_counted_unread() {
     assert!(checks.starts_with(&format!("# {said}")), "{checks}");
 }
 
-/// An ordinary input reader past one over the budget is still read and
-/// reported: the fixture's `KC`, which compares a byte it read against what
-/// `scanf` returned.
-#[test]
-fn a_small_input_reader_beside_one_over_the_budget_is_reported() {
-    let reader = vec![
+/// Returns the fixture's `KC` at `at`, which compares a byte it read
+/// against what `scanf` returned, reaching `scanf` by `call`.
+///
+/// # Arguments
+///
+/// * `at` - Where the function is placed, below `0x1_2100`.
+/// * `call` - The call instruction, placed 14 bytes in.
+fn input_reader(at: usize, call: &[u8]) -> (usize, Vec<u8>) {
+    let format = lo32(from_usize(0x1_2100 - (at + 11)));
+    let mut code = vec![
         0x53, // ASM: push rbx
         0x48, 0x8b, 0xd9, // ASM: mov rbx, rcx
-        0x48, 0x8d, 0x0d, 0xf5, 0x0f, 0x00, 0x00, // ASM: lea rcx, [rip+0xff5] (0x12100)
-        0x48, 0x8b, 0xd3, // ASM: mov rdx, rbx
-        0xff, 0x15, 0xf4, 0x16, 0x00, 0x00, // ASM: call [rip+0x16f4] (0x12808)
+        0x48, 0x8d, 0x0d, // ASM: lea rcx, [rip+format]
+    ];
+    code.extend(format.to_le_bytes());
+    code.extend([0x48, 0x8b, 0xd3]); // ASM: mov rdx, rbx
+    code.extend(call);
+    code.extend([
         0x0f, 0xb6, 0x0b, // ASM: movzx ecx, byte [rbx]
         0x3b, 0xc8, // ASM: cmp ecx, eax
         0x0f, 0x94, 0xc0, // ASM: sete al
         0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
         0x5b, // ASM: pop rbx
         0xc3, // ASM: ret
-    ];
-    let p = input_image(vec![(0x1_1100, reader)]);
+    ]);
+    (at, code)
+}
+
+/// An ordinary input reader past one over the budget is still read and
+/// reported.
+#[test]
+fn a_small_input_reader_beside_one_over_the_budget_is_reported() {
+    let call = [0xff, 0x15, 0xf4, 0x16, 0x00, 0x00]; // ASM: call [rip+0x16f4] (0x12808)
+    let p = input_image(vec![input_reader(0x1_1100, &call)]);
     let a = Analysis::compute(&p);
     let text = borer_engine::analysis::render::license_checks_tsv(&p, &a, &Overlay::default());
     assert!(
@@ -1151,6 +1166,33 @@ fn a_small_input_reader_beside_one_over_the_budget_is_reported() {
     assert!(
         text.contains(
             "# 1 read input and test what they compute against it: sub_11100 (a value it parsed)"
+        ),
+        "{text}"
+    );
+}
+
+/// The functions calling an input API through its unnamed import thunk are
+/// its callers, and the thunk is none.
+///
+/// Beside the over-budget caller of the slot, two readers call the thunk:
+/// three callers, two of them read. Counting the thunk and missing its
+/// callers would say one of two.
+#[test]
+fn the_callers_of_an_input_thunk_are_counted_and_the_thunk_is_not() {
+    let thunk = vec![0xff, 0x25, 0x02, 0x15, 0x00, 0x00]; // ASM: jmp [rip+0x1502] (0x12808)
+    let first = [0xe8, 0xed, 0x01, 0x00, 0x00]; // ASM: call 0x11300
+    let second = [0xe8, 0xed, 0x00, 0x00, 0x00]; // ASM: call 0x11300
+    let p = input_image(vec![
+        input_reader(0x1_1100, &first),
+        input_reader(0x1_1200, &second),
+        (0x1_1300, thunk),
+    ]);
+    let a = Analysis::compute(&p);
+    let text = borer_engine::analysis::render::license_checks_tsv(&p, &a, &Overlay::default());
+    assert!(
+        text.starts_with(
+            "# 0 functions judge a key, serial or license; 2 more test what they read; input \
+             APIs: 2 of 3 callers read (1 caller over 32768 instructions or 4096 blocks)\n"
         ),
         "{text}"
     );
