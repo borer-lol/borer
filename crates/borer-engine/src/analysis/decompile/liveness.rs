@@ -685,6 +685,24 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
     }
 }
 
+/// Forgets every variable whose value `gone` picks ([`drop_key`]).
+///
+/// # Arguments
+///
+/// * `env` - The environment.
+/// * `gone` - Tells whether a variable holding a value is forgotten.
+fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
+    let keys: Vec<Key> = env
+        .vals
+        .iter()
+        .filter(|&(&k, v)| gone(k, v))
+        .map(|(&k, _)| k)
+        .collect();
+    for k in keys {
+        drop_key(env, k);
+    }
+}
+
 /// Forgets from a block's IN what one predecessor assigns at its end.
 ///
 /// A variable the predecessor writes out as a phi holds its own text value
@@ -1148,8 +1166,8 @@ pub(super) fn dataflow<L: Lifter>(
                 .iter()
                 .find(|r| r.0 == b)
                 .map(|r| eh_env(&r.1, &outs, &processed));
-            let unchanged = b != entry
-                && root.is_none()
+            let joined = b != entry && root.is_none();
+            let unchanged = joined
                 && met[b].is_some_and(|t| {
                     preds[b].iter().all(|&p| {
                         stamp[p] <= t && succs[p].iter().all(|&s| s == b || stamp[s] <= t)
@@ -1169,25 +1187,9 @@ pub(super) fn dataflow<L: Lifter>(
                     });
                 }
                 let Some(mut m) = m else { continue };
-                let parked: Vec<Key> = m
-                    .vals
-                    .iter()
-                    .filter(|(_, v)| v.any_var(&block_tmp))
-                    .map(|(k, _)| *k)
-                    .collect();
-                for k in parked {
-                    drop_key(&mut m, k);
-                }
+                drop_values(&mut m, |_, v| v.any_var(&block_tmp));
                 if met[b].is_some() && passes > WIDEN_AFTER {
-                    let changed_here: Vec<Key> = m
-                        .vals
-                        .iter()
-                        .filter(|(k, v)| ins[b].vals.get(*k) != Some(*v))
-                        .map(|(k, _)| *k)
-                        .collect();
-                    for k in changed_here {
-                        drop_key(&mut m, k);
-                    }
+                    drop_values(&mut m, |k, v| ins[b].vals.get(&k) != Some(v));
                 }
                 met[b] = Some(clock);
                 let mut held = held_fact::<L>(ctx, code, preds, &recorded, edges, b);
@@ -1198,6 +1200,10 @@ pub(super) fn dataflow<L: Lifter>(
                     let phis = phi_keys(&outs[p], &succs[p], &ins, live, &processed, Some((b, &m)));
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
                     held = held.filter(|(k, ..)| !assigned.contains(k));
+                }
+                if joined {
+                    let edges = preds[b].iter().filter(|&&p| processed[p]);
+                    m.join_classes(ctx, edges.map(|&p| &outs[p]));
                 }
                 if m.flags == Flags::Unknown && ctx.flag_readers[b] {
                     let active: Vec<usize> =
