@@ -413,11 +413,11 @@ fn collect_accesses_of(token: &str, line: &str, entry: u64, fields: &mut BTreeMa
 /// Every `Name(args)` whose name has a signature is examined: an argument
 /// `this + off` (or `this`) is the address of the field at `off`, and
 /// `*(uint64_t*)(this + off)` is the pointer stored there. The callee is a
-/// member function when its signature is `const` or its name has a class
-/// and the call passes one more argument than declared; its first argument
-/// is then its `this` and takes the class as type, the others take the
-/// declared parameter types (references and `const` dropped for an embedded
-/// object, kept for a pointer field).
+/// member function when its signature says so, or leaves it open and the
+/// call passes one more argument than declared ([`Signature::takes_object`]);
+/// its first argument is then its `this` and takes the class as type, the
+/// others take the declared parameter types (references and `const` dropped
+/// for an embedded object, kept for a pointer field).
 ///
 /// # Arguments
 ///
@@ -445,8 +445,7 @@ fn collect_call_types(
             continue;
         };
         let hidden = usize::from(sig.by_pointer);
-        let member = sig.is_const
-            || (class_of(&sig.name).is_some() && args.len() > sig.params.len() + hidden);
+        let member = sig.takes_object(args.len());
         for (pos, arg) in args.iter().enumerate() {
             let Some((offset, pointer)) = field_operand(arg) else {
                 continue;

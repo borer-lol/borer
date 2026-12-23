@@ -1464,6 +1464,7 @@ mod tests {
                 params: params.iter().map(|p| (*p).to_owned()).collect(),
                 is_const: false,
                 by_pointer: false,
+                object: crate::analysis::ObjectClaim::Unsaid,
             }),
             body_hash: 0,
             shape_hash: 0,

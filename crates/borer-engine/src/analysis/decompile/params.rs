@@ -822,10 +822,9 @@ pub(super) fn shape_of(
     let mut this_param = match &f.signature {
         _ if stated.is_some() => false,
         Some(s) => {
-            s.is_const
-                || (classes::class_of(&s.name).is_some()
-                    && (positions > s.params.len() + hidden
-                        || asserts_a_member(ctx.program, ctx.analysis, f.entry, This)))
+            s.takes_object(positions)
+                || (s.may_take_object()
+                    && asserts_a_member(ctx.program, ctx.analysis, f.entry, This))
         }
         None => {
             let full = name_of(ctx.analysis, ctx.overlay, f.entry);

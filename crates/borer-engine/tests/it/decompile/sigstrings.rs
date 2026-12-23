@@ -21,6 +21,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
+use crate::decompiled::program64_with_data;
+
 /// An assert renames the parameter in the signature and body, never in the file path.
 #[test]
 fn assert_renames_keep_source_paths_literal() {
@@ -322,6 +324,68 @@ fn a_lone_trace_names_its_function_unsure() {
         assert!(text.contains(&format!("\"{COND1}\"")), "{text}");
         assert!(!text.contains("__FUNCSIG__"), "{text}");
     }
+}
+
+/// Returns the text of the x64 shape's function, `last` in the
+/// function-name position, and its `// signature: ` line without that mark.
+///
+/// # Arguments
+///
+/// * `last` - The text each assert passes in the function-name position.
+fn signature_line(last: &str) -> (String, String) {
+    let p = x64(last);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("// signature: "))
+        .unwrap_or("")
+        .to_owned();
+    (text, line)
+}
+
+/// `static` and `virtual` are no part of the return type, and say whether
+/// the function takes an object.
+#[test]
+fn static_and_virtual_settle_the_object() {
+    let (text, line) = signature_line("static void audio::Mixer::Reset()");
+    assert!(
+        line.starts_with("void audio::Mixer::Reset(") && !line.contains("this"),
+        "{text}"
+    );
+    let (text, line) = signature_line("virtual void audio::Mixer::Reset()");
+    assert_eq!(
+        line, "void audio::Mixer::Reset(audio::Mixer *this)",
+        "{text}"
+    );
+}
+
+/// A static function declared to return a `float` returns the float
+/// register, not the integer one the string's address was left in.
+#[test]
+fn a_static_float_returns_the_float_register() {
+    use borer_engine::analysis::render::function_summary;
+    let code = [
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0x48, 0x8d, 0x05, 0xf5, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff5]
+        0xc3, // ASM: ret
+    ];
+    let p = program64_with_data(&code, b"static float ns::Math::Twice(float)\0");
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).expect("decompiles");
+    let returned = text
+        .lines()
+        .find(|l| l.trim().starts_with("return "))
+        .unwrap_or("");
+    assert!(
+        returned.contains("a1") && !returned.contains('"') && !returned.contains("__FUNCSIG__"),
+        "{text}"
+    );
+    let summary = function_summary(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default();
+    assert!(
+        summary.contains("declared: static float ns::Math::Twice(float); from "),
+        "{summary}"
+    );
 }
 
 /// The trace-like string at offset 0x240 of the data page.

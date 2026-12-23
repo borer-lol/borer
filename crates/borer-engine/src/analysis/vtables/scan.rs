@@ -231,9 +231,7 @@ pub(super) fn member_class<'a>(
     let class = class_of(name)?;
     let member = !statics.contains(&f.entry)
         && match &f.signature {
-            Some(sig) => {
-                sig.is_const || scan.args_read > sig.params.len() + usize::from(sig.by_pointer)
-            }
+            Some(sig) => sig.takes_object(scan.args_read),
             None => true,
         };
     Some((class, member))

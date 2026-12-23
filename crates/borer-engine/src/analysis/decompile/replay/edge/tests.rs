@@ -301,6 +301,7 @@ fn an_equality_row_names_this_as_the_text_does() {
         params: vec!["int *".to_owned()],
         is_const: true,
         by_pointer: false,
+        object: crate::analysis::ObjectClaim::Method,
     });
     let whole = |w: &mut Witness| w.assumes[1] = Some((Key::Param(0), u64::MAX, WHOLE));
     let r = replayed_in(&p, &a, 0x1000, 1, |_| {}, whole);
