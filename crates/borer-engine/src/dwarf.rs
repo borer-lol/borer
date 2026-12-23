@@ -74,8 +74,17 @@ const NODE_HEAP: usize = 144;
 /// order.
 const COUNT_HEAP: usize = 48;
 
+/// Heap bytes one parameter costs the walk at its highest: 48 for the
+/// [`Parameter`], three times over while the list doubles, and 32 for the
+/// type it waits on, in a list up to half empty.
+const PARAMETER_HEAP: usize = 208;
+
+/// Heap bytes one interned string costs beside its text: 61 for a map filled
+/// in order, and the shared string's two counts.
+const STRING_HEAP: usize = 80;
+
 /// Heap bytes the walk may hold however small the file.
-const HEAP_MIN: usize = 32 * SUBPROGRAM_HEAP;
+const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 
 /// `DW_TAG_subprogram`: a function.
 const TAG_SUBPROGRAM: u64 = 0x2e;
@@ -244,8 +253,9 @@ pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
     Whole,
-    /// The address and the entry the name comes from. Nothing listed says
-    /// nothing about the function.
+    /// Not its parameters: the entry only refers to the one with the name, or
+    /// they did not fit the walk's heap. Nothing listed says nothing about
+    /// the function.
     NameOnly,
 }
 
@@ -292,6 +302,9 @@ enum Returning {
 struct Children {
     /// [`Subprogram::parameters`].
     parameters: Vec<Parameter>,
+    /// Whether the parameters are left out because one did not fit the heap:
+    /// a list missing one would state the rest at the wrong places.
+    cut: bool,
     /// [`Subprogram::locals`].
     locals: BTreeMap<i64, String>,
 }
@@ -391,6 +404,32 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
     list.push(entry);
 }
 
+/// Adds a parameter to a function, or drops all of them when the walk's heap
+/// has no room for it ([`Children::cut`]).
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `name` - The parameter's name.
+/// * `text` - The walk's budgets.
+///
+/// # Returns
+///
+/// Its position, or `None` when it did not fit.
+fn take_parameter(f: &mut Walked, name: &str, text: &mut Text) -> Option<usize> {
+    let children = f.children.get_or_insert_default();
+    if !text.holds(PARAMETER_HEAP) {
+        children.parameters = Vec::new();
+        children.cut = true;
+        return None;
+    }
+    children.parameters.push(Parameter {
+        name: name.to_owned(),
+        type_name: None,
+    });
+    Some(children.parameters.len() - 1)
+}
+
 /// Returns the entry of a unit at a section offset, when it states its own
 /// name.
 ///
@@ -404,7 +443,7 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 }
 
 /// Gives a unit's definitions the names their origins state and the types
-/// their own entries do.
+/// their own entries do, then marks the ones whose parameters are unread.
 ///
 /// # Arguments
 ///
@@ -421,11 +460,16 @@ fn resolve_unit(unit: &mut [Walked], nodes: &BTreeMap<u64, TypeNode>, text: &mut
             f.name = Naming::Is(name);
         }
     }
-    for f in unit {
+    for f in unit.iter_mut() {
         if let Returning::At(ty) = f.returns {
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             let spelled = stated.then(|| type_name(nodes, ty, TYPE_DEPTH)).flatten();
             f.returns = Returning::Is(spelled.filter(|t| t != "void" && text.copy(t.len())));
+        }
+    }
+    for f in unit {
+        if f.children.as_ref().is_some_and(|c| c.cut) {
+            f.extent = Extent::NameOnly;
         }
     }
 }
@@ -846,6 +890,9 @@ impl Text {
         let section = if lines { strings.lines } else { strings.text };
         let s: Arc<str> = Arc::from(string_at(section, at)?);
         self.intern_left = self.intern_left.checked_sub(s.len())?;
+        if !self.holds(STRING_HEAP.saturating_add(s.len())) {
+            return None;
+        }
         self.interned.insert((lines, at), Arc::clone(&s));
         Some(s)
     }
@@ -1706,12 +1753,9 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 if !text.copy_above(name.len(), reserve) {
                     break;
                 }
-                let parameters = &mut f.children.get_or_insert_default().parameters;
-                unresolved_params.push((owner, parameters.len(), entry.type_ref));
-                parameters.push(Parameter {
-                    name: name.to_string(),
-                    type_name: None,
-                });
+                if let Some(slot) = take_parameter(f, &name, text) {
+                    unresolved_params.push((owner, slot, entry.type_ref));
+                }
             } else if abbreviation.tag == TAG_VARIABLE
                 && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
                 && let Some(owner) = open.last().copied()
@@ -2010,7 +2054,7 @@ impl Debug {
     pub(crate) fn note(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "{} debug info entr{} past the memory a file of this size may take left out, so some functions, types, array lengths and inlined names read as unknown",
+                "{} debug info entr{} past the memory a file of this size may take left out, so some functions, parameters, types, array lengths and inlined names read as unknown",
                 self.skipped,
                 if self.skipped == 1 { "y" } else { "ies" }
             )

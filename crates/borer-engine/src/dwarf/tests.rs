@@ -1059,8 +1059,8 @@ fn a_unit_past_the_file_s_cap_says_what_it_left_out() {
 
 /// Entries that are no type take none of the heap a unit's types may hold.
 ///
-/// The file may hold 42 types, and between `int` and the pointer to it stand
-/// 60 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
+/// The file may hold 88 types, and between `int` and the pointer to it stand
+/// 100 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
 /// a variable, then one with no attribute for each tag: an imported
 /// declaration and module, a template's type and value parameter, and a call
 /// site and its parameter in both spellings.
@@ -1086,7 +1086,7 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
     }
     abbrev.push(0x00);
     let mut dies = b"\x01int\0".to_vec();
-    dies.extend([4, 5, 6, 7, 8, 9, 10, 11].repeat(60));
+    dies.extend([4, 5, 6, 7, 8, 9, 10, 11].repeat(100));
     let pointer = u32::try_from(12 + dies.len()).expect("fits");
     dies.extend_from_slice(&[0x02, 12, 0, 0, 0, 0x03]);
     named(&mut dies, "last");
@@ -1099,4 +1099,38 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
     let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
     assert_eq!(debug.skipped, 0);
     assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
+}
+
+/// A function whose parameters do not all fit the walk's heap lists none, and
+/// says so, rather than the ones read first.
+///
+/// The smallest file's heap holds 59 beside the function and the type it
+/// returns. Abbreviations: 1 a base type, 2 a
+/// subprogram with children that returns it, 3 a parameter.
+#[test]
+fn parameters_past_the_file_s_cap_are_all_left_out() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49,
+        0x13, 0x00, 0x00, 0x03, 0x05, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    for (count, extent, listed, skipped) in [
+        (50, super::Extent::Whole, 50, 0),
+        (70, super::Extent::NameOnly, 0, 11),
+    ] {
+        let mut dies = b"\x01int\0\x02f\0".to_vec();
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(&12u32.to_le_bytes());
+        dies.extend(b"\x03p\0".repeat(count));
+        dies.push(0x00);
+        let strings = Strings {
+            text: &[],
+            lines: &[],
+        };
+        let debug = read_in(&unit(&dies), &abbrev, &strings);
+        assert_eq!(debug.subprograms.len(), 1);
+        let f = &debug.subprograms[0];
+        assert_eq!((f.extent, f.parameters.len()), (extent, listed));
+        assert_eq!(f.return_type.as_deref(), Some("int"));
+        assert_eq!(debug.skipped, skipped);
+    }
 }

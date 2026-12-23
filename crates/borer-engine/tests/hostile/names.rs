@@ -726,6 +726,70 @@ fn dwarf_functions_and_types_stay_within_the_heap_bar() {
     }
 }
 
+/// Parameters and strings stay within `LOAD_HEAP_PER_BYTE`, and the load
+/// says entries were left out.
+///
+/// One file states a function of a million parameters in three bytes each,
+/// the other a quarter of a million names at as many offsets of a string
+/// section of zeros.
+///
+/// Abbreviations: 1 a subprogram with children, 2 a parameter named in place,
+/// 3 a parameter named by its offset in `.debug_str`.
+#[test]
+fn dwarf_parameters_and_strings_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Parameters of the one function.
+    const PARAMETERS: usize = 1_000_000;
+    /// Bytes of `.debug_str`, and entries that name one each.
+    const STRINGS: u32 = 250_000;
+    let abbrev = vec![
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x03, 0x05, 0x00, 0x03, 0x0e, 0x00, 0x00, 0x00,
+    ];
+    let mut crowded = b"\x01f\0\x00\x10\0\0\0\0\0\0".to_vec();
+    crowded.extend(b"\x02p\0".repeat(PARAMETERS));
+    crowded.push(0x00);
+    let mut spread = Vec::new();
+    for at in 0..STRINGS {
+        spread.push(0x03);
+        spread.extend_from_slice(&at.to_le_bytes());
+    }
+    let zeros = usize::try_from(STRINGS).expect("fits");
+    for (dies, text, functions) in [(crowded, 1, 1), (spread, zeros, 0)] {
+        let length = u32::try_from(dies.len() + 8).expect("fits");
+        let header = [0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00];
+        let info = [&length.to_le_bytes()[..], &header, &dies].concat();
+        let debug = |name, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, 0, va, bytes);
+        let code = vec![0xc3; 16];
+        let bytes = elfgen::build(
+            elfgen::ET_EXEC,
+            elfgen::EM_X86_64,
+            0x1000,
+            &[
+                elfgen::Sec::new(".text", elfgen::PROGBITS, elfgen::AX, 0x1000, code),
+                debug(".debug_abbrev", 0x2000, abbrev.clone()),
+                debug(".debug_str", 0x3000, vec![0; text]),
+                debug(".debug_info", 0x3000 + from_usize(text), info),
+            ],
+        );
+        let size = bytes.len();
+        let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+        let p = loaded.expect("the ELF loads");
+        assert!(
+            extra <= LOAD_HEAP_PER_BYTE * size,
+            "a {size} byte DWARF ELF took {extra} bytes of heap"
+        );
+        assert_eq!(p.debug_functions.len(), functions);
+        assert!(p.debug_functions.iter().all(|f| f.parameters.is_empty()));
+        let note = "debug info entries past";
+        assert!(
+            p.headers.lenient.iter().any(|l| l.contains(note)),
+            "{:?}",
+            p.headers.lenient
+        );
+    }
+}
+
 /// Long `_`-prefixed Mach-O `LC_DYLD_INFO` bind names preserve `...` after
 /// stripping `_` and still deduplicate repeated binds after the `Names`
 /// budget is spent.
