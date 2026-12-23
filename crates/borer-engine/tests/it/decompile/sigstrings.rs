@@ -920,6 +920,113 @@ fn a_call_types_the_field_past_a_split_class_on_system_v() {
     }
 }
 
+/// A call that passes a class in two registers types the local the declared
+/// pointer receives, and none from the halves of the class.
+///
+/// Where the callee may take an object too, the pointer's place is open. One
+/// that passes the address of its result first types the local after it.
+#[test]
+fn a_call_types_no_local_from_half_a_class_on_system_v() {
+    use borer_engine::analysis::vtables::ClassInfo;
+    let split = "static bool ns::Fill(std::shared_ptr<ns::Box> *, ns::Text)";
+    let open = "bool ns::Fill(std::shared_ptr<ns::Box> *, ns::Text)";
+    let hidden = "Text ns::Make(std::shared_ptr<ns::Box> *, int)";
+    for (signature, local, typed) in [
+        (split, 0x08, true),
+        (split, 0x10, false),
+        (open, 0x08, false),
+        (hidden, 0x08, false),
+        (hidden, 0x10, true),
+    ] {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x48, 0x8d, 0x7c, 0x24, 0x08, // ASM: lea rdi,[rsp+8]
+            0x48, 0x8d, 0x74, 0x24, 0x10, // ASM: lea rsi,[rsp+0x10]
+            0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
+            0xe8, 0xe8, 0x00, 0x00, 0x00, // ASM: call 0x140001100
+            0x48, 0x8b, 0x7c, 0x24, local, // ASM: mov rdi,[rsp+local]
+            0x48, 0x8b, 0x07, // ASM: mov rax,[rdi]
+            0xff, 0x10, // ASM: call [rax]
+            0xe8, 0xd9, 0x01, 0x00, 0x00, // ASM: call 0x140001200
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x100, 0xcc);
+        code.extend([
+            0x48, 0x89, 0x37, // ASM: mov [rdi],rsi
+            0x89, 0x57, 0x08, // ASM: mov [rdi+8],edx
+            0x48, 0x8d, 0x05, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rax,[rip+0xef3]
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x200, 0xcc);
+        code.extend([0xff, 0x47, 0x10, 0xc3]); // ASM: inc dword [rdi+0x10]; ret
+        let mut p = program64_with_data(&code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        let mut a = Analysis::compute(&p);
+        let info = ClassInfo {
+            name: "ns::Box".to_owned(),
+            slots: vec![0x1_4000_1200],
+            ..ClassInfo::default()
+        };
+        a.classes.by_name.insert("ns::Box".to_owned(), info);
+        let o = Overlay::default();
+        let method = borer_engine::analysis::name_of(&a, &o, 0x1_4000_1200);
+        let text = decompile(&p, &a, &o, 0x1_4000_1000).unwrap_or_default();
+        assert_eq!(text.contains(&format!("->{method}(")), typed, "{text}");
+    }
+}
+
+/// A class layout types the field whose address a declared pointer receives
+/// and none from the halves of a class passed in two registers.
+#[test]
+fn a_class_layout_types_no_field_from_half_a_class_on_system_v() {
+    use borer_engine::analysis::classes::class_layout;
+    let mut code = vec![
+        0x48, 0x8d, 0x05, 0xf9, 0x10, 0x00, 0x00, // ASM: lea rax,[0x140002100]
+        0x48, 0x8d, 0x77, 0x10, // ASM: lea rsi,[rdi+0x10]
+        0x48, 0x8d, 0x7f, 0x20, // ASM: lea rdi,[rdi+0x20]
+        0xba, 0x03, 0x00, 0x00, 0x00, // ASM: mov edx,3
+        0xe8, 0xe7, 0x00, 0x00, 0x00, // ASM: call 0x140001100
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x100, 0xcc);
+    code.extend([
+        0x48, 0x89, 0x37, // ASM: mov [rdi],rsi
+        0x89, 0x57, 0x08, // ASM: mov [rdi+8],edx
+        0x48, 0x8d, 0x05, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rax,[0x140002000]
+        0xc3, // ASM: ret
+    ]);
+    let mut data = b"static bool ns::Fill(ns::Box *, ns::Text)\0".to_vec();
+    data.resize(0x100, 0);
+    data.extend(b"void ns::Grid::Draw()\0");
+    let mut p = program64_with_data(&code, &data);
+    p.format = BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let layout = class_layout(&p, &a, &Overlay::default(), "ns::Grid").expect("a layout");
+    let types = |off: u64| -> Vec<&str> {
+        let field = layout.fields.get(&off);
+        let types = field.into_iter().flat_map(|f| &f.types);
+        types.map(String::as_str).collect()
+    };
+    assert_eq!(types(0x20), ["ns::Box"]);
+    assert!(types(0x10).is_empty(), "{:?}", types(0x10));
+}
+
+/// A class layout types the fields a method and its declared parameter
+/// receive in order where the method reads no address of its result.
+#[test]
+fn a_class_layout_reads_no_result_a_method_does_not_take() {
+    use borer_engine::analysis::classes::class_layout;
+    let p = page_calls_load("ns::Error ns::Grid::Load(const ns::Box *) const");
+    let a = Analysis::compute(&p);
+    let layout = class_layout(&p, &a, &Overlay::default(), "ns::Page").expect("a layout");
+    for (off, ty) in [(0x10, "ns::Grid"), (0x20, "ns::Box")] {
+        let field = layout.fields.get(&off);
+        let only = field.is_some_and(|f| f.types.iter().eq([ty]));
+        assert!(only, "{off:#x}: {field:?}");
+    }
+}
+
 /// A stated prototype that lists the hidden result and no `this` keeps the
 /// declared class after the result, on Microsoft x64.
 ///

@@ -2694,35 +2694,36 @@ impl Exec<'_, '_> {
     /// address takes the type of the object the parameter declares (`const
     /// Core::Ptr<T> &` makes the local a `Core::Ptr<T>`), and the hidden
     /// result pointer of a class returned by value makes its local that
-    /// class.
+    /// class. Where each stands is the callee's own shape's to say
+    /// ([`abi::Passed`]).
     ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when known.
     pub(super) fn type_slot_arguments(&mut self, target: Option<u64>) {
-        let Some(sig) = target
-            .and_then(|t| self.ctx.analysis.function(t))
-            .and_then(|f| f.signature.clone())
+        let analysis = self.ctx.analysis;
+        let Some(f) = target
+            .and_then(|t| analysis.function(t))
+            .filter(|f| f.signature.is_some())
         else {
             return;
         };
-        let hidden = usize::from(sig.by_pointer);
-        let reads = self.callee_reg_params(target).unwrap_or(0);
-        let lead = usize::from(sig.takes_object(reads)) + hidden;
+        let count = self.callee_reg_params(target).unwrap_or(0);
+        let shape = callee_shape(self.ctx, f.entry);
+        let (program, overlay) = (self.ctx.program, self.ctx.overlay);
+        let Some(passed) = abi::Passed::of(program, overlay, f, shape.as_deref(), count) else {
+            return;
+        };
         for (p, r) in self.ctx.conv.args.iter().enumerate() {
             let Some(Expr::Sp(k)) = self.env.vals.get(&Key::Reg(*r)) else {
                 continue;
             };
-            let k = *k;
-            let ty = if sig.by_pointer && p + 1 == lead {
-                Some(sig.ret.clone())
-            } else {
-                p.checked_sub(lead)
-                    .and_then(|j| sig.params.get(j))
-                    .map(|t| crate::analysis::vtables::object_type(t).to_owned())
+            let Some(abi::Arg::Typed(ty)) = passed.arg(p) else {
+                continue;
             };
-            if let Some(t) = ty.filter(|t| !t.is_empty()) {
-                self.env.slot_types.insert(k, t);
+            let ty = crate::analysis::vtables::object_type(ty);
+            if !ty.is_empty() {
+                self.env.slot_types.insert(*k, ty.to_owned());
             }
         }
     }
