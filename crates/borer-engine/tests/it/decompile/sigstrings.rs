@@ -800,6 +800,38 @@ fn a_function_that_hands_back_its_first_argument_lists_a_result() {
     }
 }
 
+/// A method of a known class that never reads its object lists the address of
+/// its result alone, which is what the first register holds.
+#[test]
+fn a_known_class_types_no_result_as_its_object() {
+    let mut code = vec![
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0xc6, 0x07, 0x01, // ASM: mov byte [rdi],1
+        0x48, 0x8d, 0x0d, 0xe6, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0x48, 0x8d, 0x05, 0xd9, 0x10, 0x00, 0x00, // ASM: lea rax,[0x140002100]
+        0x8b, 0x47, 0x08, // ASM: mov eax,[rdi+8]
+        0xc3, // ASM: ret
+    ]);
+    let mut data = b"std::string ns::Grid::TypeName()\0".to_vec();
+    data.resize(0x100, 0);
+    data.extend(b"int ns::Draw(ns::Grid *)\0");
+    let mut p = program64_with_data(&code, &data);
+    p.format = BinaryFormat::Elf;
+    let (text, line) = printed(&p, 0x1_4000_1010);
+    assert!(line.contains("TypeName(std::string *result)"), "{text}");
+    assert!(!line.contains("this"), "{text}");
+}
+
 /// A tail call leaves it open what a function hands back, so the registers it
 /// reads place its declared parameter.
 #[test]
