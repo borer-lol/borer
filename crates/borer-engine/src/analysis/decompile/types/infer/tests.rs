@@ -2,13 +2,20 @@
 
 use super::{
     Casts, Slot, Text, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
-    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, slot_at,
-    var_reads_are_byte, without_field_zero,
+    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, signature_result,
+    slot_at, var_reads_are_byte, without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
 use crate::analysis::decompile::lexer::Line;
 use crate::analysis::decompile::line::{IndexedLines, drawn_lines, word_positions};
 use std::collections::BTreeSet;
+
+/// The result type stands before the function's whole name.
+#[test]
+fn a_parenthesized_name_keeps_its_result_type() {
+    let lines = ["// signature: float (anonymous namespace)::f(void)".to_owned()];
+    assert_eq!(signature_result(&lines), Some("float"));
+}
 
 /// Returns the parameters a test function's signature, its first line,
 /// declares, each with its declared type.

@@ -36,6 +36,8 @@
 //! `// warn:` line how the text disagrees ([`own_prototype`]).
 
 use super::*;
+use crate::analysis::naming::split_name;
+use crate::analysis::schema::{result_type, signature_split};
 use crate::fxmap::FxHashSet;
 use crate::program::SymbolKind;
 use cir::{CTy, Item, Name, Proto};
@@ -625,11 +627,11 @@ fn typed_words(text: &str) -> (Vec<String>, Vec<String>) {
         }
     };
     if let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: "))
-        && let Some((head, rest)) = sig.split_once('(')
+        && let Some((head, inner)) = signature_split(sig)
     {
-        declarator(head, true, true);
-        let inner = rest.trim_end().trim_end_matches(';');
-        let inner = inner.strip_suffix(')').unwrap_or(inner);
+        let (ret, name) = split_name(head);
+        declarator(ret, true, false);
+        declarator(name, false, true);
         for p in split_arguments(inner)
             .into_iter()
             .filter(|p| !matches!(*p, "" | "void" | "..."))
@@ -1049,14 +1051,12 @@ fn defined_body(
 /// The prototype, or `None` when the signature does not name `name`
 /// before its parameters.
 fn parse_proto(sig: &str, name: &str) -> Option<Proto> {
-    let (head, rest) = sig.split_once('(')?;
-    let ret = head.trim_end().strip_suffix(name)?.trim_end();
-    if ret.is_empty()
-        || ret.ends_with(is_ident_char) && !head.trim_end().ends_with(&format!(" {name}"))
-    {
+    let sig = sig.trim_end().trim_end_matches(';');
+    let (head, inner) = signature_split(sig).filter(|_| sig.ends_with(')'))?;
+    let ret = head.strip_suffix(name)?.trim_end();
+    if ret.is_empty() || ret.ends_with(is_ident_char) && !head.ends_with(&format!(" {name}")) {
         return None;
     }
-    let inner = rest.trim_end().trim_end_matches(';').strip_suffix(')')?;
     let mut params = Vec::new();
     let mut variadic = false;
     for p in split_arguments(inner) {
@@ -1120,11 +1120,7 @@ impl<'t> Caller<'t> {
             }
             if let Some(own) = line.strip_prefix("// signature: ") {
                 out.signature.get_or_insert(line);
-                out.ret = out.ret.take().or_else(|| {
-                    let head = own.split_once('(')?.0.trim_end();
-                    let name = head.rsplit(|c: char| !is_ident_char(c)).next()?;
-                    parse_proto(own.trim(), name).map(|p| p.ret)
-                });
+                out.ret = out.ret.take().or_else(|| result_type(own).map(CTy::parse));
             }
             if ["//", "extern ", "static "]
                 .iter()

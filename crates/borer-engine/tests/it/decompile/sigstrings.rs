@@ -376,11 +376,101 @@ fn a_static_float_returns_the_float_register() {
     );
 }
 
+/// Asserts the name the asserting function takes on x64 and arm64.
+///
+/// # Arguments
+///
+/// * `last` - The text each assert passes in the function-name position.
+/// * `name` - The name wanted.
+fn names_it(last: &str, name: Option<&str>) {
+    for (p, entry) in [(x64(last), 0x1000), (arm64(last), 0x1_0000)] {
+        let a = Analysis::compute(&p);
+        let got = a.function(entry).and_then(|f| f.name.as_deref());
+        assert_eq!(got, name, "{last} at {entry:#x}");
+    }
+}
+
+/// A signature in an anonymous namespace and one with a function type among
+/// its parameters name their function, not the condition beside them.
+#[test]
+fn a_parenthesis_in_a_signature_keeps_its_name() {
+    names_it(
+        "void (anonymous namespace)::Load()",
+        Some("(anonymous namespace)::Load"),
+    );
+    names_it(
+        "void audio::Each(std::function<void (int)>)",
+        Some("audio::Each"),
+    );
+}
+
+/// A caller names a function of an anonymous namespace whole, and its text
+/// agrees with the binary's calls.
+#[test]
+fn a_caller_spells_an_anonymous_namespace() {
+    use borer_engine::analysis::decompile::traces::{Structure, check_structure};
+    let p = reporters(&[&[0x3a0]]);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let text = decompile(&p, &a, &o, 0x1000).expect("decompiles");
+    assert!(text.contains("(anonymous namespace)::Load("), "{text}");
+    assert_eq!(
+        check_structure(&p, &a, &o, 0x1000, &text),
+        Structure::Agrees,
+        "{text}"
+    );
+}
+
+/// A caller passes arguments to a function of an anonymous namespace and to
+/// a call operator, and its text agrees with the binary's calls.
+#[test]
+fn a_caller_passes_arguments_to_a_parenthesized_name() {
+    use borer_engine::analysis::decompile::traces::{Structure, check_structure};
+    let main = |number: &[u8]| {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
+        code.extend(number);
+        code.extend([0xe8, 0x12, 0x00, 0x00, 0x00]); // ASM: call 0x140001020
+        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp,0x28; ret
+        code.resize(0x20, 0xcc);
+        code.extend([0x48, 0x8d, 0x05, 0xd9, 0x0f, 0x00, 0x00]); // ASM: lea rax,[rip+0xfd9]
+        code
+    };
+    let mut load = main(&[0xb9, 0x05, 0x00, 0x00, 0x00]); // ASM: mov ecx,5
+    load.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
+    let mut less = main(&[0xba, 0x05, 0x00, 0x00, 0x00]); // ASM: mov edx,5
+    less.extend([0x8b, 0x01, 0x01, 0xd0, 0xc3]); // ASM: mov eax,[rcx]; add eax,edx; ret
+    for (code, signature, name) in [
+        (
+            load,
+            "int audio::(anonymous namespace)::Load(int)",
+            "audio::(anonymous namespace)::Load(",
+        ),
+        (
+            less,
+            "int audio::Less::operator()(int) const",
+            "audio::Less::operator()(",
+        ),
+    ] {
+        let p = program64_with_data(&code, format!("{signature}\0").as_bytes());
+        let a = Analysis::compute(&p);
+        let (o, entry) = (Overlay::default(), 0x1_4000_1000);
+        let text = decompile(&p, &a, &o, entry).unwrap_or_default();
+        let mut calls = text.lines().filter_map(|l| Some(l.split_once(name)?.1));
+        assert!(calls.any(|passed| passed.contains("5)")), "{text}");
+        assert_eq!(
+            check_structure(&p, &a, &o, entry, &text),
+            Structure::Agrees,
+            "{text}"
+        );
+    }
+}
+
 /// The trace-like string at offset 0x240 of the data page.
 ///
 /// A second candidate beside [`COND1`]; name words follow it,
 /// `audio::Store` at 0x280, `audio::Load` at 0x2c0, `Load` at 0x300 and
-/// `Store` at 0x320; the full signature `void audio::Load()` at 0x340.
+/// `Store` at 0x320; full signatures follow, `void audio::Load()` at 0x340
+/// and `void (anonymous namespace)::Load()` at 0x3a0.
 const OTHER: &str = "audio::Load()";
 
 /// Returns an x64 image whose `main` at 0x1000 calls one function per
@@ -417,6 +507,7 @@ fn reporters(funcs: &[&[u64]]) -> Program {
         (0x300, "Load"),
         (0x320, "Store"),
         (0x340, "void audio::Load()"),
+        (0x3a0, "void (anonymous namespace)::Load()"),
     ] {
         page[off..off + text.len()].copy_from_slice(text.as_bytes());
     }

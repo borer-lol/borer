@@ -279,10 +279,7 @@ fn identifiers(code: &str) -> Vec<&str> {
 ///
 /// Each named parameter with what its type holds.
 fn parameters(sig: &str) -> Vec<(&str, Holds)> {
-    let Some((open, close)) = sig.find('(').zip(sig.rfind(')')) else {
-        return Vec::new();
-    };
-    let Some(inner) = sig.get(open + 1..close) else {
+    let Some((_, inner)) = crate::analysis::schema::signature_split(sig) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -392,7 +389,7 @@ fn declared_names(code: &str) -> Vec<(&str, Holds)> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::line;
+    use super::{Holds, line, parameters};
     use std::collections::BTreeSet;
 
     /// The binary's functions a test text calls.
@@ -418,6 +415,15 @@ mod tests {
                     }\n\
                     return llabs(var1);\n";
         assert_eq!(line(text, &in_binary(), 64), None);
+    }
+
+    /// A parameter is read past the parentheses of the function's name.
+    #[test]
+    fn a_parenthesized_name_keeps_its_parameters() {
+        assert_eq!(
+            parameters("void (anonymous namespace)::f(float a1, char *a2)"),
+            [("a1", Holds::Float), ("a2", Holds::Pointer)]
+        );
     }
 
     /// Each kind of fault is named with what it means, in a fixed order.

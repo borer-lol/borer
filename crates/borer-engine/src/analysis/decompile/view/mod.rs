@@ -65,6 +65,7 @@ use super::{
 };
 use crate::analysis::attributes::global_addr;
 use crate::analysis::edit::var_key;
+use crate::analysis::naming::ANONYMOUS;
 use crate::analysis::protos::VarKey;
 use crate::analysis::render::block_instructions;
 use crate::analysis::{Analysis, Function, Overlay, name_of, reads};
@@ -667,8 +668,9 @@ const UNNAMED_MODULE: &str = "(unnamed)!";
 /// ([`scan`]).
 ///
 /// A name with its scopes and template arguments reads as one piece
-/// ([`ctext::name_end`]), including one opening past ASCII and one after
-/// the module the loader made up ([`UNNAMED_MODULE`]).
+/// ([`ctext::name_end`]), including one opening past ASCII, one in an
+/// anonymous namespace and one after the module the loader made up
+/// ([`UNNAMED_MODULE`]).
 ///
 /// # Arguments
 ///
@@ -685,7 +687,8 @@ fn split_into(line: &str, from: usize, out: &mut Vec<Spanned>) {
             .map_or(0, |_| UNNAMED_MODULE.len());
         let name = rest.get(module..).unwrap_or_default();
         let opens = piece == Piece::Token(Lex::Name)
-            || (piece == Piece::Token(Lex::Punct) && name.starts_with(char::is_alphabetic));
+            || (piece == Piece::Token(Lex::Punct)
+                && (name.starts_with(char::is_alphabetic) || name.starts_with(ANONYMOUS)));
         if !opens {
             out.push((piece, span));
             continue;

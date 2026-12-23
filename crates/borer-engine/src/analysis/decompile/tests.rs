@@ -1543,6 +1543,35 @@ pub(super) fn drawn_body(draw: &mut Rng) -> Vec<String> {
         .collect()
 }
 
+/// A float returned through an integer local is a bit copy whatever the
+/// function's name holds.
+#[test]
+fn a_parenthesized_name_keeps_its_float_result() {
+    let text = "// signature: float (anonymous namespace)::f(uint32_t a1)\nuint32_t var1;\n\nvar1 = a1;\nreturn var1;\n";
+    let out = super::finish::float_bit_copies(text);
+    assert!(out.contains("return *(float*)&var1;"), "{out}");
+}
+
+/// A name of an anonymous namespace and a call operator read as one token,
+/// so a call of either is a call with its arguments.
+#[test]
+fn a_parenthesized_name_is_one_token() {
+    use super::ctext::{Tok, name_end, tokens};
+    for name in [
+        "(anonymous namespace)::Load",
+        "ns::(anonymous namespace)::Pool::~Pool",
+        "ns::Less::operator()",
+        "ns::Less::operator ()",
+    ] {
+        let call = format!("{name}(a1, a2)");
+        assert_eq!(name_end(&call), name.len(), "{call}");
+        let toks = tokens(&call).unwrap_or_default();
+        assert_eq!(toks.first(), Some(&Tok::Name(name.to_owned())), "{call}");
+        assert_eq!(toks.len(), 6, "{call}");
+    }
+    assert_eq!(name_end("my_operator()"), "my_operator".len());
+}
+
 /// A switch can emit an arm in a gap in its enclosing while body.
 /// Its cycle must still reach blocks beyond the end of the body.
 #[test]
