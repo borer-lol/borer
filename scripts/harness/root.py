@@ -7,6 +7,7 @@ both `Cargo.toml` and `crates`, not the script's parent.
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 
@@ -19,6 +20,17 @@ def repo_root() -> Path:
 
 
 ROOT = repo_root()
+
+
+def main_checkout() -> Path:
+    """The checkout every linked worktree of this repository belongs to; this one without git."""
+    common = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return Path(common).parent if common else ROOT
 
 
 def built_exe(profile: str) -> str:
