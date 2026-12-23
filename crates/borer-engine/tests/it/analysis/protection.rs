@@ -1076,3 +1076,82 @@ fn the_triage_reads_the_resolver_callers_once() {
     );
     assert_eq!(a.derived.held("dynamic_imports"), 1);
 }
+
+/// The slot `scanf` is imported at in [`input_image`], in the page of
+/// [`LONG_SLOT`].
+const INPUT_SLOT: usize = 0x1_2808;
+
+/// Returns [`over_budget_caller`]'s image with a call to `scanf` added at
+/// the caller's end, and `small` beside it.
+///
+/// # Arguments
+///
+/// * `small` - More functions, each an entry past `0x1_1100` and a body.
+fn input_image(small: Vec<(usize, Vec<u8>)>) -> Program {
+    let mut functions = over_budget_caller();
+    for (at, body) in &mut functions {
+        body.pop();
+        body.extend(call_slot(*at + body.len(), INPUT_SLOT));
+    }
+    functions.extend(small);
+    let mut p = resolver_image(&functions, &[(0x1_2100, b"%d\0")], LONG_SLOT);
+    p.symbols.push(Symbol {
+        name: "ucrtbase.dll!scanf".to_owned(),
+        addr: from_usize(INPUT_SLOT),
+        kind: SymbolKind::Import,
+    });
+    p
+}
+
+/// A caller of an input API over the instruction budget is decompiled by
+/// none of the triage's reads, and the checks line and listing say it went
+/// unread.
+#[test]
+fn an_input_reader_over_the_budget_is_counted_unread() {
+    let p = input_image(Vec::new());
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let triage = borer_engine::analysis::render::triage_tsv(&p, &a, &o);
+    let said = "0 functions judge a key, serial or license; input APIs: 0 of 1 caller read (1 \
+                caller over 32768 instructions or 4096 blocks)\n";
+    assert!(triage.contains(&format!("\n# checks: {said}")), "{triage}");
+    assert_eq!(a.derived.held("plain_text"), 0);
+    let checks = borer_engine::analysis::render::license_checks_tsv(&p, &a, &o);
+    assert!(checks.starts_with(&format!("# {said}")), "{checks}");
+}
+
+/// An ordinary input reader past one over the budget is still read and
+/// reported: the fixture's `KC`, which compares a byte it read against what
+/// `scanf` returned.
+#[test]
+fn a_small_input_reader_beside_one_over_the_budget_is_reported() {
+    let reader = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x8b, 0xd9, // ASM: mov rbx, rcx
+        0x48, 0x8d, 0x0d, 0xf5, 0x0f, 0x00, 0x00, // ASM: lea rcx, [rip+0xff5] (0x12100)
+        0x48, 0x8b, 0xd3, // ASM: mov rdx, rbx
+        0xff, 0x15, 0xf4, 0x16, 0x00, 0x00, // ASM: call [rip+0x16f4] (0x12808)
+        0x0f, 0xb6, 0x0b, // ASM: movzx ecx, byte [rbx]
+        0x3b, 0xc8, // ASM: cmp ecx, eax
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    let p = input_image(vec![(0x1_1100, reader)]);
+    let a = Analysis::compute(&p);
+    let text = borer_engine::analysis::render::license_checks_tsv(&p, &a, &Overlay::default());
+    assert!(
+        text.starts_with(
+            "# 0 functions judge a key, serial or license; 1 more test what they read; input \
+             APIs: 1 of 2 callers read (1 caller over 32768 instructions or 4096 blocks)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "# 1 read input and test what they compute against it: sub_11100 (a value it parsed)"
+        ),
+        "{text}"
+    );
+}
