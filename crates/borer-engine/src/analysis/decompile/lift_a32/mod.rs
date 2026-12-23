@@ -468,12 +468,16 @@ impl Lift<'_, '_> {
                 | AOp::Msr { sys: Some(_), .. }
                 | AOp::Unknown
         );
+        let touched = self.touched(i);
+        if let Some((at, bytes)) = &touched {
+            self.ex.settle_load(at, *bytes);
+        }
         if memory {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
             }
-            if let Some((at, bytes)) = self.touched(i) {
-                self.ex.settle_store(&at, bytes);
+            if let Some((at, bytes)) = &touched {
+                self.ex.settle_store(at, *bytes);
             }
             self.ex.protect_memory();
         }

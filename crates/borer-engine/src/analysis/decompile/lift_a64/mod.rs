@@ -549,6 +549,7 @@ impl Lift<'_, '_> {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
             }
+            self.ex.settle_load(&at, i64::MAX);
             self.ex.settle_store(&at, i64::MAX);
             self.ex.protect_memory();
         }

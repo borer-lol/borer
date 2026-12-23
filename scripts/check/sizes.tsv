@@ -40,7 +40,7 @@ crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	108
 crates/borer-engine/src/analysis/decompile/lift/float.rs::x87#1	256
 crates/borer-engine/src/analysis/decompile/lift/mod.rs::exec_block#1	132
 crates/borer-engine/src/analysis/decompile/lift/pack.rs::effects_unpack_as_they_were#1	120
-crates/borer-engine/src/analysis/decompile/lift/step.rs	1571
+crates/borer-engine/src/analysis/decompile/lift/step.rs	1561
 crates/borer-engine/src/analysis/decompile/lift/step.rs::step#1	1031
 crates/borer-engine/src/analysis/decompile/lift_a32/float.rs::vfp#1	225
 crates/borer-engine/src/analysis/decompile/lift_a32/mem.rs::memory#1	144

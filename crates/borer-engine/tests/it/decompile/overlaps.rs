@@ -506,6 +506,28 @@ fn an_atomic_at_a_computed_address_ends_the_constant_it_may_overwrite() {
     assert!(!text.contains("return 5;"), "{text}");
 }
 
+/// A store a load without a model reads is written before the load.
+///
+/// The slot is stored again after the load, which no longer hides the store
+/// the load reads.
+#[test]
+fn a_store_is_written_before_the_unmodeled_load_that_reads_it() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x48, 0x89, 0x54, 0x24, 0x30, // ASM: mov [rsp+0x30],rdx
+            0x62, 0xf1, 0xfe, 0x28, 0x6f, 0x84, 0x24, 0x30, 0x00, 0x00,
+            0x00, // ASM: vmovdqu64 ymm0,[rsp+0x30]
+            0x4c, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],r8
+            0x62, 0xf1, 0xfe, 0x28, 0x7f, 0x01, // ASM: vmovdqu64 [rcx],ymm0
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_40 = a2;", "/* asm: vmovdqu64");
+}
+
 /// Returns the lifted text of a function that reads the low dword of a slot
 /// into `eax` or `ecx`, stores a double over the slot, and runs `use_it`.
 ///

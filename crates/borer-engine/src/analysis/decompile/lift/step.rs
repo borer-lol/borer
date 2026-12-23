@@ -1,7 +1,8 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
-use super::region::reads_access;
+use super::region::{reads_access, writes_access};
+use super::state::operand_bytes;
 use super::*;
 use crate::analysis::decompile::Site;
 
@@ -1714,8 +1715,9 @@ impl Exec<'_, '_> {
     }
 
     /// Lifts an instruction without a model: keeps the assembly as a comment
-    /// and forgets every register, memory value and flag it may have changed,
-    /// and, when it moves the x87 stack's top, which x87 registers are empty.
+    /// that stands after the stores to the frame it reads, and forgets every
+    /// register, memory value and flag it may have changed, and, when it
+    /// moves the x87 stack's top, which x87 registers are empty.
     ///
     /// # Arguments
     ///
@@ -1728,13 +1730,7 @@ impl Exec<'_, '_> {
             let mut written: Vec<Key> = Vec::new();
             let mut sp_written = false;
             for ur in info.used_registers() {
-                if matches!(
-                    ur.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                ) {
+                if writes_access(ur.access()) {
                     let r = ur.register();
                     if r == rsp {
                         sp_written = true;
@@ -1743,17 +1739,12 @@ impl Exec<'_, '_> {
                     }
                 }
             }
-            let writes_memory = info.used_memory().iter().any(|m| {
-                matches!(
-                    m.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-            });
+            let writes_memory = info.used_memory().iter().any(|m| writes_access(m.access()));
             (written, sp_written, writes_memory)
         };
+        if let Some((_, addr)) = self.frame_read(instr) {
+            self.settle_load(&addr, operand_bytes(instr));
+        }
         if sp_written {
             self.env.sp = None;
             self.push_bytes = 0;
