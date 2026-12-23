@@ -205,6 +205,14 @@ impl Section {
         loaded.start..loaded.end.max(self.va.0.saturating_add(self.file_size))
     }
 
+    /// Returns the file bytes the header states for the section, those a
+    /// truncated file lost ([`Section::lost`]) included: an address this
+    /// far past [`Section::va`] is zero-filled, one before it never is.
+    #[must_use]
+    pub fn stated(&self) -> u64 {
+        self.file_size.saturating_add(self.lost)
+    }
+
     /// Tells whether the section takes the image address `va` ([`Section::span`]).
     ///
     /// # Arguments
@@ -1900,20 +1908,18 @@ impl Program {
             return None;
         }
         let name = &s.name;
-        Some(
-            if va.saturating_sub(s.va.0) < s.file_size.saturating_add(s.lost) {
-                format!(
-                    "in {name}, past where the file is cut short: the bytes there are missing, not zero"
-                )
-            } else if s.file_size == 0 {
-                format!("in {name}, which holds no file bytes (the loader zero-fills it)")
-            } else {
-                format!(
-                    "in {name} past its {:#x} file bytes (the loader zero-fills the rest)",
-                    s.file_size.saturating_add(s.lost)
-                )
-            },
-        )
+        Some(if va.saturating_sub(s.va.0) < s.stated() {
+            format!(
+                "in {name}, past where the file is cut short: the bytes there are missing, not zero"
+            )
+        } else if s.file_size == 0 {
+            format!("in {name}, which holds no file bytes (the loader zero-fills it)")
+        } else {
+            format!(
+                "in {name} past its {:#x} file bytes (the loader zero-fills the rest)",
+                s.stated()
+            )
+        })
     }
 
     /// Says why a read at `va` found no file bytes, for the error a read

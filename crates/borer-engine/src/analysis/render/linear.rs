@@ -740,7 +740,7 @@ fn regions(p: &Program) -> Vec<Region> {
             let start = s.va.0;
             let held = s.file_size.min(len.saturating_sub(s.file_off.0));
             let end = s.span().end;
-            let stated = s.file_size.saturating_add(s.lost).max(held);
+            let stated = s.stated().max(held);
             let (held, stated) = (start.saturating_add(held), start.saturating_add(stated));
             (held == start, start, end, i, held, stated)
         })
