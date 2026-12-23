@@ -433,6 +433,9 @@ struct Scan {
     /// written (how many arguments the function itself uses), on some path
     /// from the entry.
     args_read: usize,
+    /// The arguments it reads show an object before the parameters its
+    /// signature declares ([`super::decompile::abi::ArgReads::show_object`]).
+    shows_object: bool,
     /// How many arguments are fixed when the function takes a variable
     /// list ([`super::decompile::lift::vararg_fixed`]); the rest are no
     /// typed slots.

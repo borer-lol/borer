@@ -9,6 +9,7 @@ use super::{
     SYSV_VOLATILE, Scan, Tracked, X86_ARGS, X86_VOLATILE,
 };
 use crate::analysis::classes::class_of;
+use crate::analysis::decompile::abi::ArgReads;
 use crate::analysis::functions::decode_block;
 use crate::analysis::naming::in_data;
 use crate::analysis::{Analysis, Function, striped};
@@ -231,7 +232,7 @@ pub(super) fn member_class<'a>(
     let class = class_of(name)?;
     let member = !statics.contains(&f.entry)
         && match &f.signature {
-            Some(sig) => sig.takes_object(scan.args_read),
+            Some(sig) => sig.object_when(|| scan.shows_object),
             None => true,
         };
     Some((class, member))
@@ -628,6 +629,7 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
     };
     let mut info = InstructionInfoFactory::new();
     scan.args_read = entry_reads(entry, &blocks, bitness, conv, &mut info);
+    scan.shows_object = shows_object(program, f, conv, scan.args_read);
     let (mut incoming, propagate) =
         incoming_registers(program, &blocks, entry, bitness, conv, &mut info);
     let mut first_call = None;
@@ -799,6 +801,25 @@ fn entry_reads(
         }
     }
     read
+}
+
+/// Tells whether the arguments a function reads show an object before the
+/// parameters its signature declares ([`ArgReads::show_object`]).
+///
+/// # Arguments
+///
+/// * `program` - Its format sizes the C types.
+/// * `f` - The function.
+/// * `conv` - The calling convention's registers.
+/// * `args_read` - One past the highest argument register it reads.
+fn shows_object(program: &Program, f: &Function, conv: &Conv, args_read: usize) -> bool {
+    let reads = if conv.args == SYSV_ARGS {
+        ArgReads::SysvInts(args_read)
+    } else {
+        ArgReads::Places(args_read)
+    };
+    let sig = f.signature.as_ref();
+    sig.is_some_and(|sig| reads.show_object(sig, program))
 }
 
 /// Returns the function a jump leaves `f` for: a direct `jmp` or `jcc` to
@@ -1405,8 +1426,11 @@ fn global_target(instr: &Instruction) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Analysis, Program, Scan, Tracked, conv_of, scan_function};
-    use crate::program::{Arch, Section};
+    use super::{
+        Analysis, BTreeMap, BTreeSet, Program, Scan, Tracked, conv_of, member_class, scan_function,
+    };
+    use crate::analysis::naming::parse_signature;
+    use crate::program::{Arch, BinaryFormat, Section};
 
     /// Scans the entry of a raw x64 image using the discovered blocks.
     ///
@@ -1421,6 +1445,37 @@ mod tests {
         let p = Program::raw_x64(code);
         let a = Analysis::compute(&p);
         scan_function(&p, a.function(0x1000).expect("entry"), 64, &conv_of(&p, 64))
+    }
+
+    /// The second register of a class passed by value makes no member on
+    /// System V, where the register past an `int` does.
+    ///
+    /// On Microsoft x64 every place past the declared ones does.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the function or a verdict is another.
+    #[test]
+    fn a_class_by_value_makes_no_member_on_system_v() {
+        let (elf, pe) = (BinaryFormat::Elf, BinaryFormat::Pe);
+        let sysv = [0x8d, 0x04, 0x37, 0xc3]; // ASM: lea eax,[rdi+rsi]; ret
+        let microsoft = [0x8d, 0x04, 0x11, 0xc3]; // ASM: lea eax,[rcx+rdx]; ret
+        for (format, code, signature, member) in [
+            (elf, sysv, "int ns::Size(ns::Text)", false),
+            (elf, sysv, "int ns::Size(int)", true),
+            (pe, microsoft, "int ns::Size(ns::Text)", true),
+        ] {
+            let mut p = Program::raw_x64(&code);
+            p.format = format;
+            let mut a = Analysis::compute(&p);
+            let f = a.function_mut(0x1000).expect("entry");
+            f.name = Some("ns::Size".to_owned());
+            f.signature = parse_signature(signature);
+            let scan = scan_function(&p, f, 64, &conv_of(&p, 64));
+            let (renames, statics) = (BTreeMap::new(), BTreeSet::new());
+            let class = member_class(f, &renames, &statics, &scan);
+            assert_eq!(class, Some(("ns", member)), "{signature}");
+        }
     }
 
     /// A sibling that returns cannot change the call's arguments.

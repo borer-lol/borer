@@ -17,6 +17,10 @@
 //! ([`indirect_result_position`]), so any stage reads a callee's
 //! prototype ([`function::prototype`]) without decompiling it.
 //!
+//! A signature string leaves open whether a function is a method; the
+//! registers its code reads say so by the rule of each convention
+//! ([`takes_this`]).
+//!
 //! A runtime helper is a call with a prototype and the C operator it
 //! computes ([`runtime::Runtime`]).
 //!
@@ -27,6 +31,7 @@ pub(crate) mod a32;
 pub(crate) mod a64;
 mod conv;
 pub(crate) mod function;
+mod object;
 pub(crate) mod runtime;
 pub(crate) mod rv;
 mod stubs;
@@ -34,5 +39,7 @@ mod stubs;
 pub(crate) use conv::*;
 pub(crate) use function::{indirect_result_position, of, result_before_object};
 pub(in crate::analysis::decompile) use function::{saved, shape};
+pub(in crate::analysis) use object::ArgReads;
+pub(in crate::analysis::decompile) use object::takes_this;
 pub(crate) use runtime::call_text;
 pub(crate) use stubs::{bound, reached};
