@@ -2,103 +2,23 @@
 //! the lock ([`serial`]) every test in this binary holds so that no other
 //! test's allocations land in a measured window.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::System;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use borer_engine::program::read_regular;
 
-/// The live heap bytes [`Counting`] keeps for the whole process.
-static HEAP: Counter = Counter::new();
+use super::counting::{Counter, Counting, HEAP, counted};
+
 /// One test at a time, since the counters are process-wide: every test in
 /// this binary holds it, or what it allocates on its own thread is charged
 /// to a load measured on another.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The system allocator, counting into [`HEAP`].
-struct Counting;
-
-/// Live heap bytes and their high-water mark.
-struct Counter {
-    /// Live bytes.
-    live: AtomicUsize,
-    /// Highest `live` since the peak was last reset.
-    peak: AtomicUsize,
-}
-
-impl Counter {
-    /// Returns a counter at zero.
-    const fn new() -> Counter {
-        Counter {
-            live: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        }
-    }
-
-    /// Adds `n` live bytes and raises the peak.
-    fn bump(&self, n: usize) {
-        let now = self.live.fetch_add(n, Ordering::Relaxed) + n;
-        self.peak.fetch_max(now, Ordering::Relaxed);
-    }
-
-    /// Lets `n` live bytes go.
-    fn free(&self, n: usize) {
-        self.live.fetch_sub(n, Ordering::Relaxed);
-    }
-
-    /// Charges a `realloc` of a block from `old` to `new` bytes.
-    ///
-    /// One that moved held both blocks at once, so it is charged the new
-    /// block before the old one is let go; one in place only the difference.
-    fn charge_realloc(&self, moved: bool, old: usize, new: usize) {
-        self.bump(if moved { new } else { new.saturating_sub(old) });
-        self.free(if moved { old } else { old.saturating_sub(new) });
-    }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "a global allocator is the one way to measure what a load allocates"
-)]
-// SAFETY: every method forwards to `System` unchanged and only counts bytes.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's `alloc` contract is passed on unchanged.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            HEAP.bump(layout.size());
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's `alloc_zeroed` contract is passed on unchanged.
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
-            HEAP.bump(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `System` through this allocator with `layout`.
-        unsafe { System.dealloc(ptr, layout) };
-        HEAP.free(layout.size());
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: `ptr` came from `System` through this allocator with `layout`.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            HEAP.charge_realloc(p != ptr, layout.size(), new_size);
-        }
-        p
-    }
-}
-
+/// The system allocator, counted.
 #[global_allocator]
-static GLOBAL: Counting = Counting;
+static GLOBAL: Counting<System> = Counting(System);
 
 /// Runs `f` and reports the most heap it held beyond what was live before.
 ///
@@ -110,13 +30,8 @@ static GLOBAL: Counting = Counting;
 ///
 /// The result and the extra bytes at the peak.
 pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = HEAP.live.load(Ordering::Relaxed);
-    HEAP.peak.store(before, Ordering::Relaxed);
-    let out = f();
-    (
-        out,
-        HEAP.peak.load(Ordering::Relaxed).saturating_sub(before),
-    )
+    let (out, counts) = counted(f);
+    (out, counts.peak)
 }
 
 /// Runs `f` and reports the heap it left held.
