@@ -16,14 +16,12 @@ use std::sync::Arc;
 use super::super::abi::{self, rv as rv_abi};
 use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
-use super::super::{Ctx, Shape, declared_arity, new_ctx, pointee_type};
+use super::super::{Ctx, PATHS_MAX, Shape, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::rv::{Alu, Flow, Fmt, Insn, Op as ROp, Reg, Xlen, ZERO};
 use crate::program::Program;
 
-/// Most paths the parameter walk follows from the entry.
-const PATHS_MAX: usize = 4096;
 /// Most functions [`forwarded`] follows down a chain of wrappers.
 const FORWARD_MAX: usize = 4;
 

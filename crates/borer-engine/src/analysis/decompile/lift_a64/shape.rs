@@ -26,7 +26,7 @@ use std::sync::Arc;
 use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
 use super::super::lift::{self, Env};
-use super::super::{Ctx, Shape, Witness, declared_arity, new_ctx, pointee_type};
+use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
 use super::{decode, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Width};
@@ -38,8 +38,6 @@ pub(in crate::analysis::decompile) const INT_ARGS: u8 = 8;
 pub(in crate::analysis::decompile) const FLOAT_ARGS: u8 = 8;
 /// The register an indirect result's address travels in.
 pub(in crate::analysis::decompile) const RESULT_REG: u8 = 8;
-/// Most paths the parameter walk follows from the entry.
-const PATHS_MAX: usize = 4096;
 /// Most wrappers [`forwarded`] follows to the function that reads the
 /// arguments.
 const FORWARD_MAX: usize = 4;
