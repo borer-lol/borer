@@ -58,6 +58,18 @@ pub(super) fn reads_access(access: OpAccess) -> bool {
     )
 }
 
+/// Tells whether an access writes what it names.
+///
+/// # Arguments
+///
+/// * `access` - The access.
+pub(super) fn writes_access(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
 /// Tells whether two stack accesses overlap.
 ///
 /// # Arguments
@@ -367,6 +379,36 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the memory operand an instruction reads of the frame: its
+    /// index and its address.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it reads no memory operand, or none of the frame.
+    pub(super) fn frame_read(&mut self, instr: &Instruction) -> Option<(u32, Expr)> {
+        let op = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory)?;
+        let addr = self.addr(instr, op);
+        let reads =
+            Self::frame_base(&addr).is_some() && reads_access(self.info.info(instr).op_access(op));
+        reads.then_some((op, addr))
+    }
+
+    /// Settles the frame before a load whose value has no model: the stores
+    /// it reads are written out, and slot liveness sees them read.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The load's address.
+    /// * `bytes` - Its length, [`i64::MAX`] when unknown.
+    pub(in crate::analysis::decompile) fn settle_load(&mut self, addr: &Expr, bytes: i64) {
+        let len = Expr::Const(bytes.cast_unsigned());
+        self.settle_frame_region(addr, Some(&len), false, false);
+    }
+
     /// Reads an instruction's memory operand ahead of its registers, where
     /// that read writes out a store to the frame a pending value may read
     /// around.
@@ -392,13 +434,9 @@ impl Exec<'_, '_> {
         if self.ctx.symbolic_only || settled || (unread && flags == 0) {
             return;
         }
-        let Some(op) = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory) else {
+        let Some((op, addr)) = self.frame_read(instr) else {
             return;
         };
-        let addr = self.addr(instr, op);
-        if Self::frame_base(&addr).is_none() || !reads_access(self.info.info(instr).op_access(op)) {
-            return;
-        }
         let bits = Self::mem_ty(instr).bits();
         let held: Vec<Key> = match addr {
             Expr::Sp(k) => self
@@ -434,7 +472,7 @@ impl Exec<'_, '_> {
         if matches!(addr, Expr::Sp(_)) {
             self.mem_read(instr, op);
         } else {
-            self.settle_frame_region(&addr, None, false, false);
+            self.settle_load(&addr, i64::MAX);
         }
         self.flags_needed = flags_needed;
         self.regs_needed = needed;
@@ -502,8 +540,7 @@ impl Exec<'_, '_> {
             };
         }
         *addr = self.hold_index(addr.clone(), &pending);
-        let len = Expr::Const(bytes.cast_unsigned());
-        self.settle_frame_region(addr, Some(&len), false, false);
+        self.settle_load(addr, bytes);
         self.settle_store(addr, bytes);
     }
 
