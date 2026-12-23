@@ -1599,7 +1599,8 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
 }
 
 /// A definition named through its declaration states nothing about its
-/// parameters, so what types a function without debug information still does.
+/// parameters, so what types a function without debug information still does,
+/// and `why` says they are unread.
 ///
 /// Such a `strlen` in a second unit keeps the library's prototype, and a
 /// parameter only compared signed is an `int64_t`. Abbreviations: 1 a
@@ -1638,8 +1639,13 @@ fn a_definition_named_by_its_declaration_states_no_parameters() {
         );
         assert_eq!(p.debug_functions.len(), 1, "{name}");
         let a = Analysis::compute(&p);
-        let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("it decompiles");
+        let o = Overlay::default();
+        let text = decompile(&p, &a, &o, 0x1000).expect("it decompiles");
         assert!(text.contains(expected), "{text}");
+        let why =
+            borer_engine::analysis::render::why_tsv(&p, &a, &o, "0x1000").expect("it is found");
+        let unread = format!("debug information: (return unresolved) {name}(parameters unread)\n");
+        assert!(why.contains(&unread), "{why}");
     }
 }
 
