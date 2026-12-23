@@ -350,6 +350,23 @@ pub struct Function {
     pub stack_pop: u32,
 }
 
+/// What a System V x64 function leaves in `rax` where it returns.
+///
+/// One that returns a class through memory must hand back the address its
+/// caller passed in the first argument register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HandedBack {
+    /// It is not known: a call or a tail jump leaves the value, paths meet
+    /// with different ones, or the function never returns.
+    #[default]
+    Unknown,
+    /// Every path that returns hands back the first argument register as it
+    /// came in.
+    First,
+    /// Some path that returns hands back something else.
+    Other,
+}
+
 /// A piece of code the C++ exception runtime runs on another function's
 /// frame: the handler thunk a function registers, an unwind action or a
 /// catch clause.
@@ -1626,6 +1643,11 @@ pub struct ClassFacts {
     /// Data address to the class whose constructor stores `this` there (a
     /// global singleton), ([`vtables`]).
     pub global_hints: BTreeMap<u64, String>,
+    /// What a System V function with a signature leaves in `rax` where it
+    /// returns, by entry ([`vtables`]).
+    ///
+    /// One the scan does not reach is left out.
+    pub hands_back: BTreeMap<u64, HandedBack>,
     /// Setter signature strings by class: each `(string address, member
     /// name)` for a `Class::SetMember` signature the binary carries, read by
     /// [`classes::field_names`] to name the field the inlined setter writes.
