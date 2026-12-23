@@ -55,7 +55,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness.root import ROOT  # noqa: E402
+from harness.root import ROOT, main_checkout  # noqa: E402
 
 CORPUS = [
     ("notepad", "notepad.exe", "notepad.pdb"),
@@ -115,14 +115,7 @@ def corpus_dir() -> Path:
     named = os.environ.get("BORER_GOLDEN_CORPUS")
     if named:
         return Path(named)
-    common = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    main = Path(common).parent if common else ROOT
-    return main.parent / "bench" / "corpus"
+    return main_checkout().parent / "bench" / "corpus"
 
 
 def sha256(path: Path) -> str:
