@@ -185,6 +185,8 @@ const AT_CONST_VALUE: u64 = 0x1c;
 const AT_MEMBER_LOCATION: u64 = 0x38;
 /// `DW_AT_encoding`: how a base type's bits are read.
 const AT_ENCODING: u64 = 0x3e;
+/// `DW_AT_prototyped`: the declaration is a C prototype.
+const AT_PROTOTYPED: u64 = 0x27;
 /// `DW_AT_frame_base`: the base a subprogram's `DW_OP_fbreg` offsets
 /// count from.
 const AT_FRAME_BASE: u64 = 0x40;
@@ -253,9 +255,9 @@ pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
     Whole,
-    /// Not its parameters: the entry only refers to the one with the name, or
-    /// they did not fit the walk's heap. Nothing listed says nothing about
-    /// the function.
+    /// Not its parameters: the entry only refers to the one with the name, its
+    /// unit states no signatures, or they did not fit the walk's heap.
+    /// Nothing listed says nothing about the function.
     NameOnly,
 }
 
@@ -445,12 +447,23 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// Gives a unit's definitions the names their origins state and the types
 /// their own entries do, then marks the ones whose parameters are unread.
 ///
+/// A compiler told to write line tables only (`-g1`), an assembler and Go
+/// name a function and leave its signature out. None of them states a type or
+/// a prototype on any subprogram, so in such a unit a function that lists no
+/// parameters may still take some.
+///
 /// # Arguments
 ///
 /// * `unit` - The unit's entries, by offset.
 /// * `nodes` - Every type entry of the unit, by section offset.
+/// * `signed` - Some subprogram of the unit states a type or a prototype.
 /// * `text` - Budget charged for the names and the types' spelling.
-fn resolve_unit(unit: &mut [Walked], nodes: &BTreeMap<u64, TypeNode>, text: &mut Text) {
+fn resolve_unit(
+    unit: &mut [Walked],
+    nodes: &BTreeMap<u64, TypeNode>,
+    signed: bool,
+    text: &mut Text,
+) {
     for k in 0..unit.len() {
         if let Some(Naming::Of(origin)) = unit.get(k).map(|f| &f.name)
             && let Some(name) = stated_at(unit, *origin).and_then(Walked::name).cloned()
@@ -468,7 +481,11 @@ fn resolve_unit(unit: &mut [Walked], nodes: &BTreeMap<u64, TypeNode>, text: &mut
         }
     }
     for f in unit {
-        if f.children.as_ref().is_some_and(|c| c.cut) {
+        let whole = f
+            .children
+            .as_deref()
+            .map_or(signed, |c| !c.cut && (signed || !c.parameters.is_empty()));
+        if !whole {
             f.extent = Extent::NameOnly;
         }
     }
@@ -1215,6 +1232,38 @@ struct Entry {
     const_value: Option<u64>,
     /// `DW_AT_upper_bound` plus one, or `DW_AT_count`: a subrange's length.
     count: Option<u64>,
+    /// `DW_AT_prototyped`.
+    prototyped: bool,
+}
+
+impl Entry {
+    /// Takes one attribute's value, when it is one an entry keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The attribute.
+    /// * `v` - Its value.
+    /// * `unit_base` - The section offset of the unit's header.
+    fn take(&mut self, a: &Attribute, v: Value, unit_base: u64) {
+        match (a.at, v) {
+            (AT_NAME, Value::Text(t)) => self.name = Some(t),
+            (AT_LOW_PC, Value::Int(v)) => self.low_pc = Some(v),
+            (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
+                self.origin = Some(referred(a.form, v, unit_base));
+            }
+            (AT_TYPE, Value::Int(v)) => self.type_ref = Some(referred(a.form, v, unit_base)),
+            (AT_FRAME_BASE, Value::Expr(b)) => self.frame_base = Some(b),
+            (AT_LOCATION, Value::Expr(b)) => self.location = Some(b),
+            (AT_BYTE_SIZE, Value::Int(v)) => self.byte_size = Some(v),
+            (AT_ENCODING, Value::Int(v)) => self.encoding = Some(v),
+            (AT_MEMBER_LOCATION, Value::Int(v)) => self.member_off = Some(v),
+            (AT_CONST_VALUE, Value::Int(v)) => self.const_value = Some(v),
+            (AT_UPPER_BOUND, Value::Int(v)) => self.count = v.checked_add(1),
+            (AT_COUNT, Value::Int(v)) => self.count = Some(v),
+            (AT_PROTOTYPED, Value::Int(v)) => self.prototyped = v != 0,
+            _ => {}
+        }
+    }
 }
 
 /// Returns the section offset a reference names.
@@ -1634,6 +1683,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             continue;
         };
         let first = out.len();
+        let mut signed = false;
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
@@ -1668,25 +1718,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     read = false;
                     break;
                 };
-                match (a.at, v) {
-                    (AT_NAME, Value::Text(t)) => entry.name = Some(t),
-                    (AT_LOW_PC, Value::Int(v)) => entry.low_pc = Some(v),
-                    (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
-                        entry.origin = Some(referred(a.form, v, unit_base));
-                    }
-                    (AT_TYPE, Value::Int(v)) => {
-                        entry.type_ref = Some(referred(a.form, v, unit_base));
-                    }
-                    (AT_FRAME_BASE, Value::Expr(b)) => entry.frame_base = Some(b),
-                    (AT_LOCATION, Value::Expr(b)) => entry.location = Some(b),
-                    (AT_BYTE_SIZE, Value::Int(v)) => entry.byte_size = Some(v),
-                    (AT_ENCODING, Value::Int(v)) => entry.encoding = Some(v),
-                    (AT_MEMBER_LOCATION, Value::Int(v)) => entry.member_off = Some(v),
-                    (AT_CONST_VALUE, Value::Int(v)) => entry.const_value = Some(v),
-                    (AT_UPPER_BOUND, Value::Int(v)) => entry.count = v.checked_add(1),
-                    (AT_COUNT, Value::Int(v)) => entry.count = Some(v),
-                    _ => {}
-                }
+                entry.take(a, v, unit_base);
             }
             if !read {
                 break;
@@ -1721,6 +1753,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && entry.low_pc.is_some()
                 && entry.name.is_some();
             if abbreviation.tag == TAG_SUBPROGRAM {
+                signed |= entry.prototyped || entry.type_ref.is_some();
                 let name = match (&entry.name, entry.origin) {
                     (Some(name), _) => Some(Naming::Is(Arc::clone(name))),
                     (None, Some(origin)) if entry.low_pc.is_some() => Some(Naming::Of(origin)),
@@ -1828,7 +1861,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
-        resolve_unit(&mut out[first..], &nodes, text);
+        resolve_unit(&mut out[first..], &nodes, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
             if let Some(p) = out
