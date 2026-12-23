@@ -271,6 +271,18 @@ fn the_shared_pretty_function_names_the_asserting_function() {
     the_pretty_function_names_it(&arm64(PRETTY), 0x1_0000, 0x1_0100);
 }
 
+/// An asserting function's header points at the source file its asserts
+/// cite, on x64 and arm64.
+#[test]
+fn an_assert_points_at_its_source_on_x64_and_arm64() {
+    let step = "// next: borer://sources/SourceArray.cpp (the source file they cite)";
+    for (p, entry) in [(x64(PRETTY), 0x1000), (arm64(PRETTY), 0x1_0000)] {
+        let a = Analysis::compute(&p);
+        let header = answer_header(&p, &a, &Overlay::default(), entry, None).unwrap_or_default();
+        assert!(header.lines().any(|l| l == step), "{header}");
+    }
+}
+
 /// The unsure wording a name from a trace string carries.
 const UNSURE: &str = "// name: unsure: a trace string only this function references";
 
