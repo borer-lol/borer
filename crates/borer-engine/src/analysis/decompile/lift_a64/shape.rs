@@ -19,6 +19,9 @@
 //! signature the function's name came from, the SDK's prototype for its
 //! name, or the type library's declaration of a C library function of the
 //! same name, which a statically linked program carries its own copy of.
+//! A method's object comes before them, in `x0` ([`abi::takes_this`]), and an
+//! integer register the code reads past those a signature declares is one
+//! more position.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,7 +29,9 @@ use std::sync::Arc;
 use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
 use super::super::lift::{self, Env};
-use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
+use super::super::{
+    Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
+};
 use super::{decode, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Width};
@@ -389,8 +394,17 @@ fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, u8, bool)> {
 ///   whether a variable list follows.
 fn reads_fit(ints: usize, floats_read: usize, arity: (usize, u8, bool)) -> bool {
     let (count, floats, _) = arity;
-    let vector = usize::try_from(floats.count_ones()).unwrap_or(usize::MAX);
+    let vector = vectors(floats);
     ints <= count.saturating_sub(vector) && floats_read <= vector
+}
+
+/// Counts the positions a float mask marks as floating point.
+///
+/// # Arguments
+///
+/// * `floats` - A bit per position that is floating point.
+fn vectors(floats: u8) -> usize {
+    usize::try_from(floats.count_ones()).unwrap_or(usize::MAX)
 }
 
 /// Finds the argument registers a function reads before writing them on
@@ -512,21 +526,25 @@ pub(in crate::analysis::decompile) fn shape(
         })
         .max()
         .unwrap_or(0);
-    let declared = declared_arity(ctx, f, 0)
-        .filter(|&(count, floats, variadic, how)| match how {
-            crate::analysis::decompile::Declaration::Stated
-            | crate::analysis::decompile::Declaration::Attributed => true,
-            crate::analysis::decompile::Declaration::Prototype => {
-                reads_fit(ints, floats_read, (count, floats, variadic))
+    let fixed = code.get(entry).and_then(|c| variadic_fixed(c));
+    let own = fixed.map_or(ints, |n| ints.min(n));
+    let this_param = abi::takes_this(ctx, f, abi::ArgReads::Arm64Ints(own));
+    let lead = usize::from(this_param);
+    let declared = declared_arity(ctx, f, lead)
+        .and_then(|(count, floats, variadic, how)| match how {
+            Declaration::Stated => Some((count, floats, variadic)),
+            Declaration::Attributed => Some((count.max(own + vectors(floats)), floats, variadic)),
+            Declaration::Prototype => {
+                Some((count, floats, variadic)).filter(|&d| reads_fit(ints, floats_read, d))
             }
         })
-        .map(|(count, floats, variadic, _)| (count, floats, variadic))
         .or_else(|| library_arity(ctx, f).filter(|&d| reads_fit(ints, floats_read, d)));
     let (count, floats, variadic) = match declared {
         Some(d) => d,
-        None => match code.get(entry).and_then(|c| variadic_fixed(c)) {
-            Some(fixed) => (fixed, 0, true),
+        None => match fixed {
+            Some(fixed) => (fixed.max(lead), 0, true),
             None => {
+                let ints = ints.max(lead);
                 let mask = (ints..ints + floats_read)
                     .filter(|p| *p < 8)
                     .fold(0u8, |m, p| m | (1 << p));
@@ -540,7 +558,7 @@ pub(in crate::analysis::decompile) fn shape(
         conv: &abi::AAPCS64,
         params: Vec::new(),
         variadic,
-        this_param: false,
+        this_param,
         result_param,
         count: count + usize::from(result_param.is_some()),
         stack: 0,

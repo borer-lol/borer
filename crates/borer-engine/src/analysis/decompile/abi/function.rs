@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::super::cir;
 use super::super::expr::Key;
-use super::super::{Shape, lift_a32, lift_a64, lift_rv, shape_built};
+use super::super::{Shape, header, lift_a32, lift_a64, lift_rv, shape_built};
 use super::conv::{
     AAPCS32, AAPCS64, CDECL_X86, Conv, FASTCALL_X86, GO_X64, MS_X64, SYSV_X64, THISCALL_X86,
 };
@@ -172,14 +172,53 @@ pub(crate) fn indirect_result_position(this: bool) -> usize {
     usize::from(this)
 }
 
-/// Tells whether the target passes a hidden result pointer before the
-/// object, as System V's C++ ABI does and Microsoft's does not.
+/// Where the address of a class returned through memory travels, beside
+/// the object and the declared parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultAt {
+    /// The argument place after the object's, as Microsoft's C++ ABI has it.
+    AfterObject,
+    /// The first argument place, before the object's, as System V's C++ ABI
+    /// has it.
+    BeforeObject,
+    /// A register no argument takes: `x8` on arm64.
+    OwnRegister,
+    /// `x8` for an aggregate, else the argument place after the object's, as
+    /// Microsoft's arm64 ABI has it. No signature string says which.
+    OwnRegisterOrPlace,
+}
+
+impl ResultAt {
+    /// Tells whether the address always takes one of the argument places.
+    pub(crate) fn takes_place(self) -> bool {
+        match self {
+            Self::AfterObject | Self::BeforeObject => true,
+            Self::OwnRegister | Self::OwnRegisterOrPlace => false,
+        }
+    }
+
+    /// Tells whether the address may take one of the argument places.
+    pub(in crate::analysis::decompile) fn may_take_place(self) -> bool {
+        match self {
+            Self::AfterObject | Self::BeforeObject | Self::OwnRegisterOrPlace => true,
+            Self::OwnRegister => false,
+        }
+    }
+}
+
+/// Returns where the program's functions take the address of a class they
+/// return through memory.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-pub(crate) fn result_before_object(program: &Program) -> bool {
-    matches!(program.format, BinaryFormat::Elf | BinaryFormat::MachO)
+pub(crate) fn result_at(program: &Program) -> ResultAt {
+    match (program.arch.isa(), program.format) {
+        (Some(Isa::A64), BinaryFormat::Pe) => ResultAt::OwnRegisterOrPlace,
+        (Some(Isa::A64), _) => ResultAt::OwnRegister,
+        (_, BinaryFormat::Elf | BinaryFormat::MachO) => ResultAt::BeforeObject,
+        (_, BinaryFormat::Pe | BinaryFormat::Raw | BinaryFormat::Archive) => ResultAt::AfterObject,
+    }
 }
 
 /// Tells whether a function preserves a register for its caller, so a
@@ -273,7 +312,10 @@ pub(crate) fn of(
         f,
         bitness,
     );
-    Some(placed(&s, f, program.arch.isa()))
+    Some(FunctionAbi {
+        this: header::lists_this(overlay, entry, s.this_param),
+        ..placed(&s, f, program.arch.isa())
+    })
 }
 
 impl Target {

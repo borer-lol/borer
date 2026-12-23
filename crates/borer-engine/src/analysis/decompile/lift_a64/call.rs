@@ -22,6 +22,7 @@
 
 use super::super::abi::{self, a64 as a64_abi};
 use super::super::expr::{Expr, Key, Ty};
+use super::super::header;
 use super::super::lift::{
     ArgAt, Callee, EffectKind, Returns, Shown, returned_text, stated_returns,
 };
@@ -38,8 +39,9 @@ struct Signature {
     args: Option<(usize, u8)>,
     /// A variable list follows the fixed positions.
     variadic: bool,
-    /// It takes the address to write its result at in `x8`.
-    result_ptr: bool,
+    /// Where its source prototype lists the address it writes its result
+    /// at ([`abi::indirect_result_position`]), when it takes one in `x8`.
+    result_at: Option<usize>,
     /// What it hands back.
     returns: Returns,
 }
@@ -84,9 +86,12 @@ impl Lift<'_, '_> {
                     .and_then(|r| shape::declared_callee(ctx, r))
             });
         let body = target.and_then(|t| shape::callee_shape(ctx, t));
-        let result_ptr = target
-            .and_then(|t| abi::of(ctx.program, ctx.analysis, ctx.overlay, t))
-            .is_some_and(|a| a.indirect_result.is_some());
+        let result_at = target
+            .zip(body.as_ref())
+            .filter(|(_, s)| s.result_param.is_some())
+            .map(|(t, s)| {
+                abi::indirect_result_position(header::lists_this(ctx.overlay, t, s.this_param))
+            });
         let args = declared
             .map(|(count, floats, _)| (count, floats))
             .or_else(|| {
@@ -110,7 +115,7 @@ impl Lift<'_, '_> {
         Signature {
             args,
             variadic,
-            result_ptr,
+            result_at,
             returns,
         }
     }
@@ -201,8 +206,8 @@ impl Lift<'_, '_> {
                 stack.push((ArgAt::Stack(n * word, 64), self.ex.env.get(k)));
             }
         }
-        if sig.result_ptr {
-            regs.insert(abi::indirect_result_position(false), Reg::X(RESULT_REG));
+        if let Some(at) = sig.result_at {
+            regs.insert(at.min(regs.len()), Reg::X(RESULT_REG));
         }
         let mut out: Vec<(ArgAt, Expr)> = regs
             .into_iter()
@@ -378,7 +383,7 @@ impl Lift<'_, '_> {
             .filter_map(|p| arg_reg(p, floats))
             .map(Key::A64)
             .collect();
-        let plain = floats == 0 && !sig.variadic && !sig.result_ptr && regs.len() == fixed;
+        let plain = floats == 0 && !sig.variadic && sig.result_at.is_none() && regs.len() == fixed;
         (plain && !matches!(sig.returns, Returns::Float(_))).then_some((regs, sig.returns))
     }
 

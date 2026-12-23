@@ -491,6 +491,253 @@ fn a_known_class_gives_a_method_its_object_on_system_v() {
     );
 }
 
+/// Where [`arm64_method`] puts its method.
+const METHOD: u64 = 0x1_0100;
+
+/// Returns an arm64 image of a function at 0x10000 calling the one at
+/// [`METHOD`], which references its own signature string.
+///
+/// # Arguments
+///
+/// * `passes` - What the caller does between saving its frame and the call.
+/// * `body` - The method's words before it takes the string's address in
+///   `x9` and returns.
+/// * `signature` - The string.
+fn arm64_method(passes: &[u32], body: &[u32], signature: &str) -> Program {
+    let (base, data) = (0x1_0000u64, 0x1_1000u64);
+    let mut caller = vec![0xa9bf_7bfd, 0x9100_03fd]; // ASM: stp x29, x30, [sp, #-0x10]!; mov x29, sp
+    caller.extend(passes);
+    let at = base + 4 * from_usize(caller.len());
+    caller.push(branch(0x9400_0000, at, METHOD, 0, 0x3ff_ffff)); // ASM: bl METHOD
+    caller.extend([0xa8c1_7bfd, 0xd65f_03c0]); // ASM: ldp x29, x30, [sp], #0x10; ret
+    let mut method = body.to_vec();
+    method.extend(address_of(METHOD + 4 * from_usize(body.len()), 9, data)); // ASM: adrp x9, string; add x9, x9, lo12(string)
+    method.push(0xd65f_03c0); // ASM: ret
+    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let mut image = bytes(&caller);
+    image.resize(0x100, 0);
+    image.extend(bytes(&method));
+    image.resize(0x1000, 0);
+    image.extend(signature.as_bytes());
+    image.resize(0x2000, 0);
+    Program::raw(
+        image,
+        Arch::Arm64,
+        0,
+        Some(base),
+        vec![
+            Section::mapped(".text", base, 0, 0x1000, false, true),
+            Section::mapped(".rodata", data, 0x1000, 0x1000, false, false),
+        ],
+    )
+}
+
+/// A method that reads one register more than its signature declares takes
+/// its object, on x64 and on arm64.
+#[test]
+fn a_method_takes_its_object_on_x64_and_arm64() {
+    let last = "void audio::Mixer::Reset()";
+    for (p, entry) in [(x64(last), 0x1000), (arm64(last), 0x1_0000)] {
+        let (text, line) = printed(&p, entry);
+        assert_eq!(
+            line, "void audio::Mixer::Reset(audio::Mixer *this)",
+            "{text}"
+        );
+    }
+}
+
+/// An arm64 method's object is `x0` and its declared parameters follow it,
+/// in its header, its body, its class's layout and a call to it.
+#[test]
+fn an_arm64_method_s_parameters_follow_its_object() {
+    use borer_engine::analysis::classes::class_layout;
+    let p = arm64_method(
+        &[
+            0x9100_4001, // ASM: add x1, x0, #0x10
+            0x1e2e_1000, // ASM: fmov s0, #1.0
+        ],
+        &[
+            0xb940_0028, // ASM: ldr w8, [x1]
+            0xb900_3008, // ASM: str w8, [x0, #0x30]
+            0xbd00_3400, // ASM: str s0, [x0, #0x34]
+        ],
+        "void ns::Grid::Init(const ns::Box &, float)",
+    );
+    let (text, line) = printed(&p, METHOD);
+    assert_eq!(
+        line, "void ns::Grid::Init(ns::Grid *this, const ns::Box &a2, float a3)",
+        "{text}"
+    );
+    let mut words = text.split(|c: char| !c.is_ascii_alphanumeric());
+    assert!(!words.any(|w| w == "x0" || w == "x1"), "{text}");
+    let a = Analysis::compute(&p);
+    let fields = class_layout(&p, &a, &Overlay::default(), "ns::Grid")
+        .map(|l| l.fields.into_keys().collect::<Vec<u64>>());
+    assert_eq!(fields, Some(vec![0x30, 0x34]));
+    let (text, _) = printed(&p, 0x1_0000);
+    assert!(text.contains("ns::Grid::Init(a1, a1 + 16, 1.0f)"), "{text}");
+}
+
+/// The address an arm64 method writes its result at takes `x8` and none of
+/// the declared places.
+///
+/// The header and a call list it after the object, one a prototype states
+/// too, and the parameter past it keeps its class.
+#[test]
+fn an_arm64_result_pointer_moves_no_parameter() {
+    use borer_engine::analysis::decompile::decompile_named;
+    use borer_engine::analysis::protos::Proto;
+    let p = arm64_method(
+        &[
+            0x9100_4001, // ASM: add x1, x0, #0x10
+            0x9100_8008, // ASM: add x8, x0, #0x20
+        ],
+        &[
+            0xb940_0829, // ASM: ldr w9, [x1, #0x8]
+            0xb900_0109, // ASM: str w9, [x8]
+            0xb900_3009, // ASM: str w9, [x0, #0x30]
+        ],
+        "ns::Text ns::Grid::Name(const ns::Box *)",
+    );
+    let (text, line) = printed(&p, METHOD);
+    assert_eq!(
+        line, "ns::Text ns::Grid::Name(ns::Grid *this, ns::Text *result, const ns::Box *a2)",
+        "{text}"
+    );
+    let a = Analysis::compute(&p);
+    let mut o = named_field("ns::Box", 8, "width");
+    for stated in [None, Some("ns::Text (GridS *this, const ns::Box *)")] {
+        if let Some(stated) = stated {
+            let proto = Proto::parse(stated).expect("a prototype");
+            o.prototypes.insert(METHOD, proto);
+        }
+        let text = decompile_named(&p, &a, &o, METHOD).unwrap_or_default();
+        assert!(text.contains(" *this, ns::Text *result, const "), "{text}");
+        assert!(text.contains("a2->width"), "{text}");
+        let text = decompile_named(&p, &a, &o, 0x1_0000).unwrap_or_default();
+        let call = "ns::Grid::Name(a1, a1 + 32, a1 + 16)";
+        assert!(text.contains(call), "{text}");
+    }
+}
+
+/// A class an arm64 PE function returns may take an argument register, so
+/// the one past those it declares is no object.
+///
+/// Without such a class it is one.
+#[test]
+fn a_class_an_arm64_pe_returns_is_no_object() {
+    let body = [0xb900_0001]; // ASM: str w1, [x0]
+    for (signature, object) in [
+        ("class ns::Text __cdecl ns::Make(int)", false),
+        ("void __cdecl ns::Grid::Set(int)", true),
+    ] {
+        let mut p = arm64_method(&[], &body, signature);
+        p.format = BinaryFormat::Pe;
+        let (text, line) = printed(&p, METHOD);
+        assert!(line.contains("ns::"), "{text}");
+        assert_eq!(line.contains("this"), object, "{text}");
+    }
+}
+
+/// Returns an overlay that names one field of a class.
+///
+/// # Arguments
+///
+/// * `class` - The class.
+/// * `off` - The field's offset in bytes.
+/// * `name` - Its name.
+fn named_field(class: &str, off: u64, name: &str) -> Overlay {
+    let field = borer_engine::analysis::stated::Field {
+        name: name.to_owned(),
+        ty: None,
+    };
+    let mut o = Overlay::default();
+    let fields = o.fields.entry(class.to_owned()).or_default();
+    fields.insert(off, field);
+    o
+}
+
+/// A stated prototype that lists the hidden result and no `this` keeps the
+/// declared class after the result, on Microsoft x64.
+///
+/// It guards the place that class has always had there, which reading a
+/// stated `this` must not move.
+#[test]
+fn a_stated_result_keeps_the_declared_class_in_its_place() {
+    use borer_engine::analysis::decompile::decompile_named;
+    use borer_engine::analysis::protos::Proto;
+    let code = [
+        0x8b, 0x42, 0x08, // ASM: mov eax,[rdx+8]
+        0x89, 0x01, // ASM: mov [rcx],eax
+        0x4c, 0x8d, 0x15, 0xf4, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff4]
+        0xc3, // ASM: ret
+    ];
+    let signature = b"class ns::Text __cdecl ns::Make(const ns::Box *)\0";
+    let p = program64_with_data(&code, signature);
+    let a = Analysis::compute(&p);
+    let entry = 0x1_4000_1000;
+    let mut o = named_field("ns::Box", 8, "width");
+    let stated = "ns::Text (ns::Text *result, const ns::Box *)";
+    let proto = Proto::parse(stated).expect("a prototype");
+    o.prototypes.insert(entry, proto);
+    let text = decompile_named(&p, &a, &o, entry).unwrap_or_default();
+    assert!(text.contains("a2->width"), "{text}");
+}
+
+/// Registers a signature does not explain prove no object and stay
+/// parameters.
+///
+/// Two more than it declares say the string does not describe the code. A
+/// result comes back through `x8`, so it explains neither, and the register
+/// before a 16-byte value may be one it skips.
+#[test]
+fn undeclared_registers_are_no_object_on_arm64() {
+    let sum = [0x8b01_0000]; // ASM: add x0, x0, x1
+    let put = [
+        0xf900_0043, // ASM: str x3, [x2]
+        0xb900_0840, // ASM: str w0, [x2, #0x8]
+    ];
+    for (body, signature, count) in [
+        (&sum[..], "void audio::Reset()", 2),
+        (&sum[..], "ns::Text ns::Make()", 2),
+        (&put[..], "void ns::Put(int, __int128)", 4),
+    ] {
+        let p = arm64_method(&[], body, signature);
+        let (text, line) = printed(&p, METHOD);
+        let open = signature.split_inclusive('(').next().unwrap_or_default();
+        assert!(line.starts_with(open), "{text}");
+        assert!(!line.contains("this"), "{text}");
+        assert_eq!(line.split(", ").count(), count, "{text}");
+    }
+}
+
+/// An arm64 method whose object nothing shows prints its declared parameter
+/// first, so a class layout leaves that one untyped.
+#[test]
+fn a_class_layout_leaves_an_arm64_parameter_that_is_no_object() {
+    use borer_engine::analysis::apply::from_class;
+    use borer_engine::analysis::classes::ClassLayout;
+    use std::collections::BTreeMap;
+    let p = arm64_method(
+        &[],
+        &[0xb900_0801], // ASM: str w1, [x0, #0x8]
+        "void ns::Grid::SetMode(ns::Mode)",
+    );
+    let a = Analysis::compute(&p);
+    let mut layout = ClassLayout {
+        name: "ns::Grid".to_owned(),
+        methods: vec![METHOD],
+        fields: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        sampled: false,
+    };
+    layout.fields.entry(8).or_default().widths.insert(32);
+    let plan = from_class(&p, &a, &Overlay::default(), &layout, "GridS").expect("a plan");
+    assert!(plan.prototypes.is_empty(), "{:?}", plan.notes);
+    let noted = |n: &String| n.contains("is not the object");
+    assert!(plan.notes.iter().any(noted), "{:?}", plan.notes);
+}
+
 /// Asserts the name the asserting function takes on x64 and arm64.
 ///
 /// # Arguments

@@ -1022,7 +1022,7 @@ fn name_fields(
         if sig.by_pointer {
             objects.push(("result".to_owned(), sig.ret.clone()));
         }
-        let lead = header::stated_lead(overlay, f).unwrap_or(objects.len());
+        let lead = header::declared_lead(program, overlay, f, has_this);
         for (j, ty) in sig.params.iter().enumerate() {
             if let Some(c) = pointee_class(ty) {
                 objects.push((format!("a{}", lead + j + 1), c.to_owned()));
@@ -1442,7 +1442,7 @@ fn decompile_in<L: Lifter>(
     ctx.lanes = L::lanes(&code, ret_width);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
-        let hidden = usize::from(ctx.stated.is_none() && sig.by_pointer);
+        let hidden = usize::from(ctx.stated.is_none() && header::lists_result(program, sig));
         let stated = header::stated_lead(overlay, f);
         if (ctx.this_param || stated.is_some())
             && let Some(c) = classes::class_of(&sig.name)
