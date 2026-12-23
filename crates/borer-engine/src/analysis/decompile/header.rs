@@ -420,6 +420,28 @@ fn lead(ctx: &Ctx<'_>) -> usize {
         )
 }
 
+/// Returns how many positions a stated prototype lists before the parameters
+/// the function's signature declares, when its first one is named `this`.
+///
+/// No static member has a parameter of that name, and a class layout writes
+/// it with the prototype it applies, as it does the hidden `result` after it.
+///
+/// # Arguments
+///
+/// * `overlay` - The stated prototypes.
+/// * `f` - The function.
+///
+/// # Returns
+///
+/// The count, or `None` without a signature or such a prototype.
+pub(super) fn stated_lead(overlay: &Overlay, f: &Function) -> Option<usize> {
+    let sig = f.signature.as_ref()?;
+    let proto = overlay.prototypes.get(&f.entry)?;
+    let mut names = proto.params.iter().map(|q| q.name.as_str());
+    (names.next()? == "this")
+        .then(|| 1 + usize::from(sig.by_pointer && names.next() == Some("result")))
+}
+
 /// Returns a declaration's parameter types in the order of the header
 /// positions a convention that counts float arguments apart fills.
 ///
