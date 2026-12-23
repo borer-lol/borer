@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::super::{Ctx, header, name_of};
+use super::super::{Ctx, Shape, header, name_of};
 use super::SYSV_X64;
 use super::function::{ResultAt, result_at, shape};
 use crate::analysis::members::{Receiver::This, asserts_a_member};
@@ -775,14 +775,238 @@ pub(in crate::analysis) fn returns_address(
         }
 }
 
+/// What a callee's signature says of the arguments a call passes it, placed
+/// as the callee's own header places them.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::analysis) struct Passed<'a> {
+    /// The callee's signature.
+    sig: &'a Signature,
+    /// The first argument is its object.
+    object: bool,
+    /// The address of its result comes next.
+    result: bool,
+    /// Where the callee's own code places the declared parameters, when its
+    /// body can say ([`ArgReads::place`]).
+    placement: Option<Placement>,
+}
+
+/// One argument a call passes, as the callee's signature tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis) enum Arg<'a> {
+    /// The object a method of this class is called on.
+    Object(&'a str),
+    /// A value of a declared type, or the address of the result of one.
+    Typed(&'a str),
+}
+
+impl<'a> Passed<'a> {
+    /// Reads what a callee's signature says of a call's arguments.
+    ///
+    /// The callee's [`Shape`] tells its object, so a call and the callee's
+    /// header agree. Where it cannot, since the function has no body to
+    /// read, a prototype states its parameters or its header tells no
+    /// `this` ([`tells_this`]), the call's own count of arguments does
+    /// ([`Signature::takes_object`]), unless its registers explain it. It
+    /// does on 32-bit x86 too, where a function that reads `ecx` alone takes
+    /// the shape of a method, declared `__fastcall` or not.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `overlay` - The stated prototypes.
+    /// * `f` - The callee.
+    /// * `shape` - What it takes, when its body can say.
+    /// * `count` - How many arguments the call passes.
+    ///
+    /// # Returns
+    ///
+    /// The places, or `None` for a callee without a signature.
+    pub(in crate::analysis::decompile) fn of(
+        program: &Program,
+        overlay: &Overlay,
+        f: &'a Function,
+        shape: Option<&Shape>,
+        count: usize,
+    ) -> Option<Self> {
+        let sig = f.signature.as_ref()?;
+        let placement = shape.map(|s| s.placement);
+        let stated = overlay.prototypes.contains_key(&f.entry);
+        let told = shape.filter(|_| tells_this(program) && !stated);
+        let object = if program.arch.bitness() == Some(32) {
+            sig.takes_object(count)
+        } else {
+            header::stated_lead(overlay, f).is_some()
+                || sig.object_when(|| match told {
+                    Some(shape) => shape.this_param,
+                    None => placement.is_none_or(Placement::is_in_order) && sig.takes_object(count),
+                })
+        };
+        let result = match result_at(program) {
+            ResultAt::AfterObject => sig.by_pointer,
+            ResultAt::BeforeObject => placement.map_or(sig.by_pointer, Placement::lists_result),
+            ResultAt::OwnRegister | ResultAt::OwnRegisterOrPlace => {
+                shape.is_some_and(|s| s.result_param.is_some())
+            }
+        };
+        Some(Self {
+            sig,
+            object,
+            result,
+            placement,
+        })
+    }
+
+    /// Reads what a callee's signature says of a call the text of another
+    /// function shows, outside a lift.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `analysis` - Discovery results.
+    /// * `overlay` - User names and prototypes.
+    /// * `key` - The overlay's fingerprint, which a caller that asks of
+    ///   many calls takes once.
+    /// * `f` - The callee.
+    /// * `count` - How many arguments the call passes.
+    ///
+    /// # Returns
+    ///
+    /// The places, or `None` for a callee without a signature.
+    pub(in crate::analysis) fn in_text(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        key: u64,
+        f: &'a Function,
+        count: usize,
+    ) -> Option<Self> {
+        let bitness = program.arch.bitness().unwrap_or(64);
+        let read = f.signature.is_some() && f.thunk.is_none() && f.instr_count > 1;
+        let shape = read.then(|| shape(program, analysis, overlay, key, f, bitness));
+        Self::of(program, overlay, f, shape.as_deref(), count)
+    }
+
+    /// Returns what the signature says of one argument.
+    ///
+    /// Half of a split class is no address of one, so nothing is said of a
+    /// parameter whose place is open ([`Placement`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The argument's position in the call.
+    pub(in crate::analysis) fn arg(&self, position: usize) -> Option<Arg<'a>> {
+        let Some(past) = position.checked_sub(usize::from(self.object)) else {
+            return classes::class_of(&self.sig.name).map(Arg::Object);
+        };
+        let Some(declared) = past.checked_sub(usize::from(self.result)) else {
+            return Some(Arg::Typed(&self.sig.ret));
+        };
+        let at = match self.placement {
+            Some(placement) => placement.at_slot(declared)?,
+            None => declared,
+        };
+        self.sig.params.get(at).map(|ty| Arg::Typed(ty))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{ArgReads, Elsewhere, Placement};
-    use crate::analysis::Signature;
+    use crate::analysis::classes::class_layout;
     use crate::analysis::naming::parse_signature;
-    use crate::program::{Arch, BinaryFormat, Program};
+    use crate::analysis::protos::Proto;
+    use crate::analysis::{Analysis, Overlay, Signature};
+    use crate::num::from_usize;
+    use crate::program::{Arch, BinaryFormat, Program, Section};
+
+    /// Returns the types a class layout gives the fields at 0x10 and 0x20.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `code` - The code at 0x1000, a method of `ns::Page`.
+    /// * `callee` - The function it calls: its address, name and signature.
+    /// * `o` - The stated prototypes.
+    fn field_types(
+        arch: Arch,
+        code: Vec<u8>,
+        callee: (u64, &str, &str),
+        o: &Overlay,
+    ) -> [Vec<String>; 2] {
+        let text = Section::mapped(".text", 0x1000, 0, from_usize(code.len()), false, true);
+        let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
+        let mut a = Analysis::compute(&p);
+        let page = (0x1000, "ns::Page::Paint", "void ns::Page::Paint()");
+        for (entry, name, signature) in [page, callee] {
+            if let Some(f) = a.function_mut(entry) {
+                f.name = Some(name.to_owned());
+                f.signature = parse_signature(signature);
+            }
+        }
+        let layout = class_layout(&p, &a, o, "ns::Page");
+        let fields = layout.map_or_default(|l| l.fields);
+        [0x10, 0x20].map(|off| {
+            let types = fields.get(&off).into_iter().flat_map(|f| &f.types);
+            types.cloned().collect()
+        })
+    }
+
+    /// A call on arm64 types the object first and the result after it, once
+    /// a prototype states the callee's `this` too.
+    ///
+    /// # Panics
+    ///
+    /// If a prototype does not parse or a field has another type.
+    #[test]
+    fn a_stated_this_keeps_its_place_before_the_result() {
+        let code = [
+            0xa9bf_7bfd_u32, // ASM: stp x29, x30, [sp, #-0x10]!
+            0x9100_8008,     // ASM: add x8, x0, #0x20
+            0x9100_4000,     // ASM: add x0, x0, #0x10
+            0x9400_0003,     // ASM: bl 0x1018
+            0xa8c1_7bfd,     // ASM: ldp x29, x30, [sp], #0x10
+            0xd65f_03c0,     // ASM: ret
+            0xb940_0809,     // ASM: ldr w9, [x0, #0x8]
+            0xb900_0109,     // ASM: str w9, [x8]
+            0xd65f_03c0,     // ASM: ret
+        ];
+        let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bounds = "ns::Rect ns::Grid::Bounds() const";
+        let callee = (0x1018, "ns::Grid::Bounds", bounds);
+        let mut o = Overlay::default();
+        for stated in [None, Some("ns::Rect (GridS *this)")] {
+            if let Some(stated) = stated {
+                let proto = Proto::parse(stated).expect("a prototype");
+                o.prototypes.insert(0x1018, proto);
+            }
+            let types = field_types(Arch::Arm64, code.clone(), callee, &o);
+            assert_eq!(types, [["ns::Grid"], ["ns::Rect"]], "{stated:?}");
+        }
+    }
+
+    /// A 32-bit `__fastcall` function that reads `ecx` alone is passed its
+    /// declared parameter there, not an object.
+    ///
+    /// # Panics
+    ///
+    /// If the field passed has another type.
+    #[test]
+    fn a_fastcall_parameter_in_ecx_is_no_object() {
+        let code = vec![
+            0x83, 0xc1, 0x10, // ASM: add ecx,0x10
+            0xe8, 0x08, 0x00, 0x00, 0x00, // ASM: call 0x1010
+            0xc3, // ASM: ret
+            0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 x7
+            0xc7, 0x41, 0x04, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [ecx+4],1
+            0xc3, // ASM: ret
+        ];
+        let draw = "void __fastcall ns::Draw(class ns::Box *)";
+        let callee = (0x1010, "ns::Draw", draw);
+        let [types, _] = field_types(Arch::X86, code, callee, &Overlay::default());
+        assert_eq!(types, ["ns::Box"]);
+    }
 
     /// Tells whether reads show an object of a function an ELF declares, or
     /// nothing for a string that is no signature.
