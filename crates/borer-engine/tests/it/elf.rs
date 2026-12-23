@@ -1649,6 +1649,43 @@ fn a_definition_named_by_its_declaration_states_no_parameters() {
     }
 }
 
+/// A function named by a unit that states no signatures keeps the library's
+/// prototype and says its parameters are unread.
+///
+/// One other subprogram with a prototype makes the same entry state that
+/// there are none.
+///
+/// `gcc -g1`, an assembler and Go write the first kind. The code reads a byte
+/// through its argument as `strlen` does. Abbreviations: 1 a subprogram with
+/// a name and an address, 2 a prototyped one with a name only.
+#[test]
+fn a_unit_without_signatures_states_no_parameters() {
+    use borer_engine::analysis::render::why_tsv;
+    let code = [
+        0x0f, 0xb6, 0x07, // ASM: movzx eax, byte [rdi]
+        0xc3, // ASM: ret
+    ];
+    let abbrev = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x27,
+        0x19, 0x00, 0x00, 0x00,
+    ];
+    for (signed, listed) in [(false, "(parameters unread)\n"), (true, "()\n")] {
+        let mut dies = named_die(0x01, b"strlen", false);
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        if signed {
+            dies.extend(named_die(0x02, b"other", false));
+        }
+        let p = debug_elf(code.to_vec(), abbrev.clone(), &dies);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let text = decompile(&p, &a, &o, 0x1000).expect("it decompiles");
+        let library = text.contains("size_t strlen(const char *a1)\n");
+        assert_eq!(library, !signed, "{text}");
+        let why = why_tsv(&p, &a, &o, "0x1000").expect("it is found");
+        assert!(why.contains(&format!(" strlen{listed}")), "{why}");
+    }
+}
+
 /// Only a loaded image's explicit stack flags describe its stack.
 #[test]
 fn an_elf_without_stack_flags_has_no_stack_verdict() {
