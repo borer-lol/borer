@@ -347,6 +347,87 @@ fn a_slot_declared_as_an_array_has_no_note_of_its_length() {
     assert!(!text.contains("// local_40 is "), "{text}");
 }
 
+/// Returns the finished text of a function that runs `store`, hands a
+/// callee the address `[rsp+at]`, and returns what `load` reads.
+/// The callee writes 7 to the qword it is handed.
+///
+/// # Arguments
+///
+/// * `store` - The code before the call.
+/// * `at` - The displacement of the address.
+/// * `load` - The load of `rax` after the call.
+fn read_after_call(store: &[u8], at: u8, load: &[u8]) -> String {
+    let mut code = vec![0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00]; // ASM: sub rsp,0x88
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, at, 0xe8]); // ASM: lea rcx,[rsp+at]; call 0x140001040
+    let rel = u32::try_from(0x40 - code.len() - 4).unwrap_or_default();
+    code.extend_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(load);
+    code.extend_from_slice(&[
+        0x48, 0x81, 0xc4, 0x88, 0x00, 0x00, 0x00, // ASM: add rsp,0x88
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0xc7, 0x01, 0x07, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],7
+        0xc3, // ASM: ret
+    ]);
+    finished(&code)
+}
+
+/// A 16-byte store that starts below an address a callee is handed, and
+/// reaches over it, is written before the call, and what the callee wrote
+/// is read after it.
+#[test]
+fn a_vector_store_over_an_escaped_address_is_written_before_the_call() {
+    let text = read_after_call(
+        &[
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x60, // ASM: movups [rsp+0x60],xmm0
+        ],
+        0x68,
+        &[0x48, 0x8b, 0x44, 0x24, 0x68], // ASM: mov rax,[rsp+0x68]
+    );
+    ordered(&text, "local_20 = 0;", "(&local_18)");
+    ordered(&text, "(&local_18)", "return local_18;");
+}
+
+/// So is an 8-byte store whose high dword the callee is handed.
+#[test]
+fn a_store_over_an_escaped_dword_is_written_before_the_call() {
+    let text = read_after_call(
+        &[0x48, 0xc7, 0x44, 0x24, 0x60, 0x00, 0x00, 0x00, 0x00], // ASM: mov qword [rsp+0x60],0
+        0x64,
+        &[0x8b, 0x44, 0x24, 0x64], // ASM: mov eax,[rsp+0x64]
+    );
+    ordered(&text, "local_20 = 0;", "(&local_1c)");
+    ordered(&text, "(&local_1c)", "return local_1c;");
+}
+
+/// So is a 32-byte store whose upper half alone holds the address, and the
+/// read after the call does not go through the slot stored.
+#[test]
+fn a_wide_store_over_an_escaped_address_is_written_before_the_call() {
+    let load = [0x48, 0x8b, 0x44, 0x24, 0x48]; // ASM: mov rax,[rsp+0x48]
+    let text = read_after_call(&COPY_32, 0x48, &load);
+    ordered(&text, "local_50 = ", "(&local_38)");
+    ordered(&text, "(&local_38)", "return local_38;");
+}
+
+/// The bytes a wide store wrote below the address are still read through
+/// its slot after the call.
+#[test]
+fn a_wide_store_keeps_its_bytes_below_an_escaped_address() {
+    let load = [0x48, 0x8b, 0x44, 0x24, 0x40]; // ASM: mov rax,[rsp+0x40]
+    let text = read_after_call(&COPY_32, 0x48, &load);
+    ordered(&text, "local_50 = ", "(&local_38)");
+    ordered(
+        &text,
+        "(&local_38)",
+        "return *(uint64_t*)((uintptr_t)&local_50 + 0x10);",
+    );
+}
+
 /// A store only the upper half of a 32-byte load reads is no dead store.
 #[test]
 fn a_wide_load_reads_the_store_in_its_upper_half() {

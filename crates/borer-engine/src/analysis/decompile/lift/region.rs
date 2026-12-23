@@ -81,6 +81,38 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Tells whether a callee may reach bytes of a slot: its last store
+    /// ends past the escape floor, wherever it starts (`movups [rsp+0x60],
+    /// xmm0; lea rcx, [rsp+0x68]; call f`).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn exposed(&self, o: i64) -> bool {
+        let Some(floor) = self.ctx.escape_floor else {
+            return false;
+        };
+        o >= floor
+            || o.saturating_add(STORE_BYTES_MAX) > floor
+                && self
+                    .env
+                    .slot_bits
+                    .get(&o)
+                    .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
+    }
+
+    /// Ends what the wide stores wrote at or above the escape floor, which
+    /// a call may have overwritten: a read there names its own slot, whose
+    /// address the callee was handed.
+    pub(super) fn end_exposed_tails(&mut self) {
+        if let Some(floor) = self.ctx.escape_floor {
+            self.env.wide_stores.retain(|&at, tail| {
+                tail.end = tail.end.min(floor);
+                at < floor
+            });
+        }
+    }
+
     /// Returns the slots whose last store overlaps an access of the frame,
     /// each with the width [`Env::slot_bits`] holds for it, lowest first.
     ///

@@ -954,15 +954,6 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
-    /// Tells whether slot `o` is at or above the escape floor.
-    ///
-    /// # Arguments
-    ///
-    /// * `o` - Slot offset.
-    pub(super) fn exposed(&self, o: i64) -> bool {
-        self.ctx.escape_floor.is_some_and(|f| o >= f)
-    }
-
     /// Copies an operand in flight into a temporary when it reads one of
     /// `keys`, variables whose pending values a write-out is about to put
     /// in the text.
