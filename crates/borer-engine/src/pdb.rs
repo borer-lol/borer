@@ -471,6 +471,7 @@ pub(crate) fn apply(
         subs.push(crate::dwarf::Subprogram {
             low_pc,
             name: name.clone(),
+            extent: crate::dwarf::Extent::Whole,
             parameters: sig
                 .params
                 .iter()

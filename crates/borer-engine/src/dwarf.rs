@@ -217,6 +217,17 @@ pub struct Global {
     pub ty: Option<TypeExpr>,
 }
 
+/// How much of a function's debug entry was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extent {
+    /// The entry and its children, so what they do not list, such as a
+    /// parameter, the compiler states is not there.
+    Whole,
+    /// The address and the entry the name comes from. Nothing listed says
+    /// nothing about the function.
+    NameOnly,
+}
+
 /// One function the debug information names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subprogram {
@@ -224,6 +235,8 @@ pub struct Subprogram {
     pub low_pc: u64,
     /// The name the compiler recorded.
     pub name: String,
+    /// How much of its entry the rest comes from.
+    pub extent: Extent,
     /// Declared parameters in order; empty when none were recorded.
     pub parameters: Vec<Parameter>,
     /// The return type as C source, `None` for `void` or when unresolved.
@@ -243,10 +256,12 @@ impl Subprogram {
     ///
     /// * `low_pc` - Its entry address, as linked.
     /// * `name` - The name the compiler recorded.
-    fn named(low_pc: u64, name: &str) -> Self {
+    /// * `extent` - How much of its entry the walk reads.
+    fn named(low_pc: u64, name: &str, extent: Extent) -> Self {
         Self {
             low_pc,
             name: name.to_owned(),
+            extent,
             parameters: Vec::new(),
             return_type: None,
             locals: BTreeMap::new(),
@@ -1482,7 +1497,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                             bases.push(entry.frame_base.as_deref().and_then(|expr| {
                                 frame_base(expr, i64::try_from(address_size).ok()?)
                             }));
-                            out.push(Subprogram::named(low_pc, name));
+                            out.push(Subprogram::named(low_pc, name, Extent::Whole));
                         }
                     }
                     (None, Some(origin)) if text.keeps(out.len() + pending.len()) => {
@@ -1582,7 +1597,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && text.copy(name.len())
             {
                 bases.push(None);
-                out.push(Subprogram::named(low_pc, name));
+                out.push(Subprogram::named(low_pc, name, Extent::NameOnly));
             }
         }
         for (index, type_ref) in unresolved {

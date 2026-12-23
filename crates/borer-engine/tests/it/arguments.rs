@@ -260,7 +260,7 @@ fn an_integer_save_area_is_no_parameter() {
 /// `rdi`, which no line set, where `name` is.
 #[test]
 fn a_parameter_handed_on_untouched_is_passed_by_its_name() {
-    use borer_engine::dwarf::{Parameter, Subprogram};
+    use borer_engine::dwarf::{Extent, Parameter, Subprogram};
     use borer_engine::program::{Symbol, SymbolKind};
     let mut code = vec![
         0xe9, 0x0b, 0x00, 0x00, 0x00, // ASM: jmp 0x401010
@@ -278,6 +278,7 @@ fn a_parameter_handed_on_untouched_is_passed_by_its_name() {
         p.debug_functions.push(Subprogram {
             low_pc,
             name: name.to_owned(),
+            extent: Extent::Whole,
             parameters: vec![Parameter {
                 name: param.to_owned(),
                 type_name: Some("char *".to_owned()),
