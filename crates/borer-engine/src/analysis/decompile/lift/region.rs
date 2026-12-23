@@ -354,6 +354,73 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Settles the frame before a store the environment holds no value for,
+    /// by an instruction without a model or an atomic: the pending stores
+    /// and reads of the bytes it writes are written out, and what the slots
+    /// there held is forgotten.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The store's address.
+    /// * `bytes` - Its length, [`i64::MAX`] when unknown: it then reaches
+    ///   every slot from its address up.
+    pub(in crate::analysis::decompile) fn settle_store(&mut self, addr: &Expr, bytes: i64) {
+        let Expr::Sp(k) = *addr else {
+            return self.settle_frame_region(addr, None, false, true);
+        };
+        let stores = self.stores_over(k, bytes);
+        self.settle_overwritten(k, bytes, &[], None);
+        for (o, _) in stores {
+            self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            self.clobber(Key::Slot(o));
+        }
+        self.clobber(Key::Slot(k));
+        self.note_wide_store(k, bytes);
+    }
+
+    /// Settles the frame before an atomic read-modify-write of it: the
+    /// stores it reads are written out, slot liveness sees them read, and
+    /// the slots it writes are settled as [`Exec::settle_store`] settles
+    /// them.
+    ///
+    /// An operand that reads a variable these writes may change is copied
+    /// into a temporary first, and so is one that reads the bytes the
+    /// atomic writes when a later flag reader may ask for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address, whose index may be copied out.
+    /// * `ty` - The access type.
+    /// * `flight` - The other operands.
+    pub(super) fn settle_atomic(&mut self, addr: &mut Expr, ty: Ty, flight: &mut [&mut Expr]) {
+        let Some(base) = Self::frame_base(addr) else {
+            return;
+        };
+        let bytes = bytes_of(ty.bits());
+        let word = self.ctx.conv.word;
+        let end = match addr {
+            Expr::Sp(k) => k.saturating_add(bytes),
+            _ => i64::MAX,
+        };
+        let changed = |read: FrameRead| match read {
+            FrameRead::At(o, ty) => o < end && o.saturating_add(bytes_of(ty.bits())) > base,
+            FrameRead::Named(o) => o < end && o.saturating_add(word) > base,
+            FrameRead::From(b) => b < end,
+        };
+        let pending = self.pending(true);
+        for e in flight.iter_mut() {
+            **e = if self.flags_needed != 0 && e.reads_frame(&changed) {
+                self.tmp_of(e, ty)
+            } else {
+                self.hold_pending_reads(e.clone(), ty, &pending)
+            };
+        }
+        *addr = self.hold_index(addr.clone(), &pending);
+        let len = Expr::Const(bytes.cast_unsigned());
+        self.settle_frame_region(addr, Some(&len), false, false);
+        self.settle_store(addr, bytes);
+    }
+
     /// The frame offset a computed address is based on: `Sp(k)` alone or
     /// plus other terms (`&local_28 + (eax >> 5) * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is

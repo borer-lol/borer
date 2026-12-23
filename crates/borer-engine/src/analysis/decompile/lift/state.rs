@@ -948,7 +948,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `e` - The operand.
     /// * `ty` - Its type, the temporary's declaration.
     /// * `keys` - The variables that may be written out ([`Exec::pending`]).
-    fn hold_pending_reads(&mut self, e: Expr, ty: Ty, keys: &[Key]) -> Expr {
+    pub(super) fn hold_pending_reads(&mut self, e: Expr, ty: Ty, keys: &[Key]) -> Expr {
         if keys.iter().any(|k| e.may_read(*k)) {
             self.tmp_of(&e, ty)
         } else {
@@ -964,7 +964,7 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `addr` - The address.
     /// * `keys` - The variables that may be written out.
-    fn hold_index(&mut self, addr: Expr, keys: &[Key]) -> Expr {
+    pub(super) fn hold_index(&mut self, addr: Expr, keys: &[Key]) -> Expr {
         match addr {
             Expr::Sp(_) => addr,
             Expr::Bin(Op::Add, l, r)
@@ -1088,20 +1088,8 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `instr` - The instruction.
     pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
-        match self.addr(instr, 0) {
-            Expr::Sp(k) => {
-                let bytes = operand_bytes(instr);
-                let stores = self.stores_over(k, bytes);
-                self.settle_overwritten(k, bytes, &[], None);
-                for (o, _) in stores {
-                    self.materialize(Key::Slot(o), &mut Vec::new(), None);
-                    self.clobber(Key::Slot(o));
-                }
-                self.clobber(Key::Slot(k));
-                self.note_wide_store(k, bytes);
-            }
-            other => self.settle_frame_region(&other, None, false, true),
-        }
+        let addr = self.addr(instr, 0);
+        self.settle_store(&addr, operand_bytes(instr));
         self.protect_memory();
     }
 
@@ -1495,27 +1483,25 @@ impl<'a> Exec<'_, 'a> {
     }
 
     /// The memory an atomic read-modify-write touches, once its effect is
-    /// accounted for: every known value in memory is forgotten, and a stack
-    /// slot it names is clobbered.
+    /// accounted for: every known value in memory is forgotten, and the
+    /// stack slots it reads and writes are settled
+    /// ([`Exec::settle_atomic`]).
     ///
     /// # Arguments
     ///
     /// * `instr` - The instruction.
+    /// * `flight` - Its other operands, rewritten in place where the writes
+    ///   that come before it change what they read.
     fn atomic_location(&mut self, instr: &Instruction, flight: &mut [&mut Expr]) -> Expr {
         let mut loc = self.location(instr);
         let (ty, word) = (Self::mem_ty(instr), self.word_ty());
+        let mut all: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
         if let Expr::Deref(addr, _) = &mut loc {
-            let mut all: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
             all.push((&mut **addr, word));
-            self.protect_memory_around(&mut all);
-        } else {
-            let mut all: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
-            self.protect_memory_around(&mut all);
         }
-        if let Expr::Deref(a, _) = &loc
-            && let Expr::Sp(k) = **a
-        {
-            self.clobber(Key::Slot(k));
+        self.protect_memory_around(&mut all);
+        if let Expr::Deref(addr, _) = &mut loc {
+            self.settle_atomic(addr, ty, flight);
         }
         loc
     }
