@@ -5,25 +5,26 @@
 //! A proposal the agent has to transcribe into `set_type` calls is a
 //! proposal it gets wrong; this turns one into the overlay entries that
 //! make the decompiler name the fields (`a1->f_10`). Each field takes the
-//! widest access seen at its offset (`u8`, `u16`, `u32` or `u64`; a class
-//! field read as floating point is `f32` or `f64`; a width no scalar has
-//! is that many bytes, `u8[N]`), named `f_<offset>` or by the member name
-//! the class's asserts give it. A pointer's layout reads the machine's
-//! widths, so its `u8[N]` is any width (10 for x87, 16 for SSE, 32 for
-//! AVX); a class's layout reads the decompiled text, whose widest access
-//! is 16 bytes, so its only `u8[N]` is `u8[16]`. The text names only a
-//! `u8[16]` field, read as one `uint128_t`. An offset that overlaps the
-//! field before it, one whose bytes would run over the next offset
-//! accessed, one below the pointer and one only handed to calls is left
-//! out, and the plan says so. The
-//! prototype is the one stated for the function, else the one its
+//! widest access seen at its offset that can be a field (`u8`, `u16`,
+//! `u32` or `u64`; a class field read as floating point is `f32` or `f64`;
+//! a width no scalar has is that many bytes, `u8[N]`), named `f_<offset>`
+//! or by the member name the class's asserts give it. A pointer's layout
+//! reads the machine's widths, so its `u8[N]` is any width (10 for x87, 16
+//! for SSE, 32 for AVX); a class's layout reads the decompiled text, whose
+//! widest access is 16 bytes, so its only `u8[N]` is `u8[16]`. The text
+//! names only a `u8[16]` field, read as one `uint128_t`. A copy that runs
+//! over the next offset accessed is passed over for the widest access that
+//! does not, and a note says so. An offset that overlaps the field before
+//! it, one whose every access would run over the next offset, one below
+//! the pointer and one only handed to calls is left out, and the plan says
+//! so. The prototype is the one stated for the function, else the one its
 //! decompiled signature prints, with the parameter's type replaced, so the
 //! arity, the return and the other parameters stay what the text shows. A
 //! pointer or a reference to a type no prototype spells (a template class,
 //! a function, an array) is stated as `void *`, which is weaker and true.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use super::classes::{ClassLayout, FieldLabel};
 use super::decompile::abi::result_before_object;
@@ -153,7 +154,7 @@ pub fn from_pointer(
             "{name} is a class borer recovered: set_type states that class's fields under its name, so give the struct another name (apply=<Other>)"
         ));
     }
-    let found = super::render::layout_fields(p, a, o, spec)?;
+    let found = super::render::propose(p, a, o, spec)?;
     let fname = name_of(a, o, found.entry);
     let param = found.param.ok_or_else(|| {
         format!(
@@ -164,17 +165,21 @@ pub fn from_pointer(
     let mut notes: Vec<String> = Vec::new();
     let mut stated: Vec<(u64, String, TypeExpr)> = Vec::new();
     let mut end = 0u64;
-    for (&at, &width) in &found.widths {
-        let Ok(off) = u64::try_from(at) else {
+    for (i, field) in found.fields.iter().enumerate() {
+        let Some(&width) = field.widths.last() else {
+            continue;
+        };
+        let Ok(off) = u64::try_from(field.offset) else {
             notes.push(format!(
                 "-{:#x} is below the pointer: a container's field, left out",
-                at.unsigned_abs()
+                field.offset.unsigned_abs()
             ));
             continue;
         };
-        let next =
-            next_after(&found.widths, &found.addressed, at).and_then(|n| u64::try_from(n).ok());
-        let Some(ty) = field_type(width, false, off, next) else {
+        let next = found.fields.get(i + 1);
+        let next = next.and_then(|n| u64::try_from(n.offset).ok());
+        let widths = field.widths.iter().rev().map(|&w| (w, false));
+        let Some((kept, ty)) = widest_field(widths, off, next) else {
             notes.push(match next {
                 Some(next) if width > 0 => format!(
                     "{off:#x} is accessed {width} bytes wide, over the offset {next:#x} accessed; left out"
@@ -189,10 +194,16 @@ pub fn from_pointer(
             notes.push(format!("{off:#x} overlaps the field before it; left out"));
             continue;
         }
-        end = off.saturating_add(u64::from(width));
+        if let Some(next) = next.filter(|_| kept < width) {
+            notes.push(format!(
+                "{off:#x} is accessed {width} bytes wide, over the offset {next:#x} accessed; kept {kept} bytes wide"
+            ));
+        }
+        end = off.saturating_add(u64::from(kept));
         stated.push((off, format!("f_{off:x}"), ty));
     }
-    for &at in &found.addressed {
+    for at in found.fields.iter().filter(|f| f.widths.is_empty()) {
+        let at = at.offset;
         let sign = if at < 0 { "-" } else { "" };
         notes.push(format!(
             "{sign}{:#x} is only handed to calls, so it states no width; left out",
@@ -310,11 +321,11 @@ pub fn from_class(
 /// Returns the fields a class layout states, in offset order, and a note
 /// for each offset left out.
 ///
-/// Each field takes the widest access seen at its offset ([`field_type`]),
-/// named by the member name the class's asserts give it or `f_<offset>`;
-/// an offset of no width, one only addressed, one whose bytes would run
-/// over the next offset, and one overlapping the field before it are left
-/// out.
+/// Each field takes the widest access seen at its offset that can be a field
+/// ([`widest_field`]), a wider one passed over named in a note, and the
+/// member name the class's asserts give it or `f_<offset>`; an offset of no
+/// width, one only addressed, one whose every access would run over the next
+/// offset, and one overlapping the field before it are left out.
 ///
 /// # Arguments
 ///
@@ -330,9 +341,11 @@ pub(crate) fn stated_fields(layout: &ClassLayout) -> (Vec<(u64, String, TypeExpr
     let mut end = 0u64;
     for (&off, f) in &layout.fields {
         let bits = f.widths.iter().copied().max().unwrap_or(0);
-        let float = f.float_widths.contains(&bits);
-        let next = next_after(&layout.fields, &[], off);
-        let Some(ty) = field_type(u32::from(bits / 8), float, off, next) else {
+        let after = layout.fields.range((Excluded(off), Unbounded)).next();
+        let next = after.map(|(&n, _)| n);
+        let widths = f.widths.iter().rev();
+        let widths = widths.map(|w| (u32::from(w / 8), f.float_widths.contains(w)));
+        let Some((kept, ty)) = widest_field(widths, off, next) else {
             if f.address_taken > 0 && bits == 0 {
                 notes.push(format!(
                     "{off:#x} is only addressed (an embedded object), so it states no width; left out"
@@ -358,52 +371,56 @@ pub(crate) fn stated_fields(layout: &ClassLayout) -> (Vec<(u64, String, TypeExpr
             }
             Some(FieldLabel::Member(_) | FieldLabel::ReadBy(_)) | None => format!("f_{off:x}"),
         };
+        if let Some(next) = next.filter(|_| kept < u32::from(bits / 8)) {
+            notes.push(format!(
+                "{off:#x} is accessed {bits} bits wide, over the offset {next:#x} accessed; kept {} bits wide",
+                kept.saturating_mul(8)
+            ));
+        }
         taken.insert(label.clone(), off);
-        end = off.saturating_add(u64::from(bits / 8));
+        end = off.saturating_add(u64::from(kept));
         stated.push((off, label, ty));
     }
     (stated, notes)
 }
 
-/// Returns the first offset after `at` that a layout accesses: a key of
-/// `map` or a value of `sorted`, found by search in each.
+/// Returns the type of the field accessed at an offset, with its width in
+/// bytes.
+///
+/// The widest access is kept when a scalar has its width. A wider one is a
+/// copy that says nothing of what it covers, so the field takes the widest
+/// access that ends by the next offset: the scalar of that width, else that
+/// many bytes, `u8[N]` (16 for an SSE access, 32 for AVX, 10 for x87), which
+/// states no more than the width, so a float vector is not called an
+/// integer. Where none does, the offset states no field, so the next one
+/// keeps its own.
 ///
 /// # Arguments
 ///
-/// * `map` - The offsets accessed at a width, with what each holds.
-/// * `sorted` - Further offsets accessed, in ascending order.
-/// * `at` - The offset to look past.
-fn next_after<K: Ord + Copy, V>(map: &BTreeMap<K, V>, sorted: &[K], at: K) -> Option<K> {
-    let mapped = map.range((Bound::Excluded(at), Bound::Unbounded)).next();
-    let listed = sorted.get(sorted.partition_point(|&k| k <= at));
-    mapped
-        .map(|(&k, _)| k)
-        .into_iter()
-        .chain(listed.copied())
-        .min()
-}
-
-/// Returns the type of a field accessed `bytes` wide at `off`.
-///
-/// The scalar of that width, else that many bytes, `u8[N]` (16 for an SSE
-/// access, 32 for AVX, 10 for x87), which states the width and nothing of
-/// what the bytes hold, so a float vector is not called an integer.
-///
-/// # Arguments
-///
-/// * `bytes` - The width in bytes.
-/// * `float` - The field is read as floating point.
-/// * `off` - The field's offset.
-/// * `next` - The next offset accessed, which the bytes may not run over.
+/// * `widths` - Each width seen there in bytes, widest first, with whether
+///   it is read as floating point.
+/// * `off` - The offset.
+/// * `next` - The next offset accessed.
 ///
 /// # Returns
 ///
-/// The type, or `None` for no width, or bytes that run over `next`.
-fn field_type(bytes: u32, float: bool, off: u64, next: Option<u64>) -> Option<TypeExpr> {
-    scalar(bytes, float).or_else(|| {
-        let end = off.checked_add(u64::from(bytes))?;
-        (bytes > 0 && next.is_none_or(|n| end <= n))
-            .then(|| TypeExpr::Array(Box::new(TypeExpr::U8), u64::from(bytes)))
+/// The width and the type, or `None` when no access can be a field.
+fn widest_field(
+    widths: impl Iterator<Item = (u32, bool)>,
+    off: u64,
+    next: Option<u64>,
+) -> Option<(u32, TypeExpr)> {
+    let mut widths = widths.peekable();
+    let as_scalar = |(bytes, float)| Some((bytes, scalar(bytes, float)?));
+    let as_bytes = |bytes: u32| TypeExpr::Array(Box::new(TypeExpr::U8), u64::from(bytes));
+    let fits = |&(bytes, _): &(u32, bool)| {
+        let end = off.checked_add(u64::from(bytes));
+        bytes > 0 && end.is_some_and(|end| next.is_none_or(|n| end <= n))
+    };
+    let widest = *widths.peek()?;
+    as_scalar(widest).or_else(|| {
+        let kept = widths.find(fits)?;
+        as_scalar(kept).or_else(|| Some((kept.0, as_bytes(kept.0))))
     })
 }
 
@@ -720,7 +737,7 @@ mod tests {
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program, Section};
 
-    use super::{from_class, signature_proto, unnamed};
+    use super::{TypeExpr, from_class, signature_proto, unnamed, widest_field};
 
     /// An arm64 header prints a method's object as its first declared
     /// parameter, so a class layout types it all the same.
@@ -756,6 +773,26 @@ mod tests {
             .map(|(at, proto)| (*at, proto.spell()))
             .collect();
         assert_eq!(typed, [(0x1000, "void (GridS *)".to_owned())]);
+    }
+
+    /// A copy too wide for a scalar gives way to the widest access that ends
+    /// by the next offset, and states no field when none does; a scalar that
+    /// is itself the widest is kept.
+    #[test]
+    fn a_copy_gives_way_to_the_widest_access_that_fits() {
+        let bytes = |n| TypeExpr::Array(Box::new(TypeExpr::U8), n);
+        for (widths, next, kept) in [
+            (&[16, 8, 4][..], Some(0x84), Some((4, TypeExpr::U32))),
+            (&[16, 8, 4][..], Some(0x88), Some((8, TypeExpr::U64))),
+            (&[16, 8][..], Some(0x84), None),
+            (&[16, 8, 4][..], Some(0x90), Some((16, bytes(16)))),
+            (&[16][..], Some(0x84), None),
+            (&[4, 1][..], Some(0x82), Some((4, TypeExpr::U32))),
+            (&[0][..], None, None),
+        ] {
+            let seen = widths.iter().map(|&w| (w, false));
+            assert_eq!(widest_field(seen, 0x80, next), kept, "{widths:?} {next:?}");
+        }
     }
 
     /// A decompiled signature reads back as the prototype it prints, its

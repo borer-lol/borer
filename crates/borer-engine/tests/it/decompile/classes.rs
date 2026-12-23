@@ -1719,6 +1719,69 @@ fn an_applied_class_layout_types_a_qualified_method() {
     assert!(!qualified.contains("this->f_30"), "{qualified}");
 }
 
+/// A field a wide copy covers keeps the width it is read at.
+///
+/// One note names the copy that runs over the next field. Where every access
+/// at the copy's offset runs over it, that offset is left out and the next
+/// kept.
+#[test]
+fn a_wide_copy_leaves_the_fields_it_covers() {
+    use borer_engine::analysis::apply::{from_class, from_pointer};
+    use borer_engine::analysis::classes::class_layout;
+    let quads = [
+        0x48, 0x8b, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: mov rax,[rcx+0x80]
+        0x48, 0x03, 0x81, 0x88, 0x00, 0x00, 0x00, // ASM: add rax,[rcx+0x88]
+        0x0f, 0x10, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: movups xmm0,[rcx+0x80]
+        0x0f, 0x11, 0x02, // ASM: movups [rdx],xmm0
+        0x4c, 0x8d, 0x15, 0xe1, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xfe1]
+        0xc3, // ASM: ret
+    ];
+    let words = [
+        0x8b, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: mov eax,[rcx+0x80]
+        0x03, 0x81, 0x84, 0x00, 0x00, 0x00, // ASM: add eax,[rcx+0x84]
+        0x48, 0x03, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: add rax,[rcx+0x80]
+        0x0f, 0x10, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: movups xmm0,[rcx+0x80]
+        0x0f, 0x11, 0x02, // ASM: movups [rdx],xmm0
+        0x4c, 0x8d, 0x15, 0xdc, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xfdc]
+        0xc3, // ASM: ret
+    ];
+    let crossed = [
+        0x48, 0x8b, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: mov rax,[rcx+0x80]
+        0x03, 0x81, 0x84, 0x00, 0x00, 0x00, // ASM: add eax,[rcx+0x84]
+        0x0f, 0x10, 0x81, 0x80, 0x00, 0x00, 0x00, // ASM: movups xmm0,[rcx+0x80]
+        0x0f, 0x11, 0x02, // ASM: movups [rdx],xmm0
+        0x4c, 0x8d, 0x15, 0xe2, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xfe2]
+        0xc3, // ASM: ret
+    ];
+    let o = Overlay::default();
+    for (code, fields) in [
+        (&crossed[..], "struct GridS (0x88 bytes): 0x84 f_84 u32"),
+        (
+            &quads[..],
+            "struct GridS (0x90 bytes): 0x80 f_80 u64, 0x88 f_88 u64",
+        ),
+        (
+            &words[..],
+            "struct GridS (0x88 bytes): 0x80 f_80 u32, 0x84 f_84 u32",
+        ),
+    ] {
+        let sig = b"uint64_t __cdecl ns::Grid::Copy(ns::Box *)\0";
+        let p = program64_with_data(code, sig);
+        let a = Analysis::compute(&p);
+        let layout = class_layout(&p, &a, &o, "ns::Grid").expect("class found");
+        for plan in [
+            from_pointer(&p, &a, &o, "0x140001000,rcx", "GridS").expect("a plan"),
+            from_class(&p, &a, &o, &layout, "GridS").expect("a plan"),
+        ] {
+            let lines = plan.describe(&a, &o);
+            assert_eq!(lines.first().map(String::as_str), Some(fields), "{lines:?}");
+            let notes: Vec<&String> = lines.iter().filter(|l| l.starts_with('#')).collect();
+            assert_eq!(notes.len(), 1, "{lines:?}");
+            assert!(notes[0].contains("0x80 is accessed"), "{lines:?}");
+        }
+    }
+}
+
 /// Applies the layout of a class to the methods of an image.
 ///
 /// # Arguments
