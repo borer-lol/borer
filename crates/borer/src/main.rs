@@ -24,6 +24,7 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod background;
 mod catalog;
 mod cli;
 mod doctor;
@@ -103,10 +104,14 @@ struct BorerServer {
     /// The raw layout the loaded program was mapped by, so a reload maps
     /// it the same way.
     raw_load: Arc<RwLock<RawLoad>>,
-    /// Derived analysis of `program`, computed on first use and reset by `load_binary`.
+    /// Derived analysis of `program`, put here by the first request that
+    /// reads code and reset by `load_binary`.
     analysis: Arc<RwLock<Option<Arc<Analysis>>>>,
     /// Cold requests for this load share one computation until it is published.
     pending_analysis: Arc<Mutex<state::PendingAnalysis>>,
+    /// The analysis `load_binary` started, until a request publishes it or
+    /// the next load drops it. Locked after `program` and `pending_analysis`.
+    background: Arc<Mutex<background::Background>>,
     /// Coordinates two readers at the same cold miss in the sharing test.
     #[cfg(test)]
     cold_probe: Option<Arc<state::ColdProbe>>,
@@ -752,10 +757,11 @@ const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Sends a progress notification every [`PROGRESS_EVERY`] until aborted.
 ///
-/// The first call that needs the analysis pays for all of it, which on a
-/// large binary outlasts a client's tool timeout (Codex's is 60 s);
-/// a client that asked for progress resets its timer on each one. The
-/// walk has no total to report, so the progress is the ticks so far.
+/// The first call that needs the analysis waits for what is left of it,
+/// which on a large binary is all of it and outlasts a client's tool
+/// timeout (Codex's is 60 s); a client that asked for progress resets its
+/// timer on each one. The walk has no total to report, so the progress is
+/// the ticks so far.
 ///
 /// # Arguments
 ///
