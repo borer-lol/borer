@@ -1298,10 +1298,10 @@ fn step(
     }
     if instr.mnemonic() == Mnemonic::Lea
         && instr.op0_kind() == OpKind::Register
+        && instr.op0_register().size() == word
         && instr.memory_index() == Register::None
     {
-        let dst = instr.op0_register();
-        let base = instr.memory_base();
+        let (dst, base) = (instr.op0_register(), instr.memory_base());
         let tracked = if base == Register::RIP {
             let target = instr.ip_rel_memory_address();
             in_data(program, target).then_some(Tracked::Table(target))
@@ -1732,7 +1732,12 @@ mod tests {
     /// If analysis misses the function or a fact is another.
     #[test]
     fn a_value_not_followed_is_not_known() {
-        let codes: [&[u8]; 4] = [
+        let codes: [&[u8]; 5] = [
+            &[
+                0x8d, 0x7e, 0x01, // ASM: lea edi,[rsi+1]
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xc3, // ASM: ret
+            ],
             &[
                 0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call 0x1006
                 0xc3, // ASM: ret
@@ -1760,6 +1765,24 @@ mod tests {
             let got = left(code, BinaryFormat::Elf, MAKE);
             assert_eq!(got, Some(HandedBack::Unknown), "{code:02x?}");
         }
+    }
+
+    /// An address computed into half of a register replaces the receiver it
+    /// held, so a call after it is passed none.
+    ///
+    /// # Panics
+    ///
+    /// If the call is passed the receiver.
+    #[test]
+    fn a_narrow_address_replaces_the_receiver() {
+        let s = scan(&[
+            0x8d, 0x4a, 0x01, // ASM: lea ecx,[rdx+1]
+            0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call 0x1009
+            0xc3, // ASM: ret
+            0xc3, // ASM: ret
+        ]);
+        assert!(s.this_calls.is_empty(), "{:x?}", s.this_calls);
+        assert!(s.calls.contains(&(0x1009, 1, Tracked::Param(1))));
     }
 
     /// A sibling that returns cannot change the call's arguments.
