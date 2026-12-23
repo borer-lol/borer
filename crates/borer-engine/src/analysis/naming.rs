@@ -1317,7 +1317,7 @@ fn outside_brackets(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
 /// # Arguments
 ///
 /// * `text` - The text.
-fn without_literals(text: &str) -> Cow<'_, str> {
+pub(super) fn without_literals(text: &str) -> Cow<'_, str> {
     if !text.contains('\'') {
         return Cow::Borrowed(text);
     }
