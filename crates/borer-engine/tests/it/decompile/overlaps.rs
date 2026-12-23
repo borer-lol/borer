@@ -284,6 +284,69 @@ fn the_finished_text_keeps_the_wide_store_of_each_path() {
     }
 }
 
+/// The header says how long a slot is that the text reads past its type.
+#[test]
+fn a_slot_read_past_its_type_is_said_to_be_as_long_as_its_store() {
+    let text = finished(&HALF_OVER_TWO_PATHS);
+    let note = "\n// local_40 is 32 bytes: its type says the first 16,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// Returns the finished text of a function that runs `stores` and returns
+/// the qword at `[rsp+0x48]`.
+///
+/// # Arguments
+///
+/// * `stores` - The code before the read.
+fn upper_half_after(stores: &[u8]) -> String {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(stores);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    finished(&code)
+}
+
+/// A slot is as long as a store to it that has no model.
+#[test]
+fn a_slot_read_past_an_unmodeled_store_is_said_to_be_as_long() {
+    let text = upper_half_after(&UNMODELED_32);
+    let note = "\n// local_40 is 32 bytes: its type says the first 16,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// A slot an 8-byte store declares is said to hold 8 bytes by its type,
+/// whatever longer store follows.
+#[test]
+fn a_slot_declared_narrower_than_its_store_is_said_to_be_so() {
+    let mut stores = vec![0x48, 0x89, 0x54, 0x24, 0x30]; // ASM: mov [rsp+0x30],rdx
+    stores.extend_from_slice(&COPY_32);
+    let text = upper_half_after(&stores);
+    assert!(text.contains("uint64_t local_40;"), "{text}");
+    let note = "\n// local_40 is 32 bytes: its type says the first 8,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// A slot the text declares as an array is as long as the array says.
+#[test]
+fn a_slot_declared_as_an_array_has_no_note_of_its_length() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+        0x44, 0x0f, 0xb6, 0x44, 0x14, 0x30, // ASM: movzx r8d,byte [rsp+rdx+0x30]
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x4c, 0x01, 0xc0, // ASM: add rax,r8
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = finished(&code);
+    assert!(text.contains("uint128_t local_40[4];"), "{text}");
+    assert!(!text.contains("// local_40 is "), "{text}");
+}
+
 /// A store only the upper half of a 32-byte load reads is no dead store.
 #[test]
 fn a_wide_load_reads_the_store_in_its_upper_half() {

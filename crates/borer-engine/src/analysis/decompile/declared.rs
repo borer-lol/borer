@@ -222,12 +222,21 @@ pub(super) fn slot_types(
         .collect()
 }
 
-/// Returns the declared stack slots, by frame offset, with their types.
-pub(super) fn collect_slots(declared: &BTreeMap<Key, Ty>) -> Vec<(i64, Ty)> {
+/// Returns the declared stack slots, by frame offset, with their types and
+/// names.
+///
+/// # Arguments
+///
+/// * `declared` - The variables the lifting declares, with their types.
+/// * `names` - The name resolver.
+pub(super) fn collect_slots(
+    declared: &BTreeMap<Key, Ty>,
+    names: &Names<'_>,
+) -> Vec<(i64, Ty, String)> {
     declared
         .iter()
         .filter_map(|(k, t)| match k {
-            Key::Slot(o) => Some((*o, *t)),
+            Key::Slot(o) => Some((*o, *t, names.slot(*o))),
             Key::Reg(_)
             | Key::Global(..)
             | Key::Tmp(_)
