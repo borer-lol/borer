@@ -689,8 +689,9 @@ impl WalkState<'_> {
     }
 
     /// Tells whether a walked function's own code never returns: no block
-    /// returns or leaves the function by a jump, and the paths that end
-    /// end at a trap or at a call to a function known never to return.
+    /// returns or leaves the function by a jump, and either some path ends,
+    /// each that does at a trap or at a call to a function known never to
+    /// return, or the function is a closed loop.
     ///
     /// A compiler's clone of a function that never returns (GCC's
     /// `.constprop`, `.isra` and `.part` copies) carries no name the
@@ -698,23 +699,36 @@ impl WalkState<'_> {
     /// live code right after the call, so only its body says it never
     /// returns.
     ///
+    /// A closed loop is proven only by direct branches between blocks with no
+    /// byte skipped. A call in it may hide the way out: a retpoline thunk is
+    /// a call whose callee rewrites the return address, then a loop only
+    /// speculation runs. So may a jump table read short, an instruction that
+    /// did not decode, and code the runtime resumes the function at
+    /// ([`Self::extra_roots`]). None of these is taken as proof. A walk the
+    /// fuel cut has an edge to a block it lacks, so it is none either, nor is
+    /// a function no block was read of.
+    ///
     /// # Arguments
     ///
     /// * `f` - The walked function.
     fn ends_every_path(&self, f: &Function) -> bool {
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
         let mut ends = false;
+        let mut closed = !f.blocks.is_empty() && !self.extra_roots.contains_key(&f.entry);
         for b in &f.blocks {
             let stays = b.successors.iter().all(|s| inside.contains(s));
             match b.term {
                 BlockTerm::Ret => return false,
-                BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Fall | BlockTerm::Indirect => {
-                    if !stays || b.successors.is_empty() {
-                        return false;
-                    }
+                BlockTerm::Jmp | BlockTerm::Cond | BlockTerm::Fall | BlockTerm::Indirect
+                    if !stays || b.successors.is_empty() =>
+                {
+                    return false;
                 }
+                BlockTerm::Jmp | BlockTerm::Cond => {}
+                BlockTerm::Fall => closed &= b.successors.contains(&b.end),
+                BlockTerm::Indirect => closed = false,
                 BlockTerm::Invalid => ends = true,
-                BlockTerm::Call if stays && !b.successors.is_empty() => {}
+                BlockTerm::Call if stays && !b.successors.is_empty() => closed = false,
                 BlockTerm::Call => {
                     if !self.calls_noreturn(b.start, b.end) {
                         return false;
@@ -723,7 +737,7 @@ impl WalkState<'_> {
                 }
             }
         }
-        ends
+        ends || closed
     }
 
     /// Tells whether the call ending a block reaches a function known never
