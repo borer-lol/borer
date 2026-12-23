@@ -1460,6 +1460,13 @@ fn float_elem(e: &Expr) -> Option<Elem> {
     }
 }
 
+/// What a 128-bit global's declaration starts with, up to its address.
+const WIDE_GLOBAL: &str = "uint128_t g128_";
+
+/// The phrases one of which every vector type's name holds: a lane's
+/// width and the `x` before the lane count ([`Vt::name`]).
+const LANE_COUNTS: [&str; 4] = ["8x", "16x", "32x", "64x"];
+
 /// Puts what a finished text's vector code needs into its declarations:
 /// the typedef of every vector type it names, and the value of every
 /// 128-bit constant it reads from read-only data.
@@ -1478,6 +1485,9 @@ fn float_elem(e: &Expr) -> Option<Elem> {
 ///
 /// The text with its vector types and constants declared, or unchanged.
 pub(super) fn declare(text: &str, program: &Program) -> String {
+    if !text.contains(WIDE_GLOBAL) && !LANE_COUNTS.iter().any(|p| text.contains(p)) {
+        return text.to_owned();
+    }
     let words: std::collections::BTreeSet<&str> = text
         .lines()
         .filter(|l| !l.starts_with("//"))
@@ -1536,7 +1546,7 @@ fn is_word(c: char) -> bool {
 /// * `line` - One line of the text, `uint128_t g128_1090; // @ 0x1090`.
 /// * `program` - The image.
 fn constant(line: &str, program: &Program) -> Option<String> {
-    let rest = line.strip_prefix("uint128_t g128_")?;
+    let rest = line.strip_prefix(WIDE_GLOBAL)?;
     let (hex, at) = rest.split_once("; // @ 0x")?;
     let addr = u64::from_str_radix(hex, 16).ok()?;
     if u64::from_str_radix(at, 16).ok()? != addr {
@@ -1560,4 +1570,25 @@ fn constant(line: &str, program: &Program) -> Option<String> {
     Some(format!(
         "static const uint128_t g128_{hex} = {value}; // @ {addr:#x}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Elem, LANE_COUNTS, Vt};
+
+    /// Every vector type's name holds a phrase [`super::declare`] asks
+    /// for, so no text that names one is handed back undeclared.
+    ///
+    /// # Panics
+    ///
+    /// When a name holds none.
+    #[test]
+    fn every_vector_type_holds_a_phrase() {
+        for elem in Elem::ALL {
+            for whole in [true, false] {
+                let name = Vt { elem, whole }.name();
+                assert!(LANE_COUNTS.iter().any(|p| name.contains(p)), "{name}");
+            }
+        }
+    }
 }

@@ -578,8 +578,10 @@ fn pointee_of(ty: &str) -> Option<&str> {
 ///
 /// * `text` - A decompilation, parameter types already applied.
 pub(super) fn spell_index(text: &str) -> String {
-    let pointees = index_pointees(text);
-    let chars = char_pointers(text);
+    let (pointees, chars) = (index_pointees(text), char_pointers(text));
+    if pointees.is_empty() && chars.is_empty() {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         if line.trim_start().starts_with("//") {
@@ -607,12 +609,10 @@ fn char_pointers(text: &str) -> BTreeMap<String, &'static str> {
         "unsigned char" => Some("uint8_t"),
         _ => None,
     };
-    let mut out = BTreeMap::new();
-    for (name, ty) in signature_params(text) {
-        if let Some(r) = pointee_of(&ty).and_then(reads) {
-            out.insert(name, r);
-        }
-    }
+    let mut out: BTreeMap<String, &'static str> = signature_params(text)
+        .into_iter()
+        .filter_map(|(name, ty)| Some((name, pointee_of(&ty).and_then(reads)?)))
+        .collect();
     for line in text.lines() {
         let Some((ty, items)) = vars::declaration(line) else {
             continue;
@@ -757,12 +757,10 @@ fn element_of(
 ///
 /// * `text` - The function.
 fn index_pointees(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (name, ty) in typed_pointers(text) {
-        if let Some(pointee) = pointee_of(&ty) {
-            out.insert(name, pointee.to_owned());
-        }
-    }
+    let mut out: BTreeMap<String, String> = typed_pointers(text)
+        .into_iter()
+        .filter_map(|(name, ty)| Some((name, pointee_of(&ty)?.to_owned())))
+        .collect();
     for line in text.lines() {
         let Some((ty, items)) = vars::declaration(line) else {
             continue;
@@ -1334,7 +1332,7 @@ fn word_function(count: usize, name: &str, word: &str) -> String {
 ///
 /// The text with its pointer calls typed.
 pub(super) fn callable_pointers(text: &str, word: &str) -> String {
-    if !text.contains("(*") {
+    if !text.contains("(*") || text.lines().all(|l| pointer_calls(l).is_empty()) {
         return text.to_owned();
     }
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
