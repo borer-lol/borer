@@ -1,7 +1,9 @@
 //! Protection signals: anti-analysis sites, license checks and packer
 //! evidence.
 
+use super::coverage::{Caller, Cause, Coverage};
 use super::*;
+use crate::cancel::Cancel;
 
 /// Most sites listed per anti-analysis technique.
 pub(super) const ANTI_SITES_MAX: usize = 12;
@@ -357,7 +359,9 @@ pub(super) struct Check {
 /// functions that take input (a call to argv, `scanf`, `recv`) and test a
 /// value computed from it: a compare of what was read against a constant
 /// or a call's result. Those are listed apart from the phrase-named rows,
-/// since their claim rests on the flow, not on a string.
+/// since their claim rests on the flow, not on a string. That pass reads
+/// a bounded number of functions, and the first line counts the ones each
+/// bound left unread.
 ///
 /// # Arguments
 ///
@@ -447,17 +451,20 @@ fn checks_of(p: &Program, a: &Analysis, o: &Overlay) -> (Summary, String) {
     rows.sort_by_key(|c| (std::cmp::Reverse(c.constants.len()), c.entry));
     let (checks, mentions): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|c| !c.constants.is_empty());
-    let readers = input_readers(p, a, o, &found, bits);
+    let (readers, coverage) = input_readers(p, a, o, &found, bits);
     let summary = Summary::new(
         format!(
-            "{} function{} judge a key, serial or license{}",
+            "{} function{} judge a key, serial or license{}{}",
             checks.len(),
             plural(checks.len()),
             if readers.is_empty() {
                 String::new()
             } else {
                 format!("; {} more test what they read", readers.len())
-            }
+            },
+            coverage
+                .note()
+                .map_or_else(String::new, |note| format!("; input APIs: {note}"))
         ),
         checks.len(),
         checks.iter().map(|c| c.entry),
@@ -597,7 +604,9 @@ pub(super) fn input_api(s: &Symbol) -> bool {
 /// constant somewhere in the function, because a reader that compares
 /// sizes and limits against round numbers is ordinary code. Phrase-named
 /// functions are left to the main table; this pass only adds what no
-/// string names.
+/// string names. The callers within the bounds the resolver read uses are
+/// decompiled ([`within_bounds`]) and the rest counted. A raised cancel
+/// flag reads no further symbol, function or caller.
 ///
 /// # Arguments
 ///
@@ -609,16 +618,17 @@ pub(super) fn input_api(s: &Symbol) -> bool {
 ///
 /// # Returns
 ///
-/// The reader checks, the most telling constants first, then by entry.
+/// The reader checks, the most telling constants first, then by entry, and
+/// how many of the input API callers were read and what each bound left.
 pub(super) fn input_readers(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     phrased: &BTreeMap<u64, BTreeSet<String>>,
     bits: Option<u32>,
-) -> Vec<Check> {
+) -> (Vec<Check>, Coverage<Caller>) {
     let mut imports: BTreeSet<u64> = BTreeSet::new();
-    for sym in &p.symbols {
+    for sym in p.symbols.iter().take_while(|_| !Cancel::raised()) {
         if matches!(sym.kind, SymbolKind::Import) && input_api(sym) {
             for site in a.xrefs_to(sym.addr) {
                 if let Some(entry) = site.from_entry {
@@ -627,8 +637,8 @@ pub(super) fn input_readers(
             }
         }
     }
-    let mut rows: Vec<Check> = Vec::new();
-    for f in &a.functions {
+    let mut callers: Vec<u64> = Vec::new();
+    for f in a.functions.iter().take_while(|_| !Cancel::raised()) {
         if phrased.contains_key(&f.entry) {
             continue;
         }
@@ -641,22 +651,46 @@ pub(super) fn input_readers(
             || f.callees
                 .iter()
                 .any(|c| a.symbol_at(p, *c).is_some_and(input_api));
-        if !reads {
-            continue;
+        if reads {
+            callers.push(f.entry);
         }
-        if !crate::analysis::decompile::decompile(p, a, o, f.entry)
-            .is_some_and(|t| computed_vs_external(&t))
-        {
-            continue;
+    }
+    let (chosen, mut coverage) = within_bounds(a, &callers);
+    let mut rows: Vec<Check> = Vec::new();
+    for entry in chosen {
+        match tests_input(p, a, o, entry) {
+            Some(true) => rows.push(Check {
+                entry,
+                phrases: Vec::new(),
+                constants: bits.map_or_else(Vec::new, |b| check_constants(p, a, entry, b)),
+            }),
+            Some(false) => {}
+            None => coverage.cut(Cause::NotDecompiled, 1),
         }
-        rows.push(Check {
-            entry: f.entry,
-            phrases: Vec::new(),
-            constants: bits.map_or_else(Vec::new, |b| check_constants(p, a, f.entry, b)),
-        });
     }
     rows.sort_by_key(|c| (std::cmp::Reverse(c.constants.len()), c.entry));
-    rows
+    (rows, coverage)
+}
+
+/// Tells whether one input API caller tests a value computed from what it
+/// read ([`computed_vs_external`]).
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `entry` - The caller's entry.
+///
+/// # Returns
+///
+/// The answer, or `None` when the function does not decompile or the cancel
+/// flag was raised before or while it did, so the caller counts as unread.
+fn tests_input(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Option<bool> {
+    let text = (!Cancel::raised())
+        .then(|| crate::analysis::decompile::decompile(p, a, o, entry))
+        .flatten()?;
+    (!Cancel::raised()).then(|| computed_vs_external(&text))
 }
 
 /// Assignment operators as the decompiler writes them, plain and
@@ -859,7 +893,27 @@ pub(super) fn telling_constant(v: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::says_phrase;
+    use super::{says_phrase, tests_input};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::cancel::Cancel;
+    use crate::program::Program;
+
+    /// An input API caller whose decompile is cancelled counts as unread,
+    /// not as one that tests nothing it read.
+    ///
+    /// # Panics
+    ///
+    /// When the cancelled read gives an answer, or the whole one does not.
+    #[test]
+    fn a_cancelled_input_reader_gives_no_answer() {
+        let p = Program::raw_x64(&[0xc3]);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let cancel = Cancel::new();
+        cancel.raise();
+        assert_eq!(cancel.within(|| tests_input(&p, &a, &o, 0x1000)), None);
+        assert_eq!(tests_input(&p, &a, &o, 0x1000), Some(false));
+    }
 
     /// A phrase counts as a word or its plural, not inside another word.
     ///
