@@ -2,6 +2,7 @@
 //! result type and its parameters, as the `// signature:` line prints them.
 
 use super::*;
+use crate::analysis::Signature;
 use crate::analysis::typelib::{self, Decl};
 use crate::program::{BinaryFormat, SymbolKind};
 
@@ -59,7 +60,7 @@ pub(super) fn head(ctx: &Ctx<'_>, f: &Function, params: &Params, value_return: b
     }
     let wide = wide_params(&params.typed, &list, ctx.bitness);
     if let Some(r) = result_at.filter(|r| *r < list.len()) {
-        let at = abi::indirect_result_position(ctx.this_param);
+        let at = abi::indirect_result_position(lists_this(ctx.overlay, f.entry, ctx.this_param));
         let result = list.remove(r);
         list.insert(at.min(list.len()), result);
     }
@@ -437,9 +438,62 @@ fn lead(ctx: &Ctx<'_>) -> usize {
 pub(super) fn stated_lead(overlay: &Overlay, f: &Function) -> Option<usize> {
     let sig = f.signature.as_ref()?;
     let proto = overlay.prototypes.get(&f.entry)?;
-    let mut names = proto.params.iter().map(|q| q.name.as_str());
-    (names.next()? == "this")
-        .then(|| 1 + usize::from(sig.by_pointer && names.next() == Some("result")))
+    let result = proto.params.get(1).is_some_and(|q| q.name == "result");
+    lists_this(overlay, f.entry, false).then(|| 1 + usize::from(sig.by_pointer && result))
+}
+
+/// Tells whether a function lists its object before anything else, the
+/// address of its result included.
+///
+/// Its own header says `this`, or a stated prototype names its first
+/// parameter so.
+///
+/// # Arguments
+///
+/// * `overlay` - The stated prototypes.
+/// * `entry` - The function's entry.
+/// * `this` - The function's own first parameter is `this`.
+pub(super) fn lists_this(overlay: &Overlay, entry: u64, this: bool) -> bool {
+    let stated = overlay.prototypes.get(&entry);
+    this || stated.is_some_and(|p| p.params.first().is_some_and(|q| q.name == "this"))
+}
+
+/// Tells whether the hidden pointer to a class a function returns by value
+/// stands among its positions, before the declared parameters.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `sig` - The function's signature.
+pub(super) fn lists_result(program: &Program, sig: &Signature) -> bool {
+    sig.by_pointer && abi::result_at(program).takes_place()
+}
+
+/// Returns how many positions come before the parameters a function's
+/// signature declares.
+///
+/// A stated prototype says it ([`stated_lead`]). Without one they are its
+/// object and the hidden result ([`lists_result`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `overlay` - The stated prototypes.
+/// * `f` - The function.
+/// * `this` - Its first parameter is `this`.
+pub(super) fn declared_lead(
+    program: &Program,
+    overlay: &Overlay,
+    f: &Function,
+    this: bool,
+) -> usize {
+    stated_lead(overlay, f).unwrap_or_else(|| {
+        let result = f
+            .signature
+            .as_ref()
+            .is_some_and(|s| lists_result(program, s));
+        usize::from(this) + usize::from(result)
+    })
 }
 
 /// Returns a declaration's parameter types in the order of the header

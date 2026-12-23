@@ -27,14 +27,13 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::classes::{ClassLayout, FieldLabel};
-use super::decompile::abi::result_before_object;
+use super::decompile::abi::{self, ResultAt};
 use super::edit::{Change, to};
 use super::naming::split_params;
 use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, is_type_word};
 use super::schema::{signature_line, signature_params};
 use super::utypes::{self, TypeExpr, UserType, build_struct};
 use super::{Analysis, Overlay, bare_name, name_of};
-use crate::isa::Isa;
 use crate::program::Program;
 
 /// A struct to define and the prototypes that type a pointer with it.
@@ -257,9 +256,9 @@ pub fn class_named(
 ///
 /// A method whose prototype cannot be read, that takes no parameter, or
 /// whose first one is not the object ([`not_the_object`]) is left out with a
-/// note; the struct is still defined. Only an x86 header tells `this`: on
-/// another target the type a signature declares first stands where the object
-/// does, so it is no evidence against it.
+/// note; the struct is still defined. Only an x86 and an arm64 header tell
+/// `this`: on another target the type a signature declares first stands where
+/// the object does, so it is no evidence against it.
 ///
 /// # Arguments
 ///
@@ -510,19 +509,27 @@ fn typed(
             let own = name_of(a, o, entry);
             let printed = signature_line(&text).and_then(signature_params);
             let first = printed.and_then(|params| params.into_iter().next());
-            (signature_proto(&text, bare_name(&own))?, first)
+            let mut proto = signature_proto(&text, bare_name(&own))?;
+            drop_own_result(p, a, o, entry, &mut proto);
+            (proto, first)
         }
     };
     let param = match which {
         Typed::At(param) => param,
         Typed::Object(class) => {
             let sig = a.function(entry).and_then(|f| f.signature.as_ref());
-            if sig.is_some_and(|s| s.by_pointer) && result_before_object(p) {
-                return Err("its hidden result may come before its object".to_owned());
+            match abi::result_at(p) {
+                ResultAt::BeforeObject if sig.is_some_and(|s| s.by_pointer) => {
+                    return Err("its hidden result may come before its object".to_owned());
+                }
+                ResultAt::BeforeObject
+                | ResultAt::AfterObject
+                | ResultAt::OwnRegister
+                | ResultAt::OwnRegisterOrPlace => {}
             }
             let stated = o.prototypes.contains_key(&entry);
             let declared = sig.is_some() && !stated;
-            let tells_this = matches!(p.arch.isa(), Some(Isa::X86 { .. }));
+            let tells_this = abi::tells_this(p);
             let other = |first: &String| {
                 if declared && !tells_this {
                     first.get(name_start(first)..) == Some("result")
@@ -554,6 +561,30 @@ fn typed(
     };
     utypes::short_enough("a prototype as spelled", &proto.spell()).map_err(|e| e.to_string())?;
     Ok(proto)
+}
+
+/// Takes the `result` a header lists out of the prototype read from it,
+/// where the convention passes that address apart from the parameters.
+///
+/// A prototype states argument places, and `x8` on arm64 is none: left in,
+/// `result` would take the place of the parameter after it.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names, types and prototypes.
+/// * `entry` - The function.
+/// * `proto` - The prototype its header reads as.
+fn drop_own_result(p: &Program, a: &Analysis, o: &Overlay, entry: u64, proto: &mut Proto) {
+    if abi::result_at(p).takes_place() {
+        return;
+    }
+    let listed = abi::of(p, a, o, entry).filter(|f| f.indirect_result.is_some());
+    let at = listed.map(|f| abi::indirect_result_position(f.this));
+    if let Some(at) = at.filter(|at| *at < proto.params.len()) {
+        proto.params.remove(at);
+    }
 }
 
 /// Tells whether a method's first parameter shows something other than its
@@ -735,27 +766,38 @@ mod tests {
     use crate::analysis::classes::ClassLayout;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::{Analysis, Overlay};
+    use crate::num::from_usize;
     use crate::program::{Arch, Program, Section};
 
     use super::{TypeExpr, from_class, signature_proto, unnamed, widest_field};
 
-    /// An arm64 header prints a method's object as its first declared
-    /// parameter, so a class layout types it all the same.
-    #[test]
-    fn a_header_that_tells_no_this_has_its_object_typed() {
-        let code: Vec<u8> = [
-            0xb900_0801_u32, // ASM: str w1, [x0, #0x8]
-            0xd65f_03c0,     // ASM: ret
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-        let text = Section::mapped(".text", 0x1000, 0, 8, false, true);
-        let p = Program::raw(code, Arch::Arm64, 0, Some(0x1000), vec![text]);
+    /// Spells the prototypes a class layout with one field, at offset 8,
+    /// states for a method of `ns::Grid`.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `code` - The method's instructions.
+    /// * `name` - Its qualified name.
+    /// * `signature` - Its signature string.
+    ///
+    /// # Errors
+    ///
+    /// When no function starts at the code or [`from_class`] makes no plan.
+    fn typed_method(
+        arch: Arch,
+        code: &[u32],
+        name: &str,
+        signature: &str,
+    ) -> Result<Vec<String>, String> {
+        let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let size = from_usize(code.len());
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let p = Program::raw(code, arch, 0, Some(0x1000), vec![text]);
         let mut a = Analysis::compute(&p);
-        let f = a.function_mut(0x1000).expect("a function");
-        f.name = Some("ns::Grid::Set".to_owned());
-        f.signature = parse_signature("void __cdecl ns::Grid::Set(int)");
+        let f = a.function_mut(0x1000).ok_or("no function")?;
+        f.name = Some(name.to_owned());
+        f.signature = parse_signature(signature);
         assert!(f.signature.is_some());
         let mut layout = ClassLayout {
             name: "ns::Grid".to_owned(),
@@ -766,13 +808,65 @@ mod tests {
         };
         let field = layout.fields.entry(8).or_default();
         field.widths.insert(32);
-        let plan = from_class(&p, &a, &Overlay::default(), &layout, "GridS").expect("a plan");
-        let typed: Vec<(u64, String)> = plan
+        let plan = from_class(&p, &a, &Overlay::default(), &layout, "GridS")?;
+        Ok(plan
             .prototypes
             .iter()
-            .map(|(at, proto)| (*at, proto.spell()))
-            .collect();
-        assert_eq!(typed, [(0x1000, "void (GridS *)".to_owned())]);
+            .map(|(_, proto)| proto.spell())
+            .collect())
+    }
+
+    /// Spells the prototypes [`typed_method`] does for `ns::Grid::Set(int)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `code` - The method's instructions.
+    ///
+    /// # Errors
+    ///
+    /// As [`typed_method`].
+    fn typed_setter(arch: Arch, code: &[u32]) -> Result<Vec<String>, String> {
+        let signature = "void __cdecl ns::Grid::Set(int)";
+        typed_method(arch, code, "ns::Grid::Set", signature)
+    }
+
+    /// An A32 header prints a method's object as its first declared
+    /// parameter, so a class layout types it all the same.
+    #[test]
+    fn a_header_that_tells_no_this_has_its_object_typed() {
+        let code = [
+            0xe580_1008, // ASM: str r1, [r0, #0x8]
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        let typed = typed_setter(Arch::Arm, &code).expect("a plan");
+        assert_eq!(typed, ["void (GridS *)"]);
+    }
+
+    /// An arm64 header tells `this`, so a class layout types it and leaves
+    /// the declared parameter after it as it is.
+    #[test]
+    fn an_arm64_method_has_its_this_typed() {
+        let code = [
+            0xb900_0801, // ASM: str w1, [x0, #0x8]
+            0xd65f_03c0, // ASM: ret
+        ];
+        let typed = typed_setter(Arch::Arm64, &code).expect("a plan");
+        assert_eq!(typed, ["void (GridS *this, int)"]);
+    }
+
+    /// An arm64 method's result pointer travels in `x8`, so the prototype a
+    /// class layout states lists none, which would stand for `x1`.
+    #[test]
+    fn an_arm64_result_pointer_is_no_stated_parameter() {
+        let code = [
+            0xb940_0809, // ASM: ldr w9, [x0, #0x8]
+            0xb900_0109, // ASM: str w9, [x8]
+            0xd65f_03c0, // ASM: ret
+        ];
+        let signature = "ns::Rect ns::Grid::Bounds() const";
+        let typed = typed_method(Arch::Arm64, &code, "ns::Grid::Bounds", signature);
+        assert_eq!(typed, Ok(vec!["ns::Rect (GridS *this)".to_owned()]));
     }
 
     /// A copy too wide for a scalar gives way to the widest access that ends

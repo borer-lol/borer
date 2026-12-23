@@ -37,9 +37,9 @@ pub(crate) mod rv;
 mod stubs;
 
 pub(crate) use conv::*;
-pub(crate) use function::{indirect_result_position, of, result_before_object};
+pub(crate) use function::{ResultAt, indirect_result_position, of, result_at};
 pub(in crate::analysis::decompile) use function::{saved, shape};
-pub(in crate::analysis) use object::ArgReads;
 pub(in crate::analysis::decompile) use object::takes_this;
+pub(in crate::analysis) use object::{ArgReads, tells_this};
 pub(crate) use runtime::call_text;
 pub(crate) use stubs::{bound, reached};
