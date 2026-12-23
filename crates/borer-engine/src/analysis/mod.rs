@@ -493,6 +493,13 @@ pub enum ObjectClaim {
 }
 
 impl Signature {
+    /// Returns what qualifies the function's name, a class or a namespace;
+    /// `None` for an unqualified name and for one directly in an anonymous
+    /// namespace, which is no class.
+    pub(crate) fn class(&self) -> Option<&str> {
+        classes::class_of(&self.name).filter(|c| !c.ends_with(naming::ANONYMOUS))
+    }
+
     /// Tells whether the function takes an object before its parameters.
     ///
     /// Where the string leaves it open, a function with a qualified name
@@ -506,8 +513,7 @@ impl Signature {
             ObjectClaim::Static => false,
             ObjectClaim::Virtual | ObjectClaim::Method => true,
             ObjectClaim::Unsaid => {
-                classes::class_of(&self.name).is_some()
-                    && places > self.params.len() + usize::from(self.by_pointer)
+                self.class().is_some() && places > self.params.len() + usize::from(self.by_pointer)
             }
         }
     }

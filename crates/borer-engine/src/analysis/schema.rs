@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::classes::{class_of, deref_call, field_names};
+use super::decompile::line::opening_paren;
 use super::encode::{frame_offsets, literal, packed_components};
 use super::{Analysis, Overlay, name_of, plain_text_cached, resolve};
 use crate::fxmap::FxHashMap;
@@ -648,8 +649,44 @@ pub(crate) fn signature_line(text: &str) -> Option<&str> {
         .find_map(|l| l.trim().strip_prefix("// signature: "))
 }
 
+/// Splits a signature line at its parameter list, the last balanced one.
+///
+/// A name holds parentheses of its own (`(anonymous namespace)::Load`,
+/// `ns::Less::operator()`, `Bind<void (int)>::Run`), so the first `(` may
+/// not open the list.
+///
+/// # Arguments
+///
+/// * `sig` - The signature as the line spells it.
+///
+/// # Returns
+///
+/// The result type with the name ([`super::naming::split_name`] parts
+/// them) and the text inside the list, or `None` when the line has no
+/// balanced list.
+pub(crate) fn signature_split(sig: &str) -> Option<(&str, &str)> {
+    let close = sig.rfind(')')?;
+    let open = opening_paren(sig, close)?;
+    Some((sig.get(..open)?.trim_end(), sig.get(open + 1..close)?))
+}
+
+/// Returns the result type a signature line spells, its stars included.
+///
+/// # Arguments
+///
+/// * `sig` - The signature as the line spells it.
+///
+/// # Returns
+///
+/// The type, or `None` when the line has no parameter list or no type
+/// before the name.
+pub(crate) fn result_type(sig: &str) -> Option<&str> {
+    let (ret, _) = super::naming::split_name(signature_split(sig)?.0);
+    Some(ret.trim()).filter(|ret| !ret.is_empty())
+}
+
 /// The parameter texts of a signature line, split at the top-level commas
-/// of its last balanced parameter list.
+/// of its parameter list ([`signature_split`]).
 ///
 /// # Arguments
 ///
@@ -659,24 +696,7 @@ pub(crate) fn signature_line(text: &str) -> Option<&str> {
 ///
 /// The parameters, or `None` when the line has no balanced list.
 pub(crate) fn signature_params(sig: &str) -> Option<Vec<String>> {
-    let sig = sig.trim_end();
-    let close = sig.rfind(')')?;
-    let mut depth = 0i32;
-    let mut open = None;
-    for (i, b) in sig.bytes().enumerate().take(close + 1).rev() {
-        match b {
-            b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    open = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(split_args(&sig[open? + 1..close]))
+    signature_split(sig).map(|(_, params)| split_args(params))
 }
 
 /// The parameter names a function's `// signature:` line declares, in order:
@@ -1434,9 +1454,7 @@ pub(crate) fn returned_bytes(
     {
         return Some(n);
     }
-    let head = sig.split('(').next()?;
-    let (ty, _) = head.trim().rsplit_once(' ')?;
-    scalar_bytes(ty.trim())
+    scalar_bytes(result_type(sig)?)
 }
 
 /// Returns what a reader adds to its cursor: the right side of the first
@@ -1883,6 +1901,45 @@ if (rax != 0) {
 }
 return 0;
 ";
+
+    /// A signature line splits at its parameter list, whatever parentheses
+    /// the function's name holds, and its result type stands apart from the
+    /// whole name.
+    ///
+    /// # Panics
+    ///
+    /// When a part differs from the line.
+    #[test]
+    fn a_signature_line_splits_past_the_parentheses_of_a_name() {
+        for (sig, ret, name, params) in [
+            ("void f(void)", "void", "f", "void"),
+            (
+                "float (anonymous namespace)::Half(float a1)",
+                "float",
+                "(anonymous namespace)::Half",
+                "float a1",
+            ),
+            (
+                "bool ns::Less::operator()(ns::Less *this, int a2) const",
+                "bool",
+                "ns::Less::operator()",
+                "ns::Less *this, int a2",
+            ),
+            (
+                "char *Bind<void (int)>::Run(uint64_t (*a1)(uint64_t))",
+                "char *",
+                "Bind<void (int)>::Run",
+                "uint64_t (*a1)(uint64_t)",
+            ),
+        ] {
+            let (head, list) = signature_split(sig).expect(sig);
+            let (_, whole) = crate::analysis::naming::split_name(head);
+            assert_eq!((whole, list), (name, params), "{sig}");
+            assert_eq!(result_type(sig), Some(ret), "{sig}");
+        }
+        assert!(result_type("ns::Pool::Pool(void)").is_none());
+        assert!(signature_split("uint32_t x").is_none());
+    }
 
     /// The accessor names the stream even when an intrinsic is handed a
     /// local more often, and each packed part finds the field it goes to.

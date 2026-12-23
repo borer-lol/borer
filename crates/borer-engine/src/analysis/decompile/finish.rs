@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::origin::Traced;
 use super::*;
 use crate::analysis::Analysis;
+use crate::analysis::schema::{result_type, signature_split};
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
 pub use crate::timing::step_times;
@@ -1012,16 +1013,14 @@ pub(super) fn float_bit_copies(text: &str) -> String {
     let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: ")) else {
         return text.to_owned();
     };
-    let Some((head, params)) = sig.split_once('(') else {
+    let Some((_, params)) = signature_split(sig) else {
         return text.to_owned();
     };
-    let result = head
-        .trim()
-        .rsplit_once(' ')
-        .and_then(|(ty, _)| float_bits_type(ty))
+    let result = result_type(sig)
+        .and_then(float_bits_type)
         .map(|(_, bits)| (if bits == 32 { "float" } else { "double" }, bits));
     let floats: BTreeMap<&str, (&str, u8)> = params
-        .split([',', ')'])
+        .split(',')
         .filter_map(|p| {
             let (ty, name) = p.trim().rsplit_once(' ')?;
             let bits = float_bits_type(ty)?;
@@ -1311,28 +1310,10 @@ fn pointer_names(text: &str) -> BTreeSet<String> {
 ///
 /// * `sig` - The text after `// signature: `.
 fn signature_pointers(sig: &str) -> Vec<String> {
-    let Some(open) = sig.find('(') else {
+    let Some((_, params)) = signature_split(sig) else {
         return Vec::new();
     };
-    let mut depth = 0i32;
-    let mut end = None;
-    for (i, c) in sig[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(open + i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(end) = end else {
-        return Vec::new();
-    };
-    split_params(&sig[open + 1..end])
+    split_params(params)
         .into_iter()
         .filter_map(|param| {
             let param = param.trim();

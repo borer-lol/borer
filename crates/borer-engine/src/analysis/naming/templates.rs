@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
-    NAME_MAX, bindings_open, declares, hand_written, in_data, last_token, split_outside,
+    NAME_MAX, bindings_open, declares, hand_written, in_data, split_name, split_outside,
     split_signature, strip_keywords,
 };
 use crate::analysis::classes::class_of;
@@ -189,13 +189,9 @@ fn parse(text: &str) -> Option<String> {
         .strip_prefix("with ")
         .map_or((false, inner), |l| (true, l));
     let bound = read_bindings(list, gcc)?;
-    let (before, params, after) = split_signature(body.get(..open)?.trim_end())?;
-    if !matches!(after, "" | "const" | "const noexcept" | "noexcept") {
-        return None;
-    }
-    let before = before.trim_end();
-    let bare = last_token(before).trim_start_matches(['*', '&']);
-    let ret = before.strip_suffix(bare)?.trim();
+    let (before, params, _) = split_signature(body.get(..open)?.trim_end())?;
+    let (ret, bare) = split_name(before);
+    let ret = ret.trim();
     let name = strip_keywords(bare);
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         || !declares(before, &name, params, |w| bound.contains_key(w))

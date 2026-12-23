@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::analysis::decompile::{EXPLODE_MAX, abi, decompile};
+use crate::analysis::schema::{signature_line, signature_params};
 
 /// Most next steps one function is given.
 pub const NEXT_MAX: usize = 2;
@@ -581,27 +582,12 @@ fn fields_through(text: &str, n: usize) -> usize {
 ///
 /// The count; zero for `(void)`, `()` or a text with no signature line.
 fn parameters(text: &str) -> usize {
-    let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: ")) else {
-        return 0;
-    };
-    let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) else {
-        return 0;
-    };
-    let inner = sig.get(open + 1..close).unwrap_or("").trim();
-    if inner.is_empty() || inner == "void" {
-        return 0;
-    }
-    let mut depth = 0usize;
-    let mut count = 1;
-    for c in inner.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => count += 1,
-            _ => {}
-        }
-    }
-    count
+    signature_line(text)
+        .and_then(signature_params)
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| *p != "void")
+        .count()
 }
 
 #[cfg(test)]
@@ -610,9 +596,27 @@ fn parameters(text: &str) -> usize {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::mixing_loop;
+    use super::{mixing_loop, parameters};
     use crate::analysis::decompile::verify::Rng;
     use crate::analysis::{BasicBlock, BlockTerm};
+
+    /// The parameters are counted past the parentheses of the function's
+    /// name, a function pointer as one and `(void)` as none.
+    #[test]
+    fn a_signature_line_counts_its_parameters() {
+        for (sig, count) in [
+            ("void f(void)", 0),
+            ("void (anonymous namespace)::f(void)", 0),
+            ("void (anonymous namespace)::f(int a1, int a2)", 2),
+            ("void f(uint64_t (*a1)(int, int), int a2)", 2),
+        ] {
+            assert_eq!(
+                parameters(&format!("// signature: {sig}\n")),
+                count,
+                "{sig}"
+            );
+        }
+    }
 
     /// Tells whether a loop mixes and stores the way [`mixing_loop`] did
     /// before it indexed the blocks: each back edge against every block.

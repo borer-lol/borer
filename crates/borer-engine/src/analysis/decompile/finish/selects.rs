@@ -1365,10 +1365,8 @@ pub(in crate::analysis::decompile) fn decl_type(lines: &[String], name: &str) ->
 /// The type text, or `None` when this line does not declare `name`.
 fn decl_type_on(raw: &str, name: &str) -> Option<String> {
     let sig = raw.trim();
-    if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')'))
-        && close > open
-    {
-        for param in sig[open + 1..close].split(',') {
+    if let Some((_, params)) = signature_split(sig) {
+        for param in params.split(',') {
             if let Some(ty) = declarator_type(param.trim(), name) {
                 return Some(ty);
             }

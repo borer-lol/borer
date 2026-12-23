@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use super::decompile::decompile_plain;
+use super::decompile::line::callee_before;
 use super::fieldrefs::{FieldAccess, FieldRef};
 use super::members::{Receiver, asserts_a_member, spread_members, votes_in};
 use super::{Analysis, Function, Overlay, Signature, name_of, plain_text_cached, striped};
@@ -1039,35 +1040,6 @@ fn sole_reader(f: &FieldUse) -> Option<String> {
         .filter(|(_, votes)| **votes * 2 > total)
         .and_then(|(n, _)| n.strip_suffix("()"))
         .map(str::to_owned)
-}
-
-/// Returns the qualified callee name ending right before the `(` at `paren`.
-///
-/// Identifier characters, `::` and balanced template brackets belong to the
-/// name; anything else ends it. Keywords such as `if` and `while` return a
-/// name too, which no signature matches.
-///
-/// # Arguments
-///
-/// * `line` - The line.
-/// * `paren` - Byte index of the opening parenthesis.
-fn callee_before(line: &str, paren: usize) -> Option<&str> {
-    let head = line.get(..paren)?;
-    let mut depth = 0i32;
-    let mut start = head.len();
-    for (i, c) in head.char_indices().rev() {
-        match c {
-            '>' => depth += 1,
-            '<' => depth -= 1,
-            _ if depth > 0 => {}
-            c if c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~' => {}
-            _ => break,
-        }
-        start = i;
-    }
-    let name = head.get(start..)?;
-    (!name.is_empty() && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
-        .then_some(name)
 }
 
 /// Splits the arguments of the call whose `(` is at `paren` at top-level

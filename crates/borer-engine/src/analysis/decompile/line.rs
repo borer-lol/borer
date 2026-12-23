@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::lexer;
 use super::types::is_declaration;
+use crate::analysis::naming::ANONYMOUS;
 use crate::analysis::utypes::{CONTROL_WORDS, FAST_FAIL, TRAP};
 
 /// Tells whether a character can be part of an identifier.
@@ -1069,13 +1070,56 @@ pub(super) fn impure(rhs: &str) -> bool {
     })
 }
 
+/// Returns the qualified callee name ending right before the `(` at `paren`.
+///
+/// Identifier characters, `::`, balanced template brackets, an anonymous
+/// namespace's scope and a call operator's `()` belong to the name;
+/// anything else ends it. Keywords such as `if` and `while` return a name
+/// too, which no signature matches.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `paren` - Byte index of the opening parenthesis.
+pub(crate) fn callee_before(line: &str, paren: usize) -> Option<&str> {
+    let head = line.get(..paren)?;
+    let named = head
+        .strip_suffix("()")
+        .map(str::trim_end)
+        .filter(|n| n.ends_with("::operator"))
+        .unwrap_or(head);
+    let mut depth = 0i32;
+    let mut start = named.len();
+    for (i, c) in named.char_indices().rev() {
+        match c {
+            '>' => depth += 1,
+            '<' => depth -= 1,
+            '(' if depth > 0 => depth -= 1,
+            ')' if depth > 0
+                || named
+                    .get(..=i)
+                    .is_some_and(|scope| scope.ends_with(ANONYMOUS)) =>
+            {
+                depth += 1;
+            }
+            _ if depth > 0 => {}
+            c if c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '~' => {}
+            _ => break,
+        }
+        start = i;
+    }
+    let name = head.get(start..)?;
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || name.starts_with(ANONYMOUS))
+        .then_some(name)
+}
+
 /// The index of the `(` the `)` at `close` closes.
 ///
 /// # Arguments
 ///
 /// * `text` - The line.
 /// * `close` - Index of the closing parenthesis.
-pub(super) fn opening_paren(text: &str, close: usize) -> Option<usize> {
+pub(crate) fn opening_paren(text: &str, close: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (i, c) in text.get(..=close)?.char_indices().rev() {
         match c {
@@ -1114,7 +1158,7 @@ pub(super) fn ends_in_operator(head: &str) -> bool {
 ///
 /// * `text` - The line.
 /// * `open` - Index of the opening parenthesis.
-pub(super) fn matching_paren(text: &str, open: usize) -> Option<usize> {
+pub(crate) fn matching_paren(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (i, c) in text.char_indices().skip(open) {
         match c {
@@ -1188,7 +1232,32 @@ pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexedLines, drawn_lines, impure, word_positions};
+    use super::{IndexedLines, callee_before, drawn_lines, impure, word_positions};
+
+    /// A callee is read whole from its call, the parentheses its name holds
+    /// included.
+    ///
+    /// # Panics
+    ///
+    /// When a name is cut or runs past its start.
+    #[test]
+    fn a_callee_keeps_the_parentheses_of_its_name() {
+        for (before, name) in [
+            ("x = f(ns::Pool::Add", "ns::Pool::Add"),
+            ("(anonymous namespace)::Load", "(anonymous namespace)::Load"),
+            (
+                "f(ns::(anonymous namespace)::Load",
+                "ns::(anonymous namespace)::Load",
+            ),
+            ("x = ns::Less::operator()", "ns::Less::operator()"),
+            ("x = ns::Less::operator ()", "ns::Less::operator ()"),
+            ("f(Bind<void (int)>::Run", "Bind<void (int)>::Run"),
+        ] {
+            let line = format!("{before}(this + 8);");
+            assert_eq!(callee_before(&line, before.len()), Some(name), "{line}");
+        }
+        assert_eq!(callee_before("(uint64_t)(a1)", 10), None);
+    }
 
     /// The lines the index names a word on are the lines a search of every
     /// line finds it on as a word, in order: names that are prefixes of each
