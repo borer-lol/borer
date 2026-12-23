@@ -233,15 +233,6 @@ can follow the lowest block address, and `size` counts only block bytes,
 so `entry + size` can be misleading. For a full page of 300 rows, add 300
 to the offset to fetch the next page.
 
-A script that wants every boundary runs `borer functions notepad.exe --ranges`:
-one `entry end` line per function, in address order, from one run with no page
-cap. Lines starting with `#` are not data. Import thunks and exception funclets
-are left out: `borer functions notepad.exe thunk --ranges` lists the thunks and
-`funclet --ranges` the funclets. Any other filter works the same way, but an
-offset, a limit or `--include-end` is refused. `end` is the exclusive end of the
-function's highest instruction, so ranges can overlap and a function can have
-code below its entry.
-
 Over MCP an answer can also be asked again as a diff: see "Ask again, get
 only what changed" below. Every answer ends with an evidence id; the session
 keeps the text behind the last 256 ids, so a recent answer can be fetched
