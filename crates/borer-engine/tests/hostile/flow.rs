@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::decompile::view::view_of;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Parameter, Subprogram};
 use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, Program, Section};
+use borer_engine::view::Ref;
 
 use super::{assert_scales, measured, timed};
 
@@ -84,6 +86,40 @@ fn many_unnamed_parameters_decompile_in_linear_time() {
         let (text, took) = decompiled_in(&p);
         let last = format!(", int a{count})\n");
         assert!(text.is_some_and(|t| t.contains("(int a1, int a2, ") && t.contains(&last)));
+        took
+    });
+}
+
+/// The view of a function whose debug record names many parameters reads
+/// in linear time, each name linked.
+///
+/// Resolving one name scanned every parameter, the square of the list.
+/// Four times the list may take eight times as long.
+#[test]
+fn a_view_of_many_named_parameters_reads_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales("named parameters", 10_000, 4, 8, |count| {
+        let mut p = mapped(vec![0xc3], Arch::X86_64); // ASM: ret
+        let parameters = (0..count).map(|i| Parameter {
+            name: format!("p{i}"),
+            type_name: Some("int".to_owned()),
+        });
+        p.debug_functions.push(Subprogram {
+            low_pc: ENTRY,
+            name: "f".to_owned(),
+            parameters: parameters.collect(),
+            return_type: None,
+            locals: BTreeMap::new(),
+        });
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        let text = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+        let (view, took) = timed(|| view_of(&p, &a, &o, ENTRY, &text));
+        let view = view.expect("a view");
+        let linked = (0..view.lines())
+            .flat_map(|i| view.tokens(i))
+            .filter(|(_, _, link)| matches!(link, Some(Ref::Variable { .. })))
+            .count();
+        assert_eq!(linked, count);
         took
     });
 }

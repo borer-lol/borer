@@ -429,6 +429,45 @@ fn an_unnamed_parameter_passes_every_stated_name_in_its_way() {
     assert!(text.contains(" a1_)\n"), "{text}");
 }
 
+/// A debug name several variables share is the lowest slot's, else the first
+/// parameter's, in the view and by the edit path.
+///
+/// The image is [`filling`]'s, whose code reads one parameter.
+#[test]
+fn a_debug_name_variables_share_is_the_first_one_s() {
+    let off = filling_local().1;
+    let parameters = || {
+        vec![
+            borer_engine::dwarf::Parameter {
+                name: "shared".to_owned(),
+                type_name: Some("void *".to_owned()),
+            };
+            2
+        ]
+    };
+    let slots = |at: &[i64]| at.iter().map(|&at| (at, "shared".to_owned())).collect();
+    for (parameters, locals, key) in [
+        (parameters(), slots(&[]), VarKey::Param(0)),
+        (parameters(), slots(&[off]), VarKey::Slot(off)),
+        (Vec::new(), slots(&[off - 8, off]), VarKey::Slot(off - 8)),
+    ] {
+        let (p, a) = debugged(parameters, locals);
+        let v = view(&p, &a, &Overlay::default(), TEXT).expect("a view");
+        let want = Ref::Variable {
+            function: TEXT,
+            name: "shared".into(),
+            key: Some(key),
+        };
+        let mut links = tokens(&v).into_iter().filter(|(_, w, ..)| w == "shared");
+        let first = links.next().and_then(|(.., link)| link);
+        assert_eq!(first, Some(want.clone()), "{}", v.spell());
+        assert!(links.all(|(.., link)| link.as_ref() == Some(&want)));
+        let edits = rename("shared", None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, key);
+        assert_eq!(named.as_deref(), Some("renamed"));
+    }
+}
+
 /// A parameter only the debug information names renames through the edit path.
 ///
 /// It links with its position, and renaming it by that name states it in

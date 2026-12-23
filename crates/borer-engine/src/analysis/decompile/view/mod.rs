@@ -64,7 +64,7 @@ use super::{
     answer_with_origins, ctext, declarations_end, defs, expr_render, helper, unit, virtual_callees,
 };
 use crate::analysis::attributes::global_addr;
-use crate::analysis::edit::var_key;
+use crate::analysis::edit::VarNames;
 use crate::analysis::protos::VarKey;
 use crate::analysis::render::block_instructions;
 use crate::analysis::{Analysis, Function, Overlay, name_of, reads};
@@ -226,7 +226,7 @@ impl<'a> Facts<'a> {
         program: &Program,
         analysis: &Analysis,
         literal: &str,
-        tally: &mut Tally,
+        tally: &mut Tally<'_>,
     ) -> Option<Ref> {
         let by = self
             .strings
@@ -314,7 +314,7 @@ struct At<'p> {
 
 /// What reading a text counts and looks up as it goes.
 #[derive(Debug, Default)]
-struct Tally {
+struct Tally<'a> {
     /// The names left unlinked.
     unlinked: Unlinked,
     /// The names looked up where no `(` follows them, which the text's own
@@ -326,14 +326,16 @@ struct Tally {
     imports: BTreeMap<u64, BTreeMap<Vec<u64>, bool>>,
     /// Cached `classes::field_names` tables by class name.
     class_fields: BTreeMap<String, BTreeMap<u64, String>>,
-    /// The variable each name of each function is ([`var_key`]), as
-    /// already resolved.
+    /// The names of each function's variables, as already read.
+    variables: BTreeMap<u64, VarNames<'a>>,
+    /// The variable each name of each function is ([`VarNames::resolve`]),
+    /// as already resolved.
     keys: BTreeMap<u64, BTreeMap<String, Option<VarKey>>>,
 }
 
-impl Tally {
-    /// Returns the variable a function's name is ([`var_key`]), resolving
-    /// each name of each function once.
+impl<'a> Tally<'a> {
+    /// Returns the variable a function's name is ([`VarNames::resolve`]),
+    /// resolving each name of each function once.
     ///
     /// # Arguments
     ///
@@ -343,8 +345,8 @@ impl Tally {
     /// * `name` - The name.
     fn key(
         &mut self,
-        program: &Program,
-        overlay: &Overlay,
+        program: &'a Program,
+        overlay: &'a Overlay,
         function: u64,
         name: &str,
     ) -> Option<VarKey> {
@@ -352,7 +354,9 @@ impl Tally {
         if let Some(&key) = names.get(name) {
             return key;
         }
-        let key = var_key(program, overlay, function, name);
+        let variables = self.variables.entry(function);
+        let variables = variables.or_insert_with(|| VarNames::of(program, overlay, function));
+        let key = variables.resolve(name).ok();
         names.insert(name.to_owned(), key);
         key
     }
@@ -451,6 +455,14 @@ pub fn view_of(
             && reader.declared.types.contains_key(&**name)
         {
             return said::type_said(program, None, name);
+        }
+        if let Ref::Variable {
+            function,
+            name,
+            key,
+        } = r
+        {
+            return tally.variables.get(function)?.said(name, (*key)?);
         }
         said::of(program, analysis, overlay, r, w)
     });
@@ -1324,7 +1336,7 @@ impl<'a> Reader<'a> {
     fn line(
         &self,
         b: &mut Builder,
-        tally: &mut Tally,
+        tally: &mut Tally<'a>,
         i: usize,
         line: &str,
         pieces: &mut Vec<Spanned>,
@@ -1513,7 +1525,7 @@ impl<'a> Reader<'a> {
     ///
     /// * `at` - Where the name stands.
     /// * `tally` - What the reading counts.
-    fn name(&self, at: &At<'_>, tally: &mut Tally) -> (Kind, Option<Ref>, bool) {
+    fn name(&self, at: &At<'_>, tally: &mut Tally<'a>) -> (Kind, Option<Ref>, bool) {
         let w = word(at.line, at.pieces, at.k);
         let prev = code_before(at.pieces, at.k).map(|j| word(at.line, at.pieces, j));
         let next = word(at.line, at.pieces, at.k.saturating_add(1));
@@ -1584,7 +1596,7 @@ impl<'a> Reader<'a> {
     /// * `w` - The name.
     /// * `at` - Where it stands.
     /// * `tally` - What the reading counts.
-    fn looked_up(&self, w: &str, at: &At<'_>, tally: &mut Tally) -> (Kind, Option<Ref>, bool) {
+    fn looked_up(&self, w: &str, at: &At<'_>, tally: &mut Tally<'_>) -> (Kind, Option<Ref>, bool) {
         if self.cut(at, w, tally) {
             return (Kind::Text, None, false);
         }
@@ -1716,7 +1728,7 @@ impl<'a> Reader<'a> {
         found: Kind,
         many: Kind,
         facts: Option<&Facts<'_>>,
-        tally: &mut Tally,
+        tally: &mut Tally<'_>,
     ) -> (Kind, Option<Ref>) {
         let (kind, link) = match named {
             Named::Nothing => match cand {
@@ -1813,7 +1825,7 @@ impl<'a> Reader<'a> {
     /// * `at` - Where the name stands.
     /// * `w` - The name's spelling.
     /// * `tally` - What the reading looks up.
-    fn cut(&self, at: &At<'_>, w: &str, tally: &mut Tally) -> bool {
+    fn cut(&self, at: &At<'_>, w: &str, tally: &mut Tally<'_>) -> bool {
         if at.scope.cut.get(at.k).copied().unwrap_or(false) {
             return true;
         }
@@ -1866,7 +1878,7 @@ impl<'a> Reader<'a> {
 /// * `f` - The function's facts.
 /// * `slots` - The import's slots, sorted: the whole list names the import.
 /// * `tally` - Holds the per-import cache.
-fn import_borne(f: &Facts<'_>, slots: &[u64], tally: &mut Tally) -> bool {
+fn import_borne(f: &Facts<'_>, slots: &[u64], tally: &mut Tally<'_>) -> bool {
     let cache = tally.imports.entry(f.function.entry).or_default();
     if let Some(&cached) = cache.get(slots) {
         return cached;
