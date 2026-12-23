@@ -52,6 +52,7 @@ pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail};
 pub(in crate::analysis::decompile) use memo::*;
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
+use region::{WideTail, raise};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};
@@ -128,6 +129,11 @@ pub(super) struct Env {
     /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
     /// the slot may be that load.
     pub wide_reads: BTreeMap<i64, i64>,
+    /// The frame bytes a store longer than [`SLOT_BYTES_MAX`] wrote past
+    /// that many on some path here and no later slot store overwrote, by
+    /// their first offset: a read of them goes through the stored slot,
+    /// since no variable of their own holds them.
+    pub wide_stores: BTreeMap<i64, WideTail>,
     /// rsp minus its value at function entry; `None` once it is unknown.
     pub sp: Option<i64>,
     /// rax held this constant at the last call (`__chkstk` keeps it): the
@@ -246,6 +252,7 @@ impl Env {
             vals: BTreeMap::new(),
             slot_bits: BTreeMap::new(),
             wide_reads: BTreeMap::new(),
+            wide_stores: BTreeMap::new(),
             sp: Some(0),
             chkstk: None,
             allocas: Vec::new(),
@@ -373,10 +380,8 @@ impl Env {
                     | Key::Rv(_) => true,
                 }
         });
-        for (&o, &bytes) in &other.wide_reads {
-            let widest = self.wide_reads.entry(o).or_default();
-            *widest = bytes.max(*widest);
-        }
+        raise(&mut self.wide_reads, &other.wide_reads);
+        raise(&mut self.wide_stores, &other.wide_stores);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));

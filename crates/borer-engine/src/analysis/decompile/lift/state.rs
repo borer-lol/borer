@@ -527,30 +527,27 @@ impl<'a> Exec<'_, 'a> {
     /// of the sixteen the store has not written yet). A slot whose value is
     /// known at exactly this width yields that value, its bits when a float
     /// is read as an integer ([`bitcast`]); otherwise the slot's text
-    /// variable is read at this width.
+    /// variable is read at this width. The bytes past the first sixteen of
+    /// a wider store are read through the slot stored
+    /// ([`Exec::read_wide_tail`]).
     ///
     /// # Arguments
     ///
     /// * `k` - Slot offset from the entry rsp.
     /// * `ty` - Access type.
     pub(super) fn slot_read(&mut self, k: i64, ty: Ty) -> Expr {
+        if let Some(v) = self.read_wide_tail(k, ty) {
+            return v;
+        }
         self.ctx.frame.note(k, Access::Load(ty));
         self.note_slot(k, ty);
         if let Some(v) = self.slot_view(k, ty) {
             return self.assumed(v, ty.bits());
         }
-        let overlapping: Vec<i64> = self
-            .env
-            .slot_bits
-            .iter()
-            .filter(|(o, bits)| {
-                (**o != k || **bits != ty.bits())
-                    && ranges_overlap(**o, bytes_of(**bits), k, bytes_of(ty.bits()))
-            })
-            .map(|(o, _)| *o)
-            .collect();
-        for o in overlapping {
-            self.materialize(Key::Slot(o), &mut Vec::new(), None);
+        for (o, bits) in self.stores_over(k, bytes_of(ty.bits())) {
+            if o != k || bits != ty.bits() {
+                self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            }
         }
         let end = k.saturating_add(i64::from(ty.bits() / 8).max(1));
         let covered = self
@@ -1056,20 +1053,14 @@ impl<'a> Exec<'_, 'a> {
             self.float_def.insert(k);
         }
         let bits = ty.bits();
-        let overlapping: Vec<i64> = self
-            .env
-            .slot_bits
-            .iter()
-            .filter(|(o, obits)| {
-                (**o != k || bits < **obits) && ranges_overlap(**o, bytes_of(**obits), k, bytes)
-            })
-            .map(|(o, _)| *o)
-            .collect();
+        let mut overlapping = self.stores_over(k, bytes);
+        overlapping.retain(|&(o, obits)| o != k || bytes < self.stored_bytes(o, obits));
         self.settle_overwritten(k, bytes, !overlapping.is_empty(), Some((&mut v, ty)));
-        for o in overlapping {
+        for (o, _) in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
             self.env.slot_bits.remove(&o);
         }
+        self.note_wide_store(k, bytes);
         self.note_escape(&v);
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
@@ -1109,19 +1100,14 @@ impl<'a> Exec<'_, 'a> {
         match self.addr(instr, 0) {
             Expr::Sp(k) => {
                 let bytes = operand_bytes(instr);
-                let stores: Vec<i64> = self
-                    .env
-                    .slot_bits
-                    .iter()
-                    .filter(|(o, bits)| ranges_overlap(**o, bytes_of(**bits), k, bytes))
-                    .map(|(o, _)| *o)
-                    .collect();
+                let stores = self.stores_over(k, bytes);
                 self.settle_overwritten(k, bytes, false, None);
-                for o in stores {
+                for (o, _) in stores {
                     self.materialize(Key::Slot(o), &mut Vec::new(), None);
                     self.clobber(Key::Slot(o));
                 }
                 self.clobber(Key::Slot(k));
+                self.note_wide_store(k, bytes);
             }
             other => self.settle_frame_region(&other, None, false, true),
         }
