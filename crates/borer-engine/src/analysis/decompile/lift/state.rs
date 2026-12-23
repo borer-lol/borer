@@ -1065,7 +1065,7 @@ impl<'a> Exec<'_, 'a> {
             })
             .map(|(o, _)| *o)
             .collect();
-        self.settle_overwritten(k, bytes, !overlapping.is_empty(), &mut v, ty);
+        self.settle_overwritten(k, bytes, !overlapping.is_empty(), Some((&mut v, ty)));
         for o in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
             self.env.slot_bits.remove(&o);
@@ -1095,6 +1095,37 @@ impl<'a> Exec<'_, 'a> {
         let addr = self.addr(instr, 0);
         let addr = self.tls_to_global(addr);
         self.store_spanning(addr, ty, operand_bytes(instr), v);
+    }
+
+    /// Writes out every value read from memory before an instruction
+    /// without a model stores to it ([`Exec::protect_memory`]), and every
+    /// value that reads a slot it stores into, forgetting what those slots
+    /// held. A store of unknown size reaches every slot from its address up.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
+        match self.addr(instr, 0) {
+            Expr::Sp(k) => {
+                let bytes = operand_bytes(instr);
+                let stores: Vec<i64> = self
+                    .env
+                    .slot_bits
+                    .iter()
+                    .filter(|(o, bits)| ranges_overlap(**o, bytes_of(**bits), k, bytes))
+                    .map(|(o, _)| *o)
+                    .collect();
+                self.settle_overwritten(k, bytes, false, None);
+                for o in stores {
+                    self.materialize(Key::Slot(o), &mut Vec::new(), None);
+                    self.clobber(Key::Slot(o));
+                }
+                self.clobber(Key::Slot(k));
+            }
+            other => self.settle_frame_region(&other, None, false, true),
+        }
+        self.protect_memory();
     }
 
     /// Stores `v` of `ty` at `addr`, over the bytes `ty` says

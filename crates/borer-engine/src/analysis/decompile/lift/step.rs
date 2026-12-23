@@ -1767,7 +1767,7 @@ impl Exec<'_, '_> {
             if let Some(p) = &mut self.ctx.probe {
                 p.asm();
             }
-            self.protect_memory();
+            self.settle_unmodeled_store(instr);
         }
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;
