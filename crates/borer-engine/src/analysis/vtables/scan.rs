@@ -750,7 +750,6 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
     };
     let mut info = InstructionInfoFactory::new();
     scan.args_read = entry_reads(entry, &blocks, bitness, conv, &mut info);
-    read_signature(program, f, conv, &mut scan);
     let start = (entry, Registers::new(conv, f));
     let (mut incoming, propagate) =
         incoming_registers(program, &blocks, start, bitness, conv, &mut info);
@@ -820,6 +819,7 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
         }
     }
     check_construction(&mut scan, &blocks, entry, first_call, &receivers, &results);
+    read_signature(program, f, conv, &mut scan);
     scan
 }
 
@@ -932,7 +932,7 @@ fn entry_reads(
 /// * `program` - Its format sizes the C types.
 /// * `f` - The function.
 /// * `conv` - The calling convention's registers.
-/// * `scan` - Its scan, with the registers it reads.
+/// * `scan` - Its scan, with the registers it reads and what it hands back.
 fn read_signature(program: &Program, f: &Function, conv: &Conv, scan: &mut Scan) {
     let Some(sig) = &f.signature else {
         return;
@@ -943,10 +943,11 @@ fn read_signature(program: &Program, f: &Function, conv: &Conv, scan: &mut Scan)
     } else {
         ArgReads::Places(scan.args_read)
     };
-    scan.shows_object = reads.show_object(sig, program);
+    let handed = scan.hands_back.unwrap_or_default();
+    scan.shows_object = reads.show_object(sig, program, handed);
     let object = sig.object_when(|| scan.shows_object);
     let elsewhere = Elsewhere::default();
-    scan.placement = splits.then(|| reads.place(sig, program, object, None, elsewhere));
+    scan.placement = splits.then(|| reads.place(sig, program, object, None, elsewhere, handed));
 }
 
 /// Returns the function a jump leaves `f` for: a direct `jmp` or `jcc` to
