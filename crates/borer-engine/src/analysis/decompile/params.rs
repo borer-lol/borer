@@ -856,7 +856,7 @@ pub(super) fn shape_of(
                 Declaration::Attributed => count
                     .max(used)
                     .max(positions_of(ctx.conv, stack))
-                    .max(ctx.debug_params.len()),
+                    .max(ctx.vars.params.len()),
             };
             params.extend(
                 (0..count.min(ctx.conv.reg_args())).filter_map(|i| ctx.conv.arg_reg(i, floats)),
@@ -873,7 +873,7 @@ pub(super) fn shape_of(
         None => (
             used.max(lead)
                 .max(positions_of(ctx.conv, stack))
-                .max(ctx.debug_params.len()),
+                .max(ctx.vars.params.len()),
             stack,
             false,
         ),
