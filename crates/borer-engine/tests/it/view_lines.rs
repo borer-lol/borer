@@ -383,6 +383,92 @@ fn a_debug_name_spelling_another_slot_is_refused() {
     assert_eq!(named.as_deref(), Some("filled"));
 }
 
+/// A parameter without a name is told apart from one called `a1`, in the text
+/// and by the edit path: `filler(void *, void *a1)`.
+///
+/// The image is [`filling`]'s, whose code reads one parameter.
+#[test]
+fn an_unnamed_parameter_shares_no_name_with_a_stated_one() {
+    let parameter = |name: &str| borer_engine::dwarf::Parameter {
+        name: name.to_owned(),
+        type_name: Some("void *".to_owned()),
+    };
+    let (p, a) = debugged(vec![parameter(""), parameter("a1")], BTreeMap::new());
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    assert!(text.contains("(void *a1_, void *a1)\n"), "{text}");
+    for (var, at) in [("a1_", 0), ("a1", 1)] {
+        let edits = rename(var, None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
+        assert_eq!(named.as_deref(), Some("renamed"), "{var}");
+    }
+}
+
+/// A parameter without a name is spelled `aN` with a `_` for each stated
+/// name in its way, a parameter's or a local's, and so in the edit path.
+///
+/// The image is [`filling`]'s, whose code reads one parameter; a function
+/// whose debug record lists none has its `aN` kept from a local's too.
+#[test]
+fn an_unnamed_parameter_passes_every_stated_name_in_its_way() {
+    let off = filling_local().1;
+    let locals = |name: &str| BTreeMap::from([(off, name.to_owned())]);
+    let parameters = ["", "", "a1", "a1_", ""].map(|name| borer_engine::dwarf::Parameter {
+        name: name.to_owned(),
+        type_name: Some("void *".to_owned()),
+    });
+    let (p, a) = debugged(parameters.to_vec(), locals("a2"));
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    let list = "(void *a1__, void *a2_, void *a1, void *a1_, void *a5)\n";
+    assert!(text.contains(list), "{text}");
+    for (var, at) in [("a1__", 0), ("a2_", 1), ("a1", 2), ("a1_", 3), ("a5", 4)] {
+        let edits = rename(var, None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
+        assert_eq!(named.as_deref(), Some("renamed"), "{var}");
+    }
+    let (p, a) = debugged(Vec::new(), locals("a1"));
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    assert!(text.contains(" a1_)\n"), "{text}");
+}
+
+/// A debug name several variables share is the lowest slot's, else the first
+/// parameter's, in the view and by the edit path.
+///
+/// The image is [`filling`]'s, whose code reads one parameter.
+#[test]
+fn a_debug_name_variables_share_is_the_first_one_s() {
+    let off = filling_local().1;
+    let parameters = || {
+        vec![
+            borer_engine::dwarf::Parameter {
+                name: "shared".to_owned(),
+                type_name: Some("void *".to_owned()),
+            };
+            2
+        ]
+    };
+    let slots = |at: &[i64]| at.iter().map(|&at| (at, "shared".to_owned())).collect();
+    for (parameters, locals, key) in [
+        (parameters(), slots(&[]), VarKey::Param(0)),
+        (parameters(), slots(&[off]), VarKey::Slot(off)),
+        (Vec::new(), slots(&[off - 8, off]), VarKey::Slot(off - 8)),
+    ] {
+        let (p, a) = debugged(parameters, locals);
+        let v = view(&p, &a, &Overlay::default(), TEXT).expect("a view");
+        let want = Ref::Variable {
+            function: TEXT,
+            name: "shared".into(),
+            key: Some(key),
+        };
+        let mut links = tokens(&v).into_iter().filter(|(_, w, ..)| w == "shared");
+        let first = links.next().and_then(|(.., link)| link);
+        assert_eq!(first, Some(want.clone()), "{}", v.spell());
+        assert!(links.all(|(.., link)| link.as_ref() == Some(&want)));
+        let edits = rename("shared", None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, key);
+        assert_eq!(named.as_deref(), Some("renamed"));
+    }
+}
+
 /// A parameter only the debug information names renames through the edit path.
 ///
 /// It links with its position, and renaming it by that name states it in

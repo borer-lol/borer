@@ -26,7 +26,6 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
 
 use super::decompile::decompile_named;
-use super::decompile::interp::debug_local;
 use super::protos::{self, Proto, Var, VarKey};
 use super::reads::{Tag, Tracked};
 use super::settable::{self, Annotation};
@@ -1013,7 +1012,9 @@ impl Draft {
         (var, field): (&str, Option<u64>),
         (name, ty): (Option<&str>, Option<&str>),
     ) -> Result<(), String> {
-        if let Some(off) = field.filter(|_| var_key(p, &self.overlay, entry, var).is_none()) {
+        if let Some(off) =
+            field.filter(|_| VarNames::of(p, &self.overlay, entry).resolve(var).is_err())
+        {
             let name =
                 name.ok_or("naming a field needs `name`, its new name (`type` is optional)")?;
             let ty = ty
@@ -1038,7 +1039,9 @@ impl Draft {
             && let Some(text) = decompile_named(p, a, o, entry)
             && !names_word(&text, var)
             && !names_word(&text, &spelled)
-            && !debug_name(p, entry, key).is_some_and(|n| names_word(&text, n))
+            && !VarNames::of(p, o, entry)
+                .recorded(key)
+                .is_some_and(|n| names_word(&text, n))
         {
             return Err(format!(
                 "{fname} has no variable {spelled}: its text never names it, so a type there would invent a parameter the code does not take; decompile it for the variables it has"
@@ -1250,181 +1253,176 @@ fn names_word(text: &str, word: &str) -> bool {
         })
 }
 
-/// Finds the variable of a function that a name was stated for: one a
-/// statement named before, else a parameter the function's prototype names.
-///
-/// # Arguments
-///
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `var` - The name.
-///
-/// # Returns
-///
-/// The variable, or `None` when nothing stated of the function gives it
-/// that name.
-fn stated_key(o: &Overlay, entry: u64, var: &str) -> Option<VarKey> {
-    o.vars
-        .get(&entry)
-        .and_then(|vs| vs.iter().find(|(_, v)| v.name == var).map(|(k, _)| *k))
-        .or_else(|| {
-            let params = &o.prototypes.get(&entry)?.params;
-            let i = params.iter().position(|q| q.name == var)?;
-            u8::try_from(i).ok().map(VarKey::Param)
-        })
+/// The names of one function's variables, read once however many names are
+/// asked of them.
+#[derive(Debug)]
+pub(crate) struct VarNames<'a> {
+    /// The function's debug information, if it has any.
+    record: Option<&'a crate::dwarf::Subprogram>,
+    /// The variables statements name.
+    vars: Option<&'a BTreeMap<VarKey, Var>>,
+    /// How many parameters the stated prototype lists, none without one.
+    prototyped: usize,
+    /// How the function's text spells slots ([`protos::slot_words`]).
+    words: (i64, i64, i64),
+    /// The variable each stated name is for: the first a statement names
+    /// so, else the first parameter the prototype does.
+    stated: BTreeMap<&'a str, VarKey>,
+    /// The variable each debug name is for: the lowest slot named so, else
+    /// the first parameter where no prototype is stated, and only where no
+    /// statement names that variable otherwise.
+    debug: BTreeMap<&'a str, VarKey>,
 }
 
-/// Finds the variable of a function that its debug information names `var`.
-///
-/// That is a frame local by its slot, or a parameter by its position where
-/// no prototype is stated, and only where no statement names it otherwise.
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `var` - The name.
-///
-/// # Returns
-///
-/// The variable, or `None` when the debug information names nothing so.
-fn debug_key(p: &Program, o: &Overlay, entry: u64, var: &str) -> Option<VarKey> {
-    let slot = debug_local(p, entry, var).map(VarKey::Slot);
-    let param = || {
-        let d = p.debug_function(entry)?;
-        let i = d.parameters.iter().position(|q| q.name == var)?;
-        let unstated = o.prototypes.get(&entry).is_none();
-        u8::try_from(i).ok().filter(|_| unstated).map(VarKey::Param)
-    };
-    slot.or_else(param)
-        .filter(|k| o.vars.get(&entry).is_none_or(|vs| !vs.contains_key(k)))
-}
-
-/// Returns the name a function's debug information gives one of its
-/// variables, as [`debug_key`] reads it.
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `entry` - The function.
-/// * `key` - The variable.
-fn debug_name(p: &Program, entry: u64, key: VarKey) -> Option<&str> {
-    let d = p.debug_function(entry)?;
-    match key {
-        VarKey::Slot(off) => d.locals.get(&off).map(String::as_str),
-        VarKey::Param(i) => d.parameters.get(usize::from(i)).map(|q| q.name.as_str()),
-    }
-}
-
-/// Returns the variable of a function a name its text spells is.
-///
-/// That is one a statement names so ([`stated_key`]), one the debug
-/// information names so ([`debug_key`]), or an `aN`, `local_N`, `home_N`
-/// or `arg_N` read by the distances the function's text numbers its slots
-/// by.
-///
-/// A debug name that spells another variable's own `local_N` or `aN`,
-/// while the text still spells that variable so, names two variables, and
-/// neither is picked.
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `var` - The name.
-///
-/// # Errors
-///
-/// When the name is none of these, why ([`VarKey::parse`]); when it names
-/// two variables, both, and the spelling that names the debug one alone.
-fn resolve_var(p: &Program, o: &Overlay, entry: u64, var: &str) -> Result<VarKey, String> {
-    if let Some(key) = stated_key(o, entry, var) {
-        return Ok(key);
-    }
-    let (stack, shadow, frame) = protos::slot_words(p, entry);
-    let parsed = VarKey::parse(var, stack, frame);
-    match (debug_key(p, o, entry, var), parsed) {
-        (Some(debug), Ok(own)) if debug != own && spelled_own(p, o, entry, own) => {
-            let place = debug.spell(stack, shadow, frame);
-            Err(format!(
-                "{var} names two variables of this function: the one its debug information calls {var}, at {place}, and the one {var} spells by its place; name the first {place}"
-            ))
+impl<'a> VarNames<'a> {
+    /// Reads the names stated and recorded for a function's variables.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The loaded program.
+    /// * `o` - The overlay.
+    /// * `entry` - The function.
+    pub(crate) fn of(p: &'a Program, o: &'a Overlay, entry: u64) -> Self {
+        let record = p.debug_function(entry);
+        let vars = o.vars.get(&entry);
+        let prototype = o.prototypes.get(&entry);
+        let mut stated = BTreeMap::new();
+        for (key, var) in vars.into_iter().flatten() {
+            stated.entry(var.name.as_str()).or_insert(*key);
         }
-        (Some(debug), _) => Ok(debug),
-        (None, parsed) => parsed.map_err(|e| e.to_string()),
+        for (i, q) in (0..=u8::MAX).zip(prototype.into_iter().flat_map(|q| &q.params)) {
+            stated.entry(q.name.as_str()).or_insert(VarKey::Param(i));
+        }
+        let mut debug = BTreeMap::new();
+        for (off, name) in record.into_iter().flat_map(|d| &d.locals) {
+            debug.entry(name.as_str()).or_insert(VarKey::Slot(*off));
+        }
+        let unstated = record.filter(|_| prototype.is_none());
+        for (i, q) in (0..=u8::MAX).zip(unstated.into_iter().flat_map(|d| &d.parameters)) {
+            if !q.name.is_empty() {
+                debug.entry(q.name.as_str()).or_insert(VarKey::Param(i));
+            }
+        }
+        debug.retain(|_, key| vars.is_none_or(|vs| !vs.contains_key(key)));
+        Self {
+            record,
+            vars,
+            prototyped: prototype.map_or(0, |q| q.params.len()),
+            words: protos::slot_words(p, entry),
+            stated,
+            debug,
+        }
     }
-}
 
-/// Tells whether a function's text spells one of its variables by its own
-/// `aN` or `local_N`: no statement, prototype or debug name names it
-/// otherwise.
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `key` - The variable.
-fn spelled_own(p: &Program, o: &Overlay, entry: u64, key: VarKey) -> bool {
-    let stated = o.vars.get(&entry).is_some_and(|vs| vs.contains_key(&key));
-    let prototyped = match key {
-        VarKey::Param(i) => o
-            .prototypes
-            .get(&entry)
-            .is_some_and(|q| usize::from(i) < q.params.len()),
-        VarKey::Slot(_) => false,
-    };
-    !stated && !prototyped && debug_name(p, entry, key).is_none()
-}
+    /// Returns the variable a name the function's text spells is.
+    ///
+    /// That is one a statement or the stated prototype names so, one the
+    /// debug information names so, or an `aN`, `local_N`, `home_N` or
+    /// `arg_N` read by the distances the function's text numbers its slots
+    /// by.
+    ///
+    /// A debug name that spells another slot's own `local_N`, while the text
+    /// still spells that slot so, names two variables, and neither is
+    /// picked. A parameter with no name is never spelled as another variable
+    /// is ([`protos::unnamed_param`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `var` - The name.
+    ///
+    /// # Errors
+    ///
+    /// When the name is none of these, why ([`VarKey::parse`]); when it names
+    /// two variables, both, and the spelling that names the debug one alone.
+    pub(crate) fn resolve(&self, var: &str) -> Result<VarKey, String> {
+        if let Some(key) = self.stated.get(var) {
+            return Ok(*key);
+        }
+        let (stack, shadow, frame) = self.words;
+        let named = |n: &str| self.stated.contains_key(n) || self.debug.contains_key(n);
+        if let Ok(own @ VarKey::Param(i)) = VarKey::parse(var.trim_end_matches('_'), stack, frame)
+            && self.spelled_own(own)
+            && !named(var)
+            && protos::unnamed_param(usize::from(i), named) == var
+        {
+            return Ok(own);
+        }
+        let parsed = VarKey::parse(var, stack, frame);
+        match (self.debug.get(var).copied(), parsed) {
+            (Some(debug), Ok(own @ VarKey::Slot(_))) if debug != own && self.spelled_own(own) => {
+                let place = debug.spell(stack, shadow, frame);
+                Err(format!(
+                    "{var} names two variables of this function: the one its debug information calls {var}, at {place}, and the one {var} spells by its place; name the first {place}"
+                ))
+            }
+            (Some(debug), _) => Ok(debug),
+            (None, parsed) => parsed.map_err(|e| e.to_string()),
+        }
+    }
 
-/// Returns the variable of a function a name its text spells is
-/// ([`resolve_var`]).
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `var` - The name.
-///
-/// # Returns
-///
-/// The variable, or `None` when the name is none [`resolve_var`] reads.
-pub(crate) fn var_key(p: &Program, o: &Overlay, entry: u64, var: &str) -> Option<VarKey> {
-    resolve_var(p, o, entry, var).ok()
-}
+    /// Returns the name the debug information gives one of the function's
+    /// variables.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    ///
+    /// # Returns
+    ///
+    /// The name, or `None` where the debug information names it nothing.
+    fn recorded(&self, key: VarKey) -> Option<&'a str> {
+        let d = self.record?;
+        match key {
+            VarKey::Slot(off) => d.locals.get(&off).map(String::as_str),
+            VarKey::Param(i) => d
+                .parameters
+                .get(usize::from(i))
+                .map(|q| q.name.as_str())
+                .filter(|n| !n.is_empty()),
+        }
+    }
 
-/// Returns who stated the name a function's text spells one of its
-/// variables by, by the way [`resolve_var`] reads it.
-///
-/// A statement's name or a stated prototype's is the user's, a debug name
-/// the file's, and an `aN`, `local_N`, `home_N` or `arg_N` a placeholder
-/// when nothing else names that variable ([`spelled_own`]).
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `o` - The overlay.
-/// * `entry` - The function.
-/// * `(var, key)` - The name, and the variable [`var_key`] reads it as.
-///
-/// # Returns
-///
-/// Who stated it, `None` when the name spells a slot something else names.
-pub(crate) fn var_said(
-    p: &Program,
-    o: &Overlay,
-    entry: u64,
-    (var, key): (&str, VarKey),
-) -> Option<Said> {
-    if stated_key(o, entry, var) == Some(key) {
-        Some(Said::User)
-    } else if debug_key(p, o, entry, var) == Some(key) {
-        Some(Said::Stated)
-    } else {
-        spelled_own(p, o, entry, key).then_some(Said::Placeholder)
+    /// Tells whether the function's text spells one of its variables by its
+    /// own `aN` or `local_N`: no statement, prototype or debug name names it
+    /// otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    fn spelled_own(&self, key: VarKey) -> bool {
+        let stated = self.vars.is_some_and(|vs| vs.contains_key(&key));
+        let prototyped = match key {
+            VarKey::Param(i) => usize::from(i) < self.prototyped,
+            VarKey::Slot(_) => false,
+        };
+        !stated && !prototyped && self.recorded(key).is_none()
+    }
+
+    /// Returns who stated the name the function's text spells one of its
+    /// variables by, by the way [`Self::resolve`] reads it.
+    ///
+    /// A statement's name or a stated prototype's is the user's, a debug
+    /// name the file's, and an `aN`, `local_N`, `home_N` or `arg_N` a
+    /// placeholder when nothing else names that variable
+    /// ([`Self::spelled_own`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `var` - The name.
+    /// * `key` - The variable [`Self::resolve`] reads it as.
+    ///
+    /// # Returns
+    ///
+    /// Who stated it, `None` when the name spells a slot something else
+    /// names.
+    pub(crate) fn said(&self, var: &str, key: VarKey) -> Option<Said> {
+        if self.stated.get(var) == Some(&key) {
+            Some(Said::User)
+        } else if self.debug.get(var) == Some(&key) {
+            Some(Said::Stated)
+        } else {
+            self.spelled_own(key).then_some(Said::Placeholder)
+        }
     }
 }
 
@@ -1433,7 +1431,7 @@ pub(crate) fn var_said(
 ///
 /// `var` is the name the text shows (`a1`, `local_58`, `arg_8`, or a name
 /// the debug information gives) or one stated before, the variable's or
-/// the prototype's parameter's ([`var_key`]). A slot's
+/// the prototype's parameter's ([`VarNames::resolve`]). A slot's
 /// name is read by the distances the function's text numbers its slots by
 /// ([`protos::slot_words`]), so `arg_8` names the slot an arm64, ARM32 or
 /// RISC-V text calls `arg_10`.
@@ -1459,7 +1457,7 @@ fn plan_var(
     (name, ty): (Option<&str>, Option<&str>),
 ) -> Result<(VarKey, Var), String> {
     let stated = o.vars.get(&entry);
-    let key = resolve_var(p, o, entry, var)?;
+    let key = VarNames::of(p, o, entry).resolve(var)?;
     let name = name.ok_or("naming a variable needs `name`, its new name (`type` is optional)")?;
     let decl = ty.map_or_else(|| name.to_owned(), |t| format!("{t} {name}"));
     let var = Var::parse(&decl).map_err(|e| e.to_string())?;

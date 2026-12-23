@@ -169,7 +169,8 @@ fn param_list(
             };
             let hint = hint.filter(|_| !float_only);
             let recorded = ctx
-                .debug_params
+                .vars
+                .params
                 .get(i)
                 .and_then(|p| p.type_name.clone())
                 .or_else(|| typed.get(&i).cloned());
@@ -394,7 +395,8 @@ pub(super) fn returns(
 fn declared(ctx: &Ctx<'_>, f: &Function) -> Vec<String> {
     match (ctx.stated, &f.signature, &ctx.library) {
         (Some(_), _, _) => ctx
-            .debug_params
+            .vars
+            .params
             .iter()
             .map(|p| p.type_name.clone().unwrap_or_default())
             .collect(),
