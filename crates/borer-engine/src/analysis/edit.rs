@@ -1293,7 +1293,8 @@ fn debug_key(p: &Program, o: &Overlay, entry: u64, var: &str) -> Option<VarKey> 
     let slot = debug_local(p, entry, var).map(VarKey::Slot);
     let param = || {
         let d = p.debug_function(entry)?;
-        let i = d.parameters.iter().position(|q| q.name == var)?;
+        let named = |q: &crate::dwarf::Parameter| !var.is_empty() && q.name == var;
+        let i = d.parameters.iter().position(named)?;
         let unstated = o.prototypes.get(&entry).is_none();
         u8::try_from(i).ok().filter(|_| unstated).map(VarKey::Param)
     };
@@ -1313,7 +1314,11 @@ fn debug_name(p: &Program, entry: u64, key: VarKey) -> Option<&str> {
     let d = p.debug_function(entry)?;
     match key {
         VarKey::Slot(off) => d.locals.get(&off).map(String::as_str),
-        VarKey::Param(i) => d.parameters.get(usize::from(i)).map(|q| q.name.as_str()),
+        VarKey::Param(i) => d
+            .parameters
+            .get(usize::from(i))
+            .map(|q| q.name.as_str())
+            .filter(|n| !n.is_empty()),
     }
 }
 
@@ -1324,9 +1329,10 @@ fn debug_name(p: &Program, entry: u64, key: VarKey) -> Option<&str> {
 /// or `arg_N` read by the distances the function's text numbers its slots
 /// by.
 ///
-/// A debug name that spells another variable's own `local_N` or `aN`,
-/// while the text still spells that variable so, names two variables, and
-/// neither is picked.
+/// A debug name that spells another slot's own `local_N`, while the text
+/// still spells that slot so, names two variables, and neither is picked. A
+/// parameter with no name is never spelled as another variable is
+/// ([`protos::unnamed_param`]).
 ///
 /// # Arguments
 ///
@@ -1344,9 +1350,18 @@ fn resolve_var(p: &Program, o: &Overlay, entry: u64, var: &str) -> Result<VarKey
         return Ok(key);
     }
     let (stack, shadow, frame) = protos::slot_words(p, entry);
+    let named = |n: &str| stated_key(o, entry, n).is_some() || debug_key(p, o, entry, n).is_some();
+    if let Ok(own @ VarKey::Param(i)) = VarKey::parse(var.trim_end_matches('_'), stack, frame)
+        && spelled_own(p, o, entry, own)
+        && protos::unnamed_param(usize::from(i), named) == var
+    {
+        return Ok(own);
+    }
     let parsed = VarKey::parse(var, stack, frame);
     match (debug_key(p, o, entry, var), parsed) {
-        (Some(debug), Ok(own)) if debug != own && spelled_own(p, o, entry, own) => {
+        (Some(debug), Ok(own @ VarKey::Slot(_)))
+            if debug != own && spelled_own(p, o, entry, own) =>
+        {
             let place = debug.spell(stack, shadow, frame);
             Err(format!(
                 "{var} names two variables of this function: the one its debug information calls {var}, at {place}, and the one {var} spells by its place; name the first {place}"
