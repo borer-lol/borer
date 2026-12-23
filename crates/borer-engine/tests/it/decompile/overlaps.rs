@@ -506,6 +506,36 @@ fn an_atomic_at_a_computed_address_ends_the_constant_it_may_overwrite() {
     assert!(!text.contains("return 5;"), "{text}");
 }
 
+/// A slot `maskmovdqu` may write through `rdi`, which it does not spell, is
+/// not the constant it held.
+#[test]
+fn a_store_through_an_implied_register_ends_the_constant_it_may_overwrite() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0x48, 0x8d, 0x3c, 0x24, // ASM: lea rdi,[rsp]
+            0x48, 0xc7, 0x44, 0x24, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+8],5
+            0x66, 0x0f, 0xf7, 0xc1, // ASM: maskmovdqu xmm0,xmm1
+            0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_8 = 5;", "/* asm: maskmovdqu");
+    assert!(!text.contains("return 5;"), "{text}");
+}
+
+/// `movdir64b` writes the 64 bytes at its register, not those its memory
+/// operand reads.
+#[test]
+fn a_store_beside_a_memory_operand_it_reads_ends_the_constant_it_covers() {
+    ends_the_constant_it_covers(&[
+        0x48, 0x8d, 0x4c, 0x24, 0x30, // ASM: lea rcx,[rsp+0x30]
+        0x66, 0x0f, 0x38, 0xf8, 0x0a, // ASM: movdir64b rcx,[rdx]
+    ]);
+}
+
 /// A store a load without a model reads is written before the load.
 ///
 /// The slot is stored again after the load, which no longer hides the store
