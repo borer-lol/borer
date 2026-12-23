@@ -226,10 +226,15 @@ def call(exe: Path, *args: str, timing: bool = False) -> Done:
     return done
 
 
-def scenarios(exe: Path, patterns: list[str]) -> list[str]:
-    """The names of the example's scenarios the patterns want."""
+def listed(exe: Path) -> list[str]:
+    """The names of the example's scenarios."""
     lines = call(exe, "list").out.splitlines()
-    names = wanted([line.split("\t")[0] for line in lines if not line.startswith("#")], patterns)
+    return [line.split("\t")[0] for line in lines if not line.startswith("#")]
+
+
+def scenarios(exes: list[Path], patterns: list[str]) -> list[str]:
+    """The names of the scenarios any of the examples has that the patterns want."""
+    names = wanted(list(dict.fromkeys(name for exe in exes for name in listed(exe))), patterns)
     if not names:
         raise SystemExit(f"no scenario matches {' '.join(patterns)}")
     return names
@@ -442,11 +447,12 @@ def status(rows: list[Change]) -> int:
     return 1 if any(c.bad for c in rows) else 2 if not rows or any(c.unsure for c in rows) else 0
 
 
-def paired(old: Path, new: Path, names: list[str]) -> list[Change]:
-    """Runs every scenario on both examples in turn and compares them."""
-    theirs, ours = (set(scenarios(exe, [])) for exe in (old, new))
+def paired(old: Path, new: Path, patterns: list[str]) -> list[Change]:
+    """Runs every scenario the patterns want on both examples in turn and
+    compares them; one that only one side has is a row of its own."""
+    theirs, ours = (set(listed(exe)) for exe in (old, new))
     out = []
-    for name in names:
+    for name in scenarios([new, old], patterns):
         print(f"  {name}", file=sys.stderr, flush=True)
         if name not in theirs or name not in ours:
             sides = ("ran" if name in side else "missing" for side in (theirs, ours))
@@ -647,7 +653,7 @@ def judged(args: argparse.Namespace) -> int:
         prune(store() / "commits", {old, new})
     quiet(args.wait)
     with machine_lock():
-        rows = paired(old_example, new_example, scenarios(new_example, args.only))
+        rows = paired(old_example, new_example, args.only)
         rows += whole(old_borer, new_borer, binaries)
     out = store() / "commits" / new / f"against-{old[:12]}.tsv"
     head = "case\tcost\tbefore\tafter\tratio\tverdict\n"
@@ -734,7 +740,7 @@ def save(label: str, patterns: list[str], borer: bool) -> None:
     if not borer:
         executable(folder, "borer").unlink(missing_ok=True)
     example = executable(folder, "perf")
-    rows = measured(example, scenarios(example, patterns))
+    rows = measured(example, scenarios([example], patterns))
     (folder / "rows.tsv").write_text(rows, encoding="utf-8")
     print(report(rows_of(rows)))
     print(f"kept as {label} in {folder}")
@@ -748,7 +754,7 @@ def against(label: str, patterns: list[str]) -> int:
             f"nothing is kept as {label}: run `perf.py save {label}` on that code first"
         )
     new = build(*EXAMPLE)["perf"]
-    rows = paired(old, new, scenarios(new, patterns))
+    rows = paired(old, new, patterns)
     print(changes(rows))
     return status(rows)
 
@@ -827,11 +833,11 @@ def main() -> int:
         if args.command == "why":
             print(why(exe, args.scenario))
         elif args.command == "list":
-            names = set(scenarios(exe, args.names))
+            names = set(scenarios([exe], args.names))
             lines = call(exe, "list").out.splitlines()
             print("\n".join(x for x in lines if x[0] == "#" or x.split("\t")[0] in names))
         else:
-            print(report(rows_of(measured(exe, scenarios(exe, args.names)))))
+            print(report(rows_of(measured(exe, scenarios([exe], args.names)))))
     return 0
 
 

@@ -58,7 +58,8 @@ class Rule(unittest.TestCase):
     def test_noise_that_could_hide_a_loss_is_told_from_noise_that_could_not(self) -> None:
         small = [(100, 106), (100, 94), (100, 107), (100, 95)]
         large = [(100, 130), (100, 95), (100, 125), (100, 96)]
-        for pairs, hides in ((small, False), (large, True), (small[:2], True)):
+        repeated = [(100, 94)] * 6 + [(100, 106)] * 3 + [(100, 130)] * 3
+        for pairs, hides in ((small, False), (large, True), (small[:2], True), (repeated, True)):
             v = judge(pairs)
             self.assertEqual((v.word, v.could_hide), (Word.NOISY, hides), pairs)
 
@@ -147,13 +148,15 @@ class Rows(unittest.TestCase):
             self.assertEqual(perf.status(perf.compared([pair] * 3, [pair])), 2)
 
     def test_a_scenario_on_one_side_is_no_pass(self) -> None:
-        def names(exe: Path, _patterns: list[str]) -> list[str]:
-            return ["load/pe"] if exe.name == "old" else []
+        for there, sides in (("old", ("ran", "missing")), ("new", ("missing", "ran"))):
 
-        with mock.patch.object(perf, "scenarios", names):
-            out = perf.paired(Path("old"), Path("new"), ["load/pe"])
-        self.assertEqual([(c.before, c.after) for c in out], [("ran", "missing")])
-        self.assertEqual(perf.status(out), 2)
+            def names(exe: Path, there: str = there) -> list[str]:
+                return ["load/pe"] if exe.name == there else []
+
+            with mock.patch.object(perf, "listed", names):
+                out = perf.paired(Path("old"), Path("new"), [])
+            self.assertEqual([(c.case, c.before, c.after) for c in out], [("load/pe", *sides)])
+            self.assertEqual(perf.status(out), 2)
 
 
 class Settled(unittest.TestCase):
