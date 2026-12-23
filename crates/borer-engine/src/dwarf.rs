@@ -872,8 +872,9 @@ struct Entry {
     name: Option<Arc<str>>,
     /// `DW_AT_low_pc`.
     low_pc: Option<u64>,
-    /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is.
-    origin: Option<u64>,
+    /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is,
+    /// and whether the reference was relative to its unit.
+    origin: Option<(u64, bool)>,
     /// `DW_AT_type`: the entry describing this one's type, and whether the
     /// reference was relative to its unit.
     type_ref: Option<(u64, bool)>,
@@ -1328,7 +1329,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     (AT_NAME, Value::Text(t)) => entry.name = Some(t),
                     (AT_LOW_PC, Value::Int(v)) => entry.low_pc = Some(v),
                     (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
-                        entry.origin = Some(v);
+                        entry.origin = Some((v, a.form != FORM_REF_ADDR));
                     }
                     (AT_TYPE, Value::Int(v)) => {
                         entry.type_ref = Some((v, a.form != FORM_REF_ADDR));
@@ -1401,7 +1402,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             if abbreviation.tag == TAG_SUBPROGRAM
                 && let Some(low_pc) = entry.low_pc
             {
-                match (&entry.name, entry.origin) {
+                match (&entry.name, absolute(entry.origin)) {
                     (Some(name), _) => {
                         if !text.copy_above(name.len(), reserve) {
                             break;
