@@ -47,6 +47,8 @@ mod classes;
 mod delay;
 #[path = "hostile/discover.rs"]
 mod discover;
+#[path = "hostile/emulate.rs"]
+mod emulate;
 #[path = "hostile/flow.rs"]
 mod flow;
 #[path = "hostile/heap.rs"]

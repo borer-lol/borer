@@ -11,7 +11,7 @@
 //! run whose output only repeats a string already stored in the image (a
 //! `memcpy`, not a decoder).
 
-use super::calls::{Cap, Outcome, gather, listed_args, reach_of};
+use super::calls::{Outcome, gather, listed_args, reach_of};
 use super::coverage::{Caller, Candidate, Cause, Coverage, Site};
 use super::listing::lower_contains;
 use super::literals::written_text;
@@ -269,7 +269,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         let Ok(reach) = reach_of(p, a, o, decoder) else {
             continue;
         };
-        let gathered = gather(p, a, o, &reach, Cap::whole(CALLERS_MAX));
+        let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
         let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
             .found
             .iter()

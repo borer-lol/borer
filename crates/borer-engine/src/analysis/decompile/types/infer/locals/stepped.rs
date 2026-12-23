@@ -108,7 +108,7 @@ impl<'a> Stepped<'a> {
 /// The type, or `None` when a write may give one of the locals another
 /// value, they start at no pointer or at two types, or they are more than
 /// [`FOLLOW_MAX`].
-pub(super) fn stepped_pointer(definers: &Definers<'_>, name: &str) -> Option<&'static str> {
+fn stepped_pointer(definers: &Definers<'_>, name: &str) -> Option<&'static str> {
     if !name.starts_with("local_") {
         return None;
     }
@@ -131,6 +131,48 @@ pub(super) fn stepped_pointer(definers: &Definers<'_>, name: &str) -> Option<&'s
         read += 1;
     }
     found
+}
+
+/// Returns the rest of a sum without what ends it: a statement's final
+/// `;`, or the `; ` after a `for` header's first value, as
+/// [`header_parts`] splits it.
+///
+/// # Arguments
+///
+/// * `tail` - The line after the sum's first term.
+pub(super) fn sum_tail(tail: &str) -> &str {
+    (tail.trim_end().strip_suffix(';'))
+        .or_else(|| tail.split("; ").next())
+        .unwrap_or(tail)
+}
+
+/// Returns the type of what a sum adds to its first term when that is a
+/// known pointer, which makes the first term the index.
+///
+/// # Arguments
+///
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
+/// * `sum` - The sum, or the rest of one after its first term.
+/// * `before` - The line index of the sum.
+///
+/// # Returns
+///
+/// The pointer's type, or `None` when what is added is a constant or not
+/// known to be a pointer.
+pub(super) fn added_pointer(
+    definers: &Definers<'_>,
+    sum: &str,
+    before: usize,
+) -> Option<&'static str> {
+    let (_, added) = sum.split_once(" + ")?;
+    if parse_const(added).is_some() {
+        return None;
+    }
+    match classify_rhs(definers, added, 0, before) {
+        RhsType::Known(ty) => Some(ty),
+        RhsType::Neutral | RhsType::NonPointer => stepped_pointer(definers, added),
+    }
 }
 
 /// Tells whether a statement only steps `name` from its own value: an

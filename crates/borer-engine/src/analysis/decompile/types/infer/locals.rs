@@ -12,7 +12,7 @@ use std::cell::{LazyCell, OnceCell, RefCell};
 
 mod stepped;
 
-use stepped::{Stepped, stepped_pointer};
+use stepped::{Stepped, added_pointer, sum_tail};
 
 /// Retypes stack locals whose uses prove them `bool` or a library pointer
 /// (`char*`, `FILE*`, `struct group*`, `struct passwd*`).
@@ -861,6 +861,18 @@ impl<'a> Definers<'a> {
             .insert(name.to_owned(), read.clone());
         read
     }
+
+    /// Splits each signature at its parentheses and commas.
+    ///
+    /// # Returns
+    ///
+    /// The trimmed pieces in order: every parameter's declaration is one.
+    fn parameters(&self) -> impl Iterator<Item = &'a str> {
+        self.signatures()
+            .iter()
+            .flat_map(|sig| sig.split(['(', ',', ')']))
+            .map(str::trim)
+    }
 }
 
 /// Replaces refined local variable names in declaration lines and splices their
@@ -1371,6 +1383,7 @@ fn classify_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usize) ->
     if let Some((a, b)) = rhs.split_once(" + ")
         && !a.contains('(')
         && !b.contains(')')
+        && is_sum(definers, &l)
         && (matches!(
             classify_rhs(definers, a, depth + 1, before),
             RhsType::Known("char*")
@@ -1394,12 +1407,7 @@ fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usi
     if definers.char_global(rhs) {
         return RhsType::Known("char*");
     }
-    let params = definers
-        .signatures()
-        .iter()
-        .flat_map(|sig| sig.split(['(', ',', ')']))
-        .map(str::trim);
-    for p in params {
+    for p in definers.parameters() {
         if ["char *", "const char *", "uint8_t *", "int8_t *"]
             .iter()
             .any(|t| p == format!("{t}{rhs}"))
@@ -1415,10 +1423,7 @@ fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usi
         if p == format!("FILE *{rhs}") {
             return RhsType::Known("FILE*");
         }
-        if let Some((ty, n)) = p.rsplit_once(' ')
-            && n == rhs
-            && narrow_type(ty.trim()).is_some()
-        {
+        if declares_narrow(p, rhs) {
             return RhsType::NonPointer;
         }
     }
@@ -1426,6 +1431,19 @@ fn classify_ident_rhs(definers: &Definers<'_>, rhs: &str, depth: u8, before: usi
         return classify_rhs(definers, src, depth + 1, before);
     }
     RhsType::Neutral
+}
+
+/// Tells whether a parameter's declaration gives `name` a narrow integer
+/// type ([`narrow_type`]).
+///
+/// # Arguments
+///
+/// * `param` - The declaration, `uint32_t a2`.
+/// * `name` - An identifier.
+fn declares_narrow(param: &str, name: &str) -> bool {
+    param
+        .rsplit_once(' ')
+        .is_some_and(|(ty, n)| n == name && narrow_type(ty.trim()).is_some())
 }
 
 /// Tells whether `param`'s layout is a contiguous run of two or more `u64`
@@ -1720,44 +1738,6 @@ fn stepped_base(rhs: &str) -> Option<(&str, bool)> {
     is_step(step.trim()).then_some((base.trim(), true))
 }
 
-/// Returns the rest of a sum without what ends it: a statement's final
-/// `;`, or the `; ` after a `for` header's first value, as
-/// [`header_parts`] splits it.
-///
-/// # Arguments
-///
-/// * `tail` - The line after the sum's first term.
-fn sum_tail(tail: &str) -> &str {
-    (tail.trim_end().strip_suffix(';'))
-        .or_else(|| tail.split("; ").next())
-        .unwrap_or(tail)
-}
-
-/// Returns the type of what a sum adds to its first term when that is a
-/// known pointer, which makes the first term the index.
-///
-/// # Arguments
-///
-/// * `definers` - The function, header lines included, with what
-///   declares or defines each name.
-/// * `sum` - The sum, or the rest of one after its first term.
-/// * `before` - The line index of the sum.
-///
-/// # Returns
-///
-/// The pointer's type, or `None` when what is added is a constant or not
-/// known to be a pointer.
-fn added_pointer(definers: &Definers<'_>, sum: &str, before: usize) -> Option<&'static str> {
-    let (_, added) = sum.split_once(" + ")?;
-    if parse_const(added).is_some() {
-        return None;
-    }
-    match classify_rhs(definers, added, 0, before) {
-        RhsType::Known(ty) => Some(ty),
-        RhsType::Neutral | RhsType::NonPointer => stepped_pointer(definers, added),
-    }
-}
-
 /// Returns a line's statement, without its `;`.
 ///
 /// # Arguments
@@ -1878,16 +1858,50 @@ fn is_bool_expr(rhs: &str) -> bool {
                 rel_or_logic = true;
             }
             "+" | "-" | "/" | "%" | "<<" | ">>" if depth == 0 => arith = true,
-            "*" if depth == 0
-                && k > 0
-                && (matches!(l.word(k - 1), ")" | "]") || l.toks[k - 1].lex != Lex::Punct) =>
-            {
-                arith = true;
-            }
+            "*" if depth == 0 && follows_operand(&l, k) => arith = true,
             _ => {}
         }
     }
     depth == 0 && (rel_or_logic || (l.is(0, "!") && !arith))
+}
+
+/// Tells whether no operator at an expression's top level keeps a pointer
+/// plus an offset from being a pointer.
+///
+/// `*`, `/` and `%` bind inside an operand of the sum, and a `-` before an
+/// integer literal or a narrow parameter steps back. Any other `-` may be a
+/// pointer difference. Every operator that binds looser than `+` takes the
+/// sum as its operand.
+///
+/// # Arguments
+///
+/// * `definers` - The function, whose signature types the parameters.
+/// * `l` - The expression.
+fn is_sum(definers: &Definers<'_>, l: &Line<'_>) -> bool {
+    let mut depth = 0i32;
+    for (k, tok) in l.toks.iter().enumerate() {
+        match l.word(k) {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth -= 1,
+            "+" | "*" | "/" | "%" | "->" | "." | "::" => {}
+            "-" if parse_const(l.word(k + 1)).is_some()
+                || (definers.parameters()).any(|p| declares_narrow(p, l.word(k + 1))) => {}
+            _ if depth == 0 && tok.lex == Lex::Punct && follows_operand(l, k) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Tells whether the token before token `k` ends an operand, so an operator
+/// at `k` is binary.
+///
+/// # Arguments
+///
+/// * `l` - The expression.
+/// * `k` - The operator's index.
+fn follows_operand(l: &Line<'_>, k: usize) -> bool {
+    k > 0 && (matches!(l.word(k - 1), ")" | "]") || l.toks[k - 1].lex != Lex::Punct)
 }
 
 #[cfg(test)]
