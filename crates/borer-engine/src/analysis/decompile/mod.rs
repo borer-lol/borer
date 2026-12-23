@@ -1018,17 +1018,9 @@ fn name_fields(
     if let (true, Some(c)) = (has_this, own) {
         objects.push(("this".to_owned(), c));
     }
-    if let Some(sig) = &f.signature {
-        if sig.by_pointer {
-            objects.push(("result".to_owned(), sig.ret.clone()));
-        }
-        let lead = header::declared_lead(program, overlay, f, has_this);
-        for (j, ty) in sig.params.iter().enumerate() {
-            if let Some(c) = pointee_class(ty) {
-                objects.push((format!("a{}", lead + j + 1), c.to_owned()));
-            }
-        }
-    }
+    objects.extend(header::declared_objects(
+        program, analysis, overlay, f, has_this,
+    ));
     for (i, c) in &f.param_hints {
         let var = format!("a{}", u32::from(*i) + 1);
         if !objects.iter().any(|(v, _)| *v == var) {
@@ -1053,7 +1045,7 @@ fn name_fields(
         let var = format!("{class}{singleton}");
         name_object(&mut lines, &var, names);
     }
-    let returns = result_classes(analysis, overlay, f);
+    let returns = result_classes(program, analysis, overlay, f);
     if !returns.is_empty() || !singletons.is_empty() {
         let bindings = result_bindings(&lines, |rhs| {
             callee_of(rhs)
@@ -1442,7 +1434,7 @@ fn decompile_in<L: Lifter>(
     ctx.lanes = L::lanes(&code, ret_width);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
-        let hidden = usize::from(ctx.stated.is_none() && header::lists_result(program, sig));
+        let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());
         let stated = header::stated_lead(overlay, f);
         if (ctx.this_param || stated.is_some())
             && let Some(c) = classes::class_of(&sig.name)
@@ -1450,7 +1442,7 @@ fn decompile_in<L: Lifter>(
             ctx.param_class.insert(0, c.to_owned());
         }
         let lead = stated.unwrap_or(usize::from(ctx.this_param) + hidden);
-        for (j, ty) in sig.params.iter().enumerate() {
+        for (j, ty) in shape.placement.types(sig) {
             if let (Some(c), Ok(i)) = (pointee_class(ty), u8::try_from(lead + j)) {
                 ctx.param_class.insert(i, c.to_owned());
             }

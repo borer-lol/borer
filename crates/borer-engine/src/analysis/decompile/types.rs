@@ -95,17 +95,20 @@ pub(super) struct Binding {
 ///
 /// # Arguments
 ///
+/// * `program` - The loaded image.
 /// * `analysis` - Discovery results with the callees' signatures.
 /// * `overlay` - Names in force.
 /// * `f` - The function being decompiled.
 pub(super) fn result_classes(
+    program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     f: &Function,
 ) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    let (mut out, key) = (BTreeMap::new(), overlay.fingerprint());
     for &callee in &f.callees {
-        let Some(sig) = analysis.function(callee).and_then(|g| g.signature.as_ref()) else {
+        let g = analysis.function(callee);
+        let Some((g, sig)) = g.and_then(|g| Some((g, g.signature.as_ref()?))) else {
             let name = name_of(analysis, overlay, callee);
             if let Some(class) = accessor_class(&name)
                 .filter(|c| c.contains("::") || analysis.classes.by_name.contains_key(*c))
@@ -114,10 +117,8 @@ pub(super) fn result_classes(
             }
             continue;
         };
-        let by_value = sig.by_pointer.then(|| {
-            let ty = sig.ret.trim();
-            ty.strip_prefix("const ").unwrap_or(ty).trim()
-        });
+        let ty = sig.ret.trim().trim_start_matches("const ").trim();
+        let by_value = abi::returns_address(program, analysis, overlay, key, g).then_some(ty);
         if let Some(class) = pointee_class(&sig.ret)
             .or(by_value)
             .filter(|c| c.contains("::") || analysis.classes.by_name.contains_key(*c))

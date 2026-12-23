@@ -279,6 +279,26 @@ pub(in crate::analysis::decompile) fn shape(
     )
 }
 
+/// Returns a function's [`shape`] outside a lift, which has the overlay's
+/// fingerprint and the bitness at hand.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its functions.
+/// * `overlay` - User names and prototypes.
+/// * `f` - The function.
+pub(in crate::analysis::decompile) fn own_shape(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    f: &Function,
+) -> Arc<Shape> {
+    let bitness = program.arch.bitness().unwrap_or(64);
+    let key = overlay.fingerprint();
+    shape(program, analysis, overlay, key, f, bitness)
+}
+
 /// Returns the ABI facts of the function at `entry`: its parameters, its
 /// result and its indirect result, each placed by its convention.
 ///
@@ -303,15 +323,7 @@ pub(crate) fn of(
 ) -> Option<FunctionAbi> {
     let entry = super::reached(analysis, entry);
     let f = analysis.function(entry).filter(|f| f.entry == entry)?;
-    let bitness = program.arch.bitness().unwrap_or(64);
-    let s = shape(
-        program,
-        analysis,
-        overlay,
-        overlay.fingerprint(),
-        f,
-        bitness,
-    );
+    let s = own_shape(program, analysis, overlay, f);
     Some(FunctionAbi {
         this: header::lists_this(overlay, entry, s.this_param),
         ..placed(&s, f, program.arch.isa())
@@ -567,6 +579,7 @@ pub(crate) fn prototype(
 #[cfg(test)]
 mod tests {
     use super::{Class, Loc, Target, cir, of, prototype};
+    use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
     use crate::analysis::{Analysis, Overlay};
     use crate::isa::{a64, rv, x86::Register};
@@ -683,6 +696,29 @@ mod tests {
         let locs: Vec<Loc> = abi.params.iter().flat_map(|v| v.locs.clone()).collect();
         assert_eq!(locs.get(7), Some(&Loc::A64(a64::Reg::X(7))));
         assert_eq!(locs.get(8), Some(&Loc::Stack(0)));
+    }
+
+    /// A System V method that reads its object and its parameter and no more
+    /// has no indirect result, though it returns a class by value.
+    ///
+    /// # Panics
+    ///
+    /// When it has one or takes another count of parameters.
+    #[test]
+    fn a_method_that_reads_no_result_pointer_has_no_indirect_result() {
+        let code = [
+            0x8b, 0x46, 0x08, // ASM: mov eax,[rsi+8]
+            0x89, 0x47, 0x30, // ASM: mov [rdi+0x30],eax
+            0xc3, // ASM: ret
+        ];
+        let mut p = image(Arch::X86_64, &code);
+        p.format = BinaryFormat::Elf;
+        let mut a = Analysis::compute(&p);
+        let load = "ns::Error ns::Grid::Load(const ns::Box *) const";
+        a.function_mut(0x1000).unwrap().signature = parse_signature(load);
+        let abi = of(&p, &a, &Overlay::default(), 0x1000).unwrap();
+        assert!(abi.this && abi.indirect_result.is_none());
+        assert_eq!(abi.params.len(), 2);
     }
 
     /// An arm64 function writing through `x8` returns its aggregate
