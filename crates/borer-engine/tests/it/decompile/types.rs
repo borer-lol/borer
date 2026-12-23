@@ -729,6 +729,35 @@ fn a_sum_starting_with_a_byte_read_is_no_step() {
     assert!(!declares_a_pointer(&out, "local_10"), "{out}");
 }
 
+/// A `char*` parameter's sum types the local it is written to; a value
+/// that compares or masks the sum, or subtracts from it a word that may be
+/// a pointer, leaves it a word.
+#[test]
+fn a_sum_from_a_char_pointer_types_its_local_only_when_whole() {
+    for (a2, value, declared) in [
+        ("uint64_t", "a1 + 1", "char* local_18;"),
+        ("uint64_t", "a1 + a2 * 4", "char* local_18;"),
+        ("uint64_t", "a1 + a2 - 1", "char* local_18;"),
+        ("uint64_t", "a1 + 4 - a2", "uint64_t local_18;"),
+        ("uint32_t", "a1 + 4 - a2", "char* local_18;"),
+        ("uint64_t", "a1 + 1 == a2", "uint64_t local_18;"),
+        ("uint64_t", "a1 + 1 < a2", "uint64_t local_18;"),
+        ("uint64_t", "a1 + 1 & 7", "uint64_t local_18;"),
+    ] {
+        let signature = format!("// signature: void f(char *a1, {a2} a2)");
+        let raw = [
+            signature.as_str(),
+            "uint64_t local_18;",
+            "",
+            &format!("local_18 = {value};"),
+            "g(local_18);",
+        ]
+        .join("\n");
+        let out = polish(&raw, 64, &Packs::default());
+        assert!(out.contains(declared), "{a2} {value}\n{out}");
+    }
+}
+
 /// A scenario's text keeps the wide parameter the plain decompile keeps:
 /// it is polished from the same decompilation, machine facts included.
 #[test]
