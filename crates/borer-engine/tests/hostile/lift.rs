@@ -189,6 +189,142 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
+/// Builds a 32-bit image of a caller above `levels` functions of tail
+/// jumps, the last one jumping to a lone `ret 4`.
+///
+/// The caller is `push 1; call f` `calls` times, then `ret`. With `thunks`
+/// it calls each of that many functions `jmp f` in turn instead. `f` and
+/// each function after it is `jumps` jumps to the next one, each but the
+/// last behind a `jz` over it.
+///
+/// # Arguments
+///
+/// * `calls` - The caller's calls.
+/// * `thunks` - The thunks the calls go through, 0 to call `f` itself.
+/// * `jumps` - The tail jumps of each function, at least one.
+/// * `levels` - The functions of tail jumps.
+///
+/// # Returns
+///
+/// The image and the entry of every function but the thunks, the caller's
+/// first and the `ret`'s last.
+fn tail_tower(calls: u32, thunks: u32, jumps: u32, levels: u32) -> (Program, Vec<u64>) {
+    /// The caller's entry.
+    const CALLER: u32 = 0x40_1000;
+    /// The bytes of a `jmp` with a 32-bit displacement.
+    const THUNK: u32 = 5;
+    let first_thunk = CALLER + 7 * calls + 1;
+    let stride = (7 * calls.max(jumps) + 1 + THUNK * thunks).next_multiple_of(0x1000);
+    let mut code = Vec::new();
+    let mut ranges = Vec::new();
+    let mut entries = Vec::new();
+    let to = |code: &mut Vec<u8>, op: u8, target: u32| {
+        code.push(op);
+        let next = CALLER + u32::try_from(code.len()).expect("the image fits 32 bits") + 4;
+        code.extend(target.wrapping_sub(next).to_le_bytes());
+    };
+    for level in 0..=levels + 1 {
+        let entry = CALLER + level * stride;
+        code.resize(
+            usize::try_from(level * stride).expect("the image fits 32 bits"),
+            0xcc,
+        );
+        if level == 0 {
+            for call in 0..calls {
+                let callee = call
+                    .checked_rem(thunks)
+                    .map_or(entry + stride, |k| first_thunk + THUNK * k);
+                code.extend([0x6a, 0x01]); // ASM: push 1
+                to(&mut code, 0xe8, callee); // ASM: call f or its thunk
+            }
+            code.push(0xc3); // ASM: ret
+        } else if level <= levels {
+            for _ in 1..jumps {
+                code.extend([0x74, 0x05]); // ASM: jz past the jmp
+                to(&mut code, 0xe9, entry + stride); // ASM: jmp the next level
+            }
+            to(&mut code, 0xe9, entry + stride); // ASM: jmp the next level
+        } else {
+            code.extend([0xc2, 0x04, 0x00]); // ASM: ret 4
+        }
+        let end = CALLER + u32::try_from(code.len()).expect("the image fits 32 bits");
+        ranges.push((u64::from(entry), u64::from(end)));
+        entries.push(u64::from(entry));
+        if level == 0 {
+            for k in 0..thunks {
+                to(&mut code, 0xe9, entry + stride); // ASM: jmp f
+                let thunk = u64::from(first_thunk + THUNK * k);
+                ranges.push((thunk, thunk + u64::from(THUNK)));
+            }
+        }
+    }
+    let size = u64::try_from(code.len()).expect("the image fits 32 bits");
+    let base = u64::from(CALLER);
+    let text = Section::mapped(".text", base, 0, size, false, true);
+    let mut p = Program::raw(code, Arch::X86, 0x40_0000, Some(base), vec![text]);
+    p.function_ranges = ranges;
+    (p, entries)
+}
+
+/// A 32-bit call to a function four levels of a thousand tail jumps above
+/// its `ret` decompiles.
+///
+/// Reading what the callee pops walked every jump's target afresh, 1000^4
+/// walks of the `ret`; each level is now read once.
+#[test]
+fn a_call_above_levels_of_tail_jumps_decompiles() {
+    let _serial = super::serial();
+    let (p, entries) = tail_tower(1, 0, 1000, 4);
+    let a = Analysis::compute(&p);
+    for pair in entries[1..].windows(2) {
+        let f = a.function(pair[0]).unwrap();
+        assert_eq!(f.blocks.len(), 1999, "{:#x}", pair[0]);
+        assert_eq!(f.callees, pair[1..], "{:#x}", pair[0]);
+    }
+    assert!(decompile(&p, &a, &Overlay::default(), entries[0]).is_some());
+}
+
+/// Many 32-bit calls to one function of many tail jumps decompile in time
+/// that grows with the calls and the jumps, not with their product, whether
+/// they name it or each goes through a thunk of its own.
+///
+/// Every call site asks what its callee pops, several times over, and each
+/// ask read all the callee's jumps again: eight times the calls to eight
+/// times the jumps took 64 times as long. Keeping the answer for the callee
+/// alone left a thunk per call reading them again for each thunk, and so
+/// did asking what the callee does to the x87 stack. Both answers are now
+/// kept for every function on the way, and 32 leaves room for a loaded
+/// machine.
+#[test]
+fn many_calls_to_one_function_of_tail_jumps_decompile_in_linear_time() {
+    /// The tail jumps of the callee for each call to it.
+    const JUMPS_PER_CALL: usize = 50;
+    let _serial = super::serial();
+    for (what, thunks_per_call) in [
+        ("calls above tail jumps", 0),
+        ("calls through thunks above tail jumps", 1),
+    ] {
+        super::assert_scales(what, 250, 8, 32, |calls| {
+            let jumps = JUMPS_PER_CALL * calls;
+            let thunks = thunks_per_call * calls;
+            let (p, entries) = tail_tower(
+                u32::try_from(calls).unwrap(),
+                u32::try_from(thunks).unwrap(),
+                u32::try_from(jumps).unwrap(),
+                1,
+            );
+            let a = Analysis::compute(&p);
+            let f = a.function(entries[1]).unwrap();
+            assert_eq!(f.blocks.len(), 2 * jumps - 1, "{what}: {calls} calls");
+            let caller = a.function(entries[0]).unwrap();
+            assert_eq!(caller.callees.len(), thunks.max(1), "{what}");
+            let (text, took) = super::timed(|| decompile(&p, &a, &Overlay::default(), entries[0]));
+            assert!(text.is_some_and(|t| !t.is_empty()));
+            took
+        });
+    }
+}
+
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.
 ///
 /// # Arguments

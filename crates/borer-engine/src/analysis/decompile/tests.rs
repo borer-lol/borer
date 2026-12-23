@@ -1571,3 +1571,85 @@ fn a_switch_arm_in_a_while_gap_keeps_its_loop() {
         });
     });
 }
+
+/// Returns `jz +5; jmp t` for each of `targets` but the last, which gets
+/// the `jmp` alone.
+///
+/// # Arguments
+///
+/// * `at` - The address of the first byte.
+/// * `targets` - Where the jumps go, in order.
+fn tail_jumps(at: u32, targets: &[u32]) -> Vec<u8> {
+    let mut code = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        if i + 1 < targets.len() {
+            code.extend([0x74, 0x05]); // ASM: jz past the jmp
+        }
+        code.push(0xe9); // ASM: jmp t
+        let next = at + u32::try_from(code.len()).expect("a page of code") + 4;
+        code.extend(t.wrapping_sub(next).to_le_bytes());
+    }
+    code
+}
+
+/// A function that ends in tail jumps pops what every function it reaches
+/// pops, within four jumps on every path.
+///
+/// Two targets that agree state their pop and two that disagree state
+/// nothing. A function reached by a short and a long path is judged at
+/// each: `0x1140` reaches `0x10c0` directly, where the three jumps left
+/// suffice, and through `0x10e0`, where they do not.
+#[test]
+fn tail_jumps_pop_what_every_target_pops() {
+    use crate::program::{Arch, Program, Section};
+    let jumps: [(u32, &[u32]); 11] = [
+        (0x1000, &[0x1040, 0x1060]),
+        (0x1020, &[0x1040, 0x11a0]),
+        (0x1080, &[0x1040]),
+        (0x10a0, &[0x1080]),
+        (0x10c0, &[0x10a0]),
+        (0x10e0, &[0x10c0]),
+        (0x1100, &[0x10e0]),
+        (0x1120, &[0x10a0, 0x10c0]),
+        (0x1140, &[0x10c0, 0x10e0]),
+        (0x1160, &[0x1180]),
+        (0x1180, &[0x1160]),
+    ];
+    let mut code: Vec<(u32, Vec<u8>)> = jumps.map(|(at, to)| (at, tail_jumps(at, to))).into();
+    code.extend([
+        (0x1040, vec![0xc2, 0x04, 0x00]), // ASM: ret 4
+        (0x1060, vec![0xc2, 0x04, 0x00]), // ASM: ret 4
+        (0x11a0, vec![0xc2, 0x08, 0x00]), // ASM: ret 8
+    ]);
+    code.sort_unstable();
+    let mut bytes = vec![0xcc; 0x1000];
+    let mut ranges = Vec::new();
+    for (at, body) in &code {
+        let off = usize::try_from(at - 0x1000).expect("an offset fits");
+        bytes[off..off + body.len()].copy_from_slice(body);
+        let start = u64::from(*at);
+        ranges.push((start, start + crate::num::from_usize(body.len())));
+    }
+    let text = Section::mapped(".text", 0x1000, 0, 0x1000, false, true);
+    let mut p = Program::raw(bytes, Arch::X86, 0, Some(0x1000), vec![text]);
+    p.function_ranges = ranges;
+    let a = crate::analysis::Analysis::compute(&p);
+    for (entry, pops, why) in [
+        (0x1040, Some(4), "its own ret"),
+        (0x1000, Some(4), "two targets that agree"),
+        (0x1020, None, "two targets that disagree"),
+        (0x10e0, Some(4), "four jumps to the ret"),
+        (0x1100, None, "five jumps to the ret"),
+        (
+            0x1120,
+            Some(4),
+            "one target at two depths, both near enough",
+        ),
+        (0x1140, None, "one target at two depths, one too far"),
+        (0x1160, None, "a cycle"),
+    ] {
+        let f = a.function(entry).expect("a declared function");
+        let got = super::lift::function_pop(&a, f);
+        assert_eq!(got, pops, "{entry:#x}: {why}");
+    }
+}
