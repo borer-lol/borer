@@ -27,6 +27,7 @@ mod fast_fail;
 mod floats;
 mod flow;
 mod guids;
+mod joins;
 mod lanes;
 mod library;
 mod literals;
