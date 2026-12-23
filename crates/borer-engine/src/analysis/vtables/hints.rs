@@ -188,7 +188,7 @@ pub(super) fn value_hints(
                 } else if let Some(ty) = declared {
                     (
                         crate::analysis::decompile::pointee_class(ty).map(str::to_owned),
-                        Some(object_type(ty)).filter(|t| !t.is_empty()),
+                        Some(object_type(ty).to_owned()).filter(|t| !t.is_empty()),
                     )
                 } else {
                     (None, None)
@@ -352,10 +352,9 @@ pub(super) struct ValueHints {
 /// # Arguments
 ///
 /// * `ty` - The declared type text.
-pub(in crate::analysis) fn object_type(ty: &str) -> String {
+pub(in crate::analysis) fn object_type(ty: &str) -> &str {
     ty.trim_start_matches("const ")
         .trim_end_matches(['&', '*', ' '])
-        .to_owned()
 }
 
 /// The class a member function's `this` belongs to: the class its name
@@ -367,7 +366,8 @@ pub(in crate::analysis) fn object_type(ty: &str) -> String {
 /// * `target` - The function.
 /// * `renames` - Names chosen by this pass.
 /// * `statics` - Class-named functions whose first argument is not `this`.
-/// * `scans` - Scans, for how many arguments the function reads.
+/// * `scans` - Scans, for whether the arguments the function reads show an
+///   object.
 pub(super) fn receiver_class<'a>(
     target: &'a Function,
     renames: &'a BTreeMap<u64, String>,
@@ -385,8 +385,8 @@ pub(super) fn receiver_class<'a>(
     match &target.signature {
         None => Some(class),
         Some(sig) => {
-            let places = scans.get(&target.entry).map_or(0, |s| s.args_read);
-            sig.takes_object(places).then_some(class)
+            let shown = || scans.get(&target.entry).is_some_and(|s| s.shows_object);
+            sig.object_when(shown).then_some(class)
         }
     }
 }

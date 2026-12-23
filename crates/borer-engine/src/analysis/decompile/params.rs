@@ -4,10 +4,10 @@
 use std::rc::Rc;
 
 use super::*;
-use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
 use crate::cancel::Cancel;
+use abi::ArgReads;
 use lift::{Forwarded, Homes};
 
 /// Accesses through one parameter: the widths and offsets seen.
@@ -819,19 +819,12 @@ pub(super) fn shape_of(
     let hidden =
         usize::from(stated.is_none() && f.signature.as_ref().is_some_and(|s| s.by_pointer));
     let positions = used.max(positions_of(ctx.conv, stack));
-    let mut this_param = match &f.signature {
-        _ if stated.is_some() => false,
-        Some(s) => {
-            s.takes_object(positions)
-                || (s.may_take_object()
-                    && asserts_a_member(ctx.program, ctx.analysis, f.entry, This))
-        }
-        None => {
-            let full = name_of(ctx.analysis, ctx.overlay, f.entry);
-            let own = classes::class_of(crate::analysis::bare_name(&full));
-            own.is_some() && own == f.param_hints.get(&0).map(String::as_str)
-        }
+    let reads = if *ctx.conv == abi::SYSV_X64 {
+        ArgReads::SysvInts(ctx.conv.float_base(&params))
+    } else {
+        ArgReads::Places(positions)
     };
+    let mut this_param = abi::takes_this(ctx, f, reads);
     if ctx.bitness == 32 && this_param && *ctx.conv == abi::CDECL_X86 {
         ctx.conv = &abi::THISCALL_X86;
     }

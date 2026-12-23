@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use borer_engine::analysis::decompile::{answer_header, decompile};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::{from_usize, lo32};
-use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 use crate::decompiled::program64_with_data;
 
@@ -326,22 +326,32 @@ fn a_lone_trace_names_its_function_unsure() {
     }
 }
 
-/// Returns the text of the x64 shape's function, `last` in the
-/// function-name position, and its `// signature: ` line without that mark.
+/// Returns the text of the function at `entry`, and its `// signature: `
+/// line without that mark.
 ///
 /// # Arguments
 ///
-/// * `last` - The text each assert passes in the function-name position.
-fn signature_line(last: &str) -> (String, String) {
-    let p = x64(last);
-    let a = Analysis::compute(&p);
-    let text = decompile(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
+/// * `p` - The image.
+/// * `entry` - The function.
+fn printed(p: &Program, entry: u64) -> (String, String) {
+    let a = Analysis::compute(p);
+    let text = decompile(p, &a, &Overlay::default(), entry).unwrap_or_default();
     let line = text
         .lines()
         .find_map(|l| l.strip_prefix("// signature: "))
         .unwrap_or("")
         .to_owned();
     (text, line)
+}
+
+/// Returns what [`printed`] does of the x64 shape's function, `last` in the
+/// function-name position.
+///
+/// # Arguments
+///
+/// * `last` - The text each assert passes in the function-name position.
+fn signature_line(last: &str) -> (String, String) {
+    printed(&x64(last), 0x1000)
 }
 
 /// `static` and `virtual` are no part of the return type, and say whether
@@ -385,6 +395,99 @@ fn a_static_float_returns_the_float_register() {
     assert!(
         summary.contains("declared: static float ns::Math::Twice(float); from "),
         "{summary}"
+    );
+}
+
+/// Registers that a class passed or returned by value explains show no
+/// object on System V.
+///
+/// On Microsoft x64 every place past the declared ones does.
+#[test]
+fn a_class_by_value_is_no_object_on_system_v() {
+    let two_words = [
+        0x8d, 0x04, 0x37, // ASM: lea eax,[rdi+rsi]
+        0x48, 0x8d, 0x0d, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea rcx,[rip+0xff6]
+        0xc3, // ASM: ret
+    ];
+    let floats = [
+        0xf3, 0x0f, 0x58, 0xc1, // ASM: addss xmm0,xmm1
+        0x48, 0x8d, 0x05, 0xf5, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff5]
+        0xc3, // ASM: ret
+    ];
+    let result = [
+        0x89, 0x37, // ASM: mov [rdi],esi
+        0x48, 0x8d, 0x05, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff7]
+        0xc3, // ASM: ret
+    ];
+    for (code, signature, start) in [
+        (
+            &two_words[..],
+            "int ns::Size(ns::Text)",
+            "int ns::Size(ns::Text a1",
+        ),
+        (
+            &floats[..],
+            "float ns::Length(ns::Vec3)",
+            "float ns::Length(ns::Vec3 a1",
+        ),
+        (&result[..], "Text ns::Make(int)", "Text ns::Make("),
+    ] {
+        let mut p = program64_with_data(code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        let (text, line) = printed(&p, 0x1_4000_1000);
+        assert!(line.starts_with(start) && !line.contains("this"), "{text}");
+    }
+    let places = [
+        0x8d, 0x04, 0x11, // ASM: lea eax,[rcx+rdx]
+        0x48, 0x8d, 0x0d, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea rcx,[rip+0xff6]
+        0xc3, // ASM: ret
+    ];
+    let p = program64_with_data(&places, b"int ns::Size(ns::Text)\0");
+    let (text, line) = printed(&p, 0x1_4000_1000);
+    assert_eq!(line, "int ns::Size(ns *this, ns::Text a2)", "{text}");
+}
+
+/// A method taking an enum by value on System V has its object once another
+/// signature spells its class, and none is made up before.
+///
+/// Such an enum is spelled as a class of two words is.
+#[test]
+fn a_known_class_gives_a_method_its_object_on_system_v() {
+    let mut code = vec![
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0x89, 0x77, 0x08, // ASM: mov [rdi+8],esi
+        0x48, 0x8d, 0x05, 0xe6, 0x0f, 0x00, 0x00, // ASM: lea rax,[0x140002000]
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0x48, 0x8d, 0x05, 0xd9, 0x10, 0x00, 0x00, // ASM: lea rax,[0x140002100]
+        0x8b, 0x47, 0x08, // ASM: mov eax,[rdi+8]
+        0xc3, // ASM: ret
+    ]);
+    let set_mode = |draw: &str| {
+        let mut data = b"void ns::Grid::SetMode(ns::Mode)\0".to_vec();
+        data.resize(0x100, 0);
+        data.extend(draw.as_bytes());
+        data.push(0);
+        let mut p = program64_with_data(&code, &data);
+        p.format = BinaryFormat::Elf;
+        printed(&p, 0x1_4000_1010)
+    };
+    let (text, line) = set_mode("int ns::Draw(ns::Grid *)");
+    assert_eq!(
+        line, "void ns::Grid::SetMode(ns::Grid *this, ns::Mode a2)",
+        "{text}"
+    );
+    let (text, line) = set_mode("int ns::Draw(int)");
+    assert!(
+        line.starts_with("void ns::Grid::SetMode(ns::Mode a1") && !line.contains("this"),
+        "{text}"
     );
 }
 
