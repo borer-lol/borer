@@ -63,6 +63,67 @@ fn a_named_function_is_read() {
     assert_eq!(names, vec!["argc", "argv"]);
 }
 
+/// A parameter with no name keeps its place, so the one after it is not
+/// taken for the first: `int on(int, char *s)`.
+///
+/// Abbreviations 3 and 4 are a parameter with no name but a type and a
+/// `char`-like base type; the type is the unit's first entry, at offset 12.
+#[test]
+fn an_unnamed_parameter_keeps_its_position() {
+    let mut abbrev = abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[
+        0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x04, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ]);
+    let mut dies = b"\x04int\0\x01on\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.push(0x03);
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    dies.extend_from_slice(b"\x02s\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&unit(&dies), &abbrev, &strings).subprograms;
+    let [unnamed, s] = found[0].parameters.as_slice() else {
+        panic!("two parameters: {:?}", found[0].parameters);
+    };
+    assert_eq!((unnamed.name.as_str(), s.name.as_str()), ("", "s"));
+    assert_eq!(unnamed.type_name.as_deref(), Some("int"));
+}
+
+/// A function whose parameters do not all fit the name budget lists none, and
+/// the walk goes on to the next function.
+///
+/// A parameter named by the empty string is charged as one without a name:
+/// 128 bytes. Of 400 bytes a quarter is kept for the types, so `f` has room
+/// for two of its three, and `s` would fit after them.
+#[test]
+fn parameters_past_the_name_budget_leave_the_next_function_whole() {
+    let mut dies = b"\x01f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02\0\x02\0\x02\0\x02s\0\0\x01g\0");
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02x\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.copy_left = 400;
+    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, &mut text);
+    let listed: Vec<(&str, Vec<&str>)> = debug
+        .subprograms
+        .iter()
+        .map(|f| {
+            let names = f.parameters.iter().map(|p| p.name.as_str()).collect();
+            (f.name.as_str(), names)
+        })
+        .collect();
+    assert_eq!(listed, [("f", vec![]), ("g", vec!["x"])]);
+    assert_eq!(debug.skipped, 1);
+}
+
 /// The parameters of a call inlined into a function are the inlined
 /// callee's, not the function's: `sgr_dbname` took none, and the
 /// `__dest` of the `memcpy` inlined into it read as its parameter.
