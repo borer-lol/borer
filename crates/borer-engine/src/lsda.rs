@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use crate::analysis::ThrowSite;
 use crate::eh_frame::Cursor;
-use crate::program::Program;
+use crate::program::{Program, SymbolKind};
 
 /// `DW_EH_PE_omit`: no value present.
 const OMIT: u8 = 0xff;
@@ -71,14 +71,34 @@ pub(crate) fn throw_sites(program: &Program) -> BTreeMap<u64, Vec<ThrowSite>> {
                 .filter_map(|fde| Some((fde.start, fde.lsda?))),
         );
     }
+    if lsdas.is_empty() {
+        return out;
+    }
+    let imports = first_imports(program);
     for (func, at) in lsdas {
-        if let Some(sites) = sites_of(program, func, at)
+        if let Some(sites) = sites_of(program, &imports, func, at)
             && !sites.is_empty()
         {
             out.entry(func).or_insert(sites);
         }
     }
     out
+}
+
+/// Indexes the name of the first import in file order at each address, zero
+/// included.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+fn first_imports(program: &Program) -> BTreeMap<u64, &str> {
+    let mut imports = BTreeMap::new();
+    for s in &program.symbols {
+        if s.kind == SymbolKind::Import {
+            imports.entry(s.addr).or_insert(s.name.as_str());
+        }
+    }
+    imports
 }
 
 /// Reads the LSDA index of a Mach-O's compact unwind table.
@@ -157,6 +177,7 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
 ///
 /// * `program` - The loaded image, for the section bounds and the check
 ///   that sites hold together.
+/// * `imports` - The import at each slot ([`first_imports`]).
 /// * `func` - The function's entry, the base call-site offsets count from.
 /// * `at` - The LSDA's address.
 ///
@@ -164,7 +185,12 @@ fn compact_lsdas(program: &Program) -> Vec<(u64, u64)> {
 ///
 /// The call sites sorted by start, or `None` when the LSDA is malformed or
 /// lives in no file-backed section.
-fn sites_of(program: &Program, func: u64, at: u64) -> Option<Vec<ThrowSite>> {
+fn sites_of(
+    program: &Program,
+    imports: &BTreeMap<u64, &str>,
+    func: u64,
+    at: u64,
+) -> Option<Vec<ThrowSite>> {
     let sec = program.section_at(at)?;
     let bytes = program.section_bytes(sec)?;
     let off = usize::try_from(at.checked_sub(sec.va.0)?).ok()?;
@@ -229,7 +255,7 @@ fn sites_of(program: &Program, func: u64, at: u64) -> Option<Vec<ThrowSite>> {
         let (clauses, cleanup) = if action == 0 {
             (Vec::new(), false)
         } else {
-            chain(program, sec, bytes, ttype, actions, action)
+            chain(program, imports, sec, bytes, ttype, actions, action)
         };
         let (filters, catches) = clauses.into_iter().unzip();
         out.push(ThrowSite {
@@ -261,6 +287,7 @@ fn sites_of(program: &Program, func: u64, at: u64) -> Option<Vec<ThrowSite>> {
 ///
 /// * `program` - The loaded image, for the entry widths the type table
 ///   indexes with.
+/// * `imports` - The import at each slot ([`first_imports`]).
 /// * `sec` - The section the LSDA lives in, the same bytes `bytes` hold.
 /// * `bytes` - That section's bytes, where the chain and its type entries
 ///   are read.
@@ -278,6 +305,7 @@ fn sites_of(program: &Program, func: u64, at: u64) -> Option<Vec<ThrowSite>> {
 /// whatever a broken tail leaves unread is simply not claimed.
 fn chain(
     program: &Program,
+    imports: &BTreeMap<u64, &str>,
     sec: &crate::program::Section,
     bytes: &[u8],
     ttype: Option<(u8, u64)>,
@@ -316,7 +344,7 @@ fn chain(
             cleanup = true;
         } else if filter > 0 {
             let name = ttype
-                .and_then(|(enc, base)| entry(program, sec, bytes, enc, base, filter))
+                .and_then(|(enc, base)| entry(program, imports, sec, bytes, enc, base, filter))
                 .unwrap_or_else(|| format!("type_{filter}"));
             catches.push((filter, name));
         }
@@ -344,6 +372,7 @@ fn chain(
 /// # Arguments
 ///
 /// * `program` - The loaded image, for the bounds the descriptor reads.
+/// * `imports` - The import at each slot ([`first_imports`]).
 /// * `sec` - The section the LSDA lives in, the same bytes `bytes` hold.
 /// * `bytes` - That section's bytes, where the entry is read.
 /// * `enc` - The type-table's `DW_EH_PE` encoding.
@@ -356,6 +385,7 @@ fn chain(
 /// names does not hold together.
 fn entry(
     program: &Program,
+    imports: &BTreeMap<u64, &str>,
     sec: &crate::program::Section,
     bytes: &[u8],
     enc: u8,
@@ -382,7 +412,7 @@ fn entry(
     }
     let mut descriptor = c.pointer(enc & 0x7f)?;
     if enc & INDIRECT != 0 {
-        if let Some(name) = import_at(program, descriptor) {
+        if let Some(name) = imports.get(&descriptor).and_then(|n| imported_type(n)) {
             return Some(name);
         }
         descriptor = crate::analysis::read_word(program, descriptor)?;
@@ -402,19 +432,14 @@ fn entry(
 ///
 /// # Arguments
 ///
-/// * `program` - The loaded image.
-/// * `slot` - The slot the type-table entry points at.
+/// * `import` - The name of the import bound to the slot the type-table
+///   entry points at.
 ///
 /// # Returns
 ///
-/// The demangled type, or `None` when no `type_info` import is bound
-/// there.
-fn import_at(program: &Program, slot: u64) -> Option<String> {
-    let s = program
-        .symbols
-        .iter()
-        .find(|s| s.kind == crate::program::SymbolKind::Import && s.addr == slot)?;
-    let bare = s.name.rsplit('!').next()?;
+/// The demangled type, or `None` when the import is no `type_info`.
+fn imported_type(import: &str) -> Option<String> {
+    let bare = import.rsplit('!').next()?;
     if let Some(ty) = bare.strip_prefix("typeinfo for ") {
         return Some(ty.to_owned());
     }
@@ -506,8 +531,8 @@ fn name_of(raw: &str) -> String {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{chain, name_of};
-    use crate::program::{Arch, Program, Section};
+    use super::{chain, first_imports, name_of};
+    use crate::program::{Arch, Program, Section, Symbol, SymbolKind};
 
     /// A compact pair table must fit in the unwind section in full.
     #[test]
@@ -559,7 +584,15 @@ mod tests {
         bytes[0x50..0x57].copy_from_slice(b"5Error\0");
         let sec = Section::mapped(".gcc_except_table", 0x3000, 0, 0x60, false, false);
         let p = Program::raw(bytes.clone(), Arch::X86_64, 0, None, vec![sec.clone()]);
-        let (clauses, cleanup) = chain(&p, &sec, &bytes, Some((0x00, 0x3020)), 0x3000, 5);
+        let (clauses, cleanup) = chain(
+            &p,
+            &first_imports(&p),
+            &sec,
+            &bytes,
+            Some((0x00, 0x3020)),
+            0x3000,
+            5,
+        );
         assert_eq!(
             clauses,
             vec![(2, "...".to_owned()), (1, "Error".to_owned())]
@@ -575,8 +608,39 @@ mod tests {
         let bytes = vec![0x01u8, 0x00];
         let sec = Section::mapped(".gcc_except_table", 0x3000, 0, 2, false, false);
         let p = Program::raw(bytes.clone(), Arch::X86_64, 0, None, vec![sec.clone()]);
-        let (clauses, cleanup) = chain(&p, &sec, &bytes, None, 0x3000, 1);
+        let (clauses, cleanup) = chain(&p, &first_imports(&p), &sec, &bytes, None, 0x3000, 1);
         assert_eq!(clauses, vec![(1, "type_1".to_owned())]);
         assert!(!cleanup);
+    }
+
+    /// An indirect type entry names the first import in file order at its
+    /// slot, an import with no known slot (address zero) included, and no
+    /// other kind of symbol.
+    #[test]
+    fn an_indirect_type_is_the_first_import_at_its_slot() {
+        let mut bytes = vec![0u8; 0x20];
+        bytes[..4].copy_from_slice(&[0x02, 0x01, 0x01, 0x00]);
+        bytes[0x10..0x14].copy_from_slice(&(-0x3010i32).to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&0x0feci32.to_le_bytes());
+        let sec = Section::mapped(".gcc_except_table", 0x3000, 0, 0x20, false, false);
+        let mut p = Program::raw(bytes.clone(), Arch::X86_64, 0, None, vec![sec.clone()]);
+        p.symbols = [
+            ("_ZTI5Local", 0x4000, SymbolKind::Local),
+            ("_ZTI5First", 0x4000, SymbolKind::Import),
+            ("_ZTI6Second", 0x4000, SymbolKind::Import),
+            ("_ZTI8Unplaced", 0, SymbolKind::Import),
+        ]
+        .map(|(name, addr, kind)| Symbol {
+            name: name.to_owned(),
+            addr,
+            kind,
+        })
+        .to_vec();
+        let ttype = Some((0x9b, 0x3018));
+        let (clauses, _) = chain(&p, &first_imports(&p), &sec, &bytes, ttype, 0x3000, 1);
+        assert_eq!(
+            clauses,
+            vec![(2, "Unplaced".to_owned()), (1, "First".to_owned())]
+        );
     }
 }
