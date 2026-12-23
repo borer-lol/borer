@@ -53,25 +53,29 @@ const ABBREV_SLACK: usize = 1 << 16;
 /// entries times length.
 const TEXT_MAX: usize = 1 << 28;
 
-/// File bytes per entry each of one unit's maps may hold.
+/// Heap bytes the walk may hold per byte of the file, in the functions it
+/// keeps and the current unit's maps together.
 ///
-/// The maps are the unit's types, names, array lengths and origins. An entry
-/// costs about a hundred bytes of map, so one per 24 bytes of the file keeps
-/// a unit's maps near 5 bytes of heap per file byte, inside the load's 8,
-/// however dense the unit is.
-const FILE_BYTES_PER_NODE: usize = 24;
+/// A load takes at most 8. The rest is left for the names, which have a
+/// budget of their own, and for the list of [`Subprogram`]s made while the
+/// walk's own still stands: at one function in 32 bytes of file the two take
+/// 6.3 together, when the maps are gone.
+const HEAP_PER_FILE_BYTE: usize = 6;
 
-/// Entries one unit's maps may hold however small the file.
-const NODES_MIN: usize = 32;
+/// Heap bytes one function costs the walk at its highest: 72 for the
+/// [`Walked`], 162 while the list grows by a quarter, and the shared copy of
+/// a name the entry holds itself.
+const SUBPROGRAM_HEAP: usize = 192;
 
-/// File bytes per function one file's walk may keep.
-///
-/// A kept function costs about a hundred bytes and its name, three times
-/// that while the list grows, so one per 64 bytes of the file keeps the list
-/// near 5 bytes of heap per file byte. A compiler spends more than that on a
-/// function: 20000 one-line functions built with `clang -Os -g` take about 120
-/// bytes of file each for the code, the entry, the line rows and the symbol.
-const FILE_BYTES_PER_SUBPROGRAM: usize = 64;
+/// Heap bytes one type costs a unit's map: 137 for a map filled in order.
+const NODE_HEAP: usize = 144;
+
+/// Heap bytes one array's length costs a unit's map, 34 for a map filled in
+/// order.
+const COUNT_HEAP: usize = 48;
+
+/// Heap bytes the walk may hold however small the file.
+const HEAP_MIN: usize = 32 * SUBPROGRAM_HEAP;
 
 /// `DW_TAG_subprogram`: a function.
 const TAG_SUBPROGRAM: u64 = 0x2e;
@@ -218,7 +222,7 @@ pub struct Global {
 }
 
 /// How much of a function's debug entry was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
@@ -249,24 +253,188 @@ pub struct Subprogram {
     pub locals: BTreeMap<i64, String>,
 }
 
-impl Subprogram {
-    /// Returns a function of which only the address and the name are read.
+/// Where the walk stands on the name of a subprogram's entry.
+enum Naming {
+    /// The entry's own name, or the one its origin has.
+    Is(Arc<str>),
+    /// The name of the entry at this section offset, not looked up yet.
+    Of(u64),
+}
+
+/// Where the walk stands on what a subprogram returns.
+enum Returning {
+    /// The type at this section offset, `None` for an entry that states none.
+    At(Option<u64>),
+    /// What [`Subprogram::return_type`] says.
+    Is(Option<String>),
+}
+
+/// What a function's children state. Most entries of a file built for line
+/// tables have none, so it is allocated on the first.
+#[derive(Default)]
+struct Children {
+    /// [`Subprogram::parameters`].
+    parameters: Vec<Parameter>,
+    /// [`Subprogram::locals`].
+    locals: BTreeMap<i64, String>,
+}
+
+/// A subprogram's entry as the walk holds it, smaller than a [`Subprogram`]
+/// so that growing the list stays inside [`SUBPROGRAM_HEAP`].
+struct Walked {
+    /// The entry's section offset, which grows along the list.
+    at: u64,
+    /// `DW_AT_low_pc`, 0 for a declaration.
+    low_pc: u64,
+    /// The name.
+    name: Naming,
+    /// What it returns.
+    returns: Returning,
+    /// Its parameters and locals.
+    children: Option<Box<Children>>,
+    /// The base its locals count from.
+    frame_base: Option<FrameBase>,
+    /// How much of the entry is read.
+    extent: Extent,
+    /// Whether the entry has an address. One without is a declaration, kept
+    /// until its unit ends for the definitions that take its name.
+    defined: bool,
+}
+
+impl Walked {
+    /// Returns a subprogram's entry as the walk first holds it, its children
+    /// unread.
     ///
     /// # Arguments
     ///
-    /// * `low_pc` - Its entry address, as linked.
-    /// * `name` - The name the compiler recorded.
-    /// * `extent` - How much of its entry the walk reads.
-    fn named(low_pc: u64, name: &str, extent: Extent) -> Self {
+    /// * `at` - The entry's section offset.
+    /// * `name` - Its name, or where it is.
+    /// * `entry` - Its attributes.
+    /// * `address_size` - The unit's address size in bytes.
+    fn read(at: u64, name: Naming, entry: &Entry, address_size: usize) -> Self {
         Self {
-            low_pc,
-            name: name.to_owned(),
-            extent,
-            parameters: Vec::new(),
-            return_type: None,
-            locals: BTreeMap::new(),
+            at,
+            low_pc: entry.low_pc.unwrap_or(0),
+            extent: match name {
+                Naming::Is(_) => Extent::Whole,
+                Naming::Of(_) => Extent::NameOnly,
+            },
+            name,
+            returns: Returning::At(entry.type_ref),
+            children: None,
+            frame_base: entry
+                .frame_base
+                .as_deref()
+                .and_then(|expr| frame_base(expr, i64::try_from(address_size).ok()?)),
+            defined: entry.low_pc.is_some(),
         }
     }
+
+    /// Returns the name, or `None` while it is another entry's.
+    fn name(&self) -> Option<&Arc<str>> {
+        match &self.name {
+            Naming::Is(name) => Some(name),
+            Naming::Of(_) => None,
+        }
+    }
+
+    /// Returns the function as the file states it.
+    fn finish(self) -> Subprogram {
+        let children = self.children.map_or_default(|c| *c);
+        Subprogram {
+            low_pc: self.low_pc,
+            name: match &self.name {
+                Naming::Is(name) => name.to_string(),
+                Naming::Of(_) => String::new(),
+            },
+            extent: self.extent,
+            parameters: children.parameters,
+            return_type: match self.returns {
+                Returning::Is(ty) => ty,
+                Returning::At(_) => None,
+            },
+            locals: children.locals,
+        }
+    }
+}
+
+/// Adds an entry to the walk's list, growing it by a quarter: doubling would
+/// hold three times the list at once.
+///
+/// # Arguments
+///
+/// * `list` - The file's entries so far.
+/// * `entry` - The next one.
+fn keep(list: &mut Vec<Walked>, entry: Walked) {
+    /// Entries added to a list too short for a quarter to matter.
+    const STEP: usize = 32;
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 4 + STEP);
+    }
+    list.push(entry);
+}
+
+/// Returns the entry of a unit at a section offset, when it states its own
+/// name.
+///
+/// # Arguments
+///
+/// * `unit` - The unit's entries, by offset.
+/// * `at` - The section offset.
+fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
+    let k = unit.binary_search_by_key(&at, |f| f.at).ok()?;
+    unit.get(k).filter(|f| f.extent == Extent::Whole)
+}
+
+/// Gives a unit's definitions the names their origins state and the types
+/// their own entries do.
+///
+/// # Arguments
+///
+/// * `unit` - The unit's entries, by offset.
+/// * `nodes` - Every type entry of the unit, by section offset.
+/// * `text` - Budget charged for the names and the types' spelling.
+fn resolve_unit(unit: &mut [Walked], nodes: &BTreeMap<u64, TypeNode>, text: &mut Text) {
+    for k in 0..unit.len() {
+        if let Some(Naming::Of(origin)) = unit.get(k).map(|f| &f.name)
+            && let Some(name) = stated_at(unit, *origin).and_then(Walked::name).cloned()
+            && text.copy(name.len())
+            && let Some(f) = unit.get_mut(k)
+        {
+            f.name = Naming::Is(name);
+        }
+    }
+    for f in unit {
+        if let Returning::At(ty) = f.returns {
+            let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
+            let spelled = stated.then(|| type_name(nodes, ty, TYPE_DEPTH)).flatten();
+            f.returns = Returning::Is(spelled.filter(|t| t != "void" && text.copy(t.len())));
+        }
+    }
+}
+
+/// Drops a unit's declarations and the definitions nothing named, keeping
+/// the order of the rest.
+///
+/// # Arguments
+///
+/// * `list` - The file's entries so far.
+/// * `first` - Where the unit's begin.
+///
+/// # Returns
+///
+/// How many were dropped.
+fn drop_undefined(list: &mut Vec<Walked>, first: usize) -> usize {
+    let all = list.len();
+    let mut end = first;
+    for k in first..all {
+        if list.get(k).is_some_and(|f| f.defined && f.name().is_some()) {
+            list.swap(end, k);
+            end += 1;
+        }
+    }
+    list.truncate(end);
+    all - end
 }
 
 /// Whether the text reads a word as control flow or a built-in value.
@@ -565,14 +733,12 @@ struct Text {
     copy_left: usize,
     /// Whether the DIE walk has stopped taking further names.
     stopped: bool,
-    /// Most entries each of one unit's maps may hold, from the file's
-    /// length ([`FILE_BYTES_PER_NODE`]).
-    node_cap: usize,
-    /// Most functions the file may state, from its length
-    /// ([`FILE_BYTES_PER_SUBPROGRAM`]).
-    subprogram_cap: usize,
-    /// Entries left out because their unit's map, or the file's list of
-    /// functions, was full.
+    /// Heap bytes the kept functions and the unit's maps may still take, from
+    /// the file's length ([`HEAP_PER_FILE_BYTE`]).
+    heap_left: usize,
+    /// Heap bytes the current unit's maps took, given back at its end.
+    unit_heap: usize,
+    /// Entries left out because that heap was spent.
     skipped: usize,
 }
 
@@ -582,8 +748,8 @@ impl Text {
     /// # Arguments
     ///
     /// * `strings` - The file's string sections.
-    /// * `file_len` - Bytes in the whole file, which bound each unit's maps
-    ///   and the functions kept.
+    /// * `file_len` - Bytes in the whole file, which bound the heap the
+    ///   walk may hold.
     fn new(strings: &Strings<'_>, file_len: usize) -> Self {
         Text {
             interned: BTreeMap::new(),
@@ -594,50 +760,54 @@ impl Text {
                 .saturating_mul(2),
             copy_left: TEXT_MAX,
             stopped: false,
-            node_cap: (file_len / FILE_BYTES_PER_NODE).max(NODES_MIN),
-            subprogram_cap: (file_len / FILE_BYTES_PER_SUBPROGRAM).max(NODES_MIN),
+            heap_left: file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN),
+            unit_heap: 0,
             skipped: 0,
         }
     }
 
-    /// Whether a unit's map holding `len` entries may take one more,
-    /// counting the entry left out when it may not.
+    /// Takes the heap of an entry the walk is about to keep, counting the
+    /// entry left out when it does not fit.
     ///
     /// # Arguments
     ///
-    /// * `len` - Entries the map holds.
+    /// * `heap` - Bytes the entry costs.
     ///
     /// # Returns
     ///
-    /// `true` while the map is under [`Text::node_cap`].
-    fn room(&mut self, len: usize) -> bool {
-        self.under(len, self.node_cap)
+    /// Whether it fits.
+    fn holds(&mut self, heap: usize) -> bool {
+        let left = self.heap_left.checked_sub(heap);
+        self.skipped = self.skipped.saturating_add(usize::from(left.is_none()));
+        self.heap_left = left.unwrap_or(self.heap_left);
+        left.is_some()
     }
 
-    /// Whether a file whose walk holds `len` functions may keep one more,
-    /// counting the function left out when it may not.
+    /// Takes the heap of an entry of the current unit's maps
+    /// ([`Text::holds`]), to be given back when the unit ends.
     ///
     /// # Arguments
     ///
-    /// * `len` - Functions kept so far, the ones awaiting a name included.
+    /// * `heap` - Bytes the entry costs.
     ///
     /// # Returns
     ///
-    /// `true` while they are under [`Text::subprogram_cap`].
-    fn keeps(&mut self, len: usize) -> bool {
-        self.under(len, self.subprogram_cap)
-    }
-
-    /// Whether `len` is under `cap`, counting an entry left out when not.
-    ///
-    /// # Arguments
-    ///
-    /// * `len` - Entries held.
-    /// * `cap` - Most that may be.
-    fn under(&mut self, len: usize, cap: usize) -> bool {
-        let fits = len < cap;
-        self.skipped = self.skipped.saturating_add(usize::from(!fits));
+    /// Whether it fits.
+    fn maps(&mut self, heap: usize) -> bool {
+        let fits = self.holds(heap);
+        self.unit_heap += if fits { heap } else { 0 };
         fits
+    }
+
+    /// Gives back the heap of a unit's maps and of the entries dropped with
+    /// them.
+    ///
+    /// # Arguments
+    ///
+    /// * `dropped` - Subprogram entries the unit no longer needs.
+    fn end_unit(&mut self, dropped: usize) {
+        let freed = std::mem::take(&mut self.unit_heap) + dropped * SUBPROGRAM_HEAP;
+        self.heap_left = self.heap_left.saturating_add(freed);
     }
 
     /// Reads the string at an offset of a string section, once.
@@ -1008,12 +1178,12 @@ struct TypeNode {
 }
 
 /// Inserts a type-bearing DIE into `nodes` while skipping non-type tags and
-/// holding the unit's type map within [`Text::room`].
+/// holding the unit's type map within [`Text::maps`].
 ///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - The walk's budgets, whose cap bounds `nodes`.
+/// * `text` - The walk's budgets, which bound `nodes`.
 /// * `here` - Section offset of the current DIE.
 /// * `tag` - `DW_TAG_*` of the current DIE.
 /// * `entry` - Parsed attributes of the current DIE.
@@ -1037,7 +1207,7 @@ fn record_type_node(
             | TAG_MEMBER
             | TAG_ENUMERATOR
             | TAG_SUBRANGE
-    ) && text.room(nodes.len())
+    ) && text.maps(NODE_HEAP)
     {
         nodes.insert(
             here,
@@ -1354,7 +1524,7 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, usize, u64, usize)> {
 ///
 /// The named functions, and the stated types by name.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -> Debug {
-    let mut out: Vec<Subprogram> = Vec::new();
+    let mut out: Vec<Walked> = Vec::new();
     let mut types: BTreeMap<String, UserType> = BTreeMap::new();
     let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
     let mut globals: Vec<Global> = Vec::new();
@@ -1376,16 +1546,13 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         else {
             continue;
         };
-        let mut by_offset: BTreeMap<u64, Arc<str>> = BTreeMap::new();
+        let first = out.len();
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
-        let mut bases: Vec<Option<FrameBase>> = Vec::new();
-        let mut pending: Vec<(u64, u64)> = Vec::new();
         let mut stated: Vec<Stated> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
-        let mut unresolved: Vec<(usize, Option<u64>)> = Vec::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
         let mut array_scopes: Vec<Option<u64>> = Vec::new();
@@ -1445,12 +1612,6 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             if !read {
                 break;
             }
-            if abbreviation.tag == TAG_SUBPROGRAM
-                && let Some(n) = &entry.name
-                && text.room(by_offset.len())
-            {
-                by_offset.insert(here, n.clone());
-            }
             record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
@@ -1473,37 +1634,36 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             }
             if abbreviation.tag == TAG_SUBRANGE
                 && let (Some(Some(array)), Some(n)) = (array_scopes.last(), entry.count)
-                && text.room(counts.len())
+                && text.maps(COUNT_HEAP)
             {
                 counts.insert(*array, n);
             }
             let named_function = abbreviation.tag == TAG_SUBPROGRAM
                 && entry.low_pc.is_some()
                 && entry.name.is_some();
-            if abbreviation.tag == TAG_SUBPROGRAM
-                && let Some(low_pc) = entry.low_pc
-            {
-                match (&entry.name, entry.origin) {
-                    (Some(name), _) => {
-                        let kept = text.keeps(out.len() + pending.len());
-                        if kept && !text.copy_above(name.len(), reserve) {
-                            break;
-                        }
-                        let owner = if kept { out.len() } else { usize::MAX };
-                        open.extend(abbreviation.children.then_some(owner));
-                        open_level.extend(abbreviation.children.then_some(depth.len()));
-                        if kept {
-                            unresolved.push((out.len(), entry.type_ref));
-                            bases.push(entry.frame_base.as_deref().and_then(|expr| {
-                                frame_base(expr, i64::try_from(address_size).ok()?)
-                            }));
-                            out.push(Subprogram::named(low_pc, name, Extent::Whole));
-                        }
+            if abbreviation.tag == TAG_SUBPROGRAM {
+                let name = match (&entry.name, entry.origin) {
+                    (Some(name), _) => Some(Naming::Is(Arc::clone(name))),
+                    (None, Some(origin)) if entry.low_pc.is_some() => Some(Naming::Of(origin)),
+                    (None, _) => None,
+                };
+                let name = name.filter(|_| text.holds(SUBPROGRAM_HEAP));
+                if named_function {
+                    if let Some(Naming::Is(name)) = &name
+                        && !text.copy_above(name.len(), reserve)
+                    {
+                        break;
                     }
-                    (None, Some(origin)) if text.keeps(out.len() + pending.len()) => {
-                        pending.push((low_pc, origin));
-                    }
-                    (None, _) => {}
+                    let owner = if name.is_some() {
+                        out.len()
+                    } else {
+                        usize::MAX
+                    };
+                    open.extend(abbreviation.children.then_some(owner));
+                    open_level.extend(abbreviation.children.then_some(depth.len()));
+                }
+                if let Some(name) = name {
+                    keep(&mut out, Walked::read(here, name, &entry, address_size));
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && let Some(name) = entry.name.clone()
@@ -1514,8 +1674,9 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 if !text.copy_above(name.len(), reserve) {
                     break;
                 }
-                unresolved_params.push((owner, f.parameters.len(), entry.type_ref));
-                f.parameters.push(Parameter {
+                let parameters = &mut f.children.get_or_insert_default().parameters;
+                unresolved_params.push((owner, parameters.len(), entry.type_ref));
+                parameters.push(Parameter {
                     name: name.to_string(),
                     type_name: None,
                 });
@@ -1524,10 +1685,9 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && let Some(owner) = open.last().copied()
             {
                 let word = i64::try_from(address_size).unwrap_or(8);
-                let slot = bases
+                let slot = out
                     .get(owner)
-                    .copied()
-                    .flatten()
+                    .and_then(|f| f.frame_base)
                     .zip(fbreg(expr))
                     .and_then(|(base, off)| match base {
                         FrameBase::Caller => slot_held(off.checked_add(word)?),
@@ -1539,7 +1699,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     && text.copy_above(name.len(), reserve)
                     && let Some(f) = out.get_mut(owner)
                 {
-                    take_local(&mut f.locals, slot, name);
+                    take_local(&mut f.children.get_or_insert_default().locals, slot, name);
                 }
             } else if matches!(abbreviation.tag, TAG_MEMBER | TAG_ENUMERATOR)
                 && !text.spent()
@@ -1592,25 +1752,12 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
-        for (low_pc, origin) in pending {
-            if let Some(name) = by_offset.get(&origin)
-                && text.copy(name.len())
-            {
-                bases.push(None);
-                out.push(Subprogram::named(low_pc, name, Extent::NameOnly));
-            }
-        }
-        for (index, type_ref) in unresolved {
-            if let Some(f) = out.get_mut(index)
-                && text.has_copy()
-            {
-                f.return_type = type_name(&nodes, type_ref, TYPE_DEPTH)
-                    .filter(|t| t != "void" && text.copy(t.len()));
-            }
-        }
+        resolve_unit(&mut out[first..], &nodes, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         for (owner, slot, type_ref) in unresolved_params {
-            if let Some(p) = out.get_mut(owner).and_then(|f| f.parameters.get_mut(slot))
+            if let Some(p) = out
+                .get_mut(owner)
+                .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
                 && text.has_copy()
             {
                 p.type_name =
@@ -1644,6 +1791,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             });
         }
         collect_user_types(stated, &nodes, text, &mut types);
+        text.end_unit(drop_undefined(&mut out, first));
     }
     for (name, to) in &typedefs {
         if text.has_copy()
@@ -1659,12 +1807,18 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             );
         }
     }
-    out.sort_by(|l, r| l.low_pc.cmp(&r.low_pc).then_with(|| l.name.cmp(&r.name)));
+    out.sort_unstable_by(|l, r| {
+        let key = |f: &Walked| (f.extent, f.at);
+        l.low_pc
+            .cmp(&r.low_pc)
+            .then_with(|| l.name().cmp(&r.name()))
+            .then_with(|| key(l).cmp(&key(r)))
+    });
     out.dedup_by(|l, r| l.low_pc == r.low_pc);
     globals.sort_by(|l, r| l.addr.cmp(&r.addr).then_with(|| l.name.cmp(&r.name)));
     globals.dedup_by(|l, r| l.addr == r.addr && l.name == r.name);
     Debug {
-        subprograms: out,
+        subprograms: out.into_iter().map(Walked::finish).collect(),
         types,
         typedefs,
         globals,
@@ -1809,9 +1963,8 @@ pub struct Debug {
     /// The variables of static storage: the declarations of ones defined
     /// elsewhere first, by name, then the defined ones by address.
     pub globals: Vec<Global>,
-    /// Entries left out because the file stated more than its size allows one
-    /// unit to hold ([`FILE_BYTES_PER_NODE`]) or the file to name
-    /// ([`FILE_BYTES_PER_SUBPROGRAM`]).
+    /// Entries left out because the file stated more than its size allows the
+    /// walk to hold ([`HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
 }
 
