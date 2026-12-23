@@ -377,6 +377,24 @@ fn registers_live_over_many_stores_cost_no_heap_at_each() {
     );
 }
 
+/// Returns `rungs` stores of `ebx` to `[rsi]` and up, each behind a test
+/// of `ebx` and a jump over it.
+///
+/// # Arguments
+///
+/// * `rungs` - How many.
+fn guarded_stores(rungs: usize) -> Vec<u8> {
+    let mut code = Vec::new();
+    for k in 0..wide(rungs) {
+        code.extend([0xf7, 0xc3]); // ASM: test ebx, k+1
+        code.extend(le32(k + 1));
+        code.extend([0x74, 0x06]); // ASM: je over the store
+        code.extend([0x89, 0x9e]); // ASM: mov [rsi+4k], ebx
+        code.extend(le32(4 * k));
+    }
+    code
+}
+
 /// Registers read after a run of blocks add no table to what the decompile
 /// keeps for each block they are live over.
 ///
@@ -392,14 +410,7 @@ fn registers_live_over_many_blocks_cost_no_heap_at_each() {
     let _serial = super::serial();
     let held = |adds: &[[u8; 3]]| {
         let run = decompiled(|rungs| {
-            let mut code = Vec::new();
-            for k in 0..wide(rungs) {
-                code.extend([0xf7, 0xc3]); // ASM: test ebx, k+1
-                code.extend(le32(k + 1));
-                code.extend([0x74, 0x06]); // ASM: je over the store
-                code.extend([0x89, 0x9e]); // ASM: mov [rsi+4k], ebx
-                code.extend(le32(4 * k));
-            }
+            let mut code = guarded_stores(rungs);
             code.extend(adds.iter().flatten());
             code.push(0xc3); // ASM: ret
             (code, Arch::X86_64)
@@ -419,6 +430,36 @@ fn registers_live_over_many_blocks_cost_no_heap_at_each() {
     assert!(
         many <= few + RUNGS * PER_RUNG,
         "{RUNGS} rungs held {many} bytes under sixteen registers, {few} under five"
+    );
+}
+
+/// The registers a call clobbers add no tree to the state kept at each
+/// block after it.
+///
+/// A block's state held its register sets in trees of 16-byte keys: the
+/// thirteen registers a call leaves clobbered took 672 bytes in every state.
+#[test]
+fn a_call_before_many_blocks_costs_no_set_at_each() {
+    /// The conditional blocks each function has.
+    const RUNGS: usize = 400;
+    /// Most heap a rung may hold for the registers the call clobbers.
+    const PER_RUNG: usize = 512;
+    let _serial = super::serial();
+    let held = |first: &[u8]| {
+        let run = decompiled(|rungs| {
+            let mut code = first.to_vec();
+            code.extend(guarded_stores(rungs));
+            code.push(0xc3); // ASM: ret
+            (code, Arch::X86_64)
+        });
+        measured(|| run(RUNGS)).1
+    };
+    let bare = held(&[]);
+    let called = held(&[0xff, 0xd1]); // ASM: call rcx
+    println!("{RUNGS} rungs held {bare} bytes, {called} after a call");
+    assert!(
+        called <= bare + RUNGS * PER_RUNG,
+        "{RUNGS} rungs held {called} bytes after a call, {bare} without one"
     );
 }
 

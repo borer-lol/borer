@@ -58,6 +58,7 @@ pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 use region::{WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
+use regs::RegSet;
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};
@@ -186,7 +187,7 @@ pub(super) struct Env {
     /// clobbered by a call since it was. A push of it only makes room on
     /// the stack; no other register is pushed for that, and `eax` and `edx`
     /// carry a call's result out.
-    pub unset: BTreeSet<Key>,
+    pub unset: RegSet,
     /// The operands of the last x87 compare whose outcome sits in the
     /// status word (`fcom`, `fcompp`, `ficomp`), until `fnstsw ax; sahf`
     /// moves it into the flags; `None` where paths disagree.
@@ -200,12 +201,12 @@ pub(super) struct Env {
     /// Registers some instruction wrote on some path here since the entry:
     /// a callee-saved register outside it still holds the caller's value,
     /// and a push of it is a save, no argument.
-    pub touched: BTreeSet<Key>,
+    pub touched: RegSet,
     /// Volatile registers a call clobbered on some path here, and registers
     /// whose dead pending value was dropped unwritten ([`Exec::forget_dead`]),
     /// that nothing wrote since: their text variables name no value the
     /// machine holds.
-    pub clobbered: BTreeSet<Key>,
+    pub clobbered: RegSet,
     /// Whether a rounding of the stack pointer reaches here, kept out of the
     /// fixpoint's equality ([`Rounding`]).
     pub rounding: Rounding,
@@ -269,11 +270,11 @@ impl Env {
             tls_arrays: BTreeSet::new(),
             tls_blocks: BTreeSet::new(),
             narrow: FxHashMap::default(),
-            unset: BTreeSet::new(),
+            unset: RegSet::default(),
             fpu_cmp: None,
             fresh: BTreeSet::new(),
-            touched: BTreeSet::new(),
-            clobbered: BTreeSet::new(),
+            touched: RegSet::default(),
+            clobbered: RegSet::default(),
             rounding: Rounding::default(),
         }
     }
@@ -399,10 +400,10 @@ impl Env {
             }
             (_, w) => w == Some(v),
         });
-        self.unset.retain(|k| other.unset.contains(k));
+        self.unset &= other.unset;
         self.fresh.retain(|k| other.fresh.contains(k));
-        self.touched.extend(other.touched.iter().copied());
-        self.clobbered.extend(other.clobbered.iter().copied());
+        self.touched |= other.touched;
+        self.clobbered |= other.clobbered;
         self.result_in_rax &= other.result_in_rax;
         self.rounding = self.rounding.join(other.rounding);
         if self.sp != other.sp {
@@ -903,7 +904,7 @@ pub(super) struct Exec<'c, 'a> {
     /// it found them ([`preserved_volatiles`]): their values survive it.
     preserved: Vec<Key>,
     /// Registers assigned so far in this block execution (a save must precede any).
-    written_here: BTreeSet<Key>,
+    written_here: RegSet,
     /// The `cmp`/`test` that produced the current flags, when one did.
     flag_src: Option<Instruction>,
     /// A floating-point compare in this block produced the current flags
@@ -1014,7 +1015,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             call_through: None,
             receiver: None,
             preserved: Vec::new(),
-            written_here: BTreeSet::new(),
+            written_here: RegSet::default(),
             flag_src: None,
             float_flags: false,
             status_ah: None,

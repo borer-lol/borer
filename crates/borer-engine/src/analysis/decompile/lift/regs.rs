@@ -1,6 +1,8 @@
-//! Registers by their one-byte code, and the live ones of a block held by it.
+//! Registers by their one-byte code, and the sets of them a block state and
+//! its liveness hold by it.
 
 use std::num::NonZeroU8;
+use std::ops::{BitAndAssign, BitOrAssign};
 
 use super::super::expr::{Key, a64_code};
 use crate::fxmap::FxHashMap;
@@ -66,6 +68,79 @@ impl LiveRegs {
     }
 }
 
+/// A set of registers, one bit for each [`code`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct RegSet([u64; 4]);
+
+impl RegSet {
+    /// Returns the word and the bit in it that stand for a register, `None`
+    /// for a variable that is no register.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    fn bit(k: Key) -> Option<(usize, u64)> {
+        code(k).map(|c| (usize::from(c / 64), 1 << (c % 64)))
+    }
+
+    /// Tells whether the set holds a register.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; one that is no register is never held.
+    pub(in crate::analysis::decompile) fn contains(&self, k: &Key) -> bool {
+        Self::bit(*k).is_some_and(|(word, bit)| self.0[word] & bit != 0)
+    }
+
+    /// Adds a register.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; one that is no register is passed over.
+    pub(in crate::analysis::decompile) fn insert(&mut self, k: Key) {
+        if let Some((word, bit)) = Self::bit(k) {
+            self.0[word] |= bit;
+        }
+    }
+
+    /// Takes a register out.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; one that is no register is passed over.
+    pub(in crate::analysis::decompile) fn remove(&mut self, k: &Key) {
+        if let Some((word, bit)) = Self::bit(*k) {
+            self.0[word] &= !bit;
+        }
+    }
+}
+
+impl FromIterator<Key> for RegSet {
+    fn from_iter<I: IntoIterator<Item = Key>>(keys: I) -> Self {
+        let mut set = Self::default();
+        for k in keys {
+            set.insert(k);
+        }
+        set
+    }
+}
+
+impl BitAndAssign for RegSet {
+    fn bitand_assign(&mut self, other: Self) {
+        for (word, with) in self.0.iter_mut().zip(other.0) {
+            *word &= with;
+        }
+    }
+}
+
+impl BitOrAssign for RegSet {
+    fn bitor_assign(&mut self, other: Self) {
+        for (word, with) in self.0.iter_mut().zip(other.0) {
+            *word |= with;
+        }
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::missing_panics_doc,
@@ -74,7 +149,7 @@ impl LiveRegs {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Key, LiveRegs, code};
+    use super::{Key, LiveRegs, RegSet, code};
     use crate::isa::x86::Register;
     use crate::isa::{a32, a64, rv};
 
@@ -139,5 +214,43 @@ mod tests {
             assert_eq!(live.lane(Key::Reg(r)), lane, "{r:?}");
         }
         assert_eq!(live.lane(Key::Slot(0)), None);
+    }
+
+    /// Returns the x86 registers a set holds, asked of each there is.
+    ///
+    /// # Arguments
+    ///
+    /// * `holds` - Tells whether the set holds a register.
+    fn held(holds: impl Fn(&Key) -> bool) -> Vec<Register> {
+        Register::values()
+            .filter(|&r| holds(&Key::Reg(r)))
+            .collect()
+    }
+
+    /// A set holds the registers put in it and no other, a meet keeps what
+    /// both sides hold and a join what either does.
+    #[test]
+    fn register_sets_meet_and_join() {
+        use Register::{R15, RAX, RCX, ST7, XMM15};
+        let set = |regs: &[Register]| regs.iter().copied().map(Key::Reg).collect::<RegSet>();
+        let mut one = set(&[RAX, RCX]);
+        let other = set(&[RCX, R15]);
+        let (mut met, mut joined) = (one, one);
+        met &= other;
+        joined |= other;
+        assert_eq!(held(|k| met.contains(k)), [RCX]);
+        assert_eq!(held(|k| joined.contains(k)), [RAX, RCX, R15]);
+        let apart = set(&[XMM15, ST7]);
+        let apart = held(|k| apart.contains(k));
+        assert!(
+            apart.len() == 2 && apart.contains(&XMM15) && apart.contains(&ST7),
+            "{apart:?}"
+        );
+        one.remove(&Key::Reg(RCX));
+        assert_eq!(held(|k| one.contains(k)), [RAX]);
+        one.insert(Key::Slot(8));
+        assert!(!one.contains(&Key::Slot(8)));
+        one.remove(&Key::Slot(8));
+        assert_eq!(held(|k| one.contains(k)), [RAX]);
     }
 }
