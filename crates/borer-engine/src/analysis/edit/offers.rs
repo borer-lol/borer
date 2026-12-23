@@ -2,7 +2,7 @@
 //! addresses it, its target filled and the value left to type, or the
 //! sentence that says why none of that kind does.
 
-use super::{Proto, resolve_var, var_said};
+use super::{Proto, VarNames};
 use crate::analysis::decompile::decompile_named;
 use crate::analysis::protos::VarKey;
 use crate::analysis::schema::{signature_line, signature_params};
@@ -408,7 +408,8 @@ fn variable(
     if kind == Kind::Comment {
         return Err(format!("a variable: {NO_ADDRESS}"));
     }
-    let key = resolve_var(p, o, entry, name)?;
+    let names = VarNames::of(p, o, entry);
+    let key = names.resolve(name)?;
     if seen.is_some_and(|seen| seen != key) {
         return Err(format!(
             "{name} names another variable since this view was built; wait for it to show the edit, then ask again"
@@ -427,7 +428,7 @@ fn variable(
     };
     let declared = |kept_type| VarValue::Declaration { kept_type };
     Ok(match kind {
-        Kind::Retype if var_said(p, o, entry, (name, key)) == Some(Said::Placeholder) => Offer {
+        Kind::Retype if names.said(name, key) == Some(Said::Placeholder) => Offer {
             form: form(declared(None)),
             now: name.to_owned(),
         },

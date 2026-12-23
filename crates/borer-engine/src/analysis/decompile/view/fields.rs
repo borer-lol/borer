@@ -716,7 +716,7 @@ impl FieldCtx<'_, '_> {
         w: &str,
         prev: &str,
         at: &At<'_>,
-        tally: &mut Tally,
+        tally: &mut Tally<'_>,
     ) -> (Kind, Option<Ref>, bool) {
         let arrow = prev == "->";
         let ty = code_before(at.pieces, at.k).and_then(|op| {
@@ -1165,7 +1165,7 @@ impl FieldCtx<'_, '_> {
     ///
     /// * `ty` - Class name.
     /// * `tally` - Holds the tables read so far.
-    fn class_fields<'x>(&self, ty: &str, tally: &'x mut Tally) -> &'x BTreeMap<u64, String> {
+    fn class_fields<'x>(&self, ty: &str, tally: &'x mut Tally<'_>) -> &'x BTreeMap<u64, String> {
         tally
             .class_fields
             .entry(ty.to_owned())
@@ -1189,7 +1189,7 @@ impl FieldCtx<'_, '_> {
     /// * `ty` - Aggregate type name.
     /// * `offset` - Byte offset a `field_0x<hex>` spells.
     /// * `tally` - Holds the class tables read so far.
-    fn starts_field_or_gap(&self, ty: &str, offset: u64, tally: &mut Tally) -> bool {
+    fn starts_field_or_gap(&self, ty: &str, offset: u64, tally: &mut Tally<'_>) -> bool {
         let word_bytes = if self.word_bits == 64 { 8 } else { 4 };
         let user = [self.overlay.types.get(ty), self.program.debug_types.get(ty)]
             .into_iter()
@@ -1235,7 +1235,7 @@ impl FieldCtx<'_, '_> {
         &self,
         ty: &str,
         field: &str,
-        tally: &mut Tally,
+        tally: &mut Tally<'_>,
     ) -> (Kind, Option<Ref>, bool) {
         let mut offsets = BTreeSet::new();
         if let Some(UserType::Struct(s)) = self.overlay.types.get(ty) {
