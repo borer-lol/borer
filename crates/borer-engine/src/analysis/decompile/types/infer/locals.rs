@@ -8,7 +8,11 @@ use super::super::*;
 use super::{FOLLOW_MAX, Slot, Text, bit_operand, call_is_whole, cast_before, known_slot};
 use crate::analysis::{components, typelib};
 use crate::program::BinaryFormat;
-use std::cell::{LazyCell, OnceCell};
+use std::cell::{LazyCell, OnceCell, RefCell};
+
+mod stepped;
+
+use stepped::{Stepped, added_pointer, sum_tail};
 
 /// Retypes stack locals whose uses prove them `bool` or a library pointer
 /// (`char*`, `FILE*`, `struct group*`, `struct passwd*`).
@@ -549,7 +553,7 @@ impl<'l> ChainWrites<'l> {
     fn of(lines: &'l [String]) -> Self {
         let by_line = (lines.iter().enumerate())
             .filter(|(_, l)| !l.starts_with("//"))
-            .filter_map(|(k, l)| Some((k, ChainWrite::parse(l)?)))
+            .filter_map(|(k, l)| Some((k, ChainWrite::parse(statement(l)?)?)))
             .collect();
         Self { by_line }
     }
@@ -561,8 +565,7 @@ impl<'l> ChainWrites<'l> {
     /// * `line` - The line's index.
     /// * `name` - The variable.
     fn writing(&self, line: usize, name: &str) -> Option<&ChainWrite<'l>> {
-        (self.by_line.get(&line))
-            .filter(|w| (w.targets.binary_search_by(|&(t, _)| t.cmp(name))).is_ok())
+        self.by_line.get(&line).filter(|w| w.writes(name))
     }
 
     /// Returns the chain writes of two or more targets and no constant,
@@ -606,17 +609,17 @@ impl<'l> ChainWrites<'l> {
 }
 
 impl<'l> ChainWrite<'l> {
-    /// Parses a line as a chain write of identifiers.
+    /// Parses a statement as a chain write of identifiers.
     ///
     /// # Arguments
     ///
-    /// * `line` - The line.
+    /// * `statement` - The statement, without its `;`.
     ///
     /// # Returns
     ///
-    /// The write, or `None` when the line is no such write.
-    fn parse(line: &'l str) -> Option<Self> {
-        let parts: Vec<&str> = statement(line)?.split(" = ").collect();
+    /// The write, or `None` when the statement is no such write.
+    fn parse(statement: &'l str) -> Option<Self> {
+        let parts: Vec<&str> = statement.split(" = ").collect();
         let (value, written) = parts.split_last()?;
         if written.is_empty() || !written.iter().all(|t| is_ident(t)) {
             return None;
@@ -627,6 +630,15 @@ impl<'l> ChainWrite<'l> {
             targets,
             value: value.trim(),
         })
+    }
+
+    /// Tells whether the write fills `name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The variable.
+    fn writes(&self, name: &str) -> bool {
+        (self.targets.binary_search_by(|&(t, _)| t.cmp(name))).is_ok()
     }
 
     /// Tells whether the value written is a constant: slots zeroed
@@ -759,6 +771,9 @@ struct Definers<'a> {
     /// The text after `// signature: ` of each signature line, in order,
     /// once read.
     signatures: OnceCell<Vec<&'a str>>,
+    /// What the writes of each stack local asked about make of it, once
+    /// read.
+    stepped: RefCell<BTreeMap<String, Option<Stepped<'a>>>>,
 }
 
 impl<'a> Definers<'a> {
@@ -772,6 +787,7 @@ impl<'a> Definers<'a> {
             text: Text::new(lines),
             char_globals: OnceCell::new(),
             signatures: OnceCell::new(),
+            stepped: RefCell::default(),
         }
     }
 
@@ -823,6 +839,27 @@ impl<'a> Definers<'a> {
                 .filter_map(|l| l.strip_prefix("// signature: "))
                 .collect()
         })
+    }
+
+    /// Returns what the writes of a stack local make of it
+    /// ([`Stepped::of`]), reading them the first time.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The local's name.
+    ///
+    /// # Returns
+    ///
+    /// The writes, or `None` when one may give it another value.
+    fn stepped(&self, name: &str) -> Option<Stepped<'a>> {
+        if let Some(known) = self.stepped.borrow().get(name) {
+            return known.clone();
+        }
+        let read = Stepped::of(self, name);
+        self.stepped
+            .borrow_mut()
+            .insert(name.to_owned(), read.clone());
+        read
     }
 
     /// Splits each signature at its parentheses and commas.
@@ -1137,7 +1174,11 @@ fn check_pointer_read<'t>(
     found: &mut Option<&'static str>,
     byte_step: &mut bool,
 ) -> bool {
-    if head.ends_with(" = ") && (tail.starts_with(" + ") || tail.starts_with(" - ")) {
+    if head.ends_with(" = ")
+        && (tail.starts_with(" - ")
+            || (tail.starts_with(" + ")
+                && added_pointer(definers, sum_tail(tail), before).is_none()))
+    {
         *byte_step = true;
         return true;
     }
@@ -1614,6 +1655,20 @@ fn local_copies(
                 continue;
             }
             let (base, stepped) = stepped_base(rhs)?;
+            if stepped
+                && base != name
+                && let Some(ty) = added_pointer(definers, rhs, before)
+            {
+                let sum_agrees = if ty == "char*" && is_ident(base) {
+                    agrees(&mut copies.found, ty)
+                } else {
+                    rhs_agrees(definers, rhs, before, &mut copies.found)
+                };
+                if !sum_agrees {
+                    return None;
+                }
+                continue;
+            }
             if let Some(ty) = ptrs.get(base) {
                 if !agrees(&mut copies.found, ty) {
                     return None;

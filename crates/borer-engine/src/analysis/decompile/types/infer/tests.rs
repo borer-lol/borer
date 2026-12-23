@@ -2,8 +2,8 @@
 
 use super::{
     Casts, Slot, Text, Typing, api_pointer, declared_scalar, global_words, inferred_type_on,
-    is_declaration, known_slot, parameter_typing, pointed_at, retype, rewrites, slot_at,
-    var_reads_are_byte, without_field_zero,
+    is_declaration, known_slot, parameter_typing, pointed_at, refine_locals, retype, rewrites,
+    slot_at, var_reads_are_byte, without_field_zero,
 };
 use crate::analysis::decompile::asserts::assigned_values;
 use crate::analysis::decompile::lexer::Line;
@@ -857,4 +857,158 @@ fn the_sole_rhs_read_once_agrees_with_a_reading_per_use() {
         }
     }
     assert!(found > 0, "no use found a right-hand side");
+}
+
+/// Asserts that a text, its stack locals retyped, holds each declaration
+/// as a line of its own.
+///
+/// # Arguments
+///
+/// * `text` - A function, header lines included.
+/// * `declared` - The declarations expected.
+fn assert_refines_to(text: &str, declared: &[&str]) {
+    let mut lines = lines(text);
+    refine_locals(&mut lines);
+    for line in declared {
+        assert!(lines.iter().any(|l| l == line), "{line}: {lines:?}");
+    }
+}
+
+/// Returns a function handing `local_10 + step` to `puts` through
+/// `local_18`.
+///
+/// # Arguments
+///
+/// * `step` - The operand added to `local_10`.
+fn sum_put(step: &str) -> String {
+    format!(
+        "// signature: void f(char *a1, uint64_t a2)\n\
+         uint64_t local_10, local_18;\n\
+         \n\
+         local_10 = k();\n\
+         local_18 = local_10 + {step};\n\
+         puts(local_18);\n"
+    )
+}
+
+/// An index added to a `char *` parameter in the first value of a `for`
+/// header keeps its word.
+#[test]
+fn an_index_added_to_a_pointer_in_a_for_header_keeps_its_word() {
+    let text = concat!(
+        "// signature: void f(char *a1)\n",
+        "uint64_t local_10, local_18;\n",
+        "\n",
+        "local_10 = k();\n",
+        "for (local_18 = local_10 + a1; g(local_18) != 0; local_18 = local_18 + 1) {\n",
+        "}\n",
+    );
+    assert_refines_to(text, &["uint64_t local_10;", "char* local_18;"]);
+}
+
+/// A local an integer or a constant is added to is the pointer the sum
+/// steps from: both take `char*`.
+#[test]
+fn a_local_stepped_by_an_integer_takes_the_type_of_the_sum() {
+    for step in ["a2", "1"] {
+        assert_refines_to(&sum_put(step), &["char* local_10;", "char* local_18;"]);
+    }
+}
+
+/// A `char*` local a product, a call's integer or a longer sum is added
+/// to stays a `char*`.
+#[test]
+fn a_pointer_stepped_by_an_expression_stays_a_pointer() {
+    for step in ["a2 * 4", "strlen(local_10)", "1 + a2"] {
+        let text = format!(
+            "// signature: void f(char *a1, uint64_t a2)\n\
+             uint64_t local_10, local_18;\n\
+             \n\
+             local_10 = k();\n\
+             local_18 = local_10 + {step};\n\
+             puts(local_10);\n"
+        );
+        assert_refines_to(&text, &["char* local_10;"]);
+    }
+}
+
+/// Asserts what adding `local_20` to `local_10` makes of both `local_10`
+/// and the sum, `local_20` and `local_28` written by some lines first.
+///
+/// # Arguments
+///
+/// * `writes` - The lines that write `local_20` and `local_28`.
+/// * `declared` - The declarations expected.
+fn assert_sum_refines_to(writes: &str, declared: &[&str]) {
+    let text = format!(
+        "// signature: void f(char *a1, uint64_t a2)\n\
+         uint64_t local_10, local_18;\n\
+         uint64_t local_20, local_28;\n\
+         \n\
+         {writes}\n\
+         local_10 = k();\n\
+         local_18 = local_10 + local_20;\n\
+         puts(local_18);\n"
+    );
+    assert_refines_to(&text, declared);
+}
+
+/// A local that starts at a `char *` parameter and only steps itself, in
+/// any spelling, is the pointer of a sum: what it is added to keeps its
+/// word.
+#[test]
+fn an_index_added_to_a_stepped_pointer_keeps_its_word() {
+    for step in [
+        "local_20 += 1;",
+        "local_20 += a2;",
+        "local_20 -= 1;",
+        "local_20++;",
+        "--local_20;",
+        "local_20 = local_20 + 1;",
+        "local_20 = local_20 - 1;",
+        "local_20 = a1 + 4;",
+        "for (local_20 = a1; g() != 0; local_20 += 1) {\n}",
+    ] {
+        assert_sum_refines_to(
+            &format!("local_20 = a1;\n{step}"),
+            &["uint64_t local_10;", "char* local_18;"],
+        );
+    }
+}
+
+/// A local that starts at a `char *` parameter but also takes a value
+/// that may be an integer is no known pointer: the sum steps from the
+/// other local, and both take `char*`.
+#[test]
+fn a_pointer_local_also_written_an_integer_is_no_known_pointer() {
+    for write in [
+        "local_20 = k();",
+        "local_20 -= a2;",
+        "local_20 &= 7;",
+        "if ((local_20 = k()) != 0) {\n}",
+        "g(&local_20);",
+    ] {
+        assert_sum_refines_to(
+            &format!("local_20 = a1;\nlocal_20 += 1;\n{write}"),
+            &["char* local_10;", "char* local_18;"],
+        );
+    }
+}
+
+/// Two locals stepping each other are pointers when one starts at a
+/// `char *` parameter, and unknown when neither does or one also takes a
+/// call's result.
+#[test]
+fn locals_stepping_each_other_are_pointers_when_one_starts_at_one() {
+    let cycle = "local_20 = local_28 + 1;\nlocal_28 = local_20 + 1;";
+    assert_sum_refines_to(
+        &format!("{cycle}\nlocal_28 = a1;"),
+        &["uint64_t local_10;", "char* local_18;"],
+    );
+    for writes in [
+        cycle.to_owned(),
+        format!("{cycle}\nlocal_28 = a1;\nlocal_28 = k();"),
+    ] {
+        assert_sum_refines_to(&writes, &["char* local_10;", "char* local_18;"]);
+    }
 }
