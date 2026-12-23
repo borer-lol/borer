@@ -27,7 +27,7 @@ use crate::isa::x86::{FlowControl, OpKind, Register};
 
 use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
 use crate::analysis::{FuncletRole, read_u32};
-use crate::fxmap::FxHashMap;
+use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::headers::ExceptionHandler;
 use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
@@ -81,6 +81,39 @@ enum Kind {
 /// keeps the first parent.
 #[must_use]
 pub fn funclets(program: &Program) -> Vec<Funclet> {
+    let mut out = named(program);
+    out.retain(|f| !resumes_parent(program, f));
+    out.sort_unstable_by_key(|f| (f.entry, f.parent));
+    out.dedup_by_key(|f| f.entry);
+    out
+}
+
+/// Returns the entries of the functions the runtime may resume after an
+/// exception in them: those with a `catch` or an `__except`, wherever its
+/// code lies, and none with only cleanups to run.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+pub(crate) fn catching(program: &Program) -> FxHashSet<u64> {
+    named(program)
+        .into_iter()
+        .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)))
+        .map(|f| f.parent)
+        .collect()
+}
+
+/// Reads every handler the x64 exception tables name, `__except` bodies
+/// inside their parents included.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+///
+/// # Returns
+///
+/// The handlers in table order, one several functions name once for each.
+fn named(program: &Program) -> Vec<Funclet> {
     if !program.is_64 {
         return Vec::new();
     }
@@ -96,14 +129,12 @@ pub fn funclets(program: &Program) -> Vec<Funclet> {
             }
             Kind::Seh => {
                 if let Some(found) = seh(program, h.function, h.data) {
-                    out.extend(found.into_iter().filter(|f| !resumes_parent(program, f)));
+                    out.extend(found);
                 }
             }
             Kind::Other => {}
         }
     }
-    out.sort_unstable_by_key(|f| (f.entry, f.parent));
-    out.dedup_by_key(|f| f.entry);
     out
 }
 
