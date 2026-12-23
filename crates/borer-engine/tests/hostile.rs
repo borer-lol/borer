@@ -24,6 +24,10 @@ use std::path::PathBuf;
 use borer_engine::program::{FileOff, Program, Section, SymbolKind, read_regular};
 use borer_engine::{analysis::Analysis, num::from_usize};
 use heap::{assert_scales, kept, measured, serial, timed};
+use pegen::{
+    CODE, DATA, FILE_ALIGN, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, lay_sections, pe, put16,
+    put32, put64, signed_headers,
+};
 
 #[path = "common/elfgen.rs"]
 #[expect(dead_code, reason = "writer helpers serve integration tests")]
@@ -32,6 +36,16 @@ mod elfgen;
 #[path = "common/machogen.rs"]
 #[expect(dead_code, reason = "writer helpers serve integration tests")]
 mod machogen;
+
+#[path = "common/counting.rs"]
+#[expect(dead_code, reason = "only the perf scenarios read the totals")]
+mod counting;
+#[path = "common/pegen.rs"]
+mod pegen;
+#[path = "common/rtti.rs"]
+mod rtti;
+#[path = "common/shapes.rs"]
+mod shapes;
 
 #[path = "hostile/a32.rs"]
 mod a32;
@@ -78,162 +92,12 @@ mod tables;
 #[path = "hostile/text.rs"]
 mod text;
 
-/// Where the headers end and the first section's bytes begin.
-const HEADERS: usize = 0x400;
-/// The file alignment every section's bytes keep.
-const FILE_ALIGN: usize = 0x200;
-/// The preferred load address.
-const IMAGE_BASE: u64 = 0x1_4000_0000;
-/// Where the PE signature sits.
-const PE_AT: usize = 0x80;
-/// Bytes of the PE32+ optional header.
-const OPTIONAL: usize = 240;
-/// `IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ`.
-const CODE: u32 = 0x6000_0020;
-/// `IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ`.
-const DATA: u32 = 0x4000_0040;
 /// The export directory's slot.
 const EXPORT_DIR: usize = 0;
 /// The import directory's slot.
 const IMPORT_DIR: usize = 1;
 /// The certificate directory's slot; its address is a file offset.
 const CERTIFICATE_DIR: usize = 4;
-
-/// One section of a built image.
-struct Sec {
-    /// Its name, at most eight bytes.
-    name: &'static str,
-    /// Where it maps, relative to [`IMAGE_BASE`].
-    rva: u32,
-    /// Its bytes in the file.
-    data: Vec<u8>,
-    /// Its memory size as the table states it.
-    vsize: u32,
-    /// Its raw size as the table states it; `None` for the bytes' own
-    /// length rounded up to the file alignment.
-    raw_size: Option<u32>,
-    /// `IMAGE_SCN_*` flags.
-    chars: u32,
-}
-
-impl Sec {
-    /// A section whose table row tells the truth about its bytes.
-    fn sound(name: &'static str, rva: u32, data: Vec<u8>, chars: u32) -> Sec {
-        let vsize = u32::try_from(data.len()).expect("a test section fits a u32");
-        Sec {
-            name,
-            rva,
-            data,
-            vsize,
-            raw_size: None,
-            chars,
-        }
-    }
-}
-
-/// Writes a little-endian `u16`.
-fn put16(b: &mut [u8], at: usize, v: u16) {
-    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-/// Writes a little-endian `u32`.
-fn put32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-/// Writes a little-endian `u64`.
-fn put64(b: &mut [u8], at: usize, v: u64) {
-    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
-}
-
-/// Writes the section table at `row` and appends each section's bytes.
-///
-/// `row` is the file offset of the first section header; the headers end
-/// where `b` does. A section with no stated raw size uses its bytes
-/// rounded up to the file alignment.
-fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
-    let mut at = b.len();
-    for s in secs {
-        let raw = s.raw_size.unwrap_or_else(|| {
-            u32::try_from(s.data.len().div_ceil(FILE_ALIGN) * FILE_ALIGN).expect("fits")
-        });
-        let name = s.name.as_bytes();
-        b[row..row + name.len()].copy_from_slice(name);
-        put32(b, row + 8, s.vsize);
-        put32(b, row + 12, s.rva);
-        put32(b, row + 16, raw);
-        put32(b, row + 20, u32::try_from(at).expect("fits"));
-        put32(b, row + 36, s.chars);
-        row += 40;
-        at += s.data.len().div_ceil(FILE_ALIGN) * FILE_ALIGN;
-    }
-    assert!(row <= b.len(), "the section table runs into the sections");
-    for s in secs {
-        b.extend_from_slice(&s.data);
-        b.resize(b.len().div_ceil(FILE_ALIGN) * FILE_ALIGN, 0);
-    }
-}
-
-/// Returns zeroed, file-aligned headers and their length.
-///
-/// They hold an optional header of `optional` bytes and `rows` section
-/// rows, the DOS magic, the PE signature's offset and the signature.
-fn signed_headers(optional: usize, rows: usize) -> (Vec<u8>, usize) {
-    let table_end = PE_AT + 4 + 20 + optional + rows * 40;
-    let headers = HEADERS.max(table_end.div_ceil(FILE_ALIGN) * FILE_ALIGN);
-    let mut b = vec![0u8; headers];
-    b[..2].copy_from_slice(b"MZ");
-    put32(&mut b, 0x3c, u32::try_from(PE_AT).expect("fits"));
-    b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
-    (b, headers)
-}
-
-/// Builds a PE32+ image: DOS stub, headers, the section table and the
-/// sections' bytes at file-aligned offsets, entered at the first byte of
-/// the first section.
-///
-/// # Arguments
-///
-/// * `secs` - The sections, in table order.
-/// * `dirs` - Data directory entries as `(slot, rva, size)`.
-fn pe(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
-    let (mut b, headers) = signed_headers(OPTIONAL, secs.len());
-    let coff = PE_AT + 4;
-    put16(&mut b, coff, 0x8664);
-    put16(
-        &mut b,
-        coff + 2,
-        u16::try_from(secs.len()).expect("few sections"),
-    );
-    put16(&mut b, coff + 16, u16::try_from(OPTIONAL).expect("fits"));
-    put16(&mut b, coff + 18, 0x0022);
-    let opt = coff + 20;
-    put16(&mut b, opt, 0x20b);
-    put32(&mut b, opt + 16, secs.first().map_or(0, |s| s.rva));
-    put64(&mut b, opt + 24, IMAGE_BASE);
-    put32(&mut b, opt + 32, 0x1000);
-    put32(&mut b, opt + 36, u32::try_from(FILE_ALIGN).expect("fits"));
-    put16(&mut b, opt + 48, 6);
-    let image_end = secs
-        .iter()
-        .map(|s| s.rva.saturating_add(s.vsize.max(1)))
-        .max()
-        .unwrap_or(0x1000);
-    put32(&mut b, opt + 56, image_end.div_ceil(0x1000) * 0x1000);
-    put32(&mut b, opt + 60, u32::try_from(headers).expect("fits"));
-    put16(&mut b, opt + 68, 3);
-    put64(&mut b, opt + 72, 0x10_0000);
-    put64(&mut b, opt + 80, 0x1000);
-    put64(&mut b, opt + 88, 0x10_0000);
-    put64(&mut b, opt + 96, 0x1000);
-    put32(&mut b, opt + 108, 16);
-    for &(slot, rva, size) in dirs {
-        put32(&mut b, opt + 112 + slot * 8, rva);
-        put32(&mut b, opt + 112 + slot * 8 + 4, size);
-    }
-    lay_sections(&mut b, opt + OPTIONAL, secs);
-    b
-}
 
 /// A `.text` of `mov eax, 1; ret` and `int3` padding.
 fn text() -> Vec<u8> {
