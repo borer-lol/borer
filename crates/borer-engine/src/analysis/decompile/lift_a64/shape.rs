@@ -528,12 +528,21 @@ pub(in crate::analysis::decompile) fn shape(
         .unwrap_or(0);
     let fixed = code.get(entry).and_then(|c| variadic_fixed(c));
     let own = fixed.map_or(ints, |n| ints.min(n));
-    let this_param = abi::takes_this(ctx, f, abi::ArgReads::Arm64Ints(own));
+    let reads = abi::ArgReads::Arm64Ints(own);
+    let this_param = abi::takes_this(ctx, f, reads);
+    let elsewhere = abi::Elsewhere {
+        vectors: floats_read,
+        stack: 0,
+    };
+    let placement = abi::placement(ctx, f, reads, elsewhere, this_param);
     let lead = usize::from(this_param);
     let declared = declared_arity(ctx, f, lead)
         .and_then(|(count, floats, variadic, how)| match how {
             Declaration::Stated => Some((count, floats, variadic)),
-            Declaration::Attributed => Some((count.max(own + vectors(floats)), floats, variadic)),
+            Declaration::Attributed => {
+                let count = count.max(own + vectors(floats));
+                Some((count, placement.float_mask(floats), variadic))
+            }
             Declaration::Prototype => {
                 Some((count, floats, variadic)).filter(|&d| reads_fit(ints, floats_read, d))
             }
@@ -562,6 +571,7 @@ pub(in crate::analysis::decompile) fn shape(
         result_param,
         count: count + usize::from(result_param.is_some()),
         stack: 0,
+        placement,
         stated_short: None,
         float_mask: Some(floats),
     }

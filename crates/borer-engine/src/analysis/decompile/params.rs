@@ -7,7 +7,7 @@ use super::*;
 use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
 use crate::cancel::Cancel;
-use abi::ArgReads;
+use abi::{ArgReads, Elsewhere, Placement};
 use lift::{Forwarded, Homes};
 
 /// Accesses through one parameter: the widths and offsets seen.
@@ -659,6 +659,8 @@ pub(super) struct Shape {
     pub(super) count: usize,
     /// Stack words its parameters past the register ones take.
     pub(super) stack: u32,
+    /// Where the parameters its signature declares stand.
+    pub(super) placement: Placement,
     /// The positions the body reads, when a stated prototype lists fewer:
     /// the arguments a call following the prototype leaves out, which the
     /// callee reads all the same.
@@ -753,6 +755,34 @@ fn x86_conv(
     }
 }
 
+/// Returns the argument registers a function reads, by how its convention
+/// hands them out, and what it reads beside the integer ones.
+///
+/// # Arguments
+///
+/// * `conv` - The convention.
+/// * `params` - The registers read.
+/// * `positions` - One past the last position read, the stack included.
+/// * `stack` - The stack words its own code loads ([`stack_params_read`]).
+fn arg_reads(
+    conv: &Conv,
+    params: &[Register],
+    positions: usize,
+    stack: u32,
+) -> (ArgReads, Elsewhere) {
+    let reads = if *conv == abi::SYSV_X64 {
+        ArgReads::SysvInts(conv.float_base(params))
+    } else {
+        ArgReads::Places(positions)
+    };
+    let vectors = conv
+        .float_args
+        .iter()
+        .rposition(|r| params.contains(r))
+        .map_or(0, |last| last + 1);
+    (reads, Elsewhere { vectors, stack })
+}
+
 /// Reads what a function takes from its code, its declared signature and
 /// its debug information ([`Shape`]).
 ///
@@ -803,7 +833,8 @@ pub(super) fn shape_of(
         .filter_map(|r| ctx.conv.param_pos(*r, &params))
         .max()
         .map_or(0, |p| p + 1);
-    let own = f.stack_args.max(stack_params_read(ctx, code, succs, entry));
+    let loaded = stack_params_read(ctx, code, succs, entry);
+    let own = f.stack_args.max(loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0
@@ -816,14 +847,8 @@ pub(super) fn shape_of(
             .filter(|n| *n > 0)
             .map_or(0, |n| conv.args.len() + n)
     };
-    let hidden =
-        usize::from(stated.is_none() && f.signature.as_ref().is_some_and(|s| s.by_pointer));
     let positions = used.max(positions_of(ctx.conv, stack));
-    let reads = if *ctx.conv == abi::SYSV_X64 {
-        ArgReads::SysvInts(ctx.conv.float_base(&params))
-    } else {
-        ArgReads::Places(positions)
-    };
+    let (reads, elsewhere) = arg_reads(ctx.conv, &params, positions, loaded);
     let mut this_param = abi::takes_this(ctx, f, reads);
     if ctx.bitness == 32 && this_param && *ctx.conv == abi::CDECL_X86 {
         ctx.conv = &abi::THISCALL_X86;
@@ -831,8 +856,10 @@ pub(super) fn shape_of(
     if *ctx.conv == abi::THISCALL_X86 && stated.is_none() {
         this_param = true;
     }
-    let result_param = (hidden == 1).then_some(u8::from(this_param));
-    let lead = usize::from(this_param) + hidden;
+    let placement = abi::placement(ctx, f, reads, elsewhere, this_param);
+    let hidden = stated.is_none() && placement.lists_result();
+    let result_param = hidden.then_some(u8::from(this_param));
+    let lead = usize::from(this_param) + usize::from(hidden);
     let regs = ctx.conv.args.len();
     let read = used.max(positions_of(ctx.conv, stack));
     let mut stated_short = None;
@@ -890,6 +917,7 @@ pub(super) fn shape_of(
     }
     Shape {
         conv: ctx.conv,
+        placement,
         params,
         variadic,
         this_param,
@@ -1215,14 +1243,58 @@ pub(super) fn block_depths(
         .collect()
 }
 
+/// Returns how far a System V function's frame pointer stands from where the
+/// stack pointer stood at the entry.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the convention and the callees.
+/// * `code` - Decoded instructions per block.
+/// * `entry` - Index of the entry block.
+///
+/// # Returns
+///
+/// The bytes, or `None` where `rbp` is not set once, by a copy of the stack
+/// pointer in the entry block, or the convention is another.
+fn frame_pointer(ctx: &Ctx<'_>, code: &[Vec<Instruction>], entry: usize) -> Option<i64> {
+    if *ctx.conv != abi::SYSV_X64 {
+        return None;
+    }
+    let sets = |i: &&Instruction| {
+        i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register() == Register::RBP
+            && !matches!(
+                i.mnemonic(),
+                Mnemonic::Push | Mnemonic::Pop | Mnemonic::Cmp | Mnemonic::Test
+            )
+    };
+    let mut set = code.iter().flatten().filter(sets);
+    let copy = set.next().filter(|i| {
+        i.mnemonic() == Mnemonic::Mov
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register() == Register::RSP
+    })?;
+    if set.next().is_some() {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let block = code.get(entry)?;
+    let at = block.iter().position(|i| i.ip() == copy.ip())?;
+    block
+        .iter()
+        .take(at)
+        .try_fold(0, |sp, i| Some(sp + sp_move(ctx, &mut factory, i)?))
+}
+
 /// Counts the stack-passed arguments the body reads through the stack
-/// pointer, followed from the entry.
+/// pointer, followed from the entry, or a frame pointer copied from it.
 ///
 /// The frame scan at discovery places each read against the pushes and
 /// pops before it in the image, and misses an argument read after a
 /// callee popped what was pushed for it. Here the stack pointer is
 /// followed through the blocks while every move of it is known
-/// ([`block_depths`]), and a block where it is not reads nothing. A slot
+/// ([`block_depths`]), and what follows a move nothing states is read through
+/// the frame pointer alone ([`frame_pointer`]). A slot
 /// read above the return address and the shadow space before its
 /// block writes it is an argument; the highest one within
 /// [`STACK_PARAMS_MAX`] sets the count, and a read beyond that is no
@@ -1246,21 +1318,25 @@ pub(super) fn stack_params_read(
 ) -> u32 {
     let mut factory = InstructionInfoFactory::new();
     let depths = block_depths(ctx, code, succs, entry);
+    let frame = frame_pointer(ctx, code, entry);
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
     let mut most = 0u32;
     for (block, at) in code.iter().zip(&depths) {
-        let Some(mut sp) = *at else {
-            continue;
-        };
+        let mut sp = *at;
         let mut written: BTreeSet<i64> = BTreeSet::new();
         for i in block {
             let operand = (0..i.op_count()).find(|k| i.op_kind(*k) == OpKind::Memory);
+            let base = match i.memory_base().full_register() {
+                Register::RSP => sp,
+                Register::RBP => frame,
+                _ => None,
+            };
             if let Some(k) = operand
-                && i.memory_base().full_register() == Register::RSP
+                && let Some(base) = base
                 && i.memory_index() == Register::None
             {
-                let o = sp + crate::disasm::displacement(i, ctx.bitness);
+                let o = base + crate::disasm::displacement(i, ctx.bitness);
                 match factory.info(i).op_access(k) {
                     OpAccess::Write | OpAccess::CondWrite => {
                         written.insert(o);
@@ -1279,10 +1355,7 @@ pub(super) fn stack_params_read(
                     _ => {}
                 }
             }
-            let Some(moved) = sp_move(ctx, &mut factory, i) else {
-                break;
-            };
-            sp += moved;
+            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
         }
     }
     most

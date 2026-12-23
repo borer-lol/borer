@@ -420,15 +420,11 @@ fn a_class_by_value_is_no_object_on_system_v() {
         0xc3, // ASM: ret
     ];
     for (code, signature, start) in [
-        (
-            &two_words[..],
-            "int ns::Size(ns::Text)",
-            "int ns::Size(ns::Text a1",
-        ),
+        (&two_words[..], "int ns::Size(ns::Text)", "int ns::Size("),
         (
             &floats[..],
             "float ns::Length(ns::Vec3)",
-            "float ns::Length(ns::Vec3 a1",
+            "float ns::Length(",
         ),
         (&result[..], "Text ns::Make(int)", "Text ns::Make("),
     ] {
@@ -485,10 +481,8 @@ fn a_known_class_gives_a_method_its_object_on_system_v() {
         "{text}"
     );
     let (text, line) = set_mode("int ns::Draw(int)");
-    assert!(
-        line.starts_with("void ns::Grid::SetMode(ns::Mode a1") && !line.contains("this"),
-        "{text}"
-    );
+    assert!(line.starts_with("void ns::Grid::SetMode("), "{text}");
+    assert!(!line.contains("this") && !line.contains("Mode a"), "{text}");
 }
 
 /// Where [`arm64_method`] puts its method.
@@ -634,7 +628,7 @@ fn a_class_an_arm64_pe_returns_is_no_object() {
         let mut p = arm64_method(&[], &body, signature);
         p.format = BinaryFormat::Pe;
         let (text, line) = printed(&p, METHOD);
-        assert!(line.contains("ns::"), "{text}");
+        assert!(line.contains("ns::") && !line.contains("int a1"), "{text}");
         assert_eq!(line.contains("this"), object, "{text}");
     }
 }
@@ -655,6 +649,275 @@ fn named_field(class: &str, off: u64, name: &str) -> Overlay {
     let fields = o.fields.entry(class.to_owned()).or_default();
     fields.insert(off, field);
     o
+}
+
+/// A class split over two registers leaves its own places untyped, and the
+/// parameter after it stands one register later with its type and fields.
+///
+/// More registers than a split class and an object explain type nothing.
+#[test]
+fn a_split_class_moves_the_parameters_after_it() {
+    use borer_engine::analysis::decompile::decompile_named;
+    let signature = "bool ns::Parse(std::string_view, ns::Out *)";
+    let named = named_field("ns::Out", 8, "size");
+    let sysv = |store: &[u8], string: u8| {
+        let mut code = store.to_vec();
+        code.extend([0x8b, 0x07]); // ASM: mov eax,[rdi]
+        code.extend([0x48, 0x8d, 0x0d, string, 0x0f, 0x00, 0x00]); // ASM: lea rcx,[0x140002000]
+        code.push(0xc3); // ASM: ret
+        let mut p = program64_with_data(&code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        (p, 0x1_4000_1000)
+    };
+    let arm64 = |store: u32| {
+        let body = [store, 0xb940_0000]; // ASM: ldr w0, [x0]
+        (arm64_method(&[], &body, signature), METHOD)
+    };
+    for ((p, entry), count, typed) in [
+        (sysv(&[0x89, 0x72, 0x08], 0xf4), 3, true), // ASM: mov [rdx+8],esi
+        (sysv(&[0x44, 0x89, 0x42, 0x08], 0xf3), 5, false), // ASM: mov [rdx+8],r8d
+        (arm64(0xb900_0841), 3, true),              // ASM: str w1, [x2, #0x8]
+        (arm64(0xb900_0845), 6, false),             // ASM: str w5, [x2, #0x8]
+    ] {
+        let (text, line) = printed(&p, entry);
+        assert!(line.starts_with("bool ns::Parse("), "{text}");
+        assert!(!line.contains("string_view"), "{text}");
+        assert_eq!(line.contains("ns::Out *a3)"), typed, "{text}");
+        assert_eq!(line.contains("ns::Out"), typed, "{text}");
+        assert_eq!(line.split(", ").count(), count, "{text}");
+        let a = Analysis::compute(&p);
+        let text = decompile_named(&p, &a, &named, entry).unwrap_or_default();
+        assert_eq!(text.contains("a3->size"), typed, "{text}");
+    }
+}
+
+/// A float after a split class on arm64 keeps its own register, and the
+/// integer registers are listed before it.
+#[test]
+fn a_float_after_a_split_class_stays_a_float_on_arm64() {
+    let body = [
+        0xb900_0841, // ASM: str w1, [x2, #0x8]
+        0xbd00_0c40, // ASM: str s0, [x2, #0xc]
+        0xb940_0000, // ASM: ldr w0, [x0]
+    ];
+    let signature = "bool ns::Draw(std::string_view, ns::Out *, float)";
+    let (text, line) = printed(&arm64_method(&[], &body, signature), METHOD);
+    assert!(line.ends_with(", ns::Out *a3, float a4)"), "{text}");
+    assert!(text.contains("= a4"), "{text}");
+    assert!(!text.contains("= a3"), "{text}");
+}
+
+/// A System V method that reads one register past its object and its
+/// parameters is passed the address of its result.
+#[test]
+fn a_method_that_reads_one_register_more_lists_its_result() {
+    let code = [
+        0x8b, 0x06, // ASM: mov eax,[rsi]
+        0x01, 0xd0, // ASM: add eax,edx
+        0x89, 0x07, // ASM: mov [rdi],eax
+        0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, b"std::string ns::Grid::Name(ns::Mode) const\0");
+    p.format = BinaryFormat::Elf;
+    let (text, line) = printed(&p, 0x1_4000_1000);
+    let list = "(ns::Grid *this, std::string *result, ns::Mode a3)";
+    assert!(line.contains(list), "{text}");
+}
+
+/// The address of a class returned by value in the first register moves the
+/// declared parameters one later.
+///
+/// More registers than a result and an object explain type nothing.
+#[test]
+fn a_result_in_the_first_register_moves_the_parameters() {
+    let code = |store: u8| {
+        [
+            0x89, store, // ASM: mov [rdi],esi or mov [rdi],ecx
+            0x48, 0x8d, 0x05, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff7]
+            0xc3, // ASM: ret
+        ]
+    };
+    for (declared, name) in [("int", "int a"), ("const ns::Box *", "const ns::Box *a")] {
+        for (store, count, typed) in [(0x37, 2, true), (0x0f, 4, false)] {
+            let signature = format!("Text ns::Make({declared})\0");
+            let mut p = program64_with_data(&code(store), signature.as_bytes());
+            p.format = BinaryFormat::Elf;
+            let (text, line) = printed(&p, 0x1_4000_1000);
+            assert!(line.starts_with("Text ns::Make("), "{text}");
+            assert!(!line.contains("this"), "{text}");
+            assert_eq!(line.contains(&format!(", {name}2)")), typed, "{text}");
+            assert_eq!(line.contains(name), typed, "{text}");
+            assert_eq!(line.split(", ").count(), count, "{text}");
+        }
+    }
+}
+
+/// A class returned through memory keeps its `result` when the declared class
+/// came in vector registers or on the stack, which leaves `rdi` to it.
+#[test]
+fn a_class_in_no_integer_register_leaves_the_result_its_own() {
+    let vectors = [
+        0xf3, 0x0f, 0x11, 0x07, // ASM: movss [rdi],xmm0
+        0xf3, 0x0f, 0x11, 0x4f, 0x04, // ASM: movss [rdi+4],xmm1
+        0x48, 0x8d, 0x0d, 0xf0, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0xc3, // ASM: ret
+    ];
+    let stack = [
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+        0x89, 0x07, // ASM: mov [rdi],eax
+        0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0xc3, // ASM: ret
+    ];
+    let frame = [
+        0x55, // ASM: push rbp
+        0x48, 0x89, 0xe5, // ASM: mov rbp,rsp
+        0x8b, 0x45, 0x10, // ASM: mov eax,[rbp+0x10]
+        0x89, 0x07, // ASM: mov [rdi],eax
+        0x48, 0x8d, 0x0d, 0xf0, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0x5d, // ASM: pop rbp
+        0xc3, // ASM: ret
+    ];
+    for (code, signature) in [
+        (
+            &frame[..],
+            "static ns::Mat4 ns::Mat4::Translate(ns::Offsets)",
+        ),
+        (
+            &vectors[..],
+            "static ns::Mat4 ns::Mat4::Translate(ns::Vec3)",
+        ),
+        (
+            &stack[..],
+            "static ns::Mat4 ns::Mat4::Translate(ns::Offsets)",
+        ),
+    ] {
+        let mut p = program64_with_data(code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        let (text, line) = printed(&p, 0x1_4000_1000);
+        assert!(line.contains("Translate(ns::Mat4 *result"), "{text}");
+        assert!(!line.contains("ns::Vec3"), "{text}");
+        assert!(!line.contains("ns::Offsets"), "{text}");
+    }
+}
+
+/// The address a prologue takes of the caller's stack to realign its own
+/// frame is no argument read there, so the declared types keep their places.
+#[test]
+fn a_realigned_frame_shows_no_class_on_the_stack() {
+    let code = [
+        0x4c, 0x8d, 0x54, 0x24, 0x08, // ASM: lea r10,[rsp+8]
+        0x48, 0x83, 0xe4, 0xe0, // ASM: and rsp,-0x20
+        0x89, 0x3e, // ASM: mov [rsi],edi
+        0x48, 0x8d, 0x0d, 0xee, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x49, 0x8d, 0x62, 0xf8, // ASM: lea rsp,[r10-8]
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, b"static void ns::Put(ns::Mode, ns::Out *)\0");
+    p.format = BinaryFormat::Elf;
+    let (text, line) = printed(&p, 0x1_4000_1000);
+    assert!(line.contains("(ns::Mode a1, ns::Out *a2"), "{text}");
+}
+
+/// Returns a System V image of a method of `ns::Page` that calls
+/// `ns::Grid::Load` at 0x140001100 with two of its fields.
+///
+/// # Arguments
+///
+/// * `load` - The callee's signature string.
+fn page_calls_load(load: &str) -> Program {
+    let mut code = vec![
+        0x48, 0x8d, 0x77, 0x20, // ASM: lea rsi,[rdi+0x20]
+        0x48, 0x83, 0xc7, 0x10, // ASM: add rdi,0x10
+        0xe8, 0xf3, 0x00, 0x00, 0x00, // ASM: call 0x140001100
+        0x48, 0x8d, 0x05, 0xec, 0x10, 0x00, 0x00, // ASM: lea rax,[0x140002100]
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x100, 0xcc);
+    code.extend([
+        0x8b, 0x46, 0x08, // ASM: mov eax,[rsi+8]
+        0x89, 0x47, 0x30, // ASM: mov [rdi+0x30],eax
+        0x48, 0x8d, 0x0d, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0xc3, // ASM: ret
+    ]);
+    let mut data = format!("{load}\0").into_bytes();
+    data.resize(0x100, 0);
+    data.extend(b"ns::Grid *ns::Page::Paint() const\0");
+    let mut p = program64_with_data(&code, &data);
+    p.format = BinaryFormat::Elf;
+    p
+}
+
+/// A System V method that reads its object and its declared parameters and
+/// no more hands its result back in registers, so no `result` is listed.
+#[test]
+fn a_method_that_reads_no_result_pointer_lists_none() {
+    for load in [
+        "ns::Error ns::Grid::Load(const ns::Box *)",
+        "ns::Error ns::Grid::Load(const ns::Box *) const",
+    ] {
+        let p = page_calls_load(load);
+        let (text, line) = printed(&p, 0x1_4000_1100);
+        let header = "ns::Error ns::Grid::Load(ns::Grid *this, const ns::Box *a2)";
+        assert!(line.starts_with(header), "{text}");
+        let (text, _) = printed(&p, 0x1_4000_1000);
+        let call = "ns::Grid::Load((uintptr_t)this + 16, (uintptr_t)this + 32)";
+        assert!(text.contains(call), "{text}");
+    }
+}
+
+/// A field whose address a System V call passes takes the declared type of
+/// its register, and none where a split class may stand.
+#[test]
+fn a_call_types_the_field_past_a_split_class_on_system_v() {
+    let split = [
+        0x48, 0x89, 0x37, // ASM: mov [rdi],rsi
+        0x89, 0x57, 0x08, // ASM: mov [rdi+8],edx
+        0x48, 0x8d, 0x05, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rax,[0x140002000]
+        0xc3, // ASM: ret
+    ];
+    let plain = [
+        0x89, 0x3e, // ASM: mov [rsi],edi
+        0x48, 0x8d, 0x05, 0xf7, 0x0e, 0x00, 0x00, // ASM: lea rax,[0x140002000]
+        0xc3, // ASM: ret
+    ];
+    for (callee, signature, typed) in [
+        (
+            &split[..],
+            "bool ns::Parse(std::string_view, ns::Out *)",
+            [None, Some("ns::Out")],
+        ),
+        (
+            &plain[..],
+            "bool ns::Parse(int, ns::Out *)",
+            [Some("ns::Out"), None],
+        ),
+    ] {
+        let mut code = vec![
+            0x48, 0x8d, 0x77, 0x10, // ASM: lea rsi,[rdi+0x10]
+            0x48, 0x8d, 0x57, 0x20, // ASM: lea rdx,[rdi+0x20]
+            0xe8, 0xf3, 0x00, 0x00, 0x00, // ASM: call 0x140001100
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x100, 0xcc);
+        code.extend(callee);
+        let mut p = program64_with_data(&code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        p.symbols.push(Symbol {
+            name: "ns::Grid::Load".to_owned(),
+            addr: 0x1_4000_1000,
+            kind: SymbolKind::Local,
+        });
+        let a = Analysis::compute(&p);
+        let got = [0x10, 0x20].map(|off| {
+            let field = ("ns::Grid".to_owned(), off);
+            a.classes.field_types.get(&field).map(String::as_str)
+        });
+        assert_eq!(got, typed, "{signature}");
+    }
 }
 
 /// A stated prototype that lists the hidden result and no `this` keeps the

@@ -517,9 +517,12 @@ fn typed(
     let param = match which {
         Typed::At(param) => param,
         Typed::Object(class) => {
-            let sig = a.function(entry).and_then(|f| f.signature.as_ref());
+            let f = a.function(entry);
+            let sig = f.and_then(|f| f.signature.as_ref());
+            let returns_address =
+                f.is_some_and(|f| abi::returns_address(p, a, o, o.fingerprint(), f));
             match abi::result_at(p) {
-                ResultAt::BeforeObject if sig.is_some_and(|s| s.by_pointer) => {
+                ResultAt::BeforeObject if returns_address => {
                     return Err("its hidden result may come before its object".to_owned());
                 }
                 ResultAt::BeforeObject

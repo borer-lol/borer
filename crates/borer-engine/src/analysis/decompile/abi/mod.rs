@@ -19,7 +19,8 @@
 //!
 //! A signature string leaves open whether a function is a method; the
 //! registers its code reads say so by the rule of each convention
-//! ([`takes_this`]).
+//! ([`takes_this`]), and which declared types stand at a position of their
+//! own ([`ArgReads::place`]).
 //!
 //! A runtime helper is a call with a prototype and the C operator it
 //! computes ([`runtime::Runtime`]).
@@ -38,8 +39,8 @@ mod stubs;
 
 pub(crate) use conv::*;
 pub(crate) use function::{ResultAt, indirect_result_position, of, result_at};
-pub(in crate::analysis::decompile) use function::{saved, shape};
-pub(in crate::analysis::decompile) use object::takes_this;
-pub(in crate::analysis) use object::{ArgReads, tells_this};
+pub(in crate::analysis::decompile) use function::{own_shape, saved, shape};
+pub(in crate::analysis) use object::{ArgReads, Elsewhere, Placement, returns_address, tells_this};
+pub(in crate::analysis::decompile) use object::{placement, plain_placement, takes_this};
 pub(crate) use runtime::call_text;
 pub(crate) use stubs::{bound, reached};
