@@ -408,6 +408,35 @@ fn fbreg_locals_land_by_their_frame_base() {
     assert!(locals("odd_fn").is_empty(), "an unread base names nothing");
 }
 
+/// A function of a later unit counts its locals from its own frame base.
+///
+/// The first unit's function counts from the caller's frame and the
+/// second's from the frame pointer, so one offset is two slots.
+#[test]
+fn a_later_unit_s_locals_count_from_their_own_frame_base() {
+    let mut info: Vec<u8> = Vec::new();
+    for (name, low_pc, base) in [("first", 0x1000u64, 0x9c), ("second", 0x2000, 0x56)] {
+        let mut dies = vec![0x01];
+        dies.extend_from_slice(name.as_bytes());
+        dies.push(0);
+        dies.extend_from_slice(&low_pc.to_le_bytes());
+        dies.extend_from_slice(&[1, base]);
+        variable(&mut dies, 0x02, "v", &[0x91, 0x70]);
+        dies.push(0x00);
+        info.extend(unit(&dies));
+    }
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&info, &locals_abbrev(), &strings).subprograms;
+    let slots: Vec<(&str, Vec<i64>)> = found
+        .iter()
+        .map(|f| (f.name.as_str(), f.locals.keys().copied().collect()))
+        .collect();
+    assert_eq!(slots, [("first", vec![-0x08]), ("second", vec![-0x18])]);
+}
+
 /// A 32-bit unit's frame pointer is `ebp`, register 5, and its caller
 /// base crosses by the four-byte word.
 #[test]
