@@ -484,6 +484,27 @@ fn a_computed_read_is_read_before_the_store_that_covers_it() {
     ordered(&text, "&local_38", "local_40 = ");
 }
 
+/// A comparison read through a computed address that starts below a store is
+/// made before the store, though its branch comes after it.
+#[test]
+fn a_computed_comparison_is_made_before_the_store_it_may_reach() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0xc5, 0xfc, 0x10, 0x02, // ASM: vmovups ymm0,[rdx]
+            0x80, 0x7c, 0x0c, 0x28, 0x00, // ASM: cmp byte [rsp+rcx+0x28],0
+            0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+            0x8b, 0x44, 0x24, 0x30, // ASM: mov eax,[rsp+0x30]
+            0x75, 0x02, // ASM: jne 0x14000101b
+            0x31, 0xc0, // ASM: xor eax,eax
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "&local_48", "local_40 = ");
+}
+
 /// The high dword of a slot read before a qword store to the slot is the
 /// old one.
 #[test]
