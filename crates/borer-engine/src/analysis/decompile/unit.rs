@@ -1066,12 +1066,12 @@ fn parse_proto(sig: &str, name: &str) -> Option<Proto> {
             _ => params.push(param(p)),
         }
     }
-    let named: Vec<&Name> = params.iter().filter_map(|(_, n)| n.as_ref()).collect();
-    if named
+    let mut named = BTreeSet::new();
+    let repeated = params
         .iter()
-        .enumerate()
-        .any(|(i, n)| named.iter().skip(i + 1).any(|m| m == n))
-    {
+        .filter_map(|(_, n)| n.as_ref())
+        .any(|n| !named.insert(n.as_str()));
+    if repeated {
         for (_, n) in &mut params {
             *n = None;
         }
