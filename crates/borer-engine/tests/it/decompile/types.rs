@@ -729,6 +729,47 @@ fn a_sum_starting_with_a_byte_read_is_no_step() {
     assert!(!declares_a_pointer(&out, "local_10"), "{out}");
 }
 
+/// A local a `char *` parameter is added to, alone or as the last of
+/// several terms, or a literal holding a `;`, is the index: the sum is
+/// the `char*`, and the local stays a word.
+#[test]
+fn an_index_added_to_a_pointer_stays_a_word() {
+    for added in ["a1", "1 + a1", "\"a; b\""] {
+        let raw = [
+            "// signature: void f(char *a1)",
+            "uint64_t local_10, local_18;",
+            "",
+            "local_10 = k();",
+            &format!("local_18 = local_10 + {added};"),
+            "puts(local_18);",
+        ]
+        .join("\n");
+        let out = polish(&raw, 64, &Packs::default());
+        assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+        assert!(out.contains("char* local_18;"), "{out}");
+    }
+}
+
+/// A sum of an index and a `char *` parameter takes its type from the
+/// parameter when another of its writes steps from an untyped local.
+#[test]
+fn a_sum_takes_the_pointer_and_not_the_index() {
+    let raw = [
+        "// signature: void f(char *a1)",
+        "uint64_t local_10, local_18, local_20;",
+        "",
+        "local_10 = k();",
+        "local_20 = k();",
+        "local_18 = local_20 + 1;",
+        "local_18 = local_10 + a1;",
+        "g(local_18);",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+    assert!(out.contains("char* local_18;"), "{out}");
+}
+
 /// A scenario's text keeps the wide parameter the plain decompile keeps:
 /// it is polished from the same decompilation, machine facts included.
 #[test]
