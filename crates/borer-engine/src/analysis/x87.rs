@@ -498,11 +498,9 @@ pub(crate) fn leaf_helper(
         exits.push(match exit {
             Exit::Depth(d) => (d, 0),
             Exit::After(d, to) => {
-                let to = analysis.function(to?)?;
-                let theirs = flow(program, bitness, factory, to, &|_| None)?;
-                let gives = theirs.gives(&|_| None)?;
+                let theirs = jumped_to(program, analysis, factory, analysis.function(to?)?)?;
                 takes = takes.max(i32::from(theirs.takes) - d);
-                (d, i32::from(gives) - i32::from(theirs.takes))
+                (d, i32::from(theirs.gives) - i32::from(theirs.takes))
             }
         });
     }
@@ -520,5 +518,37 @@ pub(crate) fn leaf_helper(
     Some(Effect {
         takes,
         gives: gives?,
+    })
+}
+
+/// What a leaf another function jumps to does to the x87 stack, following
+/// no jump out of it, for [`leaf_helper`].
+///
+/// Read once per leaf through [`Analysis::derived`]: a program may hold a
+/// thunk per caller of one large function, and each asks this of it.
+///
+/// # Arguments
+///
+/// * `program` - The image the function is decoded from.
+/// * `analysis` - The analysis holding `f`, and the memo.
+/// * `factory` - Register-access facts.
+/// * `f` - The function jumped to.
+///
+/// # Returns
+///
+/// The effect, which may take and leave nothing, or `None` when the
+/// function calls or jumps on to something or its exits disagree.
+fn jumped_to(
+    program: &Program,
+    analysis: &Analysis,
+    factory: &mut InstructionInfoFactory,
+    f: &Function,
+) -> Option<Effect> {
+    *analysis.derived.get_or_build("x87_jumped_to", f.entry, || {
+        let own = flow(program, program.arch.bitness()?, factory, f, &|_| None)?;
+        Some(Effect {
+            takes: own.takes,
+            gives: own.gives(&|_| None)?,
+        })
     })
 }

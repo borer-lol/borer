@@ -291,9 +291,10 @@ fn a_call_above_levels_of_tail_jumps_decompiles() {
 /// Every call site asks what its callee pops, several times over, and each
 /// ask read all the callee's jumps again: eight times the calls to eight
 /// times the jumps took 64 times as long. Keeping the answer for the callee
-/// alone left a thunk per call reading them again for each thunk. The
-/// answer is now kept for every function on the way, and 32 leaves room for
-/// a loaded machine.
+/// alone left a thunk per call reading them again for each thunk, and so
+/// did asking what the callee does to the x87 stack. Both answers are now
+/// kept for every function on the way, and 32 leaves room for a loaded
+/// machine.
 #[test]
 fn many_calls_to_one_function_of_tail_jumps_decompile_in_linear_time() {
     /// The tail jumps of the callee for each call to it.
