@@ -291,15 +291,18 @@ struct Ctx<'a> {
     /// The return type the stated prototype gives, else the one the debug
     /// information recorded; `None` for `void` or when nothing states one.
     debug_ret: Option<String>,
-    /// Parameters the stated prototype lists, else the ones the debug
-    /// information recorded, in order, each stated variable's name and
-    /// type over its position ([`declared::params`]).
+    /// The function's parameters and stack locals, as the stated prototype
+    /// and variables name them, else as the debug information recorded them
+    /// ([`declared::Variables`]).
     ///
     /// The compiler wrote these down, so they beat `a1`, `a2`, `a3` and
     /// `uint64_t` in both the signature and the body: a condition on
     /// `dwReason` says what it tests, where one on `a2` says only where the
-    /// value came from.
-    debug_params: std::sync::Arc<[crate::dwarf::Parameter]>,
+    /// value came from. A local's name renders where the synthesized
+    /// `local_N` would. The locals' offsets are facts the file or the agent
+    /// states, so they name slots without touching their widths, which the
+    /// lifting's own declarations keep stating.
+    vars: std::sync::Arc<declared::Variables>,
     /// The source file and line the debug information states the function
     /// was written in - the PDB's rows, or a Go function's `pclntab`
     /// record ([`pdb_sources`], [`declared::go_source`]) - for the header's
@@ -308,13 +311,6 @@ struct Ctx<'a> {
     /// are read lazily, so the first header that states one pays their
     /// walk once.
     debug_source: Option<(String, u32)>,
-    /// The frame-relative locals the debug information states, as slot
-    /// offset to name, each stated variable's name over its slot
-    /// ([`declared::locals`]); the names render where the synthesized
-    /// `local_N` would. The offsets are facts the file or the agent states,
-    /// so they name slots without touching their widths, which the
-    /// lifting's own declarations keep stating.
-    debug_locals: std::sync::Arc<BTreeMap<i64, String>>,
     /// The function's virtual calls that resolved (emission pass).
     vcalls: BTreeSet<VirtualCall>,
     /// The stack offsets the lift addressed through a stack pointer an
@@ -451,8 +447,7 @@ impl<'a> Ctx<'a> {
             this_param: self.this_param,
             result_param: self.result_param,
             own_name: self.own_name.clone(),
-            debug_params: self.debug_params.clone(),
-            debug_locals: self.debug_locals.clone(),
+            vars: self.vars.clone(),
             first_stack,
             stack_params: self.stack_params,
             reg_params,
@@ -761,12 +756,11 @@ fn new_ctx<'a>(
             Some(p) => p.ret.as_ref().map(crate::analysis::protos::CType::spell),
             None => debug.and_then(|d| d.return_type.clone()),
         },
-        debug_params: std::sync::Arc::from(declared::params(stated, debug, vars)),
+        vars: std::sync::Arc::new(declared::Variables::of(stated, debug, vars)),
         debug_source: pdb_sources(program, analysis)
             .get(&f.entry)
             .cloned()
             .or_else(|| declared::go_source(program, f.entry)),
-        debug_locals: std::sync::Arc::new(declared::locals(debug, vars)),
         vcalls: BTreeSet::new(),
         realigned: std::cell::RefCell::default(),
         empty_calls: BTreeSet::new(),
@@ -1675,7 +1669,7 @@ fn decompile_in<L: Lifter>(
         overlay, f.entry, &names, word_bytes,
     ));
     let debug_typed =
-        declared::debug_pointers(&program.debug_types, &ctx.debug_params, &names, word_bytes);
+        declared::debug_pointers(&program.debug_types, &ctx.vars.params, &names, word_bytes);
     for (var, fields) in debug_typed
         .into_iter()
         .chain(api_typed(&body, program.format, word_bytes))
@@ -1969,7 +1963,7 @@ fn decompile_in<L: Lifter>(
         .map(String::as_str)
         .chain(std::iter::once("retaddr"))
         .collect();
-    let debug_named: BTreeSet<&str> = names.debug_locals.values().map(String::as_str).collect();
+    let debug_named: BTreeSet<&str> = names.vars.locals.values().map(String::as_str).collect();
     let scratch_slot = |w: &str| {
         if crate::analysis::protos::local_depth(w).is_some() {
             return Some(());

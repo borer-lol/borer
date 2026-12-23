@@ -3,10 +3,12 @@
 //! Each decompiles, or loads, in time that grows with its size as the work
 //! it holds does.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::dwarf::{Parameter, Subprogram};
 use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
@@ -28,14 +30,62 @@ const ENTRY: u64 = 0x40_1000;
 fn decompiled(build: impl Fn(usize) -> (Vec<u8>, Arch)) -> impl Fn(usize) -> Duration {
     move |rungs| {
         let (code, arch) = build(rungs);
-        let size = from_usize(code.len());
-        let text = Section::mapped(".text", ENTRY, 0, size, false, true);
-        let p = Program::raw(code, arch, 0x40_0000, Some(ENTRY), vec![text]);
-        let a = Analysis::compute(&p);
-        let (text, took) = timed(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+        let (text, took) = decompiled_in(&mapped(code, arch));
         assert!(text.is_some_and(|t| !t.is_empty()));
         took
     }
+}
+
+/// Returns an image of one function's code, mapped and entered at
+/// [`ENTRY`].
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes.
+/// * `arch` - Its machine.
+fn mapped(code: Vec<u8>, arch: Arch) -> Program {
+    let size = from_usize(code.len());
+    let text = Section::mapped(".text", ENTRY, 0, size, false, true);
+    Program::raw(code, arch, 0x40_0000, Some(ENTRY), vec![text])
+}
+
+/// Returns the text of the function at [`ENTRY`] and the time its
+/// decompile takes, discovery left out.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+fn decompiled_in(p: &Program) -> (Option<String>, Duration) {
+    let a = Analysis::compute(p);
+    timed(|| decompile(p, &a, &Overlay::default(), ENTRY))
+}
+
+/// A function whose debug record lists many parameters and names none
+/// decompiles in linear time, each under the name of its place.
+///
+/// Naming one compared its placeholder with every parameter's name, the
+/// square of the list. Four times the list may take eight times as long.
+#[test]
+fn many_unnamed_parameters_decompile_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales("unnamed parameters", 10_000, 4, 8, |count| {
+        let mut p = mapped(vec![0xc3], Arch::X86_64); // ASM: ret
+        let unnamed = Parameter {
+            name: String::new(),
+            type_name: Some("int".to_owned()),
+        };
+        p.debug_functions.push(Subprogram {
+            low_pc: ENTRY,
+            name: "f".to_owned(),
+            parameters: vec![unnamed; count],
+            return_type: None,
+            locals: BTreeMap::new(),
+        });
+        let (text, took) = decompiled_in(&p);
+        let last = format!(", int a{count})\n");
+        assert!(text.is_some_and(|t| t.contains("(int a1, int a2, ") && t.contains(&last)));
+        took
+    });
 }
 
 /// Returns `v` as the 32-bit little-endian field an instruction holds.

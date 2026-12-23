@@ -403,6 +403,33 @@ fn an_unnamed_parameter_shares_no_name_with_a_stated_one() {
     }
 }
 
+/// A parameter without a name is spelled `aN` with a `_` for each stated
+/// name in its way, a parameter's or a local's, and so in the edit path.
+///
+/// The image is [`filling`]'s, whose code reads one parameter; a function
+/// whose debug record lists none has its `aN` kept from a local's too.
+#[test]
+fn an_unnamed_parameter_passes_every_stated_name_in_its_way() {
+    let off = filling_local().1;
+    let locals = |name: &str| BTreeMap::from([(off, name.to_owned())]);
+    let parameters = ["", "", "a1", "a1_", ""].map(|name| borer_engine::dwarf::Parameter {
+        name: name.to_owned(),
+        type_name: Some("void *".to_owned()),
+    });
+    let (p, a) = debugged(parameters.to_vec(), locals("a2"));
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    let list = "(void *a1__, void *a2_, void *a1, void *a1_, void *a5)\n";
+    assert!(text.contains(list), "{text}");
+    for (var, at) in [("a1__", 0), ("a2_", 1), ("a1", 2), ("a1_", 3), ("a5", 4)] {
+        let edits = rename(var, None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
+        assert_eq!(named.as_deref(), Some("renamed"), "{var}");
+    }
+    let (p, a) = debugged(Vec::new(), locals("a1"));
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    assert!(text.contains(" a1_)\n"), "{text}");
+}
+
 /// A parameter only the debug information names renames through the edit path.
 ///
 /// It links with its position, and renaming it by that name states it in
