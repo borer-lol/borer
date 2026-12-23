@@ -58,7 +58,7 @@ pub(super) fn outside<'s>(
 /// What a function's text names its parameters and stack locals by.
 #[derive(Debug, Default)]
 pub(super) struct Variables {
-    /// The parameters, in order ([`params`]).
+    /// The parameters, in order ([`params()`]).
     pub(super) params: Vec<Parameter>,
     /// The stack locals, as slot offset to name ([`locals`]).
     pub(super) locals: BTreeMap<i64, String>,
