@@ -284,6 +284,87 @@ fn calls_that_never_return_still_end_their_callers() {
     assert!(a.noreturn.contains(&0x1080), "{:?}", a.noreturn);
 }
 
+/// A function that is only `jmp $` never returns, so its caller ends at the
+/// call and the function laid out right after the call is its own.
+///
+/// Nothing names or calls `g` (0x1210), so only the bytes the caller leaves
+/// uncovered show it.
+#[test]
+fn a_function_that_only_spins_ends_its_caller() {
+    let code = vec![
+        (0x120b, call(0x120b, 0x1300)),
+        (
+            0x1210,
+            vec![
+                0x55, // ASM: push rbp
+                0x48, 0x89, 0xe5, // ASM: mov rbp, rsp
+                0xb8, 0x07, 0x00, 0x00, 0x00, // ASM: mov eax, 7
+                0x5d, // ASM: pop rbp
+                0xc3, // ASM: ret
+            ],
+        ),
+        (0x1300, vec![0xeb, 0xfe]), // ASM: jmp $
+    ];
+    let p = image(&code, 0x120b, &[]);
+    let a = Analysis::compute(&p);
+    assert!(a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
+    let f = a.function(0x120b).unwrap();
+    assert_eq!(f.end, 0x1210, "the caller ran past its call: {f:?}");
+    let g = a.function(0x1210).unwrap();
+    assert_eq!((g.entry, g.end), (0x1210, 0x121b), "{g:?}");
+    let text = decompiled(&p, 0x120b);
+    assert!(text.contains("sub_1300("), "{text}");
+    assert!(!text.contains("goto *"), "{text}");
+    assert!(!text.contains("return 7;"), "{text}");
+}
+
+/// A loop with a way out, or one that may have a way out the walk did not
+/// see, leaves its caller's code after the call.
+///
+/// The first loop counts down and returns. The second is a retpoline thunk,
+/// whose callee at 0x130c returns to the address it stored over its own
+/// return address and never into the loop. The third skips a byte that does
+/// not decode.
+#[test]
+fn a_loop_not_proven_closed_leaves_its_caller_going_on() {
+    let counted = vec![
+        0xf3, 0x90, // ASM: pause
+        0xff, 0xcf, // ASM: dec edi
+        0x75, 0xfa, // ASM: jne 0x1300
+        0xc3, // ASM: ret
+    ];
+    let retpoline = [
+        call(0x1300, 0x130c),
+        vec![
+            0xf3, 0x90, // ASM: pause
+            0x0f, 0xae, 0xe8, // ASM: lfence
+            0xeb, 0xf9, // ASM: jmp 0x1305
+            0x48, 0x89, 0x04, 0x24, // ASM: mov [rsp], rax
+            0xc3, // ASM: ret
+        ],
+    ]
+    .concat();
+    let skipped = vec![
+        0x90, // ASM: nop
+        0x06, // ASM: (bad)
+        0xeb, 0xfc, // ASM: jmp 0x1300
+    ];
+    for (name, body) in [
+        ("counted", counted),
+        ("retpoline", retpoline),
+        ("skipped", skipped),
+    ] {
+        let code = vec![
+            (0x1200, [call(0x1200, 0x1300), returns(5)].concat()),
+            (0x1300, body),
+        ];
+        let a = Analysis::compute(&image(&code, 0x1200, &[]));
+        assert!(!a.noreturn.contains(&0x1300), "{name}: {:?}", a.noreturn);
+        let f = a.function(0x1200).unwrap();
+        assert_eq!(f.end, 0x120b, "{name}: the caller ended early: {f:?}");
+    }
+}
+
 /// Calls that end a thread or fail a check end their callers' paths too,
 /// behind IBT stubs.
 ///
