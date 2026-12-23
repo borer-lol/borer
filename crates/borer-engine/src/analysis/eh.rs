@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use crate::isa::x86::{FlowControl, Mnemonic, OpKind, Register};
 
 use super::{Analysis, Funclet, FuncletRole, NameSource, RefKind, bare_name, read_u32};
-use crate::program::{Program, SymbolKind};
+use crate::program::Program;
 
 /// Lowest `FuncInfo` magic number `__CxxFrameHandler` accepts.
 const MAGIC_MIN: u32 = 0x1993_0520;
@@ -229,9 +229,9 @@ pub(super) fn handler_thunk(
             analysis
                 .function(target)
                 .and_then(|f| f.name.clone())
-                .or_else(|| import_jump(program, bitness, target))
+                .or_else(|| import_jump(program, analysis, bitness, target))
         }
-        OpKind::Memory => Some(import_jump(program, bitness, jump.ip())?),
+        OpKind::Memory => Some(import_jump(program, analysis, bitness, jump.ip())?),
         _ => return None,
     };
     if handler.is_some_and(|h| !HANDLERS.contains(&bare_name(&h))) {
@@ -247,6 +247,7 @@ pub(super) fn handler_thunk(
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - The program analysis, for its import index.
 /// * `bitness` - Decoder bitness.
 /// * `va` - The jump's address.
 ///
@@ -254,7 +255,7 @@ pub(super) fn handler_thunk(
 ///
 /// The import's raw symbol name, or `None` when the instruction is not a
 /// jump through an import slot.
-fn import_jump(program: &Program, bitness: u32, va: u64) -> Option<String> {
+fn import_jump(program: &Program, analysis: &Analysis, bitness: u32, va: u64) -> Option<String> {
     let jump = super::functions::decode_at(program, bitness, va)?;
     if jump.flow_control() != FlowControl::IndirectBranch
         || jump.op0_kind() != OpKind::Memory
@@ -263,11 +264,8 @@ fn import_jump(program: &Program, bitness: u32, va: u64) -> Option<String> {
     {
         return None;
     }
-    let slot = jump.memory_displacement64();
-    program
-        .symbols
-        .iter()
-        .find(|s| s.kind == SymbolKind::Import && s.addr == slot)
+    analysis
+        .import_at(program, jump.memory_displacement64())
         .map(|s| s.name.clone())
 }
 
@@ -340,7 +338,7 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
 /// When a handler jump is accepted without its corresponding import slot.
 #[test]
 fn an_indirect_handler_must_jump_through_its_import_slot() {
-    use crate::program::{Arch, Section, Symbol};
+    use crate::program::{Arch, Section, Symbol, SymbolKind};
 
     let thunk = |operand| {
         // ASM: mov eax, 0x100b; jmp [0x1020] or [ecx+0x1020]; FuncInfo magic

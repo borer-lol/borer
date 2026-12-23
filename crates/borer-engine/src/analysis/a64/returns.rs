@@ -80,7 +80,7 @@ fn reads_first_argument(program: &Program, analysis: &Analysis, target: Option<u
     else {
         return false;
     };
-    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, f) {
+    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, analysis, f) {
         return takes;
     }
     let mut at = f.entry;
