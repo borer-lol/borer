@@ -5,6 +5,7 @@ use borer_engine::analysis::decompile::decompile_raw;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
+use super::program32;
 use crate::decompiled::{program64, runs_agree};
 use crate::raw;
 
@@ -35,6 +36,17 @@ const UNMODELED_32: [u8; 11] = [
 /// * `entry` - The function's address.
 fn lifted(p: &Program, entry: u64) -> String {
     decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
+}
+
+/// Returns the lifted text of a function of 32-bit instructions.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `words` - The instructions.
+fn lifted_words(arch: Arch, words: &[u32]) -> String {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    lifted(&raw::image(arch, &code, &[]), 0x40_1000)
 }
 
 /// Returns the lifted text of a function that reads the qword at `[rsp+at]`,
@@ -313,7 +325,7 @@ fn a_stored_value_under_its_own_store_agrees_with_the_emulator() {
 /// An arm64 pair store covers the high half of its second register's slot.
 #[test]
 fn a_slot_is_read_before_the_arm64_pair_store_that_covers_it() {
-    let words: [u32; 11] = [
+    let words = [
         0xd100_c3ff, // ASM: sub sp, sp, #0x30
         0xf900_0fe1, // ASM: str x1, [sp, #0x18]
         0xb400_0042, // ASM: cbz x2, 0x401010
@@ -326,7 +338,71 @@ fn a_slot_is_read_before_the_arm64_pair_store_that_covers_it() {
         0x9100_c3ff, // ASM: add sp, sp, #0x30
         0xd65f_03c0, // ASM: ret
     ];
-    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let text = lifted(&raw::image(Arch::Arm64, &code, &[]), 0x40_1000);
+    let text = lifted_words(Arch::Arm64, &words);
     ordered(&text, "= local_18;", "local_20 = ");
+}
+
+/// The high word of a slot read before a dword store to the slot is read
+/// before it in 32-bit x86 code.
+#[test]
+fn a_high_half_is_read_before_the_x86_store_that_covers_it() {
+    let text = lifted(
+        &program32(&[
+            0x83, 0xec, 0x18, // ASM: sub esp,0x18
+            0x8b, 0x44, 0x24, 0x1c, // ASM: mov eax,[esp+0x1c]
+            0x89, 0x44, 0x24, 0x08, // ASM: mov [esp+8],eax
+            0x8b, 0x4c, 0x24, 0x20, // ASM: mov ecx,[esp+0x20]
+            0x85, 0xc9, // ASM: test ecx,ecx
+            0x74, 0x04, // ASM: je 0x401017
+            0x89, 0x4c, 0x24, 0x08, // ASM: mov [esp+8],ecx
+            0x0f, 0xb7, 0x44, 0x24, 0x0a, // ASM: movzx eax,word [esp+0xa]
+            0x8b, 0x54, 0x24, 0x24, // ASM: mov edx,[esp+0x24]
+            0x89, 0x54, 0x24, 0x08, // ASM: mov [esp+8],edx
+            0x0f, 0xb7, 0x4c, 0x24, 0x08, // ASM: movzx ecx,word [esp+8]
+            0x31, 0xc8, // ASM: xor eax,ecx
+            0x83, 0xc4, 0x18, // ASM: add esp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x40_1000,
+    );
+    ordered(&text, "= local_a;", "local_c = a3;");
+}
+
+/// So it is in A32 code.
+#[test]
+fn a_high_half_is_read_before_the_a32_store_that_covers_it() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe58d_1008, // ASM: str r1, [sp, #8]
+        0xe352_0000, // ASM: cmp r2, #0
+        0x0a00_0000, // ASM: beq 0x401014
+        0xe58d_2008, // ASM: str r2, [sp, #8]
+        0xe1dd_00ba, // ASM: ldrh r0, [sp, #0xa]
+        0xe58d_3008, // ASM: str r3, [sp, #8]
+        0xe1dd_10b8, // ASM: ldrh r1, [sp, #8]
+        0xe020_0001, // ASM: eor r0, r0, r1
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    ordered(&text, "= local_6;", "local_8 = a4;");
+}
+
+/// So is the high dword in RISC-V code.
+#[test]
+fn a_high_half_is_read_before_the_riscv_store_that_covers_it() {
+    let words = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x00b1_3423, // ASM: sd a1, 8(sp)
+        0x0006_0463, // ASM: beqz a2, 0x401010
+        0x00c1_3423, // ASM: sd a2, 8(sp)
+        0x00c1_6503, // ASM: lwu a0, 0xc(sp)
+        0x00d1_3423, // ASM: sd a3, 8(sp)
+        0x0081_6583, // ASM: lwu a1, 8(sp)
+        0x00b5_4533, // ASM: xor a0, a0, a1
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    let text = lifted_words(Arch::RiscV64, &words);
+    ordered(&text, "= local_4;", "local_8 = a4;");
 }
