@@ -253,10 +253,7 @@ fn bare_call(t: &str) -> Option<(&str, Vec<&str>)> {
 /// The diamond, or `None` for any other shape.
 fn diamond_at<'l>(lines: &[&'l str], at: usize) -> Option<Diamond<'l>> {
     let line = lines.get(at)?;
-    let t = line.trim_start();
-    if !is_plain_comparison(if_opener(t)?) {
-        return None;
-    }
+    let cond = if_opener(line.trim_start())?;
     let pad = indent_of(line);
     let call_line = lines.get(at + 1)?;
     if indent_of(call_line) <= pad {
@@ -271,9 +268,9 @@ fn diamond_at<'l>(lines: &[&'l str], at: usize) -> Option<Diamond<'l>> {
     let stmt = bare.split_once("//").map_or(bare, |(s, _)| s);
     let stmt = stmt.trim().strip_suffix(';')?.trim();
     let (callee, args) = bare_call(stmt)?;
-    (callee == "panic_bounds_check"
-        || (callee.starts_with("panic_const_") && callee.ends_with("_overflow")))
-    .then_some(Diamond {
+    let panics = callee == "panic_bounds_check"
+        || (callee.starts_with("panic_const_") && callee.ends_with("_overflow"));
+    (panics && is_plain_comparison(cond)).then_some(Diamond {
         callee,
         args,
         located,
@@ -389,12 +386,16 @@ fn guarded_statement(lines: &[&str], from: usize, pad: usize, d: &Diamond<'_>) -
 ///
 /// # Arguments
 ///
-/// * `body` - The body, the locations already written beside the calls.
+/// * `body` - The body, the locations already written beside the calls,
+///   each line ending in a newline as [`annotate`] writes them.
 ///
 /// # Returns
 ///
 /// The folded body and the callees whose calls left it.
 pub(super) fn fold_checks(body: &str) -> (String, Vec<String>) {
+    if !body.contains("panic_") {
+        return (body.to_owned(), Vec::new());
+    }
     let lines: Vec<&str> = body.lines().collect();
     let mut gone: Vec<bool> = vec![false; lines.len()];
     let mut replaces: Vec<Option<&'static str>> = vec![None; lines.len()];

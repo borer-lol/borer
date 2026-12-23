@@ -41,7 +41,7 @@ struct Open {
 pub(super) fn guarded_compares(text: &str) -> String {
     let signed: Vec<String> = signed_names(text)
         .into_iter()
-        .filter(|n| !written(text, n))
+        .filter(|n| text.contains(&format!("(uint32_t){n} ")) && !written(text, n))
         .collect();
     if signed.is_empty() {
         return text.to_owned();
