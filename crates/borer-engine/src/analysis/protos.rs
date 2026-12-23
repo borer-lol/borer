@@ -416,6 +416,23 @@ pub fn declarator(ty: &CType, name: &str) -> String {
     }
 }
 
+/// Returns the name the text gives a parameter nothing names: `aN`, counted
+/// from 1, with as many `_` after it as set it apart from every stated name.
+///
+/// In `int f(int, int a1)` the first parameter is `a1_`.
+///
+/// # Arguments
+///
+/// * `i` - The parameter's position, from 0.
+/// * `stated` - Tells whether a variable of the function is named so.
+pub(crate) fn unnamed_param(i: usize, stated: impl Fn(&str) -> bool) -> String {
+    let mut name = format!("a{}", i.saturating_add(1));
+    while stated(&name) {
+        name.push('_');
+    }
+    name
+}
+
 /// Which variable of a function a stated name and type are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum VarKey {
