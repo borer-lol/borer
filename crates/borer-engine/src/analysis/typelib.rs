@@ -898,6 +898,27 @@ mod tests {
         assert_eq!(pass_of("Player *", 64, elf), Some(Pass::Pointer));
     }
 
+    /// The integer types GCC spells with `int` last, and the character types
+    /// of C++, pass as the integers they are.
+    #[test]
+    fn gcc_spellings_pass_as_their_integers() {
+        for (spelled, bits, signed) in [
+            ("short unsigned int", 16, false),
+            ("long unsigned int", 64, false),
+            ("long long int", 64, true),
+            ("long long unsigned int", 64, false),
+            ("char8_t", 8, false),
+            ("char16_t", 16, false),
+            ("char32_t", 32, false),
+        ] {
+            assert_eq!(
+                pass_of(spelled, 64, BinaryFormat::Elf),
+                Some(Pass::Int { bits, signed }),
+                "{spelled}"
+            );
+        }
+    }
+
     /// Flags decompose widest first and keep unknown bits in hex; enums
     /// name exact values, a 32-bit member its sign extension too; a zero
     /// names the zero member or nothing.
