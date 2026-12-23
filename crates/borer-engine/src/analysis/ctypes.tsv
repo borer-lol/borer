@@ -132,6 +132,9 @@ _Bool	u8
 __int64	i64
 bool	u8
 char	char
+char16_t	u16
+char32_t	u32
+char8_t	u8
 clockid_t	i32
 double	f64
 float	f32
@@ -147,6 +150,9 @@ intptr_t	sword
 long	long
 long int	long
 long long	i64
+long long int	i64
+long long unsigned int	u64
+long unsigned int	ulong
 mode_t	u32
 nfds_t	ulong
 off64_t	i64
@@ -156,6 +162,7 @@ pthread_t	word
 ptrdiff_t	sword
 short	i16
 short int	i16
+short unsigned int	u16
 sighandler_t	ptr
 signed	i32
 signed char	i8
