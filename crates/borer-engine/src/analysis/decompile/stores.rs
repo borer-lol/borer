@@ -156,8 +156,9 @@ fn rewrite_runs(
         .head
         .iter()
         .find_map(|h| h.strip_prefix("// signature: "))
-        .and_then(|sig| sig.split_once('(')?.1.strip_suffix(')'));
-    for param in params.unwrap_or_default().split(", ") {
+        .and_then(crate::analysis::schema::signature_split)
+        .map_or("", |(_, params)| params);
+    for param in params.split(", ") {
         if let Some((ty, name)) = param.rsplit_once(' ') {
             let bare = name.trim_start_matches('*');
             let stars = name.get(..name.len() - bare.len()).unwrap_or("");
@@ -761,7 +762,7 @@ fn type_bytes(ty: &str) -> Option<u8> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{copy_runs, store_strings};
+    use super::{copy_runs, rewrite_runs, store_strings};
 
     /// A string built on the stack a byte at a time, two slots sharing a
     /// byte, is a `strcpy` into one `char` array, and the call's address
@@ -810,6 +811,21 @@ mod tests {
         );
         assert!(out.contains("local_18 = 0x7974742f7665642f;"), "{out}");
         assert!(out.contains("*(uint64_t*)a1 = 0x6f6c6c6568;"), "{out}");
+    }
+
+    /// A rule sees every parameter's type, whatever parentheses the
+    /// function's name holds.
+    #[test]
+    fn a_parenthesized_name_keeps_its_parameters() {
+        let text =
+            "// signature: void (anonymous namespace)::f(uint64_t a1, float a2)\n\nreturn;\n";
+        let seen = std::cell::RefCell::new(String::new());
+        let out = rewrite_runs(text, |_, _, types| {
+            *seen.borrow_mut() = format!("{types:?}");
+            None
+        });
+        assert_eq!(out, text);
+        assert_eq!(seen.into_inner(), r#"{"a1": "uint64_t", "a2": "float"}"#);
     }
 
     /// Wide moves from one pointer's object to another's, one through a

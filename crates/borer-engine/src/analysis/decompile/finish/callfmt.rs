@@ -7,6 +7,8 @@
 //! `// formats a1: "..." "..."` lines for the type pass to read and then drop.
 
 use super::super::line::is_ident;
+use crate::analysis::naming::split_name;
+use crate::analysis::schema::signature_split;
 use crate::analysis::{Analysis, RefKind};
 use crate::isa::x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use crate::program::{BinaryFormat, Program, SymbolKind};
@@ -164,11 +166,12 @@ fn parameters(text: &str) -> Option<Vec<Param>> {
     let sig = text
         .lines()
         .find_map(|l| l.strip_prefix("// signature: "))?;
-    if !return_supported(sig) {
+    let (head, params) = signature_split(sig)?;
+    if !return_supported(head) {
         return None;
     }
     let mut out = Vec::new();
-    for piece in sig.split(['(', ',', ')']).skip(1) {
+    for piece in params.split(',') {
         match parse_param(piece) {
             Parsed::Skip => {}
             Parsed::One(param) => out.push(param),
@@ -178,31 +181,20 @@ fn parameters(text: &str) -> Option<Vec<Param>> {
     Some(out)
 }
 
-/// Tells whether `sig`'s return value leaves the integer argument registers alone.
+/// Tells whether a function's return value leaves the integer argument registers alone.
 ///
 /// # Arguments
 ///
-/// * `sig` - The text after `// signature: `.
+/// * `head` - The result type and the name, before the parameter list.
 ///
 /// # Returns
 ///
 /// Whether the return is void, an integer, a pointer or a float. An
 /// aggregate would take a hidden pointer in the first integer register.
-fn return_supported(sig: &str) -> bool {
-    let head = sig.split('(').next().unwrap_or("").trim();
-    let mut words: Vec<&str> = head.split_whitespace().collect();
-    let Some(name) = words.pop() else {
-        return false;
-    };
-    let stars = name.chars().take_while(|&c| c == '*' || c == '&').count();
-    if !is_ident(&name[stars..]) {
-        return false;
-    }
-    if stars > 0 {
-        return true;
-    }
-    let ty = words.join(" ");
-    ty == "void" || scalar_class(&ty).is_some()
+fn return_supported(head: &str) -> bool {
+    let (ret, name) = split_name(head);
+    let ret = ret.trim();
+    is_ident(name) && (ret.ends_with(['*', '&']) || ret == "void" || scalar_class(ret).is_some())
 }
 
 /// The parameter `piece` declares.
@@ -684,6 +676,8 @@ mod tests {
             Some(Register::RDI)
         );
         assert!(parameters("// signature: struct stat f(char *a1)\n").is_none());
+        let unnamed = "// signature: unsigned int (anonymous namespace)::f(char *a1)\n";
+        assert!(parameters(unnamed).is_none());
     }
 
     /// A caller format is the whole C string. A non-ASCII byte stops the scan

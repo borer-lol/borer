@@ -896,13 +896,8 @@ pub(super) fn declaration(line: &str) -> Option<(&str, Vec<(&str, &str)>)> {
 /// * `head` - The header lines.
 fn return_type(head: &[&str]) -> Option<String> {
     let sig = head.iter().find_map(|h| h.strip_prefix("// signature: "))?;
-    let (ret, name) = sig.split_once('(')?.0.rsplit_once(' ')?;
-    let stars = name.len() - name.trim_start_matches('*').len();
-    Some(if stars == 0 {
-        ret.to_owned()
-    } else {
-        format!("{ret} {}", "*".repeat(stars))
-    })
+    let ret = crate::analysis::schema::result_type(sig)?;
+    Some(ret.trim_end_matches(['&', ' ']).to_owned())
 }
 
 /// Tells whether a name is one this pass gave a web: `var<n>`.

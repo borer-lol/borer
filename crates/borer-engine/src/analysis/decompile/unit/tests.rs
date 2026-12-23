@@ -1,9 +1,9 @@
 //! Tests of the translation-unit closure.
 
 use super::{
-    ALIASES_MAX, Caller, Declared, Index, Item, call_arities, code_of, declarable, declare_globals,
-    implementation_named, library_items, own_prototype, param, parse_proto, plain_type,
-    platform_declarations, undeclared_words, words,
+    ALIASES_MAX, CTy, Caller, Declared, Index, Item, call_arities, code_of, declarable,
+    declare_globals, implementation_named, library_items, own_prototype, param, parse_proto,
+    plain_type, platform_declarations, undeclared_words, words,
 };
 
 /// A parameter whose last character outside a name is wider than a byte
@@ -140,6 +140,11 @@ fn a_signature_reads_into_a_prototype() {
     let mut out = String::new();
     cir::print_items(&[Item::Extern(p)], &mut out);
     assert_eq!(out, "extern char *f(void);\n");
+    let anonymous = "(anonymous namespace)::f";
+    let p = parse_proto(&format!("float {anonymous}(int a1)"), anonymous).unwrap();
+    assert_eq!((p.ret, p.params.len()), (CTy::parse("float"), 1));
+    let own = Caller::of("// signature: char *(anonymous namespace)::g(int a1)\n");
+    assert_eq!(own.ret, Some(CTy::parse("char *")));
     assert!(parse_proto("uint64_t (*)(uint64_t)", "f").is_none());
     assert!(parse_proto("uint64_t xf(uint64_t)", "f").is_none());
     assert!(plain_type("const char *") && plain_type("uint64_t"));

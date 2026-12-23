@@ -10,6 +10,7 @@
 //! the caller can say which line it could not read instead of guessing
 //! what it meant.
 
+use crate::analysis::naming::ANONYMOUS;
 use crate::num::lo32;
 
 /// The scalar a C type is built on.
@@ -367,7 +368,7 @@ pub(super) fn tokens(text: &str) -> Result<Vec<Tok>, String> {
             while chars.peek().is_some_and(|&(k, _)| k < at + len) {
                 chars.next();
             }
-        } else if c.is_alphabetic() || c == '_' {
+        } else if c.is_alphabetic() || c == '_' || rest.starts_with(ANONYMOUS) {
             let end = name_end(rest);
             let word = &rest[..end];
             if word == "nullptr" {
@@ -392,28 +393,33 @@ pub(super) fn tokens(text: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-/// Returns the length of the name `rest` starts with: an identifier, its
-/// `::` scopes and template argument lists ([`template_end`]), and the
-/// word after `operator new` or `operator delete`.
+/// Returns the length of the name `rest` starts with.
+///
+/// That is an identifier, its `::` scopes, an anonymous namespace's
+/// included, and template argument lists ([`template_end`]), the word after
+/// `operator new` or `operator delete`, and the `()` of a class's call
+/// operator.
 ///
 /// # Arguments
 ///
 /// * `rest` - The text from the name's first character.
 pub(super) fn name_end(rest: &str) -> usize {
-    let mut end = rest
-        .find(|d: char| !(d.is_alphanumeric() || d == '_'))
-        .unwrap_or(rest.len());
+    let segment = |s: &str| {
+        if s.starts_with(ANONYMOUS) {
+            ANONYMOUS.len()
+        } else {
+            s.find(|d: char| !(d.is_alphanumeric() || d == '_'))
+                .unwrap_or(s.len())
+        }
+    };
+    let mut end = segment(rest);
     loop {
-        if rest[end..].starts_with("::")
-            && rest[end + 2..].starts_with(|d: char| d.is_alphabetic() || d == '_' || d == '~')
+        if let Some(tail) = rest[end..].strip_prefix("::")
+            && (tail.starts_with(|d: char| d.is_alphabetic() || d == '_' || d == '~')
+                || tail.starts_with(ANONYMOUS))
         {
-            let tail = &rest[end + 2..];
             let skip = usize::from(tail.starts_with('~'));
-            end += 2
-                + skip
-                + tail[skip..]
-                    .find(|d: char| !(d.is_alphanumeric() || d == '_'))
-                    .unwrap_or(tail.len() - skip);
+            end += 2 + skip + segment(&tail[skip..]);
         } else if let Some(close) = template_end(&rest[end..])
             && (rest[end + close..].starts_with('(') || rest[end + close..].starts_with("::"))
         {
@@ -430,6 +436,11 @@ pub(super) fn name_end(rest: &str) -> usize {
             && joined.is_some_and(|r| !r.starts_with(|d: char| d.is_alphanumeric() || d == '_'))
         {
             end += 1 + word.len();
+        }
+    }
+    for symbol in ["()", " ()"] {
+        if rest[..end].ends_with("::operator") && rest[end..].starts_with(symbol) {
+            end += symbol.len();
         }
     }
     end

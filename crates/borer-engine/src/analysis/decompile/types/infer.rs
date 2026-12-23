@@ -808,8 +808,7 @@ pub(in crate::analysis::decompile) fn scalar_width(ty: &str) -> Option<&'static 
 pub(in crate::analysis::decompile) fn signature_result(lines: &[String]) -> Option<&str> {
     let sig = lines.iter().find(|l| l.starts_with("// signature: "))?;
     let rest = sig.get("// signature: ".len()..)?.trim();
-    let head = rest.split_once('(')?.0.trim();
-    let ty = head.rsplit_once(' ')?.0.trim();
+    let ty = crate::analysis::schema::result_type(rest)?.trim_end_matches(['*', '&', ' ']);
     (!ty.is_empty()).then_some(ty)
 }
 

@@ -25,7 +25,9 @@
 //! T = int]`) name nothing; they say what code a function holds
 //! ([`templates`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::isa::x86::{InstructionInfoFactory, OpAccess, Register};
 
@@ -89,6 +91,23 @@ const DECLARATION_WORDS: [&str; 7] = [
     "explicit",
     "extern",
 ];
+
+/// Words that are operators or open an expression: no type spells one.
+const EXPRESSION_WORDS: [&str; 18] = [
+    "not", "and", "or", "xor", "compl", "bitand", "bitor", "not_eq", "and_eq", "or_eq", "xor_eq",
+    "return", "sizeof", "alignof", "new", "delete", "throw", "co_await",
+];
+
+/// What may follow a declaration's parameter list, in any order. All but
+/// `noexcept` make it a method.
+const QUALIFIERS: [&str; 5] = ["const", "volatile", "&", "&&", "noexcept"];
+
+/// An anonymous namespace's scope as Clang and symbol tables spell it, and
+/// as every name and type read here does.
+pub(crate) const ANONYMOUS: &str = "(anonymous namespace)";
+
+/// The spellings of [`ANONYMOUS`] GCC and MSVC write.
+const ANONYMOUS_SPELLINGS: [&str; 2] = ["{anonymous}", "`anonymous-namespace'"];
 
 /// Steps [`choose_own`] may take per reference from a function to a name.
 ///
@@ -356,7 +375,7 @@ fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
             }
             Read::Nothing => continue,
         };
-        if let Some(class) = class_of(&sig.name)
+        if let Some(class) = sig.class()
             && let Some(member) = setter_member(&sig.name)
         {
             setters
@@ -773,7 +792,8 @@ pub(super) fn in_data(program: &Program, va: u64) -> bool {
 /// it in the last word before the parameter list, template arguments
 /// included. Elaborated-type keywords are dropped everywhere
 /// (`Util::Array<Util::String>::Copy`, `const Util::String &`), `(void)` is
-/// no parameter, and a trailing `const` is kept as a flag. A head without a
+/// no parameter, and a trailing `const` is kept as a flag. An anonymous
+/// namespace reads as [`ANONYMOUS`] whichever compiler spelled it. A head without a
 /// convention or a `::` must start with a type word and carry a type-like
 /// parameter list, so `Failed to open file (%s)` never becomes a name. A
 /// class returned by value (elaborated `class`/`struct`/`union`, or a
@@ -810,29 +830,35 @@ fn read_signature(text: &str) -> Option<Signature> {
     if text.ends_with("...") {
         return None;
     }
-    let (head, params, after) = split_signature(text)?;
-    if !(after.is_empty() || after == "const" || after == "const noexcept" || after == "noexcept") {
-        return None;
-    }
-    let conv = CONVENTIONS.iter().find_map(|k| head.rsplit_once(k));
-    let (ret_raw, raw) = match conv {
-        Some((pre, rest)) => (pre, rest.trim()),
-        None => {
-            let head = head.trim_end();
-            let name = last_token(head).trim_start_matches(['*', '&']);
-            (head.get(..head.len() - name.len()).unwrap_or(""), name)
-        }
-    };
-    let name = strip_keywords(raw);
-    if name.is_empty()
-        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '<')
+    let text = ANONYMOUS_SPELLINGS
+        .iter()
+        .fold(Cow::Borrowed(text), |text, spelled| {
+            if text.contains(spelled) {
+                Cow::Owned(text.replace(spelled, ANONYMOUS))
+            } else {
+                text
+            }
+        });
+    let (head, params, after) = split_signature(&text)?;
+    let conv = split_convention(head);
+    let (ret_raw, raw) = conv.unwrap_or_else(|| split_name(head));
+    let name = strip_keywords(raw.trim());
+    if !(name.starts_with(ANONYMOUS)
+        || name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '<'))
     {
         return None;
     }
     let (claim, ret_text) = declaration_words(ret_raw);
     let special = ret_text.is_empty();
     let before = if special { "" } else { ret_raw };
-    if conv.is_none() && (!declares(head, &name, params, |_| false) || expression(before, &name)) {
+    if conv.is_none()
+        && (!declares(head, &name, params, |_| false)
+            || expression(before, &name)
+            || lone_word(ret_text) && params_are_values(params))
+    {
+        return None;
+    }
+    if name.contains("<lambda") && name.ends_with("operator()") {
         return None;
     }
     let ret_core = ret_text.trim_start_matches("const ").trim_start();
@@ -860,8 +886,8 @@ fn read_signature(text: &str) -> Option<Signature> {
         .map(strip_keywords)
         .filter(|p| !p.is_empty() && p != "void")
         .collect();
-    let is_const = after.starts_with("const");
-    let object = claim.unwrap_or(if is_const || special {
+    let mut qualifiers = after.split_whitespace();
+    let object = claim.unwrap_or(if special || qualifiers.clone().any(|q| q != "noexcept") {
         ObjectClaim::Method
     } else {
         ObjectClaim::Unsaid
@@ -874,10 +900,46 @@ fn read_signature(text: &str) -> Option<Signature> {
         },
         name,
         params,
-        is_const,
+        is_const: qualifiers.any(|q| q == "const"),
         by_pointer,
         object,
     })
+}
+
+/// Splits a head at its calling convention ([`CONVENTIONS`]), one outside
+/// every bracket: a function type among the template arguments spells its
+/// own (`ns::Bind<void (__cdecl ns::T::*)(int)>`).
+///
+/// # Arguments
+///
+/// * `head` - The text before the parameter list.
+///
+/// # Returns
+///
+/// The text before the convention and the text after it.
+fn split_convention(head: &str) -> Option<(&str, &str)> {
+    outside_brackets(head).find_map(|(i, _)| {
+        let (before, rest) = head.split_at_checked(i)?;
+        let name = CONVENTIONS.iter().find_map(|k| rest.strip_prefix(k))?;
+        Some((before, name))
+    })
+}
+
+/// Splits a head that spells no calling convention into the return type,
+/// its `*` and `&` included, and the function's name.
+///
+/// # Arguments
+///
+/// * `head` - The text before the parameter list.
+///
+/// # Returns
+///
+/// The text before the name and the name; the first is empty for a
+/// constructor, a destructor or a conversion.
+pub(crate) fn split_name(head: &str) -> (&str, &str) {
+    let head = head.trim_end();
+    let name = last_token(head).trim_start_matches(['*', '&']);
+    head.split_at(head.len() - name.len())
 }
 
 /// Splits the words a declaration starts with ([`DECLARATION_WORDS`]) from
@@ -912,9 +974,10 @@ fn declaration_words(ret: &str) -> (Option<ObjectClaim>, &str) {
 /// Tells whether a signature-shaped text is one no compiler writes: a log
 /// line spelled like a declaration.
 ///
-/// Its return type is prose ([`prose`]: `Error in Net::open()`), or ends
-/// in `:`, a sentence's label (`Retrying: Net::open(...)`), or one of its
-/// parts holds a printf conversion (`%s`, `%zu`, `%-8d`), which no
+/// Its return type is prose ([`prose`]: `Error in Net::open()`), or holds
+/// outside its brackets a single `:`, a sentence's label (`Retrying:
+/// Net::open(...)`), or a `'` that closes no MSVC scope (`` `2' ``), or one
+/// of its parts holds a printf conversion (`%s`, `%zu`, `%-8d`), which no
 /// declaration and no template binding spells.
 ///
 /// # Arguments
@@ -931,7 +994,15 @@ fn hand_written(ret: &str, parts: &[&str]) -> bool {
             spec.starts_with(|c: char| "diouxXfFeEgGaAcspn".contains(c))
         })
     };
-    prose(ret) || ret.trim_end().ends_with(':') || parts.iter().any(conversion)
+    let punctuated = outside_brackets(ret).any(|(i, c)| match c {
+        ':' => {
+            !ret.get(..i).is_some_and(|t| t.ends_with(':'))
+                && !ret.get(i + 1..).is_some_and(|t| t.starts_with(':'))
+        }
+        '\'' => !ret.contains('`'),
+        _ => false,
+    });
+    prose(ret) || punctuated || parts.iter().any(conversion)
 }
 
 /// Tells whether a head with no calling convention declares a function
@@ -970,9 +1041,11 @@ fn declares(head: &str, name: &str, params: &str, bound: impl Fn(&str) -> bool) 
 /// `thread_util::IsMainThread()` is a call; and a return type spells no
 /// operator, so `ok && ns::Ready()` and `n == ns::Count()` are
 /// comparisons, and holds its `<` and `>` in pairs, so `n > ns::Min()` and
-/// `x << ns::f()` are too (old GCC's spaced `pair<int> >` stays a type). A reference or pointer return keeps its `&` or `*` beside
-/// the type or the name (`Foo &ns::Get()`, `Foo&& ns::Take()`), never with a
-/// space on both sides; and the type before it is no lone lowercase word
+/// `x << ns::f()` are too (old GCC's spaced `pair<int> >` stays a type). A
+/// type opens with a name and spells none of [`EXPRESSION_WORDS`], so
+/// `*ns::Enabled()` and `not ns::Ready()` are expressions. A reference or
+/// pointer return keeps its `&` or `*` beside the type or the name (`Foo
+/// &ns::Get()`, `Foo&& ns::Take()`), never with a space on both sides; and the type before it is no lone lowercase word
 /// that is neither a builtin type, a `_t` name nor a sized name (`uint8`, `vec3`), so `x& ns::Mask()`,
 /// `x &ns::Mask()` and `x *ns::Scale()` are a bitwise and and a product.
 /// A `const`, `struct` or qualified type before it stays a type.
@@ -993,7 +1066,9 @@ fn expression(ret: &str, name: &str) -> bool {
         });
         return !special && conversion_type(name).is_none();
     }
-    let core = ret.trim_end().trim_end_matches(['*', '&', ' ']);
+    let core = ret.trim().trim_end_matches(['*', '&', ' ']);
+    let typed = core.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':')
+        || core.starts_with(ANONYMOUS);
     let lone = core.len() < ret.trim_end().len()
         && !core.is_empty()
         && core
@@ -1004,17 +1079,58 @@ fn expression(ret: &str, name: &str) -> bool {
         && !core.ends_with("_t")
         && !core.bytes().any(|b| b.is_ascii_digit());
     let unbalanced = ret.matches('<').count() != ret.matches('>').count();
-    lone || unbalanced
+    !typed
+        || lone
+        || unbalanced
+        || ret
+            .split_whitespace()
+            .any(|w| EXPRESSION_WORDS.contains(&w))
         || ret.contains(['=', '!', '|', '?', '+', '"'])
         || [" && ", " & ", " * ", " - ", " / ", " % ", " ^ "]
             .iter()
             .any(|op| ret.contains(op))
 }
 
+/// Tells whether a return type is one word that names no known type, which
+/// may be prose (`Checking ns::Ready(...)`) as well as a class.
+///
+/// # Arguments
+///
+/// * `ret` - The return type, words such as `static` dropped.
+fn lone_word(ret: &str) -> bool {
+    !ret.is_empty()
+        && ret.chars().all(ident_char)
+        && !TYPE_WORDS.contains(&ret)
+        && !SPECIFIERS.contains(&ret)
+}
+
+/// Tells whether a parameter list passes values rather than declares types.
+///
+/// A value opens as a literal or a negation, or holds a call outside
+/// template arguments (`ns::Get()`, `ns::Get<int>()`): a `(` right after a
+/// `>` or a word that is no type or convention.
+///
+/// # Arguments
+///
+/// * `params` - The text inside the parameter list.
+fn params_are_values(params: &str) -> bool {
+    let calls = |p: &str| {
+        outside_brackets(p).any(|(i, c)| {
+            let before = p.get(..i).filter(|_| c == '(').unwrap_or("");
+            let word = before.rsplit(|c: char| !ident_char(c)).next().unwrap_or("");
+            before.ends_with('>')
+                || !word.is_empty() && !word.starts_with("__") && !TYPE_WORDS.contains(&word)
+        })
+    };
+    split_params(params)
+        .into_iter()
+        .any(|p| p.starts_with(|c: char| c.is_ascii_digit() || "\"'!-+".contains(c)) || calls(p))
+}
+
 /// Splits a signature at its parameter list.
 ///
-/// The list opens at the first `(` outside template arguments, an operator
-/// function's symbol skipped, and closes at the first `)` after it.
+/// The list opens where [`list_open`] says and closes at its own match.
+/// What follows it is any of [`QUALIFIERS`].
 ///
 /// # Arguments
 ///
@@ -1023,35 +1139,64 @@ fn expression(ret: &str, name: &str) -> bool {
 /// # Returns
 ///
 /// The text before the list, the text inside it and the trimmed text after
-/// it, or `None` when there is no list.
+/// it, or `None` when there is no list or anything else follows it: a `::`
+/// makes the group a function's own scope (`ns::Run(int)::Local::Go()`),
+/// and what is declared there has no name of its own to give.
 fn split_signature(text: &str) -> Option<(&str, &str, &str)> {
-    let symbol_end = operator_symbol_end(text);
-    let mut depth = 0i32;
-    let mut paren = None;
-    let mut prev = ' ';
-    for (i, c) in text.char_indices() {
-        if symbol_end.is_some_and(|end| i < end) {
-            prev = c;
-            continue;
+    let (head, tail) = text.split_at_checked(list_open(text)?)?;
+    let mut depth = 0usize;
+    let close = tail.bytes().position(|b| {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
+        depth == 0
+    })?;
+    let params = tail.get(1..close)?;
+    let after = tail.get(close + 1..)?.trim();
+    after
+        .split_whitespace()
+        .all(|q| QUALIFIERS.contains(&q))
+        .then_some((head, params, after))
+}
+
+/// Finds the `(` that opens a signature's parameter list: the first outside
+/// template arguments that is no operator's symbol and opens no
+/// [`ANONYMOUS`] scope.
+///
+/// # Arguments
+///
+/// * `text` - The signature.
+fn list_open(text: &str) -> Option<usize> {
+    outside_brackets(text)
+        .find(|&(i, c)| c == '(' && !text.get(i..).is_some_and(|t| t.starts_with(ANONYMOUS)))
+        .map(|(i, _)| i)
+}
+
+/// Iterates over the characters of a signature that stand outside every
+/// template argument list and parenthesis, the brackets opening one
+/// included; an operator's symbol ([`operator_symbol`]) is left out.
+///
+/// # Arguments
+///
+/// * `text` - The signature or the head of one.
+fn outside_brackets(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let symbol = operator_symbol(text).unwrap_or_default();
+    let mut depth = 0i32;
+    let mut prev = ' ';
+    text.char_indices().filter(move |&(i, c)| {
+        let outside = depth == 0 && !symbol.contains(&i);
         match c {
-            '<' => depth += 1,
-            '>' if prev != '-' => depth -= 1,
-            '(' if depth == 0 => {
-                paren = Some(i);
-                break;
-            }
+            _ if symbol.contains(&i) => {}
+            '<' | '(' => depth += 1,
+            '>' if prev == '-' => {}
+            '>' | ')' => depth -= 1,
             _ => {}
         }
         prev = c;
-    }
-    let paren = paren?;
-    let head = text.get(..paren)?;
-    let tail = text.get(paren..)?;
-    let close = tail.find(')')?;
-    let params = tail.get(1..close)?;
-    let after = tail.get(close + 1..)?.trim();
-    Some((head, params, after))
+        outside
+    })
 }
 
 /// Tells whether a string is a function signature, one [`parse_signature`]
@@ -1144,7 +1289,8 @@ fn conversion_type(name: &str) -> Option<&str> {
         |i| Some(i + 2),
     )?;
     let ty = name.get(at + "operator ".len()..)?.trim();
-    let named = ty.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':');
+    let named = ty.starts_with(ANONYMOUS)
+        || ty.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':');
     let allocates = ["new", "delete", "new[]", "delete[]"].contains(&ty);
     (named && !allocates).then_some(ty)
 }
@@ -1185,11 +1331,13 @@ fn split_outside(params: &str, sep: char) -> Vec<&str> {
     out
 }
 
-/// Finds where the symbol of an operator function's name ends.
+/// Finds an operator function's own name: `operator` and the symbol.
 ///
 /// MSVC spells `operator ->`, `operator []`, `operator ()`, `operator >=`
-/// and the like with a space before the symbol, whose brackets are neither
-/// template nor parameter delimiters.
+/// and the like with a space before the symbol, GCC and Clang without one.
+/// The symbol's brackets are neither template nor parameter delimiters. It
+/// is a run of punctuation with the template arguments after it
+/// (`operator<< <int>`), or a literal's suffix (`operator""_kb`).
 ///
 /// # Arguments
 ///
@@ -1197,35 +1345,56 @@ fn split_outside(params: &str, sep: char) -> Vec<&str> {
 ///
 /// # Returns
 ///
-/// The byte index just past the symbol, or `None` for a conversion
+/// The bytes from `operator` through the symbol, or `None` for a conversion
 /// operator (`operator Foo *`), a named one (`operator new`) or no operator.
-fn operator_symbol_end(text: &str) -> Option<usize> {
-    let at = text.find("operator ")? + "operator ".len();
-    let rest = text.get(at..)?;
-    let first = rest.chars().next()?;
-    if first.is_alphanumeric() || first == '_' || first == ':' {
-        return None;
-    }
-    if rest.starts_with("()") {
-        return Some(at + 2);
-    }
-    Some(at + rest.find('(').unwrap_or(rest.len()))
+fn operator_symbol(text: &str) -> Option<Range<usize>> {
+    let (at, word) = text.match_indices("operator").find(|&(i, word)| {
+        let (before, rest) = (text.get(..i), text.get(i + word.len()..));
+        !before.is_some_and(|t| t.ends_with(ident_char))
+            && !rest.is_some_and(|t| t.starts_with(ident_char))
+    })?;
+    let symbol = text.get(at + word.len()..)?.trim_start();
+    let len = if symbol.starts_with("()") {
+        2
+    } else if let Some(suffix) = symbol.strip_prefix("\"\"") {
+        let word = suffix.strip_prefix(' ').filter(|w| w.starts_with('_'));
+        let end = word.unwrap_or(suffix).trim_start_matches(ident_char);
+        symbol.len() - end.len()
+    } else {
+        let whole = symbol.split('(').next().unwrap_or(symbol).trim_end();
+        let rest = whole.trim_start_matches(|c: char| "+-*/%^&|~!=<>,[]".contains(c));
+        let run = whole.len() - rest.len();
+        let opened = rest.starts_with(" <")
+            || !rest.starts_with(' ') && whole.get(..run).is_some_and(|s| s.contains('<'));
+        if run == 0 {
+            return None;
+        } else if opened && rest.ends_with('>') {
+            whole.len()
+        } else {
+            run
+        }
+    };
+    Some(at..text.len() - symbol.len() + len)
 }
 
 /// Returns the last space-separated token of `head`, keeping spaces inside
-/// template arguments and after `operator`, and the qualifier before it.
+/// template arguments and parentheses and after `operator`, and the
+/// qualifier before it.
 ///
 /// # Arguments
 ///
 /// * `head` - The text before the parameter list.
 fn last_token(head: &str) -> &str {
     let trimmed = head.trim_end();
+    let symbol = operator_symbol(trimmed).unwrap_or_default();
     let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in trimmed.char_indices().rev() {
         match c {
+            _ if symbol.contains(&i) => {}
             '>' if trimmed.as_bytes().get(i.wrapping_sub(1)) != Some(&b'-') => depth += 1,
-            '<' => depth -= 1,
+            ')' => depth += 1,
+            '<' | '(' => depth -= 1,
             ' ' if depth == 0 => {
                 start = i + 1;
                 break;
@@ -1445,6 +1614,97 @@ mod tests {
         assert!(parse_signature("static ns::Pool::Clear()").is_none());
     }
 
+    /// Every scope, parameter and operator a compiler spells is read, and a
+    /// function's own scope gives no name.
+    ///
+    /// # Panics
+    ///
+    /// When a name or a parameter differs from its expectation.
+    #[test]
+    fn every_scope_and_parameter_is_read() {
+        let anonymous = "(anonymous namespace)::Load";
+        let cases: [(&str, &str, &[&str]); 13] = [
+            (
+                "void __cdecl ns::Bind<void (__cdecl ns::T::*)(int)>(void (__cdecl ns::T::*)(int))",
+                "ns::Bind<void (__cdecl ns::T::*)(int)>",
+                &["void (__cdecl ns::T::*)(int)"],
+            ),
+            (
+                "class ns::Fn<int __cdecl(int)> __cdecl ns::Make(int (__cdecl *)(int))",
+                "ns::Make",
+                &["int (__cdecl *)(int)"],
+            ),
+            ("void (anonymous namespace)::Load()", anonymous, &[]),
+            ("void {anonymous}::Load()", anonymous, &[]),
+            (
+                "void __cdecl `anonymous-namespace'::Load(void)",
+                anonymous,
+                &[],
+            ),
+            (
+                "void ns::Use({anonymous}::Item *)",
+                "ns::Use",
+                &["(anonymous namespace)::Item *"],
+            ),
+            (
+                "void ns::Each(std::function<void (int)>, int)",
+                "ns::Each",
+                &["std::function<void (int)>", "int"],
+            ),
+            (
+                "void ns::Sort(void *, int (*)(const void *, const void *))",
+                "ns::Sort",
+                &["void *", "int (*)(const void *, const void *)"],
+            ),
+            (
+                "bool ns::Less::operator()(const ns::A &, const ns::A &) const",
+                "ns::Less::operator()",
+                &["const ns::A &", "const ns::A &"],
+            ),
+            (
+                "bool ns::A::operator<(const ns::A &) const",
+                "ns::A::operator<",
+                &["const ns::A &"],
+            ),
+            (
+                "ns::Out &ns::operator<<(ns::Out &, const ns::A &)",
+                "ns::operator<<",
+                &["ns::Out &", "const ns::A &"],
+            ),
+            (
+                "ns::B *ns::Ptr<ns::B>::operator->() const",
+                "ns::Ptr<ns::B>::operator->",
+                &[],
+            ),
+            ("int &ns::Opt::value() &", "ns::Opt::value", &[]),
+        ];
+        for (text, name, params) in cases {
+            let s = parse_signature(text).expect(text);
+            assert_eq!(s.name, name, "{text}");
+            assert_eq!(s.params, params, "{text}");
+        }
+        for text in [
+            "int &ns::Opt::value() &",
+            "int ns::Opt::value() volatile &&",
+            "int ns::Opt::value() const & noexcept",
+        ] {
+            let s = parse_signature(text).expect(text);
+            assert_eq!(s.object, ObjectClaim::Method, "{text}");
+            assert_eq!(s.is_const, text.contains("const"), "{text}");
+        }
+        for text in ["void (anonymous namespace)::Load()", "void ns::Load()"] {
+            let s = parse_signature(text).expect(text);
+            assert_eq!(s.takes_object(1), text.contains("ns::Load"), "{text}");
+        }
+        for text in [
+            "void ns::Run(int)::Local::Go()",
+            "ns::Run()::<lambda(int)>",
+            "Assertion failed: foo(bar(1)) in ns::Go()",
+        ] {
+            assert!(parse_signature(text).is_none(), "{text}");
+        }
+    }
+
     /// An elaborated-type keyword is dropped only as a whole word, never
     /// from the tail of an identifier that ends in one.
     ///
@@ -1498,7 +1758,31 @@ mod tests {
             .expect("allocation operator");
         assert_eq!(s.name, "Foo::operator new");
         assert_eq!(s.params, vec!["std::size_t"]);
+        for (text, name) in [
+            (
+                "ns::Out &ns::operator<< <int>(ns::Out &, int)",
+                "ns::operator<< <int>",
+            ),
+            (
+                "class ns::A __cdecl ns::operator +<int>(class ns::A)",
+                "ns::operator +<int>",
+            ),
+            (
+                "unsigned long ns::operator\"\"_kb(unsigned long long)",
+                "ns::operator\"\"_kb",
+            ),
+            (
+                "bool ns::Less::operator()(int) const",
+                "ns::Less::operator()",
+            ),
+        ] {
+            let s = parse_signature(text).expect(text);
+            assert_eq!(s.name, name);
+        }
         for text in [
+            "Invalid operator '&' in ns::Eval()",
+            "Error: calling Net::Open(Net::Default())",
+            "Can't call Net::Open(Net::Default())",
             "Retrying: Net::open(%s)",
             "Retrying: Net::open()",
             "Error in Net::open()",
@@ -1542,6 +1826,8 @@ mod tests {
             "const node *ns::Head()",
             "struct node *ns::Head()",
             "char *ns::Name()",
+            "Status audio::Each(std::function<Status(int)>)",
+            "ns::Run::`2'::Item __cdecl ns::Make(void)",
         ] {
             assert!(parse_signature(typed).is_some(), "{typed}");
         }
@@ -1557,6 +1843,17 @@ mod tests {
             "ok && ns::Ready()",
             "n == ns::Count()",
             "!ns::Done()",
+            "*ns::Enabled()",
+            "**ns::Enabled()",
+            "&ns::Get()",
+            "2 *ns::Count()",
+            "not ns::Ready()",
+            "return ns::Ready()",
+            "*ns::Find(ns::Key(1))",
+            "Checking ns::IsValid(ns::Get())",
+            "Checking ns::IsValid(ns::Get<int>())",
+            "Checking ns::IsValid(5)",
+            "void __cdecl ns::Run::<lambda_1>::operator()(void) const",
             "a & ns::Mask()",
             "x& ns::Mask()",
             "x &ns::Mask()",

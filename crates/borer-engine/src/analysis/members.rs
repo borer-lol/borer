@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::classes::{FieldUse, parse_number};
+use super::decompile::line::matching_paren;
 use super::decompile::{asserted_condition, is_source_path};
 use super::{Analysis, naming, single};
 use crate::analysis::render::PRINTABLE_MIN;
@@ -462,7 +463,9 @@ fn own_signature(call: &str, (class, own): Names<'_>, receiver: Receiver) -> boo
     let Some(named) = rest.strip_prefix('(') else {
         return true;
     };
-    let name = named.split_once(')').map_or(named, |(n, _)| n);
+    let name = matching_paren(rest, 0)
+        .and_then(|close| rest.get(1..close))
+        .unwrap_or(named);
     own == Some(name)
         || (receiver == Receiver::This
             && class.is_some_and(|c| super::classes::class_of(name) == Some(c)))
@@ -758,6 +761,13 @@ mod tests {
         assert_eq!(votes("__FUNCSIG__(B::Get)", None), 0);
         assert_eq!(votes("__FUNCSIG__(ns::A::Get)", Some("A")), 0);
         assert_eq!(votes("__FUNCSIG__(A::Get)", Some("A")), 1);
+        assert_eq!(
+            votes(
+                "__FUNCSIG__((anonymous namespace)::A::Get)",
+                Some("(anonymous namespace)::A")
+            ),
+            1
+        );
         assert_eq!(votes("__FUNCSIG__", Some("A")), 1);
         assert_eq!(votes("__FUNCSIG__", None), 1);
     }
