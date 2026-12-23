@@ -8,7 +8,7 @@
 //! where it does the header says how ([`contradictions`]).
 
 use super::*;
-use crate::analysis::protos::{CType, Proto, Var, VarKey};
+use crate::analysis::protos::{CType, Proto, Var, VarKey, unnamed_param};
 use crate::dwarf::Parameter;
 
 /// What a function's code shows that its text alone does not say, which
@@ -55,6 +55,65 @@ pub(super) fn outside<'s>(
     (live.then_some(second), seen)
 }
 
+/// What a function's text names its parameters and stack locals by.
+#[derive(Debug, Default)]
+pub(super) struct Variables {
+    /// The parameters, in order ([`params`]).
+    pub(super) params: Vec<Parameter>,
+    /// The stack locals, as slot offset to name ([`locals`]).
+    pub(super) locals: BTreeMap<i64, String>,
+    /// The placeholder of each position whose plain `aN` names another
+    /// variable, worked out once: a file may leave every parameter unnamed.
+    placeholders: BTreeMap<usize, String>,
+}
+
+impl Variables {
+    /// Reads the names stated and recorded for a function's variables.
+    ///
+    /// # Arguments
+    ///
+    /// * `proto` - The prototype stated for the function, if any.
+    /// * `debug` - What the debug information records for it, if anything.
+    /// * `vars` - The variables stated in it, if any.
+    pub(super) fn of(
+        proto: Option<&Proto>,
+        debug: Option<&crate::dwarf::Subprogram>,
+        vars: Option<&BTreeMap<VarKey, Var>>,
+    ) -> Self {
+        let params = params(proto, debug, vars);
+        let locals = locals(debug, vars);
+        let stated: BTreeSet<&str> = params
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(locals.values().map(String::as_str))
+            .filter(|n| n.starts_with('a'))
+            .collect();
+        let placeholders = stated
+            .iter()
+            .filter_map(|n| {
+                let i = n.strip_prefix('a')?.parse::<usize>().ok()?.checked_sub(1)?;
+                Some((i, unnamed_param(i, |n| stated.contains(n))))
+            })
+            .collect();
+        Self {
+            params,
+            locals,
+            placeholders,
+        }
+    }
+
+    /// Returns the name of the parameter at a position when nothing names
+    /// it ([`unnamed_param`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The position, from 0.
+    pub(super) fn placeholder(&self, i: usize) -> String {
+        let taken = self.placeholders.get(&i).cloned();
+        taken.unwrap_or_else(|| unnamed_param(i, |_| false))
+    }
+}
+
 /// The parameters a function's text names, in order: a stated prototype's,
 /// else the debug information's, each stated variable's name and type over
 /// its position.
@@ -64,7 +123,7 @@ pub(super) fn outside<'s>(
 /// * `proto` - The prototype stated for the function, if any.
 /// * `debug` - What the debug information records for it, if anything.
 /// * `vars` - The variables stated in it, if any.
-pub(super) fn params(
+fn params(
     proto: Option<&Proto>,
     debug: Option<&crate::dwarf::Subprogram>,
     vars: Option<&BTreeMap<VarKey, Var>>,
@@ -111,7 +170,7 @@ pub(super) fn params(
 ///
 /// * `debug` - What the debug information records for the function.
 /// * `vars` - The variables stated in it.
-pub(super) fn locals(
+fn locals(
     debug: Option<&crate::dwarf::Subprogram>,
     vars: Option<&BTreeMap<VarKey, Var>>,
 ) -> BTreeMap<i64, String> {

@@ -100,8 +100,7 @@ pub(super) fn standalone_names<'a>(
         own_name: Arc::from(super::expr_render::bare(&name_of(
             analysis, overlay, caller,
         ))),
-        debug_params: Arc::from(Vec::new()),
-        debug_locals: Arc::default(),
+        vars: Arc::default(),
         first_stack,
         stack_params: 0,
         reg_params: u32::try_from(conv.args.len()).unwrap_or(0),

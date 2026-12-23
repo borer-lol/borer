@@ -43,12 +43,10 @@ pub(super) struct Names<'a> {
     /// The function being rendered, so its own `__FUNCSIG__` literal reads
     /// as that macro.
     pub own_name: std::sync::Arc<str>,
-    /// Parameters the debug information recorded, in order.
-    pub debug_params: std::sync::Arc<[crate::dwarf::Parameter]>,
-    /// The frame-relative locals the debug information recorded, as slot
-    /// offset to name; a slot one names renders that name where the
-    /// synthesized `local_N` would.
-    pub debug_locals: std::sync::Arc<std::collections::BTreeMap<i64, String>>,
+    /// The parameters and the frame-relative locals the debug information
+    /// recorded; a slot one names renders that name where the synthesized
+    /// `local_N` would.
+    pub vars: std::sync::Arc<super::declared::Variables>,
     /// Frame offset of the first stack-passed argument, above the return
     /// address and the shadow space.
     pub first_stack: i64,
@@ -359,7 +357,7 @@ impl Names<'_> {
     }
 
     /// Renders the name of the parameter at a position: its debug name,
-    /// else a placeholder ([`crate::analysis::protos::unnamed_param`]).
+    /// else a placeholder ([`super::declared::Variables::placeholder`]).
     ///
     /// A debug name that opens with a control word takes `_` after it
     /// ([`super::unreserved`]). `this` and the result are not told apart
@@ -369,16 +367,12 @@ impl Names<'_> {
     ///
     /// * `i` - The position, from 0.
     pub(super) fn param(&self, i: usize) -> String {
-        self.debug_params
+        self.vars
+            .params
             .get(i)
             .map(|p| super::unreserved(p.name.as_str().into()).into_owned())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| {
-                crate::analysis::protos::unnamed_param(i, |n| {
-                    self.debug_params.iter().any(|p| p.name == n)
-                        || self.debug_locals.values().any(|l| l == n)
-                })
-            })
+            .unwrap_or_else(|| self.vars.placeholder(i))
     }
 }
 
@@ -549,7 +543,7 @@ impl Names<'_> {
         if let Some(i) = self.stack_param(off) {
             return self.key(Key::Param(i));
         }
-        if let Some(name) = self.debug_locals.get(&off) {
+        if let Some(name) = self.vars.locals.get(&off) {
             return super::unreserved(name.as_str().into()).into_owned();
         }
         if self.first_stack == 0 && off >= 0 {

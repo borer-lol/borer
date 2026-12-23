@@ -1353,6 +1353,7 @@ fn resolve_var(p: &Program, o: &Overlay, entry: u64, var: &str) -> Result<VarKey
     let named = |n: &str| stated_key(o, entry, n).is_some() || debug_key(p, o, entry, n).is_some();
     if let Ok(own @ VarKey::Param(i)) = VarKey::parse(var.trim_end_matches('_'), stack, frame)
         && spelled_own(p, o, entry, own)
+        && !named(var)
         && protos::unnamed_param(usize::from(i), named) == var
     {
         return Ok(own);

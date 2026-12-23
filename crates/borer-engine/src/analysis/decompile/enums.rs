@@ -128,7 +128,7 @@ pub(super) fn declared_names(
     let name = name_of(analysis, overlay, entry);
     let mut out = ctx.names().params(count);
     out.extend((1..=count).map(|i| format!("a{i}")));
-    out.extend(ctx.debug_params.iter().map(|p| p.name.clone()));
+    out.extend(ctx.vars.params.iter().map(|p| p.name.clone()));
     out.extend(["this", "result", crate::analysis::bare_name(&name)].map(str::to_owned));
     out.push(name);
     out
