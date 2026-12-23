@@ -529,22 +529,71 @@ fn a_chain_of_tail_calls_loads_in_linear_time() {
     });
 }
 
+/// The blocks between the entry of a callee [`callee_heap`] builds and the
+/// read of its argument, more than the states a parameter walk is given.
+const CHAIN: usize = 5000;
+
+/// Most heap the decompile of a call to a hostile callee may hold.
+const CALL_HEAP_MAX: usize = 32 << 20;
+
+/// Decompiles a call that passes 5 to a System V callee and requires the
+/// callee to be read as taking that one argument.
+///
+/// The callee is `head`, [`CHAIN`] blocks that may each leave for a `ret`
+/// at its end, then `mov rax, rdi; ret`.
+///
+/// # Arguments
+///
+/// * `head` - The callee's first bytes.
+/// * `block` - The bytes of each block of the chain, by its position,
+///   before its `jne`; all of one length.
+///
+/// # Returns
+///
+/// The most heap the caller's decompile held.
+///
+/// # Panics
+///
+/// When the call passes anything else.
+fn callee_heap(head: &[u8], block: impl Fn(usize) -> Vec<u8>) -> usize {
+    let mut code = vec![
+        0xbf, 0x05, 0x00, 0x00, 0x00, // ASM: mov edi, 5
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x401010
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 (padding)
+    ];
+    code.extend(head);
+    let length = block(0).len() + 6;
+    for k in 0..CHAIN {
+        code.extend(block(k));
+        code.extend([0x0f, 0x85]); // ASM: jne the last ret
+        code.extend(le32(wide(length * (CHAIN - 1 - k)) + 4));
+    }
+    code.extend([0x48, 0x89, 0xf8, 0xc3]); // ASM: mov rax, rdi; ret
+    code.push(0xc3); // ASM: ret
+    let size = from_usize(code.len());
+    let text = Section::mapped(".text", ENTRY, 0, size, false, true);
+    let mut p = Program::raw(code, Arch::X86_64, 0x40_0000, Some(ENTRY), vec![text]);
+    p.format = BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let (text, held) = measured(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+    let text = text.unwrap_or_default();
+    assert!(text.contains("sub_401010(5)"), "{text}");
+    held
+}
+
 /// A callee that writes ten argument registers on one side of a branch
-/// each, before a chain of 4,500 blocks, is read for its parameters in
+/// each, before a chain of 5,000 blocks, is read for its parameters in
 /// bounded heap, and the one its last block reads is found.
 ///
 /// Each block of the chain is reached with any of 1,024 sets of registers
-/// written. The walk kept every set at every block, 4.6 million states and
+/// written. The walk kept every set at every block, 5 million states and
 /// hundreds of megabytes. A walk that stops at 4,096 states ends inside the
 /// chain, which is longer, and the call loses its argument. A callee
 /// without the writes is decompiled first, so that no table built once per
 /// process counts.
 #[test]
 fn one_sided_argument_writes_do_not_multiply_the_parameter_walk() {
-    /// The blocks between the writes and the read.
-    const CHAIN: usize = 4500;
-    /// Most heap the caller's decompile may hold.
-    const HEAP_MAX: usize = 32 << 20;
     let _serial = super::serial();
     let writes: [&[u8]; 10] = [
         &[0x89, 0xc7],             // ASM: mov edi, eax
@@ -558,35 +607,40 @@ fn one_sided_argument_writes_do_not_multiply_the_parameter_walk() {
         &[0x66, 0x0f, 0x6e, 0xd0], // ASM: movd xmm2, eax
         &[0x66, 0x0f, 0x6e, 0xd8], // ASM: movd xmm3, eax
     ];
-    let called = |writes: &[&[u8]]| {
-        let mut code = vec![
-            0xbf, 0x05, 0x00, 0x00, 0x00, // ASM: mov edi, 5
-            0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x401010
-            0xc3, // ASM: ret
-            0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 (padding)
-        ];
-        for write in writes {
-            code.push(0x74); // ASM: je past the write
-            code.push(u8::try_from(write.len()).expect("a write is short"));
-            code.extend(*write);
-        }
-        for left in (0..CHAIN).rev() {
-            code.extend([0x85, 0xc0, 0x0f, 0x85]); // ASM: test eax, eax; jne the last ret
-            code.extend(le32(8 * wide(left) + 4));
-        }
-        code.extend([0x48, 0x89, 0xf8, 0xc3]); // ASM: mov rax, rdi; ret
-        code.push(0xc3); // ASM: ret
-        let size = from_usize(code.len());
-        let text = Section::mapped(".text", ENTRY, 0, size, false, true);
-        let mut p = Program::raw(code, Arch::X86_64, 0x40_0000, Some(ENTRY), vec![text]);
-        p.format = BinaryFormat::Elf;
-        let a = Analysis::compute(&p);
-        let (text, held) = measured(|| decompile(&p, &a, &Overlay::default(), ENTRY));
-        let text = text.unwrap_or_default();
-        assert!(text.contains("sub_401010(5)"), "{text}");
-        held
+    let mut head = Vec::new();
+    for write in writes {
+        head.push(0x74); // ASM: je past the write
+        head.push(u8::try_from(write.len()).expect("a write is short"));
+        head.extend(write);
+    }
+    let test = |_| vec![0x85, 0xc0]; // ASM: test eax, eax
+    callee_heap(&[], test);
+    let held = callee_heap(&head, test);
+    assert!(held <= CALL_HEAP_MAX, "the decompile held {held} bytes");
+}
+
+/// A callee whose 5,000 blocks each push six words, or each take a fresh
+/// address in the frame, is read for its parameters in heap that grows with
+/// its size.
+///
+/// Every block left a path waiting at its exit with a copy of all pushed,
+/// or of every address taken, before it: 150 MB of pushes, 100 MB and more
+/// of addresses, and the square of the blocks. A path now holds the latest
+/// push of each argument register and no address.
+#[test]
+fn a_chain_of_pushes_or_addresses_is_not_copied_per_branch() {
+    let _serial = super::serial();
+    let pushes = |_| vec![0x50; 6]; // ASM: push rax, six times
+    let addresses = |k: usize| {
+        let mut lea = vec![0x48, 0x8d, 0x84, 0x24]; // ASM: lea rax, [rsp-8-8k]
+        lea.extend(le32(-8 - 8 * wide(k)));
+        lea
     };
-    called(&[]);
-    let held = called(&writes);
-    assert!(held <= HEAP_MAX, "the decompile held {held} bytes");
+    callee_heap(&[], |_| vec![0x85, 0xc0]); // ASM: test eax, eax
+    for (what, held) in [
+        ("pushes", callee_heap(&[], pushes)),
+        ("addresses", callee_heap(&[], addresses)),
+    ] {
+        assert!(held <= CALL_HEAP_MAX, "{what}: held {held} bytes");
+    }
 }

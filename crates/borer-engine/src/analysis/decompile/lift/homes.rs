@@ -118,7 +118,29 @@ impl Homes {
     ) -> Option<Home> {
         if self.save_area {
             self.save(i, bitness);
-        } else if !self.active {
+        }
+        self.follow(i, bitness)
+    }
+
+    /// Follows one instruction as [`Homes::step`] does, without noting what
+    /// the System V save area is told by, which grows with each address
+    /// taken: for a walk that asks only what is saved ([`Homes::saves`])
+    /// and keeps a tracker per path.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `bitness` - 32 or 64.
+    ///
+    /// # Returns
+    ///
+    /// What it did with a home slot, if anything.
+    pub(in crate::analysis::decompile) fn follow(
+        &mut self,
+        i: &Instruction,
+        bitness: u32,
+    ) -> Option<Home> {
+        if !self.save_area && !self.active {
             return None;
         }
         let word = 8i64;

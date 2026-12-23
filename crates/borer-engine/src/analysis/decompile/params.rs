@@ -1,10 +1,13 @@
 //! Parameters and the frame: which registers and stack slots a function reads
 //! as arguments, and its prologue.
 
+use std::rc::Rc;
+
 use super::*;
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
+use crate::cancel::Cancel;
 use lift::{Forwarded, Homes};
 
 /// Accesses through one parameter: the widths and offsets seen.
@@ -1502,6 +1505,11 @@ pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usi
 /// states that can still show a register read ([`Visits::enter`]).
 pub(super) const PATHS_MAX: usize = 4096;
 
+/// Most instructions and edges out of blocks [`detect_params`] walks before
+/// its bound applies, as [`PATHS_MAX`] does to its states: a few states of
+/// one long block are as much work as many of short ones.
+const PARAM_WORK_MAX: usize = 1 << 20;
+
 /// The states [`detect_params`] walked.
 #[derive(Default)]
 struct Visits {
@@ -1509,23 +1517,27 @@ struct Visits {
     seen: BTreeSet<(usize, BTreeSet<Register>)>,
     /// Per block, the argument registers written before every walk of it.
     always: BTreeMap<usize, BTreeSet<Register>>,
+    /// The instructions and edges of the states walked.
+    work: usize,
 }
 
 impl Visits {
     /// Notes a state and tells whether to walk it.
     ///
-    /// Every new state is walked up to [`PATHS_MAX`] of them. Past that a
-    /// block is walked again only with a register unwritten that every walk
-    /// of it so far had written, so at most once more than there are
-    /// argument registers. Whether a register is read unwritten depends on
-    /// no other register, so a state left out finds nothing new, except
-    /// where its path pushed or homed registers unlike the paths walked.
+    /// Every new state is walked up to [`PATHS_MAX`] of them, or
+    /// [`PARAM_WORK_MAX`] instructions and edges. Past either a block is
+    /// walked again only with a register unwritten that every walk of it so
+    /// far had written, so at most once more than there are argument
+    /// registers. Whether a register is read unwritten depends on no other
+    /// register, so a state left out finds nothing new, except where its
+    /// path pushed or homed registers unlike the paths walked.
     ///
     /// # Arguments
     ///
     /// * `block` - The block's index.
     /// * `written` - The argument registers the path wrote before it.
-    fn enter(&mut self, block: usize, written: &BTreeSet<Register>) -> bool {
+    /// * `work` - The block's instructions and the edges out of it.
+    fn enter(&mut self, block: usize, written: &BTreeSet<Register>, work: usize) -> bool {
         let news = self
             .always
             .get(&block)
@@ -1536,7 +1548,12 @@ impl Visits {
                 .and_modify(|always| always.retain(|r| written.contains(r)))
                 .or_insert_with(|| written.clone());
         }
-        (news || self.seen.len() < PATHS_MAX) && self.seen.insert((block, written.clone()))
+        let within = self.seen.len() < PATHS_MAX && self.work < PARAM_WORK_MAX;
+        let walk = (news || within) && self.seen.insert((block, written.clone()));
+        if walk {
+            self.work = self.work.saturating_add(work);
+        }
+        walk
     }
 }
 
@@ -1556,6 +1573,8 @@ impl Visits {
 /// fast fail reads its code ([`reads_unnamed`]). A push of a
 /// register that the next call consumes as one of its arguments reads it
 /// too, while a push beyond the callee's arity only makes room.
+///
+/// A raised cancel flag ([`Cancel`]) stops the walk at the next state.
 ///
 /// # Arguments
 ///
@@ -1578,53 +1597,54 @@ pub(super) fn detect_params(
     let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
     let mut visits = Visits::default();
-    let start = (
-        entry,
-        BTreeSet::new(),
-        Vec::new(),
-        Homes::new(ctx.bitness, ctx.conv),
-    );
-    let mut work = vec![start];
-    while let Some((b, mut written, mut pushed, mut homes)) = work.pop() {
-        if !visits.enter(b, &written) {
-            continue;
+    let start = Carried {
+        written: BTreeSet::new(),
+        pushes: Pushes::default(),
+        homes: Homes::new(ctx.bitness, ctx.conv),
+    };
+    let mut work = vec![(entry, Rc::new(start))];
+    while let Some((b, carried)) = work.pop() {
+        if Cancel::raised() {
+            break;
         }
-        let Some(instrs) = code.get(b) else {
+        let (Some(instrs), Some(next)) = (code.get(b), succs.get(b)) else {
             continue;
         };
+        if !visits.enter(b, &carried.written, instrs.len() + next.len()) {
+            continue;
+        }
+        let mut path = Rc::unwrap_or_clone(carried);
         let mut stopped = false;
         let mut here = BTreeSet::new();
         for instr in instrs {
-            let home = homes.step(instr, ctx.bitness);
+            let home = path.homes.follow(instr, ctx.bitness);
             if instr.mnemonic() == Mnemonic::Push {
                 if instr.op0_kind() == OpKind::Memory {
                     let mem = vec![instr.memory_base(), instr.memory_index()];
-                    found.take(ctx, &written, Forwarded::plain(mem));
+                    found.take(ctx, &path.written, Forwarded::plain(mem));
                 }
-                pushed.push(pushed_arg(ctx, instr, &written));
+                path.pushes.push(ctx, instr);
                 continue;
             }
             if matches!(
                 instr.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                let arity = call_stack_arity(ctx, instr).unwrap_or(pushed.len());
-                let args = stack_args(&pushed, arity);
-                pushed.clear();
-                found.take(ctx, &written, Forwarded::plain(args));
+                let args = std::mem::take(&mut path.pushes).args(call_stack_arity(ctx, instr));
+                found.take(ctx, &path.written, Forwarded::plain(args));
                 if crate::analysis::render::preserves_registers(ctx.analysis, ctx.overlay, instr)
                     || crate::analysis::render::frame_helper(ctx.analysis, ctx.overlay, instr)
                 {
                     continue;
                 }
                 let reads = call_reads(ctx, &mut factory, instr, &here);
-                found.take(ctx, &written, reads);
+                found.take(ctx, &path.written, reads);
                 stopped = true;
                 break;
             }
             if reads_unnamed(ctx, instr) {
                 let reads = lift::forwarded_reads(ctx, &mut factory, instr);
-                found.take(ctx, &written, reads);
+                found.take(ctx, &path.written, reads);
                 continue;
             }
             let info = factory.info(instr);
@@ -1642,10 +1662,10 @@ pub(super) fn detect_params(
                     | OpAccess::CondRead
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite => {
-                        found.take(ctx, &written, Forwarded::plain(vec![r]));
-                        let saves = homes.saves(instr, home.as_ref(), r, ctx.bitness)
+                        found.take(ctx, &path.written, Forwarded::plain(vec![r]));
+                        let saves = path.homes.saves(instr, home.as_ref(), r, ctx.bitness)
                             || rewrites_only(instr, ur.access(), r, ctx.bitness);
-                        valued.extend(Some(r).filter(|r| !written.contains(r) && !saves));
+                        valued.extend(Some(r).filter(|r| !path.written.contains(r) && !saves));
                         if matches!(ur.access(), OpAccess::ReadWrite) {
                             writes.push(r);
                         }
@@ -1655,13 +1675,11 @@ pub(super) fn detect_params(
                 }
             }
             here.extend(writes.iter().copied());
-            written.extend(writes);
+            path.written.extend(writes);
         }
-        if !stopped && let Some((&last, others)) = succs.get(b).and_then(|v| v.split_last()) {
-            for &next in others {
-                work.push((next, written.clone(), pushed.clone(), homes.clone()));
-            }
-            work.push((last, written, pushed, homes));
+        if !stopped {
+            let carried = Rc::new(path);
+            work.extend(next.iter().map(|&s| (s, Rc::clone(&carried))));
         }
     }
     one_per_slot(ctx, &mut found.regs, &valued);
@@ -1714,39 +1732,61 @@ impl Found {
     }
 }
 
-/// Returns the argument registers the last `arity` pushes put on the
-/// stack unwritten, the last pushed first.
+/// What a path pushed since its last call.
 ///
-/// # Arguments
-///
-/// * `pushed` - Each push's register and whether the path wrote it first.
-/// * `arity` - How many stack words the call takes.
-fn stack_args(pushed: &[Option<(Register, bool)>], arity: usize) -> Vec<Register> {
-    pushed
-        .iter()
-        .rev()
-        .take(arity)
-        .filter_map(|p| p.filter(|(_, written)| !written).map(|(r, _)| r))
-        .collect()
+/// A call asks which argument registers are among its last pushes, which
+/// the latest push of each answers however many there were, so a path
+/// holds no more than the argument registers.
+#[derive(Clone, Default)]
+struct Pushes {
+    /// How many stack words were pushed.
+    count: usize,
+    /// Per argument register pushed, which push was its latest, from one.
+    latest: BTreeMap<Register, usize>,
 }
 
-/// Returns the argument register a `push` puts on the stack, with whether
-/// the path wrote it first, or `None` for anything else pushed.
-///
-/// # Arguments
-///
-/// * `ctx` - Convention and bitness.
-/// * `instr` - The `push`.
-/// * `written` - The registers the path wrote so far.
-fn pushed_arg(
-    ctx: &Ctx<'_>,
-    instr: &Instruction,
-    written: &BTreeSet<Register>,
-) -> Option<(Register, bool)> {
-    (instr.op0_kind() == OpKind::Register)
-        .then(|| lift::canon(instr.op0_register(), ctx.bitness))
-        .filter(|r| ctx.conv.slot(*r).is_some())
-        .map(|r| (r, written.contains(&r)))
+impl Pushes {
+    /// Notes a `push`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Convention and bitness.
+    /// * `instr` - The `push`.
+    fn push(&mut self, ctx: &Ctx<'_>, instr: &Instruction) {
+        self.count += 1;
+        if instr.op0_kind() == OpKind::Register {
+            let r = lift::canon(instr.op0_register(), ctx.bitness);
+            if ctx.conv.slot(r).is_some() {
+                self.latest.insert(r, self.count);
+            }
+        }
+    }
+
+    /// Returns the argument registers among the last pushes.
+    ///
+    /// # Arguments
+    ///
+    /// * `arity` - How many stack words the call takes; `None` when
+    ///   nothing says, for every push.
+    fn args(&self, arity: Option<usize>) -> Vec<Register> {
+        let before = arity.map_or(0, |n| self.count.saturating_sub(n));
+        self.latest
+            .iter()
+            .filter(|(_, at)| **at > before)
+            .map(|(r, _)| *r)
+            .collect()
+    }
+}
+
+/// What a path from the entry carries into a block.
+#[derive(Clone)]
+struct Carried {
+    /// The argument registers it wrote.
+    written: BTreeSet<Register>,
+    /// What it pushed since its last call.
+    pushes: Pushes,
+    /// Where its frame and the home slots stand.
+    homes: Homes,
 }
 
 /// Keeps one register per argument slot, in slot order: the one read as a
@@ -2136,4 +2176,56 @@ pub(super) fn writes_rax(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
         }
         false
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{Arch, BinaryFormat, Section};
+
+    /// A walk past its work budget takes a block again only where a
+    /// register every walk of it had written is not.
+    ///
+    /// The budget counted states alone, so a few thousand of them over one
+    /// block of a million instructions were all walked.
+    ///
+    /// # Panics
+    ///
+    /// When a state is walked, or left out, that should not be.
+    #[test]
+    fn a_long_block_uses_up_the_walk() {
+        let both = BTreeSet::from([Register::RDI, Register::RSI]);
+        let rdi = BTreeSet::from([Register::RDI]);
+        let mut short = Visits::default();
+        assert!(short.enter(0, &rdi, 1));
+        assert!(short.enter(0, &both, 1), "within the budget");
+        let mut long = Visits::default();
+        assert!(long.enter(0, &rdi, PARAM_WORK_MAX));
+        assert!(!long.enter(0, &both, 1), "nothing new is unwritten");
+        assert!(long.enter(0, &BTreeSet::from([Register::RSI]), 1));
+        assert!(long.enter(1, &both, 1), "a block not walked yet");
+    }
+
+    /// A raised cancel flag stops the parameter walk before its next block.
+    ///
+    /// # Panics
+    ///
+    /// When the function is not found, or the walk reads on.
+    #[test]
+    fn a_cancelled_parameter_walk_reads_no_block() {
+        let code = vec![
+            0x48, 0x89, 0xf8, // ASM: mov rax, rdi
+            0xc3, // ASM: ret
+        ];
+        let text = Section::mapped(".text", 0x1000, 0, 4, false, true);
+        let mut p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        p.format = BinaryFormat::Elf;
+        let a = Analysis::compute(&p);
+        let f = a.function(0x1000).expect("the entry is a function");
+        let params = || shape_built(&p, &a, &Overlay::default(), f, 64).params;
+        assert_eq!(params(), [Register::RDI]);
+        let cut = Cancel::new();
+        cut.raise();
+        assert!(cut.within(params).is_empty());
+    }
 }
