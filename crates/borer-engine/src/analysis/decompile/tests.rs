@@ -196,6 +196,23 @@ fn a_repeated_assignment_into_an_if_goes() {
     assert_eq!(out.matches("var5 = f();").count(), 2, "{out}");
 }
 
+/// A panic's location names the source file of a text that quotes nothing.
+#[test]
+fn a_location_alone_names_the_source_file() {
+    let text = concat!(
+        "// f @ 0x1000\n",
+        "// signature: void f(uint64_t a1)\n",
+        "\n",
+        "sub_2000(a1, 0x2100);  // at rhai-1.26.1/src/parser.rs:1015:32\n",
+        "return;\n",
+    );
+    let out = super::finish::polish(text, 64, &crate::pack::Packs::default());
+    assert!(
+        out.contains("// source: rhai-1.26.1/src/parser.rs\n"),
+        "{out}"
+    );
+}
+
 /// A pointer compared with zero is `nullptr`. An integer, a field, a
 /// cast to an integer and a string stay on `0`.
 #[test]
