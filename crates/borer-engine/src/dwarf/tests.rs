@@ -154,6 +154,31 @@ fn a_name_resolves_through_the_string_section() {
     assert_eq!(found[0].name, "resolved");
 }
 
+/// A definition that takes its name from another entry is named in every
+/// unit, not only the first: its reference counts from its own unit.
+///
+/// Abbreviations: 1 a subprogram with a name only, 2 a definition with an
+/// address and a `DW_AT_specification`.
+#[test]
+fn a_definition_in_a_later_unit_takes_its_declaration_s_name() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x01, 0x47, 0x13, 0x00,
+        0x00, 0x00,
+    ];
+    let mut info = unit(b"\x01decoy\0");
+    let mut dies = b"\x01late\0\x02".to_vec();
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    info.extend_from_slice(&unit(&dies));
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&info, &abbrev, &strings).subprograms;
+    let named: Vec<(u64, &str)> = found.iter().map(|f| (f.low_pc, f.name.as_str())).collect();
+    assert_eq!(named, [(0x2000, "late")]);
+}
+
 /// A type is read by following the chain of entries that build it.
 ///
 /// A parameter points at a pointer, which points at a const, which points
