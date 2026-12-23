@@ -424,10 +424,7 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
 /// Its position, or `None` when it or one before it did not fit.
 fn take_parameter(f: &mut Walked, name: &str, text: &mut Text, floor: usize) -> Option<usize> {
     let children = f.children.get_or_insert_default();
-    if children.cut {
-        return None;
-    }
-    let named = text.takes(name.len(), floor);
+    let named = !children.cut && text.takes(name.len(), floor);
     text.skipped = text.skipped.saturating_add(usize::from(!named));
     if !(named && text.holds(PARAMETER_HEAP)) {
         text.unit_heap += parameters_heap(children);

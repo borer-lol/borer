@@ -122,7 +122,7 @@ fn parameters_past_the_name_budget_leave_the_next_function_whole() {
         })
         .collect();
     assert_eq!(listed, [("f", vec![]), ("g", vec!["x"])]);
-    assert_eq!(debug.skipped, 1);
+    assert_eq!(debug.skipped, 2);
 }
 
 /// A function whose parameters do not fit the name budget keeps a local
@@ -153,7 +153,7 @@ fn a_local_after_parameters_past_the_name_budget_is_kept() {
     let f = &debug.subprograms[0];
     assert!(f.parameters.is_empty(), "{:?}", f.parameters);
     assert_eq!(f.locals, [(-0x10, "a".to_owned())].into());
-    assert_eq!(debug.skipped, 1);
+    assert_eq!(debug.skipped, 2);
 }
 
 /// The parameters of a call inlined into a function are the inlined
