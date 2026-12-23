@@ -1429,16 +1429,30 @@ fn named_die(code: u8, name: &[u8], forged: bool) -> Vec<u8> {
 /// * `code` - The function's bytes, at `0x1000`.
 /// * `abbrev` - The unit's abbreviation table.
 /// * `dies` - The unit's entries, the first at offset 12.
+fn debug_elf(code: Vec<u8>, abbrev: Vec<u8>, dies: &[u8]) -> Program {
+    units_elf(code, abbrev, &[dies])
+}
+
+/// Loads an ELF of one function and DWARF 5 units that share a table.
+///
+/// # Arguments
+///
+/// * `code` - The function's bytes, at `0x1000`.
+/// * `abbrev` - The units' abbreviation table.
+/// * `units` - Each unit's entries, the first at offset 12 of its unit.
 #[expect(
     clippy::expect_used,
     reason = "a fixture that does not parse has no useful recovery"
 )]
-fn debug_elf(code: Vec<u8>, abbrev: Vec<u8>, dies: &[u8]) -> Program {
+fn units_elf(code: Vec<u8>, abbrev: Vec<u8>, units: &[&[u8]]) -> Program {
     use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
-    let unit_len = u32::try_from(dies.len() + 8).expect("fits");
-    let mut info = unit_len.to_le_bytes().to_vec();
-    info.extend_from_slice(&[0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00]);
-    info.extend_from_slice(dies);
+    let mut info = Vec::new();
+    for dies in units {
+        let unit_len = u32::try_from(dies.len() + 8).expect("fits");
+        info.extend_from_slice(&unit_len.to_le_bytes());
+        info.extend_from_slice(&[0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00]);
+        info.extend_from_slice(dies);
+    }
     let bytes = elfgen::build(
         ET_EXEC,
         EM_X86_64,
@@ -1582,6 +1596,51 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the function decompiles");
     assert!(!text.contains("forged"), "{text}");
+}
+
+/// A definition named through its declaration states nothing about its
+/// parameters, so what types a function without debug information still does.
+///
+/// Such a `strlen` in a second unit keeps the library's prototype, and a
+/// parameter only compared signed is an `int64_t`. Abbreviations: 1 a
+/// subprogram with a name only, 2 a definition with an address and a
+/// `DW_AT_specification`.
+#[test]
+fn a_definition_named_by_its_declaration_states_no_parameters() {
+    let first_byte = [
+        0x0f, 0xb6, 0x07, // ASM: movzx eax, byte [rdi]
+        0xc3, // ASM: ret
+    ];
+    let positive = [
+        0x48, 0x85, 0xff, // ASM: test rdi, rdi
+        0x7e, 0x04, // ASM: jle 0x1009
+        0x48, 0x89, 0xf8, // ASM: mov rax, rdi
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ];
+    let abbrev = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x01, 0x47, 0x13, 0x00,
+        0x00, 0x00,
+    ];
+    for (name, code, expected) in [
+        ("strlen", &first_byte[..], "size_t strlen(const char *a1)\n"),
+        ("positive", &positive[..], " positive(int64_t a1)\n"),
+    ] {
+        let mut dies = named_die(0x01, name.as_bytes(), false);
+        dies.push(0x02);
+        dies.extend_from_slice(&0x1000u64.to_le_bytes());
+        dies.extend_from_slice(&12u32.to_le_bytes());
+        let p = units_elf(
+            code.to_vec(),
+            abbrev.clone(),
+            &[&named_die(0x01, b"decoy", false), &dies],
+        );
+        assert_eq!(p.debug_functions.len(), 1, "{name}");
+        let a = Analysis::compute(&p);
+        let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("it decompiles");
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 /// Only a loaded image's explicit stack flags describe its stack.

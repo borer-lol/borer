@@ -16,7 +16,7 @@ use borer_engine::analysis::decompile::view::{view, view_of};
 use borer_engine::analysis::edit::{Edit, Force, commit, plan};
 use borer_engine::analysis::protos::{Proto, VarKey, slot_words};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::dwarf::Subprogram;
+use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::view::{Kind, Ref, USES_MAX};
 use std::collections::BTreeMap;
 
@@ -260,6 +260,7 @@ fn debugged(
     p.debug_functions.push(Subprogram {
         low_pc: TEXT,
         name: "filler".to_owned(),
+        extent: Extent::Whole,
         parameters,
         return_type: None,
         locals,

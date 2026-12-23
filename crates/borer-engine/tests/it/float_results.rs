@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::check_generated;
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::dwarf::Subprogram;
+use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
 
 use crate::decompiled::{program64, replays_clean};
@@ -186,6 +186,7 @@ fn a_declared_double_is_the_result_whatever_the_body_shows() {
     p.debug_functions.push(Subprogram {
         low_pc: 0x1_4000_1000,
         name: "parse".to_owned(),
+        extent: Extent::Whole,
         parameters: Vec::new(),
         return_type: Some("double".to_owned()),
         locals: BTreeMap::new(),

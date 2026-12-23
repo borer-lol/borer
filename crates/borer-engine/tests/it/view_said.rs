@@ -15,7 +15,7 @@ use borer_engine::analysis::edit::{Edit, Force, commit, plan};
 use borer_engine::analysis::render::{Bytes, FunctionRow, RowSource, disasm_view};
 use borer_engine::analysis::utypes::{TypeExpr, UserField, UserStruct, UserType};
 use borer_engine::analysis::{Analysis, EnumSource, NameSource, Overlay};
-use borer_engine::dwarf::{Parameter, Subprogram};
+use borer_engine::dwarf::{Extent, Parameter, Subprogram};
 use borer_engine::headers::{ImportName, ImportOrigins, OrdinalName};
 use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 use borer_engine::view::{Kind, Ref, Said, SaidCounts, View};
@@ -404,6 +404,7 @@ fn a_variable_says_who_named_it() {
     debugged.debug_functions.push(Subprogram {
         low_pc: TEXT,
         name: "filler".to_owned(),
+        extent: Extent::Whole,
         parameters: vec![Parameter {
             name: "inbound".to_owned(),
             type_name: None,

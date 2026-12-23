@@ -281,7 +281,7 @@ pub(super) fn c_decl(ctx: &Ctx<'_>, f: &Function) -> Option<(&'static Decl, Opti
 /// Returns the type library's prototype of the C function a function is,
 /// when nothing states a prototype of its own and the code agrees with it.
 ///
-/// The debug information's entry for the function, a stated prototype or
+/// A debug entry that describes the function, a stated prototype or
 /// a signature rules the library out, `void f(void)` included. The code
 /// agrees when:
 ///
@@ -304,10 +304,7 @@ pub(super) fn c_decl(ctx: &Ctx<'_>, f: &Function) -> Option<(&'static Decl, Opti
 /// * `f` - The function.
 /// * `shape` - What it takes ([`Shape`]).
 pub(super) fn library(ctx: &Ctx<'_>, f: &Function, shape: &Shape) -> Option<Library> {
-    if ctx.stated.is_some()
-        || f.signature.is_some()
-        || ctx.program.debug_function(f.entry).is_some()
-    {
+    if ctx.stated.is_some() || f.signature.is_some() || ctx.program.debug_describes(f.entry) {
         return None;
     }
     let (decl, pops) = c_decl(ctx, f)?;

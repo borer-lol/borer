@@ -723,6 +723,7 @@ fn a_debug_named_slot_still_checks_as_its_slot() {
     p.debug_functions.push(crate::dwarf::Subprogram {
         low_pc: 0x1000,
         name: "probe".to_owned(),
+        extent: crate::dwarf::Extent::Whole,
         parameters: Vec::new(),
         return_type: None,
         locals: [(-0x11i64, "flag".to_owned())].into_iter().collect(),
