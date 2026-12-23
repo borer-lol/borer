@@ -66,7 +66,8 @@ trait Measured {
     /// answer.
     fn tally(&self, size: usize) -> (Counts, u64);
     /// Runs the bodies of `rounds` rounds of a size with nothing else between
-    /// the marks this writes, and returns what they cost.
+    /// the marks this writes, and returns what they cost. The answers are
+    /// freed after the clocks stop, as in [`Measured::round`].
     fn marked(&self, size: usize, rounds: usize) -> Run;
 }
 
@@ -89,11 +90,8 @@ impl<S, T> Measured for Parts<S, T> {
         let mut inputs: Vec<S> = (0..rounds).map(|_| (self.setup)(size)).collect();
         println!("# steps before\n{}", step_times().unwrap_or_default());
         eprintln!("perf marks begin");
-        let ((), run) = timed(|| {
-            for input in &mut inputs {
-                drop((self.body)(input));
-            }
-        });
+        let (_answers, run) =
+            timed(|| -> Vec<T> { inputs.iter_mut().map(|input| (self.body)(input)).collect() });
         eprintln!("perf marks end");
         println!("# steps after\n{}", step_times().unwrap_or_default());
         run
