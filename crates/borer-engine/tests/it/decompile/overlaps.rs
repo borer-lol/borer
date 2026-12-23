@@ -248,6 +248,27 @@ fn a_wide_load_is_read_before_a_store_into_its_upper_half() {
     ordered(&text, "= local_40;", "local_28 = a2;");
 }
 
+/// A read through a computed address that starts inside a store's bytes is
+/// read before the store.
+#[test]
+fn a_computed_read_is_read_before_the_store_that_covers_it() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x0f, 0xb6, 0xc9, // ASM: movzx ecx,cl
+            0x0f, 0x10, 0x02, // ASM: movups xmm0,[rdx]
+            0x0f, 0xb6, 0x44, 0x0c, 0x38, // ASM: movzx eax,byte [rsp+rcx+0x38]
+            0x0f, 0x11, 0x44, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm0
+            0x0f, 0xb6, 0x4c, 0x24, 0x30, // ASM: movzx ecx,byte [rsp+0x30]
+            0x31, 0xc8, // ASM: xor eax,ecx
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "&local_38", "local_40 = ");
+}
+
 /// The high dword of a slot read before a qword store to the slot is the
 /// old one.
 #[test]

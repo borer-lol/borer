@@ -821,6 +821,10 @@ pub(super) struct Exec<'c, 'a> {
     pub(super) copied: BTreeMap<Key, (i64, Expr)>,
     /// The block's calls and other reads of the frame, against its stores.
     pub(super) frame_reads: FrameReads,
+    /// The variables whose pending value may read the frame, from the first
+    /// access that asks on: a superset, since one whose value is gone stays
+    /// ([`Exec::frame_readers`]).
+    readers: Option<BTreeSet<Key>>,
     /// Is the return register read by a successor? (`None`: not known yet.)
     rax_live_out: Option<bool>,
     /// Values written out early for size, by key: a jump-table target
@@ -982,6 +986,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_def: BTreeSet::new(),
             copied: BTreeMap::new(),
             frame_reads: FrameReads::default(),
+            readers: None,
             rax_live_out: None,
             flags_needed: u32::MAX,
             big_written: BTreeMap::new(),

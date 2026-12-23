@@ -15,7 +15,7 @@ use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
 mod cast;
-mod reach;
+pub(super) mod reach;
 mod select;
 
 use select::{arm_under, known_select};
