@@ -55,7 +55,8 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness.root import ROOT  # noqa: E402
+from harness.process import isolated  # noqa: E402
+from harness.root import ROOT, main_checkout  # noqa: E402
 
 CORPUS = [
     ("notepad", "notepad.exe", "notepad.pdb"),
@@ -115,14 +116,7 @@ def corpus_dir() -> Path:
     named = os.environ.get("BORER_GOLDEN_CORPUS")
     if named:
         return Path(named)
-    common = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    main = Path(common).parent if common else ROOT
-    return main.parent / "bench" / "corpus"
+    return main_checkout().parent / "bench" / "corpus"
 
 
 def sha256(path: Path) -> str:
@@ -159,17 +153,6 @@ def read_index(path: Path) -> list[tuple[int, str, str]]:
     return out
 
 
-def borer_env(scratch: str) -> dict[str, str]:
-    """The environment of every borer run here: the caller's without packs or
-    a budget, with the cache and the symbol cache inside `scratch`, so no
-    cache on the machine can supply an index or a PDB."""
-    env = {k: v for k, v in os.environ.items() if k not in {"BORER_PACKS", "BORER_BUDGET"}}
-    env["BORER_CACHE_DIR"] = scratch
-    env["BORER_AUTO_PACKS"] = "0"
-    env["BORER_SYMCACHE"] = os.path.join(scratch, "symsrv")
-    return env
-
-
 def index(exe: str, target: Target) -> list[tuple[int, str, str]]:
     """Runs `borer index` on a binary in a fresh cache and returns its records."""
     flags = [] if target.pdb else ["--no-pdb"]
@@ -178,7 +161,7 @@ def index(exe: str, target: Target) -> list[tuple[int, str, str]]:
         try:
             proc = subprocess.run(
                 argv,
-                env=borer_env(cache),
+                env=isolated(Path(cache)),
                 capture_output=True,
                 text=True,
                 timeout=INDEX_TIMEOUT_SECS,
@@ -217,7 +200,7 @@ def unapplied(exe: str, target: Target) -> str | None:
     target's PDB applied; None when it does."""
     with tempfile.TemporaryDirectory(prefix="borer-golden-") as cache:
         argv = [exe, "info", str(target.binary)]
-        proc = subprocess.run(argv, env=borer_env(cache), capture_output=True, text=True)
+        proc = subprocess.run(argv, env=isolated(Path(cache)), capture_output=True, text=True)
     lines = [" ".join(x.lstrip("# ").split()) for x in proc.stdout.splitlines()]
     said = next((x for x in lines if x.startswith("pdb:")), None)
     if proc.returncode != 0:

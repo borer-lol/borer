@@ -94,7 +94,6 @@ import io
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -105,6 +104,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from harness.process import OWN_GROUP, end  # noqa: E402
 from harness.root import ROOT  # noqa: E402
 from run import golden  # noqa: E402
 
@@ -274,14 +274,7 @@ class Runner:
             self.stopped = True
             procs = list(self.procs.values())
         for proc in procs:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    capture_output=True,
-                )
-            else:
-                with contextlib.suppress(OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+            end(proc)
 
 
 def spawn_flags() -> dict:
@@ -297,7 +290,7 @@ def spawn_flags() -> dict:
     """
     if sys.platform == "win32":
         return {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS}
-    return {"preexec_fn": lambda: os.nice(10), "start_new_session": True}
+    return {"preexec_fn": lambda: os.nice(10), **OWN_GROUP}
 
 
 @contextlib.contextmanager
