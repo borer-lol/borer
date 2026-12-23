@@ -8,7 +8,7 @@ use std::time::Duration;
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::num::from_usize;
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 use super::{assert_scales, measured, timed};
 
@@ -527,4 +527,66 @@ fn a_chain_of_tail_calls_loads_in_linear_time() {
         assert_eq!(verdict, Some(true), "{links} links");
         took
     });
+}
+
+/// A callee that writes ten argument registers on one side of a branch
+/// each, before a chain of 4,500 blocks, is read for its parameters in
+/// bounded heap, and the one its last block reads is found.
+///
+/// Each block of the chain is reached with any of 1,024 sets of registers
+/// written. The walk kept every set at every block, 4.6 million states and
+/// hundreds of megabytes. A walk that stops at 4,096 states ends inside the
+/// chain, which is longer, and the call loses its argument. A callee
+/// without the writes is decompiled first, so that no table built once per
+/// process counts.
+#[test]
+fn one_sided_argument_writes_do_not_multiply_the_parameter_walk() {
+    /// The blocks between the writes and the read.
+    const CHAIN: usize = 4500;
+    /// Most heap the caller's decompile may hold.
+    const HEAP_MAX: usize = 32 << 20;
+    let _serial = super::serial();
+    let writes: [&[u8]; 10] = [
+        &[0x89, 0xc7],             // ASM: mov edi, eax
+        &[0x89, 0xc6],             // ASM: mov esi, eax
+        &[0x89, 0xc2],             // ASM: mov edx, eax
+        &[0x89, 0xc1],             // ASM: mov ecx, eax
+        &[0x41, 0x89, 0xc0],       // ASM: mov r8d, eax
+        &[0x41, 0x89, 0xc1],       // ASM: mov r9d, eax
+        &[0x66, 0x0f, 0x6e, 0xc0], // ASM: movd xmm0, eax
+        &[0x66, 0x0f, 0x6e, 0xc8], // ASM: movd xmm1, eax
+        &[0x66, 0x0f, 0x6e, 0xd0], // ASM: movd xmm2, eax
+        &[0x66, 0x0f, 0x6e, 0xd8], // ASM: movd xmm3, eax
+    ];
+    let called = |writes: &[&[u8]]| {
+        let mut code = vec![
+            0xbf, 0x05, 0x00, 0x00, 0x00, // ASM: mov edi, 5
+            0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x401010
+            0xc3, // ASM: ret
+            0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 (padding)
+        ];
+        for write in writes {
+            code.push(0x74); // ASM: je past the write
+            code.push(u8::try_from(write.len()).expect("a write is short"));
+            code.extend(*write);
+        }
+        for left in (0..CHAIN).rev() {
+            code.extend([0x85, 0xc0, 0x0f, 0x85]); // ASM: test eax, eax; jne the last ret
+            code.extend(le32(8 * wide(left) + 4));
+        }
+        code.extend([0x48, 0x89, 0xf8, 0xc3]); // ASM: mov rax, rdi; ret
+        code.push(0xc3); // ASM: ret
+        let size = from_usize(code.len());
+        let text = Section::mapped(".text", ENTRY, 0, size, false, true);
+        let mut p = Program::raw(code, Arch::X86_64, 0x40_0000, Some(ENTRY), vec![text]);
+        p.format = BinaryFormat::Elf;
+        let a = Analysis::compute(&p);
+        let (text, held) = measured(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+        let text = text.unwrap_or_default();
+        assert!(text.contains("sub_401010(5)"), "{text}");
+        held
+    };
+    called(&[]);
+    let held = called(&writes);
+    assert!(held <= HEAP_MAX, "the decompile held {held} bytes");
 }

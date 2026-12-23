@@ -1495,6 +1495,51 @@ pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usi
     (f.instr_count > 1).then(|| usize::try_from(f.stack_args).unwrap_or(0))
 }
 
+/// Most states, a block with the argument registers written before it, a
+/// walk for a function's parameters takes before its bound applies.
+///
+/// The arm64, ARM32 and RISC-V walks stop there; x86's goes on with the
+/// states that can still show a register read ([`Visits::enter`]).
+pub(super) const PATHS_MAX: usize = 4096;
+
+/// The states [`detect_params`] walked.
+#[derive(Default)]
+struct Visits {
+    /// Each block walked, with the argument registers written before it.
+    seen: BTreeSet<(usize, BTreeSet<Register>)>,
+    /// Per block, the argument registers written before every walk of it.
+    always: BTreeMap<usize, BTreeSet<Register>>,
+}
+
+impl Visits {
+    /// Notes a state and tells whether to walk it.
+    ///
+    /// Every new state is walked up to [`PATHS_MAX`] of them. Past that a
+    /// block is walked again only with a register unwritten that every walk
+    /// of it so far had written, so at most once more than there are
+    /// argument registers. Whether a register is read unwritten depends on
+    /// no other register, so a state left out finds nothing new, except
+    /// where its path pushed or homed registers unlike the paths walked.
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block's index.
+    /// * `written` - The argument registers the path wrote before it.
+    fn enter(&mut self, block: usize, written: &BTreeSet<Register>) -> bool {
+        let news = self
+            .always
+            .get(&block)
+            .is_none_or(|always| !always.is_subset(written));
+        if news {
+            self.always
+                .entry(block)
+                .and_modify(|always| always.retain(|r| written.contains(r)))
+                .or_insert_with(|| written.clone());
+        }
+        (news || self.seen.len() < PATHS_MAX) && self.seen.insert((block, written.clone()))
+    }
+}
+
 /// Detects the function's parameters.
 ///
 /// Calling-convention registers read before being written on some path
@@ -1532,7 +1577,7 @@ pub(super) fn detect_params(
     let mut found = Found::default();
     let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
-    let mut seen: BTreeSet<(usize, BTreeSet<Register>)> = BTreeSet::new();
+    let mut visits = Visits::default();
     let start = (
         entry,
         BTreeSet::new(),
@@ -1541,7 +1586,7 @@ pub(super) fn detect_params(
     );
     let mut work = vec![start];
     while let Some((b, mut written, mut pushed, mut homes)) = work.pop() {
-        if !seen.insert((b, written.clone())) {
+        if !visits.enter(b, &written) {
             continue;
         }
         let Some(instrs) = code.get(b) else {

@@ -16,16 +16,13 @@ use std::sync::Arc;
 use super::super::abi::{self, a32 as a32_abi};
 use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
-use super::super::{Ctx, Shape, Witness, declared_arity, new_ctx, pointee_type};
+use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
 use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
     Block, Cond, DpKind, Flow, Index, Insn, Offset, Op as AOp, Operand, PC, Reg, SP,
 };
 use crate::program::Program;
-
-/// Most paths the parameter walk follows from the entry.
-const PATHS_MAX: usize = 4096;
 
 /// Most stack parameter words tracked above the entry stack pointer.
 const STACK_PARAMS_MAX: i64 = 8;
