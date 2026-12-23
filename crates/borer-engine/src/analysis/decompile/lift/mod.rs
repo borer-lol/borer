@@ -58,7 +58,7 @@ pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 use region::{WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
-use regs::RegSet;
+use regs::{RegSet, Written};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};
@@ -197,7 +197,7 @@ pub(super) struct Env {
     /// only what the caller left. A call whose callee states no arity passes
     /// these and nothing a register merely inherited. A register whose dead
     /// value was dropped unwritten ([`Exec::forget_dead`]) leaves it.
-    pub fresh: BTreeSet<Key>,
+    pub fresh: Written,
     /// Registers some instruction wrote on some path here since the entry:
     /// a callee-saved register outside it still holds the caller's value,
     /// and a push of it is a save, no argument.
@@ -272,7 +272,7 @@ impl Env {
             narrow: FxHashMap::default(),
             unset: RegSet::default(),
             fpu_cmp: None,
-            fresh: BTreeSet::new(),
+            fresh: Written::default(),
             touched: RegSet::default(),
             clobbered: RegSet::default(),
             rounding: Rounding::default(),
@@ -401,7 +401,7 @@ impl Env {
             (_, w) => w == Some(v),
         });
         self.unset &= other.unset;
-        self.fresh.retain(|k| other.fresh.contains(k));
+        self.fresh.meet(&other.fresh);
         self.touched |= other.touched;
         self.clobbered |= other.clobbered;
         self.result_in_rax &= other.result_in_rax;
