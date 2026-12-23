@@ -1185,7 +1185,8 @@ fn expression(ret: &str, name: &str) -> bool {
         && !SPECIFIERS.contains(&core)
         && !core.ends_with("_t")
         && !core.bytes().any(|b| b.is_ascii_digit());
-    let unbalanced = ret.matches('<').count() != ret.matches('>').count();
+    let plain = without_literals(ret);
+    let unbalanced = plain.matches('<').count() != plain.matches('>').count();
     !typed
         || lone
         || unbalanced
@@ -1252,7 +1253,7 @@ fn params_are_values(params: &str) -> bool {
 fn split_signature(text: &str) -> Option<(&str, &str, &str)> {
     let (head, tail) = text.split_at_checked(list_open(text)?)?;
     let mut depth = 0usize;
-    let close = tail.bytes().position(|b| {
+    let close = without_literals(tail).bytes().position(|b| {
         match b {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
@@ -1283,27 +1284,78 @@ fn list_open(text: &str) -> Option<usize> {
 
 /// Iterates over the characters of a signature that stand outside every
 /// template argument list and parenthesis, the brackets opening one
-/// included; an operator's symbol ([`operator_symbol`]) is left out.
+/// included.
+///
+/// An operator's symbol ([`operator_symbol`]) is left out, and a bracket in
+/// a character literal (`Foo<'('>`) opens and closes nothing.
 ///
 /// # Arguments
 ///
 /// * `text` - The signature or the head of one.
 fn outside_brackets(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let symbol = operator_symbol(text).unwrap_or_default();
+    let plain = without_literals(text);
     let mut depth = 0i32;
     let mut prev = ' ';
     text.char_indices().filter(move |&(i, c)| {
         let outside = depth == 0 && !symbol.contains(&i);
-        match c {
+        match plain.as_bytes().get(i) {
             _ if symbol.contains(&i) => {}
-            '<' | '(' => depth += 1,
-            '>' if prev == '-' => {}
-            '>' | ')' => depth -= 1,
+            Some(b'<' | b'(') => depth += 1,
+            Some(b'>') if prev == '-' => {}
+            Some(b'>' | b')') => depth -= 1,
             _ => {}
         }
         prev = c;
         outside
     })
+}
+
+/// Returns a text with what its character literals hold replaced by `_`,
+/// every byte offset kept, so a scan counts no bracket or separator in one.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+fn without_literals(text: &str) -> Cow<'_, str> {
+    if !text.contains('\'') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, quoted)) = rest.split_once('\'') {
+        out.push_str(before);
+        out.push('\'');
+        rest = quoted;
+        if let Some((held, after)) = literal_len(quoted).and_then(|n| quoted.split_at_checked(n)) {
+            out.extend(std::iter::repeat_n('_', held.len()));
+            out.push('\'');
+            rest = after.get(1..).unwrap_or("");
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Returns the length of what a character literal holds: `(` or `\033`.
+///
+/// # Arguments
+///
+/// * `quoted` - The text after the opening `'`.
+///
+/// # Returns
+///
+/// The bytes before the closing `'`, or `None` for a `'` that closes no
+/// single character, as in an MSVC scope (`` `2'::Item ``).
+fn literal_len(quoted: &str) -> Option<usize> {
+    /// Most characters an escape has after its first: `33` of `\033`.
+    const ESCAPE_REST: usize = 2;
+    let (first, rest_max) = match quoted.strip_prefix('\\') {
+        Some(escape) => (1 + escape.chars().next()?.len_utf8(), ESCAPE_REST),
+        None => (quoted.chars().next()?.len_utf8(), 0),
+    };
+    let rest = quoted.get(first..)?.find('\'')?;
+    (rest <= rest_max).then_some(first + rest)
 }
 
 /// Tells whether a string is a function signature, one [`parse_signature`]
@@ -1426,7 +1478,7 @@ fn split_outside(params: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
-    for (i, c) in params.char_indices() {
+    for (i, c) in without_literals(params).char_indices() {
         match c {
             '<' | '(' => depth += 1,
             '>' | ')' => depth -= 1,
@@ -1499,7 +1551,7 @@ fn last_token(head: &str) -> &str {
     let symbol = operator_symbol(trimmed).unwrap_or_default();
     let mut depth = 0i32;
     let mut start = 0;
-    for (i, c) in trimmed.char_indices().rev() {
+    for (i, c) in without_literals(trimmed).char_indices().rev() {
         match c {
             _ if symbol.contains(&i) => {}
             '>' if trimmed.as_bytes().get(i.wrapping_sub(1)) != Some(&b'-') => depth += 1,
@@ -1901,6 +1953,28 @@ mod tests {
         ] {
             assert!(parse_signature(text).is_none(), "{text}");
         }
+    }
+
+    /// A bracket or a comma in a character literal delimits nothing, in the
+    /// return type, the name and the parameters.
+    ///
+    /// # Panics
+    ///
+    /// When a part of a signature differs from what is written out.
+    #[test]
+    fn character_literals_hold_no_delimiter() {
+        for held in ["(", ")", "<", ">", ",", " ", "\\'", "\\033"] {
+            let text = format!("Foo<'{held}'> ns::Get<'{held}'>(Bar<'{held}'>, int)");
+            let s = parse_signature(&text).expect("a signature");
+            assert_eq!(s.ret, format!("Foo<'{held}'>"), "{text}");
+            assert_eq!(s.name, format!("ns::Get<'{held}'>"), "{text}");
+            assert_eq!(s.params, [format!("Bar<'{held}'>"), "int".to_owned()]);
+        }
+        let s = parse_signature("Foo<'('> ns::Get()").expect("no parameters");
+        assert_eq!((s.name.as_str(), s.ret.as_str()), ("ns::Get", "Foo<'('>"));
+        let s = parse_signature("ns::Run::`2'::Item __cdecl ns::Make(ns::Run::`2'::Item)")
+            .expect("quotes of an MSVC scope");
+        assert_eq!(s.name, "ns::Make");
     }
 
     /// Clang's pointer and reference returns parse, a constructor,
