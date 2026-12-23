@@ -362,7 +362,7 @@ impl Exec<'_, '_> {
                 } else {
                     self.note_reg_ty(instr, ty);
                     let name = format!("{mn:?}").to_lowercase();
-                    self.write_op0(instr, Expr::Call(name, vec![dst, float_bits(src, ty)]));
+                    self.write_op0(instr, Expr::call(name, vec![dst, float_bits(src, ty)]));
                 }
             }
             Mnemonic::Vmovss | Mnemonic::Vmovsd
@@ -386,7 +386,7 @@ impl Exec<'_, '_> {
                 let dst = self.val(instr, 0);
                 let src = self.val(instr, 1);
                 let name = format!("{mn:?}").to_lowercase();
-                self.write_op0(instr, Expr::Call(name, vec![dst, src]));
+                self.write_op0(instr, Expr::call(name, vec![dst, src]));
             }
             Mnemonic::Movlps | Mnemonic::Movlpd if instr.op_count() == 2 => {
                 let v = self.val(instr, 1);
@@ -501,7 +501,7 @@ impl Exec<'_, '_> {
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr
                 if instr.op_count() == 1 && instr.op0_kind() == OpKind::Memory =>
             {
-                self.store(instr, Expr::Helper(Helper::Stmxcsr, Vec::new()));
+                self.store(instr, Expr::helper(Helper::Stmxcsr, Vec::new()));
             }
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr if instr.op_count() == 1 => {
                 let v = self.val(instr, 0);
@@ -642,7 +642,7 @@ impl Exec<'_, '_> {
                 };
                 let lane = self.float_source(instr, 1, src);
                 let v = IntCast::FromFloat(w)
-                    .cast(Expr::Helper(Helper::Rint, vec![lane]), Ty::from_bits(bits));
+                    .cast(Expr::helper(Helper::Rint, vec![lane]), Ty::from_bits(bits));
                 self.write_op0(instr, v);
             }
             Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss if instr.op_count() == 2 => {
@@ -1225,9 +1225,9 @@ impl Exec<'_, '_> {
                 let ecx = self.reg_read(Register::ECX);
                 self.reg_write(
                     Register::EAX,
-                    Expr::Helper(Helper::Xgetbv, vec![ecx.clone()]),
+                    Expr::helper(Helper::Xgetbv, vec![ecx.clone()]),
                 );
-                self.reg_write(Register::EDX, Expr::Helper(Helper::XgetbvHi, vec![ecx]));
+                self.reg_write(Register::EDX, Expr::helper(Helper::XgetbvHi, vec![ecx]));
                 self.flags = Flags::Unknown;
             }
             Mnemonic::Ptest | Mnemonic::Vptest
@@ -1268,7 +1268,7 @@ impl Exec<'_, '_> {
                     && instr.op0_register() == Register::AX
                     && self.env.fpu_cmp.is_some() =>
             {
-                self.reg_write(Register::AX, Expr::Helper(Helper::FpuStatus, Vec::new()));
+                self.reg_write(Register::AX, Expr::helper(Helper::FpuStatus, Vec::new()));
                 self.status_ah = self
                     .env
                     .fpu_cmp
@@ -1277,7 +1277,7 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Lahf if self.float_flags && matches!(self.flags, Flags::Float(..)) => {
                 let saved = self.flags.clone();
-                self.reg_write(Register::AH, Expr::Helper(Helper::Lahf, Vec::new()));
+                self.reg_write(Register::AH, Expr::helper(Helper::Lahf, Vec::new()));
                 self.status_ah = Some((self.reg_read(Register::AH), saved));
             }
             Mnemonic::Sahf => {
@@ -1388,10 +1388,10 @@ impl Exec<'_, '_> {
     fn cpuid(&mut self) {
         let args = self.cpuid_inputs();
         self.reg_write_all(vec![
-            (Register::EAX, Expr::Helper(Helper::Cpuid(0), args.clone())),
-            (Register::EBX, Expr::Helper(Helper::Cpuid(1), args.clone())),
-            (Register::ECX, Expr::Helper(Helper::Cpuid(2), args.clone())),
-            (Register::EDX, Expr::Helper(Helper::Cpuid(3), args)),
+            (Register::EAX, Expr::helper(Helper::Cpuid(0), args.clone())),
+            (Register::EBX, Expr::helper(Helper::Cpuid(1), args.clone())),
+            (Register::ECX, Expr::helper(Helper::Cpuid(2), args.clone())),
+            (Register::EDX, Expr::helper(Helper::Cpuid(3), args)),
         ]);
     }
 

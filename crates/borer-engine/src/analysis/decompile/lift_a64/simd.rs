@@ -114,7 +114,7 @@ impl Lift<'_, '_> {
         let v = |s: &Self, at: u32| s.reg_at(vreg(w, at), 128);
         let name = mnemonic(op);
         let call = |name: &str, lane: u16, whole: bool, args: Vec<Expr>| {
-            Expr::Call(packed_name(name, lane, whole), args)
+            Expr::call(packed_name(name, lane, whole), args)
         };
         let value = match op {
             Simd::Addv | Simd::Sminv | Simd::Smaxv | Simd::Uminv | Simd::Umaxv => {
@@ -311,7 +311,7 @@ impl Lift<'_, '_> {
         let name = if signed { "scvtf" } else { "ucvtf" };
         let mut args = vec![self.reg_at(vreg(w, 5), 128)];
         args.extend(fbits.map(|f| Expr::Const(u64::from(f))));
-        let v = Expr::Call(packed_name(name, lane, whole), args);
+        let v = Expr::call(packed_name(name, lane, whole), args);
         self.write(vreg(w, 0), 128, v);
         Some(())
     }
@@ -325,7 +325,7 @@ impl Lift<'_, '_> {
     pub(super) fn vector_rbit(&mut self, i: &Insn) -> Option<()> {
         let w = i.word;
         let x = self.reg_at(vreg(w, 5), 128);
-        let v = Expr::Call(packed_name("rbit", 8, (w >> 30) & 1 == 1), vec![x]);
+        let v = Expr::call(packed_name("rbit", 8, (w >> 30) & 1 == 1), vec![x]);
         self.write(vreg(w, 0), 128, v);
         Some(())
     }
@@ -347,7 +347,7 @@ pub(super) fn lane_of(v: Expr, index: u32, bits: u16) -> Expr {
             fold(Op::Shr(64), low64(v), Expr::Const(u64::from(at)), 64),
             bits,
         ),
-        _ => Expr::Call(
+        _ => Expr::call(
             packed_name("umov", bits, true),
             vec![v, Expr::Const(u64::from(index))],
         ),

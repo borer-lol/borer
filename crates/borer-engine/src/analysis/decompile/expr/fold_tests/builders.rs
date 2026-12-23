@@ -232,7 +232,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     let signed = ternary(cond(C::l, Flags::Cmp(X, Y, w)), k(0), diff);
     let swapped = ternary(cond(C::b, Flags::Cmp(X, Y, w)), k(0), b(Op::Sub, &Y, &X));
     let other = ternary(cond(C::b, Flags::Cmp(X, Y, w)), k(0), b(Op::Sub, &X, &k(1)));
-    let called = Expr::Call("g".to_owned(), vec![X]);
+    let called = Expr::call("g".to_owned(), vec![X]);
     let calling = ternary(
         cond(C::b, Flags::Cmp(called.clone(), Y, w)),
         k(0),
@@ -418,7 +418,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         b(Op::Sar, &xl, &k(width - 1)),
         w,
     );
-    let called = b(Op::And, &Expr::Call("f".to_owned(), vec![X]), &k(lane(w)));
+    let called = b(Op::And, &Expr::call("f".to_owned(), vec![X]), &k(lane(w)));
     let calling = fold(
         Op::Or,
         b(Op::Shl, &called, &k(1)),
@@ -505,7 +505,7 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         b(shr, &b(shr, &yl, &k(1)), &rest),
         w,
     );
-    let called_y = b(Op::And, &Expr::Call("g".to_owned(), vec![Y]), &k(lane(w)));
+    let called_y = b(Op::And, &Expr::call("g".to_owned(), vec![Y]), &k(lane(w)));
     let calling_y = fold(
         Op::Or,
         b(Op::Shl, &called_y, &cnt),

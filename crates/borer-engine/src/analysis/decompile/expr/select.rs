@@ -61,7 +61,7 @@ fn absolute(cond: &Cond, a: &Expr, b: &Expr) -> Option<Expr> {
         (true, C::g | C::ge | C::ns) | (false, C::l | C::le | C::s) => false,
         _ => return None,
     };
-    let call = Expr::Helper(Helper::Llabs, vec![src.clone()]);
+    let call = Expr::helper(Helper::Llabs, vec![src.clone()]);
     if neg_on_true == neg_when_abs {
         Some(call)
     } else {

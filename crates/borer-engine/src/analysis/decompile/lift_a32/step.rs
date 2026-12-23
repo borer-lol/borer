@@ -183,7 +183,7 @@ impl Lift<'_, '_> {
                 self.put(rd, v)
             }
             AOp::Rbit { rd, rm } => {
-                let v = Expr::Helper(Helper::Rbit, vec![word(self.get(i, rm))]);
+                let v = Expr::helper(Helper::Rbit, vec![word(self.get(i, rm))]);
                 self.put(rd, v)
             }
             AOp::Rev { rd, rm } => {
@@ -191,7 +191,7 @@ impl Lift<'_, '_> {
                 self.put(rd, v)
             }
             AOp::Rev16 { rd, rm } => {
-                let v = Expr::Helper(Helper::Rev16, vec![word(self.get(i, rm))]);
+                let v = Expr::helper(Helper::Rev16, vec![word(self.get(i, rm))]);
                 self.put(rd, v)
             }
             AOp::Revsh { rd, rm } => {

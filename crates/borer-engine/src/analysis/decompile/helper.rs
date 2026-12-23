@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
 use super::ctext::CTy;
 use super::expr::{Expr, Op, UnOp, fold, mask_bits, sext, unary};
@@ -230,6 +231,28 @@ fn const_bits(e: &Expr) -> Option<u64> {
         | Expr::Call(..)
         | Expr::Helper(..)
         | Expr::FConst(..) => None,
+    }
+}
+
+impl Expr {
+    /// Builds a packed vector operation ([`Expr::Call`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The instruction's name.
+    /// * `args` - Its operands.
+    pub(super) fn call(name: String, args: Vec<Expr>) -> Expr {
+        Expr::Call(Arc::new(name), args.into_boxed_slice())
+    }
+
+    /// Builds a helper call ([`Expr::Helper`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `helper` - The helper.
+    /// * `args` - Its arguments.
+    pub(super) fn helper(helper: Helper, args: Vec<Expr>) -> Expr {
+        Expr::Helper(helper, args.into_boxed_slice())
     }
 }
 

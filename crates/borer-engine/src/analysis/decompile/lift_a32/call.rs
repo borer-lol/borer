@@ -440,7 +440,7 @@ impl Lift<'_, '_> {
     fn is_view(&self, k: Key, outlives: &[Key]) -> bool {
         let paired = |n: u8| {
             matches!(self.ex.env.vals.get(&Key::A32(Reg::D(n))),
-                Some(Expr::Call(name, _)) if name == "__pair")
+                Some(Expr::Call(name, _)) if name.as_str() == "__pair")
         };
         match k {
             Key::A32(Reg::D(n)) if n < 16 => {
@@ -471,14 +471,14 @@ impl Lift<'_, '_> {
             Key::A32(Reg::D(n)) => {
                 let lo = self.ex.env.get(Key::A32(Reg::S(2 * n)));
                 let hi = self.ex.env.get(Key::A32(Reg::S(2 * n + 1)));
-                self.alias(Reg::D(n), Expr::Call("__pair".to_owned(), vec![lo, hi]));
+                self.alias(Reg::D(n), Expr::call("__pair".to_owned(), vec![lo, hi]));
             }
             Key::A32(Reg::S(n)) => {
                 let d = self.ex.env.get(Key::A32(Reg::D(n / 2)));
                 let v = if n % 2 == 0 {
                     super::super::lift_a64::mem::as_integer_bits(d, 32)
                 } else {
-                    Expr::Call("__hi32".to_owned(), vec![d])
+                    Expr::call("__hi32".to_owned(), vec![d])
                 };
                 self.alias(Reg::S(n), v);
             }

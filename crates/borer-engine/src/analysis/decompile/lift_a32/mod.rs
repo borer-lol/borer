@@ -379,11 +379,11 @@ impl Lift<'_, '_> {
                     (held, v.clone())
                 };
                 self.ex.assign(Key::A32(r), v);
-                self.alias(Reg::D(n / 2), Expr::Call("__pair".to_owned(), vec![lo, hi]));
+                self.alias(Reg::D(n / 2), Expr::call("__pair".to_owned(), vec![lo, hi]));
             }
             (Reg::D(n), v) if n < 16 => {
                 let lo = super::lift_a64::mem::as_integer_bits(v.clone(), 32);
-                let hi = Expr::Call("__hi32".to_owned(), vec![v.clone()]);
+                let hi = Expr::call("__hi32".to_owned(), vec![v.clone()]);
                 self.ex.assign(Key::A32(r), v);
                 self.alias(Reg::S(2 * n), lo);
                 self.alias(Reg::S(2 * n + 1), hi);

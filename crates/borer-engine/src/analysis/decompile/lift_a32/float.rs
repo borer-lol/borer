@@ -234,7 +234,7 @@ impl Lift<'_, '_> {
                     }
                     Cvt::FloatToSigned | Cvt::FloatToUnsigned => {
                         let round = RoundToInt::new(cvt == Cvt::FloatToSigned, 32)?;
-                        Expr::Helper(
+                        Expr::helper(
                             Helper::RoundToInt(round),
                             vec![x, Expr::Const(u64::from(bits(vm)))],
                         )
@@ -267,11 +267,11 @@ impl Lift<'_, '_> {
                 if to_core {
                     let v = self.get(i, dm);
                     let lo = as_integer_bits(v.clone(), 32);
-                    let hi = Expr::Call("__hi32".to_owned(), vec![v]);
+                    let hi = Expr::call("__hi32".to_owned(), vec![v]);
                     self.write_all(vec![(rt, lo), (rt2, hi)]);
                 } else {
                     let v =
-                        Expr::Call("__pair".to_owned(), vec![self.get(i, rt), self.get(i, rt2)]);
+                        Expr::call("__pair".to_owned(), vec![self.get(i, rt), self.get(i, rt2)]);
                     self.write(dm, v);
                 }
             }

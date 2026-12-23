@@ -1125,7 +1125,7 @@ fn packed_agrees(code: &[u8]) {
         );
         let r = replayed_with(&p, 0x1000, seed, |e| {
             if let EffectKind::Store(s) = &mut e.kind {
-                s.2 = Expr::Call("pxor".to_owned(), vec![s.2.clone(), Expr::Const(1)]);
+                s.2 = Expr::call("pxor".to_owned(), vec![s.2.clone(), Expr::Const(1)]);
             }
         });
         assert_eq!(
@@ -1165,7 +1165,7 @@ fn a_wrong_upper_half_a_successor_reads_is_flagged() {
     agrees(&p, 0x1000);
     let r = replayed_with(&p, 0x1000, 1, |e| {
         if let EffectKind::Assign(Key::Reg(Register::XMM0), v, 128) = &mut e.kind {
-            *v = Expr::Call("punpcklqdq".to_owned(), vec![v.clone(), Expr::Const(0)]);
+            *v = Expr::call("punpcklqdq".to_owned(), vec![v.clone(), Expr::Const(0)]);
         }
     });
     assert!(

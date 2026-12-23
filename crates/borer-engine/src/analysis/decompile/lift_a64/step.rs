@@ -910,7 +910,7 @@ impl Lift<'_, '_> {
         let w = i.word;
         let (a, b) = (self.reg_at(vreg(w, 5), 128), self.reg_at(vreg(w, 16), 128));
         let lane = 8u16 << ((w >> 22) & 3);
-        let v = Expr::Call(
+        let v = Expr::call(
             packed_name(name, lane, (w >> 30) & 1 == 1),
             vec![low(a, 64), low(b, 64)],
         );
@@ -929,7 +929,7 @@ impl Lift<'_, '_> {
         let w = i.word;
         let x = low(self.reg_at(vreg(w, 5), 128), 64);
         let lane = 8u16 << ((w >> 22) & 3);
-        let v = Expr::Call(packed_name(name, lane, (w >> 30) & 1 == 1), vec![x]);
+        let v = Expr::call(packed_name(name, lane, (w >> 30) & 1 == 1), vec![x]);
         self.write(vreg(w, 0), 128, v);
         Some(())
     }
@@ -959,5 +959,5 @@ fn cast(e: Expr, width: u16) -> Expr {
 /// * `e` - The value.
 /// * `width` - The width, 32 or 64.
 fn call(helper: Helper, e: Expr, width: u16) -> Expr {
-    Expr::Helper(helper, vec![cast(e, width)])
+    Expr::helper(helper, vec![cast(e, width)])
 }

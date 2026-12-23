@@ -66,7 +66,7 @@ pub(super) fn call(c: &Cond, a: &Expr, b: &Expr, program: &Program) -> Option<Ex
         Expr::Bin(Op::And, r, m) if **m == Expr::Const(0xff) => (**r).clone(),
         other => other.clone(),
     };
-    Some(Expr::Helper(h, vec![x, amount]))
+    Some(Expr::helper(h, vec![x, amount]))
 }
 
 /// The word whose sign extension an arithmetic shift reads.
@@ -300,7 +300,7 @@ mod tests {
         ] {
             assert_eq!(
                 call(&small(&by, below), then, fill, &p),
-                Some(Expr::Helper(h, vec![x.clone(), rs.clone()])),
+                Some(Expr::helper(h, vec![x.clone(), rs.clone()])),
                 "{h}"
             );
         }

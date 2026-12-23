@@ -732,8 +732,8 @@ mod tests {
                 Expr::Bitcast(l.clone(), Ty::F64),
                 Expr::Deref(l.clone(), Ty::U64),
                 Expr::Cond(Box::new(compared)),
-                Expr::Call("pshufb".to_owned(), args.clone()),
-                Expr::Helper(Helper::UMin, args),
+                Expr::call("pshufb".to_owned(), args.clone()),
+                Expr::helper(Helper::UMin, args),
                 Expr::Ternary(Box::new(cond), l.clone(), r.clone()),
             ];
             all.extend(OPS.map(|op| Expr::Bin(op, l.clone(), r.clone())));

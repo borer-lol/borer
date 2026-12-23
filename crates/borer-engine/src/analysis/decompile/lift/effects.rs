@@ -1806,16 +1806,16 @@ impl Exec<'_, '_> {
         let nonce = u32::try_from(self.at & 0xffff_ffff).unwrap_or(0);
         self.reg_write(
             Register::EAX,
-            Expr::Helper(Helper::Rdtsc(base, nonce), Vec::new()),
+            Expr::helper(Helper::Rdtsc(base, nonce), Vec::new()),
         );
         self.reg_write(
             Register::EDX,
-            Expr::Helper(Helper::Rdtsc(base + 1, nonce), Vec::new()),
+            Expr::helper(Helper::Rdtsc(base + 1, nonce), Vec::new()),
         );
         if aux {
             self.reg_write(
                 Register::ECX,
-                Expr::Helper(Helper::Rdtsc(4, nonce), Vec::new()),
+                Expr::helper(Helper::Rdtsc(4, nonce), Vec::new()),
             );
         }
         self.share_timestamp(Register::EAX);

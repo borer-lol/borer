@@ -95,7 +95,7 @@ fn wide_lane(e: &Expr, n: &Names<'_>) -> bool {
         }
         Expr::Bin(_, l, r) | Expr::Ternary(_, l, r) => wide_lane(l, n) || wide_lane(r, n),
         Expr::Un(_, x) => wide_lane(x, n),
-        Expr::Call(name, _) => name != "__hi32" && packs(name),
+        Expr::Call(name, _) => name.as_str() != "__hi32" && packs(name),
         Expr::Const(_)
         | Expr::Var(Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_))
         | Expr::Str(_)

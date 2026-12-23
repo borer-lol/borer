@@ -2033,8 +2033,8 @@ mod tests {
             7 => Expr::Sext(inner(draw), 8),
             8 => Expr::Cast(inner(draw), Ty::U32, CastKind::Int(IntCast::Trunc)),
             9 => Expr::Bitcast(inner(draw), Ty::F64),
-            10 => Expr::Call("f".to_owned(), vec![*inner(draw), *inner(draw)]),
-            11 => Expr::Helper(Helper::Rotl(32), vec![*inner(draw), *inner(draw)]),
+            10 => Expr::call("f".to_owned(), vec![*inner(draw), *inner(draw)]),
+            11 => Expr::helper(Helper::Rotl(32), vec![*inner(draw), *inner(draw)]),
             12 => Expr::Cond(Box::new(drawn_cond(draw, depth - 1))),
             _ => {
                 let cond = Box::new(drawn_cond(draw, depth - 1));

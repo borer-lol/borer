@@ -143,7 +143,7 @@ impl Exec<'_, '_> {
                     Helper::Pext(bits)
                 };
                 let args = vec![self.val(instr, 1), self.val(instr, 2)];
-                self.write_op0(instr, Expr::Helper(h, args));
+                self.write_op0(instr, Expr::helper(h, args));
                 true
             }
             Mnemonic::Crc32 if gpr && instr.op_count() == 2 => {
@@ -153,7 +153,7 @@ impl Exec<'_, '_> {
                 };
                 let width = u8::try_from(bytes * 8).unwrap_or(64);
                 let args = vec![self.val(instr, 0), self.val(instr, 1)];
-                self.write_op0(instr, Expr::Helper(Helper::Crc32c(width), args));
+                self.write_op0(instr, Expr::helper(Helper::Crc32c(width), args));
                 true
             }
             Mnemonic::Vextracti128 | Mnemonic::Vextractf128

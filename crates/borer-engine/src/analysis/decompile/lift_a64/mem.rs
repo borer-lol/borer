@@ -914,7 +914,7 @@ impl Lift<'_, '_> {
                 for k in 0..s.count {
                     let mut args = values.clone();
                     args.push(Expr::Const(u64::from(k)));
-                    writes.push((s.reg(k), 128, Expr::Call(name.clone(), args)));
+                    writes.push((s.reg(k), 128, Expr::call(name.clone(), args)));
                 }
             }
             Layout::Lane(index) => {
@@ -923,13 +923,13 @@ impl Lift<'_, '_> {
                     writes.push((
                         s.reg(k),
                         128,
-                        Expr::Call(packed_name("ins", s.elem, true), args),
+                        Expr::call(packed_name("ins", s.elem, true), args),
                     ));
                 }
             }
             Layout::Replicate => {
                 for (k, x) in (0..s.count).zip(values) {
-                    let dup = Expr::Call(packed_name("dup", s.elem, s.whole), vec![x]);
+                    let dup = Expr::call(packed_name("dup", s.elem, s.whole), vec![x]);
                     writes.push((s.reg(k), 128, dup));
                 }
             }
@@ -960,7 +960,7 @@ impl Lift<'_, '_> {
                     let mut args: Vec<Expr> =
                         (0..s.count).map(|r| self.reg_at(s.reg(r), 128)).collect();
                     args.push(Expr::Const(u64::from(k)));
-                    (u64::from(k) * span, block, Expr::Call(name.clone(), args))
+                    (u64::from(k) * span, block, Expr::call(name.clone(), args))
                 }
                 Layout::Lane(index) => (
                     u64::from(k) * elem_bytes(&s),

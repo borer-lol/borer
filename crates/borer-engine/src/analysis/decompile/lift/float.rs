@@ -23,12 +23,16 @@ fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
         return None;
     };
     let next = depth.checked_sub(1)?;
-    match (name.as_str(), args.as_slice()) {
+    match (name.as_str(), &**args) {
         ("pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpeqq", [Expr::Const(0), Expr::Const(0)]) => {
             Some(15)
         }
         ("movss" | "movsd", [a, Expr::FConst(bits, _)]) => {
-            let (low, width) = if name == "movsd" { (3, 64) } else { (1, 32) };
+            let (low, width) = if name.as_str() == "movsd" {
+                (3, 64)
+            } else {
+                (1, 32)
+            };
             let mask = known_ps_mask(a, next)? & !low;
             match *bits {
                 0 => Some(mask),
@@ -538,7 +542,7 @@ impl Exec<'_, '_> {
             M::Fld if extended => {
                 let addr = self.addr(instr, 0);
                 self.settle_load(&addr, Some(EXTENDED_BYTES));
-                self.push_st(Expr::Helper(Helper::X87Load80, vec![addr]));
+                self.push_st(Expr::helper(Helper::X87Load80, vec![addr]));
                 self.materialize(Key::Reg(st_register(0)), &mut Vec::new(), None);
             }
             M::Fstp if extended => {
@@ -594,7 +598,7 @@ impl Exec<'_, '_> {
                 let mut st = self.st(0);
                 let ty = Self::mem_ty(instr);
                 if mn != M::Fisttp {
-                    st = Expr::Helper(Helper::Rint, vec![st]);
+                    st = Expr::helper(Helper::Rint, vec![st]);
                 }
                 let v = IntCast::FromFloat(FloatWidth::Double).cast(st, ty);
                 if mn != M::Fist {
@@ -670,7 +674,7 @@ impl Exec<'_, '_> {
                 self.set_st(0, v);
             }
             M::Fabs => {
-                let v = Expr::Helper(Helper::Fabs, vec![self.st(0)]);
+                let v = Expr::helper(Helper::Fabs, vec![self.st(0)]);
                 self.set_st(0, v);
             }
             M::Fsqrt => {
@@ -678,19 +682,19 @@ impl Exec<'_, '_> {
                 self.set_st(0, v);
             }
             M::Frndint => {
-                let v = Expr::Helper(Helper::Rint, vec![self.st(0)]);
+                let v = Expr::helper(Helper::Rint, vec![self.st(0)]);
                 self.set_st(0, v);
             }
             M::Fsincos | M::Fptan => {
                 let x = self.st(0);
                 let (below, top) = if mn == M::Fsincos {
                     (
-                        Expr::Helper(Helper::Sin, vec![x.clone()]),
-                        Expr::Helper(Helper::Cos, vec![x]),
+                        Expr::helper(Helper::Sin, vec![x.clone()]),
+                        Expr::helper(Helper::Cos, vec![x]),
                     )
                 } else {
                     (
-                        Expr::Helper(Helper::Tan, vec![x]),
+                        Expr::helper(Helper::Tan, vec![x]),
                         Expr::FConst(1.0f64.to_bits(), Ty::F64),
                     )
                 };
@@ -1215,7 +1219,7 @@ impl Exec<'_, '_> {
             let name = if ty == Ty::F32 { "movss" } else { "movsd" };
             self.write_op0(
                 instr,
-                Expr::Call(name.to_owned(), vec![upper, Expr::FConst(low, ty)]),
+                Expr::call(name.to_owned(), vec![upper, Expr::FConst(low, ty)]),
             );
             return;
         }
@@ -1268,28 +1272,28 @@ impl Exec<'_, '_> {
             let Expr::Call(name, args) = e else {
                 return None;
             };
-            let [joined, biases] = args.as_slice() else {
+            let [joined, biases] = &**args else {
                 return None;
             };
             let Expr::Call(join, halves) = joined else {
                 return None;
             };
-            let [n, exponents] = halves.as_slice() else {
+            let [n, exponents] = &**halves else {
                 return None;
             };
-            (name == "subpd" && join == "punpckldq").then_some(())?;
+            (name.as_str() == "subpd" && join.as_str() == "punpckldq").then_some(())?;
             constant(biases, BIASES)?;
             constant(exponents, EXPONENTS)?;
             Some(n.clone())
         };
         let high_of = |hi: &Expr, lo: &Expr| match hi {
-            Expr::Call(name, args) if name == "unpckhpd" => {
+            Expr::Call(name, args) if name.as_str() == "unpckhpd" => {
                 (args.first() == Some(lo)).then(|| split(lo)).flatten()
             }
             _ => None,
         };
         let lane = |e: &Expr| match e {
-            Expr::Call(name, args) if name == "__lane_f64" => args.first().cloned(),
+            Expr::Call(name, args) if name.as_str() == "__lane_f64" => args.first().cloned(),
             _ => None,
         };
         let (l, r) = (&lane(l)?, &lane(r)?);
@@ -1342,7 +1346,7 @@ impl Exec<'_, '_> {
             self.write_scalar_lane(instr, select, ty, &upper);
             return;
         }
-        self.write_op0(instr, Expr::Call(name, args));
+        self.write_op0(instr, Expr::call(name, args));
     }
 
     /// Writes `v` to operand 0, a register or memory destination.

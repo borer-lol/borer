@@ -6,6 +6,8 @@
 //! pseudo-C, never to a machine register at some earlier time. That invariant
 //! is what lets the lifter keep expressions symbolic until they are needed.
 
+use std::sync::Arc;
+
 use crate::isa::a64;
 use crate::isa::x86::{ConditionCode, Register};
 
@@ -675,11 +677,12 @@ pub(super) enum Expr {
     Bitcast(Box<Expr>, Ty),
     /// A packed vector operation by the instruction's name, which
     /// [`super::vector`] spells as C; constant arguments render in hex
-    /// (shuffle and blend masks).
-    Call(String, Vec<Expr>),
+    /// (shuffle and blend masks). The name is shared, so a copy of the
+    /// value allocates its arguments alone.
+    Call(Arc<String>, Box<[Expr]>),
     /// A helper call: an operation C has no operator for, from the closed
     /// vocabulary of [`Helper`].
-    Helper(Helper, Vec<Expr>),
+    Helper(Helper, Box<[Expr]>),
     /// An IEEE-754 constant: its bit pattern and type.
     FConst(u64, Ty),
 }
@@ -884,6 +887,7 @@ impl Expr {
         if self == from {
             return to.clone();
         }
+        let all = |args: &[Expr]| args.iter().map(|a| a.subst(from, to)).collect();
         match self {
             Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => {
                 self.clone()
@@ -898,12 +902,8 @@ impl Expr {
             Expr::Sext(e, b) => Expr::Sext(Box::new(e.subst(from, to)), *b),
             Expr::Cast(e, t, c) => Expr::Cast(Box::new(e.subst(from, to)), *t, *c),
             Expr::Bitcast(e, t) => Expr::Bitcast(Box::new(e.subst(from, to)), *t),
-            Expr::Call(f, args) => {
-                Expr::Call(f.clone(), args.iter().map(|a| a.subst(from, to)).collect())
-            }
-            Expr::Helper(h, args) => {
-                Expr::Helper(*h, args.iter().map(|a| a.subst(from, to)).collect())
-            }
+            Expr::Call(f, args) => Expr::Call(f.clone(), all(args)),
+            Expr::Helper(h, args) => Expr::Helper(*h, all(args)),
             Expr::Cond(c) => Expr::Cond(Box::new(c.subst(from, to))),
             Expr::Ternary(c, a, b) => Expr::Ternary(
                 Box::new(c.subst(from, to)),
@@ -2112,7 +2112,7 @@ fn sign_absolute(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
             _ => None,
         }
     }
-    let call = |x: &Expr| Expr::Helper(Helper::Llabs, vec![x.clone()]);
+    let call = |x: &Expr| Expr::helper(Helper::Llabs, vec![x.clone()]);
     match op {
         Op::Sub => {
             let x = splat(r)?;
@@ -2235,7 +2235,7 @@ fn midpoint_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         };
         let same = (p == x && q == y) || (p == y && q == x);
         if same && !invokes(x) && !invokes(y) {
-            return Some(Expr::Helper(Helper::Midpoint, vec![x.clone(), y.clone()]));
+            return Some(Expr::helper(Helper::Midpoint, vec![x.clone(), y.clone()]));
         }
     }
     None
@@ -2306,7 +2306,7 @@ fn align_up_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     } else {
         return None;
     };
-    Some(Expr::Helper(
+    Some(Expr::helper(
         Helper::AlignUp,
         vec![x.clone(), Expr::Const(align)],
     ))
@@ -3188,7 +3188,7 @@ fn saturating(cond: &Cond, a: &Expr, b: &Expr) -> Option<Expr> {
         _ => return None,
     };
     let same = (x == l && y == r) || (x == r && y == l);
-    same.then(|| Expr::Helper(helper, vec![l.clone(), r.clone()]))
+    same.then(|| Expr::helper(helper, vec![l.clone(), r.clone()]))
 }
 
 /// The leading sign bits of `v` within `bits`, not counting the sign.
@@ -3359,7 +3359,7 @@ fn saturating_sub(cond: &Cond, a: &Expr, b: &Expr) -> Option<Expr> {
     if !matches!(taken, Expr::Const(0)) || other != &diff {
         return None;
     }
-    Some(Expr::Helper(Helper::SubSat, vec![l.clone(), r.clone()]))
+    Some(Expr::helper(Helper::SubSat, vec![l.clone(), r.clone()]))
 }
 
 /// A compare-select of its own operands, as `min` or `max`.
@@ -3417,7 +3417,7 @@ pub(super) fn extremum(cond: &Cond, a: &Expr, b: &Expr, word: u8) -> Option<Expr
         (false, true) => Helper::UMin,
         (false, false) => Helper::UMax,
     };
-    Some(Expr::Helper(helper, vec![l.clone(), r.clone()]))
+    Some(Expr::helper(helper, vec![l.clone(), r.clone()]))
 }
 
 /// The two's-complement absolute value of `v` at `bits`.

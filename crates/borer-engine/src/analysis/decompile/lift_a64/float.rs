@@ -116,7 +116,7 @@ pub(super) fn vector_immediate(w: u32, invert: bool) -> Option<Expr> {
     let v = expand_imm((w >> 29) & 1, (w >> 12) & 0xf, imm8)?;
     let v = if invert { !v } else { v };
     Some(if (w >> 30) & 1 == 1 && v != 0 {
-        Expr::Call(packed_name("dup", 64, true), vec![Expr::Const(v)])
+        Expr::call(packed_name("dup", 64, true), vec![Expr::Const(v)])
     } else {
         Expr::Const(v)
     })
@@ -490,7 +490,7 @@ impl Lift<'_, '_> {
     pub(super) fn float_array(&mut self, i: &Insn, name: &str) -> Option<()> {
         let w = i.word;
         let (a, b) = (self.reg_at(vreg(w, 5), 128), self.reg_at(vreg(w, 16), 128));
-        let v = Expr::Call(
+        let v = Expr::call(
             packed_name(name, fp_lane(w), (w >> 30) & 1 == 1),
             vec![low(a, 64), low(b, 64)],
         );
@@ -507,7 +507,7 @@ impl Lift<'_, '_> {
     pub(super) fn float_sqrt_array(&mut self, i: &Insn) -> Option<()> {
         let w = i.word;
         let x = low(self.reg_at(vreg(w, 5), 128), 64);
-        let v = Expr::Call(
+        let v = Expr::call(
             packed_name("fsqrt", fp_lane(w), (w >> 30) & 1 == 1),
             vec![x],
         );
@@ -830,7 +830,7 @@ impl Lift<'_, '_> {
             .ok()
             .and_then(|bits| RoundToInt::new(signed, bits))?;
         let args = vec![x, Expr::Const(u64::from(from))];
-        self.write(dst, to, Expr::Helper(Helper::RoundToInt(round), args));
+        self.write(dst, to, Expr::helper(Helper::RoundToInt(round), args));
         Some(())
     }
 
@@ -895,7 +895,7 @@ impl Lift<'_, '_> {
                     "orr"
                 };
                 let whole = (w >> 30) & 1 == 1;
-                Expr::Call(packed_name(op, 64, whole), vec![a, b])
+                Expr::call(packed_name(op, 64, whole), vec![a, b])
             }
             Opnd::Reg { .. }
             | Opnd::None
@@ -947,7 +947,7 @@ impl Lift<'_, '_> {
             }
         };
         if span == 128 {
-            let v = Expr::Call(packed_name("dup", lane, true), vec![one]);
+            let v = Expr::call(packed_name("dup", lane, true), vec![one]);
             self.write(vreg(w, 0), 128, v);
             return Some(());
         }

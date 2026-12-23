@@ -421,7 +421,7 @@ fn a_lane_halves_through_its_own_sign() {
     );
 }
 
-use super::{Expr, Key, Op};
+use super::{Expr, Helper, Key, Op};
 use crate::analysis::decompile::expr_render::{compact_literal, vector_equality};
 
 /// A float constant renders compactly, never as a 336-character decimal.
@@ -483,9 +483,9 @@ fn float_literals_keep_their_precision_and_sign() {
 /// * `gather` - The mask-gathering mnemonic.
 /// * `lanes` - The lane-comparing mnemonic.
 fn mask_of(gather: &str, lanes: &str) -> Expr {
-    Expr::Call(
+    Expr::call(
         gather.to_owned(),
-        vec![Expr::Call(
+        vec![Expr::call(
             lanes.to_owned(),
             vec![Expr::Const(1), Expr::Const(2)],
         )],
@@ -724,4 +724,24 @@ fn a_frame_address_one_path_gives_has_no_floor() {
         assert_eq!(Expr::Var(one).frame_floor(&met), None);
         assert_eq!(Expr::Var(one).frame_base(&met), Some(-0x20));
     }
+}
+
+/// An expression node takes 32 bytes, a tag beside at most 24 of payload.
+///
+/// Every block state of a decompile holds nodes by the thousand, so one
+/// wide variant is paid for by each constant and register among them.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_expression_node_takes_32_bytes() {
+    assert_eq!(size_of::<Expr>(), 32);
+}
+
+/// A substitution reaches the arguments of a packed operation and of a
+/// helper, and leaves the name, the helper and the other arguments.
+#[test]
+fn a_substitution_reaches_call_arguments() {
+    let (from, to) = (Expr::Var(Key::Tmp(1)), Expr::Const(7));
+    let rotated = |x: Expr| Expr::helper(Helper::Rotl(32), vec![x, Expr::Const(3)]);
+    let packed = |x: Expr| Expr::call("pxor".to_owned(), vec![Expr::Const(2), rotated(x)]);
+    assert_eq!(packed(from.clone()).subst(&from, &to), packed(to));
 }

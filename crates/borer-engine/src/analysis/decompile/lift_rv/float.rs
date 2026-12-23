@@ -66,7 +66,7 @@ fn libm(name: &str, fmt: Fmt, args: Vec<Expr>) -> Expr {
         Fmt::S => format!("{name}f"),
         Fmt::D => name.to_owned(),
     };
-    Expr::Call(name, args)
+    Expr::call(name, args)
 }
 
 impl Lift<'_, '_> {
@@ -349,7 +349,7 @@ impl Lift<'_, '_> {
         };
         let round = RoundToInt::new(signed, bits)?.nan_max();
         let fb = u64::from(ty(fmt).bits());
-        let v = Expr::Helper(Helper::RoundToInt(round), vec![x, Expr::Const(fb)]);
+        let v = Expr::helper(Helper::RoundToInt(round), vec![x, Expr::Const(fb)]);
         let v = if bits == 32 && self.xlen == Xlen::X64 {
             sign_extend(v, 32)
         } else {

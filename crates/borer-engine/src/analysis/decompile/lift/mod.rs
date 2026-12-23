@@ -1613,8 +1613,8 @@ fn float_lane(v: &Expr) -> Option<u8> {
         Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_lane(inner),
         Expr::Ternary(_, a, b) => either_width(float_lane(a), float_lane(b)),
         Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_lane),
-        Expr::Call(name, _) if name == "__lane_f32" => Some(32),
-        Expr::Call(name, _) if name == "__lane_f64" => Some(64),
+        Expr::Call(name, _) if name.as_str() == "__lane_f32" => Some(32),
+        Expr::Call(name, _) if name.as_str() == "__lane_f64" => Some(64),
         Expr::Const(_)
         | Expr::Var(_)
         | Expr::Str(_)
@@ -2190,7 +2190,7 @@ fn scalar_lane(v: Expr, ty: Ty) -> Expr {
         } else {
             "__lane_f64"
         };
-        return Expr::Call(lane.to_owned(), vec![v]);
+        return Expr::call(lane.to_owned(), vec![v]);
     }
     let want = ty.bits();
     let Some(have) = float_lane(&v) else {
@@ -2238,7 +2238,7 @@ fn blend_select(name: &str, args: &[Expr]) -> Option<(Expr, Ty)> {
         (false, true) if is(f, &["andps", "andpd"]) => (y, x),
         _ => return None,
     };
-    let ([m, a], [p, q]) = (andn.as_slice(), and.as_slice()) else {
+    let ([m, a], [p, q]) = (&**andn, &**and) else {
         return None;
     };
     let b = match (p == m, q == m) {

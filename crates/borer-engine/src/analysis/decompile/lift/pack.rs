@@ -855,14 +855,14 @@ impl Reader<'_> {
                 let ty = self.ty()?;
                 Expr::Bitcast(self.boxed()?, ty)
             }
-            11 => Expr::Call(self.text()?, self.operands()?),
+            11 => Expr::call(self.text()?, self.operands()?),
             12 => {
                 let ty = self.ty()?;
                 Expr::FConst(self.num()?, ty)
             }
             13 => {
                 let h = Helper::parse(&self.text()?)?;
-                Expr::Helper(h, self.operands()?)
+                Expr::helper(h, self.operands()?)
             }
             _ => return None,
         })
@@ -1161,11 +1161,11 @@ mod tests {
                         (ArgAt::Stack(0x28, 16), Expr::Sp(-0x40)),
                         (
                             ArgAt::Operand,
-                            Expr::Call("x".to_owned(), vec![Expr::Var(Key::Tmp(3))]),
+                            Expr::call("x".to_owned(), vec![Expr::Var(Key::Tmp(3))]),
                         ),
                         (
                             ArgAt::Operand,
-                            Expr::Helper(Helper::UAddO(16), vec![Expr::Const(1), Expr::Const(2)]),
+                            Expr::helper(Helper::UAddO(16), vec![Expr::Const(1), Expr::Const(2)]),
                         ),
                     ],
                     result: Some(Key::Reg(Register::RAX)),
