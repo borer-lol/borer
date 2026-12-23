@@ -1,7 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
+use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap, writes_access};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
@@ -12,7 +12,17 @@ use crate::analysis::decompile::frame::{Access, subnormal};
 ///
 /// * `instr` - The instruction.
 pub(super) fn operand_bytes(instr: &Instruction) -> i64 {
-    match instr.memory_size().size() {
+    size_bytes(instr.memory_size())
+}
+
+/// Returns how many bytes a memory size is, and as many as there are for
+/// one that does not say.
+///
+/// # Arguments
+///
+/// * `size` - The size.
+fn size_bytes(size: MemorySize) -> i64 {
+    match size.size() {
         0 => i64::MAX,
         n => i64::try_from(n).unwrap_or(i64::MAX),
     }
@@ -1084,12 +1094,31 @@ impl<'a> Exec<'_, 'a> {
     /// value that reads a slot it stores into, forgetting what those slots
     /// held. A store of unknown size reaches every slot from its address up.
     ///
+    /// A store no memory operand spells goes through a register:
+    /// `maskmovdqu xmm0, xmm1` writes at `rdi`, and `movdir64b rcx, [rdx]`,
+    /// whose operand is what it reads, at `rcx`.
+    ///
     /// # Arguments
     ///
     /// * `instr` - The instruction.
     pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
-        let addr = self.addr(instr, 0);
-        self.settle_store(&addr, operand_bytes(instr));
+        let info = self.info.info(instr);
+        let spelled = (0..instr.op_count())
+            .any(|op| instr.op_kind(op) == OpKind::Memory && writes_access(info.op_access(op)));
+        let implied = info
+            .used_memory()
+            .iter()
+            .find(|m| !spelled && writes_access(m.access()))
+            .copied();
+        let (addr, bytes) = match implied {
+            Some(m) => {
+                let base = self.reg_read(m.base());
+                let at = fold(Op::Add, base, Expr::Const(m.displacement()), 64);
+                (at, size_bytes(m.memory_size()))
+            }
+            None => (self.addr(instr, 0), operand_bytes(instr)),
+        };
+        self.settle_store(&addr, bytes);
         self.protect_memory();
     }
 
