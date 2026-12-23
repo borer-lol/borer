@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use super::classes::{class_of, deref_call, field_names};
 use super::decompile::line::opening_paren;
 use super::encode::{frame_offsets, literal, packed_components};
+use super::naming::split_params;
 use super::{Analysis, Overlay, name_of, plain_text_cached, resolve};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
@@ -687,8 +688,8 @@ pub(crate) fn result_type(sig: &str) -> Option<&str> {
     Some(ret.trim()).filter(|ret| !ret.is_empty())
 }
 
-/// The parameter texts of a signature line, split at the top-level commas
-/// of its parameter list ([`signature_split`]).
+/// The parameter texts of a signature line, split at the commas of
+/// its parameter list ([`signature_split`]) outside every bracket.
 ///
 /// # Arguments
 ///
@@ -698,7 +699,14 @@ pub(crate) fn result_type(sig: &str) -> Option<&str> {
 ///
 /// The parameters, or `None` when the line has no balanced list.
 pub(crate) fn signature_params(sig: &str) -> Option<Vec<String>> {
-    signature_split(sig).map(|(_, params)| split_args(params))
+    let (_, params) = signature_split(sig)?;
+    Some(
+        split_params(params)
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// The parameter names a function's `// signature:` line declares, in order:
@@ -2118,6 +2126,12 @@ return 0;
         assert_eq!(
             param_names("// signature: void Widget::Send(Widget *this)\n"),
             vec!["this"]
+        );
+        assert_eq!(
+            param_names(
+                "// signature: void ns::A::Put(ns::A *this, const std::pair<int, int> &a2, uint32_t a3)\n"
+            ),
+            vec!["this", "a2", "a3"]
         );
     }
 }

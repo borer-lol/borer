@@ -1719,6 +1719,213 @@ fn an_applied_class_layout_types_a_qualified_method() {
     assert!(!qualified.contains("this->f_30"), "{qualified}");
 }
 
+/// Applies the layout of a class to the methods of an image.
+///
+/// # Arguments
+///
+/// * `p` - The image, its method at 0x140001000.
+/// * `class` - The class.
+/// * `name` - The struct to define.
+///
+/// # Returns
+///
+/// The plan's lines and the method's text after the edit.
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that does not plan fails the test"
+)]
+fn laid_out(p: &borer_engine::program::Program, class: &str, name: &str) -> (Vec<String>, String) {
+    use borer_engine::analysis::apply::from_class;
+    use borer_engine::analysis::classes::class_layout;
+    use borer_engine::analysis::edit::{self, Edit, Force, Laid};
+    let a = Analysis::compute(p);
+    let mut o = Overlay::default();
+    let layout = class_layout(p, &a, &o, class).expect("class found");
+    let plan = from_class(p, &a, &o, &layout, name).expect("a plan");
+    let lines = plan.describe(&a, &o);
+    let edits = [Edit::Layout {
+        from: Laid::Class(class.to_owned()),
+        name: name.to_owned(),
+    }];
+    let made = edit::plan(p, &a, &o, &edits, Force::Refuse).expect("planned");
+    edit::commit(p, &a, &mut o, &made).expect("committed");
+    let text = decompile(p, &a, &o, 0x1_4000_1000).unwrap_or_default();
+    (lines, text)
+}
+
+/// An applied class layout types a method whose signature holds a type the
+/// prototype grammar does not spell, and the method's text names its fields.
+///
+/// A reference is the pointer it is passed as, and a pointer to a template
+/// class is `void *`, the object of a template class's own method included.
+#[test]
+fn an_applied_class_layout_types_a_method_past_its_cpp_types() {
+    let init = [
+        0x8b, 0x02, // ASM: mov eax,[rdx]
+        0x89, 0x41, 0x30, // ASM: mov [rcx+0x30],eax
+        0xf3, 0x0f, 0x11, 0x51, 0x34, // ASM: movss [rcx+0x34],xmm2
+        0x4c, 0x8d, 0x15, 0xef, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xfef]
+        0xc3, // ASM: ret
+    ];
+    let set = [
+        0x89, 0x51, 0x08, // ASM: mov [rcx+8],edx
+        0x4c, 0x8d, 0x15, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff6]
+        0xc3, // ASM: ret
+    ];
+    for (code, sig, class, proto, fields) in [
+        (
+            &init[..],
+            "void __cdecl ns::Grid::Init(const ns::Box &, float)\0",
+            "ns::Grid",
+            "void (GridS *this, const ns::Box *, float)",
+            &["this->f_30", "this->f_34"][..],
+        ),
+        (
+            &init[..],
+            "void __cdecl ns::Grid::Init(const std::vector<int> &, float)\0",
+            "ns::Grid",
+            "void (GridS *this, void *, float)",
+            &["this->f_30", "this->f_34"][..],
+        ),
+        (
+            &set[..],
+            "void __cdecl ns::Box<int>::Set(int)\0",
+            "ns::Box<int>",
+            "void (GridS *this, int)",
+            &["this->f_8"][..],
+        ),
+    ] {
+        let p = program64_with_data(code, sig.as_bytes());
+        let (lines, text) = laid_out(&p, class, "GridS");
+        assert!(!lines.iter().any(|l| l.starts_with('#')), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with(proto)), "{lines:?}");
+        for field in fields {
+            assert!(text.contains(field), "{field}: {text}");
+        }
+    }
+}
+
+/// Plans a class layout that states one field, applied to the image's
+/// methods.
+///
+/// # Arguments
+///
+/// * `p` - The image, whose method belongs to `ns::Grid`.
+/// * `o` - The prototypes stated before.
+/// * `name` - The struct to define.
+///
+/// # Returns
+///
+/// How many methods the plan types, and its lines.
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that does not plan fails the test"
+)]
+fn planned(p: &borer_engine::program::Program, o: &Overlay, name: &str) -> (usize, Vec<String>) {
+    use borer_engine::analysis::apply::from_class;
+    use borer_engine::analysis::classes::class_layout;
+    let a = Analysis::compute(p);
+    let mut layout = class_layout(p, &a, o, "ns::Grid").expect("class found");
+    let field = layout.fields.entry(0x30).or_default();
+    field.widths.insert(32);
+    let plan = from_class(p, &a, o, &layout, name).expect("a plan");
+    (plan.prototypes.len(), plan.describe(&a, o))
+}
+
+/// A method whose first parameter shows no object is left untyped with a
+/// note: the header holds another class or a declared scalar there, or the
+/// hidden result.
+///
+/// The body of `Init` never reads its `float`, so nothing tells it from a
+/// static member, and `Sum`, `Make` and `Count` are static ones. On System V
+/// the hidden result of `Cut` comes before its object.
+#[test]
+fn an_applied_class_layout_leaves_a_parameter_that_is_no_object() {
+    use borer_engine::program::BinaryFormat;
+    let store = [
+        0x8b, 0x02, // ASM: mov eax,[rdx]
+        0x89, 0x41, 0x30, // ASM: mov [rcx+0x30],eax
+        0x4c, 0x8d, 0x15, 0xf4, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff4]
+        0xc3, // ASM: ret
+    ];
+    let count = [
+        0x8d, 0x41, 0x01, // ASM: lea eax,[rcx+1]
+        0x4c, 0x8d, 0x15, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff6]
+        0xc3, // ASM: ret
+    ];
+    let cut = [
+        0x8b, 0x02, // ASM: mov eax,[rdx]
+        0x01, 0xc8, // ASM: add eax,ecx
+        0x03, 0x46, 0x08, // ASM: add eax,[rsi+8]
+        0x89, 0x07, // ASM: mov [rdi],eax
+        0x4c, 0x8d, 0x15, 0xf0, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff0]
+        0xc3, // ASM: ret
+    ];
+    let (pe, elf) = (BinaryFormat::Pe, BinaryFormat::Elf);
+    let other = "is not the object";
+    for (code, format, sig, why) in [
+        (
+            &store[..],
+            pe,
+            "void __cdecl ns::Grid::Init(const ns::Box &, float)\0",
+            other,
+        ),
+        (
+            &store[..],
+            pe,
+            "void __cdecl ns::Grid::Sum(const ns::Box &, const ns::Box &)\0",
+            other,
+        ),
+        (
+            &store[..],
+            pe,
+            "void __cdecl ns::Grid::Sum(const std::vector<int> &, int *)\0",
+            other,
+        ),
+        (
+            &store[..],
+            pe,
+            "class ns::Grid __cdecl ns::Grid::Make(const ns::Box &)\0",
+            other,
+        ),
+        (&count[..], pe, "int __cdecl ns::Grid::Count(int)\0", other),
+        (
+            &cut[..],
+            elf,
+            "ns::Box ns::Grid::Cut(const ns::Span &, int)\0",
+            "its hidden result may come before its object",
+        ),
+    ] {
+        let mut p = program64_with_data(code, sig.as_bytes());
+        p.format = format;
+        let (typed, lines) = planned(&p, &Overlay::default(), "GridS");
+        assert_eq!(typed, 0, "{sig}: {lines:?}");
+        let noted = |l: &String| l.contains("left untyped") && l.contains(why);
+        assert!(lines.iter().any(noted), "{sig}: {lines:?}");
+    }
+}
+
+/// A class layout applied under a second name says a method keeps the
+/// prototype stated before, which types its object as another struct.
+#[test]
+fn a_layout_applied_again_names_the_prototype_it_keeps() {
+    use borer_engine::analysis::protos::Proto;
+    let code = [
+        0x89, 0x51, 0x08, // ASM: mov [rcx+8],edx
+        0x4c, 0x8d, 0x15, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea r10,[rip+0xff6]
+        0xc3, // ASM: ret
+    ];
+    let p = program64_with_data(&code, b"void __cdecl ns::Grid::Set(int)\0");
+    let mut o = Overlay::default();
+    let proto = Proto::parse("void (GridS *, int)").expect("a prototype");
+    o.prototypes.insert(0x1_4000_1000, proto);
+    let (typed, lines) = planned(&p, &o, "GridT");
+    assert_eq!(typed, 0, "{lines:?}");
+    let note =
+        "# ns::Grid::Set keeps its stated prototype: its first parameter is stated as 'GridS *'";
+    assert!(lines.iter().any(|l| l == note), "{lines:?}");
+}
+
 /// A condition names its variable through a cast to a plain type, and
 /// names none where a parenthesised name is no cast.
 ///

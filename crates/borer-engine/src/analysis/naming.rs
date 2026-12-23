@@ -1463,7 +1463,7 @@ fn conversion_type(name: &str) -> Option<&str> {
 /// # Arguments
 ///
 /// * `params` - The text between the outer parentheses.
-fn split_params(params: &str) -> Vec<&str> {
+pub(super) fn split_params(params: &str) -> Vec<&str> {
     split_outside(params, ',')
 }
 

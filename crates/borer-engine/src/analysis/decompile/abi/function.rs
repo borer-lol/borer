@@ -19,7 +19,7 @@ use super::conv::{
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::{Isa, a32, a64, rv, x86::Register};
 use crate::num::from_usize;
-use crate::program::Program;
+use crate::program::{BinaryFormat, Program};
 
 /// The calling convention a function follows, by the target's name for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,6 +170,16 @@ pub(crate) struct FunctionAbi {
 /// * `this` - Whether the function takes `this`.
 pub(crate) fn indirect_result_position(this: bool) -> usize {
     usize::from(this)
+}
+
+/// Tells whether the target passes a hidden result pointer before the
+/// object, as System V's C++ ABI does and Microsoft's does not.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+pub(crate) fn result_before_object(program: &Program) -> bool {
+    matches!(program.format, BinaryFormat::Elf | BinaryFormat::MachO)
 }
 
 /// Tells whether a function preserves a register for its caller, so a
