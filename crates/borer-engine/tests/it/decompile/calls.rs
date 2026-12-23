@@ -81,6 +81,50 @@ fn a_register_written_out_before_the_call_is_still_its_argument() {
     assert!(text.contains("sub_140001040(7, var1)"), "{text}");
 }
 
+/// A call keeps its argument when the walk of its callee's parameters
+/// reaches its bound before the block that reads it.
+///
+/// The callee writes ten argument registers, each on one side of a branch,
+/// so every block of the chain after them is met with any of 1,024 sets of
+/// registers written: eight blocks are 8,192 states, twice the bound. Only
+/// the block after the chain, `mov rax,rdi; ret`, reads a parameter.
+#[test]
+fn a_call_keeps_its_argument_when_the_parameter_walk_is_cut() {
+    use borer_engine::program::{Arch, BinaryFormat, Program, Section};
+    let mut code = vec![
+        0xbf, 0x05, 0x00, 0x00, 0x00, // ASM: mov edi, 5
+        0xe8, 0x06, 0x00, 0x00, 0x00, // ASM: call 0x1010
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0x74, 0x02, 0x89, 0xc7, // ASM: je +2; mov edi, eax
+        0x74, 0x02, 0x89, 0xc6, // ASM: je +2; mov esi, eax
+        0x74, 0x02, 0x89, 0xc2, // ASM: je +2; mov edx, eax
+        0x74, 0x02, 0x89, 0xc1, // ASM: je +2; mov ecx, eax
+        0x74, 0x03, 0x41, 0x89, 0xc0, // ASM: je +3; mov r8d, eax
+        0x74, 0x03, 0x41, 0x89, 0xc1, // ASM: je +3; mov r9d, eax
+        0x74, 0x04, 0x66, 0x0f, 0x6e, 0xc0, // ASM: je +4; movd xmm0, eax
+        0x74, 0x04, 0x66, 0x0f, 0x6e, 0xc8, // ASM: je +4; movd xmm1, eax
+        0x74, 0x04, 0x66, 0x0f, 0x6e, 0xd0, // ASM: je +4; movd xmm2, eax
+        0x74, 0x04, 0x66, 0x0f, 0x6e, 0xd8, // ASM: je +4; movd xmm3, eax
+    ]);
+    for to_ret in [32, 28, 24, 20, 16, 12, 8, 4] {
+        code.extend([0x85, 0xc0, 0x75, to_ret]); // ASM: test eax, eax; jne the last ret
+    }
+    code.extend([
+        0x48, 0x89, 0xf8, // ASM: mov rax, rdi
+        0xc3, // ASM: ret
+        0xc3, // ASM: ret
+    ]);
+    let size = borer_engine::num::from_usize(code.len());
+    let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+    let mut p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+    p.format = BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1000);
+    assert!(text.contains("sub_1010(5)"), "{text}");
+}
+
 /// A PLT stub for a function the image defines itself takes that name.
 ///
 /// A shared object calls its own exports through `jmp [slot]` stubs whose
