@@ -269,7 +269,7 @@ fn collect(p: &Program, a: &Analysis, o: &Overlay) -> Decoded {
         let Ok(reach) = reach_of(p, a, o, decoder) else {
             continue;
         };
-        let gathered = gather(p, a, o, &reach, CALLERS_MAX);
+        let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
         let sites: Vec<(u64, u64, Vec<CallArg>)> = gathered
             .found
             .iter()
