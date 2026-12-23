@@ -350,12 +350,12 @@ fn hostile_names_read_back_and_shared_ones_link_nowhere() {
         spelled(&non_ascii, "naïve"),
         [(Kind::Function, Some(Ref::Function(at(2))))]
     );
-    for k in [4, 5, 6] {
+    for k in [2, 4, 5, 6] {
         let words = linked(k);
         assert!(!words.is_empty(), "{} is never linked:\n{text}", names[k]);
         assert!(words.iter().all(|w| w == names[k]), "{words:?}:\n{text}");
     }
-    for k in [0, 1, 2, 3, 7, 8, 9] {
+    for k in [0, 1, 3, 7, 8, 9] {
         assert!(linked(k).is_empty(), "{} is linked:\n{text}", names[k]);
     }
     let twins: Vec<_> = all.iter().filter(|(_, w, ..)| w == "twin").collect();

@@ -80,3 +80,26 @@ fn polishing_checks_for_do_loops_before_the_loop_passes() {
     let out = polish(looped, 64, &packs);
     assert!(!out.contains("do {") && out.contains("while ("), "{out}");
 }
+
+/// Names and strings outside ASCII stay byte for byte, on the line whose
+/// pointer test becomes `nullptr` and on a line without one.
+#[test]
+fn a_null_test_keeps_the_non_ascii_text_around_it() {
+    let raw = concat!(
+        "// signature: int32_t f(uint32_t*a1, int32_t a2)\n",
+        "if (naïve(\"größe\") || a1 == 0 || naïve(\"a1 == 0 é\")) {\n",
+        "  return 1;\n",
+        "}\n",
+        "größe(\"日本 \\\" a1 == 0\", a2);\n",
+        "return 0;\n",
+    );
+    let out = polish(raw, 64, &borer_engine::pack::Packs::default());
+    assert!(
+        out.contains("if (naïve(\"größe\") || a1 == nullptr || naïve(\"a1 == 0 é\")) {\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\ngröße(\"日本 \\\" a1 == 0\", a2);\n"),
+        "{out}"
+    );
+}
