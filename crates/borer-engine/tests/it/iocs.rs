@@ -12,6 +12,7 @@
 use borer_engine::analysis::render::iocs_tsv;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::ioc::{Kind, classify};
+use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 /// A raw x64 image whose read-only data holds planted strings: real
@@ -355,4 +356,130 @@ fn a_caller_too_large_to_decompile_is_counted_unread() {
         "{out}"
     );
     assert_eq!(a.derived.held("plain_text"), 0, "{out}");
+}
+
+/// Returns an image of `callers` functions, `0x40` apart from `0x1000`, the
+/// `i`th passing `C:\demo\create_<i>.txt` to `CreateFileW` and
+/// `C:\demo\delete_<i>.txt` to `DeleteFileW`, `<i>` in three digits.
+///
+/// # Arguments
+///
+/// * `callers` - How many functions; at most 128 fit.
+fn two_api_callers(callers: usize) -> Program {
+    const CREATE_SLOT: usize = 0x7000;
+    const DELETE_SLOT: usize = 0x7008;
+    let mut bytes = vec![0u8; 0x8000];
+    bytes[0x1000..0x3000].fill(0xcc);
+    let mut ranges = Vec::new();
+    for i in 0..callers {
+        let start = 0x1000 + i * 0x40;
+        let mut code = vec![0x48u8, 0x83, 0xec, 0x28]; // ASM: sub rsp, 0x28
+        for (k, (verb, slot)) in [("create", CREATE_SLOT), ("delete", DELETE_SLOT)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = 0x3000 + (2 * i + k) * 0x40;
+            let text: Vec<u8> = format!("C:\\demo\\{verb}_{i:03}.txt")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            bytes[path..path + text.len()].copy_from_slice(&text);
+            for (opcode, target) in [
+                (&[0x48u8, 0x8d, 0x0d][..], path), // ASM: lea rcx, [rip+disp]
+                (&[0xff, 0x15][..], slot),         // ASM: call [rip+disp]
+            ] {
+                code.extend(opcode);
+                let next = start + code.len() + 4;
+                code.extend(lo32(from_usize(target - next)).to_le_bytes());
+            }
+        }
+        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp, 0x28; ret
+        let end = start + code.len();
+        bytes[start..end].copy_from_slice(&code);
+        ranges.push((from_usize(start), from_usize(end)));
+    }
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0,
+        Some(0x1000),
+        vec![
+            Section::mapped(".text", 0x1000, 0x1000, 0x2000, false, true),
+            Section::mapped(".rdata", 0x3000, 0x3000, 0x5000, false, false),
+        ],
+    );
+    p.symbols = [("CreateFileW", CREATE_SLOT), ("DeleteFileW", DELETE_SLOT)]
+        .into_iter()
+        .map(|(api, slot)| Symbol {
+            name: format!("KERNEL32.dll!{api}"),
+            addr: from_usize(slot),
+            kind: SymbolKind::Import,
+        })
+        .collect();
+    p.function_ranges = ranges;
+    p
+}
+
+/// Returns the values `out` lists from the call argument `source`, in
+/// listing order.
+///
+/// # Arguments
+///
+/// * `out` - The listing.
+/// * `source` - The source as a row writes it, `call:<api>,a<N>`.
+fn passed_values<'a>(out: &'a str, source: &str) -> Vec<&'a str> {
+    out.lines()
+        .filter(|l| l.split_whitespace().nth(2) == Some(source))
+        .filter_map(|l| l.split_whitespace().last())
+        .collect()
+}
+
+/// A function calling two naming APIs is one caller: 51 such functions are
+/// under the bound of 100, so both paths of each are listed, each under the
+/// API it is passed to, and no caller is said to be left.
+#[test]
+fn a_caller_of_two_naming_apis_counts_once() {
+    let p = two_api_callers(51);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    for (verb, source) in [
+        ("create", "call:CreateFileW,a1"),
+        ("delete", "call:DeleteFileW,a1"),
+    ] {
+        let out = iocs_tsv(&p, &a, &o, &format!("{verb}_")).expect("iocs");
+        let expected: Vec<String> = (0..51)
+            .map(|i| format!("C:\\demo\\{verb}_{i:03}.txt"))
+            .collect();
+        assert_eq!(passed_values(&out, source), expected, "{out}");
+        assert!(!out.contains("# naming API callers:"), "{out}");
+    }
+}
+
+/// Past 100 distinct callers the rest are left and counted as functions,
+/// and a caller read has the arguments of every naming API it calls listed.
+#[test]
+fn callers_past_the_first_hundred_are_counted_as_functions() {
+    let p = two_api_callers(101);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let last_read = iocs_tsv(&p, &a, &o, "_099").expect("iocs");
+    assert!(
+        last_read.contains(
+            "\n# naming API callers: 100 of 101 callers read (1 caller past the first 100)\n"
+        ),
+        "{last_read}"
+    );
+    assert_eq!(
+        passed_values(&last_read, "call:CreateFileW,a1"),
+        ["C:\\demo\\create_099.txt"],
+        "{last_read}"
+    );
+    assert_eq!(
+        passed_values(&last_read, "call:DeleteFileW,a1"),
+        ["C:\\demo\\delete_099.txt"],
+        "{last_read}"
+    );
+    let left = iocs_tsv(&p, &a, &o, "_100").expect("iocs");
+    assert!(left.contains("C:\\demo\\create_100.txt"), "{left}");
+    assert!(!left.contains("call:"), "{left}");
 }

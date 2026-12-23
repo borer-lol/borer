@@ -73,43 +73,6 @@ pub(super) const TOO_LARGE: Cause = Cause::TooLarge {
     blocks: BUDGET_BLOCKS,
 };
 
-/// How many callers one read may decompile; never more than its bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cap {
-    /// Most callers this read decompiles, at most `stated`.
-    left: usize,
-    /// The bound the read is under, as its coverage states it: `left` is
-    /// what a bound shared by several reads still allows.
-    stated: usize,
-}
-
-impl Cap {
-    /// Returns a cap of `n` callers no other read shares.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Most callers the read decompiles.
-    #[must_use]
-    pub(super) fn whole(n: usize) -> Cap {
-        Cap { left: n, stated: n }
-    }
-
-    /// Returns the part of a bound of `stated` callers shared by several
-    /// reads that is left once `spent` were decompiled.
-    ///
-    /// # Arguments
-    ///
-    /// * `stated` - The bound the reads share.
-    /// * `spent` - Callers the earlier reads decompiled.
-    #[must_use]
-    pub(super) fn shared(stated: usize, spent: usize) -> Cap {
-        Cap {
-            left: stated.saturating_sub(spent),
-            stated,
-        }
-    }
-}
-
 /// What a callee is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reach {
@@ -349,9 +312,6 @@ pub(super) struct Gathered {
     pub(super) callers: Coverage<Caller>,
     /// What became of each of those functions.
     pub(super) outcomes: BTreeMap<u64, Outcome>,
-    /// The callers the read tried to decompile, read or not: what it spent
-    /// of its cap.
-    pub(super) attempted: usize,
     /// The call sites: how many the decompiled text records, and why the
     /// rest are not.
     pub(super) sites: Coverage<Site>,
@@ -465,7 +425,13 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// * `o` - User names.
 /// * `reach` - What the callee is reached through.
 /// * `cap` - Most callers decompiled; the rest are counted.
-pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap: Cap) -> Gathered {
+pub(super) fn gather(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    reach: &Reach,
+    cap: usize,
+) -> Gathered {
     let XrefCallers {
         functions: callers,
         mut branches,
@@ -476,18 +442,11 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         .copied()
         .partition(|&c| Size::of(a, c).too_large());
     coverage.cut(TOO_LARGE, too_large.len());
-    coverage.cut(
-        Cause::PastFirst(cap.stated),
-        fits.len().saturating_sub(cap.left),
-    );
+    coverage.cut(Cause::PastFirst(cap), fits.len().saturating_sub(cap));
     let mut outcomes: BTreeMap<u64, Outcome> =
         too_large.iter().map(|&c| (c, Outcome::TooLarge)).collect();
-    outcomes.extend(
-        fits.iter()
-            .skip(cap.left)
-            .map(|&c| (c, Outcome::PastCap(cap.stated))),
-    );
-    fits.truncate(cap.left);
+    outcomes.extend(fits.iter().skip(cap).map(|&c| (c, Outcome::PastCap(cap))));
+    fits.truncate(cap);
     let read_list = fits;
     let decompiled = crate::analysis::striped_with(
         &read_list,
@@ -547,7 +506,6 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         found,
         callers: coverage,
         outcomes,
-        attempted: read_list.len(),
         sites,
     }
 }
@@ -803,7 +761,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let gathered = gather(p, a, o, &reach, Cap::whole(CALLERS_MAX));
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;
