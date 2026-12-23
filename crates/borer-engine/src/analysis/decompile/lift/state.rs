@@ -1318,7 +1318,7 @@ impl<'a> Exec<'_, 'a> {
         stack.push(key);
         self.protect_readers(key, stack, live);
         stack.pop();
-        self.protect_flags(&|e: &Expr| e.mentions(key));
+        self.protect_flags(&|e: &Expr| e.may_read(key));
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
@@ -2275,7 +2275,7 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn clobber(&mut self, key: Key) {
         self.end_fact(&|e: &Expr| e.is_var(key));
         self.protect_readers(key, &mut Vec::new(), None);
-        self.protect_flags(&|e: &Expr| e.mentions(key));
+        self.protect_flags(&|e: &Expr| e.may_read(key));
         self.env.vals.remove(&key);
         self.env.forget_object(key);
         self.env.narrow.remove(&key);
