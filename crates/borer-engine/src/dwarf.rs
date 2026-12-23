@@ -138,6 +138,23 @@ const TAG_ENUMERATOR: u64 = 0x28;
 const TAG_TYPEDEF: u64 = 0x16;
 /// `DW_TAG_subrange_type`: the index range of an array, a child of it.
 const TAG_SUBRANGE: u64 = 0x21;
+/// `DW_TAG_imported_declaration`: a C++ `using` of one name.
+const TAG_IMPORTED_DECLARATION: u64 = 0x08;
+/// `DW_TAG_imported_module`: a C++ `using namespace`.
+const TAG_IMPORTED_MODULE: u64 = 0x3a;
+/// `DW_TAG_template_type_parameter`: a type a template was given.
+const TAG_TEMPLATE_TYPE: u64 = 0x2f;
+/// `DW_TAG_template_value_parameter`: a value a template was given.
+const TAG_TEMPLATE_VALUE: u64 = 0x30;
+/// `DW_TAG_call_site`: a call in a function's body.
+const TAG_CALL_SITE: u64 = 0x48;
+/// `DW_TAG_call_site_parameter`: what one call passes.
+const TAG_CALL_SITE_PARAMETER: u64 = 0x49;
+/// `DW_TAG_GNU_call_site`: [`TAG_CALL_SITE`] as GCC wrote it before DWARF 5.
+const TAG_GNU_CALL_SITE: u64 = 0x4109;
+/// `DW_TAG_GNU_call_site_parameter`: [`TAG_CALL_SITE_PARAMETER`] as GCC wrote
+/// it before DWARF 5.
+const TAG_GNU_CALL_SITE_PARAMETER: u64 = 0x410a;
 /// `DW_AT_upper_bound`: a subrange's last index.
 const AT_UPPER_BOUND: u64 = 0x2f;
 /// `DW_AT_count`: a subrange's element count.
@@ -1210,7 +1227,14 @@ fn record_type_node(
             | 0x1d
             | 0x39
             | 0x3c
-            | 0x48
+            | TAG_IMPORTED_DECLARATION
+            | TAG_IMPORTED_MODULE
+            | TAG_TEMPLATE_TYPE
+            | TAG_TEMPLATE_VALUE
+            | TAG_CALL_SITE
+            | TAG_CALL_SITE_PARAMETER
+            | TAG_GNU_CALL_SITE
+            | TAG_GNU_CALL_SITE_PARAMETER
             | TAG_SUBPROGRAM
             | TAG_FORMAL_PARAMETER
             | TAG_VARIABLE
@@ -1986,7 +2010,7 @@ impl Debug {
     pub(crate) fn note(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "{} debug info entr{} past a unit's memory cap, or the file's, left out, so some functions, types, array lengths and inlined names read as unknown",
+                "{} debug info entr{} past the memory a file of this size may take left out, so some functions, types, array lengths and inlined names read as unknown",
                 self.skipped,
                 if self.skipped == 1 { "y" } else { "ies" }
             )
