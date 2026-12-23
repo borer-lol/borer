@@ -980,6 +980,69 @@ fn a_result_one_arm_replaces_has_no_class_after_the_join() {
     assert!(!text.contains("sub_140001050("), "{text}");
 }
 
+/// A variable nothing reads past a join keeps the object it had, whatever
+/// an arm puts in its register: no statement assigns it, and a copy still
+/// names it.
+///
+/// `rbx` is the `Foo` the callee returned, which the text calls `rax`, and
+/// each arm leaves another value in the register: `a1`, a `Bar`, or null.
+#[test]
+fn a_register_nothing_reads_keeps_its_variables_class_after_the_join() {
+    let code = [
+        0x56, // ASM: push rsi
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0xf1, // ASM: mov rsi,rcx
+        0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0xd8, // ASM: mov rbx,rax
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x05, // ASM: je 0x14000101b
+        0x48, 0x8b, 0xc6, // ASM: mov rax,rsi
+        0xeb, 0x02, // ASM: jmp 0x14000101d
+        0x33, 0xc0, // ASM: xor eax,eax
+        0x48, 0x8b, 0xcb, // ASM: mov rcx,rbx
+        0x48, 0x8b, 0x13, // ASM: mov rdx,[rbx]
+        0xff, 0x52, 0x08, // ASM: call [rdx+8]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0x5b, // ASM: pop rbx
+        0x5e, // ASM: pop rsi
+        0xc3, // ASM: ret
+    ];
+    let text = with_foo_and_bar(&code, &[(0, "Bar")]);
+    assert!(text.contains("sub_140001050("), "{text}");
+    assert!(!text.contains("sub_140001060("), "{text}");
+}
+
+/// A number one arm leaves in a register nothing reads takes no class from
+/// the variable of that name.
+///
+/// `rbx` is the `Foo` the callee returned, which the text calls `rax`, and
+/// one arm leaves 1 in the register.
+#[test]
+fn a_number_in_a_register_nothing_reads_takes_no_class_after_the_join() {
+    let code = [
+        0x56, // ASM: push rsi
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0xf1, // ASM: mov rsi,rcx
+        0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0xd8, // ASM: mov rbx,rax
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x05, // ASM: je 0x14000101b
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0x48, 0x8b, 0xcb, // ASM: mov rcx,rbx
+        0x48, 0x8b, 0x13, // ASM: mov rdx,[rbx]
+        0xff, 0x52, 0x08, // ASM: call [rdx+8]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0x5b, // ASM: pop rbx
+        0x5e, // ASM: pop rsi
+        0xc3, // ASM: ret
+    ];
+    let text = with_foo_and_bar(&code, &[]);
+    assert!(text.contains("sub_140001050("), "{text}");
+    assert!(!text.contains("->vtable["), "{text}");
+}
+
 /// A variable each arm gives a different object of one class has that
 /// class past the join.
 ///

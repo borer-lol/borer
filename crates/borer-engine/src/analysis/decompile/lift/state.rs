@@ -15,7 +15,7 @@ use crate::analysis::decompile::frame::{Access, subnormal};
 /// # Arguments
 ///
 /// * `k` - The variable.
-fn is_register(k: Key) -> bool {
+pub(in crate::analysis::decompile) fn is_register(k: Key) -> bool {
     use crate::isa::{a32, a64, rv};
     match k {
         Key::Reg(_) | Key::A64(a64::Reg::X(_) | a64::Reg::V(_)) => true,

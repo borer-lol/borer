@@ -8,6 +8,31 @@
 use super::*;
 use crate::analysis::sdk;
 
+/// What a block leaves over the edge to a join.
+pub(in crate::analysis::decompile) struct Edge<'e> {
+    /// The state the block ends in.
+    pub(in crate::analysis::decompile) out: &'e Env,
+    /// The variables the block assigns at its end, each with the value it
+    /// writes; every other pending value leaves its variable as it was.
+    pub(in crate::analysis::decompile) assigned: BTreeMap<Key, &'e Expr>,
+}
+
+impl Edge<'_> {
+    /// Returns the class variable `k` has past the edge: the one of the
+    /// value assigned to it there, or the one it had.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Per-function state.
+    /// * `k` - The variable.
+    fn class(&self, ctx: &Ctx<'_>, k: Key) -> Option<String> {
+        match self.assigned.get(&k) {
+            Some(v) => self.out.class_of_expr(ctx, v),
+            None => self.out.classes.get(&k).cloned(),
+        }
+    }
+}
+
 impl Env {
     /// Returns the class of the object a value points at: a variable's class
     /// ([`Env::class_of_key`]), for a local's address the type of the object
@@ -103,48 +128,51 @@ impl Env {
             .map(str::to_owned)
     }
 
-    /// Sets the classes a join gives the variables it knows no value of,
-    /// each the class every edge leaves the variable with.
-    ///
-    /// Such a variable is its own text value in the block, so an edge that
-    /// holds a value for it writes that value out at its end, and the
-    /// variable then has the value's class, or none, whatever class the
-    /// variable had before. A null points at no object, so an edge that
-    /// leaves one says nothing against the class the others agree on.
+    /// Tells whether the class of any object is known: of one a variable
+    /// points at, or of one a pending value does.
     ///
     /// # Arguments
     ///
     /// * `ctx` - Per-function state.
-    /// * `edges` - The state each predecessor leaves.
-    pub(in crate::analysis::decompile) fn join_classes<'e>(
+    pub(in crate::analysis::decompile) fn knows_class(&self, ctx: &Ctx<'_>) -> bool {
+        !self.classes.is_empty()
+            || self
+                .vals
+                .values()
+                .any(|v| self.class_of_expr(ctx, v).is_some())
+    }
+
+    /// Sets the class each variable has past a join: the one every edge
+    /// leaves it with ([`Edge::class`]).
+    ///
+    /// A null points at no object, so an edge that assigns one says nothing
+    /// against the class the others agree on.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Per-function state.
+    /// * `edges` - What each predecessor leaves.
+    pub(in crate::analysis::decompile) fn join_classes(
         &mut self,
         ctx: &Ctx<'_>,
-        edges: impl Iterator<Item = &'e Env> + Clone,
+        edges: &[Edge<'_>],
     ) {
-        let left = |edge: &Env, k: Key| match edge.vals.get(&k) {
-            Some(v) => edge.class_of_expr(ctx, v),
-            None => edge.classes.get(&k).cloned(),
-        };
-        let Some(first) = edges.clone().next() else {
-            return;
-        };
-        let agreed: Vec<(Key, String)> = first
+        let Some(first) = edges.first() else { return };
+        self.classes = first
+            .out
             .classes
             .keys()
-            .chain(first.vals.keys())
-            .filter(|k| !self.vals.contains_key(*k))
+            .chain(first.assigned.keys())
             .filter_map(|&k| {
-                let mut objects = edges
-                    .clone()
-                    .filter(|edge| edge.vals.get(&k) != Some(&Expr::Const(0)))
-                    .map(|edge| left(edge, k));
-                let class = objects.next()??;
-                objects
+                let mut classes = edges
+                    .iter()
+                    .filter(|edge| edge.assigned.get(&k) != Some(&&Expr::Const(0)))
+                    .map(|edge| edge.class(ctx, k));
+                let class = classes.next()??;
+                classes
                     .all(|other| other.as_ref() == Some(&class))
                     .then_some((k, class))
             })
             .collect();
-        self.classes.retain(|k, _| self.vals.contains_key(k));
-        self.classes.extend(agreed);
     }
 }
