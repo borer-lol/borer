@@ -473,6 +473,50 @@ pub struct Signature {
     /// the declared parameters: a class returned by value, which MSVC's
     /// `__FUNCSIG__` elaborates as `class`/`struct`/`union`.
     pub by_pointer: bool,
+    /// What the string states about the object the function is called on.
+    pub object: ObjectClaim,
+}
+
+/// What a signature string states about the object its function is called on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectClaim {
+    /// It says `static`: there is none.
+    Static,
+    /// It says `virtual`: there is one.
+    Virtual,
+    /// It declares what only a method can be: a `const` function, a
+    /// constructor, a destructor or a conversion.
+    Method,
+    /// It says nothing: a method, a function of a namespace or, from MSVC,
+    /// which leaves `static` out, a static method.
+    Unsaid,
+}
+
+impl Signature {
+    /// Tells whether the function takes an object before its parameters.
+    ///
+    /// Where the string leaves it open, a function with a qualified name
+    /// takes one when it has more argument places than the string declares.
+    ///
+    /// # Arguments
+    ///
+    /// * `places` - How many argument places its code reads or a call passes.
+    pub(crate) fn takes_object(&self, places: usize) -> bool {
+        match self.object {
+            ObjectClaim::Static => false,
+            ObjectClaim::Virtual | ObjectClaim::Method => true,
+            ObjectClaim::Unsaid => {
+                classes::class_of(&self.name).is_some()
+                    && places > self.params.len() + usize::from(self.by_pointer)
+            }
+        }
+    }
+
+    /// Tells whether the string leaves room for an object, however many
+    /// argument places there are.
+    pub(crate) fn may_take_object(&self) -> bool {
+        self.takes_object(usize::MAX)
+    }
 }
 
 /// One reference site pointing at a target address.

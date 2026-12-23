@@ -2711,10 +2711,7 @@ impl Exec<'_, '_> {
         };
         let hidden = usize::from(sig.by_pointer);
         let reads = self.callee_reg_params(target).unwrap_or(0);
-        let member = sig.is_const
-            || (crate::analysis::classes::class_of(&sig.name).is_some()
-                && reads > sig.params.len() + hidden);
-        let lead = usize::from(member) + hidden;
+        let lead = usize::from(sig.takes_object(reads)) + hidden;
         for (p, r) in self.ctx.conv.args.iter().enumerate() {
             let Some(Expr::Sp(k)) = self.env.vals.get(&Key::Reg(*r)) else {
                 continue;
