@@ -333,6 +333,23 @@ pub(super) struct SplitWatch {
     starts: Vec<u64>,
     /// Callees found never to return since the last look.
     noreturn: Vec<u64>,
+    /// The functions whose own `catch` or `__except` may take what they
+    /// throw and resume them ([`crate::unwind::catching`]).
+    catching: FxHashSet<u64>,
+}
+
+impl SplitWatch {
+    /// Returns a watch that has seen no function yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image, for the functions that catch.
+    pub(super) fn of(program: &Program) -> Self {
+        Self {
+            catching: crate::unwind::catching(program),
+            ..Self::default()
+        }
+    }
 }
 
 impl WalkState<'_> {
@@ -708,10 +725,18 @@ impl WalkState<'_> {
     /// the fuel cut has an edge to a block it lacks, so it is none either, nor
     /// is a function no block was read of.
     ///
+    /// A function that catches is never proven so: the throw or fault its
+    /// path ends in may be the one it catches, and it then goes on at code
+    /// the walk may not have. `__CxxFrameHandler3` names that code only
+    /// through its catch funclets, found later.
+    ///
     /// # Arguments
     ///
     /// * `f` - The walked function.
     fn ends_every_path(&self, f: &Function) -> bool {
+        if self.split.catching.contains(&f.entry) {
+            return false;
+        }
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
         let mut ends = false;
         let mut closed = !f.blocks.is_empty();
