@@ -546,22 +546,7 @@ fn resolve(p: &Program, a: &Analysis, o: &Overlay) -> Resolved {
 /// Each slot's resolvers in symbol order; with a cancel raised, the slots
 /// read before it.
 fn resolver_slots(p: &Program) -> BTreeMap<u64, Vec<&'static Resolver>> {
-    let mut slots: BTreeMap<u64, Vec<&'static Resolver>> = BTreeMap::new();
-    for s in p
-        .symbols
-        .iter()
-        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
-        .take_while(|_| !crate::cancel::Cancel::raised())
-    {
-        let bare = bare_name(&s.name);
-        if let Some(resolver) = RESOLVERS.iter().find(|r| r.api == bare) {
-            let at = slots.entry(s.addr).or_default();
-            if !at.contains(&resolver) {
-                at.push(resolver);
-            }
-        }
-    }
-    slots
+    imported_at(p, |api| RESOLVERS.iter().find(|r| r.api == api))
 }
 
 /// Returns the calls one resolver caller makes to a resolver, read from its

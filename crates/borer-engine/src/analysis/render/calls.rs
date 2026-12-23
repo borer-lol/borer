@@ -139,43 +139,6 @@ pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverag
     (read, coverage)
 }
 
-/// How many callers one read may decompile; never more than its bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Cap {
-    /// Most callers this read decompiles, at most `stated`.
-    left: usize,
-    /// The bound the read is under, as its coverage states it: `left` is
-    /// what a bound shared by several reads still allows.
-    stated: usize,
-}
-
-impl Cap {
-    /// Returns a cap of `n` callers no other read shares.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Most callers the read decompiles.
-    #[must_use]
-    pub(super) fn whole(n: usize) -> Cap {
-        Cap { left: n, stated: n }
-    }
-
-    /// Returns the part of a bound of `stated` callers shared by several
-    /// reads that is left once `spent` were decompiled.
-    ///
-    /// # Arguments
-    ///
-    /// * `stated` - The bound the reads share.
-    /// * `spent` - Callers the earlier reads decompiled.
-    #[must_use]
-    pub(super) fn shared(stated: usize, spent: usize) -> Cap {
-        Cap {
-            left: stated.saturating_sub(spent),
-            stated,
-        }
-    }
-}
-
 /// What a callee is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reach {
@@ -284,6 +247,39 @@ impl Reach {
             .and_then(|f| f.thunk)
             .filter(|s| self.slots.contains(s))
     }
+}
+
+/// Returns what `of` makes of each import, by slot, each value once a slot
+/// however many import symbols name it there.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image, for its import symbols.
+/// * `of` - What a bare import name stands for, `None` for one to skip.
+///
+/// # Returns
+///
+/// Each slot's values in symbol order; with a cancel raised, the slots
+/// read before it.
+pub(super) fn imported_at<T: PartialEq>(
+    p: &Program,
+    of: impl Fn(&str) -> Option<T>,
+) -> BTreeMap<u64, Vec<T>> {
+    let mut slots: BTreeMap<u64, Vec<T>> = BTreeMap::new();
+    for s in p
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
+        .take_while(|_| !crate::cancel::Cancel::raised())
+    {
+        if let Some(value) = of(bare_name(&s.name)) {
+            let at = slots.entry(s.addr).or_default();
+            if !at.contains(&value) {
+                at.push(value);
+            }
+        }
+    }
+    slots
 }
 
 /// The entries of the functions that are one jump through `slot`, read
@@ -415,9 +411,6 @@ pub(super) struct Gathered {
     pub(super) callers: Coverage<Caller>,
     /// What became of each of those functions.
     pub(super) outcomes: BTreeMap<u64, Outcome>,
-    /// The callers the read tried to decompile, read or not: what it spent
-    /// of its cap.
-    pub(super) attempted: usize,
     /// The call sites: how many the decompiled text records, and why the
     /// rest are not.
     pub(super) sites: Coverage<Site>,
@@ -516,7 +509,8 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// callers.
 ///
 /// The candidates are the functions [`xref_callers`] lists, less those too
-/// large to decompile ([`Size::too_large`]), up to the cap. Each is
+/// large to decompile ([`Size::too_large`]), up to the cap, the lowest
+/// `rank` first and the lowest addresses first within one. Each is
 /// decompiled once, through the memo and across the cores, and its recorded
 /// calls ([`call_sites`]) that reach the callee are the sites: a call
 /// through a register loaded from the slot is found that way too. A call or
@@ -531,7 +525,15 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// * `o` - User names.
 /// * `reach` - What the callee is reached through.
 /// * `cap` - Most callers decompiled; the rest are counted.
-pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap: Cap) -> Gathered {
+/// * `rank` - A caller's place in the order the cap is spent in.
+pub(super) fn gather(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    reach: &Reach,
+    cap: usize,
+    rank: impl Fn(u64) -> usize,
+) -> Gathered {
     let XrefCallers {
         functions: callers,
         mut branches,
@@ -541,19 +543,13 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         .iter()
         .copied()
         .partition(|&c| Size::of(a, c).too_large());
+    fits.sort_by_key(|&c| rank(c));
     coverage.cut(TOO_LARGE, too_large.len());
-    coverage.cut(
-        Cause::PastFirst(cap.stated),
-        fits.len().saturating_sub(cap.left),
-    );
+    coverage.cut(Cause::PastFirst(cap), fits.len().saturating_sub(cap));
     let mut outcomes: BTreeMap<u64, Outcome> =
         too_large.iter().map(|&c| (c, Outcome::TooLarge)).collect();
-    outcomes.extend(
-        fits.iter()
-            .skip(cap.left)
-            .map(|&c| (c, Outcome::PastCap(cap.stated))),
-    );
-    fits.truncate(cap.left);
+    outcomes.extend(fits.iter().skip(cap).map(|&c| (c, Outcome::PastCap(cap))));
+    fits.truncate(cap);
     let read_list = fits;
     let decompiled = crate::analysis::striped_with(
         &read_list,
@@ -613,7 +609,6 @@ pub(super) fn gather(p: &Program, a: &Analysis, o: &Overlay, reach: &Reach, cap:
         found,
         callers: coverage,
         outcomes,
-        attempted: read_list.len(),
         sites,
     }
 }
@@ -869,7 +864,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let gathered = gather(p, a, o, &reach, Cap::whole(CALLERS_MAX));
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;

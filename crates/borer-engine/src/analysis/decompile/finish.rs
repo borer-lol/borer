@@ -1267,7 +1267,7 @@ pub(super) fn spell_nullptr(text: &str) -> String {
         if line.trim_start().starts_with("//") {
             out.push_str(line);
         } else {
-            out.push_str(&rewrite_nullptr(line, &names));
+            rewrite_nullptr(&mut out, line, &names);
         }
         out.push('\n');
     }
@@ -1388,62 +1388,46 @@ fn trailing_ident(text: &str) -> Option<&str> {
         .then_some(word)
 }
 
-/// Replaces pointer zero tests on one line, leaving strings and comments.
+/// Appends one line with its pointer zero tests spelled `nullptr`, leaving
+/// strings and comments.
 ///
 /// # Arguments
 ///
+/// * `out` - The text the line is appended to.
 /// * `line` - One line of pseudo-C.
 /// * `names` - Pointer names declared in the function.
-fn rewrite_nullptr(line: &str, names: &BTreeSet<String>) -> String {
+fn rewrite_nullptr(out: &mut String, line: &str, names: &BTreeSet<String>) {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
     let mut i = 0;
     let mut quote = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(&c) = bytes.get(i) {
         if quote {
-            out.push(c as char);
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            quote = true;
-            out.push('"');
-            i += 1;
+            quote = c != b'"';
+            i += if c == b'\\' { 2 } else { 1 };
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            out.push_str(line.get(i..).unwrap_or(""));
             break;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let rest = line.get(i + 2..).unwrap_or("");
-            let Some(end) = rest.find("*/") else {
-                out.push_str(line.get(i..).unwrap_or(""));
+            let Some(end) = line[i + 2..].find("*/") else {
                 break;
             };
-            let stop = i + 2 + end + 2;
-            out.push_str(line.get(i..stop).unwrap_or(""));
-            i = stop;
+            i += 2 + end + 2;
             continue;
         }
         if let Some(span) = null_compare(line, i, names) {
+            out.push_str(&line[copied..i]);
             out.push_str("nullptr");
+            copied = span;
             i = span;
             continue;
         }
-        out.push(c as char);
+        quote = c == b'"';
         i += 1;
     }
-    out
+    out.push_str(&line[copied..]);
 }
 
 /// When `at` is the `0` of a pointer's `== 0` or `!= 0`, the index just
