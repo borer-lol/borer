@@ -79,7 +79,7 @@ def judge(pairs: list[tuple[float, float]]) -> Verdict:
         word = Word.FASTER
     else:
         word = Word.NOISY
-    worst = max(ratio, each[math.ceil(AGREE * len(each)) - 1])
+    worst = max(ratio, each[math.floor(AGREE * len(each))])
     hides = word is Word.NOISY and (len(pairs) < PAIRS_MIN or worst >= 1 + HIDES)
     return Verdict(before, after, ratio, word, hides)
 
