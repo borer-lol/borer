@@ -154,29 +154,79 @@ fn a_name_resolves_through_the_string_section() {
     assert_eq!(found[0].name, "resolved");
 }
 
-/// A definition that takes its name from another entry is named in every
-/// unit, not only the first: its reference counts from its own unit.
+/// Returns the functions of a second unit that declares `late` in its first
+/// entry, at offset 12, and defines it at `0x2000` by a
+/// `DW_AT_specification`.
 ///
 /// Abbreviations: 1 a subprogram with a name only, 2 a definition with an
-/// address and a `DW_AT_specification`.
-#[test]
-fn a_definition_in_a_later_unit_takes_its_declaration_s_name() {
+/// address and the reference.
+///
+/// # Arguments
+///
+/// * `form` - `DW_FORM_*` of the reference.
+/// * `reference` - The reference's bytes.
+fn late_definition(form: u8, reference: &[u8]) -> Vec<(u64, String)> {
     let abbrev: Vec<u8> = vec![
-        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x01, 0x47, 0x13, 0x00,
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x01, 0x47, form, 0x00,
         0x00, 0x00,
     ];
     let mut info = unit(b"\x01decoy\0");
     let mut dies = b"\x01late\0\x02".to_vec();
     dies.extend_from_slice(&0x2000u64.to_le_bytes());
-    dies.extend_from_slice(&12u32.to_le_bytes());
+    dies.extend_from_slice(reference);
     info.extend_from_slice(&unit(&dies));
     let strings = Strings {
         text: &[],
         lines: &[],
     };
     let found = read_in(&info, &abbrev, &strings).subprograms;
-    let named: Vec<(u64, &str)> = found.iter().map(|f| (f.low_pc, f.name.as_str())).collect();
-    assert_eq!(named, [(0x2000, "late")]);
+    found.into_iter().map(|f| (f.low_pc, f.name)).collect()
+}
+
+/// A definition in a unit after the first takes the name of the entry it
+/// refers to by an offset in its own unit.
+///
+/// An entry of another unit gives no name, nor does one that only refers to
+/// a named one in turn.
+#[test]
+fn a_definition_in_a_later_unit_takes_its_declaration_s_name() {
+    let named = late_definition(0x13, &12u32.to_le_bytes());
+    assert_eq!(named, [(0x2000, "late".to_owned())]);
+}
+
+/// A signature or an offset into a supplementary file names no entry of the
+/// unit, though its value is the offset of one.
+///
+/// Forms: `0x1c` `DW_FORM_ref_sup4`, `0x20` `DW_FORM_ref_sig8`, `0x24`
+/// `DW_FORM_ref_sup8`.
+#[test]
+fn a_reference_out_of_the_section_names_nothing() {
+    assert!(late_definition(0x1c, &12u32.to_le_bytes()).is_empty());
+    assert!(late_definition(0x20, &12u64.to_le_bytes()).is_empty());
+    assert!(late_definition(0x24, &12u64.to_le_bytes()).is_empty());
+}
+
+/// A return type stated by an offset into a supplementary file is
+/// unresolved, not the type at that offset of the unit.
+///
+/// Abbreviations: 1 a base type, 2 a subprogram whose `DW_AT_type` is a
+/// `DW_FORM_ref_sup4`.
+#[test]
+fn a_type_out_of_the_section_is_unresolved() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x49,
+        0x1c, 0x00, 0x00, 0x00,
+    ];
+    let mut dies = b"\x01int\0\x02f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&unit(&dies), &abbrev, &strings).subprograms;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].return_type, None);
 }
 
 /// A type is read by following the chain of entries that build it.
