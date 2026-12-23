@@ -285,6 +285,10 @@ impl ArgReads {
     /// known to be a class says it where the reads do not
     /// ([`ArgReads::show_object`]).
     ///
+    /// After the address of a result, which the function hands back, the class
+    /// says it only where a register is left for the object. A method that
+    /// never reads its own shows no other than the result's.
+    ///
     /// # Arguments
     ///
     /// * `sig` - The signature.
@@ -298,15 +302,18 @@ impl ArgReads {
         handed: HandedBack,
         known: impl FnOnce(&str) -> bool,
     ) -> bool {
-        let writes_static = match self {
+        let writes_static = matches!(program.format, BinaryFormat::Elf | BinaryFormat::MachO);
+        let class_tells = match self {
             Self::Places(_) => false,
-            Self::SysvInts(_) | Self::Arm64Ints(_) => {
-                matches!(program.format, BinaryFormat::Elf | BinaryFormat::MachO)
+            Self::SysvInts(ints) if shows_result(sig, program, handed) => {
+                let fills = |ty: &&String| int_regs_max(ty, program.format) > 0;
+                writes_static && ints > 1 + sig.params.iter().filter(fills).count()
             }
+            Self::SysvInts(_) | Self::Arm64Ints(_) => writes_static,
         };
         sig.object_when(|| {
             self.show_object(sig, program, handed)
-                || (writes_static && sig.class().is_some_and(known))
+                || (class_tells && sig.class().is_some_and(known))
         })
     }
 
@@ -521,11 +528,11 @@ impl ArgReads {
             .filter(|_| fills.len() == sig.params.len());
         let count = fills.iter().filter(|regs| **regs > 0).count();
         let all = own + usize::from(taken) + count;
-        let shown = match handed {
-            HandedBack::First => hidden,
-            HandedBack::Unknown | HandedBack::Other => false,
+        let stays = if stated.is_some() {
+            taken
+        } else {
+            shows_result(sig, program, handed)
         };
-        let stays = if stated.is_some() { taken } else { shown };
         let in_turn = if outside.is_some() {
             None
         } else if ints == own + count && !stays {
@@ -621,6 +628,21 @@ fn hides_result(sig: &Signature, program: &Program, handed: HandedBack) -> bool 
         HandedBack::Unknown | HandedBack::First => false,
     };
     !denied && result_at(program).may_take_place() && int_regs_max(&sig.ret, program.format) > 1
+}
+
+/// Tells whether what a function hands back shows that it was passed the
+/// address of the class it returns.
+///
+/// # Arguments
+///
+/// * `sig` - The signature.
+/// * `program` - The loaded image.
+/// * `handed` - What the function hands back.
+fn shows_result(sig: &Signature, program: &Program, handed: HandedBack) -> bool {
+    match handed {
+        HandedBack::First => hides_result(sig, program, handed),
+        HandedBack::Unknown | HandedBack::Other => false,
+    }
 }
 
 /// Counts the integer registers a value of a declared type fills at most on
@@ -1871,7 +1893,7 @@ mod tests {
     fn a_placement_is_true_or_open_for_every_signature() {
         let guessed = [(SPLIT, 516), (MISSED, 312), (SWAPPED, 2378)];
         for (standard, follows, wrong, open) in [
-            (Standard::SystemV, true, &[(SWAPPED, 2378)][..], 19312),
+            (Standard::SystemV, true, &[(SWAPPED, 1202)][..], 19518),
             (Standard::SystemV, false, &guessed[..], 20418),
             (Standard::Arm64, false, &[][..], 17022),
             (Standard::Arm64Pe, false, &[][..], 20690),
@@ -1892,7 +1914,7 @@ mod tests {
     #[test]
     fn an_unread_argument_misplaces_no_more_than_counted() {
         for (standard, follows, swapped, unread, open) in [
-            (Standard::SystemV, true, Some(714), 1080, 3528),
+            (Standard::SystemV, true, Some(318), 1180, 3712),
             (Standard::SystemV, false, Some(714), 1676, 4092),
             (Standard::Arm64, false, None, 1128, 3288),
             (Standard::Arm64Pe, false, None, 1172, 4450),
