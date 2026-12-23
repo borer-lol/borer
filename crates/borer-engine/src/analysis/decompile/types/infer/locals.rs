@@ -1137,7 +1137,10 @@ fn check_pointer_read<'t>(
     found: &mut Option<&'static str>,
     byte_step: &mut bool,
 ) -> bool {
-    if head.ends_with(" = ") && (tail.starts_with(" + ") || tail.starts_with(" - ")) {
+    if head.ends_with(" = ")
+        && (tail.starts_with(" - ")
+            || (tail.starts_with(" + ") && !adds_pointer(definers, sum_tail(tail), before)))
+    {
         *byte_step = true;
         return true;
     }
@@ -1614,6 +1617,12 @@ fn local_copies(
                 continue;
             }
             let (base, stepped) = stepped_base(rhs)?;
+            if stepped && base != name && adds_pointer(definers, rhs, before) {
+                if !rhs_agrees(definers, rhs, before, &mut copies.found) {
+                    return None;
+                }
+                continue;
+            }
             if let Some(ty) = ptrs.get(base) {
                 if !agrees(&mut copies.found, ty) {
                     return None;
@@ -1681,6 +1690,35 @@ fn stepped_base(rhs: &str) -> Option<(&str, bool)> {
         return Some((rhs, false));
     };
     is_step(step.trim()).then_some((base.trim(), true))
+}
+
+/// Returns the rest of a sum without what ends it: a statement's final
+/// `;`, or the `; ` after a `for` header's first value, as
+/// [`header_parts`] splits it.
+///
+/// # Arguments
+///
+/// * `tail` - The line after the sum's first term.
+fn sum_tail(tail: &str) -> &str {
+    (tail.trim_end().strip_suffix(';'))
+        .or_else(|| tail.split("; ").next())
+        .unwrap_or(tail)
+}
+
+/// Tells whether what a sum adds to its first term is a known pointer,
+/// which makes that term the index.
+///
+/// # Arguments
+///
+/// * `definers` - The function, header lines included, with what
+///   declares or defines each name.
+/// * `sum` - The sum, or the rest of one after its first term.
+/// * `before` - The line index of the sum.
+fn adds_pointer(definers: &Definers<'_>, sum: &str, before: usize) -> bool {
+    sum.split_once(" + ").is_some_and(|(_, added)| {
+        parse_const(added).is_none()
+            && matches!(classify_rhs(definers, added, 0, before), RhsType::Known(_))
+    })
 }
 
 /// Returns a line's statement, without its `;`.
