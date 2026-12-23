@@ -385,7 +385,7 @@ pub(in crate::analysis::decompile) fn runtime_import(ctx: &Ctx<'_>, target: Opti
 
 /// Most tail jumps followed to the `ret` that pops for a function
 /// ([`function_pop`]).
-pub(in crate::analysis::decompile) const TAIL_DEPTH: u8 = 4;
+const TAIL_DEPTH: u8 = 4;
 
 /// Returns the bytes a function pops on return, as its own `ret imm16`
 /// says, or as the functions it ends in a jump to say alike.
@@ -394,60 +394,99 @@ pub(in crate::analysis::decompile) const TAIL_DEPTH: u8 = 4;
 /// `ret` then pops for both; a jump through a register or a table names
 /// no function, and functions that disagree state nothing.
 ///
-/// The tail jumps are followed a level at a time, each function once per
-/// level however many jumps reach it there: a query reads a block at most
-/// `depth + 1` times. A function met again at a deeper level is read again,
-/// as fewer jumps may be followed from it there.
-///
 /// # Arguments
 ///
-/// * `ctx` - The program and its analysis.
+/// * `analysis` - The analysis holding `f`.
 /// * `f` - The function.
-/// * `depth` - How many more tail jumps may be followed.
 ///
 /// # Returns
 ///
 /// The bytes, or `None` when no `ret` is reached.
 pub(in crate::analysis::decompile) fn function_pop(
-    ctx: &Ctx<'_>,
+    analysis: &crate::analysis::Analysis,
     f: &crate::analysis::Function,
-    depth: u8,
+) -> Option<u32> {
+    pop_within(analysis, f, TAIL_DEPTH)
+}
+
+/// Returns what [`function_pop`] does, following at most `left` tail jumps.
+///
+/// Every call site asks, and every function that jumps to `f`, so what the
+/// first blocks do not answer is read once per function and jumps left.
+/// Each answer is built from answers with fewer jumps left, so none waits
+/// on itself even where the jumps form a cycle.
+///
+/// # Arguments
+///
+/// * `analysis` - The analysis holding `f`.
+/// * `f` - The function.
+/// * `left` - How many more tail jumps may be followed.
+///
+/// # Returns
+///
+/// The bytes, or `None` when no `ret` is reached.
+fn pop_within(
+    analysis: &crate::analysis::Analysis,
+    f: &crate::analysis::Function,
+    left: u8,
+) -> Option<u32> {
+    /// Most blocks read for a `ret` before the kept answer is looked up:
+    /// a function that returns early takes no lock.
+    const HEAD_MAX: usize = 64;
+    let returns = |b: &crate::analysis::BasicBlock| b.term == crate::analysis::BlockTerm::Ret;
+    if f.blocks.iter().take(HEAD_MAX).any(returns) {
+        return Some(f.stack_pop);
+    }
+    *analysis
+        .derived
+        .get_or_build("function_pop", (f.entry, left), || {
+            tail_pop(analysis, f, left)
+        })
+}
+
+/// Reads what [`pop_within`] keeps: the function's own `ret`, else what
+/// every function it jumps to pops with one jump fewer left.
+///
+/// Once this thread saw its request cancelled no answer is kept, and
+/// following jumps would read shared targets again for each path to them,
+/// so none are followed.
+///
+/// # Arguments
+///
+/// * `analysis` - The analysis holding `f`.
+/// * `f` - The function.
+/// * `left` - How many more tail jumps may be followed.
+///
+/// # Returns
+///
+/// The bytes, or `None` when no `ret` is reached.
+fn tail_pop(
+    analysis: &crate::analysis::Analysis,
+    f: &crate::analysis::Function,
+    left: u8,
 ) -> Option<u32> {
     use crate::analysis::BlockTerm;
-    let mut pop = None;
-    let mut level = vec![f];
-    for _ in 0..=depth {
-        let mut tails: Vec<u64> = Vec::new();
-        for f in level {
-            if f.blocks.iter().any(|b| b.term == BlockTerm::Ret) {
-                if pop.is_some_and(|p| p != f.stack_pop) {
-                    return None;
-                }
-                pop = Some(f.stack_pop);
-                continue;
-            }
-            let before = tails.len();
-            tails.extend(
-                f.blocks
-                    .iter()
-                    .filter(|b| b.term == BlockTerm::Jmp)
-                    .flat_map(|b| &b.successors)
-                    .filter(|s| f.blocks.binary_search_by_key(*s, |b| b.start).is_err()),
-            );
-            if tails.len() == before {
-                return None;
-            }
-        }
-        if tails.is_empty() {
-            return pop;
-        }
-        crate::analysis::dedup_sorted(&mut tails);
-        level = tails
-            .into_iter()
-            .map(|t| ctx.analysis.function(t))
-            .collect::<Option<_>>()?;
+    if f.blocks.iter().any(|b| b.term == BlockTerm::Ret) {
+        return Some(f.stack_pop);
     }
-    None
+    let fewer = left.checked_sub(1)?;
+    if crate::cancel::Cancel::seen() {
+        return None;
+    }
+    let mut tails: Vec<u64> = f
+        .blocks
+        .iter()
+        .filter(|b| b.term == BlockTerm::Jmp)
+        .flat_map(|b| &b.successors)
+        .copied()
+        .filter(|s| f.blocks.binary_search_by_key(s, |b| b.start).is_err())
+        .collect();
+    crate::analysis::dedup_sorted(&mut tails);
+    let mut pops = tails
+        .into_iter()
+        .map(|t| pop_within(analysis, analysis.function(t)?, fewer));
+    let pop = pops.next()??;
+    pops.all(|p| p == Some(pop)).then_some(pop)
 }
 
 /// Returns the raw symbol name of the import at `t`: the address table

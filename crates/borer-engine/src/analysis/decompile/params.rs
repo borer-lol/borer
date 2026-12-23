@@ -805,7 +805,7 @@ pub(super) fn shape_of(
         .map_or(0, |p| p + 1);
     let own = f.stack_args.max(stack_params_read(ctx, code, succs, entry));
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
-    let stack = if own == 0 && pops_own && lift::function_pop(ctx, f, lift::TAIL_DEPTH) == Some(0) {
+    let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
         0
     } else {
         own.max(forwarded_stack(ctx, code))
