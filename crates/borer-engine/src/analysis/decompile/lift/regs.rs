@@ -1,6 +1,7 @@
 //! Registers by their one-byte code, and the sets of them a block state and
 //! its liveness hold by it.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 use std::ops::{BitAndAssign, BitOrAssign};
 
@@ -141,6 +142,90 @@ impl BitOrAssign for RegSet {
     }
 }
 
+/// The registers and stack slots some instruction wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Written {
+    /// The registers.
+    registers: RegSet,
+    /// The offsets of the slots.
+    slots: BTreeSet<i64>,
+}
+
+impl Written {
+    /// Tells whether a register or slot was written.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; one that is neither never was.
+    pub(in crate::analysis::decompile) fn contains(&self, k: &Key) -> bool {
+        match k {
+            Key::Slot(o) => self.slots.contains(o),
+            Key::Reg(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_)
+            | Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_) => self.registers.contains(k),
+        }
+    }
+
+    /// Notes a write.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register or slot; any other variable is passed over.
+    pub(super) fn insert(&mut self, k: Key) {
+        match k {
+            Key::Slot(o) => {
+                self.slots.insert(o);
+            }
+            Key::Reg(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_)
+            | Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_) => self.registers.insert(k),
+        }
+    }
+
+    /// Forgets the write of a register or slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register or slot; any other variable is passed over.
+    pub(super) fn remove(&mut self, k: &Key) {
+        match k {
+            Key::Slot(o) => {
+                self.slots.remove(o);
+            }
+            Key::Reg(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_)
+            | Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_) => self.registers.remove(k),
+        }
+    }
+
+    /// Forgets every write.
+    pub(in crate::analysis::decompile) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Keeps only what another path wrote too.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What was written on the other path.
+    pub(super) fn meet(&mut self, other: &Self) {
+        self.registers &= other.registers;
+        self.slots.retain(|o| other.slots.contains(o));
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::missing_panics_doc,
@@ -149,7 +234,7 @@ impl BitOrAssign for RegSet {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Key, LiveRegs, RegSet, code};
+    use super::{Key, LiveRegs, RegSet, Written, code};
     use crate::isa::x86::Register;
     use crate::isa::{a32, a64, rv};
 
@@ -225,6 +310,40 @@ mod tests {
         Register::values()
             .filter(|&r| holds(&Key::Reg(r)))
             .collect()
+    }
+
+    /// What was written keeps slots apart from registers and from each
+    /// other, through a meet, a comparison and a clear.
+    #[test]
+    fn written_slots_and_registers_are_both_held() {
+        use Register::{RAX, RCX};
+        let written = |regs: &[Register], slots: &[i64]| {
+            let mut w = Written::default();
+            regs.iter().for_each(|&r| w.insert(Key::Reg(r)));
+            slots.iter().for_each(|&o| w.insert(Key::Slot(o)));
+            w
+        };
+        let slots = |w: &Written| {
+            [0x20, 0x28, 0x30]
+                .into_iter()
+                .filter(|&o| w.contains(&Key::Slot(o)))
+                .collect::<Vec<i64>>()
+        };
+        let mut one = written(&[RAX], &[0x20, 0x28]);
+        assert_eq!(held(|k| one.contains(k)), [RAX]);
+        assert_eq!(slots(&one), [0x20, 0x28]);
+        assert_ne!(one, written(&[RAX], &[0x20]));
+        assert_ne!(one, written(&[RCX], &[0x20, 0x28]));
+        one.meet(&written(&[RAX, RCX], &[0x28]));
+        assert_eq!(held(|k| one.contains(k)), [RAX]);
+        assert_eq!(slots(&one), [0x28]);
+        let mut less = one.clone();
+        less.remove(&Key::Slot(0x28));
+        less.remove(&Key::Reg(RAX));
+        assert_eq!(less, Written::default());
+        one.clear();
+        assert!(held(|k| one.contains(k)).is_empty());
+        assert!(slots(&one).is_empty());
     }
 
     /// A set holds the registers put in it and no other, a meet keeps what

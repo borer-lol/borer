@@ -1,6 +1,8 @@
 //! Integer routines, atomics, system registers and vector lanes.
 
 use super::*;
+use borer_engine::analysis::protos::Proto;
+use borer_engine::program::BinaryFormat;
 
 /// arm64 code decompiles under the arm64 procedure call standard.
 ///
@@ -36,6 +38,48 @@ fn arm64_functions_decompile_with_their_arguments_and_results() {
     let m = text(0x48);
     assert!(m.contains("return g(a1, 3);"), "{m}");
     assert!(m.contains("return 1;"), "{m}");
+}
+
+/// A call of a variadic function on an Apple platform passes the variable
+/// arguments its caller stored on the stack.
+///
+/// Apple's convention puts every variable argument there, one to a word
+/// from the stack pointer, so the slots written since the last call are the
+/// list: `g(5, local_20, local_18)`, holding 7 and 9.
+#[test]
+fn an_apple_variadic_call_passes_its_stack_words() {
+    let words = [
+        0xd100_83ffu32, // ASM: sub sp, sp, #0x20
+        0xa901_7bfd,    // ASM: stp x29, x30, [sp, #0x10]
+        0xd280_00e8,    // ASM: mov x8, #0x7
+        0xd280_0129,    // ASM: mov x9, #0x9
+        0xf900_03e8,    // ASM: str x8, [sp]
+        0xf900_07e9,    // ASM: str x9, [sp, #0x8]
+        0xd280_00a0,    // ASM: mov x0, #0x5
+        0x9400_0004,    // ASM: bl g
+        0xa941_7bfd,    // ASM: ldp x29, x30, [sp, #0x10]
+        0x9100_83ff,    // ASM: add sp, sp, #0x20
+        0xd65f_03c0,    // ASM: ret
+        0xd65f_03c0,    // ASM: ret (g)
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let len = u64::try_from(code.len()).expect("a small image");
+    let text = Section::mapped(".text", BASE, 0, len, false, true);
+    let mut p = Program::raw(code, Arch::Arm64, 0, Some(BASE), vec![text]);
+    p.format = BinaryFormat::MachO;
+    p.symbols = vec![local("f", BASE), local("g", BASE + 0x2c)];
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let proto = Proto::parse("void g(uint64_t count, ...)").expect("parses");
+    o.prototypes.insert(BASE + 0x2c, proto);
+    let out = decompile(&p, &a, &o, BASE).expect("decompiles");
+    for line in [
+        "local_20 = 7;",
+        "local_18 = 9;",
+        "g(5, local_20, local_18);",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
 }
 
 /// The text of every routine agrees with the arm64 machine on every state
