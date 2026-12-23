@@ -132,7 +132,11 @@ fn a_slot_beside_an_unmodeled_store_keeps_its_read_pending() {
 }
 
 /// Asserts that a constant stored at `[rsp+0x48]` is not what the slot is
-/// said to hold once `store` has written over it.
+/// said to hold once `store` has written 32 bytes at `[rsp+0x30]` over it.
+///
+/// `local_28` is the variable the constant was stored to, which nothing
+/// assigns again, so the bytes written over it are read through the slot
+/// stored.
 ///
 /// # Arguments
 ///
@@ -140,7 +144,7 @@ fn a_slot_beside_an_unmodeled_store_keeps_its_read_pending() {
 ///
 /// # Panics
 ///
-/// When the constant is returned in the slot's place.
+/// When the constant, or the variable that held it, is returned.
 fn ends_the_constant_it_covers(store: &[u8]) {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
@@ -153,7 +157,11 @@ fn ends_the_constant_it_covers(store: &[u8]) {
         0xc3, // ASM: ret
     ]);
     let text = lifted(&program64(&code), 0x1_4000_1000);
-    ordered(&text, "local_28 = 5;", "return local_28;");
+    assert!(!text.contains("return 5;"), "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x18);"),
+        "{text}"
+    );
 }
 
 /// A constant in the upper half of what a wide store covers ends there.
@@ -166,6 +174,43 @@ fn a_wide_store_ends_the_constant_it_covers() {
 #[test]
 fn an_unmodeled_store_ends_the_constant_it_covers() {
     ends_the_constant_it_covers(&UNMODELED_32);
+}
+
+/// A store into the upper half of a wide store's bytes is written after it,
+/// though a read of its own writes it out first.
+#[test]
+fn a_store_into_a_wide_store_is_written_after_it() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+        0x0f, 0xb6, 0x44, 0x24, 0x48, // ASM: movzx eax,byte [rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    ordered(&text, "local_40 = ", "local_28 = a2;");
+}
+
+/// A 16-byte store over the first half of a 32-byte one leaves its upper
+/// half, so both are written.
+#[test]
+fn a_store_over_half_a_wide_store_keeps_the_other_half() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x0f, 0x10, 0x0a, // ASM: movups xmm1,[rdx]
+        0x0f, 0x11, 0x4c, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm1
+        0x48, 0x8b, 0x44, 0x24, 0x40, // ASM: mov rax,[rsp+0x40]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert_eq!(text.matches("local_40 = ").count(), 2, "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x10);"),
+        "{text}"
+    );
 }
 
 /// A store only the upper half of a 32-byte load reads is no dead store.

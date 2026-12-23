@@ -8,6 +8,33 @@ use std::ops::Bound;
 
 use super::*;
 
+/// The longest store in bytes a slot takes: a `zmm` register's.
+const STORE_BYTES_MAX: i64 = 64;
+
+/// The frame bytes one store wrote past its first [`SLOT_BYTES_MAX`]
+/// ([`Env::wide_stores`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::decompile) struct WideTail {
+    /// The offset they end before, at most [`STORE_BYTES_MAX`] past `slot`.
+    end: i64,
+    /// The offset of the slot stored.
+    slot: i64,
+}
+
+/// Raises each entry of a map of the frame to the one another state holds
+/// there, for facts that need only hold on some path.
+///
+/// # Arguments
+///
+/// * `into` - The map raised.
+/// * `from` - The other state's.
+pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<i64, T>) {
+    for (&o, &v) in from {
+        let held = into.entry(o).or_insert(v);
+        *held = v.max(*held);
+    }
+}
+
 /// Returns how many bytes an access of `bits` bits spans, at least one.
 ///
 /// # Arguments
@@ -30,19 +57,125 @@ pub(super) fn ranges_overlap(a: i64, a_bytes: i64, b: i64, b_bytes: i64) -> bool
 }
 
 impl Exec<'_, '_> {
+    /// Returns how many bytes the last store to a slot wrote.
+    ///
+    /// The tail of a `ymm` store outlives an `xmm` store over its first
+    /// half, whose length is then said too long: a store past its end
+    /// writes it out for nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bits` - The width [`Env::slot_bits`] holds for it.
+    pub(super) fn stored_bytes(&self, k: i64, bits: u8) -> i64 {
+        let past = k.saturating_add(SLOT_BYTES_MAX);
+        match self.env.wide_stores.get(&past) {
+            Some(tail) if bytes_of(bits) == SLOT_BYTES_MAX => tail.end.saturating_sub(k),
+            _ => bytes_of(bits),
+        }
+    }
+
+    /// Returns the slots whose last store overlaps an access of the frame,
+    /// each with the width [`Env::slot_bits`] holds for it, lowest first.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The access's offset.
+    /// * `bytes` - Its length.
+    pub(super) fn stores_over(&self, k: i64, bytes: i64) -> Vec<(i64, u8)> {
+        let near = k.saturating_sub(STORE_BYTES_MAX)..k.saturating_add(bytes);
+        self.env
+            .slot_bits
+            .range(near)
+            .map(|(&o, &bits)| (o, bits))
+            .filter(|&(o, bits)| ranges_overlap(o, self.stored_bytes(o, bits), k, bytes))
+            .collect()
+    }
+
+    /// Notes which bytes a store to a slot wrote past what its variable
+    /// says ([`Env::wide_stores`]), and that the bytes it wrote are no
+    /// longer an earlier store's.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length; one past [`STORE_BYTES_MAX`] is no
+    ///   vector store, and only ends what it covers.
+    pub(super) fn note_wide_store(&mut self, k: i64, bytes: i64) {
+        let end = k.saturating_add(bytes);
+        let covered: Vec<(i64, WideTail)> = self
+            .env
+            .wide_stores
+            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
+            .filter(|(_, tail)| tail.end > k)
+            .map(|(&at, &tail)| (at, tail))
+            .collect();
+        for (at, tail) in covered {
+            self.env.wide_stores.remove(&at);
+            if at < k {
+                self.env.wide_stores.insert(at, WideTail { end: k, ..tail });
+            }
+            if end < tail.end {
+                raise(&mut self.env.wide_stores, &BTreeMap::from([(end, tail)]));
+            }
+        }
+        if (SLOT_BYTES_MAX + 1..=STORE_BYTES_MAX).contains(&bytes) {
+            let past = k.saturating_add(SLOT_BYTES_MAX);
+            self.env.wide_stores.insert(past, WideTail { end, slot: k });
+        }
+    }
+
+    /// Reads bytes a `ymm` or `zmm` store wrote past the first sixteen,
+    /// through the slot stored: after `vmovups [rsp+0x30], ymm0` the qword
+    /// at `[rsp+0x48]` is `*(uint64_t*)(&local_48 + 0x18)`, and `local_30`
+    /// still names what an older store left there.
+    ///
+    /// The stores pending over those bytes are written out first, the wide
+    /// one among them.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The offset read.
+    /// * `ty` - The access type.
+    ///
+    /// # Returns
+    ///
+    /// The read, or `None` when it touches no such bytes.
+    pub(super) fn read_wide_tail(&mut self, k: i64, ty: Ty) -> Option<Expr> {
+        let end = k.saturating_add(bytes_of(ty.bits()));
+        let slot = self
+            .env
+            .wide_stores
+            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
+            .find(|(_, tail)| tail.end > k)
+            .map(|(_, tail)| tail.slot)?;
+        let into = u64::try_from(k.checked_sub(slot)?).ok()?;
+        let len = u64::try_from(end.checked_sub(slot)?).ok()?;
+        self.note_slot(slot, Ty::U128);
+        let base = Expr::Sp(slot);
+        self.settle_frame_region(&base, Some(&Expr::Const(len)), false, false);
+        let addr = Expr::Bin(Op::Add, Box::new(base), Box::new(Expr::Const(into)));
+        Some(Expr::deref(addr, ty))
+    }
+
     /// Accounts for the bytes a load of a slot reads past the
-    /// [`SLOT_BYTES_MAX`] its value says: the stores pending there are
-    /// written out, slot liveness sees them read, and the load's length is
-    /// kept for a store that overwrites them ([`Env::wide_reads`]).
+    /// [`SLOT_BYTES_MAX`] its value says: the stores to other slots pending
+    /// there are written out, slot liveness sees them read, and the load's
+    /// length is kept for a store that overwrites them
+    /// ([`Env::wide_reads`]).
     ///
     /// # Arguments
     ///
     /// * `k` - The slot's offset.
     /// * `bytes` - The load's length, more than [`SLOT_BYTES_MAX`].
     pub(super) fn read_past_slot(&mut self, k: i64, bytes: i64) {
-        let past = Expr::Sp(k.saturating_add(SLOT_BYTES_MAX));
-        let len = Expr::Const((bytes - SLOT_BYTES_MAX).cast_unsigned());
-        self.settle_frame_region(&past, Some(&len), false, false);
+        let past = k.saturating_add(SLOT_BYTES_MAX);
+        self.note_frame_read(SlotUse::Window(past, k.saturating_add(bytes)));
+        for (o, _) in self.stores_over(past, bytes - SLOT_BYTES_MAX) {
+            if o != k {
+                self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            }
+        }
         let widest = self.env.wide_reads.entry(k).or_default();
         *widest = bytes.max(*widest);
     }
@@ -177,10 +310,9 @@ impl Exec<'_, '_> {
             Some((a, b)) => o < b && a < end,
             None => below || end > lo,
         };
-        let stored = |o: i64, bits: u8| covers(o, o.saturating_add(bytes_of(bits)));
         let first = match span {
             None if below => i64::MIN,
-            _ => lo.saturating_sub(bytes_of(u8::MAX)),
+            _ => lo.saturating_sub(STORE_BYTES_MAX),
         };
         let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
         let range = (Bound::Included(first), end);
@@ -196,7 +328,7 @@ impl Exec<'_, '_> {
                 self.forget_interface(o);
             }
         }
-        self.write_out_slots(first, end, &stored);
+        self.write_out_slots(first, end, &covers);
         if !writes {
             return;
         }
@@ -204,8 +336,9 @@ impl Exec<'_, '_> {
             .env
             .slot_bits
             .range(range)
-            .filter(|(o, bits)| stored(**o, **bits))
-            .map(|(o, _)| *o)
+            .map(|(&o, &bits)| (o, o.saturating_add(self.stored_bytes(o, bits))))
+            .filter(|&(o, end)| covers(o, end))
+            .map(|(o, _)| o)
             .collect();
         if self.ctx.symbolic_only {
             for o in stores {
@@ -249,12 +382,13 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `first` - The lowest offset a stored slot may start at: `stored`
-    ///   keeps no slot below it, whatever the slot's width.
+    /// * `first` - The lowest offset a stored slot may start at: `covers`
+    ///   keeps no slot below it, whatever the store's length.
     /// * `end` - The end of the offsets a stored slot may start at, past
-    ///   which `stored` keeps none either.
-    /// * `stored` - Which slots, by offset and the width in bits stored.
-    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, stored: &impl Fn(i64, u8) -> bool) {
+    ///   which `covers` keeps none either.
+    /// * `covers` - Which stores, by the offsets they start at and end
+    ///   before.
+    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, covers: &impl Fn(i64, i64) -> bool) {
         if self.ctx.symbolic_only {
             return;
         }
@@ -268,7 +402,8 @@ impl Exec<'_, '_> {
                 .find_map(|(k, _)| {
                     let Key::Slot(o) = *k else { return None };
                     let bits = *self.env.slot_bits.get(&o)?;
-                    stored(o, bits).then_some(o)
+                    let stop = o.saturating_add(self.stored_bytes(o, bits));
+                    covers(o, stop).then_some(o)
                 });
             if let Some(o) = pending {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
