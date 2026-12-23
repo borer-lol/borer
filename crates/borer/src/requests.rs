@@ -76,7 +76,7 @@ impl Report {
 /// # Arguments
 ///
 /// * `line` - The line, without its end.
-fn say_on_stderr(line: &str) {
+pub(crate) fn say_on_stderr(line: &str) {
     say_into(&mut std::io::stderr().lock(), line);
 }
 

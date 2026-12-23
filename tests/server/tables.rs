@@ -16,14 +16,14 @@ use crate::without_evidence;
 /// line saying no analysis checked what references the slot.
 const UNCHECKED: &str = "# showing 1 of 1 symbols\n# no import is marked unreferenced: not yet analyzed; a tool that reads code analyzes the binary first\n# kind addr name\n# module: KERNEL32.dll\nimport 0x140001160 Sleep\n";
 
-/// What `borer://session` says of a loaded binary whose analysis has not
-/// run.
-const NOT_ANALYZED: &str = ", not analyzed yet;";
+/// What `borer://session` says of a loaded binary whose analysis no answer
+/// has read, made ahead or not.
+const NOT_ANALYZED: &str = ", no answer has used its analysis yet;";
 
 /// `symbols`, `hexdump`, `read` and `borer://addr` answer from the file
 /// alone.
 ///
-/// Over MCP the session still says the binary is not analyzed after them;
+/// Over MCP the session still says no answer used the analysis after them;
 /// a symbol page says that what references an import is not known yet,
 /// and `addr` that the function holding an address is, over MCP until the
 /// analysis is built and at the CLI with the command that names it, which
