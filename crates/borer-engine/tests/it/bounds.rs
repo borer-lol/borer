@@ -358,11 +358,161 @@ fn a_loop_not_proven_closed_leaves_its_caller_going_on() {
             (0x1200, [call(0x1200, 0x1300), returns(5)].concat()),
             (0x1300, body),
         ];
-        let a = Analysis::compute(&image(&code, 0x1200, &[]));
-        assert!(!a.noreturn.contains(&0x1300), "{name}: {:?}", a.noreturn);
-        let f = a.function(0x1200).unwrap();
-        assert_eq!(f.end, 0x120b, "{name}: the caller ended early: {f:?}");
+        caller_goes_on(name, &image(&code, 0x1200, &[]));
     }
+}
+
+/// Checks that the callee at 0x1300 is not taken never to return, and that
+/// its caller at 0x1200, `call 0x1300; mov eax, 5; ret`, keeps its code
+/// after the call, both relative to the image base.
+///
+/// # Arguments
+///
+/// * `name` - The case, for the message.
+/// * `p` - The image.
+fn caller_goes_on(name: &str, p: &Program) {
+    let a = Analysis::compute(p);
+    let [caller, end, callee] = [0x1200, 0x120b, 0x1300].map(|rva| p.image_base + rva);
+    assert!(!a.noreturn.contains(&callee), "{name}: {:?}", a.noreturn);
+    let found = a.function(caller).map(|f| f.end);
+    assert_eq!(found, Some(end), "{name}: the caller ended early");
+}
+
+/// Loads an x64 PE whose function at 0x1300 is a loop that stores through a
+/// pointer until it faults, called from 0x1200 as [`caller_goes_on`] says.
+///
+/// The exception table at 0x2000 has an entry for each, the caller's first
+/// with plain unwind info. `__CxxFrameHandler3` (0x1400) is the handler the
+/// loop's unwind info at 0x3010 names, whose data names no address the
+/// function resumes at.
+///
+/// # Arguments
+///
+/// * `head` - The first byte of the loop's unwind info: the version in its
+///   low three bits, the flags above them.
+///
+/// # Errors
+///
+/// When the image does not load.
+fn faulting_loop(head: u8) -> anyhow::Result<Program> {
+    use crate::a64::EXCEPTION_DIR;
+    let base = crate::protection::IMAGE_BASE;
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut code = vec![0xcc; 0x401];
+    code[0x200..0x20b].copy_from_slice(&[call(0x1200, 0x1300), returns(5)].concat());
+    code[0x300..0x30c].copy_from_slice(&[
+        0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // ASM: mov dword [rcx], 0
+        0x48, 0x83, 0xc1, 0x04, // ASM: add rcx, 4
+        0xeb, 0xf4, // ASM: jmp 0x1300
+    ]);
+    code[0x400] = 0xc3; // ASM: ret
+    let table = [0x1200, 0x120b, 0x3000, 0x1300, 0x130c, 0x3010];
+    let unwind = [1, 0, 0, 0, u32::from(head), 0x1400, 0, 0];
+    let mut bytes = crate::protection::pe(
+        &[
+            crate::protection::sec(".text", 0x1000, code),
+            crate::protection::data(".pdata", 0x2000, words(&table)),
+            crate::protection::data(".xdata", 0x3000, words(&unwind)),
+        ],
+        0x1200,
+    );
+    let directory: Vec<u8> = words(&[0x2000, 24]);
+    bytes[EXCEPTION_DIR..EXCEPTION_DIR + 8].copy_from_slice(&directory);
+    let mut p = Program::from_bytes("loop.exe".into(), bytes)?;
+    p.symbols.push(Symbol {
+        name: "__CxxFrameHandler3".to_owned(),
+        addr: base + 0x1400,
+        kind: SymbolKind::Local,
+    });
+    Ok(p)
+}
+
+/// A closed loop in a function with a handler may end at a fault its
+/// `catch (...)` takes, so its caller goes on, whether the loader kept the
+/// handler or not.
+///
+/// The loader keeps the handler of version 1 unwind info. It keeps none of
+/// version 3's, nor of an entry past the heap bar, which the third case
+/// stands for by dropping the one it kept.
+#[test]
+fn a_closed_loop_under_a_handler_leaves_its_caller_going_on() {
+    let kept = faulting_loop(0x09).unwrap();
+    assert_eq!(kept.headers.exception_handlers.len(), 1);
+    let unknown = faulting_loop(0x0b).unwrap();
+    assert!(unknown.headers.exception_handlers.is_empty());
+    let mut cut = faulting_loop(0x09).unwrap();
+    cut.headers.exception_handlers.clear();
+    for (name, p) in [
+        ("kept", kept),
+        ("version 3", unknown),
+        ("past the bar", cut),
+    ] {
+        caller_goes_on(name, &p);
+    }
+}
+
+/// The same loop with unwind info that names no handler, of a version the
+/// loader knows or not, never returns, so its caller ends at the call.
+#[test]
+fn a_closed_loop_without_a_handler_ends_its_caller() {
+    let base = crate::protection::IMAGE_BASE;
+    for head in [0x01, 0x03] {
+        let a = Analysis::compute(&faulting_loop(head).unwrap());
+        assert!(a.noreturn.contains(&(base + 0x1300)), "{head:#x}");
+        let f = a.function(base + 0x1200).unwrap();
+        assert_eq!(f.end, base + 0x1205, "{head:#x}: {f:?}");
+    }
+}
+
+/// A closed loop in a 32-bit function that links an `_except_handler3`
+/// frame at `fs:[0]` may end at a fault its `__except` takes, so its caller
+/// goes on.
+///
+/// The scope table at 0x2000 names the filter (0x1500) and the `__except`
+/// body (0x1510), which returns.
+#[test]
+fn a_closed_loop_under_an_fs_frame_leaves_its_caller_going_on() {
+    let code = vec![
+        (0x1200, [call(0x1200, 0x1300), returns(5)].concat()),
+        (
+            0x1300,
+            vec![
+                0x55, // ASM: push ebp
+                0x8b, 0xec, // ASM: mov ebp, esp
+                0x6a, 0xff, // ASM: push -1
+                0x68, 0x00, 0x20, 0x00, 0x00, // ASM: push 0x2000
+                0x68, 0x00, 0x14, 0x00, 0x00, // ASM: push 0x1400
+                0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+                0x50, // ASM: push eax
+                0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+                0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // ASM: mov dword [ecx], 0
+                0x83, 0xc1, 0x04, // ASM: add ecx, 4
+                0xeb, 0xf5, // ASM: jmp 0x131d
+            ],
+        ),
+        (0x1400, vec![0xc3]), // ASM: ret
+        (0x1500, returns(1)),
+        (
+            0x1510,
+            vec![
+                0x8b, 0x65, 0xe8, // ASM: mov esp, [ebp-0x18]
+                0xc9, // ASM: leave
+                0xc3, // ASM: ret
+            ],
+        ),
+        (
+            0x2000,
+            [0xffff_ffffu32, 0x1500, 0x1510]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+        ),
+    ];
+    let mut p = image(&code, 0x1200, &[]);
+    p.arch = Arch::X86;
+    p.is_64 = false;
+    p.format = BinaryFormat::Pe;
+    caller_goes_on("_except_handler3", &p);
 }
 
 /// Calls that end a thread or fail a check end their callers' paths too,

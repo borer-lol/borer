@@ -4,7 +4,9 @@
 
 use super::guess::{slot_jump, thunk_slot};
 use super::walk::Via;
-use super::{Cursors, InstrRec, Recorded, decode_at, near_target, straight_line_before};
+use super::{
+    Cursors, InstrRec, Recorded, decode_at, decode_block, near_target, straight_line_before,
+};
 use crate::analysis::{Analysis, BasicBlock, BlockTerm, Function, bare_name, is_imm};
 use crate::fxmap::FxHashSet;
 use crate::isa::x86::{
@@ -628,6 +630,23 @@ pub(crate) fn epilog_helper_name(program: &Program, bitness: u32, va: u64) -> Op
         -0xc => Some("__EH_epilog3"),
         _ => None,
     }
+}
+
+/// Tells whether a 32-bit function's code goes through `fs`, as linking a
+/// frame into the handler chain at `fs:[0]` does.
+///
+/// # Arguments
+///
+/// * `program` - The image.
+/// * `bitness` - 32 or 64; 64-bit code links no such frame.
+/// * `f` - The walked function.
+pub(super) fn goes_through_fs(program: &Program, bitness: u32, f: &Function) -> bool {
+    bitness == 32
+        && f.blocks.iter().any(|b| {
+            decode_block(program, bitness, b)
+                .iter()
+                .any(|i| i.segment_prefix() == Register::FS)
+        })
 }
 
 /// Names the `/GS` cookie check at `va` by its first three instructions.

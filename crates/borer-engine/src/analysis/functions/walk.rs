@@ -12,7 +12,7 @@ use super::guess::{
 };
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
-    sets_nonzero_status,
+    goes_through_fs, sets_nonzero_status,
 };
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
@@ -703,10 +703,10 @@ impl WalkState<'_> {
     /// byte skipped. A call in it may hide the way out: a retpoline thunk is
     /// a call whose callee rewrites the return address, then a loop only
     /// speculation runs. So may a jump table read short, an instruction that
-    /// did not decode, and code the runtime resumes the function at
-    /// ([`Self::extra_roots`]). None of these is taken as proof. A walk the
-    /// fuel cut has an edge to a block it lacks, so it is none either, nor is
-    /// a function no block was read of.
+    /// did not decode, and code the runtime resumes the function at after a
+    /// fault ([`Self::may_resume`]). None of these is taken as proof. A walk
+    /// the fuel cut has an edge to a block it lacks, so it is none either, nor
+    /// is a function no block was read of.
     ///
     /// # Arguments
     ///
@@ -714,7 +714,7 @@ impl WalkState<'_> {
     fn ends_every_path(&self, f: &Function) -> bool {
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();
         let mut ends = false;
-        let mut closed = !f.blocks.is_empty() && !self.extra_roots.contains_key(&f.entry);
+        let mut closed = !f.blocks.is_empty();
         for b in &f.blocks {
             let stays = b.successors.iter().all(|s| inside.contains(s));
             match b.term {
@@ -737,7 +737,30 @@ impl WalkState<'_> {
                 }
             }
         }
-        ends || closed
+        ends || (closed && !self.may_resume(f))
+    }
+
+    /// Tells whether the runtime may resume a function at code none of its
+    /// instructions reaches, after a fault in it.
+    ///
+    /// It may where such code is known ([`Self::extra_roots`]), where the x64
+    /// exception table registers any handler for the function or cannot be
+    /// read to say ([`crate::unwind::registers_handler`]), and where 32-bit
+    /// code goes through `fs`, as linking a frame into the handler chain at
+    /// `fs:[0]` does. The table and the link are asked for themselves:
+    /// `__CxxFrameHandler3` names where it resumes only through its catch
+    /// funclets, found later, and `_except_handler3`'s scope table is not
+    /// read. A cookie check's handler or another read through `fs` counts
+    /// too, which costs only a missed proof.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The walked function.
+    fn may_resume(&self, f: &Function) -> bool {
+        let program = self.worker.cursors.program;
+        self.extra_roots.contains_key(&f.entry)
+            || crate::unwind::registers_handler(program, f.entry) != Some(false)
+            || goes_through_fs(program, self.worker.cursors.bitness, f)
     }
 
     /// Tells whether the call ending a block reaches a function known never
