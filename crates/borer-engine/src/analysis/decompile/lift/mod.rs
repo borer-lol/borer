@@ -153,9 +153,10 @@ pub(super) struct Env {
     /// by-value return its address was passed for (`Core::Ptr<T>` for a
     /// local smart pointer).
     pub slot_types: BTreeMap<i64, String>,
-    /// Text variables holding the thread's TLS array (`gs:[0x58]`).
+    /// Text variables holding the thread's TLS array (`gs:[0x58]`), from
+    /// the statement that last assigned each, as [`Env::classes`] are.
     pub tls_arrays: BTreeSet<Key>,
-    /// Text variables holding this module's TLS block.
+    /// Text variables holding this module's TLS block, likewise.
     pub tls_blocks: BTreeSet<Key>,
     /// Width in bits of the value a text variable holds when it is narrower
     /// than the register: a call's result (the callee's declared return
@@ -403,16 +404,29 @@ impl Env {
         self
     }
 
-    /// Forgets the value and the class of a register a call may change: its
-    /// text variable names no value the machine holds ([`Env::clobbered`]).
+    /// Forgets the value of a register a call may change and what its text
+    /// variable held: it names no value the machine holds
+    /// ([`Env::clobbered`]).
     ///
     /// # Arguments
     ///
     /// * `k` - The register.
     pub(super) fn clobber(&mut self, k: Key) {
         self.vals.remove(&k);
-        self.classes.remove(&k);
+        self.forget_object(k);
         self.clobbered.insert(k);
+    }
+
+    /// Forgets the class of the object a text variable points at and that
+    /// it holds the TLS array or block, once its text value is another.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(super) fn forget_object(&mut self, k: Key) {
+        self.classes.remove(&k);
+        self.tls_arrays.remove(&k);
+        self.tls_blocks.remove(&k);
     }
 
     /// Returns the value of a variable, its own text value when unknown.
@@ -463,18 +477,6 @@ impl Env {
             None => {
                 self.narrow.remove(&k);
             }
-        }
-        let array = is_tls_array_expr(&v, &self.tls_arrays);
-        let block = is_tls_block_expr(&v, &self.tls_arrays, &self.tls_blocks);
-        if array {
-            self.tls_arrays.insert(k);
-        } else {
-            self.tls_arrays.remove(&k);
-        }
-        if block {
-            self.tls_blocks.insert(k);
-        } else {
-            self.tls_blocks.remove(&k);
         }
         if v == Expr::Var(k) {
             self.vals.remove(&k);

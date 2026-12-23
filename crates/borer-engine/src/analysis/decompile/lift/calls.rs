@@ -2253,7 +2253,7 @@ impl Exec<'_, '_> {
             });
         let result2 = second.is_some().then(|| {
             self.declare(rdxk, self.word_ty());
-            self.env.classes.remove(&rdxk);
+            self.env.forget_object(rdxk);
             rdxk
         });
         let call = abi::call_text(&callee, &args);
