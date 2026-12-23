@@ -416,6 +416,31 @@ fn a_parenthesis_in_a_signature_keeps_its_name() {
     );
 }
 
+/// A declaration that gives no name still says the condition beside it is
+/// not the function's.
+#[test]
+fn a_declaration_without_a_name_stops_a_condition() {
+    let long = format!(
+        "void audio::Mix({}int)",
+        "const audio::Source &, ".repeat(30)
+    );
+    for last in [
+        "void Box<T>::Grow() [with T = int]",
+        "void Box<int>::Grow() [T = int]",
+        "auto audio::Load()::(anonymous class)::operator()(int) const",
+        "audio::Load()::<lambda(int)>",
+        "void audio::Load()::Local::Run()",
+        "void Each(std::function<void (int)>)",
+        "Item *Load(int)",
+        "T Twice(T) [with T = int]",
+        "audio::<lambda(int)>",
+        "void (*audio::Get(int))(float)",
+        long.as_str(),
+    ] {
+        names_it(last, None);
+    }
+}
+
 /// A caller names a function of an anonymous namespace whole, and its text
 /// agrees with the binary's calls.
 #[test]
@@ -482,7 +507,8 @@ fn a_caller_passes_arguments_to_a_parenthesized_name() {
 /// A second candidate beside [`COND1`]; name words follow it,
 /// `audio::Store` at 0x280, `audio::Load` at 0x2c0, `Load` at 0x300 and
 /// `Store` at 0x320; full signatures follow, `void audio::Load()` at 0x340
-/// and `void (anonymous namespace)::Load()` at 0x3a0.
+/// and `void (anonymous namespace)::Load()` at 0x3a0, then prose that
+/// spells a call at 0x400, 0x440 and 0x480.
 const OTHER: &str = "audio::Load()";
 
 /// Returns an x64 image whose `main` at 0x1000 calls one function per
@@ -520,6 +546,9 @@ fn reporters(funcs: &[&[u64]]) -> Program {
         (0x320, "Store"),
         (0x340, "void audio::Load()"),
         (0x3a0, "void (anonymous namespace)::Load()"),
+        (0x400, "Calling GetVersion()"),
+        (0x440, "SELECT COUNT(*)"),
+        (0x480, "Checking audio::IsValid(audio::Get())"),
     ] {
         page[off..off + text.len()].copy_from_slice(text.as_bytes());
     }
@@ -567,6 +596,16 @@ fn a_trace_names_only_the_one_function_with_no_better_evidence() {
     );
     assert_eq!(names(&[&[0x140, 0x240]]), [None]);
     assert_eq!(names(&[&[0x240]]), [Some("audio::Load".to_owned())]);
+}
+
+/// Prose that calls or counts something declares nothing, so the trace
+/// beside it still names the function.
+#[test]
+fn prose_beside_a_trace_keeps_its_name() {
+    for prose in [0x400, 0x440, 0x480] {
+        let got = names(&[&[0x240, prose]]);
+        assert_eq!(got, [Some("audio::Load".to_owned())], "{prose:#x}");
+    }
 }
 
 /// A bare `__FUNCTION__`-style name or a `__func__`-style identifier that
