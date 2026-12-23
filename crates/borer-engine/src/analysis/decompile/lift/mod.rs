@@ -41,6 +41,7 @@ mod step;
 mod strings;
 mod switch;
 
+pub(in crate::analysis::decompile) use classes::Edge;
 pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use effects::*;
 pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_reading};
@@ -54,7 +55,7 @@ pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};
-pub(in crate::analysis::decompile) use state::try_level_store;
+pub(in crate::analysis::decompile) use state::{is_register, try_level_store};
 pub(in crate::analysis::decompile) use stated::*;
 
 use std::collections::{BTreeMap, BTreeSet};

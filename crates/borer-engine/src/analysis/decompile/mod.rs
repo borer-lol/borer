@@ -148,7 +148,7 @@ use crate::isa::x86::{
 
 use abi::Conv;
 use expr::{Cc, Expr, Flags, Key, Names, Ty};
-use lift::{BlockFacts, BlockOut, Branch, Env, Rebase, SlotUse, exec_block};
+use lift::{BlockFacts, BlockOut, Branch, Edge, Env, Rebase, SlotUse, exec_block};
 
 use super::{
     Analysis, BasicBlock, BlockTerm, EnumSource, Funclet, Function, Overlay, classes,

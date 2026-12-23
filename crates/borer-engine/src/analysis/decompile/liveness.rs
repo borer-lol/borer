@@ -669,6 +669,42 @@ pub(super) fn phi_keys(
         .collect()
 }
 
+/// Returns what a block leaves over the edge to a join, with the variables
+/// it assigns at its end.
+///
+/// Those are the phis ([`phi_keys`]) and, before each, the values that read
+/// it. A register no successor reads is forgotten there instead of written,
+/// so its text variable keeps the object it had, and nothing that reads it
+/// is written on its account.
+///
+/// # Arguments
+///
+/// * `out` - The block's OUT environment.
+/// * `succs` - Its successor block indices.
+/// * `ins` - IN environments per block.
+/// * `live` - Liveness oracle.
+/// * `processed` - Which blocks the dataflow has run at least once.
+/// * `current` - The join and its IN, once nothing more is dropped from it.
+fn edge<'e>(
+    out: &'e Env,
+    succs: &[usize],
+    ins: &[Env],
+    live: &Live,
+    processed: &[bool],
+    current: Option<(usize, &Env)>,
+) -> Edge<'e> {
+    let phis = phi_keys(out, succs, ins, live, processed, current);
+    let mut assigned: BTreeSet<Key> = phis.iter().copied().collect();
+    close_readers(&out.vals, phis, |k| {
+        (!lift::is_register(k) || succs.iter().any(|&s| live.is_live(s, k))) && assigned.insert(k)
+    });
+    let written = |k: Key| Some((k, out.vals.get(&k)?));
+    Edge {
+        out,
+        assigned: assigned.into_iter().filter_map(written).collect(),
+    }
+}
+
 /// Forgets variable `k` in an environment, including flags that read it.
 ///
 /// # Arguments
@@ -1177,10 +1213,9 @@ pub(super) fn dataflow<L: Lifter>(
                 false
             } else {
                 let mut m: Option<Env> = (b == entry).then(|| L::entry_env(&*ctx)).or(root);
-                for &p in &preds[b] {
-                    if !processed[p] {
-                        continue;
-                    }
+                let active: Vec<usize> =
+                    preds[b].iter().copied().filter(|&p| processed[p]).collect();
+                for &p in &active {
                     m = Some(match m {
                         None => outs[p].clone(),
                         Some(cur) => cur.meet(&outs[p]),
@@ -1193,44 +1228,43 @@ pub(super) fn dataflow<L: Lifter>(
                 }
                 met[b] = Some(clock);
                 let mut held = held_fact::<L>(ctx, code, preds, &recorded, edges, b);
-                for &p in &preds[b] {
-                    if !processed[p] {
-                        continue;
-                    }
+                for &p in &active {
                     let phis = phi_keys(&outs[p], &succs[p], &ins, live, &processed, Some((b, &m)));
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
                     held = held.filter(|(k, ..)| !assigned.contains(k));
                 }
-                if joined {
-                    let edges = preds[b].iter().filter(|&&p| processed[p]);
-                    m.join_classes(ctx, edges.map(|&p| &outs[p]));
+                if joined && active.iter().any(|&p| outs[p].knows_class(ctx)) {
+                    let m_in = Some((b, &m));
+                    let edges: Vec<Edge<'_>> = active
+                        .iter()
+                        .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, m_in))
+                        .collect();
+                    m.join_classes(ctx, &edges);
                 }
-                if m.flags == Flags::Unknown && ctx.flag_readers[b] {
-                    let active: Vec<usize> =
-                        preds[b].iter().copied().filter(|&p| processed[p]).collect();
-                    if !active.is_empty()
-                        && active.iter().any(|&p| ctx.rebase_flags[p].is_none())
-                        && active.iter().all(|&p| outs[p].flags != Flags::Unknown)
-                    {
-                        let how = if active.len() > 1 {
-                            join_rebase(&active, &outs, &recorded, ctx.bitness)
-                        } else {
-                            None
+                if m.flags == Flags::Unknown
+                    && ctx.flag_readers[b]
+                    && !active.is_empty()
+                    && active.iter().any(|&p| ctx.rebase_flags[p].is_none())
+                    && active.iter().all(|&p| outs[p].flags != Flags::Unknown)
+                {
+                    let how = if active.len() > 1 {
+                        join_rebase(&active, &outs, &recorded, ctx.bitness)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        let cc = L::join_reader_cc(&code[b])?;
+                        ctx.tmp_count += 1;
+                        Some(Rebase::Truth(cc, ctx.tmp_count))
+                    });
+                    if let Some(how) = how {
+                        for &p in &active {
+                            ctx.rebase_flags[p] = Some(how);
+                            ran_under[p] = None;
+                            clock += 1;
+                            stamp[p] = clock;
                         }
-                        .or_else(|| {
-                            let cc = L::join_reader_cc(&code[b])?;
-                            ctx.tmp_count += 1;
-                            Some(Rebase::Truth(cc, ctx.tmp_count))
-                        });
-                        if let Some(how) = how {
-                            for &p in &active {
-                                ctx.rebase_flags[p] = Some(how);
-                                ran_under[p] = None;
-                                clock += 1;
-                                stamp[p] = clock;
-                            }
-                            changed = true;
-                        }
+                        changed = true;
                     }
                 }
                 let differs = ins[b].settle(m) || assumes[b] != held;
