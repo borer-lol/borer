@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::super::{Ctx, name_of};
+use super::function::result_at;
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::typelib::{Pass, pass_of};
 use crate::analysis::vtables::object_type;
 use crate::analysis::{Analysis, Function, ObjectClaim, Signature, bare_name, classes};
+use crate::isa::Isa;
 use crate::program::{BinaryFormat, Program};
 
 /// The most integer registers any standard here passes arguments in.
@@ -27,6 +29,9 @@ pub(in crate::analysis) enum ArgReads {
     /// System V x64 splits a small class over two integer registers and
     /// counts floats apart: how many integer registers.
     SysvInts(usize),
+    /// arm64 does the same, and starts a 16-byte aligned value at an even
+    /// register: how many integer registers, a skipped one included.
+    Arm64Ints(usize),
 }
 
 impl ArgReads {
@@ -36,7 +41,8 @@ impl ArgReads {
     /// Where every parameter takes a place, one place too many is the
     /// object ([`Signature::takes_object`]). Where a class is split, it is
     /// one register past the most the declared parameters fill; two or more
-    /// say the string does not describe the code.
+    /// say the string does not describe the code. Where one of them may have
+    /// skipped a register, that one shows nothing.
     ///
     /// # Arguments
     ///
@@ -44,18 +50,35 @@ impl ArgReads {
     /// * `program` - The loaded image, whose format sizes the C types.
     pub(in crate::analysis) fn show_object(self, sig: &Signature, program: &Program) -> bool {
         let fills = |ty: &String| int_regs_max(ty, program.format);
-        let hidden = usize::from(fills(&sig.ret) > 1);
+        let hidden = usize::from(hides_result(sig, program));
+        let one_past = hidden + sig.params.iter().map(fills).sum::<usize>() + 1;
         match self {
             Self::Places(places) => sig.takes_object(places),
-            Self::SysvInts(ints) => {
-                ints == hidden + sig.params.iter().map(fills).sum::<usize>() + 1
+            Self::SysvInts(ints) => ints == one_past,
+            Self::Arm64Ints(ints) => {
+                let paired = |at: usize, regs| {
+                    let skips = regs == CLASS_REGS && !at.is_multiple_of(CLASS_REGS);
+                    at + usize::from(skips) + regs
+                };
+                ints == one_past && ints > sig.params.iter().map(fills).fold(hidden, paired)
             }
         }
     }
 }
 
+/// Tells whether an argument register may hold the address of the class a
+/// function returns, as far as its signature and its target say.
+///
+/// # Arguments
+///
+/// * `sig` - The signature.
+/// * `program` - The loaded image.
+fn hides_result(sig: &Signature, program: &Program) -> bool {
+    result_at(program).may_take_place() && int_regs_max(&sig.ret, program.format) > 1
+}
+
 /// Counts the integer registers a value of a declared type fills at most on
-/// System V x64.
+/// System V x64 and arm64.
 ///
 /// A name only the program defines is an enum, which fills one, or a class,
 /// which fills up to two; a variable list may fill every one. The C names
@@ -80,6 +103,22 @@ fn int_regs_max(ty: &str, format: BinaryFormat) -> usize {
         Some(Pass::Void | Pass::Float(_)) => 0,
         Some(Pass::Int { .. } | Pass::Pointer) => 1,
         None => CLASS_REGS,
+    }
+}
+
+/// Tells whether a function's header lists its object as `this`, apart from
+/// the parameters its signature declares.
+///
+/// An ARM32 or RISC-V header prints the declared parameters from the first
+/// place on, where a method's object stands.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+pub(in crate::analysis) fn tells_this(program: &Program) -> bool {
+    match program.arch.isa() {
+        Some(Isa::X86 { .. } | Isa::A64) => true,
+        Some(Isa::A32 | Isa::Rv(_)) | None => false,
     }
 }
 
@@ -149,7 +188,7 @@ pub(in crate::analysis::decompile) fn takes_this(
     };
     let writes_static = match reads {
         ArgReads::Places(_) => false,
-        ArgReads::SysvInts(_) => {
+        ArgReads::SysvInts(_) | ArgReads::Arm64Ints(_) => {
             matches!(program.format, BinaryFormat::Elf | BinaryFormat::MachO)
         }
     };
@@ -167,7 +206,7 @@ pub(in crate::analysis::decompile) fn takes_this(
 mod tests {
     use super::ArgReads;
     use crate::analysis::naming::parse_signature;
-    use crate::program::{BinaryFormat, Program};
+    use crate::program::{Arch, BinaryFormat, Program};
 
     /// Tells whether reads show an object of a function an ELF declares, or
     /// nothing for a string that is no signature.
@@ -179,6 +218,10 @@ mod tests {
     fn shown(reads: ArgReads, signature: &str) -> Option<bool> {
         let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
         p.format = BinaryFormat::Elf;
+        p.arch = match reads {
+            ArgReads::Places(_) | ArgReads::SysvInts(_) => Arch::X86_64,
+            ArgReads::Arm64Ints(_) => Arch::Arm64,
+        };
         Some(reads.show_object(&parse_signature(signature)?, &p))
     }
 
@@ -209,6 +252,25 @@ mod tests {
             assert_eq!(shown(ArgReads::SysvInts(2), &resize), Some(true), "{ty}");
         }
         let name = "void ns::Grid::Rename(std::string_view)";
+        assert_eq!(shown(ArgReads::SysvInts(2), name), Some(false));
+        assert_eq!(shown(ArgReads::SysvInts(3), name), Some(true));
+    }
+
+    /// The register a 16-byte value skips on arm64 is no object's, and the
+    /// address of a result, in `x8` there, takes none of those read.
+    ///
+    /// # Panics
+    ///
+    /// If an answer is another.
+    #[test]
+    fn an_arm64_register_a_pair_skips_is_no_object() {
+        let put = "void ns::Put(int, __int128)";
+        assert_eq!(shown(ArgReads::Arm64Ints(4), put), Some(false));
+        let add = "void ns::Text::Add(ns::Text, int)";
+        assert_eq!(shown(ArgReads::Arm64Ints(4), add), Some(true));
+        let name = "ns::Text ns::Grid::Name(int)";
+        assert_eq!(shown(ArgReads::Arm64Ints(2), name), Some(true));
+        assert_eq!(shown(ArgReads::Arm64Ints(3), name), Some(false));
         assert_eq!(shown(ArgReads::SysvInts(2), name), Some(false));
         assert_eq!(shown(ArgReads::SysvInts(3), name), Some(true));
     }
