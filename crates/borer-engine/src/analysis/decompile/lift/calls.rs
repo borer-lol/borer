@@ -2755,97 +2755,15 @@ impl Exec<'_, '_> {
     }
 
     /// Returns the class of the object the value in argument register `i`
-    /// points at ([`Exec::class_of_expr`]).
+    /// points at ([`Env::class_of_expr`]).
     ///
     /// # Arguments
     ///
     /// * `i` - Argument position.
     pub(super) fn arg_class(&self, i: usize) -> Option<String> {
         let r = self.ctx.conv.args.get(i)?;
-        self.class_of_expr(self.env.vals.get(&Key::Reg(*r))?)
-    }
-
-    /// Returns the class of the object a value points at: a variable's class
-    /// ([`Exec::class_of_key`]), for a local's address the type of the object
-    /// stored there and for the local's word the pointee of that smart
-    /// pointer, for the word a smart-pointer variable holds
-    /// (`*(word*)ptr` with `ptr` a `Core::Ptr<T>`) the class `T`, for the
-    /// address of a field of a class-typed variable the embedded object's
-    /// type, or for a word loaded from such a field the field's hinted class
-    /// (the pointee of an embedded smart pointer included).
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The value.
-    pub(super) fn class_of_expr(&self, e: &Expr) -> Option<String> {
-        match e {
-            Expr::Var(k) => self.class_of_key(*k).or_else(|| match k {
-                Key::Slot(o) => self.held_class(*o),
-                _ => None,
-            }),
-            Expr::Sp(k) => self.env.slot_types.get(k).cloned(),
-            Expr::Bin(Op::Add, a, b) => match (&**a, &**b) {
-                (Expr::Var(k), Expr::Const(off)) => {
-                    let c = self.class_of_key(*k)?;
-                    self.ctx
-                        .analysis
-                        .classes
-                        .field_types
-                        .get(&(c, *off))
-                        .cloned()
-                }
-                _ => None,
-            },
-            Expr::Deref(inner, _) => match &**inner {
-                Expr::Sp(k) => self.held_class(*k),
-                Expr::Var(k) => {
-                    let c = self.class_of_key(*k)?;
-                    smart_pointee(&c)
-                        .map(str::to_owned)
-                        .or_else(|| self.ctx.analysis.classes.field_hints.get(&(c, 0)).cloned())
-                }
-                Expr::Bin(Op::Add, a, b) => match (&**a, &**b) {
-                    (Expr::Var(k), Expr::Const(off)) => {
-                        let c = self.class_of_key(*k)?;
-                        let key = (c, *off);
-                        self.ctx
-                            .analysis
-                            .classes
-                            .field_hints
-                            .get(&key)
-                            .cloned()
-                            .or_else(|| {
-                                smart_pointee(self.ctx.analysis.classes.field_types.get(&key)?)
-                                    .map(str::to_owned)
-                            })
-                    }
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Returns the class of the object variable `key` points at: a declared
-    /// parameter class, a class carried from a call result, or the class a
-    /// constructor registered at a TLS slot or global.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The variable.
-    pub(super) fn class_of_key(&self, key: Key) -> Option<String> {
-        match key {
-            Key::Param(i) => self.ctx.param_class.get(&i).cloned(),
-            Key::Reg(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
-                self.env.classes.get(&key).cloned()
-            }
-            Key::Global(addr, _) => match crate::analysis::decompile::expr::tls_slot(addr) {
-                Some(off) => self.ctx.analysis.classes.tls_slots.get(&off).cloned(),
-                None => self.ctx.analysis.classes.global_hints.get(&addr).cloned(),
-            },
-            Key::Tmp(_) => None,
-        }
+        self.env
+            .class_of_expr(self.ctx, self.env.vals.get(&Key::Reg(*r))?)
     }
 
     /// Resolves an indirect call through the vtable of the receiver's class.
@@ -2862,7 +2780,7 @@ impl Exec<'_, '_> {
     /// * `instr` - The call.
     pub(super) fn virtual_target(&mut self, instr: &Instruction) -> Option<Virtual> {
         let (recv, slot) = self.vtable_shape(instr)?;
-        let class = self.class_of_expr(&recv)?;
+        let class = self.env.class_of_expr(self.ctx, &recv)?;
         let shown = match &recv {
             Expr::Var(key) => Some(*key),
             Expr::Deref(inner, _) => match &**inner {

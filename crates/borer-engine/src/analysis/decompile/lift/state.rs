@@ -855,9 +855,6 @@ impl<'a> Exec<'_, 'a> {
         self.written_here.insert(key);
         self.big_written.remove(&key);
         self.env.set(key, v.clone());
-        if let Some(c) = self.class_of_expr(&v) {
-            self.env.classes.insert(key, c);
-        }
         let reads = self.ahead.reads(key);
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
@@ -1333,7 +1330,7 @@ impl<'a> Exec<'_, 'a> {
         if key == self.canon(self.rax()) {
             self.env.result_in_rax = true;
         }
-        let class = self.class_of_expr(val);
+        let class = self.env.class_of_expr(self.ctx, val);
         match class {
             Some(c) => {
                 self.env.classes.insert(key, c);

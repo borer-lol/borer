@@ -22,24 +22,9 @@ impl Exec<'_, '_> {
     /// * `recv` - The receiver.
     /// * `slot` - The vtable slot.
     pub(super) fn com_method(&self, recv: &Expr, slot: usize) -> Option<&'static Method> {
-        sdk::interface(&self.class_of_expr(recv)?)?
+        sdk::interface(&self.env.class_of_expr(self.ctx, recv)?)?
             .methods
             .get(slot)
-    }
-
-    /// Returns the class of the object the word stack slot `slot` holds
-    /// points at, from the type the slot's object was given
-    /// ([`Env::slot_types`]): `T` for a smart pointer `X<T>`, `Iface` for
-    /// an `Iface *`.
-    ///
-    /// # Arguments
-    ///
-    /// * `slot` - The slot's offset.
-    pub(super) fn held_class(&self, slot: i64) -> Option<String> {
-        let ty = self.env.slot_types.get(&slot)?;
-        smart_pointee(ty)
-            .or_else(|| sdk::pointed_interface(ty, 1).map(|i| i.name))
-            .map(str::to_owned)
     }
 
     /// Returns how a call through vtable slot `slot` of a receiver with no
@@ -123,7 +108,7 @@ impl Exec<'_, '_> {
         let com = self
             .receiver
             .as_ref()
-            .and_then(|r| self.class_of_expr(r))
+            .and_then(|r| self.env.class_of_expr(self.ctx, r))
             .is_some_and(|c| sdk::interface(&c).is_some());
         usize::from((target.is_none() && !com) || method)
     }

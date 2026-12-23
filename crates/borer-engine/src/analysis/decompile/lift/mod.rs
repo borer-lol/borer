@@ -21,6 +21,7 @@ macro_rules! emit_line {
 
 mod bits;
 mod calls;
+mod classes;
 mod conv;
 mod dispatch;
 mod effects;
@@ -139,8 +140,9 @@ pub(super) struct Env {
     /// an instruction without a model (`popf`) wrote it. String instructions
     /// step backward while it is set.
     pub df: Option<bool>,
-    /// Class of the object a text variable points at, from the declared
-    /// return type of the call assigned to it; valid until it is reassigned.
+    /// Class of the object a text variable points at, from the statement
+    /// that last assigned it: the declared return type of a call, or the
+    /// value written out. A value only pending in [`Env::vals`] leaves it.
     pub classes: BTreeMap<Key, String>,
     /// The text variable `rax` holds a value some statement assigned (a
     /// call's result or a write), so `return rax;` means something even
