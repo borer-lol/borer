@@ -49,9 +49,8 @@ use super::expr::{
 };
 use super::lift::region::Touch;
 use super::lift::{
-    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
+    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Needed, Pass, PhiFn,
 };
-use crate::fxmap::FxHashMap;
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Shift};
 use crate::isa::x86::ConditionCode;
 use crate::program::Program;
@@ -193,10 +192,10 @@ fn table_load(ctx: &Ctx<'_>, instrs: &[Insn]) -> Option<u64> {
 /// * `ctx` - Per-function state.
 /// * `i` - The instruction.
 /// * `need` - The registers read after it, with their lanes.
-fn need_own_reads(ctx: &Ctx<'_>, i: &Insn, need: &mut FxHashMap<Key, u8>) {
+fn need_own_reads(ctx: &Ctx<'_>, i: &Insn, need: &mut Needed) {
     for (k, lane) in effects(ctx, i).0 {
-        let held = need.entry(k).or_insert(lane);
-        *held = (*held).max(lane);
+        let held = need.get(&k).unwrap_or(0);
+        need.insert(k, lane.max(held));
     }
 }
 

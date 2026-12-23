@@ -1,8 +1,6 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use std::collections::hash_map::Entry;
-
 use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
@@ -833,7 +831,7 @@ impl<'a> Exec<'_, 'a> {
         let needed = self
             .regs_needed
             .as_ref()
-            .map_or(64, |m| m.get(&key).copied().unwrap_or(0));
+            .map_or(64, |m| m.get(&key).unwrap_or(0));
         let merged = match r.size() {
             1 if is_high_byte(r) => {
                 crate::analysis::decompile::expr::merge_bits(self.full_value(key), v, 8, 8)
@@ -2008,8 +2006,8 @@ impl<'a> Exec<'_, 'a> {
         let mut kept = Vec::new();
         if let Some(needed) = self.regs_needed.as_mut() {
             for r in reads {
-                if let Entry::Vacant(unneeded) = needed.entry(r) {
-                    unneeded.insert(WHOLE);
+                if !needed.contains_key(&r) {
+                    needed.insert(r, WHOLE);
                     kept.push(r);
                 }
             }
@@ -2086,7 +2084,7 @@ impl<'a> Exec<'_, 'a> {
             let read_later = self
                 .regs_needed
                 .as_ref()
-                .is_none_or(|m| m.get(&ah).is_some_and(|lane| *lane >= 16));
+                .is_none_or(|m| m.get(&ah).is_some_and(|lane| lane >= 16));
             if let (true, Flags::Float(l, r, bits)) = (read_later, saved) {
                 let (l, r) = self.tmp_pair(l, r, pred);
                 self.status_ah = Some((held, Flags::Float(l, r, bits)));

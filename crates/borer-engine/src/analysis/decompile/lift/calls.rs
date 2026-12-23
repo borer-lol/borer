@@ -2479,7 +2479,7 @@ impl Exec<'_, '_> {
                 Some(_) if next_float => (false, true),
                 Some(m) => {
                     let r = m.contains_key(&rax);
-                    let float = m.get(&xmm0).is_some_and(|lane| *lane > VECTOR_ARG_LANE);
+                    let float = m.get(&xmm0).is_some_and(|lane| lane > VECTOR_ARG_LANE);
                     (r, float && !r)
                 }
                 None if next.is_some() => (next_rax, next_float),
