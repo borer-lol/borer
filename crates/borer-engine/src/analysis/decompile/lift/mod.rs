@@ -1069,21 +1069,6 @@ impl Exec<'_, '_> {
         (self.bitness() == 32 && self.bodyless(target)).then_some(self.args_pushed())
     }
 
-    /// Reads the stack-word argument at `o`, combining two half-word stores
-    /// when both halves were written in this block.
-    pub(super) fn slot_arg(&mut self, o: i64) -> Option<Expr> {
-        let word = self.word_ty();
-        if self
-            .slot_def
-            .get(&o)
-            .is_some_and(|&n| n < self.ctx.conv.word)
-            && let Some(v) = self.slot_view(o, word)
-        {
-            return Some(v);
-        }
-        self.env.vals.get(&Key::Slot(o)).cloned()
-    }
-
     /// Reads the conditional branch ending a block.
     ///
     /// `loop`, `loope`, `loopne` and `jrcxz` branch on the count register,
