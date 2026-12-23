@@ -30,6 +30,7 @@ mod homes;
 mod interfaces;
 mod kernel;
 mod memo;
+mod needs;
 mod pack;
 mod record;
 pub(super) mod region;
@@ -50,6 +51,8 @@ pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
 pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail};
 pub(in crate::analysis::decompile) use memo::*;
+pub(in crate::analysis::decompile) use needs::Needs;
+use needs::Walk;
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 use region::{WideTail, raise};
@@ -576,7 +579,7 @@ pub(super) struct BlockFacts<'n> {
     pub flags_out: bool,
     /// Per instruction, the registers read later with the lane width
     /// ([`need_after`]); `None` treats every register as needed.
-    pub need: Option<&'n [FxHashMap<Key, u8>]>,
+    pub need: Option<&'n Needs>,
     /// A variable known to hold a constant throughout the block (the edge
     /// into it was an equality branch).
     pub assume: Option<Fact>,
@@ -911,6 +914,8 @@ pub(super) struct Exec<'c, 'a> {
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<FxHashMap<Key, u8>>,
+    /// Where the block stands in its needs ([`Exec::need_next`]).
+    needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the
     /// block read each register it writes ([`Ahead`]).
     ahead: Ahead,
@@ -960,13 +965,14 @@ impl<'c, 'a> Exec<'c, 'a> {
     /// * `env` - State at the block's entry.
     /// * `pass` - Record text (the emission pass) or only compute state.
     /// * `facts` - The equality the block runs under, whether it is the
-    ///   entry block, and whether its handler is registered yet.
+    ///   entry block, whether its handler is registered yet, and what its
+    ///   instructions leave needed.
     /// * `at` - The block's first address.
     pub(super) fn new(
         ctx: &'c mut Ctx<'a>,
         env: &'c mut Env,
         pass: Pass,
-        facts: &BlockFacts<'_>,
+        facts: &BlockFacts<'c>,
         at: u64,
     ) -> Self {
         let inherited = std::mem::replace(&mut env.flags, Flags::Unknown);
@@ -1011,6 +1017,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_flags: false,
             status_ah: None,
             regs_needed: None,
+            needs: facts.need.map(Needs::walk),
             ahead: Ahead::default(),
             unmodeled: 0,
         }
@@ -1166,11 +1173,7 @@ pub(super) fn exec_block(
         ex.ahead.step = idx;
         ex.comment(instr.ip());
         ex.flags_needed = flags_live_after[idx];
-        if let Some(src) = facts.need.and_then(|n| n.get(idx)) {
-            ex.regs_needed.get_or_insert_default().clone_from(src);
-        } else {
-            ex.regs_needed = None;
-        }
+        ex.need_next();
         let next = instrs.get(idx + 1);
         match instr.flow_control() {
             FlowControl::ConditionalBranch => {

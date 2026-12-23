@@ -140,10 +140,7 @@ pub(in crate::analysis::decompile) fn exec_block_rv(
     for (idx, i) in instrs.iter().enumerate() {
         lift.ex.at = i.va;
         lift.ex.comment(i.va);
-        match facts.need.and_then(|n| n.get(idx)) {
-            Some(need) => lift.ex.regs_needed.get_or_insert_default().clone_from(need),
-            None => lift.ex.regs_needed = None,
-        }
+        lift.ex.need_next();
         let prev = idx.checked_sub(1).and_then(|k| instrs.get(k));
         match i.flow() {
             Flow::Next => lift.step(i),
