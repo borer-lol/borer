@@ -124,6 +124,35 @@ fn parameters_past_the_name_budget_leave_the_next_function_whole() {
     assert_eq!(debug.skipped, 1);
 }
 
+/// A function whose parameters do not fit the name budget keeps a local
+/// stated after them, and takes no parameter stated after that.
+///
+/// Of 400 bytes a quarter is kept for the types, so two of the three
+/// 128-byte parameters fit, and `a` and `s` would each fit after them.
+/// Abbreviation 4 is a named parameter.
+#[test]
+fn a_local_after_parameters_past_the_name_budget_is_kept() {
+    let mut abbrev = locals_abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[0x04, 0x05, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00]);
+    let mut dies = b"\x01f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x01\x9c\x04\0\x04\0\x04\0");
+    variable(&mut dies, 0x02, "a", &[0x91, 0x68]);
+    dies.extend_from_slice(b"\x04s\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.copy_left = 400;
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    let f = &debug.subprograms[0];
+    assert!(f.parameters.is_empty(), "{:?}", f.parameters);
+    assert_eq!(f.locals, [(-0x10, "a".to_owned())].into());
+    assert_eq!(debug.skipped, 1);
+}
+
 /// The parameters of a call inlined into a function are the inlined
 /// callee's, not the function's: `sgr_dbname` took none, and the
 /// `__dest` of the `memcpy` inlined into it read as its parameter.

@@ -1293,7 +1293,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         };
         let mut by_offset: BTreeMap<u64, Arc<str>> = BTreeMap::new();
         let mut depth: Vec<bool> = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
+        let mut open: Vec<(usize, bool)> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
         let mut bases: Vec<Option<FrameBase>> = Vec::new();
         let mut pending: Vec<(u64, u64)> = Vec::new();
@@ -1419,7 +1419,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                         if !text.copy_above(name.len(), reserve) {
                             break;
                         }
-                        open.extend(abbreviation.children.then_some(out.len()));
+                        open.extend(abbreviation.children.then_some((out.len(), false)));
                         open_level.extend(abbreviation.children.then_some(depth.len()));
                         unresolved.push((out.len(), absolute(entry.type_ref)));
                         bases.push(
@@ -1442,7 +1442,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && open_level.last().is_some_and(|l| l + 1 == depth.len())
-                && let Some(owner) = open.last_mut()
+                && let Some((owner, cut @ false)) = open.last_mut()
                 && let Some(f) = out.get_mut(*owner)
             {
                 let name = entry.name.as_deref().unwrap_or_default();
@@ -1450,11 +1450,11 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     Some(slot) => {
                         unresolved_params.push((*owner, slot, absolute(entry.type_ref)));
                     }
-                    None => *owner = usize::MAX,
+                    None => *cut = true,
                 }
             } else if abbreviation.tag == TAG_VARIABLE
                 && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
-                && let Some(owner) = open.last().copied()
+                && let Some((owner, _)) = open.last().copied()
             {
                 let word = i64::try_from(address_size).unwrap_or(8);
                 let slot = bases
@@ -1710,7 +1710,7 @@ fn collect_user_types(
 /// # Returns
 ///
 /// Its position, or `None` when it did not fit, which the caller answers by
-/// adding no more to the function.
+/// adding no more parameters to the function. Its locals still land.
 fn take_parameter(f: &mut Subprogram, name: &str, text: &mut Text, floor: usize) -> Option<usize> {
     let cost = if name.is_empty() {
         UNNAMED_COST
