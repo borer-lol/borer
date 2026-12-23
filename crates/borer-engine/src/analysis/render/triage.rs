@@ -1652,9 +1652,7 @@ pub fn file_triage_tsv(p: &Program) -> String {
             "not listed; entropy lists them",
         );
     }
-    let mut strings = crate::strings::find_strings(&p.bytes, STRING_MIN);
-    strings.extend(crate::strings::find_wide_strings(&p.bytes, STRING_MIN));
-    strings.sort_by_key(|h| h.off);
+    let strings = crate::strings::hits_in(p, STRING_MIN);
     let total = strings.len();
     let outside: Vec<_> = strings
         .into_iter()

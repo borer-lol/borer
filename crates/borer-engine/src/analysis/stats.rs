@@ -234,7 +234,7 @@ fn window_for(len: u64, asked: u64) -> u64 {
 /// ends, each run under the first-declared section covering it: what
 /// [`Program::offset_mapping`] answers, found by binary search.
 #[derive(Debug)]
-struct Owners(Vec<(u64, u64, usize)>);
+pub(crate) struct Owners(Vec<(u64, u64, usize)>);
 
 impl Owners {
     /// Returns the runs of `p`'s sections, `(start, end, section)` in file
@@ -243,7 +243,7 @@ impl Owners {
     /// # Arguments
     ///
     /// * `p` - The loaded program.
-    fn of(p: &Program) -> Self {
+    pub(crate) fn of(p: &Program) -> Self {
         let mut edges: Vec<(u64, bool, usize)> = p
             .sections
             .iter()
@@ -280,7 +280,7 @@ impl Owners {
     ///
     /// * `p` - The program the runs were made of.
     /// * `off` - A file offset.
-    fn at(&self, p: &Program, off: u64) -> Option<(usize, u64)> {
+    pub(crate) fn at(&self, p: &Program, off: u64) -> Option<(usize, u64)> {
         let k = self.0.partition_point(|&(_, end, _)| end <= off);
         let &(start, _, i) = self.0.get(k)?;
         if start > off {

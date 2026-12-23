@@ -270,9 +270,7 @@ fn stored_rows(p: &Program, a: &Analysis, rows: &mut Vec<Row>) {
             .flat_map(|(_, sites)| sites)
             .find_map(|s| s.from_entry)
     };
-    let mut strings = crate::strings::find_strings(&p.bytes, STRING_MIN);
-    strings.extend(crate::strings::find_wide_strings(&p.bytes, STRING_MIN));
-    strings.sort_by_key(|h| h.off);
+    let strings = crate::strings::hits_in(p, STRING_MIN);
     let clr = p.clr();
     let user_strings = clr.map_or(&[][..], |c| c.user_strings.as_slice());
     let stored = user_strings
@@ -945,9 +943,9 @@ pub(super) fn settings_keys(p: &Program, a: Option<&Analysis>, apis: &[String]) 
         crate::strings::find_strings(&p.bytes, 4)
             .iter()
             .any(|hit| run(&hit.text))
-            || crate::strings::find_wide_strings(&p.bytes, 4)
+            || crate::strings::wide_spans_in(p, 4)
                 .iter()
-                .any(|hit| run(&hit.text))
+                .any(|s| run(&s.hit(&p.bytes).text))
     }) {
         return false;
     }

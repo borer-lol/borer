@@ -16,9 +16,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use super::{
-    Encoding, RawStringSpan, StringHit, drop_code_runs, find_ascii_spans, find_wide_spans,
-};
+use super::{Encoding, RawStringSpan, StringHit, drop_code_runs, find_ascii_spans, wide_spans_in};
 use crate::analysis::Analysis;
 use crate::num::from_usize;
 use crate::program::Program;
@@ -235,8 +233,7 @@ impl StringWalks {
 ///   ([`drop_code_runs`]) and whose memo keeps them.
 pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
     a.derived.get_or_build("string_walks", (), || {
-        let (utf16, user) =
-            crate::clr::split_user_strings(p, find_wide_spans(&p.bytes, WALK_MIN), WALK_MIN);
+        let (utf16, user) = crate::clr::split_user_strings(p, wide_spans_in(p, WALK_MIN), WALK_MIN);
         StringWalks {
             ascii: drop_code_runs(p, a, find_ascii_spans(&p.bytes, WALK_MIN), WALK_MIN),
             utf16: drop_code_runs(p, a, utf16, WALK_MIN),
@@ -317,7 +314,7 @@ fn walk_rows(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) ->
             .map(StringRow::Span)
     };
     let wide = || {
-        let (spans, user) = crate::clr::split_user_strings(p, find_wide_spans(&p.bytes, min), min);
+        let (spans, user) = crate::clr::split_user_strings(p, wide_spans_in(p, min), min);
         drop_code_runs(p, a, spans, min)
             .into_iter()
             .map(StringRow::Span)
@@ -596,6 +593,7 @@ pub fn string_rows(
 mod tests {
     use super::*;
     use crate::program::Arch;
+    use crate::strings::find_wide_spans;
 
     /// Returns the ASCII then the UTF-16 spans of at least four characters of `p`, as rows.
     ///
