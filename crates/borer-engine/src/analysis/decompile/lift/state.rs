@@ -790,7 +790,7 @@ impl<'a> Exec<'_, 'a> {
                 if let Some(Expr::Var(t)) = region
                     && v.mentions(t)
                 {
-                    self.env.vals.insert(sp_key, v);
+                    self.put([(sp_key, v)]);
                     self.env.sp = None;
                     return;
                 }
@@ -872,7 +872,7 @@ impl<'a> Exec<'_, 'a> {
         let v = self.bounded(v);
         self.written_here.insert(key);
         self.big_written.remove(&key);
-        self.env.set(key, v.clone());
+        self.set(key, v.clone());
         let reads = self.ahead.reads(key);
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
@@ -1085,7 +1085,7 @@ impl<'a> Exec<'_, 'a> {
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
         let big = v.size() > MAX_EXPR;
-        self.env.set(Key::Slot(k), v);
+        self.set(Key::Slot(k), v);
         if big {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);
         }

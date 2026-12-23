@@ -1189,7 +1189,7 @@ impl Exec<'_, '_> {
         }
         let rebased = self.rebase_arguments(k, held);
         self.materialize(k, &mut Vec::new(), None);
-        self.env.vals.extend(rebased);
+        self.put(rebased);
     }
 
     /// Enters the call or tail jump whose operands are rendered: the
@@ -1686,7 +1686,7 @@ impl Exec<'_, '_> {
             } else {
                 let rebased = self.rebase_arguments(k, &args);
                 self.materialize(k, &mut Vec::new(), None);
-                self.env.vals.extend(rebased);
+                self.put(rebased);
             }
         }
         if let Some(m) = self.regs_needed.as_mut() {

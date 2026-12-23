@@ -7,6 +7,7 @@
 use std::ops::Bound;
 
 use super::*;
+use crate::analysis::decompile::expr::reach::FrameRead;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
 const STORE_BYTES_MAX: i64 = 64;
@@ -203,26 +204,25 @@ impl Exec<'_, '_> {
         writes_out: bool,
         stored: Option<(&mut Expr, Ty)>,
     ) {
-        let wide = self.env.wide_reads.clone();
+        let wide = std::mem::take(&mut self.env.wide_reads);
         let word = self.ctx.conv.word;
-        let length = |o: i64, ty: Option<Ty>| match ty {
-            Some(Ty::U128) => wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX),
-            Some(ty) => bytes_of(ty.bits()),
-            None => word,
-        };
+        let over = |o: i64, len: i64| o != k && ranges_overlap(o, len, k, bytes);
         let reads = |e: &Expr| {
-            e.reads_slot(&|o, ty| o != k && ranges_overlap(o, length(o, ty), k, bytes))
-                || e.frame_read_base()
-                    .is_some_and(|b| b > k && b < k.saturating_add(bytes))
+            e.reads_frame(&|read| match read {
+                FrameRead::At(o, Ty::U128) => {
+                    over(o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX))
+                }
+                FrameRead::At(o, ty) => over(o, bytes_of(ty.bits())),
+                FrameRead::Named(o) => over(o, word),
+                FrameRead::From(b) => b > k && b < k.saturating_add(bytes),
+            })
         };
         let settles = !self.ctx.symbolic_only;
-        let readers: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(r, e)| settles && **r != Key::Slot(k) && reads(e))
-            .map(|(r, _)| *r)
-            .collect();
+        let readers = if settles {
+            self.frame_readers(&|r, e| r != Key::Slot(k) && reads(e))
+        } else {
+            Vec::new()
+        };
         let pending = self.pending(writes_out || !readers.is_empty());
         if let Some((v, ty)) = stored
             && (pending.iter().any(|r| v.may_read(*r)) || (settles && reads(v)))
@@ -232,6 +232,79 @@ impl Exec<'_, '_> {
         self.write_out_readers(readers);
         if settles {
             self.protect_flags(&reads);
+        }
+        self.env.wide_reads = wide;
+    }
+
+    /// Returns the variables whose pending value reads the frame and
+    /// satisfies `pred`, in the order they are written out.
+    ///
+    /// PERF: the first call visits every pending value; a later one visits
+    /// only those [`Exec::note_reader`] noted, so a store costs the pending
+    /// reads of the frame: none in a block that spills registers and
+    /// constants, and at most one visit per store and pending read in one
+    /// that copies slot to slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over a variable and its value.
+    fn frame_readers(&mut self, pred: &dyn Fn(Key, &Expr) -> bool) -> Vec<Key> {
+        let vals = &self.env.vals;
+        let readers = self.readers.get_or_insert_with(|| {
+            vals.iter()
+                .filter(|(_, v)| v.reads_frame(&|_| true))
+                .map(|(k, _)| *k)
+                .collect()
+        });
+        readers
+            .iter()
+            .filter(|k| vals.get(k).is_some_and(|v| pred(**k, v)))
+            .copied()
+            .collect()
+    }
+
+    /// Notes whether the value a variable is about to hold reads the frame,
+    /// once [`Exec::frame_readers`] has asked.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its new value.
+    fn note_reader(&mut self, k: Key, v: &Expr) {
+        let Some(readers) = &mut self.readers else {
+            return;
+        };
+        if v.reads_frame(&|_| true) {
+            readers.insert(k);
+        } else {
+            readers.remove(&k);
+        }
+    }
+
+    /// Records a value as [`Env::set`] does.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its new value.
+    pub(super) fn set(&mut self, k: Key, v: Expr) {
+        self.note_reader(k, &v);
+        self.env.set(k, v);
+    }
+
+    /// Puts values in the environment and leaves every other fact about
+    /// their variables as it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The variables, each with its value.
+    pub(in crate::analysis::decompile) fn put(
+        &mut self,
+        values: impl IntoIterator<Item = (Key, Expr)>,
+    ) {
+        for (k, v) in values {
+            self.note_reader(k, &v);
+            self.env.vals.insert(k, v);
         }
     }
 
@@ -347,22 +420,17 @@ impl Exec<'_, '_> {
             }
             return;
         }
-        let wide = self.env.wide_reads.clone();
+        let wide = std::mem::take(&mut self.env.wide_reads);
         let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         let reads = |e: &Expr| {
             e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(length(o)))))
         };
-        let readers: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(k, v)| {
-                !matches!(k, Key::Slot(o) if stores.binary_search(o).is_ok()) && reads(v)
-            })
-            .map(|(k, _)| *k)
-            .collect();
+        let readers = self.frame_readers(&|k, v| {
+            !matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok()) && reads(v)
+        });
         self.write_out_readers(readers);
         self.protect_flags(&reads);
+        self.env.wide_reads = wide;
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
             self.env.classes.remove(&Key::Slot(o));
