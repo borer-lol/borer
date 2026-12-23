@@ -236,7 +236,7 @@ impl StringWalks {
 pub(crate) fn walks(p: &Program, a: &Analysis) -> Arc<StringWalks> {
     a.derived.get_or_build("string_walks", (), || {
         let (utf16, user) =
-            crate::clr::split_user_strings(p, find_wide_spans(&p.bytes, WALK_MIN), WALK_MIN);
+            crate::clr::split_user_strings(p, find_wide_spans(p, WALK_MIN), WALK_MIN);
         StringWalks {
             ascii: drop_code_runs(p, a, find_ascii_spans(&p.bytes, WALK_MIN), WALK_MIN),
             utf16: drop_code_runs(p, a, utf16, WALK_MIN),
@@ -317,7 +317,7 @@ fn walk_rows(p: &Program, a: &Analysis, encoding: StringEncoding, min: usize) ->
             .map(StringRow::Span)
     };
     let wide = || {
-        let (spans, user) = crate::clr::split_user_strings(p, find_wide_spans(&p.bytes, min), min);
+        let (spans, user) = crate::clr::split_user_strings(p, find_wide_spans(p, min), min);
         drop_code_runs(p, a, spans, min)
             .into_iter()
             .map(StringRow::Span)
@@ -604,7 +604,7 @@ mod tests {
     /// * `p` - The program.
     fn spans_of(p: &Program) -> Vec<StringRow> {
         let ascii = find_ascii_spans(&p.bytes, 4).into_iter();
-        let wide = find_wide_spans(&p.bytes, 4).into_iter();
+        let wide = find_wide_spans(p, 4).into_iter();
         ascii.chain(wide).map(StringRow::Span).collect()
     }
 
@@ -650,7 +650,7 @@ mod tests {
         let p = program();
         let walks = StringWalks {
             ascii: find_ascii_spans(&p.bytes, WALK_MIN),
-            utf16: find_wide_spans(&p.bytes, WALK_MIN),
+            utf16: find_wide_spans(&p, WALK_MIN),
             user: Vec::new(),
             literals: std::array::from_fn(|_| OnceLock::new()),
         };
@@ -667,10 +667,10 @@ mod tests {
                     .collect();
                 let walked: Vec<(u64, usize)> = match encoding {
                     StringEncoding::Ascii => find_ascii_spans(&p.bytes, min),
-                    StringEncoding::Utf16 => find_wide_spans(&p.bytes, min),
+                    StringEncoding::Utf16 => find_wide_spans(&p, min),
                     StringEncoding::Both => {
                         let mut all = find_ascii_spans(&p.bytes, min);
-                        all.extend(find_wide_spans(&p.bytes, min));
+                        all.extend(find_wide_spans(&p, min));
                         all.sort_by_key(|s| s.off);
                         all
                     }
@@ -820,7 +820,7 @@ off=0x16 15 utf16 \"wide stringxyzw\"
         assert_eq!(narrow.full_text(&p.bytes), "ascii run");
         assert_eq!(narrow.display_text(&p.bytes, &[]), "ascii run");
 
-        let wide = find_wide_spans(&p.bytes, 5);
+        let wide = find_wide_spans(&p, 5);
         assert_eq!(wide.len(), 1, "{wide:?}");
         let wide_row = StringRow::Span(wide[0]);
         assert_eq!(wide_row.full_text(&p.bytes), "wide run");

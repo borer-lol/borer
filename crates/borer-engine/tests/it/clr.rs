@@ -496,7 +496,7 @@ fn method_names_are_symbols_why_explains() {
 #[test]
 fn user_strings_feed_strings_and_indicators() {
     let p = load(&root(&meta()));
-    let walked = find_wide_spans(&p.bytes, 5);
+    let walked = find_wide_spans(&p, 5);
     let (spans, user) = split_user_strings(&p, walked, 5);
     let merged: Vec<(String, Encoding)> = spans
         .iter()

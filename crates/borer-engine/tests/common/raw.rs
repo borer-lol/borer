@@ -33,3 +33,12 @@ pub(crate) fn image(arch: Arch, code: &[u8], data: &[u8]) -> Program {
         ],
     )
 }
+
+/// Builds a raw program from `bytes`, mapped by no section.
+///
+/// # Arguments
+///
+/// * `bytes` - The file.
+pub(crate) fn unmapped(bytes: &[u8]) -> Program {
+    Program::raw(bytes.to_vec(), Arch::Unknown, 0, None, Vec::new())
+}
