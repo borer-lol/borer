@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::choice::{Choices, Site};
 use super::expr::{Expr, Op, Ty, mask_bits};
 use super::floats::fields;
+use super::lift::region::{bytes_of, ranges_overlap};
 
 /// Farthest a stack offset folds from the entry's, in bytes.
 ///
@@ -158,6 +159,24 @@ struct Votes {
     narrow_store: bool,
 }
 
+/// What the note on a slot longer than its type says after its length
+/// ([`Frame::notes`]).
+const TYPE_SAYS: &str = " bytes: its type says the first ";
+
+/// Returns the slot a header line says is longer than its type.
+///
+/// # Arguments
+///
+/// * `line` - One line of the text.
+///
+/// # Returns
+///
+/// The slot's name, or `None` when the line is no such note.
+pub(super) fn longer_than_its_type(line: &str) -> Option<&str> {
+    let (said, _) = line.strip_prefix("// ")?.split_once(TYPE_SAYS)?;
+    said.split_once(" is ").map(|(name, _)| name)
+}
+
 /// The frame's slots, their votes and, once solved, their types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Frame {
@@ -169,6 +188,11 @@ pub(super) struct Frame {
     /// back through holds (`IDirect3DDevice9 *`), `None` where two calls
     /// disagree.
     held: BTreeMap<i64, Option<String>>,
+    /// The longest store to each slot in bytes, where a slot access's type
+    /// says fewer.
+    long: BTreeMap<i64, i64>,
+    /// The slots of [`Frame::long`] the text reads past those bytes.
+    read_past: BTreeSet<i64>,
 }
 
 impl Frame {
@@ -326,6 +350,72 @@ impl Frame {
     pub(super) fn held(&self, k: i64) -> Option<&String> {
         let stored = self.votes.get(&k).is_some_and(|v| v.stored);
         self.held.get(&k)?.as_ref().filter(|_| !stored)
+    }
+
+    /// Records the length of a store longer than any slot access's type
+    /// says, for [`Frame::length`].
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length.
+    pub(super) fn note_length(&mut self, k: i64, bytes: i64) {
+        let longest = self.long.entry(k).or_default();
+        *longest = bytes.max(*longest);
+    }
+
+    /// Records that the text reads bytes of a slot past those its type
+    /// says.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    pub(super) fn note_read_past(&mut self, k: i64) {
+        self.read_past.insert(k);
+    }
+
+    /// Returns the bytes a slot holds: its longest store's where that is
+    /// more than its type says.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `ty` - The type it is declared with.
+    fn length(&self, k: i64, ty: Ty) -> i64 {
+        let named = bytes_of(ty.bits());
+        self.long.get(&k).copied().unwrap_or(named).max(named)
+    }
+
+    /// Returns what the header says beside a slot's declaration: which
+    /// other slots share its bytes, and, where the text reads past the
+    /// bytes its type says, how many it holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `(o, ty)` - The slot and the type it is declared with.
+    /// * `named` - Every slot the text names, with its type and name.
+    pub(super) fn notes(&self, (o, ty): (i64, Ty), named: &[(i64, Ty, String)]) -> Vec<String> {
+        let len = self.length(o, ty);
+        let (mut name, mut sharing) = ("", Vec::new());
+        for (other, t, spelled) in named {
+            if *other == o {
+                name = spelled;
+            } else if ranges_overlap(o, len, *other, self.length(*other, *t)) {
+                sharing.push(spelled.as_str());
+            }
+        }
+        let mut notes = Vec::new();
+        if !sharing.is_empty() {
+            notes.push(format!("// {name} overlaps {}", sharing.join(", ")));
+        }
+        if self.read_past.contains(&o) {
+            notes.push(format!(
+                "// {name} is {len}{TYPE_SAYS}{}, and an \
+                 assignment to it may store them all",
+                bytes_of(ty.bits())
+            ));
+        }
+        notes
     }
 
     /// Returns the offsets of the slots solved as floats, in order.

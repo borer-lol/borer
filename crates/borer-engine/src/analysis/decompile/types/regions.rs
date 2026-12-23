@@ -2,6 +2,7 @@
 //! as one byte array ([`filled_regions`]).
 
 use super::super::fields::offset_text;
+use super::super::frame::longer_than_its_type;
 use super::super::line::parse_const;
 use super::*;
 use crate::analysis::attributes::call_args;
@@ -373,7 +374,8 @@ fn respell(line: &str, slot: &Slot, region: &str, off: u64) -> String {
 }
 
 /// Takes the names of `gone` out of the declarations and declares `decls`
-/// after the last declaration line that named one.
+/// after the last declaration line that named one. What the header says of
+/// their length against their old types goes too.
 ///
 /// # Arguments
 ///
@@ -405,7 +407,9 @@ pub(super) fn declare_arrays(lines: &mut Vec<String>, gone: &BTreeSet<&str>, dec
     if let Some(k) = at {
         lines.splice(k + 1..k + 1, decls);
     }
-    lines.retain(|l| l != "\u{0}");
+    lines.retain(|l| {
+        l != "\u{0}" && longer_than_its_type(l).is_none_or(|name| !gone.contains(name))
+    });
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<
 /// # Arguments
 ///
 /// * `bits` - The width in bits.
-pub(super) fn bytes_of(bits: u8) -> i64 {
+pub(in crate::analysis::decompile) fn bytes_of(bits: u8) -> i64 {
     i64::from(bits / 8).max(1)
 }
 
@@ -53,7 +53,12 @@ pub(super) fn bytes_of(bits: u8) -> i64 {
 /// * `a_bytes` - Its length in bytes.
 /// * `b` - Offset of the second access.
 /// * `b_bytes` - Its length in bytes.
-pub(super) fn ranges_overlap(a: i64, a_bytes: i64, b: i64, b_bytes: i64) -> bool {
+pub(in crate::analysis::decompile) fn ranges_overlap(
+    a: i64,
+    a_bytes: i64,
+    b: i64,
+    b_bytes: i64,
+) -> bool {
     a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
 }
 
@@ -123,6 +128,7 @@ impl Exec<'_, '_> {
         if (SLOT_BYTES_MAX + 1..=STORE_BYTES_MAX).contains(&bytes) {
             let past = k.saturating_add(SLOT_BYTES_MAX);
             self.env.wide_stores.insert(past, WideTail { end, slot: k });
+            self.ctx.frame.note_length(k, bytes);
         }
     }
 
@@ -153,6 +159,7 @@ impl Exec<'_, '_> {
         let into = u64::try_from(k.checked_sub(slot)?).ok()?;
         let len = u64::try_from(end.checked_sub(slot)?).ok()?;
         self.note_slot(slot, Ty::U128);
+        self.ctx.frame.note_read_past(slot);
         let base = Expr::Sp(slot);
         self.settle_frame_region(&base, Some(&Expr::Const(len)), false, false);
         let addr = Expr::Bin(Op::Add, Box::new(base), Box::new(Expr::Const(into)));

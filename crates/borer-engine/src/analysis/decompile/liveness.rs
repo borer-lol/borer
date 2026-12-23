@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// Tells whether two stack accesses overlap.
-///
-/// # Arguments
-///
-/// * `a` - Offset of the first access.
-/// * `a_bits` - Its width in bits (at least one byte).
-/// * `b` - Offset of the second access.
-/// * `b_bits` - Its width in bits.
-pub(super) fn overlaps(a: i64, a_bits: u8, b: i64, b_bits: u8) -> bool {
-    let a_end = a + i64::from(a_bits / 8).max(1);
-    let b_end = b + i64::from(b_bits / 8).max(1);
-    a < b_end && b < a_end
-}
-
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.
 pub(super) struct Live {

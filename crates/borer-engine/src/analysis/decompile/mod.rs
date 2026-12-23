@@ -1918,7 +1918,8 @@ fn decompile_in<L: Lifter>(
         );
     }
     let used: BTreeSet<&str> = tokens(&body).collect();
-    let slots = declared::collect_slots(&ctx.declared);
+    let mut slots = declared::collect_slots(&ctx.declared, &names);
+    slots.retain(|(_, _, name)| used.contains(name.as_str()));
     let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let result_typed = typed_results(&body, &ctx.result_types);
@@ -1932,18 +1933,7 @@ fn decompile_in<L: Lifter>(
             continue;
         }
         if let Key::Slot(o) = k {
-            let overlapping: Vec<String> = slots
-                .iter()
-                .filter(|(o2, t2)| {
-                    o2 != o
-                        && overlaps(*o, ty.bits(), *o2, t2.bits())
-                        && used.contains(names.slot(*o2).as_str())
-                })
-                .map(|(o2, _)| names.slot(*o2))
-                .collect();
-            if !overlapping.is_empty() {
-                notes.push(format!("// {name} overlaps {}", overlapping.join(", ")));
-            }
+            notes.extend(ctx.frame.notes((*o, *ty), &slots));
         }
         let stated = match k {
             Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
