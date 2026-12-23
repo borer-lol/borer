@@ -280,7 +280,8 @@ impl Proto {
     /// When the text or its spelling is longer than
     /// [`utypes::SPELLING_MAX`], or the text has no parameter list, no
     /// return type, a type the grammar does not read (a C keyword that forms
-    /// no type is a [`KeywordType`]) or stacking more than
+    /// no type, or the `operator` of a C++ operator function's name, whose
+    /// `*` or `&` is no pointer, is a [`KeywordType`]) or stacking more than
     /// [`utypes::PTR_DEPTH_MAX`] pointers, a function-pointer parameter, a
     /// register-level convention, two parameters of one name, a name a
     /// decompiled text cannot carry, `...` before the last parameter, or
@@ -317,6 +318,17 @@ impl Proto {
                 },
                 Tok::Star => toks.push(tok),
             }
+        }
+        let last = toks.iter().rev().find_map(|t| match t {
+            Tok::Word(w) => Some(w.as_str()),
+            Tok::Star => None,
+        });
+        if last.is_some_and(|w| w.rsplit("::").next() == Some(OPERATOR)) {
+            return Err(KeywordType {
+                word: OPERATOR.to_owned(),
+                shown,
+            }
+            .into());
         }
         if names_fn(&toks) {
             toks.pop();
@@ -811,7 +823,8 @@ pub fn rows(
 enum Tok {
     /// An identifier.
     Word(String),
-    /// A `*`, or a `[]` after a name, which a parameter list reads as one.
+    /// A `*`, a `[]` after a name, which a parameter list reads as one, or a
+    /// C++ reference (`&`, `&&`), which is passed as one.
     Star,
 }
 
@@ -819,7 +832,8 @@ enum Tok {
 ///
 /// A `::` between two identifiers joins them into one word, so a
 /// namespace-qualified class (`ecs::GridCollision`, `a::b::C`) is one type
-/// word; any other `:` is refused.
+/// word; any other `:` is refused. A reference (`&` or `&&`) is one
+/// pointer: the machine passes the object's address.
 ///
 /// # Arguments
 ///
@@ -828,7 +842,7 @@ enum Tok {
 /// # Errors
 ///
 /// When a character is neither part of an identifier, a `::` between
-/// two, a `*`, `[]`, nor space.
+/// two, a `*`, `&`, `[]`, nor space.
 fn tokens(text: &str) -> anyhow::Result<Vec<Tok>> {
     let mut out: Vec<Tok> = Vec::new();
     let mut word = String::new();
@@ -855,6 +869,10 @@ fn tokens(text: &str) -> anyhow::Result<Vec<Tok>> {
         }
         match c {
             '*' => out.push(Tok::Star),
+            '&' => {
+                chars.next_if_eq(&'&');
+                out.push(Tok::Star);
+            }
             '[' if chars.next_if_eq(&']').is_some() => out.push(Tok::Star),
             c if c.is_whitespace() => {}
             _ => {
@@ -966,8 +984,11 @@ const TYPE_KEYWORDS: [&str; 14] = [
     "char", "void", "float", "double",
 ];
 
-/// A C keyword that forms no type written where a type word stands:
-/// `int f(goto x)`, `int f(return *p)`.
+/// The C++ keyword an operator function's name opens with.
+const OPERATOR: &str = "operator";
+
+/// A keyword that forms no type written where a type word stands:
+/// `int f(goto x)`, `int f(return *p)`, `T operator *(T a)`.
 ///
 /// The one refusal of [`Proto::parse`] with a type of its own, so a reader
 /// of prototypes saved before it was refused can tell it from the rest.
@@ -981,9 +1002,10 @@ pub struct KeywordType {
 
 impl std::fmt::Display for KeywordType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let language = if self.word == OPERATOR { "C++" } else { "C" };
         write!(
             f,
-            "{} is a C keyword, not a type word, in {}",
+            "{} is a {language} keyword, not a type word, in {}",
             crate::text::quoted(&self.word),
             self.shown
         )
@@ -1209,6 +1231,43 @@ mod tests {
             "{}",
             err("void (int a::x)")
         );
+    }
+
+    /// A reference is the pointer it is passed as, `&&` one pointer and not
+    /// two, and the spelling is the prototype again.
+    #[test]
+    fn a_reference_reads_as_one_pointer() {
+        for (text, spelled) in [
+            (
+                "void ns::Grid::Init(ns::Grid *this, const ns::Box &box, float)",
+                "void (ns::Grid *this, const ns::Box *box, float)",
+            ),
+            ("void f(T &&x)", "void (T *x)"),
+            ("void f(char *&s)", "void (char **s)"),
+            ("const ns::Box &f(void)", "const ns::Box * (void)"),
+        ] {
+            let p = Proto::parse(text).expect(text);
+            assert_eq!(p.spell(), spelled);
+            assert_eq!(Proto::parse(spelled).expect(spelled), p);
+        }
+    }
+
+    /// The `&`, `&&` or `*` of an operator function's name is no pointer of
+    /// its return type, so the declaration is refused.
+    #[test]
+    fn an_operator_function_s_name_is_no_return_type() {
+        for text in [
+            "ns::Box ns::Box::operator &(const ns::Box &b)",
+            "bool ns::Box::operator &&(const ns::Box &b)",
+            "ns::Box operator *(ns::Box *a, int n)",
+            "ns::Box ns::Box::operator * (int n)",
+        ] {
+            let e = Proto::parse(text).expect_err(text);
+            let word = e.downcast_ref::<KeywordType>().map(|k| k.word.as_str());
+            assert_eq!(word, Some("operator"), "{e}");
+        }
+        let kept = Proto::parse("operator_t *f(void)").expect("a type of that prefix");
+        assert_eq!(kept.spell(), "operator_t * (void)");
     }
 
     /// A qualified class names only a user type spelled the same: with
