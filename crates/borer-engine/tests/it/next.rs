@@ -571,7 +571,8 @@ fn steps_are_few_and_the_same_every_time() {
     }
 }
 
-/// An arm64 program gets no step: the rules read x86 code.
+/// An arm64 function that asserts nothing gets no step: the other rules
+/// read x86 code.
 #[test]
 fn an_arm64_function_gets_no_step() {
     let ret = [0xc0, 0x03, 0x5f, 0xd6]; // ASM: ret

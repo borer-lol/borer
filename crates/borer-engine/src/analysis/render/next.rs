@@ -50,7 +50,8 @@ const LAYOUT_FIELDS_MIN: usize = 3;
 /// # Returns
 ///
 /// At most [`NEXT_MAX`] steps, in rule order; none for an address that is
-/// no function's entry, or for code that is not x86.
+/// no function's entry. Code that is not x86 gets the assert step alone,
+/// since the other rules read x86 facts.
 pub fn next_steps(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Arc<Vec<String>> {
     a.derived.get_or_build_item(
         "next_steps",
@@ -93,28 +94,27 @@ pub fn next_steps_for(
     entry: u64,
     text: &str,
 ) -> Vec<String> {
-    if !matches!(p.arch.isa(), Some(crate::isa::Isa::X86 { .. })) {
-        return Vec::new();
-    }
-    let (Some(f), Some(bits)) = (a.function(entry), p.arch.bitness()) else {
+    let Some(f) = a.function(entry) else {
         return Vec::new();
     };
-    let params = parameters(text);
-    let rules: [&dyn Fn() -> Option<String>; 8] = [
-        &|| vm_step(p, a, f),
-        &|| flat_step(a, f),
-        &|| switch_step(a, f, text),
-        &|| partial_step(p, a, o, f),
-        &|| check_step(p, a, f, bits, text, params),
-        &|| loop_step(p, f, bits),
-        &|| layout_step(p, f, bits, text, params),
-        &|| assert_step(p, a, o, f, text),
-    ];
-    rules
-        .iter()
-        .filter_map(|rule| rule())
-        .take(NEXT_MAX)
-        .collect()
+    let mut steps = Vec::new();
+    if let Some(bits) = p.arch.bitness() {
+        let params = parameters(text);
+        let rules: [&dyn Fn() -> Option<String>; 7] = [
+            &|| vm_step(p, a, f),
+            &|| flat_step(a, f),
+            &|| switch_step(a, f, text),
+            &|| partial_step(p, a, o, f),
+            &|| check_step(p, a, f, bits, text, params),
+            &|| loop_step(p, f, bits),
+            &|| layout_step(p, f, bits, text, params),
+        ];
+        steps.extend(rules.iter().filter_map(|rule| rule()).take(NEXT_MAX));
+    }
+    if steps.len() < NEXT_MAX {
+        steps.extend(assert_step(p, a, o, f, text));
+    }
+    steps
 }
 
 /// Points a function holding an interpreter's dispatch loop at its
