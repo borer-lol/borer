@@ -64,6 +64,15 @@ const FILE_BYTES_PER_NODE: usize = 24;
 /// Entries one unit's maps may hold however small the file.
 const NODES_MIN: usize = 32;
 
+/// File bytes per function one file's walk may keep.
+///
+/// A kept function costs about a hundred bytes and its name, three times
+/// that while the list grows, so one per 64 bytes of the file keeps the list
+/// near 5 bytes of heap per file byte. A compiler spends more than that on a
+/// function: 20000 one-line functions built with `clang -Os -g` take about 120
+/// bytes of file each for the code, the entry, the line rows and the symbol.
+const FILE_BYTES_PER_SUBPROGRAM: usize = 64;
+
 /// `DW_TAG_subprogram`: a function.
 const TAG_SUBPROGRAM: u64 = 0x2e;
 /// `DW_TAG_formal_parameter`: one declared parameter.
@@ -225,6 +234,24 @@ pub struct Subprogram {
     /// stated; every reader inserts through [`take_local`], which keeps
     /// one slot and one name for one local.
     pub locals: BTreeMap<i64, String>,
+}
+
+impl Subprogram {
+    /// Returns a function of which only the address and the name are read.
+    ///
+    /// # Arguments
+    ///
+    /// * `low_pc` - Its entry address, as linked.
+    /// * `name` - The name the compiler recorded.
+    fn named(low_pc: u64, name: &str) -> Self {
+        Self {
+            low_pc,
+            name: name.to_owned(),
+            parameters: Vec::new(),
+            return_type: None,
+            locals: BTreeMap::new(),
+        }
+    }
 }
 
 /// Whether the text reads a word as control flow or a built-in value.
@@ -526,7 +553,11 @@ struct Text {
     /// Most entries each of one unit's maps may hold, from the file's
     /// length ([`FILE_BYTES_PER_NODE`]).
     node_cap: usize,
-    /// Entries left out because their unit's map was full.
+    /// Most functions the file may state, from its length
+    /// ([`FILE_BYTES_PER_SUBPROGRAM`]).
+    subprogram_cap: usize,
+    /// Entries left out because their unit's map, or the file's list of
+    /// functions, was full.
     skipped: usize,
 }
 
@@ -536,7 +567,8 @@ impl Text {
     /// # Arguments
     ///
     /// * `strings` - The file's string sections.
-    /// * `file_len` - Bytes in the whole file, which bound each unit's maps.
+    /// * `file_len` - Bytes in the whole file, which bound each unit's maps
+    ///   and the functions kept.
     fn new(strings: &Strings<'_>, file_len: usize) -> Self {
         Text {
             interned: BTreeMap::new(),
@@ -548,6 +580,7 @@ impl Text {
             copy_left: TEXT_MAX,
             stopped: false,
             node_cap: (file_len / FILE_BYTES_PER_NODE).max(NODES_MIN),
+            subprogram_cap: (file_len / FILE_BYTES_PER_SUBPROGRAM).max(NODES_MIN),
             skipped: 0,
         }
     }
@@ -563,7 +596,31 @@ impl Text {
     ///
     /// `true` while the map is under [`Text::node_cap`].
     fn room(&mut self, len: usize) -> bool {
-        let fits = len < self.node_cap;
+        self.under(len, self.node_cap)
+    }
+
+    /// Whether a file whose walk holds `len` functions may keep one more,
+    /// counting the function left out when it may not.
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - Functions kept so far, the ones awaiting a name included.
+    ///
+    /// # Returns
+    ///
+    /// `true` while they are under [`Text::subprogram_cap`].
+    fn keeps(&mut self, len: usize) -> bool {
+        self.under(len, self.subprogram_cap)
+    }
+
+    /// Whether `len` is under `cap`, counting an entry left out when not.
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - Entries held.
+    /// * `cap` - Most that may be.
+    fn under(&mut self, len: usize, cap: usize) -> bool {
+        let fits = len < cap;
         self.skipped = self.skipped.saturating_add(usize::from(!fits));
         fits
     }
@@ -1413,26 +1470,22 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             {
                 match (&entry.name, entry.origin) {
                     (Some(name), _) => {
-                        if !text.copy_above(name.len(), reserve) {
+                        let kept = text.keeps(out.len() + pending.len());
+                        if kept && !text.copy_above(name.len(), reserve) {
                             break;
                         }
-                        open.extend(abbreviation.children.then_some(out.len()));
+                        let owner = if kept { out.len() } else { usize::MAX };
+                        open.extend(abbreviation.children.then_some(owner));
                         open_level.extend(abbreviation.children.then_some(depth.len()));
-                        unresolved.push((out.len(), entry.type_ref));
-                        bases.push(
-                            entry.frame_base.as_deref().and_then(|expr| {
+                        if kept {
+                            unresolved.push((out.len(), entry.type_ref));
+                            bases.push(entry.frame_base.as_deref().and_then(|expr| {
                                 frame_base(expr, i64::try_from(address_size).ok()?)
-                            }),
-                        );
-                        out.push(Subprogram {
-                            low_pc,
-                            name: name.to_string(),
-                            parameters: Vec::new(),
-                            return_type: None,
-                            locals: BTreeMap::new(),
-                        });
+                            }));
+                            out.push(Subprogram::named(low_pc, name));
+                        }
                     }
-                    (None, Some(origin)) if text.room(pending.len()) => {
+                    (None, Some(origin)) if text.keeps(out.len() + pending.len()) => {
                         pending.push((low_pc, origin));
                     }
                     (None, _) => {}
@@ -1529,13 +1582,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && text.copy(name.len())
             {
                 bases.push(None);
-                out.push(Subprogram {
-                    low_pc,
-                    name: name.to_string(),
-                    parameters: Vec::new(),
-                    return_type: None,
-                    locals: BTreeMap::new(),
-                });
+                out.push(Subprogram::named(low_pc, name));
             }
         }
         for (index, type_ref) in unresolved {
@@ -1747,13 +1794,14 @@ pub struct Debug {
     /// The variables of static storage: the declarations of ones defined
     /// elsewhere first, by name, then the defined ones by address.
     pub globals: Vec<Global>,
-    /// Entries left out because a unit stated more than the file's size
-    /// allows one unit to hold ([`FILE_BYTES_PER_NODE`]).
+    /// Entries left out because the file stated more than its size allows one
+    /// unit to hold ([`FILE_BYTES_PER_NODE`]) or the file to name
+    /// ([`FILE_BYTES_PER_SUBPROGRAM`]).
     pub skipped: usize,
 }
 
 impl Debug {
-    /// Returns the load warning for the entries a unit's cap left out.
+    /// Returns the load warning for the entries a memory cap left out.
     ///
     /// # Returns
     ///
@@ -1762,7 +1810,7 @@ impl Debug {
     pub(crate) fn note(&self) -> Option<String> {
         (self.skipped > 0).then(|| {
             format!(
-                "{} debug info entr{} past a unit's memory cap left out, so some types, array lengths and inlined names read as unknown",
+                "{} debug info entr{} past a unit's memory cap, or the file's, left out, so some functions, types, array lengths and inlined names read as unknown",
                 self.skipped,
                 if self.skipped == 1 { "y" } else { "ies" }
             )

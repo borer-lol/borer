@@ -647,6 +647,69 @@ fn dwarf_struct_member_names_stay_within_the_heap_bar() {
     assert!(p.debug_types.len() < STRUCTS, "excess structs skipped");
 }
 
+/// Functions stated in two or three bytes each, by units that share one
+/// abbreviation table, stay within `LOAD_HEAP_PER_BYTE`, and the load says
+/// some were left out.
+///
+/// The address is a `DW_FORM_implicit_const`, so it costs an entry nothing.
+/// No unit holds enough entries for its own cap to stop it. Abbreviations: 1
+/// a subprogram with a name only, 2 a definition with a one-byte
+/// `DW_AT_specification`, 3 a definition with its own name. One file repeats
+/// 2, the other 3.
+#[test]
+fn dwarf_functions_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Units in the file.
+    const UNITS: usize = 24;
+    /// Definitions in each unit.
+    const FUNCTIONS: usize = 4000;
+    let abbrev = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x11, 0x21, 0x80, 0x20, 0x47,
+        0x11, 0x00, 0x00, 0x03, 0x2e, 0x00, 0x11, 0x21, 0x80, 0x20, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    for definition in [&[0x02, 12][..], &[0x03, b'g', 0]] {
+        let mut dies = b"\x01f\0".to_vec();
+        dies.extend(definition.repeat(FUNCTIONS));
+        let length = u32::try_from(dies.len() + 8).expect("fits");
+        let mut unit = length.to_le_bytes().to_vec();
+        unit.extend_from_slice(&[0x05, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00]);
+        unit.extend(dies);
+        let section = |name, va, bytes| elfgen::Sec::new(name, elfgen::PROGBITS, 0, va, bytes);
+        let bytes = elfgen::build(
+            elfgen::ET_EXEC,
+            elfgen::EM_X86_64,
+            0x1000,
+            &[
+                elfgen::Sec::new(
+                    ".text",
+                    elfgen::PROGBITS,
+                    elfgen::AX,
+                    0x1000,
+                    vec![0xc3; 16],
+                ),
+                section(".debug_abbrev", 0x2000, abbrev.clone()),
+                section(".debug_info", 0x3000, unit.repeat(UNITS)),
+            ],
+        );
+        let size = bytes.len();
+        let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+        let p = loaded.expect("the ELF loads");
+        assert!(
+            extra <= LOAD_HEAP_PER_BYTE * size,
+            "a {size} byte DWARF ELF took {extra} bytes of heap"
+        );
+        assert_eq!(p.debug_functions.len(), 1, "one address, one function");
+        assert!(
+            p.headers
+                .lenient
+                .iter()
+                .any(|l| l.contains("debug info entries past")),
+            "{:?}",
+            p.headers.lenient
+        );
+    }
+}
+
 /// Long `_`-prefixed Mach-O `LC_DYLD_INFO` bind names preserve `...` after
 /// stripping `_` and still deduplicate repeated binds after the `Names`
 /// budget is spent.

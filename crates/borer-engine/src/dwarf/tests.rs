@@ -748,6 +748,9 @@ fn a_name_past_the_string_cap_names_nothing() {
 
 /// Entries that all name one long string stop at the copy budget.
 ///
+/// The file is 64 times the entries, so the cap on its functions is not what
+/// stops them.
+///
 /// The string is not copied once per entry past it, and offsets into
 /// the middle of one string read no more than the budget for distinct
 /// strings allows.
@@ -774,7 +777,8 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
         text: &section,
         lines: &[],
     };
-    let found = read_in(&info, &abbrev, &strings).subprograms;
+    let mut text = super::Text::new(&strings, info.len() * 64);
+    let found = super::read_in(&info, &abbrev, &strings, &mut text).subprograms;
     assert!(!found.is_empty());
     assert!(
         found.len() <= super::TEXT_MAX / name_len,
@@ -949,6 +953,45 @@ fn a_dense_unit_in_a_larger_file_keeps_its_types() {
     );
     assert_eq!(debug.skipped, 0);
     assert_eq!(debug.note(), None);
+}
+
+/// A function past the file's cap is left out with its parameters and its
+/// locals, and none of them lands on another function or as a global.
+///
+/// The file is too small for more than the 32 functions every file may
+/// state. Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
+/// variable with no location. Each function's one parameter has its
+/// function's name, and each function's variable is called `gone`.
+#[test]
+fn a_function_past_the_file_s_cap_leaves_nothing_behind() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x05, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x03, 0x34, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    let mut dies: Vec<u8> = Vec::new();
+    for k in 0..40u64 {
+        let name = format!("f{k}");
+        dies.push(0x01);
+        named(&mut dies, &name);
+        dies.extend_from_slice(&(0x1000 + k).to_le_bytes());
+        dies.push(0x02);
+        named(&mut dies, &name);
+        dies.push(0x03);
+        named(&mut dies, "gone");
+        dies.push(0x00);
+    }
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let debug = read_in(&unit(&dies), &abbrev, &strings);
+    assert_eq!(debug.subprograms.len(), 32);
+    for f in &debug.subprograms {
+        let parameters: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(parameters, [f.name.as_str()]);
+    }
+    assert!(debug.globals.is_empty(), "{:?}", debug.globals);
+    assert_eq!(debug.skipped, 8);
 }
 
 /// A unit that states more types than its file's size allows one unit to
