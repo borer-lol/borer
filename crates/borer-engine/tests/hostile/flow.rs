@@ -377,6 +377,50 @@ fn registers_live_over_many_stores_cost_no_heap_at_each() {
     );
 }
 
+/// Registers read after a run of blocks add no table to what the decompile
+/// keeps for each block they are live over.
+///
+/// The registers live at a block's entry were kept in a hash map of its
+/// own, 116 bytes for three registers and 816 for twenty-eight.
+#[test]
+fn registers_live_over_many_blocks_cost_no_heap_at_each() {
+    /// The conditional blocks each function has.
+    const RUNGS: usize = 400;
+    /// Most heap a rung may hold for the registers live over it.
+    const PER_RUNG: usize = 900;
+    let _serial = super::serial();
+    let held = |adds: &[[u8; 3]]| {
+        let run = decompiled(|rungs| {
+            let mut code = Vec::new();
+            for k in 0..wide(rungs) {
+                code.extend([0xf7, 0xc3]); // ASM: test ebx, k+1
+                code.extend(le32(k + 1));
+                code.extend([0x74, 0x06]); // ASM: je over the store
+                code.extend([0x89, 0x9e]); // ASM: mov [rsi+4k], ebx
+                code.extend(le32(4 * k));
+            }
+            code.extend(adds.iter().flatten());
+            code.push(0xc3); // ASM: ret
+            (code, Arch::X86_64)
+        });
+        measured(|| run(RUNGS)).1
+    };
+    let few = held(&[[0x48, 0x01, 0xc8]; 12]); // ASM: add rax, rcx
+    let mut adds = vec![
+        [0x48, 0x01, 0xc8], // ASM: add rax, rcx
+        [0x48, 0x01, 0xd0], // ASM: add rax, rdx
+        [0x48, 0x01, 0xe8], // ASM: add rax, rbp
+        [0x48, 0x01, 0xf8], // ASM: add rax, rdi
+    ];
+    adds.extend((0xc0..=0xf8).step_by(8).map(|rm| [0x4c, 0x01, rm])); // ASM: add rax, r8 to r15
+    let many = held(&adds);
+    println!("{RUNGS} rungs held {few} bytes under five registers, {many} under sixteen");
+    assert!(
+        many <= few + RUNGS * PER_RUNG,
+        "{RUNGS} rungs held {many} bytes under sixteen registers, {few} under five"
+    );
+}
+
 /// A 32-bit chain of jumps, each to the one before, decompiles in time
 /// well below the cube of its jumps.
 ///

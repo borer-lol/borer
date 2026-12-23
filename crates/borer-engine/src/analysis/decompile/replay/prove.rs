@@ -2498,7 +2498,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             None => text.var(k),
         };
         for &(_, k) in &self.regs {
-            let Some(&need) = w.live.regs.get(s).and_then(|m| m.get(&k)) else {
+            let Some(need) = w.live.regs.get(s).and_then(|m| m.lane(k)) else {
                 continue;
             };
             if called && self.volatile.contains(&k) {
@@ -2527,7 +2527,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             });
         }
         for &k in &self.vectors {
-            if w.live.regs.get(s).and_then(|m| m.get(&k)).is_none()
+            if w.live.regs.get(s).and_then(|m| m.lane(k)).is_none()
                 || (called && self.volatile.contains(&k))
             {
                 continue;

@@ -62,7 +62,11 @@ impl<'a> Exec<'_, 'a> {
         self.ctx.bitness
     }
 
-    /// Returns the text variable of a register (its canonical parent).
+    /// Returns the text variable of an x86 register (its canonical parent).
+    ///
+    /// Code the lifters share may compare it with a key, but asks no register
+    /// set for it: another instruction set's function would answer for the
+    /// register that shares its code ([`regs::code`]).
     ///
     /// # Arguments
     ///

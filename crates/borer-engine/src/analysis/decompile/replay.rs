@@ -3600,7 +3600,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let succ = self.code.get(s).and_then(|c| c.first()).map_or(0, L::start);
         let mask = low(self.width);
         for &(name, k) in &self.regs {
-            let Some(&need) = w.live.regs.get(s).and_then(|m| m.get(&k)) else {
+            let Some(need) = w.live.regs.get(s).and_then(|m| m.lane(k)) else {
                 continue;
             };
             if t.called && self.volatile.contains(&k) {
@@ -3652,7 +3652,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             );
         }
         for (n, &k) in self.vectors.iter().enumerate() {
-            if w.live.regs.get(s).and_then(|m| m.get(&k)).is_none()
+            if w.live.regs.get(s).and_then(|m| m.lane(k)).is_none()
                 || (t.called && self.volatile.contains(&k))
             {
                 continue;

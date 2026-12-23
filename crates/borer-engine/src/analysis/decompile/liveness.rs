@@ -6,7 +6,7 @@ use super::*;
 /// accesses of a first dataflow round.
 pub(super) struct Live {
     /// Registers live at each block's entry, with the lane width needed.
-    pub(super) regs: Vec<FxHashMap<Key, u8>>,
+    pub(super) regs: Vec<lift::LiveRegs>,
     /// Per block and instruction, the registers read later ([`lift::need_after`]).
     pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
@@ -66,7 +66,7 @@ impl Live {
             .map(|(instrs, succs)| lift::Needs::pack(&need_rows::<L>(ctx, instrs, succs, &regs)))
             .collect();
         Some(Live {
-            regs,
+            regs: regs.iter().map(lift::LiveRegs::of).collect(),
             need,
             slots: None,
         })
@@ -81,8 +81,8 @@ impl Live {
     ///   x87 register always is, since the next push or pop moves it.
     pub(super) fn is_live(&self, b: usize, k: Key) -> bool {
         match k {
-            Key::Reg(_) => k.is_x87() || self.regs[b].contains_key(&k),
-            Key::A64(_) | Key::A32(_) | Key::Rv(_) => self.regs[b].contains_key(&k),
+            Key::Reg(_) => k.is_x87() || self.regs[b].lane(k).is_some(),
+            Key::A64(_) | Key::A32(_) | Key::Rv(_) => self.regs[b].lane(k).is_some(),
             Key::Slot(o) => self.slots.as_ref().is_none_or(|s| s.contains(b, o)),
             Key::Global(..) | Key::Tmp(_) | Key::Param(_) => false,
         }
@@ -1421,13 +1421,14 @@ mod tests {
         let code = L::decode_blocks(&ctx, f);
         let (succs, _) = edges(f);
         let live = Live::of::<L>(&ctx, &code, &succs)?;
+        let regs = L::live_in(&ctx, &code, &succs)?;
         let (mut walked, mut full) = (Rows::new(), Rows::new());
         for ((instrs, succs), need) in code.iter().zip(&succs).zip(&live.need) {
             let mut walk = need.walk();
             while let Some(now) = walk.step() {
                 walked.push(now.clone());
             }
-            full.extend(need_rows::<L>(&ctx, instrs, succs, &live.regs));
+            full.extend(need_rows::<L>(&ctx, instrs, succs, &regs));
         }
         Some((walked, full))
     }
