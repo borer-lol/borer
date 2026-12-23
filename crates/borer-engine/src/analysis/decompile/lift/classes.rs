@@ -180,3 +180,84 @@ impl Env {
             .collect();
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::super::{BlockFacts, Pass};
+    use super::{BTreeMap, Env, Key};
+    use crate::analysis::decompile::arch::{A32, A64, Lifter, Rv};
+    use crate::analysis::decompile::verify::function_ctx;
+    use crate::analysis::decompile::verify_testing::{AT, image};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::isa::{a32, a64, rv};
+    use crate::program::Arch;
+
+    /// Checks that a call leaves a class to the variables of the registers
+    /// the callee preserves and to no other.
+    ///
+    /// Every register of `changed` and `preserved` holds a `Foo` before the
+    /// call.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `words` - A call, a return, and the callee, a return.
+    /// * `changed` - Registers the callee may change.
+    /// * `preserved` - Registers it may not.
+    fn call_leaves<L: Lifter>(arch: Arch, words: &[u32], changed: &[Key], preserved: &[Key]) {
+        let p = image(arch, words);
+        let a = Analysis::compute(&p);
+        let overlay = Overlay::default();
+        let f = a.function(AT).expect("function");
+        let mut ctx = function_ctx(&p, &a, &overlay, f);
+        let code = L::decode_blocks(&ctx, f);
+        let first = f.blocks.iter().position(|b| b.start == AT).expect("block");
+        let foo = |keys: &[Key]| -> BTreeMap<Key, String> {
+            keys.iter().map(|&k| (k, "Foo".to_owned())).collect()
+        };
+        let mut env = Env::unknown();
+        env.classes = foo(&[changed, preserved].concat());
+        let facts = BlockFacts::default();
+        L::exec_block(
+            &mut ctx,
+            &code[first],
+            None,
+            &mut env,
+            Pass::Dataflow,
+            None,
+            facts,
+        );
+        assert_eq!(env.classes, foo(preserved), "{arch:?}");
+    }
+
+    /// An arm64 call leaves no class to a register it may change.
+    #[test]
+    fn an_arm64_call_forgets_the_classes_of_the_registers_it_changes() {
+        let x = |n| Key::A64(a64::Reg::X(n));
+        // ASM: bl 0x1008 ; ret ; ret
+        let words = [0x9400_0002, 0xd65f_03c0, 0xd65f_03c0];
+        call_leaves::<A64>(Arch::Arm64, &words, &[x(1), x(9)], &[x(19)]);
+    }
+
+    /// An A32 call leaves no class to a register it may change.
+    #[test]
+    fn an_a32_call_forgets_the_classes_of_the_registers_it_changes() {
+        let r = |n| Key::A32(a32::Reg::R(n));
+        // ASM: bl 0x1008 ; bx lr ; bx lr
+        let words = [0xeb00_0000, 0xe12f_ff1e, 0xe12f_ff1e];
+        call_leaves::<A32>(Arch::Arm, &words, &[r(1), r(12)], &[r(4)]);
+    }
+
+    /// A RISC-V call leaves no class to a register it may change.
+    #[test]
+    fn a_riscv_call_forgets_the_classes_of_the_registers_it_changes() {
+        let x = |n| Key::Rv(rv::Reg::X(n));
+        // ASM: jal ra, 0x1008 ; ret ; ret
+        let words = [0x0080_00ef, 0x0000_8067, 0x0000_8067];
+        call_leaves::<Rv>(Arch::RiscV64, &words, &[x(5), x(11)], &[x(9)]);
+    }
+}
