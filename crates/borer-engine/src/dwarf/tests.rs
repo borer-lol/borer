@@ -194,6 +194,45 @@ fn a_definition_in_a_later_unit_takes_its_declaration_s_name() {
     assert_eq!(named, [(0x2000, "late".to_owned())]);
 }
 
+/// A `DW_FORM_ref_addr` takes an address in DWARF 2 and an offset from
+/// DWARF 3 on, so what follows it still reads.
+///
+/// The unit's first entry, at offset 11, declares `far`. Abbreviations: 1 a
+/// subprogram with a name only, 2 a definition with a `DW_AT_specification`
+/// and then an address, 3 a definition with its own name.
+#[test]
+fn a_section_reference_is_as_wide_as_its_version_says() {
+    let abbrev: Vec<u8> = vec![
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x00, 0x47, 0x10, 0x11, 0x01, 0x00,
+        0x00, 0x03, 0x2e, 0x00, 0x11, 0x01, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (version, reference) in [
+        (2u8, &[11, 0, 0, 0, 0, 0, 0, 0][..]),
+        (3, &[11, 0, 0, 0][..]),
+    ] {
+        let mut body = vec![version, 0, 0, 0, 0, 0, 8];
+        body.extend_from_slice(b"\x01far\0\x02");
+        body.extend_from_slice(reference);
+        body.extend_from_slice(&0x2000u64.to_le_bytes());
+        body.push(0x03);
+        body.extend_from_slice(&0x3000u64.to_le_bytes());
+        body.extend_from_slice(b"near\0");
+        let length = u32::try_from(body.len()).expect("fits");
+        let info = [&length.to_le_bytes()[..], &body].concat();
+        let found = read_in(&info, &abbrev, &strings).subprograms;
+        let named: Vec<(u64, &str)> = found.iter().map(|f| (f.low_pc, f.name.as_str())).collect();
+        assert_eq!(
+            named,
+            [(0x2000, "far"), (0x3000, "near")],
+            "DWARF {version}"
+        );
+    }
+}
+
 /// A signature or an offset into a supplementary file names no entry of the
 /// unit, though its value is the offset of one.
 ///
