@@ -11,6 +11,8 @@ mod common;
 mod decompiled;
 #[path = "../common/drawn.rs"]
 mod drawn;
+#[path = "../common/dwarf_unit.rs"]
+mod dwarf_unit;
 #[path = "../common/elfgen.rs"]
 mod elfgen;
 #[path = "../common/fixture_pack.rs"]
