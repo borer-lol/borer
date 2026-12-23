@@ -155,19 +155,14 @@ impl Lift<'_, '_> {
             } => {
                 let size = i64::from(bits(first) / 8);
                 let span = size * i64::from(count);
-                let base = self.get(i, rn);
-                let start = if db {
-                    offset(base.clone(), -span)
-                } else {
-                    base.clone()
-                };
-                let values: Vec<(Reg, Expr)> =
-                    run(first, count).map(|r| (r, self.get(i, r))).collect();
-                for ((r, v), k) in values.into_iter().zip(0i64..) {
-                    let (t, v) = put_at(v, ty(r), None);
-                    self.ex.store_at(offset(start.clone(), k * size), t, v);
+                for (r, k) in run(first, count).zip(0i64..) {
+                    let base = self.get(i, rn);
+                    let start = if db { offset(base, -span) } else { base };
+                    let (t, v) = put_at(self.get(i, r), ty(r), None);
+                    self.ex.store_at(offset(start, k * size), t, v);
                 }
                 if wback {
+                    let base = self.get(i, rn);
                     self.write(rn, offset(base, if db { -span } else { span }));
                 }
             }
