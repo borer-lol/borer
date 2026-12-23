@@ -36,7 +36,7 @@ use crate::analysis::{
     Analysis, BlockTerm, Function, Overlay, decompiled_cached, is_executable_va, name_of, striped,
 };
 use crate::fxmap::{FxHashMap, FxHashSet};
-use crate::program::{Program, SymbolKind};
+use crate::program::Program;
 
 /// Most states one direction of the check visits, counting every node a
 /// closure walks, before it gives up unchecked.
@@ -583,15 +583,11 @@ fn x86_block(
 /// # Arguments
 ///
 /// * `program` - The image.
-/// * `analysis` - Its symbol index.
+/// * `analysis` - Its import index.
 /// * `slot` - The address a call or jump reads its target from.
 fn import_at(program: &Program, analysis: &Analysis, slot: u64) -> Option<String> {
-    let import = |s: &&crate::program::Symbol| s.kind == SymbolKind::Import && s.addr == slot;
     analysis
-        .symbol_at(program, slot)
-        .filter(import)
-        .or_else(|| program.symbols.iter().find(import))
-        .filter(|_| slot != 0)
+        .import_at(program, slot)
         .map(|s| bare(&crate::search::demangled_name(&s.name)).into_owned())
 }
 

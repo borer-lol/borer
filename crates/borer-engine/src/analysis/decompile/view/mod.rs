@@ -635,10 +635,7 @@ fn in_import<T>(
     slot: u64,
     read: impl FnOnce(&[u64]) -> T,
 ) -> Option<T> {
-    let symbol = program
-        .symbols
-        .iter()
-        .find(|s| s.kind == SymbolKind::Import && s.addr == slot && slot != 0)?;
+    let symbol = analysis.import_at(program, slot)?;
     imports(program, analysis)
         .get(&expr_render::import_spelling(&symbol.name))?
         .iter()

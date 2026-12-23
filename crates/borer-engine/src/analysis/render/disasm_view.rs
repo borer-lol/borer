@@ -8,7 +8,7 @@ use crate::analysis::decompile::view::{import_id, said};
 use crate::analysis::syscalls::{self, SyscallSite};
 use crate::isa::{Isa, a32, a64, rv};
 use crate::num::from_usize;
-use crate::program::{Feature, Program, SymbolKind};
+use crate::program::{Feature, Program};
 use crate::view::{Builder, Kind, LineBlock, Ref, Sink, Unlinked, View};
 
 /// Twenty-five spaces, the widest pad after an empty bytes column.
@@ -482,11 +482,11 @@ impl RowCtx<'_> {
                 (Kind::Label, Ref::Address(target))
             };
             out.put(&short_name(a, o, target), kind, Some(link));
-        } else if let Some((slot, name)) = import_at(p, memory) {
+        } else if let Some(import) = memory.and_then(|slot| a.import_at(p, slot)) {
             out.put("  ", Kind::Space, None);
             out.put("; ", Kind::Comment, None);
-            let id = import_id(p, a, slot).unwrap_or(slot);
-            out.put(name, Kind::Function, Some(Ref::Import(id)));
+            let id = import_id(p, a, import.addr).unwrap_or(import.addr);
+            out.put(&import.name, Kind::Function, Some(Ref::Import(id)));
         } else if let Ok(k) = self.sites.binary_search_by_key(&va, |s| s.at) {
             out.put("  ", Kind::Space, None);
             out.put(&format!("; {}", self.sites[k].label()), Kind::Comment, None);
@@ -501,21 +501,6 @@ impl RowCtx<'_> {
         }
         out.end_line();
     }
-}
-
-/// Returns the import slot and name at `addr`, when `addr` is nonzero and
-/// names an import symbol.
-///
-/// # Arguments
-///
-/// * `p` - The loaded image.
-/// * `addr` - Candidate memory operand address.
-fn import_at(p: &Program, addr: Option<u64>) -> Option<(u64, &str)> {
-    let addr = addr.filter(|&a| a != 0)?;
-    p.symbols
-        .iter()
-        .find(|s| matches!(s.kind, SymbolKind::Import) && s.addr == addr)
-        .map(|s| (addr, s.name.as_str()))
 }
 
 /// Tokenizes one non-x86 instruction's text into `out`, linking its branch

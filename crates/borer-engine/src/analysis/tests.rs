@@ -2,12 +2,13 @@
 //! thread counts the tests choose: the order of its results, and what a
 //! panic on one item costs.
 //!
-//! Also what [`Derived`] keeps for a cut request, and what an [`ItemKind`]
-//! peeks at and lets go of.
+//! Also which symbol an address is looked up as, what [`Derived`] keeps for
+//! a cut request, and what an [`ItemKind`] peeks at and lets go of.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{Derived, ItemKind, striped_on};
+use super::{Analysis, Derived, ItemKind, striped_on};
+use crate::program::{Program, Symbol, SymbolKind};
 
 /// Maps 300 items on `threads` threads, each item to itself, with `bad`
 /// panicking.
@@ -649,4 +650,57 @@ fn letting_go_of_an_item_frees_its_bytes() {
         (derived.item_bytes(), NUMBERS.peek(&derived, 0, 1)),
         (0, None)
     );
+}
+
+/// Builds an image with a local symbol and two imports at one slot, after
+/// an import with no known slot.
+fn shared_slot() -> Program {
+    let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+    p.symbols = [
+        ("unplaced", 0, SymbolKind::Import),
+        ("__imp_first", 0x3000, SymbolKind::Local),
+        ("first", 0x3000, SymbolKind::Import),
+        ("second", 0x3000, SymbolKind::Import),
+    ]
+    .map(|(name, addr, kind)| Symbol {
+        name: name.to_owned(),
+        addr,
+        kind,
+    })
+    .to_vec();
+    p
+}
+
+/// The first import at a slot is found behind the local symbol that wins
+/// the address, and an import with no known slot is at none.
+///
+/// # Panics
+///
+/// When another symbol is found.
+#[test]
+fn an_import_is_found_behind_a_symbol_at_its_slot() {
+    let p = shared_slot();
+    let mut a = Analysis::default();
+    a.finish_index(&p);
+    let name = |s: Option<&Symbol>| s.map(|s| s.name.clone());
+    assert_eq!(
+        name(a.symbol_at(&p, 0x3000)).as_deref(),
+        Some("__imp_first")
+    );
+    assert_eq!(name(a.import_at(&p, 0x3000)).as_deref(), Some("first"));
+    assert_eq!(name(a.import_at(&p, 0)), None);
+}
+
+/// An analysis that was never indexed finds the same import.
+///
+/// # Panics
+///
+/// When another symbol, or none, is found.
+#[test]
+fn an_import_is_found_without_an_index() {
+    let p = shared_slot();
+    let a = Analysis::default();
+    let name = |s: Option<&Symbol>| s.map(|s| s.name.clone());
+    assert_eq!(name(a.import_at(&p, 0x3000)).as_deref(), Some("first"));
+    assert_eq!(name(a.import_at(&p, 0)), None);
 }

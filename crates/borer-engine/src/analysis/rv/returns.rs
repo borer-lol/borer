@@ -143,7 +143,7 @@ fn reads_first_argument(
     else {
         return Site::Unknown;
     };
-    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, f) {
+    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, analysis, f) {
         return match (r == A0, takes) {
             (true, true) => Site::Used(64),
             (true, false) => Site::Dead,

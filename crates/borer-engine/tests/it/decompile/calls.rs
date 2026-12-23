@@ -1759,3 +1759,34 @@ fn a_folded_status_name_needs_a_status_parameter() {
         "{out}"
     );
 }
+
+/// A call through an import slot reads as the import, though a local symbol
+/// is at the slot too.
+///
+/// A PDB names each slot `__imp_<name>`, and `call [0x140002000]; ret`
+/// must still call `Beep`.
+///
+/// # Panics
+///
+/// When the call reads as anything else.
+#[test]
+fn a_call_through_a_slot_a_local_symbol_shares_names_the_import() {
+    use borer_engine::program::{Symbol, SymbolKind};
+    let code = [
+        0xff, 0x15, 0xfa, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0xc3, // ASM: ret
+    ];
+    let slot = 0x1_4000_2000;
+    let mut p = program64_with_imports(&code, &[0; 8], &[(slot, "KERNEL32.dll!Beep")]);
+    p.symbols.insert(
+        0,
+        Symbol {
+            name: "__imp_Beep".to_owned(),
+            addr: slot,
+            kind: SymbolKind::Local,
+        },
+    );
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("Beep("), "{text}");
+    assert!(!text.contains("__imp_"), "{text}");
+}

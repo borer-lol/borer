@@ -1606,6 +1606,11 @@ pub struct Analysis {
     /// functions are inserted before the data, so a function name beats a
     /// data name at one address).
     symbol_index: BTreeMap<u64, usize>,
+    /// Address to index into the program's symbols of the first import whose
+    /// slot it is ([`Analysis::import_at`]); [`Analysis::symbol_index`] hides
+    /// an import behind any other symbol at its slot, a PDB's `__imp_` name
+    /// say. `None` until [`Analysis::finish_index`] builds it.
+    import_index: Option<BTreeMap<u64, usize>>,
 }
 
 /// What the analysis found about the program's classes.
@@ -1824,13 +1829,18 @@ impl Analysis {
         self.index_functions();
         self.clones = functions::shared_classes(&self.functions, |f| f.body_hash);
         self.shapes = functions::shared_classes(&self.functions, |f| f.shape_hash);
+        let mut import_index = BTreeMap::new();
         for imports in [false, true] {
             for (i, s) in program.symbols.iter().enumerate() {
                 if (s.kind == SymbolKind::Import) == imports && s.addr != 0 {
                     self.symbol_index.entry(s.addr).or_insert(i);
+                    if imports {
+                        import_index.entry(s.addr).or_insert(i);
+                    }
                 }
             }
         }
+        self.import_index = Some(import_index);
         for sites in self.xrefs.values_mut() {
             sites.sort_by_key(|s| s.va);
         }
@@ -1975,6 +1985,31 @@ impl Analysis {
         self.symbol_index
             .get(&va)
             .and_then(|i| program.symbols.get(*i))
+    }
+
+    /// Returns the import whose IAT or GOT slot is at `va`, whatever other
+    /// symbol is there: the first in file order.
+    ///
+    /// An analysis that was never indexed ([`Analysis::finish_index`]) reads
+    /// the program's symbols instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The program this analysis was computed from.
+    /// * `va` - A virtual address.
+    ///
+    /// # Returns
+    ///
+    /// The import, or `None` when `va` is zero, the address of an import
+    /// with no known slot, or no import's slot.
+    pub(crate) fn import_at<'p>(&self, program: &'p Program, va: u64) -> Option<&'p Symbol> {
+        match &self.import_index {
+            Some(index) => index.get(&va).and_then(|&i| program.symbols.get(i)),
+            None => program
+                .symbols
+                .iter()
+                .find(|s| s.kind == SymbolKind::Import && s.addr == va && va != 0),
+        }
     }
 
     /// Returns the entries of every function whose body matches the one at

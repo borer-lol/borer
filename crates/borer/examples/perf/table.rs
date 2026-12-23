@@ -639,7 +639,13 @@ mod tests {
         /// `bytes`, both private.
         const PROGRAM: [&str; 3] = ["bytes", "section_index", "digest"];
         /// The memo store, and private indexes of the public fields.
-        const ANALYSIS: [&str; 4] = ["derived", "entry_index", "block_index", "symbol_index"];
+        const ANALYSIS: [&str; 5] = [
+            "derived",
+            "entry_index",
+            "block_index",
+            "symbol_index",
+            "import_index",
+        ];
         let r = ready(programs::family(2));
         let named = |fields: &[Field<'_>], others: &[&str]| -> BTreeSet<String> {
             let fields = fields.iter().map(|(field, _)| *field);
