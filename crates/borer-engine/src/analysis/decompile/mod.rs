@@ -1455,23 +1455,7 @@ fn decompile_in<L: Lifter>(
     ctx.eh_roots.clone_from(&plan.roots);
     ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
     ctx.rebase_flags = vec![None; code.len()];
-    let regs = L::live_in(&ctx, &code, &succs)?;
-    let need = code
-        .iter()
-        .enumerate()
-        .map(|(b, instrs)| {
-            let mut out = FxHashMap::default();
-            for &s in &succs[b] {
-                lift::join_need(&mut out, &regs[s]);
-            }
-            L::need_after(&ctx, instrs, &out)
-        })
-        .collect();
-    let mut live = Live {
-        regs,
-        need,
-        slots: None,
-    };
+    let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);
     let (_, _, mut recorded, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[]);
     let params = header::params::<L>(&ctx, f, &shape, &code, &succs);

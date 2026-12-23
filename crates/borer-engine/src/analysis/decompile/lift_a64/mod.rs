@@ -126,10 +126,10 @@ pub(in crate::analysis::decompile) fn exec_block_a64(
         lift.ex.at = i.va;
         lift.ex.comment(i.va);
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
-        lift.ex.regs_needed = facts
-            .need
-            .and_then(|n| n.get(idx))
-            .map(|after| needed_by(&*lift.ex.ctx, i, after));
+        lift.ex.need_next();
+        if let Some(need) = lift.ex.regs_needed.as_mut() {
+            need_own_reads(&*lift.ex.ctx, i, need);
+        }
         let later = instrs.get(idx + 1..).unwrap_or(&[]);
         match i.flow {
             Flow::Next => lift.step(i, later),
@@ -179,8 +179,8 @@ fn table_load(ctx: &Ctx<'_>, instrs: &[Insn]) -> Option<u64> {
         .map(|i| i.va)
 }
 
-/// The registers needed while an instruction is lifted: those some later
-/// instruction reads, and those it reads itself.
+/// Adds the registers an instruction reads itself to those some later
+/// instruction reads, which are the ones needed while it is lifted.
 ///
 /// The lifter may write values out before it reads an instruction's
 /// operands (a call writes out what the callee may change before it reads
@@ -192,14 +192,12 @@ fn table_load(ctx: &Ctx<'_>, instrs: &[Insn]) -> Option<u64> {
 ///
 /// * `ctx` - Per-function state.
 /// * `i` - The instruction.
-/// * `after` - The registers read after it, with their lanes.
-fn needed_by(ctx: &Ctx<'_>, i: &Insn, after: &FxHashMap<Key, u8>) -> FxHashMap<Key, u8> {
-    let mut need = after.clone();
+/// * `need` - The registers read after it, with their lanes.
+fn need_own_reads(ctx: &Ctx<'_>, i: &Insn, need: &mut FxHashMap<Key, u8>) {
     for (k, lane) in effects(ctx, i).0 {
         let held = need.entry(k).or_insert(lane);
         *held = (*held).max(lane);
     }
-    need
 }
 
 /// The address after an instruction.

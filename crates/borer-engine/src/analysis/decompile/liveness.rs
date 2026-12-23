@@ -8,7 +8,7 @@ pub(super) struct Live {
     /// Registers live at each block's entry, with the lane width needed.
     pub(super) regs: Vec<FxHashMap<Key, u8>>,
     /// Per block and instruction, the registers read later ([`lift::need_after`]).
-    pub(super) need: Vec<Vec<FxHashMap<Key, u8>>>,
+    pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
     pub(super) slots: Option<SlotLive>,
 }
@@ -42,6 +42,36 @@ impl SlotLive {
 }
 
 impl Live {
+    /// Reads the registers' liveness from a function's code, with every
+    /// slot live.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - The convention and the function's state.
+    /// * `code` - Each block's instructions.
+    /// * `succs` - Successor block indices per block.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the request was cancelled first ([`Lifter::live_in`]).
+    pub(super) fn of<L: Lifter>(
+        ctx: &Ctx<'_>,
+        code: &[Vec<L::Insn>],
+        succs: &[Vec<usize>],
+    ) -> Option<Live> {
+        let regs = L::live_in(ctx, code, succs)?;
+        let need = code
+            .iter()
+            .zip(succs)
+            .map(|(instrs, succs)| lift::Needs::pack(&need_rows::<L>(ctx, instrs, succs, &regs)))
+            .collect();
+        Some(Live {
+            regs,
+            need,
+            slots: None,
+        })
+    }
+
     /// Tells whether variable `k` is live at the entry of block `b`.
     ///
     /// # Arguments
@@ -57,6 +87,28 @@ impl Live {
             Key::Global(..) | Key::Tmp(_) | Key::Param(_) => false,
         }
     }
+}
+
+/// Computes, for every instruction of a block, the registers read once it
+/// has executed, in the block or after it ([`Lifter::need_after`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The convention and the function's state.
+/// * `instrs` - The block's instructions.
+/// * `succs` - The block's successors.
+/// * `regs` - Registers live at each block's entry.
+fn need_rows<L: Lifter>(
+    ctx: &Ctx<'_>,
+    instrs: &[L::Insn],
+    succs: &[usize],
+    regs: &[FxHashMap<Key, u8>],
+) -> Vec<FxHashMap<Key, u8>> {
+    let mut out = FxHashMap::default();
+    for &s in succs {
+        lift::join_need(&mut out, &regs[s]);
+    }
+    L::need_after(ctx, instrs, &out)
 }
 
 /// Slot accesses of one block as recorded by the lifter.
@@ -600,7 +652,7 @@ pub(super) fn block_facts<'n, L: Lifter>(
     ctx: &Ctx<'_>,
     code: &[Vec<L::Insn>],
     succs: &[Vec<usize>],
-    need: &'n [Vec<FxHashMap<Key, u8>>],
+    need: &'n [lift::Needs],
     assumes: &[Option<Fact>],
     b: usize,
 ) -> BlockFacts<'n> {
@@ -1334,15 +1386,90 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{
-        Cc, Env, Expr, Flags, Key, SlotLive, SlotRec, SlotUse, Ty, drop_key, forget_assigned,
-        settle_backward, slot_liveness, widen_slots,
+        Cc, Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse, Ty,
+        drop_key, forget_assigned, need_rows, new_ctx, settle_backward, slot_liveness, widen_slots,
     };
+    use crate::analysis::decompile::arch::{A32, A64, Rv, X86};
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::FrameReads;
+    use crate::analysis::decompile::lift::{FrameReads, edges};
     use crate::analysis::decompile::verify::Rng;
+    use crate::analysis::decompile::verify_testing::{AT, image};
+    use crate::analysis::{Analysis, Overlay};
     use crate::isa::x86::ConditionCode;
+    use crate::program::Arch;
+
+    /// The registers needed at each instruction of a function.
+    type Rows = Vec<FxHashMap<Key, u8>>;
+
+    /// Returns the needs of the function `words` hold, block after block,
+    /// as [`Live`] walks them and as the full rows they were packed from.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - The instruction set.
+    /// * `bitness` - Its register width in bits.
+    /// * `words` - The code, in order.
+    fn needs_of<L: Lifter>(arch: Arch, bitness: u32, words: &[u32]) -> Option<(Rows, Rows)> {
+        let p = image(arch, words);
+        let a = Analysis::compute(&p);
+        let f = a.function(AT)?;
+        let overlay = Overlay::default();
+        let starts = f.blocks.iter().map(|b| b.start).collect();
+        let ctx = new_ctx(&p, &a, &overlay, f, bitness, starts, &[]);
+        let code = L::decode_blocks(&ctx, f);
+        let (succs, _) = edges(f);
+        let live = Live::of::<L>(&ctx, &code, &succs)?;
+        let (mut walked, mut full) = (Rows::new(), Rows::new());
+        for ((instrs, succs), need) in code.iter().zip(&succs).zip(&live.need) {
+            let mut walk = need.walk();
+            while let Some(now) = walk.step() {
+                walked.push(now.clone());
+            }
+            full.extend(need_rows::<L>(&ctx, instrs, succs, &live.regs));
+        }
+        Some((walked, full))
+    }
+
+    /// The stored changes give the full map of needed registers at every
+    /// instruction, on each instruction set.
+    ///
+    /// Each function loads a value, stores it, tests it and may add to it
+    /// before it returns, so registers enter and leave the needs.
+    #[test]
+    fn stored_needs_equal_the_full_map_at_every_instruction() {
+        // ASM: mov eax, [rcx]; mov [rdx], al; test eax, eax; je +5; add rax, rdx; mov [rcx], eax; ret
+        let x64 = [0x0288_018b, 0x0574_c085, 0x89d0_0148, 0xcccc_c301];
+        // ASM: ldr w8, [x0]; str w8, [x1]; cbz x8, +8; add x0, x0, x1; ret
+        let a64 = [
+            0xb940_0008,
+            0xb900_0028,
+            0xb400_0048,
+            0x8b01_0000,
+            0xd65f_03c0,
+        ];
+        // ASM: ldr r3, [r0]; str r3, [r1]; cmp r3, #0; addne r0, r0, r1; bx lr
+        let a32 = [
+            0xe590_3000,
+            0xe581_3000,
+            0xe353_0000,
+            0x1080_0001,
+            0xe12f_ff1e,
+        ];
+        // ASM: ld a5, 0(a0); sd a5, 0(a1); add a0, a0, a1; ret
+        let rv = [0x0005_3783, 0x00f5_b023, 0x00b5_0533, 0x0000_8067];
+        for (arch, needs) in [
+            (Arch::X86_64, needs_of::<X86>(Arch::X86_64, 64, &x64)),
+            (Arch::Arm64, needs_of::<A64>(Arch::Arm64, 64, &a64)),
+            (Arch::Arm, needs_of::<A32>(Arch::Arm, 32, &a32)),
+            (Arch::RiscV64, needs_of::<Rv>(Arch::RiscV64, 64, &rv)),
+        ] {
+            let (walked, full) = needs.expect("the entry is a function");
+            assert!(full.windows(2).any(|w| w[0] != w[1]), "{arch:?}: {full:?}");
+            assert_eq!(walked, full, "{arch:?}");
+        }
+    }
 
     impl SlotLive {
         /// Returns the slots live at each block's entry as sets.

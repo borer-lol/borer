@@ -329,6 +329,54 @@ fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memo
     );
 }
 
+/// Registers read after a run of stores add no table to what the decompile
+/// keeps for each store they are live over.
+///
+/// The set of registers still needed was kept whole for every instruction,
+/// a table of 116 bytes for two registers and of 816 for fifteen.
+#[test]
+fn registers_live_over_many_stores_cost_no_heap_at_each() {
+    /// The stores each function makes.
+    const STORES: usize = 4000;
+    /// Most heap a store may hold for the registers live over it.
+    const PER_STORE: usize = 200;
+    let _serial = super::serial();
+    let held = |adds: &[[u8; 3]]| {
+        let run = decompiled(|stores| {
+            let mut code = Vec::new();
+            for k in 0..wide(stores) {
+                code.extend([0x89, 0x81]); // ASM: mov [rcx+4k], eax
+                code.extend(le32(4 * k));
+            }
+            code.extend(adds.iter().flatten());
+            code.push(0xc3); // ASM: ret
+            (code, Arch::X86_64)
+        });
+        measured(|| run(STORES)).1
+    };
+    let few = held(&[[0x48, 0x01, 0xc8]; 13]); // ASM: add rax, rcx
+    let many = held(&[
+        [0x48, 0x01, 0xd0], // ASM: add rax, rdx
+        [0x48, 0x01, 0xd8], // ASM: add rax, rbx
+        [0x48, 0x01, 0xe8], // ASM: add rax, rbp
+        [0x48, 0x01, 0xf0], // ASM: add rax, rsi
+        [0x48, 0x01, 0xf8], // ASM: add rax, rdi
+        [0x4c, 0x01, 0xc0], // ASM: add rax, r8
+        [0x4c, 0x01, 0xc8], // ASM: add rax, r9
+        [0x4c, 0x01, 0xd0], // ASM: add rax, r10
+        [0x4c, 0x01, 0xd8], // ASM: add rax, r11
+        [0x4c, 0x01, 0xe0], // ASM: add rax, r12
+        [0x4c, 0x01, 0xe8], // ASM: add rax, r13
+        [0x4c, 0x01, 0xf0], // ASM: add rax, r14
+        [0x4c, 0x01, 0xf8], // ASM: add rax, r15
+    ]);
+    println!("{STORES} stores held {few} bytes under two registers, {many} under fifteen");
+    assert!(
+        many <= few + STORES * PER_STORE,
+        "{STORES} stores held {many} bytes under fifteen registers, {few} under two"
+    );
+}
+
 /// A 32-bit chain of jumps, each to the one before, decompiles in time
 /// well below the cube of its jumps.
 ///

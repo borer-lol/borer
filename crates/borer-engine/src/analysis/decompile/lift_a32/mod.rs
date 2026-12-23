@@ -155,10 +155,7 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
             lift.ex.comment(i.va);
         }
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
-        match facts.need.and_then(|n| n.get(idx)) {
-            Some(need) => lift.ex.regs_needed.get_or_insert_default().clone_from(need),
-            None => lift.ex.regs_needed = None,
-        }
+        lift.ex.need_next();
         let later = instrs.get(idx + 1..).unwrap_or(&[]);
         if guarded(i) && idx != 0 {
             lift.unmodeled(i);
