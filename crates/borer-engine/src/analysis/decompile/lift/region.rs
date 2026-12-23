@@ -232,15 +232,16 @@ impl Exec<'_, '_> {
     ///
     /// * `k` - The slot's offset.
     /// * `bytes` - The store's length.
-    /// * `writes_out` - Whether the store writes other pending stores out.
+    /// * `covered` - The pending stores the caller writes out next, each
+    ///   with its width in bits.
     /// * `stored` - The stored value, where it has a model, and its type:
-    ///   copied into a temporary when it reads a variable that may be
-    ///   written out, or bytes it overwrites.
+    ///   copied into a temporary when it reads a variable written out here
+    ///   or by the caller ([`Exec::written_with`]), or bytes it overwrites.
     pub(super) fn settle_overwritten(
         &mut self,
         k: i64,
         bytes: i64,
-        writes_out: bool,
+        covered: &[(i64, u8)],
         stored: Option<(&mut Expr, Ty)>,
     ) {
         let wide = std::mem::take(&mut self.env.wide_reads);
@@ -262,9 +263,15 @@ impl Exec<'_, '_> {
         } else {
             Vec::new()
         };
-        let pending = self.pending(writes_out || !readers.is_empty());
+        let pending = self.pending(!covered.is_empty() || !readers.is_empty());
+        let changes = |v: &Expr| {
+            let written = self.written_with(&|r, _| {
+                readers.binary_search(&r).is_ok() || covered.iter().any(|&(o, _)| r == Key::Slot(o))
+            });
+            written.iter().any(|r| v.may_read(*r))
+        };
         if let Some((v, ty)) = stored
-            && (pending.iter().any(|r| v.may_read(*r)) || (settles && reads(v)))
+            && ((settles && reads(v)) || (pending.iter().any(|r| v.may_read(*r)) && changes(v)))
         {
             *v = self.tmp_of(v, ty);
         }

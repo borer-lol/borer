@@ -525,6 +525,31 @@ fn a_stored_value_under_its_own_store_agrees_with_the_emulator() {
     runs_agree(&program64(&code), 0x1_4000_1000);
 }
 
+/// A stored value that reads a slot whose new value stays pending is stored
+/// as it is, though the store writes another slot out.
+#[test]
+fn a_stored_value_that_reads_no_slot_written_out_is_not_copied() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],edx
+            0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+            0x74, 0x05, // ASM: je 0x140001012
+            0x44, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8d
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],ecx
+            0x4c, 0x89, 0x4c, 0x24, 0x18, // ASM: mov [rsp+0x18],r9
+            0x89, 0x44, 0x24, 0x1c, // ASM: mov [rsp+0x1c],eax
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x48, 0x03, 0x44, 0x24, 0x18, // ASM: add rax,[rsp+0x18]
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_8 = a4;", "local_4 = local_18;");
+}
+
 /// An arm64 pair store covers the high half of its second register's slot.
 #[test]
 fn a_slot_is_read_before_the_arm64_pair_store_that_covers_it() {
