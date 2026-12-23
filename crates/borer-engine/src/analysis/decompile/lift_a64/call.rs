@@ -330,9 +330,8 @@ impl Lift<'_, '_> {
     fn after_call(&mut self, result: Option<Key>) {
         for r in a64_abi::clobbered() {
             let k = Key::A64(r);
-            self.ex.env.vals.remove(&k);
+            self.ex.env.clobber(k);
             self.ex.env.narrow.remove(&k);
-            self.ex.env.clobbered.insert(k);
         }
         if let Some(k) = result {
             self.ex.env.clobbered.remove(&k);

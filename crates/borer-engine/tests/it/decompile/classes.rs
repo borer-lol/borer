@@ -889,7 +889,8 @@ fn getter_results_resolve_virtual_calls() {
 /// Decompiles the function `code` opens with, given `Foo` and `Bar` to
 /// resolve its virtual calls by.
 ///
-/// A callee at 0x140001040 returns a `Foo *`. Slot 1 is 0x140001050 in
+/// A callee at 0x140001040 returns a `Foo *`, and a second result nothing
+/// types in `rdx`. Slot 1 is 0x140001050 in
 /// `Foo`'s vtable and 0x140001060 in `Bar`'s.
 ///
 /// # Arguments
@@ -920,6 +921,7 @@ fn with_foo_and_bar(code: &[u8], params: &[(u8, &str)]) -> String {
     for f in &mut a.functions {
         if f.entry == 0x1_4000_1040 {
             f.ret_hint = Some("Foo".to_owned());
+            f.hands_back_rdx = true;
         } else if f.entry == 0x1_4000_1000 {
             f.param_hints = params.iter().map(|&(i, c)| (i, c.to_owned())).collect();
         }
@@ -999,6 +1001,53 @@ fn objects_of_one_class_from_both_arms_keep_it_after_the_join() {
     let text = with_foo_and_bar(&code, &[(0, "Foo"), (1, "Foo")]);
     assert!(text.contains("sub_140001050("), "{text}");
     assert!(!text.contains("->vtable["), "{text}");
+}
+
+/// A register an instruction writes with no modeled value has no class,
+/// though a call left a `Foo` in it before.
+///
+/// The exchange puts the word at `a2`, which nothing types, in `rax`.
+#[test]
+fn a_result_an_exchange_replaces_has_no_class() {
+    let code = [
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x48, 0x8b, 0xda, // ASM: mov rbx,rdx
+        0xe8, 0x33, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xf0, 0x48, 0x0f, 0xc1, 0x03, // ASM: lock xadd [rbx],rax
+        0x48, 0x8b, 0xc8, // ASM: mov rcx,rax
+        0x48, 0x8b, 0x10, // ASM: mov rdx,[rax]
+        0xff, 0x52, 0x08, // ASM: call [rdx+8]
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    let text = with_foo_and_bar(&code, &[]);
+    assert!(text.contains("->vtable[1]("), "{text}");
+    assert!(!text.contains("sub_140001050("), "{text}");
+}
+
+/// A register a call hands a second result back in has no class, though
+/// both arms before the call left a `Foo` in it.
+///
+/// `rdx` is `a1` or `a2`, then the callee's second result.
+#[test]
+fn a_second_result_has_no_class() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x74, 0x03, // ASM: je 0x14000100c
+        0x48, 0x8b, 0xd1, // ASM: mov rdx,rcx
+        0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0xca, // ASM: mov rcx,rdx
+        0x48, 0x8b, 0x02, // ASM: mov rax,[rdx]
+        0xff, 0x50, 0x08, // ASM: call [rax+8]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let text = with_foo_and_bar(&code, &[(0, "Foo"), (1, "Foo")]);
+    assert!(text.contains("->vtable[1]("), "{text}");
+    assert!(!text.contains("sub_140001050("), "{text}");
 }
 
 /// A null one arm stores leaves a variable the class the other arm gives

@@ -364,8 +364,7 @@ impl Lift<'_, '_> {
     fn after_call(&mut self, result: Option<Key>) {
         for r in rv_abi::clobbered() {
             let k = Key::Rv(r);
-            self.ex.env.vals.remove(&k);
-            self.ex.env.clobbered.insert(k);
+            self.ex.env.clobber(k);
         }
         if let Some(k) = result {
             self.ex.env.clobbered.remove(&k);
