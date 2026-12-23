@@ -383,6 +383,26 @@ fn a_debug_name_spelling_another_slot_is_refused() {
     assert_eq!(named.as_deref(), Some("filled"));
 }
 
+/// A parameter without a name is told apart from one called `a1`, in the text
+/// and by the edit path: `filler(void *, void *a1)`.
+///
+/// The image is [`filling`]'s, whose code reads one parameter.
+#[test]
+fn an_unnamed_parameter_shares_no_name_with_a_stated_one() {
+    let parameter = |name: &str| borer_engine::dwarf::Parameter {
+        name: name.to_owned(),
+        type_name: Some("void *".to_owned()),
+    };
+    let (p, a) = debugged(vec![parameter(""), parameter("a1")], BTreeMap::new());
+    let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
+    assert!(text.contains("(void *a1_, void *a1)\n"), "{text}");
+    for (var, at) in [("a1_", 0), ("a1", 1)] {
+        let edits = rename(var, None, "renamed");
+        let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
+        assert_eq!(named.as_deref(), Some("renamed"), "{var}");
+    }
+}
+
 /// A parameter only the debug information names renames through the edit path.
 ///
 /// It links with its position, and renaming it by that name states it in

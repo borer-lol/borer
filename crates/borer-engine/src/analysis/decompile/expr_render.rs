@@ -359,7 +359,7 @@ impl Names<'_> {
     }
 
     /// Renders the name of the parameter at a position: its debug name,
-    /// else `aN`, counted from 1.
+    /// else a placeholder ([`crate::analysis::protos::unnamed_param`]).
     ///
     /// A debug name that opens with a control word takes `_` after it
     /// ([`super::unreserved`]). `this` and the result are not told apart
@@ -373,7 +373,12 @@ impl Names<'_> {
             .get(i)
             .map(|p| super::unreserved(p.name.as_str().into()).into_owned())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("a{}", i.saturating_add(1)))
+            .unwrap_or_else(|| {
+                crate::analysis::protos::unnamed_param(i, |n| {
+                    self.debug_params.iter().any(|p| p.name == n)
+                        || self.debug_locals.values().any(|l| l == n)
+                })
+            })
     }
 }
 
