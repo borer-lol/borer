@@ -604,9 +604,12 @@ pub(super) fn input_api(s: &Symbol) -> bool {
 /// constant somewhere in the function, because a reader that compares
 /// sizes and limits against round numbers is ordinary code. Phrase-named
 /// functions are left to the main table; this pass only adds what no
-/// string names. The callers within the bounds the resolver read uses are
-/// decompiled ([`within_bounds`]) and the rest counted. A raised cancel
-/// flag reads no further symbol, function or caller.
+/// string names. The callers are those of the imports' slots and of the
+/// thunks jumping through them ([`xref_callers`]), and those calling an
+/// input function linked into the program; a thunk is none itself. The
+/// ones within the bounds are decompiled across the cores
+/// ([`within_bounds`]) and the rest counted. A raised cancel flag reads no
+/// further symbol, function or caller.
 ///
 /// # Arguments
 ///
@@ -627,47 +630,55 @@ pub(super) fn input_readers(
     phrased: &BTreeMap<u64, BTreeSet<String>>,
     bits: Option<u32>,
 ) -> (Vec<Check>, Coverage<Caller>) {
-    let mut imports: BTreeSet<u64> = BTreeSet::new();
-    for sym in p.symbols.iter().take_while(|_| !Cancel::raised()) {
-        if matches!(sym.kind, SymbolKind::Import) && input_api(sym) {
-            for site in a.xrefs_to(sym.addr) {
-                if let Some(entry) = site.from_entry {
-                    imports.insert(entry);
-                }
-            }
-        }
-    }
-    let mut callers: Vec<u64> = Vec::new();
-    for f in a.functions.iter().take_while(|_| !Cancel::raised()) {
-        if phrased.contains_key(&f.entry) {
-            continue;
-        }
-        if a.symbol_at(p, f.entry)
-            .is_some_and(|s| s.name.contains("env::args"))
-        {
-            continue;
-        }
-        let reads = imports.contains(&f.entry)
-            || f.callees
-                .iter()
-                .any(|c| a.symbol_at(p, *c).is_some_and(input_api));
-        if reads {
-            callers.push(f.entry);
-        }
-    }
+    let slots = p
+        .symbols
+        .iter()
+        .take_while(|_| !Cancel::raised())
+        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0 && input_api(s))
+        .map(|s| s.addr);
+    let reach = calls::Reach::imports(p, a, slots, "input APIs".to_owned());
+    let mut callers = xref_callers(a, &reach).functions;
+    callers.extend(
+        a.functions
+            .iter()
+            .take_while(|_| !Cancel::raised())
+            .filter(|f| {
+                f.callees
+                    .iter()
+                    .any(|c| a.symbol_at(p, *c).is_some_and(input_api))
+            })
+            .map(|f| f.entry)
+            .filter(|&entry| !reach.is_thunk(a, entry)),
+    );
+    let callers: Vec<u64> = callers
+        .into_iter()
+        .filter(|entry| !phrased.contains_key(entry))
+        .filter(|&entry| {
+            a.symbol_at(p, entry)
+                .is_none_or(|s| !s.name.contains("env::args"))
+        })
+        .collect();
     let (chosen, mut coverage) = within_bounds(a, &callers);
-    let mut rows: Vec<Check> = Vec::new();
-    for entry in chosen {
-        match tests_input(p, a, o, entry) {
-            Some(true) => rows.push(Check {
-                entry,
-                phrases: Vec::new(),
-                constants: bits.map_or_else(Vec::new, |b| check_constants(p, a, entry, b)),
-            }),
-            Some(false) => {}
-            None => coverage.cut(Cause::NotDecompiled, 1),
-        }
-    }
+    let answers = crate::analysis::striped_with(
+        &chosen,
+        RESOLVER_PAR_MIN,
+        || (),
+        |(), &entry| tests_input(p, a, o, entry),
+    );
+    coverage.cut(
+        Cause::NotDecompiled,
+        answers.iter().filter(|t| t.is_none()).count(),
+    );
+    let mut rows: Vec<Check> = chosen
+        .into_iter()
+        .zip(answers)
+        .filter(|(_, tests)| *tests == Some(true))
+        .map(|(entry, _)| Check {
+            entry,
+            phrases: Vec::new(),
+            constants: bits.map_or_else(Vec::new, |b| check_constants(p, a, entry, b)),
+        })
+        .collect();
     rows.sort_by_key(|c| (std::cmp::Reverse(c.constants.len()), c.entry));
     (rows, coverage)
 }

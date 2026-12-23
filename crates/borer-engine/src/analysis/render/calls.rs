@@ -73,6 +73,72 @@ pub(super) const TOO_LARGE: Cause = Cause::TooLarge {
     blocks: BUDGET_BLOCKS,
 };
 
+/// Most callers one bounded read takes ([`within_bounds`]), the lowest
+/// addresses first; the rest are counted, so thousands of callers cannot
+/// hold the triage that reads them.
+pub(super) const BOUNDED_CALLERS_MAX: usize = 256;
+
+/// Most instructions the callers of one bounded read hold together, the
+/// lowest addresses first; the callers past it are counted, so many
+/// mid-sized callers cannot hold the triage either.
+pub(super) const BOUNDED_INSTRUCTIONS_TOTAL: usize = 262_144;
+
+/// Most basic blocks the callers of one bounded read hold together.
+///
+/// Bounded apart from their instructions, since a branchy caller costs far
+/// more: 32 callers at [`BUDGET_BLOCKS`]. shell32's 130 resolver callers
+/// hold 37,903 blocks, so the bound has over three times that in hand.
+pub(super) const BOUNDED_BLOCKS_TOTAL: usize = 32 * BUDGET_BLOCKS;
+
+/// Picks the callers of a resolver or an input API to read, in address
+/// order.
+///
+/// None is too large on its own ([`Size::too_large`]), at most
+/// [`BOUNDED_CALLERS_MAX`] are read, and together they hold no more than
+/// [`BOUNDED_INSTRUCTIONS_TOTAL`] instructions and
+/// [`BOUNDED_BLOCKS_TOTAL`] blocks.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, for each caller's size.
+/// * `callers` - The callers' entries, ascending.
+///
+/// # Returns
+///
+/// The callers to read, and how many of all were read and each bound left.
+pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
+    let mut read = Vec::new();
+    let (mut large, mut past_count, mut past_total) = (0, 0, 0);
+    let mut spent = Size::default();
+    for &caller in callers {
+        let size = Size::of(a, caller);
+        let after = spent.plus(size);
+        if size.too_large() {
+            large += 1;
+        } else if read.len() == BOUNDED_CALLERS_MAX {
+            past_count += 1;
+        } else if after.instructions > BOUNDED_INSTRUCTIONS_TOTAL
+            || after.blocks > BOUNDED_BLOCKS_TOTAL
+        {
+            past_total += 1;
+        } else {
+            spent = after;
+            read.push(caller);
+        }
+    }
+    let mut coverage = Coverage::new(callers.len());
+    coverage.cut(TOO_LARGE, large);
+    coverage.cut(Cause::PastFirst(BOUNDED_CALLERS_MAX), past_count);
+    coverage.cut(
+        Cause::PastTotal {
+            instructions: BOUNDED_INSTRUCTIONS_TOTAL,
+            blocks: BOUNDED_BLOCKS_TOTAL,
+        },
+        past_total,
+    );
+    (read, coverage)
+}
+
 /// What a callee is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reach {
@@ -165,7 +231,7 @@ impl Reach {
     ///
     /// * `a` - The analysis.
     /// * `entry` - The function.
-    fn is_thunk(&self, a: &Analysis, entry: u64) -> bool {
+    pub(super) fn is_thunk(&self, a: &Analysis, entry: u64) -> bool {
         self.thunk_slot(a, entry).is_some()
     }
 

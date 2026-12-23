@@ -1,7 +1,6 @@
 //! Runtime imports: the APIs and DLLs a program resolves by name at run
 //! time, read from what its resolver callers pass.
 
-use super::calls::TOO_LARGE;
 use super::coverage::{Caller, Cause, Coverage, Name};
 use super::iocs::unescaped;
 use super::*;
@@ -118,27 +117,9 @@ enum Passed {
     Unread,
 }
 
-/// Fewest resolver callers worth decompiling across the cores.
-const RESOLVER_PAR_MIN: usize = 8;
-
-/// Most callers one read takes ([`within_bounds`]), the lowest addresses
-/// first; the rest are counted, so thousands of callers cannot hold the
-/// triage that reads them.
-const RESOLVER_CALLERS_MAX: usize = 256;
-
-/// Most instructions the read resolver callers hold together, the lowest
-/// addresses first; the callers past it are counted, so many mid-sized
-/// callers cannot hold the triage either.
-const RESOLVER_INSTRUCTIONS_TOTAL: usize = 262_144;
-
-/// Most basic blocks the read resolver callers hold together.
-///
-/// Bounded apart from their instructions, since a branchy caller costs far
-/// more: 32 callers at
-/// [`BUDGET_BLOCKS`](crate::analysis::decompile::export::BUDGET_BLOCKS).
-/// shell32's 130 resolver callers hold 37,903 blocks, so the bound has
-/// over three times that in hand.
-const RESOLVER_BLOCKS_TOTAL: usize = 32 * crate::analysis::decompile::export::BUDGET_BLOCKS;
+/// Fewest callers of a resolver or an input API worth decompiling across
+/// the cores.
+pub(super) const RESOLVER_PAR_MIN: usize = 8;
 
 /// Most runtime imports listed in one read.
 pub(super) const DYNIMPORTS_MAX: usize = 400;
@@ -155,8 +136,8 @@ const NAMES_MAX: usize = 4 * DYNIMPORTS_MAX;
 /// callers of the resolver APIs are decompiled and the string each passes is
 /// collected, so the hidden imports are named. Only the functions that call
 /// a resolver are decompiled, across the cores, within the bounds
-/// [`calls::Size::too_large`], [`RESOLVER_CALLERS_MAX`],
-/// [`RESOLVER_INSTRUCTIONS_TOTAL`] and [`RESOLVER_BLOCKS_TOTAL`], so this
+/// [`calls::Size::too_large`], [`BOUNDED_CALLERS_MAX`],
+/// [`BOUNDED_INSTRUCTIONS_TOTAL`] and [`BOUNDED_BLOCKS_TOTAL`], so this
 /// stays cheap; the first line counts the callers each bound left unread.
 ///
 /// # Arguments
@@ -597,55 +578,6 @@ fn resolver_calls(
     sites.filter(|_| !raised())
 }
 
-/// Picks the callers of a resolver or an input API to read, in address
-/// order.
-///
-/// None is too large on its own ([`calls::Size::too_large`]), at most
-/// [`RESOLVER_CALLERS_MAX`] are read, and together they hold no more than
-/// [`RESOLVER_INSTRUCTIONS_TOTAL`] instructions and
-/// [`RESOLVER_BLOCKS_TOTAL`] blocks.
-///
-/// # Arguments
-///
-/// * `a` - The analysis, for each caller's size.
-/// * `callers` - The callers' entries, ascending.
-///
-/// # Returns
-///
-/// The callers to read, and how many of all were read and each bound left.
-pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
-    let mut read = Vec::new();
-    let (mut large, mut past_count, mut past_total) = (0, 0, 0);
-    let mut spent = Size::default();
-    for &caller in callers {
-        let size = Size::of(a, caller);
-        let after = spent.plus(size);
-        if size.too_large() {
-            large += 1;
-        } else if read.len() == RESOLVER_CALLERS_MAX {
-            past_count += 1;
-        } else if after.instructions > RESOLVER_INSTRUCTIONS_TOTAL
-            || after.blocks > RESOLVER_BLOCKS_TOTAL
-        {
-            past_total += 1;
-        } else {
-            spent = after;
-            read.push(caller);
-        }
-    }
-    let mut coverage = Coverage::new(callers.len());
-    coverage.cut(TOO_LARGE, large);
-    coverage.cut(Cause::PastFirst(RESOLVER_CALLERS_MAX), past_count);
-    coverage.cut(
-        Cause::PastTotal {
-            instructions: RESOLVER_INSTRUCTIONS_TOTAL,
-            blocks: RESOLVER_BLOCKS_TOTAL,
-        },
-        past_total,
-    );
-    (read, coverage)
-}
-
 /// Longest name a resolver is read to pass, in characters.
 const NAME_MAX: usize = 256;
 
@@ -1032,10 +964,10 @@ mod tests {
             ..Analysis::default()
         };
         a.index_functions();
-        let (read, coverage) = super::within_bounds(&a, &long);
+        let (read, coverage) = super::calls::within_bounds(&a, &long);
         assert_eq!(read, long[..8]);
         assert_eq!(coverage.note(), Some(format!("8 of 9 callers read {past}")));
-        let (read, coverage) = super::within_bounds(&a, &short);
+        let (read, coverage) = super::calls::within_bounds(&a, &short);
         assert_eq!(read, short[..32]);
         assert_eq!(
             coverage.note(),
@@ -1052,7 +984,11 @@ mod tests {
     #[test]
     fn the_catalog_states_the_resolver_bounds() {
         let bounds = [
-            ("at most", super::RESOLVER_CALLERS_MAX, "calling functions"),
+            (
+                "at most",
+                super::calls::BOUNDED_CALLERS_MAX,
+                "calling functions",
+            ),
             (
                 "none over",
                 super::calls::CALLER_INSTRUCTIONS_MAX,
@@ -1063,8 +999,12 @@ mod tests {
                 crate::analysis::decompile::export::BUDGET_BLOCKS,
                 "blocks and",
             ),
-            ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
-            ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
+            (
+                "and",
+                super::calls::BOUNDED_INSTRUCTIONS_TOTAL,
+                "instructions",
+            ),
+            ("or", super::calls::BOUNDED_BLOCKS_TOTAL, "blocks in all"),
             ("keeps the first", NAMES_MAX, "distinct names"),
             ("at most", super::DYNIMPORTS_MAX, "functions"),
             ("and", super::DYNIMPORTS_MAX, "libraries"),
@@ -1088,11 +1028,19 @@ mod tests {
         assert!(crate::answer::catalog::states_bounds(
             "borer://checks",
             &[
-                ("at most", super::RESOLVER_CALLERS_MAX, "calling functions"),
+                (
+                    "at most",
+                    super::calls::BOUNDED_CALLERS_MAX,
+                    "calling functions"
+                ),
                 ("none over", instructions, "instructions"),
                 ("or", blocks, "blocks and"),
-                ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
-                ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
+                (
+                    "and",
+                    super::calls::BOUNDED_INSTRUCTIONS_TOTAL,
+                    "instructions"
+                ),
+                ("or", super::calls::BOUNDED_BLOCKS_TOTAL, "blocks in all"),
             ]
         ));
     }
