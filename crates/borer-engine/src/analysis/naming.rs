@@ -19,7 +19,9 @@
 //!
 //! A trace string (`Class::Method()`, no return type) reads the same as an
 //! assert's condition, so it names a function only as a weaker fallback on
-//! evidence outside the text ([`choose_traces`]), and declares no types.
+//! evidence outside the text ([`choose_traces`]), and declares no types. A
+//! declaration that gives no name (a template's, a lambda's, a local class's,
+//! one cut short) names nothing, and stops that fallback.
 //!
 //! The template signatures GCC and Clang write (`void Box<T>::Grow() [with
 //! T = int]`) name nothing; they say what code a function holds
@@ -139,11 +141,14 @@ enum Read {
     /// qualified name, a `__FUNCTION__` spelling ([`qualified_word`]), or one
     /// identifier, a `__func__` spelling ([`identifier`]).
     Word(String),
+    /// A declaration that gives no name ([`declares_unnamed`]).
+    Unnamed,
     /// None of these.
     Nothing,
 }
 
-/// The strings that name a function without declaring it.
+/// The strings that name a function without declaring it, and the functions
+/// a declaration without a name rules them out for.
 #[derive(Default)]
 struct Traces {
     /// Each trace name ([`trace_name`]) with the functions referencing it.
@@ -152,6 +157,9 @@ struct Traces {
     words: BTreeMap<u64, BTreeSet<u64>>,
     /// The text of each word string, by address.
     texts: BTreeMap<u64, String>,
+    /// The functions referencing a declaration that gives no name
+    /// ([`Read::Unnamed`]).
+    unnamed: BTreeSet<u64>,
 }
 
 /// Fills the name and signature of every unnamed function that references a
@@ -264,13 +272,15 @@ pub(crate) fn drop_shadowed_traces(analysis: &mut Analysis) {
 /// `__func__` spelling, `Run`) other than its last segment. That word is
 /// the function's own name and the trace a call it checks, as Apple's
 /// `__assert_rtn(__func__, file, line, "ns::f()")` passes them. A word that
-/// agrees supports it. The name is a weaker claim
+/// agrees supports it. A declaration that gives no name
+/// ([`declares_unnamed`]) stands where the function's own would, so the
+/// trace beside it is a condition too. The name is a weaker claim
 /// ([`NameSource::Trace`]) and gives no types.
 ///
 /// # Arguments
 ///
 /// * `found` - The full signatures and the functions referencing them.
-/// * `traces` - The trace and word strings.
+/// * `traces` - The trace and word strings and the unnamed declarations.
 /// * `named` - The functions already holding a name.
 ///
 /// # Returns
@@ -307,6 +317,7 @@ fn choose_traces<'t>(
                 .is_some_and(|w| w.iter().any(|at| traces.texts.get(at).is_some_and(differs)));
             (alone
                 && !disputed
+                && !traces.unnamed.contains(&entry)
                 && !named.contains(&entry)
                 && !found.candidates.contains_key(&entry))
             .then_some((entry, *name))
@@ -325,7 +336,7 @@ fn choose_traces<'t>(
 ///
 /// # Returns
 ///
-/// The full signatures and the trace strings.
+/// The full signatures, and the strings that name or declare without one.
 fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
     let mut found = Found {
         sigs: Vec::new(),
@@ -340,7 +351,7 @@ fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
         .filter(|&t| in_data(program, t))
         .collect();
     let parsed = super::striped(&targets, |&target| {
-        cstr_at(program, target, WORD_MIN, SIG_MAX).map_or(Read::Nothing, |(_, text)| {
+        cstr_at(program, target, WORD_MIN, SIG_MAX).map_or(Read::Nothing, |(len, text)| {
             let long = text.len() >= SIG_MIN;
             if let Some(sig) = parse_signature(&text).filter(|_| long) {
                 Read::Full(sig)
@@ -348,6 +359,8 @@ fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
                 Read::Trace(name)
             } else if qualified_word(&text) || identifier(&text) {
                 Read::Word(text)
+            } else if declares_unnamed(&text, len > SIG_MAX) {
+                Read::Unnamed
             } else {
                 Read::Nothing
             }
@@ -371,6 +384,10 @@ fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
                     traces.words.entry(from).or_default().insert(*target);
                 }
                 traces.texts.insert(*target, text);
+                continue;
+            }
+            Read::Unnamed => {
+                traces.unnamed.extend(data_referrers(sites));
                 continue;
             }
             Read::Nothing => continue,
@@ -403,6 +420,72 @@ fn signatures(program: &Program, analysis: &mut Analysis) -> (Found, Traces) {
     }
     analysis.classes.setters = setters;
     (found, traces)
+}
+
+/// Tells whether a string [`parse_signature`] refuses declares a function
+/// all the same.
+///
+/// It does when it reads as a declaration, a type before an unqualified
+/// name included ([`declares_loosely`]), whole or before a template's
+/// bindings; when it spells a calling convention, a lambda or a function's
+/// own scope (`ns::Run()::<lambda(int)>`); when it returns a function
+/// pointer (`void (*ns::Get(int))(float)`); or when it was cut and what
+/// comes before its parameter list reads as a declaration. An expression
+/// spells `)::` only after `decltype(x)`; taking that for a scope costs a
+/// guess, never a wrong name. A text with a printf conversion is a log line.
+///
+/// # Arguments
+///
+/// * `text` - The string as read.
+/// * `cut` - Whether the string goes on past `text`.
+fn declares_unnamed(text: &str, cut: bool) -> bool {
+    let declaration =
+        |t: &str| read_declaration(t, |head, name, _| declares_loosely(head, name)).is_some();
+    let template = |t: &str| read_declaration(t, |head, _, _| !head.ends_with(' ')).is_some();
+    let spelled = || text.contains("<lambda") || CONVENTIONS.iter().any(|k| text.contains(k));
+    let own_scope = || {
+        text.match_indices(")::").any(|(i, _)| {
+            !text
+                .get(..=i)
+                .is_some_and(|scope| scope.ends_with(ANONYMOUS))
+        })
+    };
+    let list = || list_open(text).and_then(|open| text.split_at_checked(open));
+    let returns_pointer = || {
+        list().is_some_and(|(head, tail)| {
+            tail.starts_with("(*") && tail.contains(")(") && !expression(head, "")
+        })
+    };
+    !conversion(text)
+        && (declaration(text)
+            || template_head(text).is_some_and(template)
+            || spelled()
+            || own_scope()
+            || returns_pointer()
+            || (cut && list().is_some_and(|(head, _)| declaration(&format!("{head}()")))))
+}
+
+/// Tells whether a head with no calling convention may declare a function,
+/// where [`declares`] asks for a proof.
+///
+/// Its parameters may be function types. An unqualified name needs a type
+/// before it: a type word first, or a pointer or reference to anything. So
+/// `Item *Load(int)` may, and `Calling GetVersion()` and `SELECT COUNT(*)`
+/// may not.
+///
+/// # Arguments
+///
+/// * `head` - The text before the parameter list.
+/// * `name` - The name read from it.
+fn declares_loosely(head: &str, name: &str) -> bool {
+    let (ret, _) = split_name(head);
+    name.contains("::")
+        || !head.ends_with(' ')
+            && (ret.trim_end().ends_with(['*', '&'])
+                || ret
+                    .split(' ')
+                    .next()
+                    .is_some_and(|w| TYPE_WORDS.contains(&w)))
 }
 
 /// Reads a trace string: a qualified name and empty parentheses, no return
@@ -827,6 +910,24 @@ pub(crate) fn parse_signature(text: &str) -> Option<Signature> {
 ///
 /// The signature, or `None` when the text is not a function signature.
 fn read_signature(text: &str) -> Option<Signature> {
+    read_declaration(text, |head, name, params| {
+        declares(head, name, params, |_| false)
+    })
+}
+
+/// Reads a string as a function's declaration.
+///
+/// # Arguments
+///
+/// * `text` - The string as read.
+/// * `declared` - Tells whether a text that spells no calling convention
+///   declares a function, by the text before the parameter list, the name
+///   and the text inside the list.
+///
+/// # Returns
+///
+/// The signature, or `None` when the text is not a declaration.
+fn read_declaration(text: &str, declared: impl Fn(&str, &str, &str) -> bool) -> Option<Signature> {
     if text.ends_with("...") {
         return None;
     }
@@ -852,7 +953,7 @@ fn read_signature(text: &str) -> Option<Signature> {
     let special = ret_text.is_empty();
     let before = if special { "" } else { ret_raw };
     if conv.is_none()
-        && (!declares(head, &name, params, |_| false)
+        && (!declared(head, &name, params)
             || expression(before, &name)
             || lone_word(ret_text) && params_are_values(params))
     {
@@ -985,15 +1086,6 @@ fn declaration_words(ret: &str) -> (Option<ObjectClaim>, &str) {
 /// * `ret` - The return type, elaborated-type keywords dropped.
 /// * `parts` - The parameter list, and a template's bindings.
 fn hand_written(ret: &str, parts: &[&str]) -> bool {
-    let conversion = |text: &&str| {
-        text.match_indices('%').any(|(i, _)| {
-            let spec = text
-                .get(i + 1..)
-                .unwrap_or("")
-                .trim_start_matches(|c: char| "-+ #0123456789.*hlLqjzt".contains(c));
-            spec.starts_with(|c: char| "diouxXfFeEgGaAcspn".contains(c))
-        })
-    };
     let punctuated = outside_brackets(ret).any(|(i, c)| match c {
         ':' => {
             !ret.get(..i).is_some_and(|t| t.ends_with(':'))
@@ -1002,7 +1094,22 @@ fn hand_written(ret: &str, parts: &[&str]) -> bool {
         '\'' => !ret.contains('`'),
         _ => false,
     });
-    prose(ret) || punctuated || parts.iter().any(conversion)
+    prose(ret) || punctuated || parts.iter().any(|part| conversion(part))
+}
+
+/// Tells whether a text holds a printf conversion (`%s`, `%zu`, `%-8d`).
+///
+/// # Arguments
+///
+/// * `text` - The text.
+fn conversion(text: &str) -> bool {
+    text.match_indices('%').any(|(i, _)| {
+        let spec = text
+            .get(i + 1..)
+            .unwrap_or("")
+            .trim_start_matches(|c: char| "-+ #0123456789.*hlLqjzt".contains(c));
+        spec.starts_with(|c: char| "diouxXfFeEgGaAcspn".contains(c))
+    })
 }
 
 /// Tells whether a head with no calling convention declares a function
@@ -1215,17 +1322,20 @@ fn outside_brackets(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
 ///
 /// * `text` - The string as read.
 pub(crate) fn is_signature(text: &str) -> bool {
-    if read_signature(text).is_some() {
-        return true;
-    }
-    let Some((body, open)) = bindings_open(text) else {
-        return false;
-    };
-    let inner = body.get(open + 1..).unwrap_or("");
-    inner.strip_prefix("with ").unwrap_or(inner).contains(" = ")
-        && body
-            .get(..open)
-            .is_some_and(|head| read_signature(head.trim_end()).is_some())
+    read_signature(text).is_some()
+        || template_head(text).is_some_and(|head| read_signature(head).is_some())
+}
+
+/// Returns the signature before the bindings a template's ends with
+/// (`[with T = int]`), or `None` when the text ends in none.
+///
+/// # Arguments
+///
+/// * `text` - The string as read.
+fn template_head(text: &str) -> Option<&str> {
+    let (body, open) = bindings_open(text)?;
+    let head = body.get(..open)?.trim_end();
+    body.get(open + 1..)?.contains(" = ").then_some(head)
 }
 
 /// Finds the `[` that opens the bindings a template signature ends with.
@@ -1868,6 +1978,52 @@ mod tests {
         ] {
             assert!(parse_signature(text).is_none(), "{text}");
         }
+    }
+
+    /// A declaration that gives no name is told from an expression, prose and
+    /// a log line.
+    ///
+    /// # Panics
+    ///
+    /// When a text is read wrongly.
+    #[test]
+    fn a_declaration_without_a_name_is_no_expression() {
+        for text in [
+            "void Box<T>::Grow() [with T = int]",
+            "ns::Run()::<lambda(int)>",
+            "void ns::Run(int)::Local::Go()",
+            "void Each(std::function<void (int)>)",
+            "Item *Load(int)",
+            "T Twice(T) [with T = int]",
+            "ns::<lambda(int)>",
+            "void (*ns::Get(int))(float)",
+        ] {
+            assert!(super::declares_unnamed(text, false), "{text}");
+        }
+        for text in [
+            "ns::Ready() && n > ns::Min()",
+            "(anonymous namespace)::Ready()",
+            "Failed in ns::Run()::Local (%d)",
+            "Loading file(s)",
+            "Calling GetVersion()",
+            "SELECT COUNT(*)",
+            "Checking ns::IsValid(ns::Get())",
+            "IsValid(Item)",
+            "ok && IsValid(Item)",
+            "not IsValid(Item)",
+            "(*check)(Item)",
+            "void ns::Mix(const ns::Source &, ",
+        ] {
+            assert!(!super::declares_unnamed(text, false), "{text}");
+        }
+        assert!(super::declares_unnamed(
+            "void ns::Mix(const ns::Source &, ...",
+            true
+        ));
+        assert!(!super::declares_unnamed(
+            "Lost the link in ns::Mix(a long reason...",
+            true
+        ));
     }
 
     /// A trace string is one qualified name and `()`; prose, arguments,
