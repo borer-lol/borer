@@ -1,7 +1,7 @@
 //! Reads and stores of the frame that share bytes without sharing an
 //! offset: each value is read in the order the machine reads it.
 
-use borer_engine::analysis::decompile::decompile_raw;
+use borer_engine::analysis::decompile::{decompile, decompile_raw};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
@@ -36,6 +36,17 @@ const UNMODELED_32: [u8; 11] = [
 /// * `entry` - The function's address.
 fn lifted(p: &Program, entry: u64) -> String {
     decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
+}
+
+/// Returns the text of an x64 function as a reader gets it.
+///
+/// # Arguments
+///
+/// * `code` - The function's code.
+fn finished(code: &[u8]) -> String {
+    let p = program64(code);
+    let a = Analysis::compute(&p);
+    decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default()
 }
 
 /// Returns the lifted text of a function of 32-bit instructions.
@@ -223,6 +234,54 @@ fn a_store_over_half_a_wide_store_keeps_the_other_half() {
         text.contains("return *(uint64_t*)(&local_40 + 0x10);"),
         "{text}"
     );
+}
+
+/// Two paths that each store 32 bytes at `[rsp+0x30]`, a 16-byte store over
+/// their first half, and a return of the qword at `[rsp+0x48]`.
+const HALF_OVER_TWO_PATHS: [u8; 50] = [
+    0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+    0x4d, 0x85, 0xc0, // ASM: test r8,r8
+    0x74, 0x0c, // ASM: je 0x140001015
+    0xc5, 0xfc, 0x10, 0x01, // ASM: vmovups ymm0,[rcx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+    0xeb, 0x0a, // ASM: jmp 0x14000101f
+    0xc5, 0xfc, 0x10, 0x02, // ASM: vmovups ymm0,[rdx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+    0x41, 0x0f, 0x10, 0x09, // ASM: movups xmm1,[r9]
+    0x0f, 0x11, 0x4c, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm1
+    0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+    0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+    0xc3, // ASM: ret
+];
+
+/// A 16-byte store in a later block over the first half of a 32-byte one
+/// leaves its upper half, so the store of each path is written. The text
+/// spells the later block once on each path.
+#[test]
+fn a_store_over_half_a_wide_store_keeps_it_across_blocks() {
+    let text = lifted(&program64(&HALF_OVER_TWO_PATHS), 0x1_4000_1000);
+    let later = "local_40 = *(uint128_t*)a4;";
+    ordered(&text, "local_40 = *(uint128_t*)a1;", later);
+    ordered(&text, "local_40 = *(uint128_t*)a2;", later);
+    assert_eq!(text.matches("local_40 = ").count(), 4, "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x18);"),
+        "{text}"
+    );
+}
+
+/// The text a reader gets keeps the 32-byte store of each path, and reads
+/// its upper half through the slot stored.
+#[test]
+fn the_finished_text_keeps_the_wide_store_of_each_path() {
+    let text = finished(&HALF_OVER_TWO_PATHS);
+    let code: Vec<&str> = text.lines().filter(|l| !l.starts_with("//")).collect();
+    for part in ["a1", "a2", "local_40 = ", "&local_40 + 0x18"] {
+        assert!(
+            code.iter().any(|line| line.contains(part)),
+            "{part}\n{text}"
+        );
+    }
 }
 
 /// A store only the upper half of a 32-byte load reads is no dead store.

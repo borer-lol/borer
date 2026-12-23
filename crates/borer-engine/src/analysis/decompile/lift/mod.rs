@@ -32,7 +32,7 @@ mod kernel;
 mod memo;
 mod pack;
 mod record;
-mod region;
+pub(super) mod region;
 mod shared;
 mod shifts;
 mod state;
@@ -682,9 +682,9 @@ pub(super) struct BlockOut {
     /// Slot offsets read before being written in this block, each with
     /// the widest such read in bits.
     pub slot_use: BTreeMap<i64, u8>,
-    /// Slot offsets written in this block, each with the widest store in
-    /// bits.
-    pub slot_def: BTreeMap<i64, u8>,
+    /// Slot offsets written in this block, each with the longest store in
+    /// bytes.
+    pub slot_def: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its stores.
     pub frame_reads: FrameReads,
     /// The `cmp`/`test` whose flags the block leaves to its successors.
@@ -806,9 +806,9 @@ pub(super) struct Exec<'c, 'a> {
     /// Slot offsets read before being written in this block, each with
     /// the widest such read in bits.
     pub(super) slot_use: BTreeMap<i64, u8>,
-    /// Slot offsets written in this block, each with the widest store in
-    /// bits.
-    pub(super) slot_def: BTreeMap<i64, u8>,
+    /// Slot offsets written in this block, each with the longest store in
+    /// bytes.
+    pub(super) slot_def: BTreeMap<i64, i64>,
     /// Slot offsets this block stored a floating-point value at: a view of
     /// their bits is no integer arithmetic on the number
     /// ([`Exec::slot_read`]).
@@ -1071,7 +1071,10 @@ impl Exec<'_, '_> {
     /// when both halves were written in this block.
     pub(super) fn slot_arg(&mut self, o: i64) -> Option<Expr> {
         let word = self.word_ty();
-        if self.slot_def.get(&o).is_some_and(|&b| b < word.bits())
+        if self
+            .slot_def
+            .get(&o)
+            .is_some_and(|&n| n < self.ctx.conv.word)
             && let Some(v) = self.slot_view(o, word)
         {
             return Some(v);
