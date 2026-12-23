@@ -82,8 +82,8 @@ pub(super) struct SlotRec {
     pub(super) defs: BTreeSet<i64>,
     /// The widest read in bits at each offset in `uses`.
     pub(super) reads: BTreeMap<i64, u8>,
-    /// The widest store in bits at each offset in `defs`.
-    pub(super) stores: BTreeMap<i64, u8>,
+    /// The longest store in bytes at each offset in `defs`.
+    pub(super) stores: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its
     /// stores; [`widen_slots`] finds the slots those stores cover.
     pub(super) frame_reads: lift::FrameReads,
@@ -115,16 +115,17 @@ pub(super) struct SlotRec {
 /// * `recorded` - Each block's slot reads and writes, with their widths.
 /// * `save` - The block that writes the slots.
 pub(super) fn unread_elsewhere(recorded: &[SlotRec], save: usize) -> bool {
-    let bytes = |(off, bits): (&i64, &u8)| (*off, off.saturating_add(i64::from(*bits / 8)));
+    let read = |(off, bits): (&i64, &u8)| (*off, off.saturating_add(i64::from(*bits / 8)));
+    let stored = |(off, bytes): (&i64, &i64)| (*off, off.saturating_add(*bytes));
     let Some(written) = recorded.get(save).map(|r| &r.stores) else {
         return false;
     };
     recorded.iter().enumerate().all(|(b, r)| {
         b == save
-            || r.reads.iter().map(bytes).all(|(lo, hi)| {
+            || r.reads.iter().map(read).all(|(lo, hi)| {
                 written
                     .iter()
-                    .map(bytes)
+                    .map(stored)
                     .all(|(start, end)| hi <= start || end <= lo)
             })
     })
@@ -338,17 +339,15 @@ fn held_fact<L: Lifter>(
 pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
     let bytes = |b: u8| i64::from(b / 8).max(1);
     let mut span: BTreeMap<i64, i64> = BTreeMap::new();
-    for (&o, &b) in recorded
-        .iter()
-        .flat_map(|r| r.reads.iter().chain(&r.stores))
-    {
-        let n = span.entry(o).or_default();
-        *n = (*n).max(bytes(b));
+    for r in recorded.iter() {
+        let read = r.reads.iter().map(|(&o, &b)| (o, bytes(b)));
+        for (o, len) in read.chain(r.stores.iter().map(|(&o, &n)| (o, n))) {
+            let longest = span.entry(o).or_default();
+            *longest = (*longest).max(len);
+        }
     }
     let reach = span.values().copied().max().unwrap_or(1);
-    let near = |o: i64, n: i64| {
-        span.range(o.saturating_sub(lift::SLOT_BYTES_MAX - 1)..o.saturating_add(n))
-    };
+    let near = |o: i64, n: i64| span.range(o.saturating_sub(reach - 1)..o.saturating_add(n));
     for r in recorded.iter_mut() {
         let read: Vec<i64> = r
             .reads
@@ -362,10 +361,10 @@ pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
         let written: Vec<i64> = r
             .stores
             .iter()
-            .flat_map(|(&d, &b)| {
-                let end = d.saturating_add(bytes(b));
-                near(d, bytes(b))
-                    .filter(move |&(&o, &len)| o >= d && o.saturating_add(len) <= end)
+            .flat_map(|(&d, &n)| {
+                let end = d.saturating_add(n);
+                span.range(d..end)
+                    .filter(move |&(&o, &len)| o.saturating_add(len) <= end)
                     .map(|(&o, _)| o)
             })
             .collect();
@@ -1355,7 +1354,7 @@ mod tests {
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::{FrameReads, SLOT_BYTES_MAX};
+    use crate::analysis::decompile::lift::FrameReads;
     use crate::analysis::decompile::verify::Rng;
     use crate::isa::x86::ConditionCode;
 
@@ -1440,7 +1439,7 @@ mod tests {
     fn frame(reads: &[SlotUse], covered: &[i64]) -> FrameReads {
         let mut frame = FrameReads::default();
         for &o in covered {
-            frame.push_store(o, 8);
+            frame.push_store(o, 1);
         }
         for seen in reads {
             frame.push_read(seen.clone());
@@ -1602,10 +1601,11 @@ mod tests {
         let width = |bits: u8| i64::from(bits / 8).max(1);
         let mut span: BTreeMap<i64, i64> = BTreeMap::new();
         for r in recorded {
-            for (&o, &bits) in r.reads.iter().chain(&r.stores) {
+            let read = r.reads.iter().map(|(&o, &bits)| (o, width(bits)));
+            for (o, bytes) in read.chain(r.stores.iter().map(|(&o, &n)| (o, n))) {
                 span.entry(o)
-                    .and_modify(|len| *len = (*len).max(width(bits)))
-                    .or_insert(width(bits));
+                    .and_modify(|len| *len = (*len).max(bytes))
+                    .or_insert(bytes);
             }
         }
         let mut out = Vec::new();
@@ -1614,8 +1614,8 @@ mod tests {
             let mut seen_by_reads = BTreeSet::new();
             for (seen, n) in r.frame_reads.reads() {
                 let mut written = BTreeSet::new();
-                for &(o, bits) in r.frame_reads.first_stores(*n) {
-                    written.extend(o..o.saturating_add(width(bits)));
+                for &(o, bytes) in r.frame_reads.first_stores(*n) {
+                    written.extend(o..o.saturating_add(bytes));
                 }
                 let whole =
                     |o: i64, len: i64| (o..o.saturating_add(len)).all(|x| written.contains(&x));
@@ -1625,7 +1625,7 @@ mod tests {
                     .map(|(&o, _)| o)
                     .collect();
                 if let SlotUse::Window(lo, _) = *seen {
-                    for (&o, &len) in span.range(lo.saturating_sub(SLOT_BYTES_MAX - 1)..lo) {
+                    for (&o, &len) in span.range(..lo) {
                         if o.saturating_add(len) > lo && !covered.contains(&o) {
                             seen_by_reads.insert(o);
                         }
@@ -1671,6 +1671,7 @@ mod tests {
             i64::MAX,
         ];
         const BITS: [u8; 7] = [0, 8, 16, 32, 64, 128, 255];
+        const BYTES: [i64; 7] = [1, 2, 4, 8, 16, 32, 64];
         let mut r = SlotRec::default();
         for _ in 0..draw.below(4) {
             let (o, b) = (draw.pick(&OFFSETS), draw.pick(&BITS));
@@ -1691,10 +1692,10 @@ mod tests {
                 r.frame_reads.push_read(seen);
             }
             if k < stores {
-                let (o, b) = (draw.pick(&OFFSETS), draw.pick(&BITS));
-                r.frame_reads.push_store(o, b);
-                let w = r.stores.entry(o).or_default();
-                *w = (*w).max(b);
+                let (o, n) = (draw.pick(&OFFSETS), draw.pick(&BYTES));
+                r.frame_reads.push_store(o, n);
+                let longest = r.stores.entry(o).or_default();
+                *longest = (*longest).max(n);
             }
         }
         r.uses = r.reads.keys().copied().collect();

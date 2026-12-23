@@ -1,7 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{bytes_of, ranges_overlap};
+use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
@@ -552,8 +552,8 @@ impl<'a> Exec<'_, 'a> {
         let end = k.saturating_add(i64::from(ty.bits() / 8).max(1));
         let covered = self
             .slot_def
-            .range(k.saturating_sub(SLOT_BYTES_MAX - 1)..=k)
-            .any(|(d, b)| d.saturating_add(i64::from(*b / 8).max(1)) >= end);
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
+            .any(|(d, n)| d.saturating_add(*n) >= end);
         if !covered {
             let widest = self.slot_use.entry(k).or_default();
             *widest = (*widest).max(ty.bits());
@@ -609,9 +609,9 @@ impl<'a> Exec<'_, 'a> {
         let end = k.saturating_add(i64::from(bits / 8));
         let stores: Vec<(i64, u8)> = self
             .slot_def
-            .range(k.saturating_sub(SLOT_BYTES_MAX - 1)..end)
-            .map(|(d, b)| (*d, *b))
-            .filter(|&(d, b)| ranges_overlap(d, bytes_of(b), k, bytes_of(bits)))
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..end)
+            .filter(|&(&d, &n)| ranges_overlap(d, n, k, bytes_of(bits)))
+            .map(|(&d, n)| (d, u8::try_from(n.saturating_mul(8)).unwrap_or(u8::MAX)))
             .collect();
         match *stores.as_slice() {
             [(d, dbits)]
@@ -1046,9 +1046,9 @@ impl<'a> Exec<'_, 'a> {
         }
         let (ty, mut v) = self.ctx.frame.store(k, ty, v);
         self.note_slot(k, ty);
-        let widest = self.slot_def.entry(k).or_default();
-        *widest = (*widest).max(ty.bits());
-        self.frame_reads.push_store(k, ty.bits());
+        let longest = self.slot_def.entry(k).or_default();
+        *longest = (*longest).max(bytes);
+        self.frame_reads.push_store(k, bytes);
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }

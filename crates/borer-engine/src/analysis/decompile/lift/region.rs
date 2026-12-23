@@ -10,7 +10,7 @@ use super::*;
 use crate::analysis::decompile::expr::reach::FrameRead;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
-const STORE_BYTES_MAX: i64 = 64;
+pub(in crate::analysis::decompile) const STORE_BYTES_MAX: i64 = 64;
 
 /// The frame bytes one store wrote past its first [`SLOT_BYTES_MAX`]
 /// ([`Env::wide_stores`]).

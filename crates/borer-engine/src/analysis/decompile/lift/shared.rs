@@ -16,8 +16,8 @@ use crate::analysis::Function;
 /// those of a prefix of [`FrameReads::stores`].
 #[derive(Debug, Clone, Default)]
 pub(in crate::analysis::decompile) struct FrameReads {
-    /// The block's slot stores in order: offset and width in bits.
-    stores: Vec<(i64, u8)>,
+    /// The block's slot stores in order: offset and length in bytes.
+    stores: Vec<(i64, i64)>,
     /// Each read in order: the slots it may see, and how many of
     /// [`FrameReads::stores`] precede it.
     reads: Vec<(SlotUse, StoreCount)>,
@@ -41,9 +41,9 @@ impl FrameReads {
     /// # Arguments
     ///
     /// * `offset` - The slot's frame offset.
-    /// * `bits` - The store's width in bits.
-    pub(in crate::analysis::decompile) fn push_store(&mut self, offset: i64, bits: u8) {
-        self.stores.push((offset, bits));
+    /// * `bytes` - The store's length.
+    pub(in crate::analysis::decompile) fn push_store(&mut self, offset: i64, bytes: i64) {
+        self.stores.push((offset, bytes));
         self.covered.clear();
     }
 
@@ -75,8 +75,8 @@ impl FrameReads {
             .map(|(&o, _)| (o, StoreCount(0)))
             .collect();
         let mut runs: BTreeMap<i64, i64> = BTreeMap::new();
-        for (n, &(o, bits)) in self.stores.iter().enumerate() {
-            let end = o.saturating_add(i64::from(bits / 8).max(1));
+        for (n, &(o, bytes)) in self.stores.iter().enumerate() {
+            let end = o.saturating_add(bytes);
             if end <= o {
                 continue;
             }
@@ -101,13 +101,13 @@ impl FrameReads {
     }
 
     /// Returns the block's first `count` slot stores in order, each with
-    /// its offset and width in bits.
+    /// its offset and length in bytes.
     ///
     /// # Arguments
     ///
     /// * `count` - How many stores.
     #[cfg(test)]
-    pub(in crate::analysis::decompile) fn first_stores(&self, count: StoreCount) -> &[(i64, u8)] {
+    pub(in crate::analysis::decompile) fn first_stores(&self, count: StoreCount) -> &[(i64, i64)] {
         &self.stores[..count.0]
     }
 

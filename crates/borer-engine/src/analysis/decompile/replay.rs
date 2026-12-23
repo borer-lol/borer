@@ -81,9 +81,8 @@ use super::floats::{
     agree, cast_float, float_arith, float_of, float_scale_at, float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
-use super::lift::{
-    ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, SLOT_BYTES_MAX, Shown, try_level_store,
-};
+use super::lift::region::STORE_BYTES_MAX;
+use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
@@ -203,8 +202,8 @@ pub(super) struct Witness {
     /// call to one goes where the register points.
     pub(super) dispatches: BTreeMap<u64, Register>,
     /// The stack slots each block stores a value to, by offset from the
-    /// entry stack pointer, each with the widest store in bits.
-    pub(super) defs: Vec<BTreeMap<i64, u8>>,
+    /// entry stack pointer, each with the longest store in bytes.
+    pub(super) defs: Vec<BTreeMap<i64, i64>>,
     /// The function registers a structured exception handler, whose
     /// try-level stores the text leaves out ([`try_level_store`]).
     pub(super) seh_frame: bool,
@@ -1098,14 +1097,14 @@ fn named_slots(effects: &[Vec<Effect>], word: u64) -> BTreeMap<i64, u64> {
 /// # Arguments
 ///
 /// * `written` - The bytes the machine wrote.
-/// * `defs` - The block's stores, each with its widest width in bits.
+/// * `defs` - The block's stores, each with its longest length in bytes.
 /// * `pending` - Whether a byte's value is pending from the block's start.
 /// * `frame` - The stack pointer at the function's entry and at the
 ///   block's start, and the address mask.
 /// * `lost` - Collects the bytes lost.
 fn lose_frame_writes(
     written: &FxHashSet<u64>,
-    defs: Option<&BTreeMap<i64, u8>>,
+    defs: Option<&BTreeMap<i64, i64>>,
     pending: impl Fn(&u64) -> bool,
     (sp0, rsp, mask): (u64, u64, u64),
     lost: &mut impl Extend<u64>,
@@ -1124,16 +1123,16 @@ fn lose_frame_writes(
 }
 
 /// The stores of a block whose bytes cover the frame byte at `off`, by
-/// their offsets.
+/// their offsets, nearest first.
 ///
 /// # Arguments
 ///
-/// * `defs` - The block's stores, each with its widest width in bits.
+/// * `defs` - The block's stores, each with its longest length in bytes.
 /// * `off` - The byte's frame offset.
-fn covering(defs: &BTreeMap<i64, u8>, off: i64) -> impl Iterator<Item = i64> + '_ {
-    defs.range(off.saturating_sub(SLOT_BYTES_MAX - 1)..=off)
-        .filter(move |&(&o, &bits)| off < o.saturating_add(i64::from(bits / 8).max(1)))
-        .map(|(&o, _)| o)
+fn covering(defs: &BTreeMap<i64, i64>, off: i64) -> impl Iterator<Item = i64> + '_ {
+    defs.range(off.saturating_sub(STORE_BYTES_MAX - 1)..=off)
+        .rev()
+        .filter_map(move |(&o, &bytes)| (off < o.saturating_add(bytes)).then_some(o))
 }
 
 /// Tells whether a block's statements write the frame byte at `off`
