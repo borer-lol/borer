@@ -653,7 +653,8 @@ pub(crate) fn signature_line(text: &str) -> Option<&str> {
 ///
 /// A name holds parentheses of its own (`(anonymous namespace)::Load`,
 /// `ns::Less::operator()`, `Bind<void (int)>::Run`), so the first `(` may
-/// not open the list.
+/// not open the list. A parenthesis in a character literal (`Tag<')'>`)
+/// opens and closes nothing.
 ///
 /// # Arguments
 ///
@@ -665,8 +666,9 @@ pub(crate) fn signature_line(text: &str) -> Option<&str> {
 /// them) and the text inside the list, or `None` when the line has no
 /// balanced list.
 pub(crate) fn signature_split(sig: &str) -> Option<(&str, &str)> {
-    let close = sig.rfind(')')?;
-    let open = opening_paren(sig, close)?;
+    let plain = super::naming::without_literals(sig);
+    let close = plain.rfind(')')?;
+    let open = opening_paren(&plain, close)?;
     Some((sig.get(..open)?.trim_end(), sig.get(open + 1..close)?))
 }
 

@@ -1552,6 +1552,23 @@ fn a_parenthesized_name_keeps_its_float_result() {
     assert!(out.contains("return *(float*)&var1;"), "{out}");
 }
 
+/// A parenthesis in a character literal neither opens nor closes a
+/// signature's parameter list, so the result type stays readable.
+#[test]
+fn a_quoted_parenthesis_keeps_the_float_result() {
+    use crate::analysis::schema::signature_split;
+    for sig in ["float ns::f(Tag<')'> *a1)", "float ns::f(Tag<'('> *a1)"] {
+        let text =
+            format!("// signature: {sig}\nuint32_t var1;\n\nvar1 = a1->bits;\nreturn var1;\n");
+        let out = super::finish::float_bit_copies(&text);
+        assert!(out.contains("return *(float*)&var1;"), "{out}");
+    }
+    assert_eq!(
+        signature_split("float ns::Tag<')'>::f(Tag<'('> *a1)"),
+        Some(("float ns::Tag<')'>::f", "Tag<'('> *a1"))
+    );
+}
+
 /// A name of an anonymous namespace and a call operator read as one token,
 /// so a call of either is a call with its arguments.
 #[test]
