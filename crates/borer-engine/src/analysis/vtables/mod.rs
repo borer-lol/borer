@@ -71,7 +71,7 @@ use super::decompile::abi::Placement;
 use super::descriptors::unanimous;
 use super::functions::string_at;
 use super::naming::in_data;
-use super::{Analysis, Function, NameSource, RefKind, single, unique_name};
+use super::{Analysis, Function, HandedBack, NameSource, RefKind, single, unique_name};
 use crate::program::Program;
 
 mod constants;
@@ -430,6 +430,9 @@ struct Scan {
     returns_global: Option<u64>,
     /// The offset of `this` whose word a `ret` hands back (a field getter).
     returns_field: Option<u64>,
+    /// What every path that leaves the function so far leaves in `rax`, for
+    /// a System V function with a signature.
+    hands_back: Option<HandedBack>,
     /// One past the highest argument register position read before being
     /// written (how many arguments the function itself uses), on some path
     /// from the entry.
@@ -1331,9 +1334,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         if f.signature.is_some() {
             continue;
         }
-        if let Some(h) = hints.get(&f.entry) {
-            f.param_hints = h.clone();
-        }
+        f.param_hints = hints.get(&f.entry).cloned().unwrap_or_default();
         if f.name_source == NameSource::Handler
             && !widened.contains(&(f.entry, 0))
             && let Some(name) = f.name.as_deref().filter(|n| !n.contains("::"))
@@ -1341,10 +1342,11 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         {
             f.name = Some(format!("{class}::{name}"));
         }
-        if let Some(c) = ret_hints.get(&f.entry) {
-            f.ret_hint = Some(c.clone());
-        }
+        f.ret_hint = ret_hints.get(&f.entry).cloned();
     }
+    let returns = scans.iter();
+    let returns = returns.filter_map(|(entry, scan)| Some((*entry, scan.hands_back?)));
+    analysis.classes.hands_back = returns.collect();
     analysis.classes.field_hints = field_hints;
     analysis.classes.field_types = field_types;
     analysis.classes.tls_slots = tls_slots;
