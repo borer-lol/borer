@@ -1066,7 +1066,7 @@ impl<'a> Exec<'_, 'a> {
         let bits = ty.bits();
         let mut overlapping = self.stores_over(k, bytes);
         overlapping.retain(|&(o, obits)| o != k || bytes < self.stored_bytes(o, obits));
-        self.settle_overwritten(k, bytes, !overlapping.is_empty(), Some((&mut v, ty)));
+        self.settle_overwritten(k, bytes, &overlapping, Some((&mut v, ty)));
         for (o, _) in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
             self.env.slot_bits.remove(&o);
@@ -1112,7 +1112,7 @@ impl<'a> Exec<'_, 'a> {
             Expr::Sp(k) => {
                 let bytes = operand_bytes(instr);
                 let stores = self.stores_over(k, bytes);
-                self.settle_overwritten(k, bytes, false, None);
+                self.settle_overwritten(k, bytes, &[], None);
                 for (o, _) in stores {
                     self.materialize(Key::Slot(o), &mut Vec::new(), None);
                     self.clobber(Key::Slot(o));
@@ -1821,6 +1821,40 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Returns the variables that change in the text when some pending
+    /// values are written out: theirs, and those of the pending values that
+    /// read one of these, which go before it ([`Exec::protect_readers`]). A
+    /// register nothing reads later is forgotten instead, so it is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - Selects the values written out.
+    pub(super) fn written_with(&self, first: &dyn Fn(Key, &Expr) -> bool) -> BTreeSet<Key> {
+        let mut writes: BTreeSet<Key> = BTreeSet::new();
+        loop {
+            let slots = Key::Slot(i64::MIN)..=Key::Slot(i64::MAX);
+            let highest = writes.range(slots).next_back().copied();
+            let more: Vec<Key> = self
+                .env
+                .vals
+                .iter()
+                .filter(|(k, v)| {
+                    !writes.contains(*k)
+                        && !self.dead_reg(**k)
+                        && **v != Expr::Var(**k)
+                        && (first(**k, v)
+                            || v.any_var(&|j| writes.contains(&j))
+                            || highest.is_some_and(|slot| v.may_read(slot)))
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            if more.is_empty() {
+                return writes;
+            }
+            writes.extend(more);
+        }
+    }
+
     /// Writes out every value that was read from memory, as
     /// [`Exec::protect_memory`] does, keeping right the operands an
     /// instruction holds while it does.
@@ -1854,27 +1888,7 @@ impl<'a> Exec<'_, 'a> {
             self.protect_memory();
             return;
         }
-        let mut writes: BTreeSet<Key> = BTreeSet::new();
-        {
-            let pending = &self.env.vals;
-            loop {
-                let more: Vec<Key> = pending
-                    .iter()
-                    .filter(|(k, v)| {
-                        !writes.contains(*k)
-                            && !self.dead_reg(**k)
-                            && **v != Expr::Var(**k)
-                            && (v.mem_dependent()
-                                || v.any_var(&|j| j != **k && writes.contains(&j)))
-                    })
-                    .map(|(k, _)| *k)
-                    .collect();
-                if more.is_empty() {
-                    break;
-                }
-                writes.extend(more);
-            }
-        }
+        let writes = self.written_with(&|_, v| v.mem_dependent());
         let hazard = |e: &Expr| e.any_var(&|j| writes.contains(&j));
         if !flight.iter().any(|(e, _)| hazard(e)) {
             self.protect_memory();
