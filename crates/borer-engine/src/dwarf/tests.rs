@@ -1048,11 +1048,55 @@ fn a_unit_past_the_file_s_cap_says_what_it_left_out() {
     let note = debug.note().expect("the cap tripped");
     assert!(
         note.starts_with(&format!(
-            "{} debug info entries past a unit's memory cap",
+            "{} debug info entries past the memory a file of this size may take",
             debug.skipped
         )),
         "{note}"
     );
     let last = debug.globals.iter().find(|g| g.name == "last");
     assert_eq!(last.and_then(|g| g.type_name.as_deref()), None);
+}
+
+/// Entries that are no type take none of the heap a unit's types may hold.
+///
+/// The file may hold 42 types, and between `int` and the pointer to it stand
+/// 60 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
+/// a variable, then one with no attribute for each tag: an imported
+/// declaration and module, a template's type and value parameter, and a call
+/// site and its parameter in both spellings.
+#[test]
+fn entries_that_are_no_type_take_none_of_the_types_heap() {
+    let mut abbrev: Vec<u8> = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x0f, 0x00, 0x49, 0x13, 0x00, 0x00, 0x03,
+        0x34, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00,
+    ];
+    for (code, tag) in (4u8..).zip([
+        &[0x08][..],
+        &[0x3a],
+        &[0x2f],
+        &[0x30],
+        &[0x48],
+        &[0x49],
+        &[0x89, 0x82, 0x01],
+        &[0x8a, 0x82, 0x01],
+    ]) {
+        abbrev.push(code);
+        abbrev.extend_from_slice(tag);
+        abbrev.extend_from_slice(&[0x00, 0x00, 0x00]);
+    }
+    abbrev.push(0x00);
+    let mut dies = b"\x01int\0".to_vec();
+    dies.extend([4, 5, 6, 7, 8, 9, 10, 11].repeat(60));
+    let pointer = u32::try_from(12 + dies.len()).expect("fits");
+    dies.extend_from_slice(&[0x02, 12, 0, 0, 0, 0x03]);
+    named(&mut dies, "last");
+    dies.extend_from_slice(&pointer.to_le_bytes());
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    assert_eq!(debug.skipped, 0);
+    assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
 }
