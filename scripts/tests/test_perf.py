@@ -3,13 +3,21 @@ runs: nothing is built, started or timed."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from harness.process import Done, Usage  # noqa: E402
+from harness.root import ROOT  # noqa: E402
 from harness.verdict import Word, in_turn, judge  # noqa: E402
 from run import perf  # noqa: E402
 
@@ -185,6 +193,11 @@ class Names(unittest.TestCase):
         self.assertEqual(perf.wanted(names, ["*/pe"]), ["load/pe", "decompile/pe"])
         self.assertEqual(perf.wanted(names, ["none"]), [])
 
+    def test_a_label_leaves_judge_its_own_directories(self) -> None:
+        for label in (*perf.OWN, "Build", "WORKTREE", "commits."):
+            with self.assertRaises(SystemExit):
+                perf.kept(label)
+
     def test_a_label_names_one_directory(self) -> None:
         self.assertEqual(perf.kept("before-1.2").name, "before-1.2")
         for label in ("", "..", "a/b", "a\\b", "-x", "a."):
@@ -212,6 +225,149 @@ class Why(unittest.TestCase):
             "# wall_ns\t1\tsteps\t1\t5\n"
         )
         self.assertEqual(perf.stepped(text), {"lift": (3, 3e6), "polish": (1, 1e6)})
+
+
+def ran(answer: bytes = b"a", code: int = 0, ms: int = 100, private: int | None = 1000):
+    """One run of borer that took `ms` milliseconds."""
+    usage = Usage(ms * 10**6, private, 2000)
+    return perf.Whole(Done(code, "", "", ms * 10**6, usage), answer)
+
+
+class WholeFiles(unittest.TestCase):
+    """Comparing runs of borer on a whole file."""
+
+    def words(self, old: perf.Whole, new: perf.Whole) -> dict[str, str]:
+        """Each cost's verdict over three equal pairs."""
+        return {c.what: c.word for c in perf.whole_changes("info x", [(old, new)] * 3)}
+
+    def test_an_index_differs_only_in_the_build_key(self) -> None:
+        head, body = bytes(range(20)), b"records"
+        old, new = (head + key * 8 + body for key in (b"o", b"n"))
+        self.assertEqual(perf.unkeyed(old), head + body)
+        self.assertEqual(perf.unkeyed(old), perf.unkeyed(new))
+        self.assertNotEqual(perf.unkeyed(old), perf.unkeyed(new + b"!"))
+
+    def test_every_cost_is_called_apart(self) -> None:
+        self.assertEqual(
+            self.words(ran(), ran(ms=50, private=2000)),
+            {
+                "wall ms": "faster",
+                "cpu ms": "faster",
+                "peak private": "larger",
+                "peak resident": "same",
+            },
+        )
+
+    def test_a_peak_the_system_does_not_keep_is_left_out(self) -> None:
+        self.assertNotIn("peak private", self.words(ran(private=None), ran(private=None)))
+
+    def test_a_different_answer_fails_a_faster_run(self) -> None:
+        rows = perf.whole_changes("info x", [(ran(), ran(b"b", ms=50))] * 3)
+        self.assertEqual((rows[0].what, rows[0].word), ("answer", "DIFFERENT ANSWER"))
+        self.assertEqual(perf.status(rows), 1)
+
+    def test_one_side_that_answers_two_ways_fails(self) -> None:
+        rows = perf.whole_changes("info x", [(ran(), ran()), (ran(), ran(b"b")), (ran(), ran())])
+        self.assertEqual(rows[0].word, "DIFFERENT ANSWER")
+
+    def test_a_file_whose_entry_is_unread_says_so(self) -> None:
+        with mock.patch.object(perf, "whole_run", lambda _exe, _args: ran()):
+            rows = perf.whole(Path("old"), Path("new"), [Path("x")])
+        self.assertIn(
+            ("decompile x", "entry", "not compared"), [(c.case, c.what, c.word) for c in rows]
+        )
+        self.assertEqual(perf.status(rows), 2)
+
+    def test_a_failed_run_is_not_timed(self) -> None:
+        rows = perf.whole_changes("info x", [(ran(), ran(code=101))] * 3)
+        self.assertEqual([(c.before, c.after, c.word) for c in rows], [("0", "101", "FAILED")])
+        self.assertEqual(perf.status(rows), 1)
+
+    def test_the_summary_shows_changes_and_counts_the_rest(self) -> None:
+        text = perf.summary(perf.whole_changes("info x", [(ran(), ran(private=2000))] * 3))
+        self.assertIn("larger", text)
+        self.assertNotIn("wall", text)
+        self.assertTrue(text.endswith("3 costs are the same, 0 are too noisy to tell"), text)
+
+
+class Quiet(unittest.TestCase):
+    """The wait before `whole` and `judge` measure."""
+
+    def test_a_machine_that_stays_busy_ends_in_2(self) -> None:
+        def busy(_idle: float, limit: float) -> float:
+            raise TimeoutError(f"not quiet within {limit:g} s: rustc")
+
+        machine = types.SimpleNamespace(quiet=busy)
+        said = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"harness.quiet": machine}),
+            mock.patch.object(sys.modules["harness"], "quiet", machine, create=True),
+            contextlib.redirect_stderr(said),
+            self.assertRaises(SystemExit) as end,
+        ):
+            perf.quiet(True)
+        self.assertEqual(end.exception.code, 2)
+        self.assertIn("rustc", said.getvalue())
+
+
+class Trees(unittest.TestCase):
+    """`judge`'s own worktree, in a repository made for the test."""
+
+    def git(self, *args: str) -> str:
+        """Runs git in the test's repository."""
+        who = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        return perf.git(self.repo, *who, *args)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="perf-test-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.tree = Path(tmp.name) / "repo", Path(tmp.name) / "tree"
+        self.repo.mkdir()
+        self.git("init", "--quiet", "--initial-branch", "work")
+        self.commits = []
+        for text in ("one", "two"):
+            (self.repo / "file").write_text(text)
+            self.git("add", "file")
+            self.git("commit", "--quiet", "--message", text)
+            self.commits.append(self.git("rev-parse", "HEAD"))
+
+    def test_the_tree_moves_and_the_checkout_stays(self) -> None:
+        (self.repo / "file").write_text("being edited")
+        for commit, text in zip(self.commits, ("one", "two"), strict=True):
+            perf.check_out(self.repo, self.tree, commit)
+            self.assertEqual((self.tree / "file").read_text(), text)
+            self.assertFalse((self.tree / "laid over").exists())
+            (self.tree / "file").write_text("laid over")
+            (self.tree / "laid over").write_text("")
+        self.assertEqual(self.git("branch", "--show-current"), "work")
+        self.assertEqual((self.repo / "file").read_text(), "being edited")
+
+    def test_a_directory_that_is_no_worktree_is_refused(self) -> None:
+        tree = self.repo / "inner"
+        (tree / ".git").mkdir(parents=True)
+        (self.repo / "file").write_text("being edited")
+        with self.assertRaises(SystemExit):
+            perf.check_out(self.repo, tree, self.commits[0])
+        self.assertEqual((self.repo / "file").read_text(), "being edited")
+
+    def test_only_judge_s_oldest_builds_are_dropped(self) -> None:
+        commits = self.repo / "commits"
+        ids = [f"{k:040x}" for k in range(perf.KEPT_COMMITS + 2)]
+        for age, name in enumerate([*ids, "named"]):
+            (commits / name).mkdir(parents=True)
+            os.utime(commits / name, (age, age))
+        perf.prune(commits, {ids[0]})
+        left = {d.name for d in commits.iterdir()}
+        self.assertEqual(left, {"named", ids[0], *ids[3:]})
+
+    def test_the_harness_is_every_file_the_example_includes(self) -> None:
+        files = perf.harness_files(ROOT)
+        self.assertIn(Path("crates/borer/examples/perf/table.rs"), files)
+        self.assertIn(Path("crates/borer-engine/tests/common/counting.rs"), files)
+        tracked = subprocess.run(
+            ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        self.assertLessEqual({f.as_posix() for f in files}, set(tracked))
 
 
 if __name__ == "__main__":
