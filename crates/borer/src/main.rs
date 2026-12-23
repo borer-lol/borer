@@ -882,7 +882,7 @@ fn main() -> anyhow::Result<()> {
         .then(update::check)
         .flatten();
     let result = cli::cli(&args);
-    term::flush();
+    let _ = term::flush();
     result?;
     if let Some(line) = notice {
         eprintln!("{line}");

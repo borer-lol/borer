@@ -4,7 +4,8 @@
 //!
 //! None of it reaches the answer. The answer collects in [`out`] and is
 //! written to stdout once, by [`flush`], after the loading line is cleared,
-//! so its bytes are the same whether a person or an agent runs the command.
+//! so its bytes are the same whether a person or an agent runs the command;
+//! a list with no page cap follows it through [`stream`].
 //! The loading line and the styling are drawn only on an interactive
 //! terminal, and never when `NO_COLOR` is set or `TERM` is `dumb`; piped or
 //! run by an agent, borer prints exactly what it always did.
@@ -96,15 +97,44 @@ pub(crate) fn out(text: std::fmt::Arguments<'_>) {
 }
 
 /// Clears the loading line and writes the answer to stdout in one piece.
-pub(crate) fn flush() {
+///
+/// # Errors
+///
+/// When stdout cannot be written.
+pub(crate) fn flush() -> std::io::Result<()> {
     stop();
     let text = std::mem::take(&mut *OUT.lock().unwrap_or_else(PoisonError::into_inner));
     if text.is_empty() {
-        return;
+        return Ok(());
     }
     let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+/// Writes the answer so far, then the rest straight to stdout as `write`
+/// produces it, for an answer too long to collect.
+///
+/// # Arguments
+///
+/// * `write` - Writes the rest, through a buffer.
+///
+/// # Errors
+///
+/// When stdout cannot be written; a reader that has gone (`| head`) ends
+/// the answer without an error.
+pub(crate) fn stream(
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let written = flush().and_then(|()| {
+        let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+        write(&mut stdout)?;
+        stdout.flush()
+    });
+    match written {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 /// Writes a line to stderr without tearing the loading line: it is cleared
