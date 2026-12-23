@@ -12,6 +12,7 @@
 )]
 
 use borer_engine::analysis::Analysis;
+use borer_engine::headers::ExceptionHandler;
 use borer_engine::num::{from_usize, lo32, saturating_usize};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
@@ -513,6 +514,97 @@ fn a_closed_loop_under_an_fs_frame_leaves_its_caller_going_on() {
     p.is_64 = false;
     p.format = BinaryFormat::Pe;
     caller_goes_on("_except_handler3", &p);
+}
+
+/// Builds an x64 PE image whose function at 0x1300 throws under
+/// `__CxxFrameHandler3`, called from 0x1200, `call 0x1300; mov eax, 5; ret`.
+///
+/// The thrower is `sub rsp, 28h; call _CxxThrowException; int3`, then
+/// `add rsp, 28h; ret` at 0x130a. Its `FuncInfo` at 0x2110 names a cleanup
+/// (0x1700) and a map of one try block, whose `catch (...)` (0x1600) returns
+/// 0x130a. `call 0x1300; ret` lies at 0x1800, which nothing names.
+///
+/// # Arguments
+///
+/// * `try_blocks` - The try blocks the `FuncInfo` counts: 1, or 0 for a
+///   function with only the cleanup.
+fn thrower(try_blocks: u32) -> Program {
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code = vec![
+        (0x1200, [call(0x1200, 0x1300), returns(5)].concat()),
+        (0x1300, vec![0x48, 0x83, 0xec, 0x28]), // ASM: sub rsp, 28h
+        (0x1304, call(0x1304, 0x1500)),
+        (0x130a, vec![0x48, 0x83, 0xc4, 0x28, 0xc3]), // ASM: add rsp, 28h; ret
+        (0x1400, vec![0xc3]),                         // ASM: ret
+        (0x1500, vec![0xeb, 0xfe]),                   // ASM: jmp $
+        (
+            0x1600,
+            [rel32(0x1600, &[0x48, 0x8d, 0x05], 0x130a), vec![0xc3]].concat(), // ASM: lea rax, [0x130a]; ret
+        ),
+        (0x1700, vec![0xc3]),                                  // ASM: ret
+        (0x1800, [call(0x1800, 0x1300), vec![0xc3]].concat()), // ASM: ret
+        (0x2100, words(&[0x2110])),
+        (
+            0x2110,
+            words(&[0x1993_0522, 2, 0x2140, try_blocks, 0x2160, 0, 0]),
+        ),
+        (0x2140, words(&[u32::MAX, 0x1700, u32::MAX, 0])),
+        (0x2160, words(&[0, 0, 1, 1, 0x2180])),
+        (0x2180, words(&[0x40, 0, 0, 0x1600, 0])),
+    ];
+    let mut p = image(&code, 0x1200, &[]);
+    p.format = BinaryFormat::Pe;
+    for (name, addr) in [
+        ("__CxxFrameHandler3", 0x1400),
+        ("_CxxThrowException", 0x1500),
+    ] {
+        p.symbols.push(Symbol {
+            name: name.to_owned(),
+            addr,
+            kind: SymbolKind::Local,
+        });
+    }
+    p.function_ranges = vec![(0x1300, 0x130f), (0x1600, 0x1608), (0x1700, 0x1701)];
+    p.headers.exception_handlers = vec![ExceptionHandler {
+        function: 0x1300,
+        handler: 0x1400,
+        data: 0x2100,
+    }];
+    p
+}
+
+/// A function whose own `catch (...)` may take its throw and resume it
+/// returns, so its caller keeps the code after the call.
+#[test]
+fn a_throw_the_function_may_catch_leaves_its_caller_going_on() {
+    let a = Analysis::compute(&thrower(1));
+    assert!(!a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
+    let f = a.function(0x1200).unwrap();
+    assert_eq!(f.end, 0x120b, "the caller ended at its call: {f:?}");
+}
+
+/// Another call to that function that a declared start follows proves only
+/// that call site never goes on, not that the function never returns.
+#[test]
+fn a_start_after_a_call_does_not_end_the_callers_of_a_catching_function() {
+    let mut p = thrower(1);
+    p.function_ranges
+        .extend([(0x1800, 0x1805), (0x1805, 0x1806)]);
+    let a = Analysis::compute(&p);
+    assert!(a.function(0x1800).is_some(), "{:?}", a.functions);
+    assert!(!a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
+    let f = a.function(0x1200).unwrap();
+    assert_eq!(f.end, 0x120b, "the caller ended at its call: {f:?}");
+}
+
+/// A function that throws with only a cleanup to run on the way out never
+/// returns, so its caller ends at the call.
+#[test]
+fn a_throw_past_only_a_cleanup_ends_its_caller() {
+    let a = Analysis::compute(&thrower(0));
+    assert!(a.noreturn.contains(&0x1300), "{:?}", a.noreturn);
+    let f = a.function(0x1200).unwrap();
+    assert_eq!(f.end, 0x1205, "the caller ran past its call: {f:?}");
 }
 
 /// Calls that end a thread or fail a check end their callers' paths too,
