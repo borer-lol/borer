@@ -60,6 +60,10 @@ use borer_engine::program::{Arch, Program, Section};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use clock::{Run, timed};
+
+#[path = "common/clock.rs"]
+mod clock;
 #[path = "common/drawn.rs"]
 #[expect(
     dead_code,
@@ -85,42 +89,6 @@ const REPORTED_RATIO: f64 = 1.10;
 /// Functions decompiled per pass, from the start of the program.
 const SLICE: usize = 2000;
 
-/// What one run cost.
-#[derive(Debug, Clone, Copy)]
-struct Run {
-    /// Its wall-clock time.
-    wall: Duration,
-    /// The processor time every thread of the process spent on it, in the
-    /// ticks of [`borer_live::process_cpu_ticks`].
-    cpu: u64,
-}
-
-/// Returns the processor ticks this process has spent so far.
-#[expect(
-    clippy::expect_used,
-    reason = "a bench that cannot read processor time cannot hold its bar"
-)]
-fn cpu_ticks() -> u64 {
-    borer_live::process_cpu_ticks().expect("the processor time this process spent")
-}
-
-/// Returns what one run of `f` cost, its output dropped after the clocks
-/// stop.
-///
-/// # Arguments
-///
-/// * `f` - The work to time.
-fn timed<T>(f: &mut impl FnMut() -> T) -> Run {
-    let (t, cpu) = (Instant::now(), cpu_ticks());
-    let out = f();
-    let run = Run {
-        wall: t.elapsed(),
-        cpu: cpu_ticks().saturating_sub(cpu),
-    };
-    drop(out);
-    run
-}
-
 /// Returns the costs of `rounds` rounds of `plain` and `under`, after one
 /// untimed round of each.
 ///
@@ -143,16 +111,18 @@ fn paired<T>(
     mut plain: impl FnMut() -> T,
     mut under: impl FnMut() -> T,
 ) -> Vec<(Run, Run)> {
-    timed(&mut plain);
-    timed(&mut under);
+    let mut plain = || timed(&mut plain).1;
+    let mut under = || timed(&mut under).1;
+    plain();
+    under();
     (0..rounds)
         .map(|i| {
             if i % 2 == 0 {
-                let p = timed(&mut plain);
-                (p, timed(&mut under))
+                let p = plain();
+                (p, under())
             } else {
-                let u = timed(&mut under);
-                (timed(&mut plain), u)
+                let u = under();
+                (plain(), u)
             }
         })
         .collect()
@@ -1471,7 +1441,7 @@ const SEARCH_RUNS: usize = 5;
 /// * `f` - The search to time.
 fn fastest<T>(mut f: impl FnMut() -> T) -> Duration {
     (0..SEARCH_RUNS)
-        .map(|_| timed(&mut f).wall)
+        .map(|_| timed(&mut f).1.wall)
         .min()
         .unwrap_or_default()
 }
