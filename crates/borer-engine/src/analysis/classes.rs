@@ -20,11 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use super::decompile::abi::{Arg, Passed};
 use super::decompile::decompile_plain;
 use super::decompile::line::callee_before;
 use super::fieldrefs::{FieldAccess, FieldRef};
 use super::members::{Receiver, asserts_a_member, spread_members, votes_in};
-use super::{Analysis, Function, Overlay, Signature, name_of, plain_text_cached, striped};
+use super::{Analysis, Function, Overlay, name_of, plain_text_cached, striped};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
 
@@ -300,22 +301,28 @@ pub fn class_layout(
     }
     let sampled = methods.len() > METHODS_MAX;
     let mut fields: BTreeMap<u64, FieldUse> = BTreeMap::new();
-    let by_name: BTreeMap<Cow<'_, str>, &Signature> = analysis
+    let by_name: BTreeMap<Cow<'_, str>, &Function> = analysis
         .functions
         .iter()
-        .filter_map(|f| {
+        .filter(|f| f.signature.is_some())
+        .map(|f| {
             let name = declared_name(overlay, f)
                 .map_or_else(|| Cow::Owned(format!("sub_{:x}", f.entry)), Cow::Borrowed);
-            f.signature.as_ref().map(|s| (name, s))
+            (name, f)
         })
         .collect();
+    let key = overlay.fingerprint();
+    let passed = |callee: &str, count| {
+        let f = by_name.get(callee)?;
+        Passed::in_text(program, analysis, overlay, key, f, count)
+    };
     for &entry in methods.iter().take(METHODS_MAX) {
         let Some(text) = decompile_plain(program, analysis, overlay, entry) else {
             continue;
         };
         for line in text.lines() {
             collect_accesses(line.trim(), entry, &mut fields);
-            collect_call_types(line.trim(), entry, &by_name, &mut fields);
+            collect_call_types(line.trim(), entry, &passed, &mut fields);
         }
     }
     Some(ClassLayout {
@@ -413,23 +420,22 @@ fn collect_accesses_of(token: &str, line: &str, entry: u64, fields: &mut BTreeMa
 ///
 /// Every `Name(args)` whose name has a signature is examined: an argument
 /// `this + off` (or `this`) is the address of the field at `off`, and
-/// `*(uint64_t*)(this + off)` is the pointer stored there. The callee is a
-/// member function when its signature says so, or leaves it open and the
-/// call passes one more argument than declared ([`Signature::takes_object`]);
-/// its first argument is then its `this` and takes the class as type, the
-/// others take the declared parameter types (references and `const` dropped
-/// for an embedded object, kept for a pointer field).
+/// `*(uint64_t*)(this + off)` is the pointer stored there. A method's first
+/// argument is its `this` and takes the class as type, the others take the
+/// declared parameter types (references and `const` dropped for an embedded
+/// object, kept for a pointer field).
 ///
 /// # Arguments
 ///
 /// * `line` - The trimmed line.
 /// * `entry` - The method the line belongs to.
-/// * `by_name` - Declared signatures by function name.
+/// * `passed` - What the signature of a function of this name says of a call
+///   with this many arguments.
 /// * `fields` - The layout being built.
-fn collect_call_types(
+fn collect_call_types<'a>(
     line: &str,
     entry: u64,
-    by_name: &BTreeMap<Cow<'_, str>, &Signature>,
+    passed: &impl Fn(&str, usize) -> Option<Passed<'a>>,
     fields: &mut BTreeMap<u64, FieldUse>,
 ) {
     for (i, c) in line.char_indices() {
@@ -439,29 +445,17 @@ fn collect_call_types(
         let Some(callee) = callee_before(line, i) else {
             continue;
         };
-        let Some(sig) = by_name.get(callee) else {
-            continue;
-        };
         let Some(args) = call_args(line, i) else {
             continue;
         };
-        let hidden = usize::from(sig.by_pointer);
-        let member = sig.takes_object(args.len());
+        let Some(passed) = passed(callee, args.len()) else {
+            continue;
+        };
         for (pos, arg) in args.iter().enumerate() {
             let Some((offset, pointer)) = field_operand(arg) else {
                 continue;
             };
-            let declared = if member && pos == 0 {
-                class_of(&sig.name).map(str::to_owned)
-            } else {
-                let slot = pos - usize::from(member);
-                if slot < hidden {
-                    Some(sig.ret.clone())
-                } else {
-                    sig.params.get(slot - hidden).cloned()
-                }
-            };
-            let Some(ty) = declared else {
+            let Some(Arg::Object(ty) | Arg::Typed(ty)) = passed.arg(pos) else {
                 continue;
             };
             let ty = if pointer {
