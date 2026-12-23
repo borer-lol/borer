@@ -18,16 +18,22 @@
 //! out, and the plan says so. The
 //! prototype is the one stated for the function, else the one its
 //! decompiled signature prints, with the parameter's type replaced, so the
-//! arity, the return and the other parameters stay what the text shows.
+//! arity, the return and the other parameters stay what the text shows. A
+//! pointer or a reference to a type no prototype spells (a template class,
+//! a function, an array) is stated as `void *`, which is weaker and true.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use super::classes::{ClassLayout, FieldLabel};
+use super::decompile::abi::result_before_object;
 use super::edit::{Change, to};
-use super::protos::{CType, PROTOTYPES_MAX, Proto};
+use super::naming::split_params;
+use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, is_type_word};
+use super::schema::{signature_line, signature_params};
 use super::utypes::{self, TypeExpr, UserType, build_struct};
 use super::{Analysis, Overlay, bare_name, name_of};
+use crate::isa::Isa;
 use crate::program::Program;
 
 /// A struct to define and the prototypes that type a pointer with it.
@@ -202,7 +208,7 @@ pub fn from_pointer(
     let word: u64 = if p.is_64 { 8 } else { 4 };
     let ty = build_struct(name, None, &stated, &o.types, word).map_err(|e| e.to_string())?;
     super::stated::retyped(p, a, o, Some((name, &ty)))?;
-    let proto = typed(p, a, o, found.entry, param, name)?;
+    let proto = typed(p, a, o, found.entry, Typed::At(param), name)?;
     check_room(o, 1)?;
     Ok(Plan {
         name: name.to_owned(),
@@ -238,8 +244,11 @@ pub fn class_named(
 /// Plans the struct a class's methods show, and the prototypes that type
 /// each method's first parameter, its object, with it.
 ///
-/// A method whose prototype cannot be read, or that takes no parameter, is
-/// left out with a note; the struct is still defined.
+/// A method whose prototype cannot be read, that takes no parameter, or
+/// whose first one is not the object ([`not_the_object`]) is left out with a
+/// note; the struct is still defined. Only an x86 header tells `this`: on
+/// another target the type a signature declares first stands where the object
+/// does, so it is no evidence against it.
 ///
 /// # Arguments
 ///
@@ -277,9 +286,16 @@ pub fn from_class(
     super::stated::retyped(p, a, o, Some((name, &ty)))?;
     let mut prototypes: Vec<(u64, Proto)> = Vec::new();
     for &entry in layout.methods.iter().take(super::classes::METHODS_MAX) {
-        match typed(p, a, o, entry, 0, name) {
+        match typed(p, a, o, entry, Typed::Object(&layout.name), name) {
             Ok(proto) => prototypes.push((entry, proto)),
-            Err(why) => notes.push(format!("{} left untyped: {why}", name_of(a, o, entry))),
+            Err(why) => {
+                let kept = if o.prototypes.contains_key(&entry) {
+                    "keeps its stated prototype"
+                } else {
+                    "left untyped"
+                };
+                notes.push(format!("{} {kept}: {why}", name_of(a, o, entry)));
+            }
         }
     }
     check_room(o, prototypes.len())?;
@@ -433,6 +449,15 @@ fn check_room(o: &Overlay, more: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The parameter a prototype is to type with a struct.
+#[derive(Debug, Clone, Copy)]
+enum Typed<'a> {
+    /// The one at this position from zero, which an access goes through.
+    At(usize),
+    /// The first, when it can be the object of a method of this class.
+    Object(&'a str),
+}
+
 /// The prototype that types one parameter of a function as a pointer to a
 /// struct: the stated one, else the decompiled signature's, with that
 /// parameter's type replaced.
@@ -443,29 +468,60 @@ fn check_room(o: &Overlay, more: usize) -> Result<(), String> {
 /// * `a` - The analysis.
 /// * `o` - User names, types and prototypes.
 /// * `entry` - The function.
-/// * `param` - The parameter's position from zero.
+/// * `which` - The parameter.
 /// * `name` - The struct.
 ///
 /// # Errors
 ///
 /// When the function does not decompile, its signature does not read as a
-/// prototype, it has no parameter at that position, or the prototype as
+/// prototype, it has no parameter at that position, the first parameter is
+/// not the object asked for ([`not_the_object`]), or the prototype as
 /// spelled passes [`utypes::SPELLING_MAX`].
 fn typed(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     entry: u64,
-    param: usize,
+    which: Typed<'_>,
     name: &str,
 ) -> Result<Proto, String> {
-    let mut proto = match o.prototypes.get(&entry) {
-        Some(stated) => stated.clone(),
+    let (mut proto, first) = match o.prototypes.get(&entry) {
+        Some(stated) => (stated.clone(), stated.params.first().map(Param::spell)),
         None => {
             let text = super::decompile::decompile_plain(p, a, o, entry)
                 .ok_or_else(|| format!("{entry:#x} does not decompile"))?;
             let own = name_of(a, o, entry);
-            signature_proto(&text, bare_name(&own))?
+            let printed = signature_line(&text).and_then(signature_params);
+            let first = printed.and_then(|params| params.into_iter().next());
+            (signature_proto(&text, bare_name(&own))?, first)
+        }
+    };
+    let param = match which {
+        Typed::At(param) => param,
+        Typed::Object(class) => {
+            let sig = a.function(entry).and_then(|f| f.signature.as_ref());
+            if sig.is_some_and(|s| s.by_pointer) && result_before_object(p) {
+                return Err("its hidden result may come before its object".to_owned());
+            }
+            let stated = o.prototypes.contains_key(&entry);
+            let declared = sig.is_some() && !stated;
+            let tells_this = matches!(p.arch.isa(), Some(Isa::X86 { .. }));
+            let other = |first: &String| {
+                if declared && !tells_this {
+                    first.get(name_start(first)..) == Some("result")
+                } else {
+                    not_the_object(first, declared, class, name)
+                }
+            };
+            if let Some(first) = first.filter(other) {
+                let first = crate::text::quoted(&first);
+                return Err(if stated {
+                    format!("its first parameter is stated as {first}")
+                } else {
+                    format!("its first parameter, {first}, is not the object")
+                });
+            }
+            0
         }
     };
     let count = proto.params.len();
@@ -483,9 +539,41 @@ fn typed(
     Ok(proto)
 }
 
-/// Reads the signature a decompiled text prints as a prototype, the names
-/// it makes up for parameters (`a1`) dropped so the prototype keeps
-/// rendering them so.
+/// Tells whether a method's first parameter shows something other than its
+/// object.
+///
+/// That is the hidden `result`, or a type that is neither the class, the
+/// struct nor one the code alone shows, as a static member's first
+/// parameter is.
+///
+/// `this` is the object whatever its type. A parameter of a plain type
+/// (`uint64_t a1`, `void *a1`) is one nothing has typed, unless the
+/// function's own signature declares it.
+///
+/// # Arguments
+///
+/// * `first` - The parameter as the prototype or the signature spells it.
+/// * `declared` - The function's own signature declares its type.
+/// * `class` - The class.
+/// * `name` - The struct its object is typed with.
+fn not_the_object(first: &str, declared: bool, class: &str, name: &str) -> bool {
+    let (ty, word) = first.split_at(name_start(first));
+    let (ty, word) = if ty.is_empty() || ty.ends_with("::") {
+        (first, "")
+    } else {
+        (ty, word)
+    };
+    let ty = ty.trim().trim_end_matches(['*', '&', ' ']);
+    let ty = ty.strip_prefix("const ").unwrap_or(ty);
+    word == "result"
+        || (word != "this"
+            && ty != class
+            && ty != name
+            && (declared || !ty.split_whitespace().all(is_type_word)))
+}
+
+/// Reads the signature a decompiled text prints as a prototype
+/// ([`line_proto`]).
 ///
 /// # Arguments
 ///
@@ -494,13 +582,28 @@ fn typed(
 ///
 /// # Errors
 ///
-/// When the text has no signature line, the line does not hold the name,
-/// or what it states does not parse as a prototype.
+/// When the text has no signature line, or the line does not read.
 fn signature_proto(text: &str, name: &str) -> Result<Proto, String> {
-    let line = text
-        .lines()
-        .find_map(|l| l.strip_prefix("// signature: "))
-        .ok_or_else(|| "its text states no signature".to_owned())?;
+    let line = signature_line(text).ok_or_else(|| "its text states no signature".to_owned())?;
+    line_proto(line, name)
+}
+
+/// Reads a signature line as a prototype.
+///
+/// The names it makes up for parameters (`a1`) are dropped so the prototype
+/// keeps rendering them so, and a pointer to a type no prototype spells is
+/// read as `void *` ([`unspelled_pointer`]).
+///
+/// # Arguments
+///
+/// * `line` - The signature as the text's line spells it.
+/// * `name` - The function's name as the line prints it.
+///
+/// # Errors
+///
+/// When the line does not hold the name, or what it states does not parse
+/// as a prototype.
+pub(super) fn line_proto(line: &str, name: &str) -> Result<Proto, String> {
     let open = format!("{name}(");
     let at = line.find(&open).ok_or_else(|| {
         format!(
@@ -517,15 +620,73 @@ fn signature_proto(text: &str, name: &str) -> Result<Proto, String> {
             crate::text::quoted(line)
         )
     })?;
-    let params: Vec<&str> = if inner.trim().is_empty() {
-        Vec::new()
+    let ret = if unspelled_pointer(ret) {
+        "void *"
     } else {
-        inner
-            .split(',')
-            .map(|piece| unnamed(piece.trim()))
-            .collect()
+        ret
     };
+    let params: Vec<String> = split_params(inner).into_iter().map(stated_param).collect();
     Proto::parse(&format!("{ret} ({})", params.join(", "))).map_err(|e| e.to_string())
+}
+
+/// A parameter as a prototype states it: without a made-up name, and
+/// `void *` with the name it had when it is an [`unspelled_pointer`].
+///
+/// # Arguments
+///
+/// * `piece` - The parameter as a signature spells it.
+fn stated_param(piece: &str) -> String {
+    let piece = unnamed(piece);
+    let (ty, name) = piece.split_at(name_start(piece));
+    if unspelled_pointer(ty.trim_end()) {
+        format!("void *{name}")
+    } else {
+        piece.to_owned()
+    }
+}
+
+/// Tells whether a type is passed as a pointer that no prototype spells.
+///
+/// That is a pointer or a reference to a template class
+/// (`const std::vector<int> &`), to a function (`void (*)(int, int)`) or to
+/// an array (`const char (&)[16]`).
+///
+/// A pointer to a member (`int Foo::*`) is an offset or wider, so it is
+/// none.
+///
+/// # Arguments
+///
+/// * `ty` - The type as a signature spells it.
+fn unspelled_pointer(ty: &str) -> bool {
+    let points = |t: &str| t.ends_with(['*', '&']) && !t.ends_with("::*");
+    let mut depth = 0i32;
+    let open = ty.find(|c: char| {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => {}
+        }
+        c == '(' && depth == 0
+    });
+    let declarator = open
+        .and_then(|at| ty.get(at..)?.split_once(')'))
+        .map(|(inside, _)| inside);
+    CType::parse(ty).is_err() && (points(ty) || declarator.is_some_and(points))
+}
+
+/// Returns where the word a parameter ends in starts, its length when it
+/// ends in none.
+///
+/// # Arguments
+///
+/// * `piece` - The parameter as a signature spells it.
+fn name_start(piece: &str) -> usize {
+    piece
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+        .last()
+        .map_or(piece.len(), |(i, _)| i)
 }
 
 /// A parameter as a signature spells it, without a made-up `aN` name.
@@ -534,12 +695,7 @@ fn signature_proto(text: &str, name: &str) -> Result<Proto, String> {
 ///
 /// * `piece` - `uint64_t a1`, `Player *a2`, `Foo *this`.
 fn unnamed(piece: &str) -> &str {
-    let start = piece
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
-        .last()
-        .map_or(piece.len(), |(i, _)| i);
+    let start = name_start(piece);
     let made_up = piece
         .get(start..)
         .and_then(|n| n.strip_prefix('a'))
@@ -557,7 +713,50 @@ fn unnamed(piece: &str) -> &str {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{signature_proto, unnamed};
+    use std::collections::BTreeMap;
+
+    use crate::analysis::classes::ClassLayout;
+    use crate::analysis::naming::parse_signature;
+    use crate::analysis::{Analysis, Overlay};
+    use crate::program::{Arch, Program, Section};
+
+    use super::{from_class, signature_proto, unnamed};
+
+    /// An arm64 header prints a method's object as its first declared
+    /// parameter, so a class layout types it all the same.
+    #[test]
+    fn a_header_that_tells_no_this_has_its_object_typed() {
+        let code: Vec<u8> = [
+            0xb900_0801_u32, // ASM: str w1, [x0, #0x8]
+            0xd65f_03c0,     // ASM: ret
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let text = Section::mapped(".text", 0x1000, 0, 8, false, true);
+        let p = Program::raw(code, Arch::Arm64, 0, Some(0x1000), vec![text]);
+        let mut a = Analysis::compute(&p);
+        let f = a.function_mut(0x1000).expect("a function");
+        f.name = Some("ns::Grid::Set".to_owned());
+        f.signature = parse_signature("void __cdecl ns::Grid::Set(int)");
+        assert!(f.signature.is_some());
+        let mut layout = ClassLayout {
+            name: "ns::Grid".to_owned(),
+            methods: vec![0x1000],
+            fields: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            sampled: false,
+        };
+        let field = layout.fields.entry(8).or_default();
+        field.widths.insert(32);
+        let plan = from_class(&p, &a, &Overlay::default(), &layout, "GridS").expect("a plan");
+        let typed: Vec<(u64, String)> = plan
+            .prototypes
+            .iter()
+            .map(|(at, proto)| (*at, proto.spell()))
+            .collect();
+        assert_eq!(typed, [(0x1000, "void (GridS *)".to_owned())]);
+    }
 
     /// A decompiled signature reads back as the prototype it prints, its
     /// made-up names dropped and its own names kept.
@@ -574,5 +773,39 @@ mod tests {
             signature_proto("// signature: void f()\n", "f").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(none.spell(), "void (void)");
         assert!(signature_proto("no header\n", "f").is_err());
+    }
+
+    /// A pointer to a type no prototype spells reads as `void *`, in a
+    /// parameter, the object and the return; a value of such a type and a
+    /// pointer to a member, whose passing is not known, are refused.
+    #[test]
+    fn a_pointer_no_prototype_spells_reads_as_void() {
+        let read = |sig: &str, name: &str| signature_proto(&format!("// signature: {sig}\n"), name);
+        for (sig, name, spelled) in [
+            (
+                "void ns::A::Each(ns::A *this, void (*)(int, int) a2, const char (&)[16] a3, int a4)",
+                "ns::A::Each",
+                "void (ns::A *this, void *, void *, int)",
+            ),
+            (
+                "const std::vector<int> &ns::B<int, 2>::Get(ns::B<int, 2> *this, void (__cdecl *)(int) a2)",
+                "ns::B<int, 2>::Get",
+                "void * (void *this, void *)",
+            ),
+        ] {
+            let proto = read(sig, name).unwrap_or_else(|e| panic!("{sig}: {e}"));
+            assert_eq!(proto.spell(), spelled);
+        }
+        for by_value in [
+            "std::pair<int, int> a1",
+            "std::function<void (*)(int)> a1",
+            "int Foo::* a1",
+            "void (Foo::*)(int) a1",
+        ] {
+            assert!(
+                read(&format!("void f({by_value})"), "f").is_err(),
+                "{by_value}"
+            );
+        }
     }
 }

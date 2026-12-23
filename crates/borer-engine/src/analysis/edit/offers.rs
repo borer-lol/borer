@@ -3,11 +3,12 @@
 //! sentence that says why none of that kind does.
 
 use super::{Proto, VarNames};
+use crate::analysis::apply::line_proto;
 use crate::analysis::decompile::decompile_named;
 use crate::analysis::protos::VarKey;
-use crate::analysis::schema::{signature_line, signature_params};
+use crate::analysis::schema::signature_line;
 use crate::analysis::utypes::{TypeExpr, UserType};
-use crate::analysis::{Analysis, Overlay, name_of};
+use crate::analysis::{Analysis, Overlay, bare_name, name_of};
 use crate::program::Program;
 use crate::view::{Ref, Said};
 
@@ -237,7 +238,8 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
         Kind::Retype => {
             let proto = o.prototypes.get(&entry).map(Proto::spell).or_else(|| {
                 let text = decompile_named(p, a, o, entry)?;
-                signature_line(&text).map(stated)
+                let name = name_of(a, o, entry);
+                signature_line(&text).map(|sig| stated(sig, bare_name(&name)))
             });
             Offer {
                 form: Form::Proto { entry },
@@ -250,40 +252,20 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
 
 /// Returns a signature line as a prototype a person can state as it is.
 ///
-/// That is the line itself when it parses, else the line with each parameter
-/// name the text makes up (`a1`) left out, which a stated prototype refuses.
+/// That is the line itself when it parses, else the prototype a layout
+/// applied to the function would state ([`line_proto`]): made-up parameter
+/// names left out, a pointer no prototype spells as `void *`.
 ///
 /// # Arguments
 ///
 /// * `sig` - The signature as the text's line spells it.
-fn stated(sig: &str) -> String {
-    if Proto::parse(sig).is_ok() {
-        return sig.to_owned();
+/// * `name` - The function's name as the line prints it.
+fn stated(sig: &str, name: &str) -> String {
+    let read = || line_proto(sig, name).map(|proto| proto.spell());
+    match Proto::parse(sig) {
+        Ok(_) => sig.to_owned(),
+        Err(_) => read().unwrap_or_else(|_| sig.to_owned()),
     }
-    let unnamed = |param: &str| {
-        let param = param.trim();
-        let word = param
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(param, |at| param.get(at + 1..).unwrap_or_default());
-        if crate::dwarf::local_name_ok(word) {
-            param.to_owned()
-        } else {
-            param
-                .strip_suffix(word)
-                .unwrap_or(param)
-                .trim_end()
-                .to_owned()
-        }
-    };
-    let rebuilt = sig
-        .find('(')
-        .zip(signature_params(sig))
-        .and_then(|(open, params)| {
-            let head = sig.get(..open)?;
-            let params: Vec<String> = params.iter().map(|p| unnamed(p)).collect();
-            Proto::parse(&format!("{head}({})", params.join(", "))).ok()
-        });
-    rebuilt.map_or_else(|| sig.to_owned(), |proto| proto.spell())
 }
 
 /// Returns what a data address takes: a name, an applied type or a
@@ -443,4 +425,41 @@ fn variable(
             now: name.to_owned(),
         },
     })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::stated;
+
+    /// A signature the prototype grammar does not read is offered as a
+    /// layout applied to the function states it.
+    ///
+    /// A pointer to a template class is `void *`, and an operator function's
+    /// own `&` is no part of its return type.
+    #[test]
+    fn a_signature_past_the_grammar_is_offered_as_a_prototype() {
+        for (sig, name, offered) in [
+            (
+                "const std::vector<int> &ns::Grid::At(ns::Grid *this, const std::vector<int> &a2)",
+                "ns::Grid::At",
+                "void * (ns::Grid *this, void *)",
+            ),
+            (
+                "ns::Box *ns::Box::operator &(ns::Box *this)",
+                "ns::Box::operator &",
+                "ns::Box * (ns::Box *this)",
+            ),
+            (
+                "void ns::Grid::Set(ns::Grid *this, int n)",
+                "ns::Grid::Set",
+                "void ns::Grid::Set(ns::Grid *this, int n)",
+            ),
+        ] {
+            assert_eq!(stated(sig, name), offered);
+        }
+    }
 }

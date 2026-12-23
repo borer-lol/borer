@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::origin::Traced;
 use super::*;
 use crate::analysis::Analysis;
+use crate::analysis::naming::split_params;
 use crate::analysis::schema::{result_type, signature_split};
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
@@ -1316,7 +1317,6 @@ fn signature_pointers(sig: &str) -> Vec<String> {
     split_params(params)
         .into_iter()
         .filter_map(|param| {
-            let param = param.trim();
             if param.is_empty() || param.contains('(') {
                 return None;
             }
@@ -1325,30 +1325,6 @@ fn signature_pointers(sig: &str) -> Vec<String> {
             (ty.contains('*') || name == "this").then(|| name.to_owned())
         })
         .collect()
-}
-
-/// Splits a parameter list on commas that are not inside `<` or `(`.
-///
-/// # Arguments
-///
-/// * `params` - The text between the signature's parentheses.
-fn split_params(params: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in params.char_indices() {
-        match c {
-            '<' | '(' => depth += 1,
-            '>' | ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(&params[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&params[start..]);
-    out
 }
 
 /// The identifier a text ends with, when it ends with one.

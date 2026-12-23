@@ -32,7 +32,7 @@ pub(crate) mod rv;
 mod stubs;
 
 pub(crate) use conv::*;
-pub(crate) use function::{indirect_result_position, of};
+pub(crate) use function::{indirect_result_position, of, result_before_object};
 pub(in crate::analysis::decompile) use function::{saved, shape};
 pub(crate) use runtime::call_text;
 pub(crate) use stubs::{bound, reached};

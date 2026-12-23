@@ -974,7 +974,7 @@ fn is_qualified(word: &str) -> bool {
 /// # Arguments
 ///
 /// * `word` - The word.
-fn is_type_word(word: &str) -> bool {
+pub(super) fn is_type_word(word: &str) -> bool {
     TYPE_KEYWORDS.contains(&word) || typelib::pass_of(word, 64, BinaryFormat::Pe).is_some()
 }
 
