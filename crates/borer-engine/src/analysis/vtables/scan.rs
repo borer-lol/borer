@@ -12,7 +12,7 @@ use crate::analysis::classes::class_of;
 use crate::analysis::decompile::abi::{ArgReads, Elsewhere};
 use crate::analysis::functions::decode_block;
 use crate::analysis::naming::in_data;
-use crate::analysis::{Analysis, Function, striped};
+use crate::analysis::{Analysis, Function, HandedBack, striped};
 use crate::isa::x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
@@ -283,6 +283,52 @@ pub(super) fn conv_of(program: &Program, bitness: u32) -> Conv {
     }
 }
 
+impl Conv {
+    /// Tells whether the convention is System V x64, which splits a class over
+    /// registers.
+    fn splits(&self) -> bool {
+        self.args == SYSV_ARGS
+    }
+}
+
+impl Scan {
+    /// Adds what a block leaves in `rax` if the function ends there.
+    ///
+    /// A block a call or a trap ends never returns. One that jumps out of the
+    /// function leaves it to code that is not followed.
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block.
+    /// * `rax` - What `rax` holds past it, `None` when that is not followed.
+    fn leave(&mut self, block: &Block, rax: Option<HandedBack>) {
+        let Some(rax) = rax else {
+            return;
+        };
+        let out = match block.code.last().map(Instruction::flow_control) {
+            Some(FlowControl::Return) => rax,
+            Some(
+                FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::Interrupt
+                | FlowControl::Exception,
+            ) => return,
+            flow => {
+                let branches = flow == Some(FlowControl::ConditionalBranch);
+                if block.next.len() > usize::from(branches) {
+                    return;
+                }
+                HandedBack::Unknown
+            }
+        };
+        self.hands_back = Some(match (self.hands_back.unwrap_or(out), out) {
+            (HandedBack::Other, _) | (_, HandedBack::Other) => HandedBack::Other,
+            (HandedBack::First, HandedBack::First) => HandedBack::First,
+            (HandedBack::Unknown, _) | (_, HandedBack::Unknown) => HandedBack::Unknown,
+        });
+    }
+}
+
 /// Splits a constructor or destructor name into its class and kind.
 ///
 /// `A::B::B` and `A::B<T>::B` are constructors (a `_2` disambiguation
@@ -370,6 +416,18 @@ pub(super) fn full_reg(r: Register, bitness: u32) -> Register {
     }
 }
 
+/// Tells whether an access may write its register.
+///
+/// # Arguments
+///
+/// * `access` - The access.
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+    )
+}
+
 /// A block's decoded instructions and its in-function successors.
 struct Block {
     /// The instructions in address order.
@@ -385,6 +443,29 @@ struct Registers {
     this: BTreeSet<Register>,
     /// Other values tracked by [`step`].
     vals: BTreeMap<Register, Tracked>,
+    /// What `rax` holds, in a function whose returns are followed.
+    rax: Option<HandedBack>,
+}
+
+impl Tracked {
+    /// Tells whether the value is known not to be what the first argument
+    /// register came in with.
+    fn is_not_first(self) -> bool {
+        match self {
+            Self::Result(_) => false,
+            Self::Table(_)
+            | Self::Field(_)
+            | Self::FieldAddr(_)
+            | Self::TlsArray
+            | Self::TlsBlock
+            | Self::TlsSlot(_)
+            | Self::Const(_)
+            | Self::Param(_)
+            | Self::Global(_)
+            | Self::Frame(_)
+            | Self::Copied(..) => true,
+        }
+    }
 }
 
 impl Registers {
@@ -393,7 +474,8 @@ impl Registers {
     /// # Arguments
     ///
     /// * `conv` - The calling convention's registers.
-    fn new(conv: &Conv) -> Self {
+    /// * `f` - The function, whose signature makes its returns matter.
+    fn new(conv: &Conv, f: &Function) -> Self {
         let vals = conv
             .args
             .iter()
@@ -404,7 +486,41 @@ impl Registers {
         Self {
             this: BTreeSet::from([conv.this]),
             vals,
+            rax: (conv.splits() && f.signature.is_some()).then_some(HandedBack::Other),
         }
+    }
+
+    /// Follows what `rax` holds over an instruction [`step`] took.
+    ///
+    /// A write of less than the whole register leaves no address in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `info` - Register-access facts.
+    fn follow_rax(&mut self, instr: &Instruction, info: &mut InstructionInfoFactory) {
+        let Some(rax) = &mut self.rax else {
+            return;
+        };
+        let full = |r: Register| r.full_register() == Register::RAX;
+        let calls = matches!(
+            instr.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        );
+        let mut used = info.info(instr).used_registers().iter();
+        if !calls && !used.any(|r| full(r.register()) && writes(r.access())) {
+            return;
+        }
+        let op0 = instr.op0_register();
+        let narrow = instr.op0_kind() == OpKind::Register && full(op0) && op0.size() < 8;
+        let tracked = self.vals.get(&Register::RAX).copied();
+        *rax = if !narrow && self.this.contains(&Register::RAX) {
+            HandedBack::First
+        } else if narrow || tracked.is_some_and(Tracked::is_not_first) {
+            HandedBack::Other
+        } else {
+            HandedBack::Unknown
+        };
     }
 
     /// Carries the first path's facts to a block and intersects later paths.
@@ -421,10 +537,13 @@ impl Registers {
             *incoming = Some(self.clone());
             return true;
         };
-        let before = (old.this.len(), old.vals.len());
+        let before = (old.this.len(), old.vals.len(), old.rax);
         old.this.retain(|r| self.this.contains(r));
         old.vals.retain(|r, v| self.vals.get(r) == Some(v));
-        before != (old.this.len(), old.vals.len())
+        if old.rax != self.rax {
+            old.rax = Some(HandedBack::Unknown);
+        }
+        before != (old.this.len(), old.vals.len(), old.rax)
     }
 
     /// Propagates an exit state, moving it along a straight-line edge.
@@ -459,7 +578,8 @@ impl Registers {
 ///
 /// * `program` - Bytes and sections.
 /// * `blocks` - Decoded control flow.
-/// * `entry` - The function's entry block index.
+/// * `(entry, start)` - The function's entry block index, and the registers
+///   there.
 /// * `bitness` - 32 or 64.
 /// * `conv` - The calling convention's registers.
 /// * `info` - Register-access facts.
@@ -470,13 +590,13 @@ impl Registers {
 fn incoming_registers(
     program: &Program,
     blocks: &[Block],
-    entry: usize,
+    (entry, start): (usize, Registers),
     bitness: u32,
     conv: &Conv,
     info: &mut InstructionInfoFactory,
 ) -> (Vec<Option<Registers>>, bool) {
     let mut incoming = vec![None; blocks.len()];
-    incoming[entry] = Some(Registers::new(conv));
+    incoming[entry] = Some(start);
     if blocks
         .iter()
         .enumerate()
@@ -496,6 +616,7 @@ fn incoming_registers(
         let mut scratch = Scan::default();
         for instr in &block.code {
             step(program, instr, bitness, conv, &mut regs, &mut scratch, info);
+            regs.follow_rax(instr, info);
         }
         regs.send(&block.next, &mut incoming, |to| {
             work.insert(to);
@@ -630,8 +751,9 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
     let mut info = InstructionInfoFactory::new();
     scan.args_read = entry_reads(entry, &blocks, bitness, conv, &mut info);
     read_signature(program, f, conv, &mut scan);
+    let start = (entry, Registers::new(conv, f));
     let (mut incoming, propagate) =
-        incoming_registers(program, &blocks, entry, bitness, conv, &mut info);
+        incoming_registers(program, &blocks, start, bitness, conv, &mut info);
     let mut first_call = None;
     let mut receivers = smallvec::SmallVec::<[usize; 2]>::new();
     let mut results = smallvec::SmallVec::<[usize; 2]>::new();
@@ -660,6 +782,7 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
             step(
                 program, instr, bitness, conv, &mut regs, &mut scan, &mut info,
             );
+            regs.follow_rax(instr, &mut info);
             for _ in scan.data_args.extract_if(before.., |(_, p, _)| {
                 conv.args
                     .get(usize::from(*p))
@@ -691,6 +814,7 @@ pub(super) fn scan_function(program: &Program, f: &Function, bitness: u32, conv:
         for copy in &mut scan.frame_copies[marks.6..] {
             copy.2 = start;
         }
+        scan.leave(block, regs.rax);
         if propagate {
             regs.send(&block.next, &mut incoming, |_| {});
         }
@@ -768,7 +892,7 @@ fn entry_reads(
             let makes_room = bitness == 32
                 && instr.mnemonic() == Mnemonic::Push
                 && instr.op0_kind() == OpKind::Register;
-            let mut writes = 0u32;
+            let mut written_here = 0u32;
             for ur in info.info(instr).used_registers() {
                 let Some((pos, b)) = bit(full_reg(ur.register(), bitness)) else {
                     continue;
@@ -784,17 +908,11 @@ fn entry_reads(
                 {
                     read = read.max(pos + 1);
                 }
-                if matches!(
-                    ur.access(),
-                    OpAccess::Write
-                        | OpAccess::ReadWrite
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadCondWrite
-                ) {
-                    writes |= b;
+                if writes(ur.access()) {
+                    written_here |= b;
                 }
             }
-            written |= writes;
+            written |= written_here;
         }
         for &next in &blocks[b].next {
             work.push((next, written));
@@ -819,7 +937,7 @@ fn read_signature(program: &Program, f: &Function, conv: &Conv, scan: &mut Scan)
     let Some(sig) = &f.signature else {
         return;
     };
-    let splits = conv.args == SYSV_ARGS;
+    let splits = conv.splits();
     let reads = if splits {
         ArgReads::SysvInts(scan.args_read)
     } else {
@@ -1014,7 +1132,8 @@ pub(super) fn settle_tails(scans: &mut BTreeMap<u64, Scan>, reads: &BTreeMap<u64
 /// * `instr` - The instruction.
 /// * `bitness` - 32 or 64.
 /// * `conv` - The calling convention's registers.
-/// * `Registers { this, vals }` - The receiver and other tracked values.
+/// * `Registers { this, vals, .. }` - The receiver and other tracked values;
+///   [`Registers::follow_rax`] follows the rest.
 /// * `scan` - The facts collected so far.
 /// * `info` - Register-access facts.
 fn step(
@@ -1022,7 +1141,7 @@ fn step(
     instr: &Instruction,
     bitness: u32,
     conv: &Conv,
-    Registers { this, vals }: &mut Registers,
+    Registers { this, vals, .. }: &mut Registers,
     scan: &mut Scan,
     info: &mut InstructionInfoFactory,
 ) {
@@ -1379,10 +1498,7 @@ fn step(
         return;
     }
     for ur in info.info(instr).used_registers() {
-        if matches!(
-            ur.access(),
-            OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
-        ) {
+        if writes(ur.access()) {
             let r = full_reg(ur.register(), bitness);
             this.remove(&r);
             vals.remove(&r);
@@ -1436,7 +1552,8 @@ fn global_target(instr: &Instruction) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Analysis, BTreeMap, BTreeSet, Program, Scan, Tracked, conv_of, member_class, scan_function,
+        Analysis, BTreeMap, BTreeSet, HandedBack, Program, Scan, Tracked, conv_of, member_class,
+        scan_function,
     };
     use crate::analysis::naming::parse_signature;
     use crate::program::{Arch, BinaryFormat, Section};
@@ -1484,6 +1601,163 @@ mod tests {
             let (renames, statics) = (BTreeMap::new(), BTreeSet::new());
             let class = member_class(f, &renames, &statics, &scan);
             assert_eq!(class, Some(("ns", member)), "{signature}");
+        }
+    }
+
+    /// Returns what a function leaves in `rax` where it returns, `None` when
+    /// that is not followed.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Its code, at 0x1000.
+    /// * `format` - The image's format.
+    /// * `signature` - Its signature string, or a text that is none.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the function.
+    fn left(code: &[u8], format: BinaryFormat, signature: &str) -> Option<HandedBack> {
+        let mut p = Program::raw_x64(code);
+        p.format = format;
+        let mut a = Analysis::compute(&p);
+        let f = a.function_mut(0x1000).expect("entry");
+        f.signature = parse_signature(signature);
+        scan_function(&p, f, 64, &conv_of(&p, 64)).hands_back
+    }
+
+    /// A signature that returns a class.
+    const MAKE: &str = "ns::Text ns::Make(int)";
+
+    /// A function hands back the address it came in with where every path
+    /// that returns puts it in `rax`, one that throws left out.
+    ///
+    /// A function without a signature and one of Microsoft x64 are not
+    /// followed.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the function or a fact is another.
+    #[test]
+    fn the_first_argument_is_handed_back_on_every_path() {
+        let codes: [&[u8]; 4] = [
+            &[
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x53, // ASM: push rbx
+                0x48, 0x89, 0xfb, // ASM: mov rbx,rdi
+                0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x100e
+                0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+                0x5b, // ASM: pop rbx
+                0xc3, // ASM: ret
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xff, 0xce, // ASM: dec esi
+                0x75, 0xfc, // ASM: jne 0x1003
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x85, 0xf6, // ASM: test esi,esi
+                0x74, 0x04, // ASM: je 0x1008
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xc3, // ASM: ret
+                0x0f, 0x0b, // ASM: ud2
+            ],
+        ];
+        for code in codes {
+            let got = left(code, BinaryFormat::Elf, MAKE);
+            assert_eq!(got, Some(HandedBack::First), "{code:02x?}");
+        }
+        assert_eq!(left(codes[0], BinaryFormat::Elf, ""), None);
+        assert_eq!(left(codes[0], BinaryFormat::Pe, MAKE), None);
+    }
+
+    /// One path that returns another value denies the address, and so does a
+    /// `rax` narrower than one or never written.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the function or a fact is another.
+    #[test]
+    fn another_value_is_told_from_the_first_argument() {
+        let codes: [&[u8]; 6] = [
+            &[
+                0x89, 0xf8, // ASM: mov eax,edi
+                0xc3, // ASM: ret
+            ],
+            &[
+                0xf3, 0x0f, 0x58, 0xc1, // ASM: addss xmm0,xmm1
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x48, 0x8d, 0x47, 0x08, // ASM: lea rax,[rdi+8]
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x48, 0x89, 0xf0, // ASM: mov rax,rsi
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x85, 0xf6, // ASM: test esi,esi
+                0x74, 0x04, // ASM: je 0x1008
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xc3, // ASM: ret
+                0x31, 0xc0, // ASM: xor eax,eax
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x85, 0xf6, // ASM: test esi,esi
+                0x74, 0x07, // ASM: je 0x100b
+                0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+                0xeb, 0x02, // ASM: jmp 0x100d
+                0x31, 0xc0, // ASM: xor eax,eax
+                0xc3, // ASM: ret
+            ],
+        ];
+        for code in codes {
+            let got = left(code, BinaryFormat::Elf, MAKE);
+            assert_eq!(got, Some(HandedBack::Other), "{code:02x?}");
+        }
+    }
+
+    /// A call, a load from the frame, paths that meet with two values and a
+    /// jump out of the function leave it open what is handed back.
+    ///
+    /// # Panics
+    ///
+    /// If analysis misses the function or a fact is another.
+    #[test]
+    fn a_value_not_followed_is_not_known() {
+        let codes: [&[u8]; 4] = [
+            &[
+                0xe8, 0x01, 0x00, 0x00, 0x00, // ASM: call 0x1006
+                0xc3, // ASM: ret
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x48, 0x89, 0x7c, 0x24, 0xf8, // ASM: mov [rsp-8],rdi
+                0x48, 0x8b, 0x44, 0x24, 0xf8, // ASM: mov rax,[rsp-8]
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x85, 0xf6, // ASM: test esi,esi
+                0x74, 0x05, // ASM: je 0x1009
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xeb, 0x02, // ASM: jmp 0x100b
+                0x31, 0xc0, // ASM: xor eax,eax
+                0xc3, // ASM: ret
+            ],
+            &[
+                0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+                0xff, 0x26, // ASM: jmp [rsi]
+            ],
+        ];
+        for code in codes {
+            let got = left(code, BinaryFormat::Elf, MAKE);
+            assert_eq!(got, Some(HandedBack::Unknown), "{code:02x?}");
         }
     }
 
