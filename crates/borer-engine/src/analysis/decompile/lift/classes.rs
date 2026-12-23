@@ -152,10 +152,13 @@ impl Env {
     ///
     /// * `ctx` - Per-function state.
     /// * `edges` - What each predecessor leaves.
+    /// * `last` - The state the join had when it was last met, once it may
+    ///   lose a class and never gain one, so that the dataflow ends.
     pub(in crate::analysis::decompile) fn join_classes(
         &mut self,
         ctx: &Ctx<'_>,
         edges: &[Edge<'_>],
+        last: Option<&Env>,
     ) {
         let Some(first) = edges.first() else { return };
         self.classes = first
@@ -173,6 +176,7 @@ impl Env {
                     .all(|other| other.as_ref() == Some(&class))
                     .then_some((k, class))
             })
+            .filter(|(k, class)| last.is_none_or(|l| l.classes.get(k) == Some(class)))
             .collect();
     }
 }

@@ -691,9 +691,9 @@ fn edge<'e>(
     ins: &[Env],
     live: &Live,
     processed: &[bool],
-    current: Option<(usize, &Env)>,
+    current: (usize, &Env),
 ) -> Edge<'e> {
-    let phis = phi_keys(out, succs, ins, live, processed, current);
+    let phis = phi_keys(out, succs, ins, live, processed, Some(current));
     let mut assigned: BTreeSet<Key> = phis.iter().copied().collect();
     close_readers(&out.vals, phis, |k| {
         (!lift::is_register(k) || succs.iter().any(|&s| live.is_live(s, k))) && assigned.insert(k)
@@ -1133,12 +1133,12 @@ thread_local! {
 /// ecx` loop is agreed on and refuted on alternate passes). Past
 /// [`WIDEN_AFTER`] passes each new IN is therefore met with the one before
 /// it (a widening on the flat lattice of each variable): a variable an IN
-/// lost or changed stays unknown there, every IN only loses facts, the
-/// iteration ends, and each fact kept is one every incoming edge
-/// re-establishes, never the leftover of an oscillation the pass budget
-/// cut short. A function that converges sooner is not touched. A raised
-/// cancel flag ([`crate::cancel::Cancel`]) ends the iteration at the next
-/// pass; the decompile then answers that it stopped.
+/// lost or changed stays unknown there, and so does a class, every IN only
+/// loses facts, the iteration ends, and each fact kept is one every
+/// incoming edge re-establishes, never the leftover of an oscillation the
+/// pass budget cut short. A function that converges sooner is not touched.
+/// A raised cancel flag ([`crate::cancel::Cancel`]) ends the iteration at
+/// the next pass; the decompile then answers that it stopped.
 ///
 /// PERF: `IN[b]` reads only its predecessors (their OUT, record, flag
 /// rebase and whether they ran) and the IN of their other successors
@@ -1223,8 +1223,9 @@ pub(super) fn dataflow<L: Lifter>(
                 }
                 let Some(mut m) = m else { continue };
                 drop_values(&mut m, |_, v| v.any_var(&block_tmp));
-                if met[b].is_some() && passes > WIDEN_AFTER {
-                    drop_values(&mut m, |k, v| ins[b].vals.get(&k) != Some(v));
+                let last = (met[b].is_some() && passes > WIDEN_AFTER).then_some(&ins[b]);
+                if let Some(last) = last {
+                    drop_values(&mut m, |k, v| last.vals.get(&k) != Some(v));
                 }
                 met[b] = Some(clock);
                 let mut held = held_fact::<L>(ctx, code, preds, &recorded, edges, b);
@@ -1234,12 +1235,11 @@ pub(super) fn dataflow<L: Lifter>(
                     held = held.filter(|(k, ..)| !assigned.contains(k));
                 }
                 if joined && active.iter().any(|&p| outs[p].knows_class(ctx)) {
-                    let m_in = Some((b, &m));
                     let edges: Vec<Edge<'_>> = active
                         .iter()
-                        .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, m_in))
+                        .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, (b, &m)))
                         .collect();
-                    m.join_classes(ctx, &edges);
+                    m.join_classes(ctx, &edges, last);
                 }
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]
@@ -1948,6 +1948,54 @@ mod tests {
             assert_eq!(forget_assigned(&mut m, &out, phis), marked);
             assert_eq!(m, plain);
         }
+    }
+
+    /// The dataflow converges on a loop that swaps two pointers, instead of
+    /// passing the class of one between them until its pass budget runs out.
+    ///
+    /// `rsi` and `rdi` start null, which says nothing of a class. An object
+    /// read from a field that holds a `Foo` goes to `rsi` in one arm, the
+    /// two are swapped, and the class each has at the loop's head is the
+    /// one the other had there a pass before.
+    #[test]
+    fn a_swapped_class_converges_without_the_pass_budget() {
+        use crate::analysis::{Analysis, Overlay, decompile::decompile};
+        let mut code = vec![
+            0x56, // ASM: push rsi
+            0x57, // ASM: push rdi
+            0x53, // ASM: push rbx
+            0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+            0x33, 0xf6, // ASM: xor esi,esi
+            0x33, 0xff, // ASM: xor edi,edi
+            0x33, 0xdb, // ASM: xor ebx,ebx
+            0x48, 0x85, 0xdb, // ASM: test rbx,rbx
+            0x74, 0x04, // ASM: je 0x1016
+            0x48, 0x8b, 0x73, 0x08, // ASM: mov rsi,[rbx+8]
+            0x48, 0x87, 0xfe, // ASM: xchg rsi,rdi
+            0xe8, 0x22, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0x48, 0x8b, 0xd8, // ASM: mov rbx,rax
+            0x48, 0x85, 0xc0, // ASM: test rax,rax
+            0x75, 0xe7, // ASM: jne 0x100d
+            0x48, 0x8b, 0xc6, // ASM: mov rax,rsi
+            0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+            0x5b, // ASM: pop rbx
+            0x5f, // ASM: pop rdi
+            0x5e, // ASM: pop rsi
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x40, 0xcc);
+        code.extend([0x48, 0x8b, 0x01, 0xc3]); // ASM: mov rax,[rcx]; ret
+        let p = crate::program::Program::raw_x64(&code);
+        let mut a = Analysis::compute(&p);
+        let foo = || "Foo".to_owned();
+        a.classes.field_hints.insert((foo(), 8), foo());
+        for f in a.functions.iter_mut().filter(|f| f.entry == 0x1040) {
+            f.ret_hint = Some(foo());
+        }
+        super::CAPPED.with(|c| c.set(0));
+        let text = decompile(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
+        assert_eq!(super::CAPPED.with(std::cell::Cell::get), 0, "{text}");
+        assert!(text.contains("while"), "{text}");
     }
 
     /// The dataflow converges on a counted loop entered with the counter
