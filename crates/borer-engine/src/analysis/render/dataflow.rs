@@ -824,7 +824,10 @@ pub(super) fn function_instructions(p: &Program, a: &Analysis, entry: u64) -> Ve
 /// * `d` - The function's record.
 fn debug_signature(d: &Subprogram) -> String {
     let (returns, params) = match d.extent {
-        Extent::NameOnly => ("(return unresolved)", "parameters unread".to_owned()),
+        Extent::NameOnly => (
+            d.return_type.as_deref().unwrap_or("(return unresolved)"),
+            "parameters unread".to_owned(),
+        ),
         Extent::Whole => {
             let params: Vec<String> = d
                 .parameters
