@@ -5,6 +5,19 @@ use super::region::{bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
+/// Returns how many bytes an instruction's memory operand is, and as many
+/// as there are when the instruction does not say.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+fn operand_bytes(instr: &Instruction) -> i64 {
+    match instr.memory_size().size() {
+        0 => i64::MAX,
+        n => i64::try_from(n).unwrap_or(i64::MAX),
+    }
+}
+
 /// Tells whether a variable is a machine register whose pending value
 /// liveness may drop.
 ///
@@ -406,6 +419,12 @@ impl<'a> Exec<'_, 'a> {
         let ty = Self::mem_ty(instr);
         let addr = self.addr(instr, op);
         let addr = self.tls_to_global(addr);
+        let bytes = operand_bytes(instr);
+        if let Expr::Sp(k) = addr
+            && bytes > SLOT_BYTES_MAX
+        {
+            self.read_past_slot(k, bytes);
+        }
         self.read_at(addr, ty)
     }
 
@@ -1031,8 +1050,10 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `k` - Slot offset.
     /// * `ty` - Store type.
+    /// * `bytes` - The store's length, which a `ymm` store's type falls
+    ///   short of ([`Exec::mem_ty`]).
     /// * `v` - The stored value.
-    pub(super) fn slot_write(&mut self, k: i64, ty: Ty, v: Expr) {
+    pub(super) fn slot_write(&mut self, k: i64, ty: Ty, bytes: i64, v: Expr) {
         if !self.seh_registered {
             return;
         }
@@ -1055,7 +1076,6 @@ impl<'a> Exec<'_, 'a> {
             self.float_def.insert(k);
         }
         let bits = ty.bits();
-        let bytes = bytes_of(bits);
         let overlapping: Vec<i64> = self
             .env
             .slot_bits
@@ -1094,7 +1114,19 @@ impl<'a> Exec<'_, 'a> {
         let ty = Self::mem_ty(instr);
         let addr = self.addr(instr, 0);
         let addr = self.tls_to_global(addr);
-        self.store_at(addr, ty, v);
+        self.store_spanning(addr, ty, operand_bytes(instr), v);
+    }
+
+    /// Stores `v` of `ty` at `addr`, over the bytes `ty` says
+    /// ([`Exec::store_spanning`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address.
+    /// * `ty` - The store type.
+    /// * `v` - The stored value.
+    pub(in crate::analysis::decompile) fn store_at(&mut self, addr: Expr, ty: Ty, v: Expr) {
+        self.store_spanning(addr, ty, bytes_of(ty.bits()), v);
     }
 
     /// Stores `v` of `ty` at `addr`, as [`Exec::store`] stores to an
@@ -1113,8 +1145,9 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `addr` - The address.
     /// * `ty` - The store type.
+    /// * `bytes` - The store's length.
     /// * `v` - The stored value.
-    pub(in crate::analysis::decompile) fn store_at(&mut self, addr: Expr, ty: Ty, v: Expr) {
+    fn store_spanning(&mut self, addr: Expr, ty: Ty, bytes: i64, v: Expr) {
         let (ty, v) = match v {
             Expr::FConst(bits, fty)
                 if fty.bits() == ty.bits()
@@ -1125,7 +1158,7 @@ impl<'a> Exec<'_, 'a> {
             other => (ty, other),
         };
         match addr {
-            Expr::Sp(k) => self.slot_write(k, ty, v),
+            Expr::Sp(k) => self.slot_write(k, ty, bytes, v),
             other => {
                 let parked = self.park_timestamps();
                 let mut other = other;

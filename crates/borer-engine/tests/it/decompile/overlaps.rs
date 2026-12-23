@@ -8,6 +8,19 @@ use borer_engine::program::{Arch, Program};
 use crate::decompiled::{program64, runs_agree};
 use crate::raw;
 
+/// `vmovups ymm0,[rcx]; vmovups [rsp+0x30],ymm0`.
+const COPY_32: [u8; 10] = [
+    0xc5, 0xfc, 0x10, 0x01, // ASM: vmovups ymm0,[rcx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+];
+
+/// `vmovups zmm0,[rcx]; vmovups [rsp+0x30],zmm0`.
+const COPY_64: [u8; 17] = [
+    0x62, 0xf1, 0x7c, 0x48, 0x10, 0x01, // ASM: vmovups zmm0,[rcx]
+    0x62, 0xf1, 0x7c, 0x48, 0x11, 0x84, 0x24, 0x30, 0x00, 0x00,
+    0x00, // ASM: vmovups [rsp+0x30],zmm0
+];
+
 /// Returns the text of a program's entry before the cleanup, whose lines
 /// stand in the order the lifter wrote them.
 ///
@@ -17,6 +30,35 @@ use crate::raw;
 /// * `entry` - The function's address.
 fn lifted(p: &Program, entry: u64) -> String {
     decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
+}
+
+/// Returns the lifted text of a function that reads the qword at `[rsp+at]`,
+/// runs `store`, and returns the qword xored with the one at `[rsp+0x30]`.
+///
+/// The two paths into the read store different arguments there, so the
+/// value read is the slot's own.
+///
+/// # Arguments
+///
+/// * `at` - The displacement read.
+/// * `store` - The code between the read and the return.
+fn read_then(at: u8, store: &[u8]) -> String {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x89, 0x54, 0x24, at, // ASM: mov [rsp+at],rdx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x05, // ASM: je 0x140001013
+        0x4c, 0x89, 0x44, 0x24, at, // ASM: mov [rsp+at],r8
+        0x48, 0x8b, 0x44, 0x24, at, // ASM: mov rax,[rsp+at]
+    ];
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x30, // ASM: mov rcx,[rsp+0x30]
+        0x48, 0x31, 0xc8, // ASM: xor rax,rcx
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    lifted(&program64(&code), 0x1_4000_1000)
 }
 
 /// Asserts that a text holds `first`, and holds `then` after it.
@@ -36,6 +78,105 @@ fn ordered(text: &str, first: &str, then: &str) {
         after.is_some_and(|rest| rest.contains(then)),
         "{first} before {then}\n{text}"
     );
+}
+
+/// A slot read before a wide store over it is read before it in the text,
+/// wherever in the 32 or 64 bytes it lies.
+#[test]
+fn a_slot_is_read_before_the_wide_store_that_covers_it() {
+    ordered(&read_then(0x48, &COPY_32), "= local_28;", "local_40 = ");
+    ordered(&read_then(0x68, &COPY_64), "= local_8;", "local_40 = ");
+}
+
+/// Asserts that the slots right below and right above the 32 bytes at
+/// `[rsp+0x30]` that `store` writes are still read where they are used.
+///
+/// # Arguments
+///
+/// * `store` - The store's code.
+///
+/// # Panics
+///
+/// When either read is written out early.
+fn neighbors_stay_pending(store: &[u8]) {
+    for (at, slot) in [(0x28, "local_48"), (0x50, "local_20")] {
+        let text = read_then(at, store);
+        assert!(!text.contains(&format!("= {slot};")), "{text}");
+        ordered(&text, &format!("{slot} = a3;"), &format!("return {slot} ^"));
+    }
+}
+
+/// A read that ends where a 32-byte store starts, or starts where it ends,
+/// stays in the expression that uses it.
+#[test]
+fn a_slot_beside_a_wide_store_keeps_its_read_pending() {
+    neighbors_stay_pending(&COPY_32);
+}
+
+/// Asserts that a constant stored at `[rsp+0x48]` is not what the slot is
+/// said to hold once `store` has written over it.
+///
+/// # Arguments
+///
+/// * `store` - The store's code.
+///
+/// # Panics
+///
+/// When the constant is returned in the slot's place.
+fn ends_the_constant_it_covers(store: &[u8]) {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0xc7, 0x44, 0x24, 0x48, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x48],5
+    ];
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    ordered(&text, "local_28 = 5;", "return local_28;");
+}
+
+/// A constant in the upper half of what a wide store covers ends there.
+#[test]
+fn a_wide_store_ends_the_constant_it_covers() {
+    ends_the_constant_it_covers(&COPY_32);
+}
+
+/// A store only the upper half of a 32-byte load reads is no dead store.
+#[test]
+fn a_wide_load_reads_the_store_in_its_upper_half() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+            0xc5, 0xfc, 0x10, 0x44, 0x24, 0x30, // ASM: vmovups ymm0,[rsp+0x30]
+            0xc5, 0xfc, 0x11, 0x01, // ASM: vmovups [rcx],ymm0
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_28 = a2;", "a1 = ");
+}
+
+/// A 32-byte load is read before a store into its upper half.
+#[test]
+fn a_wide_load_is_read_before_a_store_into_its_upper_half() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0xc5, 0xfc, 0x10, 0x44, 0x24, 0x30, // ASM: vmovups ymm0,[rsp+0x30]
+            0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+            0x8b, 0x44, 0x24, 0x48, // ASM: mov eax,[rsp+0x48]
+            0xc5, 0xfc, 0x11, 0x01, // ASM: vmovups [rcx],ymm0
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "= local_40;", "local_28 = a2;");
 }
 
 /// The high dword of a slot read before a qword store to the slot is the
