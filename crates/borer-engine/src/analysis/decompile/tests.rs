@@ -1593,7 +1593,7 @@ fn tail_jumps(at: u32, targets: &[u32]) -> Vec<u8> {
 }
 
 /// A function that ends in tail jumps pops what every function it reaches
-/// pops, within [`super::lift::TAIL_DEPTH`] jumps on every path.
+/// pops, within four jumps on every path.
 ///
 /// Two targets that agree state their pop and two that disagree state
 /// nothing. A function reached by a short and a long path is judged at
@@ -1634,7 +1634,6 @@ fn tail_jumps_pop_what_every_target_pops() {
     let mut p = Program::raw(bytes, Arch::X86, 0, Some(0x1000), vec![text]);
     p.function_ranges = ranges;
     let a = crate::analysis::Analysis::compute(&p);
-    let o = crate::analysis::Overlay::default();
     for (entry, pops, why) in [
         (0x1040, Some(4), "its own ret"),
         (0x1000, Some(4), "two targets that agree"),
@@ -1650,9 +1649,7 @@ fn tail_jumps_pop_what_every_target_pops() {
         (0x1160, None, "a cycle"),
     ] {
         let f = a.function(entry).expect("a declared function");
-        let starts = f.blocks.iter().map(|b| b.start).collect();
-        let ctx = super::new_ctx(&p, &a, &o, f, 32, starts, &[]);
-        let got = super::lift::function_pop(&ctx, f, super::lift::TAIL_DEPTH);
+        let got = super::lift::function_pop(&a, f);
         assert_eq!(got, pops, "{entry:#x}: {why}");
     }
 }

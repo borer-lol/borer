@@ -863,7 +863,7 @@ pub(super) fn pop_evidence(
                 ..PopEvidence::default()
             };
         }
-        if let Some(pop) = function_pop(ctx, f, TAIL_DEPTH) {
+        if let Some(pop) = function_pop(ctx.analysis, f) {
             return PopEvidence {
                 bytes: Some(pop),
                 proved: true,
