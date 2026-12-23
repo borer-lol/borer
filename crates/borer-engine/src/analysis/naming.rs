@@ -32,7 +32,7 @@ use crate::isa::x86::{InstructionInfoFactory, OpAccess, Register};
 use super::classes::class_of;
 use super::functions::decode_block;
 use super::schema::ident_char;
-use super::{Analysis, Function, NameSource, Signature, data_referrers, single};
+use super::{Analysis, Function, NameSource, ObjectClaim, Signature, data_referrers, single};
 use crate::program::{BinaryFormat, Program};
 use crate::strings::cstr_at;
 
@@ -77,6 +77,17 @@ const SPECIFIERS: [&str; 10] = [
     "char8_t",
     "char16_t",
     "char32_t",
+];
+
+/// Words a declaration spells before its return type that are no part of it.
+const DECLARATION_WORDS: [&str; 7] = [
+    "static",
+    "virtual",
+    "inline",
+    "constexpr",
+    "consteval",
+    "explicit",
+    "extern",
 ];
 
 /// Steps [`choose_own`] may take per reference from a function to a name.
@@ -519,8 +530,9 @@ fn choose_own(
 /// reference.
 ///
 /// It is the one of them that mentions no other signature and reads
-/// exactly the argument registers the signature declares (`this`
-/// included).
+/// exactly the argument registers the signature declares, or one more for
+/// the object, which only a `static` function never takes: a method may
+/// leave a parameter unread.
 ///
 /// Such a helper references its own name only, so naming it changes no
 /// other name's referrers, and one pass decides them all.
@@ -563,11 +575,15 @@ fn choose_helpers(
             continue;
         };
         let expected = sig.params.len() + usize::from(sig.by_pointer);
+        let object = match sig.object {
+            ObjectClaim::Static => 0,
+            ObjectClaim::Virtual | ObjectClaim::Method | ObjectClaim::Unsaid => 1,
+        };
         let fits = unnamed.iter().copied().filter(|r| {
             found.candidates.get(r).is_some_and(|c| c.len() == 1)
                 && analysis.function(*r).is_some_and(|f| {
                     let k = args_read(program, f);
-                    k == expected || k == expected + 1
+                    k == expected || k == expected + object
                 })
         });
         if let Some(only) = single(fits) {
@@ -762,7 +778,9 @@ pub(super) fn in_data(program: &Program, va: u64) -> bool {
 /// parameter list, so `Failed to open file (%s)` never becomes a name. A
 /// class returned by value (elaborated `class`/`struct`/`union`, or a
 /// qualified or template type in the convention-less form) is returned
-/// through a hidden pointer argument, which `by_pointer` records.
+/// through a hidden pointer argument, which `by_pointer` records. The words
+/// before the return type ([`DECLARATION_WORDS`]) are no part of it; what
+/// they say of the object goes to [`Signature::object`].
 ///
 /// # Arguments
 ///
@@ -811,14 +829,17 @@ fn read_signature(text: &str) -> Option<Signature> {
     {
         return None;
     }
-    if conv.is_none() && (!declares(head, &name, params, |_| false) || expression(ret_raw, &name)) {
+    let (claim, ret_text) = declaration_words(ret_raw);
+    let special = ret_text.is_empty();
+    let before = if special { "" } else { ret_raw };
+    if conv.is_none() && (!declares(head, &name, params, |_| false) || expression(before, &name)) {
         return None;
     }
-    let ret_core = ret_raw.trim().trim_start_matches("const ").trim_start();
+    let ret_core = ret_text.trim_start_matches("const ").trim_start();
     let elaborated = ["class ", "struct ", "union "]
         .iter()
         .any(|k| ret_core.starts_with(k));
-    let ret = strip_keywords(ret_raw.trim_end());
+    let ret = strip_keywords(ret_text);
     let ret = if ret.is_empty() {
         conversion_type(&name).map_or(ret, str::to_owned)
     } else {
@@ -839,6 +860,12 @@ fn read_signature(text: &str) -> Option<Signature> {
         .map(strip_keywords)
         .filter(|p| !p.is_empty() && p != "void")
         .collect();
+    let is_const = after.starts_with("const");
+    let object = claim.unwrap_or(if is_const || special {
+        ObjectClaim::Method
+    } else {
+        ObjectClaim::Unsaid
+    });
     Some(Signature {
         ret: if ret.is_empty() {
             "void".to_owned()
@@ -847,9 +874,39 @@ fn read_signature(text: &str) -> Option<Signature> {
         },
         name,
         params,
-        is_const: after.starts_with("const"),
+        is_const,
         by_pointer,
+        object,
     })
+}
+
+/// Splits the words a declaration starts with ([`DECLARATION_WORDS`]) from
+/// its return type.
+///
+/// # Arguments
+///
+/// * `ret` - The text before the function's name.
+///
+/// # Returns
+///
+/// What the words state about the object, `None` when they say neither
+/// `static` nor `virtual`, and the trimmed return type, empty for a
+/// constructor, a destructor or a conversion.
+fn declaration_words(ret: &str) -> (Option<ObjectClaim>, &str) {
+    let mut claim = None;
+    let mut rest = ret.trim();
+    loop {
+        let (word, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        if !DECLARATION_WORDS.contains(&word) {
+            return (claim, rest);
+        }
+        claim = match word {
+            "static" => Some(ObjectClaim::Static),
+            "virtual" => Some(ObjectClaim::Virtual),
+            _ => claim,
+        };
+        rest = after.trim_start();
+    }
 }
 
 /// Tells whether a signature-shaped text is one no compiler writes: a log
@@ -1222,7 +1279,8 @@ fn strip_keywords(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, BTreeSet, Found, choose_own, handler_name, parse_signature, setter_member,
+        BTreeMap, BTreeSet, Found, ObjectClaim, choose_helpers, choose_own, handler_name,
+        parse_signature, setter_member,
     };
 
     /// A handler's type check names the handler; prose and other asserts do not.
@@ -1315,6 +1373,76 @@ mod tests {
         assert!(parse_signature("Failed to open file (%s)").is_none());
         assert!(parse_signature("Error in function main(int)").is_none());
         assert!(parse_signature("call foo() now").is_none());
+    }
+
+    /// The words before a return type are no part of it, and say what they
+    /// say about the object.
+    ///
+    /// # Panics
+    ///
+    /// When a return type keeps a word or the object is read wrongly.
+    #[test]
+    fn declaration_words_are_no_return_type() {
+        for (text, ret, by_pointer, object) in [
+            (
+                "static void ns::Pool::Clear()",
+                "void",
+                false,
+                ObjectClaim::Static,
+            ),
+            (
+                "virtual bool ns::Pool::Empty() const",
+                "bool",
+                false,
+                ObjectClaim::Virtual,
+            ),
+            (
+                "static constexpr float ns::Math::Half(float)",
+                "float",
+                false,
+                ObjectClaim::Static,
+            ),
+            (
+                "static ns::Pool *ns::Pool::Get()",
+                "ns::Pool *",
+                false,
+                ObjectClaim::Static,
+            ),
+            (
+                "static node *ns::Head()",
+                "node *",
+                false,
+                ObjectClaim::Static,
+            ),
+            (
+                "static ns::Size ns::Pool::Limit()",
+                "ns::Size",
+                true,
+                ObjectClaim::Static,
+            ),
+            (
+                "virtual ns::Pool::~Pool()",
+                "void",
+                false,
+                ObjectClaim::Virtual,
+            ),
+            ("ns::Pool::Pool(int)", "void", false, ObjectClaim::Method),
+            ("void ns::Pool::Clear()", "void", false, ObjectClaim::Unsaid),
+            (
+                "void __cdecl ns::Pool::Clear(void)",
+                "void",
+                false,
+                ObjectClaim::Unsaid,
+            ),
+        ] {
+            let s = parse_signature(text).expect(text);
+            assert_eq!(
+                (s.ret.as_str(), s.by_pointer, s.object),
+                (ret, by_pointer, object),
+                "{text}"
+            );
+        }
+        assert!(parse_signature("static ns::Pool::Clear()").is_none());
     }
 
     /// An elaborated-type keyword is dropped only as a whole word, never
@@ -1484,6 +1612,42 @@ mod tests {
         let s = parse_signature("void Foo::Init (int)").expect("gcc signature");
         assert_eq!((s.name.as_str(), s.ret.as_str()), ("Foo::Init", "void"));
         assert_eq!(s.params, vec!["int"]);
+    }
+
+    /// The helper among two functions sharing a signature may read the
+    /// object's register too, unless the signature says there is no object,
+    /// and may leave a parameter unread when there is one.
+    ///
+    /// # Panics
+    ///
+    /// When a static function is taken to read an object.
+    #[test]
+    fn a_static_helper_reads_no_object() {
+        let code = [
+            0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3, // ASM: call 0x1010; ret
+            0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 x10
+            0x48, 0x01, 0xd1, 0xc3, // ASM: add rcx,rdx; ret
+        ];
+        let p = crate::program::Program::raw_x64(&code);
+        let a = super::Analysis::compute(&p);
+        for (text, picks) in [
+            ("static void ns::Pool::Mix(int)", vec![]),
+            ("void ns::Pool::Mix(int)", vec![(0x1010, 0)]),
+            ("virtual void ns::Pool::Mix(int)", vec![(0x1010, 0)]),
+            ("bool ns::Pool::Has(int, int) const", vec![(0x1010, 0)]),
+            ("virtual void ns::Pool::Mix(int, int, int)", vec![]),
+        ] {
+            let found = Found {
+                sigs: vec![parse_signature(text).expect(text)],
+                candidates: [0x1000, 0x1010]
+                    .map(|entry| (entry, [(0, 0)].into_iter().collect()))
+                    .into_iter()
+                    .collect(),
+                referrers: vec![[0x1000, 0x1010].into_iter().collect()],
+            };
+            let got = choose_helpers(&p, &a, &found, &BTreeSet::new(), &[false]);
+            assert_eq!(got, picks, "{text}");
+        }
     }
 
     /// A chain of functions, each referencing its own name and the one

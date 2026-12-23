@@ -2,6 +2,7 @@
 //! functions sharing its shape.
 
 use super::*;
+use crate::analysis::ObjectClaim;
 
 /// Reads the quoted string literal at `va`, if a readable non-code string lives there.
 ///
@@ -276,7 +277,12 @@ pub fn function_summary(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> O
 fn signature_rows(p: &Program, a: &Analysis, f: &Function) -> String {
     let mut rows = f.signature.as_ref().map_or(String::new(), |s| {
         format!(
-            "declared: {} {}({}){}; from {}\n",
+            "declared: {}{} {}({}){}; from {}\n",
+            match s.object {
+                ObjectClaim::Static => "static ",
+                ObjectClaim::Virtual => "virtual ",
+                ObjectClaim::Method | ObjectClaim::Unsaid => "",
+            },
             s.ret,
             s.name,
             s.params.join(", "),

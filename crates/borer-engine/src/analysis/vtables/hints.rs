@@ -288,6 +288,7 @@ fn adjacent_arguments_keep_their_declared_types() {
         params: vec!["Left &".to_owned(), "Right &".to_owned()],
         is_const: true,
         by_pointer: false,
+        object: crate::analysis::ObjectClaim::Method,
     });
     let scan = Scan {
         calls: vec![
@@ -308,6 +309,29 @@ fn adjacent_arguments_keep_their_declared_types() {
     );
     for (offset, ty) in [(8, "Owner"), (16, "Left"), (24, "Right")] {
         assert_eq!(votes.types[&("Owner".to_owned(), offset)], ty);
+    }
+}
+
+/// A static method's first declared parameter is its first argument, where
+/// a method's follows the object, and so does one of a signature that says
+/// neither, however few registers the code reads.
+///
+/// # Panics
+///
+/// When a parameter's class is read at the wrong position.
+#[test]
+fn a_static_method_declares_its_first_argument() {
+    let mut a = Analysis::compute(&crate::program::Program::raw_x64(&[0xc3]));
+    let f = a.function_mut(0x1000).expect("entry");
+    let (first, second) = ([Some("ns::Item"), None], [None, Some("ns::Item")]);
+    for (text, classes) in [
+        ("static void ns::Pool::Add(ns::Item *)", first),
+        ("virtual void ns::Pool::Add(ns::Item *)", second),
+        ("void __cdecl ns::Pool::Add(class ns::Item *)", second),
+    ] {
+        f.signature = crate::analysis::naming::parse_signature(text);
+        let got = [param_class(f, 0), param_class(f, 1)];
+        assert_eq!(got, classes, "{text}");
     }
 }
 
@@ -361,11 +385,8 @@ pub(super) fn receiver_class<'a>(
     match &target.signature {
         None => Some(class),
         Some(sig) => {
-            let reads_this = sig.is_const
-                || scans
-                    .get(&target.entry)
-                    .is_some_and(|s| s.args_read > sig.params.len() + usize::from(sig.by_pointer));
-            reads_this.then_some(class)
+            let places = scans.get(&target.entry).map_or(0, |s| s.args_read);
+            sig.takes_object(places).then_some(class)
         }
     }
 }
@@ -403,7 +424,9 @@ pub(super) fn named_class(
 /// The class a declared parameter `n` points at.
 ///
 /// The hidden `this` and return-pointer parameters come
-/// before the declared ones, so the signature is indexed past them.
+/// before the declared ones, so the signature is indexed past them. The
+/// code may leave parameters unread, so a qualified name takes an object
+/// unless the signature says `static`.
 ///
 /// # Arguments
 ///
@@ -411,7 +434,7 @@ pub(super) fn named_class(
 /// * `n` - The parameter's position among the argument registers.
 pub(super) fn param_class(f: &Function, n: u8) -> Option<&str> {
     let sig = f.signature.as_ref()?;
-    let lead = usize::from(class_of(&sig.name).is_some()) + usize::from(sig.by_pointer);
+    let lead = usize::from(sig.may_take_object()) + usize::from(sig.by_pointer);
     let at = usize::from(n).checked_sub(lead)?;
     sig.params
         .get(at)
