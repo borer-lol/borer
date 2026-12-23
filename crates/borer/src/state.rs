@@ -184,7 +184,10 @@ impl BorerServer {
     /// ([`Held::decompile_entry`]) is not dropped. The analysis is computed
     /// under a cancel flag of its own that nothing raises: it is kept for
     /// every later request, so the deadline of the request that happened
-    /// to compute it must not cut it short.
+    /// to compute it must not cut it short. A request that finds the one
+    /// `load_binary` started ([`Self::start_analysis`]) still running waits
+    /// for it on the same terms, and its own flag stays in force for the
+    /// work after.
     ///
     /// # Errors
     ///
@@ -241,6 +244,7 @@ impl BorerServer {
                 return Ok(Arc::clone(kept));
             }
             *slot = Some(a.clone());
+            lock(&self.background).clear();
         }
         Ok(a)
     }
@@ -367,8 +371,9 @@ impl BorerServer {
         made
     }
 
-    /// Names the loaded file when its analysis has not been computed yet,
-    /// so the next call that reads code will pay for all of it.
+    /// Names the loaded file when no request has read its code yet, so the
+    /// next call that does waits for the analysis, or for what is left of
+    /// the one `load_binary` started.
     ///
     /// # Returns
     ///
@@ -431,6 +436,7 @@ impl BorerServer {
         *write_lock(&self.raw_load) = raw;
         *write_lock(&self.program_packs) = packs;
         *lock(&self.pending_analysis) = PendingAnalysis::new();
+        lock(&self.background).clear();
         *write_lock(&self.analysis) = None;
         *write_lock(&self.no_code) = None;
         (loaded.replace(program), dropped)
