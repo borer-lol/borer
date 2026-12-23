@@ -1393,7 +1393,7 @@ mod tests {
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::{FrameReads, edges};
+    use crate::analysis::decompile::lift::{self, FrameReads, edges};
     use crate::analysis::decompile::verify::Rng;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
@@ -1411,7 +1411,11 @@ mod tests {
     /// * `arch` - The instruction set.
     /// * `bitness` - Its register width in bits.
     /// * `words` - The code, in order.
-    fn needs_of<L: Lifter>(arch: Arch, bitness: u32, words: &[u32]) -> Option<(Rows, Rows)> {
+    fn needs_of<L: Lifter>(
+        arch: Arch,
+        bitness: u32,
+        words: &[u32],
+    ) -> Option<(Vec<lift::Needed>, Rows)> {
         let p = image(arch, words);
         let a = Analysis::compute(&p);
         let f = a.function(AT)?;
@@ -1422,11 +1426,11 @@ mod tests {
         let (succs, _) = edges(f);
         let live = Live::of::<L>(&ctx, &code, &succs)?;
         let regs = L::live_in(&ctx, &code, &succs)?;
-        let (mut walked, mut full) = (Rows::new(), Rows::new());
+        let (mut walked, mut full) = (Vec::new(), Rows::new());
         for ((instrs, succs), need) in code.iter().zip(&succs).zip(&live.need) {
             let mut walk = need.walk();
             while let Some(now) = walk.step() {
-                walked.push(now.clone());
+                walked.push(*now);
             }
             full.extend(need_rows::<L>(&ctx, instrs, succs, &regs));
         }
@@ -1468,7 +1472,10 @@ mod tests {
         ] {
             let (walked, full) = needs.expect("the entry is a function");
             assert!(full.windows(2).any(|w| w[0] != w[1]), "{arch:?}: {full:?}");
-            assert_eq!(walked, full, "{arch:?}");
+            assert_eq!(walked.len(), full.len(), "{arch:?}");
+            for (n, (now, row)) in walked.iter().zip(&full).enumerate() {
+                assert!(now.holds(row), "{arch:?} instruction {n}: {row:?}");
+            }
         }
     }
 

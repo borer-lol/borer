@@ -2040,7 +2040,7 @@ impl Exec<'_, '_> {
     fn still_read(&self, k: Key) -> bool {
         self.regs_needed
             .as_ref()
-            .is_none_or(|need| need.get(&k).is_some_and(|lane| *lane > 0))
+            .is_none_or(|need| need.contains_key(&k))
     }
 
     /// Points every surviving read of `helper` at `name`.

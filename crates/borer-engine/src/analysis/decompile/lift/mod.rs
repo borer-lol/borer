@@ -52,8 +52,8 @@ pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
 pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail};
 pub(in crate::analysis::decompile) use memo::*;
-pub(in crate::analysis::decompile) use needs::Needs;
 use needs::Walk;
+pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 use region::{WideTail, raise};
@@ -915,7 +915,7 @@ pub(super) struct Exec<'c, 'a> {
     status_ah: Option<(Expr, Flags)>,
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
-    pub(in crate::analysis::decompile) regs_needed: Option<FxHashMap<Key, u8>>,
+    pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
     /// Where the block stands in its needs ([`Exec::need_next`]).
     needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the

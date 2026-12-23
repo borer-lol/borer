@@ -381,13 +381,14 @@ fn registers_live_over_many_stores_cost_no_heap_at_each() {
 /// keeps for each block they are live over.
 ///
 /// The registers live at a block's entry were kept in a hash map of its
-/// own, 116 bytes for three registers and 816 for twenty-eight.
+/// own, 116 bytes for three registers and 816 for twenty-eight, and each
+/// register its first instruction leaves needed took 24 bytes.
 #[test]
 fn registers_live_over_many_blocks_cost_no_heap_at_each() {
     /// The conditional blocks each function has.
     const RUNGS: usize = 400;
     /// Most heap a rung may hold for the registers live over it.
-    const PER_RUNG: usize = 900;
+    const PER_RUNG: usize = 250;
     let _serial = super::serial();
     let held = |adds: &[[u8; 3]]| {
         let run = decompiled(|rungs| {
