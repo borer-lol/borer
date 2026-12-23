@@ -1577,15 +1577,15 @@ impl Program {
             _ => None,
         };
         let already = named_code(&symbols);
-        for sub in &named {
-            if sub.low_pc != 0 && !already.contains(&sub.low_pc) {
-                symbols.push(Symbol {
-                    name: names.take(&sub.name),
-                    addr: sub.low_pc,
-                    kind: SymbolKind::Local,
-                });
-            }
-        }
+        let unnamed: Vec<&crate::dwarf::Subprogram> = named
+            .iter()
+            .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
+            .collect();
+        symbols.extend(unnamed.into_iter().map(|sub| Symbol {
+            name: names.take(&sub.name),
+            addr: sub.low_pc,
+            kind: SymbolKind::Local,
+        }));
         function_ranges.sort_unstable();
         function_ranges.dedup();
         phases.mark("load finish");
