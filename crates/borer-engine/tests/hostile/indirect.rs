@@ -374,3 +374,82 @@ fn calls_through_import_slots_take_no_longer_with_more_symbols() {
         took
     });
 }
+
+/// Appends `v` as an unsigned LEB128 number.
+///
+/// # Arguments
+///
+/// * `out` - Where the bytes go.
+/// * `v` - The number.
+fn uleb(out: &mut Vec<u8>, mut v: usize) {
+    while v >= 0x80 {
+        out.push(u8::try_from(v & 0x7f).expect("seven bits") | 0x80);
+        v >>= 7;
+    }
+    out.push(u8::try_from(v).expect("seven bits"));
+}
+
+/// Builds an image of one function whose exception table holds `sites` call
+/// sites, each catching the type imported at `slot`.
+///
+/// The `.eh_frame` at 0x2000 holds a `zRL` CIE, the function's FDE and, at
+/// 0x2040, the table the FDE names: no landing-pad base, an indirect
+/// `sdata4` type table, `uleb` call sites, one action and one type entry.
+///
+/// # Arguments
+///
+/// * `sites` - The call sites.
+/// * `slot` - The import's slot.
+fn catching(sites: usize, slot: u32) -> Program {
+    let mut eh = Vec::new();
+    eh.extend(16u32.to_le_bytes());
+    eh.extend(0u32.to_le_bytes());
+    eh.extend(b"\x01zRL\0\x01\x78\x10\x02\x0b\x0b\0");
+    for word in [17u32, 24, 0x1000, 0x10] {
+        eh.extend(word.to_le_bytes());
+    }
+    eh.push(4);
+    eh.extend(0x2040u32.to_le_bytes());
+    eh.resize(0x40, 0);
+    let mut table = vec![0x01];
+    uleb(&mut table, sites * 4);
+    table.extend([0, 1, 0, 1].repeat(sites));
+    table.extend([1, 0]);
+    table.extend(slot.to_le_bytes());
+    eh.extend([0xff, 0x8b]);
+    uleb(&mut eh, table.len());
+    eh.extend(table);
+    let mut bytes = vec![0xc3; 0x10]; // ASM: ret
+    let size = u64::try_from(eh.len()).expect("fits");
+    bytes.extend(eh);
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, 0x10, false, true),
+        Section::mapped(".eh_frame", 0x2000, 0x10, size, false, false),
+    ];
+    Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections)
+}
+
+/// Call sites that catch an imported type are read in a time the file's
+/// other symbols do not multiply.
+///
+/// Each site's type entry walked the symbols from the first to the import
+/// at its slot, so eight times the sites took eight times as long.
+#[test]
+fn many_sites_catching_an_imported_type_take_bounded_time() {
+    const SLOT: u32 = 0x5000_0000;
+    let _held = serial();
+    assert_scales("catching sites", 2_000, 8, 2, |sites| {
+        let mut p = catching(sites, SLOT);
+        p.symbols = locals(100_000);
+        p.symbols.push(Symbol {
+            name: "_ZTI5Error".to_owned(),
+            addr: u64::from(SLOT),
+            kind: SymbolKind::Import,
+        });
+        let (a, took) = super::timed(|| Analysis::compute(&p));
+        let found = &a.throw_sites[&0x1000];
+        assert_eq!(found.len(), sites);
+        assert!(found.iter().all(|s| s.catches == ["Error"]));
+        took
+    });
+}
