@@ -28,6 +28,12 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 terminal_size = "0.4"
 tokio = { version = "1.53.1", features = ["full"] }
 
+# the scenarios `scripts/run/perf.py` times: an example, so that building it
+# builds no server binary, and its tests run with the others
+[[example]]
+name = "perf"
+test = true
+
 # cargo-binstall (`cargo binstall borer`) takes the release archive instead of
 # building: each holds one directory, borer-v<version>-<target>/, with the binary.
 [package.metadata.binstall]
