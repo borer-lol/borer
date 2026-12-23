@@ -10,7 +10,7 @@
 //! it is spelled from its address and nothing names it; a label is the
 //! overlay's, or a placeholder spelled from its block's address where the
 //! overlay names it nothing. A variable says what the edit path reads it
-//! as ([`var_said`]); a field or a type is the overlay's or the debug
+//! as ([`VarNames::said`]); a field or a type is the overlay's or the debug
 //! information's where they name it so, and a field spelled
 //! `field_0x<hex>` at its own offset a placeholder. Each looks the overlay up by
 //! the referent's own key, which the text that spelled it read already, so
@@ -28,7 +28,7 @@ use super::super::expr_render::data_name;
 use super::super::line::label_address;
 use super::fields::field_hex_offset;
 use crate::analysis::attributes::global_addr;
-use crate::analysis::edit::{open_question, var_said};
+use crate::analysis::edit::{VarNames, open_question};
 use crate::analysis::render::{RowSource, block_instructions};
 use crate::analysis::utypes::UserType;
 use crate::analysis::{Analysis, Function, NameSource, Overlay, bare_name};
@@ -93,7 +93,7 @@ pub(crate) fn of(
             function,
             name,
             key,
-        } => var_said(program, overlay, *function, (&**name, (*key)?)),
+        } => VarNames::of(program, overlay, *function).said(name, (*key)?),
         Ref::Field { ty, offset } => field(program, overlay, ty, *offset, spelled),
         Ref::Type(name) => type_said(program, Some(overlay), name),
         Ref::String(_) | Ref::Comment(_) => None,
