@@ -188,11 +188,8 @@ impl Lift<'_, '_> {
                 Some(())
             }
             AOp::StoreDual { rt, rt2, addr } => {
-                let (a, b) = (self.get(i, rt), self.get(i, rt2));
-                let (at, back) = self.address(i, addr);
-                self.ex.store_at(at.clone(), Ty::U32, a);
-                self.ex.store_at(offset(at, 4), Ty::U32, b);
-                if let Some((r, w)) = back {
+                self.store_words(i, [rt, rt2], &|l| l.address(i, addr).0);
+                if let (_, Some((r, w))) = self.address(i, addr) {
                     self.write(r, w);
                 }
                 Some(())
@@ -212,12 +209,9 @@ impl Lift<'_, '_> {
                 if regs & 0x8000 != 0 {
                     return None;
                 }
-                let (start, end) = self.span(i, rn, regs, block);
-                let values: Vec<Expr> = list(regs).map(|r| self.get(i, r)).collect();
-                for (k, v) in (0i64..).zip(values) {
-                    self.ex.store_at(offset(start.clone(), 4 * k), Ty::U32, v);
-                }
+                self.store_words(i, list(regs), &|l| l.span(i, rn, regs, block).0);
                 if wback {
+                    let (_, end) = self.span(i, rn, regs, block);
                     self.write(rn, end);
                 }
                 Some(())
@@ -305,6 +299,30 @@ impl Lift<'_, '_> {
         }
         self.write_all(writes);
         Some(())
+    }
+
+    /// Stores registers to consecutive words.
+    ///
+    /// Each register and the address are read just before their own store:
+    /// a store may write out a value that read the bytes it overwrites, and
+    /// only the register then names what the machine stores (`ldrb r1,
+    /// [sp, #1]; strd r0, r1, [sp]`).
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `regs` - The registers, in the order of their words.
+    /// * `start` - Reads the address of the first word.
+    fn store_words(
+        &mut self,
+        i: &Insn,
+        regs: impl IntoIterator<Item = Reg>,
+        start: &dyn Fn(&Self) -> Expr,
+    ) {
+        for (k, r) in (0i64..).zip(regs) {
+            let (at, v) = (offset(start(self), 4 * k), self.get(i, r));
+            self.ex.store_at(at, Ty::U32, v);
+        }
     }
 
     /// The first address a block transfer touches and the base it writes

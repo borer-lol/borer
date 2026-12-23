@@ -723,6 +723,128 @@ fn a_slot_is_read_before_the_arm64_pair_store_that_covers_it() {
     ordered(&text, "= local_18;", "local_20 = ");
 }
 
+/// Asserts that `store`, which stores `r0` and `r1` at `[sp]`, stores the
+/// byte `r1` read from the first word as it was before that word's store.
+///
+/// # Arguments
+///
+/// * `store` - The store.
+///
+/// # Panics
+///
+/// When the byte is read after the word is stored.
+fn stores_an_overwritten_byte(store: u32) {
+    let words = [
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe58d_2000, // ASM: str r2, [sp]
+        0xe353_0000, // ASM: cmp r3, #0
+        0x0a00_0000, // ASM: beq 0x401014
+        0xe58d_3000, // ASM: str r3, [sp]
+        0xe5dd_1001, // ASM: ldrb r1, [sp, #1]
+        store,
+        0xe5dd_3000, // ASM: ldrb r3, [sp]
+        0xe59d_0004, // ASM: ldr r0, [sp, #4]
+        0xe020_0003, // ASM: eor r0, r0, r3
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    unread_after(&text, "local_8 = a1;", "local_7");
+}
+
+/// A register of a double-word store that holds a byte its first word
+/// overwrites is stored as it was before.
+#[test]
+fn an_a32_double_store_reads_its_second_register_before_overwriting_it() {
+    stores_an_overwritten_byte(0xe1cd_00f0); // ASM: strd r0, r1, [sp]
+}
+
+/// So is a register of a multiple store.
+#[test]
+fn an_a32_multiple_store_reads_its_second_register_before_overwriting_it() {
+    stores_an_overwritten_byte(0xe88d_0003); // ASM: stm sp, {r0, r1}
+}
+
+/// So is a register of a floating-point multiple store.
+#[test]
+fn an_a32_vector_multiple_store_reads_its_second_register_before_overwriting_it() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xed90_0b00, // ASM: vldr d0, [r0]
+        0xed9d_1b01, // ASM: vldr d1, [sp, #4]
+        0xec8d_0b04, // ASM: vstmia sp, {d0, d1}
+        0xe59d_0000, // ASM: ldr r0, [sp]
+        0xe59d_1008, // ASM: ldr r1, [sp, #8]
+        0xe020_0001, // ASM: eor r0, r0, r1
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    unread_after(&text, "local_10 = ", "local_c");
+}
+
+/// Asserts that `store`, which stores `v0` and `v1` at `[sp]`, stores the
+/// qword `v1` read from the first block as it was before that block's
+/// store.
+///
+/// # Arguments
+///
+/// * `store` - The store.
+///
+/// # Panics
+///
+/// When the qword is read after the block is stored.
+fn stores_an_overwritten_vector(store: u32) {
+    let words = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_07e1, // ASM: str x1, [sp, #8]
+        0xb400_0042, // ASM: cbz x2, 0x401010
+        0xf900_07e2, // ASM: str x2, [sp, #8]
+        0x3dc0_0000, // ASM: ldr q0, [x0]
+        0xfd40_07e1, // ASM: ldr d1, [sp, #8]
+        store,
+        0xf940_03e3, // ASM: ldr x3, [sp]
+        0xf940_0be4, // ASM: ldr x4, [sp, #0x10]
+        0xca04_0060, // ASM: eor x0, x3, x4
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    unread_after(&text, "local_20 = ", "local_18");
+}
+
+/// So is a register of an arm64 structure store.
+#[test]
+fn an_arm64_structure_store_reads_its_second_register_before_overwriting_it() {
+    stores_an_overwritten_vector(0x4c00_a3e0); // ASM: st1 {v0.16b, v1.16b}, [sp]
+}
+
+/// So is a register of an interleaved one, whose every block reads both.
+#[test]
+fn an_arm64_interleaved_store_reads_its_registers_before_overwriting_them() {
+    stores_an_overwritten_vector(0x4c00_83e0); // ASM: st2 {v0.16b, v1.16b}, [sp]
+}
+
+/// So is the second register of an arm64 exclusive pair store.
+#[test]
+fn an_arm64_exclusive_pair_store_reads_its_second_register_before_overwriting_it() {
+    let words = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_03e1, // ASM: str x1, [sp]
+        0xb400_0042, // ASM: cbz x2, 0x401010
+        0xf900_03e2, // ASM: str x2, [sp]
+        0xb940_07e4, // ASM: ldr w4, [sp, #4]
+        0xc825_13e3, // ASM: stxp w5, x3, x4, [sp]
+        0xb940_03e3, // ASM: ldr w3, [sp]
+        0xf940_07e4, // ASM: ldr x4, [sp, #8]
+        0xca04_0060, // ASM: eor x0, x3, x4
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    unread_after(&text, "local_20 = a4;", "local_1c");
+}
+
 /// The high word of a slot read before a dword store to the slot is read
 /// before it in 32-bit x86 code.
 #[test]

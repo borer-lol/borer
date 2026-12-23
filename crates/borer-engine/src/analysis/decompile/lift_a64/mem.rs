@@ -652,17 +652,7 @@ impl Lift<'_, '_> {
     /// * `i` - The instruction: status, two registers, address.
     pub(super) fn store_exclusive_pair(&mut self, i: &Insn) -> Option<()> {
         let (status, _) = register(i, 0)?;
-        let (first, bits) = register(i, 1)?;
-        let (second, _) = register(i, 2)?;
-        let (ty, _) = access(Width::Reg, first, bits);
-        self.note_stored_param(first, ty);
-        self.note_stored_param(second, ty);
-        let step = Expr::Const(from_usize(usize::from(bits / 8)));
-        let (addr, _) = self.address(i.operands[3])?;
-        let (ty_a, a) = self.put_reg(first, bits, ty);
-        let (ty_b, b) = self.put_reg(second, bits, ty);
-        self.ex.store_at(addr.clone(), ty_a, a);
-        self.ex.store_at(fold(Op::Add, addr, step, 64), ty_b, b);
+        self.store_two(i, 1)?;
         self.write(status, 32, Expr::Const(0));
         Some(())
     }
@@ -810,22 +800,43 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The instruction: two registers, then address.
     pub(super) fn store_pair(&mut self, i: &Insn) -> Option<()> {
-        let (first, bits) = register(i, 0)?;
-        let (second, _) = register(i, 1)?;
+        if let Some((r, a)) = self.store_two(i, 0)? {
+            self.write(r, 64, a);
+        }
+        Some(())
+    }
+
+    /// Stores two registers to consecutive elements.
+    ///
+    /// The second register and the address are read again after the first
+    /// store, which may write out a value that read the bytes it
+    /// overwrites.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `at` - The operand that is the first register; the second and the
+    ///   address follow it.
+    ///
+    /// # Returns
+    ///
+    /// The base and the value written back to it, if the address has one,
+    /// or `None` when the operands are no such store.
+    fn store_two(&mut self, i: &Insn, at: usize) -> Option<WriteBack> {
+        let (first, bits) = register(i, at)?;
+        let (second, _) = register(i, at + 1)?;
+        let mem = *i.operands.get(at + 2)?;
         let (ty, _) = access(Width::Reg, first, bits);
         self.note_stored_param(first, ty);
         self.note_stored_param(second, ty);
         let step = Expr::Const(from_usize(usize::from(bits / 8)));
-        let (addr, _) = self.address(i.operands[2])?;
+        let (addr, _) = self.address(mem)?;
         let (ty_a, a) = self.put_reg(first, bits, ty);
         self.ex.store_at(addr, ty_a, a);
-        let (addr, back) = self.address(i.operands[2])?;
+        let (addr, back) = self.address(mem)?;
         let (ty_b, b) = self.put_reg(second, bits, ty);
         self.ex.store_at(fold(Op::Add, addr, step, 64), ty_b, b);
-        if let Some((r, a)) = back {
-            self.write(r, 64, a);
-        }
-        Some(())
+        Some(back)
     }
 
     /// `ld1` to `ld4` and `ld1r` to `ld4r` in every form
@@ -893,7 +904,8 @@ impl Lift<'_, '_> {
     /// `st1` to `st4` in every form: the store counterpart of
     /// [`Lift::load_structure`]. An interleaved form stores each block as
     /// the lanes it gathers from the registers, `__st2_4s(v0, v1, 0)`; a
-    /// lane form stores the lane.
+    /// lane form stores the lane. The registers are read before each store,
+    /// as [`Lift::store_two`] reads them.
     ///
     /// # Arguments
     ///
@@ -901,21 +913,22 @@ impl Lift<'_, '_> {
     pub(super) fn store_structure(&mut self, i: &Insn) -> Option<()> {
         let s = a64::structure(i.word)?;
         let (span, block) = block_of(&s);
-        let regs: Vec<Expr> = (0..s.count).map(|k| self.reg_at(s.reg(k), 128)).collect();
         let name = packed_name(&format!("st{}", s.count), s.elem, s.whole);
-        for (k, v) in (0u8..).zip(&regs) {
+        for k in 0..s.count {
             let (addr, _) = self.address(i.operands[1])?;
+            let v = self.reg_at(s.reg(k), 128);
             let (at, ty, v) = match s.layout {
-                Layout::Blocks => (u64::from(k) * span, block, stored(v.clone(), block)),
+                Layout::Blocks => (u64::from(k) * span, block, stored(v, block)),
                 Layout::Interleaved => {
-                    let mut args = regs.clone();
+                    let mut args: Vec<Expr> =
+                        (0..s.count).map(|r| self.reg_at(s.reg(r), 128)).collect();
                     args.push(Expr::Const(u64::from(k)));
                     (u64::from(k) * span, block, Expr::Call(name.clone(), args))
                 }
                 Layout::Lane(index) => (
                     u64::from(k) * elem_bytes(&s),
                     Ty::from_size(usize::from(s.elem / 8), false),
-                    lane_of(v.clone(), u32::from(index), s.elem),
+                    lane_of(v, u32::from(index), s.elem),
                 ),
                 Layout::Replicate => return None,
             };
