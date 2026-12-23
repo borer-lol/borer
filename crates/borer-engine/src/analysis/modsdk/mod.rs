@@ -395,6 +395,7 @@ pub fn recovered(
                 continue;
             };
             let key = (name.to_owned(), off);
+            let kept = scalar(&ty).width(word).saturating_mul(8);
             let ty = match (analysis.classes.field_hints.get(&key), scalar(&ty)) {
                 (Some(class), Ty::Int { bytes, .. }) if u64::from(bytes) == word => {
                     Ty::Ptr(Some(class.clone()))
@@ -405,7 +406,7 @@ pub fn recovered(
                 off,
                 name: field_name,
                 ty,
-                evidence: evidence_of(used, analysis.classes.field_types.get(&key)),
+                evidence: evidence_of(used, kept, analysis.classes.field_types.get(&key)),
             });
         }
     }
@@ -436,12 +437,19 @@ pub fn recovered(
 /// # Arguments
 ///
 /// * `used` - The field's accesses.
+/// * `kept` - The width the field is given, in bits.
 /// * `embedded` - The type of the object embedded at its offset, if known.
-fn evidence_of(used: &FieldUse, embedded: Option<&String>) -> Evidence {
+fn evidence_of(used: &FieldUse, kept: u64, embedded: Option<&String>) -> Evidence {
     if used.widths.len() > 1 {
         let bits: Vec<String> = used.widths.iter().map(u8::to_string).collect();
+        let widest = used.widths.last().is_some_and(|w| u64::from(*w) == kept);
+        let which = if widest {
+            "the widest is kept".to_owned()
+        } else {
+            format!("{kept} bits are kept")
+        };
         Evidence::Unsure(format!(
-            "accessed {} bits wide; the widest is kept",
+            "accessed {} bits wide; {which}",
             bits.join(" and ")
         ))
     } else if let Some(t) = embedded {

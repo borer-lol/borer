@@ -246,6 +246,32 @@ fn a_recovered_layout_keeps_one_field_per_offset_with_its_evidence() {
     assert_eq!(c.slots, [(0x1000, "sub_1000".to_owned())]);
 }
 
+/// A copy over the next field leaves the narrower width its offset is read
+/// at, and the evidence names the width kept.
+///
+/// # Panics
+///
+/// When a width or the evidence differs.
+#[test]
+fn a_field_under_a_wide_copy_names_the_width_it_keeps() {
+    let (_, a) = tiny();
+    let name = "Demo::Player";
+    let layout = ClassLayout {
+        name: name.to_owned(),
+        methods: vec![0x1000],
+        fields: [(0x80, used(&[64, 128], 2, 0)), (0x88, used(&[64], 1, 0))].into(),
+        labels: BTreeMap::new(),
+        sampled: false,
+    };
+    let c = recovered(name, Some(&layout), None, &a, &Overlay::default(), 8);
+    let widths: Vec<(u64, u64)> = c.fields.iter().map(|f| (f.off, f.ty.width(8))).collect();
+    assert_eq!(widths, [(0x80, 8), (0x88, 8)]);
+    assert_eq!(
+        c.fields[0].evidence,
+        Evidence::Unsure("accessed 64 and 128 bits wide; 64 bits are kept".to_owned())
+    );
+}
+
 /// A struct the overlay states wins over the recovered class of its name.
 ///
 /// It replaces the class's fields but the vtable pointer and sizes it; a

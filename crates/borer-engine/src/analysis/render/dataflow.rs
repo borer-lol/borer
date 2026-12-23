@@ -460,8 +460,8 @@ pub fn layout_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<
     Ok(out)
 }
 
-/// The fields a pointer's accesses show, for a struct to be stated from
-/// them ([`crate::analysis::apply::from_pointer`]).
+/// The fields a pointer's accesses show, each at its widest, as a script's
+/// `layout` lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointerFields {
     /// Entry of the function the pointer is followed through.
