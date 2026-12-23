@@ -1133,10 +1133,10 @@ thread_local! {
 /// ecx` loop is agreed on and refuted on alternate passes). Past
 /// [`WIDEN_AFTER`] passes each new IN is therefore met with the one before
 /// it (a widening on the flat lattice of each variable): a variable an IN
-/// lost or changed stays unknown there, and so does a class, every IN only
-/// loses facts, the iteration ends, and each fact kept is one every
-/// incoming edge re-establishes, never the leftover of an oscillation the
-/// pass budget cut short. A function that converges sooner is not touched.
+/// lost or changed stays unknown there, and so does what it points at,
+/// every IN only loses facts, the iteration ends, and each fact kept is one
+/// every incoming edge re-establishes, never the leftover of an oscillation
+/// the pass budget cut short. A function that converges sooner is not touched.
 /// A raised cancel flag ([`crate::cancel::Cancel`]) ends the iteration at
 /// the next pass; the decompile then answers that it stopped.
 ///
@@ -1234,12 +1234,12 @@ pub(super) fn dataflow<L: Lifter>(
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
                     held = held.filter(|(k, ..)| !assigned.contains(k));
                 }
-                if joined && active.iter().any(|&p| outs[p].knows_class(ctx)) {
+                if joined && active.iter().any(|&p| outs[p].knows_object(ctx)) {
                     let edges: Vec<Edge<'_>> = active
                         .iter()
                         .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, (b, &m)))
                         .collect();
-                    m.join_classes(ctx, &edges, last);
+                    m.join_objects(ctx, &edges, last);
                 }
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]

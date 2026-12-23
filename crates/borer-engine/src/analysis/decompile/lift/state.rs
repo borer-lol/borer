@@ -467,26 +467,6 @@ impl<'a> Exec<'_, 'a> {
             || program.declared_at(a).is_some_and(|s| !s.executable)
     }
 
-    /// Tells whether a value is the thread's TLS array: `*(gs + 0x58)` or a
-    /// variable holding it.
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The value.
-    pub(super) fn is_tls_array(&self, e: &Expr) -> bool {
-        is_tls_array_expr(e, &self.env.tls_arrays)
-    }
-
-    /// Tells whether a value is this module's TLS block: the TLS array
-    /// indexed by anything, or a variable holding that.
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The value.
-    pub(super) fn is_tls_block(&self, e: &Expr) -> bool {
-        is_tls_block_expr(e, &self.env.tls_arrays, &self.env.tls_blocks)
-    }
-
     /// Replaces the address of a known TLS singleton slot with the synthetic
     /// global that names it.
     ///
@@ -508,7 +488,7 @@ impl<'a> Exec<'_, 'a> {
                 _ => None,
             };
             if let Some((block, off)) = block_off
-                && self.is_tls_block(block)
+                && self.env.is_tls_block(block)
                 && self.ctx.analysis.classes.tls_slots.contains_key(&off)
                 && let Some(at) = crate::analysis::decompile::expr::TLS_BASE.checked_add(off)
             {
@@ -1331,23 +1311,16 @@ impl<'a> Exec<'_, 'a> {
             self.env.result_in_rax = true;
         }
         let class = self.env.class_of_expr(self.ctx, val);
-        match class {
-            Some(c) => {
-                self.env.classes.insert(key, c);
-            }
-            None => {
-                self.env.classes.remove(&key);
-            }
+        let (array, block) = (self.env.is_tls_array(val), self.env.is_tls_block(val));
+        self.env.forget_object(key);
+        if let Some(c) = class {
+            self.env.classes.insert(key, c);
         }
-        if self.is_tls_array(val) {
+        if array {
             self.env.tls_arrays.insert(key);
-        } else {
-            self.env.tls_arrays.remove(&key);
         }
-        if self.is_tls_block(val) {
+        if block {
             self.env.tls_blocks.insert(key);
-        } else {
-            self.env.tls_blocks.remove(&key);
         }
         if !self.emit {
             return;
@@ -2225,7 +2198,7 @@ impl<'a> Exec<'_, 'a> {
     /// Forgets `key` because it is about to change without a modeled value,
     /// ending the block's equality assumption when it is about `key`, and
     /// the expression it was written out as ([`Self::early_value`]) with
-    /// the class it had: its name no longer stands for that value.
+    /// what it pointed at: its name no longer stands for that value.
     ///
     /// # Arguments
     ///
@@ -2235,7 +2208,7 @@ impl<'a> Exec<'_, 'a> {
         self.protect_readers(key, &mut Vec::new(), None);
         self.protect_flags(&|e: &Expr| e.mentions(key));
         self.env.vals.remove(&key);
-        self.env.classes.remove(&key);
+        self.env.forget_object(key);
         self.env.narrow.remove(&key);
         self.env.unset.remove(&key);
         self.big_written.remove(&key);

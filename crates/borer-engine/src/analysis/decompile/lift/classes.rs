@@ -1,9 +1,11 @@
-//! The class of the object a value points at.
+//! What a value points at: an object of a class, the thread's TLS array or
+//! this module's TLS block.
 //!
-//! [`Env::classes`] is about text variables: the class a variable has is
-//! the one of the value a statement last assigned it, and a value still
-//! pending for it changes nothing about the reads of the variable already
-//! in other values. The class of a pending value is read off the value.
+//! [`Env::classes`] and the TLS marks are about text variables: a variable
+//! points at what the value a statement last assigned it does, and a value
+//! still pending for it changes nothing about the reads of the variable
+//! already in other values. What a pending value points at is read off the
+//! value.
 
 use super::*;
 use crate::analysis::sdk;
@@ -29,6 +31,27 @@ impl Edge<'_> {
         match self.assigned.get(&k) {
             Some(v) => self.out.class_of_expr(ctx, v),
             None => self.out.classes.get(&k).cloned(),
+        }
+    }
+
+    /// Tells whether variable `k` holds past the edge what `marks` lists
+    /// the variables of: the value assigned to it there is one, or the
+    /// variable held one.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `marks` - The variables of a state that hold one.
+    /// * `is` - Tells whether a value is one.
+    fn holds(
+        &self,
+        k: Key,
+        marks: fn(&Env) -> &BTreeSet<Key>,
+        is: fn(&Env, &Expr) -> bool,
+    ) -> bool {
+        match self.assigned.get(&k) {
+            Some(v) => is(self.out, v),
+            None => marks(self.out).contains(&k),
         }
     }
 }
@@ -128,22 +151,23 @@ impl Env {
             .map(str::to_owned)
     }
 
-    /// Tells whether the class of any object is known: of one a variable
-    /// points at, or of one a pending value does.
+    /// Tells whether anything is known of what a variable points at, or a
+    /// pending value does: an object's class, the TLS array or the TLS
+    /// block.
     ///
     /// # Arguments
     ///
     /// * `ctx` - Per-function state.
-    pub(in crate::analysis::decompile) fn knows_class(&self, ctx: &Ctx<'_>) -> bool {
-        !self.classes.is_empty()
-            || self
-                .vals
-                .values()
-                .any(|v| self.class_of_expr(ctx, v).is_some())
+    pub(in crate::analysis::decompile) fn knows_object(&self, ctx: &Ctx<'_>) -> bool {
+        !(self.classes.is_empty() && self.tls_arrays.is_empty() && self.tls_blocks.is_empty())
+            || self.vals.values().any(|v| {
+                self.class_of_expr(ctx, v).is_some() || self.is_tls_array(v) || self.is_tls_block(v)
+            })
     }
 
-    /// Sets the class each variable has past a join: the one every edge
-    /// leaves it with ([`Edge::class`]).
+    /// Sets what each variable points at past a join, which is what every
+    /// edge leaves it pointing at: an object of a class ([`Edge::class`]),
+    /// the TLS array or the TLS block ([`Edge::holds`]).
     ///
     /// A null points at no object, so an edge that assigns one says nothing
     /// against the class the others agree on.
@@ -153,8 +177,8 @@ impl Env {
     /// * `ctx` - Per-function state.
     /// * `edges` - What each predecessor leaves.
     /// * `last` - The state the join had when it was last met, once it may
-    ///   lose a class and never gain one, so that the dataflow ends.
-    pub(in crate::analysis::decompile) fn join_classes(
+    ///   lose a fact and never gain one, so that the dataflow ends.
+    pub(in crate::analysis::decompile) fn join_objects(
         &mut self,
         ctx: &Ctx<'_>,
         edges: &[Edge<'_>],
@@ -178,6 +202,38 @@ impl Env {
             })
             .filter(|(k, class)| last.is_none_or(|l| l.classes.get(k) == Some(class)))
             .collect();
+        let joined =
+            |marks: fn(&Env) -> &BTreeSet<Key>, is: fn(&Env, &Expr) -> bool| -> BTreeSet<Key> {
+                marks(first.out)
+                    .iter()
+                    .chain(first.assigned.keys())
+                    .filter(|k| edges.iter().all(|edge| edge.holds(**k, marks, is)))
+                    .filter(|k| last.is_none_or(|l| marks(l).contains(*k)))
+                    .copied()
+                    .collect()
+            };
+        self.tls_arrays = joined(|env| &env.tls_arrays, Env::is_tls_array);
+        self.tls_blocks = joined(|env| &env.tls_blocks, Env::is_tls_block);
+    }
+
+    /// Tells whether a value is the thread's TLS array: `*(gs + 0x58)` or a
+    /// variable holding it.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    pub(super) fn is_tls_array(&self, e: &Expr) -> bool {
+        is_tls_array_expr(e, &self.tls_arrays)
+    }
+
+    /// Tells whether a value is this module's TLS block: the TLS array
+    /// indexed by anything, or a variable holding that.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    pub(super) fn is_tls_block(&self, e: &Expr) -> bool {
+        is_tls_block_expr(e, &self.tls_arrays, &self.tls_blocks)
     }
 }
 

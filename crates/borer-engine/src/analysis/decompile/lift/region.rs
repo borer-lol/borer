@@ -143,7 +143,7 @@ impl Exec<'_, '_> {
         self.protect_flags(&reads);
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
-            self.env.classes.remove(&Key::Slot(o));
+            self.env.forget_object(Key::Slot(o));
             self.env.slot_bits.remove(&o);
         }
     }

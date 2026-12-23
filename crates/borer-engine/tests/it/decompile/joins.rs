@@ -281,3 +281,131 @@ fn an_untouched_parameter_keeps_its_class_after_the_join() {
     assert!(!mixed.contains("sub_140001050("), "{mixed}");
     assert!(!mixed.contains("sub_140001060("), "{mixed}");
 }
+
+/// Decompiles the function `code` opens with, given the singleton
+/// `App::World` at 0x10 of the TLS block and a callee at 0x140001040 whose
+/// result nothing types.
+///
+/// # Arguments
+///
+/// * `code` - The function, at most 0x40 bytes.
+fn with_tls_singleton(code: &[u8]) -> String {
+    let mut image = code.to_vec();
+    image.resize(0x40, 0xcc);
+    image.extend([0x48, 0x8b, 0x01, 0xc3]); // ASM: mov rax,[rcx]; ret
+    let p = program64(&image);
+    let mut a = Analysis::compute(&p);
+    a.classes.tls_slots.insert(0x10, "App::World".to_owned());
+    decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default()
+}
+
+/// A call's result is not the TLS block the register held before the call.
+#[test]
+fn a_call_result_is_not_the_tls_block_its_register_held() {
+    let text = with_tls_singleton(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // ASM: mov rax,gs:[0x58]
+        0x48, 0x8b, 0x04, 0xc8, // ASM: mov rax,[rax+rcx*8]
+        0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0x40, 0x10, // ASM: mov rax,[rax+0x10]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("sub_140001040("), "{text}");
+    assert!(!text.contains("App::World"), "{text}");
+}
+
+/// A copy of a call's result does not become the TLS array when the
+/// register the result came in is given the array.
+///
+/// `rcx` holds the result while `rax` takes the array, so the word at
+/// `rcx + rdi * 8` is no TLS block.
+#[test]
+fn a_copied_result_is_not_the_tls_array_its_register_takes() {
+    let text = with_tls_singleton(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xe8, 0x37, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0xc8, // ASM: mov rcx,rax
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // ASM: mov rax,gs:[0x58]
+        0x48, 0x8b, 0x0c, 0xf9, // ASM: mov rcx,[rcx+rdi*8]
+        0x48, 0x8b, 0x41, 0x10, // ASM: mov rax,[rcx+0x10]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("sub_140001040("), "{text}");
+    assert!(!text.contains("App::World"), "{text}");
+}
+
+/// The TLS block read over the variable that held the TLS array is the
+/// block once a statement assigns it.
+///
+/// Each store writes `rax` out, first as the array and then as
+/// `rax = *(rax + rcx * 8)`, so the slot is read through the variable.
+#[test]
+fn a_tls_block_written_over_its_array_names_the_singleton() {
+    let text = with_tls_singleton(&[
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // ASM: mov rax,gs:[0x58]
+        0x4c, 0x89, 0x02, // ASM: mov [rdx],r8
+        0x48, 0x8b, 0x04, 0xc8, // ASM: mov rax,[rax+rcx*8]
+        0x4c, 0x89, 0x42, 0x08, // ASM: mov [rdx+8],r8
+        0x48, 0x8b, 0x40, 0x10, // ASM: mov rax,[rax+0x10]
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("App::World"), "{text}");
+}
+
+/// The TLS block each arm leaves in a register nothing reads is not what
+/// the variable of that name holds: a copy still names the object it had.
+///
+/// `rbx` is the callee's result, which the text calls `rax`, and each arm
+/// reads the block into the register by another index.
+#[test]
+fn a_tls_block_in_a_register_nothing_reads_marks_no_variable_after_the_join() {
+    let text = with_tls_singleton(&[
+        0x53, // ASM: push rbx
+        0x56, // ASM: push rsi
+        0x57, // ASM: push rdi
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x48, 0x8b, 0xf1, // ASM: mov rsi,rcx
+        0x48, 0x8b, 0xfa, // ASM: mov rdi,rdx
+        0xe8, 0x2e, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x8b, 0xd8, // ASM: mov rbx,rax
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // ASM: mov rax,gs:[0x58]
+        0x48, 0x85, 0xf6, // ASM: test rsi,rsi
+        0x74, 0x06, // ASM: je 0x140001029
+        0x48, 0x8b, 0x04, 0xf0, // ASM: mov rax,[rax+rsi*8]
+        0xeb, 0x04, // ASM: jmp 0x14000102d
+        0x48, 0x8b, 0x04, 0xf8, // ASM: mov rax,[rax+rdi*8]
+        0x48, 0x8b, 0x43, 0x10, // ASM: mov rax,[rbx+0x10]
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5f, // ASM: pop rdi
+        0x5e, // ASM: pop rsi
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("sub_140001040("), "{text}");
+    assert!(!text.contains("App::World"), "{text}");
+}
+
+/// A variable is the TLS block past a join where each arm assigns it the
+/// block, and is not where one arm assigns it something else.
+///
+/// The second function's `rax` is the block or `a2`.
+#[test]
+fn a_variable_is_the_tls_block_after_the_join_only_when_both_arms_assign_it() {
+    let mut code = [
+        0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // ASM: mov rax,gs:[0x58]
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x06, // ASM: je 0x140001014
+        0x48, 0x8b, 0x04, 0xc8, // ASM: mov rax,[rax+rcx*8]
+        0xeb, 0x04, // ASM: jmp 0x140001018
+        0x48, 0x8b, 0x04, 0xd0, // ASM: mov rax,[rax+rdx*8]
+        0x48, 0x8b, 0x40, 0x10, // ASM: mov rax,[rax+0x10]
+        0xc3, // ASM: ret
+    ];
+    let both = with_tls_singleton(&code);
+    assert!(both.contains("App::World"), "{both}");
+    code[0x14..0x18].copy_from_slice(&[0x48, 0x8b, 0xc2, 0x90]); // ASM: mov rax,rdx; nop
+    let one = with_tls_singleton(&code);
+    assert!(!one.contains("App::World"), "{one}");
+}
