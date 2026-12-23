@@ -932,7 +932,7 @@ pub(super) fn settings_keys(p: &Program, a: Option<&Analysis>, apis: &[String]) 
         crate::strings::find_strings(&p.bytes, 4)
             .iter()
             .any(|hit| run(&hit.text))
-            || crate::strings::wide_spans_in(p, 4)
+            || crate::strings::find_wide_spans(p, 4)
                 .iter()
                 .any(|s| run(&s.hit(&p.bytes).text))
     }) {

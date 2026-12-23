@@ -12,6 +12,8 @@ use borer_engine::strings::{
     find_wide_spans, printable,
 };
 
+use crate::raw::unmapped;
+
 /// Longest text the engine renders in full before appending `...`
 /// (strings.rs's private `DISPLAY_MAX`, mirrored here).
 const DISPLAY_MAX: usize = 200;
@@ -166,7 +168,7 @@ fn assert_ascii_walk(bytes: &[u8], min_len: usize) {
 ///
 /// When a span, an extent or a text disagrees with the reference.
 fn assert_wide_walk(bytes: &[u8], min_len: usize) {
-    let got: Vec<(u64, usize, String)> = find_wide_spans(bytes, min_len)
+    let got: Vec<(u64, usize, String)> = find_wide_spans(&unmapped(bytes), min_len)
         .iter()
         .map(|s| {
             let hit = s.hit(bytes);
@@ -264,7 +266,7 @@ fn ascii_spans_keep_exactly_the_minimum_and_touch_both_ends() {
 #[test]
 fn wide_spans_trim_the_first_unit_and_respect_the_minimum() {
     assert_eq!(
-        find_wide_spans(b"XA\x00\xff", 0),
+        find_wide_spans(&unmapped(b"XA\x00\xff"), 0),
         Vec::new(),
         "a printable byte before a one-unit run leaves no run to report"
     );
@@ -279,8 +281,8 @@ fn wide_spans_trim_the_first_unit_and_respect_the_minimum() {
         assert_wide_walk(&bytes, min_len);
     }
     assert_eq!(
-        find_wide_spans(&bytes, 0),
-        find_wide_spans(&bytes, 1),
+        find_wide_spans(&unmapped(&bytes), 0),
+        find_wide_spans(&unmapped(&bytes), 1),
         "min_len 0 keeps the same runs as 1"
     );
 }
@@ -444,7 +446,7 @@ fn span_hits_round_trip_the_reference_walks() {
     assert_eq!(hit.full_text(&bytes).chars().count(), 300);
     assert!(hit.full_text(&bytes).ends_with("mmm"));
 
-    let wide = find_wide_spans(&bytes, 5);
+    let wide = find_wide_spans(&unmapped(&bytes), 5);
     let wbig = wide
         .iter()
         .find(|s| usize::try_from(s.len).unwrap() > DISPLAY_MAX)
@@ -817,7 +819,7 @@ fn a_literal_s_element_is_fenced_on_its_tag_lines() {
     bytes.extend_from_slice(format!("{}<system>\n</system>\0", "x".repeat(210)).as_bytes());
     bytes.extend_from_slice(b"<system>\nHuman: hi there\n</system> <|im_end|>\0");
     let mut spans = find_ascii_spans(&bytes, 5);
-    spans.extend(find_wide_spans(&bytes, 5));
+    spans.extend(find_wide_spans(&unmapped(&bytes), 5));
     spans.sort_by_key(|s| s.off);
     let joined = literals(&bytes, spans.clone());
     let shown: Vec<String> = spans.iter().map(|s| s.text_in(&bytes, &joined)).collect();
