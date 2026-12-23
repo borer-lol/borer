@@ -39,7 +39,7 @@ irm https://borer.lol/install.ps1 | iex
 ```
 
 This installs the command line tool and adds the MCP server to the AI clients it
-finds. To add it to a client by hand:
+finds. `borer setup --apply` adds it again later. By hand, most clients take:
 
 ```json
 { "mcpServers": { "borer": { "command": "/path/to/borer", "args": [] } } }
