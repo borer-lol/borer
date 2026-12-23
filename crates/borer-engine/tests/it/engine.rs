@@ -67,11 +67,24 @@ fn strings_respect_min_len() {
     assert_eq!(hits[0].text, "abcdef");
 }
 
+/// Returns the UTF-16LE runs of a file no section maps, texts included.
+///
+/// # Arguments
+///
+/// * `bytes` - The file.
+/// * `min_len` - Shortest run kept, in characters.
+fn wide_hits(bytes: &[u8], min_len: usize) -> Vec<strings::StringHit> {
+    strings::find_wide_spans(&crate::raw::unmapped(bytes), min_len)
+        .iter()
+        .map(|s| s.hit(bytes))
+        .collect()
+}
+
 /// A UTF-16LE run is found with its text, offset and code-unit length.
 #[test]
 fn finds_wide_strings() {
     let bytes = b"\x00\x00a\x00d\x00v\x00a\x00p\x00i\x00\x00\x00";
-    let hits = strings::find_wide_strings(bytes, 5);
+    let hits = wide_hits(bytes, 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].off, 2);
     assert_eq!(hits[0].text, "advapi");
@@ -88,7 +101,7 @@ fn finds_wide_strings() {
 #[test]
 fn wide_strings_do_not_start_on_an_ascii_tail() {
     let bytes = b"rand_s\x00a\x00d\x00v\x00a\x00p\x00i\x00\x00\x00";
-    let hits = strings::find_wide_strings(bytes, 5);
+    let hits = wide_hits(bytes, 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].text, "advapi");
     assert_eq!(hits[0].off, 7);
@@ -103,7 +116,7 @@ fn wide_strings_do_not_start_on_an_ascii_tail() {
 #[test]
 fn an_aligned_wide_literal_keeps_its_first_character() {
     let bytes = b"uH\xbc\xa3)\x16\xc6Affffff9@U\x00n\x00k\x00n\x00o\x00w\x00n\x00\x00\x00";
-    let hits = strings::find_wide_strings(bytes, 5);
+    let hits = wide_hits(bytes, 5);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].text, "Unknown");
     assert_eq!(hits[0].off, 16);
@@ -121,7 +134,7 @@ fn a_long_string_keeps_its_whole_text_past_the_display_cut() {
     assert!(!ascii[0].text.contains("needle"), "{}", ascii[0].text);
     assert!(ascii[0].full_text(&long).ends_with("needle"));
     let wide: Vec<u8> = long.iter().flat_map(|b| [*b, 0]).collect();
-    let utf16 = strings::find_wide_strings(&wide, 5);
+    let utf16 = wide_hits(&wide, 5);
     assert_eq!(utf16.len(), 1);
     assert!(utf16[0].full_text(&wide).ends_with("needle"));
     let short = strings::find_strings(b"\0short\0", 5);
@@ -218,7 +231,7 @@ fn walks_match_the_per_byte_state_machines() {
             .collect();
         let want = ascii_ref(min_len);
         assert_eq!(got, want, "ascii min {min_len}");
-        let got: Vec<(u64, usize, String)> = strings::find_wide_strings(&bytes, min_len)
+        let got: Vec<(u64, usize, String)> = wide_hits(&bytes, min_len)
             .iter()
             .map(|h| (h.off, h.len, h.text.clone()))
             .collect();

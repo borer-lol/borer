@@ -3,9 +3,8 @@
 use std::fmt::Write as _;
 
 use crate::analysis::Analysis;
-use crate::analysis::stats::Owners;
 use crate::num::saturating_usize;
-use crate::program::Program;
+use crate::program::{Owners, Program};
 use crate::search::eq_mask;
 
 pub mod walk;
@@ -498,26 +497,10 @@ pub fn find_strings(bytes: &[u8], min_len: usize) -> Vec<StringHit> {
 /// word is still checked against the previous word's last byte. Units two
 /// bytes apart form a run, trimmed by one unit if it starts on an ASCII tail.
 ///
-/// # Arguments
-///
-/// * `bytes` - The bytes to scan; offsets in the result are relative to it,
-///   and alignment is that of the offset. A loaded program's walk is
-///   [`wide_spans_in`].
-/// * `min_len` - Shortest run reported, in characters.
-///
-/// # Returns
-///
-/// The runs in offset order.
-pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
-    wide_spans(bytes, min_len, &|off| off)
-}
-
-/// Finds the UTF-16LE runs of a program's file as [`find_wide_spans`] does,
-/// testing alignment on the address a run loads at.
-///
-/// The address is the one [`Program::offset_to_va`] answers and the string
-/// tables print: the first-declared section covering the offset. A run no
-/// section maps is tested on its file offset.
+/// The tail's alignment is tested on the address the run loads at, the one
+/// [`Program::offset_to_va`] answers and the string tables print: the
+/// first-declared section covering the offset decides. A run no section
+/// maps is tested on its file offset.
 ///
 /// # Arguments
 ///
@@ -527,44 +510,7 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
 /// # Returns
 ///
 /// The runs in offset order, as file offsets.
-pub(crate) fn wide_spans_in(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
-    let owners = Owners::of(p);
-    wide_spans(&p.bytes, min_len, &|off| {
-        owners.at(p, off).map_or(off, |(_, va)| va)
-    })
-}
-
-/// Finds a program's ASCII and UTF-16LE runs ([`find_strings`],
-/// [`wide_spans_in`]), with each run's text materialized.
-///
-/// # Arguments
-///
-/// * `p` - The loaded program.
-/// * `min_len` - Shortest run reported, in characters.
-///
-/// # Returns
-///
-/// The runs in offset order.
-pub(crate) fn hits_in(p: &Program, min_len: usize) -> Vec<StringHit> {
-    let mut hits = find_strings(&p.bytes, min_len);
-    hits.extend(wide_spans_in(p, min_len).iter().map(|s| s.hit(&p.bytes)));
-    hits.sort_by_key(|h| h.off);
-    hits
-}
-
-/// The scan behind [`find_wide_spans`] and [`wide_spans_in`].
-///
-/// # Arguments
-///
-/// * `bytes` - The bytes to scan.
-/// * `min_len` - Shortest run reported, in characters.
-/// * `place` - Maps a run's offset to the position its alignment is tested
-///   at.
-///
-/// # Returns
-///
-/// The runs in offset order.
-fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<RawStringSpan> {
+pub fn find_wide_spans(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
     /// Reports one run of units spanning `first..end`.
     ///
     /// A run the trim empties reports nothing, at any minimum: a run of
@@ -574,25 +520,27 @@ fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<R
     /// # Arguments
     ///
     /// * `spans` - Where the run goes.
-    /// * `bytes` - The buffer scanned.
+    /// * `p` - The program scanned.
+    /// * `owners` - Its section runs, for a run's address.
     /// * `first` - Offset of the run's first unit's low byte.
     /// * `end` - Offset one past the run's last unit's high byte.
     /// * `min_len` - Shortest run reported, in code units.
-    /// * `place` - Maps an offset to where its alignment is tested.
     fn emit(
         spans: &mut Vec<RawStringSpan>,
-        bytes: &[u8],
+        p: &Program,
+        owners: &Owners,
         first: usize,
         end: usize,
         min_len: usize,
-        place: &dyn Fn(u64) -> u64,
     ) {
         if (end - first) / 2 < min_len {
             return;
         }
+        let off = crate::num::from_usize(first);
+        let va = owners.at(p, off).map_or(off, |(_, va)| va);
         let start = if ascii_tail(
-            &bytes[first.saturating_sub(TAIL_SCAN_MAX)..first],
-            place(crate::num::from_usize(first)).is_multiple_of(crate::num::from_usize(WIDE_ALIGN)),
+            &p.bytes[first.saturating_sub(TAIL_SCAN_MAX)..first],
+            va.is_multiple_of(crate::num::from_usize(WIDE_ALIGN)),
         ) {
             first + 2
         } else {
@@ -615,23 +563,23 @@ fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<R
     /// # Arguments
     ///
     /// * `spans` - Where a finished run goes.
-    /// * `bytes` - The buffer scanned.
+    /// * `p` - The program scanned.
+    /// * `owners` - Its section runs, for a run's address.
     /// * `run` - The run being built: its first unit's low byte and its end.
     /// * `lo` - The unit's low byte's offset.
     /// * `min_len` - Shortest run reported, in code units.
-    /// * `place` - Maps an offset to where its alignment is tested.
     fn see(
         spans: &mut Vec<RawStringSpan>,
-        bytes: &[u8],
+        p: &Program,
+        owners: &Owners,
         run: &mut Option<(usize, usize)>,
         lo: usize,
         min_len: usize,
-        place: &dyn Fn(u64) -> u64,
     ) {
         match *run {
             Some((first, end)) if lo == end => *run = Some((first, end + 2)),
             Some((first, end)) => {
-                emit(spans, bytes, first, end, min_len, place);
+                emit(spans, p, owners, first, end, min_len);
                 *run = Some((lo, lo + 2));
             }
             None => *run = Some((lo, lo + 2)),
@@ -640,6 +588,8 @@ fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<R
 
     let mut spans = Vec::new();
     let mut run: Option<(usize, usize)> = None;
+    let bytes = &p.bytes;
+    let owners = Owners::of(p);
     let (words, tail) = bytes.as_chunks::<8>();
     for (k, w) in words.iter().enumerate() {
         let flags = eq_mask(u64::from_le_bytes(*w), 0);
@@ -648,7 +598,7 @@ fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<R
             let z = k * 8 + saturating_usize(u64::from(m.trailing_zeros())) / 8;
             m &= m - 1;
             if let Some(lo) = z.checked_sub(1).filter(|lo| printable(bytes[*lo])) {
-                see(&mut spans, bytes, &mut run, lo, min_len, place);
+                see(&mut spans, p, &owners, &mut run, lo, min_len);
             }
         }
     }
@@ -658,34 +608,31 @@ fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<R
                 .checked_sub(1)
                 .filter(|lo| printable(bytes[*lo]))
         {
-            see(&mut spans, bytes, &mut run, lo, min_len, place);
+            see(&mut spans, p, &owners, &mut run, lo, min_len);
         }
     }
     if let Some((first, end)) = run {
-        emit(&mut spans, bytes, first, end, min_len, place);
+        emit(&mut spans, p, &owners, first, end, min_len);
     }
     spans
 }
 
-/// Finds runs of UTF-16LE code units at least `min_len` characters long,
-/// with each run's text materialized.
-///
-/// The spans come from [`find_wide_spans`]; this walk answers with the
-/// full rows, text and all.
+/// Finds a program's ASCII and UTF-16LE runs ([`find_strings`],
+/// [`find_wide_spans`]), with each run's text materialized.
 ///
 /// # Arguments
 ///
-/// * `bytes` - The bytes to scan; offsets in the result are relative to it.
+/// * `p` - The loaded program.
 /// * `min_len` - Shortest run reported, in characters.
 ///
 /// # Returns
 ///
 /// The runs in offset order.
-pub fn find_wide_strings(bytes: &[u8], min_len: usize) -> Vec<StringHit> {
-    find_wide_spans(bytes, min_len)
-        .into_iter()
-        .map(|s| s.hit(bytes))
-        .collect()
+pub(crate) fn hits_in(p: &Program, min_len: usize) -> Vec<StringHit> {
+    let mut hits = find_strings(&p.bytes, min_len);
+    hits.extend(find_wide_spans(p, min_len).iter().map(|s| s.hit(&p.bytes)));
+    hits.sort_by_key(|h| h.off);
+    hits
 }
 
 /// Drops the runs that are instruction bytes rather than text.
@@ -858,16 +805,20 @@ pub fn ascii_tail(before: &[u8], aligned: bool) -> bool {
 /// If a short binary prefix removes the first wide character.
 #[test]
 fn an_unaligned_wide_literal_keeps_its_first_character() {
+    let raw = |bytes: &[u8]| {
+        let arch = crate::program::Arch::Unknown;
+        Program::raw(bytes.to_vec(), arch, 0, None, Vec::new())
+    };
     for pad in 1..=4 {
         let mut bytes = vec![0xff; pad];
         bytes.extend_from_slice(b"xA\0B\0C\0D\0E\0F\0");
-        let hits = find_wide_strings(&bytes, 6);
+        let hits = hits_in(&raw(&bytes), 6);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].off, crate::num::from_usize(pad + 1));
         assert_eq!(hits[0].text, "ABCDEF");
     }
-    assert!(find_wide_spans(b"XA\0\xff", 0).is_empty());
-    assert!(find_wide_spans(b"\xff\0XA\0\xff", 0).is_empty());
+    assert!(find_wide_spans(&raw(b"XA\0\xff"), 0).is_empty());
+    assert!(find_wide_spans(&raw(b"\xff\0XA\0\xff"), 0).is_empty());
 }
 
 /// Tells whether the two bytes at `i` form a printable UTF-16LE ASCII unit.
@@ -882,7 +833,7 @@ fn wide_unit(bytes: &[u8], i: usize) -> bool {
 
 /// Tells whether a UTF-16LE run may begin at `va`.
 ///
-/// The address form of the rule [`find_wide_strings`] applies: a run on an
+/// The rule [`find_wide_spans`] applies, for one address: a run on an
 /// ASCII tail ([`ascii_tail`]) starts on the last character of an adjacent
 /// ASCII string rather than on a string of its own.
 ///
@@ -1324,7 +1275,7 @@ pub fn injection_tsv(p: &Program, spec: &str) -> Result<String, String> {
         }
     }
     let mut spans = find_ascii_spans(&p.bytes, 6);
-    spans.extend(wide_spans_in(p, 6));
+    spans.extend(find_wide_spans(p, 6));
     spans.sort_by_key(|s| s.off);
     let (mut total, mut page) = (0usize, Vec::new());
     let mut wide = String::new();
