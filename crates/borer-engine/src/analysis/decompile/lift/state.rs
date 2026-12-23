@@ -1,6 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
+use super::region::{bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
@@ -544,7 +545,8 @@ impl<'a> Exec<'_, 'a> {
             .slot_bits
             .iter()
             .filter(|(o, bits)| {
-                (**o != k || **bits != ty.bits()) && ranges_overlap(**o, **bits, k, ty.bits())
+                (**o != k || **bits != ty.bits())
+                    && ranges_overlap(**o, bytes_of(**bits), k, bytes_of(ty.bits()))
             })
             .map(|(o, _)| *o)
             .collect();
@@ -613,7 +615,7 @@ impl<'a> Exec<'_, 'a> {
             .slot_def
             .range(k.saturating_sub(SLOT_BYTES_MAX - 1)..end)
             .map(|(d, b)| (*d, *b))
-            .filter(|&(d, b)| ranges_overlap(d, b, k, bits))
+            .filter(|&(d, b)| ranges_overlap(d, bytes_of(b), k, bytes_of(bits)))
             .collect();
         match *stores.as_slice() {
             [(d, dbits)]
@@ -1000,7 +1002,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `writes_out` - Whether the access about to run writes slots out:
     ///   a partial overwrite of a pending store, or an access through a
     ///   computed frame address ([`Exec::settle_frame_region`]).
-    fn pending(&self, writes_out: bool) -> Vec<Key> {
+    pub(super) fn pending(&self, writes_out: bool) -> Vec<Key> {
         if !writes_out {
             return Vec::new();
         }
@@ -1018,7 +1020,9 @@ impl<'a> Exec<'_, 'a> {
     /// store at a wider width, writes that store out first (its text
     /// variable must hold the bytes the new store keeps). Readers of the old
     /// slot value in the environment stay valid because the lazy store
-    /// changes nothing in the text yet; a stored value that reads a slot
+    /// changes nothing in the text yet, and writing it out protects them;
+    /// those that read its bytes at another offset are written out here
+    /// ([`Exec::settle_overwritten`]). A stored value that reads a slot
     /// written out so is copied into a temporary first, since it was read
     /// before that store (`mov ecx,[rsp+58h]; mov [rsp+58h],rbx; ...; mov
     /// [rsp+58h],ecx`).
@@ -1042,7 +1046,7 @@ impl<'a> Exec<'_, 'a> {
         if matches!(access, Access::StoreInt(_)) {
             self.forget_interface(k);
         }
-        let (ty, v) = self.ctx.frame.store(k, ty, v);
+        let (ty, mut v) = self.ctx.frame.store(k, ty, v);
         self.note_slot(k, ty);
         let widest = self.slot_def.entry(k).or_default();
         *widest = (*widest).max(ty.bits());
@@ -1051,17 +1055,17 @@ impl<'a> Exec<'_, 'a> {
             self.float_def.insert(k);
         }
         let bits = ty.bits();
+        let bytes = bytes_of(bits);
         let overlapping: Vec<i64> = self
             .env
             .slot_bits
             .iter()
             .filter(|(o, obits)| {
-                (**o != k || bits < **obits) && ranges_overlap(**o, **obits, k, bits)
+                (**o != k || bits < **obits) && ranges_overlap(**o, bytes_of(**obits), k, bytes)
             })
             .map(|(o, _)| *o)
             .collect();
-        let pending = self.pending(!overlapping.is_empty());
-        let v = self.hold_pending_reads(v, ty, &pending);
+        self.settle_overwritten(k, bytes, !overlapping.is_empty(), &mut v, ty);
         for o in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
             self.env.slot_bits.remove(&o);
@@ -1875,6 +1879,17 @@ impl<'a> Exec<'_, 'a> {
             .filter(|(_, v)| v.mem_dependent())
             .map(|(k, _)| *k)
             .collect();
+        self.write_out_readers(readers);
+        self.protect_flags(&|e: &Expr| e.mem_dependent());
+    }
+
+    /// Writes out the values of `readers`, which read what is about to
+    /// change; a register nothing reads later is forgotten instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `readers` - The variables, in the order written.
+    pub(super) fn write_out_readers(&mut self, readers: Vec<Key>) {
         for r in readers {
             if self.dead_reg(r) {
                 self.forget_dead(r);
@@ -1882,7 +1897,6 @@ impl<'a> Exec<'_, 'a> {
                 self.materialize(r, &mut Vec::new(), None);
             }
         }
-        self.protect_flags(&|e: &Expr| e.mem_dependent());
     }
 
     /// Tells whether register `k` is read by no later instruction, so its

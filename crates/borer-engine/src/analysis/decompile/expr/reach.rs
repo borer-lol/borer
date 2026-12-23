@@ -1,7 +1,7 @@
 //! What a computed frame address may reach: the slots a read through it
 //! may read, and whether it may land below its base.
 
-use super::{Expr, Key, Op, known_bits, min_opt};
+use super::{Expr, Key, Op, Ty, known_bits, min_opt};
 
 impl Expr {
     /// Tells whether the expression may read text variable `k`: it reads
@@ -55,11 +55,43 @@ impl Expr {
         matches!(k, Key::Slot(o) if base <= o)
     }
 
+    /// Tells whether the expression reads, by its own offset, a stack slot
+    /// that satisfies `pred`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over a slot's offset and the type it is read
+    ///   at, `None` where only the slot's name is read.
+    pub(in crate::analysis::decompile) fn reads_slot(
+        &self,
+        pred: &dyn Fn(i64, Option<Ty>) -> bool,
+    ) -> bool {
+        match self {
+            Expr::Deref(a, ty) => match **a {
+                Expr::Sp(o) => pred(o, Some(*ty)),
+                _ => a.reads_slot(pred),
+            },
+            Expr::Var(Key::Slot(o)) => pred(*o, None),
+            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => false,
+            Expr::Bin(_, l, r) => l.reads_slot(pred) || r.reads_slot(pred),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.reads_slot(pred)
+            }
+            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(|a| a.reads_slot(pred)),
+            Expr::Cond(c) => c.flags.any_operand(&|e| e.reads_slot(pred)),
+            Expr::Ternary(c, a, b) => {
+                c.flags.any_operand(&|e| e.reads_slot(pred))
+                    || a.reads_slot(pred)
+                    || b.reads_slot(pred)
+            }
+        }
+    }
+
     /// The lowest frame offset the expression reads through a computed
     /// address from: `k` for `*(&local + x)`, any offset when `x` may
     /// reach below it ([`Expr::reaches_below`]), never for a slot read
     /// whole.
-    pub(super) fn frame_read_base(&self) -> Option<i64> {
+    pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,
