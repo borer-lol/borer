@@ -13,7 +13,7 @@ use crate::isa::x86::{
     st_depth_mod8, xmm_slot,
 };
 use crate::num::{from_usize, lo8, lo32};
-use crate::program::{BinaryFormat, Program};
+use crate::program::{BinaryFormat, Program, Section};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod a32;
@@ -459,6 +459,10 @@ pub fn fill_byte(seed: u64, a: u64) -> u8 {
 /// zero-filled tail as scratch), so serving them lets the run continue
 /// where a file-only view would fault.
 ///
+/// The zero fill begins past the file bytes the section's header states
+/// ([`Section::stated`]). Bytes a truncated file lost are not zero but
+/// unknown, so a read of one is a read of missing memory.
+///
 /// The headers are the file bytes before the first section's, padded to
 /// a page; the rest of the gap below the first section is not mapped.
 /// Reading on through the file there served a section's bytes at an
@@ -473,16 +477,17 @@ pub fn fill_byte(seed: u64, a: u64) -> u8 {
 ///
 /// # Returns
 ///
-/// The byte, or `None` when no mapping the loader would make covers `va`.
+/// The byte, or `None` when no mapping the loader would make covers `va`
+/// or the file is cut short before the byte it states there.
 fn image_byte(program: &Program, va: u64) -> Option<u8> {
     if let Some(b) = program.read_va_upto(va, 1).and_then(|s| s.first().copied()) {
         return Some(b);
     }
-    if program.sections.iter().any(|s| {
-        let mapped = (s.span().end - s.va.0).wrapping_add(PAGE - 1) & !(PAGE - 1);
-        va >= s.va.0 && va - s.va.0 < mapped
-    }) {
-        return Some(0);
+    let tail = |s: &&Section| va >= s.va.0 && (va - s.va.0) & !(PAGE - 1) < s.span().end - s.va.0;
+    let undeclared = || program.sections.iter().find(tail);
+    if let Some(s) = program.declared_at(va).or_else(undeclared) {
+        let lost = s.file_size..s.stated();
+        return (!lost.contains(&va.saturating_sub(s.va.0))).then_some(0);
     }
     let base = program.image_base;
     let first = program.sections.iter().map(|s| s.va.0).min();
