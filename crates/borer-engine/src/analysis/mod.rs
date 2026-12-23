@@ -509,19 +509,28 @@ impl Signature {
     ///
     /// * `places` - How many argument places its code reads or a call passes.
     pub(crate) fn takes_object(&self, places: usize) -> bool {
+        self.object_when(|| places > self.params.len() + usize::from(self.by_pointer))
+    }
+
+    /// Tells whether the function takes an object, by the string's words or,
+    /// where they leave it open for a qualified name, by `shown`.
+    ///
+    /// # Arguments
+    ///
+    /// * `shown` - Tells whether something beside the string's words shows
+    ///   an object, asked only where they leave it open.
+    pub(crate) fn object_when(&self, shown: impl FnOnce() -> bool) -> bool {
         match self.object {
             ObjectClaim::Static => false,
             ObjectClaim::Virtual | ObjectClaim::Method => true,
-            ObjectClaim::Unsaid => {
-                self.class().is_some() && places > self.params.len() + usize::from(self.by_pointer)
-            }
+            ObjectClaim::Unsaid => self.class().is_some() && shown(),
         }
     }
 
     /// Tells whether the string leaves room for an object, however many
     /// argument places there are.
     pub(crate) fn may_take_object(&self) -> bool {
-        self.takes_object(usize::MAX)
+        self.object_when(|| true)
     }
 }
 

@@ -2719,7 +2719,7 @@ impl Exec<'_, '_> {
             } else {
                 p.checked_sub(lead)
                     .and_then(|j| sig.params.get(j))
-                    .map(|t| crate::analysis::vtables::object_type(t))
+                    .map(|t| crate::analysis::vtables::object_type(t).to_owned())
             };
             if let Some(t) = ty.filter(|t| !t.is_empty()) {
                 self.env.slot_types.insert(k, t);
