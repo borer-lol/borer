@@ -60,7 +60,7 @@ pub const RESOURCES: &[(&str, &str)] = &[
     ),
     (
         "borer://checks",
-        "Functions that decide whether a key, serial or license is valid, with the constants they test against",
+        "Functions that decide whether a key, serial or license is valid, with the constants they test against, and those that test what they read from input; reads at most 256 calling functions of input APIs, none over 32768 instructions or 4096 blocks and 262144 instructions or 131072 blocks in all, and its first line counts what each bound left unread",
     ),
     (
         "borer://antianalysis",

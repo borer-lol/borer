@@ -121,8 +121,9 @@ enum Passed {
 /// Fewest resolver callers worth decompiling across the cores.
 const RESOLVER_PAR_MIN: usize = 8;
 
-/// Most resolver callers read, the lowest addresses first; the rest are
-/// counted, so thousands of callers cannot hold the triage that reads them.
+/// Most callers one read takes ([`within_bounds`]), the lowest addresses
+/// first; the rest are counted, so thousands of callers cannot hold the
+/// triage that reads them.
 const RESOLVER_CALLERS_MAX: usize = 256;
 
 /// Most instructions the read resolver callers hold together, the lowest
@@ -611,7 +612,8 @@ fn resolver_calls(
     sites.filter(|_| !raised())
 }
 
-/// Picks the resolver callers to read, in address order.
+/// Picks the callers of a resolver or an input API to read, in address
+/// order.
 ///
 /// None is too large on its own ([`calls::Size::too_large`]), at most
 /// [`RESOLVER_CALLERS_MAX`] are read, and together they hold no more than
@@ -626,7 +628,7 @@ fn resolver_calls(
 /// # Returns
 ///
 /// The callers to read, and how many of all were read and each bound left.
-fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
+pub(super) fn within_bounds(a: &Analysis, callers: &[u64]) -> (Vec<u64>, Coverage<Caller>) {
     let mut read = Vec::new();
     let (mut large, mut past_count, mut past_total) = (0, 0, 0);
     let mut spent = Size::default();
@@ -1087,6 +1089,29 @@ mod tests {
             &bounds
         ));
     }
+
+    /// The catalog's description of `borer://checks` states the bounds the
+    /// read of the input API callers shares with the resolver read.
+    ///
+    /// # Panics
+    ///
+    /// When a bound is missing from the description.
+    #[test]
+    fn the_catalog_states_the_input_reader_bounds() {
+        let instructions = super::calls::CALLER_INSTRUCTIONS_MAX;
+        let blocks = crate::analysis::decompile::export::BUDGET_BLOCKS;
+        assert!(crate::answer::catalog::states_bounds(
+            "borer://checks",
+            &[
+                ("at most", super::RESOLVER_CALLERS_MAX, "calling functions"),
+                ("none over", instructions, "instructions"),
+                ("or", blocks, "blocks and"),
+                ("and", super::RESOLVER_INSTRUCTIONS_TOTAL, "instructions"),
+                ("or", super::RESOLVER_BLOCKS_TOTAL, "blocks in all"),
+            ]
+        ));
+    }
+
     /// A resolver caller whose decompile is cancelled gives no calls, so it
     /// counts as unread; read whole it gives its one call.
     ///
