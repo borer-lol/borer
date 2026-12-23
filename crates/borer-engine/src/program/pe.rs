@@ -1016,6 +1016,9 @@ pub(super) struct PeTables {
     /// What the exception directory states ([`pdata`]), read first so
     /// that its heap is charged to the allowance.
     pub(super) unwinds: Unwinds,
+    /// Where the exception directory lies and its length, as the data
+    /// directory states them.
+    exception_table: Option<(u64, u64)>,
 }
 
 /// What [`read_tls`] read of a PE's TLS directory: the callbacks travel with
@@ -1031,8 +1034,8 @@ pub(super) struct Tls {
 }
 
 impl PeTables {
-    /// Moves why each table was not read, and what the tables were
-    /// allowed, into the header facts `h`.
+    /// Moves why each table was not read, what the tables were allowed,
+    /// and where the exception directory lies into the header facts `h`.
     ///
     /// # Arguments
     ///
@@ -1041,6 +1044,7 @@ impl PeTables {
         h.implausible_imports = self.refused_imports;
         h.implausible_exports = self.refused_exports;
         h.table_allowance = self.allowance;
+        h.exception_table = self.exception_table;
     }
 }
 
@@ -1135,9 +1139,15 @@ pub(super) fn pe_symbols(
         allowance.saturating_sub(from_usize(spent))
     };
     let walk = |kind, left| ImportWalk::new(kind, bytes, &layout, pe.is_64, left);
+    let exception_table = pe
+        .header
+        .optional_header
+        .and_then(|o| o.data_directories.get_exception_table().copied())
+        .and_then(|d| Some((rva_to_va(pe.image_base, d.virtual_address)?, d.size.into())));
     let mut tables = PeTables {
         unwinds,
         allowance: whole,
+        exception_table,
         ..PeTables::default()
     };
     let mut damage = Damages::default();

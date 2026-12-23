@@ -107,6 +107,57 @@ pub fn funclets(program: &Program) -> Vec<Funclet> {
     out
 }
 
+/// Tells whether the x64 exception table registers a handler for the code
+/// at `va`, understood or not.
+///
+/// The entry is found by the binary search Windows dispatches an exception
+/// with, in the file's own table: the loader keeps no handler of an entry
+/// past the heap bar or of unwind info whose version it does not know. The
+/// flags sit in the same bits in every version. A chained or indirect entry
+/// leaves the handler to another one, and counts as registering it.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The address, a function's entry.
+///
+/// # Returns
+///
+/// `Some(false)` without a table or an entry covering `va`, `None` when the
+/// entry or its unwind info cannot be read.
+pub(crate) fn registers_handler(program: &Program, va: u64) -> Option<bool> {
+    /// Bytes of one `RUNTIME_FUNCTION` entry.
+    const ENTRY_LEN: u64 = 12;
+    /// The bits of the unwind info's first byte below its flags.
+    const VERSION_BITS: u32 = 3;
+    let Some((table, len)) = program.headers.exception_table.filter(|_| program.is_64) else {
+        return Some(false);
+    };
+    let field = |k: u64, at: u64| {
+        let entry = table.checked_add(k.checked_mul(ENTRY_LEN)?)?;
+        let rva = read_u32(program, entry.checked_add(at)?)?;
+        program.image_base.checked_add(u64::from(rva))
+    };
+    let (mut from, mut to) = (0, len / ENTRY_LEN);
+    while from < to {
+        let middle = from.midpoint(to);
+        if field(middle, 0)? <= va {
+            from = middle + 1;
+        } else {
+            to = middle;
+        }
+    }
+    let Some(entry) = from.checked_sub(1) else {
+        return Some(false);
+    };
+    if field(entry, 4)? <= va {
+        return Some(false);
+    }
+    let unwind = field(entry, 8)?;
+    let head = *program.read_va(unwind, 1)?.first()?;
+    Some(unwind & 1 != 0 || head >> VERSION_BITS != 0)
+}
+
 /// Lists where the functions the x64 exception tables name resume after
 /// a handler: code of the parent that none of the parent's instructions
 /// reaches, since only the runtime jumps there.
