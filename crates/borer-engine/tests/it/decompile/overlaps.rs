@@ -21,6 +21,11 @@ const COPY_64: [u8; 17] = [
     0x00, // ASM: vmovups [rsp+0x30],zmm0
 ];
 
+/// `vmovdqu64 [rsp+0x30],ymm0`, which the lifter does not model.
+const UNMODELED_32: [u8; 11] = [
+    0x62, 0xf1, 0xfe, 0x28, 0x7f, 0x84, 0x24, 0x30, 0x00, 0x00, 0x00,
+]; // ASM: vmovdqu64 [rsp+0x30],ymm0
+
 /// Returns the text of a program's entry before the cleanup, whose lines
 /// stand in the order the lifter wrote them.
 ///
@@ -88,6 +93,13 @@ fn a_slot_is_read_before_the_wide_store_that_covers_it() {
     ordered(&read_then(0x68, &COPY_64), "= local_8;", "local_40 = ");
 }
 
+/// A slot read before a store without a model is read before its comment.
+#[test]
+fn a_slot_is_read_before_the_unmodeled_store_that_covers_it() {
+    let text = read_then(0x48, &UNMODELED_32);
+    ordered(&text, "= local_28;", "/* asm: vmovdqu64");
+}
+
 /// Asserts that the slots right below and right above the 32 bytes at
 /// `[rsp+0x30]` that `store` writes are still read where they are used.
 ///
@@ -111,6 +123,12 @@ fn neighbors_stay_pending(store: &[u8]) {
 #[test]
 fn a_slot_beside_a_wide_store_keeps_its_read_pending() {
     neighbors_stay_pending(&COPY_32);
+}
+
+/// So does one beside a store without a model.
+#[test]
+fn a_slot_beside_an_unmodeled_store_keeps_its_read_pending() {
+    neighbors_stay_pending(&UNMODELED_32);
 }
 
 /// Asserts that a constant stored at `[rsp+0x48]` is not what the slot is
@@ -142,6 +160,12 @@ fn ends_the_constant_it_covers(store: &[u8]) {
 #[test]
 fn a_wide_store_ends_the_constant_it_covers() {
     ends_the_constant_it_covers(&COPY_32);
+}
+
+/// A store without a model ends the constant it covers.
+#[test]
+fn an_unmodeled_store_ends_the_constant_it_covers() {
+    ends_the_constant_it_covers(&UNMODELED_32);
 }
 
 /// A store only the upper half of a 32-byte load reads is no dead store.

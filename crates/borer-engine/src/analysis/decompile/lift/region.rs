@@ -60,16 +60,15 @@ impl Exec<'_, '_> {
     /// * `k` - The slot's offset.
     /// * `bytes` - The store's length.
     /// * `writes_out` - Whether the store writes other pending stores out.
-    /// * `v` - The stored value, copied into a temporary when it reads a
-    ///   variable that may be written out, or bytes it overwrites.
-    /// * `ty` - Its type.
+    /// * `stored` - The stored value, where it has a model, and its type:
+    ///   copied into a temporary when it reads a variable that may be
+    ///   written out, or bytes it overwrites.
     pub(super) fn settle_overwritten(
         &mut self,
         k: i64,
         bytes: i64,
         writes_out: bool,
-        v: &mut Expr,
-        ty: Ty,
+        stored: Option<(&mut Expr, Ty)>,
     ) {
         let wide = self.env.wide_reads.clone();
         let word = self.ctx.conv.word;
@@ -92,7 +91,9 @@ impl Exec<'_, '_> {
             .map(|(r, _)| *r)
             .collect();
         let pending = self.pending(writes_out || !readers.is_empty());
-        if pending.iter().any(|r| v.may_read(*r)) || (settles && reads(v)) {
+        if let Some((v, ty)) = stored
+            && (pending.iter().any(|r| v.may_read(*r)) || (settles && reads(v)))
+        {
             *v = self.tmp_of(v, ty);
         }
         self.write_out_readers(readers);
