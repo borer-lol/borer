@@ -81,9 +81,16 @@ const AT_SPECIFICATION: u64 = 0x47;
 const FORM_IMPLICIT_CONST: u64 = 0x21;
 /// `DW_AT_type`: the entry describing this one's type.
 const AT_TYPE: u64 = 0x49;
-/// `DW_FORM_ref_addr`, the one reference form that is section-relative; every
-/// other is relative to its own unit.
+/// `DW_FORM_ref_addr`: a reference that counts from the section's start.
 const FORM_REF_ADDR: u64 = 0x10;
+/// `DW_FORM_ref1`: a one-byte reference that counts from its own unit, as
+/// `DW_FORM_ref2` to `DW_FORM_ref_udata` do.
+const FORM_REF1: u64 = 0x11;
+/// `DW_FORM_ref_udata`: the last of the references that count from their unit.
+const FORM_REF_UDATA: u64 = 0x15;
+/// A section offset no entry sits at, since every unit opens with a header:
+/// where a reference in a form this does not follow goes.
+const NOWHERE: u64 = 0;
 /// `DW_TAG_pointer_type`.
 const TAG_POINTER: u64 = 0x0f;
 /// `DW_TAG_reference_type`.
@@ -873,11 +880,11 @@ struct Entry {
     /// `DW_AT_low_pc`.
     low_pc: Option<u64>,
     /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is,
-    /// and whether the reference was relative to its unit.
-    origin: Option<(u64, bool)>,
-    /// `DW_AT_type`: the entry describing this one's type, and whether the
-    /// reference was relative to its unit.
-    type_ref: Option<(u64, bool)>,
+    /// absolute in the section.
+    origin: Option<u64>,
+    /// `DW_AT_type`: the entry describing this one's type, absolute in the
+    /// section.
+    type_ref: Option<u64>,
     /// `DW_AT_frame_base`: where a subprogram's locals count from.
     frame_base: Option<Vec<u8>>,
     /// `DW_AT_location`: where a variable lives.
@@ -892,6 +899,26 @@ struct Entry {
     const_value: Option<u64>,
     /// `DW_AT_upper_bound` plus one, or `DW_AT_count`: a subrange's length.
     count: Option<u64>,
+}
+
+/// Returns the section offset a reference names.
+///
+/// A signature (`DW_FORM_ref_sig8`) and an offset into a supplementary file
+/// (`DW_FORM_ref_sup4`, `DW_FORM_ref_sup8`) name no entry of this section, so
+/// they go to [`NOWHERE`] and read as unresolved, never as the entry that
+/// happens to sit at their value.
+///
+/// # Arguments
+///
+/// * `form` - `DW_FORM_*` of the reference.
+/// * `v` - The value as stored.
+/// * `unit_base` - The section offset of the unit's header.
+fn referred(form: u64, v: u64, unit_base: u64) -> u64 {
+    match form {
+        FORM_REF_ADDR => v,
+        FORM_REF1..=FORM_REF_UDATA => unit_base.saturating_add(v),
+        _ => NOWHERE,
+    }
 }
 
 /// What one entry contributes to reading a type: its kind, its name, and
@@ -918,14 +945,12 @@ struct TypeNode {
 /// * `here` - Section offset of the current DIE.
 /// * `tag` - `DW_TAG_*` of the current DIE.
 /// * `entry` - Parsed attributes of the current DIE.
-/// * `inner` - Resolved `DW_AT_type` section offset, if any.
 fn record_type_node(
     nodes: &mut BTreeMap<u64, TypeNode>,
     text: &mut Text,
     here: u64,
     tag: u64,
     entry: &Entry,
-    inner: Option<u64>,
 ) {
     if !matches!(
         tag,
@@ -947,7 +972,7 @@ fn record_type_node(
             TypeNode {
                 tag,
                 name: entry.name.clone(),
-                inner,
+                inner: entry.type_ref,
                 scalar: entry.encoding.zip(entry.byte_size),
             },
         );
@@ -1329,10 +1354,10 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     (AT_NAME, Value::Text(t)) => entry.name = Some(t),
                     (AT_LOW_PC, Value::Int(v)) => entry.low_pc = Some(v),
                     (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
-                        entry.origin = Some((v, a.form != FORM_REF_ADDR));
+                        entry.origin = Some(referred(a.form, v, unit_base));
                     }
                     (AT_TYPE, Value::Int(v)) => {
-                        entry.type_ref = Some((v, a.form != FORM_REF_ADDR));
+                        entry.type_ref = Some(referred(a.form, v, unit_base));
                     }
                     (AT_FRAME_BASE, Value::Expr(b)) => entry.frame_base = Some(b),
                     (AT_LOCATION, Value::Expr(b)) => entry.location = Some(b),
@@ -1354,23 +1379,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             {
                 by_offset.insert(here, n.clone());
             }
-            let absolute = |r: Option<(u64, bool)>| {
-                r.map(|(v, unit_relative)| {
-                    if unit_relative {
-                        unit_base.saturating_add(v)
-                    } else {
-                        v
-                    }
-                })
-            };
-            record_type_node(
-                &mut nodes,
-                text,
-                here,
-                abbreviation.tag,
-                &entry,
-                absolute(entry.type_ref),
-            );
+            record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
                 && globals.len() + unit_globals.len() < GLOBALS_MAX
@@ -1387,7 +1396,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                         Some(_) | None => None,
                     });
                 if addr.is_some() || (open.is_empty() && entry.location.is_none()) {
-                    unit_globals.push((name.to_string(), addr, absolute(entry.type_ref)));
+                    unit_globals.push((name.to_string(), addr, entry.type_ref));
                 }
             }
             if abbreviation.tag == TAG_SUBRANGE
@@ -1402,14 +1411,14 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             if abbreviation.tag == TAG_SUBPROGRAM
                 && let Some(low_pc) = entry.low_pc
             {
-                match (&entry.name, absolute(entry.origin)) {
+                match (&entry.name, entry.origin) {
                     (Some(name), _) => {
                         if !text.copy_above(name.len(), reserve) {
                             break;
                         }
                         open.extend(abbreviation.children.then_some(out.len()));
                         open_level.extend(abbreviation.children.then_some(depth.len()));
-                        unresolved.push((out.len(), absolute(entry.type_ref)));
+                        unresolved.push((out.len(), entry.type_ref));
                         bases.push(
                             entry.frame_base.as_deref().and_then(|expr| {
                                 frame_base(expr, i64::try_from(address_size).ok()?)
@@ -1437,7 +1446,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 if !text.copy_above(name.len(), reserve) {
                     break;
                 }
-                unresolved_params.push((owner, f.parameters.len(), absolute(entry.type_ref)));
+                unresolved_params.push((owner, f.parameters.len(), entry.type_ref));
                 f.parameters.push(Parameter {
                     name: name.to_string(),
                     type_name: None,
@@ -1476,8 +1485,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     && s.members.len() < FIELDS_MAX
                     && text.copy_above(name.len(), reserve)
                 {
-                    s.members
-                        .push((name.to_string(), off, absolute(entry.type_ref)));
+                    s.members.push((name.to_string(), off, entry.type_ref));
                 } else if abbreviation.tag == TAG_ENUMERATOR
                     && let Some(value) = entry.const_value
                     && s.values.len() < ENUM_VALUES_MAX
