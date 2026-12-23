@@ -189,6 +189,64 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
+/// A 32-bit call to a function four levels of a thousand tail jumps above
+/// its `ret` decompiles.
+///
+/// The caller is `call f; ret`. `f` is a thousand jumps to `g`, each but
+/// the last behind a `jz` over it, `g` the same to `h`, `h` to `i` and `i`
+/// to a lone `ret 4`. Reading what `f` pops walked every jump's target
+/// afresh, 1000^4 walks of the `ret`; each level is now read once.
+#[test]
+fn a_call_above_levels_of_tail_jumps_decompiles() {
+    /// The tail jumps of each function.
+    const JUMPS: u32 = 1000;
+    /// The functions of tail jumps, one above the other.
+    const LEVELS: u32 = 4;
+    /// The bytes from one function's entry to the next one's.
+    const STRIDE: u32 = 0x2000;
+    /// The caller's entry.
+    const CALLER: u32 = 0x40_1000;
+    let _serial = super::serial();
+    let mut code = Vec::new();
+    let mut ranges = Vec::new();
+    let to = |code: &mut Vec<u8>, op: u8, target: u32| {
+        code.push(op);
+        let next = CALLER + u32::try_from(code.len()).unwrap() + 4;
+        code.extend(target.wrapping_sub(next).to_le_bytes());
+    };
+    for level in 0..=LEVELS + 1 {
+        let entry = CALLER + level * STRIDE;
+        code.resize(usize::try_from(level * STRIDE).unwrap(), 0xcc);
+        if level == 0 {
+            to(&mut code, 0xe8, entry + STRIDE); // ASM: call f
+            code.push(0xc3); // ASM: ret
+        } else if level <= LEVELS {
+            for _ in 1..JUMPS {
+                code.extend([0x74, 0x05]); // ASM: jz past the jmp
+                to(&mut code, 0xe9, entry + STRIDE); // ASM: jmp the next level
+            }
+            to(&mut code, 0xe9, entry + STRIDE); // ASM: jmp the next level
+        } else {
+            code.extend([0xc2, 0x04, 0x00]); // ASM: ret 4
+        }
+        let end = CALLER + u32::try_from(code.len()).unwrap();
+        ranges.push((u64::from(entry), u64::from(end)));
+    }
+    let size = u64::try_from(code.len()).unwrap();
+    let base = u64::from(CALLER);
+    let text = Section::mapped(".text", base, 0, size, false, true);
+    let mut p = Program::raw(code, Arch::X86, 0x40_0000, Some(base), vec![text]);
+    p.function_ranges = ranges;
+    let a = Analysis::compute(&p);
+    for level in 1..=LEVELS {
+        let f = a.function(u64::from(CALLER + level * STRIDE)).unwrap();
+        assert_eq!(f.blocks.len(), 1999, "level {level}");
+        let next = u64::from(CALLER + (level + 1) * STRIDE);
+        assert_eq!(f.callees, [next], "level {level}");
+    }
+    assert!(decompile(&p, &a, &Overlay::default(), base).is_some());
+}
+
 /// Decompiles 64-bit `code` at 0x1000, a `ret` at 0x1080, with one symbol.
 ///
 /// # Arguments
