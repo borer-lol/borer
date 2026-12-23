@@ -183,6 +183,39 @@ impl Reach {
     }
 }
 
+/// Returns what `of` makes of each import, by slot, each value once a slot
+/// however many import symbols name it there.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image, for its import symbols.
+/// * `of` - What a bare import name stands for, `None` for one to skip.
+///
+/// # Returns
+///
+/// Each slot's values in symbol order; with a cancel raised, the slots
+/// read before it.
+pub(super) fn imported_at<T: PartialEq>(
+    p: &Program,
+    of: impl Fn(&str) -> Option<T>,
+) -> BTreeMap<u64, Vec<T>> {
+    let mut slots: BTreeMap<u64, Vec<T>> = BTreeMap::new();
+    for s in p
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Import && s.addr != 0)
+        .take_while(|_| !crate::cancel::Cancel::raised())
+    {
+        if let Some(value) = of(bare_name(&s.name)) {
+            let at = slots.entry(s.addr).or_default();
+            if !at.contains(&value) {
+                at.push(value);
+            }
+        }
+    }
+    slots
+}
+
 /// The entries of the functions that are one jump through `slot`, read
 /// from the memoized import tables ([`import_tables`]).
 ///
@@ -410,7 +443,8 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// callers.
 ///
 /// The candidates are the functions [`xref_callers`] lists, less those too
-/// large to decompile ([`Size::too_large`]), up to the cap. Each is
+/// large to decompile ([`Size::too_large`]), up to the cap, the lowest
+/// `rank` first and the lowest addresses first within one. Each is
 /// decompiled once, through the memo and across the cores, and its recorded
 /// calls ([`call_sites`]) that reach the callee are the sites: a call
 /// through a register loaded from the slot is found that way too. A call or
@@ -425,12 +459,14 @@ pub(super) fn xref_callers(a: &Analysis, reach: &Reach) -> XrefCallers {
 /// * `o` - User names.
 /// * `reach` - What the callee is reached through.
 /// * `cap` - Most callers decompiled; the rest are counted.
+/// * `rank` - A caller's place in the order the cap is spent in.
 pub(super) fn gather(
     p: &Program,
     a: &Analysis,
     o: &Overlay,
     reach: &Reach,
     cap: usize,
+    rank: impl Fn(u64) -> usize,
 ) -> Gathered {
     let XrefCallers {
         functions: callers,
@@ -441,6 +477,7 @@ pub(super) fn gather(
         .iter()
         .copied()
         .partition(|&c| Size::of(a, c).too_large());
+    fits.sort_by_key(|&c| rank(c));
     coverage.cut(TOO_LARGE, too_large.len());
     coverage.cut(Cause::PastFirst(cap), fits.len().saturating_sub(cap));
     let mut outcomes: BTreeMap<u64, Outcome> =
@@ -761,7 +798,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     }
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
-    let gathered = gather(p, a, o, &reach, CALLERS_MAX);
+    let gathered = gather(p, a, o, &reach, CALLERS_MAX, |_| 0);
     let imports = (import_tables(p, a), ImportsStated::default());
     let named = reach.import.is_some();
     let declared = |s: &CallSite| named.then(|| declared_params(p, a, o, &imports, s.target))?;

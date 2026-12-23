@@ -5,12 +5,11 @@
 //! indicator no code references is listed low and counted apart from the
 //! ones the program uses.
 
-use super::calls::{Reach, gather, listed_args};
+use super::calls::{Reach, gather, imported_at, listed_args, xref_callers};
 use super::coverage::{Caller, Coverage};
 use super::triage::{call_sites, import_calls};
 use super::*;
 use crate::analysis::decompile::CallArg;
-use crate::cancel::Cancel;
 use crate::fileinfo::Region;
 use crate::ioc::{Confidence, Indicator, Kind, classify, named};
 
@@ -500,21 +499,30 @@ fn order_rows(rows: &mut Vec<Row>) {
 ///
 /// The functions calling a naming API, each counted once however many of
 /// them it calls: how many were decompiled, and how many were too large or
-/// past the first [`IOC_CALLERS_MAX`]; a raised cancel flag ([`Cancel`])
-/// looks up no further API.
+/// past the first [`IOC_CALLERS_MAX`], those of the first API in
+/// [`NAMING_APIS`] chosen first; a raised cancel flag
+/// ([`crate::cancel::Cancel`]) looks up no further import.
 fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -> Coverage<Caller> {
-    let mut slots: BTreeMap<u64, Vec<_>> = BTreeMap::new();
-    for &(api, pos, kind) in NAMING_APIS.iter().take_while(|_| !Cancel::raised()) {
-        if let Some(sym) = p
-            .symbols
+    let slots = imported_at(p, |api| {
+        NAMING_APIS
             .iter()
-            .find(|s| s.kind == SymbolKind::Import && s.addr != 0 && bare_name(&s.name) == api)
-        {
-            slots.entry(sym.addr).or_default().push((api, pos, kind));
+            .enumerate()
+            .find(|(_, naming)| naming.0 == api)
+    });
+    let mut ranks: BTreeMap<u64, usize> = BTreeMap::new();
+    for (&slot, apis) in &slots {
+        let Some(row) = apis.iter().map(|(row, _)| *row).min() else {
+            continue;
+        };
+        for caller in xref_callers(a, &Reach::imports(p, a, [slot], String::new())).functions {
+            let rank = ranks.entry(caller).or_insert(row);
+            *rank = (*rank).min(row);
         }
     }
     let reach = Reach::imports(p, a, slots.keys().copied(), "naming APIs".to_owned());
-    let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX);
+    let gathered = gather(p, a, o, &reach, IOC_CALLERS_MAX, |caller| {
+        ranks.get(&caller).copied().unwrap_or(usize::MAX)
+    });
     for f in &gathered.found {
         let Ok(site) = &f.site else {
             continue;
@@ -528,7 +536,7 @@ fn call_arguments(p: &Program, a: &Analysis, o: &Overlay, rows: &mut Vec<Row>) -
         let apis = reach
             .slot_of(a, site.target)
             .and_then(|slot| slots.get(&slot));
-        for &(api, pos, kind) in apis.into_iter().flatten() {
+        for &(_, &(api, pos, kind)) in apis.into_iter().flatten() {
             let Some(text) = args.get(pos - 1).and_then(|arg| argument_text(p, api, arg)) else {
                 continue;
             };

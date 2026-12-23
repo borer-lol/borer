@@ -358,40 +358,43 @@ fn a_caller_too_large_to_decompile_is_counted_unread() {
     assert_eq!(a.derived.held("plain_text"), 0, "{out}");
 }
 
-/// Returns an image of `callers` functions, `0x40` apart from `0x1000`, the
-/// `i`th passing `C:\demo\create_<i>.txt` to `CreateFileW` and
-/// `C:\demo\delete_<i>.txt` to `DeleteFileW`, `<i>` in three digits.
+/// `lea rcx, [rip+disp]` without its displacement: a first argument.
+const LEA_FIRST: [u8; 3] = [0x48, 0x8d, 0x0d];
+
+/// `lea r8, [rip+disp]` without its displacement: a third argument.
+const LEA_THIRD: [u8; 3] = [0x4c, 0x8d, 0x05];
+
+/// Returns an image of functions `0x40` apart from `0x1000`, each passing
+/// wide texts to imports.
 ///
 /// # Arguments
 ///
-/// * `callers` - How many functions; at most 128 fit.
-fn two_api_callers(callers: usize) -> Program {
-    const CREATE_SLOT: usize = 0x7000;
-    const DELETE_SLOT: usize = 0x7008;
+/// * `imports` - Each import's symbol name and the `lea` that loads the
+///   argument it is passed.
+/// * `callers` - Each function's calls, at most two: the import's index and
+///   the text passed. At most 192 functions and 224 texts fit.
+fn naming_callers(imports: &[(&str, [u8; 3])], callers: &[Vec<(usize, String)>]) -> Program {
+    const TEXTS: usize = 0x4000;
+    const SLOTS: usize = 0x7800;
     let mut bytes = vec![0u8; 0x8000];
-    bytes[0x1000..0x3000].fill(0xcc);
+    bytes[0x1000..TEXTS].fill(0xcc);
     let mut ranges = Vec::new();
-    for i in 0..callers {
+    let mut text_at = TEXTS;
+    for (i, calls) in callers.iter().enumerate() {
         let start = 0x1000 + i * 0x40;
         let mut code = vec![0x48u8, 0x83, 0xec, 0x28]; // ASM: sub rsp, 0x28
-        for (k, (verb, slot)) in [("create", CREATE_SLOT), ("delete", DELETE_SLOT)]
-            .into_iter()
-            .enumerate()
-        {
-            let path = 0x3000 + (2 * i + k) * 0x40;
-            let text: Vec<u8> = format!("C:\\demo\\{verb}_{i:03}.txt")
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            bytes[path..path + text.len()].copy_from_slice(&text);
+        for (import, text) in calls {
+            let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes[text_at..text_at + text.len()].copy_from_slice(&text);
             for (opcode, target) in [
-                (&[0x48u8, 0x8d, 0x0d][..], path), // ASM: lea rcx, [rip+disp]
-                (&[0xff, 0x15][..], slot),         // ASM: call [rip+disp]
+                (&imports[*import].1[..], text_at),
+                (&[0xff, 0x15][..], SLOTS + import * 8), // ASM: call [rip+disp]
             ] {
                 code.extend(opcode);
                 let next = start + code.len() + 4;
                 code.extend(lo32(from_usize(target - next)).to_le_bytes());
             }
+            text_at += 0x40;
         }
         code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp, 0x28; ret
         let end = start + code.len();
@@ -404,20 +407,46 @@ fn two_api_callers(callers: usize) -> Program {
         0,
         Some(0x1000),
         vec![
-            Section::mapped(".text", 0x1000, 0x1000, 0x2000, false, true),
-            Section::mapped(".rdata", 0x3000, 0x3000, 0x5000, false, false),
+            Section::mapped(".text", 0x1000, 0x1000, 0x3000, false, true),
+            Section::mapped(".rdata", 0x4000, 0x4000, 0x4000, false, false),
         ],
     );
-    p.symbols = [("CreateFileW", CREATE_SLOT), ("DeleteFileW", DELETE_SLOT)]
-        .into_iter()
-        .map(|(api, slot)| Symbol {
-            name: format!("KERNEL32.dll!{api}"),
-            addr: from_usize(slot),
+    p.symbols = imports
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| Symbol {
+            name: (*name).to_owned(),
+            addr: from_usize(SLOTS + i * 8),
             kind: SymbolKind::Import,
         })
         .collect();
     p.function_ranges = ranges;
     p
+}
+
+/// Returns an image of `callers` functions, the `i`th passing
+/// `C:\demo\create_<i>.txt` to `CreateFileW` and `C:\demo\delete_<i>.txt`
+/// to `DeleteFileW`, `<i>` in three digits.
+///
+/// # Arguments
+///
+/// * `callers` - How many functions.
+fn two_api_callers(callers: usize) -> Program {
+    let calls: Vec<_> = (0..callers)
+        .map(|i| {
+            vec![
+                (0, format!("C:\\demo\\create_{i:03}.txt")),
+                (1, format!("C:\\demo\\delete_{i:03}.txt")),
+            ]
+        })
+        .collect();
+    naming_callers(
+        &[
+            ("KERNEL32.dll!CreateFileW", LEA_FIRST),
+            ("KERNEL32.dll!DeleteFileW", LEA_FIRST),
+        ],
+        &calls,
+    )
 }
 
 /// Returns the values `out` lists from the call argument `source`, in
@@ -482,4 +511,68 @@ fn callers_past_the_first_hundred_are_counted_as_functions() {
     let left = iocs_tsv(&p, &a, &o, "_100").expect("iocs");
     assert!(left.contains("C:\\demo\\create_100.txt"), "{left}");
     assert!(!left.contains("call:"), "{left}");
+}
+
+/// The bound is spent in the order of the API table, not by address: past
+/// 150 `CreateFileW` callers, the one `CreateMutexW` caller above them is
+/// still read, with the 99 lowest of the others.
+#[test]
+fn the_callers_of_an_earlier_api_are_read_first() {
+    let mut calls: Vec<_> = (0..150)
+        .map(|i| vec![(0, format!("C:\\demo\\create_{i:03}.txt"))])
+        .collect();
+    calls.push(vec![(1, "demo_single_instance".to_owned())]);
+    let p = naming_callers(
+        &[
+            ("KERNEL32.dll!CreateFileW", LEA_FIRST),
+            ("KERNEL32.dll!CreateMutexW", LEA_THIRD),
+        ],
+        &calls,
+    );
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let mutexes = iocs_tsv(&p, &a, &o, "mutex").expect("iocs");
+    assert_eq!(
+        passed_values(&mutexes, "call:CreateMutexW,a3"),
+        ["demo_single_instance"],
+        "{mutexes}"
+    );
+    assert!(
+        mutexes.contains(
+            "\n# naming API callers: 100 of 151 callers read (51 callers past the first 100)\n"
+        ),
+        "{mutexes}"
+    );
+    let last_read = iocs_tsv(&p, &a, &o, "_098").expect("iocs");
+    assert_eq!(
+        passed_values(&last_read, "call:CreateFileW,a1"),
+        ["C:\\demo\\create_098.txt"],
+        "{last_read}"
+    );
+    let left = iocs_tsv(&p, &a, &o, "_099").expect("iocs");
+    assert!(left.contains("C:\\demo\\create_099.txt"), "{left}");
+    assert!(!left.contains("call:"), "{left}");
+}
+
+/// An API imported from two libraries has two slots, and the callers of
+/// both are read.
+#[test]
+fn an_api_imported_twice_is_read_through_both_slots() {
+    let p = naming_callers(
+        &[
+            ("KERNEL32.dll!CreateFileW", LEA_FIRST),
+            ("api-ms-win-core-file-l1-1-0.dll!CreateFileW", LEA_FIRST),
+        ],
+        &[
+            vec![(0, "C:\\demo\\first.txt".to_owned())],
+            vec![(1, "C:\\demo\\second.txt".to_owned())],
+        ],
+    );
+    let a = Analysis::compute(&p);
+    let out = iocs_tsv(&p, &a, &Overlay::default(), "path").expect("iocs");
+    assert_eq!(
+        passed_values(&out, "call:CreateFileW,a1"),
+        ["C:\\demo\\first.txt", "C:\\demo\\second.txt"],
+        "{out}"
+    );
 }
