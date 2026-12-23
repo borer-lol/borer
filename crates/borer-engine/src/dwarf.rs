@@ -409,6 +409,9 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
 /// Adds a parameter to a function, or drops all of them when the walk's heap
 /// has no room for it ([`Children::cut`]).
 ///
+/// The heap of the dropped ones comes back when the unit ends, with the list
+/// of types they wait on.
+///
 /// # Arguments
 ///
 /// * `f` - The function.
@@ -421,6 +424,7 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
 fn take_parameter(f: &mut Walked, name: &str, text: &mut Text) -> Option<usize> {
     let children = f.children.get_or_insert_default();
     if !text.holds(PARAMETER_HEAP) {
+        text.unit_heap += parameters_heap(children);
         children.parameters = Vec::new();
         children.cut = true;
         return None;
@@ -430,6 +434,15 @@ fn take_parameter(f: &mut Walked, name: &str, text: &mut Text) -> Option<usize> 
         type_name: None,
     });
     Some(children.parameters.len() - 1)
+}
+
+/// Returns the heap bytes charged for the parameters a function holds.
+///
+/// # Arguments
+///
+/// * `children` - What the function's children state.
+fn parameters_heap(children: &Children) -> usize {
+    children.parameters.len() * PARAMETER_HEAP
 }
 
 /// Returns the entry of a unit at a section offset, when it states its own
@@ -501,18 +514,18 @@ fn resolve_unit(
 ///
 /// # Returns
 ///
-/// How many were dropped.
+/// The heap bytes charged for the dropped ones.
 fn drop_undefined(list: &mut Vec<Walked>, first: usize) -> usize {
-    let all = list.len();
     let mut end = first;
-    for k in first..all {
+    for k in first..list.len() {
         if list.get(k).is_some_and(|f| f.defined && f.name().is_some()) {
             list.swap(end, k);
             end += 1;
         }
     }
-    list.truncate(end);
-    all - end
+    list.drain(end..)
+        .map(|f| SUBPROGRAM_HEAP + f.children.as_deref().map_or(0, parameters_heap))
+        .sum()
 }
 
 /// Whether the text reads a word as control flow or a built-in value.
@@ -882,9 +895,10 @@ impl Text {
     ///
     /// # Arguments
     ///
-    /// * `dropped` - Subprogram entries the unit no longer needs.
+    /// * `dropped` - Heap bytes of the subprogram entries the unit no longer
+    ///   needs.
     fn end_unit(&mut self, dropped: usize) {
-        let freed = std::mem::take(&mut self.unit_heap) + dropped * SUBPROGRAM_HEAP;
+        let freed = std::mem::take(&mut self.unit_heap) + dropped;
         self.heap_left = self.heap_left.saturating_add(freed);
     }
 

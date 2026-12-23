@@ -1101,6 +1101,41 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
     assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
 }
 
+/// Parameters a unit drops leave their heap to the units after it.
+///
+/// The smallest file's heap holds one function and 60 parameters, or 66
+/// functions. The first unit's function has too many parameters, or is a
+/// declaration with nearly as many as fit; the second unit names 40.
+/// Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
+/// declaration with children.
+#[test]
+fn dropped_parameters_leave_their_heap_to_later_units() {
+    let mut abbrev = abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[0x03, 0x2e, 0x01, 0x03, 0x08, 0x3c, 0x19, 0x00, 0x00, 0x00]);
+    let mut defined = b"\x01f\0".to_vec();
+    defined.extend_from_slice(&0x1000u64.to_le_bytes());
+    for (function, count, kept) in [(defined, 70, 41), (b"\x03f\0".to_vec(), 58, 40)] {
+        let mut first = function;
+        first.extend(b"\x02p\0".repeat(count));
+        first.push(0x00);
+        let mut second: Vec<u8> = Vec::new();
+        for k in 0..40u64 {
+            second.extend_from_slice(b"\x01g\0");
+            second.extend_from_slice(&(0x2000 + k * 16).to_le_bytes());
+            second.push(0x00);
+        }
+        let strings = Strings {
+            text: &[],
+            lines: &[],
+        };
+        let info = [unit(&first), unit(&second)].concat();
+        let mut text = super::Text::new(&strings, 0);
+        let debug = super::read_in(&info, &abbrev, &strings, &mut text);
+        assert_eq!(debug.subprograms.len(), kept);
+    }
+}
+
 /// A function whose parameters do not all fit the walk's heap lists none, and
 /// says so, rather than the ones read first.
 ///
