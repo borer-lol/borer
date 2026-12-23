@@ -575,7 +575,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         frame_helpers: BTreeSet::new(),
         followed: BTreeMap::new(),
         followed_calls: BTreeMap::new(),
-        split: SplitWatch::default(),
+        split: SplitWatch::of(program),
         returning: FxHashSet::default(),
         covered: None,
         followed_anywhere: BTreeSet::new(),
