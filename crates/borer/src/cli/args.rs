@@ -16,6 +16,7 @@ pub(super) const USAGE: &str = "usage: borer <command> <binary> [args...]
 commands:
   info <binary>                            summary: format, arch, sections, symbols
   functions <binary> [filter] [offset] [limit] [--include-end]  list functions, optionally with exclusive end after entry (100 a page, max 300; \"\" for no filter)
+  functions <binary> [filter] --ranges     one `entry end` line per function in address order, all in one run with no page cap; lines starting with # are not data; import thunks and exception funclets are left out, `thunk --ranges` and `funclet --ranges` list them; end is the exclusive end of the function's highest instruction, so ranges can overlap and code can lie below the entry; takes no offset, limit or --include-end
   function <binary> <address|name>         one function's ranges, blocks and edges
   summary <binary> <address|name>          one-call function triage
   symbols <binary> [filter] [offset] [limit]  imports, exports and locals (50 a page, max 1000)
@@ -152,15 +153,15 @@ impl Command {
     /// The command if recognized, and the remaining words including the command.
     pub(super) fn split(args: &mut Vec<String>) -> (Option<Self>, &[String]) {
         let mut command = args.first().and_then(|word| Self::parse(word));
-        if let Some(Self::Query(Query::Functions { include_end })) = &mut command
-            && let Some(at) = args
+        if let Some(Self::Query(Query::Functions(listing))) = &mut command
+            && let Some((at, asked)) = args
                 .iter()
                 .enumerate()
                 .skip(2)
-                .find_map(|(i, a)| (a == "--include-end").then_some(i))
+                .find_map(|(i, a)| Some((i, FunctionListing::flag(a)?)))
         {
             args.remove(at);
-            *include_end = true;
+            *listing = asked;
         }
         (command, args)
     }
@@ -227,16 +228,43 @@ impl Command {
     }
 }
 
+/// What `functions` prints for each function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum FunctionListing {
+    /// A page of the function table.
+    Rows,
+    /// `--include-end`: the page with each function's exclusive end.
+    RowsWithEnds,
+    /// `--ranges`: every function's entry and exclusive end, unpaged.
+    Ranges,
+}
+
+impl FunctionListing {
+    /// Parses a listing flag.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - An argument after the binary.
+    ///
+    /// # Returns
+    ///
+    /// The listing it asks for, or `None` for any other word.
+    fn flag(word: &str) -> Option<Self> {
+        match word {
+            "--include-end" => Some(Self::RowsWithEnds),
+            "--ranges" => Some(Self::Ranges),
+            _ => None,
+        }
+    }
+}
+
 /// A query against one binary, by its command word; the order is the usage text's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Query {
     /// `info`: format, arch, sections, symbols.
     Info,
-    /// `functions [filter] [offset] [limit]`: the discovered functions, a page at a time.
-    Functions {
-        /// Show the same exclusive end as the single-function range.
-        include_end: bool,
-    },
+    /// `functions [filter] [offset] [limit]`: the discovered functions, a page at a time or as every range.
+    Functions(FunctionListing),
     /// `function <address|name>`: one function's ranges, blocks and edges.
     Function,
     /// `summary <address|name>`: one-call function triage.
@@ -367,7 +395,7 @@ impl Query {
     pub(super) fn parse(word: &str) -> Option<Self> {
         Some(match word {
             "info" => Self::Info,
-            "functions" => Self::Functions { include_end: false },
+            "functions" => Self::Functions(FunctionListing::Rows),
             "function" => Self::Function,
             "summary" => Self::Summary,
             "symbols" => Self::Symbols,
@@ -463,7 +491,8 @@ impl Query {
             | Self::Oracle
             | Self::Emulate
             | Self::Run
-            | Self::Hidden => 1,
+            | Self::Hidden
+            | Self::Functions(FunctionListing::Ranges) => 1,
             Self::Hexdump
             | Self::Disasm
             | Self::Shape
@@ -475,7 +504,7 @@ impl Query {
             | Self::Unpack
             | Self::Scenario
             | Self::Scenarios => 2,
-            Self::Functions { .. }
+            Self::Functions(FunctionListing::Rows | FunctionListing::RowsWithEnds)
             | Self::Search
             | Self::Vslot
             | Self::Strings
@@ -503,7 +532,7 @@ impl Query {
             Self::Export => Some(2),
             Self::Script => Some(3),
             Self::Info
-            | Self::Functions { .. }
+            | Self::Functions(_)
             | Self::Function
             | Self::Summary
             | Self::Symbols
@@ -1260,9 +1289,18 @@ pub(super) fn unknown_word(word: &str) -> String {
 /// # Errors
 ///
 /// For a word beginning `--` the query does not read, one in the binary's
-/// place of a query that reads its own (the binary is missing), or
-/// `export`'s arguments after its binary as [`export_args`] refuses them.
+/// place of a query that reads its own (the binary is missing), a second
+/// listing flag of `functions`, or `export`'s arguments after its binary as
+/// [`export_args`] refuses them.
 pub(super) fn refuse_unknown_options(q: Query, args: &[String]) -> anyhow::Result<()> {
+    if matches!(q, Query::Functions(_))
+        && args
+            .iter()
+            .skip(2)
+            .any(|a| FunctionListing::flag(a).is_some())
+    {
+        bail!("functions takes --include-end or --ranges, one of them and once");
+    }
     if let Some((at, flag)) = args
         .iter()
         .enumerate()
@@ -1270,7 +1308,8 @@ pub(super) fn refuse_unknown_options(q: Query, args: &[String]) -> anyhow::Resul
         .skip(1)
         .find(|(_, a)| a.starts_with("--"))
     {
-        if at == 1 && q.own_flags_from().is_some() {
+        let listing = matches!(q, Query::Functions(_)) && FunctionListing::flag(flag).is_some();
+        if at == 1 && (listing || q.own_flags_from().is_some()) {
             let word = args.first().map_or("", String::as_str);
             bail!(
                 "{word} needs a binary path before {}\n{}",

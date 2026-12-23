@@ -191,6 +191,166 @@ fn cli_functions_include_end_on_request() {
     assert!(!accepted && error.contains("unknown option"), "{error}");
 }
 
+/// Leaves [`many_functions`] calls, more than a `functions` page holds.
+const LEAVES: u32 = 320;
+
+/// The leaf of [`many_functions`] that branches back below its entry.
+const BACKWARD_LEAF: u32 = 100;
+
+/// The leaf of [`many_functions`] larger than every other.
+const LARGEST_LEAF: u32 = 300;
+
+/// Raw x64 code of [`LEAVES`] + 1 functions: at 0 one that calls every
+/// leaf, the last first, then from 0x800 a leaf each 16 bytes.
+///
+/// A leaf skips two bytes no block covers, so it ends 10 bytes after its
+/// entry though its blocks hold 8. [`LARGEST_LEAF`] ends after 14.
+/// [`BACKWARD_LEAF`] ends after 5 and starts 6 bytes below its entry.
+///
+/// # Panics
+///
+/// When a call's distance does not fit.
+fn many_functions() -> Vec<u8> {
+    let mut code = Vec::new();
+    for leaf in (0..LEAVES).rev() {
+        // ASM: call leaf
+        code.push(0xe8);
+        let next = u32::try_from(code.len()).expect("a small image") + 4;
+        code.extend((0x800 + leaf * 16 - next).to_le_bytes());
+    }
+    code.push(0xc3); // ASM: ret
+    code.resize(0x800, 0xcc);
+    for leaf in 0..LEAVES {
+        code.extend([0x85, 0xc9]); // ASM: test ecx, ecx
+        code.extend(match leaf {
+            // ASM: je -10; ret
+            BACKWARD_LEAF => &[0x74, 0xf6, 0xc3][..],
+            // ASM: je +9; xor eax, eax (three times); ret; int3; int3; ret
+            LARGEST_LEAF => &[
+                0x74, 0x09, 0x31, 0xc0, 0x31, 0xc0, 0x31, 0xc0, 0xc3, 0xcc, 0xcc, 0xc3,
+            ],
+            // ASM: je +5; xor eax, eax; ret; int3; int3; ret
+            _ => &[0x74, 0x05, 0x31, 0xc0, 0xc3, 0xcc, 0xcc, 0xc3],
+        });
+        if leaf + 1 == BACKWARD_LEAF {
+            code.extend([0x31, 0xc0, 0xc3]); // ASM: xor eax, eax; ret
+        }
+        code.resize(code.len().next_multiple_of(16), 0xcc);
+    }
+    code
+}
+
+/// `functions --ranges` lists more functions than a page holds, each once
+/// and in address order, with the ends `--include-end` pages show, and ends
+/// quietly when its reader has gone.
+///
+/// # Panics
+///
+/// When a function is missing, repeated or out of order, an end differs, or
+/// a closed stdout fails the command.
+#[test]
+fn cli_functions_ranges_lists_every_function_in_one_run() {
+    use std::process::Stdio;
+    let file = std::env::temp_dir().join(format!("borer_ranges_{}.bin", std::process::id()));
+    std::fs::write(&file, many_functions()).expect("write fixture");
+    let path = file.to_string_lossy();
+    let raw: [&str; 6] = ["--arch", "x64", "--base", "0x10000", "functions", &path];
+    let list = |more: &[&str]| {
+        let out = borer(&[&raw[..], more].concat()).expect("spawn borer");
+        assert!(out.status.success(), "{more:?}: {out:?}");
+        String::from_utf8(out.stdout).expect("utf-8")
+    };
+    let ranges = list(&["--ranges"]);
+    let one = list(&["0x10800", "--ranges"]);
+    let pages = ["0", "300"].map(|offset| list(&["", offset, "300", "--include-end"]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_borer"))
+        .args(raw)
+        .arg("--ranges")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn borer");
+    drop(child.stdout.take());
+    let closed = child.wait_with_output().expect("wait");
+    std::fs::remove_file(&file).expect("remove fixture");
+
+    let mut expected = "# 321 functions\n# entry end\n0x10000 0x10641\n".to_owned();
+    for leaf in 0..LEAVES {
+        let entry = 0x10800 + leaf * 16;
+        let length = match leaf {
+            BACKWARD_LEAF => 5,
+            LARGEST_LEAF => 14,
+            _ => 10,
+        };
+        expected.push_str(&format!("{entry:#x} {:#x}\n", entry + length));
+    }
+    assert_eq!(ranges, expected);
+    assert_eq!(one, "# 1 functions\n# entry end\n0x10800 0x1080a\n");
+    let rows = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(rows(&ranges), rows(&pages.concat()));
+    let said = String::from_utf8_lossy(&closed.stderr);
+    assert!(!said.contains("panicked"), "{said}");
+    assert!(closed.status.success(), "{said}");
+}
+
+/// `functions --ranges` fails when stdout cannot take the answer, whether
+/// it has rows or only the header.
+///
+/// # Panics
+///
+/// When a failed write exits with anything but 1.
+#[test]
+#[cfg(target_os = "linux")]
+fn cli_functions_ranges_fails_on_a_full_disk() {
+    let file = std::env::temp_dir().join(format!("borer_full_{}.bin", std::process::id()));
+    std::fs::write(&file, many_functions()).expect("write fixture");
+    let codes = ["", "no such function"].map(|filter| {
+        Command::new(env!("CARGO_BIN_EXE_borer"))
+            .args(["--arch", "x64", "--base", "0x10000", "functions"])
+            .arg(&file)
+            .args([filter, "--ranges"])
+            .stdout(std::fs::File::create("/dev/full").expect("open /dev/full"))
+            .status()
+            .expect("spawn borer")
+            .code()
+    });
+    std::fs::remove_file(&file).expect("remove fixture");
+    assert_eq!(codes, [Some(1), Some(1)]);
+}
+
+/// `functions --ranges` refuses a page and `--include-end` before it loads
+/// the binary.
+///
+/// # Panics
+///
+/// When a combination is accepted or refused with another reason.
+#[test]
+fn cli_functions_ranges_refuses_a_page() {
+    let paged = "functions takes one argument after the binary, not also '0'";
+    let twice = "functions takes --include-end or --ranges, one of them and once";
+    for (more, reason) in [
+        (&["", "0", "--ranges"][..], paged),
+        (&["--ranges", "", "0", "5"][..], paged),
+        (&["--ranges", "--include-end"][..], twice),
+        (&["--include-end", "", "--ranges"][..], twice),
+        (&["--ranges", "--ranges"][..], twice),
+        (&["--ranges", "--count"][..], "unknown option '--count'"),
+    ] {
+        let (ok, text) = run_env(None, &[], &[&["functions", "x"][..], more].concat());
+        assert!(!ok && text.contains(reason), "{more:?}: {text}");
+    }
+    for flag in ["--ranges", "--include-end"] {
+        let (ok, text) = run_env(None, &[], &["functions", flag, "x"]);
+        let reason = format!("functions needs a binary path before '{flag}'");
+        assert!(!ok && text.contains(&reason), "{text}");
+    }
+}
+
 /// An input the CLI cannot answer exits 1 with `Error: ` and the message.
 ///
 /// Each case is one the matrix found answered as a success, or refused

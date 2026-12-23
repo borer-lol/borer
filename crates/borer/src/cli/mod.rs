@@ -55,9 +55,9 @@ mod session;
 mod wire;
 
 use args::{
-    Command, Direction, Query, RawFlags, SlotQuery, USAGE, arg, cli_limit, cli_page, command_usage,
-    entry_at, filter_limit, num_arg, path_arg, refuse_unknown_options, search_args,
-    split_pack_args, unknown_word,
+    Command, Direction, FunctionListing, Query, RawFlags, SlotQuery, USAGE, arg, cli_limit,
+    cli_page, command_usage, entry_at, filter_limit, num_arg, path_arg, refuse_unknown_options,
+    search_args, split_pack_args, unknown_word,
 };
 use packs::{pack_report, packs_report, read_spec_arg, read_text, sigmake, writable, write_file};
 use session::{Session, decompiled, needs_a_binary, open, project_overlay};
@@ -306,6 +306,44 @@ fn search_hits(
     found.map_err(anyhow::Error::msg)
 }
 
+/// Runs `functions`: a page of the function table, or every range.
+///
+/// # Arguments
+///
+/// * `listing` - What to print for each function.
+/// * `args` - The command line, the command first and the binary second.
+/// * `s` - The binary with its packs.
+///
+/// # Errors
+///
+/// For an architecture borer cannot disassemble, a bad offset or limit, or
+/// a stdout that cannot be written.
+fn functions(listing: FunctionListing, args: &[String], s: &Session) -> anyhow::Result<()> {
+    let a = s.analysis(Feature::Discover)?;
+    let filter = args.get(2).map(String::as_str).filter(|f| !f.is_empty());
+    let page = |offset, limit| {
+        let order = render::FunctionOrder::Address;
+        render::function_rows(&a, &s.overlay, filter, order, offset, limit)
+    };
+    let ends = match listing {
+        FunctionListing::Rows => None,
+        FunctionListing::RowsWithEnds => Some(&a),
+        FunctionListing::Ranges => {
+            println!("{}# entry end", page(0, 0).counted());
+            return crate::term::stream(|out| {
+                render::select_functions(&a, &s.overlay, filter)
+                    .functions
+                    .iter()
+                    .try_for_each(|f| writeln!(out, "{:#x} {:#x}", f.entry, f.end))
+            })
+            .context("writing the ranges to stdout");
+        }
+    };
+    let (offset, limit) = cli_page(args, 3, 100, 300)?;
+    print!("{}", page(offset, limit).spell_with_ends(ends));
+    Ok(())
+}
+
 /// Runs one query against an open binary.
 ///
 /// Every query reads its arguments in the order the usage text lists them
@@ -327,19 +365,7 @@ fn search_hits(
 fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
     match cmd {
         Query::Info => print!("{}", s.program.summary()),
-        Query::Functions { include_end } => {
-            let a = s.analysis(Feature::Discover)?;
-            let (offset, limit) = cli_page(args, 3, 100, 300)?;
-            let rows = render::function_rows(
-                &a,
-                &s.overlay,
-                args.get(2).map(String::as_str).filter(|f| !f.is_empty()),
-                render::FunctionOrder::Address,
-                offset,
-                limit,
-            );
-            print!("{}", rows.spell_with_ends(include_end.then_some(&a)));
-        }
+        Query::Functions(listing) => functions(listing, args, s)?,
         Query::Function => print!("{}", s.function_text(args)?),
         Query::Summary => {
             let (a, entry) = s.function_arg(
