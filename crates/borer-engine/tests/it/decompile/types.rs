@@ -750,6 +750,26 @@ fn an_index_added_to_a_pointer_stays_a_word() {
     }
 }
 
+/// A local added to a copy of a `char *` parameter that is stepped first
+/// is the index: the sum is the `char*`, and the local stays a word.
+#[test]
+fn an_index_added_to_a_stepped_pointer_stays_a_word() {
+    let raw = [
+        "// signature: void f(char *a1)",
+        "uint64_t local_10, local_18, local_20;",
+        "",
+        "local_20 = a1;",
+        "local_20 += 1;",
+        "local_10 = k();",
+        "local_18 = local_10 + local_20;",
+        "puts(local_18);",
+    ]
+    .join("\n");
+    let out = polish(&raw, 64, &Packs::default());
+    assert!(!declares_a_pointer(&out, "local_10"), "{out}");
+    assert!(out.contains("char* local_18;"), "{out}");
+}
+
 /// A sum of an index and a `char *` parameter takes its type from the
 /// parameter when another of its writes steps from an untyped local.
 #[test]
