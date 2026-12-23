@@ -11,7 +11,9 @@ use super::function::{ResultAt, result_at, shape};
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::typelib::{Pass, pass_of};
 use crate::analysis::vtables::object_type;
-use crate::analysis::{Analysis, Function, ObjectClaim, Overlay, Signature, bare_name, classes};
+use crate::analysis::{
+    Analysis, Function, HandedBack, ObjectClaim, Overlay, Signature, bare_name, classes,
+};
 use crate::isa::Isa;
 use crate::program::{BinaryFormat, Program};
 
@@ -226,9 +228,15 @@ impl ArgReads {
     ///
     /// * `sig` - The signature.
     /// * `program` - The loaded image, whose format sizes the C types.
-    pub(in crate::analysis) fn show_object(self, sig: &Signature, program: &Program) -> bool {
+    /// * `handed` - What the function hands back.
+    pub(in crate::analysis) fn show_object(
+        self,
+        sig: &Signature,
+        program: &Program,
+        handed: HandedBack,
+    ) -> bool {
         let fills = |ty: &String| int_regs_max(ty, program.format);
-        let hidden = usize::from(hides_result(sig, program));
+        let hidden = usize::from(hides_result(sig, program, handed));
         let one_past = hidden + sig.params.iter().map(fills).sum::<usize>() + 1;
         match self {
             Self::Places(places) => sig.takes_object(places),
@@ -281,11 +289,13 @@ impl ArgReads {
     ///
     /// * `sig` - The signature.
     /// * `program` - The loaded image.
+    /// * `handed` - What the function hands back.
     /// * `known` - Tells whether a name is a class.
     fn takes_object(
         self,
         sig: &Signature,
         program: &Program,
+        handed: HandedBack,
         known: impl FnOnce(&str) -> bool,
     ) -> bool {
         let writes_static = match self {
@@ -295,7 +305,8 @@ impl ArgReads {
             }
         };
         sig.object_when(|| {
-            self.show_object(sig, program) || (writes_static && sig.class().is_some_and(known))
+            self.show_object(sig, program, handed)
+                || (writes_static && sig.class().is_some_and(known))
         })
     }
 
@@ -462,6 +473,16 @@ impl ArgReads {
     /// Where the reads show a class outside the integer registers, the count
     /// alone explains nothing, and the readings are those that pass one so.
     ///
+    /// A function that hands back its first argument was passed the address of
+    /// its result there, so a declared parameter the count lacks is one it
+    /// never reads. One that hands back something else was passed none
+    /// ([`hides_result`]). Where neither is known, a count the declared ones
+    /// explain is taken for theirs: a small class a call hands on is far more
+    /// common than a result whose address the code does not visibly return.
+    ///
+    /// A one-word class made of the first argument itself reads as such an
+    /// address too, and the argument is then listed as the result.
+    ///
     /// # Arguments
     ///
     /// * `sig` - The signature.
@@ -470,6 +491,7 @@ impl ArgReads {
     /// * `stated` - The positions a stated prototype that names `this` lists
     ///   before the declared ones ([`header::stated_lead`]).
     /// * `elsewhere` - What the code reads beside the integer registers.
+    /// * `handed` - What the function hands back.
     pub(in crate::analysis) fn place(
         self,
         sig: &Signature,
@@ -477,6 +499,7 @@ impl ArgReads {
         object: bool,
         stated: Option<usize>,
         elsewhere: Elsewhere,
+        handed: HandedBack,
     ) -> Placement {
         let takes_place = header::lists_result(program, sig);
         let ints = match self {
@@ -488,8 +511,9 @@ impl ArgReads {
         };
         let own = usize::from(object || stated.is_some());
         let listed = stated.map(|lead| lead > own);
-        let hidden = hides_result(sig, program);
-        let taken = takes_place && listed.unwrap_or(hidden);
+        let hides = hides_result(sig, program, handed);
+        let taken = takes_place && listed.unwrap_or(hides);
+        let hidden = hides || taken;
         let named = sig.params.iter().take_while(|ty| *ty != "...");
         let fills: Vec<usize> = named.map(|ty| int_regs_max(ty, program.format)).collect();
         let outside = self
@@ -497,7 +521,11 @@ impl ArgReads {
             .filter(|_| fills.len() == sig.params.len());
         let count = fills.iter().filter(|regs| **regs > 0).count();
         let all = own + usize::from(taken) + count;
-        let stays = taken && stated.is_some();
+        let shown = match handed {
+            HandedBack::First => hidden,
+            HandedBack::Unknown | HandedBack::Other => false,
+        };
+        let stays = if stated.is_some() { taken } else { shown };
         let in_turn = if outside.is_some() {
             None
         } else if ints == own + count && !stays {
@@ -578,14 +606,21 @@ impl Order {
 }
 
 /// Tells whether an argument register may hold the address of the class a
-/// function returns, as far as its signature and its target say.
+/// function returns.
+///
+/// Its signature, its target and what it hands back may each deny it.
 ///
 /// # Arguments
 ///
 /// * `sig` - The signature.
 /// * `program` - The loaded image.
-fn hides_result(sig: &Signature, program: &Program) -> bool {
-    result_at(program).may_take_place() && int_regs_max(&sig.ret, program.format) > 1
+/// * `handed` - What the function hands back.
+fn hides_result(sig: &Signature, program: &Program, handed: HandedBack) -> bool {
+    let denied = match handed {
+        HandedBack::Other => true,
+        HandedBack::Unknown | HandedBack::First => false,
+    };
+    !denied && result_at(program).may_take_place() && int_regs_max(&sig.ret, program.format) > 1
 }
 
 /// Counts the integer registers a value of a declared type fills at most on
@@ -665,6 +700,17 @@ fn spelled_types(analysis: &Analysis) -> Arc<BTreeSet<String>> {
     })
 }
 
+/// Returns what a function hands back, as the scan of its code found it.
+///
+/// # Arguments
+///
+/// * `analysis` - Discovery results.
+/// * `f` - The function.
+fn handed_back(analysis: &Analysis, f: &Function) -> HandedBack {
+    let handed = analysis.classes.hands_back.get(&f.entry);
+    handed.copied().unwrap_or_default()
+}
+
 /// Tells whether a function takes an object before its declared parameters.
 ///
 /// A stated prototype lists every parameter, so there is none beside it.
@@ -699,7 +745,7 @@ pub(in crate::analysis::decompile) fn takes_this(
     let known = |class: &str| {
         analysis.classes.by_name.contains_key(class) || spelled_types(analysis).contains(class)
     };
-    reads.takes_object(sig, program, known)
+    reads.takes_object(sig, program, handed_back(analysis, f), known)
         || sig.object_when(|| asserts_a_member(program, analysis, f.entry, This))
 }
 
@@ -722,7 +768,10 @@ pub(in crate::analysis::decompile) fn placement(
     let stated = header::stated_lead(ctx.overlay, f);
     f.signature.as_ref().map_or_else(
         || Placement::in_order(usize::from(this), false),
-        |sig| reads.place(sig, ctx.program, this, stated, elsewhere),
+        |sig| {
+            let handed = handed_back(ctx.analysis, f);
+            reads.place(sig, ctx.program, this, stated, elsewhere, handed)
+        },
     )
 }
 
@@ -917,7 +966,7 @@ mod tests {
     use crate::analysis::classes::class_layout;
     use crate::analysis::naming::parse_signature;
     use crate::analysis::protos::Proto;
-    use crate::analysis::{Analysis, Overlay, Signature};
+    use crate::analysis::{Analysis, HandedBack, Overlay, Signature};
     use crate::num::from_usize;
     use crate::program::{Arch, BinaryFormat, Program, Section};
 
@@ -1022,7 +1071,7 @@ mod tests {
             ArgReads::Places(_) | ArgReads::SysvInts(_) => Arch::X86_64,
             ArgReads::Arm64Ints(_) => Arch::Arm64,
         };
-        Some(reads.show_object(&parse_signature(signature)?, &p))
+        Some(reads.show_object(&parse_signature(signature)?, &p, HandedBack::Unknown))
     }
 
     /// A type GCC spells with `int` last fills one register, so the one
@@ -1085,11 +1134,13 @@ mod tests {
     /// * `arch` - The instruction set.
     /// * `reads` - What its code reads.
     /// * `elsewhere` - What it reads beside the integer registers.
+    /// * `handed` - What it hands back.
     /// * `signature` - Its signature string.
     fn placed(
         arch: Arch,
         reads: ArgReads,
         elsewhere: Elsewhere,
+        handed: HandedBack,
         signature: &str,
     ) -> (bool, Vec<usize>) {
         let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
@@ -1097,7 +1148,7 @@ mod tests {
         p.arch = arch;
         let sig = parse_signature(signature);
         sig.map_or_default(|sig| {
-            let placement = reads.place(&sig, &p, false, None, elsewhere);
+            let placement = reads.place(&sig, &p, false, None, elsewhere, handed);
             let slots = placement.types(&sig).map(|(slot, _)| slot).collect();
             (placement.lists_result(), slots)
         })
@@ -1112,7 +1163,14 @@ mod tests {
     /// * `reads` - What its code reads.
     /// * `signature` - Its signature string.
     fn slots(arch: Arch, reads: ArgReads, signature: &str) -> Vec<usize> {
-        placed(arch, reads, Elsewhere::default(), signature).1
+        placed(
+            arch,
+            reads,
+            Elsewhere::default(),
+            HandedBack::Unknown,
+            signature,
+        )
+        .1
     }
 
     /// A class in vector registers takes no integer one, so the one read is
@@ -1160,7 +1218,7 @@ mod tests {
             ),
         ] {
             let elsewhere = Elsewhere { vectors, stack: 0 };
-            let got = placed(arch, reads, elsewhere, signature);
+            let got = placed(arch, reads, elsewhere, HandedBack::Unknown, signature);
             assert_eq!(got, expected, "{signature}");
         }
     }
@@ -1193,7 +1251,14 @@ mod tests {
             ),
             (2, "void ns::Fill(ns::Out *, std::optional<double>)", vec![]),
         ] {
-            let got = placed(Arch::X86_64, ArgReads::SysvInts(ints), elsewhere, signature);
+            let reads = ArgReads::SysvInts(ints);
+            let got = placed(
+                Arch::X86_64,
+                reads,
+                elsewhere,
+                HandedBack::Unknown,
+                signature,
+            );
             assert_eq!(got, (false, slots), "{signature}");
         }
     }
@@ -1214,8 +1279,48 @@ mod tests {
             (1, "static ns::Big ns::Make(ns::Big)", vec![]),
             (2, "static ns::Big ns::Make(int, ns::Big)", vec![0]),
         ] {
-            let got = placed(Arch::X86_64, ArgReads::SysvInts(ints), elsewhere, signature);
+            let reads = ArgReads::SysvInts(ints);
+            let got = placed(
+                Arch::X86_64,
+                reads,
+                elsewhere,
+                HandedBack::Unknown,
+                signature,
+            );
             assert_eq!(got, (true, slots), "{signature}");
+        }
+    }
+
+    /// What a System V function hands back tells whether the first register
+    /// holds the address of its result, where the count alone does not.
+    ///
+    /// A reference handed back hides no result. A class made of the first
+    /// argument alone is taken for one, since the code is the same.
+    ///
+    /// # Panics
+    ///
+    /// If a result or a slot is another.
+    #[test]
+    fn what_is_handed_back_tells_the_result_from_a_parameter() {
+        let make = "static ns::Big ns::Factory::Make(int)";
+        let tag = "static ns::Tag ns::Make(ns::Out *)";
+        let set = "ns::Grid &ns::Grid::Set(int)";
+        let split = "static ns::Mode ns::Parse(ns::Text)";
+        let (first, other) = (HandedBack::First, HandedBack::Other);
+        for (ints, handed, signature, expected) in [
+            (1, first, make, (true, vec![0])),
+            (1, other, make, (false, vec![0])),
+            (1, HandedBack::Unknown, make, (false, vec![0])),
+            (1, first, "static Text ns::Make(int)", (false, vec![])),
+            (1, first, tag, (true, vec![0])),
+            (1, other, tag, (false, vec![0])),
+            (2, first, set, (false, vec![1])),
+            (2, first, split, (true, vec![0])),
+            (2, other, split, (false, vec![])),
+        ] {
+            let reads = ArgReads::SysvInts(ints);
+            let got = placed(Arch::X86_64, reads, Elsewhere::default(), handed, signature);
+            assert_eq!(got, expected, "{signature} {handed:?}");
         }
     }
 
@@ -1408,10 +1513,12 @@ mod tests {
         result: Option<usize>,
         /// Each parameter's first.
         params: Vec<Option<Held>>,
-        /// One past the last integer one filled.
+        /// One past the last integer one read.
         ints: usize,
         /// What a shape reads beside them.
         elsewhere: Elsewhere,
+        /// What a System V function hands back.
+        handed: HandedBack,
     }
 
     /// Assigns registers as the ABI documents do.
@@ -1429,7 +1536,14 @@ mod tests {
     /// * `ret` - The result.
     /// * `object` - The function is a method.
     /// * `params` - The declared parameters.
-    fn assigned(standard: Standard, ret: Kind, object: bool, params: &[Kind]) -> Truth {
+    /// * `unread` - The argument its code never reads.
+    fn assigned(
+        standard: Standard,
+        ret: Kind,
+        object: bool,
+        params: &[Kind],
+        unread: Unread,
+    ) -> Truth {
         let (hidden, this, result, limit) = match standard {
             Standard::SystemV => {
                 let hidden = matches!(ret, Kind::Large | Kind::Owner);
@@ -1440,35 +1554,68 @@ mod tests {
             Standard::Arm64Pe => (ret == Kind::Owner, 0, 0, 8),
         };
         let mut next = usize::from(hidden) + usize::from(object);
-        let mut ints = next;
+        let reads_object = object && unread != Unread::Object;
+        let mut ints = [(hidden, result), (reads_object, this)]
+            .into_iter()
+            .filter(|(read, _)| *read)
+            .map(|(_, at)| at + 1)
+            .max()
+            .unwrap_or(0);
         let mut elsewhere = Elsewhere::default();
-        let mut take = |kind: &Kind| {
+        let mut lane = 0;
+        let mut word = 0;
+        let mut take = |(index, kind): (usize, &Kind)| {
             let (words, lanes) = kind.fills(standard);
-            let lane = elsewhere.vectors;
+            let read = unread != Unread::Param(index);
             if words + lanes > 0 && next + words <= limit && lane + lanes <= 8 {
-                elsewhere.vectors += lanes;
-                if words == 0 {
-                    return Some(Held::Vector(lane));
-                }
+                let at = lane;
+                lane += lanes;
                 next += words;
-                ints = next;
+                if read && lanes > 0 {
+                    elsewhere.vectors = lane;
+                }
+                if words == 0 {
+                    return Some(Held::Vector(at));
+                }
+                if read {
+                    ints = next;
+                }
                 return Some(Held::Int(next - words));
             }
             if standard == Standard::SystemV {
-                elsewhere.stack += 1;
+                word += 1;
+                if read {
+                    elsewhere.stack = word;
+                }
             } else if words > 0 {
                 next = limit;
             }
             None
         };
-        let params = params.iter().map(&mut take).collect();
+        let params = params.iter().enumerate().map(&mut take).collect();
         Truth {
             object: object.then_some(this),
             result: hidden.then_some(result),
             params,
             ints,
             elsewhere,
+            handed: match standard {
+                Standard::SystemV if hidden => HandedBack::First,
+                Standard::SystemV => HandedBack::Other,
+                Standard::Arm64 | Standard::Arm64Pe => HandedBack::Unknown,
+            },
         }
+    }
+
+    /// An argument the code never reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Unread {
+        /// It reads them all.
+        Nothing,
+        /// The object.
+        Object,
+        /// The declared parameter of this index.
+        Param(usize),
     }
 
     /// Returns every list of up to three parameters.
@@ -1538,96 +1685,222 @@ mod tests {
     /// without its result.
     const MISSED: &str = "an object of an unknown class";
 
+    /// An argument the code never reads leaves the count one that other
+    /// arguments explain.
+    const UNREAD: &str = "an argument never read";
+
+    /// How the enumeration calls each signature.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Calls {
+        /// The code reads every argument.
+        AllRead,
+        /// The code never reads one of them.
+        OneUnread,
+    }
+
+    /// Returns a signature of the enumeration without its parameters.
+    ///
+    /// # Arguments
+    ///
+    /// * `standard` - The target.
+    /// * `ret` - The result.
+    /// * `stated` - The string says there is no object, where one may.
+    ///
+    /// # Panics
+    ///
+    /// If the string is no signature.
+    fn head(standard: Standard, ret: Kind, stated: bool) -> Signature {
+        let ty = ret.spelled();
+        let string = match standard {
+            Standard::Arm64Pe if ret.is_class() => {
+                format!("class {ty} __cdecl ns::Grid::Put(int)")
+            }
+            Standard::Arm64Pe => format!("{ty} __cdecl ns::Grid::Put(int)"),
+            Standard::SystemV | Standard::Arm64 if stated => {
+                format!("static {ty} ns::Grid::Put(int)")
+            }
+            Standard::SystemV | Standard::Arm64 => format!("{ty} ns::Grid::Put(int)"),
+        };
+        parse_signature(&string).expect("a signature")
+    }
+
+    /// What the placements of an enumeration came to.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Tally {
+        /// How many are wrong, by cause.
+        wrong: BTreeMap<&'static str, usize>,
+        /// How many leave an argument of one register open.
+        open: usize,
+    }
+
+    impl Tally {
+        /// Judges one placement against the registers the arguments stand in.
+        ///
+        /// # Arguments
+        ///
+        /// * `standard` - The target.
+        /// * `params` - The declared parameters.
+        /// * `truth` - The registers.
+        /// * `(this, place)` - The object is told, and the placement.
+        /// * `sig` - The signature.
+        /// * `unread` - The argument the code never reads.
+        ///
+        /// # Panics
+        ///
+        /// If the placement is wrong with no exception.
+        fn judge(
+            &mut self,
+            standard: Standard,
+            params: &[Kind],
+            truth: &Truth,
+            (this, place): (bool, Placement),
+            sig: &Signature,
+            unread: Unread,
+        ) {
+            let case = || format!("{standard:?} {sig:?} {params:?} {unread:?} {place:?}");
+            let object = truth.object.is_some();
+            assert!(object || !this, "{}", case());
+            if this && truth.object != Some(0) {
+                assert!(standard == Standard::SystemV, "{}", case());
+                *self.wrong.entry(SWAPPED).or_default() += 1;
+            }
+            let mut placed = vec![false; params.len()];
+            let mut untrue = place.lists_result() && truth.result.is_none();
+            for (slot, at) in place.stands(sig) {
+                let held = register(standard, place, truth.ints, params, place.lead + slot);
+                untrue |= Some(held) != truth.params[at];
+                placed[at] = true;
+            }
+            if untrue {
+                let cause = if unread != Unread::Nothing {
+                    UNREAD
+                } else if params.contains(&Kind::TwoWords) {
+                    SPLIT
+                } else {
+                    assert!(object && !this, "{}", case());
+                    MISSED
+                };
+                let excused = cause == UNREAD || standard == Standard::SystemV;
+                assert!(excused, "{}", case());
+                *self.wrong.entry(cause).or_default() += 1;
+            }
+            let untold = standard == Standard::SystemV && truth.result.is_some();
+            let mut each = params.iter().zip(&truth.params).zip(&placed);
+            self.open += usize::from(
+                object && !this
+                    || untold && !place.lists_result()
+                    || each.any(|((kind, at), placed)| {
+                        let (words, lanes) = kind.fills(standard);
+                        words + lanes == 1 && at.is_some() && !placed
+                    }),
+            );
+        }
+    }
+
+    /// Judges the placements of every signature of an enumeration.
+    ///
+    /// # Arguments
+    ///
+    /// * `standard` - The target.
+    /// * `follows` - What the function hands back is known.
+    /// * `calls` - Which arguments the code reads. One left unread is
+    ///   enumerated over lists of up to two parameters.
+    ///
+    /// # Panics
+    ///
+    /// If a placement is wrong with no exception.
+    fn tally(standard: Standard, follows: bool, calls: Calls) -> Tally {
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        (p.arch, p.format) = match standard {
+            Standard::SystemV => (Arch::X86_64, BinaryFormat::Elf),
+            Standard::Arm64 => (Arch::Arm64, BinaryFormat::Elf),
+            Standard::Arm64Pe => (Arch::Arm64, BinaryFormat::Pe),
+        };
+        let lists = parameter_lists();
+        let mut tally = Tally::default();
+        for (ret, object, known) in RESULTS.into_iter().flat_map(|ret| {
+            [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(object, known)| (ret, object, known))
+        }) {
+            let head = head(standard, ret, known && !object);
+            for params in &lists {
+                let sig = Signature {
+                    params: params.iter().map(|k| k.spelled().to_owned()).collect(),
+                    ..head.clone()
+                };
+                let unread: Vec<Unread> = match calls {
+                    Calls::AllRead => vec![Unread::Nothing],
+                    Calls::OneUnread if params.len() > 2 => continue,
+                    Calls::OneUnread => {
+                        let object = object.then_some(Unread::Object);
+                        let params = (0..params.len()).map(Unread::Param);
+                        object.into_iter().chain(params).collect()
+                    }
+                };
+                for unread in unread {
+                    let truth = assigned(standard, ret, object, params, unread);
+                    let reads = match standard {
+                        Standard::SystemV => ArgReads::SysvInts(truth.ints),
+                        Standard::Arm64 | Standard::Arm64Pe => ArgReads::Arm64Ints(truth.ints),
+                    };
+                    let handed = if follows {
+                        truth.handed
+                    } else {
+                        HandedBack::Unknown
+                    };
+                    let this = reads.takes_object(&sig, &p, handed, |_| known);
+                    let place = reads.place(&sig, &p, this, None, truth.elsewhere, handed);
+                    tally.judge(standard, params, &truth, (this, place), &sig, unread);
+                }
+            }
+        }
+        tally
+    }
+
     /// What a placement says of any signature of up to three parameters is
     /// what the ABI documents say.
     ///
     /// Where the count cannot tell, it is open, save for the exceptions named
-    /// above. Both are counted, so that neither grows.
+    /// above. Both are counted, so that neither grows. What a System V
+    /// function hands back leaves the header's order as the one exception.
     ///
     /// # Panics
     ///
     /// If a placement is wrong with no exception, or a count is another.
     #[test]
     fn a_placement_is_true_or_open_for_every_signature() {
-        let lists = parameter_lists();
-        let mut wrong: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut open = Vec::new();
-        for standard in [Standard::SystemV, Standard::Arm64, Standard::Arm64Pe] {
-            let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
-            (p.arch, p.format) = match standard {
-                Standard::SystemV => (Arch::X86_64, BinaryFormat::Elf),
-                Standard::Arm64 => (Arch::Arm64, BinaryFormat::Elf),
-                Standard::Arm64Pe => (Arch::Arm64, BinaryFormat::Pe),
-            };
-            let mut left = 0;
-            for (ret, object, known) in RESULTS.into_iter().flat_map(|ret| {
-                [(false, false), (false, true), (true, false), (true, true)]
-                    .map(|(object, known)| (ret, object, known))
-            }) {
-                let ty = ret.spelled();
-                let string = match standard {
-                    Standard::Arm64Pe if ret.is_class() => {
-                        format!("class {ty} __cdecl ns::Grid::Put(int)")
-                    }
-                    Standard::Arm64Pe => format!("{ty} __cdecl ns::Grid::Put(int)"),
-                    Standard::SystemV | Standard::Arm64 if known && !object => {
-                        format!("static {ty} ns::Grid::Put(int)")
-                    }
-                    Standard::SystemV | Standard::Arm64 => format!("{ty} ns::Grid::Put(int)"),
-                };
-                let head = parse_signature(&string).expect("a signature");
-                for params in &lists {
-                    let sig = Signature {
-                        params: params.iter().map(|k| k.spelled().to_owned()).collect(),
-                        ..head.clone()
-                    };
-                    let truth = assigned(standard, ret, object, params);
-                    let reads = match standard {
-                        Standard::SystemV => ArgReads::SysvInts(truth.ints),
-                        Standard::Arm64 | Standard::Arm64Pe => ArgReads::Arm64Ints(truth.ints),
-                    };
-                    let this = reads.takes_object(&sig, &p, |_| known);
-                    let place = reads.place(&sig, &p, this, None, truth.elsewhere);
-                    let case = || format!("{standard:?} {string} {params:?} {object} {known}");
-                    assert!(object || !this, "{}", case());
-                    if this && truth.object != Some(0) {
-                        assert!(standard == Standard::SystemV, "{}", case());
-                        *wrong.entry(SWAPPED).or_default() += 1;
-                    }
-                    let mut placed = vec![false; params.len()];
-                    let mut untrue = place.lists_result() && truth.result.is_none();
-                    for (slot, at) in place.stands(&sig) {
-                        let position = place.lead + slot;
-                        let held = register(standard, place, truth.ints, params, position);
-                        untrue |= Some(held) != truth.params[at];
-                        placed[at] = true;
-                    }
-                    let mut each = params.iter().zip(&truth.params).zip(&placed);
-                    if untrue {
-                        let cause = if params.contains(&Kind::TwoWords) {
-                            SPLIT
-                        } else {
-                            assert!(object && !this, "{}: {place:?}", case());
-                            MISSED
-                        };
-                        assert!(standard == Standard::SystemV, "{}: {place:?}", case());
-                        *wrong.entry(cause).or_default() += 1;
-                    }
-                    let untold = standard == Standard::SystemV && truth.result.is_some();
-                    left += usize::from(
-                        object && !this
-                            || untold && !place.lists_result()
-                            || each.any(|((k, at), placed)| {
-                                let (words, lanes) = k.fills(standard);
-                                words + lanes == 1 && at.is_some() && !placed
-                            }),
-                    );
-                }
-            }
-            open.push(left);
+        let guessed = [(SPLIT, 516), (MISSED, 312), (SWAPPED, 2378)];
+        for (standard, follows, wrong, open) in [
+            (Standard::SystemV, true, &[(SWAPPED, 2378)][..], 19312),
+            (Standard::SystemV, false, &guessed[..], 20418),
+            (Standard::Arm64, false, &[][..], 17022),
+            (Standard::Arm64Pe, false, &[][..], 20690),
+        ] {
+            let wrong = wrong.iter().copied().collect();
+            let got = tally(standard, follows, Calls::AllRead);
+            assert_eq!(got, Tally { wrong, open }, "{standard:?} {follows}");
         }
-        let excused = [(SPLIT, 516), (MISSED, 312), (SWAPPED, 2378)];
-        assert_eq!(wrong, BTreeMap::from(excused));
-        assert_eq!(open, [20418, 17022, 20690]);
+    }
+
+    /// An argument the code never reads makes a count that others explain,
+    /// which is counted, so that it does not grow.
+    ///
+    /// # Panics
+    ///
+    /// If a function that takes no object is given one, or a count is
+    /// another.
+    #[test]
+    fn an_unread_argument_misplaces_no_more_than_counted() {
+        for (standard, follows, swapped, unread, open) in [
+            (Standard::SystemV, true, Some(714), 1080, 3528),
+            (Standard::SystemV, false, Some(714), 1676, 4092),
+            (Standard::Arm64, false, None, 1128, 3288),
+            (Standard::Arm64Pe, false, None, 1172, 4450),
+        ] {
+            let swapped = swapped.map(|count| (SWAPPED, count));
+            let wrong = swapped.into_iter().chain([(UNREAD, unread)]).collect();
+            let got = tally(standard, follows, Calls::OneUnread);
+            assert_eq!(got, Tally { wrong, open }, "{standard:?} {follows}");
+        }
     }
 }

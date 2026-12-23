@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 
 use borer_engine::analysis::decompile::{answer_header, decompile};
-use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::analysis::{Analysis, HandedBack, Overlay};
 use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
@@ -416,7 +416,8 @@ fn a_class_by_value_is_no_object_on_system_v() {
     ];
     let result = [
         0x89, 0x37, // ASM: mov [rdi],esi
-        0x48, 0x8d, 0x05, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff7]
+        0x48, 0x8d, 0x0d, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rcx,[rip+0xff7]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
         0xc3, // ASM: ret
     ];
     for (code, signature, start) in [
@@ -716,6 +717,7 @@ fn a_method_that_reads_one_register_more_lists_its_result() {
         0x01, 0xd0, // ASM: add eax,edx
         0x89, 0x07, // ASM: mov [rdi],eax
         0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
         0xc3, // ASM: ret
     ];
     let mut p = program64_with_data(&code, b"std::string ns::Grid::Name(ns::Mode) const\0");
@@ -734,7 +736,8 @@ fn a_result_in_the_first_register_moves_the_parameters() {
     let code = |store: u8| {
         [
             0x89, store, // ASM: mov [rdi],esi or mov [rdi],ecx
-            0x48, 0x8d, 0x05, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rax,[rip+0xff7]
+            0x48, 0x8d, 0x0d, 0xf7, 0x0f, 0x00, 0x00, // ASM: lea rcx,[rip+0xff7]
+            0x48, 0x89, 0xf8, // ASM: mov rax,rdi
             0xc3, // ASM: ret
         ]
     };
@@ -751,6 +754,77 @@ fn a_result_in_the_first_register_moves_the_parameters() {
             assert_eq!(line.split(", ").count(), count, "{text}");
         }
     }
+}
+
+/// What a System V function hands back tells the address of its result from
+/// an object and a parameter, one the code never reads included.
+#[test]
+fn a_function_that_hands_back_its_first_argument_lists_a_result() {
+    let writes = [
+        0xc7, 0x07, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rdi],1
+        0x48, 0x8d, 0x0d, 0xf3, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0xc3, // ASM: ret
+    ];
+    let reads = [
+        0x8b, 0x47, 0x08, // ASM: mov eax,[rdi+8]
+        0x48, 0x8d, 0x0d, 0xf6, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002000]
+        0xc3, // ASM: ret
+    ];
+    for (code, signature, list) in [
+        (
+            &writes[..],
+            "static ns::Big ns::Factory::Make(int)",
+            "(ns::Big *result, int a2)",
+        ),
+        (
+            &writes[..],
+            "std::string ns::Grid::TypeName()",
+            "(std::string *result)",
+        ),
+        (
+            &writes[..],
+            "std::string ns::Grid::TypeName() const",
+            "(ns::Grid *this, std::string *result)",
+        ),
+        (
+            &reads[..],
+            "ns::Mode ns::Grid::GetMode()",
+            "(ns::Grid *this)",
+        ),
+    ] {
+        let mut p = program64_with_data(code, format!("{signature}\0").as_bytes());
+        p.format = BinaryFormat::Elf;
+        let (text, line) = printed(&p, 0x1_4000_1000);
+        assert!(line.contains(list), "{signature}: {text}");
+    }
+}
+
+/// A tail call leaves it open what a function hands back, so the registers it
+/// reads place its declared parameter.
+#[test]
+fn a_tail_call_shows_no_result() {
+    let mut code = vec![
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x10, 0xcc);
+    code.extend([
+        0x8b, 0x3f, // ASM: mov edi,[rdi]
+        0x4c, 0x8d, 0x15, 0xe7, 0x0f, 0x00, 0x00, // ASM: lea r10,[0x140002000]
+        0xe9, 0x02, 0x00, 0x00, 0x00, // ASM: jmp 0x140001020
+    ]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x8d, 0x47, 0x01, 0xc3]); // ASM: lea eax,[rdi+1]; ret
+    let mut p = program64_with_data(&code, b"static ns::Error ns::Load(const ns::Box *)\0");
+    p.format = BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let handed = a.classes.hands_back.get(&0x1_4000_1010);
+    assert_eq!(handed, Some(&HandedBack::Unknown));
+    let (text, line) = printed(&p, 0x1_4000_1010);
+    assert!(line.contains("Load(const ns::Box *a1"), "{text}");
+    assert!(!line.contains("result"), "{text}");
 }
 
 /// A class returned through memory keeps its `result` when the declared class
@@ -955,7 +1029,8 @@ fn a_call_types_no_local_from_half_a_class_on_system_v() {
         code.extend([
             0x48, 0x89, 0x37, // ASM: mov [rdi],rsi
             0x89, 0x57, 0x08, // ASM: mov [rdi+8],edx
-            0x48, 0x8d, 0x05, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rax,[rip+0xef3]
+            0x48, 0x8d, 0x0d, 0xf3, 0x0e, 0x00, 0x00, // ASM: lea rcx,[rip+0xef3]
+            0x48, 0x89, 0xf8, // ASM: mov rax,rdi
             0xc3, // ASM: ret
         ]);
         code.resize(0x200, 0xcc);
