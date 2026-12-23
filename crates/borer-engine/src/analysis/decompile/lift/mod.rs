@@ -97,8 +97,9 @@ const SYMBOLIC_MAX: usize = 256;
 /// the shadow space): 8 arguments.
 const STACK_ARG_WINDOW: i64 = 0x40;
 
-/// The widest slot access in bytes: an access this far below a slot may
-/// reach into it.
+/// The widest slot access in bytes a [`Ty`] says: one this far below a slot
+/// may reach into it. A `ymm` or `zmm` operand is wider
+/// ([`Env::wide_reads`]).
 pub(super) const SLOT_BYTES_MAX: i64 = 16;
 
 /// The first id of the temporaries the dataflow pass numbers within one
@@ -123,6 +124,10 @@ pub(super) struct Env {
     pub vals: BTreeMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
     pub slot_bits: BTreeMap<i64, u8>,
+    /// How many bytes the widest load of each slot read on some path here,
+    /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
+    /// the slot may be that load.
+    pub wide_reads: BTreeMap<i64, i64>,
     /// rsp minus its value at function entry; `None` once it is unknown.
     pub sp: Option<i64>,
     /// rax held this constant at the last call (`__chkstk` keeps it): the
@@ -240,6 +245,7 @@ impl Env {
         Env {
             vals: BTreeMap::new(),
             slot_bits: BTreeMap::new(),
+            wide_reads: BTreeMap::new(),
             sp: Some(0),
             chkstk: None,
             allocas: Vec::new(),
@@ -367,6 +373,10 @@ impl Env {
                     | Key::Rv(_) => true,
                 }
         });
+        for (&o, &bytes) in &other.wide_reads {
+            let widest = self.wide_reads.entry(o).or_default();
+            *widest = bytes.max(*widest);
+        }
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));

@@ -30,6 +30,23 @@ pub(super) fn ranges_overlap(a: i64, a_bytes: i64, b: i64, b_bytes: i64) -> bool
 }
 
 impl Exec<'_, '_> {
+    /// Accounts for the bytes a load of a slot reads past the
+    /// [`SLOT_BYTES_MAX`] its value says: the stores pending there are
+    /// written out, slot liveness sees them read, and the load's length is
+    /// kept for a store that overwrites them ([`Env::wide_reads`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The load's length, more than [`SLOT_BYTES_MAX`].
+    pub(super) fn read_past_slot(&mut self, k: i64, bytes: i64) {
+        let past = Expr::Sp(k.saturating_add(SLOT_BYTES_MAX));
+        let len = Expr::Const((bytes - SLOT_BYTES_MAX).cast_unsigned());
+        self.settle_frame_region(&past, Some(&len), false, false);
+        let widest = self.env.wide_reads.entry(k).or_default();
+        *widest = bytes.max(*widest);
+    }
+
     /// Writes out every value that reads bytes a store to a slot is about
     /// to overwrite through another offset than the slot's.
     ///
@@ -54,10 +71,15 @@ impl Exec<'_, '_> {
         v: &mut Expr,
         ty: Ty,
     ) {
+        let wide = self.env.wide_reads.clone();
         let word = self.ctx.conv.word;
-        let length = |ty: Option<Ty>| ty.map_or(word, |ty| bytes_of(ty.bits()));
+        let length = |o: i64, ty: Option<Ty>| match ty {
+            Some(Ty::U128) => wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX),
+            Some(ty) => bytes_of(ty.bits()),
+            None => word,
+        };
         let reads = |e: &Expr| {
-            e.reads_slot(&|o, ty| o != k && ranges_overlap(o, length(ty), k, bytes))
+            e.reads_slot(&|o, ty| o != k && ranges_overlap(o, length(o, ty), k, bytes))
                 || e.frame_read_base()
                     .is_some_and(|b| b > k && b < k.saturating_add(bytes))
         };
@@ -191,8 +213,10 @@ impl Exec<'_, '_> {
             }
             return;
         }
+        let wide = self.env.wide_reads.clone();
+        let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         let reads = |e: &Expr| {
-            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(SLOT_BYTES_MAX))))
+            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(length(o)))))
         };
         let readers: Vec<Key> = self
             .env

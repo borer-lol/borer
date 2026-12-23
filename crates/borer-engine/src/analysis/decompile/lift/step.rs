@@ -1134,7 +1134,7 @@ impl Exec<'_, '_> {
                         if self.seh_registered && !self.is_register_save(ty, &v) {
                             self.push_arg(word);
                         }
-                        self.slot_write(sp, ty, v);
+                        self.slot_write(sp, ty, word, v);
                     }
                 }
             }
