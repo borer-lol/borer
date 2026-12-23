@@ -63,6 +63,99 @@ fn a_named_function_is_read() {
     assert_eq!(names, vec!["argc", "argv"]);
 }
 
+/// A parameter with no name keeps its place, so the one after it is not
+/// taken for the first: `int on(int, char *s)`.
+///
+/// Abbreviations 3 and 4 are a parameter with no name but a type and a
+/// `char`-like base type; the type is the unit's first entry, at offset 12.
+#[test]
+fn an_unnamed_parameter_keeps_its_position() {
+    let mut abbrev = abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[
+        0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x04, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ]);
+    let mut dies = b"\x04int\0\x01on\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.push(0x03);
+    dies.extend_from_slice(&12u32.to_le_bytes());
+    dies.extend_from_slice(b"\x02s\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let found = read_in(&unit(&dies), &abbrev, &strings).subprograms;
+    let [unnamed, s] = found[0].parameters.as_slice() else {
+        panic!("two parameters: {:?}", found[0].parameters);
+    };
+    assert_eq!((unnamed.name.as_str(), s.name.as_str()), ("", "s"));
+    assert_eq!(unnamed.type_name.as_deref(), Some("int"));
+}
+
+/// A function whose parameters do not all fit the name budget lists none, and
+/// the walk goes on to the next function.
+///
+/// Of 400 bytes a quarter is kept for the types, so `f` has room for two of
+/// its three 128-byte names, and `s` would fit after them.
+#[test]
+fn parameters_past_the_name_budget_leave_the_next_function_whole() {
+    let mut dies = b"\x01f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    let long = "p".repeat(128);
+    dies.extend_from_slice(format!("\x02{long}\0").repeat(3).as_bytes());
+    dies.extend_from_slice(b"\x02s\0\0\x01g\0");
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02x\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.copy_left = 400;
+    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, &mut text);
+    let listed: Vec<(&str, Vec<&str>)> = debug
+        .subprograms
+        .iter()
+        .map(|f| {
+            let names = f.parameters.iter().map(|p| p.name.as_str()).collect();
+            (f.name.as_str(), names)
+        })
+        .collect();
+    assert_eq!(listed, [("f", vec![]), ("g", vec!["x"])]);
+    assert_eq!(debug.skipped, 2);
+}
+
+/// A function whose parameters do not fit the name budget keeps a local
+/// stated after them, and takes no parameter stated after that.
+///
+/// Of 400 bytes a quarter is kept for the types, so two of the three
+/// 128-byte names fit, and `a` and `s` would each fit after them.
+/// Abbreviation 4 is a named parameter.
+#[test]
+fn a_local_after_parameters_past_the_name_budget_is_kept() {
+    let mut abbrev = locals_abbrev();
+    abbrev.pop();
+    abbrev.extend_from_slice(&[0x04, 0x05, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00]);
+    let mut dies = b"\x01f\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x01\x9c");
+    let long = "p".repeat(128);
+    dies.extend_from_slice(format!("\x04{long}\0").repeat(3).as_bytes());
+    variable(&mut dies, 0x02, "a", &[0x91, 0x68]);
+    dies.extend_from_slice(b"\x04s\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.copy_left = 400;
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    let f = &debug.subprograms[0];
+    assert!(f.parameters.is_empty(), "{:?}", f.parameters);
+    assert_eq!(f.locals, [(-0x10, "a".to_owned())].into());
+    assert_eq!(debug.skipped, 2);
+}
+
 /// The parameters of a call inlined into a function are the inlined
 /// callee's, not the function's: `sgr_dbname` took none, and the
 /// `__dest` of the `memcpy` inlined into it read as its parameter.

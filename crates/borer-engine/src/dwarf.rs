@@ -226,7 +226,7 @@ pub(crate) const FRAME_SPAN: i64 = 0x1_0000;
 /// One declared parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
-    /// The name the compiler recorded.
+    /// The name the compiler recorded, empty for a parameter without one.
     pub name: String,
     /// Its type as C source, when the type chain resolved.
     pub type_name: Option<String>,
@@ -304,7 +304,7 @@ enum Returning {
 struct Children {
     /// [`Subprogram::parameters`].
     parameters: Vec<Parameter>,
-    /// Whether the parameters are left out because one did not fit the heap:
+    /// Whether the parameters are left out because one did not fit:
     /// a list missing one would state the rest at the wrong places.
     cut: bool,
     /// [`Subprogram::locals`].
@@ -407,7 +407,7 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
 }
 
 /// Adds a parameter to a function, or drops all of them when the walk's heap
-/// has no room for it ([`Children::cut`]).
+/// or the name budget has no room for it ([`Children::cut`]).
 ///
 /// The heap of the dropped ones comes back when the unit ends, with the list
 /// of types they wait on.
@@ -415,15 +415,18 @@ fn keep(list: &mut Vec<Walked>, entry: Walked) {
 /// # Arguments
 ///
 /// * `f` - The function.
-/// * `name` - The parameter's name.
+/// * `name` - The parameter's name, empty for one without.
 /// * `text` - The walk's budgets.
+/// * `floor` - Bytes of the name budget left for the types.
 ///
 /// # Returns
 ///
-/// Its position, or `None` when it did not fit.
-fn take_parameter(f: &mut Walked, name: &str, text: &mut Text) -> Option<usize> {
+/// Its position, or `None` when it or one before it did not fit.
+fn take_parameter(f: &mut Walked, name: &str, text: &mut Text, floor: usize) -> Option<usize> {
     let children = f.children.get_or_insert_default();
-    if !text.holds(PARAMETER_HEAP) {
+    let named = !children.cut && text.takes(name.len(), floor);
+    text.skipped = text.skipped.saturating_add(usize::from(!named));
+    if !(named && text.holds(PARAMETER_HEAP)) {
         text.unit_heap += parameters_heap(children);
         children.parameters = Vec::new();
         children.cut = true;
@@ -951,6 +954,22 @@ impl Text {
         }
     }
 
+    /// Takes `n` bytes when they fit above `floor`, and none otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Bytes about to be copied during the DIE walk.
+    /// * `floor` - Bytes reserved so gathered entries still resolve their types.
+    ///
+    /// # Returns
+    ///
+    /// Whether they fit; the walk goes on either way.
+    fn takes(&mut self, n: usize, floor: usize) -> bool {
+        let left = self.copy_left.checked_sub(n).filter(|&left| left >= floor);
+        self.copy_left = left.unwrap_or(self.copy_left);
+        left.is_some()
+    }
+
     /// Takes `n` bytes while keeping at least `floor` bytes for type resolution.
     ///
     /// # Arguments
@@ -962,16 +981,9 @@ impl Text {
     ///
     /// `true` when `n` fits above `floor`; otherwise marks the walk stopped.
     fn copy_above(&mut self, n: usize, floor: usize) -> bool {
-        match self.copy_left.checked_sub(n).filter(|&left| left >= floor) {
-            Some(left) => {
-                self.copy_left = left;
-                true
-            }
-            None => {
-                self.stopped = true;
-                false
-            }
-        }
+        let fits = self.takes(n, floor);
+        self.stopped |= !fits;
+        fits
     }
 
     /// Whether the DIE walk budget is spent.
@@ -1792,15 +1804,12 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     keep(&mut out, Walked::read(here, name, &entry, sizes.address));
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
-                && let Some(name) = entry.name.clone()
                 && open_level.last().is_some_and(|l| l + 1 == depth.len())
                 && let Some(owner) = open.last().copied()
                 && let Some(f) = out.get_mut(owner)
             {
-                if !text.copy_above(name.len(), reserve) {
-                    break;
-                }
-                if let Some(slot) = take_parameter(f, &name, text) {
+                let name = entry.name.as_deref().unwrap_or_default();
+                if let Some(slot) = take_parameter(f, name, text, reserve) {
                     unresolved_params.push((owner, slot, entry.type_ref));
                 }
             } else if abbreviation.tag == TAG_VARIABLE
