@@ -66,50 +66,18 @@ from pathlib import Path
 
 import psutil
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from harness.process import isolated  # noqa: E402
+from harness.quiet import compilers, quiet  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 _ID = 0
-# Processes that mean another build is running on the machine.
-COMPILERS = {
-    "cargo.exe",
-    "rustc.exe",
-    "clippy-driver.exe",
-    "link.exe",
-    "lld-link.exe",
-    "rust-lld.exe",
-    "cl.exe",
-    "cargo",
-    "rustc",
-    "clippy-driver",
-}
 # How often a run is redone when a compiler started during it.
 RETRIES = 3
 # Whether this is a trial of the script: no waiting, nothing redone, runs marked.
 TRIAL = False
-
-
-def _compilers() -> list[str]:
-    """The compiler processes running now."""
-    names = set()
-    for p in psutil.process_iter(["name"]):
-        name = (p.info["name"] or "").lower()
-        if name in COMPILERS:
-            names.add(name)
-    return sorted(names)
-
-
-def quiet(idle_pct: float) -> float:
-    """Waits until no compiler runs and CPU is under idle_pct; returns that CPU %."""
-    waited = 0
-    while True:
-        busy = _compilers()
-        cpu = psutil.cpu_percent(interval=3)
-        if TRIAL or (not busy and cpu < idle_pct):
-            return cpu
-        if waited % 300 == 0:
-            print(f"  waiting for a quiet machine: cpu {cpu}% {busy}", file=sys.stderr, flush=True)
-        time.sleep(30)
-        waited += 30
 
 
 class Watch:
@@ -147,7 +115,7 @@ class Watch:
                 pass
             now = time.monotonic()
             if now - last_scan > 1:
-                self.disturbed.update(_compilers())
+                self.disturbed.update(compilers())
                 last_scan = now
             time.sleep(0.02)
 
@@ -209,22 +177,6 @@ def _tool(proc: subprocess.Popen, name: str, args: dict) -> str:
     if result.get("isError"):
         raise RuntimeError(f"{name} {args}: {text[:200]}")
     return text
-
-
-def _env(cache: Path) -> dict:
-    """borer's environment with every cache in `cache`, packs and the update check off."""
-    env = {
-        k: v for k, v in os.environ.items() if k not in {"BORER_PACKS", "BORER_BUDGET", "BORER_RAW"}
-    }
-    return env | {
-        "BORER_BUDGET": "0",
-        "BORER_CACHE_DIR": str(cache / "index"),
-        "BORER_SYMCACHE": str(cache / "symsrv"),
-        "LOCALAPPDATA": str(cache),
-        "XDG_CACHE_HOME": str(cache),
-        "BORER_AUTO_PACKS": "0",
-        "BORER_NO_UPDATE_CHECK": "1",
-    }
 
 
 def _server(borer: str, env: dict) -> subprocess.Popen:
@@ -300,7 +252,7 @@ def borer_run(borer: str, binary: str, sample: int) -> dict:
     """Measures borer once on one binary, every cache empty at the start."""
     row: dict = {}
     cache = Path(tempfile.mkdtemp(prefix="vsg-borer-"))
-    env = _env(cache)
+    env = isolated(cache)
     try:
         Path(binary).read_bytes()
         t0 = time.perf_counter()
@@ -646,7 +598,7 @@ def _warm_up(a: argparse.Namespace, tools: list[str]) -> None:
     for tool in tools:
         try:
             if tool == "borer":
-                env = _env(Path(tempfile.mkdtemp(prefix="vsg-warm-")))
+                env = isolated(Path(tempfile.mkdtemp(prefix="vsg-warm-")))
                 proc, watch, _, _ = _ready(a.borer, target, env)
                 watch.stop()
                 _kill(proc)
@@ -702,7 +654,7 @@ def main() -> int:
             }
             fresh[key]["runs"] = list(kept)
     print(f"borer {meta['borerCommit']}, {meta['versions']}", file=sys.stderr, flush=True)
-    quiet(a.idle_pct)
+    quiet(a.idle_pct, wait=not TRIAL)
     _warm_up(a, tools)
     for i in range(a.runs):
         for b in a.binaries:
@@ -710,7 +662,7 @@ def main() -> int:
                 row = fresh[(Path(b).name, tool)]
                 run: dict = {"pass": stamp, "run": i + 1} | ({"trial": True} if TRIAL else {})
                 for attempt in range(RETRIES + 1):
-                    run["loadPct"] = quiet(a.idle_pct)
+                    run["loadPct"] = quiet(a.idle_pct, wait=not TRIAL)
                     run["at"] = time.strftime("%H:%M:%S")
                     try:
                         measured = (
