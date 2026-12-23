@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::analysis::Analysis;
+use crate::analysis::stats::Owners;
 use crate::num::saturating_usize;
 use crate::program::Program;
 use crate::search::eq_mask;
@@ -499,13 +500,71 @@ pub fn find_strings(bytes: &[u8], min_len: usize) -> Vec<StringHit> {
 ///
 /// # Arguments
 ///
-/// * `bytes` - The bytes to scan; offsets in the result are relative to it.
+/// * `bytes` - The bytes to scan; offsets in the result are relative to it,
+///   and alignment is that of the offset. A loaded program's walk is
+///   [`wide_spans_in`].
 /// * `min_len` - Shortest run reported, in characters.
 ///
 /// # Returns
 ///
 /// The runs in offset order.
 pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
+    wide_spans(bytes, min_len, &|off| off)
+}
+
+/// Finds the UTF-16LE runs of a program's file as [`find_wide_spans`] does,
+/// testing alignment on the address a run loads at.
+///
+/// The address is the one [`Program::offset_to_va`] answers and the string
+/// tables print: the first-declared section covering the offset. A run no
+/// section maps is tested on its file offset.
+///
+/// # Arguments
+///
+/// * `p` - The loaded program.
+/// * `min_len` - Shortest run reported, in characters.
+///
+/// # Returns
+///
+/// The runs in offset order, as file offsets.
+pub(crate) fn wide_spans_in(p: &Program, min_len: usize) -> Vec<RawStringSpan> {
+    let owners = Owners::of(p);
+    wide_spans(&p.bytes, min_len, &|off| {
+        owners.at(p, off).map_or(off, |(_, va)| va)
+    })
+}
+
+/// Finds a program's ASCII and UTF-16LE runs ([`find_strings`],
+/// [`wide_spans_in`]), with each run's text materialized.
+///
+/// # Arguments
+///
+/// * `p` - The loaded program.
+/// * `min_len` - Shortest run reported, in characters.
+///
+/// # Returns
+///
+/// The runs in offset order.
+pub(crate) fn hits_in(p: &Program, min_len: usize) -> Vec<StringHit> {
+    let mut hits = find_strings(&p.bytes, min_len);
+    hits.extend(wide_spans_in(p, min_len).iter().map(|s| s.hit(&p.bytes)));
+    hits.sort_by_key(|h| h.off);
+    hits
+}
+
+/// The scan behind [`find_wide_spans`] and [`wide_spans_in`].
+///
+/// # Arguments
+///
+/// * `bytes` - The bytes to scan.
+/// * `min_len` - Shortest run reported, in characters.
+/// * `place` - Maps a run's offset to the position its alignment is tested
+///   at.
+///
+/// # Returns
+///
+/// The runs in offset order.
+fn wide_spans(bytes: &[u8], min_len: usize, place: &dyn Fn(u64) -> u64) -> Vec<RawStringSpan> {
     /// Reports one run of units spanning `first..end`.
     ///
     /// A run the trim empties reports nothing, at any minimum: a run of
@@ -519,19 +578,21 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
     /// * `first` - Offset of the run's first unit's low byte.
     /// * `end` - Offset one past the run's last unit's high byte.
     /// * `min_len` - Shortest run reported, in code units.
+    /// * `place` - Maps an offset to where its alignment is tested.
     fn emit(
         spans: &mut Vec<RawStringSpan>,
         bytes: &[u8],
         first: usize,
         end: usize,
         min_len: usize,
+        place: &dyn Fn(u64) -> u64,
     ) {
         if (end - first) / 2 < min_len {
             return;
         }
         let start = if ascii_tail(
             &bytes[first.saturating_sub(TAIL_SCAN_MAX)..first],
-            first.is_multiple_of(WIDE_ALIGN),
+            place(crate::num::from_usize(first)).is_multiple_of(crate::num::from_usize(WIDE_ALIGN)),
         ) {
             first + 2
         } else {
@@ -558,17 +619,19 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
     /// * `run` - The run being built: its first unit's low byte and its end.
     /// * `lo` - The unit's low byte's offset.
     /// * `min_len` - Shortest run reported, in code units.
+    /// * `place` - Maps an offset to where its alignment is tested.
     fn see(
         spans: &mut Vec<RawStringSpan>,
         bytes: &[u8],
         run: &mut Option<(usize, usize)>,
         lo: usize,
         min_len: usize,
+        place: &dyn Fn(u64) -> u64,
     ) {
         match *run {
             Some((first, end)) if lo == end => *run = Some((first, end + 2)),
             Some((first, end)) => {
-                emit(spans, bytes, first, end, min_len);
+                emit(spans, bytes, first, end, min_len, place);
                 *run = Some((lo, lo + 2));
             }
             None => *run = Some((lo, lo + 2)),
@@ -585,7 +648,7 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
             let z = k * 8 + saturating_usize(u64::from(m.trailing_zeros())) / 8;
             m &= m - 1;
             if let Some(lo) = z.checked_sub(1).filter(|lo| printable(bytes[*lo])) {
-                see(&mut spans, bytes, &mut run, lo, min_len);
+                see(&mut spans, bytes, &mut run, lo, min_len, place);
             }
         }
     }
@@ -595,11 +658,11 @@ pub fn find_wide_spans(bytes: &[u8], min_len: usize) -> Vec<RawStringSpan> {
                 .checked_sub(1)
                 .filter(|lo| printable(bytes[*lo]))
         {
-            see(&mut spans, bytes, &mut run, lo, min_len);
+            see(&mut spans, bytes, &mut run, lo, min_len, place);
         }
     }
     if let Some((first, end)) = run {
-        emit(&mut spans, bytes, first, end, min_len);
+        emit(&mut spans, bytes, first, end, min_len, place);
     }
     spans
 }
@@ -768,7 +831,8 @@ const TAIL_SCAN_MAX: usize = 256;
 ///
 /// * `before` - The bytes before the unit, the nearest last; its start
 ///   counts as a terminator.
-/// * `aligned` - Whether the unit's offset is a multiple of [`WIDE_ALIGN`].
+/// * `aligned` - Whether the unit's address, or its offset where it has
+///   none, is a multiple of [`WIDE_ALIGN`].
 #[must_use]
 pub fn ascii_tail(before: &[u8], aligned: bool) -> bool {
     let run = before.iter().rev().take_while(|&&b| printable(b)).count();
@@ -1260,7 +1324,7 @@ pub fn injection_tsv(p: &Program, spec: &str) -> Result<String, String> {
         }
     }
     let mut spans = find_ascii_spans(&p.bytes, 6);
-    spans.extend(find_wide_spans(&p.bytes, 6));
+    spans.extend(wide_spans_in(p, 6));
     spans.sort_by_key(|s| s.off);
     let (mut total, mut page) = (0usize, Vec::new());
     let mut wide = String::new();
