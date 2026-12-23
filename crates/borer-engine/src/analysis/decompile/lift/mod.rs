@@ -1445,20 +1445,6 @@ fn is_register_cmp(i: &Instruction) -> bool {
     i.mnemonic() == Mnemonic::Cmp && i.op0_kind() == OpKind::Register
 }
 
-/// Tells whether two stack accesses overlap.
-///
-/// # Arguments
-///
-/// * `a` - Offset of the first access.
-/// * `a_bits` - Its width in bits (at least one byte).
-/// * `b` - Offset of the second access.
-/// * `b_bits` - Its width in bits.
-fn ranges_overlap(a: i64, a_bits: u8, b: i64, b_bits: u8) -> bool {
-    let a_end = a.saturating_add(i64::from(a_bits / 8).max(1));
-    let b_end = b.saturating_add(i64::from(b_bits / 8).max(1));
-    a < b_end && b < a_end
-}
-
 /// A numbered slot name as a call spells it: `vfunc_3_627`, the 627th
 /// function named for slot 3, is the slot's method `vfunc_3` at a call
 /// through the class; any other name is kept.

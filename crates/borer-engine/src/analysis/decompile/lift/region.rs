@@ -1,4 +1,5 @@
-//! Accesses to the stack frame through a computed address.
+//! Accesses to the stack frame that reach past one slot: through a computed
+//! address, or over the bytes of slots at other offsets.
 //!
 //! Such an access may touch many slots at once, so the values still pending
 //! for them are written out before it.
@@ -7,7 +8,77 @@ use std::ops::Bound;
 
 use super::*;
 
+/// Returns how many bytes an access of `bits` bits spans, at least one.
+///
+/// # Arguments
+///
+/// * `bits` - The width in bits.
+pub(super) fn bytes_of(bits: u8) -> i64 {
+    i64::from(bits / 8).max(1)
+}
+
+/// Tells whether two stack accesses overlap.
+///
+/// # Arguments
+///
+/// * `a` - Offset of the first access.
+/// * `a_bytes` - Its length in bytes.
+/// * `b` - Offset of the second access.
+/// * `b_bytes` - Its length in bytes.
+pub(super) fn ranges_overlap(a: i64, a_bytes: i64, b: i64, b_bytes: i64) -> bool {
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
+
 impl Exec<'_, '_> {
+    /// Writes out every value that reads bytes a store to a slot is about
+    /// to overwrite through another offset than the slot's.
+    ///
+    /// The store stays pending, and writing it out protects the readers of
+    /// the slot it names ([`Exec::protect_readers`]), not a read of its
+    /// bytes at another offset: `mov eax, [rsp+0xc]` before `mov [rsp+8],
+    /// rcx` would read the new bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length.
+    /// * `writes_out` - Whether the store writes other pending stores out.
+    /// * `v` - The stored value, copied into a temporary when it reads a
+    ///   variable that may be written out, or bytes it overwrites.
+    /// * `ty` - Its type.
+    pub(super) fn settle_overwritten(
+        &mut self,
+        k: i64,
+        bytes: i64,
+        writes_out: bool,
+        v: &mut Expr,
+        ty: Ty,
+    ) {
+        let word = self.ctx.conv.word;
+        let length = |ty: Option<Ty>| ty.map_or(word, |ty| bytes_of(ty.bits()));
+        let reads = |e: &Expr| {
+            e.reads_slot(&|o, ty| o != k && ranges_overlap(o, length(ty), k, bytes))
+                || e.frame_read_base()
+                    .is_some_and(|b| b > k && b < k.saturating_add(bytes))
+        };
+        let settles = !self.ctx.symbolic_only;
+        let readers: Vec<Key> = self
+            .env
+            .vals
+            .iter()
+            .filter(|(r, e)| settles && **r != Key::Slot(k) && reads(e))
+            .map(|(r, _)| *r)
+            .collect();
+        let pending = self.pending(writes_out || !readers.is_empty());
+        if pending.iter().any(|r| v.may_read(*r)) || (settles && reads(v)) {
+            *v = self.tmp_of(v, ty);
+        }
+        self.write_out_readers(readers);
+        if settles {
+            self.protect_flags(&reads);
+        }
+    }
+
     /// The frame offset a computed address is based on: `Sp(k)` alone or
     /// plus other terms (`&local_28 + (eax >> 5) * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
@@ -83,11 +154,10 @@ impl Exec<'_, '_> {
             Some((a, b)) => o < b && a < end,
             None => below || end > lo,
         };
-        let width = |bits: u8| i64::from(bits / 8).max(1);
-        let stored = |o: i64, bits: u8| covers(o, o.saturating_add(width(bits)));
+        let stored = |o: i64, bits: u8| covers(o, o.saturating_add(bytes_of(bits)));
         let first = match span {
             None if below => i64::MIN,
-            _ => lo.saturating_sub(width(u8::MAX)),
+            _ => lo.saturating_sub(bytes_of(u8::MAX)),
         };
         let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
         let range = (Bound::Included(first), end);
@@ -133,13 +203,7 @@ impl Exec<'_, '_> {
             })
             .map(|(k, _)| *k)
             .collect();
-        for r in readers {
-            if self.dead_reg(r) {
-                self.forget_dead(r);
-            } else {
-                self.materialize(r, &mut Vec::new(), None);
-            }
-        }
+        self.write_out_readers(readers);
         self.protect_flags(&reads);
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
