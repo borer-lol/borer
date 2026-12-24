@@ -102,7 +102,7 @@ fn read_then(at: u8, store: &[u8]) -> String {
 /// # Panics
 ///
 /// When either is missing or they stand the other way round.
-fn ordered(text: &str, first: &str, then: &str) {
+pub(super) fn ordered(text: &str, first: &str, then: &str) {
     let after = text.split_once(first).map(|(_, rest)| rest);
     assert!(
         after.is_some_and(|rest| rest.contains(then)),
@@ -1873,10 +1873,10 @@ fn a_slot_is_read_before_an_update_through_a_written_frame_address() {
 }
 
 /// So does a register each path gives another frame address: the store goes
-/// before a load through it and before a call it is passed to.
+/// before a load through it.
 #[test]
-fn a_store_is_written_out_before_a_frame_address_two_paths_chose_is_used() {
-    let load = program64(&[
+fn a_store_is_written_out_before_a_load_through_the_address_a_path_chose() {
+    let p = program64(&[
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
         0x48, 0x8d, 0x04, 0x24, // ASM: lea rax,[rsp]
         0x48, 0x85, 0xc9, // ASM: test rcx,rcx
@@ -1887,25 +1887,6 @@ fn a_store_is_written_out_before_a_frame_address_two_paths_chose_is_used() {
         0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
         0xc3, // ASM: ret
     ]);
-    let text = lifted(&load, 0x1_4000_1000);
-    ordered(&text, "local_18 = a2;", "return ");
-    let call = program64(&[
-        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
-        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
-        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
-        0x74, 0x05, // ASM: je 0x140001013
-        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
-        0x48, 0x89, 0x54, 0x24, 0x28, // ASM: mov [rsp+0x28],rdx
-        0x48, 0x89, 0xc1, // ASM: mov rcx,rax
-        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001025
-        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
-        0xc3, // ASM: ret
-        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
-        0xc3, // ASM: ret
-    ]);
-    let text = lifted(&call, 0x1_4000_1000);
-    ordered(&text, "local_8 = a2;", "sub_140001025(");
-    for p in [load, call] {
-        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
-    }
+    ordered(&lifted(&p, 0x1_4000_1000), "local_18 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
