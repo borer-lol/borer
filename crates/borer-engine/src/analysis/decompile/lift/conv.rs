@@ -31,7 +31,7 @@ pub(in crate::analysis::decompile) fn canon(r: Register, bitness: u32) -> Regist
 /// # Arguments
 ///
 /// * `r` - Any register.
-pub(super) fn is_high_byte(r: Register) -> bool {
+pub(in crate::analysis::decompile) fn is_high_byte(r: Register) -> bool {
     matches!(r, Register::AH | Register::BH | Register::CH | Register::DH)
 }
 

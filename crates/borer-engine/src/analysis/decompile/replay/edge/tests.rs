@@ -816,9 +816,11 @@ fn a_call_is_judged_by_what_escaped_before_it() {
     );
 }
 
-/// `ah` hands an x87 compare to both blocks after a branch. The one that
-/// reads it is not checked, since no compare was made where its run starts,
-/// and the one that writes `eax` without reading it is.
+/// `ah` hands an x87 compare to both blocks after a branch.
+///
+/// One that reads it, there or in a copy made before the branch, is not
+/// checked, since no compare was made where its run starts, and one that
+/// writes `eax` without reading it is.
 #[test]
 fn only_the_block_that_reads_the_compare_in_ah_is_left_out() {
     let p = Program::raw_x64(&[
@@ -844,4 +846,47 @@ fn only_the_block_that_reads_the_compare_in_ah_is_left_out() {
     assert_eq!(record(0x1013).grade, Grade::Unchecked);
     assert_eq!(record(0x1013).why, Some(FLAGS_ELSEWHERE));
     assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+    let copied = Program::raw_x64(&[
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xdd, 0x01, // ASM: fld qword [rcx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [rcx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x8b, 0xd8, // ASM: mov ebx, eax
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x0a, // ASM: je 0x1019
+        0xf6, 0xc7, 0x41, // ASM: test bh, 0x41
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    let stored = Program::raw_x64(&[
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xdd, 0x01, // ASM: fld qword [rcx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [rcx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8], eax
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x0e, // ASM: je 0x101f
+        0x8b, 0x5c, 0x24, 0x08, // ASM: mov ebx, [rsp+8]
+        0xf6, 0xc7, 0x41, // ASM: test bh, 0x41
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    let r = replayed_with(&copied, 0x1000, 1, |_| {});
+    let reader = r.records.iter().find(|b| b.start == 0x100f);
+    let reader = reader.expect("the block's record");
+    assert_eq!(reader.why, Some(FLAGS_ELSEWHERE), "{}", replay_tsv(&r));
+    for p in [&copied, &stored] {
+        let r = replayed_with(p, 0x1000, 1, |_| {});
+        assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+    }
 }
