@@ -968,7 +968,7 @@ impl Exec<'_, '_> {
     /// which is the slot when `a2` is null), never a stack address read out
     /// of memory.
     ///
-    /// The address may land below it ([`Expr::reaches_below`]).
+    /// The address may land below it ([`Expr::frame_floor`]).
     ///
     /// # Arguments
     ///
@@ -999,10 +999,10 @@ impl Exec<'_, '_> {
     ///
     /// `None` when the address is none of the frame.
     fn region(addr: &Expr, len: Option<&Expr>, backward: bool) -> Option<Region> {
-        let lo = Self::frame_base(addr)?;
-        if backward || addr.reaches_below() {
+        Self::frame_base(addr)?;
+        let Some(lo) = addr.frame_floor().filter(|_| !backward) else {
             return Some(Region::Any);
-        }
+        };
         let len = match len {
             Some(Expr::Const(n)) => i64::try_from(*n).ok(),
             _ => None,
@@ -1023,9 +1023,9 @@ impl Exec<'_, '_> {
     /// 112); local_34 = 0.0;`), a read through the address would miss it,
     /// and a value that reads a slot would read what the write left. A
     /// region at a known slot with a known length covers what it spans; any
-    /// other may cover every slot from its base up, or, copying backward,
-    /// any slot at all. An address whose index may reach below its base
-    /// ([`Expr::reaches_below`]) may cover any slot as well: arm64
+    /// other may cover every slot from its floor up, or, copying backward,
+    /// any slot at all. An address with no lowest offset
+    /// ([`Expr::frame_floor`]) may cover any slot as well: arm64
     /// `va_arg` reads the register save area below the `__gr_top` it adds
     /// a negative offset to, an x64 `movsxd` index may be negative, and a
     /// word-wide index may wrap. The
