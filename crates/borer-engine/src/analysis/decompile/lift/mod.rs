@@ -23,6 +23,7 @@ mod bits;
 mod calls;
 mod classes;
 mod conv;
+mod crossing;
 mod dispatch;
 mod effects;
 mod float;
@@ -45,6 +46,7 @@ mod switch;
 
 pub(in crate::analysis::decompile) use classes::Edge;
 pub(in crate::analysis::decompile) use conv::*;
+pub(in crate::analysis::decompile) use crossing::LocalFlags;
 pub(in crate::analysis::decompile) use effects::*;
 pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_reading};
 use homes::late_fixed;
@@ -570,6 +572,10 @@ pub(super) enum Rebase {
     /// under this condition code, into the shared temporary with this id,
     /// and the successor reads the temporary.
     Truth(Cc, u32),
+    /// The flags are one value that reads the block's own temporaries: the
+    /// block writes that value to the shared temporary with this id, and
+    /// they hold the temporary, for whatever condition a successor asks.
+    Held(u32),
 }
 
 /// What a block's position in the function tells the lifter before it runs.
@@ -695,8 +701,8 @@ pub(super) struct BlockOut {
     /// The `cmp`/`test` whose flags the block leaves to its successors.
     pub flag_src: Option<Instruction>,
     /// A successor needed the out flags, but they mention this block's
-    /// temporaries and could not cross (a truth temporary can carry them).
-    pub tmp_flags: bool,
+    /// temporaries and could not cross.
+    pub local_flags: Option<LocalFlags>,
     /// Instructions the block left as `/* asm */` comments that wrote a
     /// register: every expression after one reads that register as the text
     /// variable the comment left, not as a value the block computed.
@@ -806,6 +812,9 @@ pub(super) struct Exec<'c, 'a> {
     /// `ctx`); it starts at [`BLOCK_TMP`] so these never collide with the
     /// shared temporaries a join allocates from `ctx`.
     tmp_local: u32,
+    /// The highest temporary there was before the block: any above it is
+    /// the block's own.
+    tmp_before: u32,
     /// Register read/write facts for instructions without a model.
     info: InstructionInfoFactory,
     /// Slot offsets read before being written in this block, each with
@@ -976,7 +985,9 @@ impl<'c, 'a> Exec<'c, 'a> {
         at: u64,
     ) -> Self {
         let inherited = std::mem::replace(&mut env.flags, Flags::Unknown);
+        let emit = pass == Pass::Emission;
         Exec {
+            tmp_before: if emit { ctx.tmp_count } else { BLOCK_TMP },
             ctx,
             env,
             lines: Vec::new(),
@@ -984,7 +995,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             at,
             flags: inherited,
             switch_idx: None,
-            emit: pass == Pass::Emission,
+            emit,
             tmp_local: BLOCK_TMP,
             info: InstructionInfoFactory::new(),
             slot_use: BTreeMap::new(),
@@ -1119,8 +1130,8 @@ impl Exec<'_, '_> {
 /// the block's own branch always counts as a reader, and `flags_out` keeps
 /// them live to the end. After the phi writes the branch condition is
 /// captured, and the flags are handed on to the environment only when a
-/// successor wants them and no temporary is involved (temporaries are
-/// numbered per pass).
+/// successor wants them and no temporary of the block is involved
+/// ([`Exec::leave_flags`]).
 ///
 /// # Arguments
 ///
@@ -1245,6 +1256,7 @@ pub(super) fn exec_block(
         let src = ex.flag_src;
         ex.rebase_flags(src.as_ref(), how);
     }
+    ex.hold_flags(facts.rebase_flags);
     if let Some((cc, target, fall)) = jcc {
         let flags = match &ex.flags {
             _ if go_folded => Flags::Cmp(Expr::Const(1), Expr::Const(0), 64),
@@ -1258,14 +1270,7 @@ pub(super) fn exec_block(
         }
         out.branch = Some(Branch { cond, target, fall });
     }
-    let is_tmp = |k: Key| matches!(k, Key::Tmp(_));
-    let crosses = matches!(ex.flags, Flags::Truth(..)) || !ex.flags.any_var(&is_tmp);
-    out.tmp_flags = flags_out && !crosses;
-    ex.env.flags = if flags_out && crosses {
-        ex.flags.clone()
-    } else {
-        Flags::Unknown
-    };
+    out.local_flags = ex.leave_flags(flags_out);
     out.switch_idx = ex.switch_idx.take();
     if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
         ex.record(EffectKind::Switch(idx.clone()));

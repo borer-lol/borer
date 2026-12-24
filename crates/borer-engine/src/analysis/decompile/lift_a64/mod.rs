@@ -86,8 +86,9 @@ pub(in crate::analysis::decompile) fn decode(program: &Program, va: u64) -> Opti
 /// end. A conditional branch's condition is read after the phi writes, so
 /// it names what the text holds there. The equality a predecessor's
 /// branch established holds over the block's reads, and a comment the
-/// overlay holds for an instruction precedes its lines. A flags rebase
-/// ([`BlockFacts::rebase_flags`]) is an x86 decision and is not applied.
+/// overlay holds for an instruction precedes its lines. Of the flags
+/// rebases ([`BlockFacts::rebase_flags`]) only the one that holds them in a
+/// temporary applies ([`Exec::hold_flags`]), the others being x86 decisions.
 ///
 /// # Arguments
 ///
@@ -144,6 +145,7 @@ pub(in crate::analysis::decompile) fn exec_block_a64(
         }
         lift.ex.bound_flags();
     }
+    lift.ex.hold_flags(facts.rebase_flags);
     lift.finish(out, jcc, facts.flags_out, phi, start)
 }
 
@@ -678,14 +680,7 @@ impl Lift<'_, '_> {
         if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
             ex.record(EffectKind::Switch(idx.clone()));
         }
-        let crosses = matches!(ex.flags, Flags::Truth(..))
-            || !ex.flags.any_var(&|k| matches!(k, Key::Tmp(_)));
-        out.tmp_flags = flags_out && !crosses;
-        ex.env.flags = if flags_out && crosses {
-            ex.flags.clone()
-        } else {
-            Flags::Unknown
-        };
+        out.local_flags = ex.leave_flags(flags_out);
         ex.close(out, Some(start))
     }
 }

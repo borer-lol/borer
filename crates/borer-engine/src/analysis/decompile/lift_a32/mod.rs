@@ -178,6 +178,7 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
         }
         lift.ex.bound_flags();
     }
+    lift.ex.hold_flags(facts.rebase_flags);
     lift.finish(out, jcc, facts.flags_out, phi, start)
 }
 
@@ -659,14 +660,7 @@ impl Lift<'_, '_> {
         if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
             ex.record(EffectKind::Switch(idx.clone()));
         }
-        let crosses = matches!(ex.flags, Flags::Truth(..))
-            || !ex.flags.any_var(&|k| matches!(k, Key::Tmp(_)));
-        out.tmp_flags = flags_out && !crosses;
-        ex.env.flags = if flags_out && crosses {
-            ex.flags.clone()
-        } else {
-            Flags::Unknown
-        };
+        out.local_flags = ex.leave_flags(flags_out);
         ex.close(out, Some(start))
     }
 }

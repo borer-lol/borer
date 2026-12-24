@@ -4,8 +4,8 @@
 use borer_engine::program::Arch;
 
 use super::overlaps::{lifted, lifted_words};
-use super::program64;
 use super::thumb::agreed_in;
+use super::{program64, runs_agree};
 use crate::a32_emulate::Code;
 
 /// Returns an A32 function that compares `r1` with 1, then with each number
@@ -83,4 +83,148 @@ fn a_long_run_that_passes_the_carry_on_names_it() {
     let (short, long) = (run(2), run(300));
     assert!(!short.contains("tmp_"), "{short}");
     assert!(long.contains("tmp_"), "{long}");
+}
+
+/// Checks that a text answers every condition, from temporaries it assigns.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+///
+/// # Panics
+///
+/// When it reads a temporary no line assigns, or leaves a reader of the
+/// flags as an instruction or as unknown flags.
+fn assert_flags_known(text: &str) {
+    for (at, _) in text.match_indices("tmp_") {
+        let name: String = text[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        assert!(text.contains(&format!("{name} = ")), "{name}: {text}");
+    }
+    for unknown in ["FLAGS_UNKNOWN", "flags_", "mov", "cset"] {
+        assert!(!text.contains(unknown), "{unknown}: {text}");
+    }
+}
+
+/// A block after a long run of conditional compares reads the condition
+/// the run named, whether one block or two lead to it.
+#[test]
+fn a_later_block_reads_the_condition_a_long_run_named() {
+    let mut after_branch = vec![0xe351_0001]; // ASM: cmp r1, #1
+    after_branch.extend((2..=9).map(|k| 0x1351_0000 | k)); // ASM: cmpne r1, #k
+    let mut after_join = after_branch.clone();
+    after_branch.extend([
+        0x0a00_0000, // ASM: beq past the movne
+        0x13a0_0007, // ASM: movne r0, #7
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    after_join.extend([
+        0x0a00_0000, // ASM: beq past the mov
+        0xe3a0_2003, // ASM: mov r2, #3
+        0x13a0_0007, // ASM: movne r0, #7
+        0xe080_0002, // ASM: add r0, r0, r2
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    for code in [after_branch, after_join] {
+        let text = lifted_words(Arch::Arm, &code);
+        assert!(text.contains("tmp_"), "{text}");
+        assert!(text.contains("a2 == 9"), "{text}");
+        assert_flags_known(&text);
+        agreed_in(Code::Arm(&code));
+    }
+}
+
+/// Two long runs that lead to one reader name their conditions alike, so
+/// the reader answers for the run that led to it.
+#[test]
+fn two_long_runs_that_meet_name_one_condition() {
+    let mut code = vec![
+        0xe352_0000, // ASM: cmp r2, #0
+        0x0a00_0009, // ASM: beq to the second run
+        0xe351_0001, // ASM: cmp r1, #1
+    ];
+    code.extend((2..=9).map(|k| 0x1351_0000 | k)); // ASM: cmpne r1, #k
+    code.push(0xea00_0008); // ASM: b to the movne
+    code.push(0xe350_0001); // ASM: cmp r0, #1
+    code.extend((2..=9).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
+    code.push(0x13a0_0007); // ASM: movne r0, #7
+    code.push(0xe12f_ff1e); // ASM: bx lr
+    let text = lifted_words(Arch::Arm, &code);
+    assert!(text.contains("a2 == 9"), "{text}");
+    assert!(text.contains("a1 == 9"), "{text}");
+    assert_flags_known(&text);
+    agreed_in(Code::Arm(&code));
+}
+
+/// The flags word of an addition of three words answers a branch and then
+/// another condition in the block after it, on both ARM instruction sets.
+#[test]
+fn a_later_block_asks_another_condition_of_a_long_carry_chain() {
+    let arm = [
+        0xe090_0001, // ASM: adds r0, r0, r1
+        0xe0b0_0002, // ASM: adcs r0, r0, r2
+        0xe0b0_0003, // ASM: adcs r0, r0, r3
+        0x0a00_0000, // ASM: beq past the movhs
+        0x23a0_0007, // ASM: movhs r0, #7
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let arm64 = [
+        0xab01_0000, // ASM: adds x0, x0, x1
+        0xba02_0000, // ASM: adcs x0, x0, x2
+        0xba03_0000, // ASM: adcs x0, x0, x3
+        0x5400_0040, // ASM: b.eq past the cset
+        0x1a9f_37e0, // ASM: cset w0, hs
+        0xd65f_03c0, // ASM: ret
+    ];
+    for (arch, code) in [(Arch::Arm, arm), (Arch::Arm64, arm64)] {
+        assert_flags_known(&lifted_words(arch, &code));
+    }
+    agreed_in(Code::Arm(&arm));
+}
+
+/// A block after a long run of `ccmp` reads the condition the run named.
+#[test]
+fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
+    let mut code = vec![0xf100_041f]; // ASM: cmp x0, #1
+    for register in 0..2 {
+        // ASM: ccmp x0, #k, #4, ne / ccmp x1, #k, #4, ne
+        code.extend((2..32).map(|k| 0xfa40_1804 | (k << 16) | (register << 5)));
+    }
+    code.extend([
+        0x5400_0040, // ASM: b.eq past the mov
+        0xd280_0062, // ASM: mov x2, #3
+        0x1a9f_17e0, // ASM: cset w0, eq
+        0x8b02_0000, // ASM: add x0, x0, x2
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_words(Arch::Arm64, &code);
+    assert!(text.contains("tmp_"), "{text}");
+    assert_flags_known(&text);
+}
+
+/// The carry a long run of `inc` or `adc` leaves reads the same in a later
+/// block as on the machine.
+#[test]
+fn a_later_block_reads_the_carry_a_long_run_leaves() {
+    let runs: [(&[u8], &[u8]); 2] = [
+        (&[0x39, 0xd1], &[0x41, 0xff, 0xc0]), // ASM: cmp ecx, edx / inc r8d
+        (&[0x01, 0xd1], &[0x41, 0x83, 0xd0, 0x00]), // ASM: add ecx, edx / adc r8d, 0
+    ];
+    for (first, step) in runs {
+        let mut code = first.to_vec();
+        code.extend(step.repeat(300));
+        code.extend([0x72, 0x06]); // ASM: jb past the mov
+        code.extend([0x41, 0xb9, 0x03, 0x00, 0x00, 0x00]); // ASM: mov r9d, 3
+        code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
+        code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
+        code.extend([0x44, 0x01, 0xc8]); // ASM: add eax, r9d
+        code.push(0xc3); // ASM: ret
+        let p = program64(&code);
+        let text = lifted(&p, 0x1_4000_1000);
+        assert!(text.contains("tmp_"), "{text}");
+        assert_flags_known(&text);
+        runs_agree(&p, 0x1_4000_1000);
+    }
 }

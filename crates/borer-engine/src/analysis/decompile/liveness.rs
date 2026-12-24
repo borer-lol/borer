@@ -1092,6 +1092,52 @@ pub(super) fn join_rebase(
     common?.iter().next().copied().map(Rebase::Alias)
 }
 
+/// Decides how flags that read a block's own temporaries reach the
+/// successor that reads them.
+///
+/// One value goes to a temporary, the one another predecessor of a reader
+/// already holds its flags in, so that the flags agree at the join. The
+/// operands of a comparison are evaluated under the reader's condition.
+///
+/// # Arguments
+///
+/// * `ctx` - Per-function state, whose count a new temporary is taken from.
+/// * `code` - Decoded instructions per block.
+/// * `succs` - Successor block indices per block.
+/// * `preds` - Predecessor block indices per block.
+/// * `b` - The block.
+/// * `why` - What the flags are.
+///
+/// # Returns
+///
+/// `None` for operands whose reader's condition is not known.
+fn carry_flags<L: Lifter>(
+    ctx: &mut Ctx<'_>,
+    code: &[Vec<L::Insn>],
+    succs: &[Vec<usize>],
+    preds: &[Vec<usize>],
+    b: usize,
+    why: lift::LocalFlags,
+) -> Option<Rebase> {
+    let mut readers = succs[b].iter().filter(|&&s| ctx.flag_readers[s]);
+    match why {
+        lift::LocalFlags::Value => {
+            let shared = readers
+                .flat_map(|&s| &preds[s])
+                .find_map(|&p| ctx.rebase_flags[p].filter(|how| matches!(how, Rebase::Held(_))));
+            shared.or_else(|| {
+                ctx.tmp_count += 1;
+                Some(Rebase::Held(ctx.tmp_count))
+            })
+        }
+        lift::LocalFlags::Operands => {
+            let cc = L::join_reader_cc(&code[*readers.next()?])?;
+            ctx.tmp_count += 1;
+            Some(Rebase::Truth(cc, ctx.tmp_count))
+        }
+    }
+}
+
 /// Passes [`dataflow`] runs as plain Kleene iteration before it widens:
 /// far above the five a function's p99 needs, so a converging function's
 /// facts are exactly those of the fixpoint it reaches.
@@ -1275,7 +1321,9 @@ pub(super) fn dataflow<L: Lifter>(
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]
                     && !active.is_empty()
-                    && active.iter().any(|&p| ctx.rebase_flags[p].is_none())
+                    && active
+                        .iter()
+                        .any(|&p| matches!(ctx.rebase_flags[p], None | Some(Rebase::Held(_))))
                     && active.iter().all(|&p| outs[p].flags != Flags::Unknown)
                 {
                     let how = if active.len() > 1 {
@@ -1328,15 +1376,11 @@ pub(super) fn dataflow<L: Lifter>(
                 None,
                 facts,
             );
-            if out.tmp_flags
+            if let Some(why) = out.local_flags
                 && ctx.rebase_flags[b].is_none()
-                && let Some(cc) = succs[b]
-                    .iter()
-                    .find(|&&s| ctx.flag_readers[s])
-                    .and_then(|&s| L::join_reader_cc(&code[s]))
+                && let Some(how) = carry_flags::<L>(ctx, code, succs, preds, b, why)
             {
-                ctx.tmp_count += 1;
-                ctx.rebase_flags[b] = Some(Rebase::Truth(cc, ctx.tmp_count));
+                ctx.rebase_flags[b] = Some(how);
                 ran_under[b] = None;
                 changed = true;
             }
