@@ -385,6 +385,39 @@ fn x87_compares_agree_with_the_emulator() {
     }
 }
 
+/// The conditions `sahf` hands on hold on a NaN as the machine says: `je`,
+/// `jbe` and `jp` are taken on one, `ja` is not, and equal values take the
+/// first two.
+#[test]
+fn conditions_after_sahf_agree_with_the_emulator_on_a_nan() {
+    let compares: [&[u8]; 2] = [
+        &[
+            0xd9, 0xee, 0xd9, 0xee, // ASM: fldz; fldz
+            0xde, 0xf9, // ASM: fdivp st1,st0
+            0xdc, 0x10, // ASM: fcom qword [eax]
+        ],
+        &[
+            0xd9, 0xe8, // ASM: fld1
+            0xd8, 0xd0, // ASM: fcom st0
+        ],
+    ];
+    for compare in compares {
+        for set in [0x94, 0x96, 0x9a, 0x97] {
+            let mut code = vec![0x8b, 0x44, 0x24, 0x04]; // ASM: mov eax,[esp+4]
+            code.extend_from_slice(compare);
+            code.extend([
+                0xdf, 0xe0, // ASM: fnstsw ax
+                0x9e, // ASM: sahf
+                0x0f, set, 0xc0, // ASM: sete / setbe / setp / seta al
+                0xdd, 0xd8, // ASM: fstp st0
+                0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+                0xc3, // ASM: ret
+            ]);
+            agrees_with_the_emulator(&code);
+        }
+    }
+}
+
 /// An instruction that writes its own outcome into the status word ends
 /// the compare before it: the `fnstsw` after `fxam` and `fprem` answers
 /// for them, not for the `fcom`.
