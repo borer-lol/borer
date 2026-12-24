@@ -473,15 +473,8 @@ impl Env {
     fn set(&mut self, k: Key, v: Expr) {
         self.unset.remove(&k);
         self.clobbered.remove(&k);
-        if matches!(k, Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_)) {
-            self.touched.insert(k);
-        }
-        if matches!(
-            k,
-            Key::Reg(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_)
-        ) {
-            self.fresh.insert(k);
-        }
+        self.touched.insert(k);
+        self.fresh.insert(k);
         let bits = match &v {
             Expr::Var(src) if self.vals.contains_key(src) => None,
             Expr::Var(src) => self.narrow.get(src).copied(),
