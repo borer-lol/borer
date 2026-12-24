@@ -346,6 +346,38 @@ fn a_call_out_ends_the_registers_it_hands_back() {
     }
 }
 
+/// A value only an instruction without a model reads is in the text, though
+/// its line does not name the register.
+///
+/// It is the call number Linux passes in `x8` and Apple in `x16`, set in
+/// the call's block or one before it.
+#[test]
+fn a_number_only_a_system_call_reads_is_kept() {
+    for (set, call, shown) in [
+        // ASM: mov x8, #57; svc #0
+        (0xd280_0728, 0xd400_0001, "x8 = 57;"),
+        // ASM: mov x16, #4; svc #0x80
+        (0xd280_0090, 0xd400_1001, "x16 = 4;"),
+    ] {
+        // ASM: ret
+        let (_, _, text) = decompiled_words(&[set, call, 0xd65f_03c0]);
+        let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains(shown), "{text}");
+        let (_, _, text) = decompiled_words(&[
+            set,
+            // ASM: cbz x0, .+8
+            0xb400_0040,
+            // ASM: str xzr, [x1]
+            0xf900_003f,
+            call,
+            // ASM: ret
+            0xd65f_03c0,
+        ]);
+        let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains(shown), "{text}");
+    }
+}
+
 /// A call out of the program may write the frame, so a slot is read again
 /// after it.
 #[test]

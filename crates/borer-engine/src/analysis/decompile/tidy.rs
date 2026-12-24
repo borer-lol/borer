@@ -852,7 +852,7 @@ fn cleanup_settled(
     seen: &BTreeSet<String>,
 ) -> Settle {
     let fuel = CLEANUP_PASSES.saturating_add(lines.lines().len());
-    let mut settle = cleanup_passes(lines, fuel, live_out, skip);
+    let mut settle = cleanup_passes(lines, fuel, live_out, skip, seen);
     let left = fuel.saturating_sub(settle.passes);
     if skip.runs(Pass::FoldJumps) && left > 0 && jumps_back(lines.lines()) {
         let folded = cir::fold(
@@ -863,7 +863,7 @@ fn cleanup_settled(
         );
         *lines.lines() = folded.lines().map(str::to_owned).collect();
         lines.rewrote();
-        let again = cleanup_passes(lines, left, live_out, skip);
+        let again = cleanup_passes(lines, left, live_out, skip, seen);
         settle = Settle {
             passes: settle.passes.saturating_add(again.passes),
             fuel,
@@ -1017,6 +1017,8 @@ pub(super) const CLEANUP_PASSES: usize = 64;
 ///   that ran ([`Lines::rewrote`]).
 /// * `fuel` - Most passes run.
 /// * `live_out` - The register a second result comes back in, if any.
+/// * `skip` - The passes left out ([`Passes`]).
+/// * `seen` - The names a reader the text does not show sees.
 ///
 /// # Returns
 ///
@@ -1027,6 +1029,7 @@ pub(super) fn cleanup_passes(
     fuel: usize,
     live_out: Option<&str>,
     skip: Passes,
+    seen: &BTreeSet<String>,
 ) -> Settle {
     let mut passes = 0;
     let mut round = Round {
@@ -1064,7 +1067,7 @@ pub(super) fn cleanup_passes(
             fold_unordered_compares(l)
         });
         changed |= round.run(Pass::DropDeadAssignments, lines, |lines| {
-            drop_dead_assignments(lines, live_out)
+            drop_dead_assignments(lines, live_out, seen)
                 .map(|kept| *lines = kept)
                 .is_some()
         });
@@ -1317,6 +1320,8 @@ fn note(churn: &mut Vec<&'static str>, name: &'static str, did: bool) -> bool {
 
 #[cfg(test)]
 mod fuel_tests {
+    use std::collections::BTreeSet;
+
     use super::{Pass, Passes, Round, cleanup_passes, flatten_early_exits};
 
     /// An `if` whose body never falls out turns into an early exit across
@@ -1434,17 +1439,18 @@ mod fuel_tests {
             "return rax;",
         ];
         let lines = || -> Vec<String> { body.iter().map(|l| (*l).to_owned()).collect() };
+        let seen = BTreeSet::new();
         let mut settled = lines();
-        let passes = cleanup_passes(&mut settled, usize::MAX, None, Passes::NONE).passes;
+        let passes = cleanup_passes(&mut settled, usize::MAX, None, Passes::NONE, &seen).passes;
         assert!(passes >= 3, "{passes} passes: {settled:?}");
         let mut again = lines();
         assert_eq!(
-            cleanup_passes(&mut again, passes, None, Passes::NONE).passes,
+            cleanup_passes(&mut again, passes, None, Passes::NONE, &seen).passes,
             passes
         );
         assert_eq!(again, settled);
         let mut one = lines();
-        let spent = cleanup_passes(&mut one, 1, None, Passes::NONE);
+        let spent = cleanup_passes(&mut one, 1, None, Passes::NONE, &seen);
         assert_eq!(spent.passes, 1);
         assert!(spent.spent(), "{spent:?}");
         assert_ne!(one, settled);

@@ -1257,7 +1257,8 @@ pub(super) fn split_pair(inner: &str) -> Option<(&str, &str)> {
 /// on its own line, which covers loops (a back edge's read is a mention)
 /// and address-taken stack slots (`&local_18` mentions it), and a right
 /// side that reads the target itself (`rdx = f__rdx(rsi, rdx)`) only feeds
-/// a value nothing reads; or, for a call's result, when no other line
+/// a value nothing reads, unless a reader the text does not show sees it;
+/// or, for a call's result, when no other line
 /// reads it at all, every other mention assigning it (a register several
 /// calls write and a condition no longer reads); or when the lines that
 /// follow it in order
@@ -1281,6 +1282,9 @@ pub(super) fn split_pair(inner: &str) -> Option<(&str, &str)> {
 /// * `lines` - The body lines.
 /// * `live_out` - The register the function hands a second result back
 ///   in, if any (`rdx`).
+/// * `seen` - The names a reader the text does not show sees
+///   ([`super::Shown::seen`]), as an instruction left as `/* asm */` reads
+///   registers its line need not name.
 ///
 /// # Returns
 ///
@@ -1288,6 +1292,7 @@ pub(super) fn split_pair(inner: &str) -> Option<(&str, &str)> {
 pub(super) fn drop_dead_assignments(
     lines: &[String],
     live_out: Option<&str>,
+    seen: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
     let mut mentions: FxHashMap<&str, usize> = FxHashMap::default();
     let mut reads: FxHashMap<&str, usize> = FxHashMap::default();
@@ -1330,6 +1335,11 @@ pub(super) fn drop_dead_assignments(
         let prev = at.checked_sub(1).and_then(|i| lines.get(i));
         let pure = !impure(rhs) || second_result(rhs, line, prev.map(String::as_str));
         let call = !pure && lone_call(rhs);
+        let unmentioned = |name: &str| {
+            let on = |text| tokens(text).filter(|w| *w == name).count();
+            mentions.get(name) == Some(&on(line))
+                || (call && reads.get(name).copied().unwrap_or(0) == on(rhs))
+        };
         let kept: Vec<&str> = targets
             .iter()
             .copied()
@@ -1337,10 +1347,7 @@ pub(super) fn drop_dead_assignments(
                 let unread = (pure || call)
                     && is_register_name(name)
                     && live_out != Some(*name)
-                    && (mentions.get(name) == Some(&tokens(line).filter(|w| w == name).count())
-                        || (call
-                            && reads.get(name).copied().unwrap_or(0)
-                                == tokens(rhs).filter(|w| w == name).count())
+                    && ((!seen.contains(*name) && unmentioned(name))
                         || dead_after(lines, at, name, live_out));
                 let itself = local(name) && name == rhs;
                 !(unread || itself)

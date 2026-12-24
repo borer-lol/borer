@@ -529,9 +529,11 @@ impl Lift<'_, '_> {
         let place = memory.map(|(at, _)| (at, None));
         let scalable = matches!(i.op, a64::Op::Sve | a64::Op::Sme) && i.word >> 31 == 1;
         let leaves = i.op == a64::Op::Syscall;
+        let mut read: Vec<Reg> = i.registers().reads.into_iter().map(|(r, _)| r).collect();
         if leaves {
-            for n in (0..=8).chain([SYSCALL_NUMBER]) {
-                self.ex.show(Key::A64(Reg::X(n)));
+            read.extend((0..=8).chain([SYSCALL_NUMBER]).map(Reg::X));
+            for &r in &read {
+                self.ex.show(Key::A64(r));
             }
             written.extend(live::handed_back(self.ex.ctx, i));
         }
@@ -550,10 +552,8 @@ impl Lift<'_, '_> {
         }
         self.ex.unmodeled += 1;
         self.ex.flags = Flags::Unknown;
-        if self.ex.emit {
-            self.ex.lines.push(format!("/* asm: {} */", a64::text(i)));
-            self.ex.record(EffectKind::Unmodeled);
-        }
+        self.ex
+            .asm_line(|| a64::text(i), read.into_iter().map(Key::A64));
     }
 
     /// Lifts a jump through a register: the dispatch of a jump table the

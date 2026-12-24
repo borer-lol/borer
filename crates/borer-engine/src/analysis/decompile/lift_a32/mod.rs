@@ -469,7 +469,7 @@ impl Lift<'_, '_> {
             self.ex.protect_memory();
         }
         let regs = i.registers();
-        for r in regs.reads {
+        for &r in &regs.reads {
             self.ex.show(Key::A32(r));
         }
         for r in regs.writes {
@@ -496,10 +496,8 @@ impl Lift<'_, '_> {
         if unknown || matches!(i.op, AOp::FpCmp { .. } | AOp::Vmsr { .. }) {
             self.fp_flags = Flags::Unknown;
         }
-        if self.ex.emit {
-            self.ex.lines.push(format!("/* asm: {} */", a32::text(i)));
-            self.ex.record(EffectKind::Unmodeled);
-        }
+        self.ex
+            .asm_line(|| a32::text(i), regs.reads.into_iter().map(Key::A32));
     }
 
     /// Lifts an indirect jump: the dispatch of a jump table the analysis

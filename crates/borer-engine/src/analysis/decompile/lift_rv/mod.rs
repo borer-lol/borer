@@ -31,6 +31,7 @@ pub(in crate::analysis::decompile) use shape::{
 };
 
 use super::Ctx;
+use super::abi::rv as rv_abi;
 use super::expr::{Cc, Cond, Expr, Flags, Key, Op, fold};
 use super::lift::region::Touch;
 use super::lift::{
@@ -449,8 +450,13 @@ impl Lift<'_, '_> {
         if memory {
             self.forget_memory();
         }
-        let mut written = i.registers().writes;
+        let regs = i.registers();
+        let (mut read, mut written) = (regs.reads, regs.writes);
         if i.op == ROp::Ecall {
+            read.extend((0..rv_abi::INT_ARGS).map(|n| Reg::X(rv_abi::FIRST_ARG + n)));
+            for &r in &read {
+                self.ex.show(Key::Rv(r));
+            }
             written.extend(live::handed_back(self.ex.ctx));
         }
         for r in written {
@@ -460,10 +466,8 @@ impl Lift<'_, '_> {
             self.ex.clobber(Key::Rv(r));
         }
         self.ex.unmodeled += 1;
-        if self.ex.emit {
-            self.ex.lines.push(format!("/* asm: {} */", rv::text(i)));
-            self.ex.record(EffectKind::Unmodeled);
-        }
+        self.ex
+            .asm_line(|| rv::text(i), read.into_iter().map(Key::Rv));
     }
 
     /// Returns where a `jalr` goes: its base plus its offset, bit 0

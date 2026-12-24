@@ -579,6 +579,19 @@ fn a_monitor_call_ends_the_values_it_passes() {
     assert!(after.contains("return r0;"), "{text}");
 }
 
+/// A value only an unmodeled word reads is in the text, though the word's
+/// line does not name the register.
+#[test]
+fn a_value_only_a_word_reads_is_kept() {
+    let text = lifted(Code::Arm(&[
+        0xe3a0_c005, // ASM: mov r12, #5
+        0xee07_cfba, // ASM: mcr p15, 0, r12, c7, c10, 5
+        0xe12f_ff1e, // ASM: bx lr
+    ]));
+    let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
+    assert!(before.contains("r12 = 5;"), "{text}");
+}
+
 /// A frame pointer an unmodeled word reads still names the frame after it,
 /// so a store through it replaces the one through the stack pointer.
 #[test]

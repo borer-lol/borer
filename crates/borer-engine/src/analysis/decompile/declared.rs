@@ -18,8 +18,9 @@ pub(crate) struct Shown {
     /// The signature's parameters, by place, the code shows to be a whole
     /// machine word ([`wide_params`]), which no narrow use makes narrower.
     pub(crate) wide: BTreeSet<usize>,
-    /// The names a reader outside the function sees: each global's the text
-    /// reads or writes, and the register a second result comes back in.
+    /// The names a reader the text does not show sees: each global's the text
+    /// reads or writes, the register a second result comes back in, and what
+    /// an instruction left as `/* asm */` reads.
     pub(crate) seen: BTreeSet<String>,
 }
 
@@ -29,8 +30,9 @@ pub(crate) struct Shown {
 /// The register a second result comes back in is first, where the cleanup
 /// keeps it live at a `return`. The set is [`Shown::seen`]: each global
 /// the lift read or wrote, whatever its spelling, an import's and a TLS
-/// slot's included, and the second result's register whenever the function
-/// hands one back, though its `return` lines do not name it.
+/// slot's included, the second result's register whenever the function
+/// hands one back, though its `return` lines do not name it, and each
+/// variable an assembly line reads, though the line need not name it.
 ///
 /// # Arguments
 ///
@@ -51,6 +53,7 @@ pub(super) fn outside<'s>(
         .iter()
         .map(|(a, ty)| names.key(Key::Global(*a, ty.bits())))
         .chain(f.hands_back_rdx.then(|| second.to_owned()))
+        .chain(ctx.memo.asm_reads.iter().map(|k| names.key(*k)))
         .collect();
     (live.then_some(second), seen)
 }

@@ -25,6 +25,9 @@ pub(in crate::analysis::decompile) struct Memo {
     /// What each direct callee asked about so far may write, as the store
     /// answered (`effects::call_writes`).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
+    /// The variables the instructions the emission left as `/* asm */` read
+    /// ([`Exec::asm_line`]).
+    pub(in crate::analysis::decompile) asm_reads: BTreeSet<Key>,
 }
 
 impl Memo {
@@ -55,13 +58,15 @@ impl Memo {
     }
 }
 
-/// Copies the callees' arities and starts both caches empty: a copy is
-/// the replay's snapshot to undo a failed proof with, and the caches it
-/// would carry are only rebuilt from the arities it keeps.
+/// Copies the callees' arities and what the assembly lines read, and starts
+/// the caches empty: a copy is the replay's snapshot to undo a failed proof
+/// with, and the caches it would carry are only rebuilt from the arities it
+/// keeps.
 impl Clone for Memo {
     fn clone(&self) -> Self {
         Self {
             callee_arity: self.callee_arity.clone(),
+            asm_reads: self.asm_reads.clone(),
             ..Self::default()
         }
     }
