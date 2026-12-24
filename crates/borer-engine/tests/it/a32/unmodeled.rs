@@ -30,7 +30,7 @@ fn named(bytes: &[u8], mode: Mode, reads: &str, writes: &str) {
         matches!(insn.map(|i| i.op), Some(Op::Unknown)),
         "{bytes:x?}: {insn:?}"
     );
-    let regs = insn.map(|i| i.registers()).unwrap_or_default();
+    let regs = insn.map_or_default(|i| i.registers());
     let spelled = |mut list: Vec<Reg>| {
         list.sort_unstable();
         list.into_iter().map(name).collect::<Vec<_>>().join(" ")
