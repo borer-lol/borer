@@ -512,7 +512,7 @@ impl Lift<'_, '_> {
         }
         self.ex.env.fresh.clear();
         self.ex.flags = super::super::expr::Flags::Unknown;
-        self.fp_flags = super::super::expr::Flags::Unknown;
+        self.ex.env.status = None;
         self.ex.note_call_slots();
     }
 
