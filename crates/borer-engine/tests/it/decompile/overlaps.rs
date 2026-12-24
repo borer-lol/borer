@@ -661,10 +661,11 @@ fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
 }
 
 /// A register that holds a slot's old value is read as it was beside a
-/// memory operand above that slot, whose small index is copied out.
+/// memory operand above that slot, whose small index is
+/// copied out only when the read writes a store out.
 #[test]
 fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
-    let p = program64(&[
+    let head = [
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
         0x48, 0x89, 0x0c, 0x24, // ASM: mov [rsp],rcx
         0x4d, 0x89, 0xca, // ASM: mov r10,r9
@@ -673,6 +674,9 @@ fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
         0x4d, 0x89, 0xc2, // ASM: mov r10,r8
         0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
         0x48, 0x89, 0x14, 0x24, // ASM: mov [rsp],rdx
+    ];
+    let above = [0x4c, 0x89, 0x4c, 0x24, 0x08]; // ASM: mov [rsp+8],r9
+    let tail = [
         0x4d, 0x89, 0xd3, // ASM: mov r11,r10
         0x49, 0x83, 0xe3, 0x01, // ASM: and r11,1
         0x4c, 0x8b, 0x11, // ASM: mov r10,[rcx]
@@ -680,11 +684,17 @@ fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
         0x4c, 0x31, 0xd0, // ASM: xor rax,r10
         0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
         0xc3, // ASM: ret
-    ]);
-    let text = lifted(&p, 0x1_4000_1000);
-    assert!(text.contains("(a1 + *(uint64_t*)(&local_18 + "), "{text}");
-    assert!(!text.contains("local_20"), "{text}");
-    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    ];
+    for (stored, line) in [
+        (&[][..], "(a1 + ((uint64_t*)&local_18)[r10 & 1])"),
+        (&above, "local_18 = a4;"),
+    ] {
+        let p = program64(&[&head, stored, &tail].concat());
+        let text = lifted(&p, 0x1_4000_1000);
+        assert!(text.contains(line), "{text}");
+        assert!(!text.contains("local_20"), "{text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
 }
 
 /// A register that holds a slot's old value is read before the store over
