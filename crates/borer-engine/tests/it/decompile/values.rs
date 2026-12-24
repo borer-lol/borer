@@ -233,12 +233,11 @@ fn a_sal_agrees_with_the_emulator() {
 
 /// An `xadd`'s block checks against the emulator.
 ///
-/// Its register result counts as unreadable (the environment does not
-/// hold the old value it received) while the branch after it compares on
-/// the addition's flags: both the zero flag (`jz`) and the signed pair
-/// (`jl`) read as the sum of the value the block stored and the addend;
-/// before the flags were modeled, every signed branch on them came back
-/// undecided.
+/// Its register result compares as the old value it received, and the
+/// branch after it on the addition's flags: both the zero flag (`jz`) and
+/// the signed pair (`jl`) read as the sum of the value the block stored and
+/// the addend; before the flags were modeled, every signed branch on them
+/// came back undecided.
 #[test]
 fn the_lifter_agrees_with_the_emulator_after_an_xadd() {
     use borer_engine::analysis::decompile::verify::{verify, verify_tsv};

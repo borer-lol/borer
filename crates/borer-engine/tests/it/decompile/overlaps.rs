@@ -34,7 +34,7 @@ const UNMODELED_32: [u8; 11] = [
 ///
 /// * `p` - The program.
 /// * `entry` - The function's address.
-fn lifted(p: &Program, entry: u64) -> String {
+pub(super) fn lifted(p: &Program, entry: u64) -> String {
     decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
 }
 

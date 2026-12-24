@@ -1477,10 +1477,36 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Returns what a register an atomic gives the old value held before it,
+    /// for the flags read after it.
+    ///
+    /// A value that names the register or is still a load is copied into a
+    /// temporary: after `lock cmpxchg [rcx], edx` the register is the value
+    /// returned, and `[rcx]` may be the one stored. The register's pending
+    /// value then reads the copy, so the load is made once.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register.
+    /// * `value` - What the instruction reads of it.
+    fn hold_replaced(&mut self, key: Key, value: &Expr) -> Expr {
+        if self.flags_needed == 0 {
+            return value.clone();
+        }
+        let held = self.tmp_if(value.clone(), &|e| e.mem_dependent() || e.mentions(key));
+        if let Some(pending) = self.env.vals.get_mut(&key) {
+            *pending = pending.subst(value, &held);
+        }
+        held
+    }
+
     /// Lifts `[lock] cmpxchg [m], src` as a `cmpxchgN` intrinsic.
     ///
     /// rax receives the old value; ZF says whether it matched the expected
-    /// value (so the store happened).
+    /// value (so the store happened). A stored value computed from an
+    /// expected one that was loaded reads the same load, and so does one
+    /// computed from a second load of the same address: the environment
+    /// holds no difference between them.
     ///
     /// # Arguments
     ///
@@ -1488,11 +1514,13 @@ impl<'a> Exec<'_, 'a> {
     /// * `bits` - Operand width.
     pub(super) fn cmpxchg(&mut self, instr: &Instruction, bits: u8) {
         let rax_key = self.canon(self.rax());
-        let expected = self.reg_read(sized_register(self.rax(), bits));
-        let expected = self.tmp_if(expected, &|e: &Expr| e.mentions(rax_key));
+        let read = self.reg_read(sized_register(self.rax(), bits));
+        let mut expected = self.hold_replaced(rax_key, &read);
         let mut new = self.val(instr, 1);
-        let mut expected = expected;
-        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new]);
+        if read.mem_dependent() {
+            new = new.subst(&read, &expected);
+        }
+        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], Some(rax_key));
         self.clobber_around(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
         self.declare(rax_key, self.word_ty());
         let n = self.names();
@@ -1524,8 +1552,20 @@ impl<'a> Exec<'_, 'a> {
     /// * `instr` - The instruction.
     /// * `flight` - Its other operands, rewritten in place where the writes
     ///   that come before it change what they read.
-    fn atomic_location(&mut self, instr: &Instruction, flight: &mut [&mut Expr]) -> Expr {
+    /// * `replaced` - The register it gives the old value, if any. Once the
+    ///   operands are read nothing reads its pending value, which is dropped
+    ///   where flags are read later: written out here, it would put the
+    ///   register's name into an operand those flags read.
+    fn atomic_location(
+        &mut self,
+        instr: &Instruction,
+        flight: &mut [&mut Expr],
+        replaced: Option<Key>,
+    ) -> Expr {
         let mut loc = self.location(instr);
+        if let Some(key) = replaced.filter(|_| self.flags_needed != 0) {
+            self.env.vals.remove(&key);
+        }
         let (ty, word) = (Self::mem_ty(instr), self.word_ty());
         let mut all: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
         if let Expr::Deref(addr, _) = &mut loc {
@@ -1567,23 +1607,55 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// The register receives the old value, memory the sum.
     ///
-    /// The flags are those of the addition the exchange performs, so a
-    /// branch after it reads the sum the way it would after a plain
-    /// `add` of the same operands.
+    /// The flags are those of the addition the exchange performs, of the old
+    /// value the register receives and the addend it held before: memory
+    /// holds the sum by then. A slot whose value is known gives that value.
+    ///
+    /// The symbolic pass reads every value as the block found it, so there the
+    /// register and the memory take the values the machine leaves them, for
+    /// the block check to compare.
     ///
     /// # Arguments
     ///
     /// * `instr` - The instruction.
     /// * `bits` - Operand width.
     pub(super) fn xadd(&mut self, instr: &Instruction, bits: u8) {
-        let reg = instr.op1_register();
-        let key = self.canon(reg);
-        let mut old = self.val(instr, 0);
-        let mut add = self.val(instr, 1);
-        let mut loc = self.atomic_location(instr, &mut [&mut old, &mut add]);
+        let (old, add) = if self.ctx.symbolic_only {
+            let (old, add) = (self.val(instr, 0), self.val(instr, 1));
+            self.store(instr, fold(Op::Add, old.clone(), add.clone(), bits));
+            self.reg_write(instr.op1_register(), old.clone());
+            (old, add)
+        } else {
+            self.xadd_line(instr, bits)
+        };
+        self.flags = if self.zero_or_sign_only() {
+            Flags::Result(fold(Op::Add, old, add, bits), bits)
+        } else {
+            Flags::Add(old, add, bits)
+        };
+    }
+
+    /// Writes the `xaddN` line of [`Exec::xadd`].
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `bits` - Operand width.
+    ///
+    /// # Returns
+    ///
+    /// The old value and the addend, as the lines after it read them.
+    fn xadd_line(&mut self, instr: &Instruction, bits: u8) -> (Expr, Expr) {
+        let key = self.canon(instr.op1_register());
+        let read = self.val(instr, 1);
+        let mut add = self.hold_replaced(key, &read);
         let read_after = self.flags_needed != 0;
+        let mut known = Some(self.val(instr, 0)).filter(|old| {
+            read_after && !old.mentions(key) && !old.mem_dependent() && !old.reads_frame(&|_| true)
+        });
         let mut flight = vec![&mut add];
-        flight.extend(read_after.then_some(&mut old));
+        flight.extend(known.as_mut());
+        let mut loc = self.atomic_location(instr, &mut flight, Some(key));
         self.clobber_around(key, &mut loc, &mut flight, bits);
         self.declare(key, self.word_ty());
         let n = self.names();
@@ -1597,7 +1669,7 @@ impl<'a> Exec<'_, 'a> {
             )
         );
         self.record(EffectKind::Unmodeled);
-        self.flags = Flags::Add(old, add, bits);
+        (known.unwrap_or(Expr::Var(key)), add)
     }
 
     /// Emits a `lock`-prefixed read-modify-write as an atomic intrinsic.
@@ -1606,7 +1678,8 @@ impl<'a> Exec<'_, 'a> {
     /// holding the new value so a flag reader after it (`lock dec` then
     /// `jz` on a reference count) reads `tmp == 0`; with no flag reader
     /// after it, it is a statement, `atomic_add32(m, v);`, as a reference
-    /// count taken is. `inc` and
+    /// count taken is. A reader of the carry or the overflow needs the operand
+    /// too, copied before the atomic where it is still a load. `inc` and
     /// `dec` arrive as add and sub of one. Memory is forgotten as after any
     /// store through an unknown pointer.
     ///
@@ -1625,8 +1698,7 @@ impl<'a> Exec<'_, 'a> {
             _ => "xor",
         };
         let mut v = v.clone();
-        let loc = self.atomic_location(instr, &mut [&mut v]);
-        let v = &v;
+        let loc = self.atomic_location(instr, &mut [&mut v], None);
         if self.flags_needed == 0 {
             let n = self.names();
             emit_line!(
@@ -1636,6 +1708,9 @@ impl<'a> Exec<'_, 'a> {
             self.record(EffectKind::Unmodeled);
             self.flags = Flags::Unknown;
             return;
+        }
+        if matches!(op, Mnemonic::Add | Mnemonic::Sub) && !self.zero_or_sign_only() {
+            v = self.tmp_if(v, &Expr::mem_dependent);
         }
         let id = if self.emit {
             self.ctx.tmp_count += 1;
@@ -1660,8 +1735,8 @@ impl<'a> Exec<'_, 'a> {
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
-            Mnemonic::Add => Flags::Add(fold(Op::Sub, new, v.clone(), bits), v.clone(), bits),
-            Mnemonic::Sub => Flags::Cmp(fold(Op::Add, new, v.clone(), bits), v.clone(), bits),
+            Mnemonic::Add => Flags::Add(fold(Op::Sub, new, v.clone(), bits), v, bits),
+            Mnemonic::Sub => Flags::Cmp(fold(Op::Add, new, v.clone(), bits), v, bits),
             _ => Flags::Test(new.clone(), new, bits),
         };
     }
