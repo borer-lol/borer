@@ -135,16 +135,22 @@ pub(super) fn high_byte(full: Expr) -> Expr {
 
 impl Exec<'_, '_> {
     /// Models `fnstsw ax`: `ax` holds the status word, and `ah` the compare
-    /// in it.
+    /// in it. An earlier status word still read is written out first.
     pub(super) fn status_word(&mut self) {
+        self.keep_earlier(MachineRead::Status);
         let word = Helper::FpuStatus(self.nonce());
         self.reg_write(Register::AX, Expr::Helper(word, Vec::new()));
         let read = self.env.read_status();
         self.env.status_ah = read.map(|flags| (self.reg_read(Register::AH), flags));
     }
 
-    /// Models `lahf`: `ah` holds the float compare in the flags.
+    /// Models `lahf`: `ah` holds the float compare in the flags. The byte of
+    /// an earlier one still read is written out first, the compare kept
+    /// meanwhile though no later instruction may read the flags themselves.
     pub(super) fn save_flags(&mut self) {
+        let needed = std::mem::replace(&mut self.flags_needed, u32::MAX);
+        self.keep_earlier(MachineRead::Flags);
+        self.flags_needed = needed;
         let saved = self.flags.clone();
         let byte = Helper::Lahf(self.nonce());
         self.reg_write(Register::AH, Expr::Helper(byte, Vec::new()));

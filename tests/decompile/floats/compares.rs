@@ -209,9 +209,10 @@ fn an_x87_compare_ends_where_the_status_word_is_replaced() {
 }
 
 /// `sahf` reads `ah`: loaded with anything but the status word, it says
-/// nothing of the compare before it. The third product is written out into
-/// `eax`, the name the status word had: the text then reads `ah` alike for
-/// both.
+/// nothing of the compare before it.
+///
+/// The third product is written out into `eax`, the name the status word had:
+/// the text then reads `ah` alike for both.
 #[test]
 fn sahf_of_another_byte_is_not_the_compare() {
     let compared = [
@@ -333,6 +334,61 @@ fn a_kept_status_word_is_not_the_one_read_after_it() {
         0xc3, // ASM: ret
     ];
     compare_is_gone(&[&start[..], &restored].concat());
+}
+
+/// A status word, or a byte `lahf` read, that a register keeps is written out
+/// before the next one is read.
+///
+/// Both print the same, so a line that held the two would compare a value with
+/// itself. `sahf` still restores the compare the later one holds.
+#[test]
+fn two_reads_of_the_status_word_never_share_a_line() {
+    let words = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [ecx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x8b, 0xd0, // ASM: mov edx,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x10, // ASM: fcomp qword [ecx+0x10]
+        0xdf, 0xe0, // ASM: fnstsw ax
+    ];
+    let bytes = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x33, 0xc0, // ASM: xor eax,eax
+        0x0f, 0x2e, 0x01, // ASM: ucomiss xmm0,[ecx]
+        0x9f, // ASM: lahf
+        0x8b, 0xd0, // ASM: mov edx,eax
+        0x0f, 0x2e, 0x41, 0x04, // ASM: ucomiss xmm0,[ecx+4]
+        0x9f, // ASM: lahf
+    ];
+    let equal = [
+        0x3b, 0xc2, // ASM: cmp eax,edx
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ];
+    for (reads, read) in [(&words[..], "fpu_status()"), (&bytes, "lahf()")] {
+        let text = lifted(&program32(&[reads, &equal].concat()), ENTRY);
+        let lines: Vec<&str> = text.lines().filter(|line| line.contains(read)).collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].trim().starts_with("edx = "), "{text}");
+        assert!(lines[1].contains(" == edx"), "{text}");
+        assert_eq!(text.matches(read).count(), 2, "{text}");
+    }
+    let greater = [
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0x03, 0xc2, // ASM: add eax,edx
+        0xc3, // ASM: ret
+    ];
+    for reads in [&words[..], &bytes] {
+        let text = lifted(&program32(&[reads, &greater].concat()), ENTRY);
+        assert!(!text.contains("asm:"), "{text}");
+        assert!(text.contains("isgreater("), "{text}");
+    }
 }
 
 /// A store between `vcmp` and `vmrs` leaves the compare the single it
