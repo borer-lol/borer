@@ -170,15 +170,19 @@ impl Exec<'_, '_> {
     /// block's later reads, or an access through it would no longer name the
     /// slot it reaches (`mov r7, sp; msr psp, r7; str r2, [r7, #4]`). What
     /// the address reads beside its frame base is held in a temporary where
-    /// the write-out changes it, and an address the text already holds is
-    /// not written again.
+    /// the write-out changes it. A constant or a parameter is kept too, so
+    /// later reads say it and not the register. A kept value the text
+    /// already holds is not written again.
     ///
     /// # Arguments
     ///
     /// * `key` - The register.
     pub(in crate::analysis::decompile) fn show(&mut self, key: Key) {
+        let keeps = |v: &Expr| {
+            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_))) || Self::frame_base(v).is_some()
+        };
         let held = self.env.vals.get(&key).cloned();
-        let Some(at) = held.filter(|v| Self::frame_base(v).is_some()) else {
+        let Some(at) = held.filter(keeps) else {
             return self.materialize(key, &mut Vec::new(), None);
         };
         if self.early_value(key) == Some(&at) {
