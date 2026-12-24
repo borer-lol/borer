@@ -26,6 +26,7 @@ mod owners;
 pub(crate) mod pe;
 
 pub use arch::{Arch, Feature};
+pub(crate) use arm::vector_table;
 pub use file::{
     FileShown, Parent, TooLarge, checked_metadata, open_regular, read_regular, unusable_path,
 };
@@ -923,7 +924,7 @@ impl Program {
     pub(crate) fn calls_another_system(&self) -> bool {
         match self.headers.system {
             ElfSystem::Unstated | ElfSystem::Linux => false,
-            ElfSystem::Other(_) => true,
+            ElfSystem::Other(_) | ElfSystem::BareMetal => true,
         }
     }
 
@@ -1522,7 +1523,7 @@ impl Program {
                         }
                     }
                 }
-                headers = crate::headers::from_elf(elf, &bytes, &mut names);
+                headers = crate::headers::from_elf(elf, &bytes, &sections, &mut names);
                 headers.unwind_functions = unwind;
             }
             goblin::Object::Mach(mach) => {

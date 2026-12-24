@@ -397,11 +397,13 @@ pub enum ElfSystem {
     Linux,
     /// Another system: its name and what in the file states it.
     Other(String),
+    /// None: an ARM image that opens with its processor's vector table.
+    BareMetal,
 }
 
 /// Reads which system an ELF states, by the first of these that says one:
 /// the note its linker left for the kernel, the dynamic linker it asks for,
-/// the ABI in its identification.
+/// the ABI in its identification, and an ARM image's vector table.
 ///
 /// Linux runs a file whatever its notes and identification say, so what is
 /// read here is a claim.
@@ -410,11 +412,20 @@ pub enum ElfSystem {
 ///
 /// * `elf` - The parsed file.
 /// * `bytes` - The whole file, for the note segments.
-fn stated_system(elf: &Elf<'_>, bytes: &[u8]) -> ElfSystem {
+/// * `sections` - Its sections, for the vector table.
+fn stated_system(elf: &Elf<'_>, bytes: &[u8], sections: &[Section]) -> ElfSystem {
     noted_system(elf, bytes)
         .or_else(|| linked_system(elf.interpreter?))
         .or_else(|| identified_system(elf))
-        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            if elf.header.e_machine == goblin::elf::header::EM_ARM
+                && crate::program::vector_table(sections, bytes)
+            {
+                ElfSystem::BareMetal
+            } else {
+                ElfSystem::Unstated
+            }
+        })
 }
 
 /// Reads the system an ELF's ABI note states.
@@ -1666,8 +1677,14 @@ fn elf_end(elf: &Elf<'_>) -> u64 {
 ///
 /// * `elf` - The parsed file.
 /// * `bytes` - The whole file, for the note segments and the overlay.
+/// * `sections` - Its sections, for an ARM image's vector table.
 /// * `names` - The load's name budget.
-pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Headers {
+pub(crate) fn from_elf(
+    elf: &Elf<'_>,
+    bytes: &[u8],
+    sections: &[Section],
+    names: &mut Names,
+) -> Headers {
     use goblin::elf::dynamic::{DF_1_NOW, DF_1_PIE, DF_BIND_NOW};
     use goblin::elf::header::{ET_CORE, ET_DYN, ET_EXEC, ET_REL};
     use goblin::elf::note::NT_GNU_BUILD_ID;
@@ -1743,7 +1760,7 @@ pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Header
     }
     h.mitigations = on;
     h.missing = off;
-    h.system = stated_system(elf, bytes);
+    h.system = stated_system(elf, bytes, sections);
 
     let is_build_id = |n: &goblin::elf::note::Note<'_>| {
         n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU"
