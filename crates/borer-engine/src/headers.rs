@@ -405,9 +405,8 @@ pub enum ElfSystem {
 /// the note its linker left for the kernel, the dynamic linker it asks for,
 /// the ABI in its identification, and an ARM image's vector table.
 ///
-/// Linux runs a file whatever its notes and identification say, so what is
-/// read here is a claim, which the triage repeats where it leaves system
-/// calls unnamed.
+/// What is read here is the file's claim, which the triage repeats where it
+/// leaves system calls unnamed.
 ///
 /// # Arguments
 ///

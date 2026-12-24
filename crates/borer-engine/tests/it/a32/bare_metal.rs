@@ -10,9 +10,9 @@ use borer_engine::program::Program;
 
 use super::cortex_m;
 
-/// An image that opens with a vector table runs without Linux: the `svc`
-/// that starts its first task is its own kernel's, so it is no Linux call,
-/// and the triage says one is left out.
+/// The `svc` that starts the first task of an image that opens with a
+/// vector table is its own kernel's, so it is no Linux call, and the triage
+/// says one is left out.
 #[test]
 fn a_cortex_m_image_makes_no_linux_call() {
     let mut image = cortex_m();
@@ -29,7 +29,7 @@ fn a_cortex_m_image_makes_no_linux_call() {
     let out = triage_tsv(&p, &a, &Overlay::default());
     assert!(
         out.contains(
-            "opens with an ARM vector table, so it runs without Linux: 1 system call left unnamed"
+            "opens with an ARM vector table: system calls are left unnamed and out of the capabilities (1 found as svc #0, other forms not counted)"
         ),
         "{out}"
     );
