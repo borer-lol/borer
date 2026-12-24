@@ -1119,19 +1119,7 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Push if let Some((word, ty)) = stack_value(instr) => {
                 let v = self.val(instr, 0);
-                self.env.sp = self.env.sp.and_then(|sp| sp.checked_sub(word));
-                if let Some(sp) = self.sp_slot() {
-                    if self.makes_room(&v) {
-                        self.env.vals.remove(&Key::Slot(sp));
-                        self.env.slot_bits.remove(&sp);
-                        self.env.fresh.insert(Key::Slot(sp));
-                    } else {
-                        if self.seh_registered && !self.is_register_save(ty, &v) {
-                            self.push_arg(word);
-                        }
-                        self.slot_write(sp, ty, word, v);
-                    }
-                }
+                self.push(word, ty, v);
             }
             Mnemonic::Pop if let Some((word, ty)) = stack_value(instr) => match self.sp_slot() {
                 Some(sp) => {
