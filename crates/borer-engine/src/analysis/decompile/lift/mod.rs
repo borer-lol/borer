@@ -843,6 +843,10 @@ pub(super) struct Exec<'c, 'a> {
     /// Values written out early for size, by key: a jump-table target
     /// computed through a wide index expression is found here.
     big_written: BTreeMap<Key, Expr>,
+    /// The registers whose pending value the text holds already, written out
+    /// for an instruction without a model ([`Exec::show_reads`]), until they
+    /// are set again.
+    shown: BTreeSet<Key>,
     /// While an instruction with several results records them, the
     /// variables whose early write-out waits until all are recorded
     /// ([`Exec::reg_write_all`]).
@@ -1009,6 +1013,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             rax_live_out: None,
             flags_needed: u32::MAX,
             big_written: BTreeMap::new(),
+            shown: BTreeSet::new(),
             deferred: None,
             low32_write: None,
             assume: facts.assume,

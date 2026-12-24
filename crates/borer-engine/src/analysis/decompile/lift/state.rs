@@ -735,9 +735,10 @@ impl<'a> Exec<'_, 'a> {
             format!("{} = alloca({});", n.key(t), asked.render(&n))
         );
         self.record(EffectKind::Assign(t, v.clone(), 64));
-        for held in self.env.vals.values_mut() {
+        for (k, held) in &mut self.env.vals {
             if held == v {
                 *held = Expr::Var(t);
+                self.shown.remove(k);
             }
         }
         if let Some((k, _)) = room_below(v) {
@@ -2299,11 +2300,17 @@ impl<'a> Exec<'_, 'a> {
     /// what it reads (`tmp_1 = r11 | r8;` ahead of `r8 <<= 12` for `r11 |
     /// (r8 << 12)`).
     ///
+    /// A value the text already holds, written out for an instruction
+    /// without a model ([`Exec::show_reads`]), is not written again.
+    ///
     /// # Arguments
     ///
     /// * `key` - The variable a successor needs in the text.
     /// * `live` - Liveness oracle for the readers protected on the way.
     pub(in crate::analysis::decompile) fn materialize_phi(&mut self, key: Key, live: &LiveFn<'_>) {
+        if self.shown.contains(&key) {
+            self.env.vals.remove(&key);
+        }
         if !self.env.vals.contains_key(&key) {
             return;
         }

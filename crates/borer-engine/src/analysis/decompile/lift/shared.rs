@@ -186,7 +186,7 @@ impl Exec<'_, '_> {
         let Some(at) = held.filter(keeps) else {
             return self.materialize(key, &mut Vec::new(), None);
         };
-        if self.early_value(key) == Some(&at) {
+        if self.shown.contains(&key) {
             return;
         }
         let written: Vec<Key> = self.written_with(&|k, _| k == key).into_iter().collect();
@@ -194,6 +194,9 @@ impl Exec<'_, '_> {
         self.put([(key, at.clone())]);
         self.materialize(key, &mut Vec::new(), None);
         self.put([(key, at)]);
+        if self.emit && !self.ctx.symbolic_only {
+            self.shown.insert(key);
+        }
     }
 
     /// Writes out the registers an instruction without a model reads
