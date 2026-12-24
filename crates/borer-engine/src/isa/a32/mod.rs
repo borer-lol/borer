@@ -422,6 +422,19 @@ pub enum Cvt {
     FloatToUnsignedR,
 }
 
+/// An Advanced SIMD element or structure load or store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Transfer {
+    /// The base register, which holds the first address.
+    pub at: Reg,
+    /// Whether the base is written back.
+    pub wback: bool,
+    /// How many bytes it moves, where the word says it.
+    pub bytes: Option<u32>,
+    /// Whether it stores to memory, else it loads.
+    pub stores: bool,
+}
+
 /// What an instruction does, with its operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -899,16 +912,8 @@ pub enum Op {
     Neon {
         /// The core register a move from a lane writes.
         core: Option<Reg>,
-        /// The base register of an element or structure load or store.
-        at: Option<Reg>,
-        /// The base register an element or structure load or store writes
-        /// back.
-        base: Option<Reg>,
-        /// How many bytes an element or structure load or store moves,
-        /// where the word says it.
-        bytes: Option<u32>,
-        /// Whether it stores to memory.
-        stores: bool,
+        /// What an element or structure load or store does to memory.
+        transfer: Option<Transfer>,
     },
     /// Any other instruction the engine does not model; falls through.
     Unknown,
@@ -1705,10 +1710,10 @@ impl Insn {
             | Op::Nop
             | Op::Unknown
             | Op::Invalid => {}
-            Op::Neon { core, base, .. } => {
+            Op::Neon { core, transfer } => {
+                let base = transfer.filter(|t| t.wback).map(|t| t.at);
                 r.reads.extend(base);
-                r.writes.extend(core);
-                r.writes.extend(base);
+                r.writes.extend(core.into_iter().chain(base));
             }
         }
         if self.predicated() {

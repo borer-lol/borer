@@ -29,7 +29,7 @@ fn a_neon_transfer_says_its_length() {
         let insn = decode(&word.to_le_bytes(), 0, Mode::Arm, &mut ItState::default());
         let said = insn.map(|i| i.op);
         assert!(
-            matches!(said, Some(Op::Neon { bytes, .. }) if bytes == length),
+            matches!(said, Some(Op::Neon { transfer: Some(t), .. }) if t.bytes == length),
             "{word:#x}: {said:?}"
         );
     }

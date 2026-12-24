@@ -1906,8 +1906,8 @@ fn last_write(i: &Insn) -> Option<Last> {
     | Op::VStm { rn, wback, .. } = i.op
     {
         wback.then_some(rn)
-    } else if let Op::Neon { base, .. } = i.op {
-        base
+    } else if let Op::Neon { transfer, .. } = i.op {
+        transfer.filter(|t| t.wback).map(|t| t.at)
     } else {
         None
     };
