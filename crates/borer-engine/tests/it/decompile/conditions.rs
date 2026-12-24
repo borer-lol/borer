@@ -3,7 +3,7 @@
 
 use borer_engine::program::Arch;
 
-use super::overlaps::{lifted, lifted_words, reads_the_old};
+use super::overlaps::{holds_lines, lifted, lifted_words, reads_the_old};
 use super::thumb::{AT, agreed_in};
 use crate::a32_emulate::{Code, image};
 
@@ -340,6 +340,46 @@ fn a_store_below_an_access_stays_after_the_condition_on_its_slot() {
         let text = lifted_words(Arch::Arm, &words);
         assert!(text.contains("local_10 != 0"), "{text}");
         assert!(!text.contains("local_10 = a2;"), "{text}");
+        agreed_in(Code::Arm(&words));
+    }
+}
+
+/// An access whose index register its own settling writes out may reach any
+/// slot by that register's name, so the condition is held before the store
+/// over the slot it asks of.
+///
+/// # Panics
+///
+/// When the condition reads the slot after the store, or the emulator
+/// disagrees.
+#[test]
+fn a_condition_is_held_before_a_store_an_index_written_out_may_reach() {
+    // ASM: strne r0, [r1, r2, lsl #2] / ldrne r0, [r1, r2, lsl #2]
+    for access in [0x1781_0102, 0x1791_0102] {
+        let words = [
+            0xe24d_d010, // ASM: sub sp, sp, #0x10
+            0xe59d_3000, // ASM: ldr r3, [sp]
+            0xe58d_1000, // ASM: str r1, [sp]
+            0xe59d_200c, // ASM: ldr r2, [sp, #0xc]
+            0xe202_2001, // ASM: and r2, r2, #1
+            0xe58d_000c, // ASM: str r0, [sp, #0xc]
+            0xe28d_1008, // ASM: add r1, sp, #8
+            0xe353_0000, // ASM: cmp r3, #0
+            access,
+            0xe28d_d010, // ASM: add sp, sp, #0x10
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        let text = lifted_words(Arch::Arm, &words);
+        holds_lines(&text, &["r2 = local_4 & 1;", "local_4 = a1;"]);
+        let copied = |l: &str| l.trim().strip_suffix(" = local_10;").map(str::to_owned);
+        let held = text.lines().find_map(copied).unwrap_or_default();
+        assert!(held.starts_with("tmp_"), "{text}");
+        holds_lines(&text, &[&format!("{held} = local_10;"), "local_10 = a2;"]);
+        let after = text.split_once("local_10 = a2;").map(|(_, after)| after);
+        assert!(
+            after.is_some_and(|l| l.contains(&held) && !l.contains("local_10")),
+            "{text}"
+        );
         agreed_in(Code::Arm(&words));
     }
 }

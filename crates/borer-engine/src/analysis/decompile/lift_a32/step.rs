@@ -10,6 +10,7 @@ use super::super::expr::{
     Expr, Flags, IntCast, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary,
 };
 use super::super::helper::Helper;
+use super::super::lift::region::SETTLE_ROUNDS;
 use super::super::lift_a64::flags::{answer, condition, value};
 use super::flags;
 use super::{Lift, WORD};
@@ -594,21 +595,25 @@ impl Lift<'_, '_> {
     /// forms are not modeled.
     ///
     /// An access writes out the stores to the frame it does not cover whole,
-    /// or may reach through a computed address, before the condition and the registers are read. A value written
-    /// out early for its size waits until every register and the flags hold
-    /// their choice, since each asks of what the condition read.
+    /// or may reach through a computed address, before the condition and the
+    /// registers are read, in as many rounds as its address may change in
+    /// ([`SETTLE_ROUNDS`]). A value written out early for its size waits
+    /// until every register and the flags hold their choice, since each asks
+    /// of what the condition read.
     ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
     pub(super) fn predicated(&mut self, i: &Insn) {
         let needed = std::mem::replace(&mut self.ex.flags_needed, u32::MAX);
-        if let Some((at, ty)) = self.elements(i) {
-            self.ex.settle_elements(&at, ty);
-        } else if let Some((at, _)) = self.touched(i)
-            && !matches!(at, Expr::Sp(_))
-        {
-            self.ex.write_out_over(&at);
+        for _ in 0..SETTLE_ROUNDS {
+            if let Some((at, ty)) = self.elements(i) {
+                self.ex.settle_elements(&at, ty);
+            } else if let Some((at, _)) = self.touched(i)
+                && !matches!(at, Expr::Sp(_))
+            {
+                self.ex.write_out_over(&at);
+            }
         }
         self.ex.flags_needed = needed;
         let cond = condition(&self.ex.flags, i.cond);

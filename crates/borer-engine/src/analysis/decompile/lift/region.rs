@@ -25,6 +25,16 @@ pub(in crate::analysis::decompile) struct WideTail {
     slot: i64,
 }
 
+/// How often an instruction's memory operand is settled before its registers
+/// are read, its address read anew each time.
+///
+/// Writing a store out may write out the index register that held what its
+/// slot held (`ldr r2, [sp, #0xc]; and r2, r2, #1; str r0, [sp, #0xc]`), and
+/// the name alone does not say the index is small: the address then reaches
+/// every slot ([`Region::Any`]). No region is larger, so the second round is
+/// the last that finds a store.
+pub(in crate::analysis::decompile) const SETTLE_ROUNDS: usize = 2;
+
 /// The stores to the frame an access may touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Region {
@@ -797,6 +807,9 @@ impl Exec<'_, '_> {
     /// order. A string instruction reads through registers, and a repeated
     /// one also writes out the stores to what it writes, so both count.
     ///
+    /// A round that writes a store out is followed by another
+    /// ([`SETTLE_ROUNDS`]).
+    ///
     /// PERF: only the stores the read writes out are held against the
     /// pending reads of the frame, and each is written out once, so a read
     /// that finds none costs no visit of those reads.
@@ -805,11 +818,28 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction about to be lifted.
     pub(super) fn settle_operand_read(&mut self, instr: &Instruction) {
+        for _ in 0..SETTLE_ROUNDS {
+            if !self.settle_operand_round(instr) {
+                return;
+            }
+        }
+    }
+
+    /// Runs one round of [`Exec::settle_operand_read`].
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction about to be lifted.
+    ///
+    /// # Returns
+    ///
+    /// Whether it wrote a store out.
+    fn settle_operand_round(&mut self, instr: &Instruction) -> bool {
         let flags = instr.rflags_read() & !RflagsBits::DF;
         let unread = self.readers.as_ref().is_some_and(BTreeSet::is_empty);
         let settled = self.env.slot_bits.is_empty();
         if self.ctx.symbolic_only || settled || (unread && flags == 0) {
-            return;
+            return false;
         }
         let addr = self.frame_read(instr);
         let ty = Self::mem_ty(instr);
@@ -827,7 +857,7 @@ impl Exec<'_, '_> {
                     None => Some(Region::Any),
                 })
                 .collect(),
-            None => return,
+            None => return false,
         };
         let whole =
             |o: i64| addr == Some(Expr::Sp(o)) && self.env.slot_bits.get(&o) == Some(&ty.bits());
@@ -839,7 +869,7 @@ impl Exec<'_, '_> {
             .collect();
         let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
-            return;
+            return false;
         }
         let bitness = self.ctx.bitness;
         let used = self.info.info(instr).used_registers();
@@ -860,6 +890,7 @@ impl Exec<'_, '_> {
         }
         self.flags_needed = flags_needed;
         self.release_reads(&kept);
+        true
     }
 
     /// Settles the frame before a store the environment holds no value for,
