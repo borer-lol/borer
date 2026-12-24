@@ -536,6 +536,43 @@ impl Lift<'_, '_> {
         })
     }
 
+    /// What a memory operand writes back to its base, read once the access is
+    /// done.
+    ///
+    /// The access may write out a store whose slot the base's pending value
+    /// names, and the base with it: only the register then names what the
+    /// machine adds to.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The operand.
+    fn write_back(&self, o: Opnd) -> WriteBack {
+        self.address(o).and_then(|(_, back)| back)
+    }
+
+    /// Writes the registers a load sets, and its base where it writes one
+    /// back ([`Lift::write_back`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `writes` - Each register loaded, its width and its value.
+    /// * `o` - The memory operand.
+    fn write_loaded(&mut self, mut writes: Vec<(Reg, u16, Expr)>, o: Opnd) {
+        writes.extend(self.write_back(o).map(|(r, a)| (r, 64, a)));
+        self.write_all(writes);
+    }
+
+    /// Writes a store's base back, where it does ([`Lift::write_back`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The memory operand.
+    fn write_stored(&mut self, o: Opnd) {
+        if let Some((r, a)) = self.write_back(o) {
+            self.write(r, 64, a);
+        }
+    }
+
     /// The index a jump table's entry is loaded at: the index register,
     /// extended but not scaled, so case `k` is entry `k`; the base when it
     /// is the index register that holds the table's address.
@@ -565,16 +602,14 @@ impl Lift<'_, '_> {
     /// * `width` - What it moves.
     pub(super) fn load(&mut self, i: &Insn, width: Width) -> Option<()> {
         let (rt, bits) = register(i, 0)?;
-        let (addr, back) = self.address(i.operands[1])?;
+        let (addr, _) = self.address(i.operands[1])?;
         if self.table_load == Some(i.va) {
             self.ex.switch_idx = self.table_index(i.operands[1]);
         }
         let (ty, signed) = access(width, rt, bits);
         let v = self.ex.read_at(addr, ty);
         let v = if signed { sign_extend(v, ty.bits()) } else { v };
-        let mut writes = vec![(rt, bits, v)];
-        writes.extend(back.map(|(r, a)| (r, 64, a)));
-        self.write_all(writes);
+        self.write_loaded(vec![(rt, bits, v)], i.operands[1]);
         Some(())
     }
 
@@ -612,14 +647,12 @@ impl Lift<'_, '_> {
     /// * `width` - What it moves.
     pub(super) fn store(&mut self, i: &Insn, width: Width) -> Option<()> {
         let (rt, bits) = register(i, 0)?;
-        let (addr, back) = self.address(i.operands[1])?;
+        let (addr, _) = self.address(i.operands[1])?;
         let ty = access(width, rt, bits).0;
         self.note_stored_param(rt, ty);
         let (ty, v) = self.put_reg(rt, bits, ty);
         self.ex.store_at(addr, ty, v);
-        if let Some((r, a)) = back {
-            self.write(r, 64, a);
-        }
+        self.write_stored(i.operands[1]);
         Some(())
     }
 
@@ -788,19 +821,18 @@ impl Lift<'_, '_> {
     pub(super) fn load_pair(&mut self, i: &Insn, width: Width) -> Option<()> {
         let (first, bits) = register(i, 0)?;
         let (second, _) = register(i, 1)?;
-        let (addr, back) = self.address(i.operands[2])?;
+        let (addr, _) = self.address(i.operands[2])?;
         let (ty, signed) = access(width, first, bits);
         let step = Expr::Const(u64::from(ty.bits() / 8));
         let at = vec![addr.clone(), fold(Op::Add, addr, step, 64)];
         let extend = |v: Expr| if signed { sign_extend(v, ty.bits()) } else { v };
         let values = self.ex.read_each(at, ty).into_iter().map(extend);
-        let mut writes: Vec<(Reg, u16, Expr)> = [first, second]
+        let writes = [first, second]
             .into_iter()
             .zip(values)
             .map(|(r, v)| (r, bits, v))
             .collect();
-        writes.extend(back.map(|(r, a)| (r, 64, a)));
-        self.write_all(writes);
+        self.write_loaded(writes, i.operands[2]);
         Some(())
     }
 
@@ -810,9 +842,8 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The instruction: two registers, then address.
     pub(super) fn store_pair(&mut self, i: &Insn) -> Option<()> {
-        if let Some((r, a)) = self.store_two(i, 0)? {
-            self.write(r, 64, a);
-        }
+        self.store_two(i, 0)?;
+        self.write_stored(i.operands[2]);
         Some(())
     }
 
@@ -830,9 +861,8 @@ impl Lift<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The base and the value written back to it, if the address has one,
-    /// or `None` when the operands are no such store.
-    fn store_two(&mut self, i: &Insn, at: usize) -> Option<WriteBack> {
+    /// `None` when the operands are no such store.
+    fn store_two(&mut self, i: &Insn, at: usize) -> Option<()> {
         let (first, bits) = register(i, at)?;
         let (second, _) = register(i, at + 1)?;
         let mem = *i.operands.get(at + 2)?;
@@ -843,10 +873,10 @@ impl Lift<'_, '_> {
         let (addr, _) = self.address(mem)?;
         let (ty_a, a) = self.put_reg(first, bits, ty);
         self.ex.store_at(addr, ty_a, a);
-        let (addr, back) = self.address(mem)?;
+        let (addr, _) = self.address(mem)?;
         let (ty_b, b) = self.put_reg(second, bits, ty);
         self.ex.store_at(fold(Op::Add, addr, step, 64), ty_b, b);
-        Some(back)
+        Some(())
     }
 
     /// `ld1` to `ld4` and `ld1r` to `ld4r` in every form
@@ -864,7 +894,7 @@ impl Lift<'_, '_> {
     /// * `i` - The instruction: register list, then address.
     pub(super) fn load_structure(&mut self, i: &Insn) -> Option<()> {
         let s = a64::structure(i.word)?;
-        let (addr, back) = self.address(i.operands[1])?;
+        let (addr, _) = self.address(i.operands[1])?;
         let (step, ty) = match s.layout {
             Layout::Blocks | Layout::Interleaved => block_of(&s),
             Layout::Lane(_) | Layout::Replicate => (
@@ -904,8 +934,7 @@ impl Lift<'_, '_> {
                 }
             }
         }
-        writes.extend(back.map(|(r, a)| (r, 64, a)));
-        self.write_all(writes);
+        self.write_loaded(writes, i.operands[1]);
         Some(())
     }
 
@@ -942,10 +971,7 @@ impl Lift<'_, '_> {
             };
             self.ex.store_at(offset(&addr, at), ty, v);
         }
-        let (_, back) = self.address(i.operands[1])?;
-        if let Some((r, a)) = back {
-            self.write(r, 64, a);
-        }
+        self.write_stored(i.operands[1]);
         Some(())
     }
 }

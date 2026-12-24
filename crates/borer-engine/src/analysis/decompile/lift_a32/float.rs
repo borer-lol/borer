@@ -131,13 +131,12 @@ impl Lift<'_, '_> {
             } => {
                 let size = i64::from(bits(first) / 8);
                 let block = if db { Block::Db } else { Block::Ia };
-                let (start, end) = self.span(i, rn, size * i64::from(count), block);
-                let at = (0..i64::from(count)).map(|k| offset(start.clone(), k * size));
-                let values = self.ex.read_each(at.collect(), ty(first));
+                let span = |l: &Self| l.span(i, rn, size * i64::from(count), block);
+                let at = (0..i64::from(count)).map(|k| offset(span(self).0, k * size));
+                let at = at.collect();
+                let values = self.ex.read_each(at, ty(first));
                 let mut writes: Vec<(Reg, Expr)> = run(first, count).zip(values).collect();
-                if wback {
-                    writes.push((rn, end));
-                }
+                writes.extend(wback.then(|| (rn, span(self).1)));
                 self.write_all(writes);
             }
             AOp::VStm {
