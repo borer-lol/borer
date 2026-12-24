@@ -292,8 +292,9 @@ impl Expr {
     /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
     /// null), or an address with a tag set in its low bits (`&local_28 | 1`)
-    /// or rounded down (`&local_28 & ~15`), never a stack
-    /// address read out of memory.
+    /// or rounded down (`&local_28 & ~15`), or the lowest a packed value
+    /// holds (`punpcklqdq(&local_28, a1)`), never a stack address read out of
+    /// memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
     /// address less another is a length (`p - &local_28`), and no address.
@@ -309,6 +310,7 @@ impl Expr {
             Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
             Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
             Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
+            Expr::Call(_, lanes) => lanes.iter().filter_map(|e| e.frame_base(held)).min(),
             _ => None,
         }
     }
@@ -323,7 +325,8 @@ impl Expr {
     /// it stays in: a loop may have stepped it down past the one it started
     /// from. Nor does an address in a variable once it is encoded
     /// ([`Expr::frame_address`]): the callee may take it apart again. A value
-    /// too small to be an address (`p & 7`) hands none on.
+    /// too small to be an address (`p & 7`) hands none on. A converted or
+    /// packed value hands over what it is made of.
     ///
     /// PERF: a value with no frame address has no floor either, so the walk
     /// for one is left out: most values a call or a store names are such.
@@ -345,7 +348,15 @@ impl Expr {
         let Some(at) = self.frame_address(held) else {
             return self.min_sp();
         };
-        let base = (bound(self) > SMALL).then_some(at);
+        let wide = bound(self) > SMALL;
+        if wide && let Expr::Cast(e, ..) | Expr::Bitcast(e, _) = self {
+            return e.frame_escape(held, lowest);
+        }
+        if let Expr::Call(_, lanes) = self {
+            let escapes = lanes.iter().filter_map(|e| e.frame_escape(held, lowest));
+            return escapes.min();
+        }
+        let base = wide.then_some(at);
         let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
@@ -354,8 +365,8 @@ impl Expr {
         min_opt(self.min_sp(), min_opt(base, floor))
     }
 
-    /// Tells whether the address, or one a choice may take, is based in the
-    /// caller's part of the frame.
+    /// Tells whether the address, or one a choice may take or a packed value
+    /// holds, is based in the caller's part of the frame.
     ///
     /// # Arguments
     ///
@@ -368,6 +379,8 @@ impl Expr {
     ) -> bool {
         match self {
             Expr::Ternary(_, a, b) => a.names_caller(held, from) || b.names_caller(held, from),
+            Expr::Cast(e, ..) | Expr::Bitcast(e, _) => e.names_caller(held, from),
+            Expr::Call(_, lanes) => lanes.iter().any(|e| e.names_caller(held, from)),
             _ => self.frame_address(held).is_some_and(|base| base >= from),
         }
     }
@@ -414,11 +427,11 @@ impl Expr {
                 e.frame_address(held)
             }
             Expr::Ternary(_, a, b) => min_opt(a.frame_address(held), b.frame_address(held)),
+            Expr::Call(_, lanes) => lanes.iter().filter_map(|e| e.frame_address(held)).min(),
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
             | Expr::Deref(..)
-            | Expr::Call(..)
             | Expr::Helper(..)
             | Expr::Cond(_) => None,
         }
@@ -456,15 +469,16 @@ impl Expr {
         }
     }
 
-    /// Tells whether a frame address is a choice, alone or with an index:
-    /// the arm taken may be another address, which no floor bounds.
+    /// Tells whether a frame address is a choice or a lane of a packed value,
+    /// alone or with an index: the arm taken may be another address, which no
+    /// floor bounds.
     ///
     /// # Arguments
     ///
     /// * `held` - The variables that hold a frame address.
     pub(in crate::analysis::decompile) fn chooses_frame(&self, held: &FramePointers) -> bool {
         match self {
-            Expr::Ternary(..) => self.frame_address(held).is_some(),
+            Expr::Ternary(..) | Expr::Call(..) => self.frame_address(held).is_some(),
             Expr::Bin(Op::Add | Op::Or | Op::Sub | Op::And, l, r) => {
                 l.chooses_frame(held) || r.chooses_frame(held)
             }
@@ -512,7 +526,8 @@ impl Expr {
     /// and no further down than its bound from one it is subtracted from
     /// (`&local_8 - (a3 & 1) * 4`), and rounding takes at most the bits it
     /// clears off (`&local_8 & ~15`). A choice lands no lower than its
-    /// arms do, less one that is no frame address (`a2 ?: &local_58`).
+    /// arms do, less one that is no frame address (`a2 ?: &local_58`), and a
+    /// packed value no lower than its lanes.
     ///
     /// # Arguments
     ///
@@ -538,16 +553,8 @@ impl Expr {
                 let (at, cleared) = rounded_down(l, r)?;
                 at.frame_floor(held)?.checked_sub(cleared)
             }
-            Expr::Ternary(_, a, b) => {
-                let low = |arm: &Expr| {
-                    if arm.never_frame() {
-                        Some(None)
-                    } else {
-                        arm.frame_floor(held).map(Some)
-                    }
-                };
-                min_opt(low(a)?, low(b)?)
-            }
+            Expr::Ternary(_, a, b) => lowest_floor([&**a, &**b], held),
+            Expr::Call(_, lanes) => lowest_floor(lanes, held),
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
@@ -557,11 +564,33 @@ impl Expr {
             | Expr::Sext(..)
             | Expr::Cast(..)
             | Expr::Bitcast(..)
-            | Expr::Call(..)
             | Expr::Helper(..)
             | Expr::Cond(_) => None,
         }
     }
+}
+
+/// Returns the lowest floor ([`Expr::frame_floor`]) of the values one of
+/// which an address is, past those that are no frame address.
+///
+/// # Arguments
+///
+/// * `values` - The values.
+/// * `held` - The variables that hold a frame address.
+///
+/// # Returns
+///
+/// `None` when one has no floor, or all are no frame address.
+fn lowest_floor<'e>(
+    values: impl IntoIterator<Item = &'e Expr>,
+    held: &FramePointers,
+) -> Option<i64> {
+    values
+        .into_iter()
+        .filter(|e| !e.never_frame())
+        .try_fold(None, |low, e| {
+            e.frame_floor(held).map(|floor| min_opt(low, Some(floor)))
+        })?
 }
 
 /// Largest index that cannot wrap an address around.

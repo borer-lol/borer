@@ -317,6 +317,31 @@ fn a_store_is_written_out_before_a_call_once_an_unmodeled_store_leaked_its_addre
     ordered(&text, "local_20 = a3;", "sub_401028(");
 }
 
+/// So does a vector register packed with the address, though only one path
+/// leaves it there.
+#[test]
+fn a_store_is_written_out_before_a_call_once_a_packed_register_leaked_its_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0x66, 0x0f, 0x6c, 0xc0, // ASM: punpcklqdq xmm0,xmm0
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x04, // ASM: je 0x14000101b
+        0x66, 0x0f, 0xef, 0xc0, // ASM: pxor xmm0,xmm0
+        0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
+        0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x14000102d
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_10 = a3;", "sub_14000102d(");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
 /// So does a push onto a stack that is not the frame.
 #[test]
 fn a_store_is_written_out_before_a_call_once_a_push_elsewhere_leaked_its_address() {

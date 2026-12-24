@@ -725,3 +725,37 @@ fn a_frame_address_one_path_gives_has_no_floor() {
         assert_eq!(Expr::Var(one).frame_base(&met), Some(-0x20));
     }
 }
+
+/// A packed value points where its lanes do, and hands a callee each of them,
+/// written out or not.
+///
+/// # Panics
+///
+/// When an offset is another.
+#[test]
+fn a_packed_value_points_where_its_lanes_do() {
+    let pack = |lanes: [&Expr; 2]| {
+        Expr::Call(
+            "punpcklqdq".to_owned(),
+            lanes.into_iter().cloned().collect(),
+        )
+    };
+    let (key, param) = (Key::Tmp(1), Expr::Var(Key::Param(0)));
+    let (low, high, lowest) = (Expr::Sp(-0x40), Expr::Sp(-0x20), Some(-0x78));
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&pack([&high, &low])));
+    let packed = Expr::Var(key);
+    for e in [
+        packed.clone(),
+        pack([&param, &packed]),
+        Expr::Bitcast(Box::new(packed), super::Ty::F64),
+    ] {
+        assert_eq!(e.frame_escape(&held, lowest), Some(-0x40));
+    }
+    let loaded = Expr::deref(param.clone(), super::Ty::U64);
+    let half = pack([&high, &loaded]);
+    assert_eq!(half.frame_floor(&held), None);
+    assert_eq!(half.frame_escape(&held, lowest), Some(-0x20));
+    assert_eq!(pack([&high, &param]).frame_floor(&held), Some(-0x20));
+    assert_eq!(pack([&param, &loaded]).frame_escape(&held, lowest), None);
+}
