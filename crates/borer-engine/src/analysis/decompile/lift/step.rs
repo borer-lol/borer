@@ -794,16 +794,9 @@ impl Exec<'_, '_> {
             {
                 self.reg_write(instr.op0_register(), Expr::Const(0));
             }
-            Mnemonic::Imul if instr.op_count() == 3 => {
-                let a = self.val(instr, 1);
-                let b = self.val(instr, 2);
-                let v = fold(Op::Mul, a.clone(), b.clone(), bits);
-                self.flags = Flags::Carry(fold(Op::SMulO(bits), a, b, bits));
-                self.write_op0(instr, v);
-            }
-            Mnemonic::Imul if instr.op_count() == 2 => {
-                let a = self.val(instr, 0);
-                let b = self.val(instr, 1);
+            Mnemonic::Imul if matches!(instr.op_count(), 2 | 3) => {
+                let a = self.val(instr, instr.op_count() - 2);
+                let b = self.val(instr, instr.op_count() - 1);
                 let v = fold(Op::Mul, a.clone(), b.clone(), bits);
                 self.flags = Flags::Carry(fold(Op::SMulO(bits), a, b, bits));
                 self.write_op0(instr, v);
