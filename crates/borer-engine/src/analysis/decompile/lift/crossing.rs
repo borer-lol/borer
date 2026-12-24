@@ -67,6 +67,11 @@ impl Exec<'_, '_> {
     /// temporary of the block: in another block its name is another value's
     /// or no value's.
     ///
+    /// A lift that writes nothing out ([`Ctx::symbolic_only`]) keeps them
+    /// whatever they read. No block follows it: its caller evaluates the
+    /// flags, and holds the value of every temporary, those it handed in
+    /// for the flags of an earlier instruction among them.
+    ///
     /// # Arguments
     ///
     /// * `wanted` - Whether a successor reads them.
@@ -84,7 +89,8 @@ impl Exec<'_, '_> {
             return None;
         }
         let before = self.tmp_before;
-        if !flags.any_var(&|k| matches!(k, Key::Tmp(id) if id > before)) {
+        let own = |k: Key| matches!(k, Key::Tmp(id) if id > before);
+        if self.ctx.symbolic_only || !flags.any_var(&own) {
             self.env.flags = flags;
             return None;
         }
@@ -92,5 +98,49 @@ impl Exec<'_, '_> {
             Some(_) => LocalFlags::Value,
             None => LocalFlags::Operands,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::decompile::verify::function_ctx;
+    use crate::analysis::{Analysis, Overlay};
+    use crate::isa::x86::{Decoder, DecoderOptions};
+
+    /// An instruction lifted on its own leaves flags that read the names its
+    /// caller gave the flags before it.
+    ///
+    /// # Panics
+    ///
+    /// When the flags do not read the name.
+    #[test]
+    fn a_lift_that_writes_nothing_keeps_flags_over_its_callers_names() {
+        let code = [
+            0x11, 0xd1, // ASM: adc ecx, edx
+            0xc3, // ASM: ret
+        ];
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let f = a.function(0x1000).expect("the entry is a function");
+        let mut ctx = function_ctx(&p, &a, &o, f);
+        let adc = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE).decode();
+        let [left, right] = [u32::MAX, u32::MAX - 1].map(Key::Tmp);
+        let mut env = Env::unknown();
+        env.flags = Flags::Add(Expr::Var(left), Expr::Var(right), 32);
+        exec_block(
+            &mut ctx,
+            &[adc],
+            None,
+            &mut env,
+            Pass::Dataflow,
+            None,
+            BlockFacts {
+                flags_out: true,
+                ..BlockFacts::default()
+            },
+        );
+        assert!(env.flags.any_var(&|k| k == left), "{:?}", env.flags);
     }
 }
