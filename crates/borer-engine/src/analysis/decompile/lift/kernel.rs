@@ -401,8 +401,9 @@ impl KernelEntry {
     /// Reads the entry an instruction makes.
     ///
     /// Its name is the one its block's number gives
-    /// ([`syscalls::syscall_sites`]), else that of `held`. In a Windows
-    /// native API's stub it takes as many arguments as the API
+    /// ([`syscalls::syscall_sites`]), else that of `held`; only a program
+    /// that calls Linux has one, so no other looks its sites up. In a
+    /// Windows native API's stub it takes as many arguments as the API
     /// ([`native_service`]).
     ///
     /// # Arguments
@@ -419,18 +420,17 @@ impl KernelEntry {
             KernelGate::Int80 if ctx.program.runs_as_linux() => &INT80_ARGS,
             KernelGate::Int80 => &[],
         };
-        let sites = syscalls::syscall_sites(ctx.program, ctx.analysis);
-        let set = sites
-            .binary_search_by_key(&instr.ip(), |s| s.at)
-            .ok()
-            .and_then(|k| sites.get(k)?.name);
+        let set = || {
+            let sites = syscalls::syscall_sites(ctx.program, ctx.analysis);
+            let at = sites.binary_search_by_key(&instr.ip(), |s| s.at).ok()?;
+            sites.get(at)?.name
+        };
+        let known = || match gate {
+            KernelGate::Syscall => syscalls::linux_syscall_name(held?),
+            KernelGate::Int80 => syscalls::i386_syscall_name(held?),
+        };
         let linux = ctx.program.calls_linux();
-        let name = set.or_else(|| {
-            held.filter(|_| linux).and_then(|n| match gate {
-                KernelGate::Syscall => syscalls::linux_syscall_name(n),
-                KernelGate::Int80 => syscalls::i386_syscall_name(n),
-            })
-        });
+        let name = linux.then(|| set().or_else(known)).flatten();
         let arity = if windows {
             native_service(&ctx.own_name).map(KernelArity::Exactly)
         } else {
