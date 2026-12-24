@@ -131,11 +131,18 @@ impl Exec<'_, '_> {
         }
         if instr.has_rep_prefix() {
             let total = fold(Op::Mul, count.clone(), Expr::Const(size), 64);
-            self.settle_frame_region(&dst, Some(&total), backward, true);
-            if !is_stos {
-                self.settle_frame_region(&src_ptr, Some(&total), backward, false);
-            }
             let word = self.word_ty();
+            let source = (!is_stos).then(|| src_ptr.clone());
+            let moved = if is_stos {
+                (&mut value, ty)
+            } else {
+                (&mut src_ptr, word)
+            };
+            let mut flight = [moved, (&mut count, word)];
+            self.settle_write_around(&mut dst, Some(&total), backward, &mut flight);
+            if let Some(source) = &source {
+                self.settle_frame_region(source, Some(&total), backward, false);
+            }
             self.protect_memory_around(&mut [
                 (&mut dst, word),
                 (&mut src_ptr, word),
@@ -144,18 +151,7 @@ impl Exec<'_, '_> {
             ]);
             let n = self.names();
             let total = fold(Op::Mul, count, Expr::Const(size), 64);
-            let low = |p: Expr| {
-                if !backward {
-                    return p;
-                }
-                match without_addend(&p, &total, 64) {
-                    Some(rest) => fold(Op::Add, rest, Expr::Const(size), 64),
-                    None => {
-                        let end = fold(Op::Add, p, Expr::Const(size), 64);
-                        fold(Op::Sub, end, total.clone(), 64)
-                    }
-                }
-            };
+            let low = |p: Expr| region_start(p, &total, size, backward);
             let region = self.emit.then(|| {
                 let (routine, element, from) = match (is_stos, backward) {
                     (true, _) => (Routine::Memset, bits, value.clone()),
@@ -212,4 +208,24 @@ impl Exec<'_, '_> {
             self.advance_strings(step, &Expr::Const(size), is_stos);
         }
     }
+}
+
+/// Returns the start of the region a repeated string instruction runs
+/// through.
+///
+/// # Arguments
+///
+/// * `first` - The address of the element it starts at.
+/// * `total` - The region's length in bytes.
+/// * `size` - An element's length in bytes.
+/// * `backward` - The direction flag is set: that element is the last.
+fn region_start(first: Expr, total: &Expr, size: u64, backward: bool) -> Expr {
+    if !backward {
+        return first;
+    }
+    if let Some(rest) = without_addend(&first, total, 64) {
+        return fold(Op::Add, rest, Expr::Const(size), 64);
+    }
+    let end = fold(Op::Add, first, Expr::Const(size), 64);
+    fold(Op::Sub, end, total.clone(), 64)
 }

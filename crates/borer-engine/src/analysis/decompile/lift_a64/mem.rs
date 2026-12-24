@@ -733,7 +733,9 @@ impl Lift<'_, '_> {
         let (mut at, _) = self.address(i.operands[2])?;
         let mut expect = stored(self.reg_at(rs, bits), ty);
         let mut new = stored(self.reg_at(rt, bits), ty);
-        self.ex.settle_frame_region(&at, None, false, true);
+        let mut flight = [(&mut expect, ty), (&mut new, ty)];
+        self.ex
+            .settle_write_around(&mut at, None, false, &mut flight);
         let mut seen = old.clone();
         self.ex.protect_memory_around(&mut [
             (&mut at, self.ex.word_ty()),

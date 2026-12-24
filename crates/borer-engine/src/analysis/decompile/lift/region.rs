@@ -4,7 +4,6 @@
 //! Such an access may touch many slots at once, so the values still pending
 //! for them are written out before it.
 
-use std::collections::hash_map::Entry;
 use std::ops::Bound;
 
 use smallvec::SmallVec;
@@ -50,6 +49,18 @@ impl Region {
             Region::From(lo) => end > lo,
             Region::Any => true,
         }
+    }
+
+    /// Tells whether an expression names a slot the access may touch.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The expression.
+    /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
+    ///   ([`Env::wide_reads`]).
+    fn named_by(self, e: &Expr, wide: &BTreeMap<i64, i64>) -> bool {
+        let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
+        e.any_var(&|k| matches!(k, Key::Slot(o) if self.covers(o, o.saturating_add(length(o)))))
     }
 
     /// Returns the lowest offset a store the access touches may start at,
@@ -746,18 +757,14 @@ impl Exec<'_, '_> {
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
             return;
         }
-        let mut kept = Vec::new();
-        if let Some(needed) = self.regs_needed.as_mut() {
-            for used in self.info.info(instr).used_registers() {
-                let r = Key::Reg(canon(used.register(), self.ctx.bitness));
-                if access_reads(used.access())
-                    && let Entry::Vacant(unneeded) = needed.entry(r)
-                {
-                    unneeded.insert(WHOLE);
-                    kept.push(r);
-                }
-            }
-        }
+        let bitness = self.ctx.bitness;
+        let used = self.info.info(instr).used_registers();
+        let read: Vec<Key> = used
+            .iter()
+            .filter(|r| access_reads(r.access()))
+            .map(|r| Key::Reg(canon(r.register(), bitness)))
+            .collect();
+        let kept = self.keep_reads(read);
         let flags_needed = self.flags_needed;
         self.flags_needed |= flags;
         if let Some(at @ Expr::Sp(_)) = addr {
@@ -768,11 +775,7 @@ impl Exec<'_, '_> {
             }
         }
         self.flags_needed = flags_needed;
-        if let Some(needed) = self.regs_needed.as_mut() {
-            for r in kept {
-                needed.remove(&r);
-            }
-        }
+        self.release_reads(&kept);
     }
 
     /// Settles the frame before a store the environment holds no value for,
@@ -875,12 +878,15 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` when the address is none of the frame.
-    fn region(addr: &Expr, len: Option<u64>, backward: bool) -> Option<Region> {
+    fn region(addr: &Expr, len: Option<&Expr>, backward: bool) -> Option<Region> {
         let lo = Self::frame_base(addr)?;
         if backward || addr.reaches_below() {
             return Some(Region::Any);
         }
-        let len = len.and_then(|n| i64::try_from(n).ok());
+        let len = match len {
+            Some(Expr::Const(n)) => i64::try_from(*n).ok(),
+            _ => None,
+        };
         Some(match (addr, len) {
             (Expr::Sp(k), Some(n)) => Region::Span(*k, k.saturating_add(n)),
             _ => Region::From(lo),
@@ -920,13 +926,54 @@ impl Exec<'_, '_> {
         backward: bool,
         writes: bool,
     ) {
-        let len = match len {
-            Some(Expr::Const(n)) => Some(*n),
-            _ => None,
-        };
         if let Some(region) = Self::region(addr, len, backward) {
             self.settle_region(region, writes);
         }
+    }
+
+    /// Settles the frame before a store, as [`Exec::settle_frame_region`]
+    /// does, keeping right the operands the instruction already read.
+    ///
+    /// The values written out change what their variables' names read: after
+    /// `mov ecx, ebx; mov ebx, [rsp+60h]; lea rdi, [rsp+20h]`, the count of
+    /// `rep stosd` is `rbx`, and the fill over `[rsp+60h]` writes out `rbx =
+    /// local_10`. An operand that reads a variable written out is copied
+    /// into a temporary before.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The store's address, whose index may be copied out.
+    /// * `len` - Its length in bytes, when known.
+    /// * `backward` - The direction flag is set: the region ends at `addr`.
+    /// * `flight` - The other operands, each with the type of a temporary
+    ///   that holds it.
+    pub(in crate::analysis::decompile) fn settle_write_around(
+        &mut self,
+        addr: &mut Expr,
+        len: Option<&Expr>,
+        backward: bool,
+        flight: &mut [(&mut Expr, Ty)],
+    ) {
+        let Some(region) = Self::region(addr, len, backward) else {
+            return;
+        };
+        let pending = |k: Key| self.env.vals.contains_key(&k);
+        let may_change = |e: &Expr| e.any_var(&pending) || e.reads_frame(&|_| true);
+        if !self.ctx.symbolic_only
+            && (may_change(addr) || flight.iter().any(|(e, _)| may_change(e)))
+        {
+            let env = &self.env;
+            let stored = |o: i64| {
+                env.slot_bits
+                    .get(&o)
+                    .is_some_and(|&b| region.covers(o, o.saturating_add(self.stored_bytes(o, b))))
+            };
+            let written = self.written_with(&|k, v| {
+                matches!(k, Key::Slot(o) if stored(o)) || region.named_by(v, &env.wide_reads)
+            });
+            self.hold_operands(&written, Some(addr), flight);
+        }
+        self.settle_region(region, true);
     }
 
     /// Settles the stores of a region of the frame, as
@@ -973,12 +1020,7 @@ impl Exec<'_, '_> {
             return;
         }
         let wide = std::mem::take(&mut self.env.wide_reads);
-        let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
-        let reads = |e: &Expr| {
-            e.any_var(
-                &|k| matches!(k, Key::Slot(o) if region.covers(o, o.saturating_add(length(o)))),
-            )
-        };
+        let reads = |e: &Expr| region.named_by(e, &wide);
         let readers = self.frame_readers(&|k, v| {
             !matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok()) && reads(v)
         });
