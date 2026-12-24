@@ -649,6 +649,9 @@ impl Exec<'_, '_> {
     /// `r2` the old word at `[sp, #4]`), so every store the reads write out
     /// is written out before a value is kept.
     ///
+    /// PERF: only a computed address has an index to hold against the pending
+    /// values, so a load at a known slot costs no visit of them.
+    ///
     /// # Arguments
     ///
     /// * `at` - The elements' addresses.
@@ -662,7 +665,8 @@ impl Exec<'_, '_> {
         mut at: Vec<Expr>,
         ty: Ty,
     ) -> Vec<Expr> {
-        let pending = self.pending(at.iter().any(|a| Self::frame_base(a).is_some()));
+        let computed = |a: &Expr| !matches!(a, Expr::Sp(_)) && Self::frame_base(a).is_some();
+        let pending = self.pending(at.iter().any(computed));
         for a in &mut at {
             *a = self.hold_index(a.clone(), &pending);
         }
