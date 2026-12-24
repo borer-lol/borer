@@ -1463,8 +1463,8 @@ impl<'a> Exec<'_, 'a> {
         let expected = self.tmp_if(expected, &|e: &Expr| e.mentions(rax_key));
         let mut new = self.val(instr, 1);
         let mut expected = expected;
-        let loc = self.atomic_location(instr, &mut [&mut expected, &mut new]);
-        self.clobber(rax_key);
+        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new]);
+        self.clobber_around(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
         self.declare(rax_key, self.word_ty());
         let n = self.names();
         emit_line!(
@@ -1509,6 +1509,34 @@ impl<'a> Exec<'_, 'a> {
         loc
     }
 
+    /// Forgets the register an atomic loads, keeping right the operands the
+    /// instruction holds: the values that read that register are written
+    /// out first, and an operand that reads a variable they change is
+    /// copied into a temporary before (`mov r8d, ecx; lea ecx, [rax+1];
+    /// lock cmpxchg [rdi], r8d` stores the old `ecx`).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register.
+    /// * `loc` - The atomic's memory operand.
+    /// * `flight` - Its other operands, read after the register changes or
+    ///   in the text that changes it.
+    /// * `bits` - Their width.
+    fn clobber_around(&mut self, key: Key, loc: &mut Expr, flight: &mut [&mut Expr], bits: u8) {
+        let written: Vec<Key> = self
+            .written_with(&|_, v| v.may_read(key))
+            .into_iter()
+            .collect();
+        let ty = Ty::from_bits(bits);
+        for e in flight.iter_mut() {
+            **e = self.hold_pending_reads(e.clone(), ty, &written);
+        }
+        if let Expr::Deref(addr, _) = loc {
+            **addr = self.hold_index(addr.as_ref().clone(), &written);
+        }
+        self.clobber(key);
+    }
+
     /// Lifts `[lock] xadd [m], r` as an `xaddN` intrinsic.
     ///
     /// The register receives the old value, memory the sum.
@@ -1526,8 +1554,11 @@ impl<'a> Exec<'_, 'a> {
         let key = self.canon(reg);
         let mut old = self.val(instr, 0);
         let mut add = self.val(instr, 1);
-        let loc = self.atomic_location(instr, &mut [&mut old, &mut add]);
-        self.clobber(key);
+        let mut loc = self.atomic_location(instr, &mut [&mut old, &mut add]);
+        let read_after = self.flags_needed != 0;
+        let mut flight = vec![&mut add];
+        flight.extend(read_after.then_some(&mut old));
+        self.clobber_around(key, &mut loc, &mut flight, bits);
         self.declare(key, self.word_ty());
         let n = self.names();
         emit_line!(

@@ -720,6 +720,38 @@ fn a_fill_count_is_read_before_the_store_the_fill_writes_out() {
     ordered(&text, "local_10 = 0;", "memset(");
 }
 
+/// The value a `cmpxchg` stores is read before a register that counts on
+/// from the value it loads is written out.
+#[test]
+fn an_exchanged_value_is_read_before_its_register_moves_on() {
+    let text = lifted(
+        &program64(&[
+            0x8b, 0x01, // ASM: mov eax,[rcx]
+            0x41, 0x89, 0xd0, // ASM: mov r8d,edx
+            0x8d, 0x50, 0x01, // ASM: lea edx,[rax+1]
+            0xf0, 0x44, 0x0f, 0xb1, 0x01, // ASM: lock cmpxchg [rcx],r8d
+            0x75, 0xf3, // ASM: jne 0x140001002
+            0x89, 0xd0, // ASM: mov eax,edx
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    let split = text.split_once("cmpxchg32(");
+    let (before, call) = split.unwrap_or_else(|| panic!("{text}"));
+    let stored = call
+        .split_once(");")
+        .and_then(|(args, _)| args.rsplit([' ', ')']).next())
+        .unwrap_or_default();
+    let moved = format!("{stored} = ");
+    assert!(
+        !before
+            .lines()
+            .any(|line| line.trim_start().starts_with(&moved) && line.contains("+ 1")),
+        "{stored} is written before it is stored\n{text}"
+    );
+    assert!(!stored.is_empty() && before.contains("+ 1"), "{text}");
+}
+
 /// Returns the lifted text of a function that stores `edx` at `[rsp+8]`,
 /// points `rsi` there and `rdi` at its first argument, and runs `code`.
 ///
