@@ -3,7 +3,7 @@
 
 use borer_engine::program::Arch;
 
-use super::escapes::lifted_linux;
+use super::escapes::{code_of, lifted_linux};
 use crate::values::overlaps::ordered;
 
 /// A system call with a variable argument list is shown with no more
@@ -125,4 +125,39 @@ fn a_system_call_of_an_unknown_number_is_given_what_each_path_set() {
     for assigned in ["rax = 39;", "rdi = 5;", "rax = 102;", "rdi = 6;"] {
         ordered(&text, assigned, "syscall(rax, rdi)");
     }
+}
+
+/// What was set for one system call is no argument of the next, nor of a
+/// call to an unknown function after it.
+#[test]
+fn a_system_call_takes_nothing_set_for_the_one_before() {
+    for (command, call) in [(0x5280_0061, ", 3)"), (0x5280_0081, ", 4)")] {
+        let arm64 = code_of(&[
+            0xd280_0102, // ASM: mov x2, #8
+            0x5280_0808, // ASM: mov w8, #64
+            0xd400_0001, // ASM: svc #0
+            command,     // ASM: mov w1, #3; mov w1, #4
+            0x5280_0328, // ASM: mov w8, #25
+            0xd400_0001, // ASM: svc #0
+            0xd65f_03c0, // ASM: ret
+        ]);
+        let text = lifted_linux(Arch::Arm64, &arm64);
+        assert!(text.contains("write(a1, a2, 8)"), "{text}");
+        ordered(&text, "fcntl(", call);
+    }
+    let riscv = code_of(&[
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x0011_3423, // ASM: sd ra, 8(sp)
+        0x0080_0613, // ASM: li a2, 8
+        0x0400_0893, // ASM: li a7, 64
+        0x0000_0073, // ASM: ecall
+        0x0006_b303, // ASM: ld t1, 0(a3)
+        0x0003_00e7, // ASM: jalr t1
+        0x0081_3083, // ASM: ld ra, 8(sp)
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::RiscV64, &riscv);
+    assert!(text.contains("write(a1, a2, 8)"), "{text}");
+    assert_eq!(text.matches(", 8)").count(), 1, "{text}");
 }

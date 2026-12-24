@@ -190,7 +190,11 @@ impl Lift<'_, '_> {
                 Some(())
             }
             ROp::Float(f) => self.float(f),
-            ROp::Ecall => self.syscall(),
+            ROp::Ecall => {
+                let done = self.syscall();
+                self.ex.env.fresh.clear();
+                done
+            }
             ROp::Jal { .. }
             | ROp::Jalr { .. }
             | ROp::Branch { .. }

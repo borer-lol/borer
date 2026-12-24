@@ -213,7 +213,11 @@ impl Lift<'_, '_> {
             a64::Op::Adr | a64::Op::Adrp => self.address_of(i),
             a64::Op::Nop | a64::Op::Bti | a64::Op::Pac => Some(()),
             a64::Op::Other => self.compute(i, later),
-            a64::Op::Syscall => self.supervisor(i),
+            a64::Op::Syscall => {
+                let done = self.supervisor(i);
+                self.ex.env.fresh.clear();
+                done
+            }
             a64::Op::Sve
             | a64::Op::Sme
             | a64::Op::B
@@ -395,7 +399,8 @@ impl Lift<'_, '_> {
     /// than an exit, whose name the C library declares, is that call:
     /// `x0 = write(x0, x1, x2);`, its arguments in `x0` up
     /// ([`super::Exec::kernel_arguments`]), its result in `x0`, and every
-    /// other register as the kernel leaves it.
+    /// other register as the kernel leaves it. Whatever the call, nothing
+    /// written before it is set for the next one, as after a `bl`.
     ///
     /// # Arguments
     ///
