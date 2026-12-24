@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod compares;
 mod globals;
 mod lanes;
 mod results;
