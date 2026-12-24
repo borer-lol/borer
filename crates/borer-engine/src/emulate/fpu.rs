@@ -123,7 +123,7 @@ fn fpu_pops(m: Mnemonic) -> bool {
     )
 }
 
-/// The registers a compare that leaves its outcome in the status word pops.
+/// The registers an x87 compare pops.
 ///
 /// # Arguments
 ///
@@ -134,8 +134,17 @@ fn fpu_pops(m: Mnemonic) -> bool {
 /// `None` for any other instruction.
 pub(super) fn fpu_compare_pops(m: Mnemonic) -> Option<usize> {
     match m {
-        Mnemonic::Fcom | Mnemonic::Fucom | Mnemonic::Ficom => Some(0),
-        Mnemonic::Fcomp | Mnemonic::Fucomp | Mnemonic::Ficomp => Some(1),
+        Mnemonic::Fcom
+        | Mnemonic::Fucom
+        | Mnemonic::Ficom
+        | Mnemonic::Ftst
+        | Mnemonic::Fcomi
+        | Mnemonic::Fucomi => Some(0),
+        Mnemonic::Fcomp
+        | Mnemonic::Fucomp
+        | Mnemonic::Ficomp
+        | Mnemonic::Fcomip
+        | Mnemonic::Fucomip => Some(1),
         Mnemonic::Fcompp | Mnemonic::Fucompp => Some(2),
         _ => None,
     }
@@ -305,11 +314,11 @@ impl Emulator<'_> {
 
     /// Reads the memory operand of an x87 instruction as a double.
     ///
-    /// The hardware keeps eighty-bit values; this keeps doubles, which is
-    /// exact for every integer these routines load and enough for the
-    /// rest, and the difference cannot reach an address or a byte of
-    /// recovered text. An integer operand is a word, a dword or a qword,
-    /// sign-extended; a float operand is a single, a double or the
+    /// The hardware keeps eighty-bit values; this keeps doubles, so a number
+    /// of more than 53 significant bits is rounded. A compare can then take
+    /// the other branch: `fild` loads 2^53 and 2^53 + 1 as one double, which
+    /// `fcomip` finds equal. An integer operand is a word, a dword or a
+    /// qword, sign-extended; a float operand is a single, a double or the
     /// eighty-bit extended format, which [`extended_to_f64`] rounds.
     ///
     /// # Arguments
@@ -486,8 +495,12 @@ impl Emulator<'_> {
         self.fpush(top);
     }
 
-    /// Compares `st(0)` with an operand, `st(1)` when none is named, and
-    /// keeps the outcome for the status word.
+    /// Compares `st(0)` with an operand: zero for `ftst`, else `st(1)` when
+    /// none is named.
+    ///
+    /// `fcomi` and its kin put the outcome in the flags, where `sahf` would
+    /// put it (`C3` in zero, `C2` in parity, `C0` in carry), and leave the
+    /// status word; the others keep it for the status word.
     ///
     /// # Arguments
     ///
@@ -505,16 +518,29 @@ impl Emulator<'_> {
         pops: usize,
     ) -> Result<Option<u64>, Stop> {
         let operand = match i.op_count() {
+            0 if m == Mnemonic::Ftst => 0.0,
             0 => self.st(1),
             _ if i.op0_kind() == OpKind::Memory => self.fpu_memory(i, FpuOperand::of(m))?,
             n => self.st(st_depth_mod8(i.op_register(n - 1))),
         };
-        self.fpu_order = match self.st(0).partial_cmp(&operand) {
+        let order = match self.st(0).partial_cmp(&operand) {
             Some(Ordering::Greater) => 0,
             Some(Ordering::Less) => FPU_LESS,
             Some(Ordering::Equal) => FPU_EQUAL,
             None => FPU_UNORDERED,
         };
+        if matches!(
+            m,
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip
+        ) {
+            self.flags_zero = order & FPU_EQUAL != 0;
+            self.flags_parity = order == FPU_UNORDERED;
+            self.flags_carry = order & FPU_LESS != 0;
+            self.flags_sign = false;
+            self.flags_over = Some(false);
+        } else {
+            self.fpu_order = order;
+        }
         for _ in 0..pops {
             self.fpop();
         }

@@ -1328,6 +1328,58 @@ fn an_x87_compare_sets_the_status_word() {
     }
 }
 
+/// A compare reads its operand as what it is, a single or an integer in memory
+/// or a register at any depth, and `ftst` reads zero.
+///
+/// The word holds `C0` and, above it, where the top of the stack is once it
+/// popped.
+#[test]
+fn an_x87_compare_reads_each_kind_of_operand() {
+    let singles = [(-1.0f32).to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let single = [0xd9, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00]; // ASM: fld dword [0x2000]
+    let below: [(&[u8], u64); 6] = [
+        (&[0xd8, 0x1c, 0x25, 0x04, 0x20, 0x00, 0x00], 0x0100), // ASM: fcomp dword [0x2004]
+        (&[0xda, 0x14, 0x25, 0x04, 0x20, 0x00, 0x00], 0x3900), // ASM: ficom dword [0x2004]
+        (&[0xd9, 0xe8, 0xd9, 0xc9, 0xd8, 0xd1], 0x3100),       // ASM: fld1; fxch; fcom st1
+        (&[0xd9, 0xe8, 0xd9, 0xee, 0xd8, 0xd1], 0x2900),       // ASM: fld1; fldz; fcom st1
+        (&[0xd9, 0xe8, 0xd9, 0xc9, 0xde, 0xd9], 0x0100),       // ASM: fld1; fxch; fcompp
+        (&[0xd9, 0xe4], 0x3900),                               // ASM: ftst
+    ];
+    for (compare, status) in below {
+        let code = [&single[..], compare, &[0xdf, 0xe0, 0xc3]].concat(); // ASM: fnstsw ax; ret
+        let emu = returned(image(&code, &singles));
+        let word = emu.register("rax").map(|rax| rax & 0xffff);
+        assert_eq!(word, Some(status), "{compare:02x?}");
+    }
+}
+
+/// `fucomip` leaves in the flags what `sahf` would put there from the
+/// status word, and pops.
+#[test]
+fn an_x87_compare_sets_the_flags() {
+    let code = [
+        0xdd, 0x04, 0x25, 0x08, 0x20, 0x00, 0x00, // ASM: fld qword [0x2008]
+        0xdd, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // ASM: fld qword [0x2000]
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xdf, 0xe9, // ASM: fucomip st0,st1
+        0x9f, // ASM: lahf
+        0xdd, 0x1c, 0x25, 0x10, 0x20, 0x00, 0x00, // ASM: fstp qword [0x2010]
+        0x48, 0x8b, 0x1c, 0x25, 0x10, 0x20, 0x00, 0x00, // ASM: mov rbx,[0x2010]
+        0xc3, // ASM: ret
+    ];
+    for (left, right, flags) in [
+        (2.0f64, 1.0f64, 0x0200),
+        (1.0, 2.0, 0x0300),
+        (2.0, 2.0, 0x4200),
+        (f64::NAN, 2.0, 0x4700),
+    ] {
+        let data = [left.to_le_bytes(), right.to_le_bytes()].concat();
+        let emu = returned(image(&code, &data));
+        assert_eq!(emu.register("rax"), Some(flags), "{left} and {right}");
+        assert_eq!(emu.register("rbx"), Some(right.to_bits()), "popped");
+    }
+}
+
 /// `fsincos` leaves the sine and pushes the cosine, `fptan` leaves the
 /// tangent and pushes 1.0, and `frndint` rounds to nearest even.
 #[test]
