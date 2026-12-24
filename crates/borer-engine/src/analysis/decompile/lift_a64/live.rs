@@ -109,10 +109,10 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
         a64::Op::Syscall => {
             arguments(&mut reads);
             reads.push((Key::A64(Reg::X(a64_abi::SYSCALL_NUMBER)), X_WHOLE));
+            writes.push((Key::A64(Reg::X(0)), X_WHOLE));
             if i.mnemonic == Mnemonic::Svc && matches!(i.operands.first(), Some(Opnd::Imm(0))) {
                 reads.push((Key::A64(Reg::X(8)), X_WHOLE));
                 reads.push((Key::A64(Reg::X(2)), X_WHOLE));
-                writes.push((Key::A64(Reg::X(0)), X_WHOLE));
             }
         }
         a64::Op::B

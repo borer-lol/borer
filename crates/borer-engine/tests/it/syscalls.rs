@@ -247,6 +247,53 @@ fn the_triage_says_whose_system_calls_are_left_unnamed() {
     }
 }
 
+/// Another system's `svc #0` stays its assembly: `fork`, `getpid` and an
+/// exit by Linux's numbers are other calls there, so none returns zero, is
+/// named or ends the function, and `x0` no longer holds the argument.
+#[test]
+fn another_systems_arm_calls_stay_unmodeled() {
+    let text = |arch, mode, words: [u32; 3]| {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut p = raw_elf(arch, &code);
+        p.modes = Modes::from_marks(vec![(0x1000, mode)]);
+        p.headers.system = ElfSystem::Other("FreeBSD (OSABI 9)".to_owned());
+        let a = Analysis::compute(&p);
+        assert!(sites(&p, &a).is_empty());
+        decompile_raw(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default()
+    };
+    for number in [
+        0xd280_0728, // ASM: mov x8, #57
+        0xd280_0288, // ASM: mov x8, #20
+        0xd280_0ba8, // ASM: mov x8, #93
+    ] {
+        let out = text(
+            Arch::Arm64,
+            Mode::Arm,
+            [
+                number,
+                0xd400_0001, // ASM: svc #0
+                0xd65f_03c0, // ASM: ret
+            ],
+        );
+        let (_, after) = out.split_once("/* asm: svc").unwrap_or_default();
+        assert!(after.contains("return"), "{out}");
+        assert!(!out.contains("return 0;"), "{out}");
+        assert!(!after.contains("a1"), "{out}");
+        assert!(!out.contains("fork") && !out.contains("getpid"), "{out}");
+    }
+    let out = text(
+        Arch::Arm,
+        Mode::Arm,
+        [
+            0xe3a0_7014, // ASM: mov r7, #20
+            0xef00_0000, // ASM: svc #0
+            0xe12f_ff1e, // ASM: bx lr
+        ],
+    );
+    assert!(out.contains("/* asm: svc"), "{out}");
+    assert!(!out.contains("getpid"), "{out}");
+}
+
 /// A static ELF with no imports reports network and process capability
 /// from its `socket`, `connect` and `execve` syscalls.
 ///
