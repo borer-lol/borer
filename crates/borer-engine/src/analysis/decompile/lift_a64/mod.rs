@@ -43,7 +43,7 @@ pub(in crate::analysis::decompile) use shape::{
 };
 
 use super::Ctx;
-use super::abi::a64::callee_saved;
+use super::abi::a64::{SYSCALL_NUMBER, callee_saved};
 use super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Key, Op, Ty, fold, known_bits, mask, sign_extend,
 };
@@ -492,7 +492,10 @@ impl Lift<'_, '_> {
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
-    /// bits, and a written-back base. It counts as unmodeled whatever it
+    /// bits, a written-back base, and `x0` for a call out of the program
+    /// (`svc`, `hvc`, `smc`), which hands its result back there and may
+    /// write any memory. The registers such a call may read are written out
+    /// first, so its line names the values it takes. It counts as unmodeled whatever it
     /// writes, since a check cannot tell what it left.
     ///
     /// # Arguments
@@ -524,7 +527,14 @@ impl Lift<'_, '_> {
         }
         let place = memory.map(|(at, _)| (at, None));
         let scalable = matches!(i.op, a64::Op::Sve | a64::Op::Sme) && i.word >> 31 == 1;
-        if place.is_some() || scalable {
+        let leaves = i.op == a64::Op::Syscall;
+        if leaves {
+            for n in (0..=8).chain([SYSCALL_NUMBER]) {
+                self.ex.show(Key::A64(Reg::X(n)));
+            }
+            written.push(Reg::X(0));
+        }
+        if place.is_some() || scalable || leaves {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
         }
         for r in written {

@@ -381,11 +381,11 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// `svc #0`, as the emulator's `syscall` runs it.
+    /// `svc #0`, as the emulator's `syscall` runs it on Linux.
     ///
     /// An exit number (`93` or `94`) ends the run. `write` (`64`) returns
     /// the count in `x2`. Every other number returns zero in `x0`. `hvc`,
-    /// `smc`, and any other immediate stay unmodeled.
+    /// `smc`, any other immediate and another system's call stay unmodeled.
     ///
     /// A Linux image's `x8` set to a number the generic table names, other
     /// than an exit, whose name the C library declares, is that call:
@@ -396,7 +396,7 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The supervisor call.
     fn supervisor(&mut self, i: &Insn) -> Option<()> {
-        if i.mnemonic != Mnemonic::Svc {
+        if i.mnemonic != Mnemonic::Svc || self.ex.ctx.program.calls_another_system() {
             return None;
         }
         let Opnd::Imm(0) = i.operands[0] else {
