@@ -5,7 +5,7 @@ use crate::a32::thumb::replayed;
 use crate::a32_image::Code;
 use crate::values::overlaps::{lifted, lifted_words};
 use crate::{program32, program64, runs_agree};
-use borer_engine::program::Arch;
+use borer_engine::program::{Arch, Section};
 
 /// Where [`program32`] enters.
 const ENTRY: u64 = 0x40_1000;
@@ -68,6 +68,24 @@ fn an_x87_compare_keeps_the_double_a_store_overwrites() {
     ];
     let code = [&loaded[..], &X87_GREATER, &[0xc3]].concat(); // ASM: ret
     runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// A global an x87 compare reads is copied as the double the compare read,
+/// though its name says nothing of its type.
+#[test]
+fn an_x87_compare_keeps_the_double_a_global_held() {
+    let compared = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xdd, 0x00, // ASM: fld qword [eax]
+        0xdc, 0x1d, 0x00, 0x30, 0x40, 0x00, // ASM: fcomp qword [0x403000]
+        0x89, 0x08, // ASM: mov [eax],ecx
+    ];
+    let mut p = program32(&[&compared[..], &X87_GREATER, &[0xc3]].concat()); // ASM: ret
+    p.sections
+        .push(Section::mapped(".data", 0x40_3000, 0x800, 8, true, false));
+    let text = lifted(&p, ENTRY);
+    assert!(text.contains("double tmp_1, tmp_2;"), "{text}");
+    assert!(!text.contains("uint32_t tmp_"), "{text}");
 }
 
 /// A compare whose status word was read before the store needs no copy.
