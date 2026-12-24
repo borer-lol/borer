@@ -226,6 +226,69 @@ fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address
     assert!(text.contains("&local_8 escapes"), "{text}");
 }
 
+/// Returns the lifted text of a function that stores `a3` to the frame,
+/// stores its address to `*a1` and calls a function that reads `*a1`.
+///
+/// # Arguments
+///
+/// * `store` - The five bytes that store `rdx`, the address, at `[rcx]`.
+fn lifted_leak(store: [u8; 5]) -> String {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0x31, 0xc0, // ASM: xor eax,eax
+    ];
+    code.extend_from_slice(&store);
+    code.extend_from_slice(&[
+        0x31, 0xd2, // ASM: xor edx,edx
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001021
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    lifted(&p, 0x1_4000_1000)
+}
+
+/// An atomic that stores a frame address hands it to every later call, as a
+/// plain store does.
+#[test]
+fn a_store_is_written_out_before_a_call_once_an_atomic_stored_its_address() {
+    for store in [
+        [0xf0, 0x48, 0x0f, 0xb1, 0x11], // ASM: lock cmpxchg [rcx],rdx
+        [0xf0, 0x48, 0x0f, 0xc1, 0x11], // ASM: lock xadd [rcx],rdx
+        [0xf0, 0x48, 0x09, 0x11, 0x90], // ASM: lock or [rcx],rdx; nop
+        [0x48, 0x87, 0x11, 0x90, 0x90], // ASM: xchg [rcx],rdx; nop; nop
+    ] {
+        ordered(&lifted_leak(store), "local_10 = a3;", "sub_140001021(");
+    }
+}
+
+/// So does a repeated string store.
+#[test]
+fn a_store_is_written_out_before_a_call_once_a_string_store_filled_its_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
+        0x48, 0x89, 0xcf, // ASM: mov rdi,rcx
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0xd1, // ASM: mov rcx,rdx
+        0xf3, 0x48, 0xab, // ASM: rep stosq
+        0x48, 0x89, 0xf9, // ASM: mov rcx,rdi
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001024
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x41, 0xf8, // ASM: mov rax,[rcx-8]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_10 = a3;", "sub_140001024(");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
 /// A store through a frame address hands the address to nobody, so no call
 /// may read the frame on its account and no note says one may.
 #[test]
