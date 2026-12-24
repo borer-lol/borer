@@ -420,10 +420,7 @@ impl Lift<'_, '_> {
         for (r, v) in writes {
             self.write(r, v);
         }
-        let waiting = std::mem::replace(&mut self.ex.deferred, outer).unwrap_or_default();
-        for k in waiting {
-            self.ex.materialize(k, &mut Vec::new(), None);
-        }
+        self.ex.end_wait(outer);
     }
 
     /// Lifts an instruction without a model: keeps its assembly as a

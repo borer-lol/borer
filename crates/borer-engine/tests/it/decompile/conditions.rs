@@ -219,3 +219,43 @@ fn a_load_of_a_whole_store_copies_no_operand() {
     assert!(text.contains("a4"), "{text}");
     assert_eq!(temporaries(&text), 0, "{text}");
 }
+
+/// Code that leaves in `r1` a value a little too small to be written out
+/// for its size, so what uses it is.
+const LONG: [u32; 3] = [
+    0xe080_1181, // ASM: add r1, r0, r1, lsl #3
+    0xe081_1283, // ASM: add r1, r1, r3, lsl #5
+    0xe021_13a0, // ASM: eor r1, r1, r0, lsr #7
+];
+
+/// The flags an addition under a condition leaves are chosen by the
+/// register as it was, though its long sum is written out at once.
+#[test]
+fn the_flags_of_a_long_sum_ask_of_the_register_before_it() {
+    let mut body = LONG.to_vec();
+    body.extend_from_slice(&[
+        0xe35c_0000, // ASM: cmp r12, #0
+        0x109c_c001, // ASM: addsne r12, r12, r1
+        0x03a0_0007, // ASM: moveq r0, #7
+        0xe582_c000, // ASM: str r12, [r2]
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    let text = joined(&body);
+    let back = text.rsplit_once("return ").map(|(_, value)| value);
+    assert!(back.is_some_and(|value| !value.contains("r12")), "{text}");
+}
+
+/// A load under a condition stays under it when its long address has the
+/// value written out at once.
+#[test]
+fn a_load_at_a_long_address_stays_under_its_condition() {
+    let mut body = LONG.to_vec();
+    body.extend_from_slice(&[
+        0xe35c_0000, // ASM: cmp r12, #0
+        0x179c_c101, // ASM: ldrne r12, [r12, r1, lsl #2]
+        0xe1a0_000c, // ASM: mov r0, r12
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    let text = joined(&body);
+    assert!(text.contains('?'), "{text}");
+}
