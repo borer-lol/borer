@@ -55,7 +55,7 @@ fn finished(code: &[u8]) -> String {
 ///
 /// * `arch` - The instruction set.
 /// * `words` - The instructions.
-fn lifted_words(arch: Arch, words: &[u32]) -> String {
+pub(super) fn lifted_words(arch: Arch, words: &[u32]) -> String {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     lifted(&raw::image(arch, &code, &[]), 0x40_1000)
 }

@@ -941,6 +941,25 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Names the truth or the word the flags hold in a temporary once it is
+    /// past [`FLAGS_MAX`] nodes.
+    ///
+    /// An instruction that reads the flags and sets them again nests the
+    /// earlier ones in the new: twice for an A32 compare under a condition,
+    /// four times for an `adcs`, once for a `ccmp`, an x86 `adc` or an `inc`
+    /// that passes the carry on. A run of them would double, or deepen, at
+    /// each step. A compare holds only operands, which [`Exec::assign`]
+    /// keeps small.
+    pub(in crate::analysis::decompile) fn bound_flags(&mut self) {
+        let large = |e: &Expr| e.size() > FLAGS_MAX;
+        if self.flags_needed != 0
+            && let Flags::Carry(e) | Flags::Truth(e, _) = &self.flags
+            && large(e)
+        {
+            self.protect_flags(&large);
+        }
+    }
+
     /// Lowers the escape floor when a stack address flows somewhere a callee can see it.
     ///
     /// Everything from that offset up to the caller frame may then be read or
