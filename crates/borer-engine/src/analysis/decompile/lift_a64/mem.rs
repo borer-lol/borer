@@ -664,7 +664,9 @@ impl Lift<'_, '_> {
     /// value. The old value is read into a temporary before anything is
     /// written, so `Rt` and `Rs` being one register still uses the value
     /// the instruction read, and a later read of `Rt` does not see the
-    /// bytes the store just wrote. Ordering adds nothing one thread observes.
+    /// bytes the store just wrote. The address is read again after it, as
+    /// that read may write out a register it names. Ordering adds nothing
+    /// one thread observes.
     ///
     /// # Arguments
     ///
@@ -677,8 +679,9 @@ impl Lift<'_, '_> {
         let (addr, _) = self.address(i.operands[2])?;
         let ty = access(width, rt, bits).0;
         let n = ty.bits();
-        let loaded = self.ex.read_at(addr.clone(), ty);
+        let loaded = self.ex.read_at(addr, ty);
         let old = self.ex.tmp_of(&loaded, ty);
+        let (addr, _) = self.address(i.operands[2])?;
         let s = stored(self.reg_at(rs, bits), ty);
         let pick = |cc, kept: Expr, other: Expr| {
             ternary(
@@ -726,9 +729,10 @@ impl Lift<'_, '_> {
         let ty = access(width, rt, bits).0;
         let loaded = self.ex.read_at(addr.clone(), ty);
         let old = self.ex.tmp_of(&loaded, ty);
+        self.ex.write_out_over(&addr);
+        let (mut at, _) = self.address(i.operands[2])?;
         let mut expect = stored(self.reg_at(rs, bits), ty);
         let mut new = stored(self.reg_at(rt, bits), ty);
-        let mut at = addr;
         self.ex.settle_frame_region(&at, None, false, true);
         let mut seen = old.clone();
         self.ex.protect_memory_around(&mut [
@@ -785,10 +789,14 @@ impl Lift<'_, '_> {
         let (addr, back) = self.address(i.operands[2])?;
         let (ty, signed) = access(width, first, bits);
         let step = Expr::Const(u64::from(ty.bits() / 8));
-        let a = self.ex.read_at(addr.clone(), ty);
-        let b = self.ex.read_at(fold(Op::Add, addr, step, 64), ty);
+        let at = vec![addr.clone(), fold(Op::Add, addr, step, 64)];
         let extend = |v: Expr| if signed { sign_extend(v, ty.bits()) } else { v };
-        let mut writes = vec![(first, bits, extend(a)), (second, bits, extend(b))];
+        let values = self.ex.read_each(at, ty).into_iter().map(extend);
+        let mut writes: Vec<(Reg, u16, Expr)> = [first, second]
+            .into_iter()
+            .zip(values)
+            .map(|(r, v)| (r, bits, v))
+            .collect();
         writes.extend(back.map(|(r, a)| (r, 64, a)));
         self.write_all(writes);
         Some(())
@@ -855,31 +863,30 @@ impl Lift<'_, '_> {
     pub(super) fn load_structure(&mut self, i: &Insn) -> Option<()> {
         let s = a64::structure(i.word)?;
         let (addr, back) = self.address(i.operands[1])?;
-        let (span, block) = block_of(&s);
-        let elem = Ty::from_size(usize::from(s.elem / 8), false);
-        let at = |k: u64| offset(&addr, k);
+        let (step, ty) = match s.layout {
+            Layout::Blocks | Layout::Interleaved => block_of(&s),
+            Layout::Lane(_) | Layout::Replicate => (
+                elem_bytes(&s),
+                Ty::from_size(usize::from(s.elem / 8), false),
+            ),
+        };
+        let at = (0..s.count).map(|k| offset(&addr, u64::from(k) * step));
+        let values = self.ex.read_each(at.collect(), ty);
         let mut writes = Vec::with_capacity(usize::from(s.count) + 1);
         match s.layout {
             Layout::Blocks => {
-                for k in 0..s.count {
-                    let v = self.ex.read_at(at(u64::from(k) * span), block);
-                    writes.push((s.reg(k), 128, v));
-                }
+                writes.extend((0..s.count).zip(values).map(|(k, v)| (s.reg(k), 128, v)));
             }
             Layout::Interleaved => {
-                let blocks: Vec<Expr> = (0..s.count)
-                    .map(|j| self.ex.read_at(at(u64::from(j) * span), block))
-                    .collect();
                 let name = packed_name(&format!("ld{}", s.count), s.elem, s.whole);
                 for k in 0..s.count {
-                    let mut args = blocks.clone();
+                    let mut args = values.clone();
                     args.push(Expr::Const(u64::from(k)));
                     writes.push((s.reg(k), 128, Expr::Call(name.clone(), args)));
                 }
             }
             Layout::Lane(index) => {
-                for k in 0..s.count {
-                    let x = self.ex.read_at(at(u64::from(k) * elem_bytes(&s)), elem);
+                for (k, x) in (0..s.count).zip(values) {
                     let args = vec![self.reg_at(s.reg(k), 128), x, Expr::Const(u64::from(index))];
                     writes.push((
                         s.reg(k),
@@ -889,8 +896,7 @@ impl Lift<'_, '_> {
                 }
             }
             Layout::Replicate => {
-                for k in 0..s.count {
-                    let x = self.ex.read_at(at(u64::from(k) * elem_bytes(&s)), elem);
+                for (k, x) in (0..s.count).zip(values) {
                     let dup = Expr::Call(packed_name("dup", s.elem, s.whole), vec![x]);
                     writes.push((s.reg(k), 128, dup));
                 }
