@@ -86,7 +86,10 @@ impl Exec<'_, '_> {
     /// they are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call. The kernel sees
     /// the frame through an address it is handed as a callee does, in any of
-    /// the registers when the call has no name.
+    /// the registers when the call has no name. The operands are read once
+    /// what it may see is written out ([`Exec::before_call`]), so each is
+    /// what the machine passes: `rdx = local_8; local_8 = 65; write(1,
+    /// &local_8, rdx)` for a count read back before the slot is set again.
     ///
     /// Windows numbers its services anew in every build and borer holds no
     /// table of them, so a Windows `syscall` stays `syscall(nr, ...)`. Its
@@ -133,36 +136,26 @@ impl Exec<'_, '_> {
         let handed = regs.iter().take(arity.unwrap_or(regs.len()));
         let handed: Vec<Key> = handed.map(|r| self.canon(*r)).collect();
         self.note_handed(handed);
-        let (n, emit) = (self.names(), self.emit);
-        let text = |e: &Expr| printed(emit, || e.render(&n));
-        let mut args = Vec::new();
-        let mut values = Vec::new();
-        if name.is_none() {
-            args.push(text(&self.reg_read(self.rax())));
-        }
-        for (i, r) in regs.iter().enumerate() {
-            let k = self.canon(*r);
-            let value = match arity {
-                Some(a) if i < a => self.reg_read(*r),
-                Some(_) => break,
-                None if self.env.fresh.contains(&k) => self.reg_read(*r),
-                None => break,
-            };
-            args.push(text(&value));
-            if emit {
-                values.push((ArgAt::Reg(*r), value));
-            }
-        }
+        let set = |r: &&Register| self.env.fresh.contains(&self.canon(**r));
+        let count = arity.unwrap_or_else(|| regs.iter().take_while(set).count());
+        let number = name.is_none().then(|| self.rax());
+        let read: Vec<Register> = number
+            .into_iter()
+            .chain(regs.iter().copied().take(count))
+            .collect();
+        let operands: Vec<Key> = read.iter().map(|r| self.canon(*r)).collect();
         self.preserved = regs.iter().map(|r| self.canon(*r)).collect();
-        self.before_call(Some(0), false, StackWords::default(), &values, &[]);
+        self.before_call(Some(0), false, StackWords::default(), &[], &operands);
+        let n = self.names();
+        let args = printed(self.emit, || {
+            let text = |r: &Register| self.reg_read(*r).render(&n);
+            read.iter().map(text).collect::<Vec<_>>().join(", ")
+        });
         self.enter_call(false, &[]);
         self.clobber(raxk);
         self.declare(raxk, self.word_ty());
         let callee = name.unwrap_or("syscall");
-        emit_line!(
-            self,
-            format!("{} = {callee}({});", n.key(raxk), args.join(", "))
-        );
+        emit_line!(self, format!("{} = {callee}({args});", n.key(raxk)));
         self.record(EffectKind::Unmodeled);
         self.after_call(false, StackWords::default());
         self.preserved.clear();
