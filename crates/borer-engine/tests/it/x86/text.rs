@@ -77,6 +77,55 @@ fn an_unmodeled_instruction_carries_the_asm_marker() {
     assert!(text.contains("/* asm: in al"), "{text}");
 }
 
+/// An instruction left as asm that reads memory through a stack pointer
+/// `alloca` moved leaves later moves of it tracked.
+#[test]
+fn an_unmodeled_read_of_the_stack_leaves_its_pointer_tracked() {
+    let text = dc64(&[
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0x48, 0x29, 0xc4, // ASM: sub rsp, rax
+        0x48, 0x0f, 0xae, 0x04, 0x24, // ASM: fxsave64 [rsp]
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp, 0x20
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax, [rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("return *(uint64_t*)(tmp_1 + 8);"), "{text}");
+}
+
+/// The values an instruction left as asm reads stand before it, each once:
+/// the port and the byte `out` takes, though nothing else reads them.
+#[test]
+fn an_unmodeled_instruction_reads_values_the_text_holds() {
+    let text = dc64(&[
+        0xba, 0xf8, 0x03, 0x00, 0x00, // ASM: mov edx, 0x3f8
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax, 5
+        0xee, // ASM: out dx, al
+        0xee, // ASM: out dx, al
+        0xc3, // ASM: ret
+    ]);
+    let (before, after) = text.split_once("/* asm: out ").unwrap_or_default();
+    assert!(before.contains("rdx = 0x3f8;"), "{text}");
+    assert!(before.contains("rax = 5;"), "{text}");
+    assert!(after.contains("/* asm: out "), "{text}");
+    assert!(!after.contains("rdx ="), "{text}");
+}
+
+/// A register only an instruction left as asm reads is written before
+/// another whose old value it is made of: `edx` is `eax + 1` from before
+/// `eax` was 5.
+#[test]
+fn a_value_made_of_another_register_the_instruction_reads_is_kept() {
+    let text = dc64(&[
+        0x8d, 0x50, 0x01, // ASM: lea edx, [rax+1]
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax, 5
+        0x0f, 0x30, // ASM: wrmsr
+        0xc3, // ASM: ret
+    ]);
+    let (before, _) = text.split_once("/* asm: wrmsr").unwrap_or_default();
+    let (old, new) = (before.find("rdx = "), before.find(" = 5;"));
+    assert!(old.is_some() && old < new, "{text}");
+}
+
 /// A 32-bit switch, `cmp eax,2; ja default; jmp dword [eax*4+table]` over a
 /// table of four-byte case addresses, is resolved and structured.
 #[test]

@@ -2129,7 +2129,10 @@ impl<'a> Exec<'_, 'a> {
     /// # Returns
     ///
     /// Those no later instruction reads, for [`Exec::release_reads`].
-    pub(super) fn keep_reads(&mut self, reads: impl IntoIterator<Item = Key>) -> Vec<Key> {
+    pub(in crate::analysis::decompile) fn keep_reads(
+        &mut self,
+        reads: impl IntoIterator<Item = Key>,
+    ) -> Vec<Key> {
         let mut kept = Vec::new();
         if let Some(needed) = self.regs_needed.as_mut() {
             for r in reads {
