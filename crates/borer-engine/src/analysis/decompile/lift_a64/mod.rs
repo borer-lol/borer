@@ -482,13 +482,21 @@ impl Lift<'_, '_> {
         }
     }
 
+    /// Settles memory before a supervisor call of no known arguments, which
+    /// may take every argument register ([`Exec::enter_kernel`]).
+    fn enter_kernel(&mut self) {
+        let handed = (0..INT_ARGS).map(|n| Key::A64(Reg::X(n)));
+        self.ex.enter_kernel(handed);
+    }
+
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write, the flags and, if
     /// it has a memory operand, what memory held, the frame's bytes from
     /// its address up among it: the decoder does not say how many it moves.
     /// A word of the scalable extensions does not say where it moves any, so
     /// it may touch any slot, unless its top bit is clear: every load, store
-    /// and prefetch of SVE sets it, and so does all of SME.
+    /// and prefetch of SVE sets it, and so does all of SME. A supervisor
+    /// call may touch all of memory ([`Exec::enter_kernel`]).
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
@@ -537,6 +545,9 @@ impl Lift<'_, '_> {
             written.extend(live::handed_back(self.ex.ctx, i));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
+        if leaves {
+            self.enter_kernel();
+        }
         if place.is_some() || scalable || leaves {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
         }

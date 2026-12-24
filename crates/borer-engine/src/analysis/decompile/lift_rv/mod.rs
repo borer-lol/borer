@@ -31,9 +31,8 @@ pub(in crate::analysis::decompile) use shape::{
 };
 
 use super::Ctx;
-use super::abi::rv as rv_abi;
+use super::abi::rv::{FIRST_ARG, INT_ARGS};
 use super::expr::{Cc, Cond, Expr, Flags, Key, Op, fold};
-use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -421,18 +420,11 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// Forgets what memory held before an instruction that may read and
-    /// write any of it. What was read from memory is written out before the
-    /// pending stack stores, so each load stands where the machine ran it.
-    fn forget_memory(&mut self) {
-        self.ex.protect_memory();
-        self.ex.settle_unmodeled(None, Touch::Update);
-    }
-
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write and, if it may
     /// write memory, what memory held, its pending stack stores and the
-    /// registers it reads written out first ([`Exec::show_reads`]).
+    /// registers it reads written out first ([`Exec::show_reads`]). An
+    /// `ecall` is handed the argument registers.
     ///
     /// # Arguments
     ///
@@ -451,12 +443,14 @@ impl Lift<'_, '_> {
         let mut read: Vec<Key> = regs.reads.into_iter().map(Key::Rv).collect();
         let mut written = regs.writes;
         if i.op == ROp::Ecall {
-            read.extend((0..rv_abi::INT_ARGS).map(|n| Key::Rv(Reg::X(rv_abi::FIRST_ARG + n))));
+            read.extend((0..INT_ARGS).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
             written.extend(live::handed_back(self.ex.ctx));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
         if memory {
-            self.forget_memory();
+            let handed = if i.op == ROp::Ecall { INT_ARGS } else { 0 };
+            self.ex
+                .enter_kernel((0..handed).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
         }
         self.ex.show_reads(&read, &kept);
         for r in written {

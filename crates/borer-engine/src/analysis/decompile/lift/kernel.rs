@@ -84,7 +84,9 @@ impl Exec<'_, '_> {
     /// arguments elsewhere (a BSD's on the stack), so it shows its number
     /// alone. The kernel leaves the argument registers as they were, so
     /// they are the call's preserved registers ([`Exec::preserved`]); any
-    /// other volatile value is forgotten, as after any call.
+    /// other volatile value is forgotten, as after any call. The kernel sees
+    /// the frame through an address it is handed as a callee does, in any of
+    /// the registers when the call has no name.
     ///
     /// Windows numbers its services anew in every build and borer holds no
     /// table of them, so a Windows `syscall` stays `syscall(nr, ...)`. Its
@@ -128,6 +130,9 @@ impl Exec<'_, '_> {
             name.and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
                 .map(|d| d.params.len())
         };
+        let handed = regs.iter().take(arity.unwrap_or(regs.len()));
+        let handed: Vec<Key> = handed.map(|r| self.canon(*r)).collect();
+        self.note_handed(handed);
         let (n, emit) = (self.names(), self.emit);
         let text = |e: &Expr| printed(emit, || e.render(&n));
         let mut args = Vec::new();
