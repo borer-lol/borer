@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::anyhow;
 
 use crate::entropy::shannon;
-use crate::headers::{Headers, from_pe};
+use crate::headers::{ElfSystem, Headers, from_pe};
 use crate::isa::Isa;
 use crate::num::{from_usize, saturating_usize, u32_le};
 use crate::text::{Names, head};
@@ -913,9 +913,18 @@ impl Program {
     }
 
     /// Tells whether the numbers of the program's system calls are read by
-    /// Linux's tables: it is an ELF, and states no other system.
+    /// Linux's tables: it is an ELF that states Linux, or nothing.
     pub(crate) fn calls_linux(&self) -> bool {
-        self.format == BinaryFormat::Elf && !self.headers.other_system
+        self.format == BinaryFormat::Elf && !self.calls_another_system()
+    }
+
+    /// Tells whether the file states that the kernel its system calls enter
+    /// is not Linux.
+    pub(crate) fn calls_another_system(&self) -> bool {
+        match self.headers.system {
+            ElfSystem::Unstated | ElfSystem::Linux => false,
+            ElfSystem::Other(_) => true,
+        }
     }
 
     /// Returns the SHA-256 of the file's bytes, hashed once per program.

@@ -17,6 +17,7 @@ use borer_engine::analysis::decompile::{checked_header, decompile, decompile_raw
 use borer_engine::analysis::render::{capability_map_tsv, disasm_function, function_summary};
 use borer_engine::analysis::syscalls::{Gate, syscall_sites};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::headers::ElfSystem;
 use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
@@ -54,35 +55,48 @@ fn static_bytes() -> Vec<u8> {
     )
 }
 
+/// `PT_INTERP`.
+const INTERPRETER: u8 = 3;
+/// `PT_NOTE`.
+const NOTE: u8 = 4;
+
 /// The file of [`static_x64`] with an ABI in its identification and one
-/// note of type 1 in a segment of its own.
+/// more segment.
 ///
 /// # Arguments
 ///
 /// * `abi` - `EI_OSABI`.
-/// * `owner` - The note's owner, seven bytes at most.
-/// * `system` - The first word the note describes.
-fn stating(abi: u8, owner: &str, system: u32) -> Vec<u8> {
+/// * `kind` - The segment's type.
+/// * `held` - What it holds.
+fn stating(abi: u8, kind: u8, held: &[u8]) -> Vec<u8> {
     /// Where the second program header is.
     const HEADER: usize = 0x78;
-    /// Where the note is, in the padding before the code.
-    const NOTE: usize = 0x800;
-    /// The note's length.
-    const NOTE_LEN: u8 = 24;
+    /// Where the segment is, in the padding before the code.
+    const AT: usize = 0x800;
     let mut b = static_bytes();
     b[7] = abi;
     b[0x38] = 2;
-    b[HEADER] = 4;
+    b[HEADER] = kind;
     b[HEADER + 8..HEADER + 10].copy_from_slice(&[0x00, 0x08]);
-    b[HEADER + 32] = NOTE_LEN;
+    b[HEADER + 32] = u8::try_from(held.len()).expect("a short segment");
     b[HEADER + 48] = 4;
-    let size = owner.len() + 1;
-    b[NOTE] = u8::try_from(size).expect("a short owner");
-    b[NOTE + 4] = 4;
-    b[NOTE + 8] = 1;
-    b[NOTE + 12..NOTE + 12 + owner.len()].copy_from_slice(owner.as_bytes());
-    let at = NOTE + 12 + size.next_multiple_of(4);
-    b[at..at + 4].copy_from_slice(&system.to_le_bytes());
+    b[AT..AT + held.len()].copy_from_slice(held);
+    b
+}
+
+/// A note of type 1, as [`stating`] takes it.
+///
+/// # Arguments
+///
+/// * `owner` - Its owner.
+/// * `described` - What it describes, four bytes at most.
+fn note(owner: &str, described: &[u8]) -> Vec<u8> {
+    let word = |n: usize| u32::try_from(n).expect("a short note").to_le_bytes();
+    let mut b = [word(owner.len() + 1), word(described.len()), word(1)].concat();
+    b.extend_from_slice(owner.as_bytes());
+    b.resize(12 + (owner.len() + 1).next_multiple_of(4), 0);
+    b.extend_from_slice(described);
+    b.resize(b.len().next_multiple_of(4), 0);
     b
 }
 
@@ -152,26 +166,62 @@ fn a_syscall_is_tagged_with_its_name() {
     );
 }
 
-/// An ELF that states another system has no Linux call: FreeBSD's numbers
-/// name other ones. Its note outweighs the ABI of its identification, and a
-/// file that states none is read as Linux's.
+/// An ELF that states another system has no Linux call.
+///
+/// FreeBSD's numbers name other ones. Its note outweighs the dynamic linker it asks for, that
+/// the ABI of its identification, and a file that states none is read as
+/// Linux's.
 #[test]
 fn another_systems_calls_take_no_linux_name() {
-    for (bytes, linux) in [
-        (stating(0, "none", 0), true),
-        (stating(3, "none", 0), true),
-        (stating(9, "none", 0), false),
-        (stating(0, "FreeBSD", 1_400_000), false),
-        (stating(0, "GNU", 3), false),
-        (stating(9, "GNU", 0), true),
+    let kernel = |n: u32| note("GNU", &n.to_le_bytes());
+    let linux = |path: &str| (9, INTERPRETER, path.as_bytes().to_vec(), None);
+    let other = |path: &str, system| (0, INTERPRETER, path.as_bytes().to_vec(), Some(system));
+    for (abi, kind, held, system) in [
+        (0, NOTE, note("none", &[0; 4]), None),
+        (3, NOTE, note("none", &[0; 4]), None),
+        (9, NOTE, note("none", &[0; 4]), Some("FreeBSD (OSABI 9)")),
+        (
+            65,
+            NOTE,
+            note("none", &[0; 4]),
+            Some("an unknown system (OSABI 65)"),
+        ),
+        (
+            0,
+            NOTE,
+            note("FreeBSD", &[1; 4]),
+            Some("FreeBSD (ABI note)"),
+        ),
+        (0, NOTE, kernel(3), Some("FreeBSD (ABI note)")),
+        (9, NOTE, kernel(0), None),
+        (0, NOTE, note("GNU", &[3, 0]), None),
+        (9, NOTE, note("GNU", &[0, 0]), Some("FreeBSD (OSABI 9)")),
+        (9, NOTE, note("Android", &[21, 0, 0, 0]), None),
+        linux("/lib/ld-musl-x86_64.so.1\0"),
+        linux("/lib64/ld-linux-x86-64.so.2\0"),
+        linux("/system/bin/linker64\0"),
+        other("/libexec/ld-elf.so.1\0", "FreeBSD (dynamic linker)"),
+        other("/usr/lib/amd64/ld.so.1\0", "Solaris (dynamic linker)"),
     ] {
-        let stated = (bytes[7], bytes[0x800..0x818].to_vec());
-        let p = Program::from_bytes(std::path::PathBuf::from("stated.elf"), bytes)
-            .expect("the image loads");
+        let stated = (abi, String::from_utf8_lossy(&held).into_owned());
+        let p = Program::from_bytes(
+            std::path::PathBuf::from("stated.elf"),
+            stating(abi, kind, &held),
+        )
+        .expect("the image loads");
         let a = Analysis::compute(&p);
-        assert_eq!(!sites(&p, &a).is_empty(), linux, "{stated:x?}");
+        assert_eq!(sites(&p, &a).is_empty(), system.is_some(), "{stated:?}");
         let out = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the entry decompiles");
-        assert_eq!(out.contains("socket("), linux, "{stated:x?}: {out}");
+        assert_eq!(
+            out.contains("socket("),
+            system.is_none(),
+            "{stated:?}: {out}"
+        );
+        match (&p.headers.system, system) {
+            (ElfSystem::Other(named), Some(system)) => assert_eq!(named, system, "{stated:?}"),
+            (ElfSystem::Unstated | ElfSystem::Linux, None) => {}
+            (named, _) => panic!("{stated:?} reads as {named:?}"),
+        }
     }
 }
 
@@ -374,7 +424,7 @@ fn arm32_text(mode: Mode, code: &[u8]) -> String {
 }
 
 /// A number loaded from a literal names the call as a moved one does: a
-/// compiler has no other way to one above 255 before ARMv6T2.
+/// compiler has no other way to one above 255 before `ARMv6T2`.
 #[test]
 fn an_arm32_number_in_a_literal_names_the_call() {
     let (p, a) = arm32(
@@ -459,9 +509,11 @@ fn a_frame_pointer_in_r7_survives_a_system_call() {
 }
 
 /// What a call leaves in `r0` is the caller's to use or to drop, as after
-/// any call: `sync` stays without a result where its caller drops it. A
-/// second call takes it as its argument when its number names one that has
-/// an argument, made in place or in a function of its own.
+/// any call.
+///
+/// `sync` stays without a result where its caller drops it. A second call
+/// takes it as its argument when its number names one that has an argument,
+/// made in place or in a function of its own.
 #[test]
 fn an_arm32_call_is_a_result_only_where_a_caller_uses_it() {
     for (after, returns) in [
