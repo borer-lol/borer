@@ -259,7 +259,7 @@ fn a_later_block_reads_the_compare_ah_holds() {
         let code = [&compared[..], before, &branched, after, &greater].concat();
         let text = lifted(&program32(&code), ENTRY);
         assert!(!text.contains("asm:"), "{text}");
-        assert!(text.contains(" > "), "{text}");
+        assert!(text.contains("isgreater(a3, a5)"), "{text}");
     }
 }
 
