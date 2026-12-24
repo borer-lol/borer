@@ -632,7 +632,9 @@ impl Lift<'_, '_> {
     ///
     /// A load writes out the stores to the frame it does not read whole,
     /// and an access through a computed frame address those it may reach,
-    /// before the condition and the registers are read.
+    /// before the condition and the registers are read. A value written
+    /// out early for its size waits until every register and the flags hold
+    /// their choice, since each asks of what the condition read.
     ///
     /// # Arguments
     ///
@@ -681,9 +683,8 @@ impl Lift<'_, '_> {
         let outer = self.ex.deferred.replace(Vec::new());
         let unmodeled = self.ex.unmodeled;
         self.step(i, later);
-        let waiting = std::mem::replace(&mut self.ex.deferred, outer).unwrap_or_default();
         if self.ex.unmodeled != unmodeled {
-            return;
+            return self.ex.end_wait(outer);
         }
         for (r, was) in old {
             let new = self.ex.env.get(Key::A32(r));
@@ -702,8 +703,6 @@ impl Lift<'_, '_> {
                 None => Flags::Unknown,
             };
         }
-        for k in waiting {
-            self.ex.materialize(k, &mut Vec::new(), None);
-        }
+        self.ex.end_wait(outer);
     }
 }

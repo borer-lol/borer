@@ -920,9 +920,24 @@ impl<'a> Exec<'_, 'a> {
         for (r, v) in writes {
             self.reg_write(r, v);
         }
+        self.end_wait(outer);
+    }
+
+    /// Ends the wait of the early write-outs for an instruction's writes:
+    /// they happen now, or once the wait this one is inside ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `outer` - What [`Exec::deferred`] held before the wait.
+    pub(in crate::analysis::decompile) fn end_wait(&mut self, outer: Option<Vec<Key>>) {
         let waiting = std::mem::replace(&mut self.deferred, outer).unwrap_or_default();
-        for k in waiting {
-            self.materialize(k, &mut Vec::new(), None);
+        match self.deferred.as_mut() {
+            Some(outer) => outer.extend(waiting),
+            None => {
+                for k in waiting {
+                    self.materialize(k, &mut Vec::new(), None);
+                }
+            }
         }
     }
 
