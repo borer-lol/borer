@@ -1,7 +1,6 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
-use super::region::{reads_access, writes_access};
 use super::state::operand_bytes;
 use super::*;
 use crate::analysis::decompile::Site;
@@ -1730,7 +1729,7 @@ impl Exec<'_, '_> {
             let mut written: Vec<Key> = Vec::new();
             let mut sp_written = false;
             for ur in info.used_registers() {
-                if writes_access(ur.access()) {
+                if access_writes(ur.access()) {
                     let r = ur.register();
                     if r == rsp {
                         sp_written = true;
@@ -1739,7 +1738,7 @@ impl Exec<'_, '_> {
                     }
                 }
             }
-            let writes_memory = info.used_memory().iter().any(|m| writes_access(m.access()));
+            let writes_memory = info.used_memory().iter().any(|m| access_writes(m.access()));
             (written, sp_written, writes_memory)
         };
         if let Some((_, addr)) = self.frame_read(instr) {
@@ -1793,7 +1792,7 @@ impl Exec<'_, '_> {
         let info = self.info.info(instr);
         info.used_registers()
             .iter()
-            .any(|ur| Key::Reg(canon(ur.register(), bitness)) == key && reads_access(ur.access()))
+            .any(|ur| Key::Reg(canon(ur.register(), bitness)) == key && access_reads(ur.access()))
             || (matches!(instr.flow_control(), FlowControl::Return) && !self.ctx.unused_result)
     }
 

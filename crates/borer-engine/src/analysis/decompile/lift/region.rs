@@ -46,30 +46,6 @@ pub(in crate::analysis::decompile) fn bytes_of(bits: u8) -> i64 {
     i64::from(bits / 8).max(1)
 }
 
-/// Tells whether an access reads what it names.
-///
-/// # Arguments
-///
-/// * `access` - The access.
-pub(super) fn reads_access(access: OpAccess) -> bool {
-    matches!(
-        access,
-        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-    )
-}
-
-/// Tells whether an access writes what it names.
-///
-/// # Arguments
-///
-/// * `access` - The access.
-pub(super) fn writes_access(access: OpAccess) -> bool {
-    matches!(
-        access,
-        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-    )
-}
-
 /// Tells whether two stack accesses overlap.
 ///
 /// # Arguments
@@ -393,7 +369,7 @@ impl Exec<'_, '_> {
         let op = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory)?;
         let addr = self.addr(instr, op);
         let reads =
-            Self::frame_base(&addr).is_some() && reads_access(self.info.info(instr).op_access(op));
+            Self::frame_base(&addr).is_some() && access_reads(self.info.info(instr).op_access(op));
         reads.then_some((op, addr))
     }
 
@@ -461,7 +437,7 @@ impl Exec<'_, '_> {
         let needed = self.regs_needed.clone();
         if let Some(m) = self.regs_needed.as_mut() {
             for used in self.info.info(instr).used_registers() {
-                if reads_access(used.access()) {
+                if access_reads(used.access()) {
                     let r = Key::Reg(canon(used.register(), self.ctx.bitness));
                     m.entry(r).or_insert(WHOLE);
                 }
