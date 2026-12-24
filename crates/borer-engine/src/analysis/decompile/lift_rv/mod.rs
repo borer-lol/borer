@@ -431,8 +431,8 @@ impl Lift<'_, '_> {
 
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write and, if it may
-    /// write memory, what memory held, its pending stack stores written
-    /// out first.
+    /// write memory, what memory held, its pending stack stores and the
+    /// registers it reads written out first ([`Exec::show_reads`]).
     ///
     /// # Arguments
     ///
@@ -447,18 +447,18 @@ impl Lift<'_, '_> {
                 | ROp::Unknown
                 | ROp::Float(rv::FOp::Store { .. })
         );
+        let regs = i.registers();
+        let mut read: Vec<Key> = regs.reads.into_iter().map(Key::Rv).collect();
+        let mut written = regs.writes;
+        if i.op == ROp::Ecall {
+            read.extend((0..rv_abi::INT_ARGS).map(|n| Key::Rv(Reg::X(rv_abi::FIRST_ARG + n))));
+            written.extend(live::handed_back(self.ex.ctx));
+        }
+        let kept = self.ex.keep_reads(read.iter().copied());
         if memory {
             self.forget_memory();
         }
-        let regs = i.registers();
-        let (mut read, mut written) = (regs.reads, regs.writes);
-        if i.op == ROp::Ecall {
-            read.extend((0..rv_abi::INT_ARGS).map(|n| Reg::X(rv_abi::FIRST_ARG + n)));
-            for &r in &read {
-                self.ex.show(Key::Rv(r));
-            }
-            written.extend(live::handed_back(self.ex.ctx));
-        }
+        self.ex.show_reads(&read, &kept);
         for r in written {
             if r == SP {
                 self.ex.env.sp = None;
@@ -466,8 +466,7 @@ impl Lift<'_, '_> {
             self.ex.clobber(Key::Rv(r));
         }
         self.ex.unmodeled += 1;
-        self.ex
-            .asm_line(|| rv::text(i), read.into_iter().map(Key::Rv));
+        self.ex.asm_line(|| rv::text(i), read);
     }
 
     /// Returns where a `jalr` goes: its base plus its offset, bit 0

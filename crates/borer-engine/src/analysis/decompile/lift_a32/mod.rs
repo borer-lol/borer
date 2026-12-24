@@ -431,9 +431,10 @@ impl Lift<'_, '_> {
     /// so it may touch any slot, unless its encoding class accesses no
     /// memory (`umaal`, `mrc`).
     ///
-    /// What the instruction reads is written out first, so its assembly line
-    /// names the values it takes; under a condition that is also what its
-    /// destination keeps when the condition fails.
+    /// What the instruction reads is written out first
+    /// ([`Exec::show_reads`]), so its assembly line names the values it
+    /// takes; under a condition that is also what its destination keeps when
+    /// the condition fails.
     ///
     /// # Arguments
     ///
@@ -456,6 +457,9 @@ impl Lift<'_, '_> {
                     }
                     | AOp::Unknown
             );
+        let regs = i.registers();
+        let read: Vec<Key> = regs.reads.into_iter().map(Key::A32).collect();
+        let kept = self.ex.keep_reads(read.iter().copied());
         let touched = self.touched(i);
         if memory {
             self.ex.settle_unmodeled(touched.as_ref(), Touch::Update);
@@ -468,10 +472,7 @@ impl Lift<'_, '_> {
             }
             self.ex.protect_memory();
         }
-        let regs = i.registers();
-        for &r in &regs.reads {
-            self.ex.show(Key::A32(r));
-        }
+        self.ex.show_reads(&read, &kept);
         for r in regs.writes {
             let mut keys = vec![Key::A32(r)];
             match r {
@@ -496,8 +497,7 @@ impl Lift<'_, '_> {
         if unknown || matches!(i.op, AOp::FpCmp { .. } | AOp::Vmsr { .. }) {
             self.fp_flags = Flags::Unknown;
         }
-        self.ex
-            .asm_line(|| a32::text(i), regs.reads.into_iter().map(Key::A32));
+        self.ex.asm_line(|| a32::text(i), read);
     }
 
     /// Lifts an indirect jump: the dispatch of a jump table the analysis

@@ -494,10 +494,10 @@ impl Lift<'_, '_> {
     /// its second, the `v` register a vector form names in its low five
     /// bits, a written-back base, and those a call out of the program
     /// (`svc`, `hvc`, `smc`) hands its results back in
-    /// ([`live::handed_back`]); such a call may write any memory. The
-    /// registers it may read are written out first, so the text holds the
-    /// values it takes. It counts as unmodeled whatever it writes, since a
-    /// check cannot tell what it left.
+    /// ([`live::handed_back`]); such a call may write any memory. What the
+    /// instruction reads is written out first ([`Exec::show_reads`]), so the
+    /// text holds the values it takes. It counts as unmodeled whatever it
+    /// writes, since a check cannot tell what it left.
     ///
     /// # Arguments
     ///
@@ -529,17 +529,18 @@ impl Lift<'_, '_> {
         let place = memory.map(|(at, _)| (at, None));
         let scalable = matches!(i.op, a64::Op::Sve | a64::Op::Sme) && i.word >> 31 == 1;
         let leaves = i.op == a64::Op::Syscall;
-        let mut read: Vec<Reg> = i.registers().reads.into_iter().map(|(r, _)| r).collect();
+        let named = i.registers().reads;
+        let mut read: Vec<Key> = named.into_iter().map(|(r, _)| Key::A64(r)).collect();
         if leaves {
-            read.extend((0..=8).chain([SYSCALL_NUMBER]).map(Reg::X));
-            for &r in &read {
-                self.ex.show(Key::A64(r));
-            }
+            let args = (0..=8).chain([SYSCALL_NUMBER]);
+            read.extend(args.map(|n| Key::A64(Reg::X(n))));
             written.extend(live::handed_back(self.ex.ctx, i));
         }
+        let kept = self.ex.keep_reads(read.iter().copied());
         if place.is_some() || scalable || leaves {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
         }
+        self.ex.show_reads(&read, &kept);
         for r in written {
             match r {
                 Reg::Zr => {}
@@ -552,8 +553,7 @@ impl Lift<'_, '_> {
         }
         self.ex.unmodeled += 1;
         self.ex.flags = Flags::Unknown;
-        self.ex
-            .asm_line(|| a64::text(i), read.into_iter().map(Key::A64));
+        self.ex.asm_line(|| a64::text(i), read);
     }
 
     /// Lifts a jump through a register: the dispatch of a jump table the

@@ -378,6 +378,21 @@ fn a_number_only_a_system_call_reads_is_kept() {
     }
 }
 
+/// A value only a system register takes is in the text before the `msr`.
+#[test]
+fn a_value_only_a_system_register_takes_is_kept() {
+    let (_, _, text) = decompiled_words(&[
+        // ASM: mov x9, #5
+        0xd280_00a9,
+        // ASM: msr vbar_el1, x9
+        0xd518_c009,
+        // ASM: ret
+        0xd65f_03c0,
+    ]);
+    let (before, _) = text.split_once("/* asm: msr ").unwrap_or_default();
+    assert!(before.contains("x9 = 5;"), "{text}");
+}
+
 /// A call out of the program may write the frame, so a slot is read again
 /// after it.
 #[test]

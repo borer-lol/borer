@@ -172,12 +172,13 @@ impl Exec<'_, '_> {
     /// the address reads beside its frame base is held in a temporary where
     /// the write-out changes it. A constant or a parameter is kept too, so
     /// later reads say it and not the register. A kept value the text
-    /// already holds is not written again.
+    /// already holds is not written again. The x86 stack pointer stays
+    /// pending, since later moves of it are tracked from that value.
     ///
     /// # Arguments
     ///
     /// * `key` - The register.
-    pub(in crate::analysis::decompile) fn show(&mut self, key: Key) {
+    fn show(&mut self, key: Key) {
         let keeps = |v: &Expr| {
             matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_))) || Self::frame_base(v).is_some()
         };
@@ -193,6 +194,25 @@ impl Exec<'_, '_> {
         self.put([(key, at.clone())]);
         self.materialize(key, &mut Vec::new(), None);
         self.put([(key, at)]);
+    }
+
+    /// Writes out the registers an instruction without a model reads
+    /// ([`Exec::show`]), once the memory it touches is settled and before
+    /// what it writes is forgotten.
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - The registers.
+    /// * `kept` - What [`Exec::keep_reads`] returned for them before memory
+    ///   was settled: a register nothing reads later is dropped where
+    ///   another's write-out changes a variable it reads, and the
+    ///   instruction still reads it.
+    pub(in crate::analysis::decompile) fn show_reads(&mut self, reads: &[Key], kept: &[Key]) {
+        let rsp = self.canon(self.rsp());
+        for &r in reads.iter().filter(|r| **r != rsp) {
+            self.show(r);
+        }
+        self.release_reads(kept);
     }
 
     /// Writes an instruction without a model as its assembly, in the emission

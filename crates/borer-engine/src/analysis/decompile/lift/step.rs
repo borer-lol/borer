@@ -1714,9 +1714,10 @@ impl Exec<'_, '_> {
     }
 
     /// Lifts an instruction without a model: keeps the assembly as a comment
-    /// that stands after the stores to the frame it reads, and forgets every
-    /// register, memory value and flag it may have changed, and, when it
-    /// moves the x87 stack's top, which x87 registers are empty.
+    /// that stands after the stores to the frame and the registers it reads
+    /// ([`Exec::show_reads`]), and forgets every register, memory value and
+    /// flag it may have changed, and, when it moves the x87 stack's top,
+    /// which x87 registers are empty.
     ///
     /// # Arguments
     ///
@@ -1734,13 +1735,12 @@ impl Exec<'_, '_> {
                 }
                 if access_writes(ur.access()) {
                     sp_written |= r == rsp;
-                    if r != rsp {
-                        written.push(Key::Reg(canon(r, bitness)));
-                    }
+                    written.extend((r != rsp).then(|| Key::Reg(canon(r, bitness))));
                 }
             }
             (read, written, sp_written)
         };
+        let kept = self.keep_reads(read.iter().copied());
         self.settle_reads(instr);
         if sp_written {
             self.env.sp = None;
@@ -1751,6 +1751,7 @@ impl Exec<'_, '_> {
                 self.settle_unmodeled(place.as_ref(), Touch::Write);
             }
         }
+        self.show_reads(&read, &kept);
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;
         }
