@@ -67,6 +67,29 @@ fn arguments(reads: &mut Lanes) {
     }
 }
 
+/// The registers a call out of the program hands its results back in.
+///
+/// Linux answers `svc #0` in `x0`. Another system may answer an `svc` in
+/// `x1` too, as the BSDs and Apple's do, and the convention of ARM firmware
+/// answers `hvc` and `smc` in `x0` to `x3`.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state, for the image's system.
+/// * `i` - The instruction; none for one that is no such call.
+pub(super) fn handed_back(ctx: &Ctx<'_>, i: &Insn) -> impl Iterator<Item = Reg> + use<> {
+    let count = if i.op != a64::Op::Syscall {
+        0
+    } else if i.mnemonic != Mnemonic::Svc {
+        4
+    } else if i.operands[0] == Opnd::Imm(0) && ctx.program.calls_linux() {
+        1
+    } else {
+        2
+    };
+    (0..count).map(Reg::X)
+}
+
 /// Returns the registers one instruction reads and writes, with the lane
 /// width of each.
 ///
@@ -109,7 +132,7 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
         a64::Op::Syscall => {
             arguments(&mut reads);
             reads.push((Key::A64(Reg::X(a64_abi::SYSCALL_NUMBER)), X_WHOLE));
-            writes.push((Key::A64(Reg::X(0)), X_WHOLE));
+            writes.extend(handed_back(ctx, i).map(|r| (Key::A64(r), X_WHOLE)));
             if i.mnemonic == Mnemonic::Svc && matches!(i.operands.first(), Some(Opnd::Imm(0))) {
                 reads.push((Key::A64(Reg::X(8)), X_WHOLE));
                 reads.push((Key::A64(Reg::X(2)), X_WHOLE));

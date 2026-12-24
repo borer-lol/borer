@@ -315,6 +315,72 @@ fn a_supervisor_call_outside_an_elf_stays_unmodeled() {
     }
 }
 
+/// A call out of the program hands results back in `x0` to `x3` from
+/// firmware and in `x0` and `x1` from another system, so a register it may
+/// have written is not the constant set before it, nor a parameter.
+#[test]
+fn a_call_out_ends_the_registers_it_hands_back() {
+    /// `ret`.
+    const RET: u32 = 0xd65f_03c0;
+    // ASM: mov x1, #5; mov x0, x1
+    const SECOND: [u32; 2] = [0xd280_00a1, 0xaa01_03e0];
+    // ASM: mov x3, #5; mov x0, x3
+    const FOURTH: [u32; 2] = [0xd280_00a3, 0xaa03_03e0];
+    let text = |[set, read]: [u32; 2], call| decompiled_words(&[set, call, read, RET]).2;
+    let hvc = 0xd400_0002; // ASM: hvc #0
+    let smc = 0xd400_0003; // ASM: smc #0
+    let svc = 0xd400_1001; // ASM: svc #0x80
+    for (name, code, call, kept) in [
+        ("hvc", SECOND, hvc, false),
+        ("hvc", FOURTH, hvc, false),
+        ("smc", SECOND, smc, false),
+        ("smc", FOURTH, smc, false),
+        ("svc", SECOND, svc, false),
+        ("svc", FOURTH, svc, true),
+    ] {
+        let out = text(code, call);
+        assert!(out.contains(&format!("/* asm: {name} #")), "{out}");
+        let (_, after) = out.split_once("/* asm: ").unwrap_or_default();
+        assert_eq!(after.contains("return 5;"), kept, "{name}: {out}");
+        assert!(!out.contains("a1"), "{name}: {out}");
+    }
+}
+
+/// A call out of the program may write the frame, so a slot is read again
+/// after it.
+#[test]
+fn a_call_out_ends_what_the_frame_held() {
+    for call in [
+        0xd400_0002, // ASM: hvc #0
+        0xd400_0003, // ASM: smc #0
+        0xd400_1001, // ASM: svc #0x80
+    ] {
+        let (_, _, text) = decompiled_words(&[
+            // ASM: sub sp, sp, #16
+            0xd100_43ff,
+            // ASM: mov x9, #5
+            0xd280_00a9,
+            // ASM: str x9, [sp, #8]
+            0xf900_07e9,
+            // ASM: mov x0, sp
+            0x9100_03e0,
+            call,
+            // ASM: ldr x0, [sp, #8]
+            0xf940_07e0,
+            // ASM: add sp, sp, #16
+            0x9100_43ff,
+            // ASM: ret
+            0xd65f_03c0,
+        ]);
+        let (before, after) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains(" = 5;"), "{text}");
+        assert!(
+            after.contains("return ") && !after.contains("return 5;"),
+            "{text}"
+        );
+    }
+}
+
 /// `msr TPIDR_EL0` keeps the value it captured when a later `mrs` writes
 /// that register.
 ///

@@ -451,7 +451,7 @@ impl Lift<'_, '_> {
         }
         let mut written = i.registers().writes;
         if i.op == ROp::Ecall {
-            written.push(Reg::X(super::abi::rv::FIRST_ARG));
+            written.extend(live::handed_back(self.ex.ctx));
         }
         for r in written {
             if r == SP {

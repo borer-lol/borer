@@ -220,7 +220,7 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
                     take(&mut found, written, r);
                 }
             }
-            for r in regs.writes {
+            for r in regs.writes.into_iter().chain(live::handed_back(ctx, i)) {
                 if let Some(bit) = arg_bit(r) {
                     written |= bit;
                 }
@@ -701,10 +701,11 @@ pub(in crate::analysis::decompile) fn writes_result(ctx: &Ctx<'_>, code: &[Vec<I
 ///
 /// # Returns
 ///
-/// 32 for a `w0` write, 64 for any other write of `x0`, a call's included.
+/// 32 for a `w0` write, 64 for any other write of `x0`, that of a call or
+/// of a system call included.
 fn last_x0_write(instrs: &[Insn]) -> Option<u8> {
     instrs.iter().rev().find_map(|i| {
-        if i.flow == Flow::Call {
+        if i.flow == Flow::Call || i.op == a64::Op::Syscall {
             return Some(64);
         }
         match i.operands[0] {

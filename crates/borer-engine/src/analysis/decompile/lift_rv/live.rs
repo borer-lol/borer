@@ -4,7 +4,7 @@
 //! convention gives the rest: a call reads every argument register and
 //! writes what it lets a callee change, a jump out of the function reads
 //! the arguments as a call does, `ecall` reads `a0` to `a7` and writes
-//! `a0`, and a return reads the register its result comes back in.
+//! what it hands back, and a return reads the register its result comes back in.
 
 use super::super::Ctx;
 use super::super::abi::rv as rv_abi;
@@ -40,6 +40,17 @@ fn arguments(ctx: &Ctx<'_>, reads: &mut Lanes) {
     for n in 0..rv_abi::FLOAT_ARGS {
         reads.push((Key::Rv(Reg::F(rv_abi::FIRST_ARG + n)), 64));
     }
+}
+
+/// The registers an `ecall` hands its results back in: `a0` on Linux, and
+/// `a1` too where it may call the machine's firmware, whose value is there.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's state, for the image's system.
+pub(super) fn handed_back(ctx: &Ctx<'_>) -> impl Iterator<Item = Reg> + use<> {
+    let count = if ctx.program.calls_linux() { 1 } else { 2 };
+    (0..count).map(|n| Reg::X(rv_abi::FIRST_ARG + n))
 }
 
 /// Returns the registers one instruction reads and writes, with the lane
@@ -85,8 +96,7 @@ pub(in crate::analysis::decompile) fn effects(ctx: &Ctx<'_>, i: &Insn) -> Effect
         }
         Flow::Next if i.op == ROp::Ecall => {
             arguments(ctx, &mut reads);
-            let a0 = Reg::X(rv_abi::FIRST_ARG);
-            writes.push((Key::Rv(a0), lane(ctx, a0)));
+            writes.extend(handed_back(ctx).map(|r| (Key::Rv(r), lane(ctx, r))));
         }
         Flow::Next | Flow::CondJump | Flow::Jump | Flow::Invalid => {}
     }
