@@ -1581,7 +1581,7 @@ impl Exec<'_, '_> {
                     && (v.any_var(&|x| volatile.contains(&x))
                         || v.mem_dependent()
                         || self.env.reads_reached(v, reach)
-                        || Self::saved_time(v)
+                        || holds_read(v, MachineRead::Call)
                         || matches!(k, Key::Slot(o) if self.kept_past_call(*o)))
             })
             .map(|(k, _)| *k)
