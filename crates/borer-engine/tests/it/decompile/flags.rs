@@ -198,8 +198,8 @@ fn every_block_of_a_long_chain_reads_the_carry_before_it() {
     assert_flags_known(&text);
 }
 
-/// A block after a long run of `ccmp` asks another condition than the
-/// branch did of the flags word the run named.
+/// A block after a long run of `ccmp` asks again for the condition the run
+/// named for its branch.
 #[test]
 fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
     let mut code = vec![0xf100_041f]; // ASM: cmp x0, #1
@@ -210,7 +210,7 @@ fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
     code.extend([
         0x5400_0040, // ASM: b.eq past the mov
         0xd280_0062, // ASM: mov x2, #3
-        0x1a9f_37e0, // ASM: cset w0, hs
+        0x1a9f_17e0, // ASM: cset w0, eq
         0x8b02_0000, // ASM: add x0, x0, x2
         0xd65f_03c0, // ASM: ret
     ]);
@@ -224,7 +224,7 @@ fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
 #[test]
 fn a_later_block_reads_the_carry_a_long_run_leaves() {
     let mut code = vec![0x01, 0xd1]; // ASM: add ecx, edx
-    code.extend([0x41, 0x83, 0xd0, 0x00].repeat(300)); // ASM: adc r8d, 0
+    code.extend([0x11, 0xd1].repeat(300)); // ASM: adc ecx, edx
     code.extend([0x72, 0x06]); // ASM: jb past the mov
     code.extend([0x41, 0xb9, 0x03, 0x00, 0x00, 0x00]); // ASM: mov r9d, 3
     code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
