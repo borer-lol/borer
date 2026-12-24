@@ -271,6 +271,40 @@ fn flags_in_a_chain_are_bare() {
     );
 }
 
+/// A flag whose name ends or begins another's is bare only where it stands
+/// whole, and a line reads its own flags, not every flag of the function.
+///
+/// # Panics
+///
+/// When a test is respelled wrongly, or 4,000 flags on 4,000 lines take two
+/// seconds, as trying every flag on every line did.
+#[test]
+fn each_line_reads_its_own_flags() {
+    const FLAGS: usize = 4_000;
+    let text = "bool f1, f12, xf1;\n\ng32_10 = (f12 == 0 && f1 != 0 && xf1 != 0 && yf1 != 0);\n";
+    assert_eq!(
+        select_statements(text, "uint64_t", &[]),
+        "bool f1, f12, xf1;\n\ng32_10 = (!f12 && f1 && xf1 && yf1 != 0);\n"
+    );
+    let declared: Vec<String> = (0..FLAGS).map(|k| format!("f{k}")).collect();
+    let body = |test: &str| -> String {
+        (0..FLAGS)
+            .map(|k| format!("g32_10 = (f{k}{test} && a1);\n"))
+            .collect()
+    };
+    let head = format!("bool {};\n\n", declared.join(", "));
+    let text = format!("{head}{}", body(" != 0"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test bounds the time many flags take"
+    )]
+    let started = std::time::Instant::now();
+    let out = select_statements(&text, "uint64_t", &[]);
+    let took = started.elapsed();
+    assert_eq!(out, format!("{head}{}", body("")));
+    assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+}
+
 /// Arms that store `1` and `0` behind a short-circuit test are the
 /// test's truth value, after the statements both arms open with; behind
 /// one comparison they stay an `if`.

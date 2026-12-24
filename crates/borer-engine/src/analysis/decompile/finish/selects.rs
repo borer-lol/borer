@@ -324,7 +324,8 @@ fn quiet_flags(line: &str, flags: &BTreeSet<String>) -> Option<String> {
     }
     let mut out = line.to_owned();
     let mut changed = false;
-    for name in flags {
+    let named: BTreeSet<&str> = tokens(line).filter(|w| flags.contains(*w)).collect();
+    for name in named {
         for (test, neg) in [(" != 0", ""), (" == 0", "!")] {
             let pat = format!("{name}{test}");
             let mut from = 0;
