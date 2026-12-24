@@ -1314,7 +1314,7 @@ pub(crate) fn sets_without_reading(instr: &Instruction) -> bool {
 /// jumps through ([`Ctx::jumps_through`]), and write the volatile ones, rax
 /// excepted for a callee that hands it back untouched; a return reads rax;
 /// a tail jump out of the function reads the argument registers; an
-/// instruction reads what it reads unnamed ([`implicit_reads`]).
+/// instruction reads what it may read unnamed ([`possible_reads`]).
 ///
 /// # Arguments
 ///
@@ -1359,7 +1359,7 @@ pub(super) fn reg_effects(
             }
         }
     }
-    for &r in implicit_reads(ctx, instr) {
+    for r in possible_reads(ctx, instr) {
         reads.push((Key::Reg(canon(r, ctx.bitness)), lane_bits(r)));
     }
     let args = || {
