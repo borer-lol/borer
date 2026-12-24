@@ -1059,9 +1059,8 @@ pub(super) fn eval_cond<M: Bench>(
 /// register results the environment does not hold: an atomic exchange, a
 /// processor query, a counter read.
 ///
-/// An `xadd` is not one: its flags are those of the addition it performs,
-/// so the branch after it compares while its register result counts as
-/// unreadable, the environment not holding the old value it received.
+/// An `xadd` is not one: the symbolic pass gives its register the old value
+/// and its memory the sum, so both compare, as does a branch on its flags.
 /// A `cmpxchg`'s flags name the variable the exchange leaves in `rax`,
 /// which the evaluator would read as the entry accumulator rather than the
 /// exchanged value, so the block stays skipped rather than comparing on a
