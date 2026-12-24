@@ -741,7 +741,6 @@ fn system_spot(p: &Program, a: &Analysis) -> Option<String> {
     let sites = unnamed_sites(p, a);
     let opening = match &p.headers.system {
         ElfSystem::Unstated | ElfSystem::Linux => return None,
-        ElfSystem::BareMetal if sites.is_some_and(|(count, _)| count == 0) => return None,
         ElfSystem::BareMetal => "opens with an ARM vector table".to_owned(),
         ElfSystem::Other(system) => format!("states {system}, not Linux"),
     };

@@ -12,28 +12,35 @@ use borer_engine::program::Program;
 use super::{ELF_TEXT, cortex_m, elf32, put};
 
 /// The `svc` that starts the first task of an image that opens with a
-/// vector table is its own kernel's, so it is no Linux call, and the triage
-/// says one is left out.
+/// vector table is its own kernel's, so it is no Linux call.
+///
+/// The triage says it is left out: counted as `svc #0`, and not as another
+/// number.
 #[test]
 fn a_cortex_m_image_makes_no_linux_call() {
-    let mut image = cortex_m();
-    let task = [0x80, 0xb5, 0x00, 0x20]; // ASM: push {r7, lr}; movs r0, #0
-    let at = image
-        .windows(task.len())
-        .position(|w| w == task)
-        .expect("the function is there");
-    image[at + 2..at + 4].copy_from_slice(&[0x00, 0xdf]); // ASM: svc #0
-    let p = Program::from_bytes(PathBuf::from("m.elf"), image).expect("parses");
-    assert_eq!(p.headers.system, ElfSystem::BareMetal);
-    let a = Analysis::compute(&p);
-    assert!(syscall_sites(&p, &a).is_empty());
-    let out = triage_tsv(&p, &a, &Overlay::default());
-    assert!(
-        out.contains(
-            "opens with an ARM vector table: system calls are left unnamed and out of the capabilities (1 found as svc #0, other forms not counted)"
-        ),
-        "{out}"
-    );
+    for (call, counted) in [
+        ([0x00, 0xdf], 1), // ASM: svc #0
+        ([0x01, 0xdf], 0), // ASM: svc #1
+    ] {
+        let mut image = cortex_m();
+        let task = [0x80, 0xb5, 0x00, 0x20]; // ASM: push {r7, lr}; movs r0, #0
+        let at = image
+            .windows(task.len())
+            .position(|w| w == task)
+            .expect("the function is there");
+        image[at + 2..at + 4].copy_from_slice(&call);
+        let p = Program::from_bytes(PathBuf::from("m.elf"), image).expect("parses");
+        assert_eq!(p.headers.system, ElfSystem::BareMetal);
+        let a = Analysis::compute(&p);
+        assert!(syscall_sites(&p, &a).is_empty());
+        let out = triage_tsv(&p, &a, &Overlay::default());
+        assert!(
+            out.contains(&format!(
+                "opens with an ARM vector table: system calls are left unnamed and out of the capabilities ({counted} found as svc #0, other forms not counted)"
+            )),
+            "{out}"
+        );
+    }
 }
 
 /// The eighth word of a vector table may be the checksum an NXP boot ROM
@@ -71,7 +78,7 @@ fn an_a32_image_with_exception_vectors_makes_no_linux_call() {
             .expect("parses");
         assert_eq!(p.modes.at(entry), Mode::Arm);
         let found = syscall_sites(&p, &Analysis::compute(&p)).len();
-        (p.headers.system.clone(), found)
+        (p.headers.system, found)
     };
     let vectors = [
         0xe59f_f018, // ASM: ldr pc, [pc, #0x18]
