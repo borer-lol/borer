@@ -31,7 +31,7 @@
 use std::collections::BTreeSet;
 
 use super::super::expr::{Flags, Key};
-use super::super::lift::{Callee, EffectKind};
+use super::super::lift::{Callee, EffectKind, Env};
 use super::super::liveness::WHOLE;
 use super::term::{self, Term};
 use super::{Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, low, mix};
@@ -52,6 +52,28 @@ pub(super) const ASSUMED: &str = "an equality at its start no run into it bore o
 /// Why a block is not checked when the text reads a slot after the call
 /// ending it for a value the machine read before.
 pub(super) const CHANGED: &str = "a slot read past a call that may change it";
+
+/// Why a block that reads a compare another block made is not checked: a
+/// trial starts at the block, where the machine made no such compare.
+pub(super) const FLAGS_ELSEWHERE: &str = "flags set in another block";
+
+/// The stack pointer a block starts with, as an offset from the function's
+/// entry.
+///
+/// # Arguments
+///
+/// * `start` - What holds at the block's start.
+///
+/// # Errors
+///
+/// Why the block is not checked: the offset is unknown, or `ah` holds a
+/// compare of another block ([`FLAGS_ELSEWHERE`]).
+pub(super) fn start_sp(start: &Env) -> Result<i64, &'static str> {
+    if start.status_ah.is_some() {
+        return Err(FLAGS_ELSEWHERE);
+    }
+    start.sp.ok_or("the stack pointer unknown at its start")
+}
 
 /// Tells whether a fact's variable is held in the state and not in memory:
 /// a register, a parameter or a temporary.
