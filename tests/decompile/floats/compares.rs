@@ -369,12 +369,33 @@ fn two_reads_of_the_status_word_never_share_a_line() {
         0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
         0xc3, // ASM: ret
     ];
-    for (reads, read) in [(&words[..], "fpu_status()"), (&bytes, "lahf()")] {
-        let text = lifted(&program32(&[reads, &equal].concat()), ENTRY);
+    let on_the_stack = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x83, 0xec, 0x08, // ASM: sub esp,8
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [ecx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x89, 0x04, 0x24, // ASM: mov [esp],eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x10, // ASM: fcomp qword [ecx+0x10]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x3b, 0x04, 0x24, // ASM: cmp eax,[esp]
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc3, // ASM: ret
+    ];
+    for (code, read) in [
+        ([&words[..], &equal].concat(), "fpu_status()"),
+        ([&bytes[..], &equal].concat(), "lahf()"),
+        (on_the_stack.to_vec(), "fpu_status()"),
+    ] {
+        let text = lifted(&program32(&code), ENTRY);
         let lines: Vec<&str> = text.lines().filter(|line| line.contains(read)).collect();
         assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].trim().starts_with("edx = "), "{text}");
-        assert!(lines[1].contains(" == edx"), "{text}");
+        let (kept, _) = lines[0].split_once(" = ").expect(&text);
+        assert!(lines[1].contains(&format!(" == {}", kept.trim())), "{text}");
         assert_eq!(text.matches(read).count(), 2, "{text}");
     }
     let greater = [
@@ -389,6 +410,35 @@ fn two_reads_of_the_status_word_never_share_a_line() {
         assert!(!text.contains("asm:"), "{text}");
         assert!(text.contains("isgreater("), "{text}");
     }
+}
+
+/// A status word a register keeps over a call is written out before the
+/// call, which leaves a status word of its own.
+#[test]
+fn a_status_word_kept_over_a_call_is_read_before_it() {
+    let mut code = vec![
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x53, // ASM: push ebx
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [ecx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x8b, 0xd8, // ASM: mov ebx,eax
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x8b, 0xc3, // ASM: mov eax,ebx
+        0x5b, // ASM: pop ebx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program32(&code), ENTRY);
+    let read = text.find("fpu_status()").expect(&text);
+    let call = text.find("sub_401020(").expect(&text);
+    assert!(read < call, "{text}");
+    assert_eq!(text.matches("fpu_status()").count(), 1, "{text}");
 }
 
 /// A store between `vcmp` and `vmrs` leaves the compare the single it

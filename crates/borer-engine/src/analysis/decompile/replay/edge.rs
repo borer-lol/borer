@@ -37,7 +37,7 @@ use super::super::liveness::WHOLE;
 use super::subset::reads_ah;
 use super::term::{self, Term};
 use super::{
-    Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, Witness, low, mix,
+    Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, Witness, low, mix,
 };
 use crate::analysis::BasicBlock;
 use crate::analysis::render::preserving_helper;

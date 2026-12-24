@@ -1756,9 +1756,9 @@ pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Opti
 }
 
 /// An instruction that reads what the machine holds at that moment, which
-/// the text spells the same each time.
+/// the text spells the same each time, or one that changes it.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum MachineRead {
+pub(in crate::analysis::decompile) enum MachineRead {
     /// `rdtsc` or `rdtscp`.
     Time {
         /// `rdtscp`, which also writes `ecx`.
@@ -1768,10 +1768,13 @@ pub(super) enum MachineRead {
     Status,
     /// `lahf`.
     Flags,
+    /// A call: it takes time, and what it runs compares values of its own.
+    Call,
 }
 
 impl MachineRead {
-    /// Tells whether a helper is what the instruction read, at any address.
+    /// Tells whether a helper is what the instruction reads or changes, read
+    /// at any address.
     ///
     /// # Arguments
     ///
@@ -1781,6 +1784,10 @@ impl MachineRead {
             Self::Time { .. } => matches!(helper, Helper::Rdtsc(..)),
             Self::Status => matches!(helper, Helper::FpuStatus(_)),
             Self::Flags => matches!(helper, Helper::Lahf(_)),
+            Self::Call => matches!(
+                helper,
+                Helper::Rdtsc(..) | Helper::FpuStatus(_) | Helper::Lahf(_)
+            ),
         }
     }
 }
@@ -1868,19 +1875,11 @@ impl Exec<'_, '_> {
     pub(super) fn cpuid_inputs(&mut self) -> Vec<Expr> {
         let mut args = vec![self.reg_read(Register::EAX), self.reg_read(Register::ECX)];
         for arg in &mut args {
-            if Self::saved_time(arg) {
+            if holds_read(arg, MachineRead::Time { aux: false }) {
                 *arg = self.tmp_of(arg, self.word_ty());
             }
         }
         args
-    }
-
-    /// Tells whether `v` holds a timestamp the machine already read.
-    ///
-    /// The timestamp may sit inside a larger expression. A call between
-    /// that read and a later use would print the read after the call.
-    pub(super) fn saved_time(v: &Expr) -> bool {
-        contains_timestamp(v)
     }
 
     /// Writes a timestamp out once when the block reads that register again.
@@ -1916,7 +1915,7 @@ impl Exec<'_, '_> {
             .env
             .vals
             .iter()
-            .filter(|(k, v)| self.still_read(**k) && contains_timestamp(v))
+            .filter(|(k, v)| !self.dead_reg(**k) && holds_read(v, MachineRead::Time { aux: false }))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         self.share_copied_time(&prior);
@@ -1926,7 +1925,9 @@ impl Exec<'_, '_> {
                 continue;
             }
             self.materialize(key, &mut Vec::new(), None);
-            parked.push((old, Expr::Var(key)));
+            if let Some(name) = self.read_back(key, &old, None) {
+                parked.push((old, name));
+            }
         }
         parked
     }
@@ -1987,7 +1988,7 @@ impl Exec<'_, '_> {
     fn live_reads(&self, read: MachineRead) -> Vec<Expr> {
         let mut out = Vec::new();
         for (k, v) in &self.env.vals {
-            if self.overwrites(read, *k, v) || !self.still_read(*k) {
+            if self.overwrites(read, *k, v) || self.dead_reg(*k) {
                 continue;
             }
             reads_in(v, read, &mut out);
@@ -2030,11 +2031,12 @@ impl Exec<'_, '_> {
     ///
     /// * `helper` - The earlier read.
     /// * `read` - The next read.
-    /// * `stable` - A register this instruction does not write, when true.
+    /// * `stable` - A register this instruction does not write, when true. A
+    ///   stack slot is none: its name may read more bits than it holds.
     fn exact_holder(&self, helper: &Expr, read: MachineRead, stable: bool) -> Option<Key> {
         self.env.vals.iter().find_map(|(k, v)| {
             let keep = if stable {
-                !self.overwrites(read, *k, v) && self.still_read(*k)
+                is_register(*k) && !self.overwrites(read, *k, v) && !self.dead_reg(*k)
             } else {
                 self.overwrites(read, *k, v)
             };
@@ -2065,20 +2067,8 @@ impl Exec<'_, '_> {
             }
             MachineRead::Status => eax && drops(0xffff),
             MachineRead::Flags => eax && drops(0xff00),
+            MachineRead::Call => false,
         }
-    }
-
-    /// Whether a later instruction still reads `k`.
-    ///
-    /// Unknown liveness counts as a read. A dead register is not saved.
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - A text variable.
-    fn still_read(&self, k: Key) -> bool {
-        self.regs_needed
-            .as_ref()
-            .is_none_or(|need| need.contains_key(&k))
     }
 
     /// Points every surviving read of `helper` at `name`.
@@ -2153,7 +2143,7 @@ impl Exec<'_, '_> {
             .vals
             .iter()
             .filter(|(k, v)| {
-                !self.overwrites(read, **k, v) && self.still_read(**k) && holds(v, helper)
+                !self.overwrites(read, **k, v) && !self.dead_reg(**k) && holds(v, helper)
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2177,39 +2167,18 @@ impl Exec<'_, '_> {
     }
 }
 
-/// Whether `v` contains a timestamp helper, including under an operator.
-fn contains_timestamp(v: &Expr) -> bool {
-    match v {
-        Expr::Helper(Helper::Rdtsc(..), _) => true,
-        Expr::Helper(_, args) | Expr::Call(_, args) => args.iter().any(contains_timestamp),
-        Expr::Bin(_, left, right) => contains_timestamp(left) || contains_timestamp(right),
-        Expr::Un(_, inner)
-        | Expr::Deref(inner, _)
-        | Expr::Sext(inner, _)
-        | Expr::Cast(inner, ..)
-        | Expr::Bitcast(inner, _) => contains_timestamp(inner),
-        Expr::Ternary(cond, left, right) => {
-            flags_hold_time(&cond.flags) || contains_timestamp(left) || contains_timestamp(right)
-        }
-        Expr::Cond(cond) => flags_hold_time(&cond.flags),
-        Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => false,
-    }
-}
-
-/// Whether a condition's operands contain a timestamp helper.
-fn flags_hold_time(flags: &Flags) -> bool {
-    match flags {
-        Flags::Cmp(left, right, _)
-        | Flags::Float(left, right, _)
-        | Flags::FCmp(_, left, right, _)
-        | Flags::Test(left, right, _)
-        | Flags::Add(left, right, _) => contains_timestamp(left) || contains_timestamp(right),
-        Flags::Result(inner, _) | Flags::Carry(inner) | Flags::Truth(inner, _) => {
-            contains_timestamp(inner)
-        }
-        Flags::Shift(inner, _, carried) => contains_timestamp(inner) || contains_timestamp(carried),
-        Flags::Unknown => false,
-    }
+/// Tells whether `v` holds what an earlier instruction read of the machine
+/// that `read` reads again or changes. It may sit inside a larger
+/// expression.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+/// * `read` - The later instruction.
+pub(in crate::analysis::decompile) fn holds_read(v: &Expr, read: MachineRead) -> bool {
+    let mut held = Vec::new();
+    reads_in(v, read, &mut held);
+    !held.is_empty()
 }
 
 /// Whether `v` contains `helper`.
