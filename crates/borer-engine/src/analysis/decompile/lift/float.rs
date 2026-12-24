@@ -1163,8 +1163,8 @@ impl Exec<'_, '_> {
     /// the decoder lists `st0` first, bare `fxch` as `st0, st1` included. A
     /// compare that writes the flags (`fcomi`) sets them as `comisd` does
     /// and `fcmovcc` selects on them; one that writes the status word
-    /// (`fcom`, `fcompp`) is remembered for the `fnstsw ax; sahf` that moves
-    /// it into the flags, and the stack is kept right either way. `frndint`
+    /// (`fcom`, `fcompp`, `ftst`) is remembered for the `fnstsw ax; sahf` that
+    /// moves it into the flags, and the stack is kept right either way. `frndint`
     /// is `rint`, which rounds to nearest, ties to even, as the default
     /// control word says. `fist` and `fistp` store a cast of that rounding;
     /// `fisttp` truncates toward zero. A value the width cannot hold is the
@@ -1369,15 +1369,13 @@ impl Exec<'_, '_> {
             | M::Fucompp
             | M::Ficom
             | M::Ficomp
+            | M::Ftst
             | M::Fcomi
             | M::Fcomip
             | M::Fucomi
             | M::Fucomip => {
-                let src = match instr.op_count() {
-                    0 => self.st(1),
-                    n => self.x87_operand(instr, n - 1, matches!(mn, M::Ficom | M::Ficomp)),
-                };
-                let (st0, src) = (Self::widened(self.st(0)), Self::widened(src));
+                let src = Self::widened(self.x87_compared(instr));
+                let st0 = Self::widened(self.st(0));
                 if matches!(mn, M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip) {
                     self.flags = Flags::Float(st0, src, 64);
                 } else {
@@ -1505,6 +1503,22 @@ impl Exec<'_, '_> {
         match (v, Self::mem_ty(instr)) {
             (Expr::Const(bits), ty @ (Ty::F32 | Ty::F64)) => Expr::FConst(bits, ty),
             (v, ty) => self.float_read(v, ty),
+        }
+    }
+
+    /// The value an x87 compare holds `st(0)` against: zero for `ftst`,
+    /// else its operand, `st(1)` when it names none.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The compare.
+    fn x87_compared(&mut self, instr: &Instruction) -> Expr {
+        let mn = instr.mnemonic();
+        let integer = matches!(mn, Mnemonic::Ficom | Mnemonic::Ficomp);
+        match instr.op_count() {
+            0 if mn == Mnemonic::Ftst => Expr::FConst(0, Ty::F64),
+            0 => self.st(1),
+            n => self.x87_operand(instr, n - 1, integer),
         }
     }
 
