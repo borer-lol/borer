@@ -111,6 +111,26 @@ fn a_store_is_written_out_before_a_call_given_an_address_with_no_floor() {
     ordered(&text, "local_20 = a3;", "sub_140001025(");
 }
 
+/// So may a call given a frame address an unbounded index was taken off.
+#[test]
+fn a_store_is_written_out_before_a_call_given_an_address_less_an_index() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x4c, 0x24, 0x70, // ASM: lea rcx,[rsp+0x70]
+        0x4c, 0x89, 0x44, 0x24, 0x60, // ASM: mov [rsp+0x60],r8
+        0x48, 0xc1, 0xe2, 0x03, // ASM: shl rdx,3
+        0x48, 0x29, 0xd1, // ASM: sub rcx,rdx
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x14000101f
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_10 = a3;", "sub_14000101f(");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
 /// A store through a frame address hands the address to nobody, so no call
 /// may read the frame on its account and no note says one may.
 #[test]

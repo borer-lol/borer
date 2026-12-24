@@ -482,9 +482,9 @@ fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
 
 /// What a callee may reach starts at the floor of the address it is given.
 ///
-/// An array's own address indexed keeps the array's start, and a variable
-/// with no floor may reach the whole frame, or from its base up where the
-/// frame's lowest offset is unknown.
+/// An array's own address indexed keeps the array's start. An address less
+/// an unbounded index and a variable with no floor may reach the whole
+/// frame, or from the base up where the frame's lowest offset is unknown.
 ///
 /// # Panics
 ///
@@ -506,6 +506,16 @@ fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
     assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
     let indexed = bin(Op::Add, &start, &param);
     assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
+    let scaled = bin(Op::Mul, &param, &Expr::Const(8));
+    let negated = Expr::Un(super::UnOp::Neg, Box::new(param));
+    let below = bin(Op::Sub, &start, &scaled);
+    for down in [
+        bin(Op::Add, &below, &bit),
+        below,
+        bin(Op::Add, &start, &bin(Op::Shl, &negated, &Expr::Const(3))),
+    ] {
+        assert_eq!(down.frame_escape(&held, lowest), lowest);
+    }
     held.join(key, held.of(&bin(Op::Sub, &p, &bit)));
     assert_eq!(p.frame_escape(&held, lowest), lowest);
     assert_eq!(p.frame_escape(&held, None), Some(-0x20));

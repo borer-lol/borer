@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{Expr, Key, Op, Ty, known_bits, min_opt};
+use super::{Expr, Key, Op, Ty, UnOp, known_bits, min_opt};
 
 /// One read of the stack frame ([`Expr::reads_frame`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,9 +264,11 @@ impl Expr {
     /// the address it is based on, or the floor of one that steps down.
     ///
     /// An index added to an array's own address (`&local_40 + a1 * 8`)
-    /// stays in the array. A variable that holds a frame address with no
-    /// floor ([`Expr::frame_floor`]) says of no object it stays in: a loop
-    /// may have stepped it down past the one it started from.
+    /// stays in the array, where one of no known bound taken off it
+    /// (`&local_40 - a1 * 8`) may reach any slot. A variable that holds a
+    /// frame address with no floor ([`Expr::frame_floor`]) says of no object
+    /// it stays in: a loop may have stepped it down past the one it started
+    /// from.
     ///
     /// # Arguments
     ///
@@ -283,11 +285,32 @@ impl Expr {
         lowest: Option<i64>,
     ) -> Option<i64> {
         let base = self.frame_base(held);
+        let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
         let floor = match self.frame_floor(held) {
-            None if base.is_some() && self.any_var(&|k| held.0.contains_key(&k)) => lowest,
+            None if base.is_some() && sinks() => lowest,
             floor => floor,
         };
         min_opt(self.min_sp(), min_opt(base, floor))
+    }
+
+    /// Tells whether an index of no known bound is taken off the frame
+    /// address the expression is based on ([`Expr::frame_base`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn steps_down(&self, held: &FramePointers) -> bool {
+        let based = |e: &Expr| e.frame_base(held).is_some();
+        match self {
+            Expr::Bin(Op::Sub, l, r) => {
+                based(l) && !based(r) && (index(r, held).is_none() || l.steps_down(held))
+            }
+            Expr::Bin(Op::Add, l, r) => [(l, r), (r, l)]
+                .into_iter()
+                .any(|(at, by)| based(at) && (negated(by) || at.steps_down(held))),
+            Expr::Ternary(_, a, b) => a.steps_down(held) || b.steps_down(held),
+            _ => false,
+        }
     }
 
     /// The lowest frame offset the expression's value can point at, as an
@@ -374,32 +397,6 @@ impl Expr {
     /// the address space (`&local_418 + rcx * 8` for an `rcx` near `2^61`),
     /// or it is no frame address.
     pub(in crate::analysis::decompile) fn frame_floor(&self, held: &FramePointers) -> Option<i64> {
-        /// Largest index that cannot wrap an address around.
-        const SMALL: u64 = 1 << 31;
-        /// An upper bound of `e`'s unsigned value, when one is known.
-        fn bound(e: &Expr) -> u64 {
-            match e {
-                Expr::Bin(Op::Mul, l, r) => match (&**l, &**r) {
-                    (x, Expr::Const(c)) | (Expr::Const(c), x) => bound(x).saturating_mul(*c),
-                    _ => u64::MAX,
-                },
-                Expr::Bin(Op::Shl, x, s) => match **s {
-                    Expr::Const(s) if s < 64 => bound(x).saturating_mul(1 << s),
-                    _ => u64::MAX,
-                },
-                Expr::Bin(Op::Add, l, r) => bound(l).saturating_add(bound(r)),
-                _ => known_bits(e),
-            }
-        }
-        /// The bound of an index, when it is small and no frame address.
-        fn index(e: &Expr, held: &FramePointers) -> Option<i64> {
-            if e.frame_address(held).is_some() {
-                return None;
-            }
-            i64::try_from(bound(e).min(SMALL + 1))
-                .ok()
-                .filter(|b| b.unsigned_abs() <= SMALL)
-        }
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Var(k) => held.0.get(k)?.floor,
@@ -432,5 +429,58 @@ impl Expr {
             | Expr::Helper(..)
             | Expr::Cond(_) => None,
         }
+    }
+}
+
+/// Largest index that cannot wrap an address around.
+const SMALL: u64 = 1 << 31;
+
+/// Returns an upper bound of an expression's unsigned value, all ones when
+/// none is known.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+fn bound(e: &Expr) -> u64 {
+    match e {
+        Expr::Bin(Op::Mul, l, r) => match (&**l, &**r) {
+            (x, Expr::Const(c)) | (Expr::Const(c), x) => bound(x).saturating_mul(*c),
+            _ => u64::MAX,
+        },
+        Expr::Bin(Op::Shl, x, s) => match **s {
+            Expr::Const(s) if s < 64 => bound(x).saturating_mul(1 << s),
+            _ => u64::MAX,
+        },
+        Expr::Bin(Op::Add, l, r) => bound(l).saturating_add(bound(r)),
+        _ => known_bits(e),
+    }
+}
+
+/// Returns the bound of an index, when it is small and no frame address.
+///
+/// # Arguments
+///
+/// * `e` - The index.
+/// * `held` - The variables that hold a frame address.
+fn index(e: &Expr, held: &FramePointers) -> Option<i64> {
+    if e.frame_address(held).is_some() {
+        return None;
+    }
+    i64::try_from(bound(e).min(SMALL + 1))
+        .ok()
+        .filter(|b| b.unsigned_abs() <= SMALL)
+}
+
+/// Tells whether an index is a negated value, scaled or not: added to an
+/// address, it only takes it down.
+///
+/// # Arguments
+///
+/// * `e` - The index.
+fn negated(e: &Expr) -> bool {
+    match e {
+        Expr::Un(UnOp::Neg, _) => true,
+        Expr::Bin(Op::Mul | Op::Shl, x, by) => matches!(**by, Expr::Const(_)) && negated(x),
+        _ => false,
     }
 }
