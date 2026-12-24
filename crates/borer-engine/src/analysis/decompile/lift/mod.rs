@@ -60,7 +60,7 @@ pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 use region::{WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
-use regs::{RegSet, Written};
+use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};

@@ -108,6 +108,39 @@ fn an_unmodeled_instruction_reads_values_the_text_holds() {
     assert!(before.contains("rax = 5;"), "{text}");
     assert!(after.contains("/* asm: out "), "{text}");
     assert!(!after.contains("rdx ="), "{text}");
+    assert!(!after.contains("rax ="), "{text}");
+}
+
+/// A register an instruction left as asm may keep bits of stands before it:
+/// `lsl` writes `rax` only for a selector it may read, and `in al, dx` its
+/// low byte alone.
+#[test]
+fn an_unmodeled_write_of_a_part_keeps_the_rest() {
+    let cases: [(&[u8], &str, &str); 2] = [
+        (
+            &[
+                0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax, 5
+                0x48, 0x0f, 0x03, 0xc1, // ASM: lsl rax, rcx
+                0xc3, // ASM: ret
+            ],
+            "rax = 5;",
+            "/* asm: lsl",
+        ),
+        (
+            &[
+                0xb8, 0x00, 0x01, 0x00, 0x00, // ASM: mov eax, 0x100
+                0xec, // ASM: in al, dx
+                0xc3, // ASM: ret
+            ],
+            "rax = 0x100;",
+            "/* asm: in al",
+        ),
+    ];
+    for (code, value, line) in cases {
+        let text = dc64(code);
+        let (before, _) = text.split_once(line).unwrap_or_default();
+        assert!(before.contains(value), "{text}");
+    }
 }
 
 /// A register only an instruction left as asm reads is written before
