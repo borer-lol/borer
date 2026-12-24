@@ -1,10 +1,12 @@
 //! The x87 floating-point unit: its stack, its 80-bit memory format and
 //! the arithmetic the emulator models.
 
+use std::cmp::Ordering;
+
 use super::sse::Rounding;
 use super::{Emulator, Stop, sign_extend, width_bits};
 use crate::isa::x86::{Instruction, Mnemonic, OpKind, st_depth_mod8};
-use crate::num::{lo16, lo32};
+use crate::num::{from_usize, lo16, lo32};
 
 /// What the memory operand of an x87 instruction holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,9 @@ impl FpuOperand {
             | Mnemonic::Fisubr
             | Mnemonic::Fimul
             | Mnemonic::Fidiv
-            | Mnemonic::Fidivr => FpuOperand::Integer,
+            | Mnemonic::Fidivr
+            | Mnemonic::Ficom
+            | Mnemonic::Ficomp => FpuOperand::Integer,
             _ => FpuOperand::Float,
         }
     }
@@ -119,8 +123,36 @@ fn fpu_pops(m: Mnemonic) -> bool {
     )
 }
 
+/// The registers a compare that leaves its outcome in the status word pops.
+///
+/// # Arguments
+///
+/// * `m` - The mnemonic.
+///
+/// # Returns
+///
+/// `None` for any other instruction.
+pub(super) fn fpu_compare_pops(m: Mnemonic) -> Option<usize> {
+    match m {
+        Mnemonic::Fcom | Mnemonic::Fucom | Mnemonic::Ficom => Some(0),
+        Mnemonic::Fcomp | Mnemonic::Fucomp | Mnemonic::Ficomp => Some(1),
+        Mnemonic::Fcompp | Mnemonic::Fucompp => Some(2),
+        _ => None,
+    }
+}
+
+/// The status word's bits after a compare that finds `st(0)` below the
+/// operand: `C0`.
+const FPU_LESS: u64 = 0x0100;
+
+/// The bits after a compare of equal numbers: `C3`.
+const FPU_EQUAL: u64 = 0x4000;
+
+/// The bits after a compare with a NaN: `C3`, `C2` and `C0`.
+const FPU_UNORDERED: u64 = 0x4500;
+
 /// The magnitude from which `fsincos` and `fptan` take no operand: 2^63.
-pub(super) const FPU_TRIG_RANGE: f64 = 9_223_372_036_854_775_808.0;
+const FPU_TRIG_RANGE: f64 = 9_223_372_036_854_775_808.0;
 
 /// Bytes of the x87 extended format: an eighty-bit value.
 pub(super) const EXTENDED_BYTES: usize = 10;
@@ -432,5 +464,66 @@ impl Emulator<'_> {
             self.fpop();
         }
         Ok(None)
+    }
+
+    /// `fsincos` and `fptan`: the sine or the tangent of `st(0)` in its
+    /// place, the cosine or 1.0 pushed. An operand out of range stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - The mnemonic.
+    pub(super) fn fpu_trig(&mut self, m: Mnemonic) {
+        let x = self.st(0);
+        if x.is_finite() && x.abs() >= FPU_TRIG_RANGE {
+            return;
+        }
+        let (below, top) = if m == Mnemonic::Fsincos {
+            (x.sin(), x.cos())
+        } else {
+            (x.tan(), 1.0)
+        };
+        self.set_st(0, below);
+        self.fpush(top);
+    }
+
+    /// Compares `st(0)` with an operand, `st(1)` when none is named, and
+    /// keeps the outcome for the status word.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `m` - Its mnemonic.
+    /// * `pops` - The registers it pops ([`fpu_compare_pops`]).
+    ///
+    /// # Errors
+    ///
+    /// A fault when a memory operand is unmapped.
+    pub(super) fn fpu_compare(
+        &mut self,
+        i: &Instruction,
+        m: Mnemonic,
+        pops: usize,
+    ) -> Result<Option<u64>, Stop> {
+        let operand = match i.op_count() {
+            0 => self.st(1),
+            _ if i.op0_kind() == OpKind::Memory => self.fpu_memory(i, FpuOperand::of(m))?,
+            n => self.st(st_depth_mod8(i.op_register(n - 1))),
+        };
+        self.fpu_order = match self.st(0).partial_cmp(&operand) {
+            Some(Ordering::Greater) => 0,
+            Some(Ordering::Less) => FPU_LESS,
+            Some(Ordering::Equal) => FPU_EQUAL,
+            None => FPU_UNORDERED,
+        };
+        for _ in 0..pops {
+            self.fpop();
+        }
+        Ok(None)
+    }
+
+    /// The x87 status word: the last compare's outcome and the index of
+    /// `st(0)`. The exceptions are not modeled, and read as none.
+    pub(super) fn fpu_status(&self) -> u64 {
+        self.fpu_order | from_usize(self.fpu_top) << 11
     }
 }

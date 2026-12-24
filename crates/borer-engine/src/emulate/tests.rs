@@ -1305,6 +1305,29 @@ fn fild_word_and_fiadd_word_read_two_bytes_sign_extended() {
     assert_eq!(emu.register("rbx"), Some(0xffff_fffe), "-2 as a dword");
 }
 
+/// `fcomp` leaves the order of `st(0)` and its operand in the status word,
+/// which `fnstsw` reads.
+#[test]
+fn an_x87_compare_sets_the_status_word() {
+    let code = [
+        0xdd, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // ASM: fld qword [0x2000]
+        0xdc, 0x1c, 0x25, 0x08, 0x20, 0x00, 0x00, // ASM: fcomp qword [0x2008]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0xc3, // ASM: ret
+    ];
+    for (left, right, status) in [
+        (2.0f64, 1.0f64, 0),
+        (1.0, 2.0, 0x0100),
+        (2.0, 2.0, 0x4000),
+        (f64::NAN, 2.0, 0x4500),
+    ] {
+        let data = [left.to_le_bytes(), right.to_le_bytes()].concat();
+        let emu = returned(image(&code, &data));
+        let word = emu.register("rax").map(|rax| rax & 0xffff);
+        assert_eq!(word, Some(status), "{left} and {right}");
+    }
+}
+
 /// `fsincos` leaves the sine and pushes the cosine, `fptan` leaves the
 /// tangent and pushes 1.0, and `frndint` rounds to nearest even.
 #[test]
