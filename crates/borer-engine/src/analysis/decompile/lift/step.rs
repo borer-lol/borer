@@ -1715,9 +1715,9 @@ impl Exec<'_, '_> {
 
     /// Lifts an instruction without a model: keeps the assembly as a comment
     /// that stands after the stores to the frame and the registers it reads
-    /// ([`Exec::show_reads`]), and forgets every register, memory value and
-    /// flag it may have changed, and, when it moves the x87 stack's top,
-    /// which x87 registers are empty.
+    /// or keeps bits of ([`access_keeps`], [`Exec::show_reads`]), and forgets
+    /// every register, memory value and flag it may have changed, and, when it
+    /// moves the x87 stack's top, which x87 registers are empty.
     ///
     /// # Arguments
     ///
@@ -1730,7 +1730,7 @@ impl Exec<'_, '_> {
             let mut sp_written = false;
             for ur in info.used_registers() {
                 let r = ur.register();
-                if access_reads(ur.access()) {
+                if access_keeps(r, ur.access()) {
                     read.push(Key::Reg(canon(r, bitness)));
                 }
                 if access_writes(ur.access()) {
