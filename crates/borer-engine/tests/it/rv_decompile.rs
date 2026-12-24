@@ -821,6 +821,19 @@ fn an_ecall_a_number_names_is_that_call() {
     assert!(text.contains("x17 = "), "{text}");
 }
 
+/// A value only a control register takes is in the text before the `csrw`.
+#[test]
+fn a_value_only_a_control_register_takes_is_kept() {
+    let code = [
+        (0x0050_0293, 4), // ASM: li t0, 5
+        (0x3052_9073, 4), // ASM: csrw mtvec, t0
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let text = decompiled(&code, Arch::RiscV64).concat();
+    let (before, _) = text.split_once("/* asm: csrw ").unwrap_or_default();
+    assert!(before.contains("t0 = 5;"), "{text}");
+}
+
 /// A buffer a named `read` fills is read again after it, not the zero
 /// stored before the call.
 #[test]
