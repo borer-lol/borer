@@ -323,6 +323,25 @@ fn static_syscalls_report_network_capability() {
     );
 }
 
+/// A prefix before the entry does not hide it: the site is where the
+/// instruction starts, a byte before the two that encode the entry.
+#[test]
+fn a_prefixed_syscall_is_a_site() {
+    let p = raw_elf(
+        Arch::X86_64,
+        &[
+            0xb8, 0x29, 0x00, 0x00, 0x00, // ASM: mov eax,41
+            0x48, 0x0f, 0x05, // ASM: rex.w syscall
+            0xc3, // ASM: ret
+        ],
+    );
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        sites(&p, &a),
+        vec![(0x1005, Gate::Syscall, Some(41), Some("socket"))]
+    );
+}
+
 /// `int 0x80` reads its number from `eax` by the i386 table, and arm64's
 /// `svc #0` from `x8` by the generic one.
 #[test]
