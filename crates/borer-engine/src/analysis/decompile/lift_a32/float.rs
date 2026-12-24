@@ -20,7 +20,7 @@ use crate::isa::a32::{Block, Cvt, FpOp, FpUn, Insn, Op as AOp, PC, Reg, run};
 /// # Arguments
 ///
 /// * `r` - The register.
-fn ty(r: Reg) -> Ty {
+pub(super) fn ty(r: Reg) -> Ty {
     match r {
         Reg::D(_) => Ty::F64,
         Reg::R(_) | Reg::S(_) => Ty::F32,

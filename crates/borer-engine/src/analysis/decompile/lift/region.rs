@@ -670,8 +670,23 @@ impl Exec<'_, '_> {
         for a in &mut at {
             *a = self.hold_index(a.clone(), &pending);
         }
+        self.settle_elements(&at, ty);
+        at.into_iter().map(|a| self.read_at(a, ty)).collect()
+    }
+
+    /// Writes out the stores to the frame that a load's reads of its
+    /// elements write out.
+    ///
+    /// A store an element reads whole stays pending, its value the
+    /// element's.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The elements' addresses.
+    /// * `ty` - What each moves.
+    pub(in crate::analysis::decompile) fn settle_elements(&mut self, at: &[Expr], ty: Ty) {
         let len = u32::try_from(bytes_of(ty.bits())).ok();
-        for a in &at {
+        for a in at {
             let Some(region) = self.read_region(a, len) else {
                 continue;
             };
@@ -687,7 +702,6 @@ impl Exec<'_, '_> {
                 self.read_at(a.clone(), ty);
             }
         }
-        at.into_iter().map(|a| self.read_at(a, ty)).collect()
     }
 
     /// Writes out the stores to the frame that a write through `at` may

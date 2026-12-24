@@ -13,7 +13,7 @@ use super::super::expr::{Cond, Expr, Op, Ty, fold, mask, sign_extend, ternary};
 use super::super::lift::EffectKind;
 use super::super::lift::region::Place;
 use super::flags::zero_test;
-use super::float::bits;
+use super::float::{self, bits};
 use super::{Lift, offset};
 use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
 
@@ -303,6 +303,29 @@ impl Lift<'_, '_> {
         }
         self.write_all(writes);
         Some(())
+    }
+
+    /// Returns the address of each element a load of one register or a pair
+    /// reads, and what each moves.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// `None` for any other instruction.
+    pub(super) fn elements(&self, i: &Insn) -> Option<(Vec<Expr>, Ty)> {
+        if let AOp::Load { width, addr, .. } | AOp::LoadEx { width, addr, .. } = i.op {
+            Some((vec![self.address(i, addr).0], access(width)))
+        } else if let AOp::VLoad { vd, addr } = i.op {
+            Some((vec![self.address(i, addr).0], float::ty(vd)))
+        } else if let AOp::LoadDual { addr, .. } = i.op {
+            let at = self.address(i, addr).0;
+            Some((vec![at.clone(), offset(at, 4)], Ty::U32))
+        } else {
+            None
+        }
     }
 
     /// Returns the memory an instruction names: its first address and its

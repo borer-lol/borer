@@ -125,3 +125,97 @@ fn a_store_under_an_untouched_condition_copies_no_operand() {
     assert!(text.contains("if (a4 != 0) {"), "{text}");
     assert!(temporaries(&text) <= 1, "{text}");
 }
+
+/// A load under a condition on the slot it reads, with a byte stored there
+/// between.
+const SLOT_LOAD: [u32; 7] = [
+    0xe24d_d008, // ASM: sub sp, sp, #8
+    0xe59d_2004, // ASM: ldr r2, [sp, #4]
+    0xe352_0000, // ASM: cmp r2, #0
+    0xe5cd_3004, // ASM: strb r3, [sp, #4]
+    0x159d_0004, // ASM: ldrne r0, [sp, #4]
+    0xe28d_d008, // ASM: add sp, sp, #8
+    0xe12f_ff1e, // ASM: bx lr
+];
+
+/// Returns the value the lifted text of an A32 function returns.
+///
+/// # Arguments
+///
+/// * `words` - The function.
+///
+/// # Panics
+///
+/// When the function returns nothing.
+fn returned(words: &[u32]) -> String {
+    let text = lifted_words(Arch::Arm, words);
+    let back = text.rsplit_once("return ").map(|(_, value)| value);
+    assert!(back.is_some(), "{text}");
+    back.unwrap_or_default().to_owned()
+}
+
+/// A load under a condition asks of the slot as its compare read it, not
+/// of the byte stored there since, which the load writes out.
+#[test]
+fn a_load_asks_of_the_slot_its_compare_read() {
+    let value = returned(&SLOT_LOAD);
+    assert!(value.contains("tmp_"), "{value}");
+}
+
+/// That load agrees with the emulator.
+#[test]
+fn a_load_of_a_partly_stored_slot_agrees_with_the_emulator() {
+    agreed_in(Code::Arm(&SLOT_LOAD));
+}
+
+/// A load under a condition keeps what its register held, not what the
+/// slot that came from holds once a byte of it is written out.
+#[test]
+fn a_load_keeps_the_register_a_slot_was_read_into() {
+    let value = returned(&[
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe59d_0004, // ASM: ldr r0, [sp, #4]
+        0xe5cd_3004, // ASM: strb r3, [sp, #4]
+        0xe351_0000, // ASM: cmp r1, #0
+        0x159d_0004, // ASM: ldrne r0, [sp, #4]
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    assert!(value.contains('?') && value.contains("r0"), "{value}");
+}
+
+/// So does the second register of a pair.
+#[test]
+fn a_pair_load_keeps_the_register_a_slot_was_read_into() {
+    let value = returned(&[
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe59d_1004, // ASM: ldr r1, [sp, #4]
+        0xe5cd_3004, // ASM: strb r3, [sp, #4]
+        0xe352_0000, // ASM: cmp r2, #0
+        0x11cd_00d0, // ASM: ldrdne r0, r1, [sp]
+        0xe1a0_0001, // ASM: mov r0, r1
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    assert!(value.contains('?') && value.contains("r1"), "{value}");
+}
+
+/// A word stored whole is what the load under a condition reads, and
+/// nothing is copied for it.
+#[test]
+fn a_load_of_a_whole_store_copies_no_operand() {
+    let text = lifted_words(
+        Arch::Arm,
+        &[
+            0xe24d_d008, // ASM: sub sp, sp, #8
+            0xe59d_2004, // ASM: ldr r2, [sp, #4]
+            0xe352_0000, // ASM: cmp r2, #0
+            0xe58d_3004, // ASM: str r3, [sp, #4]
+            0x159d_0004, // ASM: ldrne r0, [sp, #4]
+            0xe28d_d008, // ASM: add sp, sp, #8
+            0xe12f_ff1e, // ASM: bx lr
+        ],
+    );
+    assert!(text.contains("a4"), "{text}");
+    assert_eq!(temporaries(&text), 0, "{text}");
+}
