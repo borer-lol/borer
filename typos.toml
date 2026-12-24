@@ -50,6 +50,9 @@ Sme = "Sme"
 sme = "sme"
 
 [default.extend-identifiers]
+# DEC's Tru64 UNIX and its ELF ABI number, as goblin spells it
+ELFOSABI_TRU64 = "ELFOSABI_TRU64"
+Tru64 = "Tru64"
 # clang's JSON AST node kind for a function parameter
 ParmVarDecl = "ParmVarDecl"
 # the Windows kernel's I/O manager call, as wdm.h spells it
