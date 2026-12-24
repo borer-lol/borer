@@ -11,7 +11,7 @@ use crate::analysis::decompile::frame::{Access, subnormal};
 /// # Arguments
 ///
 /// * `instr` - The instruction.
-fn operand_bytes(instr: &Instruction) -> i64 {
+pub(super) fn operand_bytes(instr: &Instruction) -> i64 {
     match instr.memory_size().size() {
         0 => i64::MAX,
         n => i64::try_from(n).unwrap_or(i64::MAX),

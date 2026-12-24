@@ -108,6 +108,25 @@ fn ordered(text: &str, first: &str, then: &str) {
     );
 }
 
+/// Checks that `text` names a slot nowhere after a store over its bytes.
+///
+/// # Arguments
+///
+/// * `text` - The lifted text.
+/// * `store` - The store, as the text spells it.
+/// * `slot` - The slot's name.
+///
+/// # Panics
+///
+/// When the store is missing or the slot is named after it.
+fn unread_after(text: &str, store: &str, slot: &str) {
+    let after = text.split_once(store).map(|(_, rest)| rest);
+    assert!(
+        after.is_some_and(|rest| !rest.contains(slot)),
+        "{slot} after {store}\n{text}"
+    );
+}
+
 /// A slot read before a wide store over it is read before it in the text,
 /// wherever in the 32 or 64 bytes it lies.
 #[test]
@@ -485,6 +504,60 @@ fn an_atomic_at_a_computed_address_ends_the_constant_it_may_overwrite() {
     );
     ordered(&text, "local_0 = 5;", "atomic_add32(");
     assert!(!text.contains("return 5;"), "{text}");
+}
+
+/// Returns the lifted text of a function that reads the low dword of a slot
+/// into `eax` or `ecx`, stores a double over the slot, and runs `use_it`.
+///
+/// # Arguments
+///
+/// * `load` - The load of the low dword.
+/// * `use_it` - The instructions that read the slot's high dword.
+fn low_half_then_store(load: [u8; 4], use_it: &[u8]) -> String {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x05, // ASM: je 0x140001013
+        0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+    ];
+    code.extend_from_slice(&load);
+    code.extend_from_slice(&[
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movsd [rsp+8],xmm0
+    ]);
+    code.extend_from_slice(use_it);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ]);
+    lifted(&program64(&code), 0x1_4000_1000)
+}
+
+/// A register that holds a slot's old low half is read before the memory
+/// operand of the same instruction writes the new slot out.
+#[test]
+fn a_register_operand_is_read_before_the_store_its_memory_operand_writes_out() {
+    let text = low_half_then_store(
+        [0x8b, 0x44, 0x24, 0x08],  // ASM: mov eax,[rsp+8]
+        &[0x33, 0x44, 0x24, 0x0c], // ASM: xor eax,[rsp+0xc]
+    );
+    unread_after(&text, "local_8 = *(double*)a1;", "local_8");
+}
+
+/// A register no later instruction reads is kept for the one that writes
+/// the new slot out.
+#[test]
+fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
+    let text = low_half_then_store(
+        [0x8b, 0x4c, 0x24, 0x08], // ASM: mov ecx,[rsp+8]
+        &[
+            0x3b, 0x4c, 0x24, 0x0c, // ASM: cmp ecx,[rsp+0xc]
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        ],
+    );
+    unread_after(&text, "local_8 = *(double*)a1;", "local_8");
 }
 
 /// A store only the upper half of a 32-byte load reads is no dead store.
