@@ -1,7 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap, writes_access};
+use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
@@ -1104,11 +1104,11 @@ impl<'a> Exec<'_, 'a> {
     pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
         let info = self.info.info(instr);
         let spelled = (0..instr.op_count())
-            .any(|op| instr.op_kind(op) == OpKind::Memory && writes_access(info.op_access(op)));
+            .any(|op| instr.op_kind(op) == OpKind::Memory && access_writes(info.op_access(op)));
         let implied = info
             .used_memory()
             .iter()
-            .find(|m| !spelled && writes_access(m.access()))
+            .find(|m| !spelled && access_writes(m.access()))
             .copied();
         let (addr, bytes) = match implied {
             Some(m) => {

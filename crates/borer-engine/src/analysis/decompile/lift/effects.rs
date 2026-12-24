@@ -678,26 +678,26 @@ pub(in crate::analysis::decompile) fn body_reads(
     })
 }
 
-/// Tells whether an operand access reads the register, surely or under a
-/// condition.
+/// Tells whether an access reads the register or memory it names, surely
+/// or under a condition.
 ///
 /// # Arguments
 ///
-/// * `access` - How the instruction uses the register.
-fn access_reads(access: OpAccess) -> bool {
+/// * `access` - How the instruction uses it.
+pub(super) fn access_reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
     )
 }
 
-/// Tells whether an operand access writes the register, surely or under a
-/// condition.
+/// Tells whether an access writes the register or memory it names, surely
+/// or under a condition.
 ///
 /// # Arguments
 ///
-/// * `access` - How the instruction uses the register.
-fn access_writes(access: OpAccess) -> bool {
+/// * `access` - How the instruction uses it.
+pub(super) fn access_writes(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
