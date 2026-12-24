@@ -166,6 +166,39 @@ fn an_x87_compare_ends_where_the_status_word_is_replaced() {
     }
 }
 
+/// `sahf` reads `ah`: loaded with anything but the status word, it says
+/// nothing of the compare before it. The third product is written out into
+/// `eax`, the name the status word had: the text then reads `ah` alike for
+/// both.
+#[test]
+fn sahf_of_another_byte_is_not_the_compare() {
+    let compared = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8b, 0x74, 0x24, 0x08, // ASM: mov esi,[esp+8]
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [ecx+8]
+    ];
+    let loaded = [0x8b, 0x06]; // ASM: mov eax,[esi]
+    let written_out = [
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x89, 0x01, // ASM: mov [ecx],eax
+        0x89, 0x41, 0x04, // ASM: mov [ecx+4],eax
+        0x8b, 0x06, // ASM: mov eax,[esi]
+        0x0f, 0xaf, 0xc0, // ASM: imul eax,eax
+        0x0f, 0xaf, 0xc0, // ASM: imul eax,eax
+        0x0f, 0xaf, 0xc0, // ASM: imul eax,eax
+    ];
+    let greater = [
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ];
+    for ah in [&loaded[..], &written_out] {
+        compare_is_gone(&[&compared[..], ah, &greater].concat());
+    }
+}
+
 /// A store between `vcmp` and `vmrs` leaves the compare the single it
 /// read, and so does an operand written out there, in a register that
 /// carries no argument and so is read by its own name.
