@@ -228,6 +228,42 @@ fn sahf_of_another_byte_is_not_the_compare() {
     }
 }
 
+/// Two reads of the status word are two values: a register that keeps the
+/// first does not answer for the compare the second one read.
+#[test]
+fn a_kept_status_word_is_not_the_one_read_after_it() {
+    let start = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [ecx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x8b, 0xd0, // ASM: mov edx,eax
+        0xdd, 0x01, // ASM: fld qword [ecx]
+        0xdc, 0x59, 0x10, // ASM: fcomp qword [ecx+0x10]
+        0xdf, 0xe0, // ASM: fnstsw ax
+    ];
+    let tested = [
+        0xf6, 0xc6, 0x41, // ASM: test dh,0x41
+        0x0f, 0x95, 0xc0, // ASM: setne al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program32(&[&start[..], &tested].concat()), ENTRY);
+    assert!(text.contains("fpu_status()"), "{text}");
+    for compare in ["isgreater", "isless", " > ", " <= "] {
+        assert!(!text.contains(compare), "{text}");
+    }
+    let restored = [
+        0x8b, 0xc2, // ASM: mov eax,edx
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ];
+    compare_is_gone(&[&start[..], &restored].concat());
+}
+
 /// A store between `vcmp` and `vmrs` leaves the compare the single it
 /// read, and so does an operand written out there, in a register that
 /// carries no argument and so is read by its own name.
