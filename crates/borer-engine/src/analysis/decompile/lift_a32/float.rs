@@ -132,10 +132,9 @@ impl Lift<'_, '_> {
                 let size = i64::from(bits(first) / 8);
                 let block = if db { Block::Db } else { Block::Ia };
                 let (start, end) = self.span(i, rn, size * i64::from(count), block);
-                let mut writes: Vec<(Reg, Expr)> = run(first, count)
-                    .zip(0i64..)
-                    .map(|(r, k)| (r, self.ex.read_at(offset(start.clone(), k * size), ty(r))))
-                    .collect();
+                let at = (0..i64::from(count)).map(|k| offset(start.clone(), k * size));
+                let values = self.ex.read_each(at.collect(), ty(first));
+                let mut writes: Vec<(Reg, Expr)> = run(first, count).zip(values).collect();
                 if wback {
                     writes.push((rn, end));
                 }

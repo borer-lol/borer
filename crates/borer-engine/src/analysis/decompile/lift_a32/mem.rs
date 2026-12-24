@@ -182,9 +182,8 @@ impl Lift<'_, '_> {
             }
             AOp::LoadDual { rt, rt2, addr } => {
                 let (at, back) = self.address(i, addr);
-                let a = self.ex.read_at(at.clone(), Ty::U32);
-                let b = self.ex.read_at(offset(at, 4), Ty::U32);
-                let mut writes = vec![(rt, a), (rt2, b)];
+                let words = self.ex.read_each(vec![at.clone(), offset(at, 4)], Ty::U32);
+                let mut writes: Vec<(Reg, Expr)> = [rt, rt2].into_iter().zip(words).collect();
                 writes.extend(back);
                 self.write_all(writes);
                 Some(())
@@ -293,10 +292,11 @@ impl Lift<'_, '_> {
         };
         let bytes = 4 * i64::from(all.count_ones());
         let (start, end) = self.span(i, rn, bytes, block);
-        let mut writes: Vec<(Reg, Expr)> = list(regs)
+        let at = list(regs)
             .zip(0i64..)
-            .map(|(r, k)| (r, self.ex.read_at(offset(start.clone(), 4 * k), Ty::U32)))
-            .collect();
+            .map(|(_, k)| offset(start.clone(), 4 * k));
+        let words = self.ex.read_each(at.collect(), Ty::U32);
+        let mut writes: Vec<(Reg, Expr)> = list(regs).zip(words).collect();
         if wback && regs & (1 << register_number(rn)) == 0 {
             writes.push((rn, end));
         }

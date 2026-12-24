@@ -105,7 +105,8 @@ impl Lift<'_, '_> {
     /// value and `rs2`, and `rd` the old value.
     ///
     /// The old value is a temporary read before anything is written, so
-    /// `rd` naming `rs1` or `rs2` still sees what the instruction read.
+    /// `rd` naming `rs1` or `rs2` still sees what the instruction read. The
+    /// address is read again after it, as that read may write out `rs1`.
     ///
     /// # Arguments
     ///
@@ -116,8 +117,7 @@ impl Lift<'_, '_> {
     fn amo(&mut self, op: AmoOp, width: Width, (rd, rs1, rs2): (Reg, Reg, Reg)) {
         let ty = access(width);
         let n = ty.bits();
-        let at = self.get(rs1);
-        let loaded = self.ex.read_at(at.clone(), ty);
+        let loaded = self.ex.read_at(self.get(rs1), ty);
         let old = self.ex.tmp_of(&loaded, ty);
         let s = self.narrowed(rs2, ty);
         let pick = |cc, kept: Expr, other: Expr| {
@@ -141,7 +141,7 @@ impl Lift<'_, '_> {
             AmoOp::Minu => pick(ConditionCode::be, old.clone(), s),
             AmoOp::Maxu => pick(ConditionCode::ae, old.clone(), s),
         };
-        self.ex.store_at(at, ty, new);
+        self.ex.store_at(self.get(rs1), ty, new);
         let old = self.widened(old, width);
         self.write(rd, old);
     }

@@ -1211,6 +1211,87 @@ fn a_slot_is_read_before_the_riscv_system_call_that_may_write_it() {
     ordered(&text, "= local_8;", "/* asm: ecall");
 }
 
+/// The value an arm64 compare and swap expects is read before the stores
+/// its own store writes out.
+#[test]
+fn an_arm64_compare_reads_its_operand_before_a_store_is_written_out() {
+    let words = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xb940_1be1, // ASM: ldr w1, [sp, #0x18]
+        0xb900_1be4, // ASM: str w4, [sp, #0x18]
+        0x9100_23e9, // ASM: add x9, sp, #8
+        0x88a1_7d22, // ASM: cas w1, w2, [x9]
+        0x2a01_03e0, // ASM: mov w0, w1
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    unread_after(&text, "local_8 = ", "local_8");
+}
+
+/// So is the value an A32 store under a condition stores.
+#[test]
+fn an_a32_conditional_store_reads_its_value_before_a_store_is_written_out() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe59d_1008, // ASM: ldr r1, [sp, #8]
+        0xe58d_3008, // ASM: str r3, [sp, #8]
+        0xe350_0000, // ASM: cmp r0, #0
+        0x178d_1102, // ASM: strne r1, [sp, r2, lsl #2]
+        0xe3a0_0000, // ASM: mov r0, #0
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    unread_after(&text, "local_8 = ", "local_8");
+}
+
+/// Asserts that a pair load reads its first element as the slot `first`,
+/// where a store the second element's read writes out changes what the
+/// pending value of the first names.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `words` - The function, which returns its two elements xored.
+/// * `first` - The first element's slot.
+///
+/// # Panics
+///
+/// When the function returns no value of that slot.
+fn loads_the_first_of_a_pair(arch: Arch, words: &[u32], first: &str) {
+    let text = lifted_words(arch, words);
+    let back = text.rsplit_once("return ").map(|(_, value)| value);
+    assert!(back.is_some_and(|value| value.contains(first)), "{text}");
+}
+
+/// A pair load reads both elements before a store either writes out.
+#[test]
+fn a_pair_load_reads_its_first_element_as_it_was_stored() {
+    let a32 = [
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe59d_2004, // ASM: ldr r2, [sp, #4]
+        0xe58d_2000, // ASM: str r2, [sp]
+        0xe5cd_3004, // ASM: strb r3, [sp, #4]
+        0xe1cd_00d0, // ASM: ldrd r0, r1, [sp]
+        0xe020_0001, // ASM: eor r0, r0, r1
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    loads_the_first_of_a_pair(Arch::Arm, &a32, "local_8");
+    let a64 = [
+        0xd100_43ff, // ASM: sub sp, sp, #0x10
+        0xf940_07e2, // ASM: ldr x2, [sp, #8]
+        0xf900_03e2, // ASM: str x2, [sp]
+        0x3900_23e3, // ASM: strb w3, [sp, #8]
+        0xa940_07e0, // ASM: ldp x0, x1, [sp]
+        0xca01_0000, // ASM: eor x0, x0, x1
+        0x9100_43ff, // ASM: add sp, sp, #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    loads_the_first_of_a_pair(Arch::Arm64, &a64, "local_10");
+}
+
 /// The high word of a slot read before a dword store to the slot is read
 /// before it in 32-bit x86 code.
 #[test]

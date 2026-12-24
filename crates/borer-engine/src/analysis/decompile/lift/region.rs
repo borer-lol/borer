@@ -630,6 +630,65 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Reads the elements of one load of several, each as memory was before
+    /// the instruction.
+    ///
+    /// Reading one may write out a store whose slot the value of another
+    /// names (`str r2, [sp]; strb r3, [sp, #4]; ldrd r0, r1, [sp]` with
+    /// `r2` the old word at `[sp, #4]`), so every store the reads write out
+    /// is written out before a value is kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The elements' addresses.
+    /// * `ty` - What each moves.
+    ///
+    /// # Returns
+    ///
+    /// The values, in the order of the addresses.
+    pub(in crate::analysis::decompile) fn read_each(
+        &mut self,
+        mut at: Vec<Expr>,
+        ty: Ty,
+    ) -> Vec<Expr> {
+        let pending = self.pending(at.iter().any(|a| Self::frame_base(a).is_some()));
+        for a in &mut at {
+            *a = self.hold_index(a.clone(), &pending);
+        }
+        let len = u32::try_from(bytes_of(ty.bits())).ok();
+        for a in &at {
+            let Some(region) = self.read_region(a, len) else {
+                continue;
+            };
+            let Expr::Sp(k) = *a else {
+                self.write_out_slots(region);
+                continue;
+            };
+            let bits = ty.bits();
+            let partial = self
+                .pending_stores(region.first(), region)
+                .any(|o| o != k || self.env.slot_bits.get(&o) != Some(&bits));
+            if partial {
+                self.read_at(a.clone(), ty);
+            }
+        }
+        at.into_iter().map(|a| self.read_at(a, ty)).collect()
+    }
+
+    /// Writes out the stores to the frame that a write through `at` may
+    /// overwrite, before the instruction that writes there reads its
+    /// registers: one that holds what such a slot held is written out with
+    /// it, and only its name then says what the machine reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The address.
+    pub(in crate::analysis::decompile) fn write_out_over(&mut self, at: &Expr) {
+        if let Some(region) = Self::region(at, None, false) {
+            self.write_out_slots(region);
+        }
+    }
+
     /// Reads an instruction's memory operand ahead of its registers, where
     /// that read writes out a store to the frame a pending value may read
     /// around.
