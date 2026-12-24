@@ -1,5 +1,5 @@
 //! What a computed frame address may reach: the slots a read through it
-//! may read, and whether it may land below its base.
+//! may read, and the lowest it may land on.
 
 use super::{Expr, Key, Op, Ty, known_bits, min_opt};
 
@@ -80,10 +80,9 @@ impl Expr {
             Expr::Deref(a, ty) => match **a {
                 Expr::Sp(o) => pred(FrameRead::At(o, *ty)),
                 _ => {
-                    a.frame_address().is_some_and(|b| {
-                        let below = a.reaches_below();
-                        pred(FrameRead::From(if below { i64::MIN } else { b }))
-                    }) || a.reads_frame(pred)
+                    a.frame_read_from()
+                        .is_some_and(|b| pred(FrameRead::From(b)))
+                        || a.reads_frame(pred)
                 }
             },
             Expr::Var(Key::Slot(o)) => pred(FrameRead::Named(*o)),
@@ -103,18 +102,13 @@ impl Expr {
     }
 
     /// The lowest frame offset the expression reads through a computed
-    /// address from: `k` for `*(&local + x)`, any offset when `x` may
-    /// reach below it ([`Expr::reaches_below`]), never for a slot read
-    /// whole.
+    /// address from ([`Expr::frame_floor`]): `k` for `*(&local + x)`, never
+    /// for a slot read whole.
     pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,
-                _ => min_opt(
-                    a.frame_address()
-                        .map(|b| if a.reaches_below() { i64::MIN } else { b }),
-                    a.frame_read_base(),
-                ),
+                _ => min_opt(a.frame_read_from(), a.frame_read_base()),
             },
             Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => None,
             Expr::Bin(_, l, r) => min_opt(l.frame_read_base(), r.frame_read_base()),
@@ -154,15 +148,30 @@ impl Expr {
         }
     }
 
-    /// Tells whether a frame address may land below its base: an index
-    /// added to it is not provably small, so it may be negative
-    /// (`&local_88 + (int64_t)a4 * 16`) or wrap the address space
-    /// (`&local_418 + rcx * 8` for an `rcx` near `2^61`).
+    /// The lowest frame offset a read through the expression as a computed
+    /// address reads: any where it has no floor, `None` when it is no frame
+    /// address.
+    fn frame_read_from(&self) -> Option<i64> {
+        self.frame_address()
+            .map(|_| self.frame_floor().unwrap_or(i64::MIN))
+    }
+
+    /// Returns the lowest frame offset a frame address may land on: its base,
+    /// less an index subtracted from it.
     ///
-    /// An index whose bits are bounded below `2^31` (a byte loaded,
-    /// masked, scaled by a constant) only reaches up from the base.
-    pub(in crate::analysis::decompile) fn reaches_below(&self) -> bool {
-        /// Largest index that cannot reach below a frame base.
+    /// An index whose bits are bounded below `2^31` (a byte loaded, masked,
+    /// scaled by a constant) only reaches up from the base it is added to,
+    /// and no further down than its bound from one it is subtracted from
+    /// (`&local_8 - (a3 & 1) * 4`).
+    ///
+    /// # Returns
+    ///
+    /// `None` when the address may land anywhere: its index is not provably
+    /// small, so it may be negative (`&local_88 + (int64_t)a4 * 16`) or wrap
+    /// the address space (`&local_418 + rcx * 8` for an `rcx` near `2^61`),
+    /// or it is no frame address.
+    pub(in crate::analysis::decompile) fn frame_floor(&self) -> Option<i64> {
+        /// Largest index that cannot wrap an address around.
         const SMALL: u64 = 1 << 31;
         /// An upper bound of `e`'s unsigned value, when one is known.
         fn bound(e: &Expr) -> u64 {
@@ -179,14 +188,37 @@ impl Expr {
                 _ => known_bits(e),
             }
         }
+        /// The bound of an index, when it is small and no frame address.
+        fn index(e: &Expr) -> Option<i64> {
+            if e.frame_address().is_some() {
+                return None;
+            }
+            i64::try_from(bound(e).min(SMALL + 1))
+                .ok()
+                .filter(|b| b.unsigned_abs() <= SMALL)
+        }
         match self {
-            Expr::Sp(_) => false,
-            Expr::Bin(Op::Add, l, r) => match (l.frame_address(), r.frame_address()) {
-                (Some(_), None) => l.reaches_below() || bound(r) > SMALL,
-                (None, Some(_)) => r.reaches_below() || bound(l) > SMALL,
-                _ => true,
+            Expr::Sp(k) => Some(*k),
+            Expr::Bin(Op::Add, l, r) => match (index(l), index(r)) {
+                (None, Some(_)) => l.frame_floor(),
+                (Some(_), None) => r.frame_floor(),
+                (Some(_), Some(_)) | (None, None) => None,
             },
-            _ => true,
+            Expr::Bin(Op::Sub, l, r) => l.frame_floor()?.checked_sub(index(r)?),
+            Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::Var(_)
+            | Expr::FConst(..)
+            | Expr::Deref(..)
+            | Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Sext(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::Cond(_)
+            | Expr::Ternary(..) => None,
         }
     }
 }

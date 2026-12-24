@@ -1741,3 +1741,23 @@ fn a_base_written_back_agrees_with_the_emulator() {
         agreed_in(Code::Arm(&through_a_moved_base(Arch::Arm, access)));
     }
 }
+
+/// A load below its base by a bounded index writes out the stores it can
+/// reach and leaves the one under them pending, which nothing reads.
+#[test]
+fn a_store_under_the_reach_of_a_bounded_index_stays_pending() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe58d_1000, // ASM: str r1, [sp]
+        0xe58d_0008, // ASM: str r0, [sp, #8]
+        0xe202_2001, // ASM: and r2, r2, #1
+        0xe28d_300c, // ASM: add r3, sp, #0xc
+        0xe713_0102, // ASM: ldr r0, [r3, -r2, lsl #2]
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    ordered(&text, "local_8 = a1;", "return ");
+    assert!(!text.contains("local_10 = a2;"), "{text}");
+    agreed_in(Code::Arm(&words));
+}
