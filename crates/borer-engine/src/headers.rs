@@ -383,51 +383,159 @@ pub struct Headers {
     /// a container's headers a stated layout left unread, each said in a
     /// line the summary shows as a warning.
     pub lenient: Vec<String>,
-    /// An ELF states a system other than Linux, in a note, by its dynamic
-    /// linker or in its identification.
-    pub other_system: bool,
+    /// The system an ELF states it is for.
+    pub system: ElfSystem,
 }
 
-/// Tells whether an ELF states a system other than Linux, by the first of
-/// these that says one: the note its linker left for the kernel, the dynamic
-/// linker it asks for, the ABI in its identification.
+/// The system an ELF is for, as the file states it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ElfSystem {
+    /// Nothing says, as in most static files: not told apart from Linux.
+    #[default]
+    Unstated,
+    /// Linux.
+    Linux,
+    /// Another system: its name and what in the file states it.
+    Other(String),
+}
+
+/// Reads which system an ELF states, by the first of these that says one:
+/// the note its linker left for the kernel, the dynamic linker it asks for,
+/// the ABI in its identification.
 ///
-/// A file that states nothing, as most static ones do not, is not told
-/// apart from a Linux one.
+/// Linux runs a file whatever its notes and identification say, so what is
+/// read here is a claim.
 ///
 /// # Arguments
 ///
 /// * `elf` - The parsed file.
 /// * `bytes` - The whole file, for the note segments.
-fn other_system(elf: &Elf<'_>, bytes: &[u8]) -> bool {
-    use goblin::elf::header::{
-        EI_OSABI, ELFOSABI_ARM, ELFOSABI_ARM_AEABI, ELFOSABI_LINUX, ELFOSABI_NONE,
-    };
+fn stated_system(elf: &Elf<'_>, bytes: &[u8]) -> ElfSystem {
+    noted_system(elf, bytes)
+        .or_else(|| linked_system(elf.interpreter?))
+        .or_else(|| identified_system(elf))
+        .unwrap_or_default()
+}
+
+/// Reads the system an ELF's ABI note states.
+///
+/// # Arguments
+///
+/// * `elf` - The parsed file.
+/// * `bytes` - The whole file.
+///
+/// # Returns
+///
+/// `None` when no note among the first few hundred states one; a GNU note
+/// too short to hold the system's number does not.
+fn noted_system(elf: &Elf<'_>, bytes: &[u8]) -> Option<ElfSystem> {
     use goblin::elf::note::NT_GNU_ABI_TAG;
     /// Most notes read.
     const NOTES_MAX: usize = 256;
-    /// What the paths of the BSDs', QNX's and Haiku's dynamic linkers hold.
-    const LINKERS: [&str; 3] = ["/libexec/", "ldqnx", "runtime_loader"];
-    let noted = elf
-        .iter_note_headers(bytes)
+    elf.iter_note_headers(bytes)
         .into_iter()
         .flatten()
         .take(NOTES_MAX)
         .flatten()
-        .find_map(|n| match (n.name.trim_end_matches('\0'), n.n_type) {
-            ("GNU", NT_GNU_ABI_TAG) => Some(!n.desc.starts_with(&[0; 4])),
-            ("FreeBSD" | "NetBSD" | "OpenBSD" | "DragonFly", _) => Some(true),
-            ("Android", _) => Some(false),
-            _ => None,
-        });
-    noted.unwrap_or_else(|| {
-        elf.interpreter
-            .is_some_and(|path| LINKERS.iter().any(|l| path.contains(l)))
-            || !matches!(
-                elf.header.e_ident[EI_OSABI],
-                ELFOSABI_NONE | ELFOSABI_LINUX | ELFOSABI_ARM | ELFOSABI_ARM_AEABI
-            )
-    })
+        .find_map(|n| {
+            let owner = n.name.trim_end_matches('\0');
+            let system = match (owner, n.n_type) {
+                ("Android", _) => return Some(ElfSystem::Linux),
+                ("FreeBSD" | "NetBSD" | "OpenBSD" | "DragonFly", _) => owner,
+                ("GNU", NT_GNU_ABI_TAG) => {
+                    let word: [u8; 4] = n.desc.get(..4)?.try_into().ok()?;
+                    let number = if elf.little_endian {
+                        u32::from_le_bytes(word)
+                    } else {
+                        u32::from_be_bytes(word)
+                    };
+                    match number {
+                        0 => return Some(ElfSystem::Linux),
+                        1 => "GNU Hurd",
+                        2 => "Solaris",
+                        3 => "FreeBSD",
+                        _ => "an unknown system",
+                    }
+                }
+                _ => return None,
+            };
+            Some(ElfSystem::Other(format!("{system} (ABI note)")))
+        })
+}
+
+/// Reads the system whose dynamic linker an ELF asks for.
+///
+/// # Arguments
+///
+/// * `path` - The linker's path.
+///
+/// # Returns
+///
+/// `None` for a path no system here uses.
+fn linked_system(path: &str) -> Option<ElfSystem> {
+    /// What the paths of Linux's dynamic linkers hold: glibc's, musl's,
+    /// uClibc's and Android's.
+    const LINUX: [&str; 5] = [
+        "/ld-linux",
+        "/ld64.so.",
+        "/ld-musl-",
+        "-uClibc.so.",
+        "/bin/linker",
+    ];
+    /// What the paths of the others' hold, the first match named.
+    const OTHERS: [(&str, &str); 9] = [
+        ("/libexec/ld-elf.so.1", "FreeBSD"),
+        ("/libexec/ld-elf.so.2", "DragonFly"),
+        ("/libexec/ld.elf_so", "NetBSD"),
+        ("/libexec/ld.so", "OpenBSD"),
+        ("/usr/lib/ld.so.1", "Solaris"),
+        ("/usr/lib/amd64/ld.so.1", "Solaris"),
+        ("/usr/lib/64/ld.so.1", "Solaris"),
+        ("/ldqnx", "QNX"),
+        ("/runtime_loader", "Haiku"),
+    ];
+    if LINUX.iter().any(|l| path.contains(l)) {
+        return Some(ElfSystem::Linux);
+    }
+    let (_, system) = OTHERS.iter().find(|(l, _)| path.contains(l))?;
+    Some(ElfSystem::Other(format!("{system} (dynamic linker)")))
+}
+
+/// Reads the system the ABI in an ELF's identification states.
+///
+/// # Arguments
+///
+/// * `elf` - The parsed file.
+///
+/// # Returns
+///
+/// `None` for the values that leave it open: the generic one, and those
+/// ARM's embedded ABI gives a file of any system.
+fn identified_system(elf: &Elf<'_>) -> Option<ElfSystem> {
+    use goblin::elf::header::{
+        EI_OSABI, ELFOSABI_AIX, ELFOSABI_ARM, ELFOSABI_ARM_AEABI, ELFOSABI_FREEBSD, ELFOSABI_HPUX,
+        ELFOSABI_IRIX, ELFOSABI_LINUX, ELFOSABI_NETBSD, ELFOSABI_NONE, ELFOSABI_OPENBSD,
+        ELFOSABI_SOLARIS, ELFOSABI_TRU64, EM_ARM,
+    };
+    /// Position-independent ARM code without a memory manager, a format of
+    /// Linux's.
+    const ELFOSABI_ARM_FDPIC: u8 = 65;
+    let abi = elf.header.e_ident[EI_OSABI];
+    let system = match abi {
+        ELFOSABI_NONE | ELFOSABI_ARM | ELFOSABI_ARM_AEABI => return None,
+        ELFOSABI_LINUX => return Some(ElfSystem::Linux),
+        ELFOSABI_ARM_FDPIC if elf.header.e_machine == EM_ARM => return Some(ElfSystem::Linux),
+        ELFOSABI_HPUX => "HP-UX",
+        ELFOSABI_NETBSD => "NetBSD",
+        ELFOSABI_SOLARIS => "Solaris",
+        ELFOSABI_AIX => "AIX",
+        ELFOSABI_IRIX => "IRIX",
+        ELFOSABI_FREEBSD => "FreeBSD",
+        ELFOSABI_TRU64 => "Tru64",
+        ELFOSABI_OPENBSD => "OpenBSD",
+        _ => "an unknown system",
+    };
+    Some(ElfSystem::Other(format!("{system} (OSABI {abi})")))
 }
 
 /// Names a section from the shape of its bytes.
@@ -1635,7 +1743,7 @@ pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Header
     }
     h.mitigations = on;
     h.missing = off;
-    h.other_system = other_system(elf, bytes);
+    h.system = stated_system(elf, bytes);
 
     let is_build_id = |n: &goblin::elf::note::Note<'_>| {
         n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU"
