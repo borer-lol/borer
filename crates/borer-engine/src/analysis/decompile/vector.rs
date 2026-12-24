@@ -318,6 +318,39 @@ pub(super) fn packs(name: &str) -> bool {
     name.starts_with("__") || SSE.contains(&name)
 }
 
+/// Tells whether a call names an operation that only moves whole lanes of 32
+/// bits or more, so each lane of its result is one of its operands' lanes.
+///
+/// # Arguments
+///
+/// * `name` - The call's name.
+pub(super) fn moves_lanes(name: &str) -> bool {
+    if matches!(
+        name,
+        "pshufd"
+            | "shufps"
+            | "shufpd"
+            | "punpckldq"
+            | "punpcklqdq"
+            | "punpckhdq"
+            | "punpckhqdq"
+            | "unpcklps"
+            | "unpckhps"
+            | "unpcklpd"
+            | "unpckhpd"
+            | "movhlps"
+            | "movlhps"
+            | "__pair"
+            | "__hi32"
+            | "__lane_f32"
+            | "__lane_f64"
+    ) {
+        return true;
+    }
+    let arm64 = name.strip_prefix("__").and_then(arrangement);
+    arm64.is_some_and(|(op, bits, _)| bits >= 32 && matches!(op, "dup" | "ins" | "umov"))
+}
+
 /// Renders a call as the vector expression it names, cast back to the
 /// integer the text holds a register in.
 ///

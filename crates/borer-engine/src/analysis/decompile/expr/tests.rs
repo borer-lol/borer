@@ -727,7 +727,7 @@ fn a_frame_address_one_path_gives_has_no_floor() {
 }
 
 /// A packed value points where its lanes do, and hands a callee each of them,
-/// written out or not.
+/// written out or not. One computed with may point anywhere.
 ///
 /// # Panics
 ///
@@ -758,4 +758,14 @@ fn a_packed_value_points_where_its_lanes_do() {
     assert_eq!(half.frame_escape(&held, lowest), Some(-0x20));
     assert_eq!(pack([&high, &param]).frame_floor(&held), Some(-0x20));
     assert_eq!(pack([&param, &loaded]).frame_escape(&held, lowest), None);
+    let less = Expr::Call("psubq".to_owned(), vec![high, Expr::Const(8)]);
+    assert_eq!(less.frame_floor(&held), None);
+    assert_eq!(less.frame_escape(&held, lowest), lowest);
+    let masked = |e: &Expr| bin(Op::And, e, &Expr::Const(0xffff_ffff));
+    assert_eq!(masked(&less).frame_escape(&held, lowest), lowest);
+    let moved = masked(&pack([&low, &param]));
+    assert_eq!(moved.frame_escape(&held, lowest), Some(-0x40));
+    held.forget(key);
+    held.join(key, held.of(&less));
+    assert_eq!(Expr::Var(key).frame_escape(&held, lowest), lowest);
 }

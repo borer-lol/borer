@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::super::vector::moves_lanes;
 use super::{Expr, Key, Op, Ty, UnOp, known_bits, min_opt};
 
 /// One read of the stack frame ([`Expr::reads_frame`]).
@@ -325,8 +326,9 @@ impl Expr {
     /// it stays in: a loop may have stepped it down past the one it started
     /// from. Nor does an address in a variable once it is encoded
     /// ([`Expr::frame_address`]): the callee may take it apart again. A value
-    /// too small to be an address (`p & 7`) hands none on. A converted or
-    /// packed value hands over what it is made of.
+    /// too small to be an address (`p & 7`) hands none on. A converted value
+    /// hands over what it is made of, and a packed one its lanes, which may
+    /// reach any slot once computed with (`psubq`).
     ///
     /// PERF: a value with no frame address has no floor either, so the walk
     /// for one is left out: most values a call or a store names are such.
@@ -352,9 +354,10 @@ impl Expr {
         if wide && let Expr::Cast(e, ..) | Expr::Bitcast(e, _) = self {
             return e.frame_escape(held, lowest);
         }
-        if let Expr::Call(_, lanes) = self {
+        if let Expr::Call(name, lanes) = self {
             let escapes = lanes.iter().filter_map(|e| e.frame_escape(held, lowest));
-            return escapes.min();
+            let reached = escapes.min()?;
+            return min_opt(Some(reached), lowest.filter(|_| !moves_lanes(name)));
         }
         let base = wide.then_some(at);
         let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
@@ -386,7 +389,8 @@ impl Expr {
     }
 
     /// Tells whether an index of no known bound is taken off the frame
-    /// address the expression is based on ([`Expr::frame_base`]).
+    /// address the expression is based on ([`Expr::frame_base`]), as a packed
+    /// operation that computes with one may do ([`moves_lanes`]).
     ///
     /// # Arguments
     ///
@@ -404,6 +408,13 @@ impl Expr {
                 rounded_down(l, r).is_some_and(|(at, _)| at.steps_down(held))
             }
             Expr::Ternary(_, a, b) => a.steps_down(held) || b.steps_down(held),
+            Expr::Cast(e, ..) | Expr::Bitcast(e, _) => e.steps_down(held),
+            Expr::Call(name, lanes) => {
+                let computed = !moves_lanes(name);
+                let sinks =
+                    |e: &Expr| computed && e.frame_address(held).is_some() || e.steps_down(held);
+                lanes.iter().any(sinks)
+            }
             _ => false,
         }
     }
@@ -527,7 +538,8 @@ impl Expr {
     /// (`&local_8 - (a3 & 1) * 4`), and rounding takes at most the bits it
     /// clears off (`&local_8 & ~15`). A choice lands no lower than its
     /// arms do, less one that is no frame address (`a2 ?: &local_58`), and a
-    /// packed value no lower than its lanes.
+    /// packed value no lower than the lanes it moves ([`moves_lanes`]), and
+    /// anywhere when it computes with them.
     ///
     /// # Arguments
     ///
@@ -554,7 +566,7 @@ impl Expr {
                 at.frame_floor(held)?.checked_sub(cleared)
             }
             Expr::Ternary(_, a, b) => lowest_floor([&**a, &**b], held),
-            Expr::Call(_, lanes) => lowest_floor(lanes, held),
+            Expr::Call(name, lanes) if moves_lanes(name) => lowest_floor(lanes, held),
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
@@ -564,6 +576,7 @@ impl Expr {
             | Expr::Sext(..)
             | Expr::Cast(..)
             | Expr::Bitcast(..)
+            | Expr::Call(..)
             | Expr::Helper(..)
             | Expr::Cond(_) => None,
         }
