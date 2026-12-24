@@ -1483,17 +1483,22 @@ impl<'a> Exec<'_, 'a> {
     /// A value that names the register or is still a load is copied into a
     /// temporary: after `lock cmpxchg [rcx], edx` the register is the value
     /// returned, and `[rcx]` may be the one stored. The register's pending
-    /// value then reads the copy, so the load is made once.
+    /// value then reads the copy, so the load is made once. A byte or a word
+    /// lands in a variable of its own ([`Exec::old_value`]), so there the
+    /// register's name still reads what it held.
     ///
     /// # Arguments
     ///
     /// * `key` - The register.
     /// * `value` - What the instruction reads of it.
-    fn hold_replaced(&mut self, key: Key, value: &Expr) -> Expr {
+    /// * `bits` - Operand width.
+    fn hold_replaced(&mut self, key: Key, value: &Expr, bits: u8) -> Expr {
         if self.flags_needed == 0 {
             return value.clone();
         }
-        let held = self.tmp_if(value.clone(), &|e| e.mem_dependent() || e.mentions(key));
+        let held = self.tmp_if(value.clone(), &|e| {
+            e.mem_dependent() || (replaces_register(bits) && e.mentions(key))
+        });
         if let Some(pending) = self.env.vals.get_mut(&key) {
             *pending = pending.subst(value, &held);
         }
@@ -1506,7 +1511,8 @@ impl<'a> Exec<'_, 'a> {
     /// value (so the store happened). A stored value computed from an
     /// expected one that was loaded reads the same load, and so does one
     /// computed from a second load of the same address: the environment
-    /// holds no difference between them.
+    /// holds no difference between them. A byte or a word writes only that
+    /// part of rax.
     ///
     /// # Arguments
     ///
@@ -1514,21 +1520,25 @@ impl<'a> Exec<'_, 'a> {
     /// * `bits` - Operand width.
     pub(super) fn cmpxchg(&mut self, instr: &Instruction, bits: u8) {
         let rax_key = self.canon(self.rax());
-        let read = self.reg_read(sized_register(self.rax(), bits));
-        let mut expected = self.hold_replaced(rax_key, &read);
+        let accumulator = sized_register(self.rax(), bits);
+        let read = self.reg_read(accumulator);
+        let mut expected = self.hold_replaced(rax_key, &read, bits);
         let mut new = self.val(instr, 1);
         if read.mem_dependent() {
             new = new.subst(&read, &expected);
         }
-        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], Some(rax_key));
-        self.clobber_around(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
-        self.declare(rax_key, self.word_ty());
-        self.atomic_line(rax_key, &format!("cmpxchg{bits}"), &[&loc, &expected, &new]);
+        let replaced = replaces_register(bits).then_some(rax_key);
+        let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], replaced);
+        let old = self.old_value(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
+        self.atomic_line(old, &format!("cmpxchg{bits}"), &[&loc, &expected, &new]);
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
-            Flags::Cmp(Expr::Var(rax_key), expected, bits)
+            Flags::Cmp(Expr::Var(old), expected, bits)
         } else {
-            Flags::Cmp(expected, Expr::Var(rax_key), bits)
+            Flags::Cmp(expected, Expr::Var(old), bits)
         };
+        if !replaces_register(bits) {
+            self.reg_write(accumulator, Expr::Var(old));
+        }
     }
 
     /// The memory an atomic read-modify-write touches, once its effect is
@@ -1541,7 +1551,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `instr` - The instruction.
     /// * `flight` - Its other operands, rewritten in place where the writes
     ///   that come before it change what they read.
-    /// * `replaced` - The register it gives the old value, if any. Once the
+    /// * `replaced` - The register it replaces whole, if any. Once the
     ///   operands are read nothing reads its pending value, which is dropped
     ///   where flags are read later: written out here, it would put the
     ///   register's name into an operand those flags read.
@@ -1581,6 +1591,26 @@ impl<'a> Exec<'_, 'a> {
             format!("{} = {name}({});", n.key(result), shown.join(", "))
         });
         self.record(EffectKind::Unmodeled);
+    }
+
+    /// Returns the variable an atomic's line gives the old value to: the
+    /// register it loads, forgotten first ([`Exec::clobber_around`]), or for
+    /// a byte or a word, which leaves the rest of the register as it was, a
+    /// temporary the caller writes into it ([`Exec::reg_write`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register.
+    /// * `loc` - The atomic's memory operand.
+    /// * `flight` - Its other operands.
+    /// * `bits` - Operand width.
+    fn old_value(&mut self, key: Key, loc: &mut Expr, flight: &mut [&mut Expr], bits: u8) -> Key {
+        if !replaces_register(bits) {
+            return self.fresh_tmp(Ty::from_bits(bits));
+        }
+        self.clobber_around(key, loc, flight, bits);
+        self.declare(key, self.word_ty());
+        key
     }
 
     /// Forgets the register an atomic loads, keeping right the operands the
@@ -1625,11 +1655,10 @@ impl<'a> Exec<'_, 'a> {
     /// * `instr` - The instruction.
     /// * `bits` - Operand width.
     pub(super) fn xadd(&mut self, instr: &Instruction, bits: u8) {
-        let (old, add) = if self.ctx.symbolic_only {
+        let (old, add, loaded) = if self.ctx.symbolic_only {
             let (old, add) = (self.val(instr, 0), self.val(instr, 1));
             self.store(instr, fold(Op::Add, old.clone(), add.clone(), bits));
-            self.reg_write(instr.op1_register(), old.clone());
-            (old, add)
+            (old.clone(), add, Some(old))
         } else {
             self.xadd_line(instr, bits)
         };
@@ -1638,6 +1667,9 @@ impl<'a> Exec<'_, 'a> {
         } else {
             Flags::Add(old, add, bits)
         };
+        if let Some(loaded) = loaded {
+            self.reg_write(instr.op1_register(), loaded);
+        }
     }
 
     /// Writes the `xaddN` line of [`Exec::xadd`].
@@ -1649,22 +1681,25 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// # Returns
     ///
-    /// The old value and the addend, as the lines after it read them.
-    fn xadd_line(&mut self, instr: &Instruction, bits: u8) -> (Expr, Expr) {
+    /// The old value and the addend, as the lines after it read them, and
+    /// the value the register is yet to be written with, where the line did
+    /// not assign it.
+    fn xadd_line(&mut self, instr: &Instruction, bits: u8) -> (Expr, Expr, Option<Expr>) {
         let key = self.canon(instr.op1_register());
         let read = self.val(instr, 1);
-        let mut add = self.hold_replaced(key, &read);
+        let mut add = self.hold_replaced(key, &read, bits);
         let read_after = self.flags_needed != 0;
         let mut known = Some(self.val(instr, 0)).filter(|old| {
             read_after && !old.mentions(key) && !old.mem_dependent() && !old.reads_frame(&|_| true)
         });
         let mut flight = vec![&mut add];
         flight.extend(known.as_mut());
-        let mut loc = self.atomic_location(instr, &mut flight, Some(key));
-        self.clobber_around(key, &mut loc, &mut flight, bits);
-        self.declare(key, self.word_ty());
-        self.atomic_line(key, &format!("xadd{bits}"), &[&loc, &add]);
-        (known.unwrap_or(Expr::Var(key)), add)
+        let replaced = replaces_register(bits).then_some(key);
+        let mut loc = self.atomic_location(instr, &mut flight, replaced);
+        let result = self.old_value(key, &mut loc, &mut flight, bits);
+        self.atomic_line(result, &format!("xadd{bits}"), &[&loc, &add]);
+        let loaded = (!replaces_register(bits)).then_some(Expr::Var(result));
+        (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
 
     /// Emits a `lock`-prefixed read-modify-write as an atomic intrinsic.
@@ -2428,6 +2463,16 @@ impl<'a> Exec<'_, 'a> {
             self.env.slot_bits.remove(&o);
         }
     }
+}
+
+/// Tells whether a write of `bits` bits replaces a general register whole:
+/// a byte or a word leaves the rest of it as it was.
+///
+/// # Arguments
+///
+/// * `bits` - The width written.
+fn replaces_register(bits: u8) -> bool {
+    bits >= Ty::U32.bits()
 }
 
 /// Recognizes a write to the try level, `[ebp-4]`, in a 32-bit function
