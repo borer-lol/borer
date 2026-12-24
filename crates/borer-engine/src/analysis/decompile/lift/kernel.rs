@@ -54,13 +54,17 @@ pub(in crate::analysis::decompile) enum KernelArity {
 
 impl KernelArity {
     /// Returns how many arguments the Linux system call of a name takes,
-    /// `None` when the C library declares no function of that name, or one
-    /// of a variable list [`VariadicCall`] does not know.
+    /// `None` when it packs none in memory ([`syscalls::packed_arguments`])
+    /// and the C library declares no function of that name, or one of a
+    /// variable list [`VariadicCall`] does not know.
     ///
     /// # Arguments
     ///
     /// * `name` - The call's name.
     pub(in crate::analysis::decompile) fn of(name: &str) -> Option<Self> {
+        if let Some(count) = syscalls::packed_arguments(name) {
+            return Some(Self::Exactly(count));
+        }
         let d = crate::analysis::typelib::declared(name, BinaryFormat::Elf)?;
         let fixed = d.params.len();
         Some(if d.variadic {
