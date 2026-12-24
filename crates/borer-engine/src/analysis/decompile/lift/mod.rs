@@ -43,6 +43,7 @@ mod shared;
 mod shifts;
 mod state;
 pub(crate) mod stated;
+mod status;
 mod step;
 mod strings;
 mod switch;
@@ -72,6 +73,7 @@ pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
+pub(in crate::analysis::decompile) use status::Status;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,10 +224,10 @@ pub(super) struct Env {
     /// wrote since. The text has no name for that, so the slot's own
     /// variable is not its value.
     pub rooms: BTreeSet<i64>,
-    /// The operands of the last x87 compare whose outcome sits in the
-    /// status word (`fcom`, `fcompp`, `ficomp`), until `fnstsw ax; sahf`
-    /// moves it into the flags; `None` where paths disagree.
-    pub fpu_cmp: Option<(Expr, Expr)>,
+    /// The last x87 compare whose outcome sits in the status word (`fcom`,
+    /// `fcompp`, `ficomp`), until `fnstsw ax; sahf` moves it into the
+    /// flags; `None` where paths disagree.
+    pub status: Option<Status>,
     /// Registers and stack slots some instruction wrote since the last
     /// call, on every path here; empty at the entry, where a register holds
     /// only what the caller left. A call whose callee states no arity passes
@@ -310,7 +312,7 @@ impl Env {
             unset: RegSet::default(),
             inherited: RegSet::default(),
             rooms: BTreeSet::new(),
-            fpu_cmp: None,
+            status: None,
             fresh: Written::default(),
             touched: RegSet::default(),
             clobbered: RegSet::default(),
@@ -462,9 +464,8 @@ impl Env {
         if self.df != other.df {
             self.df = None;
         }
-        if self.fpu_cmp != other.fpu_cmp {
-            self.fpu_cmp = None;
-        }
+        let status = self.status.take().zip(other.status.as_ref());
+        self.status = status.and_then(|(status, other)| status.meet(other));
         self
     }
 
