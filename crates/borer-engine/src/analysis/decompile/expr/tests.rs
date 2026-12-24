@@ -425,3 +425,28 @@ fn literals_compact() {
     assert_eq!(compact_literal("\"f.IsValid()\"", "x"), "\"f.IsValid()\"");
     assert_eq!(compact_literal("\"a/b.h\"", "x"), "\"a/b.h\"");
 }
+
+/// A variable points where the value assigned to it does.
+///
+/// The address stepped back by an index may land anywhere, and one frame
+/// address less another is a length.
+///
+/// # Panics
+///
+/// When a base or a floor is another.
+#[test]
+fn a_frame_pointer_stepped_back_has_no_floor() {
+    let minus = |l: &Expr, r: &Expr| Expr::Bin(Op::Sub, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, start) = (Key::Tmp(1), Expr::Sp(-0x20));
+    let p = Expr::Var(key);
+    let bit = super::mask(Expr::Var(Key::Param(0)), 1);
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&start));
+    assert_eq!(p.frame_base(&held), Some(-0x20));
+    assert_eq!(p.frame_floor(&held), Some(-0x20));
+    assert_eq!(minus(&start, &bit).frame_floor(&held), Some(-0x21));
+    assert_eq!(minus(&p, &start).frame_base(&held), None);
+    held.join(key, held.of(&minus(&p, &bit)));
+    assert_eq!(p.frame_base(&held), Some(-0x20));
+    assert_eq!(p.frame_floor(&held), None);
+}
