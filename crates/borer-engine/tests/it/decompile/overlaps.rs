@@ -1157,6 +1157,60 @@ fn an_unmodeled_arm64_store_ends_the_constant_it_may_overwrite() {
     assert!(text.contains("return local_18;"), "{text}");
 }
 
+/// An A32 word the decoder does not know may read and write any slot: the
+/// store pending at one stands before it, and the slot is read again after.
+#[test]
+fn an_a32_word_with_no_known_address_touches_every_slot() {
+    for word in [
+        0xe1ad_3f90, // ASM: strexd r3, r0, r1, [sp]
+        0xe10d_0091, // ASM: swp r0, r1, [sp]
+    ] {
+        let words = [
+            0xe24d_d008, // ASM: sub sp, sp, #8
+            0xe58d_2000, // ASM: str r2, [sp]
+            word,
+            0xe59d_0000, // ASM: ldr r0, [sp]
+            0xe28d_d008, // ASM: add sp, sp, #8
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        let text = lifted_words(Arch::Arm, &words);
+        ordered(&text, "local_8 = a3;", "/* asm: ");
+        assert!(text.contains("return local_8;"), "{text}");
+    }
+}
+
+/// So may an arm64 word of the scalable vector extension.
+#[test]
+fn an_arm64_scalable_word_touches_every_slot() {
+    let words = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_07e1, // ASM: str x1, [sp, #8]
+        0xe5e0_e3e0, // ASM: st1d {z0.d}, p0, [sp]
+        0xf940_07e0, // ASM: ldr x0, [sp, #8]
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    ordered(&text, "local_18 = a2;", "/* asm: ");
+    assert!(text.contains("return local_18;"), "{text}");
+}
+
+/// So may a RISC-V system call: a register that holds a slot's old value is
+/// read before it.
+#[test]
+fn a_slot_is_read_before_the_riscv_system_call_that_may_write_it() {
+    let words = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x0081_3583, // ASM: ld a1, 8(sp)
+        0x0000_0073, // ASM: ecall
+        0x00b5_4533, // ASM: xor a0, a0, a1
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    let text = lifted_words(Arch::RiscV64, &words);
+    ordered(&text, "= local_8;", "/* asm: ecall");
+}
+
 /// The high word of a slot read before a dword store to the slot is read
 /// before it in 32-bit x86 code.
 #[test]

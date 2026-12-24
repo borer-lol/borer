@@ -32,6 +32,7 @@ pub(in crate::analysis::decompile) use shape::{
 
 use super::Ctx;
 use super::expr::{Cc, Cond, Expr, Flags, Key, Op, fold};
+use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -444,22 +445,12 @@ impl Lift<'_, '_> {
         }
     }
 
-    /// Forgets what memory held before an instruction that may write it,
-    /// its pending stack stores written out first.
+    /// Forgets what memory held before an instruction that may read and
+    /// write any of it. What was read from memory is written out before the
+    /// pending stack stores, so each load stands where the machine ran it.
     fn forget_memory(&mut self) {
         self.ex.protect_memory();
-        let slots: Vec<Key> = self
-            .ex
-            .env
-            .vals
-            .keys()
-            .copied()
-            .filter(|k| matches!(k, Key::Slot(_)))
-            .collect();
-        for k in slots {
-            self.ex.materialize(k, &mut Vec::new(), None);
-            self.ex.clobber(k);
-        }
+        self.ex.settle_unmodeled(None, Touch::Update);
     }
 
     /// Lifts an instruction without a model: keeps its assembly as a
@@ -481,9 +472,6 @@ impl Lift<'_, '_> {
                 | ROp::Float(rv::FOp::Store { .. })
         );
         if memory {
-            if let Some(p) = &mut self.ex.ctx.probe {
-                p.asm();
-            }
             self.forget_memory();
         }
         let mut written = i.registers().writes;
