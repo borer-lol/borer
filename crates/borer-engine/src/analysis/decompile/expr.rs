@@ -986,15 +986,19 @@ fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 impl Cond {
     /// The lowest frame offset the flags operands read through a computed
     /// address from ([`Expr::frame_read_base`]).
-    fn frame_read_base(&self) -> Option<i64> {
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn frame_read_base(&self, held: &reach::FramePointers) -> Option<i64> {
         match &self.flags {
             Flags::Cmp(l, r, _)
             | Flags::Float(l, r, _)
             | Flags::FCmp(_, l, r, _)
             | Flags::Test(l, r, _)
-            | Flags::Add(l, r, _) => min_opt(l.frame_read_base(), r.frame_read_base()),
-            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.frame_read_base(),
-            Flags::Shift(e, _, c) => min_opt(e.frame_read_base(), c.frame_read_base()),
+            | Flags::Add(l, r, _) => min_opt(l.frame_read_base(held), r.frame_read_base(held)),
+            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.frame_read_base(held),
+            Flags::Shift(e, _, c) => min_opt(e.frame_read_base(held), c.frame_read_base(held)),
             Flags::Unknown => None,
         }
     }

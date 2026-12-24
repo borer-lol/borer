@@ -73,6 +73,7 @@ use crate::isa::x86::{
 
 use super::abi::Conv;
 use super::arch::{self, Lifter};
+use super::expr::reach::FramePointers;
 use super::expr::{
     CastKind, Cond, Expr, Flags, IntCast, Key, Op, TLS_BASE, Ty, UnOp, a64_code, either_width,
     fold, known_bits, unary,
@@ -82,9 +83,7 @@ use super::floats::{
 };
 use super::helper::{Helper, eval_call};
 use super::lift::region::STORE_BYTES_MAX;
-use super::lift::{
-    ArgAt, Call, Callee, Effect, EffectKind, Env, Exec, Routine, Shown, try_level_store,
-};
+use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
@@ -1179,7 +1178,7 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
                         if covers(o, u64::from(ty.bits() / 8).max(1)) {
                             return false;
                         }
-                    } else if Exec::frame_base(a).is_some() {
+                    } else if a.frame_base(&FramePointers::default()).is_some() {
                         return false;
                     }
                     reads.push(a);
@@ -1617,7 +1616,8 @@ fn machine_word<M: Bench>(emu: &M, at: u64, n: u64, width: u8) -> Option<u64> {
 /// * `sp0` - The stack pointer at the function's entry.
 /// * `width` - The register width, 32 or 64.
 fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
-    addr.frame_floor().is_some_and(|k| {
+    let held = FramePointers::default();
+    addr.frame_floor(&held).is_some_and(|k| {
         let past = at.wrapping_sub(sp0.wrapping_add_signed(k));
         past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0
     })

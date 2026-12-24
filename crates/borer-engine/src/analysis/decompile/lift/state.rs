@@ -979,7 +979,8 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `e` - The value that escaped (an argument, a stored value, a store address).
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
-        if let Some(k) = e.min_sp() {
+        let held = e.frame_base(&self.env.pointers);
+        if let Some(k) = e.min_sp().into_iter().chain(held).min() {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
         }
     }
@@ -999,7 +1000,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `ty` - Its type, the temporary's declaration.
     /// * `keys` - The variables that may be written out ([`Exec::pending`]).
     pub(super) fn hold_pending_reads(&mut self, e: Expr, ty: Ty, keys: &[Key]) -> Expr {
-        if keys.iter().any(|k| e.may_read(*k)) {
+        if keys.iter().any(|k| e.may_read(*k, &self.env.pointers)) {
             self.tmp_of(&e, ty)
         } else {
             e
@@ -1018,7 +1019,9 @@ impl<'a> Exec<'_, 'a> {
         match addr {
             Expr::Sp(_) => addr,
             Expr::Bin(op @ (Op::Add | Op::Sub), l, r)
-                if Self::frame_base(&l).is_some() || Self::frame_base(&r).is_some() =>
+                if [&l, &r]
+                    .iter()
+                    .any(|e| e.frame_base(&self.env.pointers).is_some()) =>
             {
                 let l = self.hold_index(*l, keys);
                 let r = self.hold_index(*r, keys);
@@ -1364,7 +1367,7 @@ impl<'a> Exec<'_, 'a> {
         stack.push(key);
         self.protect_readers(key, stack, live);
         stack.pop();
-        self.protect_flags(&|e: &Expr| e.may_read(key));
+        self.protect_flag_readers(key);
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
@@ -1403,7 +1406,9 @@ impl<'a> Exec<'_, 'a> {
         }
         let class = self.env.class_of_expr(self.ctx, val);
         let (array, block) = (self.env.is_tls_array(val), self.env.is_tls_block(val));
+        let pointer = self.env.pointers.of(val);
         self.env.forget_object(key);
+        self.env.pointers.join(key, pointer);
         if let Some(c) = class {
             self.env.classes.insert(key, c);
         }
@@ -1653,7 +1658,7 @@ impl<'a> Exec<'_, 'a> {
     ///   in the text that changes it.
     /// * `bits` - Their width.
     fn clobber_around(&mut self, key: Key, loc: &mut Expr, flight: &mut [&mut Expr], bits: u8) {
-        let written = self.written_with(&|_, v| v.may_read(key));
+        let written = self.written_with(&|_, v| v.may_read(key, &self.env.pointers));
         let ty = Ty::from_bits(bits);
         let mut held: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
         let addr = match loc {
@@ -1716,7 +1721,10 @@ impl<'a> Exec<'_, 'a> {
         let mut add = self.hold_replaced(key, &read, bits);
         let read_after = self.flags_needed != 0;
         let mut known = Some(self.val(instr, 0)).filter(|old| {
-            read_after && !old.mentions(key) && !old.mem_dependent() && !old.reads_frame(&|_| true)
+            read_after
+                && !old.mentions(key)
+                && !old.mem_dependent()
+                && !old.reads_frame(&self.env.pointers, &|_| true)
         });
         let mut flight = vec![&mut add];
         flight.extend(known.as_mut());
@@ -1943,7 +1951,7 @@ impl<'a> Exec<'_, 'a> {
             .env
             .vals
             .iter()
-            .filter(|(k, v)| **k != key && v.may_read(key))
+            .filter(|(k, v)| **k != key && v.may_read(key, &self.env.pointers))
             .map(|(k, _)| *k)
             .collect();
         for x in readers {
@@ -1984,7 +1992,7 @@ impl<'a> Exec<'_, 'a> {
                         && **v != Expr::Var(**k)
                         && (first(**k, v)
                             || v.any_var(&|j| writes.contains(&j))
-                            || highest.is_some_and(|slot| v.may_read(slot)))
+                            || highest.is_some_and(|slot| v.may_read(slot, &self.env.pointers)))
                 })
                 .map(|(k, _)| *k)
                 .collect();
@@ -2186,6 +2194,17 @@ impl<'a> Exec<'_, 'a> {
         if self.assume.is_some_and(|(k, ..)| stale(&Expr::Var(k))) {
             self.assume = None;
         }
+    }
+
+    /// Copies pending flag operands that may read variable `key` into
+    /// temporaries before it changes ([`Exec::protect_flags`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    fn protect_flag_readers(&mut self, key: Key) {
+        let held = self.env.pointers.clone();
+        self.protect_flags(&|e: &Expr| e.may_read(key, &held));
     }
 
     /// Copies pending flag operands matching `pred` into temporaries so the
@@ -2465,6 +2484,7 @@ impl<'a> Exec<'_, 'a> {
         if self.emit {
             self.record(EffectKind::Assign(key, e.clone(), ty.bits()));
         }
+        self.env.pointers.join(key, self.env.pointers.of(e));
         Expr::Var(key)
     }
 
@@ -2479,7 +2499,7 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn clobber(&mut self, key: Key) {
         self.end_fact(&|e: &Expr| e.is_var(key));
         self.protect_readers(key, &mut Vec::new(), None);
-        self.protect_flags(&|e: &Expr| e.may_read(key));
+        self.protect_flag_readers(key);
         self.env.vals.remove(&key);
         self.env.forget_object(key);
         self.env.narrow.remove(&key);

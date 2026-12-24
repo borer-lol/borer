@@ -726,7 +726,7 @@ fn edge<'e>(
 ) -> Edge<'e> {
     let phis = phi_keys(out, succs, ins, live, processed, Some(current));
     let mut assigned: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(&out.vals, phis, |k| {
+    close_readers(out, phis, |k| {
         (!lift::is_register(k) || succs.iter().any(|&s| live.is_live(s, k))) && assigned.insert(k)
     });
     let written = |k: Key| Some((k, out.vals.get(&k)?));
@@ -734,6 +734,49 @@ fn edge<'e>(
         out,
         assigned: assigned.into_iter().filter_map(written).collect(),
     }
+}
+
+/// Returns what each predecessor of a join leaves over its edge ([`edge`]).
+///
+/// # Arguments
+///
+/// * `preds` - The predecessors that have run.
+/// * `outs` - OUT environments per block.
+/// * `succs` - Successor block indices per block.
+/// * `ins` - IN environments per block.
+/// * `live` - Liveness oracle.
+/// * `processed` - Which blocks the dataflow has run at least once.
+/// * `current` - The join and its IN, once nothing more is dropped from it.
+fn exits<'e>(
+    preds: &[usize],
+    outs: &'e [Env],
+    succs: &[Vec<usize>],
+    ins: &[Env],
+    live: &Live,
+    processed: &[bool],
+    current: (usize, &Env),
+) -> Vec<Edge<'e>> {
+    preds
+        .iter()
+        .map(|&p| edge(&outs[p], &succs[p], ins, live, processed, current))
+        .collect()
+}
+
+/// Tells whether a variable may point into the stack frame past a join
+/// ([`Env::points_at_frame`]).
+///
+/// # Arguments
+///
+/// * `preds` - The predecessors that have run.
+/// * `outs` - OUT environments per block.
+/// * `last` - The state the join had, where it may lose no pointer.
+/// * `join` - The state at the join.
+fn points_at_frame(preds: &[usize], outs: &[Env], last: Option<&Env>, join: &Env) -> bool {
+    preds
+        .iter()
+        .map(|&p| &outs[p])
+        .chain(last)
+        .any(|env| env.points_at_frame(join))
 }
 
 /// Forgets variable `k` in an environment, including flags that read it.
@@ -810,9 +853,9 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
         }
     }
     let mut marked: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(&out.vals, phis, |x| marked.insert(x));
+    close_readers(out, phis, |x| marked.insert(x));
     let mut gone: BTreeSet<Key> = BTreeSet::new();
-    close_readers(&m.vals, marked.iter().copied().collect(), |x| {
+    close_readers(m, marked.iter().copied().collect(), |x| {
         m.vals.contains_key(&x) && gone.insert(x)
     });
     for x in gone {
@@ -821,34 +864,35 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     marked
 }
 
-/// Runs `take` over every variable whose value in `vals` may read a
+/// Runs `take` over every variable whose value in `env` may read a
 /// variable of `start` ([`Expr::may_read`]), or one `take` accepted.
 ///
 /// A lone variable is answered by a scan; with more than one to ask
 /// about, or once a scan names a reader, the values are indexed by what
 /// each may read ([`ReadIndex`]), so each later question costs its
-/// readers. The index is of this one map, which no caller can swap.
+/// readers. The index is of this one state, which no caller can swap.
 ///
 /// # Arguments
 ///
-/// * `vals` - The values, by variable.
+/// * `env` - The state that holds the values.
 /// * `start` - The variables first asked about.
 /// * `take` - Tells whether a reader is new, so its own readers are asked
 ///   about too.
-fn close_readers(vals: &BTreeMap<Key, Expr>, start: Vec<Key>, mut take: impl FnMut(Key) -> bool) {
-    let mut index = (start.len() > 1).then(|| ReadIndex::of(vals));
+fn close_readers(env: &Env, start: Vec<Key>, mut take: impl FnMut(Key) -> bool) {
+    let mut index = (start.len() > 1).then(|| ReadIndex::of(env));
     let mut work = start;
     while let Some(k) = work.pop() {
         let found = match &index {
             Some(index) => index.readers(k),
             None => {
-                let found: Vec<Key> = vals
+                let found: Vec<Key> = env
+                    .vals
                     .iter()
-                    .filter(|&(&x, e)| x != k && e.may_read(k))
+                    .filter(|&(&x, e)| x != k && e.may_read(k, &env.pointers))
                     .map(|(&x, _)| x)
                     .collect();
                 if !found.is_empty() {
-                    index = Some(ReadIndex::of(vals));
+                    index = Some(ReadIndex::of(env));
                 }
                 found
             }
@@ -868,18 +912,18 @@ struct ReadIndex {
 }
 
 impl ReadIndex {
-    /// Returns the index of `vals`.
+    /// Returns the index of the values of `env`.
     ///
     /// # Arguments
     ///
-    /// * `vals` - The values, by variable.
-    fn of(vals: &BTreeMap<Key, Expr>) -> Self {
+    /// * `env` - The state that holds them.
+    fn of(env: &Env) -> Self {
         let mut names: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         let mut based = Vec::new();
         let mut read = Vec::new();
-        for (&x, e) in vals {
+        for (&x, e) in &env.vals {
             read.clear();
-            if let Some(b) = e.reads(&mut read) {
+            if let Some(b) = e.reads(&mut read, &env.pointers) {
                 based.push((b, x));
             }
             read.sort_unstable();
@@ -1327,12 +1371,12 @@ pub(super) fn dataflow<L: Lifter>(
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
                     held = held.filter(|(k, ..)| !assigned.contains(k));
                 }
+                let left = |m: &Env| exits(&active, &outs, succs, &ins, live, &processed, (b, m));
                 if joined && active.iter().any(|&p| outs[p].knows_object(ctx)) {
-                    let edges: Vec<Edge<'_>> = active
-                        .iter()
-                        .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, (b, &m)))
-                        .collect();
-                    m.join_objects(ctx, &edges, last);
+                    m.join_objects(ctx, &left(&m), last);
+                }
+                if points_at_frame(&active, &outs, last, &m) {
+                    m.join_pointers(&left(&m), last);
                 }
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]
@@ -1985,7 +2029,7 @@ mod tests {
             let readers: Vec<Key> = out
                 .vals
                 .iter()
-                .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k))
+                .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k, &out.pointers))
                 .map(|(x, _)| *x)
                 .collect();
             marked.extend(readers.iter().copied());
@@ -1995,7 +2039,7 @@ mod tests {
             let readers: Vec<Key> = m
                 .vals
                 .iter()
-                .filter(|(x, e)| **x != k && e.may_read(k))
+                .filter(|(x, e)| **x != k && e.may_read(k, &m.pointers))
                 .map(|(x, _)| *x)
                 .collect();
             for x in readers {
@@ -2105,7 +2149,7 @@ mod tests {
     }
 
     /// Draws an environment of known values, with slot widths and, at
-    /// times, flags that read a variable.
+    /// times, flags that read a variable and one that holds a frame address.
     ///
     /// # Arguments
     ///
@@ -2121,6 +2165,10 @@ mod tests {
         }
         if draw.below(2) == 0 {
             env.flags = drawn_flags(draw, 1);
+        }
+        if draw.below(2) == 0 {
+            let at = env.pointers.of(&Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
+            env.pointers.join(draw.pick(&KEYS), at);
         }
         env
     }

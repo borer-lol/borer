@@ -179,7 +179,8 @@ impl Exec<'_, '_> {
     /// * `key` - The register.
     pub(in crate::analysis::decompile) fn show(&mut self, key: Key) {
         let keeps = |v: &Expr| {
-            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_))) || Self::frame_base(v).is_some()
+            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_)))
+                || v.frame_base(&self.env.pointers).is_some()
         };
         let held = self.env.vals.get(&key).cloned();
         let Some(at) = held.filter(keeps) else {

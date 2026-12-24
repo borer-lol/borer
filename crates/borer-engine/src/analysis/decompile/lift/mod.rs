@@ -76,6 +76,7 @@ use crate::isa::x86::{
 };
 
 use super::abi::{self, Conv, FASTCALL_X86, conv};
+use super::expr::reach::FramePointers;
 use super::expr::{
     Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty, UnOp, bare,
     bitcast, either_width, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary,
@@ -181,6 +182,9 @@ pub(super) struct Env {
     pub tls_arrays: BTreeSet<Key>,
     /// Text variables holding this module's TLS block, likewise.
     pub tls_blocks: BTreeSet<Key>,
+    /// Text variables that may hold an address into the stack frame, from
+    /// the statement that last assigned each on some path here.
+    pub pointers: FramePointers,
     /// Width in bits of the value a text variable holds when it is narrower
     /// than the register: a call's result (the callee's declared return
     /// type, or the widest read any of its callers makes) or a value that
@@ -275,6 +279,7 @@ impl Env {
             slot_types: BTreeMap::new(),
             tls_arrays: BTreeSet::new(),
             tls_blocks: BTreeSet::new(),
+            pointers: FramePointers::default(),
             narrow: FxHashMap::default(),
             unset: RegSet::default(),
             fpu_cmp: None,
@@ -394,6 +399,9 @@ impl Env {
         });
         raise(&mut self.wide_reads, &other.wide_reads);
         raise(&mut self.wide_stores, &other.wide_stores);
+        for (k, at) in other.pointers.entries() {
+            self.pointers.join(k, Some(at));
+        }
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));
@@ -444,8 +452,9 @@ impl Env {
         self.clobbered.insert(k);
     }
 
-    /// Forgets the class of the object a text variable points at and that
-    /// it holds the TLS array or block, once its text value is another.
+    /// Forgets the class of the object a text variable points at, that it
+    /// holds the TLS array or block and that it points into the frame, once
+    /// its text value is another.
     ///
     /// # Arguments
     ///
@@ -454,6 +463,7 @@ impl Env {
         self.classes.remove(&k);
         self.tls_arrays.remove(&k);
         self.tls_blocks.remove(&k);
+        self.pointers.forget(k);
     }
 
     /// Returns the value of a variable, its own text value when unknown.

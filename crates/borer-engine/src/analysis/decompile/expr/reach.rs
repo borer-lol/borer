@@ -1,6 +1,9 @@
 //! What a computed frame address may reach: the slots a read through it
 //! may read, and the lowest it may land on.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use super::{Expr, Key, Op, Ty, known_bits, min_opt};
 
 /// One read of the stack frame ([`Expr::reads_frame`]).
@@ -12,6 +15,102 @@ pub(in crate::analysis::decompile) enum FrameRead {
     Named(i64),
     /// Through a computed address: any slot from an offset up.
     From(i64),
+}
+
+/// Where in the stack frame an address points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct FramePointer {
+    /// The offset it is based on ([`Expr::frame_base`]).
+    base: i64,
+    /// The lowest offset it may land on ([`Expr::frame_floor`]), `None` when
+    /// it may land anywhere.
+    floor: Option<i64>,
+}
+
+/// The registers and temporaries whose text value is an address into the
+/// stack frame, once a statement assigned it: the name alone does not say so.
+///
+/// A slot is none of them, since a read of one is a load and names no
+/// variable.
+///
+/// PERF: the state that holds this is copied for every block, so a copy
+/// shares the map until one of the two changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct FramePointers(Arc<BTreeMap<Key, FramePointer>>);
+
+impl FramePointers {
+    /// Tells whether no variable holds such an address.
+    pub(in crate::analysis::decompile) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the variables that hold one, each with where it points.
+    pub(in crate::analysis::decompile) fn entries(
+        &self,
+    ) -> impl Iterator<Item = (Key, FramePointer)> {
+        self.0.iter().map(|(&k, &at)| (k, at))
+    }
+
+    /// Returns where a value points, `None` when it is no address into the
+    /// frame.
+    ///
+    /// An address below the floor of the one it is computed from may land
+    /// anywhere: a loop that steps down would otherwise find a lower floor
+    /// on every pass.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    pub(in crate::analysis::decompile) fn of(&self, v: &Expr) -> Option<FramePointer> {
+        let base = v.frame_base(self)?;
+        let steps_below = |lo: i64| {
+            v.any_var(&|k| {
+                self.0
+                    .get(&k)
+                    .and_then(|from| from.floor)
+                    .is_some_and(|from| lo < from)
+            })
+        };
+        let floor = v.frame_floor(self).filter(|&lo| !steps_below(lo));
+        Some(FramePointer { base, floor })
+    }
+
+    /// Adds where a variable may point: on one more path, or at all once
+    /// nothing is known of it ([`FramePointers::forget`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `at` - Where it points there ([`FramePointers::of`]), `None` for no
+    ///   address into the frame.
+    pub(in crate::analysis::decompile) fn join(&mut self, k: Key, at: Option<FramePointer>) {
+        let Some(at) = at else {
+            return;
+        };
+        match k {
+            Key::Slot(_) | Key::Global(..) | Key::Param(_) => return,
+            Key::Reg(_) | Key::Tmp(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {}
+        }
+        let held = self.0.get(&k).copied();
+        let joined = held.map_or(at, |held| FramePointer {
+            base: held.base.min(at.base),
+            floor: held.floor.zip(at.floor).map(|(a, b)| a.min(b)),
+        });
+        if held != Some(joined) {
+            Arc::make_mut(&mut self.0).insert(k, joined);
+        }
+    }
+
+    /// Forgets where a variable points, once its text value is another.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(in crate::analysis::decompile) fn forget(&mut self, k: Key) {
+        if self.0.contains_key(&k) {
+            Arc::make_mut(&mut self.0).remove(&k);
+        }
+    }
 }
 
 impl Expr {
@@ -26,11 +125,12 @@ impl Expr {
     /// # Arguments
     ///
     /// * `k` - The variable.
-    pub(in crate::analysis::decompile) fn may_read(&self, k: Key) -> bool {
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn may_read(&self, k: Key, held: &FramePointers) -> bool {
         self.mentions(k)
             || (Expr::base_reads(i64::MIN, k)
                 && self
-                    .frame_read_base()
+                    .frame_read_base(held)
                     .is_some_and(|b| Expr::base_reads(b, k)))
     }
 
@@ -45,14 +145,19 @@ impl Expr {
     /// # Arguments
     ///
     /// * `keys` - Where the variables named go.
-    pub(in crate::analysis::decompile) fn reads(&self, keys: &mut Vec<Key>) -> Option<i64> {
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn reads(
+        &self,
+        keys: &mut Vec<Key>,
+        held: &FramePointers,
+    ) -> Option<i64> {
         let named = std::cell::RefCell::new(std::mem::take(keys));
         self.any_var(&|v| {
             named.borrow_mut().push(v);
             false
         });
         *keys = named.into_inner();
-        self.frame_read_base()
+        self.frame_read_base(held)
     }
 
     /// Tells whether a read through a computed frame address from `base`
@@ -71,32 +176,36 @@ impl Expr {
     ///
     /// # Arguments
     ///
+    /// * `held` - The variables that hold a frame address.
     /// * `pred` - Predicate over a read.
     pub(in crate::analysis::decompile) fn reads_frame(
         &self,
+        held: &FramePointers,
         pred: &dyn Fn(FrameRead) -> bool,
     ) -> bool {
         match self {
             Expr::Deref(a, ty) => match **a {
                 Expr::Sp(o) => pred(FrameRead::At(o, *ty)),
                 _ => {
-                    a.frame_read_from()
+                    a.frame_read_from(held)
                         .is_some_and(|b| pred(FrameRead::From(b)))
-                        || a.reads_frame(pred)
+                        || a.reads_frame(held, pred)
                 }
             },
             Expr::Var(Key::Slot(o)) => pred(FrameRead::Named(*o)),
             Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => false,
-            Expr::Bin(_, l, r) => l.reads_frame(pred) || r.reads_frame(pred),
+            Expr::Bin(_, l, r) => l.reads_frame(held, pred) || r.reads_frame(held, pred),
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.reads_frame(pred)
+                e.reads_frame(held, pred)
             }
-            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(|a| a.reads_frame(pred)),
-            Expr::Cond(c) => c.flags.any_operand(&|e| e.reads_frame(pred)),
+            Expr::Call(_, args) | Expr::Helper(_, args) => {
+                args.iter().any(|a| a.reads_frame(held, pred))
+            }
+            Expr::Cond(c) => c.flags.any_operand(&|e| e.reads_frame(held, pred)),
             Expr::Ternary(c, a, b) => {
-                c.flags.any_operand(&|e| e.reads_frame(pred))
-                    || a.reads_frame(pred)
-                    || b.reads_frame(pred)
+                c.flags.any_operand(&|e| e.reads_frame(held, pred))
+                    || a.reads_frame(held, pred)
+                    || b.reads_frame(held, pred)
             }
         }
     }
@@ -104,42 +213,79 @@ impl Expr {
     /// The lowest frame offset the expression reads through a computed
     /// address from ([`Expr::frame_floor`]): `k` for `*(&local + x)`, never
     /// for a slot read whole.
-    pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn frame_read_base(
+        &self,
+        held: &FramePointers,
+    ) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,
-                _ => min_opt(a.frame_read_from(), a.frame_read_base()),
+                _ => min_opt(a.frame_read_from(held), a.frame_read_base(held)),
             },
             Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => None,
-            Expr::Bin(_, l, r) => min_opt(l.frame_read_base(), r.frame_read_base()),
+            Expr::Bin(_, l, r) => min_opt(l.frame_read_base(held), r.frame_read_base(held)),
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.frame_read_base()
+                e.frame_read_base(held)
             }
             Expr::Call(_, args) | Expr::Helper(_, args) => {
-                args.iter().filter_map(Expr::frame_read_base).min()
+                args.iter().filter_map(|a| a.frame_read_base(held)).min()
             }
-            Expr::Cond(c) => c.frame_read_base(),
+            Expr::Cond(c) => c.frame_read_base(held),
             Expr::Ternary(c, a, b) => min_opt(
-                c.frame_read_base(),
-                min_opt(a.frame_read_base(), b.frame_read_base()),
+                c.frame_read_base(held),
+                min_opt(a.frame_read_base(held), b.frame_read_base(held)),
             ),
+        }
+    }
+
+    /// The frame offset a computed address is based on: `Sp(k)` alone or a
+    /// variable that holds a frame address, plus other terms (`&local_28 +
+    /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
+    /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
+    /// null), never a stack address read out of memory.
+    ///
+    /// The address may land below it ([`Expr::frame_floor`]). One frame
+    /// address less another is a length (`p - &local_28`), and no address.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn frame_base(&self, held: &FramePointers) -> Option<i64> {
+        match self {
+            Expr::Sp(k) => Some(*k),
+            Expr::Var(k) => held.0.get(k).map(|at| at.base),
+            Expr::Bin(Op::Add, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
+            Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
+            Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
+            _ => None,
         }
     }
 
     /// The lowest frame offset the expression's value can point at, as an
     /// address: `k` for `&local_k + x`, never through a value loaded from
     /// memory.
-    pub(super) fn frame_address(&self) -> Option<i64> {
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn frame_address(&self, held: &FramePointers) -> Option<i64> {
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Bin(_, l, r) => min_opt(l.frame_address(), r.frame_address()),
+            Expr::Var(k) => held.0.get(k).map(|at| at.base),
+            Expr::Bin(op, l, r) => match (op, l.frame_address(held), r.frame_address(held)) {
+                (Op::Sub, Some(_), Some(_)) => None,
+                (_, l, r) => min_opt(l, r),
+            },
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
-                e.frame_address()
+                e.frame_address(held)
             }
-            Expr::Ternary(_, a, b) => min_opt(a.frame_address(), b.frame_address()),
+            Expr::Ternary(_, a, b) => min_opt(a.frame_address(held), b.frame_address(held)),
             Expr::Const(_)
             | Expr::Str(_)
-            | Expr::Var(_)
             | Expr::FConst(..)
             | Expr::Deref(..)
             | Expr::Call(..)
@@ -151,9 +297,13 @@ impl Expr {
     /// The lowest frame offset a read through the expression as a computed
     /// address reads: any where it has no floor, `None` when it is no frame
     /// address.
-    fn frame_read_from(&self) -> Option<i64> {
-        self.frame_address()
-            .map(|_| self.frame_floor().unwrap_or(i64::MIN))
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn frame_read_from(&self, held: &FramePointers) -> Option<i64> {
+        self.frame_address(held)
+            .map(|_| self.frame_floor(held).unwrap_or(i64::MIN))
     }
 
     /// Returns the lowest frame offset a frame address may land on: its base,
@@ -164,13 +314,17 @@ impl Expr {
     /// and no further down than its bound from one it is subtracted from
     /// (`&local_8 - (a3 & 1) * 4`).
     ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    ///
     /// # Returns
     ///
     /// `None` when the address may land anywhere: its index is not provably
     /// small, so it may be negative (`&local_88 + (int64_t)a4 * 16`) or wrap
     /// the address space (`&local_418 + rcx * 8` for an `rcx` near `2^61`),
     /// or it is no frame address.
-    pub(in crate::analysis::decompile) fn frame_floor(&self) -> Option<i64> {
+    pub(in crate::analysis::decompile) fn frame_floor(&self, held: &FramePointers) -> Option<i64> {
         /// Largest index that cannot wrap an address around.
         const SMALL: u64 = 1 << 31;
         /// An upper bound of `e`'s unsigned value, when one is known.
@@ -189,8 +343,8 @@ impl Expr {
             }
         }
         /// The bound of an index, when it is small and no frame address.
-        fn index(e: &Expr) -> Option<i64> {
-            if e.frame_address().is_some() {
+        fn index(e: &Expr, held: &FramePointers) -> Option<i64> {
+            if e.frame_address(held).is_some() {
                 return None;
             }
             i64::try_from(bound(e).min(SMALL + 1))
@@ -199,15 +353,15 @@ impl Expr {
         }
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Bin(Op::Add, l, r) => match (index(l), index(r)) {
-                (None, Some(_)) => l.frame_floor(),
-                (Some(_), None) => r.frame_floor(),
+            Expr::Var(k) => held.0.get(k)?.floor,
+            Expr::Bin(Op::Add, l, r) => match (index(l, held), index(r, held)) {
+                (None, Some(_)) => l.frame_floor(held),
+                (Some(_), None) => r.frame_floor(held),
                 (Some(_), Some(_)) | (None, None) => None,
             },
-            Expr::Bin(Op::Sub, l, r) => l.frame_floor()?.checked_sub(index(r)?),
+            Expr::Bin(Op::Sub, l, r) => l.frame_floor(held)?.checked_sub(index(r, held)?),
             Expr::Const(_)
             | Expr::Str(_)
-            | Expr::Var(_)
             | Expr::FConst(..)
             | Expr::Deref(..)
             | Expr::Bin(..)

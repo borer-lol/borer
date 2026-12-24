@@ -377,10 +377,11 @@ impl Exec<'_, '_> {
         stored: Option<(&mut Expr, Ty)>,
     ) {
         let wide = std::mem::take(&mut self.env.wide_reads);
+        let held = self.env.pointers.clone();
         let word = self.ctx.conv.word;
         let over = |o: i64, len: i64| o != k && ranges_overlap(o, len, k, bytes);
         let reads = |e: &Expr| {
-            e.reads_frame(&|read| match read {
+            e.reads_frame(&held, &|read| match read {
                 FrameRead::At(o, Ty::U128) => {
                     over(o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX))
                 }
@@ -400,10 +401,11 @@ impl Exec<'_, '_> {
             let written = self.written_with(&|r, _| {
                 readers.binary_search(&r).is_ok() || covered.iter().any(|&(o, _)| r == Key::Slot(o))
             });
-            written.iter().any(|r| v.may_read(*r))
+            written.iter().any(|r| v.may_read(*r, &held))
         };
         if let Some((v, ty)) = stored
-            && ((settles && reads(v)) || (pending.iter().any(|r| v.may_read(*r)) && changes(v)))
+            && ((settles && reads(v))
+                || (pending.iter().any(|r| v.may_read(*r, &held)) && changes(v)))
         {
             *v = self.tmp_of(v, ty);
         }
@@ -428,10 +430,10 @@ impl Exec<'_, '_> {
     ///
     /// * `pred` - Predicate over a variable and its value.
     fn frame_readers(&mut self, pred: &dyn Fn(Key, &Expr) -> bool) -> Vec<Key> {
-        let vals = &self.env.vals;
+        let (vals, held) = (&self.env.vals, &self.env.pointers);
         let readers = self.readers.get_or_insert_with(|| {
             vals.iter()
-                .filter(|(_, v)| v.reads_frame(&|_| true))
+                .filter(|(_, v)| v.reads_frame(held, &|_| true))
                 .map(|(k, _)| *k)
                 .collect()
         });
@@ -457,7 +459,7 @@ impl Exec<'_, '_> {
         let Some(readers) = &mut self.readers else {
             return;
         };
-        if v.reads_frame(&|_| true) {
+        if v.reads_frame(&self.env.pointers, &|_| true) {
             readers.insert(k);
         } else {
             readers.remove(&k);
@@ -510,8 +512,8 @@ impl Exec<'_, '_> {
             _ => None,
         };
         let addr = word.map_or_else(|| self.addr(instr, op), |(addr, _)| addr);
-        let reads =
-            Self::frame_base(&addr).is_some() && access_reads(self.info.info(instr).op_access(op));
+        let reads = addr.frame_base(&self.env.pointers).is_some()
+            && access_reads(self.info.info(instr).op_access(op));
         reads.then_some(addr)
     }
 
@@ -567,7 +569,7 @@ impl Exec<'_, '_> {
             if !repeats(instr) {
                 return Some((at, memory_len(m.memory_size())));
             }
-            if self.env.df != Some(false) && Self::frame_base(&at).is_some() {
+            if self.env.df != Some(false) && at.frame_base(&self.env.pointers).is_some() {
                 return None;
             }
             let len = self
@@ -647,7 +649,7 @@ impl Exec<'_, '_> {
             (Expr::Sp(k), Some(n)) => {
                 Some(Region::Span(self.read_start(*k, n), k.saturating_add(n)))
             }
-            _ => Self::region(at, None, false),
+            _ => self.region(at, None, false),
         }
     }
 
@@ -670,7 +672,7 @@ impl Exec<'_, '_> {
     ///
     /// The address to access.
     pub(super) fn settle_computed(&mut self, addr: Expr, stored: Option<(&mut Expr, Ty)>) -> Expr {
-        let Some(region) = Self::region(&addr, None, false) else {
+        let Some(region) = self.region(&addr, None, false) else {
             return addr;
         };
         let pending = self.pending(true);
@@ -789,7 +791,7 @@ impl Exec<'_, '_> {
     ///
     /// * `at` - The address.
     pub(in crate::analysis::decompile) fn write_out_over(&mut self, at: &Expr) {
-        if let Some(region) = Self::region(at, None, false) {
+        if let Some(region) = self.region(at, None, false) {
             self.write_out_slots(region);
         }
     }
@@ -867,7 +869,9 @@ impl Exec<'_, '_> {
             .filter(|&o| !whole(o))
             .map(Key::Slot)
             .collect();
-        let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
+        let pointers = self.env.pointers.clone();
+        let read_around =
+            |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k, &pointers));
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
             return false;
         }
@@ -935,7 +939,7 @@ impl Exec<'_, '_> {
     pub(super) fn settle_atomic(&mut self, addr: &mut Expr, ty: Ty, flight: &mut [&mut Expr]) {
         let len = u32::try_from(bytes_of(ty.bits())).ok();
         let bytes = len.map(|n| Expr::Const(u64::from(n)));
-        let Some(region) = Self::region(addr, bytes.as_ref(), false) else {
+        let Some(region) = self.region(addr, bytes.as_ref(), false) else {
             return;
         };
         let word = self.ctx.conv.word;
@@ -946,7 +950,7 @@ impl Exec<'_, '_> {
         };
         let pending = self.pending(true);
         for e in flight.iter_mut() {
-            **e = if self.flags_needed != 0 && e.reads_frame(&changed) {
+            **e = if self.flags_needed != 0 && e.reads_frame(&self.env.pointers, &changed) {
                 self.tmp_of(e, ty)
             } else {
                 self.hold_pending_reads(e.clone(), ty, &pending)
@@ -962,30 +966,6 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The frame offset a computed address is based on: `Sp(k)` alone, plus
-    /// other terms (`&local_28 + (eax >> 5) * 4`) or less one (`&local_8 -
-    /// r2 * 4`), or the lower of a choice's two arms (`a2 ?: &local_58`,
-    /// which is the slot when `a2` is null), never a stack address read out
-    /// of memory.
-    ///
-    /// The address may land below it ([`Expr::frame_floor`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `addr` - The address.
-    pub(in crate::analysis::decompile) fn frame_base(addr: &Expr) -> Option<i64> {
-        match addr {
-            Expr::Sp(k) => Some(*k),
-            Expr::Bin(Op::Add, l, r) => Self::frame_base(l).or_else(|| Self::frame_base(r)),
-            Expr::Bin(Op::Sub, l, _) => Self::frame_base(l),
-            Expr::Ternary(_, a, b) => match (Self::frame_base(a), Self::frame_base(b)) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            },
-            _ => None,
-        }
-    }
-
     /// Returns the stores an access of the frame may touch
     /// ([`Exec::settle_frame_region`]).
     ///
@@ -998,9 +978,10 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` when the address is none of the frame.
-    fn region(addr: &Expr, len: Option<&Expr>, backward: bool) -> Option<Region> {
-        Self::frame_base(addr)?;
-        let Some(lo) = addr.frame_floor().filter(|_| !backward) else {
+    fn region(&self, addr: &Expr, len: Option<&Expr>, backward: bool) -> Option<Region> {
+        let held = &self.env.pointers;
+        addr.frame_base(held)?;
+        let Some(lo) = addr.frame_floor(held).filter(|_| !backward) else {
             return Some(Region::Any);
         };
         let len = match len {
@@ -1046,7 +1027,7 @@ impl Exec<'_, '_> {
         backward: bool,
         writes: bool,
     ) {
-        if let Some(region) = Self::region(addr, len, backward) {
+        if let Some(region) = self.region(addr, len, backward) {
             self.settle_region(region, writes);
         }
     }
@@ -1074,11 +1055,12 @@ impl Exec<'_, '_> {
         backward: bool,
         flight: &mut [(&mut Expr, Ty)],
     ) {
-        let Some(region) = Self::region(addr, len, backward) else {
+        let Some(region) = self.region(addr, len, backward) else {
             return;
         };
         let pending = |k: Key| self.env.vals.contains_key(&k);
-        let may_change = |e: &Expr| e.any_var(&pending) || e.reads_frame(&|_| true);
+        let may_change =
+            |e: &Expr| e.any_var(&pending) || e.reads_frame(&self.env.pointers, &|_| true);
         if !self.ctx.symbolic_only
             && (may_change(addr) || flight.iter().any(|(e, _)| may_change(e)))
         {
