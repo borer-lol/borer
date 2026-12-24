@@ -1890,29 +1890,12 @@ enum Last {
 ///
 /// * `i` - The instruction.
 fn last_write(i: &Insn) -> Option<Last> {
-    if i.flow() == Flow::Call {
+    if i.flow() == Flow::Call || i.calls_out() {
         return None;
     }
-    let base = if let Op::Load { addr, .. }
-    | Op::Store { addr, .. }
-    | Op::LoadDual { addr, .. }
-    | Op::StoreDual { addr, .. } = i.op
-        && addr.index != Index::Offset
-    {
-        Some(addr.base)
-    } else if let Op::Ldm { rn, wback, .. }
-    | Op::Stm { rn, wback, .. }
-    | Op::VLdm { rn, wback, .. }
-    | Op::VStm { rn, wback, .. } = i.op
-    {
-        wback.then_some(rn)
-    } else if let Op::Neon { transfer, .. } = i.op {
-        transfer.filter(|t| t.wback).map(|t| t.at)
-    } else {
-        None
-    };
-    let mut w = i.registers().writes;
-    w.retain(|r| Some(*r) != base);
+    let regs = i.registers();
+    let mut w = regs.writes;
+    w.retain(|r| Some(*r) != regs.base);
     if w.contains(&a32::Reg::R(0)) {
         Some(Last::Int)
     } else if w.contains(&a32::Reg::D(0)) {

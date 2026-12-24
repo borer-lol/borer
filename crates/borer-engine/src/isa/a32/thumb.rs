@@ -1099,13 +1099,18 @@ fn long_mul(h1: u32, h2: u32) -> Op {
 /// The coprocessor space: the VFP instructions ([`vfp`]) and Advanced
 /// SIMD.
 ///
+/// Under a top four bits of `1111`, coprocessors 8 to 13 are Advanced SIMD
+/// and later VFP instructions; the others are the second forms of the
+/// coprocessor instructions (`mrc2`).
+///
 /// # Arguments
 ///
 /// * `h1` - The first halfword.
 /// * `h2` - The second.
 fn coprocessor(h1: u32, h2: u32) -> Op {
     let w = (h1 << 16) | h2;
-    if (h1 >> 12) & 0xf == 0xf || (h1 >> 8) & 0xf == 0xf {
+    let simd = matches!((h1 >> 12, (h2 >> 8) & 0xf), (0xf, 8..=13));
+    if simd || (h1 >> 8) & 0xf == 0xf {
         return vfp::neon(w, false);
     }
     vfp::decode(w)

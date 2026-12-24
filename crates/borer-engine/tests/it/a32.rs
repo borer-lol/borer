@@ -25,6 +25,7 @@ use borer_engine::program::{Arch, BinaryFormat, Program};
 
 mod predicates;
 mod transfers;
+mod unmodeled;
 
 /// Where the ELF's code is mapped.
 pub(crate) const ELF_TEXT: u64 = 0x1_0080;

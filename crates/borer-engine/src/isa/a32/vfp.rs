@@ -33,7 +33,7 @@ fn core(w: u32, at: u32) -> Reg {
 /// * `at` - Where the four-bit field starts.
 /// * `extra` - Where the extra bit is.
 /// * `double` - Whether the register is a double.
-fn vreg(w: u32, at: u32, extra: u32, double: bool) -> Reg {
+pub(super) fn vreg(w: u32, at: u32, extra: u32, double: bool) -> Reg {
     let field = u8::try_from((w >> at) & 0xf).unwrap_or(0);
     let x = u8::from(bit(w, extra));
     if double {

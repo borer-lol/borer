@@ -11,7 +11,7 @@ use super::{
 ///
 /// * `w` - The word.
 /// * `at` - The field's lowest bit.
-fn reg(w: u32, at: u32) -> Reg {
+pub(super) fn reg(w: u32, at: u32) -> Reg {
     Reg::R(u8::try_from((w >> at) & 0xf).unwrap_or(0))
 }
 
@@ -21,7 +21,7 @@ fn reg(w: u32, at: u32) -> Reg {
 ///
 /// * `w` - The word.
 /// * `at` - The bit.
-fn bit(w: u32, at: u32) -> bool {
+pub(super) fn bit(w: u32, at: u32) -> bool {
     (w >> at) & 1 == 1
 }
 

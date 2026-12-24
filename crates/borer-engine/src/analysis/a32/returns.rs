@@ -79,8 +79,8 @@ struct Exits {
     /// The direct callees whose result some path hands back, by a call
     /// before a return or a jump into them.
     calls: Vec<u64>,
-    /// Some path hands back what an indirect call left, or ran past
-    /// [`BLOCKS_MAX`] blocks.
+    /// Some path hands back what an indirect call or a call out of the
+    /// program ([`Insn::calls_out`]) left, or ran past [`BLOCKS_MAX`] blocks.
     unknown: bool,
 }
 
@@ -290,6 +290,7 @@ fn exits(program: &Program, analysis: &Analysis, f: &Function) -> Exits {
                     .is_some_and(|next| closing_nop(next) || unwinds(next))
                     .then_some(Exit::Nop),
                 Op::Bl { .. } | Op::Blx { .. } | Op::BlxReg { .. } => Some(Exit::Call(i.target())),
+                _ if i.calls_out() => Some(Exit::Call(None)),
                 _ => (super::last_write(i) == Some(super::Last::Int)).then_some(Exit::Own),
             });
         match last {
