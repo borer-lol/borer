@@ -614,6 +614,10 @@ impl Writer<'_> {
                     self.byte(5);
                     self.byte(crate::isa::rv::code(*r));
                 }
+                ArgAt::Room(o) => {
+                    self.byte(6);
+                    self.signed(*o);
+                }
             }
             self.expr(e);
         }
@@ -920,6 +924,7 @@ impl Reader<'_> {
                 3 => ArgAt::A64(a64_reg(self.byte()?)?),
                 4 => ArgAt::A32(crate::isa::a32::from_code(self.byte()?)?),
                 5 => ArgAt::Rv(crate::isa::rv::from_code(self.byte()?)?),
+                6 => ArgAt::Room(self.signed()?),
                 _ => return None,
             };
             args.push((at, self.expr()?));
@@ -1208,5 +1213,30 @@ mod tests {
         assert_eq!(packed.block(1, 0x2000), Some(Vec::new()));
         assert_eq!(packed.block(2, 0x3000), Some(other));
         assert_eq!(packed.block(3, 0x4000), None);
+    }
+
+    /// A word a call only made room for unpacks as one, at its offset.
+    #[test]
+    fn a_room_unpacks_as_it_was() {
+        let effects = vec![Effect {
+            at: 0x1000,
+            kind: EffectKind::Call(Box::new(Call {
+                callee: Callee::Direct(0x5000),
+                args: vec![
+                    (ArgAt::Stack(0, 32), Expr::Const(5)),
+                    (ArgAt::Room(4), Expr::Var(Key::Tmp(1))),
+                ],
+                result: None,
+                result2: None,
+                noreturn: false,
+                shown: Shown::Statement,
+                short: false,
+                contradicted: false,
+            })),
+        }];
+        let mut bytes = Vec::new();
+        pack(&effects, 0x1000, &mut bytes);
+        let packed = Packed::new(std::iter::once(bytes));
+        assert_eq!(packed.block(0, 0x1000), Some(effects));
     }
 }

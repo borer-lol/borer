@@ -190,7 +190,8 @@ pub(crate) fn call_sites(
 }
 
 /// Lays a call's recorded arguments out by the position the callee reads
-/// each from, `?` filling a position nothing was recorded for.
+/// each from, `?` filling a position nothing was recorded for and a stack
+/// word the caller only made room in.
 ///
 /// A register argument takes its slot in the convention; on a 32-bit
 /// target the registers (`this`, a `__fastcall` pair) come first in the
@@ -237,7 +238,7 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
                 conv.slot(r).unwrap_or(next)
             }
             ArgAt::Reg(_) | ArgAt::Operand | ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => next,
-            ArgAt::Stack(off, _) => {
+            ArgAt::Stack(off, _) | ArgAt::Room(off) => {
                 let first = if regs_a64 > 0 {
                     regs_a64
                 } else if bitness == 32 {
@@ -258,7 +259,7 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
             placed.resize(pos + 1, None);
         }
         if let Some(slot) = placed.get_mut(pos) {
-            *slot = Some(argument(e, n));
+            *slot = (!matches!(at, ArgAt::Room(_))).then(|| argument(e, n));
         }
     }
     placed

@@ -134,7 +134,8 @@ pub(super) enum Pass {
 /// Symbolic machine state at one program point.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Env {
-    /// Known values by text variable; an absent key means "its own text value".
+    /// Known values by text variable; an absent key means "its own text
+    /// value", but for a slot in [`Env::rooms`].
     pub vals: BTreeMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
     pub slot_bits: BTreeMap<i64, u8>,
@@ -198,6 +199,16 @@ pub(super) struct Env {
     /// the stack; no other register is pushed for that, and `eax` and `edx`
     /// carry a call's result out.
     pub unset: RegSet,
+    /// Registers unset at the entry ([`Env::unset`]) that no call clobbered
+    /// since on some path here: one may still hold what the caller left in
+    /// it, a `this` no parameter was found for, so a push of it may pass a
+    /// value.
+    pub inherited: RegSet,
+    /// Stack words that hold what a call left in a pushed register
+    /// ([`Exec::makes_room`]) on every path here, by offset, and nothing
+    /// wrote since. The text has no name for that, so the slot's own
+    /// variable is not its value.
+    pub rooms: BTreeSet<i64>,
     /// The operands of the last x87 compare whose outcome sits in the
     /// status word (`fcom`, `fcompp`, `ficomp`), until `fnstsw ax; sahf`
     /// moves it into the flags; `None` where paths disagree.
@@ -282,6 +293,8 @@ impl Env {
             pointers: FramePointers::default(),
             narrow: FxHashMap::default(),
             unset: RegSet::default(),
+            inherited: RegSet::default(),
+            rooms: BTreeSet::new(),
             fpu_cmp: None,
             fresh: Written::default(),
             touched: RegSet::default(),
@@ -311,6 +324,7 @@ impl Env {
             .filter(|r| matches!(**r, Register::ECX | Register::RAX) && !params.contains(r))
             .map(|r| Key::Reg(*r))
             .collect();
+        env.inherited = env.unset;
         for r in params {
             if let Some(i) = conv.param_pos(*r, params)
                 && let Ok(i) = u8::try_from(i)
@@ -413,6 +427,8 @@ impl Env {
             (_, w) => w == Some(v),
         });
         self.unset &= other.unset;
+        self.inherited |= other.inherited;
+        self.rooms.retain(|o| other.rooms.contains(o));
         self.fresh.meet(&other.fresh);
         self.touched |= other.touched;
         self.clobbered |= other.clobbered;
@@ -435,6 +451,17 @@ impl Env {
             self.fpu_cmp = None;
         }
         self
+    }
+
+    /// Notes that a register holds what a call left in one, which the text
+    /// has no name for ([`Env::unset`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(super) fn empty(&mut self, k: Key) {
+        self.unset.insert(k);
+        self.inherited.remove(&k);
     }
 
     /// Forgets the value of a register a call may change and what its text

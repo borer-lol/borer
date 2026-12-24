@@ -1853,7 +1853,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                                 *bits,
                             ),
                             ArgAt::Reg(r) if r.is_gpr() => (machine.reg(*r, width)?, 64),
-                            ArgAt::Reg(_) | ArgAt::Operand => continue,
+                            ArgAt::Room(_) | ArgAt::Reg(_) | ArgAt::Operand => continue,
                             ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => continue,
                         };
                         claims.push(Claimed {

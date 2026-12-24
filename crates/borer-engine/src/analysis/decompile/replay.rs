@@ -612,6 +612,7 @@ impl Replay for arch::X86 {
             ArgAt::Reg(r) if r.is_gpr() => reg_value(emu, r, width),
             ArgAt::Reg(_)
             | ArgAt::Stack(..)
+            | ArgAt::Room(_)
             | ArgAt::Operand
             | ArgAt::A64(_)
             | ArgAt::A32(_)
@@ -3306,16 +3307,15 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     }
                 }
                 let rsp_now = t.emu.register(<L::Rig<'p> as Bench>::SP).unwrap_or(t.rsp);
+                *out.unreadable.entry(Claim::Argument).or_default() += c.rooms();
                 for (at, arg) in &c.args {
                     let (machine, stored) = if let ArgAt::Stack(off, bits) = at {
-                        let word = u64::from(self.width / 8);
-                        let at = rsp_now.wrapping_add_signed(*off);
-                        (machine_word(&t.emu, at, word, self.width), *bits)
+                        let (at, word) = (rsp_now.wrapping_add_signed(*off), self.width / 8);
+                        (machine_word(&t.emu, at, u64::from(word), self.width), *bits)
                     } else {
                         (L::register_value(&t.emu, *at, self.width), 64)
                     };
                     let Some(m) = machine else { continue };
-                    let bits = value_lane(arg, self.width).min(stored.max(8));
                     let text = t.text.eval(arg);
                     self.compare(
                         t,
@@ -3326,7 +3326,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         || format!("{at:?}"),
                         text,
                         m,
-                        bits,
+                        value_lane(arg, self.width).min(stored.max(8)),
                         false,
                         || format!("{arg:?}"),
                     );

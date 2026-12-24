@@ -77,6 +77,17 @@ pub(in crate::analysis::decompile) struct Call {
     pub(in crate::analysis::decompile) contradicted: bool,
 }
 
+impl Call {
+    /// Returns how many of its arguments are words the caller only made
+    /// room for ([`ArgAt::Room`]), which no check can read.
+    pub(in crate::analysis::decompile) fn rooms(&self) -> usize {
+        self.args
+            .iter()
+            .filter(|(at, _)| matches!(at, ArgAt::Room(_)))
+            .count()
+    }
+}
+
 /// What a call calls.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::analysis::decompile) enum Callee {
@@ -110,6 +121,11 @@ pub(in crate::analysis::decompile) enum ArgAt {
     /// call (or the jump, for a tail call), of which the caller stored
     /// this many bits (`mov [rsp+0x30], di` stores 16).
     Stack(i64, u8),
+    /// In the stack word this many bytes above the stack pointer at the
+    /// call, which the caller only made room for
+    /// ([`Env::rooms`](super::Env::rooms)): the text passes a variable
+    /// nothing sets and claims nothing of the value.
+    Room(i64),
     /// Nowhere in particular: the operand of a routine the text names for
     /// an instruction.
     Operand,

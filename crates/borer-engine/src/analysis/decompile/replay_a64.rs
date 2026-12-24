@@ -258,6 +258,7 @@ impl Replay for A64 {
     fn register_value(emu: &Machine<'_>, at: ArgAt, _width: u8) -> Option<u64> {
         match at {
             ArgAt::A64(r) => reg_value(emu, r),
+            ArgAt::Room(_) => None,
             ArgAt::Reg(_) | ArgAt::Stack(..) | ArgAt::Operand | ArgAt::A32(_) | ArgAt::Rv(_) => {
                 None
             }
