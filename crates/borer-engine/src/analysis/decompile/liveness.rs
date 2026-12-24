@@ -774,11 +774,12 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 ///
 /// A variable the predecessor writes out as a phi holds its own text value
 /// in the block from then on, unless the value written is a stable constant
-/// the block carries as well. The predecessor writes out before such a
-/// variable every value of its own that reads it, and before those every
-/// value that reads one of them; every value of the block that reads any
-/// variable written out is unknown too, and so is every value that reads
-/// one of those.
+/// the block carries as well. Flags that read it hold its text value before
+/// that write, constant or not, so they are unknown in the block. The
+/// predecessor writes out before such a variable every value of its own
+/// that reads it, and before those every value that reads one of them;
+/// every value of the block that reads any variable written out is unknown
+/// too, and so is every value that reads one of those.
 ///
 /// PERF: the readers of each environment are found by [`close_readers`],
 /// which indexes it once when more than one variable is asked about, so a
@@ -798,6 +799,9 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 /// Every variable the predecessor assigns at its end: the phis and the
 /// values of its own it writes out before them.
 fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
+    if phis.iter().any(|&k| m.flags.mentions(k)) {
+        m.flags = Flags::Unknown;
+    }
     for &k in &phis {
         let v = out.vals.get(&k);
         let stable = v.is_some_and(|v| !v.any_var(&|_| true));
@@ -1958,6 +1962,9 @@ mod tests {
     /// * `out` - The predecessor's OUT environment.
     /// * `phis` - The variables the predecessor writes out.
     fn forget_assigned_plain(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
+        if phis.iter().any(|&k| m.flags.mentions(k)) {
+            m.flags = Flags::Unknown;
+        }
         let changed: Vec<Key> = phis
             .iter()
             .copied()
