@@ -1534,8 +1534,8 @@ impl Cond {
             Flags::Add(l, r, bits) => {
                 let sum = fold(Op::Add, l.clone(), r.clone(), *bits);
                 match cc.0 {
-                    C::e => format!("{} == 0", paren_if_lower(&sum, n, 6)),
-                    C::ne => format!("{} != 0", paren_if_lower(&sum, n, 6)),
+                    C::e => zero_compare(n, &sum, *bits, "=="),
+                    C::ne => zero_compare(n, &sum, *bits, "!="),
                     C::s => signed_sign(n, *bits, &sum, "<"),
                     C::ns => signed_sign(n, *bits, &sum, ">="),
                     C::l => sum_relation(n, l, r, *bits, "<"),
@@ -1567,17 +1567,17 @@ impl Cond {
                         h = Helper::SAddO(*bits)
                     ),
                     C::be => format!(
-                        "({h}({}, {}) != 0 || {} == 0)",
+                        "({h}({}, {}) != 0 || {})",
                         number(l, n, false).0,
                         number(r, n, false).0,
-                        paren_if_lower(&sum, n, 6),
+                        zero_compare(n, &sum, *bits, "=="),
                         h = Helper::UAddO(*bits)
                     ),
                     C::a => format!(
-                        "({h}({}, {}) == 0 && {} != 0)",
+                        "({h}({}, {}) == 0 && {})",
                         number(l, n, false).0,
                         number(r, n, false).0,
-                        paren_if_lower(&sum, n, 6),
+                        zero_compare(n, &sum, *bits, "!="),
                         h = Helper::UAddO(*bits)
                     ),
                     C::p | C::np => parity(n, cc, &sum),
