@@ -5,6 +5,8 @@ use crate::a32::thumb::replayed;
 use crate::a32_image::Code;
 use crate::values::overlaps::{lifted, lifted_words};
 use crate::{program32, program64, runs_agree};
+use borer_engine::analysis::render::check_generated;
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Section};
 
 /// Where [`program32`] enters.
@@ -58,6 +60,33 @@ fn an_sse_compare_keeps_the_double_a_store_overwrites() {
         0xc3, // ASM: ret
     ];
     runs_agree(&program64(&wide), 0x1_4000_1000);
+}
+
+/// The text of each condition over an x87 compare of two parameters answers
+/// as the binary does, on a NaN too: `!(a <= b)` is not what `ja` asks.
+#[test]
+fn each_condition_of_an_x87_compare_runs_as_the_binary_on_a_nan() {
+    for set in [0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x9a, 0x9b] {
+        let p = program64(&[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movsd [rsp+8],xmm0
+            0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x10, // ASM: movsd [rsp+0x10],xmm1
+            0xdd, 0x44, 0x24, 0x08, // ASM: fld qword [rsp+8]
+            0xdc, 0x5c, 0x24, 0x10, // ASM: fcomp qword [rsp+0x10]
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0x9e, // ASM: sahf
+            0x0f, set, 0xc0, // ASM: setcc al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0xc3, // ASM: ret
+        ]);
+        runs_agree(&p, 0x1_4000_1000);
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let runs = check_generated(&p, &a, &o, 0x1_4000_1000, 64, 1, 20_000).unwrap_or_default();
+        assert!(
+            runs.iter().any(|(args, _)| args.contains("NAN")),
+            "{runs:?}"
+        );
+    }
 }
 
 /// A store between an x87 compare and the read of its status word leaves
