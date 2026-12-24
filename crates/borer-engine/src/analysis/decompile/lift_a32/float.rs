@@ -32,7 +32,7 @@ fn ty(r: Reg) -> Ty {
 /// # Arguments
 ///
 /// * `r` - The register.
-fn bits(r: Reg) -> u16 {
+pub(super) fn bits(r: Reg) -> u16 {
     match r {
         Reg::D(_) => 64,
         Reg::R(_) | Reg::S(_) => 32,

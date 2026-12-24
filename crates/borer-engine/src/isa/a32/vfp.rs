@@ -157,10 +157,40 @@ fn core_move(w: u32, double: bool) -> Op {
         (7, false) if !double && (w >> 16) & 0xf == 1 => Op::Vmsr { rt },
         _ => Op::Neon {
             core: bit(w, 20).then_some(rt),
+            at: None,
             base: None,
+            bytes: None,
             stores: false,
         },
     }
+}
+
+/// Returns how many bytes an Advanced SIMD element or structure load or
+/// store moves.
+///
+/// # Arguments
+///
+/// * `w` - The word, in the A32 layout.
+///
+/// # Returns
+///
+/// `None` for a load to all lanes and for a word that names no transfer.
+fn transfer_bytes(w: u32) -> Option<u32> {
+    /// The bytes of a `D` register.
+    const REGISTER: u32 = 8;
+    let kind = (w >> 8) & 0xf;
+    if bit(w, 23) {
+        let (size, elements) = (kind >> 2, (kind & 3) + 1);
+        return (size < 3).then_some(elements << size);
+    }
+    let registers = match kind {
+        7 => 1,
+        8..=10 => 2,
+        4..=6 => 3,
+        0..=3 => 4,
+        _ => return None,
+    };
+    Some(registers * REGISTER)
 }
 
 /// An Advanced SIMD instruction outside the core moves: what its effect
@@ -178,7 +208,9 @@ pub(super) fn neon(w: u32, element: bool) -> Op {
     let rn = core(w, 16);
     Op::Neon {
         core: None,
+        at: element.then_some(rn),
         base: (element && w & 0xf != 0xf).then_some(rn),
+        bytes: element.then(|| transfer_bytes(w)).flatten(),
         stores: element && !bit(w, 21),
     }
 }

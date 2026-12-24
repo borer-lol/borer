@@ -899,9 +899,14 @@ pub enum Op {
     Neon {
         /// The core register a move from a lane writes.
         core: Option<Reg>,
+        /// The base register of an element or structure load or store.
+        at: Option<Reg>,
         /// The base register an element or structure load or store writes
         /// back.
         base: Option<Reg>,
+        /// How many bytes an element or structure load or store moves,
+        /// where the word says it.
+        bytes: Option<u32>,
         /// Whether it stores to memory.
         stores: bool,
     },
