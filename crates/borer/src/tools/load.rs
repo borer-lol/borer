@@ -321,6 +321,7 @@ impl BorerServer {
         let program = Arc::new(program);
         let loaded = (apply_pdb, entry_file_offset, raw);
         let (previous, dropped) = self.install(Arc::clone(&program), packs, loaded);
+        self.start_analysis(&program);
         if !dropped.names.is_empty() || !dropped.comments.is_empty() {
             let previous = previous.map_or_else(
                 || "the previous binary".to_owned(),

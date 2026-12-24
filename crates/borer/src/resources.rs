@@ -447,7 +447,9 @@ impl BorerServer {
     /// Each row names the op, what it answered, how long the fastest of
     /// its runs took, and the throughput where bytes name one: the numbers
     /// an agent compares against the machine it sits on. Timings are
-    /// wall-clock and differ run to run; the rows and counts never do.
+    /// wall-clock and differ run to run; the rows and counts never do. When
+    /// an analysis a load started runs as the scans begin or end, a last
+    /// line says the times shared the cores with it.
     ///
     /// # Errors
     ///
@@ -479,6 +481,7 @@ impl BorerServer {
                 let result = op();
                 (best.min(t.elapsed()), result)
             }
+            let shared = lock(&self.background).is_running();
             let mut out = String::from("# bench: op rows elapsed throughput\n");
             let va = p.entry.unwrap_or(p.image_base);
             let head: Option<[u8; 4]> = p
@@ -537,6 +540,9 @@ impl BorerServer {
                     out,
                     "grep -\t-\t-\tquery borer://index once to build the index first"
                 );
+            }
+            if shared || lock(&self.background).is_running() {
+                out.push_str("# the analysis load_binary started ran beside these scans, so the times are slower than on idle cores; read borer://bench again\n");
             }
             Ok(out)
         })
@@ -622,7 +628,7 @@ impl BorerServer {
                 |n| n.to_string_lossy().into_owned(),
             );
             let functions = read_lock(&self.analysis).as_ref().map_or_else(
-                || "not analyzed yet".to_owned(),
+                || "no answer has used its analysis yet".to_owned(),
                 |a| format!("{} functions", a.functions.len()),
             );
             let packs: Vec<String> = read_lock(&self.program_packs)
