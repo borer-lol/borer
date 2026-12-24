@@ -5,7 +5,7 @@
 use super::*;
 use crate::analysis::Function;
 use crate::analysis::decompile::params::declared_arity;
-use crate::analysis::syscalls::{self, VariadicCall};
+use crate::analysis::syscalls::{self, Rest, VariadicCall};
 use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
@@ -89,6 +89,19 @@ impl KernelArity {
             Self::Variable { call, .. } => call.count(),
         }
     }
+
+    /// Tells whether the kernel reads the arguments past those declared
+    /// ([`VariadicCall::rest`]); a call of a known count has none.
+    ///
+    /// # Arguments
+    ///
+    /// * `selector` - The last declared argument, `None` when not known.
+    fn rest(self, selector: Option<u64>) -> Rest {
+        match self {
+            Self::Exactly(_) => Rest::Unread,
+            Self::Variable { call, .. } => call.rest(selector),
+        }
+    }
 }
 
 impl Exec<'_, '_> {
@@ -98,10 +111,11 @@ impl Exec<'_, '_> {
     ///
     /// A call of a known count reads as many. One of a variable list may
     /// read as many as the kernel's function takes ([`VariadicCall::count`]),
-    /// one of no known arguments all of them. Either is shown with those
-    /// declared and, from there up, those set since the last call, unless
-    /// what is passed before the list says the kernel leaves the rest unread
-    /// ([`VariadicCall::leaves_rest`]).
+    /// one of no known arguments all of them. What is passed before the list
+    /// may say whether the kernel reads the rest ([`VariadicCall::rest`]):
+    /// then all or none of it is shown, wherever it was set. Where nothing
+    /// says, those declared are shown and, from there up, those set since
+    /// the last call.
     ///
     /// # Arguments
     ///
@@ -115,18 +129,19 @@ impl Exec<'_, '_> {
         let most = arity.map_or(regs.len(), KernelArity::most);
         self.note_handed(regs.iter().copied().take(most));
         let fixed = arity.map_or(0, KernelArity::fixed);
-        let unread = match arity {
-            Some(KernelArity::Variable { call, .. }) => fixed
-                .checked_sub(1)
-                .and_then(|last| regs.get(last))
-                .is_some_and(|k| matches!(self.env.get(*k), Expr::Const(n) if call.leaves_rest(n))),
-            Some(KernelArity::Exactly(_)) | None => false,
-        };
-        if unread {
-            return fixed;
+        let last = fixed.checked_sub(1).and_then(|last| regs.get(last));
+        let selector = last.and_then(|k| match self.env.vals.get(k) {
+            Some(Expr::Const(n)) => Some(*n),
+            _ => None,
+        });
+        match arity.map_or(Rest::Unknown, |a| a.rest(selector)) {
+            Rest::Read => most,
+            Rest::Unread => fixed,
+            Rest::Unknown => {
+                let list = regs.iter().take(most).skip(fixed);
+                fixed + list.take_while(|k| self.env.fresh.contains(k)).count()
+            }
         }
-        let list = regs.iter().take(most).skip(fixed);
-        fixed + list.take_while(|k| self.env.fresh.contains(k)).count()
     }
 
     /// Lifts `int n`.
@@ -168,14 +183,13 @@ impl Exec<'_, '_> {
     /// its arguments from the entry's registers ([`SYSCALL_ARGS`],
     /// [`INT80_ARGS`]). A named call takes as many as the C library's
     /// function of that name declares, so `mov eax, 1; syscall` is `rax =
-    /// write(rdi, rsi, rdx);`, and of a variable list those set since the
-    /// last call as well, up to the kernel's own count and unless it leaves
-    /// them unread ([`Exec::kernel_arguments`]). A number no table names, or
-    /// one the block does not set, is the C library's `syscall(nr, ...)`
-    /// with the registers set since the last call. The result is in `rax`,
-    /// so an equality the block starts under of `rax` ends here
-    /// ([`Exec::clobber`]). An `int 0x80` of another system takes its
-    /// arguments elsewhere (a BSD's on the stack), so it shows its number
+    /// write(rdi, rsi, rdx);`, and of a variable list those the kernel reads
+    /// or may read as well ([`Exec::kernel_arguments`]). A number no table
+    /// names, or one the block does not set, is the C library's
+    /// `syscall(nr, ...)` with the registers set since the last call. The
+    /// result is in `rax`, so an equality the block starts under of `rax`
+    /// ends here ([`Exec::clobber`]). An `int 0x80` of another system takes
+    /// its arguments elsewhere (a BSD's on the stack), so it shows its number
     /// alone. The kernel leaves the argument registers as they were, so they
     /// are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call. The kernel sees

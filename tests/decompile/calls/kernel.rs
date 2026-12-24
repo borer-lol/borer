@@ -127,23 +127,29 @@ fn a_system_call_of_an_unknown_number_is_given_what_each_path_set() {
     }
 }
 
-/// What was set for one system call is no argument of the next, nor of a
-/// call to an unknown function after it.
+/// What was set for one system call is no argument of the next, unless its
+/// command says the kernel reads it, nor of a call to an unknown function.
 #[test]
 fn a_system_call_takes_nothing_set_for_the_one_before() {
-    for (command, call) in [(0x5280_0061, ", 3)"), (0x5280_0081, ", 4)")] {
+    let ioctl = 0x5280_03a8; // ASM: mov w8, #29
+    let fcntl = 0x5280_0328; // ASM: mov w8, #25
+    for (number, command, call, rest) in [
+        (ioctl, 0x5280_0081, "ioctl(", ", 4)"),    // ASM: mov w1, #4
+        (fcntl, 0x5280_0061, "fcntl(", ", 3)"),    // ASM: mov w1, #3
+        (fcntl, 0x5280_0081, "fcntl(", ", 4, 8)"), // ASM: mov w1, #4
+    ] {
         let arm64 = code_of(&[
             0xd280_0102, // ASM: mov x2, #8
             0x5280_0808, // ASM: mov w8, #64
             0xd400_0001, // ASM: svc #0
-            command,     // ASM: mov w1, #3; mov w1, #4
-            0x5280_0328, // ASM: mov w8, #25
+            command,
+            number,
             0xd400_0001, // ASM: svc #0
             0xd65f_03c0, // ASM: ret
         ]);
         let text = lifted_linux(Arch::Arm64, &arm64);
         assert!(text.contains("write(a1, a2, 8)"), "{text}");
-        ordered(&text, "fcntl(", call);
+        ordered(&text, call, rest);
     }
     let riscv = code_of(&[
         0xff01_0113, // ASM: addi sp, sp, -0x10
@@ -189,4 +195,24 @@ fn an_i386_system_call_of_packed_arguments_takes_their_address() {
     ];
     let text = lifted_linux(Arch::X86, &socketcall);
     assert!(text.contains("socketcall(1, &local_14)"), "{text}");
+}
+
+/// An argument the command says the kernel reads is shown though it was set
+/// before the loop that makes the call: the lock of an `F_SETLKW` tried
+/// again while a signal interrupts it.
+#[test]
+fn a_system_call_in_a_loop_shows_the_argument_its_command_reads() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8d, 0x14, 0x24, // ASM: lea rdx,[rsp]
+        0xbe, 0x07, 0x00, 0x00, 0x00, // ASM: mov esi,7
+        0xb8, 0x48, 0x00, 0x00, 0x00, // ASM: mov eax,72
+        0x0f, 0x05, // ASM: syscall
+        0x48, 0x83, 0xf8, 0xfc, // ASM: cmp rax,-4
+        0x74, 0xf3, // ASM: je 0x40100d
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &code);
+    assert!(text.contains("fcntl(a1, 7, &local_20)"), "{text}");
 }

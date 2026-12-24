@@ -108,43 +108,53 @@ impl VariadicCall {
         }
     }
 
-    /// Tells whether the kernel leaves the variable list unread when the
-    /// last argument before it is `selector`.
+    /// Tells whether the kernel reads the argument past those declared, by
+    /// the last argument before it.
     ///
-    /// An open reads a mode only to create a file (`O_CREAT`,
-    /// `O_TMPFILE`), and the `fcntl` commands that only ask take no
-    /// argument. What an `ioctl` or a `prctl` reads is its driver's or its
-    /// option's own.
+    /// An open reads a mode only to create a file, and an `fcntl` command
+    /// says whether it takes an argument. What an `ioctl` or a `prctl` reads
+    /// is its driver's or its option's own.
     ///
     /// # Arguments
     ///
-    /// * `selector` - The flags or the command.
-    pub(crate) const fn leaves_rest(self, selector: u64) -> bool {
+    /// * `selector` - The flags or the command, `None` when not known.
+    pub(crate) fn rest(self, selector: Option<u64>) -> Rest {
         /// `O_CREAT` and the bit of `O_TMPFILE` that is its own.
         const CREATES: u64 = 0x40 | 0x40_0000;
-        /// Reads the descriptor's flags.
-        const F_GETFD: u64 = 1;
-        /// Reads the file's status flags.
-        const F_GETFL: u64 = 3;
-        /// Reads who is signalled for input.
-        const F_GETOWN: u64 = 9;
-        /// Reads the signal sent for input.
-        const F_GETSIG: u64 = 11;
-        /// Reads the lease held.
-        const F_GETLEASE: u64 = 1025;
-        /// Reads a pipe's size.
-        const F_GETPIPE_SZ: u64 = 1032;
-        /// Reads a memory file's seals.
-        const F_GET_SEALS: u64 = 1034;
-        match self {
-            Self::Open | Self::OpenAt => selector & CREATES == 0,
-            Self::Fcntl => matches!(
-                selector,
-                F_GETFD | F_GETFL | F_GETOWN | F_GETSIG | F_GETLEASE | F_GETPIPE_SZ | F_GET_SEALS
-            ),
-            Self::Ioctl | Self::Prctl => false,
+        /// `F_GETFD`, `F_GETFL`, `F_GETOWN`, `F_GETSIG`, `F_GETLEASE`,
+        /// `F_GETPIPE_SZ` and `F_GET_SEALS`.
+        const ASKS: [u64; 7] = [1, 3, 9, 11, 1025, 1032, 1034];
+        /// The commands that take an argument.
+        ///
+        /// `F_DUPFD`, `F_SETFD`, `F_SETFL`, `F_GETLK`, `F_SETLK`,
+        /// `F_SETLKW`, `F_SETOWN`, `F_SETSIG`, `F_SETOWN_EX`,
+        /// `F_GETOWN_EX`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW`,
+        /// `F_SETLEASE`, `F_NOTIFY`, `F_DUPFD_CLOEXEC`, `F_SETPIPE_SZ` and
+        /// `F_ADD_SEALS`.
+        const TAKES: [u64; 18] = [
+            0, 2, 4, 5, 6, 7, 8, 10, 15, 16, 36, 37, 38, 1024, 1026, 1030, 1031, 1033,
+        ];
+        match (self, selector) {
+            (Self::Open | Self::OpenAt, Some(flags)) if flags & CREATES == 0 => Rest::Unread,
+            (Self::Open | Self::OpenAt, Some(_)) => Rest::Read,
+            (Self::Fcntl, Some(command)) if ASKS.contains(&command) => Rest::Unread,
+            (Self::Fcntl, Some(command)) if TAKES.contains(&command) => Rest::Read,
+            (Self::Fcntl | Self::Ioctl | Self::Prctl, _) | (Self::Open | Self::OpenAt, None) => {
+                Rest::Unknown
+            }
         }
     }
+}
+
+/// What the kernel does with the arguments a variable list may pass it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rest {
+    /// It reads them.
+    Read,
+    /// It leaves them unread.
+    Unread,
+    /// Nothing says.
+    Unknown,
 }
 
 /// One place a program enters the Linux kernel.
