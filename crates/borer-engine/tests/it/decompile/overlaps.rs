@@ -1343,7 +1343,7 @@ fn an_a32_conditional_store_reads_its_value_before_a_store_is_written_out() {
 ///
 /// When the register does not take the slot, or no line after it holds
 /// `user`, or that line names the register.
-fn reads_the_old(text: &str, register: &str, slot: &str, user: &str) {
+pub(super) fn reads_the_old(text: &str, register: &str, slot: &str, user: &str) {
     let after = text.split_once(&format!("{register} = {slot};"));
     let line = after.and_then(|(_, after)| after.lines().find(|l| l.contains(user)));
     assert!(

@@ -24,6 +24,7 @@ use fixture_pack::fixture_pack;
 mod atomics;
 mod calls;
 mod classes;
+mod conditions;
 mod fast_fail;
 mod flags;
 mod floats;

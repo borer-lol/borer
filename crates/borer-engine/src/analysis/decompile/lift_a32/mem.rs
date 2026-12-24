@@ -12,6 +12,7 @@
 use super::super::expr::{Cond, Expr, Op, Ty, fold, mask, sign_extend, ternary};
 use super::super::lift::EffectKind;
 use super::super::lift::region::Place;
+use super::flags::zero_test;
 use super::float::bits;
 use super::{Lift, offset};
 use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
@@ -469,11 +470,15 @@ impl Lift<'_, '_> {
     /// condition holds and keeps what it held otherwise, the text an `if`
     /// around the store. Write-back forms are not modeled.
     ///
+    /// The condition was read with the operands, so it is held with them
+    /// while the values the store may change are written out: after `cmp
+    /// r5, #0; ldr r5, [r6]; strne r1, [r7]` it asks of the `r5` compared.
+    ///
     /// # Arguments
     ///
     /// * `i` - The store.
     /// * `cond` - Its condition on the flags.
-    pub(super) fn conditional_store(&mut self, i: &Insn, cond: &Cond) -> Option<()> {
+    pub(super) fn conditional_store(&mut self, i: &Insn, cond: Cond) -> Option<()> {
         let AOp::Store { width, rt, addr } = i.op else {
             return None;
         };
@@ -493,14 +498,24 @@ impl Lift<'_, '_> {
         }
         let loaded = self.ex.read_at(at.clone(), ty);
         let mut seen = self.ex.tmp_of(&loaded, ty);
-        self.ex
-            .settle_write_around(&mut at, None, false, &mut [(&mut new, ty)]);
-        let c = cond.clone();
+        let word = self.ex.word_ty();
+        let mut asked = Expr::Cond(Box::new(cond));
+        self.ex.settle_write_around(
+            &mut at,
+            None,
+            false,
+            &mut [(&mut new, ty), (&mut asked, word)],
+        );
         self.ex.protect_memory_around(&mut [
-            (&mut at, self.ex.word_ty()),
+            (&mut at, word),
             (&mut new, ty),
             (&mut seen, ty),
+            (&mut asked, word),
         ]);
+        let c = match asked {
+            Expr::Cond(c) => *c,
+            held => zero_test(held, false),
+        };
         let kept = ternary(c.clone(), new.clone(), seen);
         self.ex.note_escape(&kept);
         self.ex.note_escape(&at);
