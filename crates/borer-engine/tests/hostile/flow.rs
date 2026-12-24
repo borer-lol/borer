@@ -783,15 +783,43 @@ fn a_chain_of_pushes_or_addresses_is_not_copied_per_branch() {
 fn a_run_of_conditional_compares_is_lifted_in_linear_time() {
     let _serial = super::serial();
     assert_scales("conditional compares", 8192, 8, 16, |compares| {
-        let mut code = vec![0xe350_0001_u32]; // ASM: cmp r0, #1
-        code.extend((0_u32..256).cycle().take(compares).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
-        code.push(0x03a0_0007); // ASM: moveq r0, #7
-        code.push(0xe12f_ff1e); // ASM: bx lr
-        let bytes = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = image(bytes, Arch::Arm);
+        let p = compares_in_a_row(compares);
         let a = Analysis::compute(&p);
         let (text, took) = timed(|| decompile_raw(&p, &a, &Overlay::default(), ENTRY));
         assert!(text.is_some_and(|t| !t.is_empty()));
         took
     });
+}
+
+/// A run of conditional compares decompiles in linear time, the passes over
+/// the finished text included.
+///
+/// Each line of the run is a choice that no rule takes, and each was held
+/// against every line of the function before its own shape was read. Eight
+/// times the run may take sixteen times as long.
+#[test]
+fn a_run_of_conditional_compares_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales("choices in a row", 2048, 8, 16, |compares| {
+        let (text, took) = decompiled_in(&compares_in_a_row(compares));
+        assert!(text.is_some_and(|t| t.contains(" ? ")));
+        took
+    });
+}
+
+/// Returns an A32 function that compares `r0` with 1, then with each of
+/// `compares` numbers while none has matched, and returns 7 when one did.
+///
+/// # Arguments
+///
+/// * `compares` - How many compares run under a condition.
+fn compares_in_a_row(compares: usize) -> Program {
+    let mut code = vec![0xe350_0001_u32]; // ASM: cmp r0, #1
+    code.extend((0_u32..256).cycle().take(compares).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
+    code.push(0x03a0_0007); // ASM: moveq r0, #7
+    code.push(0xe12f_ff1e); // ASM: bx lr
+    image(
+        code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        Arch::Arm,
+    )
 }

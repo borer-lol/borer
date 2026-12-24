@@ -416,7 +416,8 @@ const FRAME: [&str; 3] = ["local_", "arg_", "home_"];
 /// frame slot of a function that takes a slot's address or calls anything
 /// after the line, since a slot whose address escapes can be read as part
 /// of a buffer. A `return` keeps its choice: a value chosen to
-/// be returned is a source's `?:`.
+/// be returned is a source's `?:`. Only a choice the line itself allows is
+/// looked for in the rest of the function.
 ///
 /// # Arguments
 ///
@@ -437,31 +438,17 @@ fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
         || t.starts_with("return")
         || t.starts_with('}')
         || impure(t)
-        || lines.iter().any(|l| is_label(l))
     {
         return false;
     }
     let code = |l: &&String| !l.trim_start().starts_with("//");
-    let frame_addressed = lines
-        .iter()
-        .filter(code)
-        .any(|l| FRAME.iter().any(|f| l.contains(&format!("&{f}"))))
-        || lines.iter().skip(k + 1).filter(code).any(|l| impure(l));
-    let pad = indent_of(line);
-    let looped = (0..k).rev().try_fold(pad, |level, o| {
-        let l = lines.get(o)?;
-        if l.trim().is_empty() || indent_of(l) >= level {
-            return Some(level);
-        }
-        let o = l.trim();
-        let loop_head = ["while (", "for (", "do {"]
+    let frame_addressed = || {
+        lines
             .iter()
-            .any(|p| o.starts_with(p));
-        (!loop_head).then(|| indent_of(l))
-    });
-    if looped.is_none() {
-        return false;
-    }
+            .filter(code)
+            .any(|l| FRAME.iter().any(|f| l.contains(&format!("&{f}"))))
+            || lines.iter().skip(k + 1).filter(code).any(|l| impure(l))
+    };
     let Some((open, close, cond, value, v)) =
         t.char_indices()
             .filter(|&(_, c)| c == ')')
@@ -482,29 +469,45 @@ fn clamp_hoist(lines: &mut Vec<String>, k: usize) -> bool {
                     return None;
                 };
                 let span = t.get(open..=close)?;
-                let elsewhere = word_positions(t, v).len() != word_positions(span, v).len()
-                    || mentions_ident(value, v)
-                    || (frame_addressed && FRAME.iter().any(|f| v.starts_with(f)))
-                    || lines.iter().enumerate().any(|(j, l)| {
-                        j != k
-                            && mentions_ident(l, v)
-                            && !declares(l)
-                            && !l.trim_start().starts_with("//")
-                    });
-                let declared =
-                    is_param_name(v) || lines.iter().any(|l| declares(l) && mentions_ident(l, v));
                 let guarded = t
                     .get(..open)
                     .is_some_and(|p| p.contains("&&") || p.contains("||") || p.contains('?'));
-                (!elsewhere
-                    && declared
-                    && !guarded
-                    && plain_assignment(t).is_none_or(|(lhs, _)| lhs != v))
-                .then(|| (open, close, cond, value.to_owned(), v.to_owned()))
+                if guarded
+                    || word_positions(t, v).len() != word_positions(span, v).len()
+                    || mentions_ident(value, v)
+                    || plain_assignment(t).is_some_and(|(lhs, _)| lhs == v)
+                {
+                    return None;
+                }
+                let before = lines.iter().take(k).rev();
+                let elsewhere = before
+                    .chain(lines.iter().skip(k + 1))
+                    .filter(code)
+                    .any(|l| mentions_ident(l, v) && !declares(l))
+                    || (FRAME.iter().any(|f| v.starts_with(f)) && frame_addressed());
+                let declared =
+                    is_param_name(v) || lines.iter().any(|l| declares(l) && mentions_ident(l, v));
+                (!elsewhere && declared)
+                    .then(|| (open, close, cond, value.to_owned(), v.to_owned()))
             })
     else {
         return false;
     };
+    let pad = indent_of(line);
+    let looped = (0..k).rev().try_fold(pad, |level, o| {
+        let l = lines.get(o)?;
+        if l.trim().is_empty() || indent_of(l) >= level {
+            return Some(level);
+        }
+        let o = l.trim();
+        let loop_head = ["while (", "for (", "do {"]
+            .iter()
+            .any(|p| o.starts_with(p));
+        (!loop_head).then(|| indent_of(l))
+    });
+    if looped.is_none() || lines.iter().any(|l| is_label(l)) {
+        return false;
+    }
     let pad_s = " ".repeat(pad);
     let rest = format!(
         "{pad_s}{}{v}{}",
@@ -996,17 +999,6 @@ fn preassigned_if_else(lines: &mut Vec<String>, k: usize) -> bool {
     if close < k + 3 || changes_state(&cond) || mentions_ident(&cond, &v) {
         return false;
     }
-    let address = format!("&{v}");
-    let local_unaliased = private(lines, &v)
-        || (lines
-            .iter()
-            .any(|l| declares(l) && !l.contains("//") && mentions_ident(l, &v))
-            && !lines
-                .iter()
-                .any(|l| !l.trim_start().starts_with("//") && l.contains(&address)));
-    if !local_unaliased {
-        return false;
-    }
     let Some((v2, other)) = lines
         .get(close - 1)
         .filter(|l| indent_of(l) == pad + 2)
@@ -1022,10 +1014,10 @@ fn preassigned_if_else(lines: &mut Vec<String>, k: usize) -> bool {
         && v2 == v
         && (vars::is_var_name(&v) || is_register_name(&v))
         && (is_param_name(&init) || vars::is_var_name(&init) || is_register_name(&init))
+        && impure(&other)
         && decl_type(lines, &v)
             .zip(decl_type(lines, &init))
             .is_some_and(|(tv, ti)| tv == ti && !matches!(tv.as_str(), "float" | "double"))
-        && impure(&other)
     {
         let rhs = rename_word(&other, &v, &init);
         let rewritten = vec![
@@ -1056,6 +1048,17 @@ fn preassigned_if_else(lines: &mut Vec<String>, k: usize) -> bool {
                 })
         });
     if !prefix_ok {
+        return false;
+    }
+    let address = format!("&{v}");
+    let local_unaliased = private(lines, &v)
+        || (lines
+            .iter()
+            .any(|l| declares(l) && !l.contains("//") && mentions_ident(l, &v))
+            && !lines
+                .iter()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains(&address)));
+    if !local_unaliased {
         return false;
     }
     let mut rewritten: Vec<String> = lines.get(k + 1..close).unwrap_or(&[]).to_vec();

@@ -190,6 +190,61 @@ fn a_clamp_before_its_one_use_is_an_if() {
     assert_eq!(select_statements(looped, "uint64_t", &[]), looped);
 }
 
+/// A clamp is judged against the function as the rules before it left it.
+///
+/// Two clamps in a row are two `if`s, and a declaration a rewrite moved
+/// down still counts. A name an earlier rewrite's test reads, a slot's
+/// address in a rewritten line, a loop around one, and a string that holds
+/// the name each keep the choice; a comment that holds it does not.
+#[test]
+fn a_clamp_reads_the_lines_earlier_rules_wrote() {
+    for (text, want) in [
+        (
+            "uint32_t arg_0, arg_4, r3, r4;\n\nr3 = (arg_0 < 2 ? 2 : arg_0) << 1;\nr4 = (arg_4 < 3 ? 3 : arg_4) << 2;\nreturn r3 + r4;\n",
+            "uint32_t arg_0, arg_4, r3, r4;\n\nif (arg_0 < 2) {\n  arg_0 = 2;\n}\nr3 = arg_0 << 1;\nif (arg_4 < 3) {\n  arg_4 = 3;\n}\nr4 = arg_4 << 2;\nreturn r3 + r4;\n",
+        ),
+        (
+            "var1 = a1 != 0 ? 3 : var1;\nuint32_t arg_0, r3;\n\nr3 = (arg_0 < 2 ? 2 : arg_0) << 1;\nreturn r3 + var1;\n",
+            "if (a1 != 0) {\n  var1 = 3;\n}\nuint32_t arg_0, r3;\n\nif (arg_0 < 2) {\n  arg_0 = 2;\n}\nr3 = arg_0 << 1;\nreturn r3 + var1;\n",
+        ),
+        (
+            "uint32_t arg_0, arg_4, r3, r4;\n\nr3 = (arg_0 < arg_4 ? arg_4 : arg_0) << 1;\nr4 = (arg_4 < 3 ? 3 : arg_4) << 2;\nreturn r3 + r4;\n",
+            "uint32_t arg_0, arg_4, r3, r4;\n\nif (arg_0 < arg_4) {\n  arg_0 = arg_4;\n}\nr3 = arg_0 << 1;\nr4 = (arg_4 < 3 ? 3 : arg_4) << 2;\nreturn r3 + r4;\n",
+        ),
+        (
+            "uint32_t local_10, r4;\nuint64_t local_8, var1;\n\nvar1 = a1 != 0 ? &local_8 : var1;\nr4 = (local_10 < 2 ? 2 : local_10) << 1;\nreturn r4 + var1;\n",
+            "uint32_t local_10, r4;\nuint64_t local_8, var1;\n\nif (a1 != 0) {\n  var1 = &local_8;\n}\nr4 = (local_10 < 2 ? 2 : local_10) << 1;\nreturn r4 + var1;\n",
+        ),
+        (
+            "uint32_t arg_0, r3;\nuint64_t var1;\n\nwhile (a1 != 0) {\n  var1 = a2 != 0 ? 3 : var1;\n  r3 = (arg_0 < 2 ? 2 : arg_0) << 1;\n}\nreturn r3 + var1;\n",
+            "uint32_t arg_0, r3;\nuint64_t var1;\n\nwhile (a1 != 0) {\n  if (a2 != 0) {\n    var1 = 3;\n  }\n  r3 = (arg_0 < 2 ? 2 : arg_0) << 1;\n}\nreturn r3 + var1;\n",
+        ),
+        (
+            "uint32_t arg_0, r3;\nchar *var2;\n\nvar2 = \"arg_0\";\nr3 = (arg_0 < 2 ? 2 : arg_0) << 1;\nreturn r3;\n",
+            "uint32_t arg_0, r3;\nchar *var2;\n\nvar2 = \"arg_0\";\nr3 = (arg_0 < 2 ? 2 : arg_0) << 1;\nreturn r3;\n",
+        ),
+        (
+            "uint32_t arg_0, r3;\n\n// arg_0 is clamped\nr3 = (arg_0 < 2 ? 2 : arg_0) << 1;\nreturn r3;\n",
+            "uint32_t arg_0, r3;\n\n// arg_0 is clamped\nif (arg_0 < 2) {\n  arg_0 = 2;\n}\nr3 = arg_0 << 1;\nreturn r3;\n",
+        ),
+    ] {
+        assert_eq!(select_statements(text, "uint64_t", &[]), want);
+    }
+}
+
+/// A default store before an `if` moves into the `else` arm when only a
+/// comment names the slot's address, and stays when a line of code does.
+#[test]
+fn a_noted_address_keeps_no_default_store_in_front() {
+    let text = "// note: &local_8 escapes\nuint64_t local_8;\n\nlocal_8 = 0;\nif (a1 != 0) {\n  sub_1(a1);\n  local_8 = a2;\n}\nreturn local_8;\n";
+    assert_eq!(
+        select_statements(text, "uint64_t", &[]),
+        "// note: &local_8 escapes\nuint64_t local_8;\n\nif (a1 != 0) {\n  sub_1(a1);\n  local_8 = a2;\n} else {\n  local_8 = 0;\n}\nreturn local_8;\n"
+    );
+    let taken = text.replace("return local_8;", "sub_2(&local_8);");
+    assert_eq!(select_statements(&taken, "uint64_t", &[]), taken);
+}
+
 /// An `if` nested alone in an `if`, behind values only its test reads,
 /// is one test; a value read after it keeps the two apart.
 #[test]
