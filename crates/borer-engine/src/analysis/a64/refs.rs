@@ -525,16 +525,18 @@ pub(crate) fn constant_in(insns: &[Insn], reg: usize) -> Option<u64> {
     for insn in insns {
         follow_constants(&mut held, insn);
     }
-    held.remove(&reg)
+    held.remove(&reg).flatten()
 }
 
 /// Applies an instruction to the constants the general registers hold.
 ///
 /// # Arguments
 ///
-/// * `held` - The constants, by register number, changed in place.
+/// * `held` - The registers written, by number, each with the constant it
+///   holds or `None` for another value, changed in place. One written only
+///   from itself (`sxtw x1, w1`) is not added.
 /// * `insn` - The instruction.
-pub(crate) fn follow_constants(held: &mut BTreeMap<usize, u64>, insn: &Insn) {
+pub(crate) fn follow_constants(held: &mut BTreeMap<usize, Option<u64>>, insn: &Insn) {
     let shift = ((insn.word >> 21) & 3) * 16;
     let half = u64::from((insn.word >> 5) & 0xffff) << shift;
     let lane = if insn.word >> 31 == 0 {
@@ -546,14 +548,19 @@ pub(crate) fn follow_constants(held: &mut BTreeMap<usize, u64>, insn: &Insn) {
     let set = if insn.mnemonic == Mnemonic::Movz {
         Some(half)
     } else if insn.mnemonic == Mnemonic::Movk {
-        dst.and_then(|d| held.get(&d))
+        dst.and_then(|d| held.get(&d).copied().flatten())
             .map(|v| (v & !(0xffff << shift) & lane) | half)
     } else {
         None
     };
     let written = writes(insn);
-    held.retain(|&r, _| written & (1u32 << r) == 0);
-    held.extend(dst.zip(set));
+    let read = |r: usize| insn.operands.iter().skip(1).any(|o| any_reg(o) == Some(r));
+    for r in (0..32).filter(|r| written & (1u32 << r) != 0) {
+        if held.contains_key(&r) || !read(r) {
+            held.insert(r, None);
+        }
+    }
+    held.extend(dst.zip(set.map(Some)));
 }
 
 /// Applies one instruction to the registers, reporting each reference it

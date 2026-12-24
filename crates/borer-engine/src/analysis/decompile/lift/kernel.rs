@@ -90,16 +90,22 @@ impl KernelArity {
         }
     }
 
-    /// Returns how many arguments the kernel may read, by what the caller
-    /// passes before the variable list ([`VariadicCall::rest`]).
+    /// Returns how many arguments the kernel may read of what the function
+    /// was passed, by the one before the variable list
+    /// ([`VariadicCall::rest`]).
+    ///
+    /// Where that one does not say, a function that was passed it hands on
+    /// all its caller gave, and one that set it itself passes what it set.
     ///
     /// # Arguments
     ///
-    /// * `selector` - The last declared argument, `None` when not known.
-    pub(in crate::analysis::decompile) fn possible(self, selector: Option<u64>) -> usize {
-        match self.rest(selector) {
-            Rest::Read | Rest::Unknown => self.most(),
-            Rest::Unread => self.fixed(),
+    /// * `selector` - The last declared argument.
+    pub(in crate::analysis::decompile) fn possible(self, selector: Content) -> usize {
+        match (self.rest(selector), selector) {
+            (Rest::Read, _) | (Rest::Unknown, Content::Passed) => self.most(),
+            (Rest::Unread, _) | (Rest::Unknown, Content::Constant(_) | Content::Computed) => {
+                self.fixed()
+            }
         }
     }
 
@@ -108,11 +114,15 @@ impl KernelArity {
     ///
     /// # Arguments
     ///
-    /// * `selector` - The last declared argument, `None` when not known.
-    fn rest(self, selector: Option<u64>) -> Rest {
+    /// * `selector` - The last declared argument.
+    fn rest(self, selector: Content) -> Rest {
+        let value = match selector {
+            Content::Constant(value) => Some(value),
+            Content::Passed | Content::Computed => None,
+        };
         match self {
             Self::Exactly(_) => Rest::Unread,
-            Self::Variable { call, .. } => call.rest(selector),
+            Self::Variable { call, .. } => call.rest(value),
         }
     }
 }
@@ -129,7 +139,8 @@ impl Exec<'_, '_> {
     /// then all or none of it is shown, wherever it was set. Where nothing
     /// says, those declared are shown and, from there up, those set since
     /// the last call; before the first one a parameter the function was
-    /// passed counts as set ([`Written::passes`]).
+    /// passed counts as set ([`Written::passes`]) where what is before the
+    /// list is one too ([`KernelArity::possible`]).
     ///
     /// # Arguments
     ///
@@ -147,18 +158,36 @@ impl Exec<'_, '_> {
             let set = |k: &&Key| self.env.fresh.contains(k);
             return regs.iter().take_while(set).count();
         };
-        let last = fixed.checked_sub(1).and_then(|last| regs.get(last));
-        let selector = last.and_then(|k| match self.env.vals.get(k) {
-            Some(Expr::Const(n)) => Some(*n),
-            _ => None,
-        });
+        let selector = self.selector(fixed, regs);
         match arity.rest(selector) {
             Rest::Read => most,
             Rest::Unread => fixed,
             Rest::Unknown => {
+                let handed = arity.possible(selector) > fixed;
+                let fresh = &self.env.fresh;
                 let list = regs.iter().take(most).skip(fixed);
-                fixed + list.take_while(|k| self.env.fresh.passes(k)).count()
+                let given = |k: &&Key| fresh.contains(k) || handed && fresh.passes(k);
+                fixed + list.take_while(given).count()
             }
+        }
+    }
+
+    /// Returns what the last declared argument of a system call holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `fixed` - How many are declared.
+    /// * `regs` - The argument registers of the entry used, in order.
+    fn selector(&self, fixed: usize, regs: &[Key]) -> Content {
+        let Some((last, k)) = fixed.checked_sub(1).and_then(|l| Some((l, regs.get(l)?))) else {
+            return Content::Computed;
+        };
+        let own = |v: Key| matches!(v, Key::Param(p) if usize::from(p) == last);
+        match self.env.vals.get(k) {
+            Some(Expr::Const(n)) => Content::Constant(*n),
+            Some(v) if v.any_var(&own) => Content::Passed,
+            _ if self.env.fresh.contains(k) => Content::Computed,
+            _ => Content::Passed,
         }
     }
 
@@ -493,7 +522,8 @@ pub(in crate::analysis::decompile) fn implicit_reads(
 /// The number and what selects a variable list's arguments are followed
 /// from block to block ([`visit_held`]). In a wrapper the registers are its
 /// caller's, so every argument the kernel may read is one the wrapper takes
-/// ([`KernelArity::possible`]): `mov eax, 16; syscall` is `ioctl` of three.
+/// ([`KernelArity::possible`]): `mov eax, 16; syscall` is `ioctl` of three,
+/// and with `mov esi, 0x5451` before it, of the two declared.
 /// An i386 caller passes its arguments on the stack, so an `int 0x80` reads
 /// those declared, and one of the list only where the kernel surely does.
 ///
@@ -525,34 +555,36 @@ pub(in crate::analysis::decompile) fn passed_reads(
         let Some(gate) = KernelGate::of(i) else {
             return;
         };
-        let number = held.get(&Register::RAX).copied();
+        let number = held.get(&Register::RAX).copied().flatten();
         let kernel = KernelEntry::of(ctx, i, gate, number);
         let count = kernel.arity.map_or(0, |arity| {
             let last = arity
                 .fixed()
                 .checked_sub(1)
                 .and_then(|l| kernel.regs.get(l));
-            let selector = last.and_then(|r| held.get(&r.full_register()).copied());
-            match (gate, arity.rest(selector)) {
-                (KernelGate::Syscall, Rest::Unknown) | (_, Rest::Read) => arity.most(),
-                (KernelGate::Int80, Rest::Unknown) | (_, Rest::Unread) => arity.fixed(),
-            }
+            let content = |r: &Register| Content::of(held, &r.full_register());
+            let selector = match (gate, last.map_or(Content::Computed, content)) {
+                (KernelGate::Int80, Content::Passed) => Content::Computed,
+                (_, selector) => selector,
+            };
+            arity.possible(selector)
         });
         reads.insert(i.ip(), kernel.first(count));
     });
     reads
 }
 
-/// Applies an instruction to the constants the general registers hold, by
-/// their 64-bit names.
+/// Applies an instruction to what the general registers hold, by their
+/// 64-bit names.
 ///
-/// A callee may leave any register changed. The kernel leaves its
-/// arguments, and its result where the number was.
+/// A register written from itself (`movsxd rsi, esi`) still holds what the
+/// caller passed. A callee may leave any register changed. The kernel leaves
+/// its arguments, and its result where the number was.
 ///
 /// # Arguments
 ///
 /// * `factory` - Reads which registers the instruction writes.
-/// * `held` - The constants, changed in place.
+/// * `held` - What they hold, changed in place.
 /// * `before` - The instruction before it in its block.
 /// * `i` - The instruction.
 fn follow_constants(
@@ -562,22 +594,25 @@ fn follow_constants(
     i: &Instruction,
 ) {
     if KernelGate::of(i).is_some() {
-        held.remove(&Register::RAX);
+        held.insert(Register::RAX, None);
     } else if matches!(
         i.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
     ) {
-        held.clear();
+        held.values_mut().for_each(|value| *value = None);
     }
-    for used in factory.info(i).used_registers() {
-        if access_writes(used.access()) {
-            held.remove(&used.register().full_register());
+    let used = factory.info(i).used_registers();
+    for written in used.iter().filter(|u| access_writes(u.access())) {
+        let r = written.register().full_register();
+        let kept = used
+            .iter()
+            .any(|u| access_reads(u.access()) && u.register().full_register() == r);
+        if !kept || held.contains_key(&r) {
+            held.insert(r, None);
         }
     }
-    held.extend(syscalls::constant_set(
-        i,
-        before.and_then(syscalls::pushed_constant),
-    ));
+    let set = syscalls::constant_set(i, before.and_then(syscalls::pushed_constant));
+    held.extend(set.map(|(r, value)| (r, Some(value))));
 }
 
 /// How a program enters the kernel, which says where the call's number

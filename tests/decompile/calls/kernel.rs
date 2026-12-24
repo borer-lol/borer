@@ -238,7 +238,15 @@ fn a_system_call_wrapper_takes_what_the_kernel_may_read() {
         0xc3, // ASM: ret
     ];
     let text = lifted_linux(Arch::X86_64, &set_on_one_path);
-    assert!(!text.contains("ioctl(a1, a2)"), "{text}");
+    ordered(&text, "rdx = 5;", "ioctl(a1, a2, rdx)");
+    let widened = [
+        0x48, 0x63, 0xf6, // ASM: movsxd rsi,esi
+        0xb8, 0x10, 0x00, 0x00, 0x00, // ASM: mov eax,16
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &widened);
+    ordered(&text, "ioctl(a1, ", ", a3)");
     let write = [
         0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
         0x85, 0xff, // ASM: test edi,edi
@@ -265,6 +273,46 @@ fn a_system_call_wrapper_takes_what_the_kernel_may_read() {
     ]);
     let text = lifted_linux(Arch::Arm64, &arm64_write);
     ordered(&text, "write(", ", a2, a3)");
+}
+
+/// A function that sets the command itself passes the arguments it sets, so
+/// what the kernel may read past those declared is no parameter.
+#[test]
+fn a_system_call_of_a_set_command_takes_only_what_is_declared() {
+    let prctl = [
+        0xbf, 0x03, 0x00, 0x00, 0x00, // ASM: mov edi,3
+        0xb8, 0x9d, 0x00, 0x00, 0x00, // ASM: mov eax,157
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let ioctl = [
+        0xbe, 0x51, 0x54, 0x00, 0x00, // ASM: mov esi,0x5451
+        0xb8, 0x10, 0x00, 0x00, 0x00, // ASM: mov eax,16
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let with_another = [
+        0x48, 0x01, 0xd7, // ASM: add rdi,rdx
+        0xbe, 0x51, 0x54, 0x00, 0x00, // ASM: mov esi,0x5451
+        0xb8, 0x10, 0x00, 0x00, 0x00, // ASM: mov eax,16
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let arm64 = code_of(&[
+        0x528a_8a21, // ASM: mov w1, #0x5451
+        0x5280_03a8, // ASM: mov w8, #29
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    for (arch, code, call) in [
+        (Arch::X86_64, &prctl[..], "prctl(3)"),
+        (Arch::X86_64, &ioctl[..], "ioctl(a1, 0x5451)"),
+        (Arch::X86_64, &with_another[..], ", 0x5451)"),
+        (Arch::Arm64, &*arm64, "ioctl(a1, 0x5451)"),
+    ] {
+        let text = lifted_linux(arch, code);
+        assert!(text.contains(call), "{text}");
+    }
 }
 
 /// What the flags say the kernel leaves unread is no parameter, though a
