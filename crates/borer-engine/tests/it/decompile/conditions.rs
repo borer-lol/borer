@@ -28,6 +28,15 @@ const IT_STORE: [u16; 12] = [
 ///
 /// * `body` - The instructions after the two paths join.
 fn joined(body: &[u32]) -> String {
+    lifted_words(Arch::Arm, &joined_words(body))
+}
+
+/// Returns the instructions [`joined`] lifts.
+///
+/// # Arguments
+///
+/// * `body` - The instructions after the two paths join.
+fn joined_words(body: &[u32]) -> Vec<u32> {
     let mut words = vec![
         0xe1a0_c003, // ASM: mov r12, r3
         0xe352_0000, // ASM: cmp r2, #0
@@ -35,7 +44,7 @@ fn joined(body: &[u32]) -> String {
         0xe1a0_c002, // ASM: mov r12, r2
     ];
     words.extend_from_slice(body);
-    lifted_words(Arch::Arm, &words)
+    words
 }
 
 /// Returns how many temporaries a text assigns.
@@ -138,7 +147,8 @@ const SLOT_LOAD: [u32; 7] = [
     0xe12f_ff1e, // ASM: bx lr
 ];
 
-/// Returns the value the lifted text of an A32 function returns.
+/// Returns the value the lifted text of an A32 function returns, from its
+/// one `return` line.
 ///
 /// # Arguments
 ///
@@ -146,12 +156,15 @@ const SLOT_LOAD: [u32; 7] = [
 ///
 /// # Panics
 ///
-/// When the function returns nothing.
+/// When the function returns nothing, or in two places.
 fn returned(words: &[u32]) -> String {
     let text = lifted_words(Arch::Arm, words);
-    let back = text.rsplit_once("return ").map(|(_, value)| value);
-    assert!(back.is_some(), "{text}");
-    back.unwrap_or_default().to_owned()
+    let mut back = text
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("return "));
+    let value = back.next();
+    assert!(value.is_some() && back.next().is_none(), "{text}");
+    value.unwrap_or_default().to_owned()
 }
 
 /// A load under a condition asks of the slot as its compare read it, not
@@ -228,34 +241,59 @@ const LONG: [u32; 3] = [
     0xe021_13a0, // ASM: eor r1, r1, r0, lsr #7
 ];
 
+/// An addition of [`LONG`] under a condition, whose flags are read.
+const LONG_SUM: [u32; 5] = [
+    0xe35c_0000, // ASM: cmp r12, #0
+    0x109c_c001, // ASM: addsne r12, r12, r1
+    0x03a0_0007, // ASM: moveq r0, #7
+    0xe582_c000, // ASM: str r12, [r2]
+    0xe12f_ff1e, // ASM: bx lr
+];
+
+/// A load at an address made of [`LONG`], under a condition.
+const LONG_LOAD: [u32; 4] = [
+    0xe35c_0000, // ASM: cmp r12, #0
+    0x179c_c101, // ASM: ldrne r12, [r12, r1, lsl #2]
+    0xe1a0_000c, // ASM: mov r0, r12
+    0xe12f_ff1e, // ASM: bx lr
+];
+
+/// Returns [`LONG`] and the instructions that use it.
+///
+/// # Arguments
+///
+/// * `rest` - Those instructions.
+fn long_then(rest: &[u32]) -> Vec<u32> {
+    LONG.iter().chain(rest).copied().collect()
+}
+
 /// The flags an addition under a condition leaves are chosen by the
 /// register as it was, though its long sum is written out at once.
 #[test]
 fn the_flags_of_a_long_sum_ask_of_the_register_before_it() {
-    let mut body = LONG.to_vec();
-    body.extend_from_slice(&[
-        0xe35c_0000, // ASM: cmp r12, #0
-        0x109c_c001, // ASM: addsne r12, r12, r1
-        0x03a0_0007, // ASM: moveq r0, #7
-        0xe582_c000, // ASM: str r12, [r2]
-        0xe12f_ff1e, // ASM: bx lr
-    ]);
-    let text = joined(&body);
-    let back = text.rsplit_once("return ").map(|(_, value)| value);
-    assert!(back.is_some_and(|value| !value.contains("r12")), "{text}");
+    let value = returned(&joined_words(&long_then(&LONG_SUM)));
+    assert!(value.contains('?') && !value.contains("r12"), "{value}");
+}
+
+/// Those flags agree with the emulator.
+#[test]
+fn the_flags_of_a_long_sum_agree_with_the_emulator() {
+    agreed_in(Code::Arm(&joined_words(&long_then(&LONG_SUM))));
 }
 
 /// A load under a condition stays under it when its long address has the
 /// value written out at once.
 #[test]
 fn a_load_at_a_long_address_stays_under_its_condition() {
-    let mut body = LONG.to_vec();
-    body.extend_from_slice(&[
-        0xe35c_0000, // ASM: cmp r12, #0
-        0x179c_c101, // ASM: ldrne r12, [r12, r1, lsl #2]
-        0xe1a0_000c, // ASM: mov r0, r12
-        0xe12f_ff1e, // ASM: bx lr
-    ]);
-    let text = joined(&body);
-    assert!(text.contains('?'), "{text}");
+    let text = joined(&long_then(&LONG_LOAD));
+    let mut loads = text.lines().filter(|l| l.contains("(uint32_t*)"));
+    let load = loads.next();
+    assert!(load.is_some_and(|l| l.contains('?')), "{text}");
+    assert_eq!(loads.next(), None, "{text}");
+}
+
+/// That load agrees with the emulator.
+#[test]
+fn a_load_at_a_long_address_agrees_with_the_emulator() {
+    agreed_in(Code::Arm(&joined_words(&long_then(&LONG_LOAD))));
 }

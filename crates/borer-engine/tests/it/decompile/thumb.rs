@@ -42,6 +42,7 @@ pub(super) fn agreed_in(code: Code<'_>) -> String {
     }
     let r = replay_function(&p, &a, AT, 1);
     assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
+    assert!(r.checked > 0, "{}", replay_tsv(&r));
     decompile(&p, &a, &Overlay::default(), AT).unwrap_or_default()
 }
 
