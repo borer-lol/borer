@@ -37,7 +37,7 @@ pub(crate) use thread::{CANARY_FS, CANARY_GS, ThreadBlock};
 use alu::{Alu, Shift};
 use api::{ALLOC_BASE, ALLOC_BASE_32, ArgSlot};
 use calls::ApiCall;
-use fpu::{FPU_TRIG_RANGE, FpuArith};
+use fpu::{FpuArith, fpu_compare_pops};
 use sse::Width;
 use store::Store;
 use strops::StringOp;
@@ -418,6 +418,8 @@ pub struct Emulator<'a> {
     fpu: [f64; 8],
     /// Index of `st(0)` in `fpu`, decremented by a push as the hardware does.
     fpu_top: usize,
+    /// The bits of the x87 status word the last compare set.
+    fpu_order: u64,
     /// The six segment registers `es` first, as zero-extended selectors.
     ///
     /// A block a routine moves a segment register in is rare in user mode,
@@ -807,6 +809,7 @@ impl<'a> Emulator<'a> {
             ymm_hi: [None; 16],
             fpu: [0.0; 8],
             fpu_top: 0,
+            fpu_order: 0,
             segs: [0; 6],
         };
         emu.set_reg(Register::RSP, stack_base);
@@ -1949,16 +1952,12 @@ impl<'a> Emulator<'a> {
                 Ok(None)
             }
             Mnemonic::Fsincos | Mnemonic::Fptan => {
-                let x = self.st(0);
-                if !(x.is_finite() && x.abs() >= FPU_TRIG_RANGE) {
-                    let (below, top) = if m == Mnemonic::Fsincos {
-                        (x.sin(), x.cos())
-                    } else {
-                        (x.tan(), 1.0)
-                    };
-                    self.set_st(0, below);
-                    self.fpush(top);
-                }
+                self.fpu_trig(m);
+                Ok(None)
+            }
+            _ if let Some(pops) = fpu_compare_pops(m) => self.fpu_compare(i, m, pops),
+            Mnemonic::Fnstsw | Mnemonic::Fstsw if i.op0_register() == Register::AX => {
+                self.set_reg_sized(Register::AX, self.fpu_status());
                 Ok(None)
             }
             Mnemonic::Cpuid => {
