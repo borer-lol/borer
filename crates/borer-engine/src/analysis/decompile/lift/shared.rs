@@ -168,10 +168,11 @@ impl Exec<'_, '_> {
     ///
     /// A register that points into the frame keeps that address for the
     /// block's later reads, or an access through it would no longer name the
-    /// slot it reaches (`mov r7, sp; msr psp, r7; str r2, [r7, #4]`). What
-    /// the address reads beside its frame base is held in a temporary where
-    /// the write-out changes it. A constant or a parameter is kept too, so
-    /// later reads say it and not the register. A kept value the text
+    /// slot it reaches (`mov r7, sp; msr psp, r7; str r2, [r7, #4]`). So does
+    /// every other register whose frame address reads the shown one: what an
+    /// address reads beside its frame base is held in a temporary where the
+    /// write-out changes it. A constant, a parameter or a temporary is kept
+    /// too, so later reads say it and not the register. A kept value the text
     /// already holds is not written again. The x86 stack pointer stays
     /// pending, since later moves of it are tracked from that value.
     ///
@@ -180,19 +181,25 @@ impl Exec<'_, '_> {
     /// * `key` - The register.
     fn show(&mut self, key: Key) {
         let keeps = |v: &Expr| {
-            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_))) || Self::frame_base(v).is_some()
+            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_) | Key::Tmp(_)))
+                || Self::frame_base(v).is_some()
         };
-        let held = self.env.vals.get(&key).cloned();
-        let Some(at) = held.filter(keeps) else {
-            return self.materialize(key, &mut Vec::new(), None);
-        };
-        if self.shown.contains(&key) {
+        if self.shown.contains(&key) || !self.env.vals.contains_key(&key) {
             return;
         }
         let written: Vec<Key> = self.written_with(&|k, _| k == key).into_iter().collect();
-        let at = self.hold_index(at, &written);
-        self.put([(key, at.clone())]);
+        for &k in &written {
+            let address = self.env.vals.get(&k).cloned();
+            if let Some(address) = address.filter(|v| Self::frame_base(v).is_some()) {
+                let held = self.hold_index(address, &written);
+                self.put([(k, held)]);
+            }
+        }
+        let kept = self.env.vals.get(&key).cloned().filter(keeps);
         self.materialize(key, &mut Vec::new(), None);
+        let Some(at) = kept else {
+            return;
+        };
         self.put([(key, at)]);
         if self.emit && !self.ctx.symbolic_only {
             self.shown.insert(key);

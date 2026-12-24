@@ -206,6 +206,42 @@ fn a_written_out_register_takes_the_address_of_an_alloca() {
     assert!(text.contains(" = alloca(a1);"), "{text}");
 }
 
+/// A frame address that reads a register written out for an instruction left
+/// as asm still names the frame: the store through it reaches the slot.
+#[test]
+fn a_frame_address_that_reads_a_written_out_register_keeps_the_frame() {
+    let text = dc64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp, 0x38
+        0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20], 1
+        0x4a, 0x8d, 0x44, 0x94, 0x20, // ASM: lea rax, [rsp+r10*4+0x20]
+        0x41, 0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov r10d, 5
+        0xf3, 0x49, 0x0f, 0xae, 0xd2, // ASM: wrfsbase r10
+        0xc7, 0x00, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rax], 7
+        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax, [rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp, 0x38
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("r10 = 5;"), "{text}");
+    assert!(text.contains("return local_10[0];"), "{text}");
+}
+
+/// A register that holds the room of an `alloca` keeps it past an
+/// instruction left as asm that reads it, and so does the stack pointer set
+/// from it.
+#[test]
+fn a_written_out_register_keeps_the_room_of_an_alloca() {
+    let text = dc64(&[
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0x48, 0x29, 0xc4, // ASM: sub rsp, rax
+        0x48, 0x89, 0xe3, // ASM: mov rbx, rsp
+        0x48, 0x0f, 0xae, 0x03, // ASM: fxsave64 [rbx]
+        0x48, 0x89, 0xdc, // ASM: mov rsp, rbx
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax, [rsp+8]
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("return *(uint64_t*)(tmp_1 + 8);"), "{text}");
+}
+
 /// A register an instruction left as asm may keep bits of stands before it:
 /// `lsl` writes `rax` only for a selector it may read, and `in al, dx` its
 /// low byte alone.
