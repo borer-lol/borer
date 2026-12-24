@@ -74,6 +74,21 @@ pub(super) fn decode(w: u32) -> Op {
     arith(w, double)
 }
 
+/// Tells whether a coprocessor word is known to access no memory: a move to
+/// or from core registers (`mcr`, `mrc`, `mcrr`, `mrrc`) or an operation of
+/// the coprocessor's own, rather than a load or store.
+///
+/// # Arguments
+///
+/// * `w` - The word; bits 31 to 28 are not read.
+pub(super) fn spares_memory(w: u32) -> bool {
+    match (w >> 25) & 7 {
+        6 => (w >> 21) & 0xf == 2,
+        7 => !bit(w, 24),
+        _ => false,
+    }
+}
+
 /// The extension-register loads and stores (`vldr`, `vstr`, `vldm`,
 /// `vstm`, `vpush`, `vpop`) and the 64-bit transfers between two core
 /// registers and a double (`vmov r0, r1, d0`).

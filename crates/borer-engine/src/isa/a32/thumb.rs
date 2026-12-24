@@ -544,6 +544,26 @@ fn wide_op(h1: u32, h2: u32, va: u64) -> (Op, bool, Cond) {
     }
 }
 
+/// Tells whether the encoding class of an instruction decoded as
+/// [`Op::Unknown`] accesses no memory: the data processing over registers
+/// and immediates, the multiplies and the coprocessor moves.
+///
+/// The exclusives, the unallocated loads and stores, the control space and
+/// the 16-bit forms are not known to.
+///
+/// # Arguments
+///
+/// * `w` - The first halfword above the second, or a 16-bit one alone.
+pub(super) fn spares_memory(w: u32) -> bool {
+    let op1 = (w >> 27) & 3;
+    match op1 {
+        1 | 3 if bit(w, 26) => vfp::spares_memory(w),
+        1 | 3 => bit(w, 25),
+        2 => !bit(w, 15),
+        _ => false,
+    }
+}
+
 /// `ldm`, `stm`, `push.w` and `pop.w`.
 ///
 /// # Arguments
@@ -1105,4 +1125,28 @@ fn coprocessor(h1: u32, h2: u32) -> Op {
 fn special(h2: u32, flags_upto: u32) -> Option<super::SysReg> {
     let sysm = h2 & 0xff;
     (sysm > flags_upto).then(|| super::SysReg(crate::num::lo8(u64::from(sysm))))
+}
+
+/// The instructions without a model that compute on registers alone are told
+/// from those that access memory or may.
+///
+/// # Panics
+///
+/// If an instruction is taken for the other kind.
+#[test]
+fn instructions_that_access_no_memory_are_known() {
+    for (hw1, hw2, spares) in [
+        (0xfbe2, 0x3160, true),  // ASM: umaal r3, r1, r2, r0
+        (0xfa81, 0xf342, true),  // ASM: uadd8 r3, r1, r2
+        (0xfaa1, 0xf382, true),  // ASM: sel r3, r1, r2
+        (0xfb21, 0x3302, true),  // ASM: smlad r3, r1, r2, r3
+        (0xee1d, 0x3f70, true),  // ASM: mrc p15, 0, r3, c13, c0, 3
+        (0xed9d, 0x1e00, false), // ASM: ldc p14, c1, [sp]
+        (0xe8dd, 0x017f, false), // ASM: ldrexd r0, r1, [sp]
+        (0xe8cd, 0x0173, false), // ASM: strexd r3, r0, r1, [sp]
+    ] {
+        let insn = decode(hw1, hw2, 0, false);
+        assert!(matches!(insn.op, Op::Unknown), "{hw1:#x}");
+        assert_eq!(spares_memory(insn.word), spares, "{hw1:#x}");
+    }
 }

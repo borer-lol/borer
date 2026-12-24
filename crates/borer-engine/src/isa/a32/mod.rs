@@ -1147,6 +1147,15 @@ impl Insn {
         }
     }
 
+    /// Tells whether an instruction decoded as [`Op::Unknown`] is known, by
+    /// its encoding class, to access no memory.
+    pub(crate) fn spares_memory(&self) -> bool {
+        match self.mode {
+            Mode::Arm => arm::spares_memory(self.word),
+            Mode::Thumb => thumb::spares_memory(self.word),
+        }
+    }
+
     /// Returns what the instruction's operands hold for a constant search
     /// and a literal read: its immediates, its memory operand, or neither.
     pub(crate) fn operands(&self) -> Operands {

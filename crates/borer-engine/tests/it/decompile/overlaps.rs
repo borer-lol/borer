@@ -1211,7 +1211,34 @@ fn an_a32_word_with_no_known_address_touches_every_slot() {
     }
 }
 
-/// So may an arm64 word of the scalable vector extension.
+/// One of a class that accesses no memory touches none: the constant in a
+/// slot is still known after it.
+#[test]
+fn an_a32_word_without_memory_keeps_a_constant() {
+    for word in [
+        0xee1d_3f70, // ASM: mrc p15, 0, r3, c13, c0, 3
+        0xee07_3fba, // ASM: mcr p15, 0, r3, c7, c10, 5
+        0xe044_3192, // ASM: umaal r3, r4, r2, r1
+        0xe651_3f92, // ASM: uadd8 r3, r1, r2
+        0xe681_3fb2, // ASM: sel r3, r1, r2
+        0xe703_1211, // ASM: smlad r3, r1, r2, r1
+        0xe102_3051, // ASM: qadd r3, r1, r2
+    ] {
+        let words = [
+            0xe24d_d008, // ASM: sub sp, sp, #8
+            0xe3a0_c005, // ASM: mov r12, #5
+            0xe58d_c000, // ASM: str r12, [sp]
+            word,
+            0xe59d_0000, // ASM: ldr r0, [sp]
+            0xe28d_d008, // ASM: add sp, sp, #8
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        let text = lifted_words(Arch::Arm, &words);
+        ordered(&text, "/* asm: ", "return 5;");
+    }
+}
+
+/// An arm64 word of the scalable vector extension may touch any slot.
 #[test]
 fn an_arm64_scalable_word_touches_every_slot() {
     let words = [
