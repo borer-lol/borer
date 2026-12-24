@@ -114,8 +114,13 @@ pub(super) trait Lifter {
         succs: &[Vec<usize>],
     ) -> Option<Vec<FxHashMap<Key, u8>>>;
 
-    /// Computes, for every instruction of a block, the registers a later
-    /// instruction reads once it has executed.
+    /// Computes, for every instruction of a block, the registers needed
+    /// while it is lifted, each at the widest lane read.
+    ///
+    /// Those are the registers a later instruction reads. The arm and RISC-V
+    /// lifters add those the instruction reads itself, since they may write
+    /// values out before they read its operands. The x86 lifter adds a call's
+    /// itself, while the call writes values out.
     ///
     /// # Arguments
     ///
@@ -568,7 +573,7 @@ impl Lifter for A64 {
     ) -> Vec<FxHashMap<Key, u8>> {
         let effects: Vec<lift::Effects> =
             instrs.iter().map(|i| lift_a64::effects(ctx, i)).collect();
-        lift::need_from(&effects, out)
+        lift::need_with_reads(&effects, out)
     }
 
     fn after(_code: &[Vec<a64::Insn>], _s: usize) -> Option<Instruction> {
