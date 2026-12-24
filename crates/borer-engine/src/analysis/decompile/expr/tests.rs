@@ -450,3 +450,32 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_base(&held), Some(-0x20));
     assert_eq!(p.frame_floor(&held), None);
 }
+
+/// A choice lands no lower than its arms do, less a parameter, and anywhere
+/// once one has no floor or may hold an address stored earlier.
+///
+/// # Panics
+///
+/// When a floor is another.
+#[test]
+fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
+    let held = super::reach::FramePointers::default();
+    let either = |a: Expr, b: Expr| {
+        let cond = super::Cond {
+            cc: super::Cc(crate::isa::x86::ConditionCode::e),
+            flags: super::Flags::Unknown,
+        };
+        Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b)).frame_floor(&held)
+    };
+    let param = Expr::Var(Key::Param(0));
+    let indexed = Expr::Bin(Op::Add, Box::new(Expr::Sp(-8)), Box::new(param.clone()));
+    assert_eq!(either(Expr::Sp(-8), Expr::Sp(-0x20)), Some(-0x20));
+    assert_eq!(either(param.clone(), Expr::Sp(-0x18)), Some(-0x18));
+    assert_eq!(either(indexed, Expr::Sp(-0x20)), None);
+    assert_eq!(either(param.clone(), param.clone()), None);
+    let loaded = Expr::Deref(Box::new(param), super::Ty::U64);
+    let result = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
+    for unknown in [Expr::Var(Key::Slot(-0x28)), loaded, result] {
+        assert_eq!(either(unknown, Expr::Sp(-0x18)), None);
+    }
+}

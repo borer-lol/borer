@@ -1607,7 +1607,8 @@ fn machine_word<M: Bench>(emu: &M, at: u64, n: u64, width: u8) -> Option<u64> {
 /// ([`Expr::frame_floor`]): the lift wrote out no slot there for it.
 ///
 /// An address that may reach any slot never strays, since the lift settles
-/// them all before the store.
+/// them all before the store, nor does a choice, whose arm taken may be no
+/// address into the frame.
 ///
 /// # Arguments
 ///
@@ -1619,7 +1620,7 @@ fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
     let held = FramePointers::default();
     addr.frame_floor(&held).is_some_and(|k| {
         let past = at.wrapping_sub(sp0.wrapping_add_signed(k));
-        past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0
+        past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0 && !addr.chooses_frame(&held)
     })
 }
 
