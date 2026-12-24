@@ -917,7 +917,7 @@ pub(super) struct Exec<'c, 'a> {
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
-    /// Where the block stands in its needs ([`Exec::need_next`]).
+    /// Where the block stands in its needs ([`Exec::need_at`]).
     needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the
     /// block read each register it writes ([`Ahead`]).
@@ -1176,7 +1176,7 @@ pub(super) fn exec_block(
         ex.ahead.step = idx;
         ex.comment(instr.ip());
         ex.flags_needed = flags_live_after[idx];
-        ex.need_next();
+        ex.need_at(idx);
         let next = instrs.get(idx + 1);
         match instr.flow_control() {
             FlowControl::ConditionalBranch => {

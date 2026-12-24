@@ -139,7 +139,7 @@ pub(in crate::analysis::decompile) fn exec_block_rv(
     for (idx, i) in instrs.iter().enumerate() {
         lift.ex.at = i.va;
         lift.ex.comment(i.va);
-        lift.ex.need_next();
+        lift.ex.need_at(idx);
         let prev = idx.checked_sub(1).and_then(|k| instrs.get(k));
         match i.flow() {
             Flow::Next => lift.step(i),

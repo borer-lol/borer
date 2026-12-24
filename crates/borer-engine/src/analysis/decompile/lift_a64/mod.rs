@@ -125,7 +125,7 @@ pub(in crate::analysis::decompile) fn exec_block_a64(
         lift.ex.at = i.va;
         lift.ex.comment(i.va);
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
-        lift.ex.need_next();
+        lift.ex.need_at(idx);
         let later = instrs.get(idx + 1..).unwrap_or(&[]);
         match i.flow {
             Flow::Next => lift.step(i, later),

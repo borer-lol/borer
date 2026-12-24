@@ -164,6 +164,7 @@ impl Needs {
         Walk {
             changes: &self.changes,
             counts: &self.counts,
+            steps: 0,
             now: Needed::NOTHING,
         }
     }
@@ -200,17 +201,35 @@ pub(in crate::analysis::decompile) struct Walk<'n> {
     changes: &'n [Change],
     /// How many are each one's, the next one's last.
     counts: &'n [u16],
+    /// Instructions stepped over.
+    steps: usize,
     /// The registers needed at the last instruction stepped over.
     now: Needed,
 }
 
 impl Walk<'_> {
-    /// Steps over the next instruction.
+    /// Walks forward to an instruction, over any not asked about.
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - Its index in the block.
     ///
     /// # Returns
     ///
-    /// The registers needed there, `None` past the last instruction.
-    pub(in crate::analysis::decompile) fn step(&mut self) -> Option<&Needed> {
+    /// The registers needed there, `None` past the last instruction and for
+    /// one before the last asked about, which the walk has left behind.
+    pub(in crate::analysis::decompile) fn at(&mut self, idx: usize) -> Option<&Needed> {
+        if idx.saturating_add(1) < self.steps {
+            return None;
+        }
+        while self.steps <= idx {
+            self.step()?;
+        }
+        Some(&self.now)
+    }
+
+    /// Steps over the next instruction, or returns `None` past the last.
+    fn step(&mut self) -> Option<()> {
         let (&count, counts) = self.counts.split_last()?;
         let rest = self.changes.len().checked_sub(usize::from(count))?;
         let (changes, step) = self.changes.split_at_checked(rest)?;
@@ -219,18 +238,23 @@ impl Walk<'_> {
         }
         self.changes = changes;
         self.counts = counts;
-        Some(&self.now)
+        self.steps += 1;
+        Some(())
     }
 }
 
 impl Exec<'_, '_> {
-    /// Moves [`Exec::regs_needed`] on to the next instruction.
+    /// Moves [`Exec::regs_needed`] on to an instruction of the block; for
+    /// one the walk cannot give ([`Walk::at`]) every register is needed.
     ///
     /// The instruction gets a copy of its own, because a call adds to it
-    /// while its arguments are written out. Every instruction must take its
-    /// step, or each later one reads another's needs.
-    pub(in crate::analysis::decompile) fn need_next(&mut self) {
-        self.regs_needed = self.needs.as_mut().and_then(Walk::step).copied();
+    /// while its arguments are written out.
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - The instruction's index in the block.
+    pub(in crate::analysis::decompile) fn need_at(&mut self, idx: usize) {
+        self.regs_needed = self.needs.as_mut().and_then(|walk| walk.at(idx)).copied();
     }
 }
 
@@ -259,8 +283,9 @@ mod tests {
     /// The walk gives back the registers needed at each instruction, and only
     /// what changes between two of them is stored, `mm7` among them.
     ///
-    /// Row 4 is row 3 though the instruction between reads and writes `rcx`,
-    /// and no row shows what the first instruction does.
+    /// An instruction left out shifts no later one, and one already passed
+    /// has no answer. Row 4 is row 3 though the instruction between reads and
+    /// writes `rcx`, and no row shows what the first instruction does.
     #[test]
     fn needs_walk_back_to_the_rows_they_were_packed_from() {
         use Register::{MM7, RAX, RCX, RDX, XMM0};
@@ -297,10 +322,16 @@ mod tests {
         assert_eq!(needs.changes.len(), 14);
         let mut walk = needs.walk();
         for (n, row) in rows.iter().enumerate() {
-            let now = walk.step().expect("a step for each row");
+            let now = walk.at(n).expect("the needs of each row");
             assert!(now.holds(row), "row {n}: {row:?}");
         }
-        assert_eq!(walk.step(), None);
-        assert_eq!(Needs::after(&[], rows[0].clone()).walk().step(), None);
+        assert_eq!(walk.at(rows.len()), None);
+        let mut skipping = needs.walk();
+        for n in [2, 6, 6, 9] {
+            let now = skipping.at(n).expect("the needs past a skipped row");
+            assert!(now.holds(&rows[n]), "row {n}: {:?}", rows[n]);
+        }
+        assert_eq!(skipping.at(8), None);
+        assert_eq!(Needs::after(&[], rows[0].clone()).walk().at(0), None);
     }
 }

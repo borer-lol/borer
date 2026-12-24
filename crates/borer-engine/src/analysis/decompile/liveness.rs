@@ -1446,9 +1446,8 @@ mod tests {
         let (mut walked, mut full) = (Vec::new(), Rows::new());
         for ((effects, succs), need) in effects.iter().zip(&succs).zip(&live.need) {
             let mut walk = need.walk();
-            while let Some(now) = walk.step() {
-                walked.push(*now);
-            }
+            walked.extend((0..effects.len()).filter_map(|idx| walk.at(idx).copied()));
+            assert_eq!(walk.at(effects.len()), None);
             full.extend(rows_of(
                 effects,
                 live_out(succs, &regs),
