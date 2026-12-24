@@ -1443,3 +1443,23 @@ fn the_eighth_float_does_not_type_later_integer_parameters() {
         "{text}"
     );
 }
+
+/// The second word of a 64-bit argument read whole is taken through the
+/// parameter's address: `a1` alone is 32 bits, and `a1 >> 32` is not C.
+#[test]
+fn a_64_bit_read_of_a_32_bit_parameter_goes_through_its_address() {
+    let p = program32(&[
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp,esp
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0xf3, 0x0f, 0x7e, 0x45, 0x08, // ASM: movq xmm0,[ebp+8]
+        0x66, 0x0f, 0xd6, 0x45, 0xf0, // ASM: movq [ebp-0x10],xmm0
+        0x8b, 0x45, 0xf4, // ASM: mov eax,[ebp-0xc]
+        0x8b, 0xe5, // ASM: mov esp,ebp
+        0x5d, // ASM: pop ebp
+        0xc3, // ASM: ret
+    ]);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x40_1000).unwrap_or_default();
+    assert!(text.contains("\nreturn *(uint64_t*)&a1 >> 32;"), "{text}");
+}
