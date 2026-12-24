@@ -630,21 +630,24 @@ impl Lift<'_, '_> {
     /// A store under a condition is an `if` around the store; the other
     /// forms are not modeled.
     ///
-    /// An access through a computed frame address writes out the stores it
-    /// may reach before the condition and the registers are read.
+    /// A load writes out the stores to the frame it does not read whole,
+    /// and an access through a computed frame address those it may reach,
+    /// before the condition and the registers are read.
     ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
     /// * `later` - The block's instructions after it.
     pub(super) fn predicated(&mut self, i: &Insn, later: &[Insn]) {
-        if let Some((at, _)) = self.touched(i)
+        let needed = std::mem::replace(&mut self.ex.flags_needed, u32::MAX);
+        if let Some((at, ty)) = self.elements(i) {
+            self.ex.settle_elements(&at, ty);
+        } else if let Some((at, _)) = self.touched(i)
             && !matches!(at, Expr::Sp(_))
         {
-            let needed = std::mem::replace(&mut self.ex.flags_needed, u32::MAX);
             self.ex.write_out_over(&at);
-            self.ex.flags_needed = needed;
         }
+        self.ex.flags_needed = needed;
         let cond = condition(&self.ex.flags, i.cond);
         if matches!(cond.flags, Flags::Unknown) {
             return self.unmodeled(i);
