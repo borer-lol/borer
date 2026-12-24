@@ -3,25 +3,27 @@
 //! A static or stripped Linux binary imports nothing, so what it can do
 //! shows only where it calls the kernel itself: `syscall` on x86-64 with
 //! the number in `rax`, `int 0x80` with it in `eax` (the i386 entry, which
-//! 64-bit code can use too), and `svc #0` on arm64 with it in `x8`.
-//! [`syscall_sites`] finds each such instruction inside a discovered
-//! function of an ELF and reads the number its block sets before it
-//! (`mov eax, N`, `xor eax, eax`, `push N; pop rax`, `movz w8, #N`); a
-//! number set in another block, or computed, is unresolved rather than
-//! guessed. The names come from the Linux table of the entry used. The
-//! capability map, a function's summary and its listing read the sites
-//! the way they read imported calls.
+//! 64-bit code can use too), and `svc #0` with it in `x8` on arm64 and in
+//! `r7` on ARM32. [`syscall_sites`] finds each such instruction inside a
+//! discovered function of an ELF and reads the number its block sets before it
+//! (`mov eax, N`, `xor eax, eax`, `push N; pop rax`, `movz w8, #N`,
+//! `ldr r7, =N`); a number set in another block, or computed, is unresolved
+//! rather than guessed. The names come from the Linux table of the entry
+//! used. The capability map, a function's summary and its listing read the
+//! sites the way they read imported calls.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::typelib::{self, Decl};
 use super::{Analysis, BasicBlock};
 use crate::isa::Isa;
+use crate::isa::a32::{self, DpKind, ItState, Op, Operand, Width};
 use crate::isa::x86::{
     Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
     Register,
 };
-use crate::program::Program;
+use crate::program::{BinaryFormat, Program};
 
 /// Most syscall sites read from one program.
 const SITES_MAX: usize = 4096;
@@ -36,6 +38,8 @@ pub enum Gate {
     Int80,
     /// arm64 `svc #0`: the number in `x8`, the generic table.
     Svc,
+    /// ARM32 `svc #0`: the number in `r7`, the table of the embedded ABI.
+    Eabi,
 }
 
 impl Gate {
@@ -53,6 +57,7 @@ impl Gate {
             Gate::Syscall => linux_syscall_name(nr),
             Gate::Int80 => i386_syscall_name(nr),
             Gate::Svc => crate::emulate::a64::a64_syscall_name(nr),
+            Gate::Eabi => arm_syscall_name(nr),
         }
     }
 }
@@ -174,21 +179,18 @@ pub fn linux_syscall_name(nr: u64) -> Option<&'static str> {
     })
 }
 
-/// Returns the i386 Linux name of an `int 0x80` syscall number.
+/// Returns the Linux name of a system call number that i386 and ARM32 share.
 ///
-/// The table holds the calls a static i386 binary reaches for: files and
-/// descriptors, processes, memory, identity and the sockets, both the
-/// multiplexed `socketcall` and the direct calls Linux 4.3 added.
+/// ARM32 took over the numbers i386 had, and the two went apart later.
 ///
 /// # Arguments
 ///
-/// * `nr` - The number in `eax` at the `int 0x80`.
+/// * `nr` - The number.
 ///
 /// # Returns
 ///
-/// The name, or `None` for a number this table does not list.
-#[must_use]
-pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
+/// The name, or `None` for a number the two do not share.
+fn shared_syscall_name(nr: u64) -> Option<&'static str> {
     Some(match nr {
         1 => "exit",
         2 => "fork",
@@ -196,7 +198,6 @@ pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
         4 => "write",
         5 => "open",
         6 => "close",
-        7 => "waitpid",
         8 => "creat",
         10 => "unlink",
         11 => "execve",
@@ -216,9 +217,7 @@ pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
         55 => "fcntl",
         63 => "dup2",
         64 => "getppid",
-        90 => "mmap",
         91 => "munmap",
-        102 => "socketcall",
         114 => "wait4",
         120 => "clone",
         122 => "uname",
@@ -229,6 +228,29 @@ pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
         192 => "mmap2",
         224 => "gettid",
         240 => "futex",
+        _ => return None,
+    })
+}
+
+/// Returns the i386 Linux name of an `int 0x80` syscall number.
+///
+/// The table holds the calls a static i386 binary reaches for: files and
+/// descriptors, processes, memory, identity and the sockets, both the
+/// multiplexed `socketcall` and the direct calls Linux 4.3 added.
+///
+/// # Arguments
+///
+/// * `nr` - The number in `eax` at the `int 0x80`.
+///
+/// # Returns
+///
+/// The name, or `None` for a number this table does not list.
+#[must_use]
+pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
+    Some(match nr {
+        7 => "waitpid",
+        90 => "mmap",
+        102 => "socketcall",
         252 => "exit_group",
         295 => "openat",
         355 => "getrandom",
@@ -241,8 +263,66 @@ pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
         364 => "accept4",
         369 => "sendto",
         371 => "recvfrom",
-        _ => return None,
+        _ => return shared_syscall_name(nr),
     })
+}
+
+/// Returns the ARM32 Linux name of a system call number of the embedded ABI.
+///
+/// The table holds the calls the other tables name. The numbers are those of
+/// `arch/arm/tools/syscall.tbl` in the Linux source.
+///
+/// # Arguments
+///
+/// * `nr` - The number in `r7` at the `svc`.
+///
+/// # Returns
+///
+/// The name, or `None` for a number this table does not list.
+#[must_use]
+pub fn arm_syscall_name(nr: u64) -> Option<&'static str> {
+    Some(match nr {
+        163 => "mremap",
+        220 => "madvise",
+        248 => "exit_group",
+        281 => "socket",
+        282 => "bind",
+        283 => "connect",
+        284 => "listen",
+        285 => "accept",
+        290 => "sendto",
+        292 => "recvfrom",
+        322 => "openat",
+        366 => "accept4",
+        384 => "getrandom",
+        385 => "memfd_create",
+        387 => "execveat",
+        _ => return shared_syscall_name(nr),
+    })
+}
+
+/// Returns the name and the C library's declaration of the system call an
+/// instruction makes.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its functions.
+/// * `va` - The instruction's address.
+///
+/// # Returns
+///
+/// `None` when no site is there, its number has no name, or the library
+/// declares no function of that name.
+pub(crate) fn declared_at(
+    p: &Program,
+    a: &Analysis,
+    va: u64,
+) -> Option<(&'static str, &'static Decl)> {
+    let sites = syscall_sites(p, a);
+    let k = sites.binary_search_by_key(&va, |s| s.at).ok()?;
+    let name = sites.get(k)?.name?;
+    Some((name, typelib::declared(name, BinaryFormat::Elf)?))
 }
 
 /// Finds an ELF's syscall sites, in address order, at most [`SITES_MAX`].
@@ -300,7 +380,8 @@ fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
             }
             let entries = match isa {
                 Isa::A64 => svc_entries(p, block),
-                Isa::A32 | Isa::Rv(_) => Vec::new(),
+                Isa::A32 => eabi_entries(p, block),
+                Isa::Rv(_) => Vec::new(),
                 Isa::X86 { bits } => x86_entries(p, block, bits),
             };
             out.extend(entries.into_iter().filter_map(|(at, gate, nr)| {
@@ -341,9 +422,13 @@ fn encodes_entry(isa: Isa, bytes: &[u8], off: usize) -> bool {
     };
     match isa {
         Isa::A64 => off.is_multiple_of(SVC0.len()) && rest.starts_with(&SVC0),
-        Isa::A32 | Isa::Rv(_) => false,
+        Isa::A32 => {
+            off.is_multiple_of(2)
+                && (rest.starts_with(&[0x00, 0xdf]) || rest.starts_with(&[0x00, 0xef]))
+        }
+        Isa::Rv(_) => false,
         Isa::X86 { bits } => {
-            bits == 64 && rest.starts_with(&[0x0f, 0x05]) || rest.starts_with(&[0xcd, 0x80])
+            (bits == 64 && rest.starts_with(&[0x0f, 0x05])) || rest.starts_with(&[0xcd, 0x80])
         }
     }
 }
@@ -465,6 +550,93 @@ fn svc_entries(p: &Program, block: &BasicBlock) -> Vec<Entry> {
         at = at.saturating_add(4);
     }
     out
+}
+
+/// Reads the `svc #0` instructions of an ARM32 block, each with the number
+/// the block leaves in `r7`.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `block` - The block.
+///
+/// # Returns
+///
+/// The first [`SITES_MAX`] in address order.
+fn eabi_entries(p: &Program, block: &BasicBlock) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut it = ItState::default();
+    let mut nr = None;
+    let mut at = block.start;
+    while at < block.end
+        && out.len() < SITES_MAX
+        && let Some(i) = super::a32::decode(p, at, &mut it)
+    {
+        if matches!(i.op, Op::Svc { imm: 0 }) {
+            out.push((at, Gate::Eabi, nr));
+        }
+        nr = number_after(p, &i, nr);
+        at = i.next();
+    }
+    out
+}
+
+/// The constant `r7` holds after an ARM32 instruction, as a move of an
+/// immediate or a load of a literal nothing writes sets it.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image, for the literal.
+/// * `i` - The instruction.
+/// * `held` - What `r7` held before it.
+pub(super) fn number_after(p: &Program, i: &a32::Insn, held: Option<u64>) -> Option<u64> {
+    if !i.registers().writes.contains(&a32::SYSCALL_NUMBER) {
+        return held;
+    }
+    let set = if let Op::Dp {
+        kind: DpKind::Mov,
+        src: Operand::Imm { value, .. },
+        ..
+    } = i.op
+    {
+        Some(value)
+    } else if let Op::Movw { imm, .. } = i.op {
+        Some(u32::from(imm))
+    } else if let Op::Load {
+        width: Width::Word, ..
+    } = i.op
+    {
+        i.literal()
+            .filter(|&at| p.section_at(at).is_some_and(|s| !s.writable))
+            .and_then(|at| crate::num::u32_le(p.read_va(at, 4)?, 0))
+    } else {
+        None
+    };
+    set.filter(|_| !i.predicated()).map(u64::from)
+}
+
+/// Tells whether an ARM32 instruction that calls out ([`a32::Insn::calls_out`])
+/// passes its first argument register: a firmware call always does, a
+/// system call by what its number names.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `i` - The instruction.
+/// * `nr` - The constant in `r7` before it, when known.
+///
+/// # Returns
+///
+/// `None` when it names no call the C library declares, or a condition may
+/// skip one that takes no argument.
+pub(super) fn takes_argument(p: &Program, i: &a32::Insn, nr: Option<u64>) -> Option<bool> {
+    if i.registers().takes(a32::Reg::R(0)) {
+        return Some(true);
+    }
+    let nr = nr.filter(|_| p.calls_linux() && matches!(i.op, Op::Svc { imm: 0 }))?;
+    let d = typelib::declared(Gate::Eabi.name(nr)?, BinaryFormat::Elf)?;
+    let takes = !d.params.is_empty() || d.variadic;
+    Some(takes).filter(|&takes| takes || !i.predicated())
 }
 
 #[cfg(test)]

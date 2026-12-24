@@ -18,7 +18,7 @@ use super::super::expr::{
 use super::super::helper::Helper;
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
-use super::{EffectKind, Lift, low, low64, vector, width8};
+use super::{Lift, low, low64, vector, width8};
 use crate::emulate::a64::{FMOV_IMM, SYSREG_NZCV, SYSREG_TPIDR_EL0, vfp_expand};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
@@ -413,16 +413,8 @@ impl Lift<'_, '_> {
                 .filter_map(|k| u8::try_from(k).ok())
                 .map(|k| self.read(Reg::X(k)))
                 .collect();
-            let t = self.ex.fresh_tmp(Ty::U64);
-            if self.ex.emit {
-                let names = self.ex.names();
-                let shown: Vec<String> = args.iter().map(|a| a.render(&names)).collect();
-                self.ex
-                    .lines
-                    .push(format!("{} = {name}({});", names.key(t), shown.join(", ")));
-                self.ex.record(EffectKind::Unmodeled);
-            }
-            self.write(Reg::X(0), 64, Expr::Var(t));
+            let result = self.ex.syscall_line(name, &args, Ty::U64);
+            self.write(Reg::X(0), 64, result);
             return Some(());
         }
         let count = self.read(Reg::X(2));

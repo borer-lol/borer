@@ -251,14 +251,9 @@ fn kernel_reads(ctx: &Ctx<'_>, i: &Insn) -> Vec<Reg> {
     if i.op != a64::Op::Syscall {
         return Vec::new();
     }
-    let sites = crate::analysis::syscalls::syscall_sites(ctx.program, ctx.analysis);
-    let arity = sites
-        .binary_search_by_key(&i.va, |s| s.at)
-        .ok()
-        .and_then(|k| sites.get(k)?.name)
-        .filter(|n| !matches!(*n, "exit" | "exit_group"))
-        .and_then(|n| crate::analysis::typelib::declared(n, crate::program::BinaryFormat::Elf))
-        .map_or(0, |d| d.params.len());
+    let arity = crate::analysis::syscalls::declared_at(ctx.program, ctx.analysis, i.va)
+        .filter(|(name, _)| !matches!(*name, "exit" | "exit_group"))
+        .map_or(0, |(_, d)| d.params.len());
     (0..arity)
         .filter_map(|k| u8::try_from(k).ok())
         .map(Reg::X)

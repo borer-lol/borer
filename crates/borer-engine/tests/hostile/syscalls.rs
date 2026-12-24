@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use borer_engine::analysis::Analysis;
 use borer_engine::analysis::syscalls::syscall_sites;
+use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 use super::{assert_scales, serial, timed};
@@ -35,6 +36,9 @@ fn search(arch: Arch, filler: &[u8], call: &[u8], count: usize) -> Duration {
     let text = Section::mapped(".text", TEXT, 0, len, false, true);
     let mut p = Program::raw(code, arch, 0, Some(TEXT), vec![text]);
     p.format = BinaryFormat::Elf;
+    if arch == Arch::Arm {
+        p.modes = Modes::from_marks(vec![(TEXT, Mode::Arm)]);
+    }
     let a = Analysis::compute(&p);
     let (sites, took) = timed(|| syscall_sites(&p, &a));
     assert_eq!(sites.len(), 1, "{count} instructions before the call");
@@ -53,5 +57,20 @@ fn immediates_that_encode_a_system_call_are_read_once() {
     ];
     assert_scales("encoded calls", SIZE, 8, 32, |n| {
         search(Arch::X86_64, &filler, &call, n)
+    });
+}
+
+/// Calls of another immediate, which end in the two bytes the search looks
+/// for, do not make the search read their block again for each.
+#[test]
+fn calls_of_another_immediate_are_read_once() {
+    let _serial = serial();
+    let filler = [0x01, 0x00, 0x00, 0xef]; // ASM: svc #1
+    let call = [
+        0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+        0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+    ];
+    assert_scales("other calls", SIZE, 8, 32, |n| {
+        search(Arch::Arm, &filler, &call, n)
     });
 }

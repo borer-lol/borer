@@ -97,17 +97,9 @@ impl Lift<'_, '_> {
         }
         self.forget_memory();
         let args: Vec<Expr> = regs.into_iter().map(|r| self.get(r)).collect();
-        let t = self.ex.fresh_tmp(self.word_ty());
-        if self.ex.emit {
-            let names = self.ex.names();
-            let shown: Vec<String> = args.iter().map(|a| a.render(&names)).collect();
-            self.ex
-                .lines
-                .push(format!("{} = {name}({});", names.key(t), shown.join(", ")));
-            self.ex.record(EffectKind::Unmodeled);
-        }
+        let result = self.ex.syscall_line(name, &args, self.word_ty());
         self.ex.unmodeled += 1;
-        self.write(Reg::X(rv_abi::FIRST_ARG), Expr::Var(t));
+        self.write(Reg::X(rv_abi::FIRST_ARG), result);
         Some(())
     }
 

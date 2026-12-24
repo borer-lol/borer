@@ -17,6 +17,7 @@ use super::super::abi::{self, a32 as a32_abi};
 use super::super::expr::{Expr, Key};
 use super::super::lift::{self, Env};
 use super::super::{Ctx, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type};
+use super::call::named_syscall;
 use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
@@ -159,6 +160,9 @@ fn walk(
                 if align_r3 && r == Reg::R(3) {
                     continue;
                 }
+                take(&mut found, written, r);
+            }
+            for r in named_syscall(ctx, i).map_or_default(|(_, args)| args) {
                 take(&mut found, written, r);
             }
             for r in regs.writes {

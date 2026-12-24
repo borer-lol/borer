@@ -400,6 +400,35 @@ impl Exec<'_, '_> {
             })
             .collect()
     }
+
+    /// Writes a system call out as the call its number names:
+    /// `tmp_1 = write(r0, r1, r2);`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The call's name.
+    /// * `args` - Its arguments, in order.
+    /// * `ty` - The type of its result.
+    ///
+    /// # Returns
+    ///
+    /// The variable that holds the result.
+    pub(in crate::analysis::decompile) fn syscall_line(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        ty: Ty,
+    ) -> Expr {
+        let t = self.fresh_tmp(ty);
+        if self.emit {
+            let names = self.names();
+            let shown: Vec<String> = args.iter().map(|a| a.render(&names)).collect();
+            self.lines
+                .push(format!("{} = {name}({});", names.key(t), shown.join(", ")));
+            self.record(EffectKind::Unmodeled);
+        }
+        Expr::Var(t)
+    }
 }
 
 #[cfg(test)]
