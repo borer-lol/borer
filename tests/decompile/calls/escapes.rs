@@ -253,6 +253,37 @@ fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address
     assert!(text.contains("&local_8 escapes"), "{text}");
 }
 
+/// A system call with a variable argument list is handed the frame through
+/// a register its declaration does not name.
+#[test]
+fn a_store_is_written_out_before_a_variadic_system_call_given_its_address() {
+    let x64 = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x89, 0x74, 0x24, 0x08, // ASM: mov [rsp+8],rsi
+        0xbe, 0x06, 0x00, 0x00, 0x00, // ASM: mov esi,6
+        0x48, 0x8d, 0x54, 0x24, 0x08, // ASM: lea rdx,[rsp+8]
+        0xb8, 0x48, 0x00, 0x00, 0x00, // ASM: mov eax,72
+        0x0f, 0x05, // ASM: syscall
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &x64);
+    ordered(&text, "local_18 = a2;", "fcntl(a1, 6, &local_18)");
+    let arm64: [u32; 8] = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_0be1, // ASM: str x1, [sp, #0x10]
+        0x5280_00c1, // ASM: mov w1, #6
+        0x9100_43e2, // ASM: add x2, sp, #0x10
+        0x5280_0328, // ASM: mov w8, #25
+        0xd400_0001, // ASM: svc #0
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let code: Vec<u8> = arm64.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let text = lifted_linux(Arch::Arm64, &code);
+    ordered(&text, "local_10 = a2;", "fcntl(a1, 6, &local_10)");
+}
+
 /// Builds a program whose entry stores `a3` to the frame, stores its address
 /// to `*a1` and calls a function that reads `*a1`.
 ///

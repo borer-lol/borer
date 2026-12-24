@@ -35,7 +35,73 @@ pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instru
         && instr.immediate8() == FAST_FAIL_VECTOR
 }
 
+/// How many arguments a system call takes, as the C library declares the
+/// function of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum KernelArity {
+    /// This many.
+    Exactly(usize),
+    /// This many and a variable list (`openat`, `fcntl`), which does not say
+    /// what other registers the kernel reads.
+    AtLeast(usize),
+}
+
+impl KernelArity {
+    /// Returns how many arguments the Linux system call of a name takes,
+    /// `None` when the C library declares no function of that name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The call's name.
+    pub(in crate::analysis::decompile) fn of(name: &str) -> Option<Self> {
+        let d = crate::analysis::typelib::declared(name, BinaryFormat::Elf)?;
+        let fixed = d.params.len();
+        Some(if d.variadic {
+            Self::AtLeast(fixed)
+        } else {
+            Self::Exactly(fixed)
+        })
+    }
+
+    /// Returns how many arguments are declared, less a variable list's.
+    pub(in crate::analysis::decompile) fn fixed(self) -> usize {
+        match self {
+            Self::Exactly(n) | Self::AtLeast(n) => n,
+        }
+    }
+}
+
 impl Exec<'_, '_> {
+    /// Notes the frame addresses a system call is handed
+    /// ([`Exec::note_escape`]) and returns how many of its argument registers
+    /// the text shows.
+    ///
+    /// A call of a known count reads as many. Any other may read them all,
+    /// and is shown with those declared and, from there up, those set since
+    /// the last call.
+    ///
+    /// # Arguments
+    ///
+    /// * `arity` - How many it takes, `None` when nothing says.
+    /// * `regs` - The argument registers of the entry used, in order.
+    pub(in crate::analysis::decompile) fn kernel_arguments(
+        &mut self,
+        arity: Option<KernelArity>,
+        regs: &[Key],
+    ) -> usize {
+        let fixed = arity.map_or(0, KernelArity::fixed);
+        let (handed, shown) = match arity {
+            Some(KernelArity::Exactly(_)) => (fixed, fixed),
+            Some(KernelArity::AtLeast(_)) | None => {
+                let list = regs.iter().skip(fixed);
+                let set = list.take_while(|k| self.env.fresh.contains(k)).count();
+                (regs.len(), fixed + set)
+            }
+        };
+        self.note_handed(regs.iter().copied().take(handed));
+        shown
+    }
+
     /// Lifts `int n`.
     ///
     /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]).
@@ -76,14 +142,15 @@ impl Exec<'_, '_> {
     /// `rsi`, `rdx`, `r10`, `r8`, `r9` for `syscall`, `ebx`, `ecx`, `edx`,
     /// `esi`, `edi`, `ebp` for `int 0x80`. A named call takes as many as
     /// the C library's function of that name declares, so `mov eax, 1;
-    /// syscall` is `rax = write(rdi, rsi, rdx);`. A number no table names,
-    /// or one the block does not set, is the C library's `syscall(nr,
-    /// ...)` with the registers set since the last call. The result is in
-    /// `rax`, so an equality the block starts under of `rax` ends here
-    /// ([`Exec::clobber`]). An `int 0x80` of another system takes its
-    /// arguments elsewhere (a BSD's on the stack), so it shows its number
-    /// alone. The kernel leaves the argument registers as they were, so
-    /// they are the call's preserved registers ([`Exec::preserved`]); any
+    /// syscall` is `rax = write(rdi, rsi, rdx);`, and of a variable list
+    /// those set since the last call as well ([`Exec::kernel_arguments`]). A
+    /// number no table names, or one the block does not set, is the C
+    /// library's `syscall(nr, ...)` with the registers set since the last
+    /// call. The result is in `rax`, so an equality the block starts under
+    /// of `rax` ends here ([`Exec::clobber`]). An `int 0x80` of another
+    /// system takes its arguments elsewhere (a BSD's on the stack), so it
+    /// shows its number alone. The kernel leaves the argument registers as they
+    /// were, so they are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call. The kernel sees
     /// the frame through an address it is handed as a callee does, in any of
     /// the registers when the call has no name. The operands are read once
@@ -128,23 +195,19 @@ impl Exec<'_, '_> {
             KernelGate::Int80 => crate::analysis::syscalls::i386_syscall_name(n),
         });
         let arity = if windows {
-            native_service(&self.ctx.own_name)
+            native_service(&self.ctx.own_name).map(KernelArity::Exactly)
         } else {
-            name.and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
-                .map(|d| d.params.len())
+            name.and_then(KernelArity::of)
         };
-        let handed = regs.iter().take(arity.unwrap_or(regs.len()));
-        let handed: Vec<Key> = handed.map(|r| self.canon(*r)).collect();
-        self.note_handed(handed);
-        let set = |r: &&Register| self.env.fresh.contains(&self.canon(**r));
-        let count = arity.unwrap_or_else(|| regs.iter().take_while(set).count());
+        let keys: Vec<Key> = regs.iter().map(|r| self.canon(*r)).collect();
+        let count = self.kernel_arguments(arity, &keys);
         let number = name.is_none().then(|| self.rax());
         let read: Vec<Register> = number
             .into_iter()
             .chain(regs.iter().copied().take(count))
             .collect();
         let operands: Vec<Key> = read.iter().map(|r| self.canon(*r)).collect();
-        self.preserved = regs.iter().map(|r| self.canon(*r)).collect();
+        self.preserved = keys;
         self.before_call(Some(0), false, StackWords::default(), &[], &operands);
         let n = self.names();
         let args = printed(self.emit, || {
@@ -251,9 +314,10 @@ fn keeps_stack(i: &Instruction) -> bool {
 ///
 /// They are known when its block sets a number the table names and the C
 /// library declares a function of that name: `mov eax, 1; syscall` reads
-/// `rdi`, `rsi` and `rdx` for `write`. In a Windows native API's stub
-/// they are the registers of as many of the API's arguments as the
-/// registers carry ([`native_service`]).
+/// `rdi`, `rsi` and `rdx` for `write`. With a variable list they are the
+/// ones before it. In a Windows native API's stub they are the registers of
+/// as many of the API's arguments as the registers carry
+/// ([`native_service`]).
 ///
 /// # Arguments
 ///

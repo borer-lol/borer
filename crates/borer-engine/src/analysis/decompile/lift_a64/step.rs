@@ -17,6 +17,7 @@ use super::super::expr::{
 };
 use super::super::expr_render::extended;
 use super::super::helper::Helper;
+use super::super::lift::KernelArity;
 use super::super::lift::bits::{subtrahend, whole};
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
@@ -25,7 +26,6 @@ use crate::emulate::a64::{FMOV_IMM, SYSREG_NZCV, SYSREG_TPIDR_EL0, vfp_expand};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
 use crate::num::lo8;
-use crate::program::BinaryFormat;
 
 /// Bits 28 to 31, the only bits an `msr` of `NZCV` writes.
 const NZCV_MASK: u64 = 0xf000_0000;
@@ -393,8 +393,9 @@ impl Lift<'_, '_> {
     ///
     /// A Linux image's `x8` set to a number the generic table names, other
     /// than an exit, whose name the C library declares, is that call:
-    /// `x0 = write(x0, x1, x2);`, its arguments in `x0` up, its result in
-    /// `x0`, and every other register as the kernel leaves it.
+    /// `x0 = write(x0, x1, x2);`, its arguments in `x0` up
+    /// ([`super::Exec::kernel_arguments`]), its result in `x0`, and every
+    /// other register as the kernel leaves it.
     ///
     /// # Arguments
     ///
@@ -408,10 +409,14 @@ impl Lift<'_, '_> {
         if let Expr::Const(n) = nr
             && !exits
             && let Some(name) = crate::emulate::a64::a64_syscall_name(n)
-            && let Some(d) = crate::analysis::typelib::declared(name, BinaryFormat::Elf)
+            && let Some(arity) = KernelArity::of(name)
         {
-            let regs = (0..INT_ARGS).take(d.params.len()).map(Reg::X);
-            self.ex.enter_kernel(regs.clone().map(Key::A64));
+            let shown = self
+                .ex
+                .kernel_arguments(Some(arity), &super::kernel_registers());
+            let regs = (0..INT_ARGS).take(shown).map(Reg::X);
+            let read: Vec<Key> = regs.clone().map(Key::A64).collect();
+            self.ex.enter_kernel(&read);
             let args: Vec<Expr> = regs.map(|r| self.read(r)).collect();
             let result = self.ex.syscall_line(name, &args, Ty::U64);
             self.write(Reg::X(0), 64, result);

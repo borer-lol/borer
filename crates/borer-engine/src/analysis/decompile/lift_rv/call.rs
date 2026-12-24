@@ -18,7 +18,6 @@ use super::super::lift::{self, ArgAt, Callee, EffectKind, Returns, Shown, stated
 use super::Lift;
 use super::shape::{arg_reg, arg_regs};
 use crate::isa::rv::{Insn, Op as ROp, Reg};
-use crate::program::BinaryFormat;
 
 /// The register a Linux system call takes its number in, `a7`.
 pub(super) const SYSCALL_NR: Reg = Reg::X(17);
@@ -44,11 +43,10 @@ pub(super) fn named_syscall(ctx: &Ctx<'_>, nr: u64) -> Option<(&'static str, Vec
         return None;
     }
     let name = crate::emulate::a64::a64_syscall_name(nr)?;
-    let d = crate::analysis::typelib::declared(name, BinaryFormat::Elf)?;
-    if d.variadic {
+    let lift::KernelArity::Exactly(count) = lift::KernelArity::of(name)? else {
         return None;
-    }
-    let regs = (0..d.params.len())
+    };
+    let regs = (0..count)
         .filter_map(|k| u8::try_from(k).ok()?.checked_add(rv_abi::FIRST_ARG))
         .map(Reg::X)
         .collect();
@@ -95,7 +93,9 @@ impl Lift<'_, '_> {
         {
             return None;
         }
-        self.ex.enter_kernel(regs.iter().map(|&r| Key::Rv(r)));
+        let read: Vec<Key> = regs.iter().map(|&r| Key::Rv(r)).collect();
+        self.ex.note_handed(read.iter().copied());
+        self.ex.enter_kernel(&read);
         let args: Vec<Expr> = regs.into_iter().map(|r| self.get(r)).collect();
         let result = self.ex.syscall_line(name, &args, self.word_ty());
         self.ex.unmodeled += 1;

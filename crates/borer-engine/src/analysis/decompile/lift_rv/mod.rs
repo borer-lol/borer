@@ -450,7 +450,8 @@ impl Lift<'_, '_> {
         if memory {
             let handed = if i.op == ROp::Ecall { INT_ARGS } else { 0 };
             self.ex
-                .enter_kernel((0..handed).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
+                .note_handed((0..handed).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
+            self.ex.enter_kernel(&[]);
         }
         self.ex.show_reads(&read, &kept);
         for r in written {

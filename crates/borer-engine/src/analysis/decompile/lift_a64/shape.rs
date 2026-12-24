@@ -237,7 +237,8 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
 
 /// The argument registers a Linux `svc #0` reads, when `x8` holds a
 /// number the generic table names and the C library declares a function
-/// of that name: `x0` up, as many as the function takes.
+/// of that name: `x0` up, as many as the function takes before a variable
+/// list.
 ///
 /// # Arguments
 ///
