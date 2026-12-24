@@ -1663,3 +1663,81 @@ fn an_index_below_a_base_is_read_before_the_store_over_its_slot() {
     unread_after(&text, "local_c = a2;", "local_c");
     agreed_in(Code::Arm(&words));
 }
+
+/// Returns a function that loads through an indexed frame address in `x3`
+/// or `r3` once `access` moved it.
+///
+/// Its first argument is stored over the slot the index was loaded from
+/// between the two.
+///
+/// # Arguments
+///
+/// * `arch` - [`Arch::Arm64`], else the ARM32 function.
+/// * `access` - The access that writes the base back.
+fn through_a_moved_base(arch: Arch, access: u32) -> [u32; 9] {
+    if arch == Arch::Arm64 {
+        [
+            0xd100_83ff, // ASM: sub sp, sp, #0x20
+            0xf940_0fe2, // ASM: ldr x2, [sp, #0x18]
+            0x9240_0042, // ASM: and x2, x2, #1
+            0x8b22_6fe3, // ASM: add x3, sp, x2, lsl #3
+            0xf900_0fe0, // ASM: str x0, [sp, #0x18]
+            access,
+            0xf940_0060, // ASM: ldr x0, [x3]
+            0x9100_83ff, // ASM: add sp, sp, #0x20
+            0xd65f_03c0, // ASM: ret
+        ]
+    } else {
+        [
+            0xe24d_d010, // ASM: sub sp, sp, #0x10
+            0xe59d_200c, // ASM: ldr r2, [sp, #0xc]
+            0xe202_2001, // ASM: and r2, r2, #1
+            0xe08d_3102, // ASM: add r3, sp, r2, lsl #2
+            0xe58d_000c, // ASM: str r0, [sp, #0xc]
+            access,
+            0xe593_0000, // ASM: ldr r0, [r3]
+            0xe28d_d010, // ASM: add sp, sp, #0x10
+            0xe12f_ff1e, // ASM: bx lr
+        ]
+    }
+}
+
+/// A base written back is the address the access used, not one read again
+/// from the slot a store written out by the access overwrote.
+#[test]
+fn a_base_is_written_back_from_the_register_the_access_read() {
+    let accesses = [
+        (Arch::Arm64, 0xf840_8461), // ASM: ldr x1, [x3], #8
+        (Arch::Arm64, 0xf800_8461), // ASM: str x1, [x3], #8
+        (Arch::Arm64, 0xa8c1_1464), // ASM: ldp x4, x5, [x3], #0x10
+        (Arch::Arm64, 0xa881_1061), // ASM: stp x1, x4, [x3], #0x10
+        (Arch::Arm64, 0x4cdf_7060), // ASM: ld1 {v0.16b}, [x3], #0x10
+        (Arch::Arm, 0xe493_1004),   // ASM: ldr r1, [r3], #4
+        (Arch::Arm, 0xe483_1004),   // ASM: str r1, [r3], #4
+        (Arch::Arm, 0xe0c3_00d8),   // ASM: ldrd r0, r1, [r3], #8
+        (Arch::Arm, 0xe8b3_1002),   // ASM: ldm r3!, {r1, r12}
+        (Arch::Arm, 0xecb3_0b02),   // ASM: vldmia r3!, {d0}
+    ];
+    for (arch, access) in accesses {
+        let words = through_a_moved_base(arch, access);
+        let (slot, register) = match arch {
+            Arch::Arm64 => ("local_8", "x3 = "),
+            _ => ("local_4", "r3 = "),
+        };
+        let text = lifted_words(arch, &words);
+        let store = format!("{slot} = a1;");
+        ordered(&text, register, &store);
+        unread_after(&text, &store, slot);
+    }
+}
+
+/// So does the text of a load that writes its base back on the machine.
+#[test]
+fn a_base_written_back_agrees_with_the_emulator() {
+    for access in [
+        0xe493_1004, // ASM: ldr r1, [r3], #4
+        0xe483_1004, // ASM: str r1, [r3], #4
+    ] {
+        agreed_in(Code::Arm(&through_a_moved_base(Arch::Arm, access)));
+    }
+}
