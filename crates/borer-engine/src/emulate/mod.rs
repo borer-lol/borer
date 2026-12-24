@@ -2039,8 +2039,7 @@ impl<'a> Emulator<'a> {
             Mnemonic::Xchg if i.op_count() == 2 && i.op_kind(1) == OpKind::Register => {
                 let l = self.operand(i, 0)?;
                 let r = self.operand(i, 1)?;
-                self.set_reg_sized(i.op1_register(), l);
-                self.store(i, r)?;
+                self.exchange(i, r, l)?;
                 Ok(None)
             }
             Mnemonic::Rdtsc | Mnemonic::Rdtscp => {
@@ -2063,8 +2062,7 @@ impl<'a> Emulator<'a> {
                 self.set_flags(sum, bits);
                 let signed = |v: u64| v >> (bits - 1) & 1 == 1;
                 self.flags_over = Some(signed(a) == signed(b) && signed(sum) != signed(a));
-                self.set_reg_sized(i.op1_register(), a);
-                self.store(i, sum)?;
+                self.exchange(i, sum, a)?;
                 Ok(None)
             }
             _ if let Some(cond) = setcc_condition(m) => {
