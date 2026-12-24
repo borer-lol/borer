@@ -28,9 +28,8 @@ from __future__ import annotations
 import argparse
 import io
 import struct
+from functools import cache
 from pathlib import Path
-
-from PIL import Image
 
 OUT = Path(__file__).resolve().parents[2] / "packaging" / "borer-app" / "icons"
 """Where the icons are written."""
@@ -49,15 +48,10 @@ PNG_SIZES = (16, 32, 48, 64, 128, 256)
 """The hicolor theme sizes the Linux icons are written at."""
 
 
-def png(image: Image.Image) -> bytes:
-    """Returns `image` encoded as an optimized PNG."""
-    out = io.BytesIO()
-    image.save(out, "PNG", optimize=True)
-    return out.getvalue()
-
-
 def main() -> None:
     """Reads the brand assets and writes every output."""
+    from PIL import Image
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("assets", type=Path, help="borer-web's packages/brand/assets directory")
     args = parser.parse_args()
@@ -72,11 +66,19 @@ def main() -> None:
     small = load("favicon/favicon-512.png", 512)
     large = load("logo/icon-1024.png", 1024)
 
+    @cache
     def icon(size: int) -> Image.Image:
         if size in exact:
             return exact[size]
         source = small if size <= SMALL_MAX else large
         return source.resize((size, size), Image.Resampling.LANCZOS)
+
+    @cache
+    def png(size: int) -> bytes:
+        """Returns the optimized PNG shared by the macOS and Linux icons."""
+        out = io.BytesIO()
+        icon(size).save(out, "PNG", optimize=True)
+        return out.getvalue()
 
     OUT.mkdir(parents=True, exist_ok=True)
     frames = [icon(size) for size in ICO_SIZES]
@@ -87,11 +89,11 @@ def main() -> None:
     )
     entries = b"".join(
         kind.encode("ascii") + struct.pack(">I", 8 + len(data)) + data
-        for kind, data in ((kind, png(icon(size))) for kind, size in ICNS_TYPES)
+        for kind, data in ((kind, png(size)) for kind, size in ICNS_TYPES)
     )
     (OUT / "borer-app.icns").write_bytes(b"icns" + struct.pack(">I", 8 + len(entries)) + entries)
     for size in PNG_SIZES:
-        (OUT / f"{size}.png").write_bytes(png(icon(size)))
+        (OUT / f"{size}.png").write_bytes(png(size))
 
 
 if __name__ == "__main__":
