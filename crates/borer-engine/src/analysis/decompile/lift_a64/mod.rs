@@ -47,6 +47,7 @@ use super::abi::a64::callee_saved;
 use super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Key, Op, Ty, fold, known_bits, mask, sign_extend,
 };
+use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -512,6 +513,8 @@ impl Lift<'_, '_> {
     /// comment and forgets every register it may write, the flags and, if
     /// it has a memory operand, what memory held, the frame's bytes from
     /// its address up among it: the decoder does not say how many it moves.
+    /// A word of the scalable extensions does not say whether it moves any,
+    /// or where, so it may touch any slot.
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
@@ -545,13 +548,9 @@ impl Lift<'_, '_> {
                 }
             }
         }
-        if let Some((at, _)) = memory {
-            if let Some(p) = &mut self.ex.ctx.probe {
-                p.asm();
-            }
-            self.ex.settle_load(&at, None);
-            self.ex.settle_store(&at, None);
-            self.ex.protect_memory();
+        let place = memory.map(|(at, _)| (at, None));
+        if place.is_some() || matches!(i.op, a64::Op::Sve | a64::Op::Sme) {
+            self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
         }
         for r in written {
             match r {

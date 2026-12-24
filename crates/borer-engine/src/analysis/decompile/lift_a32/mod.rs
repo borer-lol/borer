@@ -39,6 +39,7 @@ pub(in crate::analysis::decompile) use shape::{
 
 use super::Ctx;
 use super::expr::{Expr, Flags, Key, Op, fold};
+use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -450,7 +451,8 @@ impl Lift<'_, '_> {
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write, the flags when it
     /// may set them and, if it may write memory, what memory held, the
-    /// frame's bytes at its address among it.
+    /// frame's bytes at its address among it: a word the decoder does not
+    /// know (`strexd`, `swp`) names no address, so it may touch any slot.
     ///
     /// # Arguments
     ///
@@ -468,19 +470,17 @@ impl Lift<'_, '_> {
                     transfer: Some(Transfer { stores: true, .. }),
                     ..
                 }
-                | AOp::Msr { sys: Some(_), .. }
                 | AOp::Unknown
         );
         let touched = self.touched(i);
-        if let Some((at, len)) = &touched {
-            self.ex.settle_load(at, *len);
-        }
         if memory {
+            self.ex.settle_unmodeled(touched.as_ref(), Touch::Update);
+        } else if touched.is_some() {
+            self.ex.settle_unmodeled(touched.as_ref(), Touch::Read);
+        }
+        if matches!(i.op, AOp::Msr { sys: Some(_), .. }) {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
-            }
-            if let Some((at, len)) = &touched {
-                self.ex.settle_store(at, *len);
             }
             self.ex.protect_memory();
         }

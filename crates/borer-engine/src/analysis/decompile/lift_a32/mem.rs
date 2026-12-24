@@ -11,6 +11,7 @@
 
 use super::super::expr::{Cond, Expr, Op, Ty, fold, mask, sign_extend, ternary};
 use super::super::lift::EffectKind;
+use super::super::lift::region::Place;
 use super::float::bits;
 use super::{Lift, offset};
 use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
@@ -314,7 +315,7 @@ impl Lift<'_, '_> {
     /// # Returns
     ///
     /// `None` when it names no address.
-    pub(super) fn touched(&self, i: &Insn) -> Option<(Expr, Option<u32>)> {
+    pub(super) fn touched(&self, i: &Insn) -> Option<Place> {
         /// The bytes `ldrd` and `strd` move.
         const DUAL: u32 = 8;
         let (at, len) = match i.op {
