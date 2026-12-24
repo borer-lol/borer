@@ -5,6 +5,7 @@
 use super::*;
 use crate::analysis::Function;
 use crate::analysis::decompile::params::declared_arity;
+use crate::analysis::syscalls::VariadicCall;
 use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
@@ -41,14 +42,20 @@ pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instru
 pub(in crate::analysis::decompile) enum KernelArity {
     /// This many.
     Exactly(usize),
-    /// This many and a variable list (`openat`, `fcntl`), which does not say
-    /// what other registers the kernel reads.
-    AtLeast(usize),
+    /// A variable list (`openat`, `fcntl`), which does not say how many of
+    /// the arguments the kernel's function takes the caller passed.
+    Variable {
+        /// How many are declared before the list.
+        fixed: usize,
+        /// The call, for how many the kernel's function takes.
+        call: VariadicCall,
+    },
 }
 
 impl KernelArity {
     /// Returns how many arguments the Linux system call of a name takes,
-    /// `None` when the C library declares no function of that name.
+    /// `None` when the C library declares no function of that name, or one
+    /// of a variable list [`VariadicCall`] does not know.
     ///
     /// # Arguments
     ///
@@ -57,7 +64,8 @@ impl KernelArity {
         let d = crate::analysis::typelib::declared(name, BinaryFormat::Elf)?;
         let fixed = d.params.len();
         Some(if d.variadic {
-            Self::AtLeast(fixed)
+            let call = VariadicCall::of(name)?;
+            Self::Variable { fixed, call }
         } else {
             Self::Exactly(fixed)
         })
@@ -66,7 +74,15 @@ impl KernelArity {
     /// Returns how many arguments are declared, less a variable list's.
     pub(in crate::analysis::decompile) fn fixed(self) -> usize {
         match self {
-            Self::Exactly(n) | Self::AtLeast(n) => n,
+            Self::Exactly(fixed) | Self::Variable { fixed, .. } => fixed,
+        }
+    }
+
+    /// Returns the most arguments the kernel reads.
+    fn most(self) -> usize {
+        match self {
+            Self::Exactly(count) => count,
+            Self::Variable { call, .. } => call.count(),
         }
     }
 }
@@ -76,9 +92,12 @@ impl Exec<'_, '_> {
     /// ([`Exec::note_escape`]) and returns how many of its argument registers
     /// the text shows.
     ///
-    /// A call of a known count reads as many. Any other may read them all,
-    /// and is shown with those declared and, from there up, those set since
-    /// the last call.
+    /// A call of a known count reads as many. One of a variable list may
+    /// read as many as the kernel's function takes ([`VariadicCall::count`]),
+    /// one of no known arguments all of them. Either is shown with those
+    /// declared and, from there up, those set since the last call, unless
+    /// what is passed before the list says the kernel leaves the rest unread
+    /// ([`VariadicCall::leaves_rest`]).
     ///
     /// # Arguments
     ///
@@ -89,17 +108,21 @@ impl Exec<'_, '_> {
         arity: Option<KernelArity>,
         regs: &[Key],
     ) -> usize {
+        let most = arity.map_or(regs.len(), KernelArity::most);
+        self.note_handed(regs.iter().copied().take(most));
         let fixed = arity.map_or(0, KernelArity::fixed);
-        let (handed, shown) = match arity {
-            Some(KernelArity::Exactly(_)) => (fixed, fixed),
-            Some(KernelArity::AtLeast(_)) | None => {
-                let list = regs.iter().skip(fixed);
-                let set = list.take_while(|k| self.env.fresh.contains(k)).count();
-                (regs.len(), fixed + set)
-            }
+        let unread = match arity {
+            Some(KernelArity::Variable { call, .. }) => fixed
+                .checked_sub(1)
+                .and_then(|last| regs.get(last))
+                .is_some_and(|k| matches!(self.env.get(*k), Expr::Const(n) if call.leaves_rest(n))),
+            Some(KernelArity::Exactly(_)) | None => false,
         };
-        self.note_handed(regs.iter().copied().take(handed));
-        shown
+        if unread {
+            return fixed;
+        }
+        let list = regs.iter().take(most).skip(fixed);
+        fixed + list.take_while(|k| self.env.fresh.contains(k)).count()
     }
 
     /// Lifts `int n`.

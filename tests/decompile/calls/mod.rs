@@ -6,6 +6,7 @@ pub(crate) mod arguments;
 mod com;
 mod escapes;
 mod guids;
+mod kernel;
 mod library;
 mod noise;
 mod parameters;

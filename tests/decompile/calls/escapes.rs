@@ -143,7 +143,7 @@ fn a_store_is_written_out_before_a_call_given_an_address_less_an_index() {
 ///
 /// * `arch` - The instruction set.
 /// * `code` - The function's code.
-fn lifted_linux(arch: Arch, code: &[u8]) -> String {
+pub(super) fn lifted_linux(arch: Arch, code: &[u8]) -> String {
     let mut p = raw::image(arch, code, &[]);
     p.format = BinaryFormat::Elf;
     replays_clean(&p, &Analysis::compute(&p), &[0x40_1000]);
@@ -155,7 +155,7 @@ fn lifted_linux(arch: Arch, code: &[u8]) -> String {
 /// # Arguments
 ///
 /// * `words` - The words.
-fn code_of(words: &[u32]) -> Vec<u8> {
+pub(super) fn code_of(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
