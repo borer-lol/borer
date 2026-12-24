@@ -4,6 +4,7 @@
 //! Such an access may touch many slots at once, so the values still pending
 //! for them are written out before it.
 
+use std::collections::hash_map::Entry;
 use std::ops::Bound;
 
 use super::state::operand_bytes;
@@ -21,6 +22,59 @@ pub(in crate::analysis::decompile) struct WideTail {
     end: i64,
     /// The offset of the slot stored.
     slot: i64,
+}
+
+/// The stores to the frame an access may touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Those over the bytes from the first offset up to the second.
+    Span(i64, i64),
+    /// Those that end past an offset.
+    From(i64),
+    /// Every one.
+    Any,
+}
+
+impl Region {
+    /// Tells whether the access may touch the bytes between two offsets.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Their first offset.
+    /// * `end` - The offset they end before.
+    fn covers(self, start: i64, end: i64) -> bool {
+        match self {
+            Region::Span(lo, hi) => start < hi && lo < end,
+            Region::From(lo) => end > lo,
+            Region::Any => true,
+        }
+    }
+
+    /// Returns the lowest offset a store the access touches may start at,
+    /// whatever its length.
+    fn first(self) -> i64 {
+        match self {
+            Region::Span(lo, _) | Region::From(lo) => lo.saturating_sub(STORE_BYTES_MAX),
+            Region::Any => i64::MIN,
+        }
+    }
+
+    /// Returns the end of the offsets such a store may start at.
+    fn end(self) -> Bound<i64> {
+        match self {
+            Region::Span(_, hi) => Bound::Excluded(hi),
+            Region::From(_) | Region::Any => Bound::Included(i64::MAX),
+        }
+    }
+
+    /// Returns what a read of the region says to slot liveness.
+    fn seen(self) -> SlotUse {
+        match self {
+            Region::Span(lo, hi) => SlotUse::Window(lo, hi),
+            Region::From(lo) => SlotUse::Window(lo, i64::MAX),
+            Region::Any => SlotUse::All,
+        }
+    }
 }
 
 /// Raises each entry of a map of the frame to the one another state holds
@@ -290,7 +344,8 @@ impl Exec<'_, '_> {
     /// only those [`Exec::note_reader`] noted, so a store costs the pending
     /// reads of the frame: none in a block that spills registers and
     /// constants, and at most one visit per store and pending read in one
-    /// that copies slot to slot.
+    /// that copies slot to slot. A variable whose value was written out or
+    /// forgotten leaves the visited ones here.
     ///
     /// # Arguments
     ///
@@ -303,11 +358,15 @@ impl Exec<'_, '_> {
                 .map(|(k, _)| *k)
                 .collect()
         });
-        readers
-            .iter()
-            .filter(|k| vals.get(k).is_some_and(|v| pred(**k, v)))
-            .copied()
-            .collect()
+        let mut found = Vec::new();
+        readers.retain(|&k| {
+            let value = vals.get(&k);
+            if value.is_some_and(|v| pred(k, v)) {
+                found.push(k);
+            }
+            value.is_some()
+        });
+        found
     }
 
     /// Notes whether the value a variable is about to hold reads the frame,
@@ -397,8 +456,9 @@ impl Exec<'_, '_> {
     /// register and flag the instruction reads kept, they read right in any
     /// order.
     ///
-    /// PERF: a computed address visits the stores still pending, not every
-    /// slot the block stored, so reads after the first cost nothing.
+    /// PERF: only the stores the read writes out are held against the
+    /// pending reads of the frame, and each is written out once, so a read
+    /// that finds none costs no visit of those reads.
     ///
     /// # Arguments
     ///
@@ -422,24 +482,25 @@ impl Exec<'_, '_> {
                 .map(|(o, _)| Key::Slot(o))
                 .filter(|k| self.env.vals.contains_key(k))
                 .collect(),
-            _ => self
-                .env
-                .vals
-                .range(Key::Slot(i64::MIN)..=Key::Slot(i64::MAX))
-                .map(|(&k, _)| k)
-                .filter(|k| matches!(k, Key::Slot(o) if self.env.slot_bits.contains_key(o)))
+            _ => Self::region(&addr, None, false)
+                .into_iter()
+                .flat_map(|region| self.pending_stores(region.first(), region))
+                .map(Key::Slot)
                 .collect(),
         };
         let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
             return;
         }
-        let needed = self.regs_needed.clone();
-        if let Some(m) = self.regs_needed.as_mut() {
+        let mut kept = Vec::new();
+        if let Some(needed) = self.regs_needed.as_mut() {
             for used in self.info.info(instr).used_registers() {
-                if access_reads(used.access()) {
-                    let r = Key::Reg(canon(used.register(), self.ctx.bitness));
-                    m.entry(r).or_insert(WHOLE);
+                let r = Key::Reg(canon(used.register(), self.ctx.bitness));
+                if access_reads(used.access())
+                    && let Entry::Vacant(unneeded) = needed.entry(r)
+                {
+                    unneeded.insert(WHOLE);
+                    kept.push(r);
                 }
             }
         }
@@ -451,7 +512,11 @@ impl Exec<'_, '_> {
             self.settle_load(&addr, i64::MAX);
         }
         self.flags_needed = flags_needed;
-        self.regs_needed = needed;
+        if let Some(needed) = self.regs_needed.as_mut() {
+            for r in kept {
+                needed.remove(&r);
+            }
+        }
     }
 
     /// Settles the frame before a store the environment holds no value for,
@@ -540,6 +605,30 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the stores an access of the frame may touch
+    /// ([`Exec::settle_frame_region`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The access's address.
+    /// * `len` - Its length in bytes, when known.
+    /// * `backward` - The access ends at `addr`.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the address is none of the frame.
+    fn region(addr: &Expr, len: Option<u64>, backward: bool) -> Option<Region> {
+        let lo = Self::frame_base(addr)?;
+        if backward || addr.reaches_below() {
+            return Some(Region::Any);
+        }
+        let len = len.and_then(|n| i64::try_from(n).ok());
+        Some(match (addr, len) {
+            (Expr::Sp(k), Some(n)) => Region::Span(*k, k.saturating_add(n)),
+            _ => Region::From(lo),
+        })
+    }
+
     /// Writes out the pending stores of the frame slots an access through
     /// a computed address may touch, and, for a write, every value that
     /// reads one, forgetting what the slots held.
@@ -573,47 +662,30 @@ impl Exec<'_, '_> {
         backward: bool,
         writes: bool,
     ) {
-        let Some(lo) = Self::frame_base(addr) else {
-            return;
-        };
-        let span = match (addr, len, backward) {
-            (Expr::Sp(k), Some(Expr::Const(n)), false) => {
-                i64::try_from(*n).ok().map(|n| (*k, k.saturating_add(n)))
-            }
+        let len = match len {
+            Some(Expr::Const(n)) => Some(*n),
             _ => None,
         };
-        let below = backward || addr.reaches_below();
+        let Some(region) = Self::region(addr, len, backward) else {
+            return;
+        };
         if !writes {
-            let seen = match span {
-                Some((a, b)) => SlotUse::Window(a, b),
-                None if below => SlotUse::All,
-                None => SlotUse::Window(lo, i64::MAX),
-            };
-            self.note_frame_read(seen);
+            self.note_frame_read(region.seen());
         }
-        let covers = |o: i64, end: i64| match span {
-            Some((a, b)) => o < b && a < end,
-            None => below || end > lo,
-        };
-        let first = match span {
-            None if below => i64::MIN,
-            _ => lo.saturating_sub(STORE_BYTES_MAX),
-        };
-        let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
-        let range = (Bound::Included(first), end);
+        let range = (Bound::Included(region.first()), region.end());
         if writes {
             let word = self.ctx.conv.word;
             let held: Vec<i64> = self
                 .env
                 .slot_types
                 .range(range)
-                .filter_map(|(&o, _)| covers(o, o.saturating_add(word)).then_some(o))
+                .filter_map(|(&o, _)| region.covers(o, o.saturating_add(word)).then_some(o))
                 .collect();
             for o in held {
                 self.forget_interface(o);
             }
         }
-        self.write_out_slots(first, end, &covers);
+        self.write_out_slots(region);
         if !writes {
             return;
         }
@@ -622,7 +694,7 @@ impl Exec<'_, '_> {
             .slot_bits
             .range(range)
             .map(|(&o, &bits)| (o, o.saturating_add(self.stored_bytes(o, bits))))
-            .filter(|&(o, end)| covers(o, end))
+            .filter(|&(o, end)| region.covers(o, end))
             .map(|(o, _)| o)
             .collect();
         if self.ctx.symbolic_only {
@@ -635,7 +707,9 @@ impl Exec<'_, '_> {
         let wide = std::mem::take(&mut self.env.wide_reads);
         let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         let reads = |e: &Expr| {
-            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(length(o)))))
+            e.any_var(
+                &|k| matches!(k, Key::Slot(o) if region.covers(o, o.saturating_add(length(o)))),
+            )
         };
         let readers = self.frame_readers(&|k, v| {
             !matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok()) && reads(v)
@@ -650,41 +724,47 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out each stored slot from `first` up to `end` that still
-    /// holds a value not written, lowest first.
-    ///
-    /// Writing one slot out may leave or settle the value of another, so
-    /// the next is looked up after each. A slot already written out costs
-    /// nothing, and the look-ups pass only the pending slots between `first`
-    /// and `end`, so reads of one frame cost its stores once, not once each,
-    /// and a pending slot further below an access's base than the widest
-    /// store, or at or past its end, costs that access nothing.
+    /// Returns the stored slots of a region that still hold a value not
+    /// written, lowest first.
     ///
     /// # Arguments
     ///
-    /// * `first` - The lowest offset a stored slot may start at: `covers`
-    ///   keeps no slot below it, whatever the store's length.
-    /// * `end` - The end of the offsets a stored slot may start at, past
-    ///   which `covers` keeps none either.
-    /// * `covers` - Which stores, by the offsets they start at and end
-    ///   before.
-    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, covers: &impl Fn(i64, i64) -> bool) {
+    /// * `from` - The offset to look from.
+    /// * `region` - The region.
+    fn pending_stores(&self, from: i64, region: Region) -> impl Iterator<Item = i64> {
+        let range = (
+            Bound::Included(Key::Slot(from)),
+            region.end().map(Key::Slot),
+        );
+        self.env.vals.range(range).filter_map(move |(k, _)| {
+            let Key::Slot(o) = *k else { return None };
+            let bits = *self.env.slot_bits.get(&o)?;
+            let end = o.saturating_add(self.stored_bytes(o, bits));
+            region.covers(o, end).then_some(o)
+        })
+    }
+
+    /// Writes out each stored slot of a region that still holds a value not
+    /// written, lowest first.
+    ///
+    /// Writing one slot out may leave or settle the value of another, so
+    /// the next is looked up after each. A slot already written out costs
+    /// nothing, and the look-ups pass only the pending slots between the
+    /// region's first and last offset, so reads of one frame cost its stores
+    /// once, not once each, and a pending slot further below an access's
+    /// base than the widest store, or at or past its end, costs that access
+    /// nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `region` - The region.
+    fn write_out_slots(&mut self, region: Region) {
         if self.ctx.symbolic_only {
             return;
         }
-        let end = end.map(Key::Slot);
-        let mut from = Some(first);
+        let mut from = Some(region.first());
         while let Some(at) = from {
-            let pending = self
-                .env
-                .vals
-                .range((Bound::Included(Key::Slot(at)), end))
-                .find_map(|(k, _)| {
-                    let Key::Slot(o) = *k else { return None };
-                    let bits = *self.env.slot_bits.get(&o)?;
-                    let stop = o.saturating_add(self.stored_bytes(o, bits));
-                    covers(o, stop).then_some(o)
-                });
+            let pending = self.pending_stores(at, region).next();
             if let Some(o) = pending {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
             }

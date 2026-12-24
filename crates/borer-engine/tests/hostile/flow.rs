@@ -202,6 +202,41 @@ fn stores_then_loads_through_a_computed_address_decompile_in_linear_time() {
     );
 }
 
+/// Copies from slot to slot, then as many loads through a computed frame
+/// address above every copy, decompile in square time.
+///
+/// Each copy is a pending store whose value reads the frame, and no load
+/// may reach one. Each load still held every pending store against every
+/// pending read, the cube: 64 times as long for four times the rungs. The
+/// square takes 16, under the bound of 32.
+#[test]
+fn copies_below_loads_through_a_computed_address_decompile_in_square_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "copies below computed loads",
+        300,
+        4,
+        32,
+        decompiled(|rungs| {
+            let rungs = wide(rungs);
+            let (mut code, close) = frame_of(0x480 + 16 * rungs);
+            code.extend([0x0f, 0xb6, 0x11]); // ASM: movzx edx, byte [rcx]
+            for k in 0..rungs {
+                code.extend([0x48, 0x8b, 0x84, 0x24]); // ASM: mov rax, [rsp+0x20+8k]
+                code.extend(le32(0x20 + 8 * k));
+                code.extend([0x48, 0x89, 0x84, 0x24]); // ASM: mov [rsp+0x20+8*rungs+8k], rax
+                code.extend(le32(0x20 + 8 * rungs + 8 * k));
+            }
+            for _ in 0..rungs {
+                code.extend([0x44, 0x8b, 0x84, 0x94]); // ASM: mov r8d, [rsp+rdx*4+0x60+16*rungs]
+                code.extend(le32(0x60 + 16 * rungs));
+            }
+            code.extend(close);
+            (code, Arch::X86_64)
+        }),
+    );
+}
+
 /// One call's result stored to many slots, which a read through a
 /// computed address then writes out, decompiles in linear time.
 ///
