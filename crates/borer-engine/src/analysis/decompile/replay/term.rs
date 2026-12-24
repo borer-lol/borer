@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use super::super::expr::{Expr, Key, Op, UnOp, fold, unary};
 use super::super::floats::{float_arith, float_of, float_to_int, float_un};
-use super::super::verify::{low, sext};
+use super::super::verify::{bin_width, low, sext};
 use crate::fxmap::FxHashMap;
 
 /// Most monomials a product of two sums keeps before the product stays an
@@ -777,6 +777,22 @@ fn opaque(op: Op, w: u8, a: Term, b: Term) -> Term {
     Term::Bin(op, w, Rc::new(a), Rc::new(b))
 }
 
+/// Returns an integer operation's term, cut to the register width
+/// ([`bin_width`]).
+///
+/// # Arguments
+///
+/// * `op` - The operation.
+/// * `l` - Its left operand.
+/// * `width` - The register width.
+/// * `a` - The left operand's term.
+/// * `b` - The right one's.
+pub(super) fn int_bin(op: Op, l: &Expr, width: u8, a: &Term, b: &Term) -> Term {
+    let runs = bin_width(op, l, width);
+    let v = bin(op, runs, a, b);
+    if runs == width { v } else { narrow(&v, width) }
+}
+
 /// An integer operator at a width, as [`fold`] computes it with bits.
 ///
 /// # Arguments
@@ -1340,10 +1356,10 @@ pub(super) fn holds(p: &Pred, at: &Point<'_>) -> Option<bool> {
 )]
 mod tests {
     use super::{
-        EQ, GT, LT, Point, Pred, Term, UN, add, bin, const_of, float_rel, mul, narrow, sign_extend,
-        sub, un, value, zero,
+        EQ, GT, LT, Point, Pred, Term, UN, add, bin, const_of, float_rel, int_bin, mul, narrow,
+        sign_extend, sub, un, value, zero,
     };
-    use crate::analysis::decompile::expr::{Expr, Key, Op, UnOp, fold, unary};
+    use crate::analysis::decompile::expr::{Expr, Key, Op, Ty, UnOp, fold, unary};
     use crate::analysis::decompile::verify::{low, sext};
     use crate::fxmap::FxHashMap;
     use crate::isa::x86::Register;
@@ -1508,6 +1524,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A right shift takes the high half of a 64-bit read in 32-bit code, and
+    /// drops what a 32-bit register never held.
+    #[test]
+    fn a_right_shift_runs_at_the_width_of_its_operand() {
+        let shift = |l: &Expr| {
+            let (v, by) = (Term::Const(0x1122_3344_5566_7788), Term::Const(16));
+            int_bin(Op::Shr, l, 32, &v, &by)
+        };
+        let read = Expr::Deref(Box::new(Expr::Const(0)), Ty::U64);
+        assert_eq!(shift(&read), Term::Const(0x3344_5566));
+        assert_eq!(shift(&Expr::Var(KEYS[0])), Term::Const(0x5566));
     }
 
     /// Two spellings of one value are one term: a sum in any order, a

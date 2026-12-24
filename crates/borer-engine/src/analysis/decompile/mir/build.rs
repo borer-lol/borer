@@ -22,7 +22,7 @@ use super::super::fcmp::FPred;
 use super::super::floats::{declared_float, operand_width};
 use super::super::helper::{Helper, Operands, arg_bits};
 use super::super::round_to_int::fcvt_float_width;
-use super::super::verify::EVAL_DEPTH;
+use super::super::verify::{EVAL_DEPTH, bin_width};
 use super::{
     BinOp, Body, FOp, FUnOp, Hole, IPred, Inst, Lane, MTy, OvfOp, Prov, UnOp, Val, WideOp,
 };
@@ -356,7 +356,7 @@ impl<'a> Builder<'a> {
             }
             Expr::Bin(op, l, r) => {
                 let (a, b) = (self.lower(l, d), self.lower(r, d));
-                self.int_bin(*op, a, b)
+                self.int_bin(*op, a, b, bin_width(*op, l, self.body.word))
             }
             Expr::Un(EUn::Neg, inner) if self.float_width(inner).is_some() => {
                 let fb = self.float_width(inner).unwrap_or(64);
@@ -677,16 +677,16 @@ impl<'a> Builder<'a> {
         self.emit(Inst::FUn { op, ty, x }, ty)
     }
 
-    /// Appends an integer operator of the expression vocabulary: at the
-    /// machine word, or at the width an operator names.
+    /// Appends an integer operator of the expression vocabulary, its result
+    /// cut to the machine word.
     ///
     /// # Arguments
     ///
     /// * `op` - The operator, not a float one.
     /// * `a` - The left operand.
     /// * `b` - The right operand.
-    fn int_bin(&mut self, op: Op, a: Val, b: Val) -> Val {
-        let word = self.body.word;
+    /// * `word` - The width it runs at where it names none ([`bin_width`]).
+    fn int_bin(&mut self, op: Op, a: Val, b: Val, word: u8) -> Val {
         let plain = |op| Some((op, word));
         let (inst, w) = match op {
             Op::Add => (plain(BinOp::Add), word),
