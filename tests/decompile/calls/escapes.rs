@@ -355,6 +355,22 @@ fn a_store_is_written_out_before_a_call_once_a_push_elsewhere_leaked_its_address
     ordered(&text, "local_10 = a3;", "sub_14000102");
 }
 
+/// An atomic that stores what it loaded from a slot leaks no address.
+#[test]
+fn an_atomic_that_stores_a_loaded_value_leaks_nothing() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[rsp+8]
+        0xf0, 0x0f, 0xc1, 0x11, // ASM: lock xadd [rcx],edx
+        0x89, 0xd0, // ASM: mov eax,edx
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_8", "return ");
+    assert!(!text.contains("escapes"), "{text}");
+}
+
 /// An instruction without a model leaks no address it only stores through.
 #[test]
 fn an_unmodeled_store_through_a_frame_address_leaks_nothing() {
