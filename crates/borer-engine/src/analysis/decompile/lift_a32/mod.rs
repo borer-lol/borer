@@ -430,6 +430,10 @@ impl Lift<'_, '_> {
     /// know (`strexd`, `swp`) names no address, so it may touch any slot,
     /// unless its encoding class accesses no memory (`umaal`, `mrc`).
     ///
+    /// What the instruction reads is written out first, so its assembly line
+    /// names the values it takes; under a condition that is also what its
+    /// destination keeps when the condition fails.
+    ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
@@ -462,7 +466,11 @@ impl Lift<'_, '_> {
             }
             self.ex.protect_memory();
         }
-        for r in i.registers().writes {
+        let regs = i.registers();
+        for r in regs.reads {
+            self.ex.show(Key::A32(r));
+        }
+        for r in regs.writes {
             let mut keys = vec![Key::A32(r)];
             match r {
                 Reg::S(n) => keys.push(Key::A32(Reg::D(n / 2))),

@@ -526,3 +526,54 @@ fn a_store_through_another_modes_stack_pointer_keeps_the_frame() {
     ]));
     assert!(text.contains("return local_4;"), "{text}");
 }
+
+/// A word under a condition may leave its destination alone, so what the
+/// register held is written out before it.
+#[test]
+fn a_conditional_word_keeps_the_value_it_may_not_replace() {
+    for word in [
+        0x0e1d_3f70, // ASM: mrceq p15, 0, r3, c13, c0, 3
+        0x0890_0008, // ASM: ldmeq r0, {r3}
+    ] {
+        let text = lifted(Code::Arm(&[
+            0xe3a0_3005, // ASM: mov r3, #5
+            word,
+            0xe1a0_0003, // ASM: mov r0, r3
+            0xe12f_ff1e, // ASM: bx lr
+        ]));
+        let (before, after) = text.split_once("/* asm: ").unwrap_or_default();
+        assert!(before.contains("r3 = 5;"), "{text}");
+        assert!(after.contains("return r3;"), "{text}");
+    }
+}
+
+/// A call to a monitor takes the values its registers hold and hands others
+/// back in them.
+#[test]
+fn a_monitor_call_ends_the_values_it_passes() {
+    let text = lifted(Code::Arm(&[
+        0xe3a0_0005, // ASM: mov r0, #5
+        0xe160_0070, // ASM: smc #0
+        0xe12f_ff1e, // ASM: bx lr
+    ]));
+    let (before, after) = text.split_once("/* asm: ").unwrap_or_default();
+    assert!(before.contains("r0 = 5;"), "{text}");
+    assert!(after.contains("return r0;"), "{text}");
+}
+
+/// A frame pointer an unmodeled word reads still names the frame after it,
+/// so a store through it replaces the one through the stack pointer.
+#[test]
+fn a_frame_pointer_a_word_reads_keeps_the_frame() {
+    let text = lifted(Code::Thumb(&[
+        0xb082, // ASM: sub sp, #8
+        0x466f, // ASM: mov r7, sp
+        0xee07, 0x7fba, // ASM: mcr p15, 0, r7, c7, c10, 5
+        0x9101, // ASM: str r1, [sp, #4]
+        0x607a, // ASM: str r2, [r7, #4]
+        0x9801, // ASM: ldr r0, [sp, #4]
+        0xb002, // ASM: add sp, #8
+        0x4770, // ASM: bx lr
+    ]));
+    assert!(text.contains("return a3;"), "{text}");
+}
