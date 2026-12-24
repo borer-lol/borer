@@ -1263,22 +1263,12 @@ impl Exec<'_, '_> {
             Mnemonic::Fnstsw | Mnemonic::Fstsw
                 if instr.op0_register() == Register::AX && self.env.status.is_some() =>
             {
-                self.reg_write(Register::AX, Expr::Helper(Helper::FpuStatus, Vec::new()));
-                let read = self.env.read_status();
-                self.status_ah = read.map(|flags| (self.reg_read(Register::AH), flags));
+                self.status_word();
             }
             Mnemonic::Lahf if self.float_flags && matches!(self.flags, Flags::Float(..)) => {
-                let saved = self.flags.clone();
-                self.reg_write(Register::AH, Expr::Helper(Helper::Lahf, Vec::new()));
-                self.status_ah = Some((self.reg_read(Register::AH), saved));
+                self.save_flags();
             }
-            Mnemonic::Sahf => {
-                let ah = self.reg_read(Register::AH);
-                self.flags = match self.status_ah.clone() {
-                    Some((held, saved)) if held == ah => saved,
-                    _ => Flags::Unknown,
-                };
-            }
+            Mnemonic::Sahf => self.restore_flags(),
             Mnemonic::Cmpss | Mnemonic::Vcmpss | Mnemonic::Cmpsd | Mnemonic::Vcmpsd
                 if instr.op0_kind() == OpKind::Register
                     && instr.op0_register().is_vector_register() =>
