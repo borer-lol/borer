@@ -6,7 +6,7 @@ use super::{
     Arg, BUDGET, BUDGET_MAX, Grade, INPUTS_MAX, Outcome, Shared, Verdict, args_shown, commonest,
     float_shown, run_one, small_hex, writes_shown,
 };
-use crate::analysis::decompile::ctext::float_bits;
+use crate::analysis::decompile::ctext::{float_bits, float_of};
 use crate::analysis::decompile::interp::{Mode, Script};
 use crate::analysis::decompile::signature::{Kind, Passing, Signature, passing, printed};
 use crate::analysis::decompile::{Pass, Passes, decompile_named};
@@ -36,11 +36,21 @@ pub(in crate::analysis) const EDGES: [u64; 12] = [
     u64::MAX,
 ];
 
-/// The values a generated floating argument is drawn from besides random
-/// ones: zero of both signs, units, a half and a value past any integer
-/// a single holds exactly.
-pub(in crate::analysis) const FLOAT_EDGES: [f64; 8] =
-    [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, -3.25, 16_777_217.0];
+/// The values a generated floating argument is drawn from besides random ones.
+///
+/// They are zero of both signs, units, a half, a value past any integer a
+/// single holds exactly, and a NaN, which no ordered compare holds on.
+pub(in crate::analysis) const FLOAT_EDGES: [f64; 9] = [
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    0.5,
+    2.0,
+    -3.25,
+    16_777_217.0,
+    f64::NAN,
+];
 
 /// Bytes a generated buffer argument holds.
 const GENERATED_BUFFER: usize = 64;
@@ -872,7 +882,8 @@ fn c_bytes(b: &[u8]) -> String {
 
 /// The C a harness opens with after its header comment: the includes, the
 /// failure count and the two helpers each vector's line reports through.
-const HARNESS_HEAD: &str = "#include <stdint.h>
+const HARNESS_HEAD: &str = "#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -892,7 +903,8 @@ static void changed(int vector, int arg) {
 ";
 
 /// Writes C assertions for integer results, floating result bits and
-/// changed buffers. Returns empty text if no vector has a check.
+/// changed buffers. Returns empty text if no vector has a check. A NaN
+/// result is held to being one: C says nothing of its bits.
 ///
 /// # Arguments
 ///
@@ -976,16 +988,17 @@ pub(super) fn harness(
         let call = format!("{name}({})", args.join(", "));
         if let Some(got) = &got {
             let _ = write!(line, " {ret_type} got = {call};");
+            let mut wrong = format!("{got} != {v:#x}");
             if let Some((Kind::Float(bits), _)) = ret {
+                if float_of(v, bits).is_nan() {
+                    wrong = "got == got".to_owned();
+                }
                 let _ = write!(
                     line,
                     " uint{bits}_t bits; memcpy(&bits, &got, sizeof bits);"
                 );
             }
-            let _ = write!(
-                line,
-                " if ({got} != {v:#x}) differs({vector}, {got}, {v:#x});"
-            );
+            let _ = write!(line, " if ({wrong}) differs({vector}, {got}, {v:#x});");
         } else {
             let _ = write!(line, " {call};");
         }
@@ -1147,10 +1160,10 @@ mod tests {
     /// When the sample signature fails to parse or the emitted checks differ.
     #[test]
     fn harness_counts_only_vectors_it_checks() {
-        let run = super::Arc::new(super::Outcome {
+        let run = |value: u64| super::Outcome {
             stop: "returned".into(),
             steps: 1,
-            value: Some(0x8000_0000),
+            value: Some(value),
             writes: Vec::new(),
             verdict: super::Verdict::Agrees,
             shift_alone: false,
@@ -1158,11 +1171,13 @@ mod tests {
             call_lines: Vec::new(),
             defaulted: Vec::new(),
             reached: Vec::new(),
-        });
-        let code = |result: &str| {
-            let sig = super::printed(&format!("// signature: {result} f(void)"), 64).unwrap();
-            super::harness("f", &sig, &[vec![]], std::slice::from_ref(&run))
         };
+        let returning = |result: &str, value: u64| {
+            let sig = super::printed(&format!("// signature: {result} f(void)"), 64).unwrap();
+            super::harness("f", &sig, &[vec![]], &[super::Arc::new(run(value))])
+        };
+        let code = |result: &str| returning(result, 0x8000_0000);
+        assert!(returning("float", 0xffc0_0000).contains("if (got == got) differs(1, bits,"));
         assert!(
             code("float").contains(
                 "uint32_t bits; memcpy(&bits, &got, sizeof bits); if (bits != 0x80000000)"
