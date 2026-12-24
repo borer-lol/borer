@@ -1,7 +1,6 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
-use super::region::Touch;
 use super::shifts::at_width;
 use super::*;
 use crate::analysis::decompile::Site;
@@ -1710,11 +1709,7 @@ impl Exec<'_, '_> {
             self.env.sp = None;
             self.push_bytes = 0;
         }
-        for (place, access) in self.touched(instr) {
-            if access_writes(access) {
-                self.settle_unmodeled(place.as_ref(), Touch::Write);
-            }
-        }
+        self.settle_writes(instr);
         self.show_reads(&read, &kept);
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;

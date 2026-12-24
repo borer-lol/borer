@@ -834,6 +834,10 @@ impl Exec<'_, '_> {
     /// or only makes room where the register holds nothing
     /// ([`Exec::makes_room`]).
     ///
+    /// Where the stack pointer is no tracked offset the store has no slot to
+    /// stand for it, and only what it may leak is noted
+    /// ([`Exec::note_escape`]).
+    ///
     /// # Arguments
     ///
     /// * `word` - The bytes pushed.
@@ -842,7 +846,7 @@ impl Exec<'_, '_> {
     pub(super) fn push(&mut self, word: i64, ty: Ty, v: Expr) {
         self.env.sp = self.env.sp.and_then(|sp| sp.checked_sub(word));
         let Some(sp) = self.sp_slot() else {
-            return;
+            return self.note_escape(&v);
         };
         if self.makes_room(&v) {
             return self.make_room(sp, &v);
@@ -1286,6 +1290,46 @@ impl Exec<'_, '_> {
             if access_reads(access) {
                 self.settle_unmodeled(place.as_ref(), Touch::Read);
             }
+        }
+    }
+
+    /// Settles memory before an instruction without a model writes it
+    /// ([`Exec::settle_unmodeled`]), and notes the frame addresses it may
+    /// store there ([`Exec::note_escape`]).
+    ///
+    /// Any register it reads may be what it stores (`movdiri`, `cmpxchg16b`,
+    /// `vmovdqu64`), but one it only reads to address memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn settle_writes(&mut self, instr: &Instruction) {
+        let mut touched = self.touched(instr);
+        touched.retain(|&(_, access)| access_writes(access));
+        if touched.is_empty() {
+            return;
+        }
+        let bitness = self.bitness();
+        let info = self.info.info(instr);
+        let spelled = |r: Register| {
+            (0..instr.op_count())
+                .any(|op| instr.op_kind(op) == OpKind::Register && instr.op_register(op) == r)
+        };
+        let addresses = |r: Register| {
+            let used = info.used_memory().iter();
+            used.flat_map(|m| [m.base(), m.index()]).any(|a| a == r)
+        };
+        let stored: Vec<Key> = info
+            .used_registers()
+            .iter()
+            .filter(|used| access_reads(used.access()))
+            .map(|used| used.register())
+            .filter(|&r| spelled(r) || !addresses(r))
+            .map(|r| Key::Reg(canon(r, bitness)))
+            .collect();
+        self.note_handed(stored);
+        for (place, _) in touched {
+            self.settle_unmodeled(place.as_ref(), Touch::Write);
         }
     }
 

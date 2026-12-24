@@ -300,6 +300,25 @@ fn vector(i: &Insn) -> bool {
     matches!(i.operands[0], Opnd::Other)
 }
 
+/// Returns the registers a `casp` stores, which its decoded operands do not
+/// name.
+///
+/// # Arguments
+///
+/// * `word` - The instruction word.
+///
+/// # Returns
+///
+/// `None` for any other instruction.
+fn swapped_pair(word: u32) -> Option<[Reg; 2]> {
+    /// The bits every `casp` shares: all but its size, its ordering and its
+    /// registers.
+    const FIXED: u32 = 0xbfa0_7c00;
+    const CASP: u32 = 0x0820_7c00;
+    let first = crate::num::lo8(u64::from(word & 0x1f));
+    (word & FIXED == CASP).then_some([Reg::X(first), Reg::X(first + 1)])
+}
+
 /// A register operand shifted or extended as the encoding says, with
 /// every bit the machine reads and none it does not.
 ///
@@ -545,6 +564,9 @@ impl Lift<'_, '_> {
             written.extend(live::handed_back(self.ex.ctx, i));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
+        if let Some(pair) = swapped_pair(i.word) {
+            self.ex.note_handed(pair.map(Key::A64));
+        }
         if leaves {
             self.enter_kernel();
         }
