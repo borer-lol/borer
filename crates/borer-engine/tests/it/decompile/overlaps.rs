@@ -1227,7 +1227,30 @@ fn an_arm64_scalable_word_touches_every_slot() {
     assert!(text.contains("return local_18;"), "{text}");
 }
 
-/// So may a RISC-V system call: a register that holds a slot's old value is
+/// One that computes on registers alone touches none: the constant in a slot
+/// is still known after it.
+#[test]
+fn an_arm64_scalable_word_without_memory_keeps_a_constant() {
+    for word in [
+        0x25d8_e3e0, // ASM: ptrue p0.d
+        0x25e1_1c00, // ASM: whilelo p0.d, x0, x1
+        0x04e2_0020, // ASM: add z0.d, z1.d, z2.d
+    ] {
+        let words = [
+            0xd100_83ff, // ASM: sub sp, sp, #0x20
+            0xd280_00a8, // ASM: mov x8, #5
+            0xf900_07e8, // ASM: str x8, [sp, #8]
+            word,
+            0xf940_07e0, // ASM: ldr x0, [sp, #8]
+            0x9100_83ff, // ASM: add sp, sp, #0x20
+            0xd65f_03c0, // ASM: ret
+        ];
+        let text = lifted_words(Arch::Arm64, &words);
+        ordered(&text, "/* asm: ", "return 5;");
+    }
+}
+
+/// A RISC-V system call may touch any slot: a register that holds a slot's old value is
 /// read before it.
 #[test]
 fn a_slot_is_read_before_the_riscv_system_call_that_may_write_it() {
