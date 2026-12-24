@@ -2,9 +2,9 @@
 //!
 //! A static ELF imports nothing; its reach is the kernel calls it makes.
 //! `mov eax, N; syscall` (x86-64), `int 0x80` with `eax` (i386) and
-//! `svc #0` with `x8` (arm64) are tagged with the call's name, in the
-//! listing and the summary, and count toward the capability map the way
-//! imports do; a number set outside the block is unresolved.
+//! `svc #0` with `x8` (arm64) or `r7` (ARM32) are tagged with the call's
+//! name, in the listing and the summary, and count toward the capability
+//! map the way imports do; a number set outside the block is unresolved.
 
 #![expect(
     clippy::missing_panics_doc,
@@ -13,10 +13,11 @@
 )]
 
 use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
-use borer_engine::analysis::decompile::{checked_header, decompile};
+use borer_engine::analysis::decompile::{checked_header, decompile, decompile_raw};
 use borer_engine::analysis::render::{capability_map_tsv, disasm_function, function_summary};
 use borer_engine::analysis::syscalls::{Gate, syscall_sites};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::isa::a32::{Mode, Modes};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 
 /// A static x86-64 ELF whose entry opens a socket, connects it and runs a
@@ -296,6 +297,200 @@ fn arm64_syscalls_decompile_as_the_calls_they_name() {
     let header = checked_header(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default();
     assert!(header.contains("checked vs binary"), "{header}");
     assert!(!header.contains("differ"), "{header}");
+}
+
+/// ARM32's `svc #0` is tagged from `r7` by the table of the embedded ABI, in
+/// either instruction set, and decompiles as the call it names. A number a
+/// condition may not set is unresolved.
+#[test]
+fn arm32_syscalls_are_named_by_the_number_in_r7() {
+    let (arm, a) = arm32(
+        Mode::Arm,
+        &[
+            0x04, 0x70, 0xa0, 0xe3, // ASM: mov r7, #4
+            0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+            0x14, 0x70, 0xa0, 0xe3, // ASM: mov r7, #20
+            0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+            0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+        ],
+    );
+    assert_eq!(
+        sites(&arm, &a),
+        vec![
+            (0x1004, Gate::Eabi, Some(4), Some("write")),
+            (0x100c, Gate::Eabi, Some(20), Some("getpid")),
+        ]
+    );
+    let out = decompile(&arm, &a, &Overlay::default(), 0x1000).expect("the entry decompiles");
+    assert!(out.contains("write(a1, a2, a3);"), "{out}");
+    assert!(out.contains("return getpid();"), "{out}");
+    let (thumb, a) = arm32(
+        Mode::Thumb,
+        &[
+            0x04, 0x27, // ASM: movs r7, #4
+            0x00, 0xdf, // ASM: svc #0
+            0x00, 0x28, // ASM: cmp r0, #0
+            0x08, 0xbf, // ASM: it eq
+            0x14, 0x27, // ASM: moveq r7, #20
+            0x00, 0xdf, // ASM: svc #0
+            0x70, 0x47, // ASM: bx lr
+        ],
+    );
+    assert_eq!(
+        sites(&thumb, &a),
+        vec![
+            (0x1002, Gate::Eabi, Some(4), Some("write")),
+            (0x100a, Gate::Eabi, None, None),
+        ]
+    );
+}
+
+/// Loads ARM32 code of one instruction set as an ELF, with its analysis.
+///
+/// # Arguments
+///
+/// * `mode` - The instruction set.
+/// * `code` - The code, entered at its first byte.
+fn arm32(mode: Mode, code: &[u8]) -> (Program, Analysis) {
+    let mut p = raw_elf(Arch::Arm, code);
+    p.modes = Modes::from_marks(vec![(0x1000, mode)]);
+    let a = Analysis::compute(&p);
+    (p, a)
+}
+
+/// Decompiles ARM32 code without the cleanup of its statements.
+///
+/// # Arguments
+///
+/// * `mode` - The instruction set.
+/// * `code` - The code.
+///
+/// # Returns
+///
+/// The text, empty when the code does not decompile.
+fn arm32_text(mode: Mode, code: &[u8]) -> String {
+    let (p, a) = arm32(mode, code);
+    decompile_raw(&p, &a, &Overlay::default(), 0x1000).unwrap_or_default()
+}
+
+/// A number loaded from a literal names the call as a moved one does: a
+/// compiler has no other way to one above 255 before ARMv6T2.
+#[test]
+fn an_arm32_number_in_a_literal_names_the_call() {
+    let (p, a) = arm32(
+        Mode::Arm,
+        &[
+            0x04, 0x70, 0x9f, 0xe5, // ASM: ldr r7, =281
+            0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+            0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+            0x19, 0x01, 0x00, 0x00, // ASM: .word 281
+        ],
+    );
+    assert_eq!(
+        sites(&p, &a),
+        vec![(0x1004, Gate::Eabi, Some(281), Some("socket"))]
+    );
+}
+
+/// An `svc` nothing names keeps the arguments set for it in the text, and
+/// what it returns is not the value `r0` held.
+#[test]
+fn an_unnamed_arm32_call_shows_its_arguments_and_replaces_r0() {
+    let arm = [
+        0x00, 0x00, 0xa0, 0xe3, // ASM: mov r0, #0
+        0x2d, 0x70, 0xa0, 0xe3, // ASM: mov r7, #45
+        0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+        0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+    ];
+    let thumb = [
+        0x00, 0x20, // ASM: movs r0, #0
+        0x2d, 0x27, // ASM: movs r7, #45
+        0x00, 0xdf, // ASM: svc #0
+        0x70, 0x47, // ASM: bx lr
+    ];
+    for (mode, code) in [(Mode::Arm, arm.as_slice()), (Mode::Thumb, &thumb)] {
+        let text = arm32_text(mode, code);
+        let (before, after) = text.split_once("/* asm: svc").unwrap_or_default();
+        assert!(before.contains("r0 = 0;"), "{text}");
+        assert!(after.contains("return r0;"), "{text}");
+    }
+}
+
+/// The kernel leaves `r1` to `r3` alone, so one of them set before a call
+/// still holds its value after it.
+#[test]
+fn an_arm32_call_keeps_the_registers_beside_r0() {
+    let text = arm32_text(
+        Mode::Arm,
+        &[
+            0x05, 0x10, 0xa0, 0xe3, // ASM: mov r1, #5
+            0x14, 0x70, 0xa0, 0xe3, // ASM: mov r7, #20
+            0x00, 0x00, 0x00, 0xef, // ASM: svc #0
+            0x01, 0x00, 0xa0, 0xe1, // ASM: mov r0, r1
+            0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+        ],
+    );
+    assert!(text.contains("getpid();"), "{text}");
+    assert!(text.contains("return 5;"), "{text}");
+}
+
+/// A call that finds a frame pointer in `r7` leaves it one: the store
+/// through it reaches the slot the load reads, so the function returns its
+/// third argument, not its second.
+#[test]
+fn a_frame_pointer_in_r7_survives_a_system_call() {
+    let text = arm32_text(
+        Mode::Thumb,
+        &[
+            0x82, 0xb0, // ASM: sub sp, #8
+            0x6f, 0x46, // ASM: mov r7, sp
+            0x00, 0xdf, // ASM: svc #0
+            0x01, 0x91, // ASM: str r1, [sp, #4]
+            0x7a, 0x60, // ASM: str r2, [r7, #4]
+            0x01, 0x98, // ASM: ldr r0, [sp, #4]
+            0x02, 0xb0, // ASM: add sp, #8
+            0x70, 0x47, // ASM: bx lr
+        ],
+    );
+    assert!(
+        text.contains("return r2;") || text.contains("return a3;"),
+        "{text}"
+    );
+}
+
+/// What a call leaves in `r0` is the caller's to use or to drop, as after
+/// any call: `sync` stays without a result where its caller drops it. A
+/// second call takes it as its argument when its number names one that has
+/// an argument, made in place or in a function of its own.
+#[test]
+fn an_arm32_call_is_a_result_only_where_a_caller_uses_it() {
+    for (after, returns) in [
+        ([0xe3a0_1000_u32, 0xe3a0_1000], Some(false)), // ASM: mov r1, #0; mov r1, #0
+        ([0xeb00_0005, 0xe3a0_1000], Some(true)),      // ASM: bl close; mov r1, #0
+        ([0xe3a0_7006, 0xef00_0000], Some(true)),      // ASM: mov r7, #6; svc #0
+        ([0xe3a0_7014, 0xef00_0000], Some(false)),     // ASM: mov r7, #20; svc #0
+        ([0xe1a0_7004, 0xef00_0000], None),            // ASM: mov r7, r4; svc #0
+    ] {
+        let words = [
+            0xe92d_4010, // ASM: push {r4, lr}
+            0xeb00_0003, // ASM: bl sync
+            after[0],
+            after[1],
+            0xe3a0_0000, // ASM: mov r0, #0
+            0xe8bd_8010, // ASM: pop {r4, pc}
+            0xe3a0_7024, // ASM: sync: mov r7, #36
+            0xef00_0000, // ASM: svc #0
+            0xe12f_ff1e, // ASM: bx lr
+            0xe3a0_7006, // ASM: close: mov r7, #6
+            0xef00_0000, // ASM: svc #0
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (_, a) = arm32(Mode::Arm, &code);
+        let sync = a.function(0x1018).expect("the callee is found");
+        assert_eq!(sync.entry, 0x1018);
+        assert_eq!(sync.returns_value, returns, "{after:x?}");
+    }
 }
 
 /// A Windows `syscall` keeps its number and reads `r10`, `rdx`, `r8`, `r9`.

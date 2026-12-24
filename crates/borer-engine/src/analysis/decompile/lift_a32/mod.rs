@@ -443,7 +443,8 @@ impl Lift<'_, '_> {
         let memory = !spares
             && matches!(
                 i.op,
-                AOp::Store { .. }
+                AOp::Svc { .. }
+                    | AOp::Store { .. }
                     | AOp::StoreEx { .. }
                     | AOp::StoreDual { .. }
                     | AOp::Stm { .. }

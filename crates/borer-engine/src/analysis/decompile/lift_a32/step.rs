@@ -334,10 +334,10 @@ impl Lift<'_, '_> {
                 self.ex.flags = Flags::Carry(mask(self.get(i, rn), 0xf000_0000));
                 Some(())
             }
+            AOp::Svc { .. } => self.syscall(i),
             AOp::Mrs { .. }
             | AOp::Msr { .. }
             | AOp::Vmsr { .. }
-            | AOp::Svc { .. }
             | AOp::Trap
             | AOp::Neon { .. }
             | AOp::Unknown
@@ -630,7 +630,8 @@ impl Lift<'_, '_> {
         if writes.contains(&SP)
             || matches!(
                 i.op,
-                AOp::FpCmp { .. }
+                AOp::Svc { .. }
+                    | AOp::FpCmp { .. }
                     | AOp::Vmrs { .. }
                     | AOp::Vmsr { .. }
                     | AOp::StoreEx { .. }

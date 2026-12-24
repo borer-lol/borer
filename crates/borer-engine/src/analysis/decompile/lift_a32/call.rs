@@ -9,13 +9,17 @@
 //! change hold nothing but its result, in `r0`, `s0` or `d0`. A return
 //! hands back `r0` (or `s0` or `d0` for a float) unless the function
 //! returns nothing; a `pop` or load into `pc` restores what it loads first.
+//! An `svc #0` a Linux image makes with a number the C library names is that
+//! call.
 
 use super::super::Ctx;
 use super::super::abi::{self, a32 as a32_abi};
 use super::super::expr::{Expr, Key, Op, Ty, fold, sign_extend};
+use super::super::lift::region::Touch;
 use super::super::lift::{self, ArgAt, Callee, EffectKind, Returns, Shown, stated_returns};
 use super::Lift;
 use super::shape::{arg_reg, arg_regs};
+use crate::analysis::syscalls;
 use crate::isa::a32::{Insn, Op as AOp, PC, Reg};
 
 /// The register the function at hand hands its result back in.
@@ -29,6 +33,32 @@ pub(in crate::analysis::decompile) fn result_key(ctx: &Ctx<'_>) -> Key {
         (true, _) => Reg::D(0),
         (false, _) => Reg::R(0),
     })
+}
+
+/// Returns the name and argument registers of the Linux system call an
+/// instruction makes, when its block sets a number the C library names.
+///
+/// An exit is left out, as is a call declared with a variable argument list,
+/// which does not say what the kernel reads.
+///
+/// # Arguments
+///
+/// * `ctx` - The program and its analysis.
+/// * `i` - The instruction.
+///
+/// # Returns
+///
+/// `None` for any other instruction.
+pub(super) fn named_syscall(ctx: &Ctx<'_>, i: &Insn) -> Option<(&'static str, Vec<Reg>)> {
+    if !matches!(i.op, AOp::Svc { .. }) {
+        return None;
+    }
+    let (name, d) = syscalls::declared_at(ctx.program, ctx.analysis, i.va)?;
+    if d.variadic || matches!(name, "exit" | "exit_group") {
+        return None;
+    }
+    let taken = u8::try_from(d.params.len()).ok()?;
+    Some((name, (0..taken).map(Reg::R).collect()))
 }
 
 /// The variable a call's result comes back in, and its type.
@@ -120,6 +150,31 @@ fn remainder(callee: &str, args: &[(ArgAt, Expr)], dying: &[Key]) -> Option<Expr
 }
 
 impl Lift<'_, '_> {
+    /// Lifts an `svc` that [`named_syscall`] names: `r0 = write(r0, r1, r2);`,
+    /// every other register as the kernel leaves it.
+    ///
+    /// What the kernel answers is not modeled, so the instruction still
+    /// counts as unmodeled, and memory is forgotten, as the kernel may write
+    /// it.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// `None` for any other `svc`.
+    pub(super) fn syscall(&mut self, i: &Insn) -> Option<()> {
+        let (name, regs) = named_syscall(self.ex.ctx, i)?;
+        self.ex.protect_memory();
+        self.ex.settle_unmodeled(None, Touch::Update);
+        let args: Vec<Expr> = regs.into_iter().map(|r| self.get(i, r)).collect();
+        let result = self.ex.syscall_line(name, &args, Ty::U32);
+        self.ex.unmodeled += 1;
+        self.write(Reg::R(0), result);
+        Some(())
+    }
+
     /// The argument registers a callee takes, when its body or a
     /// declaration says.
     ///

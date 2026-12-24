@@ -215,13 +215,8 @@ fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> &'static [Register] {
         let arity = native_service(&ctx.own_name).unwrap_or(0);
         return NT_ARGS.get(..arity).unwrap_or(&NT_ARGS);
     }
-    let sites = crate::analysis::syscalls::syscall_sites(ctx.program, ctx.analysis);
-    let arity = sites
-        .binary_search_by_key(&instr.ip(), |s| s.at)
-        .ok()
-        .and_then(|k| sites.get(k)?.name)
-        .and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
-        .map_or(0, |d| d.params.len());
+    let arity = crate::analysis::syscalls::declared_at(ctx.program, ctx.analysis, instr.ip())
+        .map_or(0, |(_, d)| d.params.len());
     SYSCALL_ARGS.get(..arity).unwrap_or(&SYSCALL_ARGS)
 }
 

@@ -19,7 +19,7 @@
 //! whether or not anything calls it. Callers that all discard the result make it nothing too, unless
 //! every return hands back a value an instruction of its own put in `r0`.
 
-use crate::analysis::{Analysis, BlockTerm, Function, RefKind, striped};
+use crate::analysis::{Analysis, BlockTerm, Function, RefKind, striped, syscalls};
 use crate::isa::a32::{Flow, Insn, ItState, Op, Reg};
 use crate::program::Program;
 
@@ -54,6 +54,22 @@ enum Site {
     Unknown,
 }
 
+impl Site {
+    /// Returns what a site does whose value reaches a call.
+    ///
+    /// # Arguments
+    ///
+    /// * `takes` - Whether the call reads `r0`, when known.
+    /// * `spared` - What the site does when it does not.
+    fn at_call(takes: Option<bool>, spared: Site) -> Site {
+        match takes {
+            Some(true) => Site::Used,
+            Some(false) => spared,
+            None => Site::Unknown,
+        }
+    }
+}
+
 /// The last instruction on a path to a return that says what `r0` holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exit {
@@ -84,41 +100,57 @@ struct Exits {
     unknown: bool,
 }
 
-/// Tells whether a call to `target` reads `r0` as an argument: the import
-/// a stub reaches takes one, or the function reads `r0` before writing it
-/// in its first instructions.
+/// Tells whether a call to `target` reads `r0` as an argument.
+///
+/// It does when the import a stub reaches takes one, or the function reads
+/// `r0` before writing it in its first instructions, or it makes a system
+/// call whose number names one that takes an argument.
 ///
 /// # Arguments
 ///
 /// * `program` - The image.
 /// * `analysis` - The functions.
 /// * `target` - The callee, when the call names one.
-fn reads_first_argument(program: &Program, analysis: &Analysis, target: Option<u64>) -> bool {
+///
+/// # Returns
+///
+/// `None` when it makes a system call before it says, and nothing tells
+/// what that one takes.
+fn reads_first_argument(
+    program: &Program,
+    analysis: &Analysis,
+    target: Option<u64>,
+) -> Option<bool> {
     let Some(f) = target
         .and_then(|t| analysis.function(t))
         .filter(|f| Some(f.entry) == target)
     else {
-        return false;
+        return Some(false);
     };
     if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, f) {
-        return takes;
+        return Some(takes);
     }
     let mut it = ItState::default();
     let mut at = f.entry;
+    let mut nr = None;
     for _ in 0..LEADING_MAX {
         let Some(i) = super::decode(program, at, &mut it) else {
-            return false;
+            break;
         };
+        if i.calls_out() {
+            return syscalls::takes_argument(program, &i, nr);
+        }
         let regs = i.registers();
         if regs.reads.contains(&Reg::R(0)) {
-            return true;
+            return Some(true);
         }
         if regs.writes.contains(&Reg::R(0)) || i.flow() != Flow::Next {
-            return false;
+            break;
         }
+        nr = syscalls::number_after(program, &i, nr);
         at = i.next();
     }
-    false
+    Some(false)
 }
 
 /// Classifies what the code after one call does with `r0`.
@@ -146,6 +178,7 @@ fn classify(program: &Program, analysis: &Analysis, site: u64, from: Option<u64>
     let mut forks = 1usize;
     while let Some((mut at, mut n)) = paths.pop() {
         let mut it = ItState::default();
+        let mut nr = None;
         let outcome = loop {
             if n >= SCAN_MAX {
                 break Site::Unknown;
@@ -154,6 +187,10 @@ fn classify(program: &Program, analysis: &Analysis, site: u64, from: Option<u64>
                 break Site::Unknown;
             };
             n += 1;
+            if i.calls_out() {
+                break Site::at_call(syscalls::takes_argument(program, &i, nr), Site::Dead);
+            }
+            nr = syscalls::number_after(program, &i, nr);
             let regs = i.registers();
             if regs.reads.contains(&Reg::R(0)) {
                 break Site::Used;
@@ -169,9 +206,11 @@ fn classify(program: &Program, analysis: &Analysis, site: u64, from: Option<u64>
             }
             match i.flow() {
                 Flow::Call => {
-                    let passes = matches!(i.op, Op::Bl { .. } | Op::Blx { .. })
-                        && reads_first_argument(program, analysis, i.target());
-                    break if passes { Site::Used } else { Site::Dead };
+                    let callee = i
+                        .target()
+                        .filter(|_| matches!(i.op, Op::Bl { .. } | Op::Blx { .. }));
+                    let takes = reads_first_argument(program, analysis, callee);
+                    break Site::at_call(takes, Site::Dead);
                 }
                 Flow::Return => break from.map_or(Site::Unknown, Site::Tail),
                 Flow::Invalid => break Site::Dead,
@@ -181,10 +220,10 @@ fn classify(program: &Program, analysis: &Analysis, site: u64, from: Option<u64>
                         it = ItState::default();
                         continue;
                     }
-                    Some(t) if reads_first_argument(program, analysis, Some(t)) => {
-                        break Site::Used;
+                    Some(t) => {
+                        let takes = reads_first_argument(program, analysis, Some(t));
+                        break Site::at_call(takes, from.map_or(Site::Unknown, Site::Tail));
                     }
-                    Some(_) => break from.map_or(Site::Unknown, Site::Tail),
                     None => break Site::Unknown,
                 },
                 Flow::CondJump => {

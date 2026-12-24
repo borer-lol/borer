@@ -33,6 +33,8 @@ pub const SP: Reg = Reg::R(13);
 pub const LR: Reg = Reg::R(14);
 /// The program counter, `r15`.
 pub const PC: Reg = Reg::R(15);
+/// The register a Linux system call takes its number in, `r7`.
+pub const SYSCALL_NUMBER: Reg = Reg::R(7);
 
 /// The tag an address carries to name the test in front of an instruction
 /// under a condition that moves control (`bxne lr`, `popeq {r4, pc}`,
@@ -1135,6 +1137,29 @@ impl Registers {
     }
 }
 
+/// The registers of a call to the supervisor (`svc`).
+///
+/// Linux takes the call's number in `r7` when the immediate is 0, its
+/// arguments from `r0` up, and hands its result back in `r0`; other kernels
+/// return there too.
+///
+/// # Arguments
+///
+/// * `imm` - The immediate.
+fn supervisor_call(imm: u32) -> Registers {
+    let arguments: Vec<Reg> = (0..7).map(Reg::R).collect();
+    let mut r = Registers {
+        reads: arguments.clone(),
+        writes: vec![Reg::R(0)],
+        unsure: arguments,
+        base: None,
+    };
+    if imm == 0 {
+        r.reads.push(SYSCALL_NUMBER);
+    }
+    r
+}
+
 impl Insn {
     /// Hands `f` each constant the instruction's operands state, at 32
     /// bits ([`Insn::operands`]): a data instruction's immediate (expanded
@@ -1179,7 +1204,8 @@ impl Insn {
     /// Tells whether the instruction calls code of a higher privilege that
     /// comes back to the next one, handing its results back as a call does.
     pub(crate) fn calls_out(&self) -> bool {
-        matches!(self.op, Op::Unknown) && unmodeled::calls_firmware(self)
+        matches!(self.op, Op::Svc { .. })
+            || matches!(self.op, Op::Unknown) && unmodeled::calls_firmware(self)
     }
 
     /// Tells whether an instruction decoded as [`Op::Unknown`] is known, by
@@ -1739,11 +1765,11 @@ impl Insn {
             | Op::Bl { .. }
             | Op::Blx { .. }
             | Op::It { .. }
-            | Op::Svc { .. }
             | Op::Trap
             | Op::Nop
             | Op::Invalid => {}
             Op::Unknown => r = unmodeled::registers(self),
+            Op::Svc { imm } => r = supervisor_call(imm),
             Op::Neon { core, transfer } => {
                 let base = transfer.filter(|t| t.wback).map(|t| t.at);
                 r.reads.extend(base);
