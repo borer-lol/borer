@@ -1,7 +1,7 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
-use super::state::operand_bytes;
+use super::state::memory_len;
 use super::*;
 use crate::analysis::decompile::Site;
 
@@ -1742,7 +1742,7 @@ impl Exec<'_, '_> {
             (written, sp_written, writes_memory)
         };
         if let Some(addr) = self.frame_read(instr) {
-            self.settle_load(&addr, operand_bytes(instr));
+            self.settle_load(&addr, memory_len(instr.memory_size()));
         }
         if sp_written {
             self.env.sp = None;

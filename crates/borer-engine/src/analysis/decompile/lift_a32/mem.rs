@@ -13,9 +13,7 @@ use super::super::expr::{Cond, Expr, Op, Ty, fold, mask, sign_extend, ternary};
 use super::super::lift::EffectKind;
 use super::float::bits;
 use super::{Lift, offset};
-use crate::isa::a32::{
-    Addr, Block, Index, Insn, Offset, Op as AOp, Operands, PC, Reg, Shift, Width,
-};
+use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
 
 /// The type a load or store of `width` moves.
 ///
@@ -306,8 +304,8 @@ impl Lift<'_, '_> {
     }
 
     /// Returns the memory an instruction names: its first address and its
-    /// length in bytes, [`i64::MAX`] for an Advanced SIMD transfer whose
-    /// length the decoder does not say.
+    /// length in bytes, `None` for an Advanced SIMD transfer whose length
+    /// the decoder does not say.
     ///
     /// # Arguments
     ///
@@ -316,54 +314,94 @@ impl Lift<'_, '_> {
     /// # Returns
     ///
     /// `None` when it names no address.
-    pub(super) fn touched(&self, i: &Insn) -> Option<(Expr, i64)> {
-        if let AOp::Neon { at, bytes, .. } = i.op {
-            return at.map(|rn| (self.get(i, rn), bytes.map_or(i64::MAX, i64::from)));
-        }
-        if let AOp::Ldm {
-            rn, regs, block, ..
-        }
-        | AOp::Stm {
-            rn, regs, block, ..
-        } = i.op
-        {
-            let bytes = 4 * i64::from(regs.count_ones());
-            return Some((self.span(i, rn, bytes, block).0, bytes));
-        }
-        if let AOp::VLdm {
-            rn,
-            first,
-            count,
-            db,
-            ..
-        }
-        | AOp::VStm {
-            rn,
-            first,
-            count,
-            db,
-            ..
-        } = i.op
-        {
-            let bytes = i64::from(bits(first) / 8) * i64::from(count);
-            let block = if db { Block::Db } else { Block::Ia };
-            return Some((self.span(i, rn, bytes, block).0, bytes));
-        }
-        let Operands::Mem(_, addr) = i.operands() else {
-            return None;
+    pub(super) fn touched(&self, i: &Insn) -> Option<(Expr, Option<u32>)> {
+        /// The bytes `ldrd` and `strd` move.
+        const DUAL: u32 = 8;
+        let (at, len) = match i.op {
+            AOp::VLdm {
+                rn,
+                first,
+                count,
+                db,
+                ..
+            }
+            | AOp::VStm {
+                rn,
+                first,
+                count,
+                db,
+                ..
+            } => {
+                let len = u32::from(bits(first) / 8) * u32::from(count);
+                let block = if db { Block::Db } else { Block::Ia };
+                (self.span(i, rn, len.into(), block).0, len)
+            }
+            AOp::Ldm {
+                rn, regs, block, ..
+            }
+            | AOp::Stm {
+                rn, regs, block, ..
+            } => {
+                let len = 4 * regs.count_ones();
+                (self.span(i, rn, len.into(), block).0, len)
+            }
+            AOp::VLoad { vd, addr } | AOp::VStore { vd, addr } => {
+                (self.address(i, addr).0, u32::from(bits(vd) / 8))
+            }
+            AOp::Load { width, addr, .. }
+            | AOp::LoadEx { width, addr, .. }
+            | AOp::Store { width, addr, .. }
+            | AOp::StoreEx { width, addr, .. } => {
+                (self.address(i, addr).0, u32::from(access(width).bits() / 8))
+            }
+            AOp::LoadDual { addr, .. } | AOp::StoreDual { addr, .. } => {
+                (self.address(i, addr).0, DUAL)
+            }
+            AOp::Neon { at, bytes, .. } => return at.map(|rn| (self.get(i, rn), bytes)),
+            AOp::Unknown
+            | AOp::Invalid
+            | AOp::Mrs { .. }
+            | AOp::Msr { .. }
+            | AOp::Vmrs { .. }
+            | AOp::Vmsr { .. }
+            | AOp::VmovCore { .. }
+            | AOp::VmovPair { .. }
+            | AOp::Vcvt { .. }
+            | AOp::FpCmp { .. }
+            | AOp::FpImm { .. }
+            | AOp::FpUn { .. }
+            | AOp::FpBin { .. }
+            | AOp::Nop
+            | AOp::Trap
+            | AOp::Svc { .. }
+            | AOp::It { .. }
+            | AOp::Tb { .. }
+            | AOp::Cbz { .. }
+            | AOp::Bx { .. }
+            | AOp::BlxReg { .. }
+            | AOp::Blx { .. }
+            | AOp::Bl { .. }
+            | AOp::B { .. }
+            | AOp::Extend { .. }
+            | AOp::Bfi { .. }
+            | AOp::Bfx { .. }
+            | AOp::Sat { .. }
+            | AOp::Revsh { .. }
+            | AOp::Rev16 { .. }
+            | AOp::Rev { .. }
+            | AOp::Rbit { .. }
+            | AOp::Clz { .. }
+            | AOp::Div { .. }
+            | AOp::Smulxy { .. }
+            | AOp::Smmul { .. }
+            | AOp::MulLong { .. }
+            | AOp::Mul { .. }
+            | AOp::Adr { .. }
+            | AOp::Movt { .. }
+            | AOp::Movw { .. }
+            | AOp::Dp { .. } => return None,
         };
-        let bytes = if let AOp::Load { width, .. }
-        | AOp::Store { width, .. }
-        | AOp::LoadEx { width, .. }
-        | AOp::StoreEx { width, .. } = i.op
-        {
-            i64::from(access(width).bits() / 8)
-        } else if let AOp::VLoad { vd, .. } | AOp::VStore { vd, .. } = i.op {
-            i64::from(bits(vd) / 8)
-        } else {
-            8
-        };
-        Some((self.address(i, addr).0, bytes))
+        Some((at, Some(len)))
     }
 
     /// Stores registers to consecutive words.
@@ -399,7 +437,7 @@ impl Lift<'_, '_> {
     /// * `rn` - The base.
     /// * `bytes` - The length of every register it moves, `pc` among them.
     /// * `block` - The order.
-    fn span(&self, i: &Insn, rn: Reg, bytes: i64, block: Block) -> (Expr, Expr) {
+    pub(super) fn span(&self, i: &Insn, rn: Reg, bytes: i64, block: Block) -> (Expr, Expr) {
         let base = self.get(i, rn);
         match block {
             Block::Ia => (base.clone(), offset(base, bytes)),

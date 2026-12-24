@@ -13,7 +13,7 @@ use super::super::helper::Helper;
 use super::super::lift_a64::mem::{as_integer_bits, bear_width, float_width, put_at};
 use super::super::round_to_int::RoundToInt;
 use super::{Lift, offset};
-use crate::isa::a32::{Cvt, FpOp, FpUn, Insn, Op as AOp, PC, Reg, run};
+use crate::isa::a32::{Block, Cvt, FpOp, FpUn, Insn, Op as AOp, PC, Reg, run};
 
 /// The float type of a VFP register.
 ///
@@ -130,19 +130,14 @@ impl Lift<'_, '_> {
                 db,
             } => {
                 let size = i64::from(bits(first) / 8);
-                let span = size * i64::from(count);
-                let base = self.get(i, rn);
-                let start = if db {
-                    offset(base.clone(), -span)
-                } else {
-                    base.clone()
-                };
+                let block = if db { Block::Db } else { Block::Ia };
+                let (start, end) = self.span(i, rn, size * i64::from(count), block);
                 let mut writes: Vec<(Reg, Expr)> = run(first, count)
                     .zip(0i64..)
                     .map(|(r, k)| (r, self.ex.read_at(offset(start.clone(), k * size), ty(r))))
                     .collect();
                 if wback {
-                    writes.push((rn, offset(base, if db { -span } else { span })));
+                    writes.push((rn, end));
                 }
                 self.write_all(writes);
             }
@@ -154,16 +149,15 @@ impl Lift<'_, '_> {
                 db,
             } => {
                 let size = i64::from(bits(first) / 8);
-                let span = size * i64::from(count);
+                let bytes = size * i64::from(count);
+                let block = if db { Block::Db } else { Block::Ia };
                 for (r, k) in run(first, count).zip(0i64..) {
-                    let base = self.get(i, rn);
-                    let start = if db { offset(base, -span) } else { base };
+                    let start = self.span(i, rn, bytes, block).0;
                     let (t, v) = put_at(self.get(i, r), ty(r), None);
                     self.ex.store_at(offset(start, k * size), t, v);
                 }
                 if wback {
-                    let base = self.get(i, rn);
-                    self.write(rn, offset(base, if db { -span } else { span }));
+                    self.write(rn, self.span(i, rn, bytes, block).1);
                 }
             }
             AOp::FpBin { op, vd, vn, vm } => {

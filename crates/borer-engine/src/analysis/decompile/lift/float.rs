@@ -54,7 +54,7 @@ fn known_ps_mask(e: &Expr, depth: u8) -> Option<u64> {
 }
 
 /// Bytes of an x87 extended-precision value in memory (`tword`).
-const EXTENDED_BYTES: u64 = 10;
+const EXTENDED_BYTES: u32 = 10;
 
 impl Exec<'_, '_> {
     /// Records the scalar float type a vector register holds after `instr`.
@@ -537,16 +537,16 @@ impl Exec<'_, '_> {
         match mn {
             M::Fld if extended => {
                 let addr = self.addr(instr, 0);
-                self.settle_frame_region(&addr, Some(&Expr::Const(EXTENDED_BYTES)), false, false);
+                self.settle_load(&addr, Some(EXTENDED_BYTES));
                 self.push_st(Expr::Helper(Helper::X87Load80, vec![addr]));
-                let st0 = Key::Reg(st_register(0));
-                self.materialize(st0, &mut Vec::new(), None);
+                self.materialize(Key::Reg(st_register(0)), &mut Vec::new(), None);
             }
             M::Fstp if extended => {
                 let mut addr = self.addr(instr, 0);
                 let mut v = self.st(0);
                 self.pop_st();
-                self.settle_frame_region(&addr, Some(&Expr::Const(EXTENDED_BYTES)), false, true);
+                let len = Expr::Const(EXTENDED_BYTES.into());
+                self.settle_frame_region(&addr, Some(&len), false, true);
                 let word = self.word_ty();
                 self.protect_memory_around(&mut [(&mut addr, word), (&mut v, Ty::F64)]);
                 if let Some(p) = &mut self.ctx.probe {
