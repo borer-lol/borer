@@ -1481,7 +1481,7 @@ pub(crate) fn float_bits(v: f64, bits: u8) -> u64 {
 ///
 /// * `v` - The bits.
 /// * `bits` - 32 or 64.
-pub(super) fn float_of(v: u64, bits: u8) -> f64 {
+pub(crate) fn float_of(v: u64, bits: u8) -> f64 {
     if bits == 32 {
         f64::from(f32::from_bits(lo32(v)))
     } else {
