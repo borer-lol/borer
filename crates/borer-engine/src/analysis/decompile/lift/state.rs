@@ -454,7 +454,7 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// A read through a computed frame address (`[esp+eax*4+0x10]`) may
     /// land on any slot from its base up, so their pending stores are
-    /// written out first ([`Exec::settle_frame_region`]).
+    /// written out first ([`Exec::settle_computed`]).
     ///
     /// # Arguments
     ///
@@ -471,12 +471,7 @@ impl<'a> Exec<'_, 'a> {
                 self.note_global(a, ty);
                 self.assumed(Expr::Var(key), ty.bits())
             }
-            other => {
-                let pending = self.pending(Self::frame_base(&other).is_some());
-                let other = self.hold_index(other, &pending);
-                self.settle_load(&other, None);
-                Expr::deref(other, ty)
-            }
+            other => Expr::deref(self.settle_computed(other, None), ty),
         }
     }
 
@@ -1176,7 +1171,7 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// A store through a computed frame address may land on any slot from
     /// its base up, so their pending stores are written out first and
-    /// their values forgotten ([`Exec::settle_frame_region`]). A float
+    /// their values forgotten ([`Exec::settle_computed`]). A float
     /// constant stored as an integer of its width (a dword copy of a
     /// `float` slot) is its bits, not the number converted. A subnormal
     /// stored as a float of its width is taken for an integer or an
@@ -1209,10 +1204,7 @@ impl<'a> Exec<'_, 'a> {
                     other = other.subst(from, to);
                     v = v.subst(from, to);
                 }
-                let pending = self.pending(Self::frame_base(&other).is_some());
-                let other = self.hold_index(other, &pending);
-                let v = self.hold_pending_reads(v, ty, &pending);
-                self.settle_frame_region(&other, None, false, true);
+                let other = self.settle_computed(other, Some((&mut v, ty)));
                 match float_store(ty, &v) {
                     Some((fty, fv)) => self.emit_store(other, fty, &fv),
                     None => self.emit_store(other, ty, &v),

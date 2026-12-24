@@ -6,7 +6,7 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
 use super::program32;
-use crate::decompiled::{program64, runs_agree};
+use crate::decompiled::{program64, replays_clean, runs_agree};
 use crate::raw;
 
 /// `vmovups ymm0,[rcx]; vmovups [rsp+0x30],ymm0`.
@@ -639,6 +639,33 @@ fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
         ],
     );
     unread_after(&text, "local_8 = *(double*)a1;", "local_8");
+}
+
+/// A register that holds a slot's old value is read as it was beside a
+/// memory operand above that slot, whose small index is copied out.
+#[test]
+fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x89, 0x0c, 0x24, // ASM: mov [rsp],rcx
+        0x4d, 0x89, 0xca, // ASM: mov r10,r9
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x03, // ASM: je 0x140001013
+        0x4d, 0x89, 0xc2, // ASM: mov r10,r8
+        0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
+        0x48, 0x89, 0x14, 0x24, // ASM: mov [rsp],rdx
+        0x4d, 0x89, 0xd3, // ASM: mov r11,r10
+        0x49, 0x83, 0xe3, 0x01, // ASM: and r11,1
+        0x4c, 0x8b, 0x11, // ASM: mov r10,[rcx]
+        0x4a, 0x03, 0x44, 0xdc, 0x08, // ASM: add rax,[rsp+r11*8+8]
+        0x4c, 0x31, 0xd0, // ASM: xor rax,r10
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("(a1 + *(uint64_t*)(&local_18 + "), "{text}");
+    assert!(!text.contains("local_20"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 
 /// A register that holds a slot's old low half is kept where the operand

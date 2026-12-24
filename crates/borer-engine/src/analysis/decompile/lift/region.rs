@@ -641,6 +641,38 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Settles the frame before an access through a computed address, whose
+    /// index is copied out when it reads a variable with a pending value.
+    ///
+    /// The slots the access may touch are taken from the address as the
+    /// instruction gives it. The copy says nothing of its value, so an index
+    /// kept small by a mask would seem to reach below its base once copied,
+    /// and stores the access cannot reach would be written out around
+    /// operands already read.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address.
+    /// * `stored` - The value a store writes there and its type, copied out
+    ///   as the index is; `None` for a load.
+    ///
+    /// # Returns
+    ///
+    /// The address to access.
+    pub(super) fn settle_computed(&mut self, addr: Expr, stored: Option<(&mut Expr, Ty)>) -> Expr {
+        let Some(region) = Self::region(&addr, None, false) else {
+            return addr;
+        };
+        let pending = self.pending(true);
+        let addr = self.hold_index(addr, &pending);
+        let writes = stored.is_some();
+        if let Some((v, ty)) = stored {
+            *v = self.hold_pending_reads(v.clone(), ty, &pending);
+        }
+        self.settle_region(region, writes);
+        addr
+    }
+
     /// Reads the elements of one load of several, each as memory was before
     /// the instruction.
     ///
@@ -648,6 +680,9 @@ impl Exec<'_, '_> {
     /// names (`str r2, [sp]; strb r3, [sp, #4]; ldrd r0, r1, [sp]` with
     /// `r2` the old word at `[sp, #4]`), so every store the reads write out
     /// is written out before a value is kept.
+    ///
+    /// What each may touch is taken from its address before the index is
+    /// copied out, as [`Exec::settle_computed`] takes it.
     ///
     /// PERF: only a computed address has an index to hold against the pending
     /// values, so a load at a known slot costs no visit of them.
@@ -665,13 +700,32 @@ impl Exec<'_, '_> {
         mut at: Vec<Expr>,
         ty: Ty,
     ) -> Vec<Expr> {
-        let computed = |a: &Expr| !matches!(a, Expr::Sp(_)) && Self::frame_base(a).is_some();
-        let pending = self.pending(at.iter().any(computed));
+        let regions = self.element_regions(&at, ty);
+        let computed =
+            |(a, region): (&Expr, &Option<Region>)| !matches!(a, Expr::Sp(_)) && region.is_some();
+        let pending = self.pending(at.iter().zip(&regions).any(computed));
         for a in &mut at {
             *a = self.hold_index(a.clone(), &pending);
         }
-        self.settle_elements(&at, ty);
-        at.into_iter().map(|a| self.read_at(a, ty)).collect()
+        self.settle_regions(&at, &regions, ty);
+        at.into_iter()
+            .map(|a| match a {
+                Expr::Sp(_) | Expr::Const(_) => self.read_at(a, ty),
+                computed => Expr::deref(computed, ty),
+            })
+            .collect()
+    }
+
+    /// Returns the stores to the frame each element of a load reads, `None`
+    /// for one that reads none.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The elements' addresses.
+    /// * `ty` - What each moves.
+    fn element_regions(&self, at: &[Expr], ty: Ty) -> Vec<Option<Region>> {
+        let len = u32::try_from(bytes_of(ty.bits())).ok();
+        at.iter().map(|a| self.read_region(a, len)).collect()
     }
 
     /// Writes out the stores to the frame that a load's reads of its
@@ -685,13 +739,25 @@ impl Exec<'_, '_> {
     /// * `at` - The elements' addresses.
     /// * `ty` - What each moves.
     pub(in crate::analysis::decompile) fn settle_elements(&mut self, at: &[Expr], ty: Ty) {
-        let len = u32::try_from(bytes_of(ty.bits())).ok();
-        for a in at {
-            let Some(region) = self.read_region(a, len) else {
+        let regions = self.element_regions(at, ty);
+        self.settle_regions(at, &regions, ty);
+    }
+
+    /// Settles the frame as [`Exec::settle_elements`] does, for elements
+    /// whose stores are known.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The elements' addresses.
+    /// * `regions` - The stores each reads ([`Exec::element_regions`]).
+    /// * `ty` - What each moves.
+    fn settle_regions(&mut self, at: &[Expr], regions: &[Option<Region>], ty: Ty) {
+        for (a, region) in at.iter().zip(regions) {
+            let Some(region) = *region else {
                 continue;
             };
             let Expr::Sp(k) = *a else {
-                self.write_out_slots(region);
+                self.settle_region(region, false);
                 continue;
             };
             let bits = ty.bits();
@@ -845,6 +911,10 @@ impl Exec<'_, '_> {
             Expr::Sp(k) => k.saturating_add(bytes),
             _ => i64::MAX,
         };
+        let computed = match addr {
+            Expr::Sp(_) => None,
+            _ => Self::region(addr, None, false),
+        };
         let changed = |read: FrameRead| match read {
             FrameRead::At(o, ty) => o < end && o.saturating_add(bytes_of(ty.bits())) > base,
             FrameRead::Named(o) => o < end && o.saturating_add(word) > base,
@@ -859,9 +929,14 @@ impl Exec<'_, '_> {
             };
         }
         *addr = self.hold_index(addr.clone(), &pending);
-        let len = u32::try_from(bytes).ok();
-        self.settle_load(addr, len);
-        self.settle_store(addr, len);
+        if let Some(region) = computed {
+            self.settle_region(region, false);
+            self.settle_region(region, true);
+        } else {
+            let len = u32::try_from(bytes).ok();
+            self.settle_load(addr, len);
+            self.settle_store(addr, len);
+        }
     }
 
     /// The frame offset a computed address is based on: `Sp(k)` alone or
