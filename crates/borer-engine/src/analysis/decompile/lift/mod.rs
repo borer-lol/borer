@@ -32,7 +32,7 @@ mod kernel;
 mod memo;
 mod pack;
 mod record;
-mod region;
+pub(super) mod region;
 mod shared;
 mod shifts;
 mod state;
@@ -52,6 +52,7 @@ pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail};
 pub(in crate::analysis::decompile) use memo::*;
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
+use region::{WideTail, raise};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{count_flags, double_shift_value, shift_flags};
@@ -97,8 +98,9 @@ const SYMBOLIC_MAX: usize = 256;
 /// the shadow space): 8 arguments.
 const STACK_ARG_WINDOW: i64 = 0x40;
 
-/// The widest slot access in bytes: an access this far below a slot may
-/// reach into it.
+/// The widest slot access in bytes a [`Ty`] says: one this far below a slot
+/// may reach into it. A `ymm` or `zmm` operand is wider
+/// ([`Env::wide_reads`]).
 pub(super) const SLOT_BYTES_MAX: i64 = 16;
 
 /// The first id of the temporaries the dataflow pass numbers within one
@@ -123,6 +125,15 @@ pub(super) struct Env {
     pub vals: BTreeMap<Key, Expr>,
     /// Width in bits of the last store to each slot whose value is known.
     pub slot_bits: BTreeMap<i64, u8>,
+    /// How many bytes the widest load of each slot read on some path here,
+    /// where that is more than [`Ty::U128`] says: a pending 128-bit read of
+    /// the slot may be that load.
+    pub wide_reads: BTreeMap<i64, i64>,
+    /// The frame bytes a store longer than [`SLOT_BYTES_MAX`] wrote past
+    /// that many on some path here and no later slot store overwrote, by
+    /// their first offset: a read of them goes through the stored slot,
+    /// since no variable of their own holds them.
+    pub wide_stores: BTreeMap<i64, WideTail>,
     /// rsp minus its value at function entry; `None` once it is unknown.
     pub sp: Option<i64>,
     /// rax held this constant at the last call (`__chkstk` keeps it): the
@@ -240,6 +251,8 @@ impl Env {
         Env {
             vals: BTreeMap::new(),
             slot_bits: BTreeMap::new(),
+            wide_reads: BTreeMap::new(),
+            wide_stores: BTreeMap::new(),
             sp: Some(0),
             chkstk: None,
             allocas: Vec::new(),
@@ -367,6 +380,8 @@ impl Env {
                     | Key::Rv(_) => true,
                 }
         });
+        raise(&mut self.wide_reads, &other.wide_reads);
+        raise(&mut self.wide_stores, &other.wide_stores);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));
@@ -669,9 +684,9 @@ pub(super) struct BlockOut {
     /// Slot offsets read before being written in this block, each with
     /// the widest such read in bits.
     pub slot_use: BTreeMap<i64, u8>,
-    /// Slot offsets written in this block, each with the widest store in
-    /// bits.
-    pub slot_def: BTreeMap<i64, u8>,
+    /// Slot offsets written in this block, each with the longest store in
+    /// bytes.
+    pub slot_def: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its stores.
     pub frame_reads: FrameReads,
     /// The `cmp`/`test` whose flags the block leaves to its successors.
@@ -793,9 +808,9 @@ pub(super) struct Exec<'c, 'a> {
     /// Slot offsets read before being written in this block, each with
     /// the widest such read in bits.
     pub(super) slot_use: BTreeMap<i64, u8>,
-    /// Slot offsets written in this block, each with the widest store in
-    /// bits.
-    pub(super) slot_def: BTreeMap<i64, u8>,
+    /// Slot offsets written in this block, each with the longest store in
+    /// bytes.
+    pub(super) slot_def: BTreeMap<i64, i64>,
     /// Slot offsets this block stored a floating-point value at: a view of
     /// their bits is no integer arithmetic on the number
     /// ([`Exec::slot_read`]).
@@ -806,6 +821,10 @@ pub(super) struct Exec<'c, 'a> {
     pub(super) copied: BTreeMap<Key, (i64, Expr)>,
     /// The block's calls and other reads of the frame, against its stores.
     pub(super) frame_reads: FrameReads,
+    /// The variables whose pending value may read the frame, from the first
+    /// access that asks on: a superset, since one whose value is gone stays
+    /// ([`Exec::frame_readers`]).
+    readers: Option<BTreeSet<Key>>,
     /// Is the return register read by a successor? (`None`: not known yet.)
     rax_live_out: Option<bool>,
     /// Values written out early for size, by key: a jump-table target
@@ -967,6 +986,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_def: BTreeSet::new(),
             copied: BTreeMap::new(),
             frame_reads: FrameReads::default(),
+            readers: None,
             rax_live_out: None,
             flags_needed: u32::MAX,
             big_written: BTreeMap::new(),
@@ -1047,18 +1067,6 @@ impl Exec<'_, '_> {
     /// Pushed stack-word fallback arity for an unknown 32-bit callee.
     pub(super) fn fallback_stack_args(&self, target: Option<u64>) -> Option<u32> {
         (self.bitness() == 32 && self.bodyless(target)).then_some(self.args_pushed())
-    }
-
-    /// Reads the stack-word argument at `o`, combining two half-word stores
-    /// when both halves were written in this block.
-    pub(super) fn slot_arg(&mut self, o: i64) -> Option<Expr> {
-        let word = self.word_ty();
-        if self.slot_def.get(&o).is_some_and(|&b| b < word.bits())
-            && let Some(v) = self.slot_view(o, word)
-        {
-            return Some(v);
-        }
-        self.env.vals.get(&Key::Slot(o)).cloned()
     }
 
     /// Reads the conditional branch ending a block.
@@ -1443,20 +1451,6 @@ fn last_cmp_register(list: &[Instruction]) -> Option<Register> {
 /// * `i` - The instruction.
 fn is_register_cmp(i: &Instruction) -> bool {
     i.mnemonic() == Mnemonic::Cmp && i.op0_kind() == OpKind::Register
-}
-
-/// Tells whether two stack accesses overlap.
-///
-/// # Arguments
-///
-/// * `a` - Offset of the first access.
-/// * `a_bits` - Its width in bits (at least one byte).
-/// * `b` - Offset of the second access.
-/// * `b_bits` - Its width in bits.
-fn ranges_overlap(a: i64, a_bits: u8, b: i64, b_bits: u8) -> bool {
-    let a_end = a.saturating_add(i64::from(a_bits / 8).max(1));
-    let b_end = b.saturating_add(i64::from(b_bits / 8).max(1));
-    a < b_end && b < a_end
 }
 
 /// A numbered slot name as a call spells it: `vfunc_3_627`, the 627th

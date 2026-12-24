@@ -1,7 +1,18 @@
 //! What a computed frame address may reach: the slots a read through it
 //! may read, and whether it may land below its base.
 
-use super::{Expr, Key, Op, known_bits, min_opt};
+use super::{Expr, Key, Op, Ty, known_bits, min_opt};
+
+/// One read of the stack frame ([`Expr::reads_frame`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum FrameRead {
+    /// Of the slot at an offset, at a type.
+    At(i64, Ty),
+    /// Of the slot at an offset, by its name alone.
+    Named(i64),
+    /// Through a computed address: any slot from an offset up.
+    From(i64),
+}
 
 impl Expr {
     /// Tells whether the expression may read text variable `k`: it reads
@@ -55,11 +66,47 @@ impl Expr {
         matches!(k, Key::Slot(o) if base <= o)
     }
 
+    /// Tells whether one of the reads the expression makes of the stack
+    /// frame satisfies `pred`, in one walk.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over a read.
+    pub(in crate::analysis::decompile) fn reads_frame(
+        &self,
+        pred: &dyn Fn(FrameRead) -> bool,
+    ) -> bool {
+        match self {
+            Expr::Deref(a, ty) => match **a {
+                Expr::Sp(o) => pred(FrameRead::At(o, *ty)),
+                _ => {
+                    a.frame_address().is_some_and(|b| {
+                        let below = a.reaches_below();
+                        pred(FrameRead::From(if below { i64::MIN } else { b }))
+                    }) || a.reads_frame(pred)
+                }
+            },
+            Expr::Var(Key::Slot(o)) => pred(FrameRead::Named(*o)),
+            Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => false,
+            Expr::Bin(_, l, r) => l.reads_frame(pred) || r.reads_frame(pred),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.reads_frame(pred)
+            }
+            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(|a| a.reads_frame(pred)),
+            Expr::Cond(c) => c.flags.any_operand(&|e| e.reads_frame(pred)),
+            Expr::Ternary(c, a, b) => {
+                c.flags.any_operand(&|e| e.reads_frame(pred))
+                    || a.reads_frame(pred)
+                    || b.reads_frame(pred)
+            }
+        }
+    }
+
     /// The lowest frame offset the expression reads through a computed
     /// address from: `k` for `*(&local + x)`, any offset when `x` may
     /// reach below it ([`Expr::reaches_below`]), never for a slot read
     /// whole.
-    pub(super) fn frame_read_base(&self) -> Option<i64> {
+    pub(in crate::analysis::decompile) fn frame_read_base(&self) -> Option<i64> {
         match self {
             Expr::Deref(a, _) => match **a {
                 Expr::Sp(_) => None,

@@ -1,0 +1,657 @@
+//! Reads and stores of the frame that share bytes without sharing an
+//! offset: each value is read in the order the machine reads it.
+
+use borer_engine::analysis::decompile::{decompile, decompile_raw};
+use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::program::{Arch, Program};
+
+use super::program32;
+use crate::decompiled::{program64, runs_agree};
+use crate::raw;
+
+/// `vmovups ymm0,[rcx]; vmovups [rsp+0x30],ymm0`.
+const COPY_32: [u8; 10] = [
+    0xc5, 0xfc, 0x10, 0x01, // ASM: vmovups ymm0,[rcx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+];
+
+/// `vmovups zmm0,[rcx]; vmovups [rsp+0x30],zmm0`.
+const COPY_64: [u8; 17] = [
+    0x62, 0xf1, 0x7c, 0x48, 0x10, 0x01, // ASM: vmovups zmm0,[rcx]
+    0x62, 0xf1, 0x7c, 0x48, 0x11, 0x84, 0x24, 0x30, 0x00, 0x00,
+    0x00, // ASM: vmovups [rsp+0x30],zmm0
+];
+
+/// `vmovdqu64 [rsp+0x30],ymm0`, which the lifter does not model.
+const UNMODELED_32: [u8; 11] = [
+    0x62, 0xf1, 0xfe, 0x28, 0x7f, 0x84, 0x24, 0x30, 0x00, 0x00, 0x00,
+]; // ASM: vmovdqu64 [rsp+0x30],ymm0
+
+/// Returns the text of a program's entry before the cleanup, whose lines
+/// stand in the order the lifter wrote them.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `entry` - The function's address.
+fn lifted(p: &Program, entry: u64) -> String {
+    decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
+}
+
+/// Returns the text of an x64 function as a reader gets it.
+///
+/// # Arguments
+///
+/// * `code` - The function's code.
+fn finished(code: &[u8]) -> String {
+    let p = program64(code);
+    let a = Analysis::compute(&p);
+    decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default()
+}
+
+/// Returns the lifted text of a function of 32-bit instructions.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `words` - The instructions.
+fn lifted_words(arch: Arch, words: &[u32]) -> String {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    lifted(&raw::image(arch, &code, &[]), 0x40_1000)
+}
+
+/// Returns the lifted text of a function that reads the qword at `[rsp+at]`,
+/// runs `store`, and returns the qword xored with the one at `[rsp+0x30]`.
+///
+/// The two paths into the read store different arguments there, so the
+/// value read is the slot's own.
+///
+/// # Arguments
+///
+/// * `at` - The displacement read.
+/// * `store` - The code between the read and the return.
+fn read_then(at: u8, store: &[u8]) -> String {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x89, 0x54, 0x24, at, // ASM: mov [rsp+at],rdx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x05, // ASM: je 0x140001013
+        0x4c, 0x89, 0x44, 0x24, at, // ASM: mov [rsp+at],r8
+        0x48, 0x8b, 0x44, 0x24, at, // ASM: mov rax,[rsp+at]
+    ];
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x30, // ASM: mov rcx,[rsp+0x30]
+        0x48, 0x31, 0xc8, // ASM: xor rax,rcx
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    lifted(&program64(&code), 0x1_4000_1000)
+}
+
+/// Asserts that a text holds `first`, and holds `then` after it.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+/// * `first` - What comes first.
+/// * `then` - What follows it.
+///
+/// # Panics
+///
+/// When either is missing or they stand the other way round.
+fn ordered(text: &str, first: &str, then: &str) {
+    let after = text.split_once(first).map(|(_, rest)| rest);
+    assert!(
+        after.is_some_and(|rest| rest.contains(then)),
+        "{first} before {then}\n{text}"
+    );
+}
+
+/// A slot read before a wide store over it is read before it in the text,
+/// wherever in the 32 or 64 bytes it lies.
+#[test]
+fn a_slot_is_read_before_the_wide_store_that_covers_it() {
+    ordered(&read_then(0x48, &COPY_32), "= local_28;", "local_40 = ");
+    ordered(&read_then(0x68, &COPY_64), "= local_8;", "local_40 = ");
+}
+
+/// A slot read before a store without a model is read before its comment.
+#[test]
+fn a_slot_is_read_before_the_unmodeled_store_that_covers_it() {
+    let text = read_then(0x48, &UNMODELED_32);
+    ordered(&text, "= local_28;", "/* asm: vmovdqu64");
+}
+
+/// Asserts that the slots right below and right above the 32 bytes at
+/// `[rsp+0x30]` that `store` writes are still read where they are used.
+///
+/// # Arguments
+///
+/// * `store` - The store's code.
+///
+/// # Panics
+///
+/// When either read is written out early.
+fn neighbors_stay_pending(store: &[u8]) {
+    for (at, slot) in [(0x28, "local_48"), (0x50, "local_20")] {
+        let text = read_then(at, store);
+        assert!(!text.contains(&format!("= {slot};")), "{text}");
+        ordered(&text, &format!("{slot} = a3;"), &format!("return {slot} ^"));
+    }
+}
+
+/// A read that ends where a 32-byte store starts, or starts where it ends,
+/// stays in the expression that uses it.
+#[test]
+fn a_slot_beside_a_wide_store_keeps_its_read_pending() {
+    neighbors_stay_pending(&COPY_32);
+}
+
+/// So does one beside a store without a model.
+#[test]
+fn a_slot_beside_an_unmodeled_store_keeps_its_read_pending() {
+    neighbors_stay_pending(&UNMODELED_32);
+}
+
+/// Asserts that a constant stored at `[rsp+0x48]` is not what the slot is
+/// said to hold once `store` has written 32 bytes at `[rsp+0x30]` over it.
+///
+/// `local_28` is the variable the constant was stored to, which nothing
+/// assigns again, so the bytes written over it are read through the slot
+/// stored.
+///
+/// # Arguments
+///
+/// * `store` - The store's code.
+///
+/// # Panics
+///
+/// When the constant, or the variable that held it, is returned.
+fn ends_the_constant_it_covers(store: &[u8]) {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0xc7, 0x44, 0x24, 0x48, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x48],5
+    ];
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert!(!text.contains("return 5;"), "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x18);"),
+        "{text}"
+    );
+}
+
+/// A constant in the upper half of what a wide store covers ends there.
+#[test]
+fn a_wide_store_ends_the_constant_it_covers() {
+    ends_the_constant_it_covers(&COPY_32);
+}
+
+/// A store without a model ends the constant it covers.
+#[test]
+fn an_unmodeled_store_ends_the_constant_it_covers() {
+    ends_the_constant_it_covers(&UNMODELED_32);
+}
+
+/// A store into the upper half of a wide store's bytes is written after it,
+/// though a read of its own writes it out first.
+#[test]
+fn a_store_into_a_wide_store_is_written_after_it() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+        0x0f, 0xb6, 0x44, 0x24, 0x48, // ASM: movzx eax,byte [rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    ordered(&text, "local_40 = ", "local_28 = a2;");
+}
+
+/// A 16-byte store over the first half of a 32-byte one leaves its upper
+/// half, so both are written.
+#[test]
+fn a_store_over_half_a_wide_store_keeps_the_other_half() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x0f, 0x10, 0x0a, // ASM: movups xmm1,[rdx]
+        0x0f, 0x11, 0x4c, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm1
+        0x48, 0x8b, 0x44, 0x24, 0x40, // ASM: mov rax,[rsp+0x40]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert_eq!(text.matches("local_40 = ").count(), 2, "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x10);"),
+        "{text}"
+    );
+}
+
+/// Two paths that each store 32 bytes at `[rsp+0x30]`, a 16-byte store over
+/// their first half, and a return of the qword at `[rsp+0x48]`.
+const HALF_OVER_TWO_PATHS: [u8; 50] = [
+    0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+    0x4d, 0x85, 0xc0, // ASM: test r8,r8
+    0x74, 0x0c, // ASM: je 0x140001015
+    0xc5, 0xfc, 0x10, 0x01, // ASM: vmovups ymm0,[rcx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+    0xeb, 0x0a, // ASM: jmp 0x14000101f
+    0xc5, 0xfc, 0x10, 0x02, // ASM: vmovups ymm0,[rdx]
+    0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+    0x41, 0x0f, 0x10, 0x09, // ASM: movups xmm1,[r9]
+    0x0f, 0x11, 0x4c, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm1
+    0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+    0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+    0xc3, // ASM: ret
+];
+
+/// A 16-byte store in a later block over the first half of a 32-byte one
+/// leaves its upper half, so the store of each path is written. The text
+/// spells the later block once on each path.
+#[test]
+fn a_store_over_half_a_wide_store_keeps_it_across_blocks() {
+    let text = lifted(&program64(&HALF_OVER_TWO_PATHS), 0x1_4000_1000);
+    let later = "local_40 = *(uint128_t*)a4;";
+    ordered(&text, "local_40 = *(uint128_t*)a1;", later);
+    ordered(&text, "local_40 = *(uint128_t*)a2;", later);
+    assert_eq!(text.matches("local_40 = ").count(), 4, "{text}");
+    assert!(
+        text.contains("return *(uint64_t*)(&local_40 + 0x18);"),
+        "{text}"
+    );
+}
+
+/// The text a reader gets keeps the 32-byte store of each path, and reads
+/// its upper half through the slot stored.
+#[test]
+fn the_finished_text_keeps_the_wide_store_of_each_path() {
+    let text = finished(&HALF_OVER_TWO_PATHS);
+    let code: Vec<&str> = text.lines().filter(|l| !l.starts_with("//")).collect();
+    for part in ["a1", "a2", "local_40 = ", "&local_40 + 0x18"] {
+        assert!(
+            code.iter().any(|line| line.contains(part)),
+            "{part}\n{text}"
+        );
+    }
+}
+
+/// The header says how long a slot is that the text reads past its type.
+#[test]
+fn a_slot_read_past_its_type_is_said_to_be_as_long_as_its_store() {
+    let text = finished(&HALF_OVER_TWO_PATHS);
+    let note = "\n// local_40 is 32 bytes: its type says the first 16,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// Returns the finished text of a function that runs `stores` and returns
+/// the qword at `[rsp+0x48]`.
+///
+/// # Arguments
+///
+/// * `stores` - The code before the read.
+fn upper_half_after(stores: &[u8]) -> String {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(stores);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    finished(&code)
+}
+
+/// A slot is as long as a store to it that has no model.
+#[test]
+fn a_slot_read_past_an_unmodeled_store_is_said_to_be_as_long() {
+    let text = upper_half_after(&UNMODELED_32);
+    let note = "\n// local_40 is 32 bytes: its type says the first 16,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// A slot an 8-byte store declares is said to hold 8 bytes by its type,
+/// whatever longer store follows.
+#[test]
+fn a_slot_declared_narrower_than_its_store_is_said_to_be_so() {
+    let mut stores = vec![0x48, 0x89, 0x54, 0x24, 0x30]; // ASM: mov [rsp+0x30],rdx
+    stores.extend_from_slice(&COPY_32);
+    let text = upper_half_after(&stores);
+    assert!(text.contains("uint64_t local_40;"), "{text}");
+    let note = "\n// local_40 is 32 bytes: its type says the first 8,";
+    assert!(text.contains(note), "{text}");
+}
+
+/// A slot the text declares as an array is as long as the array says.
+#[test]
+fn a_slot_declared_as_an_array_has_no_note_of_its_length() {
+    let mut code = vec![0x48, 0x83, 0xec, 0x78]; // ASM: sub rsp,0x78
+    code.extend_from_slice(&COPY_32);
+    code.extend_from_slice(&[
+        0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+        0x44, 0x0f, 0xb6, 0x44, 0x14, 0x30, // ASM: movzx r8d,byte [rsp+rdx+0x30]
+        0x48, 0x8b, 0x44, 0x24, 0x48, // ASM: mov rax,[rsp+0x48]
+        0x4c, 0x01, 0xc0, // ASM: add rax,r8
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = finished(&code);
+    assert!(text.contains("uint128_t local_40[4];"), "{text}");
+    assert!(!text.contains("// local_40 is "), "{text}");
+}
+
+/// Returns the finished text of a function that runs `store`, hands a
+/// callee the address `[rsp+at]`, and returns what `load` reads.
+/// The callee writes 7 to the qword it is handed.
+///
+/// # Arguments
+///
+/// * `store` - The code before the call.
+/// * `at` - The displacement of the address.
+/// * `load` - The load of `rax` after the call.
+fn read_after_call(store: &[u8], at: u8, load: &[u8]) -> String {
+    let mut code = vec![0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00]; // ASM: sub rsp,0x88
+    code.extend_from_slice(store);
+    code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, at, 0xe8]); // ASM: lea rcx,[rsp+at]; call 0x140001040
+    let rel = u32::try_from(0x40 - code.len() - 4).unwrap_or_default();
+    code.extend_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(load);
+    code.extend_from_slice(&[
+        0x48, 0x81, 0xc4, 0x88, 0x00, 0x00, 0x00, // ASM: add rsp,0x88
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0xc7, 0x01, 0x07, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],7
+        0xc3, // ASM: ret
+    ]);
+    finished(&code)
+}
+
+/// A 16-byte store that starts below an address a callee is handed, and
+/// reaches over it, is written before the call, and what the callee wrote
+/// is read after it.
+#[test]
+fn a_vector_store_over_an_escaped_address_is_written_before_the_call() {
+    let text = read_after_call(
+        &[
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x60, // ASM: movups [rsp+0x60],xmm0
+        ],
+        0x68,
+        &[0x48, 0x8b, 0x44, 0x24, 0x68], // ASM: mov rax,[rsp+0x68]
+    );
+    ordered(&text, "local_20 = 0;", "(&local_18)");
+    ordered(&text, "(&local_18)", "return local_18;");
+}
+
+/// So is an 8-byte store whose high dword the callee is handed.
+#[test]
+fn a_store_over_an_escaped_dword_is_written_before_the_call() {
+    let text = read_after_call(
+        &[0x48, 0xc7, 0x44, 0x24, 0x60, 0x00, 0x00, 0x00, 0x00], // ASM: mov qword [rsp+0x60],0
+        0x64,
+        &[0x8b, 0x44, 0x24, 0x64], // ASM: mov eax,[rsp+0x64]
+    );
+    ordered(&text, "local_20 = 0;", "(&local_1c)");
+    ordered(&text, "(&local_1c)", "return local_1c;");
+}
+
+/// So is a 32-byte store whose upper half alone holds the address, and the
+/// read after the call does not go through the slot stored.
+#[test]
+fn a_wide_store_over_an_escaped_address_is_written_before_the_call() {
+    let load = [0x48, 0x8b, 0x44, 0x24, 0x48]; // ASM: mov rax,[rsp+0x48]
+    let text = read_after_call(&COPY_32, 0x48, &load);
+    ordered(&text, "local_50 = ", "(&local_38)");
+    ordered(&text, "(&local_38)", "return local_38;");
+}
+
+/// The bytes a wide store wrote below the address are still read through
+/// its slot after the call.
+#[test]
+fn a_wide_store_keeps_its_bytes_below_an_escaped_address() {
+    let load = [0x48, 0x8b, 0x44, 0x24, 0x40]; // ASM: mov rax,[rsp+0x40]
+    let text = read_after_call(&COPY_32, 0x48, &load);
+    ordered(&text, "local_50 = ", "(&local_38)");
+    ordered(
+        &text,
+        "(&local_38)",
+        "return *(uint64_t*)((uintptr_t)&local_50 + 0x10);",
+    );
+}
+
+/// A store only the upper half of a 32-byte load reads is no dead store.
+#[test]
+fn a_wide_load_reads_the_store_in_its_upper_half() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+            0xc5, 0xfc, 0x10, 0x44, 0x24, 0x30, // ASM: vmovups ymm0,[rsp+0x30]
+            0xc5, 0xfc, 0x11, 0x01, // ASM: vmovups [rcx],ymm0
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_28 = a2;", "a1 = ");
+}
+
+/// A 32-byte load is read before a store into its upper half.
+#[test]
+fn a_wide_load_is_read_before_a_store_into_its_upper_half() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0xc5, 0xfc, 0x10, 0x44, 0x24, 0x30, // ASM: vmovups ymm0,[rsp+0x30]
+            0x48, 0x89, 0x54, 0x24, 0x48, // ASM: mov [rsp+0x48],rdx
+            0x8b, 0x44, 0x24, 0x48, // ASM: mov eax,[rsp+0x48]
+            0xc5, 0xfc, 0x11, 0x01, // ASM: vmovups [rcx],ymm0
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "= local_40;", "local_28 = a2;");
+}
+
+/// A read through a computed address that starts inside a store's bytes is
+/// read before the store.
+#[test]
+fn a_computed_read_is_read_before_the_store_that_covers_it() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x0f, 0xb6, 0xc9, // ASM: movzx ecx,cl
+            0x0f, 0x10, 0x02, // ASM: movups xmm0,[rdx]
+            0x0f, 0xb6, 0x44, 0x0c, 0x38, // ASM: movzx eax,byte [rsp+rcx+0x38]
+            0x0f, 0x11, 0x44, 0x24, 0x30, // ASM: movups [rsp+0x30],xmm0
+            0x0f, 0xb6, 0x4c, 0x24, 0x30, // ASM: movzx ecx,byte [rsp+0x30]
+            0x31, 0xc8, // ASM: xor eax,ecx
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "&local_38", "local_40 = ");
+}
+
+/// A comparison read through a computed address that starts below a store is
+/// made before the store, though its branch comes after it.
+#[test]
+fn a_computed_comparison_is_made_before_the_store_it_may_reach() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0xc5, 0xfc, 0x10, 0x02, // ASM: vmovups ymm0,[rdx]
+            0x80, 0x7c, 0x0c, 0x28, 0x00, // ASM: cmp byte [rsp+rcx+0x28],0
+            0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+            0x8b, 0x44, 0x24, 0x30, // ASM: mov eax,[rsp+0x30]
+            0x75, 0x02, // ASM: jne 0x14000101b
+            0x31, 0xc0, // ASM: xor eax,eax
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "&local_48", "local_40 = ");
+}
+
+/// The high dword of a slot read before a qword store to the slot is the
+/// old one.
+#[test]
+fn a_high_half_read_before_a_store_of_the_whole_agrees_with_the_emulator() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x05, // ASM: je 0x140001012
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[rsp+0xc]
+        0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx,[rsp+8]
+        0x31, 0xc8, // ASM: xor eax,ecx
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// A store of the slot's own high dword over the slot leaves what is read
+/// back the dword as it was.
+#[test]
+fn a_stored_value_under_its_own_store_agrees_with_the_emulator() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x05, // ASM: je 0x140001012
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[rsp+0xc]
+        0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+        0x48, 0x8b, 0x4c, 0x24, 0x08, // ASM: mov rcx,[rsp+8]
+        0x44, 0x8b, 0x44, 0x24, 0x08, // ASM: mov r8d,[rsp+8]
+        0x4a, 0x8d, 0x04, 0x01, // ASM: lea rax,[rcx+r8]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// A stored value that reads a slot whose new value stays pending is stored
+/// as it is, though the store writes another slot out.
+#[test]
+fn a_stored_value_that_reads_no_slot_written_out_is_not_copied() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],edx
+            0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+            0x74, 0x05, // ASM: je 0x140001012
+            0x44, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8d
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],ecx
+            0x4c, 0x89, 0x4c, 0x24, 0x18, // ASM: mov [rsp+0x18],r9
+            0x89, 0x44, 0x24, 0x1c, // ASM: mov [rsp+0x1c],eax
+            0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+            0x48, 0x03, 0x44, 0x24, 0x18, // ASM: add rax,[rsp+0x18]
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_8 = a4;", "local_4 = local_18;");
+}
+
+/// An arm64 pair store covers the high half of its second register's slot.
+#[test]
+fn a_slot_is_read_before_the_arm64_pair_store_that_covers_it() {
+    let words = [
+        0xd100_c3ff, // ASM: sub sp, sp, #0x30
+        0xf900_0fe1, // ASM: str x1, [sp, #0x18]
+        0xb400_0042, // ASM: cbz x2, 0x401010
+        0xf900_0fe2, // ASM: str x2, [sp, #0x18]
+        0xf940_0fe3, // ASM: ldr x3, [sp, #0x18]
+        0xad40_0400, // ASM: ldp q0, q1, [x0]
+        0xad00_07e0, // ASM: stp q0, q1, [sp]
+        0xf940_0be4, // ASM: ldr x4, [sp, #0x10]
+        0xca04_0060, // ASM: eor x0, x3, x4
+        0x9100_c3ff, // ASM: add sp, sp, #0x30
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    ordered(&text, "= local_18;", "local_20 = ");
+}
+
+/// The high word of a slot read before a dword store to the slot is read
+/// before it in 32-bit x86 code.
+#[test]
+fn a_high_half_is_read_before_the_x86_store_that_covers_it() {
+    let text = lifted(
+        &program32(&[
+            0x83, 0xec, 0x18, // ASM: sub esp,0x18
+            0x8b, 0x44, 0x24, 0x1c, // ASM: mov eax,[esp+0x1c]
+            0x89, 0x44, 0x24, 0x08, // ASM: mov [esp+8],eax
+            0x8b, 0x4c, 0x24, 0x20, // ASM: mov ecx,[esp+0x20]
+            0x85, 0xc9, // ASM: test ecx,ecx
+            0x74, 0x04, // ASM: je 0x401017
+            0x89, 0x4c, 0x24, 0x08, // ASM: mov [esp+8],ecx
+            0x0f, 0xb7, 0x44, 0x24, 0x0a, // ASM: movzx eax,word [esp+0xa]
+            0x8b, 0x54, 0x24, 0x24, // ASM: mov edx,[esp+0x24]
+            0x89, 0x54, 0x24, 0x08, // ASM: mov [esp+8],edx
+            0x0f, 0xb7, 0x4c, 0x24, 0x08, // ASM: movzx ecx,word [esp+8]
+            0x31, 0xc8, // ASM: xor eax,ecx
+            0x83, 0xc4, 0x18, // ASM: add esp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x40_1000,
+    );
+    ordered(&text, "= local_a;", "local_c = a3;");
+}
+
+/// So it is in A32 code.
+#[test]
+fn a_high_half_is_read_before_the_a32_store_that_covers_it() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe58d_1008, // ASM: str r1, [sp, #8]
+        0xe352_0000, // ASM: cmp r2, #0
+        0x0a00_0000, // ASM: beq 0x401014
+        0xe58d_2008, // ASM: str r2, [sp, #8]
+        0xe1dd_00ba, // ASM: ldrh r0, [sp, #0xa]
+        0xe58d_3008, // ASM: str r3, [sp, #8]
+        0xe1dd_10b8, // ASM: ldrh r1, [sp, #8]
+        0xe020_0001, // ASM: eor r0, r0, r1
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    ordered(&text, "= local_6;", "local_8 = a4;");
+}
+
+/// So is the high dword in RISC-V code.
+#[test]
+fn a_high_half_is_read_before_the_riscv_store_that_covers_it() {
+    let words = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x00b1_3423, // ASM: sd a1, 8(sp)
+        0x0006_0463, // ASM: beqz a2, 0x401010
+        0x00c1_3423, // ASM: sd a2, 8(sp)
+        0x00c1_6503, // ASM: lwu a0, 0xc(sp)
+        0x00d1_3423, // ASM: sd a3, 8(sp)
+        0x0081_6583, // ASM: lwu a1, 8(sp)
+        0x00b5_4533, // ASM: xor a0, a0, a1
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    let text = lifted_words(Arch::RiscV64, &words);
+    ordered(&text, "= local_4;", "local_8 = a4;");
+}

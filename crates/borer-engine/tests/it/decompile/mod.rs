@@ -33,6 +33,7 @@ mod library;
 mod literals;
 mod origins;
 mod outline;
+mod overlaps;
 mod records;
 mod renames;
 mod results;

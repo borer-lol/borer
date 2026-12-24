@@ -427,7 +427,7 @@ impl Lift<'_, '_> {
         self.ex.env.clobbered.remove(&k);
         self.ex.env.unset.remove(&k);
         self.ex.env.touched.insert(k);
-        self.ex.env.vals.insert(k, v);
+        self.ex.put([(k, v)]);
     }
 
     /// Writes several registers at once, every value read before any

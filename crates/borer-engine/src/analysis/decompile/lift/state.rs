@@ -1,8 +1,22 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
+use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
+
+/// Returns how many bytes an instruction's memory operand is, and as many
+/// as there are when the instruction does not say.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+fn operand_bytes(instr: &Instruction) -> i64 {
+    match instr.memory_size().size() {
+        0 => i64::MAX,
+        n => i64::try_from(n).unwrap_or(i64::MAX),
+    }
+}
 
 /// Tells whether a variable is a machine register whose pending value
 /// liveness may drop.
@@ -405,6 +419,12 @@ impl<'a> Exec<'_, 'a> {
         let ty = Self::mem_ty(instr);
         let addr = self.addr(instr, op);
         let addr = self.tls_to_global(addr);
+        let bytes = operand_bytes(instr);
+        if let Expr::Sp(k) = addr
+            && bytes > SLOT_BYTES_MAX
+        {
+            self.read_past_slot(k, bytes);
+        }
         self.read_at(addr, ty)
     }
 
@@ -507,35 +527,33 @@ impl<'a> Exec<'_, 'a> {
     /// of the sixteen the store has not written yet). A slot whose value is
     /// known at exactly this width yields that value, its bits when a float
     /// is read as an integer ([`bitcast`]); otherwise the slot's text
-    /// variable is read at this width.
+    /// variable is read at this width. The bytes past the first sixteen of
+    /// a wider store are read through the slot stored
+    /// ([`Exec::read_wide_tail`]).
     ///
     /// # Arguments
     ///
     /// * `k` - Slot offset from the entry rsp.
     /// * `ty` - Access type.
     pub(super) fn slot_read(&mut self, k: i64, ty: Ty) -> Expr {
+        if let Some(v) = self.read_wide_tail(k, ty) {
+            return v;
+        }
         self.ctx.frame.note(k, Access::Load(ty));
         self.note_slot(k, ty);
         if let Some(v) = self.slot_view(k, ty) {
             return self.assumed(v, ty.bits());
         }
-        let overlapping: Vec<i64> = self
-            .env
-            .slot_bits
-            .iter()
-            .filter(|(o, bits)| {
-                (**o != k || **bits != ty.bits()) && ranges_overlap(**o, **bits, k, ty.bits())
-            })
-            .map(|(o, _)| *o)
-            .collect();
-        for o in overlapping {
-            self.materialize(Key::Slot(o), &mut Vec::new(), None);
+        for (o, bits) in self.stores_over(k, bytes_of(ty.bits())) {
+            if o != k || bits != ty.bits() {
+                self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            }
         }
         let end = k.saturating_add(i64::from(ty.bits() / 8).max(1));
         let covered = self
             .slot_def
-            .range(k.saturating_sub(SLOT_BYTES_MAX - 1)..=k)
-            .any(|(d, b)| d.saturating_add(i64::from(*b / 8).max(1)) >= end);
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
+            .any(|(d, n)| d.saturating_add(*n) >= end);
         if !covered {
             let widest = self.slot_use.entry(k).or_default();
             *widest = (*widest).max(ty.bits());
@@ -591,9 +609,9 @@ impl<'a> Exec<'_, 'a> {
         let end = k.saturating_add(i64::from(bits / 8));
         let stores: Vec<(i64, u8)> = self
             .slot_def
-            .range(k.saturating_sub(SLOT_BYTES_MAX - 1)..end)
-            .map(|(d, b)| (*d, *b))
-            .filter(|&(d, b)| ranges_overlap(d, b, k, bits))
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..end)
+            .filter(|&(&d, &n)| ranges_overlap(d, n, k, bytes_of(bits)))
+            .map(|(&d, n)| (d, u8::try_from(n.saturating_mul(8)).unwrap_or(u8::MAX)))
             .collect();
         match *stores.as_slice() {
             [(d, dbits)]
@@ -752,7 +770,7 @@ impl<'a> Exec<'_, 'a> {
                 if let Some(Expr::Var(t)) = region
                     && v.mentions(t)
                 {
-                    self.env.vals.insert(sp_key, v);
+                    self.put([(sp_key, v)]);
                     self.env.sp = None;
                     return;
                 }
@@ -834,7 +852,7 @@ impl<'a> Exec<'_, 'a> {
         let v = self.bounded(v);
         self.written_here.insert(key);
         self.big_written.remove(&key);
-        self.env.set(key, v.clone());
+        self.set(key, v.clone());
         let reads = self.ahead.reads(key);
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
@@ -916,15 +934,6 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
-    /// Tells whether slot `o` is at or above the escape floor.
-    ///
-    /// # Arguments
-    ///
-    /// * `o` - Slot offset.
-    pub(super) fn exposed(&self, o: i64) -> bool {
-        self.ctx.escape_floor.is_some_and(|f| o >= f)
-    }
-
     /// Copies an operand in flight into a temporary when it reads one of
     /// `keys`, variables whose pending values a write-out is about to put
     /// in the text.
@@ -980,7 +989,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `writes_out` - Whether the access about to run writes slots out:
     ///   a partial overwrite of a pending store, or an access through a
     ///   computed frame address ([`Exec::settle_frame_region`]).
-    fn pending(&self, writes_out: bool) -> Vec<Key> {
+    pub(super) fn pending(&self, writes_out: bool) -> Vec<Key> {
         if !writes_out {
             return Vec::new();
         }
@@ -998,7 +1007,9 @@ impl<'a> Exec<'_, 'a> {
     /// store at a wider width, writes that store out first (its text
     /// variable must hold the bytes the new store keeps). Readers of the old
     /// slot value in the environment stay valid because the lazy store
-    /// changes nothing in the text yet; a stored value that reads a slot
+    /// changes nothing in the text yet, and writing it out protects them;
+    /// those that read its bytes at another offset are written out here
+    /// ([`Exec::settle_overwritten`]). A stored value that reads a slot
     /// written out so is copied into a temporary first, since it was read
     /// before that store (`mov ecx,[rsp+58h]; mov [rsp+58h],rbx; ...; mov
     /// [rsp+58h],ecx`).
@@ -1007,8 +1018,10 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `k` - Slot offset.
     /// * `ty` - Store type.
+    /// * `bytes` - The store's length, which a `ymm` store's type falls
+    ///   short of ([`Exec::mem_ty`]).
     /// * `v` - The stored value.
-    pub(super) fn slot_write(&mut self, k: i64, ty: Ty, v: Expr) {
+    pub(super) fn slot_write(&mut self, k: i64, ty: Ty, bytes: i64, v: Expr) {
         if !self.seh_registered {
             return;
         }
@@ -1022,35 +1035,28 @@ impl<'a> Exec<'_, 'a> {
         if matches!(access, Access::StoreInt(_)) {
             self.forget_interface(k);
         }
-        let (ty, v) = self.ctx.frame.store(k, ty, v);
+        let (ty, mut v) = self.ctx.frame.store(k, ty, v);
         self.note_slot(k, ty);
-        let widest = self.slot_def.entry(k).or_default();
-        *widest = (*widest).max(ty.bits());
-        self.frame_reads.push_store(k, ty.bits());
+        let longest = self.slot_def.entry(k).or_default();
+        *longest = (*longest).max(bytes);
+        self.frame_reads.push_store(k, bytes);
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }
         let bits = ty.bits();
-        let overlapping: Vec<i64> = self
-            .env
-            .slot_bits
-            .iter()
-            .filter(|(o, obits)| {
-                (**o != k || bits < **obits) && ranges_overlap(**o, **obits, k, bits)
-            })
-            .map(|(o, _)| *o)
-            .collect();
-        let pending = self.pending(!overlapping.is_empty());
-        let v = self.hold_pending_reads(v, ty, &pending);
-        for o in overlapping {
+        let mut overlapping = self.stores_over(k, bytes);
+        overlapping.retain(|&(o, obits)| o != k || bytes < self.stored_bytes(o, obits));
+        self.settle_overwritten(k, bytes, &overlapping, Some((&mut v, ty)));
+        for (o, _) in overlapping {
             self.materialize(Key::Slot(o), &mut Vec::new(), None);
             self.env.slot_bits.remove(&o);
         }
+        self.note_wide_store(k, bytes);
         self.note_escape(&v);
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
         let big = v.size() > MAX_EXPR;
-        self.env.set(Key::Slot(k), v);
+        self.set(Key::Slot(k), v);
         if big {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);
         }
@@ -1070,7 +1076,45 @@ impl<'a> Exec<'_, 'a> {
         let ty = Self::mem_ty(instr);
         let addr = self.addr(instr, 0);
         let addr = self.tls_to_global(addr);
-        self.store_at(addr, ty, v);
+        self.store_spanning(addr, ty, operand_bytes(instr), v);
+    }
+
+    /// Writes out every value read from memory before an instruction
+    /// without a model stores to it ([`Exec::protect_memory`]), and every
+    /// value that reads a slot it stores into, forgetting what those slots
+    /// held. A store of unknown size reaches every slot from its address up.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
+        match self.addr(instr, 0) {
+            Expr::Sp(k) => {
+                let bytes = operand_bytes(instr);
+                let stores = self.stores_over(k, bytes);
+                self.settle_overwritten(k, bytes, &[], None);
+                for (o, _) in stores {
+                    self.materialize(Key::Slot(o), &mut Vec::new(), None);
+                    self.clobber(Key::Slot(o));
+                }
+                self.clobber(Key::Slot(k));
+                self.note_wide_store(k, bytes);
+            }
+            other => self.settle_frame_region(&other, None, false, true),
+        }
+        self.protect_memory();
+    }
+
+    /// Stores `v` of `ty` at `addr`, over the bytes `ty` says
+    /// ([`Exec::store_spanning`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address.
+    /// * `ty` - The store type.
+    /// * `v` - The stored value.
+    pub(in crate::analysis::decompile) fn store_at(&mut self, addr: Expr, ty: Ty, v: Expr) {
+        self.store_spanning(addr, ty, bytes_of(ty.bits()), v);
     }
 
     /// Stores `v` of `ty` at `addr`, as [`Exec::store`] stores to an
@@ -1089,8 +1133,9 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// * `addr` - The address.
     /// * `ty` - The store type.
+    /// * `bytes` - The store's length.
     /// * `v` - The stored value.
-    pub(in crate::analysis::decompile) fn store_at(&mut self, addr: Expr, ty: Ty, v: Expr) {
+    fn store_spanning(&mut self, addr: Expr, ty: Ty, bytes: i64, v: Expr) {
         let (ty, v) = match v {
             Expr::FConst(bits, fty)
                 if fty.bits() == ty.bits()
@@ -1101,7 +1146,7 @@ impl<'a> Exec<'_, 'a> {
             other => (ty, other),
         };
         match addr {
-            Expr::Sp(k) => self.slot_write(k, ty, v),
+            Expr::Sp(k) => self.slot_write(k, ty, bytes, v),
             other => {
                 let parked = self.park_timestamps();
                 let mut other = other;
@@ -1273,7 +1318,7 @@ impl<'a> Exec<'_, 'a> {
         stack.push(key);
         self.protect_readers(key, stack, live);
         stack.pop();
-        self.protect_flags(&|e: &Expr| e.mentions(key));
+        self.protect_flags(&|e: &Expr| e.may_read(key));
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
@@ -1749,6 +1794,40 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Returns the variables that change in the text when some pending
+    /// values are written out: theirs, and those of the pending values that
+    /// read one of these, which go before it ([`Exec::protect_readers`]). A
+    /// register nothing reads later is forgotten instead, so it is none.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - Selects the values written out.
+    pub(super) fn written_with(&self, first: &dyn Fn(Key, &Expr) -> bool) -> BTreeSet<Key> {
+        let mut writes: BTreeSet<Key> = BTreeSet::new();
+        loop {
+            let slots = Key::Slot(i64::MIN)..=Key::Slot(i64::MAX);
+            let highest = writes.range(slots).next_back().copied();
+            let more: Vec<Key> = self
+                .env
+                .vals
+                .iter()
+                .filter(|(k, v)| {
+                    !writes.contains(*k)
+                        && !self.dead_reg(**k)
+                        && **v != Expr::Var(**k)
+                        && (first(**k, v)
+                            || v.any_var(&|j| writes.contains(&j))
+                            || highest.is_some_and(|slot| v.may_read(slot)))
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            if more.is_empty() {
+                return writes;
+            }
+            writes.extend(more);
+        }
+    }
+
     /// Writes out every value that was read from memory, as
     /// [`Exec::protect_memory`] does, keeping right the operands an
     /// instruction holds while it does.
@@ -1782,27 +1861,7 @@ impl<'a> Exec<'_, 'a> {
             self.protect_memory();
             return;
         }
-        let mut writes: BTreeSet<Key> = BTreeSet::new();
-        {
-            let pending = &self.env.vals;
-            loop {
-                let more: Vec<Key> = pending
-                    .iter()
-                    .filter(|(k, v)| {
-                        !writes.contains(*k)
-                            && !self.dead_reg(**k)
-                            && **v != Expr::Var(**k)
-                            && (v.mem_dependent()
-                                || v.any_var(&|j| j != **k && writes.contains(&j)))
-                    })
-                    .map(|(k, _)| *k)
-                    .collect();
-                if more.is_empty() {
-                    break;
-                }
-                writes.extend(more);
-            }
-        }
+        let writes = self.written_with(&|_, v| v.mem_dependent());
         let hazard = |e: &Expr| e.any_var(&|j| writes.contains(&j));
         if !flight.iter().any(|(e, _)| hazard(e)) {
             self.protect_memory();
@@ -1848,6 +1907,17 @@ impl<'a> Exec<'_, 'a> {
             .filter(|(_, v)| v.mem_dependent())
             .map(|(k, _)| *k)
             .collect();
+        self.write_out_readers(readers);
+        self.protect_flags(&|e: &Expr| e.mem_dependent());
+    }
+
+    /// Writes out the values of `readers`, which read what is about to
+    /// change; a register nothing reads later is forgotten instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `readers` - The variables, in the order written.
+    pub(super) fn write_out_readers(&mut self, readers: Vec<Key>) {
         for r in readers {
             if self.dead_reg(r) {
                 self.forget_dead(r);
@@ -1855,7 +1925,6 @@ impl<'a> Exec<'_, 'a> {
                 self.materialize(r, &mut Vec::new(), None);
             }
         }
-        self.protect_flags(&|e: &Expr| e.mem_dependent());
     }
 
     /// Tells whether register `k` is read by no later instruction, so its
@@ -2206,7 +2275,7 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn clobber(&mut self, key: Key) {
         self.end_fact(&|e: &Expr| e.is_var(key));
         self.protect_readers(key, &mut Vec::new(), None);
-        self.protect_flags(&|e: &Expr| e.mentions(key));
+        self.protect_flags(&|e: &Expr| e.may_read(key));
         self.env.vals.remove(&key);
         self.env.forget_object(key);
         self.env.narrow.remove(&key);

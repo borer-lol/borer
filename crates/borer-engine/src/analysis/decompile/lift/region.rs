@@ -1,4 +1,5 @@
-//! Accesses to the stack frame through a computed address.
+//! Accesses to the stack frame that reach past one slot: through a computed
+//! address, or over the bytes of slots at other offsets.
 //!
 //! Such an access may touch many slots at once, so the values still pending
 //! for them are written out before it.
@@ -6,8 +7,353 @@
 use std::ops::Bound;
 
 use super::*;
+use crate::analysis::decompile::expr::reach::FrameRead;
+
+/// The longest store in bytes a slot takes: a `zmm` register's.
+pub(in crate::analysis::decompile) const STORE_BYTES_MAX: i64 = 64;
+
+/// The frame bytes one store wrote past its first [`SLOT_BYTES_MAX`]
+/// ([`Env::wide_stores`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::analysis::decompile) struct WideTail {
+    /// The offset they end before, at most [`STORE_BYTES_MAX`] past `slot`.
+    end: i64,
+    /// The offset of the slot stored.
+    slot: i64,
+}
+
+/// Raises each entry of a map of the frame to the one another state holds
+/// there, for facts that need only hold on some path.
+///
+/// # Arguments
+///
+/// * `into` - The map raised.
+/// * `from` - The other state's.
+pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<i64, T>) {
+    for (&o, &v) in from {
+        let held = into.entry(o).or_insert(v);
+        *held = v.max(*held);
+    }
+}
+
+/// Returns how many bytes an access of `bits` bits spans, at least one.
+///
+/// # Arguments
+///
+/// * `bits` - The width in bits.
+pub(in crate::analysis::decompile) fn bytes_of(bits: u8) -> i64 {
+    i64::from(bits / 8).max(1)
+}
+
+/// Tells whether two stack accesses overlap.
+///
+/// # Arguments
+///
+/// * `a` - Offset of the first access.
+/// * `a_bytes` - Its length in bytes.
+/// * `b` - Offset of the second access.
+/// * `b_bytes` - Its length in bytes.
+pub(in crate::analysis::decompile) fn ranges_overlap(
+    a: i64,
+    a_bytes: i64,
+    b: i64,
+    b_bytes: i64,
+) -> bool {
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
 
 impl Exec<'_, '_> {
+    /// Returns how many bytes the last store to a slot wrote.
+    ///
+    /// The tail of a `ymm` store outlives an `xmm` store over its first
+    /// half, whose length is then said too long: a store past its end
+    /// writes it out for nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bits` - The width [`Env::slot_bits`] holds for it.
+    pub(super) fn stored_bytes(&self, k: i64, bits: u8) -> i64 {
+        let past = k.saturating_add(SLOT_BYTES_MAX);
+        match self.env.wide_stores.get(&past) {
+            Some(tail) if bytes_of(bits) == SLOT_BYTES_MAX => tail.end.saturating_sub(k),
+            _ => bytes_of(bits),
+        }
+    }
+
+    /// Tells whether a callee may reach bytes of a slot: its last store
+    /// ends past the escape floor, wherever it starts (`movups [rsp+0x60],
+    /// xmm0; lea rcx, [rsp+0x68]; call f`).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn exposed(&self, o: i64) -> bool {
+        let Some(floor) = self.ctx.escape_floor else {
+            return false;
+        };
+        o >= floor
+            || o.saturating_add(STORE_BYTES_MAX) > floor
+                && self
+                    .env
+                    .slot_bits
+                    .get(&o)
+                    .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
+    }
+
+    /// Ends what the wide stores wrote at or above the escape floor, which
+    /// a call may have overwritten: a read there names its own slot, whose
+    /// address the callee was handed.
+    pub(super) fn end_exposed_tails(&mut self) {
+        if let Some(floor) = self.ctx.escape_floor {
+            self.env.wide_stores.retain(|&at, tail| {
+                tail.end = tail.end.min(floor);
+                at < floor
+            });
+        }
+    }
+
+    /// Returns the slots whose last store overlaps an access of the frame,
+    /// each with the width [`Env::slot_bits`] holds for it, lowest first.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The access's offset.
+    /// * `bytes` - Its length.
+    pub(super) fn stores_over(&self, k: i64, bytes: i64) -> Vec<(i64, u8)> {
+        let near = k.saturating_sub(STORE_BYTES_MAX)..k.saturating_add(bytes);
+        self.env
+            .slot_bits
+            .range(near)
+            .map(|(&o, &bits)| (o, bits))
+            .filter(|&(o, bits)| ranges_overlap(o, self.stored_bytes(o, bits), k, bytes))
+            .collect()
+    }
+
+    /// Notes which bytes a store to a slot wrote past what its variable
+    /// says ([`Env::wide_stores`]), and that the bytes it wrote are no
+    /// longer an earlier store's.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length; one past [`STORE_BYTES_MAX`] is no
+    ///   vector store, and only ends what it covers.
+    pub(super) fn note_wide_store(&mut self, k: i64, bytes: i64) {
+        let end = k.saturating_add(bytes);
+        let covered: Vec<(i64, WideTail)> = self
+            .env
+            .wide_stores
+            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
+            .filter(|(_, tail)| tail.end > k)
+            .map(|(&at, &tail)| (at, tail))
+            .collect();
+        for (at, tail) in covered {
+            self.env.wide_stores.remove(&at);
+            if at < k {
+                self.env.wide_stores.insert(at, WideTail { end: k, ..tail });
+            }
+            if end < tail.end {
+                raise(&mut self.env.wide_stores, &BTreeMap::from([(end, tail)]));
+            }
+        }
+        if (SLOT_BYTES_MAX + 1..=STORE_BYTES_MAX).contains(&bytes) {
+            let past = k.saturating_add(SLOT_BYTES_MAX);
+            self.env.wide_stores.insert(past, WideTail { end, slot: k });
+            self.ctx.frame.note_length(k, bytes);
+        }
+    }
+
+    /// Reads bytes a `ymm` or `zmm` store wrote past the first sixteen,
+    /// through the slot stored: after `vmovups [rsp+0x30], ymm0` the qword
+    /// at `[rsp+0x48]` is `*(uint64_t*)(&local_48 + 0x18)`, and `local_30`
+    /// still names what an older store left there.
+    ///
+    /// The stores pending over those bytes are written out first, the wide
+    /// one among them.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The offset read.
+    /// * `ty` - The access type.
+    ///
+    /// # Returns
+    ///
+    /// The read, or `None` when it touches no such bytes.
+    pub(super) fn read_wide_tail(&mut self, k: i64, ty: Ty) -> Option<Expr> {
+        let end = k.saturating_add(bytes_of(ty.bits()));
+        let slot = self
+            .env
+            .wide_stores
+            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
+            .find(|(_, tail)| tail.end > k)
+            .map(|(_, tail)| tail.slot)?;
+        let into = u64::try_from(k.checked_sub(slot)?).ok()?;
+        let len = u64::try_from(end.checked_sub(slot)?).ok()?;
+        self.note_slot(slot, Ty::U128);
+        self.ctx.frame.note_read_past(slot);
+        let base = Expr::Sp(slot);
+        self.settle_frame_region(&base, Some(&Expr::Const(len)), false, false);
+        let addr = Expr::Bin(Op::Add, Box::new(base), Box::new(Expr::Const(into)));
+        Some(Expr::deref(addr, ty))
+    }
+
+    /// Accounts for the bytes a load of a slot reads past the
+    /// [`SLOT_BYTES_MAX`] its value says: the stores to other slots pending
+    /// there are written out, slot liveness sees them read, and the load's
+    /// length is kept for a store that overwrites them
+    /// ([`Env::wide_reads`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The load's length, more than [`SLOT_BYTES_MAX`].
+    pub(super) fn read_past_slot(&mut self, k: i64, bytes: i64) {
+        let past = k.saturating_add(SLOT_BYTES_MAX);
+        self.note_frame_read(SlotUse::Window(past, k.saturating_add(bytes)));
+        for (o, _) in self.stores_over(past, bytes - SLOT_BYTES_MAX) {
+            if o != k {
+                self.materialize(Key::Slot(o), &mut Vec::new(), None);
+            }
+        }
+        let widest = self.env.wide_reads.entry(k).or_default();
+        *widest = bytes.max(*widest);
+    }
+
+    /// Writes out every value that reads bytes a store to a slot is about
+    /// to overwrite through another offset than the slot's.
+    ///
+    /// The store stays pending, and writing it out protects the readers of
+    /// the slot it names ([`Exec::protect_readers`]), not a read of its
+    /// bytes at another offset: `mov eax, [rsp+0xc]` before `mov [rsp+8],
+    /// rcx` would read the new bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    /// * `bytes` - The store's length.
+    /// * `covered` - The pending stores the caller writes out next, each
+    ///   with its width in bits.
+    /// * `stored` - The stored value, where it has a model, and its type:
+    ///   copied into a temporary when it reads a variable written out here
+    ///   or by the caller ([`Exec::written_with`]), or bytes it overwrites.
+    pub(super) fn settle_overwritten(
+        &mut self,
+        k: i64,
+        bytes: i64,
+        covered: &[(i64, u8)],
+        stored: Option<(&mut Expr, Ty)>,
+    ) {
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let word = self.ctx.conv.word;
+        let over = |o: i64, len: i64| o != k && ranges_overlap(o, len, k, bytes);
+        let reads = |e: &Expr| {
+            e.reads_frame(&|read| match read {
+                FrameRead::At(o, Ty::U128) => {
+                    over(o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX))
+                }
+                FrameRead::At(o, ty) => over(o, bytes_of(ty.bits())),
+                FrameRead::Named(o) => over(o, word),
+                FrameRead::From(b) => b > k && b < k.saturating_add(bytes),
+            })
+        };
+        let settles = !self.ctx.symbolic_only;
+        let readers = if settles {
+            self.frame_readers(&|r, e| r != Key::Slot(k) && reads(e))
+        } else {
+            Vec::new()
+        };
+        let pending = self.pending(!covered.is_empty() || !readers.is_empty());
+        let changes = |v: &Expr| {
+            let written = self.written_with(&|r, _| {
+                readers.binary_search(&r).is_ok() || covered.iter().any(|&(o, _)| r == Key::Slot(o))
+            });
+            written.iter().any(|r| v.may_read(*r))
+        };
+        if let Some((v, ty)) = stored
+            && ((settles && reads(v)) || (pending.iter().any(|r| v.may_read(*r)) && changes(v)))
+        {
+            *v = self.tmp_of(v, ty);
+        }
+        self.write_out_readers(readers);
+        if settles {
+            self.protect_flags(&reads);
+        }
+        self.env.wide_reads = wide;
+    }
+
+    /// Returns the variables whose pending value reads the frame and
+    /// satisfies `pred`, in the order they are written out.
+    ///
+    /// PERF: the first call visits every pending value; a later one visits
+    /// only those [`Exec::note_reader`] noted, so a store costs the pending
+    /// reads of the frame: none in a block that spills registers and
+    /// constants, and at most one visit per store and pending read in one
+    /// that copies slot to slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over a variable and its value.
+    fn frame_readers(&mut self, pred: &dyn Fn(Key, &Expr) -> bool) -> Vec<Key> {
+        let vals = &self.env.vals;
+        let readers = self.readers.get_or_insert_with(|| {
+            vals.iter()
+                .filter(|(_, v)| v.reads_frame(&|_| true))
+                .map(|(k, _)| *k)
+                .collect()
+        });
+        readers
+            .iter()
+            .filter(|k| vals.get(k).is_some_and(|v| pred(**k, v)))
+            .copied()
+            .collect()
+    }
+
+    /// Notes whether the value a variable is about to hold reads the frame,
+    /// once [`Exec::frame_readers`] has asked.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its new value.
+    fn note_reader(&mut self, k: Key, v: &Expr) {
+        let Some(readers) = &mut self.readers else {
+            return;
+        };
+        if v.reads_frame(&|_| true) {
+            readers.insert(k);
+        } else {
+            readers.remove(&k);
+        }
+    }
+
+    /// Records a value as [`Env::set`] does.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its new value.
+    pub(super) fn set(&mut self, k: Key, v: Expr) {
+        self.note_reader(k, &v);
+        self.env.set(k, v);
+    }
+
+    /// Puts values in the environment and leaves every other fact about
+    /// their variables as it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The variables, each with its value.
+    pub(in crate::analysis::decompile) fn put(
+        &mut self,
+        values: impl IntoIterator<Item = (Key, Expr)>,
+    ) {
+        for (k, v) in values {
+            self.note_reader(k, &v);
+            self.env.vals.insert(k, v);
+        }
+    }
+
     /// The frame offset a computed address is based on: `Sp(k)` alone or
     /// plus other terms (`&local_28 + (eax >> 5) * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
@@ -83,11 +429,9 @@ impl Exec<'_, '_> {
             Some((a, b)) => o < b && a < end,
             None => below || end > lo,
         };
-        let width = |bits: u8| i64::from(bits / 8).max(1);
-        let stored = |o: i64, bits: u8| covers(o, o.saturating_add(width(bits)));
         let first = match span {
             None if below => i64::MIN,
-            _ => lo.saturating_sub(width(u8::MAX)),
+            _ => lo.saturating_sub(STORE_BYTES_MAX),
         };
         let end = span.map_or(Bound::Included(i64::MAX), |(_, b)| Bound::Excluded(b));
         let range = (Bound::Included(first), end);
@@ -103,7 +447,7 @@ impl Exec<'_, '_> {
                 self.forget_interface(o);
             }
         }
-        self.write_out_slots(first, end, &stored);
+        self.write_out_slots(first, end, &covers);
         if !writes {
             return;
         }
@@ -111,8 +455,9 @@ impl Exec<'_, '_> {
             .env
             .slot_bits
             .range(range)
-            .filter(|(o, bits)| stored(**o, **bits))
-            .map(|(o, _)| *o)
+            .map(|(&o, &bits)| (o, o.saturating_add(self.stored_bytes(o, bits))))
+            .filter(|&(o, end)| covers(o, end))
+            .map(|(o, _)| o)
             .collect();
         if self.ctx.symbolic_only {
             for o in stores {
@@ -121,26 +466,17 @@ impl Exec<'_, '_> {
             }
             return;
         }
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         let reads = |e: &Expr| {
-            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(SLOT_BYTES_MAX))))
+            e.any_var(&|k| matches!(k, Key::Slot(o) if covers(o, o.saturating_add(length(o)))))
         };
-        let readers: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(k, v)| {
-                !matches!(k, Key::Slot(o) if stores.binary_search(o).is_ok()) && reads(v)
-            })
-            .map(|(k, _)| *k)
-            .collect();
-        for r in readers {
-            if self.dead_reg(r) {
-                self.forget_dead(r);
-            } else {
-                self.materialize(r, &mut Vec::new(), None);
-            }
-        }
+        let readers = self.frame_readers(&|k, v| {
+            !matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok()) && reads(v)
+        });
+        self.write_out_readers(readers);
         self.protect_flags(&reads);
+        self.env.wide_reads = wide;
         for o in stores {
             self.env.vals.remove(&Key::Slot(o));
             self.env.forget_object(Key::Slot(o));
@@ -160,12 +496,13 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `first` - The lowest offset a stored slot may start at: `stored`
-    ///   keeps no slot below it, whatever the slot's width.
+    /// * `first` - The lowest offset a stored slot may start at: `covers`
+    ///   keeps no slot below it, whatever the store's length.
     /// * `end` - The end of the offsets a stored slot may start at, past
-    ///   which `stored` keeps none either.
-    /// * `stored` - Which slots, by offset and the width in bits stored.
-    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, stored: &impl Fn(i64, u8) -> bool) {
+    ///   which `covers` keeps none either.
+    /// * `covers` - Which stores, by the offsets they start at and end
+    ///   before.
+    fn write_out_slots(&mut self, first: i64, end: Bound<i64>, covers: &impl Fn(i64, i64) -> bool) {
         if self.ctx.symbolic_only {
             return;
         }
@@ -179,12 +516,28 @@ impl Exec<'_, '_> {
                 .find_map(|(k, _)| {
                     let Key::Slot(o) = *k else { return None };
                     let bits = *self.env.slot_bits.get(&o)?;
-                    stored(o, bits).then_some(o)
+                    let stop = o.saturating_add(self.stored_bytes(o, bits));
+                    covers(o, stop).then_some(o)
                 });
             if let Some(o) = pending {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
             }
             from = pending.and_then(|o| o.checked_add(1));
         }
+    }
+
+    /// Reads the stack-word argument at `o`, combining two half-word stores
+    /// when both halves were written in this block.
+    pub(super) fn slot_arg(&mut self, o: i64) -> Option<Expr> {
+        let word = self.word_ty();
+        if self
+            .slot_def
+            .get(&o)
+            .is_some_and(|&n| n < self.ctx.conv.word)
+            && let Some(v) = self.slot_view(o, word)
+        {
+            return Some(v);
+        }
+        self.env.vals.get(&Key::Slot(o)).cloned()
     }
 }

@@ -1189,7 +1189,7 @@ impl Exec<'_, '_> {
         }
         let rebased = self.rebase_arguments(k, held);
         self.materialize(k, &mut Vec::new(), None);
-        self.env.vals.extend(rebased);
+        self.put(rebased);
     }
 
     /// Enters the call or tail jump whose operands are rendered: the
@@ -1348,8 +1348,8 @@ impl Exec<'_, '_> {
     }
 
     /// Forgets what a call destroyed: volatile registers (rax excepted when
-    /// the callee hands it back untouched), the flags, every slot at or
-    /// above the escape floor, and the callee-owned home slots. The
+    /// the callee hands it back untouched), the flags, every slot the
+    /// callee may reach ([`Exec::exposed`]), and its own home slots. The
     /// direction flag comes back clear, as the ABI requires of a callee,
     /// nothing written before the call is set for the next one, and the
     /// registers it clobbered are recorded as such ([`Env::clobbered`]).
@@ -1369,14 +1369,13 @@ impl Exec<'_, '_> {
         self.flags = Flags::Unknown;
         let sp = self.env.sp;
         let shadow = self.ctx.conv.shadow;
-        let floor = self.ctx.escape_floor;
         let dead: Vec<i64> = self
             .env
             .slot_bits
             .keys()
             .copied()
             .filter(|o| {
-                floor.is_some_and(|f| *o >= f)
+                self.exposed(*o)
                     || match sp {
                         Some(sp) => *o >= sp && *o < sp + shadow,
                         None => true,
@@ -1387,6 +1386,7 @@ impl Exec<'_, '_> {
             self.env.vals.remove(&Key::Slot(o));
             self.env.slot_bits.remove(&o);
         }
+        self.end_exposed_tails();
     }
 
     /// Renders the callee of a call or jump operand.
@@ -1686,7 +1686,7 @@ impl Exec<'_, '_> {
             } else {
                 let rebased = self.rebase_arguments(k, &args);
                 self.materialize(k, &mut Vec::new(), None);
-                self.env.vals.extend(rebased);
+                self.put(rebased);
             }
         }
         if let Some(m) = self.regs_needed.as_mut() {

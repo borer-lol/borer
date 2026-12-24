@@ -1134,7 +1134,7 @@ impl Exec<'_, '_> {
                         if self.seh_registered && !self.is_register_save(ty, &v) {
                             self.push_arg(word);
                         }
-                        self.slot_write(sp, ty, v);
+                        self.slot_write(sp, ty, word, v);
                     }
                 }
             }
@@ -1767,7 +1767,7 @@ impl Exec<'_, '_> {
             if let Some(p) = &mut self.ctx.probe {
                 p.asm();
             }
-            self.protect_memory();
+            self.settle_unmodeled_store(instr);
         }
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;

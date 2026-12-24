@@ -895,7 +895,7 @@ impl Exec<'_, '_> {
     pub(super) fn set_st(&mut self, i: usize, v: Expr) {
         let key = Key::Reg(st_register(i));
         self.written_here.insert(key);
-        self.env.set(key, v);
+        self.set(key, v);
     }
 
     /// Marks every x87 register the entry block has not loaded as empty.
@@ -1026,7 +1026,7 @@ impl Exec<'_, '_> {
                 self.env.vals.remove(&key);
                 self.env.unset.remove(&key);
             }
-            Some(v) => self.env.set(key, v),
+            Some(v) => self.set(key, v),
         }
     }
 

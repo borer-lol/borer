@@ -15,7 +15,7 @@ use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
 mod cast;
-mod reach;
+pub(super) mod reach;
 mod select;
 
 use select::{arm_under, known_select};
@@ -533,14 +533,23 @@ impl Flags {
     ///
     /// * `pred` - Predicate over the variables read.
     pub(super) fn any_var(&self, pred: &dyn Fn(Key) -> bool) -> bool {
+        self.any_operand(&|e| e.any_var(pred))
+    }
+
+    /// Tells whether any operand satisfies `pred`, the left one asked first.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - Predicate over the operands.
+    fn any_operand(&self, pred: &dyn Fn(&Expr) -> bool) -> bool {
         match self {
             Flags::Cmp(l, r, _)
             | Flags::Float(l, r, _)
             | Flags::FCmp(_, l, r, _)
             | Flags::Test(l, r, _)
-            | Flags::Add(l, r, _) => l.any_var(pred) || r.any_var(pred),
-            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.any_var(pred),
-            Flags::Shift(e, _, c) => e.any_var(pred) || c.any_var(pred),
+            | Flags::Add(l, r, _) => pred(l) || pred(r),
+            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => pred(e),
+            Flags::Shift(e, _, c) => pred(e) || pred(c),
             Flags::Unknown => false,
         }
     }
@@ -1146,16 +1155,7 @@ impl Cond {
 
     /// Tells whether any flags operand reads aliasable memory.
     fn mem_dependent(&self) -> bool {
-        match &self.flags {
-            Flags::Cmp(l, r, _)
-            | Flags::Float(l, r, _)
-            | Flags::FCmp(_, l, r, _)
-            | Flags::Test(l, r, _)
-            | Flags::Add(l, r, _) => l.mem_dependent() || r.mem_dependent(),
-            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.mem_dependent(),
-            Flags::Shift(e, _, c) => e.mem_dependent() || c.mem_dependent(),
-            Flags::Unknown => false,
-        }
+        self.flags.any_operand(&Expr::mem_dependent)
     }
 
     /// Replaces every subtree equal to `from` with `to` in the flags operands.
