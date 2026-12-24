@@ -2,7 +2,7 @@
 //!
 //! A block entered from one predecessor through an equality branch is
 //! lifted, and replayed, with the compared variable fixed at the branch's
-//! constant ([`Witness::assumes`](super::Witness::assumes)), in as many of
+//! constant ([`Witness::assumes`]), in as many of
 //! its low bits as the branch compared. That equality is a claim of the
 //! text like any other: where the machine takes the branch into the block,
 //! the variable holds the constant in those bits. Taken on faith it let a
@@ -31,10 +31,10 @@
 use std::collections::BTreeSet;
 
 use super::super::arch::X86;
-use super::super::expr::{Flags, Key};
-use super::super::lift::{Callee, EffectKind};
+use super::super::expr::{Expr, Flags, Key, mask};
+use super::super::lift::{Callee, EffectKind, Env, MachineRead, holds_read};
 use super::super::liveness::WHOLE;
-use super::subset::reads_ah;
+use super::subset::Copies;
 use super::term::{self, Term};
 use super::{
     Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, Witness, low, mix,
@@ -43,6 +43,7 @@ use crate::analysis::BasicBlock;
 use crate::analysis::render::preserving_helper;
 use crate::emulate::Stop;
 use crate::fxmap::FxHashMap;
+use crate::isa::x86::{Instruction, Register};
 use crate::num::lo8;
 
 /// What the row of an equality a run does not bear out shows as its
@@ -72,14 +73,55 @@ pub(super) const FLAGS_ELSEWHERE: &str = "flags set in another block";
 /// # Errors
 ///
 /// Why the block is not checked: the offset is unknown, or the block reads
-/// `ah`, which holds a compare of another block ([`FLAGS_ELSEWHERE`]).
+/// a compare of another block ([`FLAGS_ELSEWHERE`]) from `ah` or a copy.
 pub(super) fn start_sp(w: &Witness, b: usize) -> Result<i64, &'static str> {
     let start = w.ins.get(b).ok_or("no witness")?;
     let code = X86::code(w).and_then(|code| code.get(b));
-    if start.status_ah.is_some() && code.is_some_and(|code| reads_ah(code)) {
+    if code.is_some_and(|code| reads_compare(start, code)) {
         return Err(FLAGS_ELSEWHERE);
     }
     start.sp.ok_or("the stack pointer unknown at its start")
+}
+
+/// Tells whether a block reads the compare `ah` holds at its start, from
+/// `ah` itself or from a register or a stack slot that holds the status
+/// word or the flags it was taken from.
+///
+/// # Arguments
+///
+/// * `start` - What holds at the block's start.
+/// * `code` - The block's instructions.
+fn reads_compare(start: &Env, code: &[Instruction]) -> bool {
+    let Some((held, _)) = &start.status_ah else {
+        return false;
+    };
+    let eax = |k: Key| matches!(k, Key::Reg(Register::EAX | Register::RAX));
+    let named = held.any_var(&eax);
+    let copies = |v: &Expr| {
+        holds_read(v, MachineRead::Status)
+            || holds_read(v, MachineRead::Flags)
+            || (named && v.any_var(&eax))
+    };
+    let mut from = Copies {
+        registers: vec![(Register::RAX, false)],
+        on_stack: false,
+    };
+    for (k, v) in start.vals.iter().filter(|(_, v)| copies(v)) {
+        match k {
+            Key::Reg(r) => {
+                let low = mask(v.clone(), 0xff) == *held;
+                from.registers.push((r.full_register(), low));
+            }
+            Key::Slot(_) => from.on_stack = true,
+            Key::Global(..)
+            | Key::Tmp(_)
+            | Key::Param(_)
+            | Key::A64(_)
+            | Key::A32(_)
+            | Key::Rv(_) => {}
+        }
+    }
+    from.read_by(code)
 }
 
 /// Tells whether a fact's variable is held in the state and not in memory:
@@ -331,8 +373,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     }
 
     /// Checks that a block's call changes no slot a live value is still to
-    /// be read from after it ([`Env::reads_reached`](super::Env::reads_reached)).
-    /// What escaped is the block's own ([`Witness::escapes`](super::Witness::escapes)),
+    /// be read from after it ([`Env::reads_reached`]).
+    /// What escaped is the block's own ([`Witness::escapes`]),
     /// not what a path that made no such call adds where the two meet. A
     /// helper that leaves its caller's frame alone changes none
     /// ([`preserving_helper`]).
