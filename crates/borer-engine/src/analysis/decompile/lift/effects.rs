@@ -2088,7 +2088,7 @@ impl Exec<'_, '_> {
         }
         if let Some(idx) = self.switch_idx.take() {
             self.switch_idx = Some(if idx.mentions(home) {
-                self.tmp_if(idx, &|e: &Expr| e.mentions(home))
+                self.tmp_if(idx, Operand::Whole, &|e| e.mentions(home))
             } else {
                 idx
             });

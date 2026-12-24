@@ -71,6 +71,7 @@ use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
 use shifts::{bit_at, count_flags, count_mask, double_shift_value, shift_flags, shift_right};
+use state::Operand;
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
 pub(in crate::analysis::decompile) use status::Status;
