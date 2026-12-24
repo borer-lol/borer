@@ -6,6 +6,8 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
 use super::program32;
+use super::thumb::agreed_in;
+use crate::a32_emulate::Code;
 use crate::decompiled::{program64, replays_clean, runs_agree};
 use crate::raw;
 
@@ -1621,4 +1623,43 @@ fn a_high_half_is_read_before_the_riscv_store_that_covers_it() {
     ];
     let text = lifted_words(Arch::RiscV64, &words);
     ordered(&text, "= local_4;", "local_8 = a4;");
+}
+
+/// A load below its base by an index may read any slot, so a store pending
+/// under the base is written out before it.
+#[test]
+fn a_store_is_written_out_before_a_load_an_index_below_its_base() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe58d_1004, // ASM: str r1, [sp, #4]
+        0xe202_2001, // ASM: and r2, r2, #1
+        0xe28d_3008, // ASM: add r3, sp, #8
+        0xe713_0102, // ASM: ldr r0, [r3, -r2, lsl #2]
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    holds_lines(&text, &["local_c = a2;"]);
+    ordered(&text, "local_c = a2;", "return ");
+    agreed_in(Code::Arm(&words));
+}
+
+/// The index of such a load is read before the store over the slot it was
+/// loaded from.
+#[test]
+fn an_index_below_a_base_is_read_before_the_store_over_its_slot() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe59d_2004, // ASM: ldr r2, [sp, #4]
+        0xe58d_1004, // ASM: str r1, [sp, #4]
+        0xe202_2001, // ASM: and r2, r2, #1
+        0xe28d_3008, // ASM: add r3, sp, #8
+        0xe713_0102, // ASM: ldr r0, [r3, -r2, lsl #2]
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    holds_lines(&text, &["local_c = a2;"]);
+    unread_after(&text, "local_c = a2;", "local_c");
+    agreed_in(Code::Arm(&words));
 }

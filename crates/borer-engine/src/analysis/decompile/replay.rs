@@ -82,7 +82,9 @@ use super::floats::{
 };
 use super::helper::{Helper, eval_call};
 use super::lift::region::STORE_BYTES_MAX;
-use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
+use super::lift::{
+    ArgAt, Call, Callee, Effect, EffectKind, Env, Exec, Routine, Shown, try_level_store,
+};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
@@ -1177,7 +1179,7 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
                         if covers(o, u64::from(ty.bits() / 8).max(1)) {
                             return false;
                         }
-                    } else if frame_base(a).is_some() {
+                    } else if Exec::frame_base(a).is_some() {
                         return false;
                     }
                     reads.push(a);
@@ -1209,20 +1211,6 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
         }
     }
     false
-}
-
-/// The frame offset a computed address is based on: `Sp(k)` alone or plus
-/// other terms, as the lifter reads it.
-///
-/// # Arguments
-///
-/// * `e` - The address.
-fn frame_base(e: &Expr) -> Option<i64> {
-    match e {
-        Expr::Sp(k) => Some(*k),
-        Expr::Bin(Op::Add, l, r) => frame_base(l).or_else(|| frame_base(r)),
-        _ => None,
-    }
 }
 
 /// Pushes the operands of a condition's flags.
@@ -2466,7 +2454,7 @@ impl<M: Bench> Text<'_, M> {
     /// * `ty` - The type stored.
     /// * `v` - The value.
     fn store(&mut self, addr: &Expr, ty: Ty, v: &Expr) {
-        if let (Some(k), Some(at)) = (frame_base(addr), self.eval(addr))
+        if let (Some(k), Some(at)) = (Exec::frame_base(addr), self.eval(addr))
             && at
                 .wrapping_sub(self.sp0.wrapping_add_signed(k))
                 .cast_signed()
