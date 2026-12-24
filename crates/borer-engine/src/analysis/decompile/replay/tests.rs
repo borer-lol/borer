@@ -1775,3 +1775,32 @@ fn a_store_through_the_other_arm_of_a_choice_never_strays() {
         assert!(!strays(&addr, 0x4000, sp0, 64));
     }
 }
+
+/// The high half of a value read whole at 64 bits is shifted down in 32-bit
+/// code, where a store over its middle takes it.
+#[test]
+fn a_shift_of_a_64_bit_read_keeps_its_high_half_in_32_bit_code() {
+    let code = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x83, 0xec, 0x60, // ASM: sub esp, 0x60
+        0x8b, 0x7d, 0x08, // ASM: mov edi, [ebp+8]
+        0x66, 0x83, 0x3f, 0x05, // ASM: cmp word [edi], 5
+        0x72, 0x18, // ASM: jb 0x1027
+        0xf3, 0x0f, 0x7e, 0x07, // ASM: movq xmm0, [edi]
+        0x8b, 0x47, 0x08, // ASM: mov eax, [edi+8]
+        0x8d, 0x7d, 0xc0, // ASM: lea edi, [ebp-0x40]
+        0x66, 0x0f, 0xd6, 0x45, 0xc0, // ASM: movq [ebp-0x40], xmm0
+        0xff, 0x4d, 0xc2, // ASM: dec dword [ebp-0x3e]
+        0x89, 0x45, 0xc8, // ASM: mov [ebp-0x38], eax
+        0x89, 0x7d, 0x88, // ASM: mov [ebp-0x78], edi
+        0x33, 0xc9, // ASM: xor ecx, ecx
+        0x0f, 0xb7, 0x4f, 0x0a, // ASM: movzx ecx, word [edi+0xa]
+        0x8b, 0x07, // ASM: mov eax, [edi]
+        0x03, 0xc1, // ASM: add eax, ecx
+        0x8b, 0xe5, // ASM: mov esp, ebp
+        0x5d, // ASM: pop ebp
+        0xc3, // ASM: ret
+    ];
+    agrees(&x86(&code), 0x1000);
+}

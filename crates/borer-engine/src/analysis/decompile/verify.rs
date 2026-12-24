@@ -47,8 +47,8 @@ use crate::isa::x86::{
 
 use super::arch::X86;
 use super::expr::{
-    CastKind, Cond, Expr, Flags, IntCast, Key, TLS_BASE, Ty, UnOp, either_width, fold, tls_slot,
-    unary,
+    CastKind, Cond, Expr, Flags, IntCast, Key, Op, TLS_BASE, Ty, UnOp, either_width, fold,
+    tls_slot, unary,
 };
 use super::floats::{
     agree, cast_float, convert_float, declared_float, float_arith, float_of, float_scale_at,
@@ -813,6 +813,28 @@ pub(super) fn sext(v: u64, bits: u8) -> Option<u64> {
     Some((v.checked_shl(shift)?.cast_signed() >> shift).cast_unsigned())
 }
 
+/// Returns the width an integer operation runs at.
+///
+/// A right shift of a value read whole at 64 bits takes the high half in
+/// 32-bit code too (`*(uint64_t*)a1 >> 16`). Any other operation runs at the
+/// register width, as over the 32-bit variables of the text.
+///
+/// # Arguments
+///
+/// * `op` - The operation.
+/// * `l` - Its left operand.
+/// * `width` - The register width, 32 or 64.
+pub(super) fn bin_width(op: Op, l: &Expr, width: u8) -> u8 {
+    match (op, l) {
+        (Op::Shr | Op::Sar, Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty))
+            if *ty == Ty::U64 =>
+        {
+            ty.bits()
+        }
+        _ => width,
+    }
+}
+
 /// A mask of the low `bits`.
 ///
 /// # Arguments
@@ -829,7 +851,8 @@ pub(super) fn low(bits: u8) -> u64 {
 /// Evaluates a lifted expression under a starting state, with the lifter's
 /// own folding for binary operators; `None` for what it cannot read.
 ///
-/// Every operator is folded at the register width, as the text reads it:
+/// Every operator but a shift of a 64-bit read ([`bin_width`]) is folded at
+/// the register width, as the text reads it:
 /// in 32-bit code each variable is a `uint32_t`, so `(x << 8) >> 16` drops
 /// the bits the left shift pushed past 32 before the right shift could
 /// bring them back, where 64-bit arithmetic kept them. An arm64 lane
@@ -876,8 +899,9 @@ pub(super) fn eval<M: Bench>(
         }
         Expr::Bin(op, l, r) => {
             let (a, b) = (eval(l, st, reads, d)?, eval(r, st, reads, d)?);
-            match fold(*op, Expr::Const(a), Expr::Const(b), st.width) {
-                Expr::Const(v) => Some(v),
+            let width = bin_width(*op, l, st.width);
+            match fold(*op, Expr::Const(a), Expr::Const(b), width) {
+                Expr::Const(v) => Some(v & low(st.width)),
                 _ => None,
             }
         }

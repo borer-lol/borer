@@ -88,7 +88,7 @@ use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
     Bench, EVAL_DEPTH, FRAME_SPAN, GOLDEN, REGION_MAX, REGS, REGS_32, Rng, STACK_WORDS, XMMS,
-    aligns_stack, low, sext, word,
+    aligns_stack, bin_width, low, sext, word,
 };
 use super::{Ctx, Kept, decompile_with, table_target};
 use crate::analysis::{Analysis, BasicBlock, Overlay, predecessors, striped_with};
@@ -1914,8 +1914,8 @@ impl<M: Bench> Text<'_, M> {
     }
 
     /// Evaluates an expression over the text's state, every operator at
-    /// the register width as the text's variables are; `None` for what
-    /// the replay cannot evaluate.
+    /// the width the text runs it at ([`bin_width`]); `None` for what the
+    /// replay cannot evaluate.
     ///
     /// # Arguments
     ///
@@ -2020,8 +2020,8 @@ impl<M: Bench> Text<'_, M> {
             }
             Expr::Bin(op, l, r) => {
                 let (a, b) = (self.eval_at(l, d)?, self.eval_at(r, d)?);
-                match fold(*op, Expr::Const(a), Expr::Const(b), w) {
-                    Expr::Const(v) => Some(v),
+                match fold(*op, Expr::Const(a), Expr::Const(b), bin_width(*op, l, w)) {
+                    Expr::Const(v) => Some(v & low(w)),
                     _ => None,
                 }
             }
