@@ -206,13 +206,16 @@ impl Exec<'_, '_> {
 
     /// Records the stack slots a call's callee may read, for slot
     /// liveness: a window from the lowest escaped slot up while the stack
-    /// pointer is a tracked offset, every slot when it is not.
+    /// pointer is a tracked offset, every slot when it is not. The bytes it
+    /// may have written are no wide store's after it
+    /// ([`Exec::end_exposed_tails`]).
     pub(in crate::analysis::decompile) fn note_call_slots(&mut self) {
         match (self.env.sp, self.ctx.escape_floor) {
             (Some(_), Some(f)) => self.note_frame_read(SlotUse::Window(f, i64::MAX)),
             (Some(_), None) => {}
             (None, _) => self.note_frame_read(SlotUse::All),
         }
+        self.end_exposed_tails();
     }
 
     /// The functions of the table an indirect jump's target is read from:

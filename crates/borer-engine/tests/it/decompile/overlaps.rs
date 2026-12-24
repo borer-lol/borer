@@ -899,6 +899,28 @@ fn a_neon_store_keeps_the_constant_past_it() {
     assert!(text.contains("return 5;"), "{text}");
 }
 
+/// What a callee wrote inside a 32-byte NEON store is read as its own slot
+/// after the call, not through the slot stored.
+#[test]
+fn a_neon_store_over_an_escaped_address_ends_at_the_call() {
+    let words = [
+        0xe92d_4010, // ASM: push {r4, lr}
+        0xe24d_d028, // ASM: sub sp, sp, #0x28
+        0xf40d_020f, // ASM: vst1.8 {d0, d1, d2, d3}, [sp]
+        0xe28d_0018, // ASM: add r0, sp, #0x18
+        0xeb00_0002, // ASM: bl 0x401020
+        0xe59d_0018, // ASM: ldr r0, [sp, #0x18]
+        0xe28d_d028, // ASM: add sp, sp, #0x28
+        0xe8bd_8010, // ASM: pop {r4, pc}
+        0xe3a0_1007, // ASM: mov r1, #7
+        0xe580_1000, // ASM: str r1, [r0]
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    assert!(text.contains("return local_18;"), "{text}");
+    assert!(!text.contains("&local_30"), "{text}");
+}
+
 /// Nor is one an arm64 compare and swap of a pair may write.
 #[test]
 fn an_unmodeled_arm64_store_ends_the_constant_it_may_overwrite() {
