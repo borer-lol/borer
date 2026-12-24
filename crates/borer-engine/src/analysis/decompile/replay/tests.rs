@@ -1,10 +1,11 @@
 use crate::isa::x86::{ConditionCode, Register};
 
 use super::{
-    BlockCheck, Claim, Disagreement, Grade, OUTSIDE_FLOAT, OVER_BUDGET, Replayed, Sampling,
-    TextCheck, Witness, replay_effects, replay_function, replay_tsv, strays,
+    BlockCheck, Claim, Disagreement, FramePointers, Grade, OUTSIDE_FLOAT, OVER_BUDGET, Replayed,
+    Sampling, TextCheck, Witness, overwritten_first, replay_effects, replay_function, replay_tsv,
+    strays,
 };
-use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, UnOp};
+use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp};
 use crate::analysis::decompile::lift::{ArgAt, Effect, EffectKind};
 use crate::analysis::decompile::{Kept, decompile, decompile_with};
 use crate::analysis::{Analysis, Overlay};
@@ -1731,6 +1732,28 @@ fn a_call_through_a_32_bit_address_reads_the_wrapped_target() {
     ]);
     let r = replay_function(&any, &Analysis::compute(&any), 0x1000, 1);
     assert_eq!((r.proved, r.checked), (2, 2), "{}", replay_tsv(&r));
+}
+
+/// A block that loads through a register its predecessor left pointing into
+/// the frame reads the slot before the store that overwrites it.
+#[test]
+fn a_load_through_a_held_frame_address_comes_before_the_overwrite() {
+    let pointer = Key::Reg(Register::RCX);
+    let load = Expr::Deref(Box::new(Expr::Var(pointer)), Ty::U64);
+    let block = [
+        Effect {
+            at: 0x1000,
+            kind: EffectKind::Assign(Key::Reg(Register::RAX), load, 64),
+        },
+        Effect {
+            at: 0x1003,
+            kind: EffectKind::Assign(Key::Slot(-8), Expr::Const(0), 64),
+        },
+    ];
+    let mut held = FramePointers::default();
+    assert!(overwritten_first(&block, -8, &held));
+    held.join(pointer, held.of(&Expr::Sp(-0x10)));
+    assert!(!overwritten_first(&block, -8, &held));
 }
 
 /// A store through a frame address strays below its floor, but one through a

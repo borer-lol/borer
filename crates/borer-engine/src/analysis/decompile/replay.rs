@@ -1147,7 +1147,8 @@ fn covering(defs: &BTreeMap<i64, i64>, off: i64) -> impl Iterator<Item = i64> + 
 ///
 /// * `effects` - The block's statements.
 /// * `off` - The byte's frame offset.
-fn overwritten_first(effects: &[Effect], off: i64) -> bool {
+/// * `held` - The variables that hold a frame address at the block's entry.
+fn overwritten_first(effects: &[Effect], off: i64, held: &FramePointers) -> bool {
     let covers = |o: i64, n: u64| off >= o && off.abs_diff(o) < n;
     for e in effects {
         let mut reads: Vec<&Expr> = Vec::new();
@@ -1178,7 +1179,7 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
                         if covers(o, u64::from(ty.bits() / 8).max(1)) {
                             return false;
                         }
-                    } else if a.frame_base(&FramePointers::default()).is_some() {
+                    } else if a.frame_base(held).is_some() {
                         return false;
                     }
                     reads.push(a);
@@ -3827,7 +3828,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         && (t.text.mem.contains_key(&x)
                             || (t.pending.contains(&x)
                                 && pending_live(x)
-                                && !overwritten_first(next, off))
+                                && !overwritten_first(next, off, &sin.pointers))
                             || (t.written.contains(&x) && defined(off)))
                 })
                 .map(|(_, x)| x)
