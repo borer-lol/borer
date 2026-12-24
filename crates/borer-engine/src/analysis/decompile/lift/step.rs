@@ -1262,14 +1262,11 @@ impl Exec<'_, '_> {
             Mnemonic::Fnstsw | Mnemonic::Fstsw
                 if instr.op0_kind() == OpKind::Register
                     && instr.op0_register() == Register::AX
-                    && self.env.fpu_cmp.is_some() =>
+                    && self.env.status.is_some() =>
             {
                 self.reg_write(Register::AX, Expr::Helper(Helper::FpuStatus, Vec::new()));
-                self.status_ah = self
-                    .env
-                    .fpu_cmp
-                    .clone()
-                    .map(|(l, r)| (self.reg_read(Register::AH), Flags::Float(l, r, 64)));
+                let read = self.env.read_status();
+                self.status_ah = read.map(|flags| (self.reg_read(Register::AH), flags));
             }
             Mnemonic::Lahf if self.float_flags && matches!(self.flags, Flags::Float(..)) => {
                 let saved = self.flags.clone();
@@ -1278,10 +1275,9 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Sahf => {
                 let ah = self.reg_read(Register::AH);
-                self.flags = match (self.status_ah.clone(), self.env.fpu_cmp.clone()) {
-                    (Some((held, saved)), _) if held == ah => saved,
-                    (_, Some((l, r))) => Flags::Float(l, r, 64),
-                    (_, None) => Flags::Unknown,
+                self.flags = match self.status_ah.clone() {
+                    Some((held, saved)) if held == ah => saved,
+                    _ => self.env.read_status().unwrap_or(Flags::Unknown),
                 };
             }
             Mnemonic::Cmpss | Mnemonic::Vcmpss | Mnemonic::Cmpsd | Mnemonic::Vcmpsd
