@@ -30,11 +30,15 @@
 
 use std::collections::BTreeSet;
 
+use super::super::arch::X86;
 use super::super::expr::{Flags, Key};
-use super::super::lift::{Callee, EffectKind, Env};
+use super::super::lift::{Callee, EffectKind};
 use super::super::liveness::WHOLE;
+use super::subset::reads_ah;
 use super::term::{self, Term};
-use super::{Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, low, mix};
+use super::{
+    Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, Witness, low, mix,
+};
 use crate::analysis::BasicBlock;
 use crate::analysis::render::preserving_helper;
 use crate::emulate::Stop;
@@ -62,14 +66,17 @@ pub(super) const FLAGS_ELSEWHERE: &str = "flags set in another block";
 ///
 /// # Arguments
 ///
-/// * `start` - What holds at the block's start.
+/// * `w` - The witness.
+/// * `b` - The block's index.
 ///
 /// # Errors
 ///
-/// Why the block is not checked: the offset is unknown, or `ah` holds a
-/// compare of another block ([`FLAGS_ELSEWHERE`]).
-pub(super) fn start_sp(start: &Env) -> Result<i64, &'static str> {
-    if start.status_ah.is_some() {
+/// Why the block is not checked: the offset is unknown, or the block reads
+/// `ah`, which holds a compare of another block ([`FLAGS_ELSEWHERE`]).
+pub(super) fn start_sp(w: &Witness, b: usize) -> Result<i64, &'static str> {
+    let start = w.ins.get(b).ok_or("no witness")?;
+    let code = X86::code(w).and_then(|code| code.get(b));
+    if start.status_ah.is_some() && code.is_some_and(|code| reads_ah(code)) {
         return Err(FLAGS_ELSEWHERE);
     }
     start.sp.ok_or("the stack pointer unknown at its start")

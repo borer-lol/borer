@@ -2786,8 +2786,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if w.flag_readers.get(b).copied().unwrap_or(true) || self.flags_lost(b) {
             return Err(edge::FLAGS_ELSEWHERE);
         }
-        let inn = w.ins.get(b).ok_or("no witness")?;
-        let sp = edge::start_sp(inn)?;
+        let sp = edge::start_sp(w, b)?;
         let effects = self.effects.get(b).ok_or("no effects")?;
         if effects.iter().any(|e| e.kind == EffectKind::Unmodeled) {
             return Err("a statement no effect models");
