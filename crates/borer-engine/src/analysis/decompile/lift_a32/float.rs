@@ -11,6 +11,7 @@
 use super::super::expr::{Expr, Flags, FloatCast, Key, Op, Sign, Ty, UnOp, fold, mask, unary};
 use super::super::floats::float_lane;
 use super::super::helper::Helper;
+use super::super::lift::Status;
 use super::super::lift_a64::mem::{as_integer_bits, bear_width, put_at};
 use super::super::round_to_int::RoundToInt;
 use super::{Lift, offset};
@@ -214,10 +215,10 @@ impl Lift<'_, '_> {
                     as_float(self.float(i, m), ty(vd))
                 });
                 let width = u8::try_from(bits(vd)).ok()?;
-                self.fp_flags = Flags::Float(a, b, width);
+                self.ex.env.status = Some(Status::new(Flags::Float(a, b, width)));
             }
             AOp::Vmrs { rt: PC } => {
-                self.ex.flags = self.fp_flags.clone();
+                self.ex.flags = self.ex.env.read_status().unwrap_or(Flags::Unknown);
             }
             AOp::Vcvt { cvt, vd, vm } => {
                 let x = self.float(i, vm);

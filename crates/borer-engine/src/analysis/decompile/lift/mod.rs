@@ -224,9 +224,9 @@ pub(super) struct Env {
     /// wrote since. The text has no name for that, so the slot's own
     /// variable is not its value.
     pub rooms: BTreeSet<i64>,
-    /// The last x87 compare whose outcome sits in the status word (`fcom`,
-    /// `fcompp`, `ficomp`), until `fnstsw ax; sahf` moves it into the
-    /// flags; `None` where paths disagree.
+    /// The last compare whose outcome sits in the status word (`fcom`,
+    /// `fcompp`, `ficomp`, `vcmp`), until `fnstsw ax; sahf` or `vmrs` moves
+    /// it into the flags; `None` where paths disagree.
     pub status: Option<Status>,
     /// Registers and stack slots some instruction wrote since the last
     /// call, on every path here; empty at the entry, where a register holds
