@@ -2,7 +2,7 @@
 //! four bits: the extension-register loads and stores, the transfers
 //! between core and VFP registers, and the scalar data processing.
 
-use super::{Addr, Cvt, FpOp, FpUn, Index, Offset, Op, PC, Reg};
+use super::{Addr, Cvt, FpOp, FpUn, Index, Offset, Op, PC, Reg, Transfer};
 
 /// One bit of `w`.
 ///
@@ -157,10 +157,7 @@ fn core_move(w: u32, double: bool) -> Op {
         (7, false) if !double && (w >> 16) & 0xf == 1 => Op::Vmsr { rt },
         _ => Op::Neon {
             core: bit(w, 20).then_some(rt),
-            at: None,
-            base: None,
-            bytes: None,
-            stores: false,
+            transfer: None,
         },
     }
 }
@@ -205,13 +202,14 @@ fn transfer_bytes(w: u32) -> Option<u32> {
 ///   (bits 19 to 16) is written back unless bits 3 to 0 are all set, and
 ///   which stores unless bit 21 is set.
 pub(super) fn neon(w: u32, element: bool) -> Op {
-    let rn = core(w, 16);
     Op::Neon {
         core: None,
-        at: element.then_some(rn),
-        base: (element && w & 0xf != 0xf).then_some(rn),
-        bytes: element.then(|| transfer_bytes(w)).flatten(),
-        stores: element && !bit(w, 21),
+        transfer: element.then(|| Transfer {
+            at: core(w, 16),
+            wback: w & 0xf != 0xf,
+            bytes: transfer_bytes(w),
+            stores: !bit(w, 21),
+        }),
     }
 }
 

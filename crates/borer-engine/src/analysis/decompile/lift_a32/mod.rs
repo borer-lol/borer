@@ -45,7 +45,7 @@ use super::lift::{
 use crate::analysis::a32::{decode as decode_at, guarded, skip};
 use crate::analysis::{BlockTerm, Function};
 use crate::fxmap::FxHashMap;
-use crate::isa::a32::{self, Flow, Insn, ItState, Op as AOp, PC, Reg, SKIP, SP};
+use crate::isa::a32::{self, Flow, Insn, ItState, Op as AOp, PC, Reg, SKIP, SP, Transfer};
 use crate::program::Program;
 use flags::Test;
 
@@ -464,7 +464,10 @@ impl Lift<'_, '_> {
                 | AOp::Stm { .. }
                 | AOp::VStore { .. }
                 | AOp::VStm { .. }
-                | AOp::Neon { stores: true, .. }
+                | AOp::Neon {
+                    transfer: Some(Transfer { stores: true, .. }),
+                    ..
+                }
                 | AOp::Msr { sys: Some(_), .. }
                 | AOp::Unknown
         );

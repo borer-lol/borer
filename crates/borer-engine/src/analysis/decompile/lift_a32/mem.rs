@@ -357,7 +357,7 @@ impl Lift<'_, '_> {
             AOp::LoadDual { addr, .. } | AOp::StoreDual { addr, .. } => {
                 (self.address(i, addr).0, DUAL)
             }
-            AOp::Neon { at, bytes, .. } => return at.map(|rn| (self.get(i, rn), bytes)),
+            AOp::Neon { transfer, .. } => return transfer.map(|t| (self.get(i, t.at), t.bytes)),
             AOp::Unknown
             | AOp::Invalid
             | AOp::Mrs { .. }
