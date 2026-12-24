@@ -552,7 +552,7 @@ impl Flags {
     /// # Arguments
     ///
     /// * `pred` - Predicate over the operands.
-    fn any_operand(&self, pred: &dyn Fn(&Expr) -> bool) -> bool {
+    pub(super) fn any_operand(&self, pred: &dyn Fn(&Expr) -> bool) -> bool {
         match self {
             Flags::Cmp(l, r, _)
             | Flags::Float(l, r, _)
