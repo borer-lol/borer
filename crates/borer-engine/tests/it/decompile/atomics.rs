@@ -17,8 +17,36 @@ struct Atomic {
     result: String,
     /// The operands, in order.
     operands: Vec<String>,
-    /// The statement of the first `if` or `return` after it, whole.
-    test: String,
+    /// The lines after it from the first `if` or `return` on, trimmed.
+    after: Vec<String>,
+}
+
+/// Checks that the first of `lines` branches on `holds` and runs `arm` where
+/// it holds.
+///
+/// # Arguments
+///
+/// * `lines` - The lines from an `if` on, trimmed.
+/// * `holds` - The condition `arm` runs under.
+/// * `fails` - Its negation, which the text may branch on instead.
+/// * `arm` - The first statement of that side, which the other lacks.
+///
+/// # Panics
+///
+/// When the branch tests anything else, or runs `arm` on the other side.
+fn runs_under(lines: &[String], holds: &str, fails: &str, arm: &str) {
+    let test = lines.first().map_or_default(String::as_str);
+    let first = lines.iter().skip(1).find(|l| !l.ends_with(':'));
+    let want = if first.is_some_and(|l| l == arm) {
+        holds
+    } else {
+        fails
+    };
+    assert!(
+        test == format!("if ({want}) {{") || test == format!("if (({want})) {{"),
+        "{arm} under {holds}\n{lines:#?}"
+    );
+    assert!(lines.iter().any(|l| l == arm), "{arm}\n{lines:#?}");
 }
 
 impl Atomic {
@@ -38,15 +66,16 @@ impl Atomic {
         let (operands, rest) = after.split_once(");").unwrap_or_default();
         let result = before.split_whitespace().next_back().unwrap_or_default();
         assert!(!result.is_empty(), "{name}\n{text}");
-        let test = rest
+        let after = rest
             .lines()
             .map(str::trim)
-            .find(|l| l.starts_with("if (") || l.starts_with("return "))
-            .unwrap_or_default();
+            .skip_while(|l| !l.starts_with("if (") && !l.starts_with("return "))
+            .map(str::to_owned)
+            .collect();
         Self {
             result: result.to_owned(),
             operands: operands.split(", ").map(str::to_owned).collect(),
-            test: test.to_owned(),
+            after,
             text,
         }
     }
@@ -61,39 +90,37 @@ impl Atomic {
         Self::of(lifted(&program64(code), 0x1_4000_1000), name)
     }
 
-    /// Checks that the statement after the atomic branches on `holds` or on
-    /// its negation `fails`, and on nothing else.
-    ///
-    /// # Arguments
-    ///
-    /// * `holds` - The condition.
-    /// * `fails` - Its negation.
-    ///
-    /// # Panics
-    ///
-    /// When it does not.
-    fn branches_on(&self, holds: &str, fails: &str) {
-        let known = [holds, fails].map(|c| format!("if ({c}) {{"));
-        assert!(known.contains(&self.test), "{known:?}\n{}", self.text);
+    /// Returns the first `if` or `return` after the atomic, whole.
+    fn test(&self) -> &str {
+        self.after.first().map_or_default(String::as_str)
     }
 
-    /// Checks that the text copies `value` into `copy` before the atomic.
+    /// Checks that the text copies `value` into `copy` before the atomic, and
+    /// before it assigns `source`, the variable `value` reads.
     ///
     /// # Arguments
     ///
     /// * `copy` - The variable.
     /// * `value` - What it copies.
+    /// * `source` - The variable whose next value the copy must not take, or
+    ///   the atomic's own result.
     ///
     /// # Panics
     ///
     /// When it does not.
-    fn copies_before(&self, copy: &str, value: &str) {
+    fn copies_before(&self, copy: &str, value: &str, source: &str) {
         let line = format!("{copy} = {value};");
-        let call = format!("{} = ", self.result);
-        let at = self.text.find(&line);
+        let (before, after) = self.text.split_once(&line).unwrap_or_default();
+        let assigned = format!("{source} = ");
+        let exchange = format!("{} = ", self.result);
         assert_ne!(copy, self.result, "{}", self.text);
         assert!(
-            at.is_some_and(|at| self.text[at..].contains(&call)),
+            after.contains(&assigned) && after.contains(&exchange),
+            "{line}\n{}",
+            self.text
+        );
+        assert!(
+            source == self.result || !before.contains(&assigned),
             "{line}\n{}",
             self.text
         );
@@ -117,7 +144,8 @@ fn an_xadd_release_tests_the_count_it_returned() {
         ]),
         0x40_1000,
     );
-    Atomic::of(text, "xadd32").branches_on("eax != 1", "eax == 1");
+    let xadd = Atomic::of(text, "xadd32");
+    runs_under(&xadd.after, "eax != 1", "eax == 1", "return 1;");
 }
 
 /// The sum an `xadd` branches on adds the addend its register held before,
@@ -140,9 +168,10 @@ fn an_xadd_condition_adds_the_register_as_it_was() {
         "xadd32",
     );
     let (old, add) = (&xadd.result, &xadd.operands[1]);
-    xadd.copies_before(add, old);
+    xadd.copies_before(add, old, old);
     let sum = format!("(uint32_t)({old} + {add})");
-    xadd.branches_on(&format!("{sum} == 0"), &format!("{sum} != 0"));
+    let (zero, other) = (format!("{sum} == 0"), format!("{sum} != 0"));
+    runs_under(&xadd.after, &zero, &other, "return 0;");
 }
 
 /// The addend stays the value the register held where another value is
@@ -163,10 +192,12 @@ fn an_xadd_addend_outlives_the_register_it_was_copied_from() {
         "xadd64",
     );
     let (old, add) = (&xadd.result, &xadd.operands[1]);
-    xadd.copies_before(add, "rbx");
-    xadd.branches_on(
-        &format!("{old} + {add} == 0"),
+    xadd.copies_before(add, "rbx", "rbx");
+    runs_under(
+        &xadd.after,
         &format!("{old} + {add} != 0"),
+        &format!("{old} + {add} == 0"),
+        &format!("{old} += rbx;"),
     );
 }
 
@@ -186,7 +217,7 @@ fn an_xadd_carry_adds_at_the_width_of_the_exchange() {
         let xadd = Atomic::in_code(&code, &format!("xadd{bits}"));
         let (old, add) = (&xadd.result, &xadd.operands[1]);
         let want = format!("return uaddo{bits}({old}, {add}) != 0;");
-        assert_eq!(xadd.test, want, "{}", xadd.text);
+        assert_eq!(xadd.test(), want, "{}", xadd.text);
     }
 }
 
@@ -211,7 +242,7 @@ fn an_xadd_sum_is_read_by_every_other_condition() {
         } else {
             format!("return (uint{bits}_t)({old} + {add}) == 0;")
         };
-        assert_eq!(xadd.test, zero, "{}", xadd.text);
+        assert_eq!(xadd.test(), zero, "{}", xadd.text);
         for (setcc, want) in [
             // ASM: sets al
             (0x98, format!("return (int{bits}_t)({old} + {add}) < 0;")),
@@ -226,7 +257,7 @@ fn an_xadd_sum_is_read_by_every_other_condition() {
             ),
         ] {
             let other = lifted_with(setcc);
-            assert_eq!(other.test, want, "{}", other.text);
+            assert_eq!(other.test(), want, "{}", other.text);
         }
     }
 }
@@ -268,18 +299,16 @@ fn an_xadd_zero_beside_its_carry_is_read_at_its_width() {
         format!("(uint32_t)({old} + {add})"),
         format!("uaddo32({old}, {add})"),
     );
-    let holds = format!("{carry} != 0 || {sum} == 0");
-    let fails = format!("{carry} == 0 && {sum} != 0");
-    let test = above
-        .test
-        .replace("((uaddo", "(uaddo")
-        .replace("0)) {", "0) {");
-    let known = [holds, fails].map(|c| format!("if ({c}) {{"));
-    assert!(known.contains(&test), "{known:?}\n{}", above.text);
+    runs_under(
+        &above.after,
+        &format!("{carry} != 0 || {sum} == 0"),
+        &format!("{carry} == 0 && {sum} != 0"),
+        "return 1;",
+    );
 }
 
 /// An atomic of a byte or a word leaves the rest of the register it loads as
-/// it was.
+/// it was, which the whole register stored after it shows.
 #[test]
 fn a_narrow_atomic_keeps_the_rest_of_its_register() {
     let forms: [(&str, &[u8], &str, &str, &str); 5] = [
@@ -306,13 +335,14 @@ fn a_narrow_atomic_keeps_the_rest_of_its_register() {
             "",
         ),
     ];
+    let store: &[u8] = &[0x41, 0x89, 0x00]; // ASM: mov [r8],eax
     for (name, exchange, kept, field, shift) in forms {
         let mov: &[u8] = if name.ends_with("16") {
             &[0xb8, 0x34, 0x12, 0x78, 0x56] // ASM: mov eax,0x56781234
         } else {
             &[0xb8, 0x34, 0x12, 0x00, 0x00] // ASM: mov eax,0x1234
         };
-        let atomic = Atomic::in_code(&[mov, exchange, &[0xc3]].concat(), name);
+        let atomic = Atomic::in_code(&[mov, exchange, store, &[0xc3]].concat(), name);
         let old = &atomic.result;
         let part = if shift.is_empty() {
             format!("({old} & {field})")
@@ -320,12 +350,12 @@ fn a_narrow_atomic_keeps_the_rest_of_its_register() {
             format!("(({old} & {field}){shift})")
         };
         let known = [
-            format!("return {part} | {kept};"),
-            format!("return {kept} | {part};"),
+            format!("*(uint32_t*)a3 = {part} | {kept};"),
+            format!("*(uint32_t*)a3 = {kept} | {part};"),
         ];
         assert_ne!(old, "rax", "{}", atomic.text);
         assert!(
-            known.iter().any(|k| *k == atomic.test),
+            known.iter().any(|k| atomic.text.contains(k)),
             "{known:?}\n{}",
             atomic.text
         );
@@ -349,9 +379,9 @@ fn a_cmpxchg_result_is_compared_with_the_value_loaded_before() {
         "cmpxchg64",
     );
     let (old, expected) = (&exchange.result, &exchange.operands[1]);
-    exchange.copies_before(expected, "*(uint64_t*)a1");
+    exchange.copies_before(expected, "*(uint64_t*)a1", old);
     assert_eq!(exchange.operands[2], format!("{expected} + 1"));
-    assert_eq!(exchange.test, format!("return {old} == {expected};"));
+    assert_eq!(exchange.test(), format!("return {old} == {expected};"));
 }
 
 /// So does it where the register that held the loaded value is read later.
@@ -362,18 +392,20 @@ fn a_cmpxchg_result_read_later_is_not_compared_with_itself() {
             0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
             0x48, 0x8d, 0x50, 0x01, // ASM: lea rdx,[rax+1]
             0xf0, 0x48, 0x0f, 0xb1, 0x11, // ASM: lock cmpxchg [rcx],rdx
-            0x74, 0x03, // ASM: je 0x140001011
-            0x48, 0x01, 0xc0, // ASM: add rax,rax
+            0x74, 0x04, // ASM: je 0x140001012
+            0x48, 0x83, 0xc0, 0x05, // ASM: add rax,5
             0xc3, // ASM: ret
         ],
         "cmpxchg64",
     );
     let (old, expected) = (&exchange.result, &exchange.operands[1]);
-    exchange.copies_before(expected, "*(uint64_t*)a1");
+    exchange.copies_before(expected, "*(uint64_t*)a1", old);
     assert_eq!(exchange.operands[2], format!("{expected} + 1"));
-    exchange.branches_on(
-        &format!("{old} == {expected}"),
+    runs_under(
+        &exchange.after,
         &format!("{old} != {expected}"),
+        &format!("{old} == {expected}"),
+        &format!("{old} += 5;"),
     );
 }
 
@@ -394,11 +426,13 @@ fn a_cmpxchg_expected_value_outlives_the_register_it_was_copied_from() {
         "cmpxchg64",
     );
     let (old, expected) = (&exchange.result, &exchange.operands[1]);
-    exchange.copies_before(expected, "rbx");
+    exchange.copies_before(expected, "rbx", "rbx");
     assert_eq!(exchange.operands[2], "a2", "{}", exchange.text);
-    exchange.branches_on(
+    runs_under(
+        &exchange.after,
         &format!("{old} == {expected}"),
         &format!("{old} != {expected}"),
+        &format!("{old} += rbx;"),
     );
 }
 
@@ -419,9 +453,10 @@ fn a_locked_add_carry_reads_the_operand_loaded_before() {
         "atomic_add32",
     );
     let (sum, operand) = (&add.result, &add.operands[1]);
-    add.copies_before(operand, "*(uint32_t*)a2");
+    add.copies_before(operand, "*(uint32_t*)a2", sum);
     let carry = format!("uaddo32({sum} - {operand}, {operand})");
-    add.branches_on(&format!("{carry} != 0"), &format!("{carry} == 0"));
+    let (carried, clear) = (format!("{carry} != 0"), format!("{carry} == 0"));
+    runs_under(&add.after, &carried, &clear, "return 1;");
 }
 
 /// A locked decrement tested for zero needs no copy: its own result says it.
@@ -439,9 +474,12 @@ fn a_locked_decrement_tests_its_result() {
         "atomic_sub32",
     );
     assert_eq!(dec.operands[1], "1", "{}", dec.text);
-    dec.test = dec.test.replace("(uint32_t)", "");
-    let new = &dec.result;
-    dec.branches_on(&format!("{new} == 0"), &format!("{new} != 0"));
+    dec.after[0] = dec.after[0].replace("(uint32_t)", "");
+    let (held, freed) = (
+        format!("{} != 0", dec.result),
+        format!("{} == 0", dec.result),
+    );
+    runs_under(&dec.after, &held, &freed, "return 1;");
 }
 
 /// The carry of a locked `bts` is the bit read before the store.
@@ -459,15 +497,18 @@ fn a_locked_bit_set_tests_the_bit_read_before_its_store() {
         0x1_4000_1000,
     );
     let (before, after) = text.split_once("|= 8;").unwrap_or_default();
-    let test = after.lines().find(|l| l.contains("if (")).unwrap_or("");
-    let bit = test
-        .trim()
-        .trim_start_matches("if (")
-        .split_whitespace()
-        .next()
+    let lines: Vec<String> = after
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .skip_while(|l| !l.starts_with("if ("))
+        .collect();
+    let bit = lines
+        .first()
+        .and_then(|l| l.strip_prefix("if ("))
+        .and_then(|l| l.split_whitespace().next())
         .unwrap_or_default();
-    let known = ["!=", "=="].map(|rel| format!("if ({bit} {rel} 0) {{"));
-    assert!(known.contains(&test.trim().to_owned()), "{text}");
+    let (set, clear) = (format!("{bit} != 0"), format!("{bit} == 0"));
+    runs_under(&lines, &set, &clear, "return 1;");
     let read = before
         .lines()
         .find(|l| l.contains(&format!("{bit} = ")))
@@ -544,16 +585,17 @@ fn an_xadd_of_a_slot_agrees_with_the_emulator() {
 /// overwrites.
 #[test]
 fn an_xadd_through_a_pointer_agrees_with_the_emulator() {
-    let code: &[u8] = &[
-        0x0f, 0xc1, 0x01, // ASM: xadd [rcx],eax
-        0x72, 0x03, // ASM: jb 0x140001008
-        0x31, 0xc0, // ASM: xor eax,eax
-        0xc3, // ASM: ret
-        0xc3, // ASM: ret
+    let forms: [&[u8]; 2] = [
+        &[0x0f, 0xc1, 0x01],       // ASM: xadd [rcx],eax
+        &[0x48, 0x0f, 0xc1, 0x00], // ASM: xadd [rax],rax
     ];
-    for seed in 1..=16 {
-        let v = agreed(code, seed);
-        let stores = v.facts.get(&Fact::Store).map_or(0, |t| t.store_loads);
-        assert_eq!(stores, 1, "seed {seed}: {}", verify_tsv(&v));
+    for form in forms {
+        let tail: &[u8] = &[0x72, 0x03, 0x31, 0xc0, 0xc3, 0xc3]; // ASM: jb +3; xor eax,eax; ret; ret
+        let code = [form, tail].concat();
+        for seed in 1..=16 {
+            let v = agreed(&code, seed);
+            let stores = v.facts.get(&Fact::Store).map_or(0, |t| t.store_loads);
+            assert_eq!(stores, 1, "seed {seed}: {}", verify_tsv(&v));
+        }
     }
 }
