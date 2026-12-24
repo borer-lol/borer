@@ -8,8 +8,9 @@
 //! the `v` registers' low lanes), where a call or a jump goes, and which
 //! registers a call changes. A block holding an instruction the lifter
 //! writes as a statement of its own (an `mrs` or `msr` of a system
-//! register other than `TPIDR_EL0` and `NZCV`, a supervisor call) or a
-//! vector form it leaves unmodeled is not checked.
+//! register other than `TPIDR_EL0` and `NZCV`, a supervisor call of a
+//! system other than Linux) or a vector form it leaves unmodeled is not
+//! checked.
 
 use super::arch::A64;
 use super::expr::Key;
@@ -99,7 +100,10 @@ fn reg_value(emu: &Machine<'_>, r: Reg) -> Option<u64> {
 /// leaves alone.
 ///
 /// An `mrs` or `msr` of `TPIDR_EL0` or `NZCV` is modeled. Any other system
-/// register, and a supervisor call, is a statement of its own.
+/// register is a statement of its own. A call out of the program the lifter
+/// left as its assembly is refused by that line's effect
+/// ([`super::lift::EffectKind::Unmodeled`]) before this is asked, so one
+/// asked about here is modeled.
 ///
 /// # Arguments
 ///
@@ -111,14 +115,12 @@ fn reg_value(emu: &Machine<'_>, r: Reg) -> Option<u64> {
 fn checked(i: &Insn) -> Result<(), &'static str> {
     let own_statement =
         matches!(i.mnemonic, Mnemonic::Mrs | Mnemonic::Msr) && !super::lift_a64::modeled_system(i);
-    let svc_zero = i.mnemonic == Mnemonic::Svc && matches!(i.operands.first(), Some(Opnd::Imm(0)));
     match i.op {
-        a64::Op::Syscall if svc_zero => Ok(()),
-        a64::Op::Syscall | a64::Op::Eret | a64::Op::Trap | a64::Op::Invalid => {
+        a64::Op::Eret | a64::Op::Trap | a64::Op::Invalid => {
             Err("an instruction outside every checked form")
         }
         a64::Op::Sve | a64::Op::Sme => Err(OUTSIDE_FLOAT),
-        a64::Op::Nop | a64::Op::Bti => Ok(()),
+        a64::Op::Syscall | a64::Op::Nop | a64::Op::Bti => Ok(()),
         a64::Op::B
         | a64::Op::BCond(_)
         | a64::Op::Cbz

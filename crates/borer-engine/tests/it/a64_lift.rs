@@ -91,6 +91,24 @@ fn compared(v: &Verified, fact: Fact) -> usize {
     v.facts.get(&fact).map_or(0, |t| t.compared)
 }
 
+/// `svc #0` in code of no format is a statement the lifter does not model,
+/// though the machine answers it as Linux does, so its block is set aside
+/// and no `x0` is compared.
+#[test]
+fn a_supervisor_call_of_no_known_system_is_set_aside() {
+    // ASM: svc #0; ret
+    let p = image(&[0xd400_0001, 0xd65f_03c0]);
+    let v = verify(&p, &Analysis::compute(&p), &[BASE], 1);
+    assert!(v.mismatches.is_empty(), "{}", verify_tsv(&v));
+    assert_eq!(
+        v.skipped.into_iter().collect::<Vec<_>>(),
+        [(
+            "a system instruction the lifter writes as a statement",
+            1_usize
+        )]
+    );
+}
+
 /// The carry reads by what set it.
 ///
 /// A compare's carry is set when nothing borrows and an addition's is its

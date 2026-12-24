@@ -397,12 +397,9 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The supervisor call.
     fn supervisor(&mut self, i: &Insn) -> Option<()> {
-        if i.mnemonic != Mnemonic::Svc || !self.ex.ctx.program.calls_linux() {
+        if !super::modeled_call(self.ex.ctx.program, i) {
             return None;
         }
-        let Opnd::Imm(0) = i.operands[0] else {
-            return None;
-        };
         let nr = self.read(Reg::X(8));
         if let Expr::Const(n) = nr
             && !matches!(n, 93 | 94)

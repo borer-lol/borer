@@ -22,6 +22,7 @@ use crate::emulate::a64::{SYSREG_NZCV, SYSREG_TPIDR_EL0};
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
 use crate::num::lo8;
+use crate::program::Program;
 
 /// Bit 31 of an `NZCV` word: the N flag.
 const N_BIT: u64 = 31;
@@ -583,6 +584,17 @@ pub(in crate::analysis::decompile) fn modeled_system(i: &Insn) -> bool {
     let known = field == SYSREG_TPIDR_EL0 || field == SYSREG_NZCV;
     (i.mnemonic == Mnemonic::Mrs && known)
         || (i.mnemonic == Mnemonic::Msr && known && register_form)
+}
+
+/// Tells whether a call out of the program is one the lifter models:
+/// `svc #0` in a Linux image. Any other stays its assembly.
+///
+/// # Arguments
+///
+/// * `program` - The image, for the system it calls.
+/// * `i` - The instruction.
+pub(in crate::analysis::decompile) fn modeled_call(program: &Program, i: &Insn) -> bool {
+    i.mnemonic == Mnemonic::Svc && i.operands[0] == Opnd::Imm(0) && program.calls_linux()
 }
 
 /// The `NZCV` word the flags hold, in bits 28 to 31.

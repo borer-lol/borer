@@ -35,7 +35,7 @@ mod shape;
 mod simd;
 mod step;
 
-pub(in crate::analysis::decompile) use flags::modeled_system;
+pub(in crate::analysis::decompile) use flags::{modeled_call, modeled_system};
 pub(in crate::analysis::decompile) use live::effects;
 pub(in crate::analysis::decompile) use shape::{
     INT_ARGS, RESULT_REG, arg_reg, built as built_shape, callee_shape, decode_blocks, entry_env,
