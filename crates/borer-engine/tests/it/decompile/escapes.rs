@@ -87,6 +87,9 @@ fn a_store_is_written_out_before_a_call_given_the_address_a_loop_moved() {
     ]);
     let text = lifted(&down, 0x1_4000_1000);
     ordered(&text, "local_10 = a2;", "sub_140001027(");
+    for p in [up, down] {
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
 }
 
 /// So may a call given a written out address with an unbounded index, which
@@ -109,6 +112,7 @@ fn a_store_is_written_out_before_a_call_given_an_address_with_no_floor() {
     ]);
     let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "local_20 = a3;", "sub_140001025(");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 
 /// So may a call given a frame address an unbounded index was taken off.

@@ -2186,7 +2186,8 @@ mod tests {
     }
 
     /// A join no edge moves a pointer over keeps what the meet joined, which
-    /// is what its edges would give, less the blocks' own temporaries.
+    /// is what its edges would give, less the blocks' own temporaries. Met
+    /// again in a loop, it loses no pointer it had.
     #[test]
     fn a_join_that_moves_no_pointer_keeps_what_the_meet_joined() {
         let mut draw = Rng(0x2545_f491_4f6c_dd1d);
@@ -2209,9 +2210,13 @@ mod tests {
                     .map(|(&k, v)| (k, v))
                     .collect(),
             });
+            let had = drawn_env(&mut draw);
+            let last = (draw.below(2) == 0).then_some(&had);
             let (mut from_meet, mut from_edges) = (met.clone(), met);
-            from_meet.join_pointers(None, None);
-            from_edges.join_pointers(Some(&edges), None);
+            from_meet.join_pointers(None, last);
+            from_edges.join_pointers(Some(&edges), last);
+            let points = |k: Key| from_meet.pointers.of(&Expr::Var(k)).is_some();
+            assert!(last.is_none_or(|l| l.pointers.entries().all(|(k, _)| points(k))));
             assert_eq!(from_meet.pointers, from_edges.pointers);
             assert_eq!(from_meet.pointers.of(&Expr::Var(own)), None);
             kept += usize::from(from_meet.pointers != Env::unknown().pointers);
