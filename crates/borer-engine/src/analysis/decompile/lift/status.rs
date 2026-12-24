@@ -19,7 +19,7 @@ impl Status {
     /// # Arguments
     ///
     /// * `flags` - The flags it becomes.
-    pub(super) fn new(flags: Flags) -> Self {
+    pub(in crate::analysis::decompile) fn new(flags: Flags) -> Self {
         Self { flags, read: false }
     }
 
