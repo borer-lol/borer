@@ -144,19 +144,41 @@ impl BitOrAssign for RegSet {
     }
 }
 
-/// The registers and stack slots some instruction wrote, and the registers
-/// a parameter arrived in that still hold it or what replaced it.
+/// The registers and stack slots some instruction wrote, and the system call
+/// argument registers a parameter arrived in that still hold it or what
+/// replaced it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Written {
     /// The registers.
     registers: RegSet,
     /// The offsets of the slots.
     slots: BTreeSet<i64>,
-    /// The registers written and those a parameter arrived in.
-    passed: RegSet,
+    /// The registers written and those a parameter arrived in, of those with
+    /// a [`Written::passed_bit`].
+    passed: u64,
 }
 
 impl Written {
+    /// Returns the bit in [`Written::passed`] that stands for a register.
+    ///
+    /// The first word of a [`RegSet`] is enough: every register a system
+    /// call takes an argument in has a [`code`] below 64, `r10` the last.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    ///
+    /// # Returns
+    ///
+    /// The bit, or 0 for a register of a later word and for a variable that
+    /// is no register.
+    fn passed_bit(k: Key) -> u64 {
+        match RegSet::bit(k) {
+            Some((0, bit)) => bit,
+            _ => 0,
+        }
+    }
+
     /// Tells whether a register or slot was written.
     ///
     /// # Arguments
@@ -175,23 +197,25 @@ impl Written {
         }
     }
 
-    /// Tells whether a register was written, or still holds the parameter it
-    /// arrived with, on each path here.
+    /// Tells whether a system call's argument register was written, or still
+    /// holds the parameter it arrived with, on each path here.
     ///
     /// # Arguments
     ///
-    /// * `k` - The variable; one that is no register never does.
+    /// * `k` - The variable; one without a [`Written::passed_bit`] never
+    ///   does.
     pub(super) fn passes(&self, k: &Key) -> bool {
-        self.passed.contains(k)
+        self.passed & Self::passed_bit(*k) != 0
     }
 
     /// Notes that a parameter arrives in a register.
     ///
     /// # Arguments
     ///
-    /// * `k` - The register.
+    /// * `k` - The register; one without a [`Written::passed_bit`] is passed
+    ///   over.
     pub(in crate::analysis::decompile) fn pass(&mut self, k: Key) {
-        self.passed.insert(k);
+        self.passed |= Self::passed_bit(k);
     }
 
     /// Notes a write.
@@ -212,7 +236,7 @@ impl Written {
             | Key::Tmp(_)
             | Key::Param(_) => {
                 self.registers.insert(k);
-                self.passed.insert(k);
+                self.passed |= Self::passed_bit(k);
             }
         }
     }
@@ -235,7 +259,7 @@ impl Written {
             | Key::Tmp(_)
             | Key::Param(_) => {
                 self.registers.remove(k);
-                self.passed.remove(k);
+                self.passed &= !Self::passed_bit(*k);
             }
         }
     }
@@ -393,6 +417,44 @@ mod tests {
         one.clear();
         assert!(held(|k| one.contains(k) || one.passes(k)).is_empty());
         assert!(slots(&one).is_empty());
+    }
+
+    /// Every register a system call takes an argument in is told as passed.
+    ///
+    /// It is so whether a parameter arrived in it or it was written, by
+    /// itself and where one path did each; a register outside them is told
+    /// as written alone.
+    #[test]
+    fn every_system_call_argument_register_is_told_as_passed() {
+        use Register::{
+            EBP, EBX, ECX, EDI, EDX, ESI, R8, R9, R10, RBP, RBX, RCX, RDI, RDX, RSI, XMM0,
+        };
+        let x86 = [
+            RDI, RSI, RDX, R10, R8, R9, RBX, RCX, RBP, EBX, ECX, EDX, ESI, EDI, EBP,
+        ];
+        let keys: Vec<Key> = x86
+            .into_iter()
+            .map(Key::Reg)
+            .chain((0..8).map(|n| Key::A64(a64::Reg::X(n))))
+            .collect();
+        for &k in &keys {
+            let (mut arrived, mut wrote) = (Written::default(), Written::default());
+            arrived.pass(k);
+            wrote.insert(k);
+            assert!(arrived.passes(&k) && !arrived.contains(&k), "{k:?}");
+            assert!(wrote.passes(&k) && wrote.contains(&k), "{k:?}");
+            arrived.meet(&wrote);
+            assert!(arrived.passes(&k) && !arrived.contains(&k), "{k:?}");
+            arrived.remove(&k);
+            assert_eq!(arrived, Written::default(), "{k:?}");
+        }
+        for k in [Key::Reg(XMM0), Key::A64(a64::Reg::V(0))] {
+            let mut wrote = Written::default();
+            wrote.pass(k);
+            assert_eq!(wrote, Written::default(), "{k:?}");
+            wrote.insert(k);
+            assert!(wrote.contains(&k) && !wrote.passes(&k), "{k:?}");
+        }
     }
 
     /// A set holds the registers put in it and no other, a meet keeps what
