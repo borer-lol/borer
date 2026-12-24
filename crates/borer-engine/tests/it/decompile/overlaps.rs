@@ -108,7 +108,36 @@ fn ordered(text: &str, first: &str, then: &str) {
     );
 }
 
-/// Checks that `text` names a slot nowhere after a store over its bytes.
+/// Checks that `text` assigns what a slot holds to some variable before a
+/// store over its bytes.
+///
+/// # Arguments
+///
+/// * `text` - The lifted text.
+/// * `store` - The store, as the text spells it.
+/// * `slot` - The slot, as the text spells it.
+///
+/// # Returns
+///
+/// The text after the store.
+///
+/// # Panics
+///
+/// When the store is missing or the slot is not read before it.
+fn read_before<'t>(text: &'t str, store: &str, slot: &str) -> &'t str {
+    let reads = |line: &str| {
+        line.split_once(" = ")
+            .is_some_and(|(_, v)| v.contains(slot))
+    };
+    let after = text
+        .split_once(store)
+        .and_then(|(before, after)| before.lines().any(reads).then_some(after));
+    assert!(after.is_some(), "{slot} read before {store}\n{text}");
+    after.unwrap_or_default()
+}
+
+/// Checks that `text` reads a slot before a store over its bytes, and
+/// names it nowhere after.
 ///
 /// # Arguments
 ///
@@ -118,11 +147,11 @@ fn ordered(text: &str, first: &str, then: &str) {
 ///
 /// # Panics
 ///
-/// When the store is missing or the slot is named after it.
+/// When the store is missing, the slot is not read before it or it is named
+/// after it.
 fn unread_after(text: &str, store: &str, slot: &str) {
-    let after = text.split_once(store).map(|(_, rest)| rest);
     assert!(
-        after.is_some_and(|rest| !rest.contains(slot)),
+        !read_before(text, store, slot).contains(slot),
         "{slot} after {store}\n{text}"
     );
 }
@@ -610,6 +639,65 @@ fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
         ],
     );
     unread_after(&text, "local_8 = *(double*)a1;", "local_8");
+}
+
+/// A register that holds a slot's old low half is kept where the operand
+/// reads the high half, past the end of the store over the low one.
+#[test]
+fn a_low_half_read_beside_the_high_half_agrees_with_the_emulator() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+        0x44, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8d
+        0x33, 0x44, 0x24, 0x0c, // ASM: xor eax,[rsp+0xc]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// So is one that holds bytes of a 32-byte store where the operand reads
+/// others of it.
+#[test]
+fn a_register_is_read_before_the_store_a_wide_tail_writes_out() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0xc5, 0xfc, 0x10, 0x01, // ASM: vmovups ymm0,[rcx]
+            0xc5, 0xfc, 0x11, 0x44, 0x24, 0x30, // ASM: vmovups [rsp+0x30],ymm0
+            0x8b, 0x44, 0x24, 0x40, // ASM: mov eax,[rsp+0x40]
+            0x48, 0x89, 0x54, 0x24, 0x40, // ASM: mov [rsp+0x40],rdx
+            0x33, 0x44, 0x24, 0x48, // ASM: xor eax,[rsp+0x48]
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    read_before(&text, "local_30 = a2;", "&local_40");
+}
+
+/// So is the index of a bit string, whose word may be any slot.
+#[test]
+fn a_bit_index_is_read_before_the_store_its_bit_string_writes_out() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x89, 0x54, 0x24, 0x18, // ASM: mov [rsp+0x18],edx
+            0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+            0x74, 0x05, // ASM: je 0x140001012
+            0x44, 0x89, 0x44, 0x24, 0x18, // ASM: mov [rsp+0x18],r8d
+            0x8b, 0x44, 0x24, 0x18, // ASM: mov eax,[rsp+0x18]
+            0x44, 0x89, 0x4c, 0x24, 0x18, // ASM: mov [rsp+0x18],r9d
+            0x0f, 0xa3, 0x44, 0x24, 0x10, // ASM: bt [rsp+0x10],eax
+            0x0f, 0x92, 0xc0, // ASM: setb al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    unread_after(&text, "local_8 = a4;", "local_8");
 }
 
 /// A store only the upper half of a 32-byte load reads is no dead store.

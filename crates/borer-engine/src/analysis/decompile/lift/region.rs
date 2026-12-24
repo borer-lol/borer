@@ -219,6 +219,40 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the slot of the wide store that wrote bytes of a range past
+    /// its first sixteen, if one did.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The range's first offset.
+    /// * `end` - The offset it ends before.
+    fn wide_store_over(&self, k: i64, end: i64) -> Option<i64> {
+        self.env
+            .wide_stores
+            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
+            .find(|(_, tail)| tail.end > k)
+            .map(|(_, tail)| tail.slot)
+    }
+
+    /// Returns the lowest offset a store a slot's read writes out may
+    /// cover: the read's own, or the start of the store it is read as a
+    /// view of ([`Exec::read_wide_tail`], [`Exec::slot_view`]), which a
+    /// later, shorter store there no longer reaches past.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The offset read.
+    /// * `bytes` - The read's length.
+    fn read_start(&self, k: i64, bytes: i64) -> i64 {
+        let viewed = self
+            .slot_def
+            .range(k.saturating_sub(STORE_BYTES_MAX)..k)
+            .find(|&(&d, &n)| d.saturating_add(n) > k)
+            .map(|(&d, _)| d);
+        let wide = self.wide_store_over(k, k.saturating_add(bytes));
+        viewed.into_iter().chain(wide).fold(k, i64::min)
+    }
+
     /// Reads bytes a `ymm` or `zmm` store wrote past the first sixteen,
     /// through the slot stored: after `vmovups [rsp+0x30], ymm0` the qword
     /// at `[rsp+0x48]` is `*(uint64_t*)(&local_48 + 0x18)`, and `local_30`
@@ -237,12 +271,7 @@ impl Exec<'_, '_> {
     /// The read, or `None` when it touches no such bytes.
     pub(super) fn read_wide_tail(&mut self, k: i64, ty: Ty) -> Option<Expr> {
         let end = k.saturating_add(bytes_of(ty.bits()));
-        let slot = self
-            .env
-            .wide_stores
-            .range(k.saturating_sub(STORE_BYTES_MAX)..end)
-            .find(|(_, tail)| tail.end > k)
-            .map(|(_, tail)| tail.slot)?;
+        let slot = self.wide_store_over(k, end)?;
         let into = u64::try_from(k.checked_sub(slot)?).ok()?;
         let len = u64::try_from(end.checked_sub(slot)?).ok()?;
         self.note_slot(slot, Ty::U128);
@@ -414,8 +443,8 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns the memory operand an instruction reads of the frame: its
-    /// index and its address.
+    /// Returns the address of the memory operand an instruction reads of the
+    /// frame, for a bit string the word its bit index names.
     ///
     /// # Arguments
     ///
@@ -424,12 +453,18 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` when it reads no memory operand, or none of the frame.
-    pub(super) fn frame_read(&mut self, instr: &Instruction) -> Option<(u32, Expr)> {
+    pub(super) fn frame_read(&mut self, instr: &Instruction) -> Option<Expr> {
         let op = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory)?;
-        let addr = self.addr(instr, op);
+        let word = match instr.mnemonic() {
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                self.bit_string(instr, op_bits(instr))
+            }
+            _ => None,
+        };
+        let addr = word.map_or_else(|| self.addr(instr, op), |(addr, _)| addr);
         let reads =
             Self::frame_base(&addr).is_some() && access_reads(self.info.info(instr).op_access(op));
-        reads.then_some((op, addr))
+        reads.then_some(addr)
     }
 
     /// Settles the frame before a load whose value has no model: the stores
@@ -470,24 +505,24 @@ impl Exec<'_, '_> {
         if self.ctx.symbolic_only || settled || (unread && flags == 0) {
             return;
         }
-        let Some((op, addr)) = self.frame_read(instr) else {
+        let Some(addr) = self.frame_read(instr) else {
             return;
         };
-        let bits = Self::mem_ty(instr).bits();
-        let held: Vec<Key> = match addr {
-            Expr::Sp(k) => self
-                .stores_over(k, operand_bytes(instr))
-                .into_iter()
-                .filter(|&(o, stored)| o != k || stored != bits)
-                .map(|(o, _)| Key::Slot(o))
-                .filter(|k| self.env.vals.contains_key(k))
-                .collect(),
-            _ => Self::region(&addr, None, false)
-                .into_iter()
-                .flat_map(|region| self.pending_stores(region.first(), region))
-                .map(Key::Slot)
-                .collect(),
+        let (ty, bytes) = (Self::mem_ty(instr), operand_bytes(instr));
+        let Some(region) = (match addr {
+            Expr::Sp(k) => Some(Region::Span(
+                self.read_start(k, bytes),
+                k.saturating_add(bytes),
+            )),
+            _ => Self::region(&addr, None, false),
+        }) else {
+            return;
         };
+        let held: Vec<Key> = self
+            .pending_stores(region.first(), region)
+            .filter(|o| addr != Expr::Sp(*o) || self.env.slot_bits.get(o) != Some(&ty.bits()))
+            .map(Key::Slot)
+            .collect();
         let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
         if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
             return;
@@ -507,9 +542,9 @@ impl Exec<'_, '_> {
         let flags_needed = self.flags_needed;
         self.flags_needed |= flags;
         if matches!(addr, Expr::Sp(_)) {
-            self.mem_read(instr, op);
+            self.read_operand(addr, ty, bytes);
         } else {
-            self.settle_load(&addr, i64::MAX);
+            self.write_out_slots(region);
         }
         self.flags_needed = flags_needed;
         if let Some(needed) = self.regs_needed.as_mut() {

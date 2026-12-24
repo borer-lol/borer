@@ -1500,7 +1500,7 @@ impl Exec<'_, '_> {
     ///
     /// The word's address and the bit within it, or `None` when the base is
     /// a register or the offset an immediate (which wraps at the width).
-    fn bit_string(&mut self, instr: &Instruction, bits: u8) -> Option<(Expr, Expr)> {
+    pub(super) fn bit_string(&mut self, instr: &Instruction, bits: u8) -> Option<(Expr, Expr)> {
         if instr.op0_kind() != OpKind::Memory || instr.op1_kind() != OpKind::Register {
             return None;
         }
@@ -1741,7 +1741,7 @@ impl Exec<'_, '_> {
             let writes_memory = info.used_memory().iter().any(|m| access_writes(m.access()));
             (written, sp_written, writes_memory)
         };
-        if let Some((_, addr)) = self.frame_read(instr) {
+        if let Some(addr) = self.frame_read(instr) {
             self.settle_load(&addr, operand_bytes(instr));
         }
         if sp_written {
