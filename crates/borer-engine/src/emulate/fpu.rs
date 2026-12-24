@@ -160,6 +160,10 @@ const FPU_EQUAL: u64 = 0x4000;
 /// The bits after a compare with a NaN: `C3`, `C2` and `C0`.
 const FPU_UNORDERED: u64 = 0x4500;
 
+/// The bit `fsincos` and `fptan` set over an operand out of range, and clear
+/// over one they took: `C2`.
+const FPU_REFUSED: u64 = 0x0400;
+
 /// The magnitude from which `fsincos` and `fptan` take no operand: 2^63.
 const FPU_TRIG_RANGE: f64 = 9_223_372_036_854_775_808.0;
 
@@ -476,7 +480,8 @@ impl Emulator<'_> {
     }
 
     /// `fsincos` and `fptan`: the sine or the tangent of `st(0)` in its
-    /// place, the cosine or 1.0 pushed. An operand out of range stays.
+    /// place, the cosine or 1.0 pushed. An operand out of range stays, nothing
+    /// is pushed, and `C2` says so.
     ///
     /// # Arguments
     ///
@@ -484,8 +489,10 @@ impl Emulator<'_> {
     pub(super) fn fpu_trig(&mut self, m: Mnemonic) {
         let x = self.st(0);
         if x.is_finite() && x.abs() >= FPU_TRIG_RANGE {
+            self.fpu_order |= FPU_REFUSED;
             return;
         }
+        self.fpu_order &= !FPU_REFUSED;
         let (below, top) = if m == Mnemonic::Fsincos {
             (x.sin(), x.cos())
         } else {
@@ -547,7 +554,7 @@ impl Emulator<'_> {
         Ok(None)
     }
 
-    /// The x87 status word: the last compare's outcome and the index of
+    /// The x87 status word: the condition bits and the index of
     /// `st(0)`. The exceptions are not modeled, and read as none.
     pub(super) fn fpu_status(&self) -> u64 {
         self.fpu_order | from_usize(self.fpu_top) << 11

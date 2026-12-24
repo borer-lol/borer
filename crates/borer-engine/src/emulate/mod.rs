@@ -418,7 +418,7 @@ pub struct Emulator<'a> {
     fpu: [f64; 8],
     /// Index of `st(0)` in `fpu`, decremented by a push as the hardware does.
     fpu_top: usize,
-    /// The bits of the x87 status word the last compare set.
+    /// The condition bits of the x87 status word.
     fpu_order: u64,
     /// The six segment registers `es` first, as zero-extended selectors.
     ///
