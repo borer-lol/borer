@@ -1523,18 +1523,7 @@ impl<'a> Exec<'_, 'a> {
         let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], Some(rax_key));
         self.clobber_around(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
         self.declare(rax_key, self.word_ty());
-        let n = self.names();
-        emit_line!(
-            self,
-            format!(
-                "{} = cmpxchg{bits}({}, {}, {});",
-                n.key(rax_key),
-                loc.render(&n),
-                expected.render(&n),
-                new.render(&n)
-            )
-        );
-        self.record(EffectKind::Unmodeled);
+        self.atomic_line(rax_key, &format!("cmpxchg{bits}"), &[&loc, &expected, &new]);
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
             Flags::Cmp(Expr::Var(rax_key), expected, bits)
         } else {
@@ -1576,6 +1565,22 @@ impl<'a> Exec<'_, 'a> {
             self.settle_atomic(addr, ty, flight);
         }
         loc
+    }
+
+    /// Writes an atomic as the line `result = name(operands);`.
+    ///
+    /// # Arguments
+    ///
+    /// * `result` - The variable it assigns.
+    /// * `name` - The intrinsic's name.
+    /// * `operands` - Its operands, the memory first.
+    fn atomic_line(&mut self, result: Key, name: &str, operands: &[&Expr]) {
+        let n = self.names();
+        emit_line!(self, {
+            let shown: Vec<String> = operands.iter().map(|e| e.render(&n)).collect();
+            format!("{} = {name}({});", n.key(result), shown.join(", "))
+        });
+        self.record(EffectKind::Unmodeled);
     }
 
     /// Forgets the register an atomic loads, keeping right the operands the
@@ -1658,17 +1663,7 @@ impl<'a> Exec<'_, 'a> {
         let mut loc = self.atomic_location(instr, &mut flight, Some(key));
         self.clobber_around(key, &mut loc, &mut flight, bits);
         self.declare(key, self.word_ty());
-        let n = self.names();
-        emit_line!(
-            self,
-            format!(
-                "{} = xadd{bits}({}, {});",
-                n.key(key),
-                loc.render(&n),
-                add.render(&n)
-            )
-        );
-        self.record(EffectKind::Unmodeled);
+        self.atomic_line(key, &format!("xadd{bits}"), &[&loc, &add]);
         (known.unwrap_or(Expr::Var(key)), add)
     }
 
@@ -1721,17 +1716,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let key = Key::Tmp(id);
         self.declare(key, Self::mem_ty(instr));
-        let n = self.names();
-        emit_line!(
-            self,
-            format!(
-                "{} = atomic_{name}{bits}({}, {});",
-                n.key(key),
-                loc.render(&n),
-                v.render(&n)
-            )
-        );
-        self.record(EffectKind::Unmodeled);
+        self.atomic_line(key, &format!("atomic_{name}{bits}"), &[&loc, &v]);
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
