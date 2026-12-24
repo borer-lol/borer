@@ -304,6 +304,117 @@ fn an_x87_swap_parks_a_double() {
     assert!(!text.contains("uint32_t tmp"), "{text}");
 }
 
+/// An x87 compare reads a single as the number it holds, a register at the
+/// depth named and an integer converted, in the lifter and the emulator
+/// alike, whichever instruction reads the outcome.
+///
+/// The lift once stated the compare as one of doubles and left its singles
+/// unwidened, so the check read the bits of a negative single as a small
+/// positive double. Half the sixteen seeds' singles are negative.
+#[test]
+fn x87_compares_agree_with_the_emulator() {
+    let runs: [&[u8]; 8] = [
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xd8, 0x58, 0x04, // ASM: fcomp dword [eax+4]
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0xf6, 0xc4, 0x41, // ASM: test ah,0x41
+            0x0f, 0x95, 0xc0, // ASM: setne al
+        ],
+        &[
+            0xdd, 0x00, // ASM: fld qword [eax]
+            0xd9, 0x40, 0x08, // ASM: fld dword [eax+8]
+            0xd8, 0xd1, // ASM: fcom st1
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0x9e, // ASM: sahf
+            0x0f, 0x97, 0xc0, // ASM: seta al
+            0xdd, 0xd8, 0xdd, 0xd8, // ASM: fstp st0; fstp st0
+        ],
+        &[
+            0xdd, 0x00, // ASM: fld qword [eax]
+            0xd8, 0xd0, // ASM: fcom st0
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0xf6, 0xc4, 0x44, // ASM: test ah,0x44
+            0x0f, 0x9b, 0xc0, // ASM: setnp al
+            0xdd, 0xd8, // ASM: fstp st0
+        ],
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xd9, 0x40, 0x04, // ASM: fld dword [eax+4]
+            0xde, 0xd9, // ASM: fcompp
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0xf6, 0xc4, 0x01, // ASM: test ah,1
+            0x0f, 0x95, 0xc0, // ASM: setne al
+        ],
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xde, 0x58, 0x04, // ASM: ficomp word [eax+4]
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0x9e, // ASM: sahf
+            0x0f, 0x97, 0xc0, // ASM: seta al
+        ],
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xd8, 0x50, 0x04, // ASM: fcom dword [eax+4]
+            0xd9, 0xe4, // ASM: ftst
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0x9e, // ASM: sahf
+            0x0f, 0x92, 0xc0, // ASM: setb al
+            0xdd, 0xd8, // ASM: fstp st0
+        ],
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xd9, 0x40, 0x04, // ASM: fld dword [eax+4]
+            0xdf, 0xf1, // ASM: fcomip st0,st1
+            0x0f, 0x97, 0xc0, // ASM: seta al
+            0xdd, 0xd8, // ASM: fstp st0
+        ],
+        &[
+            0xd9, 0x00, // ASM: fld dword [eax]
+            0xdd, 0x40, 0x08, // ASM: fld qword [eax+8]
+            0xdb, 0xe9, // ASM: fucomi st0,st1
+            0x0f, 0x92, 0xc0, // ASM: setb al
+            0xdd, 0xd8, 0xdd, 0xd8, // ASM: fstp st0; fstp st0
+        ],
+    ];
+    for run in runs {
+        let mut code = vec![0x8b, 0x44, 0x24, 0x04]; // ASM: mov eax,[esp+4]
+        code.extend_from_slice(run);
+        code.extend([0x0f, 0xb6, 0xc0, 0xc3]); // ASM: movzx eax,al; ret
+        agrees_with_the_emulator(&code);
+    }
+}
+
+/// An instruction that writes its own outcome into the status word ends
+/// the compare before it: the `fnstsw` after `fxam` and `fprem` answers
+/// for them, not for the `fcom`.
+#[test]
+fn an_x87_outcome_written_over_the_compare_is_not_the_compare() {
+    for (written, name) in [
+        ([0xd9, 0xe5], "fxam"),  // ASM: fxam
+        ([0xd9, 0xf8], "fprem"), // ASM: fprem
+    ] {
+        let compared = [
+            0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+            0xdd, 0x40, 0x08, // ASM: fld qword [eax+8]
+            0xdd, 0x00, // ASM: fld qword [eax]
+            0xd8, 0xd1, // ASM: fcom st1
+        ];
+        let read = [
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0x9e, // ASM: sahf
+            0x0f, 0x97, 0xc0, // ASM: seta al
+            0xdd, 0xd8, 0xdd, 0xd8, // ASM: fstp st0; fstp st0
+            0xc3, // ASM: ret
+        ];
+        let text = dc(&[&compared[..], &written, &read].concat());
+        assert!(text.contains(&format!("/* asm: {name}")), "{text}");
+        assert!(text.contains("/* asm: seta al */"), "{text}");
+        assert!(!text.contains(" > "), "{text}");
+        assert!(!text.contains("isgreater"), "{text}");
+    }
+}
+
 /// `fxch` swaps `st0` with the register it names in the lifter and the
 /// emulator alike.
 ///
