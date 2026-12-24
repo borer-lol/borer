@@ -80,6 +80,26 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Keeps the count of a repeated string instruction through the values it
+    /// writes out, where a later instruction reads a pointer it advances: the
+    /// advance reads the count after them, which no later instruction does
+    /// (`rep movsd` before the `rep movsb` of the bytes left over).
+    ///
+    /// # Arguments
+    ///
+    /// * `is_stos` - A store, which advances no source.
+    ///
+    /// # Returns
+    ///
+    /// What [`Exec::release_reads`] ends it with.
+    fn keep_count(&mut self, is_stos: bool) -> Vec<Key> {
+        let (rsi, rdi, rcx) = self.string_registers();
+        let read_later = |r: Register| !self.dead_reg(self.canon(r));
+        let advances = read_later(rdi) || (!is_stos && read_later(rsi));
+        let count = advances.then(|| self.canon(rcx));
+        self.keep_reads(count)
+    }
+
     /// Steps a string instruction's pointers past what it read and wrote:
     /// the destination, and the source unless it stored.
     ///
@@ -132,6 +152,7 @@ impl Exec<'_, '_> {
         if instr.has_rep_prefix() {
             let total = fold(Op::Mul, count.clone(), Expr::Const(size), 64);
             let word = self.word_ty();
+            let kept = self.keep_count(is_stos);
             let source = (!is_stos).then(|| src_ptr.clone());
             let moved = if is_stos {
                 (&mut value, ty)
@@ -195,6 +216,7 @@ impl Exec<'_, '_> {
                     p.rep(dst, (!is_stos).then_some(src), value, bits, total);
                 }
             }
+            self.release_reads(&kept);
             let advance = fold(Op::Mul, self.reg_read(rcx), Expr::Const(size), 64);
             self.advance_strings(step, &advance, is_stos);
             self.reg_write(rcx, Expr::Const(0));
