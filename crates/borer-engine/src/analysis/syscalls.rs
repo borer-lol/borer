@@ -434,6 +434,9 @@ const SVC0: [u8; 4] = [0x01, 0x00, 0x00, 0xd4];
 /// Tells whether a section's bytes hold the encoding of an entry into the
 /// kernel at an offset, whether or not an instruction starts there.
 ///
+/// On ARM32 it is the byte `df` of a T32 `svc #0`, or the top byte of an A32
+/// one, whose high half is the condition: every value but `f`.
+///
 /// # Arguments
 ///
 /// * `isa` - The instruction set.
@@ -447,7 +450,7 @@ fn encodes_entry(isa: Isa, bytes: &[u8], off: usize) -> bool {
         Isa::A64 => off.is_multiple_of(SVC0.len()) && rest.starts_with(&SVC0),
         Isa::A32 => {
             off.is_multiple_of(2)
-                && (rest.starts_with(&[0x00, 0xdf]) || rest.starts_with(&[0x00, 0xef]))
+                && matches!(rest, [0x00, top, ..] if top & 0x0f == 0x0f && *top < 0xf0)
         }
         Isa::Rv(_) => false,
         Isa::X86 { bits } => {
