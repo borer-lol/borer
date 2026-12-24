@@ -2447,8 +2447,10 @@ impl<'a> Exec<'_, 'a> {
 
     /// Copies `e` into a fresh temporary when `pred` selects it.
     ///
-    /// A float compare's operand is copied into a float, unless it is an
-    /// integer whose bits are compared; anything else into a word.
+    /// A float compare's operand is copied into a float of the width the
+    /// compare reads, whatever its name is declared as: [`Exec::ty_of`]
+    /// answers a word for every global and temporary. Anything else is
+    /// copied into a word.
     ///
     /// # Arguments
     ///
@@ -2463,13 +2465,9 @@ impl<'a> Exec<'_, 'a> {
         if matches!(e, Expr::Const(_)) || !pred(&e) {
             return e;
         }
-        let is_float = match e {
-            Expr::Var(k) => matches!(self.ty_of(k), Ty::F32 | Ty::F64),
-            _ => e.is_float(),
-        };
         let ty = match kind {
-            Operand::Float(32) if is_float => Ty::F32,
-            Operand::Float(64) if is_float => Ty::F64,
+            Operand::Float(32) => Ty::F32,
+            Operand::Float(64) => Ty::F64,
             Operand::Low(_) | Operand::Whole | Operand::Float(_) => self.word_ty(),
         };
         self.tmp_of(&e, ty)
