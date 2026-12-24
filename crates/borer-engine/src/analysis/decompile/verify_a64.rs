@@ -21,16 +21,17 @@
 //! each `v` register are random too, the rest clear, and the flags start
 //! clear on both sides. A block holding an instruction the
 //! lifter writes as a statement (an `mrs` or `msr` of a system register
-//! other than `TPIDR_EL0` and `NZCV`, a supervisor call) is not checked,
-//! nor one holding an instruction either side does not model. A pass says
-//! the lifting agreed on the seeds tried, not that it is right.
+//! other than `TPIDR_EL0` and `NZCV`, a supervisor call of a system other
+//! than Linux) is not checked, nor one holding an instruction either side
+//! does not model. A pass says the lifting agreed on the seeds tried, not
+//! that it is right.
 
 use std::collections::BTreeMap;
 
 use super::Ctx;
 use super::arch::A64;
 use super::expr::Key;
-use super::lift_a64::decode;
+use super::lift_a64::{decode, modeled_call, modeled_system};
 use super::verify::{
     Fact, Jcc, Near, Ran, Rng, Seeded, Verified, bench, functions, registers, run_block,
 };
@@ -125,23 +126,16 @@ fn straight_line(program: &Program, block: &BasicBlock) -> (Vec<Insn>, Option<In
 /// results the environment does not hold.
 ///
 /// An `mrs` or `msr` of a system register other than `TPIDR_EL0` and
-/// `NZCV`, or a supervisor call, is such a statement.
+/// `NZCV` is such a statement, and so is a call out of the program the
+/// lifter does not model ([`modeled_call`]).
 ///
 /// # Arguments
 ///
+/// * `program` - The image, for the system it calls.
 /// * `i` - The instruction.
-fn statement_only(i: &Insn) -> bool {
-    (matches!(i.mnemonic, Mnemonic::Mrs | Mnemonic::Msr) && !super::lift_a64::modeled_system(i))
-        || (i.op == a64::Op::Syscall && !svc_zero(i))
-}
-
-/// `svc #0`, the supervisor call the lifter models as a value in `x0`.
-///
-/// # Arguments
-///
-/// * `i` - The instruction.
-fn svc_zero(i: &Insn) -> bool {
-    i.mnemonic == Mnemonic::Svc && matches!(i.operands.first(), Some(Opnd::Imm(0)))
+fn statement_only(program: &Program, i: &Insn) -> bool {
+    (matches!(i.mnemonic, Mnemonic::Mrs | Mnemonic::Msr) && !modeled_system(i))
+        || (i.op == a64::Op::Syscall && !modeled_call(program, i))
 }
 
 /// Reads the registers a block compares (`cmp`, `cmn`, `tst`, `ccmp`, and
@@ -280,7 +274,7 @@ impl<'p> Sweep<'p> {
         if instrs.is_empty() && jcc.is_none() {
             return Err("no straight-line code");
         }
-        if instrs.iter().any(statement_only) {
+        if instrs.iter().any(|i| statement_only(ctx.program, i)) {
             return Err("a system instruction the lifter writes as a statement");
         }
         let at = (entry, block.start);

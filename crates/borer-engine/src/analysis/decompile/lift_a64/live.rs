@@ -82,7 +82,7 @@ pub(super) fn handed_back(ctx: &Ctx<'_>, i: &Insn) -> impl Iterator<Item = Reg> 
         0
     } else if i.mnemonic != Mnemonic::Svc {
         4
-    } else if i.operands[0] == Opnd::Imm(0) && ctx.program.calls_linux() {
+    } else if super::modeled_call(ctx.program, i) {
         1
     } else {
         2
