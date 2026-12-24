@@ -1604,6 +1604,25 @@ fn machine_word<M: Bench>(emu: &M, at: u64, n: u64, width: u8) -> Option<u64> {
     Some(v)
 }
 
+/// Tells whether a store lands below the lowest slot its address may reach
+/// ([`Expr::frame_floor`]): the lift wrote out no slot there for it.
+///
+/// An address that may reach any slot never strays, since the lift settles
+/// them all before the store.
+///
+/// # Arguments
+///
+/// * `addr` - The address.
+/// * `at` - Where the state puts it.
+/// * `sp0` - The stack pointer at the function's entry.
+/// * `width` - The register width, 32 or 64.
+fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
+    addr.frame_floor().is_some_and(|k| {
+        let past = at.wrapping_sub(sp0.wrapping_add_signed(k));
+        past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0
+    })
+}
+
 /// The text's state: its variables and memory, as the replay leaves them.
 struct Text<'t, M> {
     /// Variables held outside memory: registers' and temporaries'.
@@ -2454,17 +2473,8 @@ impl<M: Bench> Text<'_, M> {
     /// * `ty` - The type stored.
     /// * `v` - The value.
     fn store(&mut self, addr: &Expr, ty: Ty, v: &Expr) {
-        if let (Some(k), Some(at)) = (Exec::frame_base(addr), self.eval(addr))
-            && at
-                .wrapping_sub(self.sp0.wrapping_add_signed(k))
-                .cast_signed()
-                .wrapping_shl(64 - u32::from(self.width))
-                < 0
-        {
-            self.lost_all = true;
-            return;
-        }
-        let Some(at) = self.eval(addr).filter(|a| *a < TLS_BASE) else {
+        let settled = |at: &u64| *at < TLS_BASE && !strays(addr, *at, self.sp0, self.width);
+        let Some(at) = self.eval(addr).filter(settled) else {
             self.lost_all = true;
             return;
         };

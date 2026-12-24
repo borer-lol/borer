@@ -37,7 +37,7 @@ use super::super::fcmp::FPred;
 use super::super::floats::operand_width;
 use super::super::helper::Helper;
 use super::super::lift::{
-    ArgAt, BlockFacts, Callee, EffectKind, Env, Exec, Pass, exec_block, try_level_store,
+    ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
 };
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
@@ -49,7 +49,7 @@ use super::term::{
 };
 use super::{
     Bench, Code, End, Function, Replay, Rig, Transfer, covering, edge, floating, lose_frame_writes,
-    op_width, overwritten_first, value_lane,
+    op_width, overwritten_first, strays, value_lane,
 };
 use crate::analysis::BasicBlock;
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -1146,13 +1146,7 @@ impl Sym<'_> {
             | Term::FloatUn(..)
             | Term::ToInt(..) => return Err("a store through an address the state picks"),
         };
-        let below = |k: i64| {
-            at.wrapping_sub(self.sp0.wrapping_add_signed(k))
-                .cast_signed()
-                .wrapping_shl(64 - u32::from(self.width))
-                < 0
-        };
-        if Exec::frame_base(addr).is_some_and(below) || at >= TLS_BASE {
+        if strays(addr, at, self.sp0, self.width) || at >= TLS_BASE {
             self.lost_all = true;
             return Ok(());
         }

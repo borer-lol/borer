@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::a32_emulate::{Code, image};
-use borer_engine::analysis::decompile::replay::{Replayed, replay_function, replay_tsv};
+use borer_engine::analysis::decompile::replay::{Claim, Replayed, replay_function, replay_tsv};
 use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
 
 /// Where each routine is placed and entered.
@@ -202,5 +202,35 @@ fn carry_selects_after_ands_keep_every_arm_and_each_agrees_with_the_emulator() {
     ]);
     for k in ["r5 = 1;", "r5 = 2;", "r5 = 3;", "? 4 :"] {
         assert!(text.contains(k), "{text}");
+    }
+}
+
+/// A store below its base by an index is compared through the slot it lands
+/// on, whether the index is bounded or may reach any slot.
+#[test]
+fn a_store_an_index_below_its_base_is_compared() {
+    let bounded = [
+        0xe1a0_0000, // ASM: mov r0, r0
+        0xe703_0102, // ASM: str r0, [r3, -r2, lsl #2]
+    ];
+    let any = [
+        0xe242_2001, // ASM: sub r2, r2, #1
+        0xe783_0102, // ASM: str r0, [r3, r2, lsl #2]
+    ];
+    for [index, store] in [bounded, any] {
+        let (_, r) = replayed(Code::Arm(&[
+            0xe24d_d010, // ASM: sub sp, sp, #0x10
+            0xe58d_1004, // ASM: str r1, [sp, #4]
+            0xe202_2001, // ASM: and r2, r2, #1
+            0xe28d_3008, // ASM: add r3, sp, #8
+            index,
+            store,
+            0xe59d_0004, // ASM: ldr r0, [sp, #4]
+            0xe28d_d010, // ASM: add sp, sp, #0x10
+            0xe12f_ff1e, // ASM: bx lr
+        ]));
+        assert_eq!(r.unreadable.get(&Claim::Return), None, "{}", replay_tsv(&r));
+        let compared = r.compared.get(&Claim::Return).copied();
+        assert!(compared.is_some_and(|n| n > 0), "{}", replay_tsv(&r));
     }
 }
