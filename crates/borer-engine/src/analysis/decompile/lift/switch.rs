@@ -87,15 +87,13 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction.
     /// * `key` - The register.
-    fn rewrites(&mut self, instr: &Instruction, key: Key) -> bool {
+    pub(super) fn rewrites(&mut self, instr: &Instruction, key: Key) -> bool {
         let bitness = self.bitness();
-        self.info.info(instr).used_registers().iter().any(|ur| {
-            Key::Reg(canon(ur.register(), bitness)) == key
-                && matches!(
-                    ur.access(),
-                    OpAccess::Write | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-                )
-        })
+        self.info
+            .info(instr)
+            .used_registers()
+            .iter()
+            .any(|ur| Key::Reg(canon(ur.register(), bitness)) == key && access_writes(ur.access()))
     }
 
     /// The index a byte table is read at, for a jump table reached through

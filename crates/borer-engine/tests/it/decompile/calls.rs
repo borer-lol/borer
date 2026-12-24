@@ -488,6 +488,55 @@ fn flags_over_a_register_set_to_a_constant_ask_of_its_old_value() {
     runs_agree(&program64(&code), 0x1_4000_1000);
 }
 
+/// So do the flags of two blocks that end in the same compare and write its
+/// register after it.
+///
+/// Lifting the compare again where they join would ask of the new value, a
+/// constant or a copy of `a1`. Each path makes the call's 5 neither equal to
+/// 7 nor above it, so the function returns 11.
+#[test]
+fn a_compare_whose_register_was_written_is_not_made_again_at_a_join() {
+    let constant = [
+        0xb8, 0x09, 0x00, 0x00, 0x00, // ASM: mov eax,9
+    ];
+    let copy = [
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x90, 0x90, 0x90, // ASM: nop; nop; nop
+    ];
+    for write in [constant, copy] {
+        let code = [
+            &[
+                0x53, // ASM: push rbx
+                0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+                0x89, 0xcb, // ASM: mov ebx,ecx
+                0xe8, 0x27, 0x00, 0x00, 0x00, // ASM: call 0x140001033
+                0x85, 0xdb, // ASM: test ebx,ebx
+                0x74, 0x0c, // ASM: je 0x14000101c
+                0x83, 0xf8, 0x07, // ASM: cmp eax,7
+            ][..],
+            &write,
+            &[
+                0x75, 0x0c, // ASM: jne 0x140001026
+                0xeb, 0x11, // ASM: jmp 0x14000102d
+                0x83, 0xf8, 0x07, // ASM: cmp eax,7
+            ],
+            &write,
+            &[
+                0x74, 0x07, // ASM: je 0x14000102d
+                0x7f, 0x05, // ASM: jg 0x14000102d
+                0xb8, 0x0b, 0x00, 0x00, 0x00, // ASM: mov eax,11
+                0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+                0x5b, // ASM: pop rbx
+                0xc3, // ASM: ret
+                0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+                0xc3, // ASM: ret
+            ],
+        ]
+        .concat();
+        runs_agree(&program64(&code), 0x1_4000_1000);
+    }
+}
+
 /// A call whose result only the branch after it reads is written inside
 /// the condition, and a guard chain takes it in as one of its terms.
 ///
