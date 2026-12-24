@@ -187,6 +187,32 @@ fn a_store_is_written_out_before_an_x86_system_call_given_its_address() {
     ordered(&lifted_linux(Arch::X86, &gate), "local_4 = a1;", "write(");
 }
 
+/// A count read back from a slot is what the system call passes, though the
+/// slot is set again before it.
+#[test]
+fn a_system_call_passes_what_was_read_before_a_store_is_written_out() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x31, 0xff, // ASM: xor edi,edi
+        0x48, 0x8d, 0x74, 0x24, 0x08, // ASM: lea rsi,[rsp+8]
+        0xba, 0x08, 0x00, 0x00, 0x00, // ASM: mov edx,8
+        0x31, 0xc0, // ASM: xor eax,eax
+        0x0f, 0x05, // ASM: syscall
+        0x48, 0x8b, 0x54, 0x24, 0x08, // ASM: mov rdx,[rsp+8]
+        0x48, 0xc7, 0x44, 0x24, 0x08, 0x41, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+8],0x41
+        0xbf, 0x01, 0x00, 0x00, 0x00, // ASM: mov edi,1
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0x0f, 0x05, // ASM: syscall
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &code);
+    ordered(&text, "read(", "= local_8;");
+    ordered(&text, "= local_8;", "local_8 = ");
+    ordered(&text, "local_8 = ", "write(1, &local_8, ");
+    assert!(!text.contains("write(1, &local_8, local_8)"), "{text}");
+}
+
 /// So does the arm64 kernel, whatever says which call it is, and the RISC-V
 /// one.
 #[test]
