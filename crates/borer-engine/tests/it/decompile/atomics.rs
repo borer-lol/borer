@@ -278,6 +278,60 @@ fn an_xadd_zero_beside_its_carry_is_read_at_its_width() {
     assert!(known.contains(&test), "{known:?}\n{}", above.text);
 }
 
+/// An atomic of a byte or a word leaves the rest of the register it loads as
+/// it was.
+#[test]
+fn a_narrow_atomic_keeps_the_rest_of_its_register() {
+    let forms: [(&str, &[u8], &str, &str, &str); 5] = [
+        // ASM: lock xadd [rcx],al
+        ("xadd8", &[0xf0, 0x0f, 0xc0, 0x01], "0x1200", "0xff", ""),
+        // ASM: lock xadd [rcx],ah
+        ("xadd8", &[0xf0, 0x0f, 0xc0, 0x21], "0x34", "0xff", " << 8"),
+        // ASM: lock xadd [rcx],ax
+        (
+            "xadd16",
+            &[0xf0, 0x66, 0x0f, 0xc1, 0x01],
+            "0x56780000",
+            "0xffff",
+            "",
+        ),
+        // ASM: lock cmpxchg [rcx],dl
+        ("cmpxchg8", &[0xf0, 0x0f, 0xb0, 0x11], "0x1200", "0xff", ""),
+        // ASM: lock cmpxchg [rcx],dx
+        (
+            "cmpxchg16",
+            &[0xf0, 0x66, 0x0f, 0xb1, 0x11],
+            "0x56780000",
+            "0xffff",
+            "",
+        ),
+    ];
+    for (name, exchange, kept, field, shift) in forms {
+        let mov: &[u8] = if name.ends_with("16") {
+            &[0xb8, 0x34, 0x12, 0x78, 0x56] // ASM: mov eax,0x56781234
+        } else {
+            &[0xb8, 0x34, 0x12, 0x00, 0x00] // ASM: mov eax,0x1234
+        };
+        let atomic = Atomic::in_code(&[mov, exchange, &[0xc3]].concat(), name);
+        let old = &atomic.result;
+        let part = if shift.is_empty() {
+            format!("({old} & {field})")
+        } else {
+            format!("(({old} & {field}){shift})")
+        };
+        let known = [
+            format!("return {part} | {kept};"),
+            format!("return {kept} | {part};"),
+        ];
+        assert_ne!(old, "rax", "{}", atomic.text);
+        assert!(
+            known.iter().any(|k| *k == atomic.test),
+            "{known:?}\n{}",
+            atomic.text
+        );
+    }
+}
+
 /// The success of a `cmpxchg` compares what it returned with the value
 /// loaded before it, where nothing reads that value later, and the value
 /// stored counts on from the same load.
