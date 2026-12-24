@@ -93,7 +93,8 @@ impl Env {
 
     /// Takes the compare `ah` holds from a predecessor, past what the
     /// predecessor assigns at its end: named by the register when that is
-    /// written out, forgotten when it reads what changed.
+    /// written out and this block does not carry its value as well,
+    /// forgotten when it reads what changed.
     ///
     /// # Arguments
     ///
@@ -114,7 +115,9 @@ impl Env {
             .clone()
             .filter(|(held, flags)| !stale(held) && !flags.any_operand(stale));
         for key in assigned {
-            if let Some(val) = out.vals.get(key) {
+            if !self.vals.contains_key(key)
+                && let Some(val) = out.vals.get(key)
+            {
                 self.rename_ah(*key, val);
             }
         }
