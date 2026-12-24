@@ -180,6 +180,24 @@ fn a_later_block_asks_another_condition_of_a_long_carry_chain() {
     agreed_in(Code::Arm(&code));
 }
 
+/// Each block of a long chain reads the carry the one before it leaves,
+/// however many there are.
+#[test]
+fn every_block_of_a_long_chain_reads_the_carry_before_it() {
+    /// Blocks in the chain, more than the dataflow runs passes.
+    const BLOCKS: u32 = 150;
+    let mut code = vec![0xe090_0001]; // ASM: adds r0, r0, r1
+    for block in 0..BLOCKS {
+        code.extend([0xe0b0_0002, 0xe0b0_0003].repeat(3)); // ASM: adcs r0, r0, r2 / adcs r0, r0, r3
+        code.push(0x0a00_0000 | (7 * (BLOCKS - 1 - block))); // ASM: beq to the return
+    }
+    code.push(0x23a0_0007); // ASM: movhs r0, #7
+    code.push(0xe12f_ff1e); // ASM: bx lr
+    let text = lifted_words(Arch::Arm, &code);
+    assert!(text.contains("tmp_"), "{text}");
+    assert_flags_known(&text);
+}
+
 /// A block after a long run of `ccmp` asks another condition than the
 /// branch did of the flags word the run named.
 #[test]

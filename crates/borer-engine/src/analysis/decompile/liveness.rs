@@ -1093,7 +1093,7 @@ pub(super) fn join_rebase(
 }
 
 /// Decides how flags that read a block's own temporaries reach the
-/// successor that reads them.
+/// successor that reads them, and records it for the block's next lift.
 ///
 /// One value goes to a temporary, the one another predecessor of a reader
 /// already holds its flags in, so that the flags agree at the join. The
@@ -1106,36 +1106,44 @@ pub(super) fn join_rebase(
 /// * `succs` - Successor block indices per block.
 /// * `preds` - Predecessor block indices per block.
 /// * `b` - The block.
-/// * `why` - What the flags are.
+/// * `why` - What the flags are, when they do not cross as they are.
 ///
 /// # Returns
 ///
-/// `None` for operands whose reader's condition is not known.
+/// Whether the block is to be lifted again: not when its flags cross, when
+/// their way is already decided, nor for operands whose reader's condition is
+/// not known.
 fn carry_flags<L: Lifter>(
     ctx: &mut Ctx<'_>,
     code: &[Vec<L::Insn>],
     succs: &[Vec<usize>],
     preds: &[Vec<usize>],
     b: usize,
-    why: lift::LocalFlags,
-) -> Option<Rebase> {
+    why: Option<lift::LocalFlags>,
+) -> bool {
+    let Some(why) = why.filter(|_| ctx.rebase_flags[b].is_none()) else {
+        return false;
+    };
     let mut readers = succs[b].iter().filter(|&&s| ctx.flag_readers[s]);
-    match why {
+    let how = match why {
         lift::LocalFlags::Value => {
             let shared = readers
                 .flat_map(|&s| &preds[s])
                 .find_map(|&p| ctx.rebase_flags[p].filter(|how| matches!(how, Rebase::Held(_))));
-            shared.or_else(|| {
-                ctx.tmp_count += 1;
-                Some(Rebase::Held(ctx.tmp_count))
-            })
+            shared.unwrap_or(Rebase::Held(ctx.tmp_count + 1))
         }
         lift::LocalFlags::Operands => {
-            let cc = L::join_reader_cc(&code[*readers.next()?])?;
-            ctx.tmp_count += 1;
-            Some(Rebase::Truth(cc, ctx.tmp_count))
+            let Some(cc) = readers.next().and_then(|&s| L::join_reader_cc(&code[s])) else {
+                return false;
+            };
+            Rebase::Truth(cc, ctx.tmp_count + 1)
         }
+    };
+    if let Rebase::Held(id) | Rebase::Truth(_, id) = how {
+        ctx.tmp_count = ctx.tmp_count.max(id);
     }
+    ctx.rebase_flags[b] = Some(how);
+    true
 }
 
 /// Passes [`dataflow`] runs as plain Kleene iteration before it widens:
@@ -1199,9 +1207,13 @@ thread_local! {
 /// pending while `a2 = ebx` is written out for `ebx`). A block reruns only when its IN, the
 /// equality fact it reads under or the escape floor it last ran under changed; a floor change restarts the
 /// pass budget. `ran_under` holds that per block: `None` before it has run
-/// and once a flag rebase it must lift under lands, `Some(None)` when it
+/// and once a flag rebase a join asks of it lands, `Some(None)` when it
 /// last ran with the escape floor unknown, and `Some(Some(k))` when it last
 /// ran under floor `k`.
+///
+/// A block whose own flags need a rebase to leave it ([`carry_flags`]) is
+/// lifted under it at once: a pass later, a chain of blocks that each read
+/// the flags of the one before would need as many passes as it has blocks.
 ///
 /// The transfer is not monotone: phi placement compares a predecessor's
 /// OUT with the IN it feeds, so a value a back edge disagrees with can
@@ -1365,25 +1377,22 @@ pub(super) fn dataflow<L: Lifter>(
                 continue;
             }
             ran_under[b] = Some(floor);
-            let mut env = ins[b].clone();
-            let facts = block_facts::<L>(ctx, code, succs, &live.need, &assumes, b);
-            let out = L::exec_block(
-                ctx,
-                &code[b],
-                b.checked_sub(1).map(|p| code[p].as_slice()),
-                &mut env,
-                lift::Pass::Dataflow,
-                None,
-                facts,
-            );
-            if let Some(why) = out.local_flags
-                && ctx.rebase_flags[b].is_none()
-                && let Some(how) = carry_flags::<L>(ctx, code, succs, preds, b, why)
-            {
-                ctx.rebase_flags[b] = Some(how);
-                ran_under[b] = None;
-                changed = true;
-            }
+            let (out, env) = loop {
+                let mut env = ins[b].clone();
+                let facts = block_facts::<L>(ctx, code, succs, &live.need, &assumes, b);
+                let out = L::exec_block(
+                    ctx,
+                    &code[b],
+                    b.checked_sub(1).map(|p| code[p].as_slice()),
+                    &mut env,
+                    lift::Pass::Dataflow,
+                    None,
+                    facts,
+                );
+                if !carry_flags::<L>(ctx, code, succs, preds, b, out.local_flags) {
+                    break (out, env);
+                }
+            };
             recorded[b] = SlotRec {
                 uses: out.slot_use.keys().copied().collect(),
                 defs: out.slot_def.keys().copied().collect(),
