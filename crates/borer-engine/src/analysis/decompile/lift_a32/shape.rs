@@ -155,7 +155,7 @@ fn walk(
                         && regs.count_ones() % 2 == 0
                 );
             let regs = i.registers();
-            for r in regs.reads {
+            for &r in regs.reads.iter().filter(|&&r| regs.takes(r)) {
                 if align_r3 && r == Reg::R(3) {
                     continue;
                 }

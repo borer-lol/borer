@@ -10,8 +10,8 @@
 //! transfers, the branches, the bit operations, the `IT` blocks of T32,
 //! and the scalar VFP instructions. An Advanced SIMD (NEON) word decodes
 //! as [`Op::Neon`] and any other word the engine does not model as
-//! [`Op::Unknown`]; both fall through. A word that decodes to no
-//! instruction is [`Op::Invalid`].
+//! [`Op::Unknown`], whose registers are read from its encoding class; both
+//! fall through. A word that decodes to no instruction is [`Op::Invalid`].
 //!
 //! A T32 instruction inside an `IT` block takes its condition from the
 //! block: the caller hands [`decode()`] the [`ItState`] the instructions
@@ -21,6 +21,7 @@
 mod arm;
 mod fmt;
 mod thumb;
+mod unmodeled;
 mod vfp;
 
 pub use super::a64::Cond;
@@ -1104,6 +1105,34 @@ pub struct Registers {
     pub reads: Vec<Reg>,
     /// The registers written.
     pub writes: Vec<Reg>,
+    /// The base a transfer writes back, one of the writes: an address moved
+    /// on, not a value computed.
+    pub base: Option<Reg>,
+    /// Those among the reads that may hold nothing the instruction uses: a
+    /// destination it keeps half of, and the argument registers of a call
+    /// that does not say how many it takes.
+    pub unsure: Vec<Reg>,
+}
+
+impl Registers {
+    /// Adds the base a transfer writes back to the writes.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The register, `None` when the transfer leaves it.
+    fn write_back(&mut self, base: Option<Reg>) {
+        self.writes.extend(base);
+        self.base = base;
+    }
+
+    /// Tells whether the instruction uses the value a register held.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register.
+    pub(crate) fn takes(&self, r: Reg) -> bool {
+        self.reads.contains(&r) && !self.unsure.contains(&r)
+    }
 }
 
 impl Insn {
@@ -1145,6 +1174,12 @@ impl Insn {
             }
             Operands::Nothing => {}
         }
+    }
+
+    /// Tells whether the instruction calls code of a higher privilege that
+    /// comes back to the next one, handing its results back as a call does.
+    pub(crate) fn calls_out(&self) -> bool {
+        matches!(self.op, Op::Unknown) && unmodeled::calls_firmware(self)
     }
 
     /// Tells whether an instruction decoded as [`Op::Unknown`] is known, by
@@ -1497,8 +1532,9 @@ impl Insn {
     /// as is, and so is a write of a double: which halves alias which is
     /// the reader's business. An instruction under a condition reads what
     /// it writes, since its destination keeps its value when the condition
-    /// fails. Control flow adds nothing: a call's arguments and a return's
-    /// result are the calling convention's.
+    /// fails. An instruction without a model names what its encoding class
+    /// does, and one of no known class nothing. Control flow adds nothing: a
+    /// call's arguments and a return's result are the calling convention's.
     #[must_use]
     pub fn registers(&self) -> Registers {
         let mut r = Registers::default();
@@ -1507,11 +1543,8 @@ impl Insn {
             if let Offset::Reg { rm, .. } = a.offset {
                 r.reads.push(rm);
             }
-            if a.index != Index::Offset {
-                r.writes.push(a.base);
-            }
+            r.write_back((a.index != Index::Offset).then_some(a.base));
         };
-        let list = |regs: u16| (0u8..16).filter(move |n| regs & (1 << n) != 0).map(Reg::R);
         match self.op {
             Op::Dp { kind, rd, rn, src } => {
                 if !kind.moves() {
@@ -1609,19 +1642,15 @@ impl Insn {
                 rn, regs, wback, ..
             } => {
                 r.reads.push(rn);
-                r.writes.extend(list(regs));
-                if wback {
-                    r.writes.push(rn);
-                }
+                r.writes.extend(listed(regs));
+                r.write_back(wback.then_some(rn));
             }
             Op::Stm {
                 rn, regs, wback, ..
             } => {
                 r.reads.push(rn);
-                r.reads.extend(list(regs));
-                if wback {
-                    r.writes.push(rn);
-                }
+                r.reads.extend(listed(regs));
+                r.write_back(wback.then_some(rn));
             }
             Op::BlxReg { rm } | Op::Bx { rm } => r.reads.push(rm),
             Op::Cbz { rn, .. } => r.reads.push(rn),
@@ -1645,9 +1674,7 @@ impl Insn {
             } => {
                 r.reads.push(rn);
                 r.writes.extend(run(first, count));
-                if wback {
-                    r.writes.push(rn);
-                }
+                r.write_back(wback.then_some(rn));
             }
             Op::VStm {
                 rn,
@@ -1658,9 +1685,7 @@ impl Insn {
             } => {
                 r.reads.push(rn);
                 r.reads.extend(run(first, count));
-                if wback {
-                    r.writes.push(rn);
-                }
+                r.write_back(wback.then_some(rn));
             }
             Op::FpBin { op, vd, vn, vm } => {
                 r.reads.extend([vn, vm]);
@@ -1717,12 +1742,13 @@ impl Insn {
             | Op::Svc { .. }
             | Op::Trap
             | Op::Nop
-            | Op::Unknown
             | Op::Invalid => {}
+            Op::Unknown => r = unmodeled::registers(self),
             Op::Neon { core, transfer } => {
                 let base = transfer.filter(|t| t.wback).map(|t| t.at);
                 r.reads.extend(base);
-                r.writes.extend(core.into_iter().chain(base));
+                r.writes.extend(core);
+                r.write_back(base);
             }
         }
         if self.predicated() {
@@ -1732,6 +1758,15 @@ impl Insn {
         unique_registers(&mut r.writes);
         r
     }
+}
+
+/// The core registers a block transfer's list names, lowest first.
+///
+/// # Arguments
+///
+/// * `regs` - The list, bit `n` for `rn`.
+fn listed(regs: u16) -> impl Iterator<Item = Reg> {
+    (0u8..16).filter(move |n| regs & (1 << n) != 0).map(Reg::R)
 }
 
 /// Keeps the first mention of each register in operand order, omitting
