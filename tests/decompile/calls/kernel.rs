@@ -161,3 +161,32 @@ fn a_system_call_takes_nothing_set_for_the_one_before() {
     assert!(text.contains("write(a1, a2, 8)"), "{text}");
     assert_eq!(text.matches(", 8)").count(), 1, "{text}");
 }
+
+/// An i386 call that packs its arguments in memory is given their address
+/// alone, and the registers it never reads are no parameters.
+#[test]
+fn an_i386_system_call_of_packed_arguments_takes_their_address() {
+    let old_mmap = [
+        0x83, 0xec, 0x18, // ASM: sub esp,0x18
+        0x8d, 0x1c, 0x24, // ASM: lea ebx,[esp]
+        0xb8, 0x5a, 0x00, 0x00, 0x00, // ASM: mov eax,90
+        0xcd, 0x80, // ASM: int 0x80
+        0x83, 0xc4, 0x18, // ASM: add esp,0x18
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86, &old_mmap);
+    assert!(text.contains("old_mmap(&local_14)"), "{text}");
+    assert!(!text.contains("a1"), "{text}");
+    let socketcall = [
+        0x83, 0xec, 0x18, // ASM: sub esp,0x18
+        0x89, 0xe1, // ASM: mov ecx,esp
+        0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov edx,5
+        0xbb, 0x01, 0x00, 0x00, 0x00, // ASM: mov ebx,1
+        0xb8, 0x66, 0x00, 0x00, 0x00, // ASM: mov eax,102
+        0xcd, 0x80, // ASM: int 0x80
+        0x83, 0xc4, 0x18, // ASM: add esp,0x18
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86, &socketcall);
+    assert!(text.contains("socketcall(1, &local_14)"), "{text}");
+}

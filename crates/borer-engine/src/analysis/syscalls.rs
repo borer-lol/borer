@@ -346,7 +346,7 @@ fn shared_syscall_name(nr: u64) -> Option<&'static str> {
 pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
     Some(match nr {
         7 => "waitpid",
-        90 => "mmap",
+        90 => "old_mmap",
         102 => "socketcall",
         252 => "exit_group",
         295 => "openat",
@@ -420,6 +420,25 @@ pub(crate) fn declared_at(
     let k = sites.binary_search_by_key(&va, |s| s.at).ok()?;
     let name = sites.get(k)?.name?;
     Some((name, typelib::declared(name, BinaryFormat::Elf)?))
+}
+
+/// Returns how many registers a call reads whose arguments the program
+/// packed in memory, `None` for any other.
+///
+/// The first i386 calls of more than five arguments take the address of a
+/// block that holds them (`old_mmap(struct mmap_arg_struct *)`), and
+/// `socketcall` takes which socket call it makes and the address of that
+/// call's own. The C library declares no function of either name.
+///
+/// # Arguments
+///
+/// * `name` - The name, as [`i386_syscall_name`] gives it.
+pub(crate) fn packed_arguments(name: &str) -> Option<usize> {
+    match name {
+        "old_mmap" => Some(1),
+        "socketcall" => Some(2),
+        _ => None,
+    }
 }
 
 /// Finds an ELF's syscall sites, in address order, at most [`SITES_MAX`].
