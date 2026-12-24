@@ -81,6 +81,21 @@ impl Lift<'_, '_> {
         }
     }
 
+    /// What a memory operand writes back to its base, read once the access is
+    /// done.
+    ///
+    /// The access may write out a store whose slot the base's pending value
+    /// names, and the base with it: only the register then names what the
+    /// machine adds to. [`Lift::span`] is read again for the same reason.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `a` - The operand.
+    fn write_back(&self, i: &Insn, a: Addr) -> Option<(Reg, Expr)> {
+        self.address(i, a).1
+    }
+
     /// The value a load from a literal pool reads: the bytes the image
     /// holds at a `pc`-relative address in a section nothing writes, which
     /// are as constant as the code around them.
@@ -130,7 +145,7 @@ impl Lift<'_, '_> {
                 if rt == PC {
                     return None;
                 }
-                let (at, back) = self.address(i, addr);
+                let (at, _) = self.address(i, addr);
                 if let Some(t) = self.dispatch_index(i, addr) {
                     self.table_idx = Some(t);
                 }
@@ -145,21 +160,13 @@ impl Lift<'_, '_> {
                     v
                 };
                 let mut writes = vec![(rt, v)];
-                writes.extend(back);
+                writes.extend(self.write_back(i, addr));
                 self.write_all(writes);
                 Some(())
             }
             AOp::Store { width, rt, addr } => {
-                let ty = access(width);
-                let v = self.get(i, rt);
-                let v = if ty.bits() < 32 {
-                    mask(v, (1u64 << ty.bits()) - 1)
-                } else {
-                    v
-                };
-                let (at, back) = self.address(i, addr);
-                self.ex.store_at(at, ty, v);
-                if let Some((r, a)) = back {
+                self.store_one(i, width, rt, addr);
+                if let Some((r, a)) = self.write_back(i, addr) {
                     self.write(r, a);
                 }
                 Some(())
@@ -170,28 +177,20 @@ impl Lift<'_, '_> {
                 rt,
                 addr,
             } => {
-                let ty = access(width);
-                let v = self.get(i, rt);
-                let v = if ty.bits() < 32 {
-                    mask(v, (1u64 << ty.bits()) - 1)
-                } else {
-                    v
-                };
-                let (at, _) = self.address(i, addr);
-                self.ex.store_at(at, ty, v);
+                self.store_one(i, width, rt, addr);
                 self.put(rd, Expr::Const(0))
             }
             AOp::LoadDual { rt, rt2, addr } => {
-                let (at, back) = self.address(i, addr);
+                let (at, _) = self.address(i, addr);
                 let words = self.ex.read_each(vec![at.clone(), offset(at, 4)], Ty::U32);
                 let mut writes: Vec<(Reg, Expr)> = [rt, rt2].into_iter().zip(words).collect();
-                writes.extend(back);
+                writes.extend(self.write_back(i, addr));
                 self.write_all(writes);
                 Some(())
             }
             AOp::StoreDual { rt, rt2, addr } => {
                 self.store_words(i, [rt, rt2], &|l| l.address(i, addr).0);
-                if let (_, Some((r, w))) = self.address(i, addr) {
+                if let Some((r, w)) = self.write_back(i, addr) {
                     self.write(r, w);
                 }
                 Some(())
@@ -292,14 +291,14 @@ impl Lift<'_, '_> {
             regs
         };
         let bytes = 4 * i64::from(all.count_ones());
-        let (start, end) = self.span(i, rn, bytes, block);
+        let start = self.span(i, rn, bytes, block).0;
         let at = list(regs)
             .zip(0i64..)
             .map(|(_, k)| offset(start.clone(), 4 * k));
         let words = self.ex.read_each(at.collect(), Ty::U32);
         let mut writes: Vec<(Reg, Expr)> = list(regs).zip(words).collect();
         if wback && regs & (1 << register_number(rn)) == 0 {
-            writes.push((rn, end));
+            writes.push((rn, self.span(i, rn, bytes, block).1));
         }
         self.write_all(writes);
         Some(())
@@ -424,6 +423,26 @@ impl Lift<'_, '_> {
         let (at, ty) = self.elements(i)?;
         let len = u32::from(ty.bits() / 8) * u32::try_from(at.len()).ok()?;
         Some((at.into_iter().next()?, Some(len)))
+    }
+
+    /// Stores the low bits of one register.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `width` - What it moves.
+    /// * `rt` - The register.
+    /// * `addr` - The memory operand.
+    fn store_one(&mut self, i: &Insn, width: Width, rt: Reg, addr: Addr) {
+        let ty = access(width);
+        let v = self.get(i, rt);
+        let v = if ty.bits() < 32 {
+            mask(v, (1u64 << ty.bits()) - 1)
+        } else {
+            v
+        };
+        let (at, _) = self.address(i, addr);
+        self.ex.store_at(at, ty, v);
     }
 
     /// Stores registers to consecutive words.
