@@ -1722,23 +1722,24 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction.
     pub(super) fn unmodeled(&mut self, instr: &Instruction) {
-        let rsp = self.rsp();
-        let bitness = self.bitness();
-        let (written, sp_written) = {
+        let (rsp, bitness) = (self.rsp(), self.bitness());
+        let (read, written, sp_written) = {
             let info = self.info.info(instr);
-            let mut written: Vec<Key> = Vec::new();
+            let (mut read, mut written) = (Vec::new(), Vec::new());
             let mut sp_written = false;
             for ur in info.used_registers() {
+                let r = ur.register();
+                if access_reads(ur.access()) {
+                    read.push(Key::Reg(canon(r, bitness)));
+                }
                 if access_writes(ur.access()) {
-                    let r = ur.register();
-                    if r == rsp {
-                        sp_written = true;
-                    } else {
+                    sp_written |= r == rsp;
+                    if r != rsp {
                         written.push(Key::Reg(canon(r, bitness)));
                     }
                 }
             }
-            (written, sp_written)
+            (read, written, sp_written)
         };
         self.settle_reads(instr);
         if sp_written {
@@ -1768,13 +1769,12 @@ impl Exec<'_, '_> {
         if instr.rflags_modified() & RflagsBits::DF != 0 {
             self.env.df = None;
         }
-        if self.emit {
-            let mut fmt = NasmFormatter::new();
+        let text = || {
             let mut text = String::new();
-            fmt.format(instr, &mut text);
-            self.lines.push(format!("/* asm: {text} */"));
-            self.record(EffectKind::Unmodeled);
-        }
+            NasmFormatter::new().format(instr, &mut text);
+            text
+        };
+        self.asm_line(text, read);
     }
 
     /// Tells whether `instr` reads canonical register `key` (the result-of-call peephole).

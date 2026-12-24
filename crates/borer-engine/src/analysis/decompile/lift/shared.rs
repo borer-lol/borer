@@ -195,6 +195,26 @@ impl Exec<'_, '_> {
         self.put([(key, at)]);
     }
 
+    /// Writes an instruction without a model as its assembly, in the emission
+    /// only, and records what it reads: the line need not name it, and an
+    /// assignment only the instruction reads is no dead one.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - Its assembly.
+    /// * `reads` - The variables it may read.
+    pub(in crate::analysis::decompile) fn asm_line(
+        &mut self,
+        text: impl FnOnce() -> String,
+        reads: impl IntoIterator<Item = Key>,
+    ) {
+        if self.emit {
+            self.lines.push(format!("/* asm: {} */", text()));
+            self.ctx.memo.asm_reads.extend(reads);
+            self.record(EffectKind::Unmodeled);
+        }
+    }
+
     /// Writes the comment the overlay holds at `va` as a line, in the
     /// emission only: the dataflow writes no text, so it neither reads
     /// nor formats one.

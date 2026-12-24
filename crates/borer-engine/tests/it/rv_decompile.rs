@@ -818,6 +818,7 @@ fn an_ecall_a_number_names_is_that_call() {
     ];
     let text = decompiled_elf(&unnamed);
     assert!(text.contains("/* asm: ecall */"), "{text}");
+    assert!(text.contains("x17 = "), "{text}");
 }
 
 /// A buffer a named `read` fills is read again after it, not the zero
