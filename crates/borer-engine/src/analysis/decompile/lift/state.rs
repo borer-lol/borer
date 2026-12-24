@@ -50,6 +50,66 @@ pub(in crate::analysis::decompile) fn is_register(k: Key) -> bool {
     }
 }
 
+/// What the reader of a pending value looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operand {
+    /// All of it.
+    Whole,
+    /// Its low bits, this many.
+    Low(u8),
+    /// The float of this many bits it holds.
+    Float(u8),
+}
+
+/// Returns the flags with each operand replaced.
+///
+/// Two equal operands are replaced once, so a compare of a value with
+/// itself stays one.
+///
+/// # Arguments
+///
+/// * `flags` - The flags.
+/// * `replace` - Returns what an operand becomes, given what the flags look
+///   at of it.
+fn map_operands(flags: Flags, replace: &mut dyn FnMut(Expr, Operand) -> Expr) -> Flags {
+    let mut pair = |l: Expr, r: Expr, kind| {
+        let same = l == r;
+        let l = replace(l, kind);
+        let r = if same { l.clone() } else { replace(r, kind) };
+        (l, r)
+    };
+    match flags {
+        Flags::Cmp(l, r, bits) => {
+            let (l, r) = pair(l, r, Operand::Low(bits));
+            Flags::Cmp(l, r, bits)
+        }
+        Flags::Float(l, r, bits) => {
+            let (l, r) = pair(l, r, Operand::Float(bits));
+            Flags::Float(l, r, bits)
+        }
+        Flags::FCmp(p, l, r, bits) => {
+            let (l, r) = pair(l, r, Operand::Float(bits));
+            Flags::FCmp(p, l, r, bits)
+        }
+        Flags::Test(l, r, bits) => {
+            let (l, r) = pair(l, r, Operand::Low(bits));
+            Flags::Test(l, r, bits)
+        }
+        Flags::Add(l, r, bits) => {
+            let (l, r) = pair(l, r, Operand::Low(bits));
+            Flags::Add(l, r, bits)
+        }
+        Flags::Result(e, bits) => Flags::Result(replace(e, Operand::Low(bits)), bits),
+        Flags::Shift(e, bits, c) => {
+            let (e, c) = (replace(e, Operand::Whole), replace(c, Operand::Whole));
+            Flags::Shift(e, bits, c)
+        }
+        Flags::Carry(e) => Flags::Carry(replace(e, Operand::Whole)),
+        Flags::Truth(e, cc) => Flags::Truth(replace(e, Operand::Whole), cc),
+        Flags::Unknown => Flags::Unknown,
+    }
+}
+
 impl<'a> Exec<'_, 'a> {
     /// Returns the name resolver for rendering.
     pub(in crate::analysis::decompile) fn names(&self) -> Names<'a> {
@@ -1541,7 +1601,7 @@ impl<'a> Exec<'_, 'a> {
         if self.flags_needed == 0 {
             return value.clone();
         }
-        let held = self.tmp_if(value.clone(), &|e| {
+        let held = self.tmp_if(value.clone(), Operand::Whole, &|e| {
             e.mem_dependent() || (replaces_register(bits) && e.mentions(key))
         });
         if let Some(pending) = self.env.vals.get_mut(&key) {
@@ -1787,7 +1847,7 @@ impl<'a> Exec<'_, 'a> {
             return;
         }
         if matches!(op, Mnemonic::Add | Mnemonic::Sub) && !self.zero_or_sign_only() {
-            v = self.tmp_if(v, &Expr::mem_dependent);
+            v = self.tmp_if(v, Operand::Whole, &Expr::mem_dependent);
         }
         let id = if self.emit {
             self.ctx.tmp_count += 1;
@@ -2241,40 +2301,28 @@ impl<'a> Exec<'_, 'a> {
                 .regs_needed
                 .as_ref()
                 .is_none_or(|m| m.get(&ah).is_some_and(|lane| lane >= 16));
-            if let (true, Flags::Float(l, r, bits)) = (read_later, saved) {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                self.status_ah = Some((held, Flags::Float(l, r, bits)));
+            if read_later && matches!(saved, Flags::Float(..)) {
+                self.status_ah = Some((held, self.held_flags(saved, pred)));
             }
         }
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
-        self.flags = match flags {
-            _ if self.flags_needed == 0 => Flags::Unknown,
-            Flags::Cmp(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Cmp(l, r, b)
-            }
-            Flags::Float(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Float(l, r, b)
-            }
-            Flags::FCmp(p, l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::FCmp(p, l, r, b)
-            }
-            Flags::Test(l, r, b) => {
-                let (l, r) = self.tmp_pair(l, r, pred);
-                Flags::Test(l, r, b)
-            }
-            Flags::Result(e, b) => Flags::Result(self.tmp_if(e, pred), b),
-            Flags::Shift(e, b, c) => Flags::Shift(self.tmp_if(e, pred), b, self.tmp_if(c, pred)),
-            Flags::Add(l, r, b) => Flags::Add(self.tmp_if(l, pred), self.tmp_if(r, pred), b),
-            Flags::Carry(e) => Flags::Carry(self.tmp_if(e, pred)),
-            Flags::Truth(e, cc) => Flags::Truth(self.tmp_if(e, pred), cc),
-            Flags::Unknown => Flags::Unknown,
-        };
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(self.tmp_if(idx, pred));
+        if self.flags_needed != 0 {
+            self.flags = self.held_flags(flags, pred);
         }
+        if let Some(idx) = self.switch_idx.take() {
+            self.switch_idx = Some(self.tmp_if(idx, Operand::Whole, pred));
+        }
+    }
+
+    /// Returns flags whose operands `pred` selects are copied into
+    /// temporaries.
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - The flags.
+    /// * `pred` - Selects the operands about to become stale.
+    fn held_flags(&mut self, flags: Flags, pred: &dyn Fn(&Expr) -> bool) -> Flags {
+        map_operands(flags, &mut |e, kind| self.tmp_if(e, kind, pred))
     }
 
     /// Returns what reads a variable's pending value back once it is
@@ -2354,10 +2402,14 @@ impl<'a> Exec<'_, 'a> {
         };
         let value = &value;
         let marker = Expr::Var(Key::Tmp(0));
-        let rewrite = |ex: &mut Self, e: Expr, bits: Option<u8>| -> Expr {
+        let rewrite = |ex: &mut Self, e: Expr, kind: Operand| -> Expr {
             if matches!(e, Expr::Const(_)) {
                 return e;
             }
+            let bits = match kind {
+                Operand::Low(bits) => Some(bits),
+                Operand::Whole | Operand::Float(_) => None,
+            };
             let back = (value.size() > 1)
                 .then(|| ex.read_back(key, value, bits.filter(|_| e == *value)))
                 .flatten();
@@ -2366,52 +2418,15 @@ impl<'a> Exec<'_, 'a> {
                 None => e.clone(),
             };
             match &back {
-                _ if marked.mentions(key) => ex.tmp_if(e, &|_| true),
+                _ if marked.mentions(key) => ex.tmp_if(e, kind, &|_| true),
                 Some(b) => marked.subst(&marker, b),
                 None => marked,
             }
         };
-        let pair = |ex: &mut Self, l: Expr, r: Expr, bits: Option<u8>| -> (Expr, Expr) {
-            let same = l == r;
-            let l = rewrite(ex, l, bits);
-            let r = if same {
-                l.clone()
-            } else {
-                rewrite(ex, r, bits)
-            };
-            (l, r)
-        };
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
-        self.flags = match flags {
-            Flags::Cmp(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
-                Flags::Cmp(l, r, b)
-            }
-            Flags::Float(l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
-                Flags::Float(l, r, b)
-            }
-            Flags::FCmp(p, l, r, b) => {
-                let (l, r) = pair(self, l, r, None);
-                Flags::FCmp(p, l, r, b)
-            }
-            Flags::Test(l, r, b) => {
-                let (l, r) = pair(self, l, r, Some(b));
-                Flags::Test(l, r, b)
-            }
-            Flags::Result(e, b) => Flags::Result(rewrite(self, e, Some(b)), b),
-            Flags::Shift(e, b, c) => {
-                Flags::Shift(rewrite(self, e, None), b, rewrite(self, c, None))
-            }
-            Flags::Add(l, r, b) => {
-                Flags::Add(rewrite(self, l, Some(b)), rewrite(self, r, Some(b)), b)
-            }
-            Flags::Carry(e) => Flags::Carry(rewrite(self, e, None)),
-            Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None), cc),
-            Flags::Unknown => Flags::Unknown,
-        };
+        self.flags = map_operands(flags, &mut |e, kind| rewrite(self, e, kind));
         if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(rewrite(self, idx, None));
+            self.switch_idx = Some(rewrite(self, idx, Operand::Whole));
         }
         let Some(val) = self.env.vals.remove(&key) else {
             return;
@@ -2419,52 +2434,34 @@ impl<'a> Exec<'_, 'a> {
         self.write_out(key, &val);
     }
 
-    /// Copies both operands of a compare into temporaries where `pred`
-    /// selects them, one copy serving both sides when they are the same.
-    ///
-    /// `test r, r` compares a value with itself; copied once, the condition
-    /// reads `t == 0` rather than `(t1 & t2) == 0`.
-    ///
-    /// # Arguments
-    ///
-    /// * `l` - The left operand.
-    /// * `r` - The right operand.
-    /// * `pred` - Decides whether a copy is needed.
-    ///
-    /// # Returns
-    ///
-    /// The operands, copied where needed.
-    pub(super) fn tmp_pair(
-        &mut self,
-        l: Expr,
-        r: Expr,
-        pred: &dyn Fn(&Expr) -> bool,
-    ) -> (Expr, Expr) {
-        let same = l == r;
-        let l = self.tmp_if(l, pred);
-        let r = if same {
-            l.clone()
-        } else {
-            self.tmp_if(r, pred)
-        };
-        (l, r)
-    }
-
     /// Copies `e` into a fresh temporary when `pred` selects it.
+    ///
+    /// A float compare's operand is copied into a float, unless it is an
+    /// integer whose bits are compared; anything else into a word.
     ///
     /// # Arguments
     ///
     /// * `e` - The expression; constants are never copied.
+    /// * `kind` - What its reader looks at.
     /// * `pred` - Decides whether the copy is needed.
     ///
     /// # Returns
     ///
     /// The temporary's variable, or `e` unchanged.
-    pub(super) fn tmp_if(&mut self, e: Expr, pred: &dyn Fn(&Expr) -> bool) -> Expr {
+    pub(super) fn tmp_if(&mut self, e: Expr, kind: Operand, pred: &dyn Fn(&Expr) -> bool) -> Expr {
         if matches!(e, Expr::Const(_)) || !pred(&e) {
             return e;
         }
-        self.tmp_of(&e, self.word_ty())
+        let is_float = match e {
+            Expr::Var(k) => matches!(self.ty_of(k), Ty::F32 | Ty::F64),
+            _ => e.is_float(),
+        };
+        let ty = match kind {
+            Operand::Float(32) if is_float => Ty::F32,
+            Operand::Float(64) if is_float => Ty::F64,
+            Operand::Low(_) | Operand::Whole | Operand::Float(_) => self.word_ty(),
+        };
+        self.tmp_of(&e, ty)
     }
 
     /// Declares a fresh temporary of type `ty`, numbered for the pass.
