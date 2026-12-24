@@ -21,8 +21,10 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
+    /// * `instr` - The `repe cmpsb`.
     /// * `count` - The constant count ([`Exec::string_count`]).
-    pub(super) fn compare_strings(&mut self, count: u64) {
+    pub(super) fn compare_strings(&mut self, instr: &Instruction, count: u64) {
+        self.settle_reads(instr);
         let (rsi, rdi, rcx) = self.string_registers();
         let (a, b) = (self.reg_read(rsi), self.reg_read(rdi));
         let literal = |e: &Expr| match e {
@@ -130,8 +132,8 @@ impl Exec<'_, '_> {
         if instr.has_rep_prefix() {
             let total = fold(Op::Mul, count.clone(), Expr::Const(size), 64);
             self.settle_frame_region(&dst, Some(&total), backward, true);
-            if !is_stos && !backward {
-                self.settle_frame_region(&src_ptr, Some(&total), false, false);
+            if !is_stos {
+                self.settle_frame_region(&src_ptr, Some(&total), backward, false);
             }
             let word = self.word_ty();
             self.protect_memory_around(&mut [

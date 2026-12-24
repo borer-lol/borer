@@ -7,7 +7,9 @@
 use std::collections::hash_map::Entry;
 use std::ops::Bound;
 
-use super::state::operand_bytes;
+use smallvec::SmallVec;
+
+use super::state::{memory_len, operand_bytes};
 use super::*;
 use crate::analysis::decompile::expr::reach::FrameRead;
 
@@ -77,6 +79,21 @@ impl Region {
     }
 }
 
+/// Where an instruction touches memory: the address, and the length in
+/// bytes when known.
+pub(in crate::analysis::decompile) type Place = (Expr, Option<u32>);
+
+/// What an instruction without a model does to the memory it touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum Touch {
+    /// Reads it.
+    Read,
+    /// Writes it.
+    Write,
+    /// Reads it, then writes it.
+    Update,
+}
+
 /// Raises each entry of a map of the frame to the one another state holds
 /// there, for facts that need only hold on some path.
 ///
@@ -98,6 +115,16 @@ pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<
 /// * `bits` - The width in bits.
 pub(in crate::analysis::decompile) fn bytes_of(bits: u8) -> i64 {
     i64::from(bits / 8).max(1)
+}
+
+/// Tells whether an instruction is a string instruction under a repeat
+/// prefix.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+fn repeats(instr: &Instruction) -> bool {
+    instr.is_string_instruction() && (instr.has_rep_prefix() || instr.has_repne_prefix())
 }
 
 /// Tells whether two stack accesses overlap.
@@ -453,7 +480,7 @@ impl Exec<'_, '_> {
     /// # Returns
     ///
     /// `None` when it reads no memory operand, or none of the frame.
-    pub(super) fn frame_read(&mut self, instr: &Instruction) -> Option<Expr> {
+    fn frame_read(&mut self, instr: &Instruction) -> Option<Expr> {
         let op = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory)?;
         let word = match instr.mnemonic() {
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
@@ -479,6 +506,130 @@ impl Exec<'_, '_> {
         self.settle_frame_region(addr, len.as_ref(), false, false);
     }
 
+    /// Returns each place in memory an instruction touches, with how: the
+    /// operand it spells, and what it reaches through a register it does
+    /// not (`lodsb` at `rsi`, `popf` at `rsp`, `maskmovdqu` at `rdi`, the
+    /// store of `movdir64b rcx, [rdx]` at `rcx`).
+    ///
+    /// A repeated string instruction touches as many elements as its count
+    /// says, when a constant does.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// The place is `None` when it may be any slot of the frame: that of a
+    /// repeated string instruction there, with the direction flag not known
+    /// clear.
+    pub(super) fn touched(&mut self, instr: &Instruction) -> Vec<(Option<Place>, OpAccess)> {
+        let info = self.info.info(instr);
+        let spelled = (0..instr.op_count())
+            .find(|&op| instr.op_kind(op) == OpKind::Memory)
+            .map(|op| (op, info.op_access(op)));
+        let used = info.used_memory().to_vec();
+        let part = |r: Register| match r {
+            Register::None => Expr::Const(0),
+            _ => self.reg_read(r),
+        };
+        let place = |m: &UsedMemory| {
+            let element = memory_len(instr.memory_size());
+            if let Some((op, access)) = spelled
+                && access == m.access()
+            {
+                return Some((self.addr(instr, op), element));
+            }
+            let base = fold(Op::Add, part(m.base()), Expr::Const(m.displacement()), 64);
+            let index = fold(Op::Mul, part(m.index()), Expr::Const(m.scale().into()), 64);
+            let at = fold(Op::Add, base, index, 64);
+            if !repeats(instr) {
+                return Some((at, memory_len(m.memory_size())));
+            }
+            if self.env.df != Some(false) && Self::frame_base(&at).is_some() {
+                return None;
+            }
+            let len = self
+                .string_count()
+                .zip(element)
+                .and_then(|(n, size)| u32::try_from(n.checked_mul(size.into())?).ok());
+            Some((at, len))
+        };
+        used.iter().map(|m| (place(m), m.access())).collect()
+    }
+
+    /// Settles the frame before an instruction reads memory with no model
+    /// of the read ([`Exec::settle_unmodeled`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    pub(super) fn settle_reads(&mut self, instr: &Instruction) {
+        for (place, access) in self.touched(instr) {
+            if access_reads(access) {
+                self.settle_unmodeled(place.as_ref(), Touch::Read);
+            }
+        }
+    }
+
+    /// Settles the frame, and for a write every value read from memory,
+    /// before an instruction without a model touches a place in memory.
+    ///
+    /// What it reads is settled before what it writes: the stores pending
+    /// there are written out for the read, then what the slots held is
+    /// forgotten.
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - The place, `None` when it may be any slot.
+    /// * `touch` - What it does there.
+    pub(in crate::analysis::decompile) fn settle_unmodeled(
+        &mut self,
+        place: Option<&Place>,
+        touch: Touch,
+    ) {
+        let (reads, writes) = match touch {
+            Touch::Read => (true, false),
+            Touch::Write => (false, true),
+            Touch::Update => (true, true),
+        };
+        if reads {
+            match place {
+                Some((at, len)) => self.settle_load(at, *len),
+                None => self.settle_region(Region::Any, false),
+            }
+        }
+        if writes {
+            if let Some(p) = &mut self.ctx.probe {
+                p.asm();
+            }
+            match place {
+                Some((at, len)) => self.settle_store(at, *len),
+                None => self.settle_region(Region::Any, true),
+            }
+            self.protect_memory();
+        }
+    }
+
+    /// Returns the stores an instruction's read writes out.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The address read.
+    /// * `len` - The read's length, when known.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the address is none of the frame.
+    fn read_region(&self, at: &Expr, len: Option<u32>) -> Option<Region> {
+        match (at, len.map(i64::from)) {
+            (Expr::Sp(k), Some(n)) => {
+                Some(Region::Span(self.read_start(*k, n), k.saturating_add(n)))
+            }
+            _ => Self::region(at, None, false),
+        }
+    }
+
     /// Reads an instruction's memory operand ahead of its registers, where
     /// that read writes out a store to the frame a pending value may read
     /// around.
@@ -489,7 +640,8 @@ impl Exec<'_, '_> {
     /// taken before that would name the new bytes, and one no later
     /// instruction reads would be dropped. Written out here, with every
     /// register and flag the instruction reads kept, they read right in any
-    /// order.
+    /// order. A string instruction reads through registers, and a repeated
+    /// one also writes out the stores to what it writes, so both count.
     ///
     /// PERF: only the stores the read writes out are held against the
     /// pending reads of the frame, and each is written out once, so a read
@@ -499,28 +651,36 @@ impl Exec<'_, '_> {
     ///
     /// * `instr` - The instruction about to be lifted.
     pub(super) fn settle_operand_read(&mut self, instr: &Instruction) {
-        let flags = instr.rflags_read();
+        let flags = instr.rflags_read() & !RflagsBits::DF;
         let unread = self.readers.as_ref().is_some_and(BTreeSet::is_empty);
         let settled = self.env.slot_bits.is_empty();
         if self.ctx.symbolic_only || settled || (unread && flags == 0) {
             return;
         }
-        let Some(addr) = self.frame_read(instr) else {
-            return;
+        let addr = self.frame_read(instr);
+        let ty = Self::mem_ty(instr);
+        let regions: SmallVec<[Region; 2]> = match &addr {
+            Some(at) => self
+                .read_region(at, memory_len(instr.memory_size()))
+                .into_iter()
+                .collect(),
+            None if instr.is_string_instruction() => self
+                .touched(instr)
+                .into_iter()
+                .filter(|&(_, access)| repeats(instr) || access_reads(access))
+                .filter_map(|(place, _)| match place {
+                    Some((at, len)) => self.read_region(&at, len),
+                    None => Some(Region::Any),
+                })
+                .collect(),
+            None => return,
         };
-        let (ty, bytes) = (Self::mem_ty(instr), operand_bytes(instr));
-        let Some(region) = (match addr {
-            Expr::Sp(k) => Some(Region::Span(
-                self.read_start(k, bytes),
-                k.saturating_add(bytes),
-            )),
-            _ => Self::region(&addr, None, false),
-        }) else {
-            return;
-        };
-        let held: Vec<Key> = self
-            .pending_stores(region.first(), region)
-            .filter(|o| addr != Expr::Sp(*o) || self.env.slot_bits.get(o) != Some(&ty.bits()))
+        let whole =
+            |o: i64| addr == Some(Expr::Sp(o)) && self.env.slot_bits.get(&o) == Some(&ty.bits());
+        let held: Vec<Key> = regions
+            .iter()
+            .flat_map(|&region| self.pending_stores(region.first(), region))
+            .filter(|&o| !whole(o))
             .map(Key::Slot)
             .collect();
         let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
@@ -541,10 +701,12 @@ impl Exec<'_, '_> {
         }
         let flags_needed = self.flags_needed;
         self.flags_needed |= flags;
-        if matches!(addr, Expr::Sp(_)) {
-            self.read_operand(addr, ty, bytes);
+        if let Some(at @ Expr::Sp(_)) = addr {
+            self.read_operand(at, ty, operand_bytes(instr));
         } else {
-            self.write_out_slots(region);
+            for region in regions {
+                self.write_out_slots(region);
+            }
         }
         self.flags_needed = flags_needed;
         if let Some(needed) = self.regs_needed.as_mut() {
@@ -703,9 +865,19 @@ impl Exec<'_, '_> {
             Some(Expr::Const(n)) => Some(*n),
             _ => None,
         };
-        let Some(region) = Self::region(addr, len, backward) else {
-            return;
-        };
+        if let Some(region) = Self::region(addr, len, backward) {
+            self.settle_region(region, writes);
+        }
+    }
+
+    /// Settles the stores of a region of the frame, as
+    /// [`Exec::settle_frame_region`] does for the one an address names.
+    ///
+    /// # Arguments
+    ///
+    /// * `region` - The region.
+    /// * `writes` - The access writes it.
+    fn settle_region(&mut self, region: Region, writes: bool) {
         if !writes {
             self.note_frame_read(region.seen());
         }

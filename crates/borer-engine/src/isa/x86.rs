@@ -32,11 +32,12 @@
 //! * branch resolution: `near_branch64`, `near_branch_target` and the
 //!   `NearBranchNN` operand kinds they pair with;
 //! * prefixes: `has_lock_prefix`, `has_rep_prefix`, `has_repe_prefix`,
-//!   `has_repne_prefix`;
+//!   `has_repne_prefix`, and `is_string_instruction` for what they repeat;
 //! * flags: `rflags_modified` against [`RflagsBits`] (CF/ZF/SF/OF/PF/DF) in
 //!   the lifter's flag-elision logic;
 //! * encoding facts: [`InstructionInfoFactory`] with [`OpAccess`] (which
 //!   operands and registers an instruction reads and writes) and
+//!   [`UsedMemory`] (the memory it touches, spelled or not), and
 //!   `constant_offsets` ([`ConstantOffsets`]: where the displacement and
 //!   immediate sit inside the encoding) for in-place byte patching;
 //! * text: [`NasmFormatter`] through the [`Formatter`] trait renders one
@@ -67,7 +68,7 @@ pub use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, ConditionCode, ConstantOffsets, Decoder,
     DecoderOptions, EncodingKind, FlowControl, Formatter, FormatterOutput, FormatterTextKind,
     Instruction, InstructionBlock, InstructionInfoFactory, MemorySize, Mnemonic, NasmFormatter,
-    NumberKind, OpAccess, OpKind, PrefixKind, Register, RflagsBits,
+    NumberKind, OpAccess, OpKind, PrefixKind, Register, RflagsBits, UsedMemory,
 };
 pub(crate) use regbank::{
     as_xmm, gpr_bank_index, sized_register, st_depth, st_depth_mod8, st_register, xmm_slot,

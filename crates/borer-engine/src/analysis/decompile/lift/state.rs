@@ -1096,39 +1096,6 @@ impl<'a> Exec<'_, 'a> {
         self.store_spanning(addr, ty, operand_bytes(instr), v);
     }
 
-    /// Writes out every value read from memory before an instruction
-    /// without a model stores to it ([`Exec::protect_memory`]), and every
-    /// value that reads a slot it stores into, forgetting what those slots
-    /// held. A store of unknown size reaches every slot from its address up.
-    ///
-    /// A store no memory operand spells goes through a register:
-    /// `maskmovdqu xmm0, xmm1` writes at `rdi`, and `movdir64b rcx, [rdx]`,
-    /// whose operand is what it reads, at `rcx`.
-    ///
-    /// # Arguments
-    ///
-    /// * `instr` - The instruction.
-    pub(super) fn settle_unmodeled_store(&mut self, instr: &Instruction) {
-        let info = self.info.info(instr);
-        let spelled = (0..instr.op_count())
-            .any(|op| instr.op_kind(op) == OpKind::Memory && access_writes(info.op_access(op)));
-        let implied = info
-            .used_memory()
-            .iter()
-            .find(|m| !spelled && access_writes(m.access()))
-            .copied();
-        let (addr, len) = match implied {
-            Some(m) => {
-                let base = self.reg_read(m.base());
-                let at = fold(Op::Add, base, Expr::Const(m.displacement()), 64);
-                (at, memory_len(m.memory_size()))
-            }
-            None => (self.addr(instr, 0), memory_len(instr.memory_size())),
-        };
-        self.settle_store(&addr, len);
-        self.protect_memory();
-    }
-
     /// Stores `v` of `ty` at `addr`, over the bytes `ty` says
     /// ([`Exec::store_spanning`]).
     ///
