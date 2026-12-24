@@ -2,11 +2,11 @@
 //! emulator, and its answer checked against the function's printed text.
 
 use super::*;
-use crate::analysis::decompile::floats::agree;
 use crate::analysis::decompile::interp::{End, Script, TextRun, UndefinedShift};
 use crate::analysis::decompile::signature::{
     Kind, Passing, Signature, float_mask, passing, printed,
 };
+use crate::analysis::decompile::{ctext::float_of, floats::agree};
 use crate::analysis::decompile::{decompile_named, traces, verify};
 use crate::emulate::a64::Machine as A64Machine;
 use crate::emulate::calls::ApiCall;
@@ -404,14 +404,17 @@ fn returned_value(emu: &Emulator<'_>, ret: Option<(Kind, u8)>, word: u32, ret_ss
     }
 }
 
-/// A floating value as a report spells it, from its bits.
+/// A floating value as a report and C spell it, from its bits: every NaN is
+/// `NAN`.
 ///
 /// # Arguments
 ///
 /// * `bits` - The value's bits, in the low 32 for a single.
 /// * `width` - 32 or 64.
 pub(super) fn float_shown(bits: u64, width: u8) -> String {
-    if width == 32 {
+    if float_of(bits, width).is_nan() {
+        "NAN".to_owned()
+    } else if width == 32 {
         format!("{:?}f", f32::from_bits(crate::num::lo32(bits)))
     } else {
         format!("{:?}", f64::from_bits(bits))
@@ -1617,8 +1620,8 @@ fn api_calls_section(out: &mut String, req: &RunSpec, outcomes: &[Arc<Outcome>])
 mod tests {
     use super::vectors::{generated, vector_inputs, vectors_tsv};
     use super::{
-        Arg, Kind, SHOWN_MAX, args_shown, bytes_written, later_nonzero, parse_run, run_tsv,
-        small_hex,
+        Arg, Kind, SHOWN_MAX, args_shown, bytes_written, float_of, later_nonzero, parse_run,
+        run_tsv, small_hex,
     };
     use crate::analysis::decompile::decompile_named;
     use crate::analysis::decompile::signature::printed;
@@ -1941,14 +1944,17 @@ mod tests {
             assert!(matches!(b, Arg::Bytes(v) if v.len() == 64) || *b == Arg::Out(64));
             assert!(*c <= 0xffff_ffff);
         }
-        let floats = generated(&[Kind::Float(32), Kind::Float(64)], 16, 7, 0x1000).unwrap();
+        let floats = generated(&[Kind::Float(32), Kind::Float(64)], 256, 7, 0x1000).unwrap();
+        let mut nans = 0;
         for input in &floats {
             let [Arg::Float(a, 32), Arg::Float(b, 64)] = input.as_slice() else {
                 panic!("{input:?}")
             };
-            assert!(*a <= 0xffff_ffff && f32::from_bits(crate::num::lo32(*a)).is_finite());
-            assert!(f64::from_bits(*b).is_finite());
+            assert!(*a <= 0xffff_ffff && !f32::from_bits(crate::num::lo32(*a)).is_infinite());
+            assert!(!f64::from_bits(*b).is_infinite());
+            nans += usize::from(float_of(*a, 32).is_nan()) + usize::from(float_of(*b, 64).is_nan());
         }
+        assert!(nans > 0, "no NaN among 512 draws");
     }
 
     /// A variadic function draws no inputs: a run passes only the listed
