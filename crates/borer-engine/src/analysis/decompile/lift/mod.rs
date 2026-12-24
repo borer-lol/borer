@@ -28,6 +28,7 @@ mod crossing;
 mod dispatch;
 mod effects;
 mod float;
+mod held;
 mod homes;
 mod interfaces;
 mod kernel;
@@ -53,12 +54,13 @@ pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use crossing::LocalFlags;
 pub(in crate::analysis::decompile) use effects::*;
 pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_reading};
+pub(in crate::analysis::decompile) use held::{Held, visit_held};
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
 use kernel::possible_reads;
 pub(in crate::analysis::decompile) use kernel::{
-    KernelArity, implicit_reads, is_fast_fail, stack_passed,
+    KernelArity, implicit_reads, is_fast_fail, passed_reads, stack_passed,
 };
 pub(in crate::analysis::decompile) use memo::*;
 use needs::Walk;
@@ -232,7 +234,10 @@ pub(super) struct Env {
     /// call, on every path here; empty at the entry, where a register holds
     /// only what the caller left. A call whose callee states no arity passes
     /// these and nothing a register merely inherited. A register whose dead
-    /// value was dropped unwritten ([`Exec::forget_dead`]) leaves it.
+    /// value was dropped unwritten ([`Exec::forget_dead`]) leaves it. A
+    /// system call reads its caller's own registers, so for one the
+    /// parameters the function was passed are told as well
+    /// ([`Written::passes`]).
     pub fresh: Written,
     /// Registers some instruction wrote on some path here since the entry:
     /// a callee-saved register outside it still holds the caller's value,
@@ -347,6 +352,7 @@ impl Env {
                 && let Ok(i) = u8::try_from(i)
             {
                 env.vals.insert(Key::Reg(*r), Expr::Var(Key::Param(i)));
+                env.fresh.pass(Key::Reg(*r));
             }
         }
         env

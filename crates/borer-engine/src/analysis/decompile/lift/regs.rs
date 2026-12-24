@@ -144,13 +144,16 @@ impl BitOrAssign for RegSet {
     }
 }
 
-/// The registers and stack slots some instruction wrote.
+/// The registers and stack slots some instruction wrote, and the registers
+/// a parameter arrived in that still hold it or what replaced it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Written {
     /// The registers.
     registers: RegSet,
     /// The offsets of the slots.
     slots: BTreeSet<i64>,
+    /// The registers written and those a parameter arrived in.
+    passed: RegSet,
 }
 
 impl Written {
@@ -172,6 +175,25 @@ impl Written {
         }
     }
 
+    /// Tells whether a register was written, or still holds the parameter it
+    /// arrived with, on each path here.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; one that is no register never does.
+    pub(super) fn passes(&self, k: &Key) -> bool {
+        self.passed.contains(k)
+    }
+
+    /// Notes that a parameter arrives in a register.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    pub(in crate::analysis::decompile) fn pass(&mut self, k: Key) {
+        self.passed.insert(k);
+    }
+
     /// Notes a write.
     ///
     /// # Arguments
@@ -188,7 +210,10 @@ impl Written {
             | Key::Rv(_)
             | Key::Global(..)
             | Key::Tmp(_)
-            | Key::Param(_) => self.registers.insert(k),
+            | Key::Param(_) => {
+                self.registers.insert(k);
+                self.passed.insert(k);
+            }
         }
     }
 
@@ -208,7 +233,10 @@ impl Written {
             | Key::Rv(_)
             | Key::Global(..)
             | Key::Tmp(_)
-            | Key::Param(_) => self.registers.remove(k),
+            | Key::Param(_) => {
+                self.registers.remove(k);
+                self.passed.remove(k);
+            }
         }
     }
 
@@ -224,6 +252,7 @@ impl Written {
     /// * `other` - What was written on the other path.
     pub(super) fn meet(&mut self, other: &Self) {
         self.registers &= other.registers;
+        self.passed &= other.passed;
         self.slots.retain(|o| other.slots.contains(o));
     }
 }
@@ -357,8 +386,13 @@ mod tests {
         less.remove(&Key::Slot(0x28));
         less.remove(&Key::Reg(RAX));
         assert_eq!(less, Written::default());
+        one.pass(Key::Reg(RCX));
+        assert_eq!(held(|k| one.contains(k)), [RAX]);
+        assert_eq!(held(|k| one.passes(k)), [RAX, RCX]);
+        one.meet(&written(&[RCX], &[]));
+        assert_eq!(held(|k| one.passes(k)), [RCX]);
         one.clear();
-        assert!(held(|k| one.contains(k)).is_empty());
+        assert!(held(|k| one.contains(k) || one.passes(k)).is_empty());
         assert!(slots(&one).is_empty());
     }
 
