@@ -231,6 +231,53 @@ fn an_xadd_sum_is_read_by_every_other_condition() {
     }
 }
 
+/// The zero test of a 32-bit sum whose carry is read too is cut to 32 bits:
+/// an old 1 and an addend of 0xffffffff sum to zero there, not in 64.
+#[test]
+fn an_xadd_zero_beside_its_carry_is_read_at_its_width() {
+    let both = Atomic::in_code(
+        &[
+            0xf0, 0x0f, 0xc1, 0x11, // ASM: lock xadd [rcx],edx
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x41, 0x0f, 0x92, 0xc0, // ASM: setb r8b
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x45, 0x0f, 0xb6, 0xc0, // ASM: movzx r8d,r8b
+            0x44, 0x01, 0xc0, // ASM: add eax,r8d
+            0xc3, // ASM: ret
+        ],
+        "xadd32",
+    );
+    let (old, add) = (&both.result, &both.operands[1]);
+    let zero = format!("(uint32_t)({old} + {add}) == 0");
+    let carry = format!("uaddo32({old}, {add}) != 0");
+    assert!(both.text.contains(&zero), "{zero}\n{}", both.text);
+    assert!(both.text.contains(&carry), "{carry}\n{}", both.text);
+    let above = Atomic::in_code(
+        &[
+            0xf0, 0x0f, 0xc1, 0x11, // ASM: lock xadd [rcx],edx
+            0x76, 0x03, // ASM: jbe 0x140001009
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+            0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+            0xc3, // ASM: ret
+        ],
+        "xadd32",
+    );
+    let (old, add) = (&above.result, &above.operands[1]);
+    let (sum, carry) = (
+        format!("(uint32_t)({old} + {add})"),
+        format!("uaddo32({old}, {add})"),
+    );
+    let holds = format!("{carry} != 0 || {sum} == 0");
+    let fails = format!("{carry} == 0 && {sum} != 0");
+    let test = above
+        .test
+        .replace("((uaddo", "(uaddo")
+        .replace("0)) {", "0) {");
+    let known = [holds, fails].map(|c| format!("if ({c}) {{"));
+    assert!(known.contains(&test), "{known:?}\n{}", above.text);
+}
+
 /// The success of a `cmpxchg` compares what it returned with the value
 /// loaded before it, where nothing reads that value later, and the value
 /// stored counts on from the same load.
