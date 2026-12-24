@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::a32_emulate::{Code, image};
-use borer_engine::analysis::decompile::replay::{replay_function, replay_tsv};
+use borer_engine::analysis::decompile::replay::{Replayed, replay_function, replay_tsv};
 use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
 
 /// Where each routine is placed and entered.
@@ -23,7 +23,7 @@ fn agreed(code: &[u16]) -> String {
 }
 
 /// Decompiles an ARM32 routine at [`AT`] and requires its lift and its
-/// text to agree with the ARM32 machine.
+/// text to agree with the ARM32 machine, on at least one block of the text.
 ///
 /// # Arguments
 ///
@@ -33,6 +33,22 @@ fn agreed(code: &[u16]) -> String {
 ///
 /// The text.
 pub(super) fn agreed_in(code: Code<'_>) -> String {
+    let (text, r) = replayed(code);
+    assert!(r.checked > 0, "{}", replay_tsv(&r));
+    text
+}
+
+/// Decompiles an ARM32 routine at [`AT`] and requires its lift to agree
+/// with the ARM32 machine, and its text where the replay can compare it.
+///
+/// # Arguments
+///
+/// * `code` - The routine, in the instruction set it starts in.
+///
+/// # Returns
+///
+/// The text, and what the replay compared and skipped.
+fn replayed(code: Code<'_>) -> (String, Replayed) {
     let p = image(AT, code);
     let a = Analysis::compute(&p);
     for seed in 1..=8 {
@@ -42,22 +58,28 @@ pub(super) fn agreed_in(code: Code<'_>) -> String {
     }
     let r = replay_function(&p, &a, AT, 1);
     assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
-    assert!(r.checked > 0, "{}", replay_tsv(&r));
-    decompile(&p, &a, &Overlay::default(), AT).unwrap_or_default()
+    let text = decompile(&p, &a, &Overlay::default(), AT).unwrap_or_default();
+    (text, r)
 }
 
 /// Reading `d0` after replacing `s1` still consumes the incoming `s0`.
 ///
+/// The replay compares no block with a float move, so only the lift is held
+/// against the emulator.
+///
 /// # Panics
 ///
-/// If the emulator and the lifted code read different values.
+/// If the emulator and the lifted code read different values, or the replay
+/// skips the block for another reason.
 #[test]
 fn reading_a_partly_written_double_agrees_with_the_emulator() {
-    let text = agreed(&[
+    let (text, r) = replayed(Code::Thumb(&[
         0xee00, 0x0a90, // ASM: vmov s1, r0
         0xec51, 0x0b10, // ASM: vmov r0, r1, d0
         0x4770, // ASM: bx lr
-    ]);
+    ]));
+    let skipped = r.skipped.get("an instruction outside the checked subset");
+    assert_eq!((r.blocks, skipped), (1, Some(&1)), "{}", replay_tsv(&r));
     assert!(text.contains("float a2"), "{text}");
 }
 
