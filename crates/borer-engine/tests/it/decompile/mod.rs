@@ -23,6 +23,7 @@ use fixture_pack::fixture_pack;
 
 mod calls;
 mod classes;
+mod conditions;
 mod fast_fail;
 mod floats;
 mod flow;

@@ -34,7 +34,7 @@ const UNMODELED_32: [u8; 11] = [
 ///
 /// * `p` - The program.
 /// * `entry` - The function's address.
-fn lifted(p: &Program, entry: u64) -> String {
+pub(super) fn lifted(p: &Program, entry: u64) -> String {
     decompile_raw(p, &Analysis::compute(p), &Overlay::default(), entry).unwrap_or_default()
 }
 
@@ -55,7 +55,7 @@ fn finished(code: &[u8]) -> String {
 ///
 /// * `arch` - The instruction set.
 /// * `words` - The instructions.
-fn lifted_words(arch: Arch, words: &[u32]) -> String {
+pub(super) fn lifted_words(arch: Arch, words: &[u32]) -> String {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     lifted(&raw::image(arch, &code, &[]), 0x40_1000)
 }
@@ -1343,7 +1343,7 @@ fn an_a32_conditional_store_reads_its_value_before_a_store_is_written_out() {
 ///
 /// When the register does not take the slot, or no line after it holds
 /// `user`, or that line names the register.
-fn reads_the_old(text: &str, register: &str, slot: &str, user: &str) {
+pub(super) fn reads_the_old(text: &str, register: &str, slot: &str, user: &str) {
     let after = text.split_once(&format!("{register} = {slot};"));
     let line = after.and_then(|(_, after)| after.lines().find(|l| l.contains(user)));
     assert!(

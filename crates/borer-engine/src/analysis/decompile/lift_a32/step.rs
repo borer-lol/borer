@@ -650,7 +650,7 @@ impl Lift<'_, '_> {
             return self.unmodeled(i);
         }
         if let AOp::Store { .. } = i.op {
-            if self.conditional_store(i, &cond).is_none() {
+            if self.conditional_store(i, cond).is_none() {
                 self.unmodeled(i);
             }
             return;
