@@ -49,7 +49,7 @@ use super::expr::{
 };
 use super::lift::region::Touch;
 use super::lift::{
-    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Needed, Pass, PhiFn,
+    BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Shift};
 use crate::isa::x86::ConditionCode;
@@ -126,9 +126,6 @@ pub(in crate::analysis::decompile) fn exec_block_a64(
         lift.ex.comment(i.va);
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
         lift.ex.need_next();
-        if let Some(need) = lift.ex.regs_needed.as_mut() {
-            need_own_reads(&*lift.ex.ctx, i, need);
-        }
         let later = instrs.get(idx + 1..).unwrap_or(&[]);
         match i.flow {
             Flow::Next => lift.step(i, later),
@@ -176,27 +173,6 @@ fn table_load(ctx: &Ctx<'_>, instrs: &[Insn]) -> Option<u64> {
                 && matches!(i.operands[1], Opnd::Mem(m) if m.index.is_some())
         })
         .map(|i| i.va)
-}
-
-/// Adds the registers an instruction reads itself to those some later
-/// instruction reads, which are the ones needed while it is lifted.
-///
-/// The lifter may write values out before it reads an instruction's
-/// operands (a call writes out what the callee may change before it reads
-/// the arguments), and a value written out first protects its readers; a
-/// register the instruction reads is no dead reader to forget, though no
-/// later instruction reads it.
-///
-/// # Arguments
-///
-/// * `ctx` - Per-function state.
-/// * `i` - The instruction.
-/// * `need` - The registers read after it, with their lanes.
-fn need_own_reads(ctx: &Ctx<'_>, i: &Insn, need: &mut Needed) {
-    for (k, lane) in effects(ctx, i).0 {
-        let held = need.get(&k).unwrap_or(0);
-        need.insert(k, lane.max(held));
-    }
 }
 
 /// The address after an instruction.
