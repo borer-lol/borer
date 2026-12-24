@@ -401,9 +401,13 @@ pub enum ElfSystem {
     BareMetal,
 }
 
-/// Reads which system an ELF states, by the first of these that says one:
-/// the note its linker left for the kernel, the dynamic linker it asks for,
-/// the ABI in its identification, and an ARM image's vector table.
+/// Reads which system an ELF states.
+///
+/// The first of these that says one decides: the note its linker left for
+/// the kernel, the dynamic linker it asks for, the ABI in its
+/// identification, and an ARM image's vector table. A table in a writable
+/// section, one behind a boot loader in the same section and a big-endian
+/// one are not found.
 ///
 /// What is read here is the file's claim, which the triage repeats where it
 /// leaves system calls unnamed.
@@ -419,7 +423,8 @@ fn stated_system(elf: &Elf<'_>, bytes: &[u8], sections: &[Section]) -> ElfSystem
         .or_else(|| identified_system(elf))
         .unwrap_or_else(|| {
             if elf.header.e_machine == goblin::elf::header::EM_ARM
-                && crate::program::vector_table(sections, bytes)
+                && (crate::program::vector_table(sections, bytes)
+                    || crate::program::exception_vectors(sections, bytes))
             {
                 ElfSystem::BareMetal
             } else {

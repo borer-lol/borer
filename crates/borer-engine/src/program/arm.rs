@@ -28,14 +28,52 @@ pub(super) struct Code<'a> {
 /// the reset handler and the fourteen system exception handlers.
 const VECTORS: usize = 16;
 
+/// The bytes of an RP2040 image's second-stage boot loader, which its boot
+/// ROM loads from before the vector table.
+const BOOT2: u64 = 0x100;
+
+/// Returns the lowest read-only section the file backs, where an image
+/// without an operating system has its vectors.
+///
+/// # Arguments
+///
+/// * `sections` - The sections.
+fn lowest(sections: &[Section]) -> Option<&Section> {
+    sections
+        .iter()
+        .filter(|s| !s.writable && s.file_size >= 8)
+        .min_by_key(|s| s.va.0)
+}
+
+/// Returns the first `count` words of a section.
+///
+/// # Arguments
+///
+/// * `s` - The section.
+/// * `bytes` - The file.
+/// * `count` - How many words.
+///
+/// # Returns
+///
+/// `None` when the file ends before them.
+fn opening(s: &Section, bytes: &[u8], count: usize) -> Option<Vec<u32>> {
+    let off = usize::try_from(s.file_off.0).ok()?;
+    let words = bytes.get(off..off.checked_add(4 * count)?)?;
+    (0..count)
+        .map(|k| crate::num::u32_le(words, 4 * k))
+        .collect()
+}
+
 /// Tells whether the image opens with an M-profile vector table, whose
 /// processor runs T32 code alone.
 ///
-/// The table fills the first words of the lowest read-only section: the
-/// initial stack pointer, no code address, then the reset handler and
-/// every system exception handler present, each an odd address of code.
-/// A Cortex-M image's entry point may be even all the same, and without
-/// this its code would be read as A32.
+/// The table fills the first words of the lowest read-only section, or of
+/// the one after an RP2040's boot loader ([`BOOT2`]): the initial stack
+/// pointer, no code address, then the reset handler and every system
+/// exception handler present, each an odd address of code. The eighth word
+/// may instead bring the sum of the first eight to zero, as the boot ROM of
+/// NXP's processors asks. A Cortex-M image's entry point may be even all the
+/// same, and without this its code would be read as A32.
 ///
 /// # Arguments
 ///
@@ -47,24 +85,52 @@ pub(crate) fn vector_table(sections: &[Section], bytes: &[u8]) -> bool {
             .iter()
             .any(|s| s.executable && va >= s.va.0 && va - s.va.0 < s.vsize)
     };
-    let Some(s) = sections
-        .iter()
-        .filter(|s| !s.writable && s.file_size >= 8)
-        .min_by_key(|s| s.va.0)
-    else {
-        return false;
+    let thumb = |v: u32| v & 1 == 1 && executable(u64::from(v) - 1);
+    let table = |s: &Section| {
+        let words = opening(s, bytes, VECTORS).unwrap_or_default();
+        let [stack, reset, handlers @ ..] = words.as_slice() else {
+            return false;
+        };
+        let summed = words.iter().take(8).fold(0, |n: u32, w| n.wrapping_add(*w)) == 0;
+        !executable(u64::from(*stack))
+            && thumb(*reset)
+            && handlers
+                .iter()
+                .zip(2..)
+                .all(|(&v, at)| v == 0 || thumb(v) || (at == 7 && summed))
     };
-    let Some(words) = usize::try_from(s.file_off.0)
-        .ok()
-        .and_then(|off| bytes.get(off..off.checked_add(4 * VECTORS)?))
-    else {
-        return false;
+    lowest(sections).is_some_and(|first| {
+        table(first)
+            || (first.vsize == BOOT2
+                && sections.iter().any(|s| {
+                    !s.writable && s.va.0.checked_sub(BOOT2) == Some(first.va.0) && table(s)
+                }))
+    })
+}
+
+/// Tells whether the image opens with the exception vectors of an ARM
+/// processor that is not M-profile.
+///
+/// They fill the first eight words of the lowest read-only section, each an
+/// A32 branch or a load of `pc` from near it; the sixth is reserved and may
+/// hold anything, such as the checksum an NXP boot ROM asks for.
+///
+/// # Arguments
+///
+/// * `sections` - The sections.
+/// * `bytes` - The file.
+pub(crate) fn exception_vectors(sections: &[Section], bytes: &[u8]) -> bool {
+    /// The reserved vector.
+    const RESERVED: usize = 5;
+    let leaves = |w: u32| {
+        let branch = w >> 24 == 0xea;
+        let load = w & 0xff7f_f000 == 0xe51f_f000;
+        branch || load
     };
-    let word = |k: usize| crate::num::u32_le(words, 4 * k).map(u64::from);
-    let thumb = |v: u64| v & 1 == 1 && executable(v - 1);
-    word(0).is_some_and(|sp| !executable(sp))
-        && word(1).is_some_and(thumb)
-        && (2..VECTORS).filter_map(word).filter(|v| *v != 0).all(thumb)
+    lowest(sections)
+        .filter(|s| s.executable)
+        .and_then(|s| opening(s, bytes, 8))
+        .is_some_and(|words| (0..).zip(words).all(|(k, w)| k == RESERVED || leaves(w)))
 }
 
 /// Reads an ELF's mapping symbols: `$a` opens A32 code, `$t` T32 code
@@ -157,4 +223,37 @@ pub(super) fn settle(
             .filter(|&(_, m)| !stated || m == Mode::Thumb),
     );
     Modes::from_marks(marks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Section, exception_vectors, vector_table};
+
+    /// The vector table of an RP2040 image is in the section after its
+    /// boot loader's 256 bytes, and in no section at another distance.
+    ///
+    /// # Panics
+    ///
+    /// When the table is not found, or found elsewhere.
+    #[test]
+    fn a_vector_table_follows_a_boot_loader() {
+        let found = |loader: usize| {
+            let mut bytes = vec![0u8; loader + 0x80];
+            let mut put = |at: usize, v: u32| {
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            put(0, 0x4b32_b500); // ASM: push {lr}; ldr r3, [pc, #200]
+            put(loader, 0x2004_2000);
+            put(loader + 4, 0x1000_0141);
+            let size = u64::try_from(loader).unwrap_or_default();
+            let sections = [
+                Section::mapped(".boot2", 0x1000_0000, 0, size, false, true),
+                Section::mapped(".text", 0x1000_0000 + size, size, 0x80, false, true),
+            ];
+            assert!(!exception_vectors(&sections, &bytes));
+            vector_table(&sections, &bytes)
+        };
+        assert!(found(0x100));
+        assert!(!found(0x180));
+    }
 }

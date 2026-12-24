@@ -26,7 +26,7 @@ mod owners;
 pub(crate) mod pe;
 
 pub use arch::{Arch, Feature};
-pub(crate) use arm::vector_table;
+pub(crate) use arm::{exception_vectors, vector_table};
 pub use file::{
     FileShown, Parent, TooLarge, checked_metadata, open_regular, read_regular, unusable_path,
 };
