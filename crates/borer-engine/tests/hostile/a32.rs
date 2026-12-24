@@ -2,10 +2,12 @@
 
 use std::path::PathBuf;
 
-use borer_engine::analysis::Analysis;
-use borer_engine::program::Program;
+use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::program::{Arch, Program};
 
-use super::heap::serial;
+use super::heap::{measured, serial};
+use super::shapes::{ENTRY, image};
 
 /// Where `.text` is mapped.
 const TEXT_VA: u64 = 0x8000;
@@ -16,6 +18,13 @@ const TEXT_AT: usize = 0x60;
 /// Seconds an analysis here may take before the test fails; a fixed one
 /// takes a few, the quadratic ones it stands for took hours.
 const BOUND_SECS: u64 = 120;
+
+/// Most heap the longer of two runs of flag setters may take beyond the
+/// shorter, in bytes.
+///
+/// A run whose flags double at each step holds some 200,000 nodes at its
+/// longer size, twice over, and a node takes tens of bytes.
+const FLAGS_HEAP_SPARE: usize = 4 << 20;
 
 /// Returns a stripped 32-bit little-endian `EM_ARM` executable holding
 /// `code` as `.text`, entered in Thumb at byte `entry` of it.
@@ -308,7 +317,7 @@ fn many_holders_spanning_many_starts_stay_small() {
     }
     let code: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
     let p = Program::from_bytes(PathBuf::from("span.elf"), thumb_image(&code, 0)).expect("parses");
-    let (a, extra) = super::heap::measured(|| Analysis::compute(&p));
+    let (a, extra) = measured(|| Analysis::compute(&p));
     println!("span: {} byte file, {extra} bytes of heap", code.len());
     assert!(
         a.functions.len() > WRAPPERS,
@@ -319,4 +328,67 @@ fn many_holders_spanning_many_starts_stay_small() {
         extra <= SPAN_HEAP,
         "the analysis took {extra} bytes of heap"
     );
+}
+
+/// Requires the longer of two A32 functions to decompile, and to take no
+/// more heap than the shorter and [`FLAGS_HEAP_SPARE`].
+///
+/// # Arguments
+///
+/// * `sizes` - The two sizes, the shorter first.
+/// * `build` - The function's words of a size.
+///
+/// # Panics
+///
+/// When one gives no text or the longer takes more.
+fn assert_flags_stay_small(sizes: [u32; 2], build: impl Fn(u32) -> Vec<u32>) {
+    let [short, long] = sizes.map(|size| {
+        let code = build(size).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = image(code, Arch::Arm);
+        let a = Analysis::compute(&p);
+        let (text, heap) = measured(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+        assert!(text.is_some_and(|t| !t.is_empty()), "size {size}");
+        heap
+    });
+    assert!(
+        long <= short + FLAGS_HEAP_SPARE,
+        "{sizes:?} took {short} and {long} bytes"
+    );
+}
+
+/// A run of compares, each under the condition the one before it leaves,
+/// takes heap that grows with the run.
+///
+/// Each held the flags before it twice, in its condition and in the side
+/// that keeps them, so 40 of them asked for terabytes.
+#[test]
+fn a_run_of_conditional_compares_stays_small() {
+    let _serial = serial();
+    assert_flags_stay_small([8, 16], |compares| {
+        let mut code = vec![0xe350_0001]; // ASM: cmp r0, #1
+        code.extend((2..=compares).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
+        code.push(0x03a0_0007); // ASM: moveq r0, #7
+        code.push(0xe12f_ff1e); // ASM: bx lr
+        code
+    });
+}
+
+/// A run of additions that each take the carry and set the flags takes heap
+/// that grows with the run.
+///
+/// Each held the flags before it in its carry, and in its zero, sign and
+/// overflow through the sum.
+#[test]
+fn a_run_of_additions_with_carry_stays_small() {
+    let _serial = serial();
+    assert_flags_stay_small([3, 6], |additions| {
+        let mut code = vec![0xe090_2001]; // ASM: adds r2, r0, r1
+        code.extend((0..additions).map(|k| {
+            // ASM: adcs r2, r0, r1 / adcs r3, r0, r1
+            0xe0b0_2001 | ((k % 2) << 12)
+        }));
+        code.push(0x23a0_0007); // ASM: movhs r0, #7
+        code.push(0xe12f_ff1e); // ASM: bx lr
+        code
+    });
 }

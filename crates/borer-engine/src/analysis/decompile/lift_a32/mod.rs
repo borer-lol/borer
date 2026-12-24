@@ -176,6 +176,7 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
             Flow::Return => lift.ret(i),
             Flow::Invalid => lift.unmodeled(i),
         }
+        lift.ex.bound_flags();
     }
     lift.finish(out, jcc, facts.flags_out, phi, start)
 }

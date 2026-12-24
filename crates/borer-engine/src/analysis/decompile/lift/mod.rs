@@ -100,6 +100,10 @@ const INLINE_MAX: usize = 6;
 /// value that reuses others would otherwise grow without bound.
 const SYMBOLIC_MAX: usize = 256;
 
+/// Most expression nodes the flags may hold from one instruction to the
+/// next ([`Exec::bound_flags`]).
+pub(in crate::analysis::decompile) const FLAGS_MAX: usize = 256;
+
 /// Outgoing stack-argument window materialized before a call (bytes above
 /// the shadow space): 8 arguments.
 const STACK_ARG_WINDOW: i64 = 0x40;
@@ -1170,7 +1174,6 @@ pub(super) fn exec_block(
         ex.comment(instr.ip());
         ex.flags_needed = flags_live_after[idx];
         ex.need_at(idx);
-        let next = instrs.get(idx + 1);
         match instr.flow_control() {
             FlowControl::ConditionalBranch => {
                 jcc = ex.branch(instr);
@@ -1200,7 +1203,7 @@ pub(super) fn exec_block(
             FlowControl::Call | FlowControl::IndirectCall => {
                 ex.call(
                     instr,
-                    next.or(facts.after.as_ref()),
+                    instrs.get(idx + 1).or(facts.after.as_ref()),
                     instrs.get(idx + 1..).unwrap_or(&[]),
                 );
             }
@@ -1210,6 +1213,7 @@ pub(super) fn exec_block(
             | FlowControl::Exception
             | FlowControl::XbeginXabortXend => ex.step(instr),
         }
+        ex.bound_flags();
         if instr.rflags_modified() != 0 {
             ex.flag_src =
                 matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test).then_some(*instr);
