@@ -2288,7 +2288,8 @@ impl<'a> Exec<'_, 'a> {
     /// the block's equality assumption when it is about such a value
     /// ([`Self::end_fact`]).
     ///
-    /// Dead flags are dropped instead of protected.
+    /// Dead flags are dropped instead of protected, and so is a compare in
+    /// the status word an instruction already read ([`Status::read`]).
     ///
     /// # Arguments
     ///
@@ -2304,6 +2305,12 @@ impl<'a> Exec<'_, 'a> {
             if read_later && matches!(saved, Flags::Float(..)) {
                 self.status_ah = Some((held, self.held_flags(saved, pred)));
             }
+        }
+        if let Some(Status { flags, read }) = self.env.status.take()
+            && !(read && flags.any_operand(pred))
+        {
+            let flags = self.held_flags(flags, pred);
+            self.env.status = Some(Status { flags, read });
         }
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
         if self.flags_needed != 0 {
@@ -2385,6 +2392,9 @@ impl<'a> Exec<'_, 'a> {
     /// A value the text already holds, written out for an instruction
     /// without a model ([`Exec::show_reads`]), is not written again.
     ///
+    /// Nothing is held for the compare in the status word: the dataflow
+    /// hands it on, and forgets one that reads a variable written here.
+    ///
     /// # Arguments
     ///
     /// * `key` - The variable a successor needs in the text.
@@ -2396,6 +2406,7 @@ impl<'a> Exec<'_, 'a> {
         if !self.env.vals.contains_key(&key) {
             return;
         }
+        self.env.status = None;
         self.protect_readers(key, &mut vec![key], Some(live));
         let Some(value) = self.env.vals.get(&key).cloned() else {
             return;

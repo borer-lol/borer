@@ -747,6 +747,8 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 /// that reads it, and before those every value that reads one of them;
 /// every value of the block that reads any variable written out is unknown
 /// too, and so is every value that reads one of those.
+/// The compare in the status word is forgotten when it reads a variable
+/// written out or a temporary of the predecessor ([`block_tmp`]).
 ///
 /// PERF: the readers of each environment are found by [`close_readers`],
 /// which indexes it once when more than one variable is asked about, so a
@@ -784,6 +786,14 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     });
     for x in gone {
         drop_key(m, x);
+    }
+    let reads =
+        |e: &Expr| e.any_var(&block_tmp) || marked.iter().any(|&k| e.may_read(k, &m.pointers));
+    if m.status
+        .as_ref()
+        .is_some_and(|status| status.flags.any_operand(&reads))
+    {
+        m.status = None;
     }
     marked
 }
@@ -1965,6 +1975,11 @@ mod tests {
                 written.push(x);
             }
         }
+        m.status = m.status.take().filter(|status| {
+            !marked
+                .iter()
+                .any(|k| status.flags.any_operand(&|e| e.may_read(*k, &m.pointers)))
+        });
         marked
     }
 
@@ -2087,6 +2102,9 @@ mod tests {
         if draw.below(2) == 0 {
             let at = env.pointers.of(&Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
             env.pointers.join(draw.pick(&KEYS), at);
+        }
+        if draw.below(2) == 0 {
+            env.status = Some(lift::Status::new(drawn_flags(draw, 1)));
         }
         env
     }

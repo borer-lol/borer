@@ -2083,16 +2083,7 @@ impl Exec<'_, '_> {
         for k in keys {
             self.materialize(k, &mut Vec::new(), None);
         }
-        if self.flags_needed != 0 && self.flags.any_var(&|k| k == home) {
-            self.protect_flags(&|e: &Expr| e.mentions(home));
-        }
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(if idx.mentions(home) {
-                self.tmp_if(idx, Operand::Whole, &|e| e.mentions(home))
-            } else {
-                idx
-            });
-        }
+        self.protect_flags(&|e: &Expr| e.mentions(home));
     }
 
     /// Writes out a timestamp that no register holds on its own.
