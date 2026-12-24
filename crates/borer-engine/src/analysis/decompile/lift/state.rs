@@ -920,7 +920,9 @@ impl<'a> Exec<'_, 'a> {
         let scalar = !matches!(key, Key::Reg(r) if r.is_vector_register())
             && !matches!(key, Key::A64(crate::isa::a64::Reg::V(_)));
         let again = scalar && self.ahead.reads(key) >= 2;
-        let early = again && (v.size() > INLINE_MAX || Self::saved_time(&v)) && !v.partial_idiom()
+        let early = again
+            && (v.size() > INLINE_MAX || holds_read(&v, MachineRead::Time { aux: false }))
+            && !v.partial_idiom()
             || v.shows_more_than(MAX_EXPR);
         if early {
             self.big_written.insert(key, v.clone());
@@ -2357,7 +2359,7 @@ impl<'a> Exec<'_, 'a> {
     /// The read, or `None` when no read of the variable is the value: a
     /// float, a slot declared wider than a word, or bits the store did not
     /// keep.
-    fn read_back(&self, key: Key, value: &Expr, need: Option<u8>) -> Option<Expr> {
+    pub(super) fn read_back(&self, key: Key, value: &Expr, need: Option<u8>) -> Option<Expr> {
         let Key::Slot(o) = key else {
             return Some(Expr::Var(key));
         };
