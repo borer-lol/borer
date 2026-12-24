@@ -11,7 +11,7 @@ use super::super::expr::{
 };
 use super::super::helper::Helper;
 use super::super::lift_a64::flags::{answer, condition, value};
-use super::flags::{self, next_reader};
+use super::flags;
 use super::{Lift, WORD};
 use crate::isa::a32::{Cond, DpKind, Insn, Op as AOp, Operand, PC, Reg, SP, Shift};
 
@@ -94,11 +94,9 @@ impl Lift<'_, '_> {
     /// # Arguments
     ///
     /// * `i` - The instruction.
-    /// * `later` - The block's instructions after it, for the flags'
-    ///   reader.
-    pub(super) fn step(&mut self, i: &Insn, later: &[Insn]) {
+    pub(super) fn step(&mut self, i: &Insn) {
         let done = match i.op {
-            AOp::Dp { kind, rd, rn, src } => self.data(i, kind, rd, rn, src, later),
+            AOp::Dp { kind, rd, rn, src } => self.data(i, kind, rd, rn, src),
             AOp::Movw { rd, imm } => self.put(rd, Expr::Const(u64::from(imm))),
             AOp::Movt { rd, imm } => {
                 let low = mask(self.get(i, rd), 0xffff);
@@ -481,16 +479,7 @@ impl Lift<'_, '_> {
     /// * `rd` - The destination.
     /// * `rn` - The first source.
     /// * `src` - The second.
-    /// * `later` - The block's instructions after it.
-    fn data(
-        &mut self,
-        i: &Insn,
-        kind: DpKind,
-        rd: Reg,
-        rn: Reg,
-        src: Operand,
-        later: &[Insn],
-    ) -> Option<()> {
+    fn data(&mut self, i: &Insn, kind: DpKind, rd: Reg, rn: Reg, src: Operand) -> Option<()> {
         if !kind.compares() && rd == PC {
             return None;
         }
@@ -537,22 +526,13 @@ impl Lift<'_, '_> {
         if i.sets && self.ex.flags_needed == 0 {
             self.ex.flags = Flags::Unknown;
         } else if i.sets {
-            let (readers, reset) = flags::readers(later);
-            let zero_sign = |c: &Cond| matches!(c, Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl);
-            let only_zero_sign = (reset || !self.flags_out) && readers.iter().all(zero_sign);
-            let kept = readers
-                .first()
-                .copied()
-                .filter(|c| only_zero_sign || !zero_sign(c));
             let old = self.ex.flags.clone();
             self.ex.flags = match kind {
                 DpKind::Add | DpKind::Cmn => Flags::Add(a, b, 32),
                 DpKind::Sub | DpKind::Cmp => Flags::Cmp(a, b, 32),
                 DpKind::Rsb => Flags::Cmp(b, a, 32),
                 DpKind::Adc => flags::with_carry(&a, &b, &carry(), &r),
-                DpKind::Sbc => (reset || !self.flags_out)
-                    .then(|| flags::wide_compare(&old, &a, &b, &readers))
-                    .flatten()
+                DpKind::Sbc => flags::wide_compare(&old, &a, &b, self.readers)
                     .unwrap_or_else(|| flags::with_carry(&a, &not(b.clone()), &carry(), &r)),
                 DpKind::Rsc => flags::with_carry(&b, &not(a), &carry(), &r),
                 DpKind::And
@@ -563,7 +543,7 @@ impl Lift<'_, '_> {
                 | DpKind::Orn
                 | DpKind::Bic
                 | DpKind::Mov
-                | DpKind::Mvn => flags::logical(r.clone(), shifter, &old, kept),
+                | DpKind::Mvn => flags::logical(r.clone(), shifter, &old, self.readers),
             };
         }
         if kind.compares() {
@@ -636,8 +616,7 @@ impl Lift<'_, '_> {
     /// # Arguments
     ///
     /// * `i` - The instruction.
-    /// * `later` - The block's instructions after it.
-    pub(super) fn predicated(&mut self, i: &Insn, later: &[Insn]) {
+    pub(super) fn predicated(&mut self, i: &Insn) {
         if let Some((at, _)) = self.touched(i)
             && !matches!(at, Expr::Sp(_))
         {
@@ -677,7 +656,7 @@ impl Lift<'_, '_> {
         let old_flags = self.ex.flags.clone();
         let outer = self.ex.deferred.replace(Vec::new());
         let unmodeled = self.ex.unmodeled;
-        self.step(i, later);
+        self.step(i);
         let waiting = std::mem::replace(&mut self.ex.deferred, outer).unwrap_or_default();
         if self.ex.unmodeled != unmodeled {
             return;
@@ -690,7 +669,7 @@ impl Lift<'_, '_> {
         }
         if i.sets {
             let new_flags = std::mem::replace(&mut self.ex.flags, old_flags.clone());
-            self.ex.flags = match next_reader(later) {
+            self.ex.flags = match self.readers.next {
                 Some(asked) => {
                     let then = value(&new_flags, asked);
                     let otherwise = value(&old_flags, asked);

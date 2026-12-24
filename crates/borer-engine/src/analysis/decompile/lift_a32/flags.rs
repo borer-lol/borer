@@ -99,41 +99,80 @@ pub(in crate::analysis::decompile) fn sets_flags(i: &Insn) -> bool {
         || matches!(i.op, AOp::Msr { sys: None, .. } | AOp::Vmrs { rt: PC })
 }
 
-/// The conditions every reader of the flags asks before anything sets
-/// them again, and whether something does before the block ends.
-///
-/// # Arguments
-///
-/// * `later` - The block's instructions after the one setting them.
-pub(super) fn readers(later: &[Insn]) -> (Vec<Cond>, bool) {
-    let mut asked = Vec::new();
-    for i in later {
-        if let Some(c) = reads(i) {
-            asked.push(c);
-        }
-        if sets_flags(i) && !i.predicated() {
-            return (asked, true);
-        }
-    }
-    (asked, false)
+/// What a condition asks of the flags, as far as one form of them can
+/// answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Question {
+    /// `eq`, `ne`, `mi` or `pl`: the result alone answers.
+    ZeroSign,
+    /// `lt` or `ge`: a signed compare answers.
+    Signed,
+    /// `lo` or `hs`: an unsigned compare answers.
+    Unsigned,
+    /// Any other condition.
+    Other,
 }
 
-/// The condition the next reader of the flags asks, before anything sets
-/// them again.
+/// Returns what a condition asks of the flags.
 ///
 /// # Arguments
 ///
-/// * `later` - The block's instructions after the one setting them.
-pub(super) fn next_reader(later: &[Insn]) -> Option<Cond> {
-    for i in later {
-        if let Some(c) = reads(i) {
-            return Some(c);
-        }
-        if sets_flags(i) {
-            return None;
+/// * `c` - The condition.
+fn question(c: Cond) -> Question {
+    match c {
+        Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl => Question::ZeroSign,
+        Cond::Lt | Cond::Ge => Question::Signed,
+        Cond::Lo | Cond::Hs => Question::Unsigned,
+        Cond::Vs | Cond::Vc | Cond::Hi | Cond::Ls | Cond::Gt | Cond::Le | Cond::Al | Cond::Nv => {
+            Question::Other
         }
     }
-    None
+}
+
+/// The readers of the flags an instruction leaves, up to the next one that
+/// sets them whatever they hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Readers {
+    /// The condition the next one in the block asks.
+    pub(super) next: Option<Cond>,
+    /// They ask different questions, or a successor may read the flags.
+    mixed: bool,
+}
+
+impl Readers {
+    /// Returns the condition the next reader asks when every reader asks
+    /// the same question.
+    fn alike(self) -> Option<Cond> {
+        self.next.filter(|_| !self.mixed)
+    }
+}
+
+/// Returns the readers of the flags each instruction of a block leaves.
+///
+/// One walk backwards: a conditional setter is a reader that ends nothing,
+/// so in a run of them each has all those after it.
+///
+/// # Arguments
+///
+/// * `instrs` - The block's instructions.
+/// * `flags_out` - Some successor reads the flags the block leaves.
+pub(super) fn readers_after(instrs: &[Insn], flags_out: bool) -> Vec<Readers> {
+    let mut readers = Readers {
+        next: None,
+        mixed: flags_out,
+    };
+    let mut after = vec![readers; instrs.len()];
+    for (slot, i) in after.iter_mut().zip(instrs).rev() {
+        *slot = readers;
+        if sets_flags(i) && !i.predicated() {
+            readers = Readers::default();
+        }
+        if let Some(c) = reads(i) {
+            readers.mixed |= readers.next.is_some_and(|n| question(n) != question(c));
+            readers.next = Some(c);
+        }
+    }
+    after
 }
 
 /// Which flags each instruction of a block leaves for a later reader:
@@ -241,12 +280,11 @@ fn nz(r: &Expr) -> (Expr, Expr) {
 /// * `r` - The result.
 /// * `carry` - The shifter's carry, 1 or 0; `None` leaves the carry.
 /// * `old` - The flags before it.
-/// * `asked` - The condition the next reader in the block asks; the
-///   caller passes `eq`, `ne`, `mi` or `pl` only when every reader asks one
-///   of them, since the result alone answers no reader of the carry or the
-///   overflow, which an A32 logical instruction leaves as they were.
-pub(super) fn logical(r: Expr, carry: Option<Expr>, old: &Flags, asked: Option<Cond>) -> Flags {
-    if matches!(asked, Some(Cond::Eq | Cond::Ne | Cond::Mi | Cond::Pl)) {
+/// * `readers` - Who reads the flags. The result alone is enough only when
+///   every one asks of N and Z, since it answers no reader of the carry or
+///   the overflow, which an A32 logical instruction leaves as they were.
+pub(super) fn logical(r: Expr, carry: Option<Expr>, old: &Flags, readers: Readers) -> Flags {
+    if readers.alike().map(question) == Some(Question::ZeroSign) {
         return Flags::Result(r, 32);
     }
     let c = match carry {
@@ -255,7 +293,10 @@ pub(super) fn logical(r: Expr, carry: Option<Expr>, old: &Flags, asked: Option<C
         None => bit(old, Cond::Hs),
     };
     if matches!(old, Flags::Unknown)
-        && !matches!(asked, Some(Cond::Hs | Cond::Lo | Cond::Hi | Cond::Ls))
+        && !matches!(
+            readers.next,
+            Some(Cond::Hs | Cond::Lo | Cond::Hi | Cond::Ls)
+        )
     {
         return Flags::Unknown;
     }
@@ -282,41 +323,28 @@ pub(super) fn logical(r: Expr, carry: Option<Expr>, old: &Flags, asked: Option<C
 /// * `old` - The flags before it, the low words' compare.
 /// * `hi_a` - The first pair's high word.
 /// * `hi_b` - The second pair's.
-/// * `asked` - The conditions the readers ask before the flags are set
-///   again, all of which must ask the one compare.
+/// * `readers` - Who reads the flags, all of which must ask the one
+///   compare.
 ///
 /// # Returns
 ///
 /// The answer to those conditions, or `None` when the low words were not
 /// compared or a reader asks of the equality, which a `sbcs` does not
 /// leave for the pair.
-pub(super) fn wide_compare(old: &Flags, hi_a: &Expr, hi_b: &Expr, asked: &[Cond]) -> Option<Flags> {
+pub(super) fn wide_compare(
+    old: &Flags,
+    hi_a: &Expr,
+    hi_b: &Expr,
+    readers: Readers,
+) -> Option<Flags> {
     let Flags::Cmp(lo_a, lo_b, 32) = old else {
         return None;
     };
-    let (below, cc) = match *asked.first()? {
-        Cond::Lt | Cond::Ge => (ConditionCode::l, Cond::Lt),
-        Cond::Lo | Cond::Hs => (ConditionCode::b, Cond::Lo),
-        Cond::Eq
-        | Cond::Ne
-        | Cond::Mi
-        | Cond::Pl
-        | Cond::Vs
-        | Cond::Vc
-        | Cond::Hi
-        | Cond::Ls
-        | Cond::Gt
-        | Cond::Le
-        | Cond::Al
-        | Cond::Nv => return None,
+    let (below, cc) = match question(readers.alike()?) {
+        Question::Signed => (ConditionCode::l, Cond::Lt),
+        Question::Unsigned => (ConditionCode::b, Cond::Lo),
+        Question::ZeroSign | Question::Other => return None,
     };
-    let same = |c: &Cond| match cc {
-        Cond::Lt => matches!(c, Cond::Lt | Cond::Ge),
-        _ => matches!(c, Cond::Lo | Cond::Hs),
-    };
-    if !asked.iter().all(same) {
-        return None;
-    }
     let test = |cc, a: &Expr, b: &Expr| {
         Expr::Cond(Box::new(XCond {
             cc: Cc(cc),
