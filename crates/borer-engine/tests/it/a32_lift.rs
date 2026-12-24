@@ -104,9 +104,12 @@ fn a_negation_of_a_double_flips_its_sign_bit() {
     }
 }
 
-/// A double-word and a multiple store whose second register holds a byte
-/// the first overwrites, and the load that reads both back, agree with the
-/// emulator.
+/// The registers and slots a block leaves agree with the emulator after a
+/// double-word or a multiple store whose second register holds a byte the
+/// first overwrites, and the load that reads both back.
+///
+/// The check compares values and writes no text, so it says nothing of the
+/// order the lines stand in.
 #[test]
 fn a_multiple_store_over_its_second_register_agrees_with_the_emulator() {
     for store in [

@@ -242,8 +242,12 @@ fn selects_on_unknown_flags_agree_with_the_emulator() {
     assert!(["a2", "a3", "a4"].iter().all(|a| ret.contains(a)), "{text}");
 }
 
-/// A pair store whose second register holds bytes its first overwrites,
-/// and the pair load that reads both back, agree with the emulator.
+/// The registers and slots a block leaves agree with the emulator after a
+/// pair store whose second register holds bytes its first overwrites, and
+/// the pair load that reads both back.
+///
+/// The check compares values and writes no text, so it says nothing of the
+/// order the lines stand in.
 #[test]
 fn a_pair_store_over_its_second_register_agrees_with_the_emulator() {
     let p = image(&[
