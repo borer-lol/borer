@@ -1373,16 +1373,11 @@ impl Exec<'_, '_> {
             | M::Fcomip
             | M::Fucomi
             | M::Fucomip => {
-                let integer = matches!(mn, M::Ficom | M::Ficomp);
-                let src = if instr.op_count() == 0 {
-                    self.st(1)
-                } else if instr.op0_kind() == OpKind::Memory {
-                    self.x87_operand(instr, 0, integer)
-                } else {
-                    let last = instr.op_count() - 1;
-                    reg_of(instr, last).map_or_else(|| self.st(1), |i| self.st(i))
+                let src = match instr.op_count() {
+                    0 => self.st(1),
+                    n => self.x87_operand(instr, n - 1, matches!(mn, M::Ficom | M::Ficomp)),
                 };
-                let st0 = self.st(0);
+                let (st0, src) = (Self::widened(self.st(0)), Self::widened(src));
                 if matches!(mn, M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip) {
                     self.flags = Flags::Float(st0, src, 64);
                 } else {
