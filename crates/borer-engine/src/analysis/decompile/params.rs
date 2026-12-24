@@ -1641,9 +1641,10 @@ impl Visits {
 /// register passed on untouched to a callee or a jump's target that reads
 /// it is read by proxy ([`lift::forwarded_reads`]): `this` reaches a
 /// method's wrapper through `ecx` the wrapper never names, and Windows'
-/// fast fail reads its code ([`reads_unnamed`]). A push of a
-/// register that the next call consumes as one of its arguments reads it
-/// too, while a push beyond the callee's arity only makes room.
+/// fast fail reads its code ([`reads_unnamed`]). A system call reads what
+/// the kernel may of the registers it is made with ([`lift::passed_reads`]).
+/// A push of a register that the next call consumes as one of its arguments
+/// reads it too, while a push beyond the callee's arity only makes room.
 ///
 /// A raised cancel flag ([`Cancel`]) stops the walk at the next state.
 ///
@@ -1668,16 +1669,14 @@ pub(super) fn detect_params(
     let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
     let mut visits = Visits::default();
+    let kernel = lift::passed_reads(ctx, code, succs, entry);
     let start = Carried {
         written: BTreeSet::new(),
         pushes: Pushes::default(),
         homes: Homes::new(ctx.bitness, ctx.conv),
     };
     let mut work = vec![(entry, Rc::new(start))];
-    while let Some((b, carried)) = work.pop() {
-        if Cancel::raised() {
-            break;
-        }
+    while let Some((b, carried)) = work.pop().filter(|_| !Cancel::raised()) {
         let (Some(instrs), Some(next)) = (code.get(b), succs.get(b)) else {
             continue;
         };
@@ -1689,6 +1688,9 @@ pub(super) fn detect_params(
         let mut here = BTreeSet::new();
         for instr in instrs {
             let home = path.homes.follow(instr, ctx.bitness);
+            if let Some(reads) = kernel.get(&instr.ip()) {
+                found.take(ctx, &path.written, Forwarded::plain(reads.to_vec()));
+            }
             if instr.mnemonic() == Mnemonic::Push {
                 if instr.op0_kind() == OpKind::Memory {
                     let mem = vec![instr.memory_base(), instr.memory_index()];

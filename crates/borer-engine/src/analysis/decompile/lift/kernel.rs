@@ -90,6 +90,19 @@ impl KernelArity {
         }
     }
 
+    /// Returns how many arguments the kernel may read, by what the caller
+    /// passes before the variable list ([`VariadicCall::rest`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `selector` - The last declared argument, `None` when not known.
+    pub(in crate::analysis::decompile) fn possible(self, selector: Option<u64>) -> usize {
+        match self.rest(selector) {
+            Rest::Read | Rest::Unknown => self.most(),
+            Rest::Unread => self.fixed(),
+        }
+    }
+
     /// Tells whether the kernel reads the arguments past those declared
     /// ([`VariadicCall::rest`]); a call of a known count has none.
     ///
@@ -115,7 +128,8 @@ impl Exec<'_, '_> {
     /// may say whether the kernel reads the rest ([`VariadicCall::rest`]):
     /// then all or none of it is shown, wherever it was set. Where nothing
     /// says, those declared are shown and, from there up, those set since
-    /// the last call.
+    /// the last call; before the first one a parameter the function was
+    /// passed counts as set ([`Written::passes`]).
     ///
     /// # Arguments
     ///
@@ -129,17 +143,21 @@ impl Exec<'_, '_> {
         let most = arity.map_or(regs.len(), KernelArity::most);
         self.note_handed(regs.iter().copied().take(most));
         let fixed = arity.map_or(0, KernelArity::fixed);
+        let Some(arity) = arity else {
+            let set = |k: &&Key| self.env.fresh.contains(k);
+            return regs.iter().take_while(set).count();
+        };
         let last = fixed.checked_sub(1).and_then(|last| regs.get(last));
         let selector = last.and_then(|k| match self.env.vals.get(k) {
             Some(Expr::Const(n)) => Some(*n),
             _ => None,
         });
-        match arity.map_or(Rest::Unknown, |a| a.rest(selector)) {
+        match arity.rest(selector) {
             Rest::Read => most,
             Rest::Unread => fixed,
             Rest::Unknown => {
                 let list = regs.iter().take(most).skip(fixed);
-                fixed + list.take_while(|k| self.env.fresh.contains(k)).count()
+                fixed + list.take_while(|k| self.env.fresh.passes(k)).count()
             }
         }
     }
@@ -430,20 +448,21 @@ pub(super) fn possible_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register
 }
 
 /// Returns the registers an instruction reads that its operands do not
-/// name.
+/// name, whatever its registers hold.
 ///
 /// A `syscall` or `int 0x80` reads the arguments of the call it makes
 /// ([`KernelEntry`]): those declared before a variable list, and none for
 /// a call its block does not name. Windows' fast fail ([`is_fast_fail`])
 /// reads the code in [`FAST_FAIL_CODE`]. Liveness asks for more
-/// ([`possible_reads`]). What a call or jump hands on (`forwarded_reads`)
-/// and a function's parameters (`detect_params`) ask this of the
-/// function's own instructions, whose name [`native_service`] reads. A
-/// callee's leading reads (`leading_reads`) ask it of the callee's
+/// ([`possible_reads`]), and so do a function's parameters of its own
+/// system calls ([`passed_reads`]). What a call or jump hands on
+/// (`forwarded_reads`) and a function's parameters (`detect_params`) ask
+/// this of the function's own instructions, whose name [`native_service`]
+/// reads. A callee's leading reads (`leading_reads`) ask it of the callee's
 /// instructions up to its first call, which a `syscall` is to the decoder
 /// and an `int 0x80` is not, so for a callee it answers what an `int 0x80`
-/// takes and a fast fail's code; a callee of one instruction is read only when that
-/// instruction is a fast fail or hands on (`body_reads`).
+/// takes and a fast fail's code; a callee of one instruction is read only
+/// when that instruction is a fast fail or hands on (`body_reads`).
 ///
 /// # Arguments
 ///
@@ -466,6 +485,99 @@ pub(in crate::analysis::decompile) fn implicit_reads(
     } else {
         &[]
     }
+}
+
+/// Returns the registers each entry into the kernel reads of what the
+/// function was passed, where it wrote none of them.
+///
+/// The number and what selects a variable list's arguments are followed
+/// from block to block ([`visit_held`]). In a wrapper the registers are its
+/// caller's, so every argument the kernel may read is one the wrapper takes
+/// ([`KernelArity::possible`]): `mov eax, 16; syscall` is `ioctl` of three.
+/// An i386 caller passes its arguments on the stack, so an `int 0x80` reads
+/// those declared, and one of the list only where the kernel surely does.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the function's name.
+/// * `code` - Each block's instructions.
+/// * `succs` - Successor block indices per block.
+/// * `entry` - Index of the entry block.
+///
+/// # Returns
+///
+/// The registers by the instruction's address, not made canonical.
+pub(in crate::analysis::decompile) fn passed_reads(
+    ctx: &Ctx<'_>,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+    entry: usize,
+) -> BTreeMap<u64, &'static [Register]> {
+    let mut reads = BTreeMap::new();
+    if !code.iter().flatten().any(|i| KernelGate::of(i).is_some()) {
+        return reads;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let step = |held: &mut Held<Register>, before: Option<&Instruction>, i: &Instruction| {
+        follow_constants(&mut factory, held, before, i);
+    };
+    visit_held(code, succs, entry, step, |held, i| {
+        let Some(gate) = KernelGate::of(i) else {
+            return;
+        };
+        let number = held.get(&Register::RAX).copied();
+        let kernel = KernelEntry::of(ctx, i, gate, number);
+        let count = kernel.arity.map_or(0, |arity| {
+            let last = arity
+                .fixed()
+                .checked_sub(1)
+                .and_then(|l| kernel.regs.get(l));
+            let selector = last.and_then(|r| held.get(&r.full_register()).copied());
+            match (gate, arity.rest(selector)) {
+                (KernelGate::Syscall, Rest::Unknown) | (_, Rest::Read) => arity.most(),
+                (KernelGate::Int80, Rest::Unknown) | (_, Rest::Unread) => arity.fixed(),
+            }
+        });
+        reads.insert(i.ip(), kernel.first(count));
+    });
+    reads
+}
+
+/// Applies an instruction to the constants the general registers hold, by
+/// their 64-bit names.
+///
+/// A callee may leave any register changed. The kernel leaves its
+/// arguments, and its result where the number was.
+///
+/// # Arguments
+///
+/// * `factory` - Reads which registers the instruction writes.
+/// * `held` - The constants, changed in place.
+/// * `before` - The instruction before it in its block.
+/// * `i` - The instruction.
+fn follow_constants(
+    factory: &mut InstructionInfoFactory,
+    held: &mut Held<Register>,
+    before: Option<&Instruction>,
+    i: &Instruction,
+) {
+    if KernelGate::of(i).is_some() {
+        held.remove(&Register::RAX);
+    } else if matches!(
+        i.flow_control(),
+        FlowControl::Call | FlowControl::IndirectCall
+    ) {
+        held.clear();
+    }
+    for used in factory.info(i).used_registers() {
+        if access_writes(used.access()) {
+            held.remove(&used.register().full_register());
+        }
+    }
+    held.extend(syscalls::constant_set(
+        i,
+        before.and_then(syscalls::pushed_constant),
+    ));
 }
 
 /// How a program enters the kernel, which says where the call's number

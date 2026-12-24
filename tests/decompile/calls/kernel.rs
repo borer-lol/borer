@@ -216,3 +216,78 @@ fn a_system_call_in_a_loop_shows_the_argument_its_command_reads() {
     let text = lifted_linux(Arch::X86_64, &code);
     assert!(text.contains("fcntl(a1, 7, &local_20)"), "{text}");
 }
+
+/// A wrapper takes every argument the kernel may read as a parameter, and
+/// hands each on: a variable list's, one a path set before the call, and
+/// those of a call whose number an earlier block set.
+#[test]
+fn a_system_call_wrapper_takes_what_the_kernel_may_read() {
+    let ioctl = [
+        0xb8, 0x10, 0x00, 0x00, 0x00, // ASM: mov eax,16
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &ioctl);
+    assert!(text.contains("ioctl(a1, a2, a3)"), "{text}");
+    let set_on_one_path = [
+        0x85, 0xd2, // ASM: test edx,edx
+        0x75, 0x05, // ASM: jne 0x401009
+        0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov edx,5
+        0xb8, 0x10, 0x00, 0x00, 0x00, // ASM: mov eax,16
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &set_on_one_path);
+    assert!(!text.contains("ioctl(a1, a2)"), "{text}");
+    let write = [
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x02, // ASM: je 0x40100b
+        0xff, 0xcf, // ASM: dec edi
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &write);
+    ordered(&text, "write(", ", a2, a3)");
+    let arm64_ioctl = code_of(&[
+        0x5280_03a8, // ASM: mov w8, #29
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::Arm64, &arm64_ioctl);
+    assert!(text.contains("ioctl(a1, a2, a3)"), "{text}");
+    let arm64_write = code_of(&[
+        0x5280_0808, // ASM: mov w8, #64
+        0x3400_0040, // ASM: cbz w0, 0x40100c
+        0x5100_0400, // ASM: sub w0, w0, #1
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::Arm64, &arm64_write);
+    ordered(&text, "write(", ", a2, a3)");
+}
+
+/// What the flags say the kernel leaves unread is no parameter, though a
+/// `movk` sets half of them.
+#[test]
+fn a_system_call_wrapper_takes_nothing_the_kernel_leaves_unread() {
+    let open = [
+        0x31, 0xf6, // ASM: xor esi,esi
+        0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax,2
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &open);
+    assert!(text.contains("open(a1, 0)"), "{text}");
+    assert!(!text.contains("a2"), "{text}");
+    let openat = code_of(&[
+        0x5280_0042, // ASM: mov w2, #2
+        0x72a0_0102, // ASM: movk w2, #8, lsl #16
+        0x5280_0708, // ASM: mov w8, #56
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::Arm64, &openat);
+    ordered(&text, "openat(a1, a2, ", ")");
+    assert!(!text.contains("a3") && !text.contains("a4"), "{text}");
+}

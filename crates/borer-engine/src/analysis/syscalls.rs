@@ -12,7 +12,7 @@
 //! used. The capability map, a function's summary and its listing read the
 //! sites the way they read imported calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::typelib::{self, Decl};
@@ -700,9 +700,7 @@ fn eax_after(
     if matches!(i.mnemonic(), Mnemonic::Syscall | Mnemonic::Int) {
         return (None, None);
     }
-    let push = (i.mnemonic() == Mnemonic::Push)
-        .then(|| i.try_immediate(0).ok())
-        .flatten();
+    let push = pushed_constant(i);
     let writes = factory.info(i).used_registers().iter().any(|u| {
         u.register().full_register() == Register::RAX
             && matches!(
@@ -716,21 +714,38 @@ fn eax_after(
     if !writes {
         return (value, push);
     }
-    let into_eax = i.op0_kind() == OpKind::Register
-        && matches!(i.op0_register(), Register::EAX | Register::RAX);
-    let set = match i.mnemonic() {
-        Mnemonic::Mov if into_eax => i.try_immediate(1).ok(),
-        Mnemonic::Xor
-            if into_eax
-                && i.op1_kind() == OpKind::Register
-                && i.op1_register() == i.op0_register() =>
-        {
-            Some(0)
-        }
-        Mnemonic::Pop if into_eax => pushed,
+    let set = constant_set(i, pushed).filter(|(r, _)| *r == Register::RAX);
+    (set.map(|(_, value)| value), push)
+}
+
+/// Returns the immediate a `push` pushes, `None` for any other instruction.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+pub(crate) fn pushed_constant(i: &Instruction) -> Option<u64> {
+    (i.mnemonic() == Mnemonic::Push)
+        .then(|| i.try_immediate(0).ok())
+        .flatten()
+}
+
+/// Returns the register an instruction sets whole to a constant, by its
+/// 64-bit name, and the constant.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+/// * `pushed` - The immediate the instruction before it pushed.
+pub(crate) fn constant_set(i: &Instruction, pushed: Option<u64>) -> Option<(Register, u64)> {
+    let into = Some(i.op0_register())
+        .filter(|r| i.op0_kind() == OpKind::Register && (r.is_gpr32() || r.is_gpr64()))?;
+    let value = match i.mnemonic() {
+        Mnemonic::Mov => i.try_immediate(1).ok(),
+        Mnemonic::Xor if i.op1_kind() == OpKind::Register && i.op1_register() == into => Some(0),
+        Mnemonic::Pop => pushed,
         _ => None,
     };
-    (set, push)
+    Some((into.full_register(), value?))
 }
 
 /// Reads the `svc #0` instructions of an arm64 block, each with the number
@@ -745,17 +760,19 @@ fn eax_after(
 ///
 /// The first [`SITES_MAX`] in address order.
 fn svc_entries(p: &Program, block: &BasicBlock) -> Vec<Entry> {
+    /// The register the number is in, `x8`.
+    const NUMBER: usize = 8;
     let mut out = Vec::new();
-    let mut nr = None;
+    let mut held = BTreeMap::new();
     let mut at = block.start;
     while at < block.end
         && out.len() < SITES_MAX
         && let Some(word) = p.read_va(at, 4).and_then(|b| crate::num::u32_le(b, 0))
     {
         if word.to_le_bytes() == SVC0 {
-            out.push((at, Gate::Svc, nr));
+            out.push((at, Gate::Svc, held.get(&NUMBER).copied().flatten()));
         }
-        nr = super::a64::constant_after(&crate::isa::a64::decode(word, at), 8, nr);
+        super::a64::follow_constants(&mut held, &crate::isa::a64::decode(word, at));
         at = at.saturating_add(4);
     }
     out

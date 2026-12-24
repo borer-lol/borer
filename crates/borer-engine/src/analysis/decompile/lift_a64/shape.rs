@@ -28,12 +28,14 @@ use std::sync::Arc;
 
 use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
-use super::super::lift::{self, Env};
+use super::super::lift::{self, Env, Held, visit_held};
 use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
 };
 use super::{decode, live};
+use crate::analysis::a64::follow_constants;
 use crate::analysis::{Analysis, Function, Overlay};
+use crate::emulate::a64::a64_syscall_name;
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Width};
 use crate::program::Program;
 
@@ -43,6 +45,8 @@ pub(in crate::analysis::decompile) const INT_ARGS: u8 = 8;
 pub(in crate::analysis::decompile) const FLOAT_ARGS: u8 = 8;
 /// The register an indirect result's address travels in.
 pub(in crate::analysis::decompile) const RESULT_REG: u8 = 8;
+/// The number of the register a Linux system call takes its number in, `x8`.
+const SYSCALL_NR: usize = 8;
 /// Most wrappers [`forwarded`] follows to the function that reads the
 /// arguments.
 const FORWARD_MAX: usize = 4;
@@ -152,7 +156,8 @@ fn graph(ctx: &Ctx<'_>, f: &Function) -> Graph {
 /// registers read before being written on one that no call precedes.
 ///
 /// A call ends a path. When `follow` is set, it reads the registers its
-/// callee takes ([`forwarded`]), as a jump out of the function does; a
+/// callee takes ([`forwarded`]), as a jump out of the function does, and a
+/// system call what the kernel may ([`kernel_reads`]); a
 /// register read through a call's target reads it too. A vector form's
 /// `v` registers, which the decoder leaves unmodeled, are no evidence.
 ///
@@ -170,6 +175,11 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
     let mut found: BTreeSet<Reg> = BTreeSet::new();
     let mut seen: BTreeSet<(usize, u32)> = BTreeSet::new();
     let mut work: Vec<(usize, u32)> = vec![(g.entry, 0)];
+    let kernel = if follow {
+        kernel_reads(ctx, g)
+    } else {
+        BTreeMap::new()
+    };
     let take = |found: &mut BTreeSet<Reg>, written: u32, r: Reg| {
         if arg_bit(r).is_some_and(|bit| written & bit == 0) {
             found.insert(r);
@@ -208,10 +218,8 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
                 Flow::Return => continue,
                 Flow::Next | Flow::CondJump | Flow::Jump | Flow::Invalid => {}
             }
-            if follow {
-                for r in kernel_reads(ctx, i) {
-                    take(&mut found, written, r);
-                }
+            for &r in kernel.get(&i.va).into_iter().flatten() {
+                take(&mut found, written, r);
             }
             let vector = i.operands.contains(&Opnd::Other);
             let regs = i.registers();
@@ -235,30 +243,53 @@ fn walk(ctx: &Ctx<'_>, g: Walked<'_>, follow: bool) -> BTreeSet<Reg> {
     found
 }
 
-/// The argument registers a Linux `svc #0` reads, when `x8` holds a
-/// number the generic table names and the C library declares a function
-/// of that name: `x0` up, as many as the function takes before a variable
-/// list.
+/// The argument registers each Linux `svc #0` may read of what the
+/// function was passed, where it wrote none of them.
+///
+/// A call is known when `x8` holds, on every path to it, a number the
+/// generic table names and the C library declares a function of that name.
+/// It reads `x0` up, as many as the kernel may read
+/// ([`lift::KernelArity::possible`]): in a wrapper the registers are its
+/// caller's.
 ///
 /// # Arguments
 ///
 /// * `ctx` - The program and its analysis.
-/// * `i` - The instruction.
+/// * `g` - The function's blocks, their edges and its entry block.
 ///
 /// # Returns
 ///
-/// The registers in argument order; none for any other instruction.
-fn kernel_reads(ctx: &Ctx<'_>, i: &Insn) -> Vec<Reg> {
-    if i.op != a64::Op::Syscall {
-        return Vec::new();
+/// The registers in argument order, by the instruction's address.
+fn kernel_reads(ctx: &Ctx<'_>, g: Walked<'_>) -> BTreeMap<u64, Vec<Reg>> {
+    let mut reads = BTreeMap::new();
+    let enters = |i: &Insn| super::modeled_call(ctx.program, i);
+    if !g.code.iter().flatten().any(enters) {
+        return reads;
     }
-    let arity = crate::analysis::syscalls::declared_at(ctx.program, ctx.analysis, i.va)
-        .filter(|(name, _)| !matches!(*name, "exit" | "exit_group"))
-        .map_or(0, |(_, d)| d.params.len());
-    (0..arity)
-        .filter_map(|k| u8::try_from(k).ok())
-        .map(Reg::X)
-        .collect()
+    let step = |held: &mut Held<usize>, _: Option<&Insn>, i: &Insn| {
+        if enters(i) {
+            held.remove(&0);
+        } else {
+            follow_constants(held, i);
+        }
+    };
+    visit_held(g.code, g.succs, g.entry, step, |held, i| {
+        let name = held
+            .get(&SYSCALL_NR)
+            .filter(|_| enters(i))
+            .and_then(|&nr| a64_syscall_name(nr))
+            .filter(|n| !matches!(*n, "exit" | "exit_group"));
+        let Some(arity) = name.and_then(lift::KernelArity::of) else {
+            return;
+        };
+        let selector = arity
+            .fixed()
+            .checked_sub(1)
+            .and_then(|last| held.get(&last));
+        let count = arity.possible(selector.copied());
+        reads.insert(i.va, (0..INT_ARGS).take(count).map(Reg::X).collect());
+    });
+    reads
 }
 
 /// The argument registers a call or jump to `target` hands on to it.
@@ -665,6 +696,7 @@ pub(in crate::analysis::decompile) fn entry_env(ctx: &Ctx<'_>) -> Env {
     for p in 0..declared {
         if let (Some(r), Ok(i)) = (arg_reg(p, ctx.arg_floats), u8::try_from(p)) {
             env.vals.insert(Key::A64(r), Expr::Var(Key::Param(i)));
+            env.fresh.pass(Key::A64(r));
         }
     }
     if let Some(i) = ctx.result_param {

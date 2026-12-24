@@ -509,7 +509,7 @@ pub(super) fn writes(insn: &Insn) -> u32 {
 }
 
 /// Returns the constant a register holds after a run of instructions, as
-/// a `movz` into it set it: a status an exit takes.
+/// a `movz` and the `movk` after it set it: a status an exit takes.
 ///
 /// # Arguments
 ///
@@ -518,29 +518,42 @@ pub(super) fn writes(insn: &Insn) -> u32 {
 ///
 /// # Returns
 ///
-/// The value, or `None` when no `movz` set it or an instruction after the
-/// last one may have changed it.
+/// The value, or `None` when no `movz` set it or another instruction after
+/// it may have changed it.
 pub(crate) fn constant_in(insns: &[Insn], reg: usize) -> Option<u64> {
-    insns
-        .iter()
-        .fold(None, |held, insn| constant_after(insn, reg, held))
+    let mut held = BTreeMap::new();
+    for insn in insns {
+        follow_constants(&mut held, insn);
+    }
+    held.remove(&reg)
 }
 
-/// Returns the constant a register holds after one instruction, as
-/// [`constant_in`] reads it from a run.
+/// Applies an instruction to the constants the general registers hold.
 ///
 /// # Arguments
 ///
+/// * `held` - The constants, by register number, changed in place.
 /// * `insn` - The instruction.
-/// * `reg` - The register's number.
-/// * `held` - What it held before.
-pub(crate) fn constant_after(insn: &Insn, reg: usize, held: Option<u64>) -> Option<u64> {
-    let bit = 1u32.checked_shl(u32::try_from(reg).ok()?)?;
-    if writes(insn) & bit == 0 {
-        return held;
-    }
-    (insn.mnemonic == Mnemonic::Movz && any_reg(&insn.operands[0]) == Some(reg))
-        .then(|| u64::from((insn.word >> 5) & 0xffff) << (((insn.word >> 21) & 3) * 16))
+pub(crate) fn follow_constants(held: &mut BTreeMap<usize, u64>, insn: &Insn) {
+    let shift = ((insn.word >> 21) & 3) * 16;
+    let half = u64::from((insn.word >> 5) & 0xffff) << shift;
+    let lane = if insn.word >> 31 == 0 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    let dst = any_reg(&insn.operands[0]);
+    let set = if insn.mnemonic == Mnemonic::Movz {
+        Some(half)
+    } else if insn.mnemonic == Mnemonic::Movk {
+        dst.and_then(|d| held.get(&d))
+            .map(|v| (v & !(0xffff << shift) & lane) | half)
+    } else {
+        None
+    };
+    let written = writes(insn);
+    held.retain(|&r, _| written & (1u32 << r) == 0);
+    held.extend(dst.zip(set));
 }
 
 /// Applies one instruction to the registers, reporting each reference it
