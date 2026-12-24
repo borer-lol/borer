@@ -445,7 +445,8 @@ fn coprocessor(w: u32) -> Registers {
 /// the roundings to an integer in floating point.
 ///
 /// A conversion to half precision keeps the other half of its destination,
-/// and a fixed-point one works in place.
+/// which counts as used only when it is the source too. A fixed-point one
+/// works in place.
 ///
 /// # Arguments
 ///
@@ -459,10 +460,13 @@ fn vfp_data(w: u32, double: bool) -> Registers {
     let vm = |double| vreg(w, 0, 5, double);
     match ((w >> 16) & 0xf, bit(w, 7)) {
         (2, _) => uses([vm(false)], [vd(double)]),
-        (3, _) => Registers {
-            unsure: vec![vd(false)],
-            ..uses([vm(double), vd(false)], [vd(false)])
-        },
+        (3, _) => {
+            let (from, kept) = (vm(double), vd(false));
+            Registers {
+                unsure: (from != kept).then_some(kept).into_iter().collect(),
+                ..uses([from, kept], [kept])
+            }
+        }
         (6, _) | (7, false) => uses([vm(double)], [vd(double)]),
         (9, true) if double => uses([vm(true)], [vd(false)]),
         (0xa | 0xb | 0xe | 0xf, _) => uses([vd(double)], [vd(double)]),

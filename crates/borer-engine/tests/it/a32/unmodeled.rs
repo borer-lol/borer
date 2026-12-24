@@ -459,26 +459,41 @@ fn an_argument_only_an_unmodeled_word_reads_is_a_parameter() {
     assert!(text.contains("a2"), "{text}");
 }
 
+/// Returns the line that states the signature of an A32 function at [`AT`].
+///
+/// # Arguments
+///
+/// * `body` - The function's words.
+fn signature(body: &[u32]) -> String {
+    let p = image(AT, Code::Arm(body));
+    let text = decompile(&p, &Analysis::compute(&p), &Overlay::default(), AT).unwrap_or_default();
+    let line = text.lines().find(|l| l.starts_with("// signature:"));
+    line.unwrap_or_default().to_owned()
+}
+
 /// The half of a conversion's destination it keeps is no argument: the
 /// function takes `r0` and `s0`.
 #[test]
 fn the_kept_half_of_a_conversion_is_no_parameter() {
-    let p = image(
-        AT,
-        Code::Arm(&[
-            0xeef3_7a40, // ASM: vcvtb.f16.f32 s15, s0
-            0xee17_3a90, // ASM: vmov r3, s15
-            0xe1c0_30b0, // ASM: strh r3, [r0]
-            0xe12f_ff1e, // ASM: bx lr
-        ]),
-    );
-    let a = Analysis::compute(&p);
-    let text = decompile(&p, &a, &Overlay::default(), AT).unwrap_or_default();
-    let signature = text.lines().find(|l| l.starts_with("// signature:"));
-    assert!(
-        signature.is_some_and(|s| s.contains("a2") && !s.contains("a3")),
-        "{text}"
-    );
+    let line = signature(&[
+        0xeef3_7a40, // ASM: vcvtb.f16.f32 s15, s0
+        0xee17_3a90, // ASM: vmov r3, s15
+        0xe1c0_30b0, // ASM: strh r3, [r0]
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    assert!(line.contains("a2") && !line.contains("a3"), "{line}");
+}
+
+/// A conversion in place reads its argument, though it keeps half of the
+/// register too: the function takes `s0`.
+#[test]
+fn a_conversion_in_place_reads_its_parameter() {
+    let line = signature(&[
+        0xeeb3_0a40, // ASM: vcvtb.f16.f32 s0, s0
+        0xee10_0a10, // ASM: vmov r0, s0
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    assert!(line.contains("a1") && !line.contains("a2"), "{line}");
 }
 
 /// A base an unmodeled transfer writes back is no result: a function whose
