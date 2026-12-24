@@ -104,6 +104,29 @@ fn a_negation_of_a_double_flips_its_sign_bit() {
     }
 }
 
+/// A double-word and a multiple store whose second register holds a byte
+/// the first overwrites, and the load that reads both back, agree with the
+/// emulator.
+#[test]
+fn a_multiple_store_over_its_second_register_agrees_with_the_emulator() {
+    for store in [
+        0xe1cd_00f0, // ASM: strd r0, r1, [sp]
+        0xe88d_0003, // ASM: stm sp, {r0, r1}
+    ] {
+        let code = [
+            0xe24d_d008, // ASM: sub sp, sp, #8
+            0xe5dd_1001, // ASM: ldrb r1, [sp, #1]
+            store,
+            0xe1cd_20d0, // ASM: ldrd r2, r3, [sp]
+            0xe28d_d008, // ASM: add sp, sp, #8
+            0xe12f_ff1e, // ASM: bx lr
+        ];
+        for v in agrees(0x2_0200, Code::Arm(&code)) {
+            assert_eq!(v.checked, 1, "{}", verify_tsv(&v));
+        }
+    }
+}
+
 /// A float converted in the register it arrived in agrees with the
 /// emulator, and so does an unsigned word a single's register holds.
 ///

@@ -242,6 +242,32 @@ fn selects_on_unknown_flags_agree_with_the_emulator() {
     assert!(["a2", "a3", "a4"].iter().all(|a| ret.contains(a)), "{text}");
 }
 
+/// A pair store whose second register holds bytes its first overwrites,
+/// and the pair load that reads both back, agree with the emulator.
+#[test]
+fn a_pair_store_over_its_second_register_agrees_with_the_emulator() {
+    let p = image(&[
+        // ASM: sub sp, sp, #0x10
+        0xd100_43ff,
+        // ASM: ldr w4, [sp, #0x4]
+        0xb940_07e4,
+        // ASM: stp x3, x4, [sp]
+        0xa900_13e3,
+        // ASM: ldp x0, x1, [sp]
+        0xa940_07e0,
+        // ASM: add sp, sp, #0x10
+        0x9100_43ff,
+        // ASM: ret
+        0xd65f_03c0,
+    ]);
+    let a = Analysis::compute(&p);
+    for seed in 1..=SEEDS {
+        let v = verify(&p, &a, &[BASE], seed);
+        assert_eq!(v.checked, 1, "seed {seed}: {}", verify_tsv(&v));
+        assert!(v.mismatches.is_empty(), "seed {seed}: {}", verify_tsv(&v));
+    }
+}
+
 /// GCC's remainder by a power of two on a `w` register agrees with the
 /// emulator.
 ///
