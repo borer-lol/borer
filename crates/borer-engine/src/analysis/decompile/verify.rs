@@ -1060,7 +1060,10 @@ pub(super) fn eval_cond<M: Bench>(
 /// processor query, a counter read.
 ///
 /// An `xadd` is not one: the symbolic pass gives its register the old value
-/// and its memory the sum, so both compare, as does a branch on its flags.
+/// and its memory the sum. Of a slot whose value the block stored before,
+/// the register, the slot and a branch on the flags compare. Of any other
+/// memory only the address compares: the old value, the sum and the flags
+/// read bytes the block then wrote, and the check sets such reads aside.
 /// A `cmpxchg`'s flags name the variable the exchange leaves in `rax`,
 /// which the evaluator would read as the entry accumulator rather than the
 /// exchanged value, so the block stays skipped rather than comparing on a
