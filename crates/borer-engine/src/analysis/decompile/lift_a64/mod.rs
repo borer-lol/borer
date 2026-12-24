@@ -362,6 +362,12 @@ struct Lift<'c, 'a> {
     tpidr: Expr,
 }
 
+/// Returns the registers a supervisor call may take its arguments in, in
+/// order.
+fn kernel_registers() -> Vec<Key> {
+    (0..INT_ARGS).map(|n| Key::A64(Reg::X(n))).collect()
+}
+
 impl Lift<'_, '_> {
     /// Reads a register's whole value.
     ///
@@ -504,8 +510,8 @@ impl Lift<'_, '_> {
     /// Settles memory before a supervisor call of no known arguments, which
     /// may take every argument register ([`Exec::enter_kernel`]).
     fn enter_kernel(&mut self) {
-        let handed = (0..INT_ARGS).map(|n| Key::A64(Reg::X(n)));
-        self.ex.enter_kernel(handed);
+        self.ex.kernel_arguments(None, &kernel_registers());
+        self.ex.enter_kernel(&[]);
     }
 
     /// Lifts an instruction without a model: keeps its assembly as a

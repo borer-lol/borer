@@ -1383,23 +1383,21 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Settles memory before the kernel runs with the registers it is
-    /// handed: it may read and write any of it, and keep an address into the
-    /// frame for a later call ([`Exec::note_escape`]).
+    /// Settles memory before the kernel runs, once the addresses it is
+    /// handed are noted ([`Exec::kernel_arguments`]): it may read and write
+    /// any of it.
     ///
-    /// The registers are read after this, since a value read from memory is
-    /// written out here.
+    /// The registers it reads are read after this, since a value read from
+    /// memory is written out here.
     ///
     /// # Arguments
     ///
-    /// * `handed` - The registers.
-    pub(in crate::analysis::decompile) fn enter_kernel(
-        &mut self,
-        handed: impl IntoIterator<Item = Key>,
-    ) {
-        self.note_handed(handed);
+    /// * `read` - The registers the text shows it reading.
+    pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) {
+        let kept = self.keep_reads(read.iter().copied());
         self.protect_memory();
         self.settle_unmodeled(None, Touch::Update);
+        self.release_reads(&kept);
     }
 
     /// Returns the stores an instruction's read writes out.
