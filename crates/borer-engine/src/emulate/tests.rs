@@ -912,6 +912,42 @@ fn a_segment_register_is_not_eax() {
     assert_eq!(emu.register("eax"), Some(0x1122_3344));
 }
 
+/// A setup, the exchange after it, the address the exchange writes and the
+/// first two bytes it leaves there.
+type Exchange<'a> = (&'a [u8], &'a [u8], u64, [u8; 2]);
+
+/// An exchange writes the memory its operand named before the exchange,
+/// where the register it loads is that address's base or index.
+///
+/// # Panics
+///
+/// When the memory or the register differs from the CPU's.
+#[test]
+fn an_exchange_addresses_memory_before_it_loads_the_register() {
+    let mut data = [0u8; 16];
+    data[0] = 7;
+    data[8] = 7;
+    let base: &[u8] = &[0xb8, 0x00, 0x20, 0x00, 0x00]; // ASM: mov eax,0x2000
+    let index: &[u8] = &[
+        0xb9, 0x00, 0x20, 0x00, 0x00, // ASM: mov ecx,0x2000
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+    ];
+    let cases: [Exchange<'_>; 4] = [
+        (base, &[0x48, 0x0f, 0xc1, 0x00], 0x2000, [0x07, 0x20]), // ASM: xadd [rax],rax
+        (index, &[0x48, 0x0f, 0xc1, 0x04, 0xc1], 0x2008, [8, 0]), // ASM: xadd [rcx+rax*8],rax
+        (base, &[0x48, 0x87, 0x00], 0x2000, [0x00, 0x20]),       // ASM: xchg [rax],rax
+        (index, &[0x48, 0x87, 0x04, 0xc1], 0x2008, [1, 0]),      // ASM: xchg [rcx+rax*8],rax
+    ];
+    for (setup, exchange, at, stored) in cases {
+        let code = [setup, exchange, &[0xc3]].concat();
+        let emu = returned(image(&code, &data));
+        assert_eq!(emu.register("rax"), Some(7), "{exchange:x?}");
+        for (k, want) in (0..).zip(stored) {
+            assert_eq!(emu.peek(at + k), Some(want), "{exchange:x?} byte {k}");
+        }
+    }
+}
+
 /// Builds a raw 32-bit image with `code` at 0x1000 and `data` at 0x2000.
 fn image32(code: &[u8], data: &[u8]) -> Program {
     let mut p = image(code, data);

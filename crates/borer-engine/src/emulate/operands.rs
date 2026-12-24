@@ -181,6 +181,26 @@ impl Emulator<'_> {
         }
     }
 
+    /// Writes `v` to operand 0 and `old`, what operand 0 held, to the
+    /// register operand 1 names, as `xchg` and `xadd` do.
+    ///
+    /// Memory is written first: its address may name that register, and is
+    /// the one from before the exchange. Of two registers operand 0 is
+    /// written last, so `xadd eax, eax` leaves the sum.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::store`].
+    pub(super) fn exchange(&mut self, i: &Instruction, v: u64, old: u64) -> Result<(), Stop> {
+        if i.op0_kind() == OpKind::Memory {
+            self.store(i, v)?;
+            self.set_reg_sized(i.op1_register(), old);
+            return Ok(());
+        }
+        self.set_reg_sized(i.op1_register(), old);
+        self.store(i, v)
+    }
+
     /// Writes `v` to the register named by operand 0, honoring its width.
     pub(super) fn write_reg_op(&mut self, i: &Instruction, v: u64) {
         self.set_reg_sized(i.op0_register(), v);
