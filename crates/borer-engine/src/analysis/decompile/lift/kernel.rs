@@ -5,7 +5,7 @@
 use super::*;
 use crate::analysis::Function;
 use crate::analysis::decompile::params::declared_arity;
-use crate::analysis::syscalls::VariadicCall;
+use crate::analysis::syscalls::{self, VariadicCall};
 use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
@@ -141,7 +141,7 @@ impl Exec<'_, '_> {
     pub(super) fn interrupt(&mut self, instr: &Instruction) {
         let vector = instr.immediate8();
         if vector == LINUX_GATE_VECTOR {
-            self.kernel_call(KernelGate::Int80);
+            self.kernel_call(instr, KernelGate::Int80);
             return;
         }
         emit_line!(
@@ -159,21 +159,21 @@ impl Exec<'_, '_> {
     /// Lifts a call into the kernel as the call it names.
     ///
     /// On Linux the number in `eax` names the call, by the table of the
-    /// entry used ([`crate::analysis::syscalls::linux_syscall_name`] for `syscall`,
-    /// [`crate::analysis::syscalls::i386_syscall_name`] for `int 0x80`),
-    /// and the call reads its arguments from the entry's registers: `rdi`,
-    /// `rsi`, `rdx`, `r10`, `r8`, `r9` for `syscall`, `ebx`, `ecx`, `edx`,
-    /// `esi`, `edi`, `ebp` for `int 0x80`. A named call takes as many as
-    /// the C library's function of that name declares, so `mov eax, 1;
-    /// syscall` is `rax = write(rdi, rsi, rdx);`, and of a variable list
-    /// those set since the last call as well ([`Exec::kernel_arguments`]). A
-    /// number no table names, or one the block does not set, is the C
-    /// library's `syscall(nr, ...)` with the registers set since the last
-    /// call. The result is in `rax`, so an equality the block starts under
-    /// of `rax` ends here ([`Exec::clobber`]). An `int 0x80` of another
-    /// system takes its arguments elsewhere (a BSD's on the stack), so it
-    /// shows its number alone. The kernel leaves the argument registers as they
-    /// were, so they are the call's preserved registers ([`Exec::preserved`]); any
+    /// entry used ([`syscalls::linux_syscall_name`] for `syscall`,
+    /// [`syscalls::i386_syscall_name`] for `int 0x80`), and the call reads
+    /// its arguments from the entry's registers ([`SYSCALL_ARGS`],
+    /// [`INT80_ARGS`]). A named call takes as many as the C library's
+    /// function of that name declares, so `mov eax, 1; syscall` is `rax =
+    /// write(rdi, rsi, rdx);`, and of a variable list those set since the
+    /// last call as well, up to the kernel's own count and unless it leaves
+    /// them unread ([`Exec::kernel_arguments`]). A number no table names, or
+    /// one the block does not set, is the C library's `syscall(nr, ...)`
+    /// with the registers set since the last call. The result is in `rax`,
+    /// so an equality the block starts under of `rax` ends here
+    /// ([`Exec::clobber`]). An `int 0x80` of another system takes its
+    /// arguments elsewhere (a BSD's on the stack), so it shows its number
+    /// alone. The kernel leaves the argument registers as they were, so they
+    /// are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call. The kernel sees
     /// the frame through an address it is handed as a callee does, in any of
     /// the registers when the call has no name. The operands are read once
@@ -190,38 +190,15 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
+    /// * `instr` - The `syscall` or `int 0x80`.
     /// * `gate` - How the kernel is entered.
-    pub(super) fn kernel_call(&mut self, gate: KernelGate) {
-        const INT80_ARGS: [Register; 6] = [
-            Register::EBX,
-            Register::ECX,
-            Register::EDX,
-            Register::ESI,
-            Register::EDI,
-            Register::EBP,
-        ];
-        let windows = self.ctx.program.format == BinaryFormat::Pe;
-        let regs: &[Register] = match gate {
-            KernelGate::Syscall if windows => &NT_ARGS,
-            KernelGate::Syscall => &SYSCALL_ARGS,
-            KernelGate::Int80 if self.ctx.program.runs_as_linux() => &INT80_ARGS,
-            KernelGate::Int80 => &[],
-        };
+    pub(super) fn kernel_call(&mut self, instr: &Instruction, gate: KernelGate) {
         let raxk = self.canon(self.rax());
         let nr = match self.env.vals.get(&raxk) {
             Some(Expr::Const(n)) => Some(*n),
             _ => None,
         };
-        let linux = self.ctx.program.calls_linux();
-        let name = nr.filter(|_| linux).and_then(|n| match gate {
-            KernelGate::Syscall => crate::analysis::syscalls::linux_syscall_name(n),
-            KernelGate::Int80 => crate::analysis::syscalls::i386_syscall_name(n),
-        });
-        let arity = if windows {
-            native_service(&self.ctx.own_name).map(KernelArity::Exactly)
-        } else {
-            name.and_then(KernelArity::of)
-        };
+        let KernelEntry { regs, name, arity } = KernelEntry::of(self.ctx, instr, gate, nr);
         let keys: Vec<Key> = regs.iter().map(|r| self.canon(*r)).collect();
         let count = self.kernel_arguments(arity, &keys);
         let number = name.is_none().then(|| self.rax());
@@ -257,6 +234,16 @@ const SYSCALL_ARGS: [Register; 6] = [
     Register::R10,
     Register::R8,
     Register::R9,
+];
+
+/// The registers Linux `int 0x80` takes its arguments from, in order.
+const INT80_ARGS: [Register; 6] = [
+    Register::EBX,
+    Register::ECX,
+    Register::EDX,
+    Register::ESI,
+    Register::EDI,
+    Register::EBP,
 ];
 
 /// The registers a Windows `syscall` takes the first four arguments from.
@@ -333,46 +320,111 @@ fn keeps_stack(i: &Instruction) -> bool {
         && !(i.op0_kind() == OpKind::Register && i.op0_register().full_register() == Register::RSP)
 }
 
-/// Returns the argument registers a Linux `syscall` reads.
+/// One entry into the kernel: the registers it passes and the call it
+/// makes, which the text shows and the liveness reads alike.
+struct KernelEntry {
+    /// The registers the entry takes its arguments from, in order.
+    regs: &'static [Register],
+    /// The call's name, `None` for a number no table names or none knows,
+    /// which the text then shows itself.
+    name: Option<&'static str>,
+    /// How many of `regs` it takes, `None` when nothing says.
+    arity: Option<KernelArity>,
+}
+
+impl KernelEntry {
+    /// Reads the entry an instruction makes.
+    ///
+    /// Its name is the one its block's number gives
+    /// ([`syscalls::syscall_sites`]), else that of `held`. In a Windows
+    /// native API's stub it takes as many arguments as the API
+    /// ([`native_service`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - The program, its analysis and the function's name.
+    /// * `instr` - The `syscall` or `int 0x80`.
+    /// * `gate` - How the kernel is entered.
+    /// * `held` - The number `eax` is known to hold there, if any.
+    fn of(ctx: &Ctx<'_>, instr: &Instruction, gate: KernelGate, held: Option<u64>) -> Self {
+        let windows = ctx.program.format == BinaryFormat::Pe;
+        let regs: &'static [Register] = match gate {
+            KernelGate::Syscall if windows => &NT_ARGS,
+            KernelGate::Syscall => &SYSCALL_ARGS,
+            KernelGate::Int80 if ctx.program.runs_as_linux() => &INT80_ARGS,
+            KernelGate::Int80 => &[],
+        };
+        let sites = syscalls::syscall_sites(ctx.program, ctx.analysis);
+        let set = sites
+            .binary_search_by_key(&instr.ip(), |s| s.at)
+            .ok()
+            .and_then(|k| sites.get(k)?.name);
+        let linux = ctx.program.calls_linux();
+        let name = set.or_else(|| {
+            held.filter(|_| linux).and_then(|n| match gate {
+                KernelGate::Syscall => syscalls::linux_syscall_name(n),
+                KernelGate::Int80 => syscalls::i386_syscall_name(n),
+            })
+        });
+        let arity = if windows {
+            native_service(&ctx.own_name).map(KernelArity::Exactly)
+        } else {
+            name.and_then(KernelArity::of)
+        };
+        Self { regs, name, arity }
+    }
+
+    /// Returns the first `count` of the entry's registers.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many; all of them when the entry has fewer.
+    fn first(&self, count: usize) -> &'static [Register] {
+        self.regs.get(..count).unwrap_or(self.regs)
+    }
+}
+
+/// Returns every register an instruction may read that its operands do not
+/// name, for liveness.
 ///
-/// They are known when its block sets a number the table names and the C
-/// library declares a function of that name: `mov eax, 1; syscall` reads
-/// `rdi`, `rsi` and `rdx` for `write`. With a variable list they are the
-/// ones before it. In a Windows native API's stub they are the registers of
-/// as many of the API's arguments as the registers carry
-/// ([`native_service`]).
+/// An entry into the kernel may read whatever its text may show
+/// ([`Exec::kernel_arguments`]): as many arguments as the kernel's function
+/// takes, or every register the entry passes and the number itself when the
+/// call has no name. A register it is shown with is so assigned on every
+/// path to it. Any other instruction reads what it surely reads
+/// ([`implicit_reads`]).
 ///
 /// # Arguments
 ///
-/// * `ctx` - The program and its analysis.
-/// * `instr` - The `syscall`.
-///
-/// # Returns
-///
-/// The registers in argument order; none for a number not named, or one
-/// its block does not set.
-fn kernel_reads(ctx: &Ctx<'_>, instr: &Instruction) -> &'static [Register] {
-    if ctx.program.format == BinaryFormat::Pe {
-        let arity = native_service(&ctx.own_name).unwrap_or(0);
-        return NT_ARGS.get(..arity).unwrap_or(&NT_ARGS);
-    }
-    let arity = crate::analysis::syscalls::declared_at(ctx.program, ctx.analysis, instr.ip())
-        .map_or(0, |(_, d)| d.params.len());
-    SYSCALL_ARGS.get(..arity).unwrap_or(&SYSCALL_ARGS)
+/// * `ctx` - The program, its analysis and the function's name.
+/// * `instr` - The instruction.
+pub(super) fn possible_reads(ctx: &Ctx<'_>, instr: &Instruction) -> Vec<Register> {
+    let Some(gate) = KernelGate::of(instr) else {
+        return implicit_reads(ctx, instr).to_vec();
+    };
+    let entry = KernelEntry::of(ctx, instr, gate, None);
+    let most = entry.arity.map_or(entry.regs.len(), KernelArity::most);
+    let number = entry.name.is_none().then_some(Register::EAX);
+    number
+        .into_iter()
+        .chain(entry.first(most).iter().copied())
+        .collect()
 }
 
 /// Returns the registers an instruction reads that its operands do not
 /// name.
 ///
-/// A `syscall` reads the arguments of the call it makes
-/// ([`kernel_reads`]), and Windows' fast fail ([`is_fast_fail`]) the code
-/// in [`FAST_FAIL_CODE`]. Liveness (`reg_effects`), what a call or jump
-/// hands on (`forwarded_reads`) and a function's parameters
-/// (`detect_params`) ask this of the function's own instructions, whose
-/// name [`kernel_reads`] reads. A callee's leading reads (`leading_reads`)
-/// ask it of the callee's instructions up to its first call, which a
-/// `syscall` is to the decoder, so for a callee it only ever answers a
-/// fast fail's code; a callee of one instruction is read only when that
+/// A `syscall` or `int 0x80` reads the arguments of the call it makes
+/// ([`KernelEntry`]): those declared before a variable list, and none for
+/// a call its block does not name. Windows' fast fail ([`is_fast_fail`])
+/// reads the code in [`FAST_FAIL_CODE`]. Liveness asks for more
+/// ([`possible_reads`]). What a call or jump hands on (`forwarded_reads`)
+/// and a function's parameters (`detect_params`) ask this of the
+/// function's own instructions, whose name [`native_service`] reads. A
+/// callee's leading reads (`leading_reads`) ask it of the callee's
+/// instructions up to its first call, which a `syscall` is to the decoder
+/// and an `int 0x80` is not, so for a callee it answers what an `int 0x80`
+/// takes and a fast fail's code; a callee of one instruction is read only when that
 /// instruction is a fast fail or hands on (`body_reads`).
 ///
 /// # Arguments
@@ -388,8 +440,9 @@ pub(in crate::analysis::decompile) fn implicit_reads(
     ctx: &Ctx<'_>,
     instr: &Instruction,
 ) -> &'static [Register] {
-    if instr.mnemonic() == Mnemonic::Syscall {
-        kernel_reads(ctx, instr)
+    if let Some(gate) = KernelGate::of(instr) {
+        let entry = KernelEntry::of(ctx, instr, gate, None);
+        entry.first(entry.arity.map_or(0, KernelArity::fixed))
     } else if is_fast_fail(ctx, instr) {
         &[FAST_FAIL_CODE]
     } else {
@@ -405,4 +458,20 @@ pub(super) enum KernelGate {
     Syscall,
     /// `int 0x80`: the number in `eax`, the i386 table.
     Int80,
+}
+
+impl KernelGate {
+    /// Returns how an instruction enters the kernel, `None` when it does
+    /// not.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    fn of(instr: &Instruction) -> Option<Self> {
+        match instr.code() {
+            Code::Syscall => Some(Self::Syscall),
+            Code::Int_imm8 if instr.immediate8() == LINUX_GATE_VECTOR => Some(Self::Int80),
+            _ => None,
+        }
+    }
 }

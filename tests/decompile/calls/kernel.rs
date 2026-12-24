@@ -4,6 +4,7 @@
 use borer_engine::program::Arch;
 
 use super::escapes::lifted_linux;
+use crate::values::overlaps::ordered;
 
 /// A system call with a variable argument list is shown with no more
 /// arguments than the kernel's own function takes, however many registers
@@ -63,4 +64,65 @@ fn a_variadic_system_call_shows_no_argument_the_kernel_leaves_unread() {
     ];
     let text = lifted_linux(Arch::X86_64, &fcntl);
     assert!(text.contains("fcntl(a1, 3)"), "{text}");
+}
+
+/// An argument each path set is assigned on each, though the block that
+/// makes the call does not set it: a mode past the declared arguments, and
+/// one `int 0x80` takes.
+#[test]
+fn a_system_call_is_given_the_argument_each_path_set() {
+    let openat = [
+        0x85, 0xf6, // ASM: test esi,esi
+        0x74, 0x08, // ASM: je 0x40100c
+        0x41, 0xba, 0xa4, 0x01, 0x00, 0x00, // ASM: mov r10d,420
+        0xeb, 0x06, // ASM: jmp 0x401012
+        0x41, 0xba, 0x80, 0x01, 0x00, 0x00, // ASM: mov r10d,384
+        0x48, 0x89, 0xfe, // ASM: mov rsi,rdi
+        0xbf, 0x9c, 0xff, 0xff, 0xff, // ASM: mov edi,-100
+        0xba, 0x41, 0x00, 0x00, 0x00, // ASM: mov edx,65
+        0xb8, 0x01, 0x01, 0x00, 0x00, // ASM: mov eax,257
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &openat);
+    for assigned in ["r10 = 0x1a4;", "r10 = 0x180;"] {
+        ordered(&text, assigned, "openat(-100, a1, 65, r10)");
+    }
+    let write = [
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[esp+8]
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x07, // ASM: je 0x40100f
+        0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov edx,5
+        0xeb, 0x05, // ASM: jmp 0x401014
+        0xba, 0x06, 0x00, 0x00, 0x00, // ASM: mov edx,6
+        0xb9, 0x00, 0x20, 0x40, 0x00, // ASM: mov ecx,0x402000
+        0xbb, 0x01, 0x00, 0x00, 0x00, // ASM: mov ebx,1
+        0xb8, 0x04, 0x00, 0x00, 0x00, // ASM: mov eax,4
+        0xcd, 0x80, // ASM: int 0x80
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86, &write);
+    for assigned in ["edx = 5;", "edx = 6;"] {
+        ordered(&text, assigned, "write(1, 0x402000, edx)");
+    }
+}
+
+/// So is the number itself, and what a call it does not name is shown with.
+#[test]
+fn a_system_call_of_an_unknown_number_is_given_what_each_path_set() {
+    let code = [
+        0x85, 0xf6, // ASM: test esi,esi
+        0x74, 0x0c, // ASM: je 0x401010
+        0xb8, 0x27, 0x00, 0x00, 0x00, // ASM: mov eax,39
+        0xbf, 0x05, 0x00, 0x00, 0x00, // ASM: mov edi,5
+        0xeb, 0x0a, // ASM: jmp 0x40101a
+        0xb8, 0x66, 0x00, 0x00, 0x00, // ASM: mov eax,102
+        0xbf, 0x06, 0x00, 0x00, 0x00, // ASM: mov edi,6
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ];
+    let text = lifted_linux(Arch::X86_64, &code);
+    for assigned in ["rax = 39;", "rdi = 5;", "rax = 102;", "rdi = 6;"] {
+        ordered(&text, assigned, "syscall(rax, rdi)");
+    }
 }

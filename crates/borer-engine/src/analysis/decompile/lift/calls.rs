@@ -1768,7 +1768,7 @@ impl Exec<'_, '_> {
         rest: &[Instruction],
     ) {
         if instr.mnemonic() == Mnemonic::Syscall {
-            self.kernel_call(kernel::KernelGate::Syscall);
+            self.kernel_call(instr, kernel::KernelGate::Syscall);
             return;
         }
         let direct = self.direct_target(instr);
