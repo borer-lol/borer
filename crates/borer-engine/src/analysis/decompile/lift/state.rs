@@ -1569,6 +1569,7 @@ impl<'a> Exec<'_, 'a> {
         let read = self.reg_read(accumulator);
         let mut expected = self.hold_replaced(rax_key, &read, bits);
         let mut new = self.val(instr, 1);
+        self.note_escape(&new);
         if read.mem_dependent() {
             new = new.subst(&read, &expected);
         }
@@ -1732,6 +1733,7 @@ impl<'a> Exec<'_, 'a> {
     fn xadd_line(&mut self, instr: &Instruction, bits: u8) -> (Expr, Expr, Option<Expr>) {
         let key = self.canon(instr.op1_register());
         let read = self.val(instr, 1);
+        self.note_escape(&read);
         let mut add = self.hold_replaced(key, &read, bits);
         let read_after = self.flags_needed != 0;
         let mut known = Some(self.val(instr, 0)).filter(|old| {
@@ -1776,6 +1778,7 @@ impl<'a> Exec<'_, 'a> {
             _ => "xor",
         };
         let mut v = v.clone();
+        self.note_escape(&v);
         let loc = self.atomic_location(instr, &mut [&mut v], None);
         if self.flags_needed == 0 {
             emit_line!(self, {

@@ -155,6 +155,7 @@ impl Exec<'_, '_> {
             let kept = self.keep_count(is_stos);
             let source = (!is_stos).then(|| src_ptr.clone());
             let moved = if is_stos {
+                self.note_escape(&value);
                 (&mut value, ty)
             } else {
                 (&mut src_ptr, word)
