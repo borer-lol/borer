@@ -11,7 +11,7 @@ use super::super::tests::{
 use super::super::{
     BlockCheck, Claim, Disagreement, Grade, Replayed, Sampling, Witness, replay_tsv,
 };
-use super::{ASSUMED, CHANGED, start_term};
+use super::{ASSUMED, CHANGED, FLAGS_ELSEWHERE, start_term};
 use crate::analysis::decompile::decompile;
 use crate::analysis::decompile::expr::{Expr, Key, Op, Ty};
 use crate::analysis::decompile::lift::{Effect, EffectKind};
@@ -814,4 +814,34 @@ fn a_call_is_judged_by_what_escaped_before_it() {
             .is_some_and(|t| t.contains("return local_10;")),
         "{text:?}"
     );
+}
+
+/// `ah` hands an x87 compare to both blocks after a branch. The one that
+/// reads it is not checked, since no compare was made where its run starts,
+/// and the one that writes `eax` without reading it is.
+#[test]
+fn only_the_block_that_reads_the_compare_in_ah_is_left_out() {
+    let p = Program::raw_x64(&[
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xdd, 0x01, // ASM: fld qword [rcx]
+        0xdc, 0x59, 0x08, // ASM: fcomp qword [rcx+8]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x06, // ASM: je 0x1013
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    let r = replayed_with(&p, 0x1000, 1, |_| {});
+    let record = |start: u64| {
+        let found = r.records.iter().find(|b| b.start == start);
+        found.expect("the block's record")
+    };
+    assert_ne!(record(0x100d).grade, Grade::Unchecked, "{}", replay_tsv(&r));
+    assert_eq!(record(0x1013).grade, Grade::Unchecked);
+    assert_eq!(record(0x1013).why, Some(FLAGS_ELSEWHERE));
+    assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
 }

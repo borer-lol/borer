@@ -457,3 +457,37 @@ pub(super) fn outside_subset(
 pub(super) fn reads_whole_lanes(code: &[Instruction], info: &mut InstructionInfoFactory) -> bool {
     code.iter().any(|i| packed_integer(i, info))
 }
+
+/// Tells whether a block reads the byte `ah` names, on its own or with the
+/// rest of its register, before it writes the byte.
+///
+/// # Arguments
+///
+/// * `code` - The block's instructions.
+pub(super) fn reads_ah(code: &[Instruction]) -> bool {
+    let mut info = InstructionInfoFactory::new();
+    for i in code {
+        let mut written = matches!(
+            i.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        );
+        for u in info.info(i).used_registers() {
+            let r = u.register();
+            if r == Register::AL || r.full_register() != Register::RAX {
+                continue;
+            }
+            match u.access() {
+                OpAccess::Read
+                | OpAccess::CondRead
+                | OpAccess::ReadWrite
+                | OpAccess::ReadCondWrite => return true,
+                OpAccess::Write => written = true,
+                OpAccess::CondWrite | OpAccess::None | OpAccess::NoMemAccess => {}
+            }
+        }
+        if written {
+            return false;
+        }
+    }
+    false
+}
