@@ -1300,7 +1300,7 @@ impl Exec<'_, '_> {
             self.env.clobber(k);
             self.env.narrow.remove(&k);
         }
-        self.flags = Flags::Unknown;
+        (self.flags, self.env.status) = (Flags::Unknown, None);
         let slots = self.env.slot_bits.keys().copied();
         let dead: Vec<i64> = slots.filter(|o| self.ends_at_call(*o, rendered)).collect();
         for o in dead {

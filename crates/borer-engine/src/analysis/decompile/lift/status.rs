@@ -43,13 +43,23 @@ impl Env {
     /// Forgets the compare an instruction writes the condition bits of the
     /// status word over: `fxam` and `fprem` leave an outcome of their own
     /// there, `fsincos` clears `C2`, `fninit` and `fldenv` replace them all.
+    /// The decoder lists no flag for the ones that load the whole x87 state.
     ///
     /// # Arguments
     ///
     /// * `instr` - The instruction about to run.
     pub(super) fn overwrite_status(&mut self, instr: &Instruction) {
         let written = instr.rflags_written() | instr.rflags_cleared();
-        if written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0 {
+        let loaded = matches!(
+            instr.mnemonic(),
+            Mnemonic::Fxrstor
+                | Mnemonic::Fxrstor64
+                | Mnemonic::Xrstor
+                | Mnemonic::Xrstor64
+                | Mnemonic::Xrstors
+                | Mnemonic::Xrstors64
+        );
+        if loaded || written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0 {
             self.status = None;
         }
     }

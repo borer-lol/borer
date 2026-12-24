@@ -18,6 +18,20 @@ const X87_GREATER: [u8; 9] = [
     0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
 ];
 
+/// Requires that a compare a later instruction ended is not what the
+/// conditions after it read.
+///
+/// # Arguments
+///
+/// * `code` - A 32-bit function that compares, ends the compare and reads
+///   `seta al`.
+fn compare_is_gone(code: &[u8]) {
+    let text = lifted(&program32(code), ENTRY);
+    assert!(text.contains("/* asm: seta al */"), "{text}");
+    assert!(!text.contains("isgreater"), "{text}");
+    assert!(!text.contains(" > "), "{text}");
+}
+
 /// A store over an operand of an SSE compare leaves the compare the value
 /// it read, in a `double`: a word of a 32-bit program holds half of it.
 #[test]
@@ -130,6 +144,26 @@ fn an_x87_compare_keeps_what_a_written_out_register_pointed_at() {
     let rewritten = text.rfind("ecx = ecx * ecx").expect(&text);
     assert!(kept < rewritten, "{text}");
     assert!(text.contains("isgreater(*(double*)a2, tmp_1)"), "{text}");
+}
+
+/// A call and an instruction that loads the x87 state write the status word
+/// over, so the `fnstsw` after one does not answer for the compare before.
+#[test]
+fn an_x87_compare_ends_where_the_status_word_is_replaced() {
+    let replaced: [&[u8]; 3] = [
+        &[0xff, 0xd1],       // ASM: call ecx
+        &[0x0f, 0xae, 0x09], // ASM: fxrstor [ecx]
+        &[0x0f, 0xae, 0x29], // ASM: xrstor [ecx]
+    ];
+    let compared = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x8b, 0x4c, 0x24, 0x08, // ASM: mov ecx,[esp+8]
+        0xdd, 0x00, // ASM: fld qword [eax]
+        0xdc, 0x58, 0x08, // ASM: fcomp qword [eax+8]
+    ];
+    for by in replaced {
+        compare_is_gone(&[&compared[..], by, &X87_GREATER, &[0xc3]].concat()); // ASM: ret
+    }
 }
 
 /// A store between `vcmp` and `vmrs` leaves the compare the single it
