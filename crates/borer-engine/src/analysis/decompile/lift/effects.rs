@@ -1755,6 +1755,36 @@ pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Opti
     }
 }
 
+/// An instruction that reads what the machine holds at that moment, which
+/// the text spells the same each time.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum MachineRead {
+    /// `rdtsc` or `rdtscp`.
+    Time {
+        /// `rdtscp`, which also writes `ecx`.
+        aux: bool,
+    },
+    /// `fnstsw ax`.
+    Status,
+    /// `lahf`.
+    Flags,
+}
+
+impl MachineRead {
+    /// Tells whether a helper is what the instruction read, at any address.
+    ///
+    /// # Arguments
+    ///
+    /// * `helper` - The helper.
+    fn makes(self, helper: Helper) -> bool {
+        match self {
+            Self::Time { .. } => matches!(helper, Helper::Rdtsc(..)),
+            Self::Status => matches!(helper, Helper::FpuStatus(_)),
+            Self::Flags => matches!(helper, Helper::Lahf(_)),
+        }
+    }
+}
+
 impl Exec<'_, '_> {
     /// The number that tells what this instruction read of the machine from
     /// what the same instruction read elsewhere: the low half of its address.
@@ -1807,7 +1837,7 @@ impl Exec<'_, '_> {
     ///
     /// * `aux` - `rdtscp`, which also writes `ecx`.
     pub(super) fn timestamp(&mut self, aux: bool) {
-        self.keep_earlier_time(aux);
+        self.keep_earlier(MachineRead::Time { aux });
         let base = u8::from(aux) * 2;
         let nonce = self.nonce();
         self.reg_write(
@@ -1912,7 +1942,7 @@ impl Exec<'_, '_> {
     fn share_copied_time(&mut self, prior: &[(Key, Expr)]) {
         let mut helpers = Vec::new();
         for (_, val) in prior {
-            timestamp_calls(val, &mut helpers);
+            reads_in(val, MachineRead::Time { aux: false }, &mut helpers);
         }
         for helper in helpers {
             if prior.iter().filter(|(_, val)| holds(val, &helper)).count() < 2 {
@@ -1931,41 +1961,42 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out a timestamp a later read still uses.
+    /// Writes out an earlier read of the machine a later one still uses.
     ///
-    /// Two reads left in one expression run in either order. The earlier
-    /// read is its own statement, even when that register is used once.
+    /// Two reads left in one expression run in either order, and print the
+    /// same. The earlier read is its own statement, even when that register
+    /// is used once.
     ///
     /// # Arguments
     ///
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
-    fn keep_earlier_time(&mut self, aux: bool) {
+    /// * `read` - The next read.
+    pub(super) fn keep_earlier(&mut self, read: MachineRead) {
         if self.ctx.symbolic_only {
             return;
         }
-        for helper in self.live_timestamps(aux) {
-            self.bind_timestamp(aux, &helper);
+        for helper in self.live_reads(read) {
+            self.bind_read(read, &helper);
         }
     }
 
-    /// Returns the timestamp helpers a later read of this block still uses.
+    /// Returns the earlier reads a later instruction of this block still uses.
     ///
     /// # Arguments
     ///
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
-    fn live_timestamps(&self, aux: bool) -> Vec<Expr> {
+    /// * `read` - The next read.
+    fn live_reads(&self, read: MachineRead) -> Vec<Expr> {
         let mut out = Vec::new();
         for (k, v) in &self.env.vals {
-            if self.writes_time(*k, aux) || !self.still_read(*k) {
+            if self.overwrites(read, *k, v) || !self.still_read(*k) {
                 continue;
             }
-            timestamp_calls(v, &mut out);
+            reads_in(v, read, &mut out);
         }
         if self.flags_needed != 0 {
-            timestamp_flags(&self.flags, &mut out);
+            reads_in_flags(&self.flags, read, &mut out);
         }
         if let Some(idx) = &self.switch_idx {
-            timestamp_calls(idx, &mut out);
+            reads_in(idx, read, &mut out);
         }
         out
     }
@@ -1977,20 +2008,20 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
-    /// * `helper` - The earlier `rdtsc` or `rdtscp` read.
-    fn bind_timestamp(&mut self, aux: bool, helper: &Expr) {
-        let stable = self.exact_holder(helper, aux, true);
-        let doomed = self.exact_holder(helper, aux, false);
+    /// * `read` - The next read.
+    /// * `helper` - The earlier read.
+    fn bind_read(&mut self, read: MachineRead, helper: &Expr) {
+        let stable = self.exact_holder(helper, read, true);
+        let doomed = self.exact_holder(helper, read, false);
         if let Some(home) = stable.or(doomed) {
             self.materialize(home, &mut Vec::new(), None);
-            self.retarget(aux, helper, &Expr::Var(home));
+            self.retarget(read, helper, &Expr::Var(home));
             if doomed == Some(home) {
                 self.freeze_mentions(home);
             }
             return;
         }
-        self.spill_nested(aux, helper);
+        self.spill_nested(read, helper);
     }
 
     /// A register whose value is exactly `helper`.
@@ -1998,29 +2029,43 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `helper` - The earlier read.
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
+    /// * `read` - The next read.
     /// * `stable` - A register this instruction does not write, when true.
-    fn exact_holder(&self, helper: &Expr, aux: bool, stable: bool) -> Option<Key> {
+    fn exact_holder(&self, helper: &Expr, read: MachineRead, stable: bool) -> Option<Key> {
         self.env.vals.iter().find_map(|(k, v)| {
             let keep = if stable {
-                !self.writes_time(*k, aux) && self.still_read(*k)
+                !self.overwrites(read, *k, v) && self.still_read(*k)
             } else {
-                self.writes_time(*k, aux)
+                self.overwrites(read, *k, v)
             };
             (keep && v == helper).then_some(*k)
         })
     }
 
-    /// Whether this `rdtsc` or `rdtscp` writes `k`.
+    /// Whether the next read leaves nothing of what `k` holds.
+    ///
+    /// `fnstsw ax` and `lahf` write a part of `eax`: an earlier read in the
+    /// part they keep is still there after them.
     ///
     /// # Arguments
     ///
+    /// * `read` - The next read.
     /// * `k` - A text variable.
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
-    fn writes_time(&self, k: Key, aux: bool) -> bool {
-        k == self.canon(Register::EAX)
-            || k == self.canon(Register::EDX)
-            || (aux && k == self.canon(Register::ECX))
+    /// * `v` - What it holds.
+    fn overwrites(&self, read: MachineRead, k: Key, v: &Expr) -> bool {
+        let drops = |field: u64| {
+            let mut kept = Vec::new();
+            reads_in(&mask(v.clone(), !field), read, &mut kept);
+            kept.is_empty()
+        };
+        let eax = k == self.canon(Register::EAX);
+        match read {
+            MachineRead::Time { aux } => {
+                eax || k == self.canon(Register::EDX) || (aux && k == self.canon(Register::ECX))
+            }
+            MachineRead::Status => eax && drops(0xffff),
+            MachineRead::Flags => eax && drops(0xff00),
+        }
     }
 
     /// Whether a later instruction still reads `k`.
@@ -2040,16 +2085,16 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
+    /// * `read` - The next read.
     /// * `helper` - The earlier read.
     /// * `name` - The variable that statement wrote.
-    fn retarget(&mut self, aux: bool, helper: &Expr, name: &Expr) {
+    fn retarget(&mut self, read: MachineRead, helper: &Expr, name: &Expr) {
         let planned: Vec<(Key, Expr)> = self
             .env
             .vals
             .iter()
             .filter_map(|(k, v)| {
-                if self.writes_time(*k, aux) {
+                if self.overwrites(read, *k, v) {
                     return None;
                 }
                 let next = v.subst(helper, name);
@@ -2092,23 +2137,23 @@ impl Exec<'_, '_> {
         self.protect_flags(&|e: &Expr| e.mentions(home));
     }
 
-    /// Writes out a timestamp that no register holds on its own.
+    /// Writes out an earlier read that no register holds on its own.
     ///
     /// Every register, live flag, and switch index that names the same read
     /// shares one statement. Writing each copy out on its own would read
-    /// the clock again.
+    /// the machine again.
     ///
     /// # Arguments
     ///
-    /// * `aux` - `rdtscp`, which also writes `ecx`.
+    /// * `read` - The next read.
     /// * `helper` - The earlier read, nested under another operator.
-    fn spill_nested(&mut self, aux: bool, helper: &Expr) {
+    fn spill_nested(&mut self, read: MachineRead, helper: &Expr) {
         let keys: Vec<Key> = self
             .env
             .vals
             .iter()
             .filter(|(k, v)| {
-                !self.writes_time(**k, aux) && self.still_read(**k) && holds(v, helper)
+                !self.overwrites(read, **k, v) && self.still_read(**k) && holds(v, helper)
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2120,7 +2165,7 @@ impl Exec<'_, '_> {
         let shared = keys.len() + usize::from(flags) + usize::from(jumped) > 1;
         if shared || (jumped && keys.is_empty()) {
             let saved = self.tmp_of(helper, self.word_ty());
-            self.retarget(aux, helper, &saved);
+            self.retarget(read, helper, &saved);
             return;
         }
         for k in &keys {
@@ -2177,55 +2222,55 @@ fn flags_hold(helper: &Expr, flags: &Flags) -> bool {
     subst_flags(flags, helper, &Expr::Const(0)) != *flags
 }
 
-/// Appends each distinct timestamp helper in `v` to `out`.
-fn timestamp_calls(v: &Expr, out: &mut Vec<Expr>) {
+/// Appends each distinct helper in `v` that `read` makes to `out`.
+fn reads_in(v: &Expr, read: MachineRead, out: &mut Vec<Expr>) {
     match v {
-        Expr::Helper(Helper::Rdtsc(..), _) => {
+        Expr::Helper(helper, _) if read.makes(*helper) => {
             if !out.contains(v) {
                 out.push(v.clone());
             }
         }
         Expr::Helper(_, args) | Expr::Call(_, args) => {
             for arg in args {
-                timestamp_calls(arg, out);
+                reads_in(arg, read, out);
             }
         }
         Expr::Bin(_, left, right) => {
-            timestamp_calls(left, out);
-            timestamp_calls(right, out);
+            reads_in(left, read, out);
+            reads_in(right, read, out);
         }
         Expr::Un(_, inner)
         | Expr::Deref(inner, _)
         | Expr::Sext(inner, _)
         | Expr::Cast(inner, ..)
-        | Expr::Bitcast(inner, _) => timestamp_calls(inner, out),
+        | Expr::Bitcast(inner, _) => reads_in(inner, read, out),
         Expr::Ternary(cond, left, right) => {
-            timestamp_flags(&cond.flags, out);
-            timestamp_calls(left, out);
-            timestamp_calls(right, out);
+            reads_in_flags(&cond.flags, read, out);
+            reads_in(left, read, out);
+            reads_in(right, read, out);
         }
-        Expr::Cond(cond) => timestamp_flags(&cond.flags, out),
+        Expr::Cond(cond) => reads_in_flags(&cond.flags, read, out),
         Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => {}
     }
 }
 
-/// Appends each distinct timestamp helper in `flags` to `out`.
-fn timestamp_flags(flags: &Flags, out: &mut Vec<Expr>) {
+/// Appends each distinct helper in `flags` that `read` makes to `out`.
+fn reads_in_flags(flags: &Flags, read: MachineRead, out: &mut Vec<Expr>) {
     match flags {
         Flags::Cmp(left, right, _)
         | Flags::Float(left, right, _)
         | Flags::FCmp(_, left, right, _)
         | Flags::Test(left, right, _)
         | Flags::Add(left, right, _) => {
-            timestamp_calls(left, out);
-            timestamp_calls(right, out);
+            reads_in(left, read, out);
+            reads_in(right, read, out);
         }
         Flags::Result(inner, _) | Flags::Carry(inner) | Flags::Truth(inner, _) => {
-            timestamp_calls(inner, out);
+            reads_in(inner, read, out);
         }
         Flags::Shift(inner, _, carried) => {
-            timestamp_calls(inner, out);
-            timestamp_calls(carried, out);
+            reads_in(inner, read, out);
+            reads_in(carried, read, out);
         }
         Flags::Unknown => {}
     }
