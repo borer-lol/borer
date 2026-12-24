@@ -6,6 +6,7 @@
 
 use std::ops::Bound;
 
+use super::state::operand_bytes;
 use super::*;
 use crate::analysis::decompile::expr::reach::FrameRead;
 
@@ -43,6 +44,18 @@ pub(super) fn raise<T: Copy + Ord>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<
 /// * `bits` - The width in bits.
 pub(in crate::analysis::decompile) fn bytes_of(bits: u8) -> i64 {
     i64::from(bits / 8).max(1)
+}
+
+/// Tells whether an access reads what it names.
+///
+/// # Arguments
+///
+/// * `access` - The access.
+pub(super) fn reads_access(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// Tells whether two stack accesses overlap.
@@ -352,6 +365,79 @@ impl Exec<'_, '_> {
             self.note_reader(k, &v);
             self.env.vals.insert(k, v);
         }
+    }
+
+    /// Reads an instruction's memory operand ahead of its registers, where
+    /// that read writes out a store to the frame a pending value may read
+    /// around.
+    ///
+    /// The store changes what its slot's name reads. After `mov eax,
+    /// [rsp+8]; movsd [rsp+8], xmm0`, the `eax` of `xor eax, [rsp+0xc]`
+    /// is the old slot, and the operand writes the new one out: a register
+    /// taken before that would name the new bytes, and one no later
+    /// instruction reads would be dropped. Written out here, with every
+    /// register and flag the instruction reads kept, they read right in any
+    /// order.
+    ///
+    /// PERF: a computed address visits the stores still pending, not every
+    /// slot the block stored, so reads after the first cost nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction about to be lifted.
+    pub(super) fn settle_operand_read(&mut self, instr: &Instruction) {
+        let flags = instr.rflags_read();
+        let unread = self.readers.as_ref().is_some_and(BTreeSet::is_empty);
+        let settled = self.env.slot_bits.is_empty();
+        if self.ctx.symbolic_only || settled || (unread && flags == 0) {
+            return;
+        }
+        let Some(op) = (0..instr.op_count()).find(|&op| instr.op_kind(op) == OpKind::Memory) else {
+            return;
+        };
+        let addr = self.addr(instr, op);
+        if Self::frame_base(&addr).is_none() || !reads_access(self.info.info(instr).op_access(op)) {
+            return;
+        }
+        let bits = Self::mem_ty(instr).bits();
+        let held: Vec<Key> = match addr {
+            Expr::Sp(k) => self
+                .stores_over(k, operand_bytes(instr))
+                .into_iter()
+                .filter(|&(o, stored)| o != k || stored != bits)
+                .map(|(o, _)| Key::Slot(o))
+                .filter(|k| self.env.vals.contains_key(k))
+                .collect(),
+            _ => self
+                .env
+                .vals
+                .range(Key::Slot(i64::MIN)..=Key::Slot(i64::MAX))
+                .map(|(&k, _)| k)
+                .filter(|k| matches!(k, Key::Slot(o) if self.env.slot_bits.contains_key(o)))
+                .collect(),
+        };
+        let read_around = |r: Key, v: &Expr| held.iter().any(|&k| k != r && v.may_read(k));
+        if held.is_empty() || (flags == 0 && self.frame_readers(&read_around).is_empty()) {
+            return;
+        }
+        let needed = self.regs_needed.clone();
+        if let Some(m) = self.regs_needed.as_mut() {
+            for used in self.info.info(instr).used_registers() {
+                if reads_access(used.access()) {
+                    let r = Key::Reg(canon(used.register(), self.ctx.bitness));
+                    m.entry(r).or_insert(WHOLE);
+                }
+            }
+        }
+        let flags_needed = self.flags_needed;
+        self.flags_needed |= flags;
+        if matches!(addr, Expr::Sp(_)) {
+            self.mem_read(instr, op);
+        } else {
+            self.settle_frame_region(&addr, None, false, false);
+        }
+        self.flags_needed = flags_needed;
+        self.regs_needed = needed;
     }
 
     /// Settles the frame before a store the environment holds no value for,

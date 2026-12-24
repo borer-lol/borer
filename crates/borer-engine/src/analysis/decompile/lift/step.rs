@@ -1,6 +1,7 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
+use super::region::reads_access;
 use super::*;
 use crate::analysis::decompile::Site;
 
@@ -308,6 +309,7 @@ impl Exec<'_, '_> {
         let mn = instr.mnemonic();
         let bits = op_bits(instr);
         let chkstk = self.env.chkstk.take();
+        self.settle_operand_read(instr);
         if self.entry {
             self.empty_x87_at_entry();
         }
@@ -1798,16 +1800,10 @@ impl Exec<'_, '_> {
     pub(super) fn reads_register(&mut self, instr: &Instruction, key: Key) -> bool {
         let bitness = self.bitness();
         let info = self.info.info(instr);
-        info.used_registers().iter().any(|ur| {
-            Key::Reg(canon(ur.register(), bitness)) == key
-                && matches!(
-                    ur.access(),
-                    OpAccess::Read
-                        | OpAccess::CondRead
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-        }) || (matches!(instr.flow_control(), FlowControl::Return) && !self.ctx.unused_result)
+        info.used_registers()
+            .iter()
+            .any(|ur| Key::Reg(canon(ur.register(), bitness)) == key && reads_access(ur.access()))
+            || (matches!(instr.flow_control(), FlowControl::Return) && !self.ctx.unused_result)
     }
 
     /// Lifts a three-operand `shld` or `shrd` across 16-, 32- and 64-bit
