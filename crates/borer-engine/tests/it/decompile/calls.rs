@@ -468,6 +468,26 @@ fn flags_over_a_rewritten_register_reach_the_next_block_as_a_truth() {
     assert!(out.contains("var3 = var1 < 5;"), "{out}");
 }
 
+/// So do flags over a register the block sets to a constant that the next
+/// block carries: they ask of the call's result, not of the constant.
+#[test]
+fn flags_over_a_register_set_to_a_constant_ask_of_its_old_value() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x14000101f
+        0x83, 0xf8, 0x07, // ASM: cmp eax,7
+        0xb8, 0x09, 0x00, 0x00, 0x00, // ASM: mov eax,9
+        0x74, 0x07, // ASM: je 0x14000101a
+        0x7f, 0x05, // ASM: jg 0x14000101a
+        0xb8, 0x0b, 0x00, 0x00, 0x00, // ASM: mov eax,11
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
 /// A call whose result only the branch after it reads is written inside
 /// the condition, and a guard chain takes it in as one of its terms.
 ///
