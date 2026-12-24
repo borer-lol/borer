@@ -343,6 +343,9 @@ fn a_word_of_no_known_class_names_no_register() {
     for word in [
         0xe601_3f12_u32, // ASM: .inst 0xe6013f12, unallocated in the media space
         0xe054_3192,     // ASM: .inst 0xe0543192, unallocated beside umaal
+        0xed33_097c,     // ASM: .inst 0xed33097c, a block load of halves, unallocated
+        0xecb3_1902,     // ASM: .inst 0xecb31902, the same upwards
+        0xec43_1912,     // ASM: .inst 0xec431912, a pair of halves, unallocated
     ] {
         named(&word.to_le_bytes(), Mode::Arm, "", "");
     }

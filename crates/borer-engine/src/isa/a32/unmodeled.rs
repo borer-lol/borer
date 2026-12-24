@@ -72,12 +72,20 @@ pub(super) fn registers(i: &Insn) -> Registers {
 /// The registers of a VFP instruction on half precision: those of the same
 /// instruction on singles, whose fields it shares.
 ///
+/// Of the transfers only the load and the store of one register at an offset
+/// exist on halves. A block or a pair of them is no instruction and names
+/// nothing.
+///
 /// # Arguments
 ///
 /// * `i` - The instruction, of coprocessor [`HALF`].
 fn half(i: &Insn) -> Registers {
     /// What turns coprocessor 9 into 10, the singles'.
     const TO_SINGLE: u32 = 0x300;
+    let transfer = (i.word >> 25) & 7 == 6;
+    if transfer && (!bit(i.word, 24) || bit(i.word, 21)) {
+        return Registers::default();
+    }
     let word = i.word ^ TO_SINGLE;
     Insn {
         op: vfp::decode(word),
