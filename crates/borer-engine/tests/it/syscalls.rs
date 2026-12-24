@@ -464,6 +464,25 @@ fn arm32_syscalls_are_named_by_the_number_in_r7() {
     );
 }
 
+/// An A32 `svc` under a condition is a site by itself, with no other call
+/// in its block.
+#[test]
+fn a_conditional_arm32_call_is_a_site() {
+    let (p, a) = arm32(
+        Mode::Arm,
+        &[
+            0x06, 0x70, 0xa0, 0xe3, // ASM: mov r7, #6
+            0x00, 0x00, 0x50, 0xe3, // ASM: cmp r0, #0
+            0x00, 0x00, 0x00, 0x1f, // ASM: svcne #0
+            0x1e, 0xff, 0x2f, 0xe1, // ASM: bx lr
+        ],
+    );
+    assert_eq!(
+        sites(&p, &a),
+        vec![(0x1008, Gate::Eabi, Some(6), Some("close"))]
+    );
+}
+
 /// Loads ARM32 code of one instruction set as an ELF, with its analysis.
 ///
 /// # Arguments
