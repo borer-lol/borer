@@ -108,6 +108,23 @@ fn ordered(text: &str, first: &str, then: &str) {
     );
 }
 
+/// Asserts that a text holds each of `lines` whole, in their order.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+/// * `lines` - The lines, without their indent.
+///
+/// # Panics
+///
+/// When one is missing or stands before the one it follows.
+pub(super) fn holds_lines(text: &str, lines: &[&str]) {
+    let mut rest = text.lines().map(str::trim);
+    for line in lines {
+        assert!(rest.any(|l| l == *line), "{line} in its place\n{text}");
+    }
+}
+
 /// Checks that `text` assigns what a slot holds to some variable before a
 /// store over its bytes.
 ///
@@ -665,6 +682,28 @@ fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
     let text = lifted(&p, 0x1_4000_1000);
     assert!(text.contains("(a1 + *(uint64_t*)(&local_18 + "), "{text}");
     assert!(!text.contains("local_20"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// A register that holds a slot's old value is read before the store over
+/// the slot where the operand's index is itself written out, and its name
+/// alone does not say the operand stays above the slot.
+#[test]
+fn a_register_is_read_before_the_store_an_index_written_out_may_reach() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
+        0x48, 0x89, 0x14, 0x24, // ASM: mov [rsp],rdx
+        0x4c, 0x8b, 0x5c, 0x24, 0x10, // ASM: mov r11,[rsp+0x10]
+        0x49, 0x83, 0xe3, 0x01, // ASM: and r11,1
+        0x4c, 0x89, 0x44, 0x24, 0x10, // ASM: mov [rsp+0x10],r8
+        0x4a, 0x03, 0x44, 0xdc, 0x08, // ASM: add rax,[rsp+r11*8+8]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    holds_lines(&text, &["r11 = local_10 & 1;", "local_10 = a3;"]);
+    holds_lines(&text, &["rax = local_20;", "local_20 = a2;"]);
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 
