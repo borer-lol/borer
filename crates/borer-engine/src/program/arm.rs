@@ -41,7 +41,7 @@ const VECTORS: usize = 16;
 ///
 /// * `sections` - The sections.
 /// * `bytes` - The file.
-pub(super) fn vector_table(sections: &[Section], bytes: &[u8]) -> bool {
+pub(crate) fn vector_table(sections: &[Section], bytes: &[u8]) -> bool {
     let executable = |va: u64| {
         sections
             .iter()

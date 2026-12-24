@@ -23,6 +23,7 @@ use borer_engine::isa::Isa;
 use borer_engine::isa::a32::{ItState, Mode, decode, text};
 use borer_engine::program::{Arch, BinaryFormat, Program};
 
+mod bare_metal;
 mod predicates;
 mod transfers;
 mod unmodeled;
