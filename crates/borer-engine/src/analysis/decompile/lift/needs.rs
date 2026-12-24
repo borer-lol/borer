@@ -2,18 +2,16 @@
 //! one instruction to the next.
 //!
 //! Neighbouring instructions need nearly the same registers, so a full table
-//! for each would say the same thing over and over. The full table exists
+//! for each would say the same thing over and over. The changes are noted
+//! while the block is walked back from its exit, and the full table exists
 //! once, in the [`Walk`] of the block being run.
 
 use std::num::NonZeroU8;
 
 use super::super::expr::Key;
-use super::Exec;
 use super::regs::code;
+use super::{Effects, Exec, Lanes, add_reads, transfer};
 use crate::fxmap::FxHashMap;
-
-/// Registers compared at once when two rows are packed ([`Needs::pack`]).
-const SPAN: usize = 32;
 
 /// The lane width in bits each register is needed at, by its [`code`]:
 /// `None` where nothing reads it.
@@ -23,17 +21,6 @@ pub(in crate::analysis::decompile) struct Needed([Option<NonZeroU8>; 256]);
 impl Needed {
     /// No register needed.
     const NOTHING: Self = Self([None; 256]);
-
-    /// Lays out one instruction's needs by register code.
-    ///
-    /// # Arguments
-    ///
-    /// * `row` - Each needed register's lane.
-    fn of(row: &FxHashMap<Key, u8>) -> Self {
-        let mut needed = Self::NOTHING;
-        row.iter().for_each(|(&k, &lane)| needed.insert(k, lane));
-        needed
-    }
 
     /// Returns the lane a register is needed at.
     ///
@@ -81,70 +68,138 @@ impl Needed {
     }
 }
 
-/// The registers each instruction of a block leaves needed, as changes.
+/// A register's [`code`] and the lane it is needed at from an instruction
+/// on, `None` where nothing reads it any more.
+type Change = (u8, Option<NonZeroU8>);
+
+/// The registers needed at each instruction of a block, as changes.
+///
+/// Both lists run from the last instruction to the first, the order the walk
+/// back finds them in.
 #[derive(Debug)]
 pub(in crate::analysis::decompile) struct Needs {
-    /// Each change in order: a register's [`code`] and the lane it is
-    /// needed at from there on, `None` where nothing reads it any more.
-    changes: Box<[(u8, Option<NonZeroU8>)]>,
-    /// Where each instruction's changes end in `changes`.
-    ends: Box<[usize]>,
+    /// What changes at each instruction from the one before it, at the first
+    /// from nothing needed.
+    changes: Box<[Change]>,
+    /// How many of `changes` are each instruction's: at most one for each
+    /// code.
+    counts: Box<[u16]>,
 }
 
 impl Needs {
-    /// Packs the needs of a block's instructions.
+    /// Notes, for every instruction of a block, the registers some later
+    /// instruction reads.
     ///
     /// # Arguments
     ///
-    /// * `rows` - Per instruction, each needed register's lane.
-    pub(in crate::analysis::decompile) fn pack(rows: &[FxHashMap<Key, u8>]) -> Needs {
+    /// * `effects` - What each instruction reads and writes.
+    /// * `out` - Each register live at the block's exit, with its lane.
+    pub(in crate::analysis::decompile) fn after(
+        effects: &[Effects],
+        out: FxHashMap<Key, u8>,
+    ) -> Self {
+        Self::walked_back(effects, out, |_| &[])
+    }
+
+    /// Notes, for every instruction of a block, the registers some later
+    /// instruction reads and those it reads itself, each at the wider lane.
+    ///
+    /// # Arguments
+    ///
+    /// * `effects` - What each instruction reads and writes.
+    /// * `out` - Each register live at the block's exit, with its lane.
+    pub(in crate::analysis::decompile) fn with_reads(
+        effects: &[Effects],
+        out: FxHashMap<Key, u8>,
+    ) -> Self {
+        Self::walked_back(effects, out, |(reads, _)| reads.as_slice())
+    }
+
+    /// Walks a block back from its exit and notes what changes at each
+    /// instruction.
+    ///
+    /// One map holds the needs all the way. An instruction's own reads may
+    /// be in it when [`transfer`] passes over the instruction: that adds the
+    /// same reads, so the needs before it are those it gives without them.
+    ///
+    /// # Arguments
+    ///
+    /// * `effects` - What each instruction reads and writes.
+    /// * `need` - Each register live at the block's exit, with its lane.
+    /// * `own` - Returns the reads needed at the instruction itself.
+    fn walked_back(
+        effects: &[Effects],
+        mut need: FxHashMap<Key, u8>,
+        own: fn(&Effects) -> &[(Key, u8)],
+    ) -> Self {
         let mut changes = Vec::new();
-        let mut ends = Vec::with_capacity(rows.len());
-        let mut before = Needed::NOTHING;
-        for row in rows {
-            let now = Needed::of(row);
-            let spans = now.0.as_chunks::<SPAN>().0.iter();
-            let spans = spans.zip(before.0.as_chunks::<SPAN>().0);
-            for (first, (now, before)) in (0..=u8::MAX).step_by(SPAN).zip(spans) {
-                if now != before {
-                    changes.extend(
-                        (first..=u8::MAX)
-                            .zip(*now)
-                            .zip(*before)
-                            .filter(|&((_, lane), was)| lane != was)
-                            .map(|(change, _)| change),
-                    );
+        let mut counts = Vec::with_capacity(effects.len());
+        let mut held: Lanes = Vec::new();
+        if let Some(last) = effects.last() {
+            add_reads(&mut need, own(last));
+        }
+        for [earlier, (reads, writes)] in effects.array_windows().rev() {
+            held.clear();
+            for (k, _) in reads.iter().chain(writes).chain(own(earlier)) {
+                if held.iter().all(|(seen, _)| seen != k) {
+                    held.push((*k, need.get(k).copied().unwrap_or(0)));
                 }
             }
-            ends.push(changes.len());
-            before = now;
+            transfer(&mut need, reads, writes);
+            add_reads(&mut need, own(earlier));
+            counts.push(note(&held, &need, &mut changes));
         }
-        Needs {
+        if !effects.is_empty() {
+            let first: Lanes = need.drain().collect();
+            counts.push(note(&first, &need, &mut changes));
+        }
+        Self {
             changes: changes.as_slice().into(),
-            ends: ends.into_boxed_slice(),
+            counts: counts.into_boxed_slice(),
         }
     }
 
     /// Starts before the block's first instruction, where nothing is held.
     pub(in crate::analysis::decompile) fn walk(&self) -> Walk<'_> {
         Walk {
-            needs: self,
-            steps: 0,
-            applied: 0,
+            changes: &self.changes,
+            counts: &self.counts,
             now: Needed::NOTHING,
         }
     }
 }
 
+/// Notes the lanes some registers had that the needs no longer give them.
+///
+/// # Arguments
+///
+/// * `held` - Each register once, with the lane it had, 0 for none.
+/// * `need` - The lanes needed now.
+/// * `changes` - Receives the lanes registers had.
+///
+/// # Returns
+///
+/// How many it noted.
+fn note(held: &[(Key, u8)], need: &FxHashMap<Key, u8>, changes: &mut Vec<Change>) -> u16 {
+    let mut count = 0;
+    for (k, lane) in held {
+        if let Some(c) = code(*k)
+            && need.get(k).copied().unwrap_or(0) != *lane
+        {
+            changes.push((c, NonZeroU8::new(*lane)));
+            count += 1;
+        }
+    }
+    count
+}
+
 /// One pass over a block's [`Needs`], first instruction to last.
 #[derive(Debug)]
 pub(in crate::analysis::decompile) struct Walk<'n> {
-    /// The needs walked.
-    needs: &'n Needs,
-    /// Instructions stepped over.
-    steps: usize,
-    /// Changes applied to `now`.
-    applied: usize,
+    /// The changes of the instructions not stepped over, the next one's last.
+    changes: &'n [Change],
+    /// How many are each one's, the next one's last.
+    counts: &'n [u16],
     /// The registers needed at the last instruction stepped over.
     now: Needed,
 }
@@ -156,12 +211,14 @@ impl Walk<'_> {
     ///
     /// The registers needed there, `None` past the last instruction.
     pub(in crate::analysis::decompile) fn step(&mut self) -> Option<&Needed> {
-        let end = *self.needs.ends.get(self.steps)?;
-        for &(code, lane) in self.needs.changes.get(self.applied..end)? {
+        let (&count, counts) = self.counts.split_last()?;
+        let rest = self.changes.len().checked_sub(usize::from(count))?;
+        let (changes, step) = self.changes.split_at_checked(rest)?;
+        for &(code, lane) in step {
             self.now.0[usize::from(code)] = lane;
         }
-        self.steps += 1;
-        self.applied = end;
+        self.changes = changes;
+        self.counts = counts;
         Some(&self.now)
     }
 }
@@ -183,7 +240,7 @@ impl Exec<'_, '_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{FxHashMap, Key, Needed, Needs};
+    use super::{Effects, FxHashMap, Key, Needed, Needs};
     use crate::isa::x86::Register;
 
     impl Needed {
@@ -199,12 +256,27 @@ mod tests {
         }
     }
 
-    /// Rows come back as they were packed, and only what changes between
-    /// two of them is stored, `mm7` in the last span of codes included.
+    /// The walk gives back the registers needed at each instruction, and only
+    /// what changes between two of them is stored, `mm7` among them.
+    ///
+    /// Row 4 is row 3 though the instruction between reads and writes `rcx`,
+    /// and no row shows what the first instruction does.
     #[test]
     fn needs_walk_back_to_the_rows_they_were_packed_from() {
         use Register::{MM7, RAX, RCX, RDX, XMM0};
         let [rax, rcx, rdx, xmm0, mm7] = [RAX, RCX, RDX, XMM0, MM7].map(Key::Reg);
+        let effects: [Effects; 10] = [
+            (vec![], vec![(rax, 64)]),
+            (vec![(rax, 32)], vec![]),
+            (vec![], vec![(rdx, 32)]),
+            (vec![(rdx, 32)], vec![(rdx, 64)]),
+            (vec![(rcx, 64)], vec![(rcx, 64)]),
+            (vec![(rcx, 64), (rdx, 64)], vec![]),
+            (vec![], vec![(rdx, 8)]),
+            (vec![], vec![(xmm0, 1), (mm7, 32)]),
+            (vec![(xmm0, 1), (mm7, 32)], vec![(xmm0, 64), (mm7, 64)]),
+            (vec![(xmm0, 64), (mm7, 64)], vec![]),
+        ];
         let rows: Vec<FxHashMap<Key, u8>> = [
             vec![(rax, 32), (rcx, 64)],
             vec![(rcx, 64)],
@@ -220,14 +292,15 @@ mod tests {
         .into_iter()
         .map(|row| row.into_iter().collect())
         .collect();
-        let needs = Needs::pack(&rows);
-        assert_eq!(*needs.ends, [2, 3, 4, 5, 5, 7, 8, 10, 12, 14]);
+        let needs = Needs::after(&effects, rows[9].clone());
+        assert_eq!(*needs.counts, [2, 2, 2, 1, 2, 0, 1, 1, 1, 2]);
+        assert_eq!(needs.changes.len(), 14);
         let mut walk = needs.walk();
         for (n, row) in rows.iter().enumerate() {
             let now = walk.step().expect("a step for each row");
             assert!(now.holds(row), "row {n}: {row:?}");
         }
         assert_eq!(walk.step(), None);
-        assert_eq!(Needs::pack(&[]).walk().step(), None);
+        assert_eq!(Needs::after(&[], rows[0].clone()).walk().step(), None);
     }
 }
