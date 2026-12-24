@@ -2614,7 +2614,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         && (text.mem.contains_key(&x)
                             || (pending.contains(&x)
                                 && pending_live(x)
-                                && !overwritten_first(next, off))
+                                && !overwritten_first(next, off, &sin.pointers))
                             || (machine.written.contains(&x) && defined(off)))
                 })
                 .map(|(_, x)| x)
