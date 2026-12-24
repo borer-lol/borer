@@ -273,11 +273,11 @@ impl Exec<'_, '_> {
         let end = k.saturating_add(bytes_of(ty.bits()));
         let slot = self.wide_store_over(k, end)?;
         let into = u64::try_from(k.checked_sub(slot)?).ok()?;
-        let len = u64::try_from(end.checked_sub(slot)?).ok()?;
+        let len = u32::try_from(end.checked_sub(slot)?).ok()?;
         self.note_slot(slot, Ty::U128);
         self.ctx.frame.note_read_past(slot);
         let base = Expr::Sp(slot);
-        self.settle_frame_region(&base, Some(&Expr::Const(len)), false, false);
+        self.settle_load(&base, Some(len));
         let addr = Expr::Bin(Op::Add, Box::new(base), Box::new(Expr::Const(into)));
         Some(Expr::deref(addr, ty))
     }
@@ -473,10 +473,10 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `addr` - The load's address.
-    /// * `bytes` - Its length, [`i64::MAX`] when unknown.
-    pub(in crate::analysis::decompile) fn settle_load(&mut self, addr: &Expr, bytes: i64) {
-        let len = Expr::Const(bytes.cast_unsigned());
-        self.settle_frame_region(addr, Some(&len), false, false);
+    /// * `len` - Its length in bytes, when known.
+    pub(in crate::analysis::decompile) fn settle_load(&mut self, addr: &Expr, len: Option<u32>) {
+        let len = len.map(|n| Expr::Const(u64::from(n)));
+        self.settle_frame_region(addr, len.as_ref(), false, false);
     }
 
     /// Reads an instruction's memory operand ahead of its registers, where
@@ -562,12 +562,13 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `addr` - The store's address.
-    /// * `bytes` - Its length, [`i64::MAX`] when unknown: it then reaches
-    ///   every slot from its address up.
-    pub(in crate::analysis::decompile) fn settle_store(&mut self, addr: &Expr, bytes: i64) {
+    /// * `len` - Its length in bytes, when known: it reaches every slot
+    ///   from its address up otherwise.
+    pub(in crate::analysis::decompile) fn settle_store(&mut self, addr: &Expr, len: Option<u32>) {
         let Expr::Sp(k) = *addr else {
             return self.settle_frame_region(addr, None, false, true);
         };
+        let bytes = len.map_or(i64::MAX, i64::from);
         let stores = self.stores_over(k, bytes);
         self.settle_overwritten(k, bytes, &[], None);
         for (o, _) in stores {
@@ -616,8 +617,9 @@ impl Exec<'_, '_> {
             };
         }
         *addr = self.hold_index(addr.clone(), &pending);
-        self.settle_load(addr, bytes);
-        self.settle_store(addr, bytes);
+        let len = u32::try_from(bytes).ok();
+        self.settle_load(addr, len);
+        self.settle_store(addr, len);
     }
 
     /// The frame offset a computed address is based on: `Sp(k)` alone or

@@ -12,20 +12,16 @@ use crate::analysis::decompile::frame::{Access, subnormal};
 ///
 /// * `instr` - The instruction.
 pub(super) fn operand_bytes(instr: &Instruction) -> i64 {
-    size_bytes(instr.memory_size())
+    memory_len(instr.memory_size()).map_or(i64::MAX, i64::from)
 }
 
-/// Returns how many bytes a memory size is, and as many as there are for
-/// one that does not say.
+/// Returns how many bytes a memory size is, where it says so.
 ///
 /// # Arguments
 ///
 /// * `size` - The size.
-fn size_bytes(size: MemorySize) -> i64 {
-    match size.size() {
-        0 => i64::MAX,
-        n => i64::try_from(n).unwrap_or(i64::MAX),
-    }
+pub(super) fn memory_len(size: MemorySize) -> Option<u32> {
+    u32::try_from(size.size()).ok().filter(|&n| n != 0)
 }
 
 /// Tells whether a variable is a machine register whose pending value
@@ -474,7 +470,7 @@ impl<'a> Exec<'_, 'a> {
             other => {
                 let pending = self.pending(Self::frame_base(&other).is_some());
                 let other = self.hold_index(other, &pending);
-                self.settle_frame_region(&other, None, false, false);
+                self.settle_load(&other, None);
                 Expr::deref(other, ty)
             }
         }
@@ -1121,15 +1117,15 @@ impl<'a> Exec<'_, 'a> {
             .iter()
             .find(|m| !spelled && access_writes(m.access()))
             .copied();
-        let (addr, bytes) = match implied {
+        let (addr, len) = match implied {
             Some(m) => {
                 let base = self.reg_read(m.base());
                 let at = fold(Op::Add, base, Expr::Const(m.displacement()), 64);
-                (at, size_bytes(m.memory_size()))
+                (at, memory_len(m.memory_size()))
             }
-            None => (self.addr(instr, 0), operand_bytes(instr)),
+            None => (self.addr(instr, 0), memory_len(instr.memory_size())),
         };
-        self.settle_store(&addr, bytes);
+        self.settle_store(&addr, len);
         self.protect_memory();
     }
 
