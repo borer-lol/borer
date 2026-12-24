@@ -2,6 +2,7 @@
 //! and packed integer and float lanes, and the flags a block sets.
 
 use super::*;
+use crate::analysis::decompile::lift::{access_reads, is_high_byte};
 use crate::isa::x86::OpAccess;
 
 /// Tells whether the replay can check an instruction.
@@ -458,36 +459,59 @@ pub(super) fn reads_whole_lanes(code: &[Instruction], info: &mut InstructionInfo
     code.iter().any(|i| packed_integer(i, info))
 }
 
-/// Tells whether a block reads the byte `ah` names, on its own or with the
-/// rest of its register, before it writes the byte.
-///
-/// # Arguments
-///
-/// * `code` - The block's instructions.
-pub(super) fn reads_ah(code: &[Instruction]) -> bool {
-    let mut info = InstructionInfoFactory::new();
-    for i in code {
-        let mut written = matches!(
-            i.flow_control(),
-            FlowControl::Call | FlowControl::IndirectCall
-        );
-        for u in info.info(i).used_registers() {
-            let r = u.register();
-            if r == Register::AL || r.full_register() != Register::RAX {
-                continue;
+/// Where a block starts with the status word, or the flags `lahf` read, of
+/// another block.
+#[derive(Debug)]
+pub(super) struct Copies {
+    /// The full registers, each with whether its low byte is the one that
+    /// holds the compare; else the second byte is.
+    pub registers: Vec<(Register, bool)>,
+    /// A stack slot holds one too.
+    pub on_stack: bool,
+}
+
+impl Copies {
+    /// Tells whether a block reads one of them before it writes it.
+    ///
+    /// Any read of memory counts as one of a slot, but for the return
+    /// address's.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The block's instructions.
+    pub(super) fn read_by(mut self, code: &[Instruction]) -> bool {
+        let mut info = InstructionInfoFactory::new();
+        for i in code {
+            let used = info.info(i);
+            let loads = used.used_memory().iter().any(|m| access_reads(m.access()));
+            if self.on_stack && loads && i.flow_control() != FlowControl::Return {
+                return true;
             }
-            match u.access() {
-                OpAccess::Read
-                | OpAccess::CondRead
-                | OpAccess::ReadWrite
-                | OpAccess::ReadCondWrite => return true,
-                OpAccess::Write => written = true,
-                OpAccess::CondWrite | OpAccess::None | OpAccess::NoMemAccess => {}
+            let touches = |r: Register, low: bool| {
+                let first = r.size() == 1 && !is_high_byte(r);
+                r.size() > 1 || first == low
+            };
+            let reads = |&(full, low): &(Register, bool)| {
+                used.used_registers().iter().any(|u| {
+                    let r = u.register();
+                    r.full_register() == full && access_reads(u.access()) && touches(r, low)
+                })
+            };
+            if self.registers.iter().any(reads) {
+                return true;
             }
+            let call = matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            self.registers.retain(|&(full, low)| {
+                let written = used.used_registers().iter().any(|u| {
+                    let r = u.register();
+                    r.full_register() == full && u.access() == OpAccess::Write && touches(r, low)
+                });
+                !written && (!call || full != Register::RAX)
+            });
         }
-        if written {
-            return false;
-        }
+        false
     }
-    false
 }
