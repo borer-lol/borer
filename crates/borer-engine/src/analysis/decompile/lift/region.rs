@@ -204,6 +204,39 @@ impl Exec<'_, '_> {
                     .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
     }
 
+    /// Lifts a push: moves the stack pointer down a word and stores there.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The bytes pushed.
+    /// * `ty` - Their type.
+    /// * `v` - The pushed value.
+    pub(super) fn push(&mut self, word: i64, ty: Ty, v: Expr) {
+        self.env.sp = self.env.sp.and_then(|sp| sp.checked_sub(word));
+        let Some(sp) = self.sp_slot() else {
+            return;
+        };
+        if self.makes_room(&v) {
+            return self.make_room(sp);
+        }
+        if self.seh_registered && !self.is_register_save(ty, &v) {
+            self.push_arg(word);
+        }
+        self.slot_write(sp, ty, word, v);
+    }
+
+    /// Makes room for a word a push reserves ([`Exec::makes_room`]): its
+    /// slot holds no value, and is pushed for the next call.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn make_room(&mut self, o: i64) {
+        self.env.vals.remove(&Key::Slot(o));
+        self.env.slot_bits.remove(&o);
+        self.env.fresh.insert(Key::Slot(o));
+    }
+
     /// Ends what the wide stores wrote at or above the escape floor, which
     /// a call may have overwritten: a read there names its own slot, whose
     /// address the callee was handed.
