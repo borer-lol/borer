@@ -1549,12 +1549,29 @@ pub(in crate::analysis::decompile) fn ret_lane(
 ///   read; updated to the registers needed before it.
 /// * `reads` - The instruction's register reads.
 /// * `writes` - The instruction's register writes.
-pub(super) fn transfer(need: &mut FxHashMap<Key, u8>, reads: &[(Key, u8)], writes: &[(Key, u8)]) {
+pub(in crate::analysis::decompile) fn transfer(
+    need: &mut FxHashMap<Key, u8>,
+    reads: &[(Key, u8)],
+    writes: &[(Key, u8)],
+) {
     for (k, w) in writes {
         if need.get(k).is_some_and(|n| n <= w) {
             need.remove(k);
         }
     }
+    add_reads(need, reads);
+}
+
+/// Adds the lane of every read to a need map: the widest wins.
+///
+/// # Arguments
+///
+/// * `need` - The registers needed.
+/// * `reads` - The register reads.
+pub(in crate::analysis::decompile) fn add_reads(
+    need: &mut FxHashMap<Key, u8>,
+    reads: &[(Key, u8)],
+) {
     for (k, w) in reads {
         let e = need.entry(*k).or_insert(0);
         *e = (*e).max(*w);
@@ -1703,33 +1720,6 @@ pub(in crate::analysis::decompile) fn live_from(
         changed
     })?;
     Some(live)
-}
-
-/// Computes, for every instruction of a block, the registers some later
-/// instruction reads once it has executed.
-///
-/// It reads each instruction's reads and writes, whatever instruction set
-/// they were read from.
-///
-/// # Arguments
-///
-/// * `effects` - The block's instructions' register reads and writes.
-/// * `out` - Registers live at the block's exit.
-///
-/// # Returns
-///
-/// One need map per instruction, indexed like `effects`.
-pub(in crate::analysis::decompile) fn need_from(
-    effects: &[Effects],
-    out: &FxHashMap<Key, u8>,
-) -> Vec<FxHashMap<Key, u8>> {
-    let mut need = out.clone();
-    let mut after = vec![FxHashMap::default(); effects.len()];
-    for (idx, (reads, writes)) in effects.iter().enumerate().rev() {
-        after[idx] = need.clone();
-        transfer(&mut need, reads, writes);
-    }
-    after
 }
 
 /// Returns the near-branch target when operand 0 is a near branch.

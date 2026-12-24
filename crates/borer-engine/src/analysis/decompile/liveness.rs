@@ -64,9 +64,7 @@ impl Live {
         let need = effects
             .into_iter()
             .zip(succs)
-            .map(|(effects, succs)| {
-                lift::Needs::pack(&L::need_after(&effects, &live_out(succs, &regs)))
-            })
+            .map(|(effects, succs)| L::need_after(&effects, live_out(succs, &regs)))
             .collect();
         Some(Live {
             regs: regs.iter().map(lift::LiveRegs::of).collect(),
@@ -1399,8 +1397,30 @@ mod tests {
     /// The registers needed at each instruction of a function.
     type Rows = Vec<FxHashMap<Key, u8>>;
 
+    /// Returns the full map of the registers needed at each instruction of a
+    /// block, each worked out from a copy of the needs after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `effects` - What each instruction reads and writes.
+    /// * `need` - Each register live at the block's exit, with its lane.
+    /// * `own` - Whether an instruction needs what it reads itself.
+    fn rows_of(effects: &[lift::Effects], mut need: FxHashMap<Key, u8>, own: bool) -> Rows {
+        let mut rows = Rows::new();
+        for (reads, writes) in effects.iter().rev() {
+            let mut row = need.clone();
+            if own {
+                lift::add_reads(&mut row, reads);
+            }
+            rows.push(row);
+            lift::transfer(&mut need, reads, writes);
+        }
+        rows.reverse();
+        rows
+    }
+
     /// Returns the needs of the function `words` hold, block after block,
-    /// as [`Live`] walks them and as the full rows they were packed from.
+    /// as [`Live`] walks them and as the full rows they stand for.
     ///
     /// # Arguments
     ///
@@ -1429,7 +1449,11 @@ mod tests {
             while let Some(now) = walk.step() {
                 walked.push(*now);
             }
-            full.extend(L::need_after(effects, &live_out(succs, &regs)));
+            full.extend(rows_of(
+                effects,
+                live_out(succs, &regs),
+                arch != Arch::X86_64,
+            ));
         }
         Some((walked, full))
     }

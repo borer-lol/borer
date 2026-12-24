@@ -119,9 +119,9 @@ pub(super) trait Lifter {
     ///
     /// # Returns
     ///
-    /// One need map per instruction, indexed like `effects`.
-    fn need_after(effects: &[lift::Effects], out: &FxHashMap<Key, u8>) -> Vec<FxHashMap<Key, u8>> {
-        lift::need_with_reads(effects, out)
+    /// The needs of each instruction, indexed like `effects`.
+    fn need_after(effects: &[lift::Effects], out: FxHashMap<Key, u8>) -> lift::Needs {
+        lift::Needs::with_reads(effects, out)
     }
 
     /// Returns the first instruction of a block a call ending its
@@ -391,8 +391,8 @@ impl Lifter for X86 {
         lift::block_effects(ctx, instrs)
     }
 
-    fn need_after(effects: &[lift::Effects], out: &FxHashMap<Key, u8>) -> Vec<FxHashMap<Key, u8>> {
-        lift::need_from(effects, out)
+    fn need_after(effects: &[lift::Effects], out: FxHashMap<Key, u8>) -> lift::Needs {
+        lift::Needs::after(effects, out)
     }
 
     fn after(code: &[Vec<Instruction>], s: usize) -> Option<Instruction> {

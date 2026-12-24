@@ -155,32 +155,6 @@ pub(in crate::analysis::decompile) fn edges(f: &Function) -> (Vec<Vec<usize>>, u
     (succs, idx.get(&f.entry).copied().unwrap_or(0))
 }
 
-/// Computes, for every instruction of a block, the registers needed while
-/// it is lifted: those some later instruction reads ([`need_from`]), and
-/// those it reads itself, each at the wider lane.
-///
-/// # Arguments
-///
-/// * `effects` - The block's instructions' register reads and writes.
-/// * `out` - Registers live at the block's exit.
-///
-/// # Returns
-///
-/// One need map per instruction, indexed like `effects`.
-pub(in crate::analysis::decompile) fn need_with_reads(
-    effects: &[Effects],
-    out: &FxHashMap<Key, u8>,
-) -> Vec<FxHashMap<Key, u8>> {
-    let mut need = need_from(effects, out);
-    for (n, (reads, _)) in need.iter_mut().zip(effects) {
-        for &(k, lane) in reads {
-            let held = n.entry(k).or_insert(lane);
-            *held = (*held).max(lane);
-        }
-    }
-    need
-}
-
 /// Fewest leading words of a table that must start functions for a jump
 /// read from it to be a tail call ([`Exec::function_table`]).
 const FN_TABLE_MIN: usize = 2;
