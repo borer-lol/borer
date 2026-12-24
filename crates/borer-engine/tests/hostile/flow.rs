@@ -237,6 +237,33 @@ fn copies_below_loads_through_a_computed_address_decompile_in_square_time() {
     );
 }
 
+/// Stores to fresh slots, then four times as many arm64 pair loads of the
+/// first two, decompile in linear time.
+///
+/// No load reaches the other slots, but each gathered every pending value,
+/// the square of the stores.
+#[test]
+fn stores_then_pair_loads_decompile_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "stores then pair loads",
+        300,
+        8,
+        32,
+        decompiled(|rungs| {
+            let slots = u32::try_from(rungs).expect("a count of rungs fits");
+            let pages = (8 * slots).div_ceil(0x1000) << 10;
+            let mut words = vec![0xd140_03ff | pages]; // ASM: sub sp, sp, pages, lsl 12
+            words.extend((0..slots).map(|k| 0xf900_03e1 | k << 10)); // ASM: str x1, [sp, 8k]
+            words.extend((0..4 * slots).map(|_| 0xa940_0fe2)); // ASM: ldp x2, x3, [sp]
+            words.push(0x9140_03ff | pages); // ASM: add sp, sp, pages, lsl 12
+            words.push(0xd65f_03c0); // ASM: ret
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            (code, Arch::Arm64)
+        }),
+    );
+}
+
 /// One call's result stored to many slots, which a read through a
 /// computed address then writes out, decompiles in linear time.
 ///
