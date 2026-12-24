@@ -12,8 +12,8 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use http_client::{FakeHttpClient, HttpClient};
 use language_model::fake_provider::FakeLanguageModelProvider;
 use language_model::{
-    LanguageModel, LanguageModelCompletionEvent, LanguageModelRegistry, LanguageModelToolUse,
-    LanguageModelToolUseInput, MessageContent, StopReason,
+    LanguageModel, LanguageModelCompletionEvent, LanguageModelRegistry, LanguageModelRequest,
+    LanguageModelToolUse, LanguageModelToolUseInput, MessageContent, StopReason,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +28,9 @@ use borer_engine::analysis::edit::Author;
 mod cards;
 mod claude_code;
 mod panel;
+
+/// Bytes of the turn's budget left for the listing of the largest function, which is longer.
+const LISTING_ROOM: usize = 20_000;
 
 /// Returns a counting fake HTTP client, installed as gpui's and as the chat's, and the
 /// count of requests it was sent.
@@ -201,7 +204,11 @@ fn call(id: &str, tool: &str, args: Value) -> LanguageModelCompletionEvent {
 
 /// Returns the text of every tool answer in the newest request the fake holds.
 fn answers(fake: &FakeLanguageModelProvider) -> Vec<String> {
-    let request = fake.pending_completions().pop().unwrap();
+    answers_in(&fake.pending_completions().pop().unwrap())
+}
+
+/// Returns the text of every tool answer in the last message of `request`.
+fn answers_in(request: &LanguageModelRequest) -> Vec<String> {
     let last = request.messages.last().unwrap().content.clone();
     last.into_iter()
         .filter_map(|part| match part {
@@ -231,7 +238,11 @@ fn catalog_answer(loaded: &crate::worker::LoadedBinary, name: &str, args: &Value
 /// The chat's `query` answers the model with the bytes the engine's `answer::read` gives
 /// for the same resource and page on the app's own binary, and its `decompile` and
 /// `disassemble_function` the bytes the catalog's plain face gives, each cut as the turn's
-/// real byte budget cuts it and fenced as data.
+/// byte budget cuts it and fenced as data.
+///
+/// The budget fits the first three answers and part of the listing, whatever the size of
+/// the largest function in this build. The answers are read from the conversation, since a
+/// listing whose cut fills the budget to the byte ends the turn with no further request.
 #[gpui::test]
 fn query_answers_the_engines_bytes_on_the_apps_own_binary(cx: &mut TestAppContext) {
     let exe = std::env::current_exe().unwrap();
@@ -256,9 +267,13 @@ fn query_answers_the_engines_bytes_on_the_apps_own_binary(cx: &mut TestAppContex
     want.push(catalog_answer(&loaded, "decompile", &decompile));
     assert!(want[2].contains(&entry), "{}", want[2]);
     let listing = json!({ "address": entry, "max_instrs": 2000, "bytes": true });
+    let whole: usize = want.iter().map(|w| fenced(w).len()).sum();
+    let budget = Some(whole + LISTING_ROOM);
     want.push(catalog_answer(&loaded, "disassemble_function", &listing));
     let (_app, thread, fake, model, cx) = chatting(Some(loaded), cx);
     thread.update(cx, |t, cx| {
+        assert_eq!(t.budget(), borer_front::budget::budget());
+        t.set_budget(budget);
         t.send("What protects this file?".to_owned(), cx);
     });
     cx.run_until_parked();
@@ -268,8 +283,8 @@ fn query_answers_the_engines_bytes_on_the_apps_own_binary(cx: &mut TestAppContex
     fake.send_last_event(&model, call("4", "disassemble_function", listing));
     fake.end_last(&model);
     cx.run_until_parked();
-    let got = answers(&fake);
-    let mut room = borer_front::budget::budget();
+    let got = thread.read_with(cx, |t, _| answers_in(&t.request()));
+    let mut room = budget;
     let narrows = [Narrow::Uri, Narrow::Uri, Narrow::Tool, Narrow::Tool];
     let fenced_want: Vec<String> = want
         .iter()
@@ -279,14 +294,6 @@ fn query_answers_the_engines_bytes_on_the_apps_own_binary(cx: &mut TestAppContex
     assert_eq!(got, fenced_want);
     assert!(got[3].contains("# cut at "), "never cut: {}", got[3].len());
     assert!(want.iter().all(|w| !w.contains(super::thread::FENCE_CLOSE)));
-    fake.send_last_text(&model, "Nothing packs it.");
-    fake.end_last(&model);
-    cx.run_until_parked();
-    let entries = thread.read_with(cx, |t, _| t.entries().to_vec());
-    assert_eq!(
-        entries.last(),
-        Some(&Entry::Model("Nothing packs it.".to_owned()))
-    );
 }
 
 /// A rename the model asks `set_name` to apply changes nothing until Accept commits it
@@ -311,6 +318,14 @@ fn a_proposed_rename_waits_for_accept_and_names_the_model(cx: &mut TestAppContex
     assert!(
         said.iter().all(|s| s.contains("proposed, not applied")),
         "{said:?}"
+    );
+    fake.send_last_text(&model, "Two names wait.");
+    fake.end_last(&model);
+    cx.run_until_parked();
+    let entries = thread.read_with(cx, |t, _| t.entries().to_vec());
+    assert_eq!(
+        entries.last(),
+        Some(&Entry::Model("Two names wait.".to_owned()))
     );
     let state = |cx: &mut VisualTestContext| {
         app.binary.read_with(cx, |b, _| {
@@ -546,7 +561,7 @@ fn every_tool_call_in_the_history_has_an_answer(cx: &mut TestAppContext) {
 }
 
 /// Asserts that every tool call in `request` is answered by the message after it.
-fn every_use_answered(request: &language_model::LanguageModelRequest, way: &str) {
+fn every_use_answered(request: &LanguageModelRequest, way: &str) {
     for (ix, said) in request.messages.iter().enumerate() {
         for part in &said.content {
             let MessageContent::ToolUse(call) = part else {
