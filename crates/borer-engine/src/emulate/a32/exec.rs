@@ -740,9 +740,9 @@ impl Machine<'_> {
     /// # Errors
     ///
     /// [`Stop::Exited`] for `exit` and `exit_group`; an unmodeled stop for
-    /// another immediate.
+    /// another immediate or another system's image.
     fn syscall(&mut self, i: &Insn, imm: u32) -> Result<Option<u64>, Stop> {
-        if imm != 0 {
+        if imm != 0 || !self.program.runs_as_linux() {
             return Err(unmodeled(i));
         }
         let nr = self.r[SYSCALL_NR];

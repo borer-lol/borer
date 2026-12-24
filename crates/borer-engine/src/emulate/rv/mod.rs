@@ -368,10 +368,18 @@ impl<'a> Machine<'a> {
     /// Runs a system call: `exit` and `exit_group` end the run, `write`
     /// returns its count and every other returns zero.
     ///
+    /// # Arguments
+    ///
+    /// * `i` - The `ecall`.
+    ///
     /// # Errors
     ///
-    /// [`Stop::Exited`] for `exit` and `exit_group`.
-    fn syscall(&mut self) -> Result<Option<u64>, Stop> {
+    /// [`Stop::Exited`] for `exit` and `exit_group`; an unmodeled stop in
+    /// another system's image.
+    fn syscall(&mut self, i: &Insn) -> Result<Option<u64>, Stop> {
+        if !self.program.runs_as_linux() {
+            return Err(exec::unmodeled(i));
+        }
         let nr = self.x[SYSCALL_NR];
         if EXIT_CALLS.contains(&nr) {
             return Err(Stop::Exited);

@@ -158,7 +158,7 @@ impl Machine<'_> {
                 self.set_x(n(rd), v);
             }
             Op::Fence { .. } | Op::FenceI => {}
-            Op::Ecall => return self.syscall(),
+            Op::Ecall => return self.syscall(i),
             Op::Lr { width, rd, rs1, .. } => {
                 let raw = self.load(self.get(rs1), width.bytes())?;
                 let v = if width == Width::W { sext32(raw) } else { raw };

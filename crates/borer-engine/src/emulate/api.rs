@@ -581,7 +581,8 @@ impl Emulator<'_> {
     /// count it was asked to write, and `exit`/`exit_group` end the program;
     /// every other number returns zero so the run continues, as an unlisted
     /// Windows API does, and is recorded as answered by default
-    /// ([`Emulator::defaulted`]). Each serviced call is recorded in order with its
+    /// ([`Emulator::defaulted`]). In a program of another system the numbers
+    /// are not Linux's, so each is answered so, without a name. Each serviced call is recorded in order with its
     /// number, name and arguments ([`super::calls::decode_syscall_args`]), so a
     /// report names what the program asked the kernel for; it is not also
     /// one of the [`Emulator::neutralized`] answers, which a report lists
@@ -605,7 +606,8 @@ impl Emulator<'_> {
             self.reg(Register::RDI),
             self.reg(Register::RDX),
         );
-        let name = linux_syscall_name(nr);
+        let linux = self.program.runs_as_linux();
+        let name = linux_syscall_name(nr).filter(|_| linux);
         let api = name.map_or_else(|| format!("sys_{nr}"), ToOwned::to_owned);
         let args = name.map_or_else(Vec::new, |n| {
             super::calls::decode_syscall_args(
@@ -616,15 +618,15 @@ impl Emulator<'_> {
             )
         });
         let rv = match nr {
-            9 => {
+            9 if linux => {
                 if rdi == 0 {
                     self.allocate()
                 } else {
                     rdi
                 }
             }
-            1 => rdx,
-            60 | 231 => return Err(Stop::Exited),
+            1 if linux => rdx,
+            60 | 231 if linux => return Err(Stop::Exited),
             _ => {
                 self.defaulted.push(self.calls.len());
                 0
