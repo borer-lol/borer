@@ -37,7 +37,6 @@ use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
 use crate::analysis::Function;
-use crate::fxmap::FxHashMap;
 use crate::isa::rv::{self, Alu, BrCond, Flow, Insn, Op as ROp, Reg, SP, Xlen, ZERO};
 use crate::isa::x86::ConditionCode;
 use crate::program::Program;
@@ -267,27 +266,6 @@ fn built(upper: Option<(Reg, u64)>, i: &Insn, xlen: Xlen) -> Option<u64> {
 /// * `xlen` - The register width.
 fn transfer_target(prev: Option<&Insn>, i: &Insn, xlen: Xlen) -> Option<u64> {
     i.target().or_else(|| built(prev.and_then(auipc), i, xlen))
-}
-
-/// Returns the registers needed while each instruction of a block is
-/// lifted: those some later instruction reads, and those it reads itself.
-///
-/// # Arguments
-///
-/// * `ctx` - Per-function state.
-/// * `instrs` - The block's instructions.
-/// * `out` - The registers read after the block, with their lanes.
-///
-/// # Returns
-///
-/// One map per instruction, of each needed register's lane.
-pub(in crate::analysis::decompile) fn need_after(
-    ctx: &Ctx<'_>,
-    instrs: &[Insn],
-    out: &FxHashMap<Key, u8>,
-) -> Vec<FxHashMap<Key, u8>> {
-    let effects: Vec<super::lift::Effects> = instrs.iter().map(|i| effects(ctx, i)).collect();
-    super::lift::need_with_reads(&effects, out)
 }
 
 /// Counts the instructions of a block that render as statements.

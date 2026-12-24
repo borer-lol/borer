@@ -7,7 +7,7 @@ use super::*;
 pub(super) struct Live {
     /// Registers live at each block's entry, with the lane width needed.
     pub(super) regs: Vec<lift::LiveRegs>,
-    /// Per block and instruction, the registers read later ([`lift::need_after`]).
+    /// Per block and instruction, the registers read later ([`Lifter::need_after`]).
     pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
     pub(super) slots: Option<SlotLive>,
@@ -53,17 +53,20 @@ impl Live {
     ///
     /// # Returns
     ///
-    /// `None` when the request was cancelled first ([`Lifter::live_in`]).
+    /// `None` when the request was cancelled first ([`lift::live_from`]).
     pub(super) fn of<L: Lifter>(
         ctx: &Ctx<'_>,
         code: &[Vec<L::Insn>],
         succs: &[Vec<usize>],
     ) -> Option<Live> {
-        let regs = L::live_in(ctx, code, succs)?;
-        let need = code
-            .iter()
+        let effects: Vec<Vec<lift::Effects>> = code.iter().map(|b| L::effects(ctx, b)).collect();
+        let regs = lift::live_from(&effects, succs)?;
+        let need = effects
+            .into_iter()
             .zip(succs)
-            .map(|(instrs, succs)| lift::Needs::pack(&need_rows::<L>(ctx, instrs, succs, &regs)))
+            .map(|(effects, succs)| {
+                lift::Needs::pack(&L::need_after(&effects, &live_out(succs, &regs)))
+            })
             .collect();
         Some(Live {
             regs: regs.iter().map(lift::LiveRegs::of).collect(),
@@ -89,26 +92,19 @@ impl Live {
     }
 }
 
-/// Computes, for every instruction of a block, the registers read once it
-/// has executed, in the block or after it ([`Lifter::need_after`]).
+/// Returns the registers live at a block's exit: its successors' entries
+/// joined.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The convention and the function's state.
-/// * `instrs` - The block's instructions.
 /// * `succs` - The block's successors.
 /// * `regs` - Registers live at each block's entry.
-fn need_rows<L: Lifter>(
-    ctx: &Ctx<'_>,
-    instrs: &[L::Insn],
-    succs: &[usize],
-    regs: &[FxHashMap<Key, u8>],
-) -> Vec<FxHashMap<Key, u8>> {
+fn live_out(succs: &[usize], regs: &[FxHashMap<Key, u8>]) -> FxHashMap<Key, u8> {
     let mut out = FxHashMap::default();
     for &s in succs {
         lift::join_need(&mut out, &regs[s]);
     }
-    L::need_after(ctx, instrs, &out)
+    out
 }
 
 /// Slot accesses of one block as recorded by the lifter.
@@ -1387,7 +1383,7 @@ mod tests {
 
     use super::{
         Cc, Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse, Ty,
-        drop_key, forget_assigned, need_rows, new_ctx, settle_backward, slot_liveness, widen_slots,
+        drop_key, forget_assigned, live_out, new_ctx, settle_backward, slot_liveness, widen_slots,
     };
     use crate::analysis::decompile::arch::{A32, A64, Rv, X86};
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
@@ -1425,14 +1421,15 @@ mod tests {
         let code = L::decode_blocks(&ctx, f);
         let (succs, _) = edges(f);
         let live = Live::of::<L>(&ctx, &code, &succs)?;
-        let regs = L::live_in(&ctx, &code, &succs)?;
+        let effects: Vec<Vec<lift::Effects>> = code.iter().map(|b| L::effects(&ctx, b)).collect();
+        let regs = lift::live_from(&effects, &succs)?;
         let (mut walked, mut full) = (Vec::new(), Rows::new());
-        for ((instrs, succs), need) in code.iter().zip(&succs).zip(&live.need) {
+        for ((effects, succs), need) in effects.iter().zip(&succs).zip(&live.need) {
             let mut walk = need.walk();
             while let Some(now) = walk.step() {
                 walked.push(*now);
             }
-            full.extend(need_rows::<L>(&ctx, instrs, succs, &regs));
+            full.extend(L::need_after(effects, &live_out(succs, &regs)));
         }
         Some((walked, full))
     }

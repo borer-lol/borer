@@ -581,7 +581,7 @@ pub(super) struct BlockFacts<'n> {
     /// Some successor reads the flags this block leaves.
     pub flags_out: bool,
     /// Per instruction, the registers read later with the lane width
-    /// ([`need_after`]); `None` treats every register as needed.
+    /// ([`Needs`]); `None` treats every register as needed.
     pub need: Option<&'n Needs>,
     /// A variable known to hold a constant throughout the block (the edge
     /// into it was an equality branch).
