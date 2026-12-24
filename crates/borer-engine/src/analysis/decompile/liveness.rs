@@ -1466,8 +1466,10 @@ mod tests {
     fn stored_needs_equal_the_full_map_at_every_instruction() {
         // ASM: mov eax, [rcx]; mov [rdx], al; test eax, eax; je +5; add rax, rdx; mov [rcx], eax; ret
         let x64 = [0x0288_018b, 0x0574_c085, 0x89d0_0148, 0xcccc_c301];
-        // ASM: ldr w8, [x0]; str w8, [x1]; cbz x8, +8; add x0, x0, x1; ret
+        // ASM: ldr w9, [x2]; str w9, [x1]; ldr w8, [x0]; str w8, [x1]; cbz x8, +8; add x0, x0, x1; ret
         let a64 = [
+            0xb940_0049,
+            0xb900_0029,
             0xb940_0008,
             0xb900_0028,
             0xb400_0048,
