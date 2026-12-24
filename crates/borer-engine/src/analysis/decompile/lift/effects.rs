@@ -1756,6 +1756,12 @@ pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Opti
 }
 
 impl Exec<'_, '_> {
+    /// The number that tells what this instruction read of the machine from
+    /// what the same instruction read elsewhere: the low half of its address.
+    pub(super) fn nonce(&self) -> u32 {
+        crate::num::lo32(self.at)
+    }
+
     /// Notes which instruction the flags come from after `instr`: the
     /// compare itself only while its registers still hold what it compared,
     /// since [`Rebase::Registers`] lifts it again at the block's end.
@@ -1803,7 +1809,7 @@ impl Exec<'_, '_> {
     pub(super) fn timestamp(&mut self, aux: bool) {
         self.keep_earlier_time(aux);
         let base = u8::from(aux) * 2;
-        let nonce = u32::try_from(self.at & 0xffff_ffff).unwrap_or(0);
+        let nonce = self.nonce();
         self.reg_write(
             Register::EAX,
             Expr::Helper(Helper::Rdtsc(base, nonce), Vec::new()),

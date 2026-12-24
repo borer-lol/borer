@@ -138,10 +138,12 @@ pub(super) enum Helper {
     Xgetbv,
     /// `xgetbv_hi(n)`: the high half of extended control register `n`.
     XgetbvHi,
-    /// `fpu_status()`: the x87 status word.
-    FpuStatus,
-    /// `lahf()`: the low byte of the flags register.
-    Lahf,
+    /// `fpu_status()`: the x87 status word. The number distinguishes one
+    /// read from another, as in [`Helper::Rdtsc`], and is not printed.
+    FpuStatus(u32),
+    /// `lahf()`: the low byte of the flags register, numbered like
+    /// [`Helper::FpuStatus`].
+    Lahf(u32),
     /// `cpuid(leaf, subleaf)`, `cpuid_ebx`, `cpuid_ecx`, `cpuid_edx`: one
     /// result of `cpuid`. `0` is `eax`, `1` is `ebx`, `2` is `ecx`, `3` is
     /// `edx`.
@@ -299,8 +301,8 @@ impl Helper {
                 Helper::Stmxcsr,
                 Helper::Xgetbv,
                 Helper::XgetbvHi,
-                Helper::FpuStatus,
-                Helper::Lahf,
+                Helper::FpuStatus(0),
+                Helper::Lahf(0),
                 Helper::Cpuid(0),
                 Helper::Cpuid(1),
                 Helper::Cpuid(2),
@@ -361,8 +363,8 @@ impl Helper {
             "stmxcsr" => Some(Helper::Stmxcsr),
             "xgetbv" => Some(Helper::Xgetbv),
             "xgetbv_hi" => Some(Helper::XgetbvHi),
-            "fpu_status" => Some(Helper::FpuStatus),
-            "lahf" => Some(Helper::Lahf),
+            "fpu_status" => Some(Helper::FpuStatus(0)),
+            "lahf" => Some(Helper::Lahf(0)),
             "cpuid" => Some(Helper::Cpuid(0)),
             "cpuid_ebx" => Some(Helper::Cpuid(1)),
             "cpuid_ecx" => Some(Helper::Cpuid(2)),
@@ -455,8 +457,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Crc32c(_)
             | Helper::Pdep(_)
@@ -523,8 +525,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Rdtsc(..) => None,
         }
@@ -565,8 +567,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Rdtsc(..) => Operands::Raw,
             Helper::Min | Helper::Max | Helper::Llabs => Operands::Word { signed: true },
@@ -638,8 +640,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Rdtsc(..) => Yields::Word { signed: false },
         }
@@ -750,8 +752,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Rdtsc(..) => None,
         }
@@ -809,8 +811,8 @@ impl Helper {
             | Helper::Stmxcsr
             | Helper::Xgetbv
             | Helper::XgetbvHi
-            | Helper::FpuStatus
-            | Helper::Lahf
+            | Helper::FpuStatus(_)
+            | Helper::Lahf(_)
             | Helper::Cpuid(_)
             | Helper::Rdtsc(..) => None,
         }
@@ -960,7 +962,7 @@ impl Helper {
             Helper::AlignUp => word_two(&wu, &wu, "(a + b - 1) & ~(b - 1)"),
             Helper::RoundToInt(round) => vec![round_to_int_c(round, &self.to_string())],
             Helper::X87Load80 => vec!["extern double x87_load80(uint64_t p);".to_owned()],
-            Helper::Stmxcsr | Helper::FpuStatus | Helper::Lahf | Helper::Rdtsc(..) => {
+            Helper::Stmxcsr | Helper::FpuStatus(_) | Helper::Lahf(_) | Helper::Rdtsc(..) => {
                 vec![format!("extern {wu} {self}(void);")]
             }
             Helper::Xgetbv | Helper::XgetbvHi | Helper::Cpuid(_) => machine_extern(&wu, self),
@@ -1199,8 +1201,8 @@ impl fmt::Display for Helper {
             Helper::Stmxcsr => return f.write_str("stmxcsr"),
             Helper::Xgetbv => return f.write_str("xgetbv"),
             Helper::XgetbvHi => return f.write_str("xgetbv_hi"),
-            Helper::FpuStatus => return f.write_str("fpu_status"),
-            Helper::Lahf => return f.write_str("lahf"),
+            Helper::FpuStatus(_) => return f.write_str("fpu_status"),
+            Helper::Lahf(_) => return f.write_str("lahf"),
             Helper::Cpuid(part) => return f.write_str(cpuid_part(part)),
             Helper::Rdtsc(part, _) => return f.write_str(rdtsc_part(part)),
         };

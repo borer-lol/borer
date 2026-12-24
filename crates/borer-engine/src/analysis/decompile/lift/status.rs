@@ -75,3 +75,32 @@ impl Env {
         Some(status.flags.clone())
     }
 }
+
+impl Exec<'_, '_> {
+    /// Models `fnstsw ax`: `ax` holds the status word, and `ah` the compare
+    /// in it.
+    pub(super) fn status_word(&mut self) {
+        let word = Helper::FpuStatus(self.nonce());
+        self.reg_write(Register::AX, Expr::Helper(word, Vec::new()));
+        let read = self.env.read_status();
+        self.status_ah = read.map(|flags| (self.reg_read(Register::AH), flags));
+    }
+
+    /// Models `lahf`: `ah` holds the float compare in the flags.
+    pub(super) fn save_flags(&mut self) {
+        let saved = self.flags.clone();
+        let byte = Helper::Lahf(self.nonce());
+        self.reg_write(Register::AH, Expr::Helper(byte, Vec::new()));
+        self.status_ah = Some((self.reg_read(Register::AH), saved));
+    }
+
+    /// Models `sahf`: the flags are the compare `ah` holds, unknown when it
+    /// holds anything else.
+    pub(super) fn restore_flags(&mut self) {
+        let ah = self.reg_read(Register::AH);
+        self.flags = match self.status_ah.clone() {
+            Some((held, saved)) if held == ah => saved,
+            _ => Flags::Unknown,
+        };
+    }
+}
