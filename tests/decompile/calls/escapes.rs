@@ -2,7 +2,7 @@
 //! written before it.
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::{Arch, BinaryFormat};
+use borer_engine::program::{Arch, BinaryFormat, Program};
 
 use crate::decompiled::{program64, replays_clean};
 use crate::raw;
@@ -226,29 +226,38 @@ fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address
     assert!(text.contains("&local_8 escapes"), "{text}");
 }
 
-/// Returns the lifted text of a function that stores `a3` to the frame,
-/// stores its address to `*a1` and calls a function that reads `*a1`.
+/// Builds a program whose entry stores `a3` to the frame, stores its address
+/// to `*a1` and calls a function that reads `*a1`.
 ///
 /// # Arguments
 ///
-/// * `store` - The five bytes that store `rdx`, the address, at `[rcx]`.
-fn lifted_leak(store: [u8; 5]) -> String {
+/// * `store` - The code that stores `rdx`, the address, at `[rcx]`.
+fn leak(store: &[u8]) -> Program {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
         0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
         0x31, 0xc0, // ASM: xor eax,eax
     ];
-    code.extend_from_slice(&store);
+    code.extend_from_slice(store);
     code.extend_from_slice(&[
         0x31, 0xd2, // ASM: xor edx,edx
-        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001021
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call the function after the return
         0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
         0xc3, // ASM: ret
         0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
         0xc3, // ASM: ret
     ]);
-    let p = program64(&code);
+    program64(&code)
+}
+
+/// Returns the lifted text of [`leak`]'s entry, replayed.
+///
+/// # Arguments
+///
+/// * `store` - What [`leak`] takes.
+fn lifted_leak(store: &[u8]) -> String {
+    let p = leak(store);
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     lifted(&p, 0x1_4000_1000)
 }
@@ -257,14 +266,84 @@ fn lifted_leak(store: [u8; 5]) -> String {
 /// plain store does.
 #[test]
 fn a_store_is_written_out_before_a_call_once_an_atomic_stored_its_address() {
-    for store in [
-        [0xf0, 0x48, 0x0f, 0xb1, 0x11], // ASM: lock cmpxchg [rcx],rdx
-        [0xf0, 0x48, 0x0f, 0xc1, 0x11], // ASM: lock xadd [rcx],rdx
-        [0xf0, 0x48, 0x09, 0x11, 0x90], // ASM: lock or [rcx],rdx; nop
-        [0x48, 0x87, 0x11, 0x90, 0x90], // ASM: xchg [rcx],rdx; nop; nop
-    ] {
+    let stores: [&[u8]; 4] = [
+        &[0xf0, 0x48, 0x0f, 0xb1, 0x11], // ASM: lock cmpxchg [rcx],rdx
+        &[0xf0, 0x48, 0x0f, 0xc1, 0x11], // ASM: lock xadd [rcx],rdx
+        &[0xf0, 0x48, 0x09, 0x11, 0x90], // ASM: lock or [rcx],rdx; nop
+        &[0x48, 0x87, 0x11, 0x90, 0x90], // ASM: xchg [rcx],rdx; nop; nop
+    ];
+    for store in stores {
         ordered(&lifted_leak(store), "local_10 = a3;", "sub_140001021(");
     }
+}
+
+/// So does an instruction without a model, and a vector register that holds
+/// the address.
+#[test]
+fn a_store_is_written_out_before_a_call_once_an_unmodeled_store_leaked_its_address() {
+    let stores: [&[u8]; 4] = [
+        &[0x48, 0x0f, 0x38, 0xf9, 0x11], // ASM: movdiri [rcx],rdx
+        &[
+            0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+            0x48, 0x0f, 0xc7, 0x09, // ASM: cmpxchg16b [rcx]
+        ],
+        &[
+            0x66, 0x48, 0x0f, 0x6e, 0xc2, // ASM: movq xmm0,rdx
+            0x62, 0xf1, 0xfe, 0x08, 0x7f, 0x01, // ASM: vmovdqu64 [rcx],xmm0
+        ],
+        &[
+            0x66, 0x48, 0x0f, 0x6e, 0xc2, // ASM: movq xmm0,rdx
+            0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
+        ],
+    ];
+    for store in stores {
+        ordered(&lifted_leak(store), "local_10 = a3;", "sub_14000102");
+    }
+    let pair = [
+        0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-0x10]!
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_0be2, // ASM: str x2, [sp, #0x10]
+        0x9100_43ea, // ASM: add x10, sp, #0x10
+        0xaa1f_03eb, // ASM: mov x11, xzr
+        0x482c_7c0a, // ASM: casp x12, x13, x10, x11, [x0]
+        0x9400_0004, // ASM: bl 0x401028
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xa8c1_7bfd, // ASM: ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ASM: ret
+        0xf940_0000, // ASM: ldr x0, [x0]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &pair);
+    ordered(&text, "local_20 = a3;", "sub_401028(");
+}
+
+/// So does a push onto a stack that is not the frame.
+#[test]
+fn a_store_is_written_out_before_a_call_once_a_push_elsewhere_leaked_its_address() {
+    let p = leak(&[
+        0x49, 0x89, 0xe2, // ASM: mov r10,rsp
+        0x48, 0x8b, 0x21, // ASM: mov rsp,[rcx]
+        0x52, // ASM: push rdx
+        0x4c, 0x89, 0xd4, // ASM: mov rsp,r10
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_10 = a3;", "sub_14000102");
+}
+
+/// An instruction without a model leaks no address it only stores through.
+#[test]
+fn an_unmodeled_store_through_a_frame_address_leaks_nothing() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0x48, 0x0f, 0x38, 0xf9, 0x0a, // ASM: movdiri [rdx],rcx
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "asm: movdiri", "return ");
+    assert!(!text.contains("escapes"), "{text}");
 }
 
 /// So does a repeated string store.
