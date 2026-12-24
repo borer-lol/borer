@@ -1581,38 +1581,22 @@ pub(in crate::analysis::decompile) fn join_need(
     }
 }
 
-/// Computes syntactic register liveness per block (canonical registers only).
-///
-/// Liveness carries the widest lane read: a register whose low byte alone is
-/// read before the next write needs 8 bits, so a byte write fully defines it
-/// and the value before the write is dead ([`reg_effects`]).
+/// Returns the canonical registers each instruction of a block reads and
+/// writes ([`reg_effects`]).
 ///
 /// # Arguments
 ///
 /// * `ctx` - Convention and block starts.
-/// * `code` - Decoded instructions per block.
-/// * `succs` - Successor block indices per block.
-///
-/// # Returns
-///
-/// For every block, the registers live at its entry with the lane width
-/// needed, or `None` when the request was cancelled first ([`live_from`]).
-pub(in crate::analysis::decompile) fn live_in(
+/// * `instrs` - The block's instructions.
+pub(in crate::analysis::decompile) fn block_effects(
     ctx: &Ctx<'_>,
-    code: &[Vec<Instruction>],
-    succs: &[Vec<usize>],
-) -> Option<Vec<FxHashMap<Key, u8>>> {
+    instrs: &[Instruction],
+) -> Vec<Effects> {
     let mut factory = InstructionInfoFactory::new();
-    let effects: Vec<Vec<Effects>> = code
+    instrs
         .iter()
-        .map(|instrs| {
-            instrs
-                .iter()
-                .map(|i| reg_effects(ctx, &mut factory, i))
-                .collect()
-        })
-        .collect();
-    live_from(&effects, succs)
+        .map(|i| reg_effects(ctx, &mut factory, i))
+        .collect()
 }
 
 /// What one block does to the registers needed at its exit, read back to
@@ -1673,7 +1657,11 @@ impl Through {
 }
 
 /// Computes register liveness per block from each instruction's reads and
-/// writes, whatever instruction set they were read from ([`live_in`]).
+/// writes, whatever instruction set they were read from.
+///
+/// Liveness carries the widest lane read: a register whose low byte alone is
+/// read before the next write needs 8 bits, so a byte write fully defines it
+/// and the value before the write is dead ([`reg_effects`]).
 ///
 /// Each block's instructions are replayed once into a summary
 /// ([`Through`]); the blocks then settle from a worklist
@@ -1718,38 +1706,10 @@ pub(in crate::analysis::decompile) fn live_from(
 }
 
 /// Computes, for every instruction of a block, the registers some later
-/// instruction reads (with the lane width) once it has executed.
-///
-/// # Arguments
-///
-/// * `ctx` - Convention and block starts.
-/// * `instrs` - The block's instructions.
-/// * `out` - Registers live at the block's exit (its successors' entries joined).
-///
-/// # Returns
-///
-/// One need map per instruction, indexed like `instrs`.
-pub(in crate::analysis::decompile) fn need_after(
-    ctx: &Ctx<'_>,
-    instrs: &[Instruction],
-    out: &FxHashMap<Key, u8>,
-) -> Vec<FxHashMap<Key, u8>> {
-    let mut factory = InstructionInfoFactory::new();
-    let mut need = out.clone();
-    let mut after = vec![FxHashMap::default(); instrs.len()];
-    for (idx, instr) in instrs.iter().enumerate().rev() {
-        after[idx] = need.clone();
-        let (reads, writes) = reg_effects(ctx, &mut factory, instr);
-        transfer(&mut need, &reads, &writes);
-    }
-    after
-}
-
-/// Computes, for every instruction of a block, the registers some later
 /// instruction reads once it has executed.
 ///
 /// It reads each instruction's reads and writes, whatever instruction set
-/// they were read from ([`need_after`]).
+/// they were read from.
 ///
 /// # Arguments
 ///

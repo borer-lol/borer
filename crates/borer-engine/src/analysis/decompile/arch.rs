@@ -95,24 +95,14 @@ pub(super) trait Lifter {
     /// reads them some other way.
     fn join_reader_cc(instrs: &[Self::Insn]) -> Option<Cc>;
 
-    /// Computes the registers live at each block's entry, with the lane
-    /// width needed.
+    /// Returns the registers each instruction of a block reads and writes,
+    /// with the lane width of each.
     ///
     /// # Arguments
     ///
     /// * `ctx` - The convention and the function's state.
-    /// * `code` - Each block's instructions.
-    /// * `succs` - Successor block indices per block.
-    ///
-    /// # Returns
-    ///
-    /// For every block, the registers live at its entry, or `None` when
-    /// the request was cancelled first ([`lift::live_from`]).
-    fn live_in(
-        ctx: &Ctx<'_>,
-        code: &[Vec<Self::Insn>],
-        succs: &[Vec<usize>],
-    ) -> Option<Vec<FxHashMap<Key, u8>>>;
+    /// * `instrs` - The block's instructions.
+    fn effects(ctx: &Ctx<'_>, instrs: &[Self::Insn]) -> Vec<lift::Effects>;
 
     /// Computes, for every instruction of a block, the registers needed
     /// while it is lifted, each at the widest lane read.
@@ -124,18 +114,15 @@ pub(super) trait Lifter {
     ///
     /// # Arguments
     ///
-    /// * `ctx` - The convention and the function's state.
-    /// * `instrs` - The block's instructions.
+    /// * `effects` - What each of the block's instructions reads and writes.
     /// * `out` - Registers live at the block's exit.
     ///
     /// # Returns
     ///
-    /// One need map per instruction, indexed like `instrs`.
-    fn need_after(
-        ctx: &Ctx<'_>,
-        instrs: &[Self::Insn],
-        out: &FxHashMap<Key, u8>,
-    ) -> Vec<FxHashMap<Key, u8>>;
+    /// One need map per instruction, indexed like `effects`.
+    fn need_after(effects: &[lift::Effects], out: &FxHashMap<Key, u8>) -> Vec<FxHashMap<Key, u8>> {
+        lift::need_with_reads(effects, out)
+    }
 
     /// Returns the first instruction of a block a call ending its
     /// predecessor returns into, for the call to see what reads its result.
@@ -400,20 +387,12 @@ impl Lifter for X86 {
         join_reader_cc(instrs)
     }
 
-    fn live_in(
-        ctx: &Ctx<'_>,
-        code: &[Vec<Instruction>],
-        succs: &[Vec<usize>],
-    ) -> Option<Vec<FxHashMap<Key, u8>>> {
-        lift::live_in(ctx, code, succs)
+    fn effects(ctx: &Ctx<'_>, instrs: &[Instruction]) -> Vec<lift::Effects> {
+        lift::block_effects(ctx, instrs)
     }
 
-    fn need_after(
-        ctx: &Ctx<'_>,
-        instrs: &[Instruction],
-        out: &FxHashMap<Key, u8>,
-    ) -> Vec<FxHashMap<Key, u8>> {
-        lift::need_after(ctx, instrs, out)
+    fn need_after(effects: &[lift::Effects], out: &FxHashMap<Key, u8>) -> Vec<FxHashMap<Key, u8>> {
+        lift::need_from(effects, out)
     }
 
     fn after(code: &[Vec<Instruction>], s: usize) -> Option<Instruction> {
@@ -554,26 +533,8 @@ impl Lifter for A64 {
         None
     }
 
-    fn live_in(
-        ctx: &Ctx<'_>,
-        code: &[Vec<a64::Insn>],
-        succs: &[Vec<usize>],
-    ) -> Option<Vec<FxHashMap<Key, u8>>> {
-        let effects: Vec<Vec<lift::Effects>> = code
-            .iter()
-            .map(|b| b.iter().map(|i| lift_a64::effects(ctx, i)).collect())
-            .collect();
-        lift::live_from(&effects, succs)
-    }
-
-    fn need_after(
-        ctx: &Ctx<'_>,
-        instrs: &[a64::Insn],
-        out: &FxHashMap<Key, u8>,
-    ) -> Vec<FxHashMap<Key, u8>> {
-        let effects: Vec<lift::Effects> =
-            instrs.iter().map(|i| lift_a64::effects(ctx, i)).collect();
-        lift::need_with_reads(&effects, out)
+    fn effects(ctx: &Ctx<'_>, instrs: &[a64::Insn]) -> Vec<lift::Effects> {
+        instrs.iter().map(|i| lift_a64::effects(ctx, i)).collect()
     }
 
     fn after(_code: &[Vec<a64::Insn>], _s: usize) -> Option<Instruction> {
@@ -695,24 +656,8 @@ impl Lifter for A32 {
         None
     }
 
-    fn live_in(
-        ctx: &Ctx<'_>,
-        code: &[Vec<a32::Insn>],
-        succs: &[Vec<usize>],
-    ) -> Option<Vec<FxHashMap<Key, u8>>> {
-        let effects: Vec<Vec<lift::Effects>> = code
-            .iter()
-            .map(|b| b.iter().map(|i| lift_a32::effects(ctx, i)).collect())
-            .collect();
-        lift::live_from(&effects, succs)
-    }
-
-    fn need_after(
-        ctx: &Ctx<'_>,
-        instrs: &[a32::Insn],
-        out: &FxHashMap<Key, u8>,
-    ) -> Vec<FxHashMap<Key, u8>> {
-        lift_a32::need_after(ctx, instrs, out)
+    fn effects(ctx: &Ctx<'_>, instrs: &[a32::Insn]) -> Vec<lift::Effects> {
+        instrs.iter().map(|i| lift_a32::effects(ctx, i)).collect()
     }
 
     fn after(_code: &[Vec<a32::Insn>], _s: usize) -> Option<Instruction> {
@@ -837,24 +782,8 @@ impl Lifter for Rv {
         None
     }
 
-    fn live_in(
-        ctx: &Ctx<'_>,
-        code: &[Vec<rv::Insn>],
-        succs: &[Vec<usize>],
-    ) -> Option<Vec<FxHashMap<Key, u8>>> {
-        let effects: Vec<Vec<lift::Effects>> = code
-            .iter()
-            .map(|b| b.iter().map(|i| lift_rv::effects(ctx, i)).collect())
-            .collect();
-        lift::live_from(&effects, succs)
-    }
-
-    fn need_after(
-        ctx: &Ctx<'_>,
-        instrs: &[rv::Insn],
-        out: &FxHashMap<Key, u8>,
-    ) -> Vec<FxHashMap<Key, u8>> {
-        lift_rv::need_after(ctx, instrs, out)
+    fn effects(ctx: &Ctx<'_>, instrs: &[rv::Insn]) -> Vec<lift::Effects> {
+        instrs.iter().map(|i| lift_rv::effects(ctx, i)).collect()
     }
 
     fn after(_code: &[Vec<rv::Insn>], _s: usize) -> Option<Instruction> {
