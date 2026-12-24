@@ -700,6 +700,85 @@ fn a_bit_index_is_read_before_the_store_its_bit_string_writes_out() {
     unread_after(&text, "local_8 = a4;", "local_8");
 }
 
+/// The count of a `rep stosd` is read before a store its fill writes out.
+#[test]
+fn a_fill_count_is_read_before_the_store_the_fill_writes_out() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x8b, 0x4c, 0x24, 0x60, // ASM: mov ecx,[rsp+0x60]
+            0xc7, 0x44, 0x24, 0x60, 0x00, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x60],0
+            0x48, 0x8d, 0x7c, 0x24, 0x20, // ASM: lea rdi,[rsp+0x20]
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xf3, 0xab, // ASM: rep stosd
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    unread_after(&text, "local_10 = 0;", "local_10");
+    ordered(&text, "local_10 = 0;", "memset(");
+}
+
+/// Returns the lifted text of a function that stores `edx` at `[rsp+8]`,
+/// points `rsi` there and `rdi` at its first argument, and runs `code`.
+///
+/// # Arguments
+///
+/// * `code` - The code between the store and the return.
+fn stored_then(code: &[u8]) -> String {
+    let mut all = vec![
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],edx
+        0x48, 0x8d, 0x74, 0x24, 0x08, // ASM: lea rsi,[rsp+8]
+        0x48, 0x89, 0xcf, // ASM: mov rdi,rcx
+    ];
+    all.extend(code);
+    all.extend([
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ]);
+    lifted(&program64(&all), 0x1_4000_1000)
+}
+
+/// A store to the frame stands before the string instruction that reads it
+/// through a register, modeled or not.
+#[test]
+fn a_store_is_written_out_before_a_string_instruction_reads_it() {
+    let load = stored_then(&[0xad]); // ASM: lodsd
+    ordered(&load, "local_8 = a2;", "/* asm: lodsd");
+    let compare = stored_then(&[
+        0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx,4
+        0xf3, 0xa6, // ASM: repe cmpsb
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+    ]);
+    ordered(&compare, "local_8 = a2;", "memcmp(");
+    let backward = stored_then(&[
+        0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx,4
+        0x48, 0x83, 0xc6, 0x03, // ASM: add rsi,3
+        0xfd, // ASM: std
+        0xf3, 0xa4, // ASM: rep movsb
+        0xfc, // ASM: cld
+    ]);
+    ordered(&backward, "local_8 = a2;", "memmove(");
+    let scan = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0xc7, 0x44, 0x24, 0x08, 0x61, 0x62, 0x63, 0x00, // ASM: mov dword [rsp+8],0x636261
+            0x48, 0x8d, 0x7c, 0x24, 0x08, // ASM: lea rdi,[rsp+8]
+            0x31, 0xc0, // ASM: xor eax,eax
+            0x48, 0x83, 0xc9, 0xff, // ASM: or rcx,-1
+            0xf2, 0xae, // ASM: repne scasb
+            0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&scan, "local_8 = ", "/* asm: repne scasb");
+}
+
 /// A store only the upper half of a 32-byte load reads is no dead store.
 #[test]
 fn a_wide_load_reads_the_store_in_its_upper_half() {

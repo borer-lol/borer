@@ -1,7 +1,7 @@
 //! One instruction at a time: the dispatcher, control transfers, flags, and the
 //! instructions left unmodeled.
 
-use super::state::memory_len;
+use super::region::Touch;
 use super::*;
 use crate::analysis::decompile::Site;
 
@@ -1234,7 +1234,7 @@ impl Exec<'_, '_> {
                     && self.env.df == Some(false)
                     && let Some(count) = self.string_count() =>
             {
-                self.compare_strings(count);
+                self.compare_strings(instr, count);
             }
             Mnemonic::Int3 => {
                 emit_line!(self, "__debugbreak();".to_owned());
@@ -1724,7 +1724,7 @@ impl Exec<'_, '_> {
     pub(super) fn unmodeled(&mut self, instr: &Instruction) {
         let rsp = self.rsp();
         let bitness = self.bitness();
-        let (written, sp_written, writes_memory) = {
+        let (written, sp_written) = {
             let info = self.info.info(instr);
             let mut written: Vec<Key> = Vec::new();
             let mut sp_written = false;
@@ -1738,21 +1738,17 @@ impl Exec<'_, '_> {
                     }
                 }
             }
-            let writes_memory = info.used_memory().iter().any(|m| access_writes(m.access()));
-            (written, sp_written, writes_memory)
+            (written, sp_written)
         };
-        if let Some(addr) = self.frame_read(instr) {
-            self.settle_load(&addr, memory_len(instr.memory_size()));
-        }
+        self.settle_reads(instr);
         if sp_written {
             self.env.sp = None;
             self.push_bytes = 0;
         }
-        if writes_memory {
-            if let Some(p) = &mut self.ctx.probe {
-                p.asm();
+        for (place, access) in self.touched(instr) {
+            if access_writes(access) {
+                self.settle_unmodeled(place.as_ref(), Touch::Write);
             }
-            self.settle_unmodeled_store(instr);
         }
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;
