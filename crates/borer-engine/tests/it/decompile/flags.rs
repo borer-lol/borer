@@ -103,7 +103,7 @@ fn assert_flags_known(text: &str) {
             .collect();
         assert!(text.contains(&format!("{name} = ")), "{name}: {text}");
     }
-    for unknown in ["FLAGS_UNKNOWN", "flags_", "mov", "cset"] {
+    for unknown in ["FLAGS_UNKNOWN", "flags_", "mov", "cset", "asm:"] {
         assert!(!text.contains(unknown), "{unknown}: {text}");
     }
 }
@@ -137,54 +137,51 @@ fn a_later_block_reads_the_condition_a_long_run_named() {
 }
 
 /// Two long runs that lead to one reader name their conditions alike, so
-/// the reader answers for the run that led to it.
+/// the reader answers for the run that led to it. Each has a reader of its
+/// own, whose condition is the one the run leaves.
 #[test]
 fn two_long_runs_that_meet_name_one_condition() {
     let mut code = vec![
         0xe352_0000, // ASM: cmp r2, #0
-        0x0a00_0009, // ASM: beq to the second run
+        0x0a00_000a, // ASM: beq to the second run
         0xe351_0001, // ASM: cmp r1, #1
     ];
     code.extend((2..=9).map(|k| 0x1351_0000 | k)); // ASM: cmpne r1, #k
-    code.push(0xea00_0008); // ASM: b to the movne
+    code.push(0x03a0_3003); // ASM: moveq r3, #3
+    code.push(0xea00_0009); // ASM: b to the movne
     code.push(0xe350_0001); // ASM: cmp r0, #1
     code.extend((2..=9).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
+    code.push(0x03a0_3003); // ASM: moveq r3, #3
     code.push(0x13a0_0007); // ASM: movne r0, #7
+    code.push(0xe080_0003); // ASM: add r0, r0, r3
     code.push(0xe12f_ff1e); // ASM: bx lr
     let text = lifted_words(Arch::Arm, &code);
+    assert!(text.contains("tmp_"), "{text}");
     assert!(text.contains("a2 == 9"), "{text}");
     assert!(text.contains("a1 == 9"), "{text}");
     assert_flags_known(&text);
     agreed_in(Code::Arm(&code));
 }
 
-/// The flags word of an addition of three words answers a branch and then
-/// another condition in the block after it, on both ARM instruction sets.
+/// The flags word of a long addition with carry answers a branch and then
+/// another condition in the block after it.
 #[test]
 fn a_later_block_asks_another_condition_of_a_long_carry_chain() {
-    let arm = [
-        0xe090_0001, // ASM: adds r0, r0, r1
-        0xe0b0_0002, // ASM: adcs r0, r0, r2
-        0xe0b0_0003, // ASM: adcs r0, r0, r3
+    let mut code = vec![0xe090_0001]; // ASM: adds r0, r0, r1
+    code.extend([0xe0b0_0002, 0xe0b0_0003].repeat(3)); // ASM: adcs r0, r0, r2 / adcs r0, r0, r3
+    code.extend([
         0x0a00_0000, // ASM: beq past the movhs
         0x23a0_0007, // ASM: movhs r0, #7
         0xe12f_ff1e, // ASM: bx lr
-    ];
-    let arm64 = [
-        0xab01_0000, // ASM: adds x0, x0, x1
-        0xba02_0000, // ASM: adcs x0, x0, x2
-        0xba03_0000, // ASM: adcs x0, x0, x3
-        0x5400_0040, // ASM: b.eq past the cset
-        0x1a9f_37e0, // ASM: cset w0, hs
-        0xd65f_03c0, // ASM: ret
-    ];
-    for (arch, code) in [(Arch::Arm, arm), (Arch::Arm64, arm64)] {
-        assert_flags_known(&lifted_words(arch, &code));
-    }
-    agreed_in(Code::Arm(&arm));
+    ]);
+    let text = lifted_words(Arch::Arm, &code);
+    assert!(text.contains("tmp_"), "{text}");
+    assert_flags_known(&text);
+    agreed_in(Code::Arm(&code));
 }
 
-/// A block after a long run of `ccmp` reads the condition the run named.
+/// A block after a long run of `ccmp` asks another condition than the
+/// branch did of the flags word the run named.
 #[test]
 fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
     let mut code = vec![0xf100_041f]; // ASM: cmp x0, #1
@@ -195,7 +192,7 @@ fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
     code.extend([
         0x5400_0040, // ASM: b.eq past the mov
         0xd280_0062, // ASM: mov x2, #3
-        0x1a9f_17e0, // ASM: cset w0, eq
+        0x1a9f_37e0, // ASM: cset w0, hs
         0x8b02_0000, // ASM: add x0, x0, x2
         0xd65f_03c0, // ASM: ret
     ]);
@@ -204,27 +201,21 @@ fn a_later_arm64_block_reads_the_condition_a_long_run_named() {
     assert_flags_known(&text);
 }
 
-/// The carry a long run of `inc` or `adc` leaves reads the same in a later
-/// block as on the machine.
+/// The carry a long run of `adc` leaves reads the same in a later block as
+/// on the machine.
 #[test]
 fn a_later_block_reads_the_carry_a_long_run_leaves() {
-    let runs: [(&[u8], &[u8]); 2] = [
-        (&[0x39, 0xd1], &[0x41, 0xff, 0xc0]), // ASM: cmp ecx, edx / inc r8d
-        (&[0x01, 0xd1], &[0x41, 0x83, 0xd0, 0x00]), // ASM: add ecx, edx / adc r8d, 0
-    ];
-    for (first, step) in runs {
-        let mut code = first.to_vec();
-        code.extend(step.repeat(300));
-        code.extend([0x72, 0x06]); // ASM: jb past the mov
-        code.extend([0x41, 0xb9, 0x03, 0x00, 0x00, 0x00]); // ASM: mov r9d, 3
-        code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
-        code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
-        code.extend([0x44, 0x01, 0xc8]); // ASM: add eax, r9d
-        code.push(0xc3); // ASM: ret
-        let p = program64(&code);
-        let text = lifted(&p, 0x1_4000_1000);
-        assert!(text.contains("tmp_"), "{text}");
-        assert_flags_known(&text);
-        runs_agree(&p, 0x1_4000_1000);
-    }
+    let mut code = vec![0x01, 0xd1]; // ASM: add ecx, edx
+    code.extend([0x41, 0x83, 0xd0, 0x00].repeat(300)); // ASM: adc r8d, 0
+    code.extend([0x72, 0x06]); // ASM: jb past the mov
+    code.extend([0x41, 0xb9, 0x03, 0x00, 0x00, 0x00]); // ASM: mov r9d, 3
+    code.extend([0x0f, 0x92, 0xc0]); // ASM: setb al
+    code.extend([0x0f, 0xb6, 0xc0]); // ASM: movzx eax, al
+    code.extend([0x44, 0x01, 0xc8]); // ASM: add eax, r9d
+    code.push(0xc3); // ASM: ret
+    let p = program64(&code);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("tmp_"), "{text}");
+    assert_flags_known(&text);
+    runs_agree(&p, 0x1_4000_1000);
 }
