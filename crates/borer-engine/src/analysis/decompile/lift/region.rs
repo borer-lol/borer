@@ -933,23 +933,16 @@ impl Exec<'_, '_> {
     /// * `ty` - The access type.
     /// * `flight` - The other operands.
     pub(super) fn settle_atomic(&mut self, addr: &mut Expr, ty: Ty, flight: &mut [&mut Expr]) {
-        let Some(base) = Self::frame_base(addr) else {
+        let len = u32::try_from(bytes_of(ty.bits())).ok();
+        let bytes = len.map(|n| Expr::Const(u64::from(n)));
+        let Some(region) = Self::region(addr, bytes.as_ref(), false) else {
             return;
         };
-        let bytes = bytes_of(ty.bits());
         let word = self.ctx.conv.word;
-        let end = match addr {
-            Expr::Sp(k) => k.saturating_add(bytes),
-            _ => i64::MAX,
-        };
-        let computed = match addr {
-            Expr::Sp(_) => None,
-            _ => Self::region(addr, None, false),
-        };
         let changed = |read: FrameRead| match read {
-            FrameRead::At(o, ty) => o < end && o.saturating_add(bytes_of(ty.bits())) > base,
-            FrameRead::Named(o) => o < end && o.saturating_add(word) > base,
-            FrameRead::From(b) => b < end,
+            FrameRead::At(o, ty) => region.covers(o, o.saturating_add(bytes_of(ty.bits()))),
+            FrameRead::Named(o) => region.covers(o, o.saturating_add(word)),
+            FrameRead::From(b) => region.covers(b, i64::MAX),
         };
         let pending = self.pending(true);
         for e in flight.iter_mut() {
@@ -960,28 +953,31 @@ impl Exec<'_, '_> {
             };
         }
         *addr = self.hold_index(addr.clone(), &pending);
-        if let Some(region) = computed {
-            self.settle_region(region, false);
-            self.settle_region(region, true);
-        } else {
-            let len = u32::try_from(bytes).ok();
+        if matches!(addr, Expr::Sp(_)) {
             self.settle_load(addr, len);
             self.settle_store(addr, len);
+        } else {
+            self.settle_region(region, false);
+            self.settle_region(region, true);
         }
     }
 
-    /// The frame offset a computed address is based on: `Sp(k)` alone or
-    /// plus other terms (`&local_28 + (eax >> 5) * 4`), or the lower of a
-    /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
-    /// null), never a stack address read out of memory.
+    /// The frame offset a computed address is based on: `Sp(k)` alone, plus
+    /// other terms (`&local_28 + (eax >> 5) * 4`) or less one (`&local_8 -
+    /// r2 * 4`), or the lower of a choice's two arms (`a2 ?: &local_58`,
+    /// which is the slot when `a2` is null), never a stack address read out
+    /// of memory.
+    ///
+    /// The address may land below it ([`Expr::reaches_below`]).
     ///
     /// # Arguments
     ///
     /// * `addr` - The address.
-    pub(super) fn frame_base(addr: &Expr) -> Option<i64> {
+    pub(in crate::analysis::decompile) fn frame_base(addr: &Expr) -> Option<i64> {
         match addr {
             Expr::Sp(k) => Some(*k),
             Expr::Bin(Op::Add, l, r) => Self::frame_base(l).or_else(|| Self::frame_base(r)),
+            Expr::Bin(Op::Sub, l, _) => Self::frame_base(l),
             Expr::Ternary(_, a, b) => match (Self::frame_base(a), Self::frame_base(b)) {
                 (Some(x), Some(y)) => Some(x.min(y)),
                 (x, y) => x.or(y),
