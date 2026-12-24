@@ -678,6 +678,7 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
             bare.join(", ")
         ));
     }
+    spots.extend(system_spot(p, a));
     let imports = p
         .symbols
         .iter()
@@ -721,6 +722,34 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
         );
     }
     spots
+}
+
+/// Returns the blind spot of an ELF whose system calls are left unnamed,
+/// as it states a system other than Linux.
+///
+/// Linux does not read what a file states before it runs it, so a changed
+/// byte would hide every call; the reader is told what stated it.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+fn system_spot(p: &Program, a: &Analysis) -> Option<String> {
+    use crate::analysis::syscalls::{SITES_MAX, unnamed_sites};
+    use crate::headers::ElfSystem;
+    let count = unnamed_sites(p, a);
+    let least = if count == SITES_MAX { "at least " } else { "" };
+    let calls = format!("{least}{count} system call{}", plural(count));
+    match &p.headers.system {
+        ElfSystem::Unstated | ElfSystem::Linux => None,
+        ElfSystem::BareMetal if count == 0 => None,
+        ElfSystem::BareMetal => Some(format!(
+            "opens with an ARM vector table, so it runs without Linux: {calls} left unnamed and out of the capabilities"
+        )),
+        ElfSystem::Other(system) => Some(format!(
+            "states {system}, not Linux: {calls} left unnamed and out of the capabilities, though Linux runs a file whatever it states"
+        )),
+    }
 }
 
 /// Returns the blind spots of the runtime imports, from the dynamic

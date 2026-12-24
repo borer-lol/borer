@@ -26,7 +26,7 @@ use crate::isa::x86::{
 use crate::program::{BinaryFormat, Program};
 
 /// Most syscall sites read from one program.
-const SITES_MAX: usize = 4096;
+pub(crate) const SITES_MAX: usize = 4096;
 
 /// How a program enters the kernel, which says where the number is and
 /// which table names it.
@@ -333,7 +333,8 @@ pub(crate) fn declared_at(
 /// format has none: a PE's `syscall` numbers are Windows', which change
 /// with every build. Neither has an ELF that states another system, whose
 /// numbers mean other calls (FreeBSD's 39 is `getppid`, i386 Linux's
-/// `mkdir`).
+/// `mkdir`), or an ARM image that opens with a vector table, whose `svc`
+/// is its own kernel's. The triage says how many it left out.
 ///
 /// # Arguments
 ///
@@ -344,14 +345,36 @@ pub(crate) fn declared_at(
 ///
 /// The sites, kept with the analysis once found.
 pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
-    a.derived.get_or_build("syscall_sites", (), || scan(p, a))
+    a.derived.get_or_build("syscall_sites", (), || {
+        if p.calls_linux() {
+            scan(p, a)
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+/// Counts the instructions [`syscall_sites`] leaves out because the ELF
+/// states a system whose numbers are not Linux's, at most [`SITES_MAX`].
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - Its functions.
+pub(crate) fn unnamed_sites(p: &Program, a: &Analysis) -> usize {
+    if p.calls_another_system() {
+        scan(p, a).len()
+    } else {
+        0
+    }
 }
 
 /// One entry into the kernel in a block: the instruction's address, the
 /// gate, and the number the block leaves there.
 type Entry = (u64, Gate, Option<u64>);
 
-/// Searches the executable sections for syscall sites ([`syscall_sites`]).
+/// Searches the executable sections for syscall sites ([`syscall_sites`]),
+/// whatever system the image is for.
 ///
 /// PERF: a block that holds the encodings is read once, whichever of them
 /// are instructions, so the work is linear in the sections.
@@ -362,7 +385,7 @@ type Entry = (u64, Gate, Option<u64>);
 /// * `a` - Its functions.
 fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
     let mut out = Vec::new();
-    let Some(isa) = p.arch.isa().filter(|_| p.calls_linux()) else {
+    let Some(isa) = p.arch.isa() else {
         return out;
     };
     let mut read = BTreeSet::new();

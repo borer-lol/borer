@@ -406,7 +406,8 @@ pub enum ElfSystem {
 /// the ABI in its identification, and an ARM image's vector table.
 ///
 /// Linux runs a file whatever its notes and identification say, so what is
-/// read here is a claim.
+/// read here is a claim, which the triage repeats where it leaves system
+/// calls unnamed.
 ///
 /// # Arguments
 ///
