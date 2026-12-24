@@ -2,6 +2,7 @@
 //! written before it.
 
 use borer_engine::analysis::Analysis;
+use borer_engine::headers::ElfSystem;
 use borer_engine::program::{Arch, BinaryFormat, Program};
 
 use crate::decompiled::{program64, replays_clean};
@@ -149,6 +150,15 @@ fn lifted_linux(arch: Arch, code: &[u8]) -> String {
     lifted(&p, 0x40_1000)
 }
 
+/// Returns the bytes of code made of 32-bit words.
+///
+/// # Arguments
+///
+/// * `words` - The words.
+fn code_of(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
 /// The kernel reads the buffer an x86 system call hands it, named or not.
 #[test]
 fn a_store_is_written_out_before_an_x86_system_call_given_its_address() {
@@ -217,14 +227,13 @@ fn a_system_call_passes_what_was_read_before_a_store_is_written_out() {
 /// one.
 #[test]
 fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address() {
-    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
     let calls = [
         (0x5280_0808, 0xd400_0001, "write("), // ASM: mov w8, #64; svc #0
         (0xaa03_03e8, 0xd400_0001, "== 93"),  // ASM: mov x8, x3; svc #0
         (0xaa03_03e8, 0xd400_1001, "asm: svc"), // ASM: mov x8, x3; svc #0x80
     ];
     for (number, svc, call) in calls {
-        let code = bytes(&[
+        let code = code_of(&[
             0xd100_83ff, // ASM: sub sp, sp, #0x20
             0xf900_0be0, // ASM: str x0, [sp, #0x10]
             0x9100_43e1, // ASM: add x1, sp, #0x10
@@ -237,7 +246,7 @@ fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address
         ]);
         ordered(&lifted_linux(Arch::Arm64, &code), "local_10 = a1;", call);
     }
-    let riscv = bytes(&[
+    let riscv = code_of(&[
         0xff01_0113, // ASM: addi sp, sp, -0x10
         0x00a1_3423, // ASM: sd a0, 8(sp)
         0x0081_0593, // ASM: addi a1, sp, 8
@@ -269,7 +278,7 @@ fn a_store_is_written_out_before_a_variadic_system_call_given_its_address() {
     ];
     let text = lifted_linux(Arch::X86_64, &x64);
     ordered(&text, "local_18 = a2;", "fcntl(a1, 6, &local_18)");
-    let arm64: [u32; 8] = [
+    let arm64 = [
         0xd100_83ff, // ASM: sub sp, sp, #0x20
         0xf900_0be1, // ASM: str x1, [sp, #0x10]
         0x5280_00c1, // ASM: mov w1, #6
@@ -279,9 +288,187 @@ fn a_store_is_written_out_before_a_variadic_system_call_given_its_address() {
         0x9100_83ff, // ASM: add sp, sp, #0x20
         0xd65f_03c0, // ASM: ret
     ];
-    let code: Vec<u8> = arm64.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let text = lifted_linux(Arch::Arm64, &code);
+    let text = lifted_linux(Arch::Arm64, &code_of(&arm64));
     ordered(&text, "local_10 = a2;", "fcntl(a1, 6, &local_10)");
+}
+
+/// An instruction the text shows as its assembly may leave a frame address in
+/// the register it writes: the kernel, or a callee, handed that register
+/// reads and writes the slot.
+#[test]
+fn a_call_reaches_a_slot_whose_address_went_through_an_unmodeled_instruction() {
+    let x64 = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x3c, 0x24, // ASM: mov [rsp],rdi
+        0x48, 0x8d, 0x04, 0x24, // ASM: lea rax,[rsp]
+        0xc4, 0xe2, 0xe8, 0xf7, 0xf0, // ASM: bextr rsi,rax,rdx
+        0x31, 0xc0, // ASM: xor eax,eax
+        0x0f, 0x05, // ASM: syscall
+        0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let arm64 = code_of(&[
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xf900_03e0, // ASM: str x0, [sp]
+        0x9adf_13e1, // ASM: irg x1, sp
+        0x5280_07e8, // ASM: mov w8, #63
+        0xd400_0001, // ASM: svc #0
+        0xf940_03e0, // ASM: ldr x0, [sp]
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let riscv = code_of(&[
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x00a1_3423, // ASM: sd a0, 8(sp)
+        0x1401_15f3, // ASM: csrrw a1, sscratch, sp
+        0x03f0_0893, // ASM: li a7, 63
+        0x0000_0073, // ASM: ecall
+        0x0081_3503, // ASM: ld a0, 8(sp)
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ]);
+    let calls = [
+        (Arch::X86_64, x64.to_vec(), "local_18"),
+        (Arch::Arm64, arm64, "local_20"),
+        (Arch::RiscV64, riscv, "local_8"),
+    ];
+    for (arch, code, slot) in calls {
+        let text = lifted_linux(arch, &code);
+        ordered(&text, &format!("{slot} = a1;"), "read(");
+        ordered(&text, "read(", &format!("return {slot};"));
+    }
+    let arm = [
+        0xe92d_4010, // ASM: push {r4, lr}
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe58d_0000, // ASM: str r0, [sp]
+        0xe1a0_400d, // ASM: mov r4, sp
+        0xe664_1f93, // ASM: uqadd8 r1, r4, r3
+        0xe3a0_0000, // ASM: mov r0, #0
+        0xeb00_0002, // ASM: bl 0x401028
+        0xe59d_0000, // ASM: ldr r0, [sp]
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe8bd_8010, // ASM: pop {r4, pc}
+        0xe591_0000, // ASM: ldr r0, [r1]
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &arm);
+    ordered(&text, "local_10 = a1;", "sub_401028(");
+}
+
+/// So does one that leaves the address in a control register, which any later
+/// code may read back.
+#[test]
+fn a_system_call_reaches_a_slot_whose_address_is_in_a_control_register() {
+    let riscv = code_of(&[
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x00a1_3423, // ASM: sd a0, 8(sp)
+        0x1401_1073, // ASM: csrw sscratch, sp
+        0x0ac0_0893, // ASM: li a7, 172
+        0x0000_0073, // ASM: ecall
+        0x0081_3503, // ASM: ld a0, 8(sp)
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::RiscV64, &riscv);
+    ordered(&text, "local_8 = a1;", "getpid()");
+    ordered(&text, "getpid()", "return local_8;");
+}
+
+/// A compare moves the address it is given on. That hands the frame to no
+/// callee, unless something reads where the compare left it.
+#[test]
+fn a_repeated_compare_leaks_the_address_it_moves_only_to_a_later_reader() {
+    let compared = |then: &[u8]| {
+        let mut code = vec![
+            0x83, 0xec, 0x14, // ASM: sub esp,0x14
+            0x8b, 0x44, 0x24, 0x18, // ASM: mov eax,[esp+0x18]
+            0x89, 0x44, 0x24, 0x10, // ASM: mov [esp+0x10],eax
+            0xb9, 0x04, 0x00, 0x00, 0x00, // ASM: mov ecx,4
+            0xbf, 0x00, 0x10, 0x40, 0x00, // ASM: mov edi,0x401000
+            0x8d, 0x34, 0x24, // ASM: lea esi,[esp]
+            0xf3, 0xa7, // ASM: repe cmpsd
+        ];
+        code.extend_from_slice(then);
+        code.extend_from_slice(&[
+            0xe8, 0x08, 0x00, 0x00, 0x00, // ASM: call the function after the return
+            0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[esp+0x10]
+            0x83, 0xc4, 0x14, // ASM: add esp,0x14
+            0xc3, // ASM: ret
+            0x8b, 0x02, // ASM: mov eax,[edx]
+            0xc3, // ASM: ret
+        ]);
+        lifted(&raw::image(Arch::X86, &code, &[]), 0x40_1000)
+    };
+    let dropped = compared(&[0x31, 0xd2]); // ASM: xor edx,edx
+    assert!(dropped.contains("asm: repe cmpsd"), "{dropped}");
+    assert!(!dropped.contains("escapes"), "{dropped}");
+    assert!(dropped.contains("return a1;"), "{dropped}");
+    let passed = compared(&[0x89, 0xf2]); // ASM: mov edx,esi
+    assert!(passed.contains("&local_14 escapes"), "{passed}");
+    ordered(&passed, "local_4 = a1;", "sub_401029(");
+}
+
+/// A kernel other than Linux's may read arguments from the stack, so what
+/// is stored there comes before the call though no address was handed on.
+#[test]
+fn a_stack_word_is_stored_before_a_system_call_of_another_system() {
+    let arm64 = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xd280_00a9, // ASM: mov x9, #5
+        0xf900_03e9, // ASM: str x9, [sp]
+        0xd400_0aa1, // ASM: svc #0x55
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let riscv = [
+        0xfe01_0113, // ASM: addi sp, sp, -0x20
+        0x0050_0793, // ASM: li a5, 5
+        0x00f1_3023, // ASM: sd a5, 0(sp)
+        0x0000_0073, // ASM: ecall
+        0x0201_0113, // ASM: addi sp, sp, 0x20
+        0x0000_8067, // ASM: ret
+    ];
+    let mut windows = raw::image(Arch::Arm64, &code_of(&arm64), &[]);
+    windows.format = BinaryFormat::Pe;
+    let mut bsd = raw::image(Arch::RiscV64, &code_of(&riscv), &[]);
+    bsd.format = BinaryFormat::Elf;
+    bsd.headers.system = ElfSystem::Other("FreeBSD (OSABI 9)".to_owned());
+    for p in [windows, bsd] {
+        ordered(&lifted(&p, 0x40_1000), "local_20 = 5;", "asm: ");
+    }
+    let linux = lifted_linux(Arch::RiscV64, &code_of(&riscv));
+    assert!(!linux.contains("local_20"), "{linux}");
+}
+
+/// A system call handed no address of the frame leaves what a slot holds
+/// known.
+#[test]
+fn a_system_call_given_no_address_leaves_the_frame() {
+    let arm64 = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xd280_00a9, // ASM: mov x9, #5
+        0xf900_07e9, // ASM: str x9, [sp, #8]
+        0x5280_1588, // ASM: mov w8, #172
+        0xd400_0001, // ASM: svc #0
+        0xf940_07e0, // ASM: ldr x0, [sp, #8]
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let riscv = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x0050_0793, // ASM: li a5, 5
+        0x00f1_3423, // ASM: sd a5, 8(sp)
+        0x0ac0_0893, // ASM: li a7, 172
+        0x0000_0073, // ASM: ecall
+        0x0081_3503, // ASM: ld a0, 8(sp)
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    for (arch, words) in [(Arch::Arm64, arm64), (Arch::RiscV64, riscv)] {
+        let text = lifted_linux(arch, &code_of(&words));
+        ordered(&text, "getpid()", "return 5;");
+    }
 }
 
 /// Builds a program whose entry stores `a3` to the frame, stores its address

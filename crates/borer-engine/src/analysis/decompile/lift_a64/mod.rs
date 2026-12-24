@@ -521,7 +521,7 @@ impl Lift<'_, '_> {
     /// A word of the scalable extensions does not say where it moves any, so
     /// it may touch any slot, unless its top bit is clear: every load, store
     /// and prefetch of SVE sets it, and so does all of SME. A supervisor
-    /// call may touch all of memory ([`Exec::enter_kernel`]).
+    /// call may touch what its registers reach ([`Exec::enter_kernel`]).
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
@@ -529,7 +529,9 @@ impl Lift<'_, '_> {
     /// (`svc`, `hvc`, `smc`) hands its results back in
     /// ([`live::handed_back`]); such a call may write any memory. What the
     /// instruction reads is written out first ([`Exec::show_reads`]), so the
-    /// text holds the values it takes. It counts as unmodeled whatever it
+    /// text holds the values it takes. A frame address among them may be in
+    /// what it writes, whose value nothing follows from here on, so it counts
+    /// as escaped ([`Lift::note_carried`]). It counts as unmodeled whatever it
     /// writes, since a check cannot tell what it left.
     ///
     /// # Arguments
@@ -563,13 +565,14 @@ impl Lift<'_, '_> {
         let scalable = matches!(i.op, a64::Op::Sve | a64::Op::Sme) && i.word >> 31 == 1;
         let leaves = i.op == a64::Op::Syscall;
         let named = i.registers().reads;
-        let mut read: Vec<Key> = named.into_iter().map(|(r, _)| Key::A64(r)).collect();
+        let mut read: Vec<Key> = named.iter().map(|&(r, _)| Key::A64(r)).collect();
         if leaves {
             let args = (0..=8).chain([SYSCALL_NUMBER]);
             read.extend(args.map(|n| Key::A64(Reg::X(n))));
             written.extend(live::handed_back(self.ex.ctx, i));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
+        self.note_carried(i, &named, &written);
         if let Some(pair) = swapped_pair(i.word) {
             self.ex.note_handed(pair.map(Key::A64));
         }
@@ -593,6 +596,35 @@ impl Lift<'_, '_> {
         self.ex.unmodeled += 1;
         self.ex.flags = Flags::Unknown;
         self.ex.asm_line(|| a64::text(i), read);
+    }
+
+    /// Notes the frame addresses an instruction without a model may carry
+    /// into a register it writes ([`Exec::note_escape`]).
+    ///
+    /// A register it only reads to address memory is not carried, unless it
+    /// writes it back. One that writes the stack pointer needs no note: with
+    /// its offset unknown a call reaches every slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `read` - The registers it reads, each with the width read in bits.
+    /// * `written` - The registers it writes.
+    fn note_carried(&mut self, i: &Insn, read: &[(Reg, u16)], written: &[Reg]) {
+        if written.is_empty() || written.contains(&Reg::Sp) {
+            return;
+        }
+        let addresses = |r: Reg| {
+            i.operands.iter().any(|o| {
+                matches!(o, Opnd::Mem(m) if m.base == r || m.index.is_some_and(|(x, _)| x == r))
+            })
+        };
+        for &(r, bits) in read {
+            if !addresses(r) || written.contains(&r) {
+                let held = self.reg_at(r, bits);
+                self.ex.note_escape(&held);
+            }
+        }
     }
 
     /// Lifts a jump through a register: the dispatch of a jump table the

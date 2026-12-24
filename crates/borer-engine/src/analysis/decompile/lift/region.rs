@@ -1306,22 +1306,28 @@ impl Exec<'_, '_> {
 
     /// Settles memory before an instruction without a model writes it
     /// ([`Exec::settle_unmodeled`]), and notes the frame addresses it may
-    /// store there ([`Exec::note_escape`]).
+    /// store there or carry into a register ([`Exec::note_escape`]).
     ///
-    /// Any register it reads may be what it stores (`movdiri`, `cmpxchg16b`,
-    /// `vmovdqu64`), but one it only reads to address memory.
+    /// Any register it reads or keeps bits of may be what it stores
+    /// (`movdiri`, `cmpxchg16b`, `vmovdqu64`) or what it computes a register
+    /// from (`bextr`), whose value nothing follows from here on. One it only
+    /// reads to address memory is neither, unless it moves it on (`repe
+    /// cmpsd`) and a later instruction reads where it left it.
     ///
     /// # Arguments
     ///
     /// * `instr` - The instruction.
-    pub(super) fn settle_writes(&mut self, instr: &Instruction) {
+    /// * `kept` - The registers it reads that no later instruction does
+    ///   ([`Exec::keep_reads`]).
+    pub(super) fn settle_writes(&mut self, instr: &Instruction, kept: &[Key]) {
         let mut touched = self.touched(instr);
         touched.retain(|&(_, access)| access_writes(access));
-        if touched.is_empty() {
+        let (rsp, bitness) = (self.rsp(), self.bitness());
+        let info = self.info.info(instr);
+        let used = info.used_registers();
+        if touched.is_empty() && !used.iter().any(|u| access_writes(u.access())) {
             return;
         }
-        let bitness = self.bitness();
-        let info = self.info.info(instr);
         let spelled = |r: Register| {
             (0..instr.op_count())
                 .any(|op| instr.op_kind(op) == OpKind::Register && instr.op_register(op) == r)
@@ -1330,15 +1336,20 @@ impl Exec<'_, '_> {
             let used = info.used_memory().iter();
             used.flat_map(|m| [m.base(), m.index()]).any(|a| a == r)
         };
-        let stored: Vec<Key> = info
-            .used_registers()
+        let carried: Vec<Register> = used
             .iter()
-            .filter(|used| access_reads(used.access()))
-            .map(|used| used.register())
-            .filter(|&r| spelled(r) || !addresses(r))
-            .map(|r| Key::Reg(canon(r, bitness)))
+            .filter(|u| {
+                let r = u.register();
+                let read_later = r != rsp && !kept.contains(&Key::Reg(canon(r, bitness)));
+                let moved = access_writes(u.access()) && read_later;
+                access_keeps(r, u.access()) && (spelled(r) || !addresses(r) || moved)
+            })
+            .map(|u| u.register())
             .collect();
-        self.note_handed(stored);
+        for r in carried {
+            let held = self.reg_read(r);
+            self.note_escape(&held);
+        }
         for (place, _) in touched {
             self.settle_unmodeled(place.as_ref(), Touch::Write);
         }
@@ -1385,7 +1396,12 @@ impl Exec<'_, '_> {
 
     /// Settles memory before the kernel runs, once the addresses it is
     /// handed are noted ([`Exec::kernel_arguments`]): it may read and write
-    /// any of it.
+    /// any of it, the frame from the lowest address that escaped up, as a
+    /// callee may.
+    ///
+    /// Linux takes every argument in a register. Another kernel may read
+    /// some from the stack, and nothing says how many, so any slot may be
+    /// one.
     ///
     /// The registers it reads are read after this, since a value read from
     /// memory is written out here.
@@ -1395,8 +1411,26 @@ impl Exec<'_, '_> {
     /// * `read` - The registers the text shows it reading.
     pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) {
         let kept = self.keep_reads(read.iter().copied());
+        if !self.ctx.program.calls_linux() {
+            self.settle_region(Region::Any(i64::MIN), false);
+        }
         self.protect_memory();
-        self.settle_unmodeled(None, Touch::Update);
+        self.note_callee_reads();
+        let reached = match (self.env.sp, self.ctx.escape_floor) {
+            (None, _) => Some(Region::Any(i64::MIN)),
+            (Some(_), floor) => floor.map(Region::From),
+        };
+        if let Some(region) = reached {
+            self.write_out_slots(region);
+        }
+        if let Some(p) = &mut self.ctx.probe {
+            p.asm();
+        }
+        if let Some(region) = reached {
+            self.settle_region(region, true);
+            self.protect_memory();
+        }
+        self.end_exposed_tails();
         self.release_reads(&kept);
     }
 

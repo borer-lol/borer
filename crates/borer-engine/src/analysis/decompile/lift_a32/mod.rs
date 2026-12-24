@@ -423,6 +423,41 @@ impl Lift<'_, '_> {
         self.ex.end_wait(outer);
     }
 
+    /// Notes the frame addresses an instruction without a model may carry
+    /// into a register it writes ([`Exec::note_escape`]), whose value nothing
+    /// follows from here on.
+    ///
+    /// The base of a transfer the decoder knows is not carried, unless it is
+    /// written back. An instruction that writes the stack pointer needs no
+    /// note: with its offset unknown a call reaches every slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `regs` - The registers it reads and writes.
+    fn note_carried(&mut self, i: &Insn, regs: &a32::Registers) {
+        if regs.writes.is_empty() || regs.writes.contains(&SP) {
+            return;
+        }
+        let base = if let AOp::Ldm { rn, .. }
+        | AOp::Stm { rn, .. }
+        | AOp::VLdm { rn, .. }
+        | AOp::VStm { rn, .. } = i.op
+        {
+            Some(rn)
+        } else if let a32::Operands::Mem(_, a) = i.operands() {
+            Some(a.base)
+        } else {
+            None
+        };
+        for &r in &regs.reads {
+            if Some(r) != base || regs.base == base {
+                let held = self.get(i, r);
+                self.ex.note_escape(&held);
+            }
+        }
+    }
+
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write, the flags and the
     /// floating-point compare when it may set them and, if it may write
@@ -458,6 +493,7 @@ impl Lift<'_, '_> {
                     | AOp::Unknown
             );
         let regs = i.registers();
+        self.note_carried(i, &regs);
         let read: Vec<Key> = regs.reads.into_iter().map(Key::A32).collect();
         let kept = self.ex.keep_reads(read.iter().copied());
         let touched = self.touched(i);
