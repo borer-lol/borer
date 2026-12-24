@@ -6,7 +6,9 @@ use std::num::NonZeroU8;
 use std::ops::{BitAndAssign, BitOrAssign};
 
 use super::super::expr::{Key, a64_code};
+use super::{access_reads, access_writes};
 use crate::fxmap::FxHashMap;
+use crate::isa::x86::{OpAccess, Register};
 use crate::isa::{a32, rv};
 
 /// Returns a register's one-byte code.
@@ -224,6 +226,19 @@ impl Written {
         self.registers &= other.registers;
         self.slots.retain(|o| other.slots.contains(o));
     }
+}
+
+/// Tells whether an instruction without a model may leave bits of the
+/// register as they were: it reads it, writes it under a condition, or
+/// writes its low byte or word only.
+///
+/// # Arguments
+///
+/// * `r` - The register.
+/// * `access` - How the instruction uses it.
+pub(super) fn access_keeps(r: Register, access: OpAccess) -> bool {
+    let part = r.is_gpr() && r.size() < 4;
+    access_reads(access) || access == OpAccess::CondWrite || (part && access_writes(access))
 }
 
 #[cfg(test)]
