@@ -577,3 +577,24 @@ fn a_frame_pointer_a_word_reads_keeps_the_frame() {
     ]));
     assert!(text.contains("return a3;"), "{text}");
 }
+
+/// A word that sets the floating-point flags, or may, ends the compare
+/// before it, so a condition on them does not ask the old operands.
+#[test]
+fn an_unmodeled_compare_ends_the_one_before_it() {
+    for word in [
+        0xeeb4_1961, // ASM: vcmp.f16 s2, s3
+        0x0eb4_1a61, // ASM: vcmpeq.f32 s2, s3
+        0xeee1_0a10, // ASM: vmsr fpscr, r0
+    ] {
+        let text = lifted(Code::Arm(&[
+            0xeeb4_0a60, // ASM: vcmp.f32 s0, s1
+            word,
+            0xeef1_fa10, // ASM: vmrs apsr_nzcv, fpscr
+            0xe3a0_0000, // ASM: mov r0, #0
+            0x43a0_0001, // ASM: movmi r0, #1
+            0xe12f_ff1e, // ASM: bx lr
+        ]));
+        assert!(text.contains("/* asm: movmi r0, "), "{word:#x}: {text}");
+    }
+}

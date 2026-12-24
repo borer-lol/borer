@@ -424,11 +424,12 @@ impl Lift<'_, '_> {
     }
 
     /// Lifts an instruction without a model: keeps its assembly as a
-    /// comment and forgets every register it may write, the flags when it
-    /// may set them and, if it may write memory, what memory held, the
-    /// frame's bytes at its address among it: a word the decoder does not
-    /// know (`strexd`, `swp`) names no address, so it may touch any slot,
-    /// unless its encoding class accesses no memory (`umaal`, `mrc`).
+    /// comment and forgets every register it may write, the flags and the
+    /// floating-point compare when it may set them and, if it may write
+    /// memory, what memory held, the frame's bytes at its address among it:
+    /// a word the decoder does not know (`strexd`, `swp`) names no address,
+    /// so it may touch any slot, unless its encoding class accesses no
+    /// memory (`umaal`, `mrc`).
     ///
     /// What the instruction reads is written out first, so its assembly line
     /// names the values it takes; under a condition that is also what its
@@ -487,8 +488,12 @@ impl Lift<'_, '_> {
             }
         }
         self.ex.unmodeled += 1;
-        if sets_flags(i) || matches!(i.op, AOp::Unknown | AOp::Invalid) {
+        let unknown = matches!(i.op, AOp::Unknown | AOp::Invalid);
+        if sets_flags(i) || unknown {
             self.ex.flags = Flags::Unknown;
+        }
+        if unknown || matches!(i.op, AOp::FpCmp { .. } | AOp::Vmsr { .. }) {
+            self.fp_flags = Flags::Unknown;
         }
         if self.ex.emit {
             self.ex.lines.push(format!("/* asm: {} */", a32::text(i)));
