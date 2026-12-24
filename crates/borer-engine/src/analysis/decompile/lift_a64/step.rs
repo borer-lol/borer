@@ -13,14 +13,14 @@
 //! and a compare's flags carry their width.
 
 use super::super::expr::{
-    Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
+    Cc, Cond, Expr, Flags, IntCast, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
 use super::super::expr_render::extended;
 use super::super::helper::Helper;
 use super::super::lift::bits::{subtrahend, whole};
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
-use super::{Lift, low, low64, vector, width8};
+use super::{INT_ARGS, Lift, low, low64, vector, width8};
 use crate::emulate::a64::{FMOV_IMM, SYSREG_NZCV, SYSREG_TPIDR_EL0, vfp_expand};
 use crate::isa::a64::{self, Insn, Mnemonic, Opnd, Reg};
 use crate::isa::x86::ConditionCode;
@@ -388,7 +388,8 @@ impl Lift<'_, '_> {
     /// An exit number (`93` or `94`) ends the run. `write` (`64`) returns
     /// the count in `x2`. Every other number returns zero in `x0`. `hvc`,
     /// `smc`, any other immediate and a call in an image that is not
-    /// Linux's stay unmodeled.
+    /// Linux's stay unmodeled. Memory is settled before every
+    /// call but an exit ([`super::Exec::enter_kernel`]).
     ///
     /// A Linux image's `x8` set to a number the generic table names, other
     /// than an exit, whose name the C library declares, is that call:
@@ -403,19 +404,23 @@ impl Lift<'_, '_> {
             return None;
         }
         let nr = self.read(Reg::X(8));
+        let exits = matches!(nr, Expr::Const(93 | 94));
         if let Expr::Const(n) = nr
-            && !matches!(n, 93 | 94)
+            && !exits
             && let Some(name) = crate::emulate::a64::a64_syscall_name(n)
             && let Some(d) = crate::analysis::typelib::declared(name, BinaryFormat::Elf)
         {
-            let args: Vec<Expr> = (0..d.params.len())
-                .filter_map(|k| u8::try_from(k).ok())
-                .map(|k| self.read(Reg::X(k)))
-                .collect();
+            let regs = (0..INT_ARGS).take(d.params.len()).map(Reg::X);
+            self.ex.enter_kernel(regs.clone().map(Key::A64));
+            let args: Vec<Expr> = regs.map(|r| self.read(r)).collect();
             let result = self.ex.syscall_line(name, &args, Ty::U64);
             self.write(Reg::X(0), 64, result);
             return Some(());
         }
+        if !exits {
+            self.enter_kernel();
+        }
+        let nr = self.read(Reg::X(8));
         let count = self.read(Reg::X(2));
         let is_write = Cond {
             cc: Cc(ConditionCode::e),

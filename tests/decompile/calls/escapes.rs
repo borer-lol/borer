@@ -2,7 +2,7 @@
 //! written before it.
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::Arch;
+use borer_engine::program::{Arch, BinaryFormat};
 
 use crate::decompiled::{program64, replays_clean};
 use crate::raw;
@@ -133,6 +133,97 @@ fn a_store_is_written_out_before_a_call_given_an_address_less_an_index() {
     let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "local_10 = a3;", "sub_14000101f(");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// Returns the lifted text of a function of a Linux image.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `code` - The function's code.
+fn lifted_linux(arch: Arch, code: &[u8]) -> String {
+    let mut p = raw::image(arch, code, &[]);
+    p.format = BinaryFormat::Elf;
+    replays_clean(&p, &Analysis::compute(&p), &[0x40_1000]);
+    lifted(&p, 0x40_1000)
+}
+
+/// The kernel reads the buffer an x86 system call hands it, named or not.
+#[test]
+fn a_store_is_written_out_before_an_x86_system_call_given_its_address() {
+    let numbers: [(&[u8], &str); 2] = [
+        (&[0xb8, 0x01, 0x00, 0x00, 0x00], "write("), // ASM: mov eax,1
+        (&[0x89, 0xc8], "syscall("),                 // ASM: mov eax,ecx
+    ];
+    for (number, call) in numbers {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+            0x48, 0x89, 0x7c, 0x24, 0x08, // ASM: mov [rsp+8],rdi
+            0xbf, 0x01, 0x00, 0x00, 0x00, // ASM: mov edi,1
+            0x48, 0x8d, 0x74, 0x24, 0x08, // ASM: lea rsi,[rsp+8]
+            0xba, 0x08, 0x00, 0x00, 0x00, // ASM: mov edx,8
+        ];
+        code.extend_from_slice(number);
+        code.extend_from_slice(&[
+            0x0f, 0x05, // ASM: syscall
+            0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+            0xc3, // ASM: ret
+        ]);
+        ordered(&lifted_linux(Arch::X86_64, &code), "local_8 = a1;", call);
+    }
+    let gate = [
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[esp+0x14]
+        0x89, 0x44, 0x24, 0x08, // ASM: mov [esp+8],eax
+        0xbb, 0x01, 0x00, 0x00, 0x00, // ASM: mov ebx,1
+        0x8d, 0x4c, 0x24, 0x08, // ASM: lea ecx,[esp+8]
+        0xba, 0x04, 0x00, 0x00, 0x00, // ASM: mov edx,4
+        0xb8, 0x04, 0x00, 0x00, 0x00, // ASM: mov eax,4
+        0xcd, 0x80, // ASM: int 0x80
+        0x83, 0xc4, 0x10, // ASM: add esp,0x10
+        0xc3, // ASM: ret
+    ];
+    ordered(&lifted_linux(Arch::X86, &gate), "local_4 = a1;", "write(");
+}
+
+/// So does the arm64 kernel, whatever says which call it is, and the RISC-V
+/// one.
+#[test]
+fn a_store_is_written_out_before_an_arm64_or_riscv_system_call_given_its_address() {
+    let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let calls = [
+        (0x5280_0808, 0xd400_0001, "write("), // ASM: mov w8, #64; svc #0
+        (0xaa03_03e8, 0xd400_0001, "== 93"),  // ASM: mov x8, x3; svc #0
+        (0xaa03_03e8, 0xd400_1001, "asm: svc"), // ASM: mov x8, x3; svc #0x80
+    ];
+    for (number, svc, call) in calls {
+        let code = bytes(&[
+            0xd100_83ff, // ASM: sub sp, sp, #0x20
+            0xf900_0be0, // ASM: str x0, [sp, #0x10]
+            0x9100_43e1, // ASM: add x1, sp, #0x10
+            0x5280_0020, // ASM: mov w0, #1
+            0xd280_0102, // ASM: mov x2, #8
+            number,
+            svc,
+            0x9100_83ff, // ASM: add sp, sp, #0x20
+            0xd65f_03c0, // ASM: ret
+        ]);
+        ordered(&lifted_linux(Arch::Arm64, &code), "local_10 = a1;", call);
+    }
+    let riscv = bytes(&[
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x00a1_3423, // ASM: sd a0, 8(sp)
+        0x0081_0593, // ASM: addi a1, sp, 8
+        0x0010_0513, // ASM: li a0, 1
+        0x0080_0613, // ASM: li a2, 8
+        0x0400_0893, // ASM: li a7, 64
+        0x0000_0073, // ASM: ecall
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::RiscV64, &riscv);
+    ordered(&text, "local_8 = a1;", "write(");
+    assert!(text.contains("&local_8 escapes"), "{text}");
 }
 
 /// A store through a frame address hands the address to nobody, so no call

@@ -95,7 +95,7 @@ impl Lift<'_, '_> {
         {
             return None;
         }
-        self.forget_memory();
+        self.ex.enter_kernel(regs.iter().map(|&r| Key::Rv(r)));
         let args: Vec<Expr> = regs.into_iter().map(|r| self.get(r)).collect();
         let result = self.ex.syscall_line(name, &args, self.word_ty());
         self.ex.unmodeled += 1;
