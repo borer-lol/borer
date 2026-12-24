@@ -511,34 +511,44 @@ fn lifted_leak(store: &[u8]) -> String {
 /// plain store does.
 #[test]
 fn a_store_is_written_out_before_a_call_once_an_atomic_stored_its_address() {
-    let stores: [&[u8]; 4] = [
+    let stores: [&[u8]; 3] = [
         &[0xf0, 0x48, 0x0f, 0xb1, 0x11], // ASM: lock cmpxchg [rcx],rdx
         &[0xf0, 0x48, 0x0f, 0xc1, 0x11], // ASM: lock xadd [rcx],rdx
         &[0xf0, 0x48, 0x09, 0x11, 0x90], // ASM: lock or [rcx],rdx; nop
-        &[0x48, 0x87, 0x11, 0x90, 0x90], // ASM: xchg [rcx],rdx; nop; nop
     ];
     for store in stores {
         ordered(&lifted_leak(store), "local_10 = a3;", "sub_140001021(");
     }
 }
 
-/// So does an instruction without a model, and a vector register that holds
-/// the address.
+/// An exchange and a store of a vector register are lifted as plain stores,
+/// which hand on what they store.
+#[test]
+fn a_store_is_written_out_before_a_call_once_a_plain_store_leaked_its_address() {
+    let exchange = [0x48, 0x87, 0x11]; // ASM: xchg [rcx],rdx
+    let vector = [
+        0x66, 0x48, 0x0f, 0x6e, 0xc2, // ASM: movq xmm0,rdx
+        0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
+    ];
+    for store in [&exchange[..], &vector[..]] {
+        ordered(&lifted_leak(store), "local_10 = a3;", "sub_1400010");
+    }
+}
+
+/// An instruction without a model hands on the address it stores from a
+/// general or a vector register, one its operands do not name among them.
 #[test]
 fn a_store_is_written_out_before_a_call_once_an_unmodeled_store_leaked_its_address() {
-    let stores: [&[u8]; 4] = [
+    let stores: [&[u8]; 3] = [
         &[0x48, 0x0f, 0x38, 0xf9, 0x11], // ASM: movdiri [rcx],rdx
         &[
             0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+            0x31, 0xd2, // ASM: xor edx,edx
             0x48, 0x0f, 0xc7, 0x09, // ASM: cmpxchg16b [rcx]
         ],
         &[
             0x66, 0x48, 0x0f, 0x6e, 0xc2, // ASM: movq xmm0,rdx
             0x62, 0xf1, 0xfe, 0x08, 0x7f, 0x01, // ASM: vmovdqu64 [rcx],xmm0
-        ],
-        &[
-            0x66, 0x48, 0x0f, 0x6e, 0xc2, // ASM: movq xmm0,rdx
-            0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
         ],
     ];
     for store in stores {
