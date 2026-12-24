@@ -474,6 +474,7 @@ impl Exec<'_, '_> {
     /// * `v` - Its new value.
     pub(super) fn set(&mut self, k: Key, v: Expr) {
         self.note_reader(k, &v);
+        self.shown.remove(&k);
         self.env.set(k, v);
     }
 
@@ -489,6 +490,7 @@ impl Exec<'_, '_> {
     ) {
         for (k, v) in values {
             self.note_reader(k, &v);
+            self.shown.remove(&k);
             self.env.vals.insert(k, v);
         }
     }

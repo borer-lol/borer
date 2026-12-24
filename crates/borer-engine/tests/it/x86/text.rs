@@ -111,6 +111,101 @@ fn an_unmodeled_instruction_reads_values_the_text_holds() {
     assert!(!after.contains("rax ="), "{text}");
 }
 
+/// A constant written out for an instruction left as asm is not written
+/// again where the block meets another that sets the register too.
+#[test]
+fn a_value_an_unmodeled_instruction_reads_is_written_once_before_a_join() {
+    let text = dc64(&[
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x74, 0x08, // ASM: je .+10
+        0xba, 0xf8, 0x03, 0x00, 0x00, // ASM: mov edx, 0x3f8
+        0xee, // ASM: out dx, al
+        0xeb, 0x05, // ASM: jmp .+7
+        0xba, 0xf8, 0x02, 0x00, 0x00, // ASM: mov edx, 0x2f8
+        0xee, // ASM: out dx, al
+        0xc3, // ASM: ret
+    ]);
+    assert_eq!(text.matches("rdx = 0x3f8;").count(), 1, "{text}");
+    assert_eq!(text.matches("rdx = 0x2f8;").count(), 1, "{text}");
+}
+
+/// A slot given the same register twice is written twice when the register
+/// changed in between, as it is for the instruction left as asm that reads it.
+#[test]
+fn a_slot_takes_a_register_again_after_the_register_changed() {
+    let text = dc64(&[
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp, 0x18
+        0x48, 0x85, 0xc9, // ASM: test rcx, rcx
+        0x74, 0x03, // ASM: je .+5
+        0x48, 0x8b, 0x12, // ASM: mov rdx, [rdx]
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8], rdx
+        0x48, 0x29, 0xca, // ASM: sub rdx, rcx
+        0xee, // ASM: out dx, al
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8], rdx
+        0x4d, 0x85, 0xc0, // ASM: test r8, r8
+        0x74, 0x05, // ASM: je .+7
+        0x4c, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8], r9
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax, [rsp+8]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp, 0x18
+        0xc3, // ASM: ret
+    ]);
+    let (_, after) = text.split_once("/* asm: out ").unwrap_or_default();
+    assert!(after.contains("local_8 = rdx;"), "{text}");
+}
+
+/// An address made again from memory a store changed is written again for
+/// the second instruction left as asm.
+#[test]
+fn an_address_made_again_after_a_store_is_written_again() {
+    let text = dc64(&[
+        0x8b, 0x01, // ASM: mov eax, [rcx]
+        0x48, 0x8d, 0x44, 0x84, 0x20, // ASM: lea rax, [rsp+rax*4+0x20]
+        0xee, // ASM: out dx, al
+        0x31, 0xc0, // ASM: xor eax, eax
+        0x44, 0x89, 0x01, // ASM: mov [rcx], r8d
+        0x8b, 0x01, // ASM: mov eax, [rcx]
+        0x48, 0x8d, 0x44, 0x84, 0x20, // ASM: lea rax, [rsp+rax*4+0x20]
+        0xee, // ASM: out dx, al
+        0xc3, // ASM: ret
+    ]);
+    assert_eq!(text.matches("\nrax = ").count(), 2, "{text}");
+}
+
+/// A register set whole after an instruction left as asm read its low half
+/// is written again before the join, not taken for the low half.
+#[test]
+fn a_register_set_whole_after_its_low_half_was_read_is_written_again() {
+    let text = dc64(&[
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x08, // ASM: je .+10
+        0x89, 0xc8, // ASM: mov eax, ecx
+        0xef, // ASM: out dx, eax
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0xeb, 0x02, // ASM: jmp .+4
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ]);
+    let (_, after) = text.split_once("/* asm: out ").unwrap_or_default();
+    assert!(after.contains("a1"), "{text}");
+}
+
+/// A register that held the stack pointer `alloca` then moved is written
+/// again as the room `alloca` made.
+#[test]
+fn a_written_out_register_takes_the_address_of_an_alloca() {
+    let text = dc64(&[
+        0x48, 0x89, 0xe0, // ASM: mov rax, rsp
+        0x48, 0x29, 0xc8, // ASM: sub rax, rcx
+        0xee, // ASM: out dx, al
+        0x48, 0x89, 0xc4, // ASM: mov rsp, rax
+        0x4d, 0x85, 0xc0, // ASM: test r8, r8
+        0x74, 0x02, // ASM: je .+4
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains(" = alloca(a1);"), "{text}");
+}
+
 /// A register an instruction left as asm may keep bits of stands before it:
 /// `lsl` writes `rax` only for a selector it may read, and `in al, dx` its
 /// low byte alone.
