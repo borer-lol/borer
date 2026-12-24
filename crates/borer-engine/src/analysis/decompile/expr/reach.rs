@@ -241,7 +241,8 @@ impl Expr {
     /// variable that holds a frame address, plus other terms (`&local_28 +
     /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
-    /// null), never a stack address read out of memory.
+    /// null), or an address rounded down (`&local_28 & ~15`), never a stack
+    /// address read out of memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
     /// address less another is a length (`p - &local_28`), and no address.
@@ -255,6 +256,7 @@ impl Expr {
             Expr::Var(k) => held.0.get(k).map(|at| at.base),
             Expr::Bin(Op::Add, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
             Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
+            Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
             Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
             _ => None,
         }
@@ -308,6 +310,9 @@ impl Expr {
             Expr::Bin(Op::Add, l, r) => [(l, r), (r, l)]
                 .into_iter()
                 .any(|(at, by)| based(at) && (negated(by) || at.steps_down(held))),
+            Expr::Bin(Op::And, l, r) => {
+                rounded_down(l, r).is_some_and(|(at, _)| at.steps_down(held))
+            }
             Expr::Ternary(_, a, b) => a.steps_down(held) || b.steps_down(held),
             _ => false,
         }
@@ -372,7 +377,9 @@ impl Expr {
     pub(in crate::analysis::decompile) fn chooses_frame(&self, held: &FramePointers) -> bool {
         match self {
             Expr::Ternary(..) => self.frame_address(held).is_some(),
-            Expr::Bin(Op::Add | Op::Sub, l, r) => l.chooses_frame(held) || r.chooses_frame(held),
+            Expr::Bin(Op::Add | Op::Sub | Op::And, l, r) => {
+                l.chooses_frame(held) || r.chooses_frame(held)
+            }
             _ => false,
         }
     }
@@ -383,7 +390,8 @@ impl Expr {
     /// An index whose bits are bounded below `2^31` (a byte loaded, masked,
     /// scaled by a constant) only reaches up from the base it is added to,
     /// and no further down than its bound from one it is subtracted from
-    /// (`&local_8 - (a3 & 1) * 4`). A choice lands no lower than its
+    /// (`&local_8 - (a3 & 1) * 4`), and rounding takes at most the bits it
+    /// clears off (`&local_8 & ~15`). A choice lands no lower than its
     /// arms do, less one that is no frame address (`a2 ?: &local_58`).
     ///
     /// # Arguments
@@ -406,6 +414,10 @@ impl Expr {
                 (Some(_), Some(_)) | (None, None) => None,
             },
             Expr::Bin(Op::Sub, l, r) => l.frame_floor(held)?.checked_sub(index(r, held)?),
+            Expr::Bin(Op::And, l, r) => {
+                let (at, cleared) = rounded_down(l, r)?;
+                at.frame_floor(held)?.checked_sub(cleared)
+            }
             Expr::Ternary(_, a, b) => {
                 let low = |arm: &Expr| {
                     if arm.never_frame() {
@@ -469,6 +481,30 @@ fn index(e: &Expr, held: &FramePointers) -> Option<i64> {
     i64::try_from(bound(e).min(SMALL + 1))
         .ok()
         .filter(|b| b.unsigned_abs() <= SMALL)
+}
+
+/// Returns what a mask rounds down, with the most it takes off: the low bits
+/// it clears, of a 32-bit address or a 64-bit one.
+///
+/// # Arguments
+///
+/// * `l` - The mask's left operand.
+/// * `r` - Its right operand.
+///
+/// # Returns
+///
+/// `None` when neither operand is a constant that keeps an address's high
+/// bits: such a mask gives an offset (`p & 7`), and no address.
+fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
+    let ((e, Expr::Const(m)) | (Expr::Const(m), e)) = (l, r) else {
+        return None;
+    };
+    let width = if *m >> 32 == 0 { 32 } else { 64 };
+    let cleared = !m & super::mask_bits(width);
+    i64::try_from(cleared)
+        .ok()
+        .filter(|_| cleared < SMALL)
+        .map(|cleared| (e, cleared))
 }
 
 /// Tells whether an index is a negated value, scaled or not: added to an

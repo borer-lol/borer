@@ -1914,3 +1914,23 @@ fn a_store_is_written_out_before_a_load_through_a_choice_of_a_reloaded_address()
     ordered(&lifted(&p, 0x1_4000_1000), "local_30 = a3;", "return ");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
+
+/// An address rounded down still names the frame once it is written out, and
+/// reaches as far down as the bits cleared take it.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_rounded_frame_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0x24, 0x68, // ASM: lea rax,[rsp+0x68]
+        0x48, 0x83, 0xe0, 0xf0, // ASM: and rax,-0x10
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x140001017
+        0x48, 0x8d, 0x44, 0x24, 0x68, // ASM: lea rax,[rsp+0x68]
+        0x48, 0x89, 0x54, 0x24, 0x60, // ASM: mov [rsp+0x60],rdx
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_10 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
