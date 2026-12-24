@@ -1276,7 +1276,7 @@ impl Exec<'_, '_> {
                 let ah = self.reg_read(Register::AH);
                 self.flags = match self.status_ah.clone() {
                     Some((held, saved)) if held == ah => saved,
-                    _ => self.env.read_status().unwrap_or(Flags::Unknown),
+                    _ => Flags::Unknown,
                 };
             }
             Mnemonic::Cmpss | Mnemonic::Vcmpss | Mnemonic::Cmpsd | Mnemonic::Vcmpsd

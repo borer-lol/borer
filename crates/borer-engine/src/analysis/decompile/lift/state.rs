@@ -2287,14 +2287,16 @@ impl<'a> Exec<'_, 'a> {
     /// ([`Self::end_fact`]).
     ///
     /// Dead flags are dropped instead of protected, and so is a compare in
-    /// the status word an instruction already read ([`Status::read`]).
+    /// the status word an instruction already read ([`Status::read`]). What
+    /// `ah` holds is forgotten once its own expression goes stale: read again
+    /// it would be another value.
     ///
     /// # Arguments
     ///
     /// * `pred` - Selects the operands about to become stale.
     pub(super) fn protect_flags(&mut self, pred: &dyn Fn(&Expr) -> bool) {
         self.end_fact(pred);
-        if let Some((held, saved)) = self.status_ah.take() {
+        if let Some((held, saved)) = self.status_ah.take().filter(|(held, _)| !pred(held)) {
             let ah = self.canon(Register::AH);
             let read_later = self
                 .regs_needed
