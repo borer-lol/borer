@@ -429,7 +429,18 @@ impl<'a> Exec<'_, 'a> {
         let ty = Self::mem_ty(instr);
         let addr = self.addr(instr, op);
         let addr = self.tls_to_global(addr);
-        let bytes = operand_bytes(instr);
+        self.read_operand(addr, ty, operand_bytes(instr))
+    }
+
+    /// Reads a memory operand at `addr`, accounting for the bytes of a slot
+    /// past those its type says ([`Exec::read_past_slot`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address.
+    /// * `ty` - The access type.
+    /// * `bytes` - The operand's length.
+    pub(super) fn read_operand(&mut self, addr: Expr, ty: Ty, bytes: i64) -> Expr {
         if let Expr::Sp(k) = addr
             && bytes > SLOT_BYTES_MAX
         {
