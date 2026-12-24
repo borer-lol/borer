@@ -228,6 +228,40 @@ fn sahf_of_another_byte_is_not_the_compare() {
     }
 }
 
+/// `ah` hands an x87 compare to the block that reads it, whether a store
+/// writes `eax` out before the branch, after it or not at all.
+#[test]
+fn a_later_block_reads_the_compare_ah_holds() {
+    let compared = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+        0xdd, 0x44, 0x24, 0x0c, // ASM: fld qword [esp+0xc]
+        0xdc, 0x5c, 0x24, 0x14, // ASM: fcomp qword [esp+0x14]
+        0xdf, 0xe0, // ASM: fnstsw ax
+    ];
+    let stored = [
+        0x89, 0x01, // ASM: mov [ecx],eax
+        0x89, 0x41, 0x04, // ASM: mov [ecx+4],eax
+    ];
+    let branched = [
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x01, // ASM: je past the ret
+        0xc3, // ASM: ret
+    ];
+    let greater = [
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ];
+    for (before, after) in [(&[][..], &[][..]), (&stored, &[]), (&[], &stored)] {
+        let code = [&compared[..], before, &branched, after, &greater].concat();
+        let text = lifted(&program32(&code), ENTRY);
+        assert!(!text.contains("asm:"), "{text}");
+        assert!(text.contains(" > "), "{text}");
+    }
+}
+
 /// Two reads of the status word are two values: a register that keeps the
 /// first does not answer for the compare the second one read.
 #[test]

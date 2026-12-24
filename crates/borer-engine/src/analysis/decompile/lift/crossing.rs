@@ -63,9 +63,9 @@ impl Exec<'_, '_> {
         self.flags = flags;
     }
 
-    /// Hands the flags on to the block's successors, unless they read a
-    /// temporary of the block: in another block its name is another value's
-    /// or no value's.
+    /// Hands the flags, and the compare `ah` holds ([`Exec::leave_ah`]), on
+    /// to the block's successors, unless they read a temporary of the block:
+    /// in another block its name is another value's or no value's.
     ///
     /// A lift that writes nothing out ([`Ctx::symbolic_only`]) keeps them
     /// whatever they read. No block follows it: its caller evaluates the
@@ -83,6 +83,7 @@ impl Exec<'_, '_> {
         &mut self,
         wanted: bool,
     ) -> Option<LocalFlags> {
+        self.leave_ah();
         let mut flags = std::mem::replace(&mut self.flags, Flags::Unknown);
         self.env.flags = Flags::Unknown;
         if !wanted {

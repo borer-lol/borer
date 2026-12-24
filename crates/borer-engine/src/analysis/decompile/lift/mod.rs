@@ -75,6 +75,7 @@ use state::Operand;
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
 pub(in crate::analysis::decompile) use status::Status;
+use status::high_byte;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -228,6 +229,10 @@ pub(super) struct Env {
     /// `fcompp`, `ficomp`, `vcmp`), until `fnstsw ax; sahf` or `vmrs` moves
     /// it into the flags; `None` where paths disagree.
     pub status: Option<Status>,
+    /// `ah` holds the status bits of these floating-point compare flags,
+    /// as a read of `ah` gives them right after `lahf` or `fnstsw ax`
+    /// put them there; `test ah, 0x44` reads the compare through them.
+    pub status_ah: Option<(Expr, Flags)>,
     /// Registers and stack slots some instruction wrote since the last
     /// call, on every path here; empty at the entry, where a register holds
     /// only what the caller left. A call whose callee states no arity passes
@@ -313,6 +318,7 @@ impl Env {
             inherited: RegSet::default(),
             rooms: BTreeSet::new(),
             status: None,
+            status_ah: None,
             fresh: Written::default(),
             touched: RegSet::default(),
             clobbered: RegSet::default(),
@@ -466,6 +472,10 @@ impl Env {
         }
         let status = self.status.take().zip(other.status.as_ref());
         self.status = status.and_then(|(status, other)| status.meet(other));
+        self.status_ah = self
+            .status_ah
+            .take()
+            .filter(|ah| other.status_ah.as_ref() == Some(ah));
         self
     }
 
@@ -992,10 +1002,6 @@ pub(super) struct Exec<'c, 'a> {
     /// A floating-point compare in this block produced the current flags
     /// (`ucomisd`, `fcomip`, a `sahf` of a compare's status).
     float_flags: bool,
-    /// `ah` holds the status bits of these floating-point compare flags,
-    /// as a read of `ah` gives them right after `lahf` or `fnstsw ax`
-    /// put them there; `test ah, 0x44` reads the compare through them.
-    status_ah: Option<(Expr, Flags)>,
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
@@ -1110,7 +1116,6 @@ impl<'c, 'a> Exec<'c, 'a> {
             written_here: RegSet::default(),
             flag_src: None,
             float_flags: false,
-            status_ah: None,
             regs_needed: None,
             past_calls: facts.past_calls,
             needs: facts.need.map(Needs::walk),

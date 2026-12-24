@@ -759,7 +759,7 @@ fn unchecked_label(reason: &str) -> &'static str {
         | "an instruction the emulator does not model"
         | "an instruction outside every checked form"
         | "a trap or a branch with no model" => "unmodeled",
-        "flags set in another block" => "flags across blocks",
+        edge::FLAGS_ELSEWHERE => "flags across blocks",
         edge::ASSUMED => "entry equality",
         edge::CHANGED => "slot read past a call",
         "the stack pointer unknown at its start" | "a frame alignment" => "stack unknown",

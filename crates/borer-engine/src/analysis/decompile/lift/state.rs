@@ -233,7 +233,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let full = self.assumed(self.env.get(key), read.min(bits));
         match r.size() {
-            1 if is_high_byte(r) => mask(fold(Op::Shr(64), full, Expr::Const(8), 64), 0xff),
+            1 if is_high_byte(r) => high_byte(full),
             1 if narrow <= 8 => full,
             1 => mask(full, 0xff),
             2 if narrow <= 16 => full,
@@ -1471,6 +1471,7 @@ impl<'a> Exec<'_, 'a> {
         self.declare(key, self.ty_of(key));
         self.big_written.entry(key).or_insert_with(|| val.clone());
         self.env.vals.remove(&key);
+        self.env.rename_ah(key, val);
         if key == self.canon(self.rax()) {
             self.env.result_in_rax = true;
         }
@@ -2298,15 +2299,12 @@ impl<'a> Exec<'_, 'a> {
     /// * `pred` - Selects the operands about to become stale.
     pub(super) fn protect_flags(&mut self, pred: &dyn Fn(&Expr) -> bool) {
         self.end_fact(pred);
-        if let Some((held, saved)) = self.status_ah.take().filter(|(held, _)| !pred(held)) {
-            let ah = self.canon(Register::AH);
-            let read_later = self
-                .regs_needed
-                .as_ref()
-                .is_none_or(|m| m.get(&ah).is_some_and(|lane| lane >= 16));
-            if read_later && matches!(saved, Flags::Float(..)) {
-                self.status_ah = Some((held, self.held_flags(saved, pred)));
-            }
+        if let Some((held, saved)) = self.env.status_ah.take()
+            && !pred(&held)
+            && self.reads_ah_later()
+            && matches!(saved, Flags::Float(..))
+        {
+            self.env.status_ah = Some((held, self.held_flags(saved, pred)));
         }
         if let Some(Status { flags, read }) = self.env.status.take()
             && !(read && flags.any_operand(pred))
@@ -2394,8 +2392,9 @@ impl<'a> Exec<'_, 'a> {
     /// A value the text already holds, written out for an instruction
     /// without a model ([`Exec::show_reads`]), is not written again.
     ///
-    /// Nothing is held for the compare in the status word: the dataflow
-    /// hands it on, and forgets one that reads a variable written here.
+    /// Nothing is held for the compare in the status word or the one `ah`
+    /// holds: the dataflow hands them on, and forgets one that reads a
+    /// variable written here.
     ///
     /// # Arguments
     ///
@@ -2408,7 +2407,7 @@ impl<'a> Exec<'_, 'a> {
         if !self.env.vals.contains_key(&key) {
             return;
         }
-        self.env.status = None;
+        (self.env.status, self.env.status_ah) = (None, None);
         self.protect_readers(key, &mut vec![key], Some(live));
         let Some(value) = self.env.vals.get(&key).cloned() else {
             return;

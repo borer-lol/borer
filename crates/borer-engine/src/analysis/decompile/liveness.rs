@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::expr::reach::FramePointers;
 use super::lift::raising::Depths;
 use super::lift::region::Escapes;
 use super::*;
@@ -9,6 +10,8 @@ use handlers::eh_env;
 use readers::close_readers;
 use rounds::{Lifts, Ran, Round, Start};
 
+#[cfg(test)]
+mod draw;
 mod handlers;
 mod readers;
 mod rounds;
@@ -747,8 +750,9 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 /// that reads it, and before those every value that reads one of them;
 /// every value of the block that reads any variable written out is unknown
 /// too, and so is every value that reads one of those.
-/// The compare in the status word is forgotten when it reads a variable
-/// written out or a temporary of the predecessor ([`block_tmp`]).
+/// The compare in the status word, or the one `ah` holds ([`Env::settle_ah`]),
+/// is forgotten when it reads a variable written out or a temporary of the
+/// predecessor ([`block_tmp`]).
 ///
 /// PERF: the readers of each environment are found by [`close_readers`],
 /// which indexes it once when more than one variable is asked about, so a
@@ -787,14 +791,16 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
     for x in gone {
         drop_key(m, x);
     }
-    let reads =
-        |e: &Expr| e.any_var(&block_tmp) || marked.iter().any(|&k| e.may_read(k, &m.pointers));
+    let stale = |e: &Expr, held: &FramePointers| {
+        e.any_var(&block_tmp) || marked.iter().any(|&k| e.may_read(k, held))
+    };
     if m.status
         .as_ref()
-        .is_some_and(|status| status.flags.any_operand(&reads))
+        .is_some_and(|status| status.flags.any_operand(&|e| stale(e, &m.pointers)))
     {
         m.status = None;
     }
+    m.settle_ah(out, &marked, &|e| stale(e, &out.pointers));
     marked
 }
 
@@ -1316,19 +1322,17 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Cc, Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse, Ty,
-        drop_key, forget_assigned, live_out, new_ctx, settle_backward, slots::slot_liveness,
+        Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse,
+        draw::{RAX, ah_of, drawn_ah, drawn_env, drawn_value},
+        drop_key, forget_assigned, live_out, new_ctx, settle_backward,
+        slots::slot_liveness,
         widen_slots,
     };
     use crate::analysis::decompile::arch::{A32, A64, Rv, X86};
-    use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
-    use crate::analysis::decompile::fcmp::FPred;
-    use crate::analysis::decompile::helper::Helper;
     use crate::analysis::decompile::lift::{self, BLOCK_TMP, Edge, FrameReads, edges};
     use crate::analysis::decompile::verify::Rng;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
-    use crate::isa::x86::ConditionCode;
     use crate::program::Arch;
 
     /// The registers needed at each instruction of a function.
@@ -1975,151 +1979,53 @@ mod tests {
                 written.push(x);
             }
         }
+        let own = |k: Key| k == Key::Tmp(BLOCK_TMP);
         m.status = m.status.take().filter(|status| {
-            !marked
-                .iter()
-                .any(|k| status.flags.any_operand(&|e| e.may_read(*k, &m.pointers)))
+            !status.flags.any_var(&own)
+                && !marked
+                    .iter()
+                    .any(|k| status.flags.any_operand(&|e| e.may_read(*k, &m.pointers)))
         });
+        if m.status_ah.is_some() {
+            m.status_ah = out.status_ah.clone().filter(|ah| {
+                let reads = |e: &Expr, k: Key| e.may_read(k, &out.pointers);
+                !ah.0.any_var(&own)
+                    && !ah.1.any_var(&own)
+                    && !marked
+                        .iter()
+                        .any(|&k| reads(&ah.0, k) || ah.1.any_operand(&|e| reads(e, k)))
+            });
+        }
+        if let Some(ah) = &mut m.status_ah
+            && marked.contains(&RAX)
+            && !m.vals.contains_key(&RAX)
+            && out.vals.get(&RAX).is_some_and(|v| ah.0 == ah_of(v.clone()))
+        {
+            ah.0 = ah_of(Expr::Var(RAX));
+        }
         marked
-    }
-
-    /// The variables the drawn environments name: slots, temporaries and
-    /// parameters.
-    const KEYS: [Key; 12] = [
-        Key::Slot(-48),
-        Key::Slot(-40),
-        Key::Slot(-32),
-        Key::Slot(-24),
-        Key::Slot(-16),
-        Key::Slot(-8),
-        Key::Tmp(1),
-        Key::Tmp(2),
-        Key::Tmp(3),
-        Key::Param(0),
-        Key::Param(1),
-        Key::Slot(8),
-    ];
-
-    /// Draws a value of any form that holds variables, or a constant.
-    ///
-    /// Among them are a slot read whole and a read through a computed frame
-    /// address that may or may not reach below its base.
-    ///
-    /// # Arguments
-    ///
-    /// * `draw` - The generator.
-    /// * `depth` - How many more levels a value may nest.
-    fn drawn_value(draw: &mut Rng, depth: u8) -> Expr {
-        let base = Box::new(Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
-        if depth == 0 {
-            return match draw.below(2) {
-                0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
-                _ => Expr::Var(draw.pick(&KEYS)),
-            };
-        }
-        let inner = |draw: &mut Rng| Box::new(drawn_value(draw, depth - 1));
-        match draw.below(14) {
-            0 => Expr::Const(u64::try_from(draw.below(4)).unwrap()),
-            1 => Expr::Var(draw.pick(&KEYS)),
-            2 => Expr::Bin(Op::Add, inner(draw), inner(draw)),
-            3 => Expr::Deref(base, Ty::U64),
-            4 => {
-                let index = Expr::Bin(
-                    Op::And,
-                    Box::new(Expr::Var(draw.pick(&KEYS))),
-                    Box::new(Expr::Const(0xff)),
-                );
-                Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
-            }
-            5 => {
-                let index = Expr::Var(draw.pick(&KEYS));
-                Expr::Deref(Box::new(Expr::Bin(Op::Add, base, Box::new(index))), Ty::U32)
-            }
-            6 => Expr::Un(UnOp::Neg, inner(draw)),
-            7 => Expr::Sext(inner(draw), 8),
-            8 => Expr::Cast(inner(draw), Ty::U32, CastKind::Int(IntCast::Trunc)),
-            9 => Expr::Bitcast(inner(draw), Ty::F64),
-            10 => Expr::Call("f".to_owned(), vec![*inner(draw), *inner(draw)]),
-            11 => Expr::Helper(Helper::Rotl(32), vec![*inner(draw), *inner(draw)]),
-            12 => Expr::Cond(Box::new(drawn_cond(draw, depth - 1))),
-            _ => {
-                let cond = Box::new(drawn_cond(draw, depth - 1));
-                Expr::Ternary(cond, inner(draw), inner(draw))
-            }
-        }
-    }
-
-    /// Draws flags of each shape, their operands drawn values.
-    ///
-    /// # Arguments
-    ///
-    /// * `draw` - The generator.
-    /// * `depth` - How many more levels the operands may nest.
-    fn drawn_flags(draw: &mut Rng, depth: u8) -> Flags {
-        let operand = |draw: &mut Rng| drawn_value(draw, depth);
-        match draw.below(7) {
-            0 => Flags::Cmp(operand(draw), operand(draw), 32),
-            1 => Flags::Test(operand(draw), operand(draw), 32),
-            2 => Flags::FCmp(FPred::Oeq, operand(draw), operand(draw), 64),
-            3 => Flags::Shift(operand(draw), 1, operand(draw)),
-            4 => Flags::Carry(operand(draw)),
-            5 => Flags::Truth(operand(draw), Cc(ConditionCode::ne)),
-            _ => Flags::Unknown,
-        }
-    }
-
-    /// Draws a condition over drawn flags.
-    ///
-    /// # Arguments
-    ///
-    /// * `draw` - The generator.
-    /// * `depth` - How many more levels the operands may nest.
-    fn drawn_cond(draw: &mut Rng, depth: u8) -> Cond {
-        Cond {
-            cc: Cc(ConditionCode::e),
-            flags: drawn_flags(draw, depth),
-        }
-    }
-
-    /// Draws an environment of known values, with slot widths and, at
-    /// times, flags that read a variable and one that holds a frame address.
-    ///
-    /// # Arguments
-    ///
-    /// * `draw` - The generator.
-    fn drawn_env(draw: &mut Rng) -> Env {
-        let mut env = Env::unknown();
-        for _ in 0..draw.below(10) {
-            let k = draw.pick(&KEYS);
-            env.vals.insert(k, drawn_value(draw, 2));
-            if let Key::Slot(o) = k {
-                env.slot_bits.insert(o, 64);
-            }
-        }
-        if draw.below(2) == 0 {
-            env.flags = drawn_flags(draw, 1);
-        }
-        if draw.below(2) == 0 {
-            let at = env.pointers.of(&Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
-            env.pointers.join(draw.pick(&KEYS), at);
-        }
-        if draw.below(2) == 0 {
-            env.status = Some(lift::Status::new(drawn_flags(draw, 1)));
-        }
-        env
     }
 
     /// Forgetting through the index of readers agrees with the plain scans.
     ///
     /// The environments are drawn: chains of readers, slots read through
     /// computed addresses, constants written out that the block carries too,
-    /// and flags that read what is forgotten.
+    /// flags that read what is forgotten, and compares in the status word and
+    /// in `ah` that read it or a temporary of the block.
     #[test]
     fn forget_assigned_agrees_with_the_plain_scans() {
         let mut draw = Rng(0x2545_f491_4f6c_dd1d);
         for _ in 0..2000 {
-            let out = drawn_env(&mut draw);
+            let mut out = drawn_env(&mut draw);
             let mut m = drawn_env(&mut draw);
+            for env in [&mut out, &mut m] {
+                if draw.below(2) == 0 {
+                    env.vals.insert(RAX, drawn_value(&mut draw, 1));
+                }
+                if draw.below(4) > 0 {
+                    env.status_ah = Some(drawn_ah(&mut draw, env));
+                }
+            }
             for (k, v) in &out.vals {
                 if draw.below(3) == 0 {
                     m.vals.insert(*k, v.clone());

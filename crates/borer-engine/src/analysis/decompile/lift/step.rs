@@ -1539,7 +1539,7 @@ impl Exec<'_, '_> {
         /// The byte each outcome leaves, by bit of an outcome set: greater,
         /// less, equal, unordered.
         const OUTCOMES: [u64; 4] = [0x00, 0x01, 0x40, 0x45];
-        let (held, cmp) = self.status_ah.as_ref()?;
+        let (held, cmp) = self.env.status_ah.as_ref()?;
         let mask = match (l, r) {
             (l, &Expr::Const(m)) if l == held => m,
             (&Expr::Const(m), r) if r == held => m,
