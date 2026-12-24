@@ -593,9 +593,8 @@ impl Lift<'_, '_> {
     /// A store under a condition is an `if` around the store; the other
     /// forms are not modeled.
     ///
-    /// A load writes out the stores to the frame it does not read whole,
-    /// and an access through a computed frame address those it may reach,
-    /// before the condition and the registers are read. A value written
+    /// An access writes out the stores to the frame it does not cover whole,
+    /// or may reach through a computed address, before the condition and the registers are read. A value written
     /// out early for its size waits until every register and the flags hold
     /// their choice, since each asks of what the condition read.
     ///

@@ -305,8 +305,8 @@ impl Lift<'_, '_> {
         Some(())
     }
 
-    /// Returns the address of each element a load of one register or a pair
-    /// reads, and what each moves.
+    /// Returns the address of each element an instruction loads or stores,
+    /// and what each moves.
     ///
     /// # Arguments
     ///
@@ -314,35 +314,10 @@ impl Lift<'_, '_> {
     ///
     /// # Returns
     ///
-    /// `None` for any other instruction.
+    /// `None` for an instruction that names no memory, and for an Advanced
+    /// SIMD transfer, whose elements the decoder does not say.
     pub(super) fn elements(&self, i: &Insn) -> Option<(Vec<Expr>, Ty)> {
-        if let AOp::Load { width, addr, .. } | AOp::LoadEx { width, addr, .. } = i.op {
-            Some((vec![self.address(i, addr).0], access(width)))
-        } else if let AOp::VLoad { vd, addr } = i.op {
-            Some((vec![self.address(i, addr).0], float::ty(vd)))
-        } else if let AOp::LoadDual { addr, .. } = i.op {
-            let at = self.address(i, addr).0;
-            Some((vec![at.clone(), offset(at, 4)], Ty::U32))
-        } else {
-            None
-        }
-    }
-
-    /// Returns the memory an instruction names: its first address and its
-    /// length in bytes, `None` for an Advanced SIMD transfer whose length
-    /// the decoder does not say.
-    ///
-    /// # Arguments
-    ///
-    /// * `i` - The instruction.
-    ///
-    /// # Returns
-    ///
-    /// `None` when it names no address.
-    pub(super) fn touched(&self, i: &Insn) -> Option<Place> {
-        /// The bytes `ldrd` and `strd` move.
-        const DUAL: u32 = 8;
-        let (at, len) = match i.op {
+        let (start, count, ty) = match i.op {
             AOp::VLdm {
                 rn,
                 first,
@@ -357,9 +332,10 @@ impl Lift<'_, '_> {
                 db,
                 ..
             } => {
-                let len = u32::from(bits(first) / 8) * u32::from(count);
+                let bytes = i64::from(bits(first) / 8) * i64::from(count);
                 let block = if db { Block::Db } else { Block::Ia };
-                (self.span(i, rn, len.into(), block).0, len)
+                let start = self.span(i, rn, bytes, block).0;
+                (start, u32::from(count), float::ty(first))
             }
             AOp::Ldm {
                 rn, regs, block, ..
@@ -367,23 +343,22 @@ impl Lift<'_, '_> {
             | AOp::Stm {
                 rn, regs, block, ..
             } => {
-                let len = 4 * regs.count_ones();
-                (self.span(i, rn, len.into(), block).0, len)
+                let count = regs.count_ones();
+                let start = self.span(i, rn, 4 * i64::from(count), block).0;
+                (start, count, Ty::U32)
             }
             AOp::VLoad { vd, addr } | AOp::VStore { vd, addr } => {
-                (self.address(i, addr).0, u32::from(bits(vd) / 8))
+                (self.address(i, addr).0, 1, float::ty(vd))
             }
             AOp::Load { width, addr, .. }
             | AOp::LoadEx { width, addr, .. }
             | AOp::Store { width, addr, .. }
-            | AOp::StoreEx { width, addr, .. } => {
-                (self.address(i, addr).0, u32::from(access(width).bits() / 8))
-            }
+            | AOp::StoreEx { width, addr, .. } => (self.address(i, addr).0, 1, access(width)),
             AOp::LoadDual { addr, .. } | AOp::StoreDual { addr, .. } => {
-                (self.address(i, addr).0, DUAL)
+                (self.address(i, addr).0, 2, Ty::U32)
             }
-            AOp::Neon { transfer, .. } => return transfer.map(|t| (self.get(i, t.at), t.bytes)),
-            AOp::Unknown
+            AOp::Neon { .. }
+            | AOp::Unknown
             | AOp::Invalid
             | AOp::Mrs { .. }
             | AOp::Msr { .. }
@@ -426,7 +401,29 @@ impl Lift<'_, '_> {
             | AOp::Movw { .. }
             | AOp::Dp { .. } => return None,
         };
-        Some((at, Some(len)))
+        let size = i64::from(ty.bits() / 8);
+        let at = (0..i64::from(count)).map(|k| offset(start.clone(), k * size));
+        Some((at.collect(), ty))
+    }
+
+    /// Returns the memory an instruction names: its first address and its
+    /// length in bytes, `None` for an Advanced SIMD transfer whose length
+    /// the decoder does not say.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it names no address.
+    pub(super) fn touched(&self, i: &Insn) -> Option<Place> {
+        if let AOp::Neon { transfer, .. } = i.op {
+            return transfer.map(|t| (self.get(i, t.at), t.bytes));
+        }
+        let (at, ty) = self.elements(i)?;
+        let len = u32::from(ty.bits() / 8) * u32::try_from(at.len()).ok()?;
+        Some((at.into_iter().next()?, Some(len)))
     }
 
     /// Stores registers to consecutive words.
