@@ -5,7 +5,7 @@ use crate::a32::thumb::replayed;
 use crate::a32_image::Code;
 use crate::values::overlaps::{lifted, lifted_words};
 use crate::{program32, program64, runs_agree};
-use borer_engine::analysis::render::check_generated;
+use borer_engine::analysis::render::{Verdict, check_generated};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Section};
 
@@ -83,7 +83,8 @@ fn each_condition_of_an_x87_compare_runs_as_the_binary_on_a_nan() {
         let o = Overlay::default();
         let runs = check_generated(&p, &a, &o, 0x1_4000_1000, 64, 1, 20_000).unwrap_or_default();
         assert!(
-            runs.iter().any(|(args, _)| args.contains("NAN")),
+            runs.iter()
+                .any(|(args, verdict)| args.contains("NAN") && *verdict == Verdict::Agrees),
             "{runs:?}"
         );
     }
