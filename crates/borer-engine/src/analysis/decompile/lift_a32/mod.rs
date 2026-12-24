@@ -452,33 +452,36 @@ impl Lift<'_, '_> {
     /// comment and forgets every register it may write, the flags when it
     /// may set them and, if it may write memory, what memory held, the
     /// frame's bytes at its address among it: a word the decoder does not
-    /// know (`strexd`, `swp`) names no address, so it may touch any slot.
+    /// know (`strexd`, `swp`) names no address, so it may touch any slot,
+    /// unless its encoding class accesses no memory (`umaal`, `mrc`).
     ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
     fn unmodeled(&mut self, i: &Insn) {
-        let memory = matches!(
-            i.op,
-            AOp::Store { .. }
-                | AOp::StoreEx { .. }
-                | AOp::StoreDual { .. }
-                | AOp::Stm { .. }
-                | AOp::VStore { .. }
-                | AOp::VStm { .. }
-                | AOp::Neon {
-                    transfer: Some(Transfer { stores: true, .. }),
-                    ..
-                }
-                | AOp::Unknown
-        );
+        let spares = matches!(i.op, AOp::Unknown) && i.spares_memory();
+        let memory = !spares
+            && matches!(
+                i.op,
+                AOp::Store { .. }
+                    | AOp::StoreEx { .. }
+                    | AOp::StoreDual { .. }
+                    | AOp::Stm { .. }
+                    | AOp::VStore { .. }
+                    | AOp::VStm { .. }
+                    | AOp::Neon {
+                        transfer: Some(Transfer { stores: true, .. }),
+                        ..
+                    }
+                    | AOp::Unknown
+            );
         let touched = self.touched(i);
         if memory {
             self.ex.settle_unmodeled(touched.as_ref(), Touch::Update);
         } else if touched.is_some() {
             self.ex.settle_unmodeled(touched.as_ref(), Touch::Read);
         }
-        if matches!(i.op, AOp::Msr { sys: Some(_), .. }) {
+        if spares || matches!(i.op, AOp::Msr { sys: Some(_), .. }) {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
             }

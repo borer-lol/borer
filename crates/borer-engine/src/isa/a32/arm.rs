@@ -199,6 +199,33 @@ pub(super) fn decode(w: u32, va: u64) -> Insn {
     insn
 }
 
+/// Tells whether the encoding class of a word decoded as [`Op::Unknown`]
+/// accesses no memory.
+///
+/// Those are the multiplies, the media space, the coprocessor moves, and, of
+/// the miscellaneous space, the status register moves, `crc32`, the
+/// saturating additions and the halfword multiplies.
+///
+/// The synchronization primitives, the unallocated loads and stores, and the
+/// calls to a hypervisor or monitor are not known to.
+///
+/// # Arguments
+///
+/// * `w` - The word.
+pub(super) fn spares_memory(w: u32) -> bool {
+    if w >> 28 == 0xf {
+        return false;
+    }
+    match (w >> 25) & 7 {
+        0 if bit(w, 4) && bit(w, 7) => (w >> 5) & 3 == 0 && !bit(w, 24),
+        0 => matches!((w >> 4) & 0xf, 0 | 4 | 5 | 8 | 0xa | 0xc | 0xe),
+        1 => true,
+        3 => bit(w, 4),
+        6 | 7 => vfp::spares_memory(w),
+        _ => false,
+    }
+}
+
 /// The instructions of the unconditional space (condition field `1111`):
 /// `blx` to an immediate, the preloads and barriers, and Advanced SIMD.
 ///
@@ -629,6 +656,31 @@ fn coprocessor(w: u32) -> Op {
         return Op::Svc { imm: w & 0xff_ffff };
     }
     vfp::decode(w)
+}
+
+/// The words without a model that compute on registers alone are told from
+/// those that access memory or may.
+///
+/// # Panics
+///
+/// If a word is taken for the other kind.
+#[test]
+fn words_that_access_no_memory_are_known() {
+    for (word, spares) in [
+        (0xe044_3192, true),  // ASM: umaal r3, r4, r2, r1
+        (0xe651_3f92, true),  // ASM: uadd8 r3, r1, r2
+        (0xe102_3051, true),  // ASM: qadd r3, r1, r2
+        (0xee1d_3f70, true),  // ASM: mrc p15, 0, r3, c13, c0, 3
+        (0xec43_2f1c, true),  // ASM: mcrr p15, 1, r2, r3, c12
+        (0xed9d_1e00, false), // ASM: ldc p14, c1, [sp]
+        (0xe1ad_3f90, false), // ASM: strexd r3, r0, r1, [sp]
+        (0xe10d_0091, false), // ASM: swp r0, r1, [sp]
+        (0xe143_0072, false), // ASM: hvc 0x3002
+        (0xe1cd_10f0, false), // ASM: strd with an odd first register
+    ] {
+        assert!(matches!(decode(word, 0).op, Op::Unknown), "{word:#x}");
+        assert_eq!(spares_memory(word), spares, "{word:#x}");
+    }
 }
 
 /// Register offsets reserve bits 11..8. Dual transfers require a pair
