@@ -84,3 +84,30 @@ pub(in crate::analysis::decompile) fn is_seh_link(instr: &Instruction) -> bool {
         && instr.memory_index() == Register::None
         && instr.memory_displacement64() == 0
 }
+
+/// Recognizes a write to the try level, `[ebp-4]`, in a 32-bit function
+/// with a registered handler: `mov` of a constant or a register, or the
+/// `or [ebp-4], -1` and `and [ebp-4], 0` the compiler prefers.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction (operand 0 is the destination).
+/// * `bitness` - 32 or 64; only 32-bit code keeps a try level there.
+pub(in crate::analysis::decompile) fn try_level_store(instr: &Instruction, bitness: u32) -> bool {
+    bitness == 32
+        && matches!(
+            instr.mnemonic(),
+            Mnemonic::Mov | Mnemonic::Or | Mnemonic::And
+        )
+        && instr.op0_kind() == OpKind::Memory
+        && instr.memory_base() == Register::EBP
+        && instr.memory_index() == Register::None
+        && crate::disasm::displacement(instr, 32) == -4
+        && matches!(
+            instr.op1_kind(),
+            OpKind::Register
+                | OpKind::Immediate32
+                | OpKind::Immediate8to32
+                | OpKind::Immediate32to64
+        )
+}
