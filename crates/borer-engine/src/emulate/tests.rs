@@ -1414,6 +1414,38 @@ fn the_x87_transcendentals_run() {
     assert_eq!(emu.register("rsi"), Some(2.0f64.to_bits()));
 }
 
+/// `fsincos` and `fptan` leave 2^64 where it is, push nothing and set `C2`;
+/// over an operand they take they clear the `C2` of a compare before.
+#[test]
+fn the_x87_transcendentals_say_whether_they_took_the_operand() {
+    for op in [0xfb, 0xf2] {
+        let refused = [
+            0xdd, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // ASM: fld qword [0x2000]
+            0xd9, op, // ASM: fsincos / fptan
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0xdd, 0x1c, 0x25, 0x10, 0x20, 0x00, 0x00, // ASM: fstp qword [0x2010]
+            0x48, 0x8b, 0x1c, 0x25, 0x10, 0x20, 0x00, 0x00, // ASM: mov rbx,[0x2010]
+            0xc3, // ASM: ret
+        ];
+        let large = 18_446_744_073_709_551_616.0f64;
+        let emu = returned(image(&refused, &large.to_le_bytes()));
+        let word = emu.register("rax").map(|rax| rax & 0xffff);
+        assert_eq!(word, Some(0x3c00), "{op:#x}");
+        assert_eq!(emu.register("rbx"), Some(large.to_bits()), "{op:#x}");
+        let taken = [
+            0xdd, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, // ASM: fld qword [0x2000]
+            0xdc, 0x14, 0x25, 0x08, 0x20, 0x00, 0x00, // ASM: fcom qword [0x2008]
+            0xd9, op, // ASM: fsincos / fptan
+            0xdf, 0xe0, // ASM: fnstsw ax
+            0xc3, // ASM: ret
+        ];
+        let data = [0.5f64.to_le_bytes(), f64::NAN.to_le_bytes()].concat();
+        let emu = returned(image(&taken, &data));
+        let word = emu.register("rax").map(|rax| rax & 0xffff);
+        assert_eq!(word, Some(0x7100), "{op:#x}");
+    }
+}
+
 /// `fld tbyte` reads the extended format and `fstp tbyte` writes it back.
 ///
 /// 1.5 is `0xc000_0000_0000_0000` under exponent `0x3fff`; read as its
