@@ -45,3 +45,68 @@ fn a_store_is_written_out_before_a_call_given_the_address_a_path_chose() {
     let text = lifted(&raw::image(Arch::X86, &code, &[]), 0x40_1000);
     ordered(&text, "local_8 = a2;", "sub_401023(");
 }
+
+/// A call given an address a loop moved may read what the loop passed over:
+/// from its start up when the loop steps up, anywhere when it steps down.
+#[test]
+fn a_store_is_written_out_before_a_call_given_the_address_a_loop_moved() {
+    let up = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0x24, 0x60, // ASM: lea rax,[rsp+0x60]
+        0x48, 0x89, 0x08, // ASM: mov [rax],rcx
+        0x48, 0x83, 0xc0, 0x08, // ASM: add rax,8
+        0x48, 0xff, 0xc9, // ASM: dec rcx
+        0x75, 0xf4, // ASM: jne 0x140001009
+        0x48, 0x89, 0x54, 0x24, 0x70, // ASM: mov [rsp+0x70],rdx
+        0x4c, 0x89, 0x44, 0x24, 0x40, // ASM: mov [rsp+0x40],r8
+        0x48, 0x89, 0xc1, // ASM: mov rcx,rax
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x14000102c
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&up, 0x1_4000_1000);
+    ordered(&text, "local_0 = a2;", "sub_14000102c(");
+    assert!(text.contains("&local_10 escapes"), "{text}");
+    assert!(!text.contains("local_30 = "), "{text}");
+    let down = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0x24, 0x70, // ASM: lea rax,[rsp+0x70]
+        0x48, 0x83, 0xe8, 0x08, // ASM: sub rax,8
+        0x48, 0x89, 0x08, // ASM: mov [rax],rcx
+        0x48, 0xff, 0xc9, // ASM: dec rcx
+        0x75, 0xf4, // ASM: jne 0x140001009
+        0x48, 0x89, 0x54, 0x24, 0x60, // ASM: mov [rsp+0x60],rdx
+        0x48, 0x89, 0xc1, // ASM: mov rcx,rax
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001027
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&down, 0x1_4000_1000);
+    ordered(&text, "local_10 = a2;", "sub_140001027(");
+}
+
+/// So may a call given a written out address with an unbounded index, which
+/// may be negative.
+#[test]
+fn a_store_is_written_out_before_a_call_given_an_address_with_no_floor() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0xd4, 0x60, // ASM: lea rax,[rsp+rdx*8+0x60]
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x140001013
+        0x48, 0x8d, 0x44, 0x24, 0x68, // ASM: lea rax,[rsp+0x68]
+        0x4c, 0x89, 0x44, 0x24, 0x50, // ASM: mov [rsp+0x50],r8
+        0x48, 0x89, 0xc1, // ASM: mov rcx,rax
+        0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001025
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_20 = a3;", "sub_140001025(");
+}

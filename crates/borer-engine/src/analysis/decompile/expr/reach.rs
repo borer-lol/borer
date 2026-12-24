@@ -265,6 +265,36 @@ impl Expr {
         }
     }
 
+    /// Returns the lowest frame offset a callee handed the value may reach:
+    /// the address it is based on, or the floor of one that steps down.
+    ///
+    /// An index added to an array's own address (`&local_40 + a1 * 8`)
+    /// stays in the array. A variable that holds a frame address with no
+    /// floor ([`Expr::frame_floor`]) says of no object it stays in: a loop
+    /// may have stepped it down past the one it started from.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    /// * `lowest` - The frame's lowest offset, the stack pointer's, when
+    ///   known.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the value names no frame address.
+    pub(in crate::analysis::decompile) fn frame_escape(
+        &self,
+        held: &FramePointers,
+        lowest: Option<i64>,
+    ) -> Option<i64> {
+        let base = self.frame_base(held);
+        let floor = match self.frame_floor(held) {
+            None if base.is_some() && self.any_var(&|k| held.0.contains_key(&k)) => lowest,
+            floor => floor,
+        };
+        min_opt(self.min_sp(), min_opt(base, floor))
+    }
+
     /// The lowest frame offset the expression's value can point at, as an
     /// address: `k` for `&local_k + x`, never through a value loaded from
     /// memory.

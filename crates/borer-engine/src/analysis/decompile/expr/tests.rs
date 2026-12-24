@@ -479,3 +479,34 @@ fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
         assert_eq!(either(unknown, Expr::Sp(-0x18)), None);
     }
 }
+
+/// What a callee may reach starts at the floor of the address it is given.
+///
+/// An array's own address indexed keeps the array's start, and a variable
+/// with no floor may reach the whole frame, or from its base up where the
+/// frame's lowest offset is unknown.
+///
+/// # Panics
+///
+/// When an offset is another.
+#[test]
+fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
+    let bin = |op, l: &Expr, r: &Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, start, param) = (Key::Tmp(1), Expr::Sp(-0x20), Expr::Var(Key::Param(0)));
+    let p = Expr::Var(key);
+    let bit = super::mask(param.clone(), 1);
+    let lowest = Some(-0x78);
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&start));
+    assert_eq!(param.frame_escape(&held, lowest), None);
+    assert_eq!(p.frame_escape(&held, lowest), Some(-0x20));
+    let up = bin(Op::Add, &p, &Expr::Const(8));
+    assert_eq!(up.frame_escape(&held, lowest), Some(-0x20));
+    let back = bin(Op::Sub, &start, &bit);
+    assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
+    let indexed = bin(Op::Add, &start, &param);
+    assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
+    held.join(key, held.of(&bin(Op::Sub, &p, &bit)));
+    assert_eq!(p.frame_escape(&held, lowest), lowest);
+    assert_eq!(p.frame_escape(&held, None), Some(-0x20));
+}
