@@ -1430,7 +1430,7 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `src` - The comparison.
-    fn compared_registers(&self, src: &Instruction) -> Vec<Key> {
+    pub(super) fn compared_registers(&self, src: &Instruction) -> Vec<Key> {
         let bitness = self.bitness();
         (0..src.op_count())
             .filter(|&i| src.op_kind(i) == OpKind::Register)

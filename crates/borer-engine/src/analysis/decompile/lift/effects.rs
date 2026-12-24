@@ -1756,6 +1756,43 @@ pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Opti
 }
 
 impl Exec<'_, '_> {
+    /// Notes which instruction the flags come from after `instr`: the
+    /// compare itself only while its registers still hold what it compared,
+    /// since [`Rebase::Registers`] lifts it again at the block's end.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction just lifted.
+    pub(super) fn note_flag_source(&mut self, instr: &Instruction) {
+        if instr.rflags_modified() != 0 {
+            self.flag_src =
+                matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test).then_some(*instr);
+            self.float_flags = matches!(
+                instr.mnemonic(),
+                Mnemonic::Ucomiss
+                    | Mnemonic::Ucomisd
+                    | Mnemonic::Comiss
+                    | Mnemonic::Comisd
+                    | Mnemonic::Vucomiss
+                    | Mnemonic::Vucomisd
+                    | Mnemonic::Vcomiss
+                    | Mnemonic::Vcomisd
+                    | Mnemonic::Fcomi
+                    | Mnemonic::Fcomip
+                    | Mnemonic::Fucomi
+                    | Mnemonic::Fucomip
+                    | Mnemonic::Sahf
+            );
+        } else if let Some(src) = self.flag_src
+            && self
+                .compared_registers(&src)
+                .into_iter()
+                .any(|r| self.rewrites(instr, r))
+        {
+            self.flag_src = None;
+        }
+    }
+
     /// Models `rdtsc` and `rdtscp` as the registers they write.
     ///
     /// A live store keeps the timestamp. A dead result writes nothing.

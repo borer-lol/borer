@@ -698,7 +698,8 @@ pub(super) struct BlockOut {
     pub slot_def: BTreeMap<i64, i64>,
     /// The block's calls and other reads of the frame, against its stores.
     pub frame_reads: FrameReads,
-    /// The `cmp`/`test` whose flags the block leaves to its successors.
+    /// The `cmp`/`test` whose flags the block leaves to its successors, when
+    /// the registers it names still hold what it compared.
     pub flag_src: Option<Instruction>,
     /// A successor needed the out flags, but they mention this block's
     /// temporaries and could not cross.
@@ -911,7 +912,8 @@ pub(super) struct Exec<'c, 'a> {
     preserved: Vec<Key>,
     /// Registers assigned so far in this block execution (a save must precede any).
     written_here: RegSet,
-    /// The `cmp`/`test` that produced the current flags, when one did.
+    /// The `cmp`/`test` that produced the current flags, when one did and no
+    /// register it names was written since.
     flag_src: Option<Instruction>,
     /// A floating-point compare in this block produced the current flags
     /// (`ucomisd`, `fcomip`, a `sahf` of a compare's status).
@@ -1225,26 +1227,7 @@ pub(super) fn exec_block(
             | FlowControl::XbeginXabortXend => ex.step(instr),
         }
         ex.bound_flags();
-        if instr.rflags_modified() != 0 {
-            ex.flag_src =
-                matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test).then_some(*instr);
-            ex.float_flags = matches!(
-                instr.mnemonic(),
-                Mnemonic::Ucomiss
-                    | Mnemonic::Ucomisd
-                    | Mnemonic::Comiss
-                    | Mnemonic::Comisd
-                    | Mnemonic::Vucomiss
-                    | Mnemonic::Vucomisd
-                    | Mnemonic::Vcomiss
-                    | Mnemonic::Vcomisd
-                    | Mnemonic::Fcomi
-                    | Mnemonic::Fcomip
-                    | Mnemonic::Fucomi
-                    | Mnemonic::Fucomip
-                    | Mnemonic::Sahf
-            );
-        }
+        ex.note_flag_source(instr);
     }
     if jcc.is_none() && ex.switch_idx.is_none() && !flags_out {
         ex.flags = Flags::Unknown;
