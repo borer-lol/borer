@@ -20,6 +20,21 @@ pub(in crate::analysis::decompile) struct Edge<'e> {
 }
 
 impl Edge<'_> {
+    /// Tells whether variable `k` may hold an address into the stack frame
+    /// past the edge that nothing says is one, as a value read back from
+    /// memory may.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    fn may_hide_pointer(&self, k: Key) -> bool {
+        let held = &self.out.pointers;
+        match self.assigned.get(&k) {
+            Some(v) => held.of(v).is_none() && !v.never_frame(),
+            None => !held.holds(k),
+        }
+    }
+
     /// Returns the class variable `k` has past the edge: the one of the
     /// value assigned to it there, or the one it had.
     ///
@@ -218,21 +233,23 @@ impl Env {
 
     /// Tells whether the end of the block may change which variables point
     /// into the stack frame, or where: a value the join does not carry is
-    /// such an address, or is for a variable that holds one.
+    /// such an address, or is for a variable that holds one on some path.
     ///
     /// # Arguments
     ///
     /// * `join` - The state at the join.
     pub(in crate::analysis::decompile) fn moves_pointer(&self, join: &Env) -> bool {
         let points = |e: &Expr| e.frame_base(&self.pointers).is_some();
-        self.vals
-            .iter()
-            .any(|(k, v)| (points(v) || points(&Expr::Var(*k))) && join.vals.get(k) != Some(v))
+        self.vals.iter().any(|(k, v)| {
+            (points(v) || self.pointers.holds(*k) || join.pointers.holds(*k))
+                && join.vals.get(k) != Some(v)
+        })
     }
 
     /// Sets which variables point into the stack frame past a join: each one
     /// some edge leaves pointing there, since a store it may read must be
-    /// written before the read on that path.
+    /// written before the read on that path. One that another edge leaves
+    /// something unknown in ([`Edge::may_hide_pointer`]) may land anywhere.
     ///
     /// A block's own temporaries mean nothing past it, and point nowhere.
     ///
@@ -261,6 +278,15 @@ impl Env {
             for (&k, v) in &edge.assigned {
                 self.pointers.join(k, held.of(v));
             }
+        }
+        let open: Vec<Key> = self
+            .pointers
+            .entries()
+            .map(|(k, _)| k)
+            .filter(|&k| edges.into_iter().flatten().any(|e| e.may_hide_pointer(k)))
+            .collect();
+        for k in open {
+            self.pointers.lose_floor(k);
         }
         for (k, at) in last.into_iter().flat_map(|l| l.pointers.entries()) {
             self.pointers.join(k, Some(at));

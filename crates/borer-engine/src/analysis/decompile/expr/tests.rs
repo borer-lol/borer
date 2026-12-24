@@ -526,3 +526,31 @@ fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
     assert_eq!(p.frame_escape(&held, lowest), lowest);
     assert_eq!(p.frame_escape(&held, None), Some(-0x20));
 }
+
+/// A variable two paths give a frame address lands no lower than either,
+/// and one only a path gives such an address may land anywhere, whichever
+/// path is met first.
+///
+/// # Panics
+///
+/// When a floor is another.
+#[test]
+fn a_frame_address_one_path_gives_has_no_floor() {
+    let (both, one) = (Key::Tmp(1), Key::Tmp(2));
+    let pointers = |given: &[(Key, i64)]| {
+        let mut held = super::reach::FramePointers::default();
+        for &(k, at) in given {
+            held.join(k, held.of(&Expr::Sp(at)));
+        }
+        held
+    };
+    let left = pointers(&[(both, -0x20), (one, -0x20)]);
+    let right = pointers(&[(both, -0x30)]);
+    for (first, then) in [(&left, &right), (&right, &left)] {
+        let mut met = first.clone();
+        met.meet(then);
+        assert_eq!(Expr::Var(both).frame_floor(&met), Some(-0x30));
+        assert_eq!(Expr::Var(one).frame_floor(&met), None);
+        assert_eq!(Expr::Var(one).frame_base(&met), Some(-0x20));
+    }
+}

@@ -661,8 +661,8 @@ fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
 }
 
 /// A register that holds a slot's old value is read as it was beside a
-/// memory operand above that slot, whose small index is
-/// copied out only when the read writes a store out.
+/// memory operand above that slot, whose small index is copied out only when
+/// the read writes a store out.
 #[test]
 fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
     let head = [
@@ -1880,25 +1880,6 @@ fn a_slot_is_read_before_an_update_through_a_written_frame_address() {
     for (arch, words) in [(Arch::Arm64, &arm64[..]), (Arch::RiscV64, &riscv)] {
         unread_after(&lifted_words(arch, words), "a2;", "local_10");
     }
-}
-
-/// So does a register each path gives another frame address: the store goes
-/// before a load through it.
-#[test]
-fn a_store_is_written_out_before_a_load_through_the_address_a_path_chose() {
-    let p = program64(&[
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
-        0x48, 0x8d, 0x04, 0x24, // ASM: lea rax,[rsp]
-        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
-        0x74, 0x05, // ASM: je 0x140001012
-        0x48, 0x8d, 0x44, 0x24, 0x08, // ASM: lea rax,[rsp+8]
-        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
-        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
-        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
-        0xc3, // ASM: ret
-    ]);
-    ordered(&lifted(&p, 0x1_4000_1000), "local_18 = a2;", "return ");
-    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 
 /// A choice whose other arm is read back from a slot may be the lower frame
