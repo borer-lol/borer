@@ -163,6 +163,34 @@ const FN_TABLE_MIN: usize = 2;
 const FN_TABLE_MAX: u64 = 64;
 
 impl Exec<'_, '_> {
+    /// Writes a register out for an instruction without a model that reads
+    /// it, so its assembly line names a value the text holds.
+    ///
+    /// A register that points into the frame keeps that address for the
+    /// block's later reads, or an access through it would no longer name the
+    /// slot it reaches (`mov r7, sp; msr psp, r7; str r2, [r7, #4]`). What
+    /// the address reads beside its frame base is held in a temporary where
+    /// the write-out changes it, and an address the text already holds is
+    /// not written again.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register.
+    pub(in crate::analysis::decompile) fn show(&mut self, key: Key) {
+        let held = self.env.vals.get(&key).cloned();
+        let Some(at) = held.filter(|v| Self::frame_base(v).is_some()) else {
+            return self.materialize(key, &mut Vec::new(), None);
+        };
+        if self.early_value(key) == Some(&at) {
+            return;
+        }
+        let written: Vec<Key> = self.written_with(&|k, _| k == key).into_iter().collect();
+        let at = self.hold_index(at, &written);
+        self.put([(key, at.clone())]);
+        self.materialize(key, &mut Vec::new(), None);
+        self.put([(key, at)]);
+    }
+
     /// Writes the comment the overlay holds at `va` as a line, in the
     /// emission only: the dataflow writes no text, so it neither reads
     /// nor formats one.

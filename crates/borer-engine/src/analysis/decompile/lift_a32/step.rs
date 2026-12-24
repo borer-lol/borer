@@ -368,7 +368,7 @@ impl Lift<'_, '_> {
     /// `None`: the move itself stays unmodeled.
     fn special(&mut self, i: &Insn) -> Option<()> {
         for r in i.registers().reads {
-            self.ex.materialize(Key::A32(r), &mut Vec::new(), None);
+            self.ex.show(Key::A32(r));
         }
         None
     }

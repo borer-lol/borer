@@ -717,6 +717,26 @@ fn a_special_register_read_keeps_its_test() {
     assert!(!out.contains("apsr"), "{out}");
 }
 
+/// A frame pointer an unmodeled move reads still names the frame after it:
+/// a store through it replaces the one through the stack pointer. Two such
+/// moves write the pointer out once.
+#[test]
+fn an_unmodeled_special_move_keeps_the_frame_pointer() {
+    let out = thumb_text(&[
+        0xb082, // ASM: sub sp, #8
+        0x466f, // ASM: mov r7, sp
+        0xf387, 0x8809, // ASM: msr psp, r7
+        0xf387, 0x8808, // ASM: msr msp, r7
+        0x9101, // ASM: str r1, [sp, #4]
+        0x607a, // ASM: str r2, [r7, #4]
+        0x9801, // ASM: ldr r0, [sp, #4]
+        0xb002, // ASM: add sp, #8
+        0x4770, // ASM: bx lr
+    ]);
+    assert!(out.contains("return a3;"), "{out}");
+    assert_eq!(out.matches("r7 = ").count(), 1, "{out}");
+}
+
 /// A special register write keeps the value it writes in the text before
 /// its line, and a read of `apsr`, whose `Q` and `GE` bits the lift does
 /// not track, is no constant, at the entry or after a compare.
