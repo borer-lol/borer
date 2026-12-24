@@ -37,7 +37,7 @@ use super::super::fcmp::FPred;
 use super::super::floats::operand_width;
 use super::super::helper::Helper;
 use super::super::lift::{
-    ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
+    ArgAt, BlockFacts, Callee, EffectKind, Env, Exec, Pass, exec_block, try_level_store,
 };
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
@@ -48,8 +48,8 @@ use super::term::{
     self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
 };
 use super::{
-    Bench, Code, End, Function, Replay, Rig, Transfer, covering, edge, floating, frame_base,
-    lose_frame_writes, op_width, overwritten_first, value_lane,
+    Bench, Code, End, Function, Replay, Rig, Transfer, covering, edge, floating, lose_frame_writes,
+    op_width, overwritten_first, value_lane,
 };
 use crate::analysis::BasicBlock;
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -1152,7 +1152,7 @@ impl Sym<'_> {
                 .wrapping_shl(64 - u32::from(self.width))
                 < 0
         };
-        if frame_base(addr).is_some_and(below) || at >= TLS_BASE {
+        if Exec::frame_base(addr).is_some_and(below) || at >= TLS_BASE {
             self.lost_all = true;
             return Ok(());
         }

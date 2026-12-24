@@ -1017,12 +1017,12 @@ impl<'a> Exec<'_, 'a> {
     pub(super) fn hold_index(&mut self, addr: Expr, keys: &[Key]) -> Expr {
         match addr {
             Expr::Sp(_) => addr,
-            Expr::Bin(Op::Add, l, r)
+            Expr::Bin(op @ (Op::Add | Op::Sub), l, r)
                 if Self::frame_base(&l).is_some() || Self::frame_base(&r).is_some() =>
             {
                 let l = self.hold_index(*l, keys);
                 let r = self.hold_index(*r, keys);
-                Expr::Bin(Op::Add, Box::new(l), Box::new(r))
+                Expr::Bin(op, Box::new(l), Box::new(r))
             }
             other => {
                 let word = self.word_ty();
