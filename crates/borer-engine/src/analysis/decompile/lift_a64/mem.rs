@@ -787,7 +787,6 @@ impl Lift<'_, '_> {
         };
         let kept = ternary(eq.clone(), new.clone(), seen);
         self.ex.note_escape(&kept);
-        self.ex.note_escape(&at);
         if let Expr::Const(a) = at
             && self.ex.emit
             && self.ex.is_data(a)

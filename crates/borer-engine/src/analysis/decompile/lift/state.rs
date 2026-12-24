@@ -977,7 +977,7 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// # Arguments
     ///
-    /// * `e` - The value that escaped (an argument, a stored value, a store address).
+    /// * `e` - The value that escaped (an argument or a stored value).
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
@@ -1279,7 +1279,6 @@ impl<'a> Exec<'_, 'a> {
     ///   ([`crate::analysis::decompile::expr::low_bits_read`]).
     pub(super) fn emit_store(&mut self, mut addr: Expr, ty: Ty, v: &Expr) {
         self.note_escape(v);
-        self.note_escape(&addr);
         let mut v = match ty {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
