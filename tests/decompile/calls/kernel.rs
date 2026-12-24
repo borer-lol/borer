@@ -86,7 +86,7 @@ fn a_system_call_is_given_the_argument_each_path_set() {
     ];
     let text = lifted_linux(Arch::X86_64, &openat);
     for assigned in ["r10 = 0x1a4;", "r10 = 0x180;"] {
-        ordered(&text, assigned, "openat(-100, a1, 65, r10)");
+        ordered(&text, assigned, "openat(0xffffff9c, a1, 65, r10)");
     }
     let write = [
         0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[esp+8]
