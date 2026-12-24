@@ -428,8 +428,8 @@ fn literals_compact() {
 
 /// A variable points where the value assigned to it does.
 ///
-/// The address stepped back by an index may land anywhere, and one frame
-/// address less another is a length.
+/// The address stepped back by an index may land anywhere, one frame address
+/// less another is a length, and one rounded down is still an address.
 ///
 /// # Panics
 ///
@@ -446,6 +446,12 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_floor(&held), Some(-0x20));
     assert_eq!(minus(&start, &bit).frame_floor(&held), Some(-0x21));
     assert_eq!(minus(&p, &start).frame_base(&held), None);
+    let masked = |m| Expr::Bin(Op::And, Box::new(p.clone()), Box::new(Expr::Const(m)));
+    for rounded in [masked(!15), masked(0xffff_fff0)] {
+        assert_eq!(rounded.frame_base(&held), Some(-0x20));
+        assert_eq!(rounded.frame_floor(&held), Some(-0x2f));
+    }
+    assert_eq!(masked(7).frame_base(&held), None);
     held.join(key, held.of(&minus(&p, &bit)));
     assert_eq!(p.frame_base(&held), Some(-0x20));
     assert_eq!(p.frame_floor(&held), None);
