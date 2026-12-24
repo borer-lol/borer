@@ -297,3 +297,49 @@ fn a_load_at_a_long_address_stays_under_its_condition() {
 fn a_load_at_a_long_address_agrees_with_the_emulator() {
     agreed_in(Code::Arm(&joined_words(&long_then(&LONG_LOAD))));
 }
+
+/// Returns an A32 function that compares what `[sp]` held before a store
+/// there, and under that condition runs `access` at `[r1, r2, lsl #2]`:
+/// `r1` is `sp + 8` and `r2` the low bit of an `r12` loaded over since.
+///
+/// # Arguments
+///
+/// * `access` - The access.
+fn above_a_store(access: u32) -> [u32; 15] {
+    [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe1a0_c003, // ASM: mov r12, r3
+        0xe352_0000, // ASM: cmp r2, #0
+        0x0a00_0000, // ASM: beq 0x401014
+        0xe1a0_c002, // ASM: mov r12, r2
+        0xe59d_3000, // ASM: ldr r3, [sp]
+        0xe58d_1000, // ASM: str r1, [sp]
+        0xe20c_2001, // ASM: and r2, r12, #1
+        0xe591_c000, // ASM: ldr r12, [r1]
+        0xe28d_1008, // ASM: add r1, sp, #8
+        0xe353_0000, // ASM: cmp r3, #0
+        access,
+        0xe020_000c, // ASM: eor r0, r0, r12
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ]
+}
+
+/// An access whose small index is copied out still reaches only up from
+/// its base, so a store below it is not written out around the condition.
+///
+/// # Panics
+///
+/// When the store stands in the text before the slot's old value is read,
+/// or the emulator disagrees.
+#[test]
+fn a_store_below_an_access_stays_after_the_condition_on_its_slot() {
+    // ASM: strne r0, [r1, r2, lsl #2] / ldrne r0, [r1, r2, lsl #2]
+    for access in [0x1781_0102, 0x1791_0102] {
+        let words = above_a_store(access);
+        let text = lifted_words(Arch::Arm, &words);
+        assert!(text.contains("local_10 != 0"), "{text}");
+        assert!(!text.contains("local_10 = a2;"), "{text}");
+        agreed_in(Code::Arm(&words));
+    }
+}
