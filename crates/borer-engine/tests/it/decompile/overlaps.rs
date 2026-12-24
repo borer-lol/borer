@@ -1890,3 +1890,27 @@ fn a_store_is_written_out_before_a_load_through_the_address_a_path_chose() {
     ordered(&lifted(&p, 0x1_4000_1000), "local_18 = a2;", "return ");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
+
+/// A choice whose other arm is read back from a slot may be the lower frame
+/// address stored there, so a load through it may read any slot.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_choice_of_a_reloaded_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x58, // ASM: sub rsp,0x58
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x14000101d
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],rax
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x48, 0x0f, 0x45, 0x44, 0x24, 0x30, // ASM: cmovne rax,[rsp+0x30]
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x58, // ASM: add rsp,0x58
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_30 = a3;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}

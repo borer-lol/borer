@@ -306,13 +306,37 @@ impl Expr {
             .map(|_| self.frame_floor(held).unwrap_or(i64::MIN))
     }
 
+    /// Tells whether the value is no address into this frame, whatever ran
+    /// before: it is made of parameters, constants and strings alone, where
+    /// a load or a register may hand back an address stored earlier.
+    fn never_frame(&self) -> bool {
+        !self.mem_dependent()
+            && self.min_sp().is_none()
+            && !self.any_var(&|k| !matches!(k, Key::Param(_)))
+    }
+
+    /// Tells whether a frame address is a choice, alone or with an index:
+    /// the arm taken may be another address, which no floor bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn chooses_frame(&self, held: &FramePointers) -> bool {
+        match self {
+            Expr::Ternary(..) => self.frame_address(held).is_some(),
+            Expr::Bin(Op::Add | Op::Sub, l, r) => l.chooses_frame(held) || r.chooses_frame(held),
+            _ => false,
+        }
+    }
+
     /// Returns the lowest frame offset a frame address may land on: its base,
     /// less an index subtracted from it.
     ///
     /// An index whose bits are bounded below `2^31` (a byte loaded, masked,
     /// scaled by a constant) only reaches up from the base it is added to,
     /// and no further down than its bound from one it is subtracted from
-    /// (`&local_8 - (a3 & 1) * 4`).
+    /// (`&local_8 - (a3 & 1) * 4`). A choice lands no lower than its
+    /// arms do, less one that is no frame address (`a2 ?: &local_58`).
     ///
     /// # Arguments
     ///
@@ -360,6 +384,16 @@ impl Expr {
                 (Some(_), Some(_)) | (None, None) => None,
             },
             Expr::Bin(Op::Sub, l, r) => l.frame_floor(held)?.checked_sub(index(r, held)?),
+            Expr::Ternary(_, a, b) => {
+                let low = |arm: &Expr| {
+                    if arm.never_frame() {
+                        Some(None)
+                    } else {
+                        arm.frame_floor(held).map(Some)
+                    }
+                };
+                min_opt(low(a)?, low(b)?)
+            }
             Expr::Const(_)
             | Expr::Str(_)
             | Expr::FConst(..)
@@ -371,8 +405,7 @@ impl Expr {
             | Expr::Bitcast(..)
             | Expr::Call(..)
             | Expr::Helper(..)
-            | Expr::Cond(_)
-            | Expr::Ternary(..) => None,
+            | Expr::Cond(_) => None,
         }
     }
 }

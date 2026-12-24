@@ -1,10 +1,10 @@
-use crate::isa::x86::Register;
+use crate::isa::x86::{ConditionCode, Register};
 
 use super::{
     BlockCheck, Claim, Disagreement, Grade, OUTSIDE_FLOAT, OVER_BUDGET, Replayed, Sampling,
-    TextCheck, Witness, replay_effects, replay_function, replay_tsv,
+    TextCheck, Witness, replay_effects, replay_function, replay_tsv, strays,
 };
-use crate::analysis::decompile::expr::{Expr, Flags, Op, UnOp};
+use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, UnOp};
 use crate::analysis::decompile::lift::{ArgAt, Effect, EffectKind};
 use crate::analysis::decompile::{Kept, decompile, decompile_with};
 use crate::analysis::{Analysis, Overlay};
@@ -1731,4 +1731,24 @@ fn a_call_through_a_32_bit_address_reads_the_wrapped_target() {
     ]);
     let r = replay_function(&any, &Analysis::compute(&any), 0x1000, 1);
     assert_eq!((r.proved, r.checked), (2, 2), "{}", replay_tsv(&r));
+}
+
+/// A store through a frame address strays below its floor, but one through a
+/// choice of a parameter and a frame address is compared where it lands.
+#[test]
+fn a_store_through_the_other_arm_of_a_choice_never_strays() {
+    let sp0 = 0x8000;
+    let local = Expr::Sp(-8);
+    let cond = Cond {
+        cc: Cc(ConditionCode::e),
+        flags: Flags::Unknown,
+    };
+    let param = Expr::Var(Key::Param(1));
+    let choice = Expr::Ternary(Box::new(cond), Box::new(param), Box::new(local.clone()));
+    let next = Expr::Bin(Op::Add, Box::new(choice.clone()), Box::new(Expr::Const(8)));
+    assert!(strays(&local, 0x7ff0, sp0, 64));
+    assert!(!strays(&local, 0x7ff8, sp0, 64));
+    for addr in [choice, next] {
+        assert!(!strays(&addr, 0x4000, sp0, 64));
+    }
 }
