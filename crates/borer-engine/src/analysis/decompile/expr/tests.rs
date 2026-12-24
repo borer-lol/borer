@@ -425,3 +425,132 @@ fn literals_compact() {
     assert_eq!(compact_literal("\"f.IsValid()\"", "x"), "\"f.IsValid()\"");
     assert_eq!(compact_literal("\"a/b.h\"", "x"), "\"a/b.h\"");
 }
+
+/// A variable points where the value assigned to it does.
+///
+/// The address stepped back by an index may land anywhere, one frame address
+/// less another is a length, and one rounded down is still an address.
+///
+/// # Panics
+///
+/// When a base or a floor is another.
+#[test]
+fn a_frame_pointer_stepped_back_has_no_floor() {
+    let minus = |l: &Expr, r: &Expr| Expr::Bin(Op::Sub, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, start) = (Key::Tmp(1), Expr::Sp(-0x20));
+    let p = Expr::Var(key);
+    let bit = super::mask(Expr::Var(Key::Param(0)), 1);
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&start));
+    assert_eq!(p.frame_base(&held), Some(-0x20));
+    assert_eq!(p.frame_floor(&held), Some(-0x20));
+    assert_eq!(minus(&start, &bit).frame_floor(&held), Some(-0x21));
+    assert_eq!(minus(&p, &start).frame_base(&held), None);
+    let masked = |m| Expr::Bin(Op::And, Box::new(p.clone()), Box::new(Expr::Const(m)));
+    for rounded in [masked(!15), masked(0xffff_fff0)] {
+        assert_eq!(rounded.frame_base(&held), Some(-0x20));
+        assert_eq!(rounded.frame_floor(&held), Some(-0x2f));
+    }
+    assert_eq!(masked(7).frame_base(&held), None);
+    held.join(key, held.of(&minus(&p, &bit)));
+    assert_eq!(p.frame_base(&held), Some(-0x20));
+    assert_eq!(p.frame_floor(&held), None);
+}
+
+/// A choice lands no lower than its arms do, less a parameter, and anywhere
+/// once one has no floor or may hold an address stored earlier.
+///
+/// # Panics
+///
+/// When a floor is another.
+#[test]
+fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
+    let held = super::reach::FramePointers::default();
+    let either = |a: Expr, b: Expr| {
+        let cond = super::Cond {
+            cc: super::Cc(crate::isa::x86::ConditionCode::e),
+            flags: super::Flags::Unknown,
+        };
+        Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b)).frame_floor(&held)
+    };
+    let param = Expr::Var(Key::Param(0));
+    let indexed = Expr::Bin(Op::Add, Box::new(Expr::Sp(-8)), Box::new(param.clone()));
+    assert_eq!(either(Expr::Sp(-8), Expr::Sp(-0x20)), Some(-0x20));
+    assert_eq!(either(param.clone(), Expr::Sp(-0x18)), Some(-0x18));
+    assert_eq!(either(indexed, Expr::Sp(-0x20)), None);
+    assert_eq!(either(param.clone(), param.clone()), None);
+    let loaded = Expr::Deref(Box::new(param), super::Ty::U64);
+    let result = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
+    for unknown in [Expr::Var(Key::Slot(-0x28)), loaded, result] {
+        assert_eq!(either(unknown, Expr::Sp(-0x18)), None);
+    }
+}
+
+/// What a callee may reach starts at the floor of the address it is given.
+///
+/// An array's own address indexed keeps the array's start. An address less
+/// an unbounded index and a variable with no floor may reach the whole
+/// frame, or from the base up where the frame's lowest offset is unknown.
+///
+/// # Panics
+///
+/// When an offset is another.
+#[test]
+fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
+    let bin = |op, l: &Expr, r: &Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, start, param) = (Key::Tmp(1), Expr::Sp(-0x20), Expr::Var(Key::Param(0)));
+    let p = Expr::Var(key);
+    let bit = super::mask(param.clone(), 1);
+    let lowest = Some(-0x78);
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&start));
+    assert_eq!(param.frame_escape(&held, lowest), None);
+    assert_eq!(p.frame_escape(&held, lowest), Some(-0x20));
+    let up = bin(Op::Add, &p, &Expr::Const(8));
+    assert_eq!(up.frame_escape(&held, lowest), Some(-0x20));
+    let back = bin(Op::Sub, &start, &bit);
+    assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
+    let indexed = bin(Op::Add, &start, &param);
+    assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
+    let scaled = bin(Op::Mul, &param, &Expr::Const(8));
+    let negated = Expr::Un(super::UnOp::Neg, Box::new(param));
+    let below = bin(Op::Sub, &start, &scaled);
+    for down in [
+        bin(Op::Add, &below, &bit),
+        below,
+        bin(Op::Add, &start, &bin(Op::Shl, &negated, &Expr::Const(3))),
+    ] {
+        assert_eq!(down.frame_escape(&held, lowest), lowest);
+    }
+    held.join(key, held.of(&bin(Op::Sub, &p, &bit)));
+    assert_eq!(p.frame_escape(&held, lowest), lowest);
+    assert_eq!(p.frame_escape(&held, None), Some(-0x20));
+}
+
+/// A variable two paths give a frame address lands no lower than either,
+/// and one only a path gives such an address may land anywhere, whichever
+/// path is met first.
+///
+/// # Panics
+///
+/// When a floor is another.
+#[test]
+fn a_frame_address_one_path_gives_has_no_floor() {
+    let (both, one) = (Key::Tmp(1), Key::Tmp(2));
+    let pointers = |given: &[(Key, i64)]| {
+        let mut held = super::reach::FramePointers::default();
+        for &(k, at) in given {
+            held.join(k, held.of(&Expr::Sp(at)));
+        }
+        held
+    };
+    let left = pointers(&[(both, -0x20), (one, -0x20)]);
+    let right = pointers(&[(both, -0x30)]);
+    for (first, then) in [(&left, &right), (&right, &left)] {
+        let mut met = first.clone();
+        met.meet(then);
+        assert_eq!(Expr::Var(both).frame_floor(&met), Some(-0x30));
+        assert_eq!(Expr::Var(one).frame_floor(&met), None);
+        assert_eq!(Expr::Var(one).frame_base(&met), Some(-0x20));
+    }
+}

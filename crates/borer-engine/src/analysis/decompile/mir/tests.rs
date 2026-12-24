@@ -110,6 +110,9 @@ fn an_operator_computes_at_the_width_it_holds() {
         run(32, &sdiv, &mut state(0xffff_fffa, 3)),
         Some(0xffff_fffe)
     );
+    let read = Expr::Deref(Box::new(rax()), Ty::U64);
+    let high = Expr::Bin(Op::Shr, Box::new(read), Box::new(Expr::Const(16)));
+    assert_eq!(run(32, &high, &mut state(0x10, 0)), Some(0x1514_1312));
 }
 
 /// A flags record compares at the width it was set at: `sub eax, ecx; je`

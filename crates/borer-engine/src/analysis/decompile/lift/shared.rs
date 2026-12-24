@@ -180,22 +180,23 @@ impl Exec<'_, '_> {
     ///
     /// * `key` - The register.
     fn show(&mut self, key: Key) {
-        let keeps = |v: &Expr| {
-            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_) | Key::Tmp(_)))
-                || Self::frame_base(v).is_some()
-        };
         if self.shown.contains(&key) || !self.env.vals.contains_key(&key) {
             return;
         }
         let written: Vec<Key> = self.written_with(&|k, _| k == key).into_iter().collect();
         for &k in &written {
-            let address = self.env.vals.get(&k).cloned();
-            if let Some(address) = address.filter(|v| Self::frame_base(v).is_some()) {
+            let address = self.env.vals.get(&k);
+            let address = address.filter(|v| v.frame_base(&self.env.pointers).is_some());
+            if let Some(address) = address.cloned() {
                 let held = self.hold_index(address, &written);
                 self.put([(k, held)]);
             }
         }
-        let kept = self.env.vals.get(&key).cloned().filter(keeps);
+        let keeps = |v: &&Expr| {
+            matches!(v, Expr::Const(_) | Expr::Var(Key::Param(_) | Key::Tmp(_)))
+                || v.frame_base(&self.env.pointers).is_some()
+        };
+        let kept = self.env.vals.get(&key).filter(keeps).cloned();
         self.materialize(key, &mut Vec::new(), None);
         let Some(at) = kept else {
             return;

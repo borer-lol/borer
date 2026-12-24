@@ -123,9 +123,11 @@ impl Exec<'_, '_> {
                         let k = Key::Reg(*r);
                         self.env.vals.contains_key(&k) || self.names_register(k)
                     });
+                if passed {
+                    self.note_escape(value.as_ref().unwrap_or(&Expr::Var(k)));
+                }
                 match value {
                     Some(e) if passed => {
-                        self.note_escape(&e);
                         out.push(e.render_argument(&n));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
@@ -169,9 +171,7 @@ impl Exec<'_, '_> {
                 }
                 held => held.cloned(),
             };
-            if let Some(e) = &value {
-                self.note_escape(e);
-            }
+            self.note_escape(value.as_ref().unwrap_or(&Expr::Var(k)));
             if self.call_through == Some(r) {
                 open = false;
             }

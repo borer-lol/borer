@@ -102,7 +102,7 @@ fn read_then(at: u8, store: &[u8]) -> String {
 /// # Panics
 ///
 /// When either is missing or they stand the other way round.
-fn ordered(text: &str, first: &str, then: &str) {
+pub(super) fn ordered(text: &str, first: &str, then: &str) {
     let after = text.split_once(first).map(|(_, rest)| rest);
     assert!(
         after.is_some_and(|rest| rest.contains(then)),
@@ -661,10 +661,11 @@ fn a_register_read_last_beside_a_memory_operand_keeps_its_value() {
 }
 
 /// A register that holds a slot's old value is read as it was beside a
-/// memory operand above that slot, whose small index is copied out.
+/// memory operand above that slot, whose small index is copied out only when
+/// the read writes a store out.
 #[test]
 fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
-    let p = program64(&[
+    let head = [
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
         0x48, 0x89, 0x0c, 0x24, // ASM: mov [rsp],rcx
         0x4d, 0x89, 0xca, // ASM: mov r10,r9
@@ -673,6 +674,9 @@ fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
         0x4d, 0x89, 0xc2, // ASM: mov r10,r8
         0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
         0x48, 0x89, 0x14, 0x24, // ASM: mov [rsp],rdx
+    ];
+    let above = [0x4c, 0x89, 0x4c, 0x24, 0x08]; // ASM: mov [rsp+8],r9
+    let tail = [
         0x4d, 0x89, 0xd3, // ASM: mov r11,r10
         0x49, 0x83, 0xe3, 0x01, // ASM: and r11,1
         0x4c, 0x8b, 0x11, // ASM: mov r10,[rcx]
@@ -680,11 +684,17 @@ fn a_store_below_a_computed_operand_stays_after_the_register_it_would_change() {
         0x4c, 0x31, 0xd0, // ASM: xor rax,r10
         0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
         0xc3, // ASM: ret
-    ]);
-    let text = lifted(&p, 0x1_4000_1000);
-    assert!(text.contains("(a1 + *(uint64_t*)(&local_18 + "), "{text}");
-    assert!(!text.contains("local_20"), "{text}");
-    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    ];
+    for (stored, line) in [
+        (&[][..], "(a1 + ((uint64_t*)&local_18)[r10 & 1])"),
+        (&above, "local_18 = a4;"),
+    ] {
+        let p = program64(&[&head, stored, &tail].concat());
+        let text = lifted(&p, 0x1_4000_1000);
+        assert!(text.contains(line), "{text}");
+        assert!(!text.contains("local_20"), "{text}");
+        replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    }
 }
 
 /// A register that holds a slot's old value is read before the store over
@@ -1760,4 +1770,158 @@ fn a_store_under_the_reach_of_a_bounded_index_stays_pending() {
     ordered(&text, "local_8 = a1;", "return ");
     assert!(!text.contains("local_10 = a2;"), "{text}");
     agreed_in(Code::Arm(&words));
+}
+
+/// A register that holds a frame address still names the frame once it is
+/// written out, so a store pending where it may point goes before the load.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_written_frame_address() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x83, 0xe1, 0x03, // ASM: and ecx,3
+        0x48, 0x8d, 0x04, 0xcc, // ASM: lea rax,[rsp+rcx*8]
+        0x48, 0x89, 0x14, 0x24, // ASM: mov [rsp],rdx
+        0x48, 0x8b, 0x08, // ASM: mov rcx,[rax]
+        0x48, 0x03, 0x08, // ASM: add rcx,[rax]
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_20 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    let arm64 = [
+        0xd100_43ff, // ASM: sub sp, sp, #0x10
+        0xf940_07e2, // ASM: ldr x2, [sp, #8]
+        0x9240_0042, // ASM: and x2, x2, #1
+        0x8b22_6fe3, // ASM: add x3, sp, x2, lsl #3
+        0x3900_27e0, // ASM: strb w0, [sp, #9]
+        0xf900_03e1, // ASM: str x1, [sp]
+        0xf940_0060, // ASM: ldr x0, [x3]
+        0x9100_43ff, // ASM: add sp, sp, #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    let arm = [
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe59d_2004, // ASM: ldr r2, [sp, #4]
+        0xe202_2001, // ASM: and r2, r2, #1
+        0xe08d_3102, // ASM: add r3, sp, r2, lsl #2
+        0xe5cd_0005, // ASM: strb r0, [sp, #5]
+        0xe58d_1000, // ASM: str r1, [sp]
+        0xe593_0000, // ASM: ldr r0, [r3]
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let riscv = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x0081_3603, // ASM: ld a2, 8(sp)
+        0x0016_7613, // ASM: andi a2, a2, 1
+        0x0036_1613, // ASM: slli a2, a2, 3
+        0x00c1_06b3, // ASM: add a3, sp, a2
+        0x00a1_04a3, // ASM: sb a0, 9(sp)
+        0x00b1_3023, // ASM: sd a1, 0(sp)
+        0x0006_b503, // ASM: ld a0, 0(a3)
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &arm64);
+    ordered(&text, "local_10 = a2;", "return ");
+    let text = lifted_words(Arch::Arm, &arm);
+    ordered(&text, "local_8 = a2;", "return ");
+    agreed_in(Code::Arm(&arm));
+    let text = lifted_words(Arch::RiscV64, &riscv);
+    ordered(&text, "local_10 = a2;", "return ");
+}
+
+/// An instruction that loads and stores at one address may write the base
+/// out before its store: a slot read earlier is still kept from the store.
+#[test]
+fn a_slot_is_read_before_an_update_through_a_written_frame_address() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+        0x83, 0xe0, 0x01, // ASM: and eax,1
+        0x48, 0x8d, 0x0c, 0xc4, // ASM: lea rcx,[rsp+rax*8]
+        0x4c, 0x8b, 0x0c, 0x24, // ASM: mov r9,[rsp]
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x4c, 0x01, 0x01, // ASM: add [rcx],r8
+        0x4c, 0x89, 0xc8, // ASM: mov rax,r9
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    unread_after(&lifted(&p, 0x1_4000_1000), "a3;", "local_10");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    let arm64 = [
+        0xd100_43ff, // ASM: sub sp, sp, #0x10
+        0xf940_07e2, // ASM: ldr x2, [sp, #8]
+        0x9240_0042, // ASM: and x2, x2, #1
+        0x8b22_6fe3, // ASM: add x3, sp, x2, lsl #3
+        0xf940_03e4, // ASM: ldr x4, [sp]
+        0xf900_07e0, // ASM: str x0, [sp, #8]
+        0xf821_0065, // ASM: ldadd x1, x5, [x3]
+        0xaa04_03e0, // ASM: mov x0, x4
+        0x9100_43ff, // ASM: add sp, sp, #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    let riscv = [
+        0xff01_0113, // ASM: addi sp, sp, -0x10
+        0x0081_3603, // ASM: ld a2, 8(sp)
+        0x0016_7613, // ASM: andi a2, a2, 1
+        0x0036_1613, // ASM: slli a2, a2, 3
+        0x00c1_06b3, // ASM: add a3, sp, a2
+        0x0001_3703, // ASM: ld a4, 0(sp)
+        0x00a1_3423, // ASM: sd a0, 8(sp)
+        0x00b6_b7af, // ASM: amoadd.d a5, a1, (a3)
+        0x0007_0513, // ASM: mv a0, a4
+        0x0101_0113, // ASM: addi sp, sp, 0x10
+        0x0000_8067, // ASM: ret
+    ];
+    for (arch, words) in [(Arch::Arm64, &arm64[..]), (Arch::RiscV64, &riscv)] {
+        unread_after(&lifted_words(arch, words), "a2;", "local_10");
+    }
+}
+
+/// A choice whose other arm is read back from a slot may be the lower frame
+/// address stored there, so a load through it may read any slot.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_choice_of_a_reloaded_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x58, // ASM: sub rsp,0x58
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x14000101d
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x30, // ASM: mov [rsp+0x30],rax
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0x4c, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],r8
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x48, 0x0f, 0x45, 0x44, 0x24, 0x30, // ASM: cmovne rax,[rsp+0x30]
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x58, // ASM: add rsp,0x58
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_30 = a3;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// An address rounded down still names the frame once it is written out, and
+/// reaches as far down as the bits cleared take it.
+#[test]
+fn a_store_is_written_out_before_a_load_through_a_rounded_frame_address() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0x24, 0x68, // ASM: lea rax,[rsp+0x68]
+        0x48, 0x83, 0xe0, 0xf0, // ASM: and rax,-0x10
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x140001017
+        0x48, 0x8d, 0x44, 0x24, 0x68, // ASM: lea rax,[rsp+0x68]
+        0x48, 0x89, 0x54, 0x24, 0x60, // ASM: mov [rsp+0x60],rdx
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_10 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }

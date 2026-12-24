@@ -978,9 +978,9 @@ impl<'a> Exec<'_, 'a> {
     ///
     /// # Arguments
     ///
-    /// * `e` - The value that escaped (an argument, a stored value, a store address).
+    /// * `e` - The value that escaped (an argument or a stored value).
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
-        if let Some(k) = e.min_sp() {
+        if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
         }
     }
@@ -1000,7 +1000,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `ty` - Its type, the temporary's declaration.
     /// * `keys` - The variables that may be written out ([`Exec::pending`]).
     pub(super) fn hold_pending_reads(&mut self, e: Expr, ty: Ty, keys: &[Key]) -> Expr {
-        if keys.iter().any(|k| e.may_read(*k)) {
+        if keys.iter().any(|k| e.may_read(*k, &self.env.pointers)) {
             self.tmp_of(&e, ty)
         } else {
             e
@@ -1019,7 +1019,9 @@ impl<'a> Exec<'_, 'a> {
         match addr {
             Expr::Sp(_) => addr,
             Expr::Bin(op @ (Op::Add | Op::Sub), l, r)
-                if Self::frame_base(&l).is_some() || Self::frame_base(&r).is_some() =>
+                if [&l, &r]
+                    .iter()
+                    .any(|e| e.frame_base(&self.env.pointers).is_some()) =>
             {
                 let l = self.hold_index(*l, keys);
                 let r = self.hold_index(*r, keys);
@@ -1278,7 +1280,6 @@ impl<'a> Exec<'_, 'a> {
     ///   ([`crate::analysis::decompile::expr::low_bits_read`]).
     pub(super) fn emit_store(&mut self, mut addr: Expr, ty: Ty, v: &Expr) {
         self.note_escape(v);
-        self.note_escape(&addr);
         let mut v = match ty {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
@@ -1365,7 +1366,7 @@ impl<'a> Exec<'_, 'a> {
         stack.push(key);
         self.protect_readers(key, stack, live);
         stack.pop();
-        self.protect_flags(&|e: &Expr| e.may_read(key));
+        self.protect_flag_readers(key);
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
@@ -1404,7 +1405,9 @@ impl<'a> Exec<'_, 'a> {
         }
         let class = self.env.class_of_expr(self.ctx, val);
         let (array, block) = (self.env.is_tls_array(val), self.env.is_tls_block(val));
+        let pointer = self.env.pointers.of(val);
         self.env.forget_object(key);
+        self.env.pointers.join(key, pointer);
         if let Some(c) = class {
             self.env.classes.insert(key, c);
         }
@@ -1654,7 +1657,7 @@ impl<'a> Exec<'_, 'a> {
     ///   in the text that changes it.
     /// * `bits` - Their width.
     fn clobber_around(&mut self, key: Key, loc: &mut Expr, flight: &mut [&mut Expr], bits: u8) {
-        let written = self.written_with(&|_, v| v.may_read(key));
+        let written = self.written_with(&|_, v| v.may_read(key, &self.env.pointers));
         let ty = Ty::from_bits(bits);
         let mut held: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
         let addr = match loc {
@@ -1717,7 +1720,10 @@ impl<'a> Exec<'_, 'a> {
         let mut add = self.hold_replaced(key, &read, bits);
         let read_after = self.flags_needed != 0;
         let mut known = Some(self.val(instr, 0)).filter(|old| {
-            read_after && !old.mentions(key) && !old.mem_dependent() && !old.reads_frame(&|_| true)
+            read_after
+                && !old.mentions(key)
+                && !old.mem_dependent()
+                && !old.reads_frame(&self.env.pointers, &|_| true)
         });
         let mut flight = vec![&mut add];
         flight.extend(known.as_mut());
@@ -1944,7 +1950,7 @@ impl<'a> Exec<'_, 'a> {
             .env
             .vals
             .iter()
-            .filter(|(k, v)| **k != key && v.may_read(key))
+            .filter(|(k, v)| **k != key && v.may_read(key, &self.env.pointers))
             .map(|(k, _)| *k)
             .collect();
         for x in readers {
@@ -1985,7 +1991,7 @@ impl<'a> Exec<'_, 'a> {
                         && **v != Expr::Var(**k)
                         && (first(**k, v)
                             || v.any_var(&|j| writes.contains(&j))
-                            || highest.is_some_and(|slot| v.may_read(slot)))
+                            || highest.is_some_and(|slot| v.may_read(slot, &self.env.pointers)))
                 })
                 .map(|(k, _)| *k)
                 .collect();
@@ -2190,6 +2196,17 @@ impl<'a> Exec<'_, 'a> {
         if self.assume.is_some_and(|(k, ..)| stale(&Expr::Var(k))) {
             self.assume = None;
         }
+    }
+
+    /// Copies pending flag operands that may read variable `key` into
+    /// temporaries before it changes ([`Exec::protect_flags`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    fn protect_flag_readers(&mut self, key: Key) {
+        let held = self.env.pointers.clone();
+        self.protect_flags(&|e: &Expr| e.may_read(key, &held));
     }
 
     /// Copies pending flag operands matching `pred` into temporaries so the
@@ -2475,6 +2492,7 @@ impl<'a> Exec<'_, 'a> {
         if self.emit {
             self.record(EffectKind::Assign(key, e.clone(), ty.bits()));
         }
+        self.env.pointers.join(key, self.env.pointers.of(e));
         Expr::Var(key)
     }
 
@@ -2489,7 +2507,7 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn clobber(&mut self, key: Key) {
         self.end_fact(&|e: &Expr| e.is_var(key));
         self.protect_readers(key, &mut Vec::new(), None);
-        self.protect_flags(&|e: &Expr| e.may_read(key));
+        self.protect_flag_readers(key);
         self.env.vals.remove(&key);
         self.env.forget_object(key);
         self.env.narrow.remove(&key);
@@ -2509,33 +2527,6 @@ impl<'a> Exec<'_, 'a> {
 /// * `bits` - The width written.
 fn replaces_register(bits: u8) -> bool {
     bits >= Ty::U32.bits()
-}
-
-/// Recognizes a write to the try level, `[ebp-4]`, in a 32-bit function
-/// with a registered handler: `mov` of a constant or a register, or the
-/// `or [ebp-4], -1` and `and [ebp-4], 0` the compiler prefers.
-///
-/// # Arguments
-///
-/// * `instr` - The instruction (operand 0 is the destination).
-/// * `bitness` - 32 or 64; only 32-bit code keeps a try level there.
-pub(in crate::analysis::decompile) fn try_level_store(instr: &Instruction, bitness: u32) -> bool {
-    bitness == 32
-        && matches!(
-            instr.mnemonic(),
-            Mnemonic::Mov | Mnemonic::Or | Mnemonic::And
-        )
-        && instr.op0_kind() == OpKind::Memory
-        && instr.memory_base() == Register::EBP
-        && instr.memory_index() == Register::None
-        && crate::disasm::displacement(instr, 32) == -4
-        && matches!(
-            instr.op1_kind(),
-            OpKind::Register
-                | OpKind::Immediate32
-                | OpKind::Immediate8to32
-                | OpKind::Immediate32to64
-        )
 }
 
 /// The bytes a new stack pointer makes room for below a tracked one, when

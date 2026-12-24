@@ -1,6 +1,9 @@
 //! Dataflow: liveness, phi placement at joins, and flags carried across blocks.
 
 use super::*;
+use readers::close_readers;
+
+mod readers;
 
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.
@@ -726,7 +729,7 @@ fn edge<'e>(
 ) -> Edge<'e> {
     let phis = phi_keys(out, succs, ins, live, processed, Some(current));
     let mut assigned: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(&out.vals, phis, |k| {
+    close_readers(out, phis, |k| {
         (!lift::is_register(k) || succs.iter().any(|&s| live.is_live(s, k))) && assigned.insert(k)
     });
     let written = |k: Key| Some((k, out.vals.get(&k)?));
@@ -734,6 +737,32 @@ fn edge<'e>(
         out,
         assigned: assigned.into_iter().filter_map(written).collect(),
     }
+}
+
+/// Returns what each predecessor of a join leaves over its edge ([`edge`]).
+///
+/// # Arguments
+///
+/// * `preds` - The predecessors that have run.
+/// * `outs` - OUT environments per block.
+/// * `succs` - Successor block indices per block.
+/// * `ins` - IN environments per block.
+/// * `live` - Liveness oracle.
+/// * `processed` - Which blocks the dataflow has run at least once.
+/// * `current` - The join and its IN, once nothing more is dropped from it.
+fn exits<'e>(
+    preds: &[usize],
+    outs: &'e [Env],
+    succs: &[Vec<usize>],
+    ins: &[Env],
+    live: &Live,
+    processed: &[bool],
+    current: (usize, &Env),
+) -> Vec<Edge<'e>> {
+    preds
+        .iter()
+        .map(|&p| edge(&outs[p], &succs[p], ins, live, processed, current))
+        .collect()
 }
 
 /// Forgets variable `k` in an environment, including flags that read it.
@@ -810,109 +839,15 @@ fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
         }
     }
     let mut marked: BTreeSet<Key> = phis.iter().copied().collect();
-    close_readers(&out.vals, phis, |x| marked.insert(x));
+    close_readers(out, phis, |x| marked.insert(x));
     let mut gone: BTreeSet<Key> = BTreeSet::new();
-    close_readers(&m.vals, marked.iter().copied().collect(), |x| {
+    close_readers(m, marked.iter().copied().collect(), |x| {
         m.vals.contains_key(&x) && gone.insert(x)
     });
     for x in gone {
         drop_key(m, x);
     }
     marked
-}
-
-/// Runs `take` over every variable whose value in `vals` may read a
-/// variable of `start` ([`Expr::may_read`]), or one `take` accepted.
-///
-/// A lone variable is answered by a scan; with more than one to ask
-/// about, or once a scan names a reader, the values are indexed by what
-/// each may read ([`ReadIndex`]), so each later question costs its
-/// readers. The index is of this one map, which no caller can swap.
-///
-/// # Arguments
-///
-/// * `vals` - The values, by variable.
-/// * `start` - The variables first asked about.
-/// * `take` - Tells whether a reader is new, so its own readers are asked
-///   about too.
-fn close_readers(vals: &BTreeMap<Key, Expr>, start: Vec<Key>, mut take: impl FnMut(Key) -> bool) {
-    let mut index = (start.len() > 1).then(|| ReadIndex::of(vals));
-    let mut work = start;
-    while let Some(k) = work.pop() {
-        let found = match &index {
-            Some(index) => index.readers(k),
-            None => {
-                let found: Vec<Key> = vals
-                    .iter()
-                    .filter(|&(&x, e)| x != k && e.may_read(k))
-                    .map(|(&x, _)| x)
-                    .collect();
-                if !found.is_empty() {
-                    index = Some(ReadIndex::of(vals));
-                }
-                found
-            }
-        };
-        work.extend(found.into_iter().filter(|&x| take(x)));
-    }
-}
-
-/// The values of an environment indexed by what each may read
-/// ([`Expr::reads`]).
-struct ReadIndex {
-    /// Per variable, the variables whose values name it.
-    names: BTreeMap<Key, Vec<Key>>,
-    /// The variables whose values read through a computed frame address,
-    /// each with the lowest slot that read reaches, ascending.
-    based: Vec<(i64, Key)>,
-}
-
-impl ReadIndex {
-    /// Returns the index of `vals`.
-    ///
-    /// # Arguments
-    ///
-    /// * `vals` - The values, by variable.
-    fn of(vals: &BTreeMap<Key, Expr>) -> Self {
-        let mut names: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
-        let mut based = Vec::new();
-        let mut read = Vec::new();
-        for (&x, e) in vals {
-            read.clear();
-            if let Some(b) = e.reads(&mut read) {
-                based.push((b, x));
-            }
-            read.sort_unstable();
-            read.dedup();
-            for &v in &read {
-                names.entry(v).or_default().push(x);
-            }
-        }
-        based.sort_unstable();
-        Self { names, based }
-    }
-
-    /// Lists the variables other than `k` whose values may read `k`, in no
-    /// set order.
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - The variable read.
-    fn readers(&self, k: Key) -> Vec<Key> {
-        self.names
-            .get(&k)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(
-                self.based
-                    .iter()
-                    .take_while(|&&(b, _)| Expr::base_reads(b, k))
-                    .map(|&(_, x)| x),
-            )
-            .filter(|&x| x != k)
-            .collect()
-    }
 }
 
 /// Folds `v = X;` directly followed by `return v;` into `return X;` when
@@ -1327,13 +1262,13 @@ pub(super) fn dataflow<L: Lifter>(
                     let assigned = forget_assigned(&mut m, &outs[p], phis);
                     held = held.filter(|(k, ..)| !assigned.contains(k));
                 }
+                let left = |m: &Env| exits(&active, &outs, succs, &ins, live, &processed, (b, m));
                 if joined && active.iter().any(|&p| outs[p].knows_object(ctx)) {
-                    let edges: Vec<Edge<'_>> = active
-                        .iter()
-                        .map(|&p| edge(&outs[p], &succs[p], &ins, live, &processed, (b, &m)))
-                        .collect();
-                    m.join_objects(ctx, &edges, last);
+                    m.join_objects(ctx, &left(&m), last);
                 }
+                let moved = active.iter().any(|&p| outs[p].moves_pointer(&m));
+                let paths = moved.then(|| left(&m));
+                m.join_pointers(paths.as_deref(), last);
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]
                     && !active.is_empty()
@@ -1444,7 +1379,7 @@ mod tests {
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::{self, FrameReads, edges};
+    use crate::analysis::decompile::lift::{self, BLOCK_TMP, Edge, FrameReads, edges};
     use crate::analysis::decompile::verify::Rng;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
@@ -1985,7 +1920,7 @@ mod tests {
             let readers: Vec<Key> = out
                 .vals
                 .iter()
-                .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k))
+                .filter(|(x, e)| **x != k && !marked.contains(*x) && e.may_read(k, &out.pointers))
                 .map(|(x, _)| *x)
                 .collect();
             marked.extend(readers.iter().copied());
@@ -1995,7 +1930,7 @@ mod tests {
             let readers: Vec<Key> = m
                 .vals
                 .iter()
-                .filter(|(x, e)| **x != k && e.may_read(k))
+                .filter(|(x, e)| **x != k && e.may_read(k, &m.pointers))
                 .map(|(x, _)| *x)
                 .collect();
             for x in readers {
@@ -2105,7 +2040,7 @@ mod tests {
     }
 
     /// Draws an environment of known values, with slot widths and, at
-    /// times, flags that read a variable.
+    /// times, flags that read a variable and one that holds a frame address.
     ///
     /// # Arguments
     ///
@@ -2121,6 +2056,10 @@ mod tests {
         }
         if draw.below(2) == 0 {
             env.flags = drawn_flags(draw, 1);
+        }
+        if draw.below(2) == 0 {
+            let at = env.pointers.of(&Expr::Sp(draw.pick(&[-48, -32, -24, -8])));
+            env.pointers.join(draw.pick(&KEYS), at);
         }
         env
     }
@@ -2152,6 +2091,45 @@ mod tests {
             assert_eq!(forget_assigned(&mut m, &out, phis), marked);
             assert_eq!(m, plain);
         }
+    }
+
+    /// A join no edge moves a pointer over keeps what the meet joined, which
+    /// is what its edges would give, less the blocks' own temporaries. Met
+    /// again in a loop, it loses no pointer it had.
+    #[test]
+    fn a_join_that_moves_no_pointer_keeps_what_the_meet_joined() {
+        let mut draw = Rng(0x2545_f491_4f6c_dd1d);
+        let own = Key::Tmp(BLOCK_TMP);
+        let mut kept = 0;
+        for _ in 0..2000 {
+            let mut outs = [drawn_env(&mut draw), drawn_env(&mut draw)];
+            let at = outs[0].pointers.of(&Expr::Sp(-8));
+            outs[0].pointers.join(own, at);
+            let met = outs[0].clone().meet(&outs[1]);
+            if outs.iter().any(|out| out.moves_pointer(&met)) {
+                continue;
+            }
+            let edges = outs.each_ref().map(|out| Edge {
+                out,
+                assigned: out
+                    .vals
+                    .iter()
+                    .filter(|&(k, v)| met.vals.get(k) != Some(v))
+                    .map(|(&k, v)| (k, v))
+                    .collect(),
+            });
+            let had = drawn_env(&mut draw);
+            let last = (draw.below(2) == 0).then_some(&had);
+            let (mut from_meet, mut from_edges) = (met.clone(), met);
+            from_meet.join_pointers(None, last);
+            from_edges.join_pointers(Some(&edges), last);
+            let points = |k: Key| from_meet.pointers.of(&Expr::Var(k)).is_some();
+            assert!(last.is_none_or(|l| l.pointers.entries().all(|(k, _)| points(k))));
+            assert_eq!(from_meet.pointers, from_edges.pointers);
+            assert_eq!(from_meet.pointers.of(&Expr::Var(own)), None);
+            kept += usize::from(from_meet.pointers != Env::unknown().pointers);
+        }
+        assert!(kept > 0);
     }
 
     /// The dataflow converges on a loop that swaps two pointers, instead of

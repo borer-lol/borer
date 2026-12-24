@@ -73,6 +73,7 @@ use crate::isa::x86::{
 
 use super::abi::Conv;
 use super::arch::{self, Lifter};
+use super::expr::reach::FramePointers;
 use super::expr::{
     CastKind, Cond, Expr, Flags, IntCast, Key, Op, TLS_BASE, Ty, UnOp, a64_code, either_width,
     fold, known_bits, unary,
@@ -82,14 +83,12 @@ use super::floats::{
 };
 use super::helper::{Helper, eval_call};
 use super::lift::region::STORE_BYTES_MAX;
-use super::lift::{
-    ArgAt, Call, Callee, Effect, EffectKind, Env, Exec, Routine, Shown, try_level_store,
-};
+use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
     Bench, EVAL_DEPTH, FRAME_SPAN, GOLDEN, REGION_MAX, REGS, REGS_32, Rng, STACK_WORDS, XMMS,
-    aligns_stack, low, sext, word,
+    aligns_stack, bin_width, low, sext, word,
 };
 use super::{Ctx, Kept, decompile_with, table_target};
 use crate::analysis::{Analysis, BasicBlock, Overlay, predecessors, striped_with};
@@ -1148,7 +1147,8 @@ fn covering(defs: &BTreeMap<i64, i64>, off: i64) -> impl Iterator<Item = i64> + 
 ///
 /// * `effects` - The block's statements.
 /// * `off` - The byte's frame offset.
-fn overwritten_first(effects: &[Effect], off: i64) -> bool {
+/// * `held` - The variables that hold a frame address at the block's entry.
+fn overwritten_first(effects: &[Effect], off: i64, held: &FramePointers) -> bool {
     let covers = |o: i64, n: u64| off >= o && off.abs_diff(o) < n;
     for e in effects {
         let mut reads: Vec<&Expr> = Vec::new();
@@ -1179,7 +1179,7 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
                         if covers(o, u64::from(ty.bits() / 8).max(1)) {
                             return false;
                         }
-                    } else if Exec::frame_base(a).is_some() {
+                    } else if a.frame_base(held).is_some() {
                         return false;
                     }
                     reads.push(a);
@@ -1608,7 +1608,8 @@ fn machine_word<M: Bench>(emu: &M, at: u64, n: u64, width: u8) -> Option<u64> {
 /// ([`Expr::frame_floor`]): the lift wrote out no slot there for it.
 ///
 /// An address that may reach any slot never strays, since the lift settles
-/// them all before the store.
+/// them all before the store, nor does a choice, whose arm taken may be no
+/// address into the frame.
 ///
 /// # Arguments
 ///
@@ -1617,9 +1618,10 @@ fn machine_word<M: Bench>(emu: &M, at: u64, n: u64, width: u8) -> Option<u64> {
 /// * `sp0` - The stack pointer at the function's entry.
 /// * `width` - The register width, 32 or 64.
 fn strays(addr: &Expr, at: u64, sp0: u64, width: u8) -> bool {
-    addr.frame_floor().is_some_and(|k| {
+    let held = FramePointers::default();
+    addr.frame_floor(&held).is_some_and(|k| {
         let past = at.wrapping_sub(sp0.wrapping_add_signed(k));
-        past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0
+        past.cast_signed().wrapping_shl(64 - u32::from(width)) < 0 && !addr.chooses_frame(&held)
     })
 }
 
@@ -1912,8 +1914,8 @@ impl<M: Bench> Text<'_, M> {
     }
 
     /// Evaluates an expression over the text's state, every operator at
-    /// the register width as the text's variables are; `None` for what
-    /// the replay cannot evaluate.
+    /// the width the text runs it at ([`bin_width`]); `None` for what the
+    /// replay cannot evaluate.
     ///
     /// # Arguments
     ///
@@ -2018,8 +2020,8 @@ impl<M: Bench> Text<'_, M> {
             }
             Expr::Bin(op, l, r) => {
                 let (a, b) = (self.eval_at(l, d)?, self.eval_at(r, d)?);
-                match fold(*op, Expr::Const(a), Expr::Const(b), w) {
-                    Expr::Const(v) => Some(v),
+                match fold(*op, Expr::Const(a), Expr::Const(b), bin_width(*op, l, w)) {
+                    Expr::Const(v) => Some(v & low(w)),
                     _ => None,
                 }
             }
@@ -3826,7 +3828,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         && (t.text.mem.contains_key(&x)
                             || (t.pending.contains(&x)
                                 && pending_live(x)
-                                && !overwritten_first(next, off))
+                                && !overwritten_first(next, off, &sin.pointers))
                             || (t.written.contains(&x) && defined(off)))
                 })
                 .map(|(_, x)| x)

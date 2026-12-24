@@ -901,7 +901,7 @@ impl Sym<'_> {
                 let fb = fl.max(fr);
                 term::float_bin(*op, fb, fb, &self.eval(l, d)?, &self.eval(r, d)?)
             }
-            Expr::Bin(op, l, r) => term::bin(*op, w, &self.eval(l, d)?, &self.eval(r, d)?),
+            Expr::Bin(op, l, r) => term::int_bin(*op, l, w, &self.eval(l, d)?, &self.eval(r, d)?),
             Expr::Un(UnOp::Neg, x) if self.un_width(x).is_some() => {
                 let fb = self.un_width(x).unwrap_or(64);
                 term::logic(
@@ -1288,7 +1288,7 @@ impl Lifted<'_> {
                 };
                 term::float_bin(*op, fl, fr, &self.eval(l, d)?, &self.eval(r, d)?)
             }
-            Expr::Bin(op, l, r) => term::bin(*op, w, &self.eval(l, d)?, &self.eval(r, d)?),
+            Expr::Bin(op, l, r) => term::int_bin(*op, l, w, &self.eval(l, d)?, &self.eval(r, d)?),
             Expr::Un(UnOp::Neg, inner) if float_bits(inner, temps).is_some() => {
                 let fb = float_bits(inner, temps).unwrap_or(64);
                 term::logic(
@@ -2614,7 +2614,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         && (text.mem.contains_key(&x)
                             || (pending.contains(&x)
                                 && pending_live(x)
-                                && !overwritten_first(next, off))
+                                && !overwritten_first(next, off, &sin.pointers))
                             || (machine.written.contains(&x) && defined(off)))
                 })
                 .map(|(_, x)| x)

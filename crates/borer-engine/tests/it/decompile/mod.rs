@@ -25,6 +25,7 @@ mod atomics;
 mod calls;
 mod classes;
 mod conditions;
+mod escapes;
 mod fast_fail;
 mod flags;
 mod floats;

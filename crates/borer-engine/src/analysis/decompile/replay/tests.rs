@@ -1,10 +1,11 @@
-use crate::isa::x86::Register;
+use crate::isa::x86::{ConditionCode, Register};
 
 use super::{
-    BlockCheck, Claim, Disagreement, Grade, OUTSIDE_FLOAT, OVER_BUDGET, Replayed, Sampling,
-    TextCheck, Witness, replay_effects, replay_function, replay_tsv,
+    BlockCheck, Claim, Disagreement, FramePointers, Grade, OUTSIDE_FLOAT, OVER_BUDGET, Replayed,
+    Sampling, TextCheck, Witness, overwritten_first, replay_effects, replay_function, replay_tsv,
+    strays,
 };
-use crate::analysis::decompile::expr::{Expr, Flags, Op, UnOp};
+use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp};
 use crate::analysis::decompile::lift::{ArgAt, Effect, EffectKind};
 use crate::analysis::decompile::{Kept, decompile, decompile_with};
 use crate::analysis::{Analysis, Overlay};
@@ -1731,4 +1732,75 @@ fn a_call_through_a_32_bit_address_reads_the_wrapped_target() {
     ]);
     let r = replay_function(&any, &Analysis::compute(&any), 0x1000, 1);
     assert_eq!((r.proved, r.checked), (2, 2), "{}", replay_tsv(&r));
+}
+
+/// A block that loads through a register its predecessor left pointing into
+/// the frame reads the slot before the store that overwrites it.
+#[test]
+fn a_load_through_a_held_frame_address_comes_before_the_overwrite() {
+    let pointer = Key::Reg(Register::RCX);
+    let load = Expr::Deref(Box::new(Expr::Var(pointer)), Ty::U64);
+    let block = [
+        Effect {
+            at: 0x1000,
+            kind: EffectKind::Assign(Key::Reg(Register::RAX), load, 64),
+        },
+        Effect {
+            at: 0x1003,
+            kind: EffectKind::Assign(Key::Slot(-8), Expr::Const(0), 64),
+        },
+    ];
+    let mut held = FramePointers::default();
+    assert!(overwritten_first(&block, -8, &held));
+    held.join(pointer, held.of(&Expr::Sp(-0x10)));
+    assert!(!overwritten_first(&block, -8, &held));
+}
+
+/// A store through a frame address strays below its floor, but one through a
+/// choice of a parameter and a frame address is compared where it lands.
+#[test]
+fn a_store_through_the_other_arm_of_a_choice_never_strays() {
+    let sp0 = 0x8000;
+    let local = Expr::Sp(-8);
+    let cond = Cond {
+        cc: Cc(ConditionCode::e),
+        flags: Flags::Unknown,
+    };
+    let param = Expr::Var(Key::Param(1));
+    let choice = Expr::Ternary(Box::new(cond), Box::new(param), Box::new(local.clone()));
+    let next = Expr::Bin(Op::Add, Box::new(choice.clone()), Box::new(Expr::Const(8)));
+    assert!(strays(&local, 0x7ff0, sp0, 64));
+    assert!(!strays(&local, 0x7ff8, sp0, 64));
+    for addr in [choice, next] {
+        assert!(!strays(&addr, 0x4000, sp0, 64));
+    }
+}
+
+/// The high half of a value read whole at 64 bits is shifted down in 32-bit
+/// code, where a store over its middle takes it.
+#[test]
+fn a_shift_of_a_64_bit_read_keeps_its_high_half_in_32_bit_code() {
+    let code = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x83, 0xec, 0x60, // ASM: sub esp, 0x60
+        0x8b, 0x7d, 0x08, // ASM: mov edi, [ebp+8]
+        0x66, 0x83, 0x3f, 0x05, // ASM: cmp word [edi], 5
+        0x72, 0x18, // ASM: jb 0x1027
+        0xf3, 0x0f, 0x7e, 0x07, // ASM: movq xmm0, [edi]
+        0x8b, 0x47, 0x08, // ASM: mov eax, [edi+8]
+        0x8d, 0x7d, 0xc0, // ASM: lea edi, [ebp-0x40]
+        0x66, 0x0f, 0xd6, 0x45, 0xc0, // ASM: movq [ebp-0x40], xmm0
+        0xff, 0x4d, 0xc2, // ASM: dec dword [ebp-0x3e]
+        0x89, 0x45, 0xc8, // ASM: mov [ebp-0x38], eax
+        0x89, 0x7d, 0x88, // ASM: mov [ebp-0x78], edi
+        0x33, 0xc9, // ASM: xor ecx, ecx
+        0x0f, 0xb7, 0x4f, 0x0a, // ASM: movzx ecx, word [edi+0xa]
+        0x8b, 0x07, // ASM: mov eax, [edi]
+        0x03, 0xc1, // ASM: add eax, ecx
+        0x8b, 0xe5, // ASM: mov esp, ebp
+        0x5d, // ASM: pop ebp
+        0xc3, // ASM: ret
+    ];
+    agrees(&x86(&code), 0x1000);
 }

@@ -792,6 +792,24 @@ fn a_32_bit_shift_chain_is_evaluated_at_32_bits() {
     }
 }
 
+/// `mov eax, [esp-0xe]` over an 8-byte copy of the first two arguments is
+/// that copy shifted down by 16, with the second argument's low half on top.
+#[test]
+fn a_shift_of_a_64_bit_read_is_evaluated_at_64_bits() {
+    let mut p = Program::raw_x64(&[
+        0xf3, 0x0f, 0x7e, 0x44, 0x24, 0x04, // ASM: movq xmm0, [esp+4]
+        0x66, 0x0f, 0xd6, 0x44, 0x24, 0xf0, // ASM: movq [esp-0x10], xmm0
+        0x8b, 0x44, 0x24, 0xf2, // ASM: mov eax, [esp-0xe]
+        0xc3, // ASM: ret
+    ]);
+    p.arch = Arch::X86;
+    p.is_64 = false;
+    let v = verify(&p, &Analysis::compute(&p), &[0x1000], 1);
+    assert_eq!(v.checked, 1, "{}", verify_tsv(&v));
+    assert!(v.compared > 0, "{}", verify_tsv(&v));
+    assert_eq!(kinds(&v), [], "{}", verify_tsv(&v));
+}
+
 /// A report says an agreement over the x87 stack is at f64: the x87 line
 /// counts the checked blocks that touch it, and a check over none says
 /// nothing of it.
