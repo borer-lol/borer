@@ -60,7 +60,7 @@ line names it with its own last line. The memory lives beside the build
 ignore it, and a build step is never skipped, since cargo answers an
 up-to-date one in a second anyway.
 
-A linked worktree builds in its own `target-worktrees/<name>` directory
+A linked worktree builds in its own `target-worktrees/<git-id>` directory
 beside the main checkout unless `CARGO_TARGET_DIR` says otherwise
 (`shared_target`): two checkouts of one workspace write the same artifact
 names, so sharing the main `target` would link one checkout's crates into
@@ -346,18 +346,15 @@ def git(*args: str) -> str:
 def shared_target() -> str | None:
     """A linked worktree's own target directory beside the main checkout's.
 
-    A worktree's own `.git` is a file naming the common directory; the main
-    checkout's is that directory itself. Each worktree builds into
-    `target-worktrees/<name>` next to the main checkout, never into the main
-    `target`: cargo hashes a workspace's own crates by their path inside the
-    workspace, so two checkouts of the same workspace write the same artifact
-    names, and one checkout's build would link the other's crates.
+    Git gives each linked worktree its own directory under `.git/worktrees`,
+    even when two checkout paths end in the same name. Use that directory's
+    name for the build so the worktrees keep separate cargo artifacts.
     """
     git_dir = git("rev-parse", "--absolute-git-dir")
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if not git_dir or not common or Path(git_dir) == Path(common):
         return None
-    return str(Path(common).parent / "target-worktrees" / ROOT.name)
+    return str(Path(common).parent / "target-worktrees" / Path(git_dir).name)
 
 
 SEEDED = (
@@ -867,10 +864,13 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
     return first, rest
 
 
-def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wide: bool) -> str:
+def schedule(
+    steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs | None, wide: bool
+) -> str:
     """Runs `steps`, each once the steps it needs have passed, and returns
     the name of the first that failed, empty when none did.
 
+    With no `inputs`, steps run without computing cache keys.
     A step that passed before over the same inputs is `[cache]`d and counts
     as passed; one that passed over part of what it checks is not
     remembered. `wide` starts every step that may start, but no more than
@@ -892,7 +892,7 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
                         break
                     if any(n in planned and n not in passed for n in s.needs):
                         continue
-                    if cache.hit(s.name, inputs.key(s)):
+                    if inputs is not None and cache.hit(s.name, inputs.key(s)):
                         print(f"[cache] {s.name}", flush=True)
                         pending.remove(s)
                         passed.add(s.name)
@@ -912,7 +912,8 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
                     match f.result():
                         case Outcome.PASSED:
                             passed.add(s.name)
-                            cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
+                            if inputs is not None:
+                                cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
                         case Outcome.PARTIAL:
                             passed.add(s.name)
                         case Outcome.FAILED:
@@ -969,12 +970,16 @@ def main(argv: list[str]) -> int:
         print(f"\nGATE FAILED at: {failed} ({took:.0f}s); every step's log is in {runner.logs}")
         return 1
 
+    def run(steps: list[Step]) -> str:
+        inputs = Inputs() if use_cache and any(s.inputs is not None for s in steps) else None
+        return schedule(steps, runner, cache, inputs, wide)
+
     # fmt rewrites files, so each first step's inputs are read after the one
     # before it, and the rest's after them all.
     for s in first:
-        if failed := schedule([s], runner, cache, Inputs(), wide):
+        if failed := run([s]):
             return finish(failed)
-    return finish(schedule(rest, runner, cache, Inputs(), wide))
+    return finish(run(rest))
 
 
 if __name__ == "__main__":
