@@ -54,7 +54,7 @@ pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use crossing::LocalFlags;
 pub(in crate::analysis::decompile) use effects::*;
 pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_reading};
-pub(in crate::analysis::decompile) use held::{Held, visit_held};
+pub(in crate::analysis::decompile) use held::{Content, Held, visit_held};
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};

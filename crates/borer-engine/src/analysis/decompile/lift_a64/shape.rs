@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use super::super::abi;
 use super::super::expr::{Expr, Key, Ty};
-use super::super::lift::{self, Env, Held, visit_held};
+use super::super::lift::{self, Content, Env, Held, visit_held};
 use super::super::{
     Ctx, Declaration, PATHS_MAX, Shape, Witness, declared_arity, new_ctx, pointee_type,
 };
@@ -268,25 +268,23 @@ fn kernel_reads(ctx: &Ctx<'_>, g: Walked<'_>) -> BTreeMap<u64, Vec<Reg>> {
     }
     let step = |held: &mut Held<usize>, _: Option<&Insn>, i: &Insn| {
         if enters(i) {
-            held.remove(&0);
+            held.insert(0, None);
         } else {
             follow_constants(held, i);
         }
     };
     visit_held(g.code, g.succs, g.entry, step, |held, i| {
-        let name = held
-            .get(&SYSCALL_NR)
+        let number = held.get(&SYSCALL_NR).copied().flatten();
+        let name = number
             .filter(|_| enters(i))
-            .and_then(|&nr| a64_syscall_name(nr))
+            .and_then(a64_syscall_name)
             .filter(|n| !matches!(*n, "exit" | "exit_group"));
         let Some(arity) = name.and_then(lift::KernelArity::of) else {
             return;
         };
-        let selector = arity
-            .fixed()
-            .checked_sub(1)
-            .and_then(|last| held.get(&last));
-        let count = arity.possible(selector.copied());
+        let last = arity.fixed().checked_sub(1);
+        let selector = last.map_or(Content::Computed, |last| Content::of(held, &last));
+        let count = arity.possible(selector);
         reads.insert(i.va, (0..INT_ARGS).take(count).map(Reg::X).collect());
     });
     reads
