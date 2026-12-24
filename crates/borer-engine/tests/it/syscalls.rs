@@ -294,6 +294,31 @@ fn another_systems_arm_calls_stay_unmodeled() {
     assert!(!out.contains("getpid"), "{out}");
 }
 
+/// The registers Linux takes the arguments of `int 0x80` in are none of
+/// another system's: a BSD's are on the stack, so its call shows the number
+/// alone.
+#[test]
+fn another_systems_int80_shows_its_number_alone() {
+    let text = |system| {
+        let mut p = raw_elf(
+            Arch::X86,
+            &[
+                0xbb, 0x05, 0x00, 0x00, 0x00, // ASM: mov ebx,5
+                0xb8, 0x11, 0x00, 0x00, 0x00, // ASM: mov eax,17
+                0xcd, 0x80, // ASM: int 0x80
+                0xc3, // ASM: ret
+            ],
+        );
+        p.headers.system = system;
+        let a = Analysis::compute(&p);
+        decompile(&p, &a, &Overlay::default(), 0x1000).expect("decompiles")
+    };
+    let linux = text(ElfSystem::Linux);
+    assert!(linux.contains("syscall(17, 5"), "{linux}");
+    let other = text(ElfSystem::Other("OpenBSD (ABI note)".to_owned()));
+    assert!(other.contains("syscall(17)"), "{other}");
+}
+
 /// A static ELF with no imports reports network and process capability
 /// from its `socket`, `connect` and `execve` syscalls.
 ///

@@ -919,6 +919,13 @@ impl Program {
         self.format == BinaryFormat::Elf && !self.calls_another_system()
     }
 
+    /// Tells whether a run of the program answers its system calls as Linux
+    /// does: it is for Linux ([`Program::calls_linux`]), or code of no file
+    /// format, which names no system and is run as Linux's.
+    pub(crate) fn runs_as_linux(&self) -> bool {
+        self.calls_linux() || self.format == BinaryFormat::Raw
+    }
+
     /// Tells whether the file states that the kernel its system calls enter
     /// is not Linux.
     pub(crate) fn calls_another_system(&self) -> bool {
