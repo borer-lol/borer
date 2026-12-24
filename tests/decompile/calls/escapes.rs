@@ -5,6 +5,7 @@ use borer_engine::analysis::Analysis;
 use borer_engine::program::{Arch, BinaryFormat, Program};
 
 use crate::decompiled::{program64, replays_clean};
+use crate::program32;
 use crate::raw;
 use crate::values::overlaps::{lifted, lifted_words, ordered};
 
@@ -340,6 +341,31 @@ fn a_store_is_written_out_before_a_call_once_a_packed_register_leaked_its_addres
     let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "local_10 = a3;", "sub_14000102d(");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// So does the low lane of a packed value computed from the address, which
+/// may point below the slot it is computed from.
+#[test]
+fn a_store_is_written_out_before_a_call_once_a_packed_difference_leaked_its_address() {
+    let p = program32(&[
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[esp+0x14]
+        0x89, 0x44, 0x24, 0x04, // ASM: mov [esp+4],eax
+        0x8b, 0x54, 0x24, 0x18, // ASM: mov edx,[esp+0x18]
+        0x8b, 0x4c, 0x24, 0x1c, // ASM: mov ecx,[esp+0x1c]
+        0x8d, 0x44, 0x24, 0x08, // ASM: lea eax,[esp+8]
+        0x66, 0x0f, 0x6e, 0xc0, // ASM: movd xmm0,eax
+        0x66, 0x0f, 0x6e, 0xc9, // ASM: movd xmm1,ecx
+        0x66, 0x0f, 0xfa, 0xc1, // ASM: psubd xmm0,xmm1
+        0x66, 0x0f, 0x7e, 0x02, // ASM: movd [edx],xmm0
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xe8, 0x04, 0x00, 0x00, 0x00, // ASM: call 0x401032
+        0x83, 0xc4, 0x10, // ASM: add esp,0x10
+        0xc3, // ASM: ret
+        0x8b, 0x01, // ASM: mov eax,[ecx]
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x40_1000), "local_c = a1;", "sub_401032(");
 }
 
 /// So does a push onto a stack that is not the frame.
