@@ -62,6 +62,91 @@ impl Gate {
     }
 }
 
+/// A system call the C library declares with a variable list, and what the
+/// kernel's own function of that name reads.
+///
+/// The kernel's functions take no variable list (`SYSCALL_DEFINE3(open,
+/// ...)`): each reads its own count of registers and never one past it,
+/// and some calls read fewer, as one they are passed before the list says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VariadicCall {
+    /// `fcntl(fd, cmd, arg)`.
+    Fcntl,
+    /// `ioctl(fd, cmd, arg)`.
+    Ioctl,
+    /// `open(filename, flags, mode)`.
+    Open,
+    /// `openat(dfd, filename, flags, mode)`.
+    OpenAt,
+    /// `prctl(option, arg2, arg3, arg4, arg5)`.
+    Prctl,
+}
+
+impl VariadicCall {
+    /// Returns the call a system call's name names, `None` for any other.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name, as the syscall tables give it.
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "fcntl" => Self::Fcntl,
+            "ioctl" => Self::Ioctl,
+            "open" => Self::Open,
+            "openat" => Self::OpenAt,
+            "prctl" => Self::Prctl,
+            _ => return None,
+        })
+    }
+
+    /// Returns how many arguments the kernel's function takes.
+    pub(crate) const fn count(self) -> usize {
+        match self {
+            Self::Fcntl | Self::Ioctl | Self::Open => 3,
+            Self::OpenAt => 4,
+            Self::Prctl => 5,
+        }
+    }
+
+    /// Tells whether the kernel leaves the variable list unread when the
+    /// last argument before it is `selector`.
+    ///
+    /// An open reads a mode only to create a file (`O_CREAT`,
+    /// `O_TMPFILE`), and the `fcntl` commands that only ask take no
+    /// argument. What an `ioctl` or a `prctl` reads is its driver's or its
+    /// option's own.
+    ///
+    /// # Arguments
+    ///
+    /// * `selector` - The flags or the command.
+    pub(crate) const fn leaves_rest(self, selector: u64) -> bool {
+        /// `O_CREAT` and the bit of `O_TMPFILE` that is its own.
+        const CREATES: u64 = 0x40 | 0x40_0000;
+        /// Reads the descriptor's flags.
+        const F_GETFD: u64 = 1;
+        /// Reads the file's status flags.
+        const F_GETFL: u64 = 3;
+        /// Reads who is signalled for input.
+        const F_GETOWN: u64 = 9;
+        /// Reads the signal sent for input.
+        const F_GETSIG: u64 = 11;
+        /// Reads the lease held.
+        const F_GETLEASE: u64 = 1025;
+        /// Reads a pipe's size.
+        const F_GETPIPE_SZ: u64 = 1032;
+        /// Reads a memory file's seals.
+        const F_GET_SEALS: u64 = 1034;
+        match self {
+            Self::Open | Self::OpenAt => selector & CREATES == 0,
+            Self::Fcntl => matches!(
+                selector,
+                F_GETFD | F_GETFL | F_GETOWN | F_GETSIG | F_GETLEASE | F_GETPIPE_SZ | F_GET_SEALS
+            ),
+            Self::Ioctl | Self::Prctl => false,
+        }
+    }
+}
+
 /// One place a program enters the Linux kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyscallSite {

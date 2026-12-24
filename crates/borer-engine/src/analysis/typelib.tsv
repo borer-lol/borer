@@ -314,6 +314,7 @@ inflateReset2	c	int	-	struct z_stream_s *strm|int windowBits	-
 inflateSetDictionary	c	int	-	struct z_stream_s *strm|const unsigned char *dictionary|unsigned int dictLength	-
 inflateSync	c	int	-	struct z_stream_s *strm	-
 inflateValidate	c	int	-	struct z_stream_s *strm|int check	-
+ioctl	posix	int	-	int fd|unsigned long request|...	-|-|-
 keybd_event	win	void	-	BYTE bVk|BYTE bScan|DWORD dwFlags|ULONG_PTR dwExtraInfo	-
 kill	posix	int	-	pid_t pid|int sig	-|signal
 listen	posix	int	-	int sockfd|int backlog	-
