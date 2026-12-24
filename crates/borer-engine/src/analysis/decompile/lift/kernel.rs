@@ -76,7 +76,9 @@ impl Exec<'_, '_> {
     /// or one the block does not set, is the C library's `syscall(nr,
     /// ...)` with the registers set since the last call. The result is in
     /// `rax`, so an equality the block starts under of `rax` ends here
-    /// ([`Exec::clobber`]). The kernel leaves the argument registers as they were, so
+    /// ([`Exec::clobber`]). An `int 0x80` of another system takes its
+    /// arguments elsewhere (a BSD's on the stack), so it shows its number
+    /// alone. The kernel leaves the argument registers as they were, so
     /// they are the call's preserved registers ([`Exec::preserved`]); any
     /// other volatile value is forgotten, as after any call.
     ///
@@ -103,7 +105,8 @@ impl Exec<'_, '_> {
         let regs: &[Register] = match gate {
             KernelGate::Syscall if windows => &NT_ARGS,
             KernelGate::Syscall => &SYSCALL_ARGS,
-            KernelGate::Int80 => &INT80_ARGS,
+            KernelGate::Int80 if self.ctx.program.runs_as_linux() => &INT80_ARGS,
+            KernelGate::Int80 => &[],
         };
         let raxk = self.canon(self.rax());
         let nr = match self.env.vals.get(&raxk) {

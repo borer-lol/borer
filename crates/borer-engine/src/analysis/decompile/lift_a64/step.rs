@@ -385,7 +385,8 @@ impl Lift<'_, '_> {
     ///
     /// An exit number (`93` or `94`) ends the run. `write` (`64`) returns
     /// the count in `x2`. Every other number returns zero in `x0`. `hvc`,
-    /// `smc`, any other immediate and another system's call stay unmodeled.
+    /// `smc`, any other immediate and a call in an image that is not
+    /// Linux's stay unmodeled.
     ///
     /// A Linux image's `x8` set to a number the generic table names, other
     /// than an exit, whose name the C library declares, is that call:
@@ -396,7 +397,7 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The supervisor call.
     fn supervisor(&mut self, i: &Insn) -> Option<()> {
-        if i.mnemonic != Mnemonic::Svc || self.ex.ctx.program.calls_another_system() {
+        if i.mnemonic != Mnemonic::Svc || !self.ex.ctx.program.calls_linux() {
             return None;
         }
         let Opnd::Imm(0) = i.operands[0] else {
@@ -405,7 +406,6 @@ impl Lift<'_, '_> {
         let nr = self.read(Reg::X(8));
         if let Expr::Const(n) = nr
             && !matches!(n, 93 | 94)
-            && self.ex.ctx.program.calls_linux()
             && let Some(name) = crate::emulate::a64::a64_syscall_name(n)
             && let Some(d) = crate::analysis::typelib::declared(name, BinaryFormat::Elf)
         {

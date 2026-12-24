@@ -248,7 +248,7 @@ fn exclusive_stores_are_a_store_and_a_zero_status() {
 }
 
 /// `mrs` and `msr` of `TPIDR_EL0` and `NZCV` are moves, not an `/* asm */`
-/// line. `svc #0` is the exit test and the `write` count. Another
+/// line. `svc #0` of an ELF is the exit test and the `write` count. Another
 /// immediate stays `/* asm */`.
 ///
 /// The system-register words are the emulate case `system`. A check starts
@@ -267,12 +267,15 @@ fn system_registers_are_the_thread_pointer_and_the_flags() {
     let r = replay_function(&p, &a, entry, 1);
     assert!(r.checked > 0, "{}", replay_tsv(&r));
     assert!(r.wrong().is_empty(), "{text}\n{}", replay_tsv(&r));
-    let (sp, sa, svc) = decompiled_words(&[
-        // ASM: svc #0
-        0xd400_0001,
-        // ASM: ret
-        0xd65f_03c0,
-    ]);
+    let (sp, sa, svc) = decompiled_as(
+        BinaryFormat::Elf,
+        &[
+            // ASM: svc #0
+            0xd400_0001,
+            // ASM: ret
+            0xd65f_03c0,
+        ],
+    );
     assert!(!svc.contains("/* asm"), "{svc}");
     assert!(svc.contains("== 93 ||"), "{svc}");
     assert!(svc.contains("== 64 ?"), "{svc}");
@@ -290,6 +293,26 @@ fn system_registers_are_the_thread_pointer_and_the_flags() {
         0xd65f_03c0,
     ]);
     assert!(other.contains("/* asm: svc"), "{other}");
+}
+
+/// `svc #0` in a PE, a Mach-O or code of no format is no Linux call: it
+/// stays its assembly, and `x0` is no longer the argument.
+#[test]
+fn a_supervisor_call_outside_an_elf_stays_unmodeled() {
+    for format in [BinaryFormat::Pe, BinaryFormat::MachO, BinaryFormat::Raw] {
+        let (_, _, text) = decompiled_as(
+            format,
+            &[
+                // ASM: svc #0
+                0xd400_0001,
+                // ASM: ret
+                0xd65f_03c0,
+            ],
+        );
+        assert!(text.contains("/* asm: svc #0x0 */"), "{format:?}: {text}");
+        assert!(!text.contains("== 93"), "{format:?}: {text}");
+        assert!(!text.contains("== 64"), "{format:?}: {text}");
+    }
 }
 
 /// `msr TPIDR_EL0` keeps the value it captured when a later `mrs` writes

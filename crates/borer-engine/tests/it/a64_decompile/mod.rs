@@ -14,7 +14,7 @@ use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::decompile::replay::{Claim, replay_function, replay_tsv};
 use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::program::{Arch, Feature, Program, Section, Symbol, SymbolKind};
+use borer_engine::program::{Arch, BinaryFormat, Feature, Program, Section, Symbol, SymbolKind};
 
 mod conversions;
 mod floats;
@@ -283,8 +283,19 @@ const EXCLUSIVE_CASE: [u32; 10] = [
 ///
 /// * `words` - The routine.
 fn decompiled_words(words: &[u32]) -> (Program, Analysis, String) {
+    decompiled_as(BinaryFormat::Raw, words)
+}
+
+/// [`decompiled_words`] of an image in a file format.
+///
+/// # Arguments
+///
+/// * `format` - The format.
+/// * `words` - The routine.
+fn decompiled_as(format: BinaryFormat, words: &[u32]) -> (Program, Analysis, String) {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let p = crate::raw::image(Arch::Arm64, &code, &[]);
+    let mut p = crate::raw::image(Arch::Arm64, &code, &[]);
+    p.format = format;
     let a = Analysis::compute(&p);
     let entry = p.entry.expect("the image is entered at its code");
     let text = decompile(&p, &a, &Overlay::default(), entry).unwrap_or_default();
