@@ -14,7 +14,9 @@
 
 use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
 use borer_engine::analysis::decompile::{checked_header, decompile, decompile_raw};
-use borer_engine::analysis::render::{capability_map_tsv, disasm_function, function_summary};
+use borer_engine::analysis::render::{
+    capability_map_tsv, disasm_function, function_summary, triage_tsv,
+};
 use borer_engine::analysis::syscalls::{Gate, syscall_sites};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::headers::ElfSystem;
@@ -222,6 +224,26 @@ fn another_systems_calls_take_no_linux_name() {
             (ElfSystem::Unstated | ElfSystem::Linux, None) => {}
             (named, _) => panic!("{stated:?} reads as {named:?}"),
         }
+    }
+}
+
+/// A file that hides its system calls behind another system's name is said
+/// to: the triage names the system, what states it and how many calls it
+/// leaves out. One changed byte does not make Linux refuse the file.
+#[test]
+fn the_triage_says_whose_system_calls_are_left_unnamed() {
+    for (abi, said) in [(0, false), (9, true)] {
+        let bytes = stating(abi, NOTE, &note("none", &[0; 4]));
+        let p = Program::from_bytes(std::path::PathBuf::from("stated.elf"), bytes)
+            .expect("the image loads");
+        let a = Analysis::compute(&p);
+        let out = triage_tsv(&p, &a, &Overlay::default());
+        assert_eq!(
+            out.contains("states FreeBSD (OSABI 9), not Linux: 4 system calls left unnamed"),
+            said,
+            "{out}"
+        );
+        assert_eq!(out.contains("not Linux"), said, "{out}");
     }
 }
 
