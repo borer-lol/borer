@@ -34,6 +34,18 @@ fn compare_is_gone(code: &[u8]) {
     assert!(!text.contains(" > "), "{text}");
 }
 
+/// Requires that a function reads its x87 compare as the one of the double
+/// at `[esp+0xc]` and the one at `[esp+0x14]`, in that order.
+///
+/// # Arguments
+///
+/// * `code` - A 32-bit function that tests whether the first is greater.
+fn reads_the_compare(code: &[u8]) {
+    let text = lifted(&program32(code), ENTRY);
+    assert!(!text.contains("asm:"), "{text}");
+    assert!(text.contains("isgreater(a3, a5)"), "{text}");
+}
+
 /// A store over an operand of an SSE compare leaves the compare the value
 /// it read, in a `double`: a word of a 32-bit program holds half of it.
 #[test]
@@ -256,11 +268,35 @@ fn a_later_block_reads_the_compare_ah_holds() {
         0xc3, // ASM: ret
     ];
     for (before, after) in [(&[][..], &[][..]), (&stored, &[]), (&[], &stored)] {
-        let code = [&compared[..], before, &branched, after, &greater].concat();
-        let text = lifted(&program32(&code), ENTRY);
-        assert!(!text.contains("asm:"), "{text}");
-        assert!(text.contains("isgreater(a3, a5)"), "{text}");
+        reads_the_compare(&[&compared[..], before, &branched, after, &greater].concat());
     }
+}
+
+/// `ah` hands an x87 compare to one block while a second, which another
+/// path leads to as well, has the text write `eax` out. The first still
+/// reads the status word itself, not the name it was given.
+#[test]
+fn a_later_block_reads_the_compare_ah_holds_beside_a_join() {
+    reads_the_compare(&[
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+        0x33, 0xc0, // ASM: xor eax,eax
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x16, // ASM: je to the test
+        0xdd, 0x44, 0x24, 0x0c, // ASM: fld qword [esp+0xc]
+        0xdc, 0x5c, 0x24, 0x14, // ASM: fcomp qword [esp+0x14]
+        0xdf, 0xe0, // ASM: fnstsw ax
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x08, // ASM: je to the test
+        0x9e, // ASM: sahf
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+        0xf6, 0xc4, 0x01, // ASM: test ah,1
+        0x0f, 0x95, 0xc0, // ASM: setne al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0xc3, // ASM: ret
+    ]);
 }
 
 /// Two reads of the status word are two values: a register that keeps the
