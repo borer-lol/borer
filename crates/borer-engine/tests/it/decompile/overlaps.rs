@@ -1369,6 +1369,33 @@ fn an_a32_conditional_value_is_read_before_the_register_it_names_is_written_out(
     reads_the_old(&text, "r12", "local_4", " = ");
 }
 
+/// The bytes a dword copy leaves over are copied past the dwords: the count
+/// that advances the pointers is written out before the first copy changes
+/// the memory it was read from.
+#[test]
+fn a_count_read_from_memory_is_written_out_before_the_copy_it_advances() {
+    let text = lifted(
+        &program32(&[
+            0x56, // ASM: push esi
+            0x57, // ASM: push edi
+            0x8b, 0x74, 0x24, 0x0c, // ASM: mov esi,[esp+0xc]
+            0x8b, 0x7c, 0x24, 0x10, // ASM: mov edi,[esp+0x10]
+            0x8b, 0x4e, 0x08, // ASM: mov ecx,[esi+8]
+            0x8b, 0xd1, // ASM: mov edx,ecx
+            0xc1, 0xe9, 0x02, // ASM: shr ecx,2
+            0xf3, 0xa5, // ASM: rep movsd
+            0x8b, 0xca, // ASM: mov ecx,edx
+            0x83, 0xe1, 0x03, // ASM: and ecx,3
+            0xf3, 0xa4, // ASM: rep movsb
+            0x5f, // ASM: pop edi
+            0x5e, // ASM: pop esi
+            0xc3, // ASM: ret
+        ]),
+        0x40_1000,
+    );
+    ordered(&text, "ecx = ", "memcpy(");
+}
+
 /// Asserts that a pair load reads its first element as the slot `first`,
 /// where a store the second element's read writes out changes what the
 /// pending value of the first names.
