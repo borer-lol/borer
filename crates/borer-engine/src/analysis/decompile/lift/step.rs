@@ -1388,7 +1388,7 @@ impl Exec<'_, '_> {
                 return;
             }
             Rebase::Alias(k) => k,
-            Rebase::Truth(..) => return,
+            Rebase::Truth(..) | Rebase::Held(_) => return,
         };
         let target = self.env.get(k);
         if !regs.iter().any(|&r| self.env.get(r) == target) {
