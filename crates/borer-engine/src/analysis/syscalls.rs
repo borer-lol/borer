@@ -12,9 +12,10 @@
 //! capability map, a function's summary and its listing read the sites
 //! the way they read imported calls.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::Analysis;
+use super::{Analysis, BasicBlock};
 use crate::isa::Isa;
 use crate::isa::x86::{
     Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
@@ -264,51 +265,54 @@ pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
     a.derived.get_or_build("syscall_sites", (), || scan(p, a))
 }
 
+/// One entry into the kernel in a block: the instruction's address, the
+/// gate, and the number the block leaves there.
+type Entry = (u64, Gate, Option<u64>);
+
 /// Searches the executable sections for syscall sites ([`syscall_sites`]).
+///
+/// PERF: a block that holds the encodings is read once, whichever of them
+/// are instructions, so the work is linear in the sections.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
 /// * `a` - Its functions.
 fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
-    /// `svc #0`, little-endian.
-    const SVC0: [u8; 4] = [0x01, 0x00, 0x00, 0xd4];
     let mut out = Vec::new();
     let Some(isa) = p.arch.isa().filter(|_| p.format == BinaryFormat::Elf) else {
         return out;
     };
+    let mut read = BTreeSet::new();
     'sections: for s in p.sections.iter().filter(|s| s.executable) {
         let Some(bytes) = p.section_bytes(s) else {
             continue;
         };
-        let mut found = |site: Option<SyscallSite>| {
-            out.extend(site);
-            out.len() < SITES_MAX
-        };
-        match isa {
-            Isa::A64 => {
-                for (k, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                    if *word == SVC0 {
-                        let va = s.va.0.saturating_add(crate::num::from_usize(k * 4));
-                        if !found(svc_site(p, a, va)) {
-                            break 'sections;
-                        }
-                    }
-                }
+        for off in (0..bytes.len()).filter(|&off| encodes_entry(isa, bytes, off)) {
+            let va = s.va.0.saturating_add(crate::num::from_usize(off));
+            let Some((_, block)) = a.block_at(va) else {
+                continue;
+            };
+            if !read.insert(block.start) {
+                continue;
             }
-            Isa::A32 | Isa::Rv(_) => {}
-            Isa::X86 { bits } => {
-                for (k, pair) in bytes.windows(2).enumerate() {
-                    let gate = match pair {
-                        [0x0f, 0x05] if bits == 64 => Gate::Syscall,
-                        [0xcd, 0x80] => Gate::Int80,
-                        _ => continue,
-                    };
-                    let va = s.va.0.saturating_add(crate::num::from_usize(k));
-                    if !found(x86_site(p, a, va, gate, bits)) {
-                        break 'sections;
-                    }
-                }
+            let entries = match isa {
+                Isa::A64 => svc_entries(p, block),
+                Isa::A32 | Isa::Rv(_) => Vec::new(),
+                Isa::X86 { bits } => x86_entries(p, block, bits),
+            };
+            out.extend(entries.into_iter().filter_map(|(at, gate, nr)| {
+                let (function, own) = a.block_at(at)?;
+                (own.start == block.start).then(|| SyscallSite {
+                    at,
+                    function: function.entry,
+                    gate,
+                    nr,
+                    name: nr.and_then(|nr| gate.name(nr)),
+                })
+            }));
+            if out.len() >= SITES_MAX {
+                break 'sections;
             }
         }
     }
@@ -318,48 +322,65 @@ fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
     out
 }
 
-/// Reads an x86 syscall site: the instruction at `va` when it is the
-/// entry `gate` names and starts an instruction of its block, with the
-/// number its block leaves in `eax`.
+/// `svc #0` on arm64, little-endian.
+const SVC0: [u8; 4] = [0x01, 0x00, 0x00, 0xd4];
+
+/// Tells whether a section's bytes hold the encoding of an entry into the
+/// kernel at an offset, whether or not an instruction starts there.
+///
+/// # Arguments
+///
+/// * `isa` - The instruction set.
+/// * `bytes` - The section.
+/// * `off` - The offset.
+fn encodes_entry(isa: Isa, bytes: &[u8], off: usize) -> bool {
+    let Some(rest) = bytes.get(off..) else {
+        return false;
+    };
+    match isa {
+        Isa::A64 => off.is_multiple_of(SVC0.len()) && rest.starts_with(&SVC0),
+        Isa::A32 | Isa::Rv(_) => false,
+        Isa::X86 { bits } => {
+            bits == 64 && rest.starts_with(&[0x0f, 0x05]) || rest.starts_with(&[0xcd, 0x80])
+        }
+    }
+}
+
+/// Reads the entries into the kernel of an x86 block, each with the number
+/// the block leaves in `eax`.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
-/// * `a` - Its functions.
-/// * `va` - Where the encoding is.
-/// * `gate` - Which entry the encoding is.
+/// * `block` - The block.
 /// * `bits` - Decoder bitness.
-fn x86_site(p: &Program, a: &Analysis, va: u64, gate: Gate, bits: u32) -> Option<SyscallSite> {
-    let (f, b) = a.block_at(va)?;
-    let len = usize::try_from(va.checked_sub(b.start)?)
-        .ok()?
-        .checked_add(2)?;
-    let code = p.read_va_upto(b.start, len)?;
+///
+/// # Returns
+///
+/// The first [`SITES_MAX`] in address order.
+fn x86_entries(p: &Program, block: &BasicBlock, bits: u32) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let code = usize::try_from(block.end.saturating_sub(block.start))
+        .ok()
+        .and_then(|len| p.read_va_upto(block.start, len))
+        .unwrap_or_default();
     let mut factory = InstructionInfoFactory::new();
     let (mut value, mut pushed) = (None, None);
-    for i in &mut Decoder::with_ip(bits, code, b.start, DecoderOptions::NONE) {
-        if i.ip() == va {
-            let is_gate = match gate {
-                Gate::Syscall => i.mnemonic() == Mnemonic::Syscall,
-                Gate::Int80 => {
-                    i.mnemonic() == Mnemonic::Int && i.try_immediate(0).ok() == Some(0x80)
-                }
-                Gate::Svc => false,
-            };
-            return is_gate.then(|| SyscallSite {
-                at: va,
-                function: f.entry,
-                gate,
-                nr: value,
-                name: value.and_then(|nr| gate.name(nr)),
-            });
-        }
-        if i.ip() > va {
-            return None;
+    for i in &mut Decoder::with_ip(bits, code, block.start, DecoderOptions::NONE) {
+        let gate = match i.mnemonic() {
+            Mnemonic::Syscall if bits == 64 => Some(Gate::Syscall),
+            Mnemonic::Int if i.try_immediate(0).ok() == Some(0x80) => Some(Gate::Int80),
+            _ => None,
+        };
+        if let Some(gate) = gate {
+            out.push((i.ip(), gate, value));
+            if out.len() == SITES_MAX {
+                break;
+            }
         }
         (value, pushed) = eax_after(&i, value, pushed, &mut factory);
     }
-    None
+    out
 }
 
 /// The constant `eax` holds after an instruction, and the immediate the
@@ -416,34 +437,32 @@ fn eax_after(
     (set, push)
 }
 
-/// Reads an arm64 syscall site: the `svc #0` at `va` in a discovered
-/// block, with the number its block leaves in `x8`.
+/// Reads the `svc #0` instructions of an arm64 block, each with the number
+/// the block leaves in `x8`.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
-/// * `a` - Its functions.
-/// * `va` - The `svc`'s address.
-fn svc_site(p: &Program, a: &Analysis, va: u64) -> Option<SyscallSite> {
-    let (f, b) = a.block_at(va)?;
-    let mut insns = Vec::new();
-    let mut at = b.start;
-    while at < va {
-        let word = p.read_va(at, 4)?;
-        insns.push(crate::isa::a64::decode(
-            u32::from_le_bytes(word.try_into().ok()?),
-            at,
-        ));
-        at = at.checked_add(4)?;
+/// * `block` - The block.
+///
+/// # Returns
+///
+/// The first [`SITES_MAX`] in address order.
+fn svc_entries(p: &Program, block: &BasicBlock) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut nr = None;
+    let mut at = block.start;
+    while at < block.end
+        && out.len() < SITES_MAX
+        && let Some(word) = p.read_va(at, 4).and_then(|b| crate::num::u32_le(b, 0))
+    {
+        if word.to_le_bytes() == SVC0 {
+            out.push((at, Gate::Svc, nr));
+        }
+        nr = super::a64::constant_after(&crate::isa::a64::decode(word, at), 8, nr);
+        at = at.saturating_add(4);
     }
-    let nr = super::a64::constant_in(&insns, 8);
-    Some(SyscallSite {
-        at: va,
-        function: f.entry,
-        gate: Gate::Svc,
-        nr,
-        name: nr.and_then(|nr| Gate::Svc.name(nr)),
-    })
+    out
 }
 
 #[cfg(test)]

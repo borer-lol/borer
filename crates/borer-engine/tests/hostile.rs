@@ -87,6 +87,8 @@ mod resolvers;
 mod rsrc;
 #[path = "hostile/search.rs"]
 mod search;
+#[path = "hostile/syscalls.rs"]
+mod syscalls;
 #[path = "hostile/tables.rs"]
 mod tables;
 #[path = "hostile/text.rs"]
