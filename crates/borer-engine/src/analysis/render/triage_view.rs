@@ -727,8 +727,9 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
 /// Returns the blind spot of an ELF whose system calls are left unnamed,
 /// as it states a system other than Linux.
 ///
-/// Linux does not read what a file states before it runs it, so a changed
-/// byte would hide every call; the reader is told what stated it.
+/// What states the system may be a changed byte, so the reader is told what
+/// it is, and what the calls were counted by: a count of the encodings Linux
+/// enters by says nothing about another system's own.
 ///
 /// # Arguments
 ///
@@ -737,19 +738,23 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
 fn system_spot(p: &Program, a: &Analysis) -> Option<String> {
     use crate::analysis::syscalls::{SITES_MAX, unnamed_sites};
     use crate::headers::ElfSystem;
-    let count = unnamed_sites(p, a);
-    let least = if count == SITES_MAX { "at least " } else { "" };
-    let calls = format!("{least}{count} system call{}", plural(count));
-    match &p.headers.system {
-        ElfSystem::Unstated | ElfSystem::Linux => None,
-        ElfSystem::BareMetal if count == 0 => None,
-        ElfSystem::BareMetal => Some(format!(
-            "opens with an ARM vector table, so it runs without Linux: {calls} left unnamed and out of the capabilities"
-        )),
-        ElfSystem::Other(system) => Some(format!(
-            "states {system}, not Linux: {calls} left unnamed and out of the capabilities, though Linux runs a file whatever it states"
-        )),
-    }
+    let sites = unnamed_sites(p, a);
+    let opening = match &p.headers.system {
+        ElfSystem::Unstated | ElfSystem::Linux => return None,
+        ElfSystem::BareMetal if sites.is_some_and(|(count, _)| count == 0) => return None,
+        ElfSystem::BareMetal => "opens with an ARM vector table".to_owned(),
+        ElfSystem::Other(system) => format!("states {system}, not Linux"),
+    };
+    let counted = sites.map_or_else(
+        || "not counted".to_owned(),
+        |(count, searched)| {
+            let least = if count == SITES_MAX { "at least " } else { "" };
+            format!("{least}{count} found as {searched}, other forms not counted")
+        },
+    );
+    Some(format!(
+        "{opening}: system calls are left unnamed and out of the capabilities ({counted})"
+    ))
 }
 
 /// Returns the blind spots of the runtime imports, from the dynamic

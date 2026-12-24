@@ -334,7 +334,7 @@ pub(crate) fn declared_at(
 /// with every build. Neither has an ELF that states another system, whose
 /// numbers mean other calls (FreeBSD's 39 is `getppid`, i386 Linux's
 /// `mkdir`), or an ARM image that opens with a vector table, whose `svc`
-/// is its own kernel's. The triage says how many it left out.
+/// is its own kernel's. The triage says that they are left out.
 ///
 /// # Arguments
 ///
@@ -357,16 +357,30 @@ pub fn syscall_sites(p: &Program, a: &Analysis) -> Arc<Vec<SyscallSite>> {
 /// Counts the instructions [`syscall_sites`] leaves out because the ELF
 /// states a system whose numbers are not Linux's, at most [`SITES_MAX`].
 ///
+/// Only the encodings Linux enters by are searched for, and another system
+/// may use others (NetBSD's arm64 `svc #nr`, Solaris' `int 0x91`), so the
+/// count comes with what was counted.
+///
 /// # Arguments
 ///
 /// * `p` - The loaded image.
 /// * `a` - Its functions.
-pub(crate) fn unnamed_sites(p: &Program, a: &Analysis) -> usize {
-    if p.calls_another_system() {
-        scan(p, a).len()
-    } else {
-        0
+///
+/// # Returns
+///
+/// The count and the encodings it is of; `None` when the ELF states no
+/// other system, or its instruction set is not searched.
+pub(crate) fn unnamed_sites(p: &Program, a: &Analysis) -> Option<(usize, &'static str)> {
+    if !p.calls_another_system() {
+        return None;
     }
+    let searched = match p.arch.isa()? {
+        Isa::A64 | Isa::A32 => "svc #0",
+        Isa::X86 { bits: 64 } => "syscall or int 0x80",
+        Isa::X86 { .. } => "int 0x80",
+        Isa::Rv(_) => return None,
+    };
+    Some((scan(p, a).len(), searched))
 }
 
 /// One entry into the kernel in a block: the instruction's address, the

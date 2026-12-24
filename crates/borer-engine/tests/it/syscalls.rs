@@ -228,8 +228,8 @@ fn another_systems_calls_take_no_linux_name() {
 }
 
 /// A file that hides its system calls behind another system's name is said
-/// to: the triage names the system, what states it and how many calls it
-/// leaves out. One changed byte does not make Linux refuse the file.
+/// to: the triage names the system, what states it, how many calls it found
+/// and by which encodings.
 #[test]
 fn the_triage_says_whose_system_calls_are_left_unnamed() {
     for (abi, said) in [(0, false), (9, true)] {
@@ -239,12 +239,46 @@ fn the_triage_says_whose_system_calls_are_left_unnamed() {
         let a = Analysis::compute(&p);
         let out = triage_tsv(&p, &a, &Overlay::default());
         assert_eq!(
-            out.contains("states FreeBSD (OSABI 9), not Linux: 4 system calls left unnamed"),
+            out.contains("states FreeBSD (OSABI 9), not Linux: system calls are left unnamed and out of the capabilities (4 found as syscall or int 0x80, other forms not counted)"),
             said,
             "{out}"
         );
         assert_eq!(out.contains("not Linux"), said, "{out}");
     }
+}
+
+/// A system call of a form that is not searched for is not counted as none:
+/// the triage says which forms it counted, and that RISC-V's are not.
+#[test]
+fn the_triage_does_not_count_the_calls_it_does_not_search_for() {
+    let said = |arch, code: &[u8]| {
+        let mut p = raw_elf(arch, code);
+        p.headers.system = ElfSystem::Other("NetBSD (OSABI 2)".to_owned());
+        let a = Analysis::compute(&p);
+        triage_tsv(&p, &a, &Overlay::default())
+    };
+    let out = said(
+        Arch::Arm64,
+        &[
+            0x81, 0x02, 0x00, 0xd4, // ASM: svc #20
+            0xc0, 0x03, 0x5f, 0xd6, // ASM: ret
+        ],
+    );
+    assert!(
+        out.contains("(0 found as svc #0, other forms not counted)"),
+        "{out}"
+    );
+    let out = said(
+        Arch::RiscV64,
+        &[
+            0x73, 0x00, 0x00, 0x00, // ASM: ecall
+            0x67, 0x80, 0x00, 0x00, // ASM: ret
+        ],
+    );
+    assert!(
+        out.contains("left unnamed and out of the capabilities (not counted)"),
+        "{out}"
+    );
 }
 
 /// Another system's `svc #0` stays its assembly: `fork`, `getpid` and an
