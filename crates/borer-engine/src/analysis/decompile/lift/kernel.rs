@@ -110,7 +110,7 @@ impl Exec<'_, '_> {
             Some(Expr::Const(n)) => Some(*n),
             _ => None,
         };
-        let linux = self.ctx.program.format == BinaryFormat::Elf;
+        let linux = self.ctx.program.calls_linux();
         let name = nr.filter(|_| linux).and_then(|n| match gate {
             KernelGate::Syscall => crate::analysis::syscalls::linux_syscall_name(n),
             KernelGate::Int80 => crate::analysis::syscalls::i386_syscall_name(n),

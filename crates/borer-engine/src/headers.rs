@@ -383,6 +383,51 @@ pub struct Headers {
     /// a container's headers a stated layout left unread, each said in a
     /// line the summary shows as a warning.
     pub lenient: Vec<String>,
+    /// An ELF states a system other than Linux, in a note, by its dynamic
+    /// linker or in its identification.
+    pub other_system: bool,
+}
+
+/// Tells whether an ELF states a system other than Linux, by the first of
+/// these that says one: the note its linker left for the kernel, the dynamic
+/// linker it asks for, the ABI in its identification.
+///
+/// A file that states nothing, as most static ones do not, is not told
+/// apart from a Linux one.
+///
+/// # Arguments
+///
+/// * `elf` - The parsed file.
+/// * `bytes` - The whole file, for the note segments.
+fn other_system(elf: &Elf<'_>, bytes: &[u8]) -> bool {
+    use goblin::elf::header::{
+        EI_OSABI, ELFOSABI_ARM, ELFOSABI_ARM_AEABI, ELFOSABI_LINUX, ELFOSABI_NONE,
+    };
+    use goblin::elf::note::NT_GNU_ABI_TAG;
+    /// Most notes read.
+    const NOTES_MAX: usize = 256;
+    /// What the paths of the BSDs', QNX's and Haiku's dynamic linkers hold.
+    const LINKERS: [&str; 3] = ["/libexec/", "ldqnx", "runtime_loader"];
+    let noted = elf
+        .iter_note_headers(bytes)
+        .into_iter()
+        .flatten()
+        .take(NOTES_MAX)
+        .flatten()
+        .find_map(|n| match (n.name.trim_end_matches('\0'), n.n_type) {
+            ("GNU", NT_GNU_ABI_TAG) => Some(!n.desc.starts_with(&[0; 4])),
+            ("FreeBSD" | "NetBSD" | "OpenBSD" | "DragonFly", _) => Some(true),
+            ("Android", _) => Some(false),
+            _ => None,
+        });
+    noted.unwrap_or_else(|| {
+        elf.interpreter
+            .is_some_and(|path| LINKERS.iter().any(|l| path.contains(l)))
+            || !matches!(
+                elf.header.e_ident[EI_OSABI],
+                ELFOSABI_NONE | ELFOSABI_LINUX | ELFOSABI_ARM | ELFOSABI_ARM_AEABI
+            )
+    })
 }
 
 /// Names a section from the shape of its bytes.
@@ -1590,6 +1635,7 @@ pub(crate) fn from_elf(elf: &Elf<'_>, bytes: &[u8], names: &mut Names) -> Header
     }
     h.mitigations = on;
     h.missing = off;
+    h.other_system = other_system(elf, bytes);
 
     let is_build_id = |n: &goblin::elf::note::Note<'_>| {
         n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU"

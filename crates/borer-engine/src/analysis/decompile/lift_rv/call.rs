@@ -38,9 +38,9 @@ pub(super) const SYSCALL_NR: Reg = Reg::X(17);
 ///
 /// # Returns
 ///
-/// `None` for any other number, or an image that is not ELF.
+/// `None` for any other number, or an image of another system.
 pub(super) fn named_syscall(ctx: &Ctx<'_>, nr: u64) -> Option<(&'static str, Vec<Reg>)> {
-    if matches!(nr, 93 | 94) || ctx.program.format != BinaryFormat::Elf {
+    if matches!(nr, 93 | 94) || !ctx.program.calls_linux() {
         return None;
     }
     let name = crate::emulate::a64::a64_syscall_name(nr)?;

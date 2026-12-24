@@ -405,7 +405,7 @@ impl Lift<'_, '_> {
         let nr = self.read(Reg::X(8));
         if let Expr::Const(n) = nr
             && !matches!(n, 93 | 94)
-            && self.ex.ctx.program.format == BinaryFormat::Elf
+            && self.ex.ctx.program.calls_linux()
             && let Some(name) = crate::emulate::a64::a64_syscall_name(n)
             && let Some(d) = crate::analysis::typelib::declared(name, BinaryFormat::Elf)
         {

@@ -23,6 +23,12 @@ use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 /// program through `syscall`, then makes one more with `eax` copied from
 /// `edi`.
 fn static_x64() -> Program {
+    Program::from_bytes(std::path::PathBuf::from("static.elf"), static_bytes())
+        .expect("the image loads")
+}
+
+/// The file [`static_x64`] loads.
+fn static_bytes() -> Vec<u8> {
     let code: &[u8] = &[
         0xb8, 0x29, 0x00, 0x00, 0x00, // ASM: mov eax,41
         0xbf, 0x02, 0x00, 0x00, 0x00, // ASM: mov edi,2
@@ -39,13 +45,44 @@ fn static_x64() -> Program {
         0x0f, 0x05, // ASM: syscall
         0xc3, // ASM: ret
     ];
-    let bytes = elfgen::build(
+    elfgen::build(
         ET_EXEC,
         EM_X86_64,
         0x1000,
         &[Sec::new(".text", PROGBITS, AX, 0x1000, code.to_vec())],
-    );
-    Program::from_bytes(std::path::PathBuf::from("static.elf"), bytes).expect("the image loads")
+    )
+}
+
+/// The file of [`static_x64`] with an ABI in its identification and one
+/// note of type 1 in a segment of its own.
+///
+/// # Arguments
+///
+/// * `abi` - `EI_OSABI`.
+/// * `owner` - The note's owner, seven bytes at most.
+/// * `system` - The first word the note describes.
+fn stating(abi: u8, owner: &str, system: u32) -> Vec<u8> {
+    /// Where the second program header is.
+    const HEADER: usize = 0x78;
+    /// Where the note is, in the padding before the code.
+    const NOTE: usize = 0x800;
+    /// The note's length.
+    const NOTE_LEN: u8 = 24;
+    let mut b = static_bytes();
+    b[7] = abi;
+    b[0x38] = 2;
+    b[HEADER] = 4;
+    b[HEADER + 8..HEADER + 10].copy_from_slice(&[0x00, 0x08]);
+    b[HEADER + 32] = NOTE_LEN;
+    b[HEADER + 48] = 4;
+    let size = owner.len() + 1;
+    b[NOTE] = u8::try_from(size).expect("a short owner");
+    b[NOTE + 4] = 4;
+    b[NOTE + 8] = 1;
+    b[NOTE + 12..NOTE + 12 + owner.len()].copy_from_slice(owner.as_bytes());
+    let at = NOTE + 12 + size.next_multiple_of(4);
+    b[at..at + 4].copy_from_slice(&system.to_le_bytes());
+    b
 }
 
 /// A headerless image of `code` at 0x1000 read as an ELF of `arch`.
@@ -112,6 +149,29 @@ fn a_syscall_is_tagged_with_its_name() {
         summary.contains("syscall connect") && summary.contains("syscall execve"),
         "{summary}"
     );
+}
+
+/// An ELF that states another system has no Linux call: FreeBSD's numbers
+/// name other ones. Its note outweighs the ABI of its identification, and a
+/// file that states none is read as Linux's.
+#[test]
+fn another_systems_calls_take_no_linux_name() {
+    for (bytes, linux) in [
+        (stating(0, "none", 0), true),
+        (stating(3, "none", 0), true),
+        (stating(9, "none", 0), false),
+        (stating(0, "FreeBSD", 1_400_000), false),
+        (stating(0, "GNU", 3), false),
+        (stating(9, "GNU", 0), true),
+    ] {
+        let stated = (bytes[7], bytes[0x800..0x818].to_vec());
+        let p = Program::from_bytes(std::path::PathBuf::from("stated.elf"), bytes)
+            .expect("the image loads");
+        let a = Analysis::compute(&p);
+        assert_eq!(!sites(&p, &a).is_empty(), linux, "{stated:x?}");
+        let out = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the entry decompiles");
+        assert_eq!(out.contains("socket("), linux, "{stated:x?}: {out}");
+    }
 }
 
 /// A static ELF with no imports reports network and process capability
