@@ -47,7 +47,7 @@ use crate::analysis::a32::{decode as decode_at, guarded, skip};
 use crate::analysis::{BlockTerm, Function};
 use crate::isa::a32::{self, Flow, Insn, ItState, Op as AOp, PC, Reg, SKIP, SP, Transfer};
 use crate::program::Program;
-use flags::Test;
+use flags::{Readers, Test};
 
 /// The bits of a word.
 const WORD: u64 = 0xffff_ffff;
@@ -143,9 +143,10 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
         fp_flags: Flags::Unknown,
         table_load,
         table_idx: None,
-        flags_out: facts.flags_out,
+        readers: Readers::default(),
     };
     let live = flags::live_after(instrs, facts.flags_out);
+    let readers = flags::readers_after(instrs, facts.flags_out);
     let mut out = BlockOut::default();
     let mut jcc = None;
     for (idx, i) in instrs.iter().enumerate() {
@@ -155,14 +156,14 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
         }
         lift.ex.flags_needed = live.get(idx).copied().unwrap_or(u32::MAX);
         lift.ex.need_at(idx);
-        let later = instrs.get(idx + 1..).unwrap_or(&[]);
+        lift.readers = readers.get(idx).copied().unwrap_or_default();
         if guarded(i) && idx != 0 {
             lift.unmodeled(i);
             continue;
         }
         match i.flow() {
-            Flow::Next if i.predicated() => lift.predicated(i, later),
-            Flow::Next => lift.step(i, later),
+            Flow::Next if i.predicated() => lift.predicated(i),
+            Flow::Next => lift.step(i),
             Flow::CondJump => match (flags::test(i), i.target()) {
                 (Some(test), Some(to)) => jcc = Some((test, to, i.next() & !SKIP)),
                 _ => lift.unmodeled(i),
@@ -325,8 +326,8 @@ struct Lift<'c, 'a> {
     table_load: Option<u64>,
     /// The index that load read the entry at.
     table_idx: Option<Expr>,
-    /// Whether a successor reads the flags the block leaves.
-    flags_out: bool,
+    /// Who reads the flags the instruction being lifted leaves.
+    readers: Readers,
 }
 
 impl Lift<'_, '_> {

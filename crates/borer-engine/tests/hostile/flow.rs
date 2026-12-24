@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::decompile::view::view_of;
+use borer_engine::analysis::decompile::{decompile, decompile_raw};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Parameter, Subprogram};
 use borer_engine::program::{Arch, BinaryFormat, Program};
@@ -770,4 +770,28 @@ fn a_chain_of_pushes_or_addresses_is_not_copied_per_branch() {
     ] {
         assert!(held <= CALL_HEAP_MAX, "{what}: held {held} bytes");
     }
+}
+
+/// A run of A32 compares, each under the condition the one before it
+/// leaves, is lifted in linear time.
+///
+/// None of them ends the flags' readers, so a scan from each for its own
+/// readers takes the square of the run. Eight times the run may take
+/// sixteen times as long. The passes over the finished text are left out:
+/// they are no part of the reading.
+#[test]
+fn a_run_of_conditional_compares_is_lifted_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales("conditional compares", 8192, 8, 16, |compares| {
+        let mut code = vec![0xe350_0001_u32]; // ASM: cmp r0, #1
+        code.extend((0_u32..256).cycle().take(compares).map(|k| 0x1350_0000 | k)); // ASM: cmpne r0, #k
+        code.push(0x03a0_0007); // ASM: moveq r0, #7
+        code.push(0xe12f_ff1e); // ASM: bx lr
+        let bytes = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = image(bytes, Arch::Arm);
+        let a = Analysis::compute(&p);
+        let (text, took) = timed(|| decompile_raw(&p, &a, &Overlay::default(), ENTRY));
+        assert!(text.is_some_and(|t| !t.is_empty()));
+        took
+    });
 }
