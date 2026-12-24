@@ -309,9 +309,11 @@ fn thumb_register(w: u32) -> Registers {
 }
 
 /// The core registers of a T32 instruction of the vector extension of
-/// M-profile cores: the moves of two lanes, the reductions of a vector into
-/// one or two core registers, `vshlc`, and the generators that step a core
-/// register (`vidup`, `viwdup`).
+/// M-profile cores.
+///
+/// Those are the moves of two lanes, the reductions of a vector into one or
+/// two core registers, `vshlc`, and the generators that step a core register
+/// (`vidup`, `viwdup`).
 ///
 /// It uses the numbers of coprocessors 14 and 15 where they have no
 /// instruction. A transfer that widens or narrows its elements
