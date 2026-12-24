@@ -21,7 +21,7 @@ use crate::isa::x86::{
     Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
     Register,
 };
-use crate::program::{BinaryFormat, Program};
+use crate::program::Program;
 
 /// Most syscall sites read from one program.
 const SITES_MAX: usize = 4096;
@@ -251,7 +251,9 @@ pub fn i386_syscall_name(nr: u64) -> Option<&'static str> {
 /// an encoding counts only where it is an instruction of a discovered
 /// function's block; the number is read from that block alone. Any other
 /// format has none: a PE's `syscall` numbers are Windows', which change
-/// with every build.
+/// with every build. Neither has an ELF that states another system, whose
+/// numbers mean other calls (FreeBSD's 39 is `getppid`, i386 Linux's
+/// `mkdir`).
 ///
 /// # Arguments
 ///
@@ -280,7 +282,7 @@ type Entry = (u64, Gate, Option<u64>);
 /// * `a` - Its functions.
 fn scan(p: &Program, a: &Analysis) -> Vec<SyscallSite> {
     let mut out = Vec::new();
-    let Some(isa) = p.arch.isa().filter(|_| p.format == BinaryFormat::Elf) else {
+    let Some(isa) = p.arch.isa().filter(|_| p.calls_linux()) else {
         return out;
     };
     let mut read = BTreeSet::new();

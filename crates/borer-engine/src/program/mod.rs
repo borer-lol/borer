@@ -912,6 +912,12 @@ impl Program {
             .is_some_and(|d| d.extent == crate::dwarf::Extent::Whole)
     }
 
+    /// Tells whether the numbers of the program's system calls are read by
+    /// Linux's tables: it is an ELF, and states no other system.
+    pub(crate) fn calls_linux(&self) -> bool {
+        self.format == BinaryFormat::Elf && !self.headers.other_system
+    }
+
     /// Returns the SHA-256 of the file's bytes, hashed once per program.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
