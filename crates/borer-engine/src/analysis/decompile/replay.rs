@@ -2784,10 +2784,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             return Err("not run by the dataflow");
         }
         if w.flag_readers.get(b).copied().unwrap_or(true) || self.flags_lost(b) {
-            return Err("flags set in another block");
+            return Err(edge::FLAGS_ELSEWHERE);
         }
         let inn = w.ins.get(b).ok_or("no witness")?;
-        let sp = inn.sp.ok_or("the stack pointer unknown at its start")?;
+        let sp = edge::start_sp(inn)?;
         let effects = self.effects.get(b).ok_or("no effects")?;
         if effects.iter().any(|e| e.kind == EffectKind::Unmodeled) {
             return Err("a statement no effect models");
