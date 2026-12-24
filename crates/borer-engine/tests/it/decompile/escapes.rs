@@ -4,7 +4,7 @@
 use borer_engine::analysis::Analysis;
 use borer_engine::program::Arch;
 
-use super::overlaps::{lifted, ordered};
+use super::overlaps::{lifted, lifted_words, ordered};
 use crate::decompiled::{program64, replays_clean};
 use crate::raw;
 
@@ -109,4 +109,48 @@ fn a_store_is_written_out_before_a_call_given_an_address_with_no_floor() {
     ]);
     let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "local_20 = a3;", "sub_140001025(");
+}
+
+/// A store through a frame address hands the address to nobody, so no call
+/// may read the frame on its account and no note says one may.
+#[test]
+fn a_store_through_a_frame_address_leaks_nothing() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8d, 0x04, 0x24, // ASM: lea rax,[rsp]
+        0x48, 0x89, 0x08, // ASM: mov [rax],rcx
+        0x48, 0x83, 0xc0, 0x08, // ASM: add rax,8
+        0x48, 0xff, 0xc9, // ASM: dec rcx
+        0x75, 0xf4, // ASM: jne 0x140001008
+        0x48, 0x8b, 0x04, 0x24, // ASM: mov rax,[rsp]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    let arm = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe202_2001, // ASM: and r2, r2, #1
+        0xe08d_3102, // ASM: add r3, sp, r2, lsl #2
+        0xe350_0000, // ASM: cmp r0, #0
+        0x1583_1000, // ASM: strne r1, [r3]
+        0xe59d_0000, // ASM: ldr r0, [sp]
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let arm64 = [
+        0xd100_43ff, // ASM: sub sp, sp, #0x10
+        0x9240_0042, // ASM: and x2, x2, #1
+        0x8b22_6fe3, // ASM: add x3, sp, x2, lsl #3
+        0xc8a1_7c60, // ASM: cas x1, x0, [x3]
+        0xf940_03e0, // ASM: ldr x0, [sp]
+        0x9100_43ff, // ASM: add sp, sp, #0x10
+        0xd65f_03c0, // ASM: ret
+    ];
+    for (text, store) in [
+        (lifted(&p, 0x1_4000_1000), "*(uint"),
+        (lifted_words(Arch::Arm, &arm), "[a3 & 1] = a2;"),
+        (lifted_words(Arch::Arm64, &arm64), "[a3 & 1] = a1;"),
+    ] {
+        ordered(&text, store, "return ");
+        assert!(!text.contains("escapes"), "{text}");
+    }
 }

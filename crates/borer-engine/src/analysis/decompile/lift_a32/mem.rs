@@ -557,7 +557,6 @@ impl Lift<'_, '_> {
         };
         let kept = ternary(c.clone(), new.clone(), seen);
         self.ex.note_escape(&kept);
-        self.ex.note_escape(&at);
         if let Some(p) = &mut self.ex.ctx.probe {
             p.store(&at, ty, &kept);
         }
