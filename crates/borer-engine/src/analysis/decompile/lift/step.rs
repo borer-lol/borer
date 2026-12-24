@@ -311,6 +311,7 @@ impl Exec<'_, '_> {
         if self.entry {
             self.empty_x87_at_entry();
         }
+        self.env.overwrite_status(instr);
         if self.x87(instr) || self.evex_masked(instr) {
             return;
         }
@@ -1260,9 +1261,7 @@ impl Exec<'_, '_> {
                 self.vector_op(instr);
             }
             Mnemonic::Fnstsw | Mnemonic::Fstsw
-                if instr.op0_kind() == OpKind::Register
-                    && instr.op0_register() == Register::AX
-                    && self.env.status.is_some() =>
+                if instr.op0_register() == Register::AX && self.env.status.is_some() =>
             {
                 self.reg_write(Register::AX, Expr::Helper(Helper::FpuStatus, Vec::new()));
                 let read = self.env.read_status();

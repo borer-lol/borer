@@ -40,6 +40,20 @@ impl Status {
 }
 
 impl Env {
+    /// Forgets the compare an instruction writes the condition bits of the
+    /// status word over: `fxam` and `fprem` leave an outcome of their own
+    /// there, `fsincos` clears `C2`, `fninit` and `fldenv` replace them all.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction about to run.
+    pub(super) fn overwrite_status(&mut self, instr: &Instruction) {
+        let written = instr.rflags_written() | instr.rflags_cleared();
+        if written & (RflagsBits::C0 | RflagsBits::C2 | RflagsBits::C3) != 0 {
+            self.status = None;
+        }
+    }
+
     /// Reads the status word's outcome, and notes that it was read.
     ///
     /// # Returns
