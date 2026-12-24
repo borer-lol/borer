@@ -583,11 +583,15 @@ fn a_monitor_call_ends_the_values_it_passes() {
 /// line does not name the register.
 #[test]
 fn a_value_only_a_word_reads_is_kept() {
-    let text = lifted(Code::Arm(&[
-        0xe3a0_c005, // ASM: mov r12, #5
-        0xee07_cfba, // ASM: mcr p15, 0, r12, c7, c10, 5
-        0xe12f_ff1e, // ASM: bx lr
-    ]));
+    let p = image(
+        AT,
+        Code::Arm(&[
+            0xe3a0_c005, // ASM: mov r12, #5
+            0xee07_cfba, // ASM: mcr p15, 0, r12, c7, c10, 5
+            0xe12f_ff1e, // ASM: bx lr
+        ]),
+    );
+    let text = decompile(&p, &Analysis::compute(&p), &Overlay::default(), AT).unwrap_or_default();
     let (before, _) = text.split_once("/* asm: ").unwrap_or_default();
     assert!(before.contains("r12 = 5;"), "{text}");
 }
