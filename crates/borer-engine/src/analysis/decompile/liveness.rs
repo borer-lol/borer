@@ -762,23 +762,6 @@ fn exits<'e>(
         .collect()
 }
 
-/// Tells whether a variable may point into the stack frame past a join
-/// ([`Env::points_at_frame`]).
-///
-/// # Arguments
-///
-/// * `preds` - The predecessors that have run.
-/// * `outs` - OUT environments per block.
-/// * `last` - The state the join had, where it may lose no pointer.
-/// * `join` - The state at the join.
-fn points_at_frame(preds: &[usize], outs: &[Env], last: Option<&Env>, join: &Env) -> bool {
-    preds
-        .iter()
-        .map(|&p| &outs[p])
-        .chain(last)
-        .any(|env| env.points_at_frame(join))
-}
-
 /// Forgets variable `k` in an environment, including flags that read it.
 ///
 /// # Arguments
@@ -1375,9 +1358,9 @@ pub(super) fn dataflow<L: Lifter>(
                 if joined && active.iter().any(|&p| outs[p].knows_object(ctx)) {
                     m.join_objects(ctx, &left(&m), last);
                 }
-                if points_at_frame(&active, &outs, last, &m) {
-                    m.join_pointers(&left(&m), last);
-                }
+                let moved = active.iter().any(|&p| outs[p].moves_pointer(&m));
+                let paths = moved.then(|| left(&m));
+                m.join_pointers(paths.as_deref(), last);
                 if m.flags == Flags::Unknown
                     && ctx.flag_readers[b]
                     && !active.is_empty()
@@ -1488,7 +1471,7 @@ mod tests {
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
-    use crate::analysis::decompile::lift::{self, FrameReads, edges};
+    use crate::analysis::decompile::lift::{self, BLOCK_TMP, Edge, FrameReads, edges};
     use crate::analysis::decompile::verify::Rng;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
@@ -2200,6 +2183,40 @@ mod tests {
             assert_eq!(forget_assigned(&mut m, &out, phis), marked);
             assert_eq!(m, plain);
         }
+    }
+
+    /// A join no edge moves a pointer over keeps what the meet joined, which
+    /// is what its edges would give, less the blocks' own temporaries.
+    #[test]
+    fn a_join_that_moves_no_pointer_keeps_what_the_meet_joined() {
+        let mut draw = Rng(0x2545_f491_4f6c_dd1d);
+        let own = Key::Tmp(BLOCK_TMP);
+        let mut kept = 0;
+        for _ in 0..2000 {
+            let mut outs = [drawn_env(&mut draw), drawn_env(&mut draw)];
+            let at = outs[0].pointers.of(&Expr::Sp(-8));
+            outs[0].pointers.join(own, at);
+            let met = outs[0].clone().meet(&outs[1]);
+            if outs.iter().any(|out| out.moves_pointer(&met)) {
+                continue;
+            }
+            let edges = outs.each_ref().map(|out| Edge {
+                out,
+                assigned: out
+                    .vals
+                    .iter()
+                    .filter(|&(k, v)| met.vals.get(k) != Some(v))
+                    .map(|(&k, v)| (k, v))
+                    .collect(),
+            });
+            let (mut from_meet, mut from_edges) = (met.clone(), met);
+            from_meet.join_pointers(None, None);
+            from_edges.join_pointers(Some(&edges), None);
+            assert_eq!(from_meet.pointers, from_edges.pointers);
+            assert_eq!(from_meet.pointers.of(&Expr::Var(own)), None);
+            kept += usize::from(from_meet.pointers != Env::unknown().pointers);
+        }
+        assert!(kept > 0);
     }
 
     /// The dataflow converges on a loop that swaps two pointers, instead of

@@ -216,47 +216,64 @@ impl Env {
         self.tls_blocks = joined(|env| &env.tls_blocks, Env::is_tls_block);
     }
 
-    /// Tells whether a variable points into the stack frame here, or is given
-    /// such an address at the end of the block since the join does not carry
-    /// its value.
+    /// Tells whether the end of the block may change which variables point
+    /// into the stack frame, or where: a value the join does not carry is
+    /// such an address, or is for a variable that holds one.
     ///
     /// # Arguments
     ///
     /// * `join` - The state at the join.
-    pub(in crate::analysis::decompile) fn points_at_frame(&self, join: &Env) -> bool {
-        !self.pointers.is_empty()
-            || self
-                .vals
-                .iter()
-                .any(|(k, v)| v.frame_base(&self.pointers).is_some() && join.vals.get(k) != Some(v))
+    pub(in crate::analysis::decompile) fn moves_pointer(&self, join: &Env) -> bool {
+        let points = |e: &Expr| e.frame_base(&self.pointers).is_some();
+        self.vals
+            .iter()
+            .any(|(k, v)| (points(v) || points(&Expr::Var(*k))) && join.vals.get(k) != Some(v))
     }
 
     /// Sets which variables point into the stack frame past a join: each one
     /// some edge leaves pointing there, since a store it may read must be
     /// written before the read on that path.
     ///
+    /// A block's own temporaries mean nothing past it, and point nowhere.
+    ///
     /// # Arguments
     ///
-    /// * `edges` - What each predecessor leaves.
+    /// * `edges` - What each predecessor leaves, or `None` when none moves a
+    ///   pointer at its end ([`Env::moves_pointer`]), which leaves what
+    ///   [`Env::meet`] joined.
     /// * `last` - The state the join had when it was last met, once it may
     ///   gain a pointer and never lose one, so that the dataflow ends.
     pub(in crate::analysis::decompile) fn join_pointers(
         &mut self,
-        edges: &[Edge<'_>],
+        edges: Option<&[Edge<'_>]>,
         last: Option<&Env>,
     ) {
-        self.pointers = last.map(|l| l.pointers.clone()).unwrap_or_default();
-        for edge in edges {
+        if edges.is_some() {
+            self.pointers = FramePointers::default();
+        }
+        for edge in edges.into_iter().flatten() {
             let held = &edge.out.pointers;
             for (k, at) in held.entries() {
-                let left = matches!(k, Key::Tmp(id) if id >= BLOCK_TMP);
-                if !left && !edge.assigned.contains_key(&k) {
+                if !edge.assigned.contains_key(&k) {
                     self.pointers.join(k, Some(at));
                 }
             }
             for (&k, v) in &edge.assigned {
                 self.pointers.join(k, held.of(v));
             }
+        }
+        for (k, at) in last.into_iter().flat_map(|l| l.pointers.entries()) {
+            self.pointers.join(k, Some(at));
+        }
+        let own = |k: &Key| matches!(k, Key::Tmp(id) if *id >= BLOCK_TMP);
+        let left: Vec<Key> = self
+            .pointers
+            .entries()
+            .map(|(k, _)| k)
+            .filter(own)
+            .collect();
+        for k in left {
+            self.pointers.forget(k);
         }
     }
 

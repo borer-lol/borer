@@ -39,11 +39,6 @@ pub(in crate::analysis::decompile) struct FramePointer {
 pub(in crate::analysis::decompile) struct FramePointers(Arc<BTreeMap<Key, FramePointer>>);
 
 impl FramePointers {
-    /// Tells whether no variable holds such an address.
-    pub(in crate::analysis::decompile) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Returns the variables that hold one, each with where it points.
     pub(in crate::analysis::decompile) fn entries(
         &self,
