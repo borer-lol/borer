@@ -443,10 +443,7 @@ impl Lift<'_, '_> {
         for (r, bits, v) in writes {
             self.write(r, bits, v);
         }
-        let waiting = std::mem::replace(&mut self.ex.deferred, outer).unwrap_or_default();
-        for k in waiting {
-            self.ex.materialize(k, &mut Vec::new(), None);
-        }
+        self.ex.end_wait(outer);
     }
 
     /// Reads a source operand: a general register, a shifted or extended
