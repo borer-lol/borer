@@ -12,7 +12,7 @@
     reason = "assertions are the point of a test"
 )]
 
-use crate::elfgen::{self, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
+use crate::elfgen::{self, A, AX, EM_X86_64, ET_EXEC, PROGBITS, Sec};
 use borer_engine::analysis::decompile::{checked_header, decompile, decompile_raw};
 use borer_engine::analysis::render::{
     capability_map_tsv, disasm_function, function_summary, triage_tsv,
@@ -27,12 +27,19 @@ use borer_engine::program::{Arch, BinaryFormat, Program, Section};
 /// program through `syscall`, then makes one more with `eax` copied from
 /// `edi`.
 fn static_x64() -> Program {
-    Program::from_bytes(std::path::PathBuf::from("static.elf"), static_bytes())
+    Program::from_bytes(std::path::PathBuf::from("static.elf"), static_bytes(None))
         .expect("the image loads")
 }
 
 /// The file [`static_x64`] loads.
-fn static_bytes() -> Vec<u8> {
+///
+/// # Arguments
+///
+/// * `noted` - What a note section after the code holds, `None` for no such
+///   section.
+fn static_bytes(noted: Option<Vec<u8>>) -> Vec<u8> {
+    /// `SHT_NOTE`.
+    const NOTES: u32 = 7;
     let code: &[u8] = &[
         0xb8, 0x29, 0x00, 0x00, 0x00, // ASM: mov eax,41
         0xbf, 0x02, 0x00, 0x00, 0x00, // ASM: mov edi,2
@@ -49,12 +56,9 @@ fn static_bytes() -> Vec<u8> {
         0x0f, 0x05, // ASM: syscall
         0xc3, // ASM: ret
     ];
-    elfgen::build(
-        ET_EXEC,
-        EM_X86_64,
-        0x1000,
-        &[Sec::new(".text", PROGBITS, AX, 0x1000, code.to_vec())],
-    )
+    let mut sections = vec![Sec::new(".text", PROGBITS, AX, 0x1000, code.to_vec())];
+    sections.extend(noted.map(|held| Sec::new(".note.tag", NOTES, A, 0x1100, held)));
+    elfgen::build(ET_EXEC, EM_X86_64, 0x1000, &sections)
 }
 
 /// `PT_INTERP`.
@@ -75,7 +79,7 @@ fn stating(abi: u8, kind: u8, held: &[u8]) -> Vec<u8> {
     const HEADER: usize = 0x78;
     /// Where the segment is, in the padding before the code.
     const AT: usize = 0x800;
-    let mut b = static_bytes();
+    let mut b = static_bytes(None);
     b[7] = abi;
     b[0x38] = 2;
     b[HEADER] = kind;
@@ -170,9 +174,9 @@ fn a_syscall_is_tagged_with_its_name() {
 
 /// An ELF that states another system has no Linux call.
 ///
-/// FreeBSD's numbers name other ones. Its note outweighs the dynamic linker it asks for, that
-/// the ABI of its identification, and a file that states none is read as
-/// Linux's.
+/// FreeBSD's numbers name other ones. A file's note outweighs the dynamic
+/// linker it asks for, that the ABI of its identification, and a file that
+/// states none is read as Linux's.
 #[test]
 fn another_systems_calls_take_no_linux_name() {
     let kernel = |n: u32| note("GNU", &n.to_le_bytes());
@@ -224,6 +228,21 @@ fn another_systems_calls_take_no_linux_name() {
             (ElfSystem::Unstated | ElfSystem::Linux, None) => {}
             (named, _) => panic!("{stated:?} reads as {named:?}"),
         }
+    }
+}
+
+/// A note only a section holds, which no segment covers, states the system
+/// as well.
+#[test]
+fn a_note_section_states_the_system() {
+    for (kernel, system) in [
+        (0, ElfSystem::Linux),
+        (3, ElfSystem::Other("FreeBSD (ABI note)".to_owned())),
+    ] {
+        let bytes = static_bytes(Some(note("GNU", &u32::to_le_bytes(kernel))));
+        let p = Program::from_bytes(std::path::PathBuf::from("noted.elf"), bytes)
+            .expect("the image loads");
+        assert_eq!(p.headers.system, system);
     }
 }
 

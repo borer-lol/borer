@@ -433,7 +433,8 @@ fn stated_system(elf: &Elf<'_>, bytes: &[u8], sections: &[Section]) -> ElfSystem
         })
 }
 
-/// Reads the system an ELF's ABI note states.
+/// Reads the system an ELF's ABI note states, from its segments or, in a
+/// file whose notes no segment covers, its sections.
 ///
 /// # Arguments
 ///
@@ -448,9 +449,10 @@ fn noted_system(elf: &Elf<'_>, bytes: &[u8]) -> Option<ElfSystem> {
     use goblin::elf::note::NT_GNU_ABI_TAG;
     /// Most notes read.
     const NOTES_MAX: usize = 256;
-    elf.iter_note_headers(bytes)
-        .into_iter()
-        .flatten()
+    let segments = elf.iter_note_headers(bytes).into_iter().flatten();
+    let sections = elf.iter_note_sections(bytes, None).into_iter().flatten();
+    segments
+        .chain(sections)
         .take(NOTES_MAX)
         .flatten()
         .find_map(|n| {
