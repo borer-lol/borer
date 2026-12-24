@@ -1278,6 +1278,97 @@ fn an_a32_conditional_store_reads_its_value_before_a_store_is_written_out() {
     unread_after(&text, "local_8 = ", "local_8");
 }
 
+/// Checks that the first line of `text` to hold `user` after `register`
+/// takes what `slot` held does not name the register: it reads the value
+/// from before.
+///
+/// # Arguments
+///
+/// * `text` - The lifted text.
+/// * `register` - The register, as the text spells it.
+/// * `slot` - The slot it was loaded from.
+/// * `user` - What the line that reads the old value holds.
+///
+/// # Panics
+///
+/// When the register does not take the slot, or no line after it holds
+/// `user`, or that line names the register.
+fn reads_the_old(text: &str, register: &str, slot: &str, user: &str) {
+    let after = text.split_once(&format!("{register} = {slot};"));
+    let line = after.and_then(|(_, after)| after.lines().find(|l| l.contains(user)));
+    assert!(
+        line.is_some_and(|l| !l.contains(register)),
+        "{user} without the new {register}\n{text}"
+    );
+}
+
+/// A fill's count is the register it was copied from as it was, not the slot
+/// that register was loaded from since and the fill writes over.
+#[test]
+fn a_fill_count_is_read_before_the_register_it_names_is_written_out() {
+    let text = lifted(
+        &program64(&[
+            0x53, // ASM: push rbx
+            0x48, 0x83, 0xec, 0x70, // ASM: sub rsp,0x70
+            0x89, 0xd3, // ASM: mov ebx,edx
+            0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+            0x74, 0x03, // ASM: je 0x14000100f
+            0x44, 0x89, 0xc3, // ASM: mov ebx,r8d
+            0x89, 0xd9, // ASM: mov ecx,ebx
+            0x8b, 0x5c, 0x24, 0x60, // ASM: mov ebx,[rsp+0x60]
+            0x48, 0x8d, 0x7c, 0x24, 0x20, // ASM: lea rdi,[rsp+0x20]
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xf3, 0xab, // ASM: rep stosd
+            0x89, 0xd8, // ASM: mov eax,ebx
+            0x48, 0x83, 0xc4, 0x70, // ASM: add rsp,0x70
+            0x5b, // ASM: pop rbx
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    reads_the_old(&text, "rbx", "local_10", "memset(");
+}
+
+/// So is the value an arm64 compare and swap stores.
+#[test]
+fn an_arm64_swapped_value_is_read_before_the_register_it_names_is_written_out() {
+    let words = [
+        0xd100_c3ff, // ASM: sub sp, sp, #0x30
+        0x2a03_03e9, // ASM: mov w9, w3
+        0x3400_0044, // ASM: cbz w4, 0x401010
+        0x2a04_03e9, // ASM: mov w9, w4
+        0x2a09_03e2, // ASM: mov w2, w9
+        0xb940_23e9, // ASM: ldr w9, [sp, #0x20]
+        0x88a1_7fe2, // ASM: cas w1, w2, [sp]
+        0x0b09_0020, // ASM: add w0, w1, w9
+        0x9100_c3ff, // ASM: add sp, sp, #0x30
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    reads_the_old(&text, "x9", "local_10", "local_30 = ");
+}
+
+/// So is the value an A32 store under a condition stores.
+#[test]
+fn an_a32_conditional_value_is_read_before_the_register_it_names_is_written_out() {
+    let words = [
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xe1a0_c003, // ASM: mov r12, r3
+        0xe352_0000, // ASM: cmp r2, #0
+        0x0a00_0000, // ASM: beq 0x401014
+        0xe1a0_c002, // ASM: mov r12, r2
+        0xe1a0_100c, // ASM: mov r1, r12
+        0xe59d_c00c, // ASM: ldr r12, [sp, #0xc]
+        0xe350_0000, // ASM: cmp r0, #0
+        0x178d_1102, // ASM: strne r1, [sp, r2, lsl #2]
+        0xe1a0_000c, // ASM: mov r0, r12
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    reads_the_old(&text, "r12", "local_4", " = ");
+}
+
 /// Asserts that a pair load reads its first element as the slot `first`,
 /// where a store the second element's read writes out changes what the
 /// pending value of the first names.

@@ -546,7 +546,7 @@ impl Exec<'_, '_> {
                 let mut v = self.st(0);
                 self.pop_st();
                 let len = Expr::Const(EXTENDED_BYTES.into());
-                self.settle_frame_region(&addr, Some(&len), false, true);
+                self.settle_write_around(&mut addr, Some(&len), false, &mut [(&mut v, Ty::F64)]);
                 let word = self.word_ty();
                 self.protect_memory_around(&mut [(&mut addr, word), (&mut v, Ty::F64)]);
                 if let Some(p) = &mut self.ctx.probe {

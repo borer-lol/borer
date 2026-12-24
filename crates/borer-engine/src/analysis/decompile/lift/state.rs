@@ -1,6 +1,8 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
+use std::collections::hash_map::Entry;
+
 use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
@@ -998,6 +1000,31 @@ impl<'a> Exec<'_, 'a> {
         }
     }
 
+    /// Holds an instruction's operands as [`Exec::hold_pending_reads`] and
+    /// [`Exec::hold_index`] do, against the variables it is about to write
+    /// out.
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - The variables ([`Exec::written_with`]).
+    /// * `addr` - The address the instruction accesses, if any.
+    /// * `flight` - Its other operands, each with the type of a temporary
+    ///   that holds it.
+    pub(super) fn hold_operands(
+        &mut self,
+        written: &BTreeSet<Key>,
+        addr: Option<&mut Expr>,
+        flight: &mut [(&mut Expr, Ty)],
+    ) {
+        let written: Vec<Key> = written.iter().copied().collect();
+        for (e, ty) in flight.iter_mut() {
+            **e = self.hold_pending_reads(e.clone(), *ty, &written);
+        }
+        if let Some(addr) = addr {
+            *addr = self.hold_index(addr.clone(), &written);
+        }
+    }
+
     /// The variables with a value still pending, which a write-out of
     /// slots may put in the text, or none when `writes_out` is false.
     ///
@@ -1523,17 +1550,14 @@ impl<'a> Exec<'_, 'a> {
     ///   in the text that changes it.
     /// * `bits` - Their width.
     fn clobber_around(&mut self, key: Key, loc: &mut Expr, flight: &mut [&mut Expr], bits: u8) {
-        let written: Vec<Key> = self
-            .written_with(&|_, v| v.may_read(key))
-            .into_iter()
-            .collect();
+        let written = self.written_with(&|_, v| v.may_read(key));
         let ty = Ty::from_bits(bits);
-        for e in flight.iter_mut() {
-            **e = self.hold_pending_reads(e.clone(), ty, &written);
-        }
-        if let Expr::Deref(addr, _) = loc {
-            **addr = self.hold_index(addr.as_ref().clone(), &written);
-        }
+        let mut held: Vec<(&mut Expr, Ty)> = flight.iter_mut().map(|e| (&mut **e, ty)).collect();
+        let addr = match loc {
+            Expr::Deref(addr, _) => Some(&mut **addr),
+            _ => None,
+        };
+        self.hold_operands(&written, addr, &mut held);
         self.clobber(key);
     }
 
@@ -1963,6 +1987,43 @@ impl<'a> Exec<'_, 'a> {
                 .regs_needed
                 .as_ref()
                 .is_some_and(|m| !m.contains_key(&k))
+    }
+
+    /// Counts registers as read by a later instruction, so that writing
+    /// values out keeps theirs ([`Exec::dead_reg`]): the ones the
+    /// instruction being lifted has yet to read.
+    ///
+    /// # Arguments
+    ///
+    /// * `reads` - The registers.
+    ///
+    /// # Returns
+    ///
+    /// Those no later instruction reads, for [`Exec::release_reads`].
+    pub(super) fn keep_reads(&mut self, reads: impl IntoIterator<Item = Key>) -> Vec<Key> {
+        let mut kept = Vec::new();
+        if let Some(needed) = self.regs_needed.as_mut() {
+            for r in reads {
+                if let Entry::Vacant(unneeded) = needed.entry(r) {
+                    unneeded.insert(WHOLE);
+                    kept.push(r);
+                }
+            }
+        }
+        kept
+    }
+
+    /// Ends [`Exec::keep_reads`].
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What it returned.
+    pub(super) fn release_reads(&mut self, kept: &[Key]) {
+        if let Some(needed) = self.regs_needed.as_mut() {
+            for r in kept {
+                needed.remove(r);
+            }
+        }
     }
 
     /// Drops the pending value of a dead register ([`Exec::dead_reg`])

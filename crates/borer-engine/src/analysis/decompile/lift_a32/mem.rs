@@ -493,7 +493,8 @@ impl Lift<'_, '_> {
         }
         let loaded = self.ex.read_at(at.clone(), ty);
         let mut seen = self.ex.tmp_of(&loaded, ty);
-        self.ex.settle_frame_region(&at, None, false, true);
+        self.ex
+            .settle_write_around(&mut at, None, false, &mut [(&mut new, ty)]);
         let c = cond.clone();
         self.ex.protect_memory_around(&mut [
             (&mut at, self.ex.word_ty()),
