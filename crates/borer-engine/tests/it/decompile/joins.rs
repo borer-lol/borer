@@ -1,6 +1,7 @@
 //! What a variable keeps past a copy, a call, an exchange and a join: the class
 //! it points at, or the frame address it holds.
 
+use super::overlaps::{lifted, ordered};
 use super::*;
 
 /// Decompiles the function `code` opens with, given `Foo` and `Bar` to
@@ -458,5 +459,51 @@ fn a_store_through_a_held_frame_address_copies_nothing_out() {
     ]);
     let text = lifted(&p, 0x1_4000_1000);
     assert!(text.contains("*(uint64_t*)rax = r10 + 1;"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// A register each path gives another frame address reaches the lowest: a
+/// store goes before a load through it.
+#[test]
+fn a_store_is_written_out_before_a_load_through_the_address_a_path_chose() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8d, 0x04, 0x24, // ASM: lea rax,[rsp]
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x140001012
+        0x48, 0x8d, 0x44, 0x24, 0x08, // ASM: lea rax,[rsp+8]
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_18 = a2;", "return ");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
+
+/// A register one path gives a frame address and the other one read back
+/// from a slot, which may be lower, reaches any slot: a store goes before a
+/// load through it.
+#[test]
+fn a_store_is_written_out_before_a_load_through_an_address_a_path_reloaded() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x58, // ASM: sub rsp,0x58
+        0x48, 0x8d, 0x44, 0x24, 0x10, // ASM: lea rax,[rsp+0x10]
+        0x48, 0x89, 0x44, 0x24, 0x38, // ASM: mov [rsp+0x38],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x14000101d
+        0x48, 0x8d, 0x44, 0x24, 0x18, // ASM: lea rax,[rsp+0x18]
+        0x48, 0x89, 0x44, 0x24, 0x38, // ASM: mov [rsp+0x38],rax
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x07, // ASM: je 0x140001029
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0xeb, 0x05, // ASM: jmp 0x14000102e
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x4c, 0x89, 0x44, 0x24, 0x10, // ASM: mov [rsp+0x10],r8
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x48, 0x83, 0xc4, 0x58, // ASM: add rsp,0x58
+        0xc3, // ASM: ret
+    ]);
+    ordered(&lifted(&p, 0x1_4000_1000), "local_40 = a3;", "return ");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }

@@ -399,9 +399,7 @@ impl Env {
         });
         raise(&mut self.wide_reads, &other.wide_reads);
         raise(&mut self.wide_stores, &other.wide_stores);
-        for (k, at) in other.pointers.entries() {
-            self.pointers.join(k, Some(at));
-        }
+        self.pointers.meet(&other.pointers);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));

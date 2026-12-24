@@ -70,6 +70,56 @@ impl FramePointers {
         Some(FramePointer { base, floor })
     }
 
+    /// Tells whether a variable holds one.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(in crate::analysis::decompile) fn holds(&self, k: Key) -> bool {
+        self.0.contains_key(&k)
+    }
+
+    /// Adds what the variables hold on one more path to a join.
+    ///
+    /// Of a variable only one path says it points into the frame, the other
+    /// may leave an address of the frame it read back from memory, so it may
+    /// land anywhere.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What they hold there.
+    pub(in crate::analysis::decompile) fn meet(&mut self, other: &FramePointers) {
+        if Arc::ptr_eq(&self.0, &other.0) || self == other {
+            return;
+        }
+        let open: Vec<Key> = self
+            .0
+            .keys()
+            .chain(other.0.keys())
+            .filter(|&&k| self.holds(k) != other.holds(k))
+            .copied()
+            .collect();
+        for (k, at) in other.entries() {
+            self.join(k, Some(at));
+        }
+        for k in open {
+            self.lose_floor(k);
+        }
+    }
+
+    /// Lets the address a variable holds land anywhere in the frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    pub(in crate::analysis::decompile) fn lose_floor(&mut self, k: Key) {
+        if self.0.get(&k).is_some_and(|at| at.floor.is_some())
+            && let Some(at) = Arc::make_mut(&mut self.0).get_mut(&k)
+        {
+            at.floor = None;
+        }
+    }
+
     /// Adds where a variable may point: on one more path, or at all once
     /// nothing is known of it ([`FramePointers::forget`]).
     ///
@@ -102,7 +152,7 @@ impl FramePointers {
     ///
     /// * `k` - The variable.
     pub(in crate::analysis::decompile) fn forget(&mut self, k: Key) {
-        if self.0.contains_key(&k) {
+        if self.holds(k) {
             Arc::make_mut(&mut self.0).remove(&k);
         }
     }
@@ -362,7 +412,7 @@ impl Expr {
     /// Tells whether the value is no address into this frame, whatever ran
     /// before: it is made of parameters, constants and strings alone, where
     /// a load or a register may hand back an address stored earlier.
-    fn never_frame(&self) -> bool {
+    pub(in crate::analysis::decompile) fn never_frame(&self) -> bool {
         !self.mem_dependent()
             && self.min_sp().is_none()
             && !self.any_var(&|k| !matches!(k, Key::Param(_)))
