@@ -2,6 +2,9 @@
 
 use super::*;
 
+use borer_engine::analysis::decompile::{checked_header, unset_reads};
+use borer_engine::analysis::render::calls_tsv;
+
 /// An argument read after a call has popped the caller's pushes is still a
 /// parameter, though no prologue shape says so.
 ///
@@ -384,7 +387,6 @@ fn a_32_bit_second_result_renders_where_it_is_read() {
 /// header counted the block as checked all the same.
 #[test]
 fn a_call_dropping_an_argument_is_left_unchecked() {
-    use borer_engine::analysis::decompile::checked_header;
     let mut code = vec![
         0x56, // ASM: push esi
         0x6a, 0x05, // ASM: push 5
@@ -1089,4 +1091,351 @@ fn a_stack_parameter_read_as_a_word_is_its_low_half() {
     ];
     let text = runs_agree(&image(&code), 0x401000);
     assert!(text.contains("uint16_t a1"), "{text}");
+}
+
+/// Builds an image for a body whose pushes make room for arguments.
+///
+/// 0x401040 is `mov eax,[esp+4]; ret 8`, which ignores its second word,
+/// 0x401060 clears `ecx` and `eax`, and 0x401080 is `mov eax,[esp+4];
+/// ret 4`.
+///
+/// # Arguments
+///
+/// * `body` - The code at 0x401000, at most 0x40 bytes.
+fn room_image(body: &[u8]) -> Program {
+    let mut code = body.to_vec();
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, dword ptr [esp + 4]
+        0xc2, 0x08, 0x00, // ASM: ret 8
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[
+        0x31, 0xc9, // ASM: xor ecx, ecx
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x80, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, dword ptr [esp + 4]
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ]);
+    image(&code)
+}
+
+/// Decompiles a body of [`room_image`], whose blocks must agree with the
+/// machine.
+///
+/// # Arguments
+///
+/// * `body` - The code at 0x401000.
+///
+/// # Returns
+///
+/// The text, and each name it reads that no line of it sets; `None` when
+/// the body does not decompile or its text does not read back.
+fn unset_names(body: &[u8]) -> Option<(String, Vec<String>)> {
+    let p = room_image(body);
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    decompiled::replays_clean(&p, &a, &[0x401000]);
+    let text = decompile_named(&p, &a, &o, 0x401000)?;
+    let unset = unset_reads(&p, &a, &o, 0x401000, &text).ok()?;
+    let names = unset.into_iter().flat_map(|(_, names)| names).collect();
+    Some((text, names))
+}
+
+/// Checks a body of [`room_image`].
+///
+/// # Arguments
+///
+/// * `body` - The code at 0x401000.
+///
+/// # Returns
+///
+/// The header line that says what the check found; `None` when there is none.
+fn room_header(body: &[u8]) -> Option<String> {
+    let p = room_image(body);
+    let a = Analysis::compute(&p);
+    checked_header(&p, &a, &Overlay::default(), 0x401000)
+}
+
+/// `push ecx` after a call left `ecx` unknown, over a slot an older push
+/// set to 2.
+const ROOM_AFTER_A_CALL: [u8; 17] = [
+    0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+    0x6a, 0x02, // ASM: push 2
+    0x58, // ASM: pop eax
+    0x51, // ASM: push ecx
+    0x6a, 0x05, // ASM: push 5
+    0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x401040
+    0xc3, // ASM: ret
+];
+
+/// A word a push only made room in is passed as a variable nothing sets,
+/// never as the slot's own, which an older statement may have set.
+///
+/// The older `push 2; pop eax` stands after the clobbering call, before
+/// it, and before a branch whose two ways both push `ecx`. The text passed
+/// `local_0`, the 2, where the machine passes what the call left in `ecx`.
+#[test]
+fn a_word_a_push_made_room_in_is_passed_unset() {
+    let before_the_call = [
+        0x6a, 0x02, // ASM: push 2
+        0x58, // ASM: pop eax
+        0xe8, 0x58, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    let on_both_ways = [
+        0x6a, 0x02, // ASM: push 2
+        0x58, // ASM: pop eax
+        0xe8, 0x58, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x03, // ASM: je 0x40100f
+        0x51, // ASM: push ecx
+        0xeb, 0x01, // ASM: jmp 0x401010
+        0x51, // ASM: push ecx
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x29, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    for body in [&ROOM_AFTER_A_CALL[..], &before_the_call, &on_both_ways] {
+        let (text, unset) = unset_names(body).expect("the body reads back");
+        let [name] = unset.as_slice() else {
+            panic!("{unset:?}\n{text}");
+        };
+        assert!(name.starts_with("tmp_"), "{name}\n{text}");
+        assert!(text.contains(&format!("sub_401040(5, {name})")), "{text}");
+    }
+}
+
+/// The check claims nothing of a word a push only made room in and still
+/// checks and proves the call's block, and the call's row shows `?` there.
+#[test]
+fn a_room_claims_no_value() {
+    use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
+    let p = room_image(&ROOM_AFTER_A_CALL);
+    let a = Analysis::compute(&p);
+    let r = replay(&p, &a, &[0x401000], 1);
+    let report = replay_tsv(&r);
+    assert!(
+        report.contains("# argument: 3 compared, 3 not readable, 0 disagree"),
+        "{report}"
+    );
+    assert_eq!((r.checked, r.proved), (3, 3), "{report}");
+    let calls = calls_tsv(&p, &a, &Overlay::default(), "0x401040").expect("calls");
+    assert!(calls.contains("(5, ?)"), "{calls}");
+}
+
+/// A room pushed before another call still reaches the call it was pushed
+/// for.
+///
+/// The call to 0x401080 between them takes its own word off. The text
+/// passed 0x401040 one argument and noted that it dropped one.
+#[test]
+fn a_room_keeps_its_place_past_a_call_between() {
+    let (text, unset) = unset_names(&[
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x73, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0x50, // ASM: push eax
+        0xe8, 0x2d, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ])
+    .expect("the body reads back");
+    let [name] = unset.as_slice() else {
+        panic!("{unset:?}\n{text}");
+    };
+    assert!(name.starts_with("tmp_"), "{name}\n{text}");
+    let last = format!(", {name})");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("sub_401040(") && l.contains(&last)),
+        "{text}"
+    );
+    assert!(!text.contains("call args dropped"), "{text}");
+}
+
+/// A word one path pushes a value in and the other only makes room in is
+/// passed by its slot, which the first path sets.
+#[test]
+fn a_word_another_path_fills_is_passed_by_its_slot() {
+    let (text, unset) = unset_names(&[
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x03, // ASM: je 0x40100c
+        0x51, // ASM: push ecx
+        0xeb, 0x02, // ASM: jmp 0x40100e
+        0x6a, 0x07, // ASM: push 7
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x2b, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ])
+    .expect("the body reads back");
+    assert!(text.contains("local_0 = 7;"), "{text}");
+    assert!(text.contains("sub_401040(5, local_0)"), "{text}");
+    assert!(unset.is_empty(), "{unset:?}\n{text}");
+}
+
+/// A store over a room is the argument: one of the word itself, one that
+/// starts at the word below it, and a string store over both.
+#[test]
+fn a_store_over_a_room_is_the_argument() {
+    let words = [
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x51, // ASM: push ecx
+        0xc7, 0x44, 0x24, 0x04, 0x09, 0x00, 0x00, 0x00, // ASM: mov dword ptr [esp + 4], 9
+        0xc7, 0x04, 0x24, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword ptr [esp], 5
+        0xe8, 0x25, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    let both_at_once = [
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0xf2, 0x0f, 0x10, 0x05, 0x00, 0x20, 0x40,
+        0x00, // ASM: movsd xmm0, qword ptr [0x402000]
+        0x51, // ASM: push ecx
+        0x51, // ASM: push ecx
+        0xf2, 0x0f, 0x11, 0x04, 0x24, // ASM: movsd qword ptr [esp], xmm0
+        0xe8, 0x27, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    let string_store = [
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x51, // ASM: push ecx
+        0x8b, 0xfc, // ASM: mov edi, esp
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xb9, 0x02, 0x00, 0x00, 0x00, // ASM: mov ecx, 2
+        0xf3, 0xab, // ASM: rep stosd dword ptr es:[edi], eax
+        0xe8, 0x29, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    for (body, passed) in [
+        (&words[..], "sub_401040(5, 9)"),
+        (&both_at_once[..], ", local_0)"),
+        (&string_store[..], "sub_401040(local_4, local_0)"),
+    ] {
+        let (text, unset) = unset_names(body).expect("the body reads back");
+        assert!(text.contains(passed), "{passed}\n{text}");
+        assert!(
+            !unset.iter().any(|n| n.starts_with("tmp_")),
+            "{unset:?}\n{text}"
+        );
+    }
+}
+
+/// A room whose address a callee takes may hold what the callee built
+/// there, so the next call never shows it as a variable nothing sets.
+///
+/// 0x401020 stores its argument through `ecx`, as a constructor of an
+/// object passed by value does.
+#[test]
+fn an_object_built_in_a_room_is_no_unset_word() {
+    let mut body = vec![
+        0x51, // ASM: push ecx
+        0x8b, 0xcc, // ASM: mov ecx, esp
+        0x6a, 0x07, // ASM: push 7
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0xe8, 0x71, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0xc3, // ASM: ret
+    ];
+    body.resize(0x20, 0xcc);
+    body.extend_from_slice(&[
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, dword ptr [esp + 4]
+        0x89, 0x01, // ASM: mov dword ptr [ecx], eax
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ]);
+    let (text, unset) = unset_names(&body).expect("the body reads back");
+    assert!(text.contains("sub_401020(&local_0, 7)"), "{text}");
+    assert!(
+        !unset.iter().any(|n| n.starts_with("tmp_")),
+        "{unset:?}\n{text}"
+    );
+}
+
+/// `ecx` pushed with what the caller left in it, on every path or on one,
+/// may be an argument: the call is noted as short, never shown passing a
+/// variable nothing sets.
+///
+/// `push ecx; push 1; call 0x401080; push eax; call 0x401040; ret` is
+/// `g(h(1), this)` in a method whose `this` no other instruction reads.
+/// The second body calls 0x401060 first on one of two paths only.
+#[test]
+fn an_ecx_the_caller_may_have_set_is_no_room() {
+    let entry_value = [
+        0x51, // ASM: push ecx
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x78, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0x50, // ASM: push eax
+        0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    let on_one_path = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, dword ptr [esp + 4]
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x05, // ASM: je 0x40100d
+        0xe8, 0x53, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x6b, 0x00, 0x00, 0x00, // ASM: call 0x401080
+        0x50, // ASM: push eax
+        0xe8, 0x25, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    for body in [&entry_value[..], &on_one_path] {
+        let (text, unset) = unset_names(body).expect("the body reads back");
+        assert!(unset.is_empty(), "{unset:?}\n{text}");
+        let passed = text
+            .lines()
+            .filter(|l| !l.starts_with("static inline "))
+            .find_map(|l| l.split_once("sub_401040("))
+            .map(|(_, args)| args)
+            .expect("the call");
+        assert!(!passed.contains(','), "{text}");
+        let header = room_header(body).expect("the body reads back");
+        assert!(header.contains("1 call args dropped"), "{header}");
+    }
+}
+
+/// The save of a register over a word a push made room in ends the room:
+/// the word holds that register, not what a call left in `ecx`.
+///
+/// With another call between the two pushes, the second call is noted as
+/// short, as it is where no room was. The one variable nothing sets is then
+/// the first call's.
+#[test]
+fn a_register_saved_over_a_room_ends_it() {
+    let (text, unset) = unset_names(&[
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x83, 0xc4, 0x04, // ASM: add esp, 4
+        0x56, // ASM: push esi
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ])
+    .expect("the body reads back");
+    assert!(
+        !unset.iter().any(|n| n.starts_with("tmp_")),
+        "{unset:?}\n{text}"
+    );
+    let past_a_call = [
+        0xe8, 0x5b, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x51, // ASM: push ecx
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x33, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x56, // ASM: push esi
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x2b, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc3, // ASM: ret
+    ];
+    let (text, unset) = unset_names(&past_a_call).expect("the body reads back");
+    assert_eq!(unset.len(), 1, "{unset:?}\n{text}");
+    let header = room_header(&past_a_call).expect("the body reads back");
+    assert!(header.contains("1 call args dropped"), "{header}");
 }

@@ -249,6 +249,7 @@ impl Replay for A32 {
     fn register_value(emu: &Machine<'_>, at: ArgAt, _width: u8) -> Option<u64> {
         match at {
             ArgAt::A32(r @ Reg::R(_)) => emu.register(&crate::isa::a32::name(r)),
+            ArgAt::Room(_) => None,
             ArgAt::A32(_)
             | ArgAt::Reg(_)
             | ArgAt::Stack(..)

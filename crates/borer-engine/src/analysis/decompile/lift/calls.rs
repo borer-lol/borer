@@ -220,17 +220,17 @@ impl Exec<'_, '_> {
             .is_some_and(|c| rendered < c);
         if open {
             out.extend(stack.iter().map(|e| e.render_argument(&n)));
-            if emit {
+            if emit && let Some(sp) = self.env.sp {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
-                let sp = self.env.sp;
                 let full = u8::try_from(word * 8).unwrap_or(64);
                 values.extend((0i64..).zip(stack).map(|(i, e)| {
                     let at = first + i * word;
-                    let bits = sp
-                        .and_then(|sp| self.env.slot_bits.get(&(sp + at)))
-                        .copied()
-                        .unwrap_or(full);
-                    (ArgAt::Stack(at, bits), e)
+                    let place = match self.env.slot_bits.get(&(sp + at)) {
+                        Some(&bits) => ArgAt::Stack(at, bits),
+                        None if self.env.rooms.contains(&(sp + at)) => ArgAt::Room(at),
+                        None => ArgAt::Stack(at, full),
+                    };
+                    (place, e)
                 }));
             }
         }
@@ -381,7 +381,9 @@ impl Exec<'_, '_> {
     /// callee nothing states the arity of takes the outgoing slots the
     /// caller wrote for it, in the call's block since the last call
     /// ([`Env::fresh`]), up to the first it did not: the outgoing area holds
-    /// nothing else. A variadic callee takes its fixed ones and those.
+    /// nothing else. A variadic callee takes its fixed ones and those. A
+    /// word a push only made room in ([`Env::rooms`]) is a temporary nothing
+    /// sets.
     ///
     /// # Arguments
     ///
@@ -422,8 +424,8 @@ impl Exec<'_, '_> {
         let mut out = Vec::new();
         for i in 0..count {
             let o = slot(i);
-            let k = Key::Slot(o);
             let e = match self.slot_arg(o) {
+                _ if self.env.rooms.contains(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
                 Some(e) => {
                     if !self.slot_def.contains_key(&o) {
@@ -435,8 +437,8 @@ impl Exec<'_, '_> {
                 }
                 None if self.forwarding
                     || stated.is_none()
-                    || self.env.fresh.contains(&k)
-                    || self.ctx.declared.contains_key(&k) =>
+                    || self.env.fresh.contains(&Key::Slot(o))
+                    || self.ctx.declared.contains_key(&Key::Slot(o)) =>
                 {
                     self.slot_read(o, self.word_ty())
                 }
@@ -1241,7 +1243,7 @@ impl Exec<'_, '_> {
         self.env.vals.remove(&r);
         self.env.narrow.remove(&r);
         if r == Key::Reg(Register::ECX) {
-            self.env.unset.insert(r);
+            self.env.empty(r);
         }
     }
 

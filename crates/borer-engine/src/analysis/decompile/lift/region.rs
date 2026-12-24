@@ -37,7 +37,7 @@ pub(in crate::analysis::decompile) const SETTLE_ROUNDS: usize = 2;
 
 /// The stores to the frame an access may touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Region {
+pub(super) enum Region {
     /// Those over the bytes from the first offset up to the second.
     Span(i64, i64),
     /// Those that end past an offset.
@@ -204,7 +204,9 @@ impl Exec<'_, '_> {
                     .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
     }
 
-    /// Lifts a push: moves the stack pointer down a word and stores there.
+    /// Lifts a push: moves the stack pointer down a word and stores there,
+    /// or only makes room where the register holds nothing
+    /// ([`Exec::makes_room`]).
     ///
     /// # Arguments
     ///
@@ -217,7 +219,7 @@ impl Exec<'_, '_> {
             return;
         };
         if self.makes_room(&v) {
-            return self.make_room(sp);
+            return self.make_room(sp, &v);
         }
         if self.seh_registered && !self.is_register_save(ty, &v) {
             self.push_arg(word);
@@ -228,20 +230,51 @@ impl Exec<'_, '_> {
     /// Makes room for a word a push reserves ([`Exec::makes_room`]): its
     /// slot holds no value, and is pushed for the next call.
     ///
+    /// The word holds nothing the text can name ([`Env::rooms`]) only where
+    /// a call left the register so on every path: one that may hold its
+    /// entry value ([`Env::inherited`]) may pass it on.
+    ///
     /// # Arguments
     ///
     /// * `o` - The slot's offset.
-    pub(super) fn make_room(&mut self, o: i64) {
+    /// * `v` - The pushed value.
+    pub(super) fn make_room(&mut self, o: i64, v: &Expr) {
         self.env.vals.remove(&Key::Slot(o));
         self.env.slot_bits.remove(&o);
         self.env.fresh.insert(Key::Slot(o));
+        if matches!(v, Expr::Var(k) if self.env.inherited.contains(k)) {
+            self.env.rooms.remove(&o);
+        } else {
+            self.env.rooms.insert(o);
+        }
+    }
+
+    /// Ends the rooms a write may fill ([`Env::rooms`]), one the text shows
+    /// no store for included, such as a register's save.
+    ///
+    /// PERF: only the rooms near the write are visited, so many stores
+    /// beside many rooms stay linear.
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - What the write may touch.
+    pub(super) fn fill_rooms(&mut self, written: Region) {
+        let word = self.ctx.conv.word;
+        self.env
+            .rooms
+            .extract_if((Bound::Included(written.first()), written.end()), |&o| {
+                written.covers(o, o.saturating_add(word))
+            })
+            .for_each(drop);
     }
 
     /// Ends what the wide stores wrote at or above the escape floor, which
     /// a call may have overwritten: a read there names its own slot, whose
-    /// address the callee was handed.
+    /// address the callee was handed. The callee may have filled the rooms
+    /// there too ([`Env::rooms`]).
     pub(super) fn end_exposed_tails(&mut self) {
         if let Some(floor) = self.ctx.escape_floor {
+            self.fill_rooms(Region::From(floor));
             self.env.wide_stores.retain(|&at, tail| {
                 tail.end = tail.end.min(floor);
                 at < floor
@@ -961,6 +994,7 @@ impl Exec<'_, '_> {
             self.clobber(Key::Slot(o));
         }
         self.clobber(Key::Slot(k));
+        self.fill_rooms(Region::Span(k, k.saturating_add(bytes)));
         self.note_wide_store(k, bytes);
     }
 
@@ -1121,7 +1155,8 @@ impl Exec<'_, '_> {
     }
 
     /// Settles the stores of a region of the frame, as
-    /// [`Exec::settle_frame_region`] does for the one an address names.
+    /// [`Exec::settle_frame_region`] does for the one an address names. A
+    /// write ends the rooms it may fill ([`Env::rooms`]).
     ///
     /// # Arguments
     ///
@@ -1148,6 +1183,7 @@ impl Exec<'_, '_> {
         if !writes {
             return;
         }
+        self.fill_rooms(region);
         let stores: Vec<i64> = self
             .env
             .slot_bits

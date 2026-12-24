@@ -1,7 +1,7 @@
 //! The executor's state: register and memory reads and writes, stack slots, and
 //! writing values out.
 
-use super::region::{STORE_BYTES_MAX, bytes_of, ranges_overlap};
+use super::region::{Region, STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
@@ -1100,6 +1100,7 @@ impl<'a> Exec<'_, 'a> {
     ///   short of ([`Exec::mem_ty`]).
     /// * `v` - The stored value.
     pub(super) fn slot_write(&mut self, k: i64, ty: Ty, bytes: i64, v: Expr) {
+        self.fill_rooms(Region::Span(k, k.saturating_add(bytes)));
         if !self.seh_registered {
             return;
         }
@@ -1227,10 +1228,12 @@ impl<'a> Exec<'_, 'a> {
     /// arity. It is still pushed for the next call ([`Env::fresh`]): MSVC
     /// fills a parameter the callee ignores the same way (`push ecx; push
     /// [ebp+8]; push ecx; call f` for an `f` reading only its second word),
-    /// and a callee stated to take the word reads it as the slot it is, so
-    /// the arguments above it keep their places. A register written out
-    /// under its own name is set, and its push is the argument it is, as is
-    /// a push of the `eax` a call just returned.
+    /// and a call stated to take the word passes a variable nothing sets
+    /// where a call left the register so ([`Env::rooms`]), so the arguments
+    /// above it keep their places and no older store to the slot shows as
+    /// the value. A register written out under its own name is set, and its
+    /// push is the argument it is, as is a push of the `eax` a call just
+    /// returned.
     ///
     /// # Arguments
     ///
