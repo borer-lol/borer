@@ -449,7 +449,8 @@ impl Lift<'_, '_> {
 
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write, the flags when it
-    /// may set them and, if it may write memory, what memory held.
+    /// may set them and, if it may write memory, what memory held, the
+    /// frame's bytes at its address among it.
     ///
     /// # Arguments
     ///
@@ -470,6 +471,9 @@ impl Lift<'_, '_> {
         if memory {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
+            }
+            if let Some((at, bytes)) = self.touched(i) {
+                self.ex.settle_store(&at, bytes);
             }
             self.ex.protect_memory();
         }

@@ -510,7 +510,8 @@ impl Lift<'_, '_> {
 
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write, the flags and, if
-    /// it has a memory operand, what memory held.
+    /// it has a memory operand, what memory held, the frame's bytes from
+    /// its address up among it: the decoder does not say how many it moves.
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
@@ -535,19 +536,20 @@ impl Lift<'_, '_> {
         if let (Mnemonic::Atomic(..), Opnd::Reg { reg, .. }) = (i.mnemonic, i.operands[1]) {
             written.push(reg);
         }
-        let mut memory = false;
+        let mut memory = None;
         for o in &i.operands {
             if let Opnd::Mem(m) = o {
-                memory = true;
+                memory = self.address(*o);
                 if m.mode != a64::Mode::Offset {
                     written.push(m.base);
                 }
             }
         }
-        if memory {
+        if let Some((at, _)) = memory {
             if let Some(p) = &mut self.ex.ctx.probe {
                 p.asm();
             }
+            self.ex.settle_store(&at, i64::MAX);
             self.ex.protect_memory();
         }
         for r in written {

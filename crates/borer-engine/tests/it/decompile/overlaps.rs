@@ -845,6 +845,77 @@ fn an_arm64_exclusive_pair_store_reads_its_second_register_before_overwriting_it
     unread_after(&text, "local_20 = a4;", "local_1c");
 }
 
+/// A slot a store under a condition may write is not the constant it held.
+#[test]
+fn a_store_under_a_condition_ends_the_constant_it_may_overwrite() {
+    let words = [
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe3a0_2005, // ASM: mov r2, #5
+        0xe58d_2004, // ASM: str r2, [sp, #4]
+        0xe350_0000, // ASM: cmp r0, #0
+        0x158d_1004, // ASM: strne r1, [sp, #4]
+        0xe59d_0004, // ASM: ldr r0, [sp, #4]
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    ordered(&text, "local_4 = 5;", "/* asm: strne");
+    assert!(text.contains("return local_4;"), "{text}");
+}
+
+/// Returns the lifted text of a function that stores 5 at `[sp, #4]` and
+/// `[sp, #0x10]`, runs `vst1.32 {d0}, [sp]`, which the lifter does not
+/// model, and returns what `load` reads.
+///
+/// # Arguments
+///
+/// * `load` - The load of `r0`.
+fn after_a_vector_store(load: u32) -> String {
+    let words = [
+        0xe24d_d028, // ASM: sub sp, sp, #0x28
+        0xe3a0_2005, // ASM: mov r2, #5
+        0xe58d_2004, // ASM: str r2, [sp, #4]
+        0xe58d_2010, // ASM: str r2, [sp, #0x10]
+        0xf40d_078f, // ASM: vst1.32 {d0}, [sp]
+        load,
+        0xe28d_d028, // ASM: add sp, sp, #0x28
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    lifted_words(Arch::Arm, &words)
+}
+
+/// A NEON store ends the constant in the eight bytes it writes.
+#[test]
+fn a_neon_store_ends_the_constant_it_covers() {
+    let text = after_a_vector_store(0xe59d_0004); // ASM: ldr r0, [sp, #4]
+    ordered(&text, "local_24 = 5;", "/* asm: ");
+    assert!(!text.contains("return 5;"), "{text}");
+}
+
+/// It leaves the constant past them.
+#[test]
+fn a_neon_store_keeps_the_constant_past_it() {
+    let text = after_a_vector_store(0xe59d_0010); // ASM: ldr r0, [sp, #0x10]
+    assert!(text.contains("return 5;"), "{text}");
+}
+
+/// Nor is one an arm64 compare and swap of a pair may write.
+#[test]
+fn an_unmodeled_arm64_store_ends_the_constant_it_may_overwrite() {
+    let words = [
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xd280_00a8, // ASM: mov x8, #5
+        0xf900_07e8, // ASM: str x8, [sp, #8]
+        0x4820_7fe2, // ASM: casp x0, x1, x2, x3, [sp]
+        0xf940_07e0, // ASM: ldr x0, [sp, #8]
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &words);
+    ordered(&text, "local_18 = 5;", "/* asm: casp");
+    assert!(text.contains("return local_18;"), "{text}");
+}
+
 /// The high word of a slot read before a dword store to the slot is read
 /// before it in 32-bit x86 code.
 #[test]

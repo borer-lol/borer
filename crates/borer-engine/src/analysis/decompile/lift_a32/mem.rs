@@ -11,8 +11,11 @@
 
 use super::super::expr::{Cond, Expr, Op, Ty, fold, mask, sign_extend, ternary};
 use super::super::lift::EffectKind;
+use super::float::bits;
 use super::{Lift, offset};
-use crate::isa::a32::{Addr, Block, Index, Insn, Offset, Op as AOp, PC, Reg, Shift, Width};
+use crate::isa::a32::{
+    Addr, Block, Index, Insn, Offset, Op as AOp, Operands, PC, Reg, Shift, Width,
+};
 
 /// The type a load or store of `width` moves.
 ///
@@ -209,10 +212,10 @@ impl Lift<'_, '_> {
                 if regs & 0x8000 != 0 {
                     return None;
                 }
-                self.store_words(i, list(regs), &|l| l.span(i, rn, regs, block).0);
+                let bytes = 4 * i64::from(regs.count_ones());
+                self.store_words(i, list(regs), &|l| l.span(i, rn, bytes, block).0);
                 if wback {
-                    let (_, end) = self.span(i, rn, regs, block);
-                    self.write(rn, end);
+                    self.write(rn, self.span(i, rn, bytes, block).1);
                 }
                 Some(())
             }
@@ -289,7 +292,8 @@ impl Lift<'_, '_> {
         } else {
             regs
         };
-        let (start, end) = self.span(i, rn, all, block);
+        let bytes = 4 * i64::from(all.count_ones());
+        let (start, end) = self.span(i, rn, bytes, block);
         let mut writes: Vec<(Reg, Expr)> = list(regs)
             .zip(0i64..)
             .map(|(r, k)| (r, self.ex.read_at(offset(start.clone(), 4 * k), Ty::U32)))
@@ -299,6 +303,67 @@ impl Lift<'_, '_> {
         }
         self.write_all(writes);
         Some(())
+    }
+
+    /// Returns the memory an instruction names: its first address and its
+    /// length in bytes, [`i64::MAX`] for an Advanced SIMD transfer whose
+    /// length the decoder does not say.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it names no address.
+    pub(super) fn touched(&self, i: &Insn) -> Option<(Expr, i64)> {
+        if let AOp::Neon { at, bytes, .. } = i.op {
+            return at.map(|rn| (self.get(i, rn), bytes.map_or(i64::MAX, i64::from)));
+        }
+        if let AOp::Ldm {
+            rn, regs, block, ..
+        }
+        | AOp::Stm {
+            rn, regs, block, ..
+        } = i.op
+        {
+            let bytes = 4 * i64::from(regs.count_ones());
+            return Some((self.span(i, rn, bytes, block).0, bytes));
+        }
+        if let AOp::VLdm {
+            rn,
+            first,
+            count,
+            db,
+            ..
+        }
+        | AOp::VStm {
+            rn,
+            first,
+            count,
+            db,
+            ..
+        } = i.op
+        {
+            let bytes = i64::from(bits(first) / 8) * i64::from(count);
+            let block = if db { Block::Db } else { Block::Ia };
+            return Some((self.span(i, rn, bytes, block).0, bytes));
+        }
+        let Operands::Mem(_, addr) = i.operands() else {
+            return None;
+        };
+        let bytes = if let AOp::Load { width, .. }
+        | AOp::Store { width, .. }
+        | AOp::LoadEx { width, .. }
+        | AOp::StoreEx { width, .. } = i.op
+        {
+            i64::from(access(width).bits() / 8)
+        } else if let AOp::VLoad { vd, .. } | AOp::VStore { vd, .. } = i.op {
+            i64::from(bits(vd) / 8)
+        } else {
+            8
+        };
+        Some((self.address(i, addr).0, bytes))
     }
 
     /// Stores registers to consecutive words.
@@ -332,11 +397,10 @@ impl Lift<'_, '_> {
     ///
     /// * `i` - The instruction.
     /// * `rn` - The base.
-    /// * `regs` - Every register it moves, `pc` among them.
+    /// * `bytes` - The length of every register it moves, `pc` among them.
     /// * `block` - The order.
-    fn span(&self, i: &Insn, rn: Reg, regs: u16, block: Block) -> (Expr, Expr) {
+    fn span(&self, i: &Insn, rn: Reg, bytes: i64, block: Block) -> (Expr, Expr) {
         let base = self.get(i, rn);
-        let bytes = 4 * i64::from(regs.count_ones());
         match block {
             Block::Ia => (base.clone(), offset(base, bytes)),
             Block::Ib => (offset(base.clone(), 4), offset(base, bytes)),

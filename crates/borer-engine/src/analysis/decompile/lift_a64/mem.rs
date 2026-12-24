@@ -507,7 +507,7 @@ impl Lift<'_, '_> {
     /// The address the access is at, and the base register with the value
     /// a pre- or post-indexed form leaves in it; `None` when the operand is
     /// no memory operand or literal address.
-    fn address(&self, o: Opnd) -> Option<(Expr, WriteBack)> {
+    pub(super) fn address(&self, o: Opnd) -> Option<(Expr, WriteBack)> {
         let m = match o {
             Opnd::PcRel(at) => return Some((Expr::Const(at), None)),
             Opnd::Mem(m) => m,
