@@ -200,6 +200,46 @@ fn an_arm64_syscall_is_named_with_its_path() {
     assert_eq!(call.strings().collect::<Vec<_>>(), ["/tmp/x"]);
 }
 
+/// A system call of an image that is not Linux's is not answered as one:
+/// arm64's stops the run, and x86's is answered by default with no name, an
+/// exit by Linux's number included.
+#[test]
+fn a_system_call_outside_linux_takes_no_linux_answer() {
+    const BASE: u64 = 0x1000;
+    let image = |arch, code: &[u8]| {
+        let len = u64::try_from(code.len()).expect("a small image");
+        let text = Section::mapped(".text", BASE, 0, len, false, true);
+        let mut p = Program::raw(code.to_vec(), arch, 0, Some(BASE), vec![text]);
+        p.format = BinaryFormat::Pe;
+        p
+    };
+    let p = image(
+        Arch::Arm64,
+        &[
+            0xa8, 0x0b, 0x80, 0xd2, // ASM: mov x8, #93
+            0x01, 0x00, 0x00, 0xd4, // ASM: svc #0
+        ],
+    );
+    let mut m = Machine::new(&p, 1000).expect("an arm64 machine");
+    let run = m.run(BASE);
+    assert!(
+        matches!(&run.stop, Stop::Unmodeled(what) if what.contains("svc")),
+        "{run:?}"
+    );
+    let p = image(
+        Arch::X86_64,
+        &[
+            0xb8, 0x3c, 0x00, 0x00, 0x00, // ASM: mov eax,60
+            0x0f, 0x05, // ASM: syscall
+            0xc3, // ASM: ret
+        ],
+    );
+    let mut emu = Emulator::new(&p, 1000).expect("x64 emulates");
+    let run = emu.run(BASE);
+    assert_eq!(run.stop, Stop::Returned, "{run:?}");
+    assert_eq!(emu.api_names(), ["sys_60"]);
+}
+
 /// A raw x64 PE whose generator function (marked by the splitmix64 golden
 /// gamma constant) hands a wide URL to `InternetOpenUrlW`.
 ///

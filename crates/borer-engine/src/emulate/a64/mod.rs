@@ -948,10 +948,13 @@ impl<'a> Machine<'a> {
     /// # Errors
     ///
     /// [`Stop::Exited`] for `exit` and `exit_group`; an unmodeled stop for
-    /// `hvc`, `smc` and an `svc` with another immediate (Apple's
-    /// `svc #0x80`).
+    /// `hvc`, `smc`, an `svc` with another immediate (Apple's
+    /// `svc #0x80`) and one of another system's image.
     fn syscall(&mut self, i: &Insn) -> Result<Option<u64>, Stop> {
-        if i.mnemonic != Mnemonic::Svc || i.operands[0] != Opnd::Imm(0) {
+        if i.mnemonic != Mnemonic::Svc
+            || i.operands[0] != Opnd::Imm(0)
+            || !self.program.runs_as_linux()
+        {
             return Err(unmodeled(i));
         }
         let nr = self.x.get(SYSCALL_NR).copied().unwrap_or(0);
