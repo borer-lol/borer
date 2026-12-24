@@ -147,7 +147,9 @@ fn walk(
                 }
             }
             if i.op == ROp::Ecall {
-                written |= arg_bits(Reg::X(rv_abi::FIRST_ARG));
+                for r in live::handed_back(ctx) {
+                    written |= arg_bits(r);
+                }
             }
             nr = match i.op {
                 ROp::Imm {

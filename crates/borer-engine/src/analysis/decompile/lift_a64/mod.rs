@@ -492,11 +492,12 @@ impl Lift<'_, '_> {
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
-    /// bits, a written-back base, and `x0` for a call out of the program
-    /// (`svc`, `hvc`, `smc`), which hands its result back there and may
-    /// write any memory. The registers such a call may read are written out
-    /// first, so its line names the values it takes. It counts as unmodeled whatever it
-    /// writes, since a check cannot tell what it left.
+    /// bits, a written-back base, and those a call out of the program
+    /// (`svc`, `hvc`, `smc`) hands its results back in
+    /// ([`live::handed_back`]); such a call may write any memory. The
+    /// registers it may read are written out first, so the text holds the
+    /// values it takes. It counts as unmodeled whatever it writes, since a
+    /// check cannot tell what it left.
     ///
     /// # Arguments
     ///
@@ -532,7 +533,7 @@ impl Lift<'_, '_> {
             for n in (0..=8).chain([SYSCALL_NUMBER]) {
                 self.ex.show(Key::A64(Reg::X(n)));
             }
-            written.push(Reg::X(0));
+            written.extend(live::handed_back(self.ex.ctx, i));
         }
         if place.is_some() || scalable || leaves {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
