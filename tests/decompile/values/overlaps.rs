@@ -1355,13 +1355,14 @@ fn an_arm64_scalable_word_without_memory_keeps_a_constant() {
     }
 }
 
-/// A RISC-V system call may touch any slot: a register that holds a slot's old value is
-/// read before it.
+/// A RISC-V system call may write a slot it is handed the address of: a
+/// register that holds the slot's old value is read before it.
 #[test]
 fn a_slot_is_read_before_the_riscv_system_call_that_may_write_it() {
     let words = [
         0xff01_0113, // ASM: addi sp, sp, -0x10
         0x0081_3583, // ASM: ld a1, 8(sp)
+        0x0081_0513, // ASM: addi a0, sp, 8
         0x0000_0073, // ASM: ecall
         0x00b5_4533, // ASM: xor a0, a0, a1
         0x0101_0113, // ASM: addi sp, sp, 0x10

@@ -33,6 +33,7 @@ pub(in crate::analysis::decompile) use shape::{
 use super::Ctx;
 use super::abi::rv::{FIRST_ARG, INT_ARGS};
 use super::expr::{Cc, Cond, Expr, Flags, Key, Op, fold};
+use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -423,8 +424,14 @@ impl Lift<'_, '_> {
     /// Lifts an instruction without a model: keeps its assembly as a
     /// comment and forgets every register it may write and, if it may
     /// write memory, what memory held, its pending stack stores and the
-    /// registers it reads written out first ([`Exec::show_reads`]). An
-    /// `ecall` is handed the argument registers.
+    /// registers it reads written out first ([`Exec::show_reads`]). A frame
+    /// address it reads may be in what it writes, a register or one of the
+    /// machine's own (`csrrw a1, sscratch, sp`), whose value nothing follows
+    /// from here on, so it counts as escaped
+    /// ([`Exec::note_escape`]), unless the stack pointer is written: with its
+    /// offset unknown a call reaches every slot. An `ecall` is handed the
+    /// argument registers and touches what they reach
+    /// ([`Exec::enter_kernel`]).
     ///
     /// # Arguments
     ///
@@ -435,11 +442,16 @@ impl Lift<'_, '_> {
             ROp::Store { .. }
                 | ROp::Sc { .. }
                 | ROp::Amo { .. }
-                | ROp::Ecall
                 | ROp::Unknown
                 | ROp::Float(rv::FOp::Store { .. })
         );
         let regs = i.registers();
+        if !memory && !regs.writes.contains(&SP) {
+            for &r in &regs.reads {
+                let held = self.get(r);
+                self.ex.note_escape(&held);
+            }
+        }
         let mut read: Vec<Key> = regs.reads.into_iter().map(Key::Rv).collect();
         let mut written = regs.writes;
         if i.op == ROp::Ecall {
@@ -447,11 +459,13 @@ impl Lift<'_, '_> {
             written.extend(live::handed_back(self.ex.ctx));
         }
         let kept = self.ex.keep_reads(read.iter().copied());
-        if memory {
-            let handed = if i.op == ROp::Ecall { INT_ARGS } else { 0 };
+        if i.op == ROp::Ecall {
             self.ex
-                .note_handed((0..handed).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
+                .note_handed((0..INT_ARGS).map(|n| Key::Rv(Reg::X(FIRST_ARG + n))));
             self.ex.enter_kernel(&[]);
+        } else if memory {
+            self.ex.protect_memory();
+            self.ex.settle_unmodeled(None, Touch::Update);
         }
         self.ex.show_reads(&read, &kept);
         for r in written {

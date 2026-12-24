@@ -1709,7 +1709,7 @@ impl Exec<'_, '_> {
             self.env.sp = None;
             self.push_bytes = 0;
         }
-        self.settle_writes(instr);
+        self.settle_writes(instr, &kept);
         self.show_reads(&read, &kept);
         if !written.is_empty() || sp_written {
             self.unmodeled += 1;
