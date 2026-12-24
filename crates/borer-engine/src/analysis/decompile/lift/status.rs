@@ -3,7 +3,8 @@
 use super::*;
 
 /// What the last float compare left in a status word an instruction moves
-/// into the flags: the x87 one's `fnstsw ax` and `sahf`.
+/// into the flags: the x87 one's `fnstsw ax` and `sahf`, the VFP one's
+/// `vmrs`.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::analysis::decompile) struct Status {
     /// The flags the outcome becomes.
@@ -44,7 +45,7 @@ impl Env {
     /// # Returns
     ///
     /// The flags it becomes, `None` when the compare is not known.
-    pub(super) fn read_status(&mut self) -> Option<Flags> {
+    pub(in crate::analysis::decompile) fn read_status(&mut self) -> Option<Flags> {
         let status = self.status.as_mut()?;
         status.read = true;
         Some(status.flags.clone())

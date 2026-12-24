@@ -48,7 +48,7 @@ pub(crate) fn agreed_in(code: Code<'_>) -> String {
 /// # Returns
 ///
 /// The text, and what the replay compared and skipped.
-fn replayed(code: Code<'_>) -> (String, Replayed) {
+pub(crate) fn replayed(code: Code<'_>) -> (String, Replayed) {
     let p = image(AT, code);
     let a = Analysis::compute(&p);
     for seed in 1..=8 {

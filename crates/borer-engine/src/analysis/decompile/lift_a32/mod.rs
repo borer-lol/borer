@@ -140,7 +140,6 @@ pub(in crate::analysis::decompile) fn exec_block_a32(
     let table_load = table_load(ctx, instrs);
     let mut lift = Lift {
         ex: Exec::new(ctx, env, pass, &facts, start),
-        fp_flags: Flags::Unknown,
         table_load,
         table_idx: None,
         readers: Readers::default(),
@@ -318,9 +317,6 @@ pub(in crate::analysis::decompile) fn same_test(a: &[Insn], b: &[Insn]) -> bool 
 struct Lift<'c, 'a> {
     /// The executor: the environment, the function's state and the lines.
     ex: Exec<'c, 'a>,
-    /// What the last `vcmp` left in `FPSCR`'s flags, which a `vmrs` moves
-    /// into the APSR's.
-    fp_flags: Flags,
     /// The load of the entry of the jump table the block dispatches
     /// through ([`table_load`]).
     table_load: Option<u64>,
@@ -495,7 +491,7 @@ impl Lift<'_, '_> {
             self.ex.flags = Flags::Unknown;
         }
         if unknown || matches!(i.op, AOp::FpCmp { .. } | AOp::Vmsr { .. }) {
-            self.fp_flags = Flags::Unknown;
+            self.ex.env.status = None;
         }
         self.ex.asm_line(|| a32::text(i), read);
     }

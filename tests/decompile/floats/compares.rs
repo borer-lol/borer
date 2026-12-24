@@ -1,8 +1,11 @@
 //! Float compares read after what they compared has changed: a store over
 //! one side, or a register written out in between.
 
-use crate::values::overlaps::lifted;
+use crate::a32::thumb::replayed;
+use crate::a32_image::Code;
+use crate::values::overlaps::{lifted, lifted_words};
 use crate::{program32, program64, runs_agree};
+use borer_engine::program::Arch;
 
 /// Where [`program32`] enters.
 const ENTRY: u64 = 0x40_1000;
@@ -109,4 +112,56 @@ fn an_x87_compare_keeps_what_a_written_out_register_pointed_at() {
     let rewritten = text.rfind("ecx = ecx * ecx").expect(&text);
     assert!(kept < rewritten, "{text}");
     assert!(text.contains("isgreater(*(double*)a2, tmp_1)"), "{text}");
+}
+
+/// A store between `vcmp` and `vmrs` leaves the compare the single it
+/// read, and so does an operand written out there, in a register that
+/// carries no argument and so is read by its own name.
+///
+/// The replay compares no block with a float move, so only the lift is held
+/// against the emulator.
+#[test]
+fn a_vfp_compare_keeps_what_changes_before_it_is_read() {
+    let stored = [
+        0xed90_0a00, // ASM: vldr s0, [r0]
+        0xeeb4_0a60, // ASM: vcmp.f32 s0, s1
+        0xe580_1000, // ASM: str r1, [r0]
+        0xeef1_fa10, // ASM: vmrs APSR_nzcv, fpscr
+        0xe3a0_0000, // ASM: mov r0, #0
+        0xc3a0_0001, // ASM: movgt r0, #1
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let mut doubled = vec![0xeeb4_8a68]; // ASM: vcmp.f32 s16, s17
+    doubled.extend([0xee78_8aa8; 8]); // ASM: vadd.f32 s17, s17, s17
+    doubled.extend([
+        0xeef1_fa10, // ASM: vmrs APSR_nzcv, fpscr
+        0xee18_0a90, // ASM: vmov r0, s17
+        0xc3a0_0001, // ASM: movgt r0, #1
+        0xe12f_ff1e, // ASM: bx lr
+    ]);
+    for (code, copied) in [(&stored[..], "float tmp_"), (&doubled, " = s17;")] {
+        replayed(Code::Arm(code));
+        let text = lifted_words(Arch::Arm, code);
+        assert!(text.contains(copied), "{text}");
+    }
+}
+
+/// `vmrs` after a compare the lifter leaves as assembly does not read the
+/// compare before it.
+#[test]
+fn a_vfp_compare_left_as_assembly_ends_the_one_before() {
+    let text = lifted_words(
+        Arch::Arm,
+        &[
+            0xeeb4_0a60, // ASM: vcmp.f32 s0, s1
+            0xe350_0000, // ASM: cmp r0, #0
+            0x1eb4_1a61, // ASM: vcmpne.f32 s2, s3
+            0xeef1_fa10, // ASM: vmrs APSR_nzcv, fpscr
+            0xe3a0_0000, // ASM: mov r0, #0
+            0xc3a0_0001, // ASM: movgt r0, #1
+            0xe12f_ff1e, // ASM: bx lr
+        ],
+    );
+    assert!(!text.contains("isgreater"), "{text}");
+    assert_eq!(text.matches("/* asm: ").count(), 2, "{text}");
 }
