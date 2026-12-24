@@ -1,4 +1,5 @@
-//! The class a variable keeps past a copy, a call, an exchange and a join.
+//! What a variable keeps past a copy, a call, an exchange and a join: the class
+//! it points at, or the frame address it holds.
 
 use super::*;
 
@@ -408,4 +409,54 @@ fn a_variable_is_the_tls_block_after_the_join_only_when_both_arms_assign_it() {
     code[0x14..0x18].copy_from_slice(&[0x48, 0x8b, 0xc2, 0x90]); // ASM: mov rax,rdx; nop
     let one = with_tls_singleton(&code);
     assert!(!one.contains("App::World"), "{one}");
+}
+
+/// A counting loop over a buffer of the frame whose address each path chose
+/// is the `wcslen` it compiles from, as no store waits for its read.
+#[test]
+fn a_length_loop_over_a_held_frame_address_renders_as_a_call() {
+    let text = decompiled(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+            0x74, 0x05, // ASM: je 0x140001013
+            0x48, 0x8d, 0x4c, 0x24, 0x40, // ASM: lea rcx,[rsp+0x40]
+            0x48, 0x83, 0xc8, 0xff, // ASM: or rax,-1
+            0x48, 0xff, 0xc0, // ASM: inc rax
+            0x66, 0x83, 0x3c, 0x41, 0x00, // ASM: cmp word [rcx+rax*2],0
+            0x75, 0xf6, // ASM: jne 0x140001017
+            0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("wcslen("), "{text}");
+    assert!(!text.contains("do {"), "{text}");
+}
+
+/// A store through such an address copies no operand first when nothing of
+/// the frame is still to be written, though a register it reads has a later
+/// value waiting.
+#[test]
+fn a_store_through_a_held_frame_address_copies_nothing_out() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x78, // ASM: sub rsp,0x78
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x49, 0x89, 0xca, // ASM: mov r10,rcx
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x08, // ASM: je 0x140001019
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0x4d, 0x89, 0xc2, // ASM: mov r10,r8
+        0x4d, 0x8d, 0x4a, 0x01, // ASM: lea r9,[r10+1]
+        0x49, 0x89, 0xd2, // ASM: mov r10,rdx
+        0x4c, 0x89, 0x08, // ASM: mov [rax],r9
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x4c, 0x01, 0xd0, // ASM: add rax,r10
+        0x48, 0x83, 0xc4, 0x78, // ASM: add rsp,0x78
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("*(uint64_t*)rax = r10 + 1;"), "{text}");
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }

@@ -654,7 +654,9 @@ impl Exec<'_, '_> {
     }
 
     /// Settles the frame before an access through a computed address, whose
-    /// index is copied out when it reads a variable with a pending value.
+    /// index is copied out when it reads a variable with a pending value. An
+    /// access that puts nothing in the text first needs no copy
+    /// ([`Exec::settles`]).
     ///
     /// The slots the access may touch are taken from the address as the
     /// instruction gives it. The copy says nothing of its value, so an index
@@ -675,9 +677,10 @@ impl Exec<'_, '_> {
         let Some(region) = self.region(&addr, None, false) else {
             return addr;
         };
-        let pending = self.pending(true);
-        let addr = self.hold_index(addr, &pending);
         let writes = stored.is_some();
+        let settles = self.settles(region, writes);
+        let pending = self.pending(settles);
+        let addr = self.hold_index(addr, &pending);
         if let Some((v, ty)) = stored {
             *v = self.hold_pending_reads(v.clone(), ty, &pending);
         }
@@ -696,8 +699,9 @@ impl Exec<'_, '_> {
     /// What each may touch is taken from its address before the index is
     /// copied out, as [`Exec::settle_computed`] takes it.
     ///
-    /// PERF: only a computed address has an index to hold against the pending
-    /// values, so a load at a known slot costs no visit of them.
+    /// PERF: only a computed address has an index to hold, and only against
+    /// a store written out, so any other load costs no visit of the pending
+    /// values.
     ///
     /// # Arguments
     ///
@@ -715,7 +719,10 @@ impl Exec<'_, '_> {
         let regions = self.element_regions(&at, ty);
         let computed =
             |(a, region): (&Expr, &Option<Region>)| !matches!(a, Expr::Sp(_)) && region.is_some();
-        let pending = self.pending(at.iter().zip(&regions).any(computed));
+        let pending = self.pending(
+            at.iter().zip(&regions).any(computed)
+                && regions.iter().flatten().any(|&r| self.writes_out(r)),
+        );
         for a in &mut at {
             *a = self.hold_index(a.clone(), &pending);
         }
@@ -1153,6 +1160,40 @@ impl Exec<'_, '_> {
             let bits = *self.env.slot_bits.get(&o)?;
             let end = o.saturating_add(self.stored_bytes(o, bits));
             region.covers(o, end).then_some(o)
+        })
+    }
+
+    /// Tells whether settling a region puts an assignment in the text
+    /// ([`Exec::settle_region`]): of a store pending there or, for a write,
+    /// of a value that reads it.
+    ///
+    /// # Arguments
+    ///
+    /// * `region` - The region.
+    /// * `writes` - The access writes it.
+    fn settles(&mut self, region: Region, writes: bool) -> bool {
+        if self.writes_out(region) {
+            return true;
+        }
+        if !writes {
+            return false;
+        }
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let readers = self.frame_readers(&|k, v| *v != Expr::Var(k) && region.named_by(v, &wide));
+        self.env.wide_reads = wide;
+        !readers.is_empty()
+    }
+
+    /// Tells whether a read of a region puts a store in the text
+    /// ([`Exec::write_out_slots`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `region` - The region.
+    fn writes_out(&self, region: Region) -> bool {
+        self.pending_stores(region.first(), region).any(|o| {
+            let slot = Key::Slot(o);
+            self.env.vals.get(&slot) != Some(&Expr::Var(slot))
         })
     }
 
