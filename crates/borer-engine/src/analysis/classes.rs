@@ -25,7 +25,11 @@ use super::decompile::decompile_plain;
 use super::decompile::line::callee_before;
 use super::fieldrefs::{FieldAccess, FieldRef};
 use super::members::{Receiver, asserts_a_member, spread_members, votes_in};
-use super::{Analysis, Function, Overlay, name_of, plain_text_cached, striped};
+use super::stripes::striped_decompiles;
+use super::{
+    Analysis, EnumSource, Function, ItemKind, Overlay, decompiled_each, is_decompiled, name_of,
+    plain_text_cached, striped,
+};
 use crate::fxmap::FxHashMap;
 use crate::program::Program;
 
@@ -300,7 +304,6 @@ pub fn class_layout(
         return None;
     }
     let sampled = methods.len() > METHODS_MAX;
-    let mut fields: BTreeMap<u64, FieldUse> = BTreeMap::new();
     let by_name: BTreeMap<Cow<'_, str>, &Function> = analysis
         .functions
         .iter()
@@ -316,13 +319,29 @@ pub fn class_layout(
         let f = by_name.get(callee)?;
         Passed::in_text(program, analysis, overlay, key, f, count)
     };
-    for &entry in methods.iter().take(METHODS_MAX) {
-        let Some(text) = decompile_plain(program, analysis, overlay, entry) else {
-            continue;
-        };
+    let read = &methods[..methods.len().min(METHODS_MAX)];
+    let mut fields: BTreeMap<u64, FieldUse> = BTreeMap::new();
+    let mut read_in = |entry: u64, text: &str| {
         for line in text.lines() {
             collect_accesses(line.trim(), entry, &mut fields);
             collect_call_types(line.trim(), entry, &passed, &mut fields);
+        }
+    };
+    match overlay.enum_source {
+        EnumSource::Binary => {
+            let texts = decompiled_each(program, analysis, overlay, read);
+            for (&entry, decompiled) in read.iter().zip(texts) {
+                if let Some(decompiled) = &*decompiled {
+                    read_in(entry, &decompiled.text);
+                }
+            }
+        }
+        EnumSource::Given => {
+            for &entry in read {
+                if let Some(text) = decompile_plain(program, analysis, overlay, entry) {
+                    read_in(entry, &text);
+                }
+            }
         }
     }
     Some(ClassLayout {
@@ -822,6 +841,23 @@ fn template_index(analysis: &Analysis, overlay: &Overlay) -> TemplateIndex {
 /// assertions tie together ([`super::members::votes_in`]).
 pub(crate) type Votes = Vec<(u64, String, usize)>;
 
+/// Each method's votes under one spelling ([`assert_votes`]).
+const ASSERT_VOTES: ItemKind<(u64, Receiver), Votes> = ItemKind::new("assert_votes");
+
+/// Tells whether [`assert_votes`] would find a method's votes read.
+///
+/// # Arguments
+///
+/// * `analysis` - Discovery results, holding the memo.
+/// * `names` - [`Overlay::fingerprint`] of the names in force.
+/// * `entry` - The method.
+/// * `receiver` - The spelling read.
+pub(crate) fn votes_held(analysis: &Analysis, names: u64, entry: u64, receiver: Receiver) -> bool {
+    ASSERT_VOTES
+        .peek(&analysis.derived, names, (entry, receiver))
+        .is_some()
+}
+
 /// The assertion votes of one method under one spelling, read once from
 /// its decompilation.
 ///
@@ -847,8 +883,8 @@ pub(crate) fn assert_votes(
     if !asserts_a_member(program, analysis, entry, receiver) {
         return Arc::default();
     }
-    analysis.derived.get_or_build_item(
-        "assert_votes",
+    ASSERT_VOTES.get_or_build(
+        &analysis.derived,
         overlay.fingerprint(),
         (entry, receiver),
         || {
@@ -1661,7 +1697,8 @@ pub fn typed_field_uses(
                 let family = class_family(analysis, &class);
                 let (methods, candidates) = typed_candidates(analysis, overlay, &family);
                 let read = &candidates[..candidates.len().min(METHODS_MAX)];
-                let mut uses: Vec<TypedFieldUse> = striped(read, |&entry| {
+                let held = |&entry: &u64| is_decompiled(analysis, names, entry);
+                let mut uses: Vec<TypedFieldUse> = striped_decompiles(read, held, |&entry| {
                     let method = methods.contains(&entry);
                     typed_use_in(program, analysis, overlay, &family, (entry, method), offset)
                 })

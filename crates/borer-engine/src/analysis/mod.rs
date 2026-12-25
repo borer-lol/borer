@@ -2182,6 +2182,9 @@ pub enum EnumSource {
     Binary,
 }
 
+/// The plain decompile of each function ([`decompiled_cached`]).
+const PLAIN_TEXTS: ItemKind<u64, Option<decompile::Decompiled>> = ItemKind::new("plain_text");
+
 /// Decompiles `entry` plainly, once per overlay, through [`Analysis::derived`].
 ///
 /// The memo is keyed by the overlay's fingerprint as well, so a rename does
@@ -2211,12 +2214,53 @@ pub(crate) fn decompiled_cached(
     overlay_key: u64,
     entry: u64,
 ) -> Arc<Option<decompile::Decompiled>> {
-    analysis.derived.get_or_build_item(
-        "plain_text",
+    PLAIN_TEXTS.get_or_build(
+        &analysis.derived,
         overlay_key,
         entry,
         || decompile::decompile_plain_full(program, analysis, overlay, entry),
         |d| d.as_ref().map_or(0, decompile::Decompiled::bytes),
+    )
+}
+
+/// Tells whether [`decompiled_cached`] would find `entry` decompiled.
+///
+/// # Arguments
+///
+/// * `analysis` - Discovery results, holding the memo.
+/// * `overlay_key` - [`Overlay::fingerprint`] of the names in force.
+/// * `entry` - The function's entry.
+pub(crate) fn is_decompiled(analysis: &Analysis, overlay_key: u64, entry: u64) -> bool {
+    PLAIN_TEXTS
+        .peek(&analysis.derived, overlay_key, entry)
+        .is_some()
+}
+
+/// Yields [`decompiled_cached`]'s decompilation of each function, in order,
+/// those no memo holds made across the cores ([`stripes::held_or_built`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results, holding the memo.
+/// * `overlay` - Names in force.
+/// * `entries` - The functions' entries.
+///
+/// # Returns
+///
+/// One shared decompilation per entry, `None` inside as for
+/// [`decompiled_cached`].
+pub(crate) fn decompiled_each<'a>(
+    program: &'a Program,
+    analysis: &'a Analysis,
+    overlay: &'a Overlay,
+    entries: &'a [u64],
+) -> impl Iterator<Item = Arc<Option<decompile::Decompiled>>> + 'a {
+    let names = overlay.fingerprint();
+    stripes::held_or_built(
+        entries,
+        move |&entry| PLAIN_TEXTS.peek(&analysis.derived, names, entry),
+        move |&entry| decompiled_cached(program, analysis, overlay, names, entry),
     )
 }
 
@@ -2246,8 +2290,8 @@ pub(crate) fn decompiled_kept(
     entry: u64,
     kept: decompile::Kept,
 ) -> Arc<Option<decompile::Decompiled>> {
-    analysis.derived.get_or_build_item(
-        "plain_text",
+    PLAIN_TEXTS.get_or_build(
+        &analysis.derived,
         overlay_key,
         entry,
         || decompile::decompile_with(program, analysis, overlay, entry, true, &[], kept),

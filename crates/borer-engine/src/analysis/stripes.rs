@@ -1,10 +1,16 @@
 //! The pool the sweeps over functions run on: a map striped across the
 //! cores, results in the items' order, and two passes run side by side.
 
+use std::iter::Peekable;
+use std::vec::IntoIter;
+
 use super::reads;
 
 /// Fewest functions worth spreading over the cores in a sweep.
 const STRIPE_MIN: usize = 256;
+/// Fewest functions worth spreading over the cores when each is decompiled:
+/// one takes milliseconds, a thread a fraction of one.
+const DECOMPILES_MIN: usize = 8;
 /// Items of one group a worker of [`striped_groups`] takes at a time.
 const GROUP_RUN: usize = 64;
 /// Fewest runs of groups worth spreading over the cores.
@@ -26,6 +32,92 @@ const GROUP_RUNS_MIN: usize = 64;
 /// One result per item, in order.
 pub(crate) fn striped<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     striped_with(items, STRIPE_MIN, || (), |(), x| f(x))
+}
+
+/// Maps `f`, which decompiles, over `items` across the cores, results in the
+/// items' order: [`striped`] for work so slow that eight items pay for the
+/// threads.
+///
+/// Inside another sweep's worker ([`reads::Handle::entered`]) the map runs
+/// inline: each of those workers starting its own would run as many
+/// decompiles at once as the square of the cores, each on a stack of its
+/// own, and one whose thread the system refuses has no text. The other maps
+/// spread wherever they run, since a sweep's workers wait together for an
+/// index one of them builds.
+///
+/// Items whose decompile a memo holds pay for no thread: with fewer than
+/// eight others the map is [`striped`]'s, for what `f` does beside it.
+///
+/// # Arguments
+///
+/// * `items` - The inputs, a function each.
+/// * `held` - Tells whether a memo holds what `f` would decompile for an
+///   item.
+/// * `f` - The per-item function; it sees only shared references.
+///
+/// # Returns
+///
+/// One result per item, in order.
+pub(crate) fn striped_decompiles<T: Sync, R: Send>(
+    items: &[T],
+    held: impl Fn(&T) -> bool,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let missing = || items.iter().filter(|x| !held(x)).nth(DECOMPILES_MIN - 1);
+    let fewest = if reads::Handle::entered() {
+        usize::MAX
+    } else if items.len() < STRIPE_MIN && missing().is_none() {
+        STRIPE_MIN
+    } else {
+        DECOMPILES_MIN
+    };
+    striped_with(items, fewest, || (), |(), x| f(x))
+}
+
+/// Yields what a memo holds for each item, in the items' order, building
+/// what it lacks across the cores ([`striped_decompiles`]).
+///
+/// The memo is asked item by item, so a sweep of held items costs the asks
+/// alone: no thread and no list. At the first item it lacks, that one and
+/// every later one it lacks are built, and their results handed out as their
+/// turn comes.
+///
+/// # Arguments
+///
+/// * `items` - The inputs, a function each.
+/// * `held` - Asks the memo for an item's result.
+/// * `build` - Builds an item's result and keeps it in the memo.
+///
+/// # Returns
+///
+/// One result per item.
+pub(super) fn held_or_built<'a, T: Sync, R: Send + 'a>(
+    items: &'a [T],
+    held: impl Fn(&T) -> Option<R> + 'a,
+    build: impl Fn(&T) -> R + Sync + 'a,
+) -> impl Iterator<Item = R> + 'a {
+    let mut ahead: Option<Peekable<IntoIter<(usize, R)>>> = None;
+    items.iter().enumerate().map(move |(at, item)| {
+        let turn = |ahead: &mut Peekable<IntoIter<(usize, R)>>| {
+            ahead.next_if(|&(of, _)| of == at).map(|(_, result)| result)
+        };
+        if let Some(result) = ahead.as_mut().and_then(turn) {
+            return result;
+        }
+        if let Some(result) = held(item) {
+            return result;
+        }
+        if ahead.is_none() {
+            let later = items.iter().enumerate().skip(at + 1);
+            let lacking = later.filter(|(_, x)| held(x).is_none());
+            let missing: Vec<(usize, &T)> = std::iter::once((at, item)).chain(lacking).collect();
+            let built = striped_decompiles(&missing, |_| false, |&(of, x)| (of, build(x)));
+            if let Some(result) = turn(ahead.insert(built.into_iter().peekable())) {
+                return result;
+            }
+        }
+        build(item)
+    })
 }
 
 /// Maps `f` over `items` across the cores with a state per worker (a
@@ -102,7 +194,7 @@ pub(crate) fn striped_on<T: Sync, S, R: Send>(
             .collect();
     }
     let (init, counted, sweep) = (&init, &counted, &sweep);
-    let mut stripes: Vec<std::vec::IntoIter<R>> = reads::Handle::scope(|here| {
+    let mut stripes: Vec<IntoIter<R>> = reads::Handle::scope(|here| {
         std::thread::scope(|scope| {
             let workers = (0..threads).map(|t| {
                 let here = here.clone();

@@ -657,6 +657,40 @@ fn hierarchy(classes: &[(&str, Option<usize>, &[usize])]) -> Program {
     p
 }
 
+/// A layout read across the cores is the one a single thread reads, and the
+/// one read again from the texts a first read left.
+///
+/// `Big`'s table holds twelve functions, enough to spread, and function `n`
+/// reads the dword at `this + 8 * n`, so a text paired with another method's
+/// entry shows in the methods a field lists.
+#[test]
+fn a_layout_is_the_same_at_any_thread_count() {
+    use borer_engine::analysis::EnumSource;
+    use borer_engine::analysis::classes::class_layout;
+    use borer_engine::progress::Workers;
+    const SLOTS: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let p = hierarchy(&[("Big", None, &SLOTS)]);
+    let layout = |a: &Analysis, o: &Overlay| class_layout(&p, a, o, "Big").expect("it has methods");
+    let read = || {
+        let (a, plain) = (Analysis::compute(&p), Overlay::default());
+        let o = Overlay {
+            enum_source: EnumSource::Binary,
+            ..plain.clone()
+        };
+        let first = layout(&a, &o);
+        assert_eq!(first, layout(&a, &o), "asked for again");
+        assert_eq!(first, layout(&a, &plain), "each method decompiled afresh");
+        first
+    };
+    let many = read();
+    assert_eq!(many, Workers(std::num::NonZeroUsize::MIN).within(read));
+    for n in SLOTS {
+        let field = many.fields.get(&from_usize(8 * n)).expect("a field a slot");
+        assert!(field.methods.contains(&slot_fn(n)), "{n}: {field:?}");
+        assert!(field.widths.contains(&32), "{n}: {field:?}");
+    }
+}
+
 /// An override is named after the class whose table holds it, not after
 /// the base that introduced its slot.
 ///

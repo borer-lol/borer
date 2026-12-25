@@ -2,7 +2,7 @@
 //! names its callee encodes.
 
 use super::*;
-use crate::analysis::RefKind;
+use crate::analysis::{ItemKind, RefKind};
 
 /// A name table recovered from a function's body: constants paired with
 /// the string literals the code maps them to or from.
@@ -217,11 +217,14 @@ pub fn enum_tables(
         .filter(|f| table_shaped(f))
         .map(|f| f.entry)
         .collect();
-    let tables = crate::analysis::striped(&shaped, |&entry| {
-        table_at(program, analysis, overlay, key, entry)
-    });
+    let tables = crate::analysis::stripes::held_or_built(
+        &shaped,
+        |&entry| ENUM_TABLES.peek(&analysis.derived, key, entry),
+        |&entry| table_at(program, analysis, overlay, key, entry),
+    );
     shaped
-        .into_iter()
+        .iter()
+        .copied()
         .zip(tables)
         .filter_map(|(entry, table)| Some((entry, table.as_ref().clone()?)))
         .collect()
@@ -245,6 +248,9 @@ fn table_shaped(f: &Function) -> bool {
     const PER_BLOCK_MAX: usize = 5;
     f.blocks.len() >= BLOCKS_MIN && f.instr_count <= PER_BLOCK_MAX * f.blocks.len()
 }
+
+/// The name table of each function ([`table_at`]).
+const ENUM_TABLES: ItemKind<u64, Option<EnumTable>> = ItemKind::new("enum_table");
 
 /// Returns the name table of the table-shaped function at `entry`, read
 /// once per function and overlay through [`Analysis::derived`].
@@ -276,8 +282,8 @@ fn table_at(
 ) -> std::sync::Arc<Option<EnumTable>> {
     /// Fewest distinct string literals a table function references.
     const LITERALS_MIN: usize = 3;
-    analysis.derived.get_or_build_item(
-        "enum_table",
+    ENUM_TABLES.get_or_build(
+        &analysis.derived,
         overlay_key,
         entry,
         || {

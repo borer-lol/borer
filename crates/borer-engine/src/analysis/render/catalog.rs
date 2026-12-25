@@ -636,7 +636,9 @@ type Sites = (
 /// * `read` - The functions, in address order.
 /// * `receiver` - The spelling read.
 fn assert_sites(p: &Program, a: &Analysis, o: &Overlay, read: &[u64], receiver: Receiver) -> Sites {
-    let votes = crate::analysis::striped(read, |&entry| {
+    let names = o.fingerprint();
+    let held = |&entry: &u64| crate::analysis::classes::votes_held(a, names, entry, receiver);
+    let votes = crate::analysis::stripes::striped_decompiles(read, held, |&entry| {
         crate::analysis::classes::assert_votes(p, a, o, entry, receiver)
     });
     let mut sites: Sites = (BTreeMap::new(), BTreeMap::new());
@@ -990,10 +992,7 @@ fn expressions_tsv(
         .map(|(at, (_, e))| (at, *e))
         .collect();
     let read = budgeted(&by_file, EXPRESSION_FUNCTIONS_MAX);
-    let key = o.fingerprint();
-    let texts = crate::analysis::striped(&read, |&entry| {
-        crate::analysis::plain_text_cached(p, a, o, key, entry)
-    });
+    let texts: Vec<_> = crate::analysis::decompiled_each(p, a, o, &read).collect();
     let file_of: BTreeMap<&str, usize> = matched
         .iter()
         .enumerate()
@@ -1010,7 +1009,7 @@ fn expressions_tsv(
     let mut unplaced = 0usize;
     for (&entry, text) in read.iter().zip(&texts) {
         let paths = of.get(&entry).map_or(&[][..], Vec::as_slice);
-        for line in text.as_deref().into_iter().flat_map(str::lines) {
+        for line in text.iter().flat_map(|d| d.text.lines()) {
             for (condition, spelled) in crate::analysis::decompile::assert_calls(line) {
                 let Ok(path) = spelled_as(paths, spelled) else {
                     unplaced += 1;
