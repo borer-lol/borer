@@ -102,10 +102,27 @@ enum Kind {
 /// keeps the first parent.
 #[must_use]
 pub fn funclets(program: &Program) -> Vec<Funclet> {
+    let mut out = parented(program);
+    out.dedup_by_key(|f| f.entry);
+    out
+}
+
+/// Lists every funclet the x64 exception tables name under each function
+/// whose frame it runs on: a linker folds the identical cleanups of several
+/// functions into one.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+///
+/// # Returns
+///
+/// One entry per funclet and parent, in the order of their addresses.
+pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
     let mut out = named(program);
     out.retain(|f| !resumes_parent(program, f));
     out.sort_unstable_by_key(|f| (f.entry, f.parent));
-    out.dedup_by_key(|f| f.entry);
+    out.dedup_by_key(|f| (f.entry, f.parent));
     out
 }
 
@@ -164,8 +181,9 @@ fn named(program: &Program) -> Vec<Funclet> {
 ///
 /// It reads the file's own table ([`runtime_function`]): the loader keeps no
 /// handler of an entry past the heap bar or of unwind info whose version it
-/// does not know. The flags sit in the same bits in every version. A chained or indirect entry
-/// leaves the handler to another one, and counts as registering it.
+/// does not know. The flags sit in the same bits in every version. A
+/// chained or indirect entry leaves the handler to another one, and counts
+/// as registering it.
 ///
 /// # Arguments
 ///

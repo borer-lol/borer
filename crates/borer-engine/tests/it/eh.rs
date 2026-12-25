@@ -489,6 +489,60 @@ fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
     }
 }
 
+/// A cleanup the linker folded for two functions runs on the frame of
+/// either, so both store what it reads.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn a_cleanup_two_functions_share_is_a_reader_of_both() {
+    let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let second_entry = words(&[0x1040, 0x1060, 0x2060]);
+    let func_info = words(&[0x20a4, 0x1993_0522, 1, 0x20c0, 0, 0, 0, 0]);
+    let unwind_map = words(&[u32::MAX, 0x1080]);
+    let first: &[(usize, &[u8])] = &[
+        (0x00, &[0x48, 0x83, 0xec, 0x38]), // ASM: sub rsp, 0x38
+        (0x04, &[0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x20], 5
+        (0x0c, &[0xc7, 0x44, 0x24, 0x28, 0x07, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x28], 7
+        (0x19, &[0x31, 0xc0]),             // ASM: xor eax, eax
+        (0x1b, &[0x48, 0x83, 0xc4, 0x38]), // ASM: add rsp, 0x38
+        (0x1f, &[0xc3]),                   // ASM: ret
+    ];
+    let at = |start: usize| first.iter().map(move |&(k, b)| (start + k, b));
+    let mut code: Vec<(usize, &[u8])> = at(0x1000).chain(at(0x1040)).collect();
+    code.extend::<[(usize, &[u8]); 7]>([
+        (0x1014, &[0xe8, 0xe7, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1054, &[0xe8, 0xa7, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1080, &[0x48, 0x8d, 0x4a, 0x20]),       // ASM: lea rcx, [rdx+0x20]
+        (0x1084, &[0xe9, 0x77, 0x00, 0x00, 0x00]), // ASM: jmp 0x1100
+        (0x204c, &second_entry),
+        (0x20a0, &func_info),
+        (0x20c0, &unwind_map),
+    ]);
+    let mut p = scoped64(&code, [0; 4], 0x1020, &[4, 1, 0, 0x04, 0x62]);
+    let ranges = [
+        (0x1000, 0x1020),
+        (0x1040, 0x1060),
+        (0x1080, 0x1089),
+        (0x1100, 0x1103),
+    ];
+    p.function_ranges = ranges.map(|(from, to)| (BASE + from, BASE + to)).to_vec();
+    p.headers.exception_table = Some((BASE + 0x2040, 24));
+    let parents = [BASE + 0x1000, BASE + 0x1040];
+    p.headers.exception_handlers = parents
+        .map(|function| ExceptionHandler {
+            function,
+            handler: BASE + 0x1180,
+            data: BASE + 0x20a0,
+        })
+        .to_vec();
+    for parent in parents {
+        let text = decompiled(&p, parent);
+        in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+    }
+}
+
 /// Builds a 32-bit image whose function registers `_except_handler4`
 /// inline, enters `__try` 0 around a call by storing its index at
 /// `[ebp-4]`, and leaves it by storing `-2`.

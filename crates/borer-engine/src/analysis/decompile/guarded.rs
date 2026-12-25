@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cir;
+use crate::analysis::eh::by_parent;
 use crate::analysis::guards::{ClauseKind, Dialect, Guard};
 use crate::analysis::{Analysis, Function, Overlay, name_of};
 use crate::isa::Isa;
@@ -56,8 +57,8 @@ impl Plan {
     /// frame.
     ///
     /// The guards name what a `try` or `__try` runs; the cleanups of an
-    /// unwind are no clause of one, and name their parent themselves
-    /// ([`Function::funclet`]).
+    /// unwind are no clause of one, and are listed by their parents
+    /// ([`by_parent`]).
     ///
     /// A 64-bit funclet is handed the frame in `rdx`, as deep as the unwind
     /// info says ([`frame_size`]), a 32-bit one the `ebp` its parent set in
@@ -70,15 +71,7 @@ impl Plan {
     /// * `f` - The function.
     /// * `guards` - Its guarded regions.
     fn of_funclets(program: &Program, analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
-        let by_parent = analysis.derived.get_or_build("funclets_of", (), || {
-            let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-            for g in &analysis.functions {
-                if let Some(funclet) = &g.funclet {
-                    out.entry(funclet.parent).or_default().push(g.entry);
-                }
-            }
-            out
-        });
+        let by_parent = by_parent(program, analysis);
         let named = guards.iter().flat_map(|g| &g.clauses).flat_map(|c| {
             let filter = match c.kind {
                 ClauseKind::Except(filter) => filter,
