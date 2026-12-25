@@ -142,37 +142,26 @@ impl FrameReads {
         narrowed
     }
 
-    /// Drops what callees read, so that the block's own reads are left.
+    /// Leaves the block's own reads: what callees read is dropped, and a read
+    /// at an index of no known bound sees the slots from where it starts up.
     ///
     /// # Returns
     ///
-    /// Whether there was a call that reads the frame.
-    pub(in crate::analysis::decompile) fn drop_calls(&mut self) -> bool {
-        let before = self.reads.len();
-        self.reads.retain(|(seen, _)| match seen {
-            SlotUse::All(_) | SlotUse::Window(..) => true,
-            SlotUse::Escaped(_) | SlotUse::Callee => false,
-        });
-        self.reads.len() < before
-    }
-
-    /// Narrows what a read at an index of no known bound sees, any slot, to
-    /// those from where it starts up.
-    ///
-    /// # Returns
-    ///
-    /// Whether there was such a read.
-    pub(in crate::analysis::decompile) fn narrow_indexed(&mut self) -> bool {
+    /// Whether that changed a read.
+    pub(in crate::analysis::decompile) fn narrow_to_own(&mut self) -> bool {
         let mut narrowed = false;
-        for (seen, _) in &mut self.reads {
-            match *seen {
-                SlotUse::All(start) if start > i64::MIN => {
-                    *seen = SlotUse::Window(start, i64::MAX);
-                    narrowed = true;
-                }
-                SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Callee | SlotUse::Window(..) => {}
+        self.reads.retain_mut(|(seen, _)| match *seen {
+            SlotUse::Escaped(_) | SlotUse::Callee => {
+                narrowed = true;
+                false
             }
-        }
+            SlotUse::All(start) if start > i64::MIN => {
+                *seen = SlotUse::Window(start, i64::MAX);
+                narrowed = true;
+                true
+            }
+            SlotUse::All(_) | SlotUse::Window(..) => true,
+        });
         narrowed
     }
 

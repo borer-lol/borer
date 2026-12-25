@@ -118,11 +118,11 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 ///
 /// A protected block leads to its handlers as well as to its successors.
 /// Stores are kept as if a call at an unknown stack pointer read every slot,
-/// one of which may be its argument. For a handler, such a call reads no more
-/// than the slots whose address escaped; for what a call loses or takes, no
-/// later call reads any. Otherwise one call would have every store of the
-/// function written, old arguments included. Of the stack arguments a callee
-/// states, a read at an index of no known bound keeps only those from its own
+/// one of which may be its argument. For a handler and for what a call loses,
+/// such a call reads no more than the slots whose address escaped. Otherwise
+/// one call would have every store of the function written, old arguments
+/// included. Of the stack arguments a callee states, a later call reads none,
+/// and a read at an index of no known bound keeps only those from its own
 /// address up: it reads its array, not the outgoing words below.
 ///
 /// # Arguments
@@ -132,10 +132,9 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 /// * `live` - The liveness, whose slots are set here.
 /// * `recorded` - The first dataflow round's block records, widened in
 ///   place ([`widen_slots`]), their calls then narrowed
-///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)) and
-///   dropped ([`FrameReads::drop_calls`](lift::FrameReads::drop_calls)), and
-///   then their indexed reads narrowed
-///   ([`FrameReads::narrow_indexed`](lift::FrameReads::narrow_indexed)).
+///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)), then
+///   left with the function's own reads
+///   ([`FrameReads::narrow_to_own`](lift::FrameReads::narrow_to_own)).
 /// * `succs` - Successor block indices per block.
 /// * `plan` - The function's guarded regions, for the functions the runtime
 ///   runs on its frame.
@@ -159,26 +158,22 @@ pub(in crate::analysis::decompile) fn settle_slots(
         }
     }
     let every = slot_liveness(recorded, &succs)?;
-    let mut called = false;
+    let called = narrow(recorded, |reads| reads.narrow_calls(ctx.escape_floor));
+    let narrowed = if called {
+        Some(slot_liveness(recorded, &succs)?)
+    } else {
+        None
+    };
+    let known = narrowed.as_ref().unwrap_or(&every);
     if !ctx.eh_roots.is_empty() {
         let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
-        called = narrow(recorded, |reads| reads.narrow_calls(ctx.escape_floor));
-        let handlers = if called {
-            slot_liveness(recorded, &succs)?.joined(&roots)
-        } else {
-            every.joined(&roots)
-        };
+        let handlers = known.joined(&roots);
         let slots = handlers.universe.iter().copied();
         ctx.handler_slots
             .extend(slots.filter(|&o| handlers.contains(0, o)));
     }
-    called |= narrow(recorded, lift::FrameReads::drop_calls);
-    let lost = if called {
-        slot_liveness(recorded, &succs)?.joined(&succs)
-    } else {
-        every.joined(&succs)
-    };
-    let passed = if narrow(recorded, lift::FrameReads::narrow_indexed) {
+    let lost = known.joined(&succs);
+    let passed = if narrow(recorded, lift::FrameReads::narrow_to_own) {
         slot_liveness(recorded, &succs)?.joined(&succs)
     } else {
         lost.clone()

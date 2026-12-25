@@ -536,7 +536,7 @@ impl Exec<'_, '_> {
     /// A word the callee is stated to take is no part of a local array, so an
     /// index of no known bound reads it only from its own address up. A
     /// guessed one may be the array's first, which such an index reaches
-    /// however it counts.
+    /// however it counts, or a local a later call is handed the address of.
     ///
     /// # Arguments
     ///
