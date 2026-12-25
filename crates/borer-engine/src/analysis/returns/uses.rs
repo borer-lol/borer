@@ -82,27 +82,40 @@ impl<'a> Sites<'a> {
         }
     }
 
-    /// Returns the function holding `va` and whether its blocks are in
-    /// order.
+    /// Returns the call at `va`, or `None` when no function holds it or it
+    /// does not decode.
     ///
     /// # Arguments
     ///
+    /// * `code` - Where the site's scans keep what they decode.
     /// * `va` - The call site.
-    ///
-    /// # Returns
-    ///
-    /// The caller and its order, or `None` when no function holds `va`.
-    pub(super) fn caller(&self, va: u64) -> Option<(&'a Function, bool)> {
-        let f = self.analysis.function_at(va)?;
+    pub(super) fn call(&self, code: &mut Decoded, va: u64) -> Option<Call<'a>> {
+        let caller = self.analysis.function_at(va)?;
         let ordered = self
             .analysis
             .entry_index
-            .get(&f.entry)
+            .get(&caller.entry)
             .and_then(|&i| self.ordered.get(i))
             .copied()
-            .unwrap_or_else(|| blocks_ordered(&f.blocks));
-        Some((f, ordered))
+            .unwrap_or_else(|| blocks_ordered(&caller.blocks));
+        let after = code.at(self, va)?.next_ip();
+        Some(Call {
+            caller,
+            ordered,
+            after,
+        })
     }
+}
+
+/// A call whose result the scans follow, looked up once for all of them.
+#[derive(Clone, Copy)]
+pub(super) struct Call<'a> {
+    /// The function holding the call.
+    pub(super) caller: &'a Function,
+    /// Whether its blocks are in order ([`blocks_ordered`]).
+    pub(super) ordered: bool,
+    /// The address the call returns to.
+    pub(super) after: u64,
 }
 
 /// The instructions the scans after one call site decoded, by address, so
@@ -115,6 +128,12 @@ impl<'a> Sites<'a> {
 pub(super) struct Decoded(crate::fxmap::FxHashMap<u64, Option<Instruction>>);
 
 impl Decoded {
+    /// Forgets one site's instructions before the next site's scans, and
+    /// keeps the room they took, at most what one site's paths decode.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     /// Returns the instruction at `va` ([`decode_at`]), decoded the first
     /// time it is asked for.
     ///
@@ -130,7 +149,7 @@ impl Decoded {
     }
 }
 
-/// Classifies what the code after the call at `call_va` does with xmm0.
+/// Classifies what the code after a call does with xmm0.
 ///
 /// The scan follows the return address, jumps within the caller, both
 /// ways of a conditional branch, and calls to functions that hand xmm0
@@ -150,23 +169,18 @@ impl Decoded {
 /// * `sites` - The image and the callers' blocks.
 /// * `factory` - Reused instruction-info factory.
 /// * `code` - What the site's other scans decoded.
-/// * `call_va` - Address of the call instruction.
+/// * `call` - The call ([`Sites::call`]).
 /// * `preserving` - Per function, in order, whether it hands xmm0 back
 ///   untouched.
 pub(super) fn float_use(
     sites: &Sites<'_>,
     factory: &mut InstructionInfoFactory,
     code: &mut Decoded,
-    call_va: u64,
+    call: &Call<'_>,
     preserving: &[bool],
 ) -> FloatUse {
     let analysis = sites.analysis;
-    let Some((caller, ordered)) = sites.caller(call_va) else {
-        return FloatUse::Dropped;
-    };
-    let Some(call) = code.at(sites, call_va) else {
-        return FloatUse::Dropped;
-    };
+    let (caller, ordered) = (call.caller, call.ordered);
     let within = |va: u64| block_holding(&caller.blocks, va, ordered).is_some();
     let preserves = |target: u64| {
         analysis
@@ -176,7 +190,7 @@ pub(super) fn float_use(
     };
     let (mut read, mut tail) = (None, false);
     let mut seen = BTreeSet::new();
-    let mut paths = vec![(call.next_ip(), 0)];
+    let mut paths = vec![(call.after, 0)];
     while let Some((mut va, mut walked)) = paths.pop() {
         while walked < SCAN_MAX && within(va) && seen.insert(va) {
             walked += 1;

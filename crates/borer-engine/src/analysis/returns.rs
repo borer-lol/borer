@@ -39,11 +39,12 @@ use super::functions::{decode_at, decode_block};
 use super::typelib;
 use super::{Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped_with, x87};
 use crate::program::{Program, SymbolKind};
+use calls::Called;
 use exits::Scan;
-use uses::{Decoded, FloatUse, Sites, block_holding, block_starting, float_use};
+use uses::{Call, Decoded, FloatUse, Sites, block_holding, block_starting, float_use};
 
 mod args;
-
+mod calls;
 mod exits;
 mod tails;
 mod uses;
@@ -89,15 +90,9 @@ enum Site {
     Unknown,
 }
 
-/// What one function's call sites and body say about its result.
+/// What one function's body says about its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Facts {
-    /// What each call site does with the return register, a tail jump into
-    /// the function included.
-    sites: Vec<Site>,
-    /// What each caller does with `rdx` after the call, the second-result
-    /// lane: a read before a write wants the callee's own value.
-    sites_rdx: Vec<Site>,
     /// Width in bits of the value the function's own `ret`s hand back
     /// ([`body_lane`]).
     body_lane: u8,
@@ -206,28 +201,22 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             )
         },
     );
-    let (facts, uses): (Vec<Facts>, Vec<Vec<FloatUse>>) = striped_with(
+    let called = calls::read(&callers, &rdx_args, &preserving_float);
+    let facts: Vec<Facts> = striped_with(
         &shared.functions,
         CLASSIFY_MIN,
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
             let factory = &mut *factory.borrow_mut();
-            let (sites, sites_rdx, uses) =
-                call_sites(&callers, factory, f, &rdx_args, &preserving_float);
-            let facts = Facts {
-                sites,
-                sites_rdx,
+            Facts {
                 body_lane: body_lane(program, factory, bitness, f),
                 body_write: body_write(program, factory, bitness, f),
                 preserves: preserves(program, factory, bitness, f, ResultReg::Rax),
                 preserves_rdx: preserves(program, factory, bitness, f, ResultReg::Rdx),
                 float_last: bitness == 64 && float_last(program, factory, bitness, f),
-            };
-            (facts, uses)
+            }
         },
-    )
-    .into_iter()
-    .unzip();
+    );
     let hand_back = |preserving: &[bool], reg: ResultReg| -> Vec<Handed> {
         striped_with(
             &shared.functions,
@@ -248,16 +237,16 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     };
     let preserving_rax: Vec<bool> = facts.iter().map(|f| f.preserves).collect();
     let handed = hand_back(&preserving_rax, ResultReg::Rax);
-    let read: Vec<bool> = facts
+    let read: Vec<bool> = called
         .iter()
-        .map(|f| f.sites.iter().any(|site| matches!(site, Site::Used(_))))
+        .map(|c| c.rax.iter().any(|site| matches!(site, Site::Used(_))))
         .collect();
     let floats = if bitness == 64 {
         let last: Vec<bool> = facts.iter().map(|f| f.float_last).collect();
         float_results(
             program,
             analysis,
-            &uses,
+            &called,
             &hand_back(&preserving_float, ResultReg::Xmm0),
             &read,
             &last,
@@ -266,20 +255,20 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         x87_results(program, shared, &x87_kept(program, shared))
     };
     let nothing = produces_nothing(analysis, &facts, &handed, &read, &floats);
-    let mut verdicts: Vec<Option<bool>> = facts
+    let mut verdicts: Vec<Option<bool>> = called
         .iter()
         .zip(&read)
         .zip(&nothing)
         .zip(&handed)
         .zip(&floats)
-        .map(|((((f, &read), &nothing), h), float)| {
+        .map(|((((c, &read), &nothing), h), float)| {
             if read || float.is_some() {
                 Some(true)
             } else if nothing {
                 Some(false)
-            } else if f.sites.is_empty() {
+            } else if c.rax.is_empty() {
                 None
-            } else if f.sites.iter().any(|site| matches!(site, Site::Unknown)) {
+            } else if c.rax.iter().any(|site| matches!(site, Site::Unknown)) {
                 Some(true)
             } else {
                 (!(h.bare && (h.calls.is_empty() || h.const_exit) && !h.unknown)).then_some(false)
@@ -288,9 +277,10 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .collect();
     let widths: Vec<Option<u8>> = facts
         .iter()
-        .map(|f| {
-            let callers = f
-                .sites
+        .zip(&called)
+        .map(|(f, c)| {
+            let callers = c
+                .rax
                 .iter()
                 .filter_map(|site| match site {
                     Site::Used(bits) => Some(*bits),
@@ -307,101 +297,30 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .iter()
         .map(|f| (f.body_write <= 16).then_some(f.body_write))
         .collect();
-    let tails = facts.iter().map(|f| {
-        f.sites.iter().filter_map(|site| match site {
+    let tails = called.iter().map(|c| {
+        c.rax.iter().filter_map(|site| match site {
             Site::Tail(caller) => Some(analysis.entry_index.get(caller).copied()),
             Site::Used(_) | Site::Dead | Site::Unknown => None,
         })
     });
     tails::hand_on(tails, &nothing, &floats, &mut verdicts);
-    for (((((f, verdict), width), partial), facts), float) in analysis
+    for ((((((f, verdict), width), partial), facts), called), float) in analysis
         .functions
         .iter_mut()
         .zip(verdicts)
         .zip(widths)
         .zip(partials)
         .zip(facts)
+        .zip(called)
         .zip(floats)
     {
         f.returns_value = verdict.filter(|_| !analysis.noreturn.contains(&f.entry));
         f.ret_width = width;
         f.ret_partial = partial;
         f.preserves_rax = facts.preserves;
-        f.hands_back_rdx = !facts.preserves_rdx
-            && facts
-                .sites_rdx
-                .iter()
-                .any(|site| matches!(site, Site::Used(_)));
+        f.hands_back_rdx = !facts.preserves_rdx && called.rdx;
         f.ret_float = float;
     }
-}
-
-/// What the code after each call of `f` does with its result registers,
-/// and what a jump into it hands on.
-///
-/// Each call site is scanned for rax, for rdx and, on a 64-bit target,
-/// for xmm0 ([`classify`], [`float_use`]), the three scans sharing what
-/// they decode.
-///
-/// # Arguments
-///
-/// * `callers` - The image and the callers' blocks.
-/// * `factory` - Reused instruction-info factory.
-/// * `f` - The callee.
-/// * `rdx_args` - Per function, in order, whether it reads `rdx` as an
-///   argument ([`args::entry_facts`]).
-/// * `preserving` - Per function, in order, whether it hands xmm0 back
-///   untouched.
-///
-/// # Returns
-///
-/// The sites for rax, for rdx and for xmm0 (none on a 32-bit target), in
-/// the order of the references to `f`.
-fn call_sites(
-    callers: &Sites<'_>,
-    factory: &mut InstructionInfoFactory,
-    f: &Function,
-    rdx_args: &[bool],
-    preserving: &[bool],
-) -> (Vec<Site>, Vec<Site>, Vec<FloatUse>) {
-    let wide = callers.bitness == 64;
-    let (mut rax, mut rdx, mut xmm0) = (Vec::new(), Vec::new(), Vec::new());
-    for s in callers.analysis.xrefs_to(f.entry) {
-        match (s.kind, s.from_entry) {
-            (RefKind::Call, _) => {
-                let code = &mut Decoded::default();
-                rax.push(classify(
-                    callers,
-                    factory,
-                    code,
-                    s.va,
-                    Register::RAX,
-                    rdx_args,
-                ));
-                rdx.push(classify(
-                    callers,
-                    factory,
-                    code,
-                    s.va,
-                    Register::RDX,
-                    rdx_args,
-                ));
-                if wide {
-                    xmm0.push(float_use(callers, factory, code, s.va, preserving));
-                }
-            }
-            (RefKind::Jmp, Some(from)) if from == f.entry => {}
-            (RefKind::Jmp, Some(from)) => {
-                rax.push(Site::Tail(from));
-                if wide {
-                    xmm0.push(FloatUse::Tail(from));
-                }
-            }
-            (RefKind::Jmp, None) => rax.push(Site::Unknown),
-            (RefKind::Data | RefKind::Index | RefKind::Table | RefKind::Ptr, _) => {}
-        }
-    }
-    (rax, rdx, xmm0)
 }
 
 /// Block start to its index in the function's blocks.
@@ -976,7 +895,7 @@ fn reads_vector(factory: &mut InstructionInfoFactory, i: &Instruction, full: Reg
 ///
 /// * `program` - The image, for the declarations.
 /// * `analysis` - The functions, in the order of the other arguments.
-/// * `uses` - What each one's call sites do with xmm0 ([`float_use`]).
+/// * `called` - What each one's call sites do with xmm0 ([`float_use`]).
 /// * `floats` - What their exits hand back in xmm0 ([`handed_back`]).
 /// * `read` - Whether some caller reads each one's rax.
 /// * `last` - Whether each one's exits write xmm0 after rax ([`float_last`]).
@@ -987,7 +906,7 @@ fn reads_vector(factory: &mut InstructionInfoFactory, i: &Instruction, full: Reg
 fn float_results(
     program: &Program,
     analysis: &Analysis,
-    uses: &[Vec<FloatUse>],
+    called: &[Called],
     floats: &[Handed],
     read: &[bool],
     last: &[bool],
@@ -1012,10 +931,9 @@ fn float_results(
             let Some(callees) = callees else {
                 continue;
             };
-            let read: Vec<u8> = uses
-                .get(i)
-                .into_iter()
-                .flatten()
+            let read: Vec<u8> = called[i]
+                .xmm0
+                .iter()
                 .filter_map(|site| match site {
                     FloatUse::Read(bits) => *bits,
                     FloatUse::Tail(_) | FloatUse::Dropped => None,
@@ -1034,30 +952,30 @@ fn float_results(
             break;
         }
     }
-    let mut taken: Vec<bool> = uses
+    let mut taken: Vec<bool> = called
         .iter()
         .zip(floats)
         .zip(last)
         .zip(&declared)
-        .map(|(((u, h), &last), d)| match d {
+        .map(|(((c, h), &last), d)| match d {
             Some(d) => d.is_some(),
             None => {
-                u.iter().any(|site| matches!(site, FloatUse::Read(_)))
-                    || (u.is_empty() && last && h.own)
+                c.xmm0.iter().any(|site| matches!(site, FloatUse::Read(_)))
+                    || (c.xmm0.is_empty() && last && h.own)
             }
         })
         .collect();
     for _ in 0..PASS_ROUNDS_MAX {
         let mut changed = false;
-        for (i, u) in uses.iter().enumerate() {
+        for (i, c) in called.iter().enumerate() {
             if taken[i] {
                 continue;
             }
-            let handed_on = u.iter().any(|site| match site {
+            let handed_on = c.xmm0.iter().any(|site| match site {
                 FloatUse::Tail(caller) => analysis
                     .entry_index
                     .get(caller)
-                    .is_some_and(|&c| taken[c] && body[c].is_some()),
+                    .is_some_and(|&j| taken[j] && body[j].is_some()),
                 FloatUse::Read(_) | FloatUse::Dropped => false,
             });
             if handed_on {
@@ -1635,22 +1553,19 @@ pub(crate) fn sse_call(program: &Program, analysis: &Analysis, f: &Function) -> 
         && !h.unknown
         && (h.own || !h.calls.is_empty())
         && h.calls.iter().all(helper);
+    let sites = Sites::unordered(program, analysis, bitness);
+    let mut code = Decoded::default();
     let returns = body
         && analysis
             .xrefs_to(f.entry)
             .iter()
             .filter(|s| s.kind == RefKind::Call)
             .any(|s| {
-                matches!(
-                    float_use(
-                        &Sites::unordered(program, analysis, bitness),
-                        &mut factory,
-                        &mut Decoded::default(),
-                        s.va,
-                        &[]
-                    ),
-                    FloatUse::Read(_)
-                )
+                code.clear();
+                sites.call(&mut code, s.va).is_some_and(|call| {
+                    let used = float_use(&sites, &mut factory, &mut code, &call, &[]);
+                    matches!(used, FloatUse::Read(_))
+                })
             });
     Sse {
         args: read,
@@ -1987,7 +1902,7 @@ fn a_full_return_lane_ends_the_predecessor_search() {
     assert_eq!(visits, 2 * RET_LANE_DEPTH + 1);
 }
 
-/// Classifies what the code after the call at `call_va` does with `rax`.
+/// Classifies what the code after a call does with `rax`.
 ///
 /// Every path from the return address is scanned, down both sides of each
 /// conditional branch and through each jump within the caller, until rax is
@@ -2009,7 +1924,7 @@ fn a_full_return_lane_ends_the_predecessor_search() {
 /// * `sites` - The image and the callers' block bounds.
 /// * `factory` - Reused instruction-info factory.
 /// * `code` - What the site's other scans decoded.
-/// * `call_va` - Address of the call instruction.
+/// * `call` - The call ([`Sites::call`]).
 /// * `reg` - The result register the caller's use of is classified, `rax`
 ///   or `rdx`.
 ///
@@ -2022,22 +1937,17 @@ fn classify(
     sites: &Sites<'_>,
     factory: &mut InstructionInfoFactory,
     code: &mut Decoded,
-    call_va: u64,
+    call: &Call<'_>,
     reg: Register,
     rdx_args: &[bool],
 ) -> Site {
     let (analysis, bitness) = (sites.analysis, sites.bitness);
-    let Some((caller, ordered)) = sites.caller(call_va) else {
-        return Site::Unknown;
-    };
-    let Some(call) = code.at(sites, call_va) else {
-        return Site::Unknown;
-    };
+    let (caller, ordered) = (call.caller, call.ordered);
     let in_caller = |va: u64| block_starting(&caller.blocks, va, ordered).is_some();
     let mut used: Option<u8> = None;
     let mut unknown = false;
     let mut tail = false;
-    let mut work = vec![call.next_ip()];
+    let mut work = vec![call.after];
     let mut entered: Vec<u64> = Vec::new();
     while let Some(start) = work.pop() {
         if entered.contains(&start) {

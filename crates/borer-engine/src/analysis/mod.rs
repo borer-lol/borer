@@ -73,7 +73,7 @@ pub mod split;
 pub mod stated;
 pub mod stats;
 mod stripes;
-pub(crate) use stripes::{beside, joined, striped, striped_on, striped_with};
+pub(crate) use stripes::{beside, joined, striped, striped_groups, striped_on, striped_with};
 mod switch_index;
 pub mod syscalls;
 pub mod typelib;
