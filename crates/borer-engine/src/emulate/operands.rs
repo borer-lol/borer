@@ -1,6 +1,8 @@
 //! Reading and writing operands: registers by width, memory through the
 //! overlay, and the stack.
 
+use std::borrow::Cow;
+
 use super::sse::Width;
 use super::{
     Emulator, HISTORY_MAX, PAGE, Stop, Written, branch_target, canon, lane_shift, lo64, mask,
@@ -14,7 +16,7 @@ use crate::num::{from_usize, lo8};
 /// The bit of the overflow flag in an `x86` `RFLAGS` word.
 const OF_BIT: u32 = 11;
 
-impl Emulator<'_> {
+impl<'a> Emulator<'a> {
     /// Reads operand 0 as a value (for read-modify-write instructions).
     ///
     /// # Errors
@@ -332,16 +334,16 @@ impl Emulator<'_> {
     /// # Returns
     ///
     /// The bytes to decode, or `None` when neither memory nor image backs `ip`.
-    pub(super) fn fetch(&self, ip: u64) -> Option<Vec<u8>> {
+    pub(super) fn fetch(&self, ip: u64) -> Option<Cow<'a, [u8]>> {
         let window = ip..ip.saturating_add(16);
         if !self.mem.any_dirty(window.clone())
             && !self.mem.any_patched(window)
             && let Some(s) = self.program.read_va_upto(ip, 16)
         {
-            return Some(s.to_vec());
+            return Some(Cow::Borrowed(s));
         }
         let out = self.code_at(ip, 16);
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some(Cow::Owned(out))
     }
 
     /// Loads `bytes` bytes from `addr`, little-endian.
