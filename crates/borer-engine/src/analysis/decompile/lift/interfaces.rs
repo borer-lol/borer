@@ -140,7 +140,9 @@ impl Exec<'_, '_> {
             .iter()
             .map(|r| self.env.vals.get(&Key::Reg(*r)).cloned())
             .collect();
-        args.extend(self.outgoing_stack_args(reached).into_iter().map(Some));
+        let prototype = self.callee_prototype(reached);
+        let stack = self.outgoing_stack_args(reached, prototype);
+        args.extend(stack.into_iter().map(Some));
         let method = self
             .vtable_shape(instr)
             .and_then(|(recv, slot)| self.com_method(&recv, slot));

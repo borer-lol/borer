@@ -12,6 +12,7 @@ use super::state::{memory_len, operand_bytes};
 use super::*;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::expr::reach::FrameRead;
+use crate::analysis::prototypes::Prototype;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
 pub(in crate::analysis::decompile) const STORE_BYTES_MAX: i64 = 64;
@@ -630,6 +631,60 @@ impl Exec<'_, '_> {
         self.past_calls.is_some() && self.rendered_arg(o, rendered.shown) && (read() || local())
     }
 
+    /// Returns how many stack words the call being lifted passes.
+    ///
+    /// What the callee is stated to read ([`Exec::callee_stack_args`]),
+    /// or the words its caller cleans up after it when those are more
+    /// ([`Exec::cleaned`]); for an unknown callee on a 32-bit target, what
+    /// was pushed for it since the last call.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    ///
+    /// # Returns
+    ///
+    /// The count, or `None` when nothing states it.
+    pub(super) fn call_stack_args(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Option<u32> {
+        self.callee_stack_args(target, prototype)
+            .map(|c| self.cleaned.map_or(c, |n| c.max(n)))
+            .or_else(|| self.fallback_stack_args(target))
+    }
+
+    /// Returns how many stack arguments the callee at `target` reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when the call is direct.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    ///
+    /// # Returns
+    ///
+    /// The count, as an import's prototype or the callee's own signature
+    /// states it ([`callee_shape`]), or `None` for an unknown callee, an
+    /// import thunk without a prototype, a system call stub nothing declares
+    /// ([`stack_passed`]) or code outside the analysis.
+    pub(super) fn callee_stack_args(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Option<u32> {
+        if let Some(p) = prototype {
+            if self.bitness() == 32 {
+                return Some(u32::from(p.stack_params()));
+            }
+            let (count, floats) = p.positions();
+            return Some(self.ctx.conv.stack_words(count, floats));
+        }
+        callee_shape(self.ctx, target?)?.passed
+    }
+
     /// Returns the stack words a call shows, with how many of them its callee
     /// is stated to take: none where it takes more parameters than say where
     /// each passes ([`Conv::masks`]), so one may be a local.
@@ -641,12 +696,18 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     /// * `shown` - How many the call's argument list shows.
-    pub(super) fn stack_words(&self, target: Option<u64>, shown: usize) -> StackWords {
+    pub(super) fn stack_words(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+        shown: usize,
+    ) -> StackWords {
         if shown == 0 {
             return StackWords::default();
         }
-        let positions = match self.callee_prototype(target) {
+        let positions = match prototype {
             Some(p) => Some(p.positions().0),
             None => target
                 .and_then(|t| callee_shape(self.ctx, t))
@@ -654,7 +715,7 @@ impl Exec<'_, '_> {
         };
         let stated = positions
             .filter(|&n| self.ctx.conv.masks(n))
-            .and_then(|_| self.callee_stack_args(target))
+            .and_then(|_| self.callee_stack_args(target, prototype))
             .and_then(|n| usize::try_from(n).ok());
         StackWords {
             shown,

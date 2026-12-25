@@ -48,7 +48,7 @@ impl Exec<'_, '_> {
     pub(super) fn tail_call(&mut self, target: u64) {
         self.forwarding = true;
         let (mut args, rendered, mut values) = self.args_for(Some(target));
-        let arity = self.callee_stack_args(Some(target));
+        let arity = self.callee_stack_args(Some(target), self.callee_prototype(Some(target)));
         let written = self.before_call(arity, false, rendered, &values, &[]);
         if Self::reads_any(&values, &written) {
             (args, _, values) = self.args_for(Some(target));
@@ -97,7 +97,7 @@ impl Exec<'_, '_> {
             .flatten();
         let (mut args, rendered, mut values) = self.args_for(reached);
         let arity = self
-            .callee_stack_args(reached)
+            .callee_stack_args(reached, self.callee_prototype(reached))
             .or_else(|| self.fallback_stack_args(reached));
         let held = self.target_registers(instr);
         let written = self.before_call(arity, false, rendered, &values, &held);
