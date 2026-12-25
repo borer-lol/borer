@@ -1,10 +1,23 @@
-//! What the statements of the text do to one byte of the frame.
+//! What the statements of the text do to a byte of the frame, and which
+//! bytes of it a successor compares.
 
 use super::super::expr::reach::FramePointers;
 use super::super::expr::{Expr, Key};
 use super::super::lift::region::Touch;
 use super::super::lift::{Callee, Effect, EffectKind};
-use super::{Function, Replay, cond_exprs};
+use super::super::verify::low;
+use super::{Function, Replay, cond_exprs, covering, overwritten_first};
+
+/// Which bytes of memory each side of a check holds of its own where a
+/// block ends, by address.
+pub(super) struct Held<'a> {
+    /// Tells whether the text wrote a byte.
+    pub(super) text: &'a dyn Fn(u64) -> bool,
+    /// Tells whether a value pending at the block's start covers a byte.
+    pub(super) pending: &'a dyn Fn(u64) -> bool,
+    /// Tells whether the machine wrote a byte.
+    pub(super) machine: &'a dyn Fn(u64) -> bool,
+}
 
 /// Returns what a statement does to the frame byte at `off`, `None` when it
 /// leaves it alone.
@@ -96,5 +109,78 @@ impl<L: Replay> Function<'_, '_, L> {
             }
         }
         false
+    }
+    /// The bytes to compare at a successor of each slot the text names.
+    ///
+    /// A byte counts where the successor may read it from the slot and a
+    /// side holds one of its own: the text wrote it, it was pending and the
+    /// successor reads it before writing it, or the machine wrote it over
+    /// a store of the block's that is still read.
+    ///
+    /// # Arguments
+    ///
+    /// * `(b, s)` - The block's index and the successor's.
+    /// * `sp0` - The stack pointer at the function's entry.
+    /// * `covered` - The bytes the successor holds a pending value for, as
+    ///   addresses and lengths, compared already.
+    /// * `held` - What each side holds at the block's end.
+    ///
+    /// # Returns
+    ///
+    /// Each slot with any such byte, by offset, with their addresses in
+    /// order.
+    pub(super) fn slot_bytes(
+        &self,
+        (b, s): (usize, usize),
+        sp0: u64,
+        covered: &[(u64, u64)],
+        held: &Held<'_>,
+    ) -> Vec<(i64, Vec<u64>)> {
+        let w = self.w;
+        let (Some(inn), Some(sin)) = (w.ins.get(b), w.ins.get(s)) else {
+            return Vec::new();
+        };
+        let mask = low(self.width);
+        let defs = w.defs.get(b);
+        let defined = |off: i64| {
+            defs.is_some_and(|d| covering(d, off).any(|d| w.live.is_live(s, Key::Slot(d))))
+        };
+        let next = self.effects.get(s).map_or(&[][..], Vec::as_slice);
+        let pending_live = |x: u64| {
+            inn.slot_bits.iter().any(|(&p, &bits)| {
+                let lo = sp0.wrapping_add_signed(p) & mask;
+                x.wrapping_sub(lo) & mask < u64::from(bits / 8).max(1)
+                    && inn.vals.contains_key(&Key::Slot(p))
+                    && w.live.is_live(s, Key::Slot(p))
+            })
+        };
+        let floor = sin.sp.unwrap_or(i64::MIN);
+        let mut out = Vec::new();
+        for (&o, &n) in self.named {
+            if !w.live.is_live(s, Key::Slot(o)) {
+                continue;
+            }
+            let a = sp0.wrapping_add_signed(o) & mask;
+            let bytes: Vec<u64> = (0i64..)
+                .zip(0..n)
+                .map(|(i, _)| (o + i, a.wrapping_add_signed(i) & mask))
+                .filter(|&(off, x)| {
+                    off >= floor
+                        && !covered
+                            .iter()
+                            .any(|&(c, len)| x.wrapping_sub(c) & mask < len)
+                        && ((held.text)(x)
+                            || ((held.pending)(x)
+                                && pending_live(x)
+                                && !overwritten_first(next, off, &sin.pointers))
+                            || ((held.machine)(x) && defined(off)))
+                })
+                .map(|(_, x)| x)
+                .collect();
+            if !bytes.is_empty() {
+                out.push((o, bytes));
+            }
+        }
+        out
     }
 }

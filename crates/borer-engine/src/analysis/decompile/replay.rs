@@ -110,7 +110,7 @@ mod term;
 
 pub(crate) use answer::check_answer;
 pub(super) use answer::check_decompiled;
-use frame::touched;
+use frame::{Held, touched};
 use grade::{DIFFERED, REFUTED, Sampling};
 
 pub use grade::*;
@@ -3763,46 +3763,12 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 || format!("{e:?}"),
             );
         }
-        let defs = w.defs.get(t.b);
-        let defined = |off: i64| {
-            defs.is_some_and(|d| covering(d, off).any(|d| w.live.is_live(s, Key::Slot(d))))
+        let held = Held {
+            text: &|x| t.text.mem.contains_key(&x),
+            pending: &|x| t.pending.contains(&x),
+            machine: &|x| t.written.contains(&x),
         };
-        let next = self.effects.get(s).map_or(&[][..], Vec::as_slice);
-        let inn = &w.ins[t.b];
-        let sp0 = t.text.sp0;
-        let pending_live = |x: u64| {
-            inn.slot_bits.iter().any(|(&p, &bits)| {
-                let lo = sp0.wrapping_add_signed(p) & mask;
-                x.wrapping_sub(lo) & mask < u64::from(bits / 8).max(1)
-                    && inn.vals.contains_key(&Key::Slot(p))
-                    && w.live.is_live(s, Key::Slot(p))
-            })
-        };
-        let floor = sin.sp.unwrap_or(i64::MIN);
-        for (&o, &n) in self.named {
-            if !w.live.is_live(s, Key::Slot(o)) {
-                continue;
-            }
-            let a = t.text.sp0.wrapping_add_signed(o) & mask;
-            let bytes: Vec<u64> = (0i64..)
-                .zip(0..n)
-                .map(|(i, _)| (o + i, a.wrapping_add_signed(i) & mask))
-                .filter(|&(off, x)| {
-                    off >= floor
-                        && !covered
-                            .iter()
-                            .any(|&(c, len)| x.wrapping_sub(c) & mask < len)
-                        && (t.text.mem.contains_key(&x)
-                            || (t.pending.contains(&x)
-                                && pending_live(x)
-                                && !overwritten_first(next, off, &sin.pointers))
-                            || (t.written.contains(&x) && defined(off)))
-                })
-                .map(|(_, x)| x)
-                .collect();
-            if bytes.is_empty() {
-                continue;
-            }
+        for (o, bytes) in self.slot_bytes((t.b, s), t.text.sp0, &covered, &held) {
             let pairs: Option<Vec<(u8, u8)>> = bytes
                 .iter()
                 .map(|&x| Some((t.text.byte(x)?, t.emu.byte_at(x)?)))
