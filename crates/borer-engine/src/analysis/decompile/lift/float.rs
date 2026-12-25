@@ -552,11 +552,10 @@ impl Exec<'_, '_> {
                 if let Some(p) = &mut self.ctx.probe {
                     p.asm();
                 }
-                let n = self.names();
-                emit_line!(
-                    self,
+                emit_line!(self, {
+                    let n = self.names();
                     format!("x87_store80({}, {});", addr.render(&n), v.render(&n))
-                );
+                });
                 self.record(EffectKind::Unmodeled);
             }
             M::Fld => {

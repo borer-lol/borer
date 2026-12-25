@@ -169,7 +169,10 @@ const FN_TABLE_MAX: u64 = 64;
 ///
 /// * `emit` - The block is lifted for the emission.
 /// * `render` - Renders the text.
-pub(super) fn printed(emit: bool, render: impl FnOnce() -> String) -> String {
+pub(in crate::analysis::decompile) fn printed(
+    emit: bool,
+    render: impl FnOnce() -> String,
+) -> String {
     if emit { render() } else { String::new() }
 }
 
@@ -392,16 +395,47 @@ impl Exec<'_, '_> {
         (alike && regs.iter().all(|k| self.env.vals.contains_key(k))).then_some(*like)
     }
 
+    /// Returns the bare name of a function.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(in crate::analysis::decompile) fn callee_name(&self, entry: u64) -> String {
+        bare(&name_of(self.ctx.analysis, self.ctx.overlay, entry)).into_owned()
+    }
+
     /// Returns the bare name the text calls a function by ([`printed`]).
     ///
     /// # Arguments
     ///
     /// * `entry` - The function's entry.
-    pub(super) fn callee_text(&self, entry: u64) -> String {
-        let (analysis, overlay) = (self.ctx.analysis, self.ctx.overlay);
-        printed(self.emit, || {
-            bare(&name_of(analysis, overlay, entry)).into_owned()
-        })
+    pub(in crate::analysis::decompile) fn callee_text(&self, entry: u64) -> String {
+        printed(self.emit, || self.callee_name(entry))
+    }
+
+    /// Returns the text an ARM32 or RISC-V call names its callee by
+    /// ([`printed`]), and the import slot its stub reaches, else its entry,
+    /// or `None` for a call through a value or of a built-in.
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - What it calls.
+    pub(in crate::analysis::decompile) fn callee_named(
+        &self,
+        callee: &Callee,
+    ) -> (String, Option<u64>) {
+        match callee {
+            Callee::Direct(t) => {
+                let f = self.ctx.analysis.function(*t).filter(|f| f.entry == *t);
+                let reached = f.and_then(|f| f.thunk);
+                (self.callee_text(*t), reached.or(Some(*t)))
+            }
+            Callee::Through(e) => {
+                let text = printed(self.emit, || format!("(*{})", e.render(&self.names())));
+                (text, None)
+            }
+            Callee::Builtin(..) => (String::new(), None),
+        }
     }
 
     /// Emits a tail call as the function's return: `return f(a);` when

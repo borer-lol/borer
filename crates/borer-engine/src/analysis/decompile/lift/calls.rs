@@ -1340,7 +1340,7 @@ impl Exec<'_, '_> {
             }
             OpKind::Register => {
                 let v = self.reg_read(instr.op0_register());
-                self.value_callee(v)
+                Some(self.value_callee(&v))
             }
             _ => None,
         }
@@ -1361,14 +1361,16 @@ impl Exec<'_, '_> {
             }
             if self.is_data(a) {
                 self.note_global(a, ty);
-                return Some(format!("(*{})", n.global_place(a, ty.bits()).0));
+                return Some(printed(self.emit, || {
+                    format!("(*{})", n.global_place(a, ty.bits()).0)
+                }));
             }
         }
         let v = match addr {
             Expr::Sp(k) => self.slot_read(k, ty),
             other => Expr::deref(other, ty),
         };
-        Some(call_through(&v, &self.names()))
+        Some(printed(self.emit, || call_through(&v, &self.names())))
     }
 
     /// Applies a frame-building prologue helper's effect without rendering
@@ -1464,20 +1466,24 @@ impl Exec<'_, '_> {
 
     /// Renders `call reg`: a loaded import pointer names the import; a
     /// constant that is a function is a direct target; anything else is a
-    /// call through the value.
+    /// call through the value. The dataflow pass prints none of them
+    /// ([`printed`]).
     ///
     /// # Arguments
     ///
     /// * `v` - The register's value.
-    pub(super) fn value_callee(&mut self, v: Expr) -> Option<String> {
-        let n = self.names();
-        match v {
-            Expr::Var(Key::Global(a, _)) if n.import_at(a).is_some() => n.import_at(a),
-            Expr::Const(a) if self.ctx.analysis.function(a).is_some() => {
-                Some(bare(&name_of(self.ctx.analysis, self.ctx.overlay, a)).into_owned())
+    fn value_callee(&self, v: &Expr) -> String {
+        printed(self.emit, || {
+            let n = self.names();
+            let import = match v {
+                Expr::Var(Key::Global(a, _)) => n.import_at(*a),
+                _ => None,
+            };
+            match v {
+                Expr::Const(a) if self.ctx.analysis.function(*a).is_some() => self.callee_text(*a),
+                _ => import.unwrap_or_else(|| call_through(v, &n)),
             }
-            other => Some(call_through(&other, &n)),
-        }
+        })
     }
 
     /// The loads an unnamed 64-bit callee makes before it returns or jumps
@@ -1830,15 +1836,17 @@ impl Exec<'_, '_> {
                 _ => None,
             };
             self.env.chkstk = size;
-            let name = bare(&name_of(self.ctx.analysis, self.ctx.overlay, t)).into_owned();
+            let name = self.callee_name(t);
             let probe = self.bitness() == 64 && name.contains("chkstk");
             let shown = match size {
                 None if probe => Shown::Elided,
                 _ => {
-                    let arg = size.map_or(String::new(), |c| {
-                        crate::analysis::decompile::expr::render_const(c, true)
+                    emit_line!(self, {
+                        let arg = size.map_or(String::new(), |c| {
+                            crate::analysis::decompile::expr::render_const(c, true)
+                        });
+                        format!("{name}({arg});")
                     });
-                    emit_line!(self, format!("{name}({arg});"));
                     Shown::Statement
                 }
             };
@@ -1946,16 +1954,13 @@ impl Exec<'_, '_> {
         let (mut args, mut rendered, mut values) = self.args_for(reached);
         let outputs = self.com_outputs(instr, reached);
         if let x87::Call::Helper(e) = x87 {
-            let n = self.names();
-            args = (0..usize::from(e.takes))
-                .rev()
-                .map(|k| self.st(k).render(&n))
-                .collect();
             if self.emit {
+                let n = self.names();
                 values = (0..usize::from(e.takes))
                     .rev()
                     .map(|k| (ArgAt::Reg(st_register(k)), self.st(k)))
                     .collect();
+                args = values.iter().map(|(_, v)| v.render(&n)).collect();
             }
             rendered = StackWords::default();
             for _ in 0..e.takes {
@@ -2007,18 +2012,13 @@ impl Exec<'_, '_> {
         } else {
             virt
         };
-        let n = self.names();
-        args.extend(sse_args(sse).map(|r| {
-            let k = Key::Reg(r);
-            self.env
-                .vals
-                .get(&k)
-                .cloned()
-                .unwrap_or(Expr::Var(k))
-                .render(&n)
-        }));
         if self.emit {
-            values.extend(sse_args(sse).map(|r| (ArgAt::Reg(r), self.env.get(Key::Reg(r)))));
+            let n = self.names();
+            for r in sse_args(sse) {
+                let v = self.env.get(Key::Reg(r));
+                args.push(v.render(&n));
+                values.push((ArgAt::Reg(r), v));
+            }
             self.name_arguments(reached, &mut args);
         }
         let callee_value = self.emit.then(|| match direct {
@@ -2031,54 +2031,11 @@ impl Exec<'_, '_> {
         self.type_slot_arguments(target);
         let arg0_class = self.arg_class(0);
         let callee = match virt.as_ref().filter(|v| !v.pure) {
-            Some(v) => {
-                let n = self.names();
-                let recv = v.receiver.render(&n);
-                let shown = v.shown.map_or_else(
-                    || {
-                        if recv.starts_with('*') {
-                            format!("({recv})")
-                        } else {
-                            recv.clone()
-                        }
-                    },
-                    |k| n.key(k),
-                );
-                let full = self.callee_text(v.entry);
-                let method = match crate::analysis::classes::class_of(&full) {
-                    Some(c) if c == v.class => {
-                        slot_method(full.get(c.len() + 2..).unwrap_or(&full))
-                    }
-                    _ => full.as_str(),
-                };
-                if args.first() == Some(&recv) {
-                    args.remove(0);
-                    if self.ctx.analysis.classes.dtor_slots.contains(&v.slot) && args == ["1"] {
-                        args = vec![recv];
-                        "delete".to_owned()
-                    } else {
-                        format!("{shown}->{method}")
-                    }
-                } else if args.is_empty() {
-                    format!("{shown}->{method}")
-                } else {
-                    full.clone()
-                }
-            }
+            Some(v) => printed(self.emit, || self.method_callee(v, &mut args)),
             None => match self.vtable_shape(instr) {
                 Some((recv, slot)) => {
-                    let n = self.names();
-                    let rendered = recv.render(&n);
                     let slot = virt.as_ref().map_or(slot, |v| v.slot);
-                    let shown = if matches!(recv, Expr::Var(_)) {
-                        rendered.clone()
-                    } else {
-                        format!("({rendered})")
-                    };
-                    if args.first() == Some(&rendered) {
-                        args.remove(0);
-                    }
-                    self.slot_callee(&recv, slot, &shown, rendered, &mut args)
+                    printed(self.emit, || self.slot_callee(&recv, slot, &mut args))
                 }
                 None => self
                     .callee(instr)
@@ -2158,8 +2115,10 @@ impl Exec<'_, '_> {
             && uses_rdx
             && hands_back_rdx)
             .then(|| {
-                let n = self.names();
-                format!("{} = {callee}__rdx({});", n.key(rdxk), args.join(", "))
+                printed(self.emit, || {
+                    let second = self.names().key(rdxk);
+                    format!("{second} = {callee}__rdx({});", args.join(", "))
+                })
             });
         let result2 = second.is_some().then(|| {
             self.declare(rdxk, self.word_ty());
@@ -2168,7 +2127,7 @@ impl Exec<'_, '_> {
         });
         let call = printed(self.emit, || abi::call_text(&callee, &args));
         let call = match (second.take(), result) {
-            (Some(line), Some(k)) if names_variable(&args, &self.names().key(k)) => {
+            (Some(line), Some(k)) if self.emit && names_variable(&args, &self.names().key(k)) => {
                 let t = self.fresh_tmp(if k == xmm0 { Ty::F64 } else { self.word_ty() });
                 let n = self.names();
                 emit_line!(self, format!("{} = {call};", n.key(t)));
@@ -2189,8 +2148,7 @@ impl Exec<'_, '_> {
             self.push_st(Expr::Var(k));
             if shown {
                 self.declare(k, Ty::F64);
-                let n = self.names();
-                emit_line!(self, format!("{} = {call};", n.key(k)));
+                emit_line!(self, format!("{} = {call};", self.names().key(k)));
             } else {
                 emit_line!(self, format!("{call};"));
             }
@@ -2207,16 +2165,14 @@ impl Exec<'_, '_> {
             };
             self.ctx.reg_ty.entry(xmm0).or_insert(ty);
             self.declare(xmm0, ty);
-            let n = self.names();
-            emit_line!(self, format!("{} = {call};", n.key(xmm0)));
+            emit_line!(self, format!("{} = {call};", self.names().key(xmm0)));
         } else if uses_result {
             self.declare(rax, self.word_ty());
             if self.emit {
                 self.note_result_type(target, reached, &callee);
             }
-            let n = self.names();
-            emit_line!(
-                self,
+            emit_line!(self, {
+                let n = self.names();
                 match (&merge_pre, narrow_result) {
                     (Some(pre), Some(bits)) => {
                         let m = if bits == 8 { "0xff" } else { "0xffff" };
@@ -2228,7 +2184,7 @@ impl Exec<'_, '_> {
                     }
                     _ => format!("{} = {call};", n.key(rax)),
                 }
-            );
+            });
         } else {
             emit_line!(self, format!("{call};"));
         }

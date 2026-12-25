@@ -204,32 +204,6 @@ impl Lift<'_, '_> {
         v
     }
 
-    /// The text a call names its callee by, and the import slot it reaches.
-    ///
-    /// # Arguments
-    ///
-    /// * `callee` - What it calls.
-    fn callee_named(&self, callee: &Callee) -> (String, Option<u64>) {
-        match callee {
-            Callee::Direct(t) => {
-                let reached = self
-                    .ex
-                    .ctx
-                    .analysis
-                    .function(*t)
-                    .filter(|f| f.entry == *t)
-                    .and_then(|f| f.thunk);
-                let name = crate::analysis::name_of(self.ex.ctx.analysis, self.ex.ctx.overlay, *t);
-                (
-                    super::super::expr::bare(&name).into_owned(),
-                    reached.or(Some(*t)),
-                )
-            }
-            Callee::Through(e) => (format!("(*{})", e.render(&self.ex.names())), None),
-            Callee::Builtin(..) => (String::new(), None),
-        }
-    }
-
     /// What a callee hands back.
     ///
     /// # Arguments
@@ -318,7 +292,7 @@ impl Lift<'_, '_> {
         for k in outlives {
             self.ex.materialize(k, &mut Vec::new(), None);
         }
-        let (text, reached) = self.callee_named(&callee);
+        let (text, reached) = self.ex.callee_named(&callee);
         let returns = self.returns(target, reached);
         let args = self.arguments(target, reached, false);
         let result = self.result_of(returns);
@@ -378,7 +352,7 @@ impl Lift<'_, '_> {
     /// * `like` - The function it goes to, or one of the table's, whose
     ///   signature they share.
     pub(super) fn tail_call(&mut self, callee: Callee, like: u64) {
-        let (text, reached) = self.callee_named(&callee);
+        let (text, reached) = self.ex.callee_named(&callee);
         let returns = self.returns(Some(like), reached);
         let args = self.arguments(Some(like), reached, true);
         self.ex.emit_tail(&text, &args, reached, returns);

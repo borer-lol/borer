@@ -716,16 +716,15 @@ impl<'a> Exec<'_, 'a> {
     /// * `size` - The bytes made room for.
     pub(super) fn alloca(&mut self, sp: Key, v: &Expr, size: Expr) {
         let t = self.fresh_tmp(Ty::U64);
-        let n = self.names();
-        let asked = match &size {
-            Expr::Helper(Helper::AlignUp, args) if args.len() == 2 => args.first(),
-            _ => None,
-        }
-        .unwrap_or(&size);
-        emit_line!(
-            self,
+        emit_line!(self, {
+            let n = self.names();
+            let asked = match &size {
+                Expr::Helper(Helper::AlignUp, args) if args.len() == 2 => args.first(),
+                _ => None,
+            }
+            .unwrap_or(&size);
             format!("{} = alloca({});", n.key(t), asked.render(&n))
-        );
+        });
         self.record(EffectKind::Assign(t, v.clone(), 64));
         for (k, held) in &mut self.env.vals {
             if held == v {
@@ -1564,7 +1563,7 @@ impl<'a> Exec<'_, 'a> {
         let replaced = replaces_register(bits).then_some(rax_key);
         let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], replaced);
         let old = self.old_value(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
-        self.atomic_line(old, &format!("cmpxchg{bits}"), &[&loc, &expected, &new]);
+        self.atomic_line(old, format_args!("cmpxchg{bits}"), &[&loc, &expected, &new]);
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
             Flags::Cmp(Expr::Var(old), expected, bits)
         } else {
@@ -1618,9 +1617,9 @@ impl<'a> Exec<'_, 'a> {
     /// * `result` - The variable it assigns.
     /// * `name` - The intrinsic's name.
     /// * `operands` - Its operands, the memory first.
-    fn atomic_line(&mut self, result: Key, name: &str, operands: &[&Expr]) {
-        let n = self.names();
+    fn atomic_line(&mut self, result: Key, name: std::fmt::Arguments<'_>, operands: &[&Expr]) {
         emit_line!(self, {
+            let n = self.names();
             let shown: Vec<String> = operands.iter().map(|e| e.render(&n)).collect();
             format!("{} = {name}({});", n.key(result), shown.join(", "))
         });
@@ -1734,7 +1733,7 @@ impl<'a> Exec<'_, 'a> {
         let replaced = replaces_register(bits).then_some(key);
         let mut loc = self.atomic_location(instr, &mut flight, replaced);
         let result = self.old_value(key, &mut loc, &mut flight, bits);
-        self.atomic_line(result, &format!("xadd{bits}"), &[&loc, &add]);
+        self.atomic_line(result, format_args!("xadd{bits}"), &[&loc, &add]);
         let loaded = (!replaces_register(bits)).then_some(Expr::Var(result));
         (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
@@ -1767,11 +1766,10 @@ impl<'a> Exec<'_, 'a> {
         let mut v = v.clone();
         let loc = self.atomic_location(instr, &mut [&mut v], None);
         if self.flags_needed == 0 {
-            let n = self.names();
-            emit_line!(
-                self,
+            emit_line!(self, {
+                let n = self.names();
                 format!("atomic_{name}{bits}({}, {});", loc.render(&n), v.render(&n))
-            );
+            });
             self.record(EffectKind::Unmodeled);
             self.flags = Flags::Unknown;
             return;
@@ -1788,7 +1786,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let key = Key::Tmp(id);
         self.declare(key, Self::mem_ty(instr));
-        self.atomic_line(key, &format!("atomic_{name}{bits}"), &[&loc, &v]);
+        self.atomic_line(key, format_args!("atomic_{name}{bits}"), &[&loc, &v]);
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
@@ -2491,9 +2489,10 @@ impl<'a> Exec<'_, 'a> {
         if let (Some(p), Key::Tmp(id)) = (&mut self.ctx.probe, key) {
             p.temp(id, e);
         }
-        let n = self.names();
-        emit_line!(self, format!("{} = {};", n.key(key), e.render(&n)));
         if self.emit {
+            let n = self.names();
+            let line = format!("{} = {};", n.key(key), e.render(&n));
+            self.lines.push(line);
             self.record(EffectKind::Assign(key, e.clone(), ty.bits()));
         }
         self.env.pointers.join(key, self.env.pointers.of(e));

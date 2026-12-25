@@ -55,8 +55,10 @@ impl Exec<'_, '_> {
         }
         self.forwarding = false;
         self.enter_call(false, &[]);
-        let name = self.callee_text(target);
-        self.return_call(&format!("{name}({})", args.join(", ")), true);
+        let call = printed(self.emit, || {
+            format!("{}({})", self.callee_name(target), args.join(", "))
+        });
+        self.return_call(&call, true);
         self.record_call(
             Callee::Direct(target),
             values,
@@ -115,21 +117,20 @@ impl Exec<'_, '_> {
         self.enter_call(false, &held);
         match callee {
             Some(c) => {
-                self.return_call(&format!("{c}({})", args.join(", ")), true);
+                let call = printed(self.emit, || format!("{c}({})", args.join(", ")));
+                self.return_call(&call, true);
                 if let Some(t) = through {
                     self.record_call(t, values, None, None, false, Shown::Tail);
                 }
             }
             None => {
-                let n = self.names();
-                let shown = target.render(&n);
-                emit_line!(
-                    self,
+                emit_line!(self, {
+                    let shown = target.render(&self.names());
                     match target {
                         Expr::Var(_) | Expr::Const(_) => format!("goto *{shown};"),
                         _ => format!("goto *({shown});"),
                     }
-                );
+                });
                 if self.emit {
                     self.record(EffectKind::Jump(target));
                 }
@@ -503,8 +504,7 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr if instr.op_count() == 1 => {
                 let v = self.val(instr, 0);
-                let n = self.names();
-                emit_line!(self, format!("ldmxcsr({});", v.render(&n)));
+                emit_line!(self, format!("ldmxcsr({});", v.render(&self.names())));
                 self.record(EffectKind::Unmodeled);
             }
             Mnemonic::Addss

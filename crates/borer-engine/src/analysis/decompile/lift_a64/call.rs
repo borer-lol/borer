@@ -24,7 +24,7 @@ use super::super::abi::{self, a64 as a64_abi};
 use super::super::expr::{Expr, Key, Ty};
 use super::super::header;
 use super::super::lift::{
-    ArgAt, Callee, EffectKind, Returns, Shown, returned_text, stated_returns,
+    ArgAt, Callee, EffectKind, Returns, Shown, printed, returned_text, stated_returns,
 };
 use super::Lift;
 use super::shape::{self, FLOAT_ARGS, INT_ARGS, RESULT_REG, arg_reg};
@@ -253,28 +253,24 @@ impl Lift<'_, '_> {
         out
     }
 
-    /// The text a call names its callee by, and the import slot it
-    /// reaches, if any.
+    /// The text a call names its callee by, empty in the dataflow, which
+    /// prints none, and the import slot it reaches, if any.
     ///
     /// # Arguments
     ///
     /// * `callee` - What it calls.
     fn callee_named(&self, callee: &Callee) -> (String, Option<u64>) {
-        let names = self.ex.names();
         match callee {
-            Callee::Direct(t) => (
-                super::super::expr::bare(&crate::analysis::name_of(
-                    self.ex.ctx.analysis,
-                    self.ex.ctx.overlay,
-                    *t,
-                ))
-                .into_owned(),
-                Some(*t),
-            ),
-            Callee::Through(e) => match slot_of(e).and_then(|s| Some((names.import_at(s)?, s))) {
-                Some((name, slot)) => (name, Some(slot)),
-                None => (format!("(*{})", e.render(&names)), slot_of(e)),
-            },
+            Callee::Direct(t) => (self.ex.callee_text(*t), Some(*t)),
+            Callee::Through(e) => {
+                let slot = slot_of(e);
+                let text = printed(self.ex.emit, || {
+                    let names = self.ex.names();
+                    slot.and_then(|s| names.import_at(s))
+                        .unwrap_or_else(|| format!("(*{})", e.render(&names)))
+                });
+                (text, slot)
+            }
             Callee::Builtin(..) => (String::new(), None),
         }
     }
