@@ -136,6 +136,9 @@ impl Names<'_> {
     /// ([`super::globals::rip_data`]), `&gN_addr` for an address in
     /// writable data that holds no literal, or `None` when the value names
     /// nothing.
+    ///
+    /// PERF: everything after the Windows constants names an address a
+    /// section declares, so a plain number stops there and asks no store.
     pub(super) fn const_name(&self, v: u64, literal: bool) -> Option<String> {
         if let Some(f) = self.analysis.function(v) {
             return Some(
@@ -169,7 +172,7 @@ impl Names<'_> {
         if v == self.program.image_base && self.program.format == BinaryFormat::Pe {
             return Some("&__ImageBase".to_owned());
         }
-        let mapped = self.program.sections.iter().any(|s| s.holds(v));
+        let mapped = self.program.declared_at(v).is_some();
         if mapped && let Some(n) = self.overlay.names.get(&v) {
             return Some(format!("&{n}"));
         }
@@ -190,8 +193,8 @@ impl Names<'_> {
                 ));
             }
         }
-        if !mapped && let Some(n) = crate::winconst::name(v) {
-            return Some(n.to_owned());
+        if !mapped {
+            return crate::winconst::name(v).map(str::to_owned);
         }
         if let Some(i) = super::literal::iid_homes(self.program, self.analysis).sole(v) {
             return Some(format!("&{}", super::literal::iid_identifier(i.name)));
