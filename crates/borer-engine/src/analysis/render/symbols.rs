@@ -2,12 +2,22 @@
 //! forwards, with whether anything references an import's slot.
 
 use super::*;
-use crate::analysis::Analyzed;
+use crate::analysis::decorated::DEMANGLED_MIN;
+use crate::analysis::{Analyzed, striped_with};
 use crate::program::Symbol;
 use crate::search::demangled_or_raw;
 
 /// Longest forwarding text a forwarded export's row reads.
 const FORWARD_MAX: usize = 256;
+
+/// Symbols a worker matches at a time, one bit of a word each.
+const BLOCK: usize = 64;
+
+/// Most blocks matched before their symbols are listed.
+///
+/// That is some 65 ms of demangling between two starts of the workers, and
+/// 8 KiB of answers however large the table.
+const WINDOW: usize = 1024;
 
 /// One row of the symbol table: the facts its line spells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +140,139 @@ impl SymbolRows {
     }
 }
 
+/// Whether a symbol is listed, as far as its name says without demangling.
+enum Scanned<'s> {
+    /// Another kind, or a name no spelling of which holds the filter's text.
+    Missed,
+    /// Listed.
+    Listed,
+    /// Listed when this name, demangled, holds this text.
+    Decorated(&'s str, &'s str),
+}
+
+/// Tells whether a symbol is listed under a kind and a filter.
+///
+/// # Arguments
+///
+/// * `s` - The symbol.
+/// * `kind` - One kind of symbol, or every kind.
+/// * `filter` - The lowercased text its name must hold ([`symbol_rows`]).
+fn scanned<'s>(s: &'s Symbol, kind: Option<SymbolKind>, filter: Option<&'s str>) -> Scanned<'s> {
+    if kind.is_some_and(|k| s.kind != k) {
+        return Scanned::Missed;
+    }
+    let Some(q) = filter.filter(|q| !lower_contains(&s.name, q)) else {
+        return Scanned::Listed;
+    };
+    let bare = bare_name(&s.name);
+    if !bare.starts_with(['?', '_']) && !bare.contains('!') {
+        return Scanned::Missed;
+    }
+    Scanned::Decorated(bare, q)
+}
+
+/// Returns which symbols of a block are listed, the first at the lowest
+/// bit; none once the request is cancelled.
+///
+/// # Arguments
+///
+/// * `block` - The symbols.
+/// * `kind` - One kind of symbol, or every kind.
+/// * `filter` - The lowercased text a name must hold.
+fn listed_in(block: &[Symbol; BLOCK], kind: Option<SymbolKind>, filter: Option<&str>) -> u64 {
+    let mut listed = 0;
+    for (at, s) in block.iter().enumerate() {
+        if crate::cancel::Cancel::raised() {
+            return 0;
+        }
+        let holds = match scanned(s, kind, filter) {
+            Scanned::Missed => false,
+            Scanned::Listed => true,
+            Scanned::Decorated(bare, q) => lower_contains(&demangled_or_raw(bare), q),
+        };
+        listed |= u64::from(holds) << at;
+    }
+    listed
+}
+
+/// Walks the symbol table for one page of what a kind and a filter list.
+///
+/// The names are matched on the calling thread until [`DEMANGLED_MIN`] were
+/// demangled, the rest in blocks across the cores, so a table of plain names
+/// starts no thread. Of a name matched there one bit is kept: a file of a few
+/// hundred kilobytes can spell eight thousand names of a megabyte each.
+///
+/// # Arguments
+///
+/// * `symbols` - The table.
+/// * `kind` - One kind of symbol, or every kind.
+/// * `filter` - The lowercased text a name must hold.
+/// * `(offset, limit)` - Matches to skip first, and most symbols returned.
+///
+/// # Returns
+///
+/// How many symbols matched, and the page's, each with its demangled name
+/// when the match read it.
+fn page_of<'p>(
+    symbols: &'p [Symbol],
+    kind: Option<SymbolKind>,
+    filter: Option<&str>,
+    (offset, limit): (usize, usize),
+) -> (usize, Vec<(&'p Symbol, Option<String>)>) {
+    let (mut total, mut page) = (0, Vec::new());
+    let mut list = |s: &'p Symbol, name: Option<String>| {
+        if total >= offset && page.len() < limit {
+            page.push((s, name));
+        }
+        total += 1;
+    };
+    let (mut rest, mut demangled) = (symbols, 0);
+    while let Some((s, after)) = rest.split_first() {
+        if crate::cancel::Cancel::raised() {
+            break;
+        }
+        let blocks = if demangled < DEMANGLED_MIN {
+            &[][..]
+        } else {
+            rest.as_chunks::<BLOCK>().0
+        };
+        if blocks.is_empty() {
+            match scanned(s, kind, filter) {
+                Scanned::Missed => {}
+                Scanned::Listed => list(s, None),
+                Scanned::Decorated(bare, q) => {
+                    demangled += 1;
+                    let name = demangled_or_raw(bare);
+                    if lower_contains(&name, q) {
+                        list(s, Some(name));
+                    }
+                }
+            }
+            rest = after;
+        } else {
+            let window = blocks.get(..WINDOW).unwrap_or(blocks);
+            let answers = striped_with(
+                window,
+                DEMANGLED_MIN / BLOCK,
+                || (),
+                |(), block| listed_in(block, kind, filter),
+            );
+            if crate::cancel::Cancel::raised() {
+                break;
+            }
+            for (block, listed) in window.iter().zip(answers) {
+                for (at, s) in block.iter().enumerate() {
+                    if (listed >> at) & 1 == 1 {
+                        list(s, None);
+                    }
+                }
+            }
+            rest = rest.get(window.len() * BLOCK..).unwrap_or_default();
+        }
+    }
+    (total, page)
+}
+
 /// Returns one page of the symbol table as rows.
 ///
 /// An import nothing references is a redirected or leftover slot, the
@@ -166,33 +309,7 @@ pub fn symbol_rows(
     limit: usize,
 ) -> SymbolRows {
     let q = filter.map(str::to_lowercase);
-    let mut total = 0;
-    let mut matched = Vec::new();
-    for s in p
-        .symbols
-        .iter()
-        .take_while(|_| !crate::cancel::Cancel::raised())
-        .filter(|s| kind.is_none_or(|k| s.kind == k))
-    {
-        let mut displayed = None;
-        if let Some(q) = &q
-            && !lower_contains(&s.name, q)
-        {
-            let bare = bare_name(&s.name);
-            if !bare.starts_with(['?', '_']) && !bare.contains('!') {
-                continue;
-            }
-            let name = demangled_or_raw(bare);
-            if !lower_contains(&name, q) {
-                continue;
-            }
-            displayed = Some(name);
-        }
-        if total >= offset && matched.len() < limit {
-            matched.push((s, displayed));
-        }
-        total += 1;
-    }
+    let (total, matched) = page_of(&p.symbols, kind, q.as_deref(), (offset, limit));
     let held = a.held();
     let called_slots: BTreeSet<u64> = held.map_or_else(BTreeSet::new, |a| {
         a.functions
@@ -203,7 +320,7 @@ pub fn symbol_rows(
     });
     let rows = matched
         .into_iter()
-        .map(|(s, displayed)| {
+        .map(|(s, name)| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
             let slot = match held {
@@ -226,7 +343,7 @@ pub fn symbol_rows(
             SymbolRow {
                 kind: s.kind,
                 addr: symbol_addr(s),
-                name: displayed.unwrap_or_else(|| demangled_or_raw(bare)),
+                name: name.unwrap_or_else(|| demangled_or_raw(bare)),
                 module: module.map(str::to_owned),
                 slot,
                 forward,
@@ -273,6 +390,117 @@ mod tests {
     use super::*;
     use crate::analysis::NOT_YET;
     use crate::analysis::render::listing::tests::bare;
+    use crate::analysis::resolve_name;
+
+    /// A large table is filtered as a walk that demangles one symbol after
+    /// another filters it.
+    ///
+    /// A symbol resolves by its whole name, its bare one and the demangled
+    /// one, in any case, and by no part of them.
+    ///
+    /// # Panics
+    ///
+    /// When a page misses a symbol, takes another's name or miscounts, or a
+    /// name resolves to another address.
+    #[test]
+    fn a_filter_over_a_large_table_lists_what_a_plain_walk_does() {
+        const COUNT: usize = 16_484;
+        let kinds = [SymbolKind::Data, SymbolKind::Export, SymbolKind::Import];
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        p.symbols = (0..COUNT)
+            .map(|k| Symbol {
+                name: match k % 4 {
+                    0 => format!("_ZN3app7c{k:06}3getEi"),
+                    1 => format!("Get_{k}"),
+                    2 => format!("lib.dll!_ZN2in7d{k:06}3setEv"),
+                    _ => format!("plain::{k}"),
+                },
+                addr: 0x1000 + from_usize(k),
+                kind: kinds[k % 3],
+            })
+            .collect();
+        let a = Analysis::default();
+        for filter in ["get", "::GET(", "in::d01", "lib.dll", "nowhere"] {
+            for kind in [None, Some(SymbolKind::Import)] {
+                let lowered = filter.to_lowercase();
+                let want: Vec<(Option<u64>, String)> = p
+                    .symbols
+                    .iter()
+                    .filter(|s| kind.is_none_or(|k| s.kind == k))
+                    .map(|s| (s, demangled_or_raw(bare_name(&s.name))))
+                    .filter(|(s, shown)| {
+                        s.name.to_lowercase().contains(&lowered)
+                            || shown.to_lowercase().contains(&lowered)
+                    })
+                    .map(|(s, shown)| (symbol_addr(s), shown))
+                    .collect();
+                let page = symbol_rows(&p, &Analyzed::Held(&a), kind, Some(filter), 2_500, 40);
+                let got: Vec<(Option<u64>, String)> =
+                    page.rows.into_iter().map(|r| (r.addr, r.name)).collect();
+                let shown: Vec<_> = want.iter().skip(2_500).take(40).cloned().collect();
+                assert_eq!((page.total, got), (want.len(), shown), "{filter} {kind:?}");
+            }
+        }
+        let named = |text: &str| resolve_name(&p, &a, &Overlay::default(), text);
+        for s in &p.symbols[8_192..8_196] {
+            let shown = demangled_or_raw(&s.name);
+            for text in [s.name.as_str(), bare_name(&s.name), shown.as_str()] {
+                assert_eq!(named(text), Ok(Some(s.addr)), "{text}");
+                assert_eq!(named(&text.to_uppercase()), Ok(Some(s.addr)), "{text}");
+                assert_eq!(named(&text[1..]), Ok(None), "{text}");
+            }
+        }
+    }
+
+    /// A page across the place where one window of blocks ends and the next
+    /// starts lists the symbols on both sides, behind every match before it.
+    ///
+    /// Symbol 65,536 is inside the first window, which starts behind the
+    /// names matched on the calling thread.
+    ///
+    /// # Panics
+    ///
+    /// When a page misses, repeats or moves a symbol, or the total does.
+    #[test]
+    fn a_page_across_two_windows_misses_no_symbol() {
+        const COUNT: usize = 140_000;
+        let second = DEMANGLED_MIN + WINDOW * BLOCK;
+        let third = second + WINDOW * BLOCK;
+        assert!(third < COUNT);
+        let gets = |k: &usize| !k.is_multiple_of(3);
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        p.symbols = (0..COUNT)
+            .map(|k| Symbol {
+                name: format!("_ZN3app7c{k:06}3{}Ei", if gets(&k) { "get" } else { "set" }),
+                addr: 0x1000 + from_usize(k),
+                kind: SymbolKind::Data,
+            })
+            .collect();
+        let a = Analysis::default();
+        for edge in [WINDOW * BLOCK, second, third] {
+            let before = (0..edge).filter(gets).count();
+            let page = symbol_rows(
+                &p,
+                &Analyzed::Held(&a),
+                None,
+                Some("::get("),
+                before - 20,
+                40,
+            );
+            let got: Vec<(Option<u64>, String)> =
+                page.rows.into_iter().map(|r| (r.addr, r.name)).collect();
+            let want: Vec<(Option<u64>, String)> = (edge - 30..edge + 30)
+                .filter(gets)
+                .map(|k| {
+                    (
+                        Some(0x1000 + from_usize(k)),
+                        format!("app::c{k:06}::get(int)"),
+                    )
+                })
+                .collect();
+            assert_eq!((page.total, got), (93_333, want), "{edge}");
+        }
+    }
 
     /// The symbol table closes a module's run of imports before the rows that
     /// have no module.

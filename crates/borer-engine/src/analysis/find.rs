@@ -9,10 +9,13 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::sync::{Mutex, PoisonError};
 
+use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::render::{FunctionRow, RowSource, symbol_addr, symbol_module};
 use super::{
     Analysis, Function, Overlay, bare_name, edit::open_question, name_of, resolve, rva_va,
+    striped_with,
 };
 use crate::fileinfo::Place;
 use crate::program::{Program, Symbol, SymbolKind};
@@ -536,20 +539,123 @@ fn functions(a: &Analysis, o: &Overlay, m: &Matcher<'_>, found: &mut Found) {
     });
 }
 
+/// Most bytes of text kept of a symbol between finds for each byte of its
+/// name, past [`KEPT_SPARE`]: the name lowered, the name shown and that
+/// lowered.
+///
+/// An ordinary name past twenty bytes keeps three to seven.
+const KEPT_PER_BYTE: usize = 8;
+
+/// Bytes of text kept of a symbol whatever its name's length.
+///
+/// A type of one letter is spelled out in a dozen, so `_Znwm`, whose five
+/// bytes show `operator new(unsigned long)`, keeps twelve for each byte. The
+/// spare is less than a [`SymbolText`] itself takes, so it does not double
+/// what a table of short names costs.
+const KEPT_SPARE: usize = 64;
+
 /// One symbol's texts as a find tests them, lowered once per analysis.
-#[derive(Debug)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct SymbolText {
-    /// The name shown: demangled, without its module.
-    shown: String,
     /// The whole name, module included, lowered.
     lowered: String,
-    /// The name shown, lowered.
-    shown_lowered: String,
+    /// The name shown; `None` where it would take the texts past
+    /// [`KEPT_PER_BYTE`] and [`KEPT_SPARE`], and each find demangles it
+    /// again, since a mangled name of a hundred bytes can spell a megabyte.
+    shown: Option<Shown>,
+}
+
+impl SymbolText {
+    /// Lowers and demangles a symbol's name.
+    ///
+    /// # Arguments
+    ///
+    /// * `s` - The symbol.
+    fn of(s: &Symbol) -> Self {
+        let lowered = s.name.to_lowercase();
+        let mut shown = Shown::of(s);
+        let kept = lowered.len() + shown.text.len() + shown.lowered.len();
+        let most = s.name.len().saturating_mul(KEPT_PER_BYTE);
+        if kept > most.saturating_add(KEPT_SPARE) {
+            return Self {
+                lowered,
+                shown: None,
+            };
+        }
+        shown.text.shrink_to_fit();
+        shown.lowered.shrink_to_fit();
+        Self {
+            lowered,
+            shown: Some(shown),
+        }
+    }
+}
+
+/// Returns the texts of every symbol, in the table's order.
+///
+/// The workers write into the one list handed back, so a large table's texts
+/// are never held twice.
+///
+/// # Arguments
+///
+/// * `symbols` - The table.
+fn symbol_texts(symbols: &[Symbol]) -> Vec<SymbolText> {
+    let (few, many) = split_decorated(symbols);
+    let mut texts = Vec::with_capacity(symbols.len());
+    texts.extend(few.iter().map(SymbolText::of));
+    texts.resize_with(symbols.len(), SymbolText::default);
+    let (_, unread) = texts.split_at_mut(few.len());
+    let blocks: Vec<_> = many
+        .chunks(NAME_BLOCK)
+        .zip(unread.chunks_mut(NAME_BLOCK))
+        .map(Mutex::new)
+        .collect();
+    striped_with(
+        &blocks,
+        NAME_BLOCKS_MIN,
+        || (),
+        |(), block| {
+            let mut block = block.lock().unwrap_or_else(PoisonError::into_inner);
+            let (symbols, texts) = &mut *block;
+            for (s, text) in symbols.iter().zip(texts.iter_mut()) {
+                *text = SymbolText::of(s);
+            }
+        },
+    );
+    drop(blocks);
+    texts
+}
+
+/// The name a find shows of a symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    /// The name, demangled, without its module.
+    text: String,
+    /// The same, lowered.
+    lowered: String,
+}
+
+impl Shown {
+    /// Demangles a symbol's name.
+    ///
+    /// # Arguments
+    ///
+    /// * `s` - The symbol.
+    fn of(s: &Symbol) -> Self {
+        let text = demangled_or_raw(bare_name(&s.name));
+        Self {
+            lowered: text.to_lowercase(),
+            text,
+        }
+    }
 }
 
 /// Adds the symbols whose whole name, module included, or demangled name
 /// holds the needle, as imports, exports and the rest, each ranked by the
 /// better of the two.
+///
+/// A raised [`crate::cancel::Cancel`] in force stops it at the next name it
+/// has to demangle again, for a caller that drops the answer.
 ///
 /// # Arguments
 ///
@@ -558,23 +664,20 @@ struct SymbolText {
 /// * `m` - The needle's matcher.
 /// * `found` - Receives the hits.
 fn symbols(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
-    let texts = a.derived.get_or_build("find_symbols", (), || {
-        p.symbols
-            .iter()
-            .map(|s| {
-                let shown = demangled_or_raw(bare_name(&s.name));
-                SymbolText {
-                    lowered: s.name.to_lowercase(),
-                    shown_lowered: shown.to_lowercase(),
-                    shown,
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    let texts = a
+        .derived
+        .get_or_build("find_symbols", (), || symbol_texts(&p.symbols));
     let mut best = [HitKind::Import, HitKind::Export, HitKind::Symbol].map(Best::new);
     let needle = m.text();
     for (s, t) in p.symbols.iter().zip(texts.iter()) {
-        if !t.lowered.contains(needle) && !t.shown_lowered.contains(needle) {
+        if t.shown.is_none() && crate::cancel::Cancel::raised() {
+            break;
+        }
+        let shown = match &t.shown {
+            Some(kept) => Cow::Borrowed(kept),
+            None => Cow::Owned(Shown::of(s)),
+        };
+        if !t.lowered.contains(needle) && !shown.lowered.contains(needle) {
             continue;
         }
         let slot = match HitKind::of_symbol(s.kind) {
@@ -589,13 +692,17 @@ fn symbols(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
             | HitKind::Name
             | HitKind::Comment => continue,
         };
-        let rank = [m.rank(&s.name), m.rank(&t.shown)]
+        let rank = [m.rank(&s.name), m.rank(&shown.text)]
             .into_iter()
             .flatten()
             .min()
             .unwrap_or(Rank::Substring);
         if let Some(b) = best.get_mut(slot) {
-            b.offer(rank, symbol_addr(s), Cow::Borrowed(t.shown.as_str()), s);
+            let text = match shown {
+                Cow::Borrowed(kept) => Cow::Borrowed(kept.text.as_str()),
+                Cow::Owned(again) => Cow::Owned(again.text),
+            };
+            b.offer(rank, symbol_addr(s), text, s);
         }
     }
     for b in best {
@@ -1008,6 +1115,80 @@ mod tests {
     fn rank(text: &str, hay: &str) -> Option<Rank> {
         let q = Query::parse(text);
         Matcher::new(&q).rank(hay)
+    }
+
+    /// A table with more decorated names than one thread demangles has the
+    /// texts, in the order, that reading one symbol after another gives.
+    ///
+    /// # Panics
+    ///
+    /// When a text is missing or another symbol's.
+    #[test]
+    fn the_texts_of_a_large_table_are_each_symbols_own() {
+        let symbols: Vec<Symbol> = (0..5_003)
+            .map(|k| Symbol {
+                name: match k % 3 {
+                    0 => format!("Plain{k}"),
+                    1 => format!("lib.dll!_ZN2In4N{k:03}3GetEv"),
+                    _ => format!("_ZN3App7C{k:06}3GetEi"),
+                },
+                addr: k,
+                kind: SymbolKind::Data,
+            })
+            .collect();
+        let (_, spread) = split_decorated(&symbols);
+        assert!(spread.len() > NAME_BLOCK * NAME_BLOCKS_MIN);
+        let texts = symbol_texts(&symbols);
+        assert_eq!(texts.len(), symbols.len());
+        for (s, text) in symbols.iter().zip(&texts) {
+            assert_eq!(*text, SymbolText::of(s), "{}", s.name);
+        }
+        let shown = texts[5_000].shown.as_ref().map(|s| s.text.as_str());
+        assert_eq!(shown, Some("App::C005000::Get(int)"));
+    }
+
+    /// The texts of ordinary names, of each compiler and with and without a
+    /// module, are kept between finds, and those of a name that spells many
+    /// times its length are not.
+    ///
+    /// # Panics
+    ///
+    /// When an ordinary name is demangled by every find, or the long one is
+    /// kept.
+    #[test]
+    fn the_texts_of_ordinary_names_are_kept() {
+        let kept = |name: &str| {
+            SymbolText::of(&Symbol {
+                name: name.to_owned(),
+                addr: 0x1000,
+                kind: SymbolKind::Data,
+            })
+            .shown
+            .is_some()
+        };
+        for name in [
+            "CreateFileW",
+            "?f@@YAXXZ",
+            "?m@C@@QAEXH@Z",
+            "??0QString@@QAE@XZ",
+            "??1type_info@@UEAA@XZ",
+            "??9QString@@QBE_NPBD@Z",
+            "?put@@YAXHHHHHHHHH@Z",
+            "?toString@QVariant@@QBE?AVQString@@XZ",
+            "Qt5Core.dll!?activate@QMetaObject@@SAXPAVQObject@@PBU1@HPAPAX@Z",
+            "?get@QNetworkAccessManager@@QAEPAVQNetworkReply@@ABVQNetworkRequest@@@Z",
+            "_Z4exiti",
+            "_Z3minjj",
+            "_Znwm",
+            "_ZTI5Error",
+            "_ZNSsC1Ev",
+            "_ZN3app7c0000013getERKNS_6StringEi",
+            "_ZNSt6vectorISsSaISsEE13_M_insert_auxEN9__gnu_cxx17__normal_iteratorIPSsS1_EERKSs",
+            "_ZN4core3ptr13drop_in_place17h0123456789abcdefE",
+        ] {
+            assert!(kept(name), "{name}");
+        }
+        assert!(!kept("_RINvC1a1fTyyyyETB7_B7_ETBd_Bd_ETBl_Bl_ETBt_Bt_EE"));
     }
 
     /// A match is ranked by where it starts, in any case, and a word starts

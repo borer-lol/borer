@@ -862,6 +862,17 @@ pub fn demangled_name(name: &str) -> String {
     demangle(name, Demangled::Name)
 }
 
+/// Tells whether a name is spelled in a scheme [`demangled_or_raw`] reads;
+/// any other it returns unchanged.
+///
+/// # Arguments
+///
+/// * `name` - A symbol name, with or without a `dll!` prefix.
+pub(crate) fn is_decorated(name: &str) -> bool {
+    let tail = name.rsplit_once('!').map_or(name, |(_, tail)| tail);
+    ["?", "_Z", "_R"].iter().any(|p| tail.starts_with(p))
+}
+
 /// How much of a demangled symbol is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Demangled {

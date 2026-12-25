@@ -30,6 +30,7 @@ pub mod classes;
 mod components;
 pub(crate) use components::{components, predecessors};
 pub mod decompile;
+mod decorated;
 mod descriptors;
 mod digests;
 mod discover;
