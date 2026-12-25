@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::wrap::{each, jumps, lists, weighs};
 use super::super::{ArmBody, Label, Stmt, StmtKind};
 use super::{
-    Facts, Kind, TAIL_MAX, Tails, closing, ends, idle, labelled, larger, loose, stops, target,
-    walk, word,
+    Facts, Kind, TAIL_MAX, Tails, Valued, closing, ends, idle, labelled, larger, loose, stops,
+    target, walk, word,
 };
 
 /// The frames around a place: each one's id and kind, innermost last.
@@ -148,7 +148,8 @@ fn same_guards(a: &[(usize, Kind)], b: &[(usize, Kind)]) -> bool {
 /// * `f` - The facts.
 /// * `copy` - Whether tails are copied, and a tail ending in `return
 ///   <expr>` among them ([`Tails`]); with `None` blocks only move.
-/// * `valued` - Set when a tail ending in `return <expr>` was copied.
+/// * `valued` - Given the statements before a tail ending in `return
+///   <expr>` was first copied, when it watches for one.
 /// * `surveyed` - The body's survey, taken here when `None`: one round's
 ///   two calls share it, since the rules between them changed nothing.
 ///
@@ -159,7 +160,7 @@ pub(super) fn relocate(
     list: &mut Vec<Stmt>,
     f: &Facts<'_>,
     copy: Option<Tails>,
-    valued: &mut bool,
+    valued: &mut Valued,
     surveyed: &mut Option<Survey>,
 ) -> bool {
     let Survey { spots, sites } = &*surveyed.get_or_insert_with(|| survey(list, f));
@@ -202,12 +203,15 @@ pub(super) fn relocate(
         if value && copy == Some(Tails::Once) {
             continue;
         }
+        let before = (value && matches!(valued, Valued::Watched)).then(|| list.clone());
         let mut copied = false;
         while place(list, *l, &block) {
             copied = true;
         }
         if copied {
-            *valued |= value;
+            if let Some(stmts) = before {
+                *valued = Valued::Copied(stmts);
+            }
             return true;
         }
     }

@@ -669,3 +669,96 @@ fn dropping_many_jumps_takes_linear_time() {
         8 * JUMPS
     );
 }
+
+/// Writes a drawn run of statements: values, calls, returns, jumps to three
+/// labels, and arms and loops holding more of them.
+///
+/// # Arguments
+///
+/// * `draw` - The generator.
+/// * `depth` - The nesting depth.
+/// * `out` - Receives the text.
+fn drawn_run(draw: &mut crate::analysis::decompile::verify::Rng, depth: usize, out: &mut String) {
+    let pad = "  ".repeat(depth);
+    for _ in 0..=draw.below(4) {
+        let name = draw.pick(&["a1", "a2", "a3"]);
+        let to = draw.pick(&["L_10", "L_20", "L_30"]);
+        match draw.below(if depth < 3 { 9 } else { 5 }) {
+            0 => out.push_str(&format!("{pad}{name} = 1;\n")),
+            1 => out.push_str(&format!("{pad}f({name});\n")),
+            2 | 3 => out.push_str(&format!("{pad}if ({name} != 0) goto {to};\n")),
+            4 => {
+                out.push_str(&format!("{pad}goto {to};\n"));
+                return;
+            }
+            5 | 6 => {
+                out.push_str(&format!("{pad}if ({name} == 2) {{\n"));
+                drawn_run(draw, depth + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            7 => {
+                out.push_str(&format!("{pad}if ({name} == 3) {{\n"));
+                drawn_run(draw, depth + 1, out);
+                out.push_str(&format!("{pad}}} else {{\n"));
+                drawn_run(draw, depth + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            _ => {
+                out.push_str(&format!("{pad}while ({name} != 4) {{\n"));
+                drawn_run(draw, depth + 1, out);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+        }
+    }
+}
+
+/// Writing tails once from the tree the first copy forks at gives what
+/// folding the body again from its start gives.
+#[test]
+fn a_fork_folds_as_a_fold_from_the_start() {
+    use super::{ROUNDS, Tails, Valued, fold_jumps, fold_rounds, goto_count};
+    let ends = BTreeSet::new();
+    let mut draw = crate::analysis::decompile::verify::Rng(0x666f_726b);
+    let mut forks = 0;
+    let mut spent = 0;
+    for _ in 0..1500 {
+        let mut text = String::new();
+        drawn_run(&mut draw, 0, &mut text);
+        for label in ["L_10", "L_20", "L_30"] {
+            text.push_str(&format!("{label}:\n"));
+            text.push_str(draw.pick(&["f(a1);\n", "a2 = 1;\n", ""]));
+            text.push_str(draw.pick(&["return a2;\n", "return 0;\n", "return;\n", ""]));
+        }
+        let mut want = build(&text);
+        if fold_rounds(&mut want, &ends, Tails::Copied, ROUNDS, Valued::Watched).is_some() {
+            forks += 1;
+            let mut once = build(&text);
+            fold_rounds(&mut once, &ends, Tails::Once, ROUNDS, Valued::Ignored);
+            fold_rounds(&mut once, &ends, Tails::Copied, ROUNDS, Valued::Ignored);
+            if goto_count(&once) <= goto_count(&want) {
+                want = once;
+            }
+        }
+        let mut got = build(&text);
+        fold_jumps(&mut got, &ends, Tails::Once);
+        assert_eq!(got, want, "{text}");
+        for rounds in 1..=4 {
+            let mut body = build(&text);
+            let copied = Tails::Copied;
+            let Some(fork) = fold_rounds(&mut body, &ends, copied, rounds, Valued::Watched) else {
+                continue;
+            };
+            body.stmts = fork.stmts;
+            fold_rounds(&mut body, &ends, Tails::Once, fork.rounds, Valued::Ignored);
+            let mut start = build(&text);
+            fold_rounds(&mut start, &ends, Tails::Once, rounds, Valued::Ignored);
+            assert_eq!(body.stmts, start.stmts, "{rounds} rounds of {text}");
+            spent += usize::from(rounds > 1 && fork.rounds < rounds);
+        }
+    }
+    assert!(spent > 0, "no body forked after its first round");
+    assert!(
+        forks > 100,
+        "{forks} bodies forked: the inputs test too little"
+    );
+}

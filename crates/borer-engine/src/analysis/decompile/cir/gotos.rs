@@ -79,18 +79,79 @@ const RUN_MAX: usize = 400;
 /// * `ends` - The start addresses of the blocks that end in a call the
 ///   binary never returns from.
 /// * `tails` - Whether a tail ending in `return <expr>` is copied to every
-///   jump that reaches it or written once.
-///
-/// # Returns
-///
-/// Whether such a tail was copied.
+///   jump that reaches it or written once where that leaves no more jumps.
 pub(in crate::analysis::decompile) fn fold_jumps(
     body: &mut Body,
     ends: &BTreeSet<u64>,
     tails: Tails,
-) -> bool {
-    let mut valued = false;
-    for _ in 0..ROUNDS {
+) {
+    let valued = match tails {
+        Tails::Copied => Valued::Ignored,
+        Tails::Once => Valued::Watched,
+    };
+    let Some(fork) = fold_rounds(body, ends, Tails::Copied, ROUNDS, valued) else {
+        return;
+    };
+    let mut once = Body {
+        stmts: fork.stmts,
+        prov: std::mem::take(&mut body.prov),
+    };
+    fold_rounds(&mut once, ends, Tails::Once, fork.rounds, Valued::Ignored);
+    fold_rounds(&mut once, ends, Tails::Copied, ROUNDS, Valued::Ignored);
+    if goto_count(&once) <= goto_count(body) {
+        *body = once;
+    } else {
+        body.prov = once.prov;
+    }
+}
+
+/// The tree where a fold first copied a tail ending in `return <expr>`.
+///
+/// A fold that writes such tails once runs the same rounds up to there, so
+/// it goes on from this tree instead of folding the body from its start.
+#[derive(Debug)]
+struct Fork {
+    /// The statements before the copy.
+    stmts: Vec<Stmt>,
+    /// The rounds left, the one that copied included.
+    rounds: usize,
+}
+
+/// What becomes of the tree a tail ending in `return <expr>` is first
+/// copied in.
+#[derive(Debug)]
+enum Valued {
+    /// Nothing asks for it.
+    Ignored,
+    /// It is kept when such a tail is copied.
+    Watched,
+    /// The statements as they were before the first copy.
+    Copied(Vec<Stmt>),
+}
+
+/// Runs the rules of [`fold_jumps`] until none applies or the rounds are
+/// spent.
+///
+/// # Arguments
+///
+/// * `body` - The structured body, rewritten in place.
+/// * `ends` - The blocks that end in a call that never returns.
+/// * `tails` - Whether a tail ending in `return <expr>` is copied.
+/// * `rounds` - The most rounds to run.
+/// * `valued` - Whether the tree before the first such copy is wanted.
+///
+/// # Returns
+///
+/// That tree, or `None` when it is not wanted or no such tail was copied.
+fn fold_rounds(
+    body: &mut Body,
+    ends: &BTreeSet<u64>,
+    tails: Tails,
+    rounds: usize,
+    mut valued: Valued,
+) -> Option<Fork> {
+    let mut copied_at = None;
+    for left in (1..=rounds).rev() {
         if crate::cancel::Cancel::raised() {
             break;
         }
@@ -140,11 +201,17 @@ pub(in crate::analysis::decompile) fn fold_jumps(
             || each_list(stmts, &mut hoists)
             || each_list(stmts, &mut |list| loops(list, &facts))
             || walk(stmts, &mut |list, cx| flips(list, cx));
+        if copied_at.is_none() && matches!(valued, Valued::Copied(_)) {
+            copied_at = Some(left);
+        }
         if !changed {
             break;
         }
     }
-    valued
+    match (valued, copied_at) {
+        (Valued::Copied(stmts), Some(rounds)) => Some(Fork { stmts, rounds }),
+        (Valued::Copied(_) | Valued::Ignored | Valued::Watched, _) => None,
+    }
 }
 
 /// What the fold does with a short tail that ends in `return <expr>`.
@@ -162,7 +229,7 @@ pub(in crate::analysis::decompile) enum Tails {
 /// # Arguments
 ///
 /// * `body` - The body.
-pub(in crate::analysis::decompile) fn goto_count(body: &Body) -> usize {
+fn goto_count(body: &Body) -> usize {
     count(&body.stmts, &|s| matches!(s.kind, StmtKind::Goto(_)))
 }
 
