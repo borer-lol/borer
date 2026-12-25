@@ -22,11 +22,14 @@
 //! was handed: edges the lifter proved dead are left out, as the text
 //! leaves them out.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::isa::x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use crate::isa::{Isa, a32, a64};
+
+use again::Again;
 
 use super::abi::runtime::Runtime;
 use super::expr_render::bare;
@@ -37,6 +40,8 @@ use crate::analysis::{
 };
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::program::Program;
+
+mod again;
 
 /// Most states one direction of the check visits, counting every node a
 /// closure walks, before it gives up unchecked.
@@ -157,6 +162,9 @@ enum Node {
     /// not one the text claims: the switch has no default either because
     /// the value never misses every case (a jump table's bounds are tested
     /// before it) or because the default is where the switch falls out.
+    /// A test the text decided just before ([`Again`]) is one too: its one
+    /// arm is the way it goes, and a binary that tests again may still take
+    /// the other.
     Switch(Vec<u32>, u32),
     /// The text's label of the block with this index, then the node after
     /// it.
@@ -1128,6 +1136,19 @@ fn condition<'l>(line: &'l str, kw: &str) -> Option<&'l str> {
     line.get(open + 1..close)
 }
 
+/// A condition without the parentheses around the whole of it.
+///
+/// # Arguments
+///
+/// * `cond` - The condition.
+fn unwrapped(cond: &str) -> &str {
+    let cond = cond.trim();
+    cond.strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .filter(|_| matching_paren(cond, 0) == Some(cond.len() - 1))
+        .unwrap_or(cond)
+}
+
 /// Blanks the parts of a line no step can come from: the contents of its
 /// string literals, and its comments.
 ///
@@ -1236,6 +1257,8 @@ struct Builder<'n> {
     blocks: &'n FxHashMap<u64, u32>,
     /// The node every path that cannot return ends at.
     halt: u32,
+    /// The names the body takes the address of, read on the first use.
+    taken: OnceCell<BTreeSet<String>>,
 }
 
 impl Builder<'_> {
@@ -1287,24 +1310,34 @@ impl Builder<'_> {
     /// * `cond` - The condition.
     /// * `t` - Where the text goes when it holds.
     /// * `f` - Where it goes otherwise.
+    /// * `before` - The condition tested just before, when it still stands,
+    ///   and whether it held.
     ///
     /// # Returns
     ///
     /// The node that starts the test.
-    fn test(&mut self, line: usize, cond: &str, t: u32, f: u32) -> u32 {
-        let cond = cond.trim();
-        let inner = cond
-            .strip_prefix('(')
-            .and_then(|r| r.strip_suffix(')'))
-            .filter(|_| matching_paren(cond, 0) == Some(cond.len() - 1))
-            .unwrap_or(cond);
+    fn test(
+        &mut self,
+        line: usize,
+        cond: &str,
+        t: u32,
+        f: u32,
+        before: Option<(&Again, bool)>,
+    ) -> u32 {
+        let inner = unwrapped(cond);
+        if let Some((again, held)) = before
+            && let Some(same) = again.says(inner)
+        {
+            let (goes, other) = if same == held { (t, f) } else { (f, t) };
+            return self.g.add(Node::Switch(vec![goes], other), 0);
+        }
         if let Some((op, parts)) = super::structure::logical_operands(inner) {
             let mut entry: Option<u32> = None;
             for part in parts.iter().rev() {
                 entry = Some(match entry {
-                    None => self.test(line, part, t, f),
-                    Some(rest) if op == "||" => self.test(line, part, t, rest),
-                    Some(rest) => self.test(line, part, rest, f),
+                    None => self.test(line, part, t, f, before),
+                    Some(rest) if op == "||" => self.test(line, part, t, rest, before),
+                    Some(rest) => self.test(line, part, rest, f, before),
                 });
             }
             if let Some(e) = entry {
@@ -1313,6 +1346,29 @@ impl Builder<'_> {
         }
         let go = self.g.add(Node::Go(vec![t, f]), 0);
         self.chain(line, Some(cond), go)
+    }
+
+    /// The test an `if` makes, by how the `if` before it went.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The 1-based line number.
+    /// * `before` - The statement right before the `if`.
+    /// * `t` - Where the text goes when the condition holds.
+    /// * `f` - Where it goes otherwise.
+    ///
+    /// # Returns
+    ///
+    /// The node that starts the test past the first arm of `before`, then
+    /// past its `else`: one node unless `before` decided a side ([`Again`]).
+    fn tests(&mut self, line: usize, before: Option<&Stmt>, t: u32, f: u32) -> [u32; 2] {
+        let cond = self.condition_at(line, "if (");
+        match self.again(before, line, &cond) {
+            Some(again) => {
+                [true, false].map(|held| self.test(line, &cond, t, f, Some((&again, held))))
+            }
+            None => [self.test(line, &cond, t, f, None); 2],
+        }
     }
 
     /// The condition of the structure that opens or closes on a line.
@@ -1364,11 +1420,13 @@ impl Builder<'_> {
         brk: Option<u32>,
         cont: Option<u32>,
     ) -> Result<u32, &'static str> {
-        let mut next = next;
-        for s in stmts.iter().rev() {
-            next = self.stmt(s, next, brk, cont)?;
+        let mut next = [next; 2];
+        for (k, s) in stmts.iter().enumerate().rev() {
+            let before = k.checked_sub(1).and_then(|k| stmts.get(k));
+            next = self.stmt(s, before, next, brk, cont)?;
         }
-        Ok(next)
+        let [entry, _] = next;
+        Ok(entry)
     }
 
     /// Builds one statement in front of `next`.
@@ -1376,9 +1434,16 @@ impl Builder<'_> {
     /// # Arguments
     ///
     /// * `s` - The statement.
-    /// * `next` - Where it continues.
+    /// * `before` - The statement right before it in its run.
+    /// * `next` - Where it continues: past an `if`'s first arm, then past
+    ///   its `else`. The two differ after an `if` alone.
     /// * `brk` - Where `break` goes.
     /// * `cont` - Where `continue` goes.
+    ///
+    /// # Returns
+    ///
+    /// Its entry past the first arm of `before`, then past its `else`
+    /// ([`Builder::tests`]).
     ///
     /// # Errors
     ///
@@ -1387,11 +1452,12 @@ impl Builder<'_> {
     fn stmt(
         &mut self,
         s: &Stmt,
-        next: u32,
+        before: Option<&Stmt>,
+        [next, failed]: [u32; 2],
         brk: Option<u32>,
         cont: Option<u32>,
-    ) -> Result<u32, &'static str> {
-        Ok(match s {
+    ) -> Result<[u32; 2], &'static str> {
+        let entry = match s {
             Stmt::Label(addr, line) => {
                 let site = u64::try_from(*line).unwrap_or(0);
                 let node = match self.blocks.get(addr) {
@@ -1404,9 +1470,8 @@ impl Builder<'_> {
             Stmt::Plain(line) => self.chain(*line, None, next),
             Stmt::If(line, then, other) => {
                 let t = self.run(then, next, brk, cont)?;
-                let f = self.run(other, next, brk, cont)?;
-                let cond = self.condition_at(*line, "if (");
-                self.test(*line, &cond, t, f)
+                let f = self.run(other, failed, brk, cont)?;
+                return Ok(self.tests(*line, before, t, f));
             }
             Stmt::Loop(body) => {
                 let head = self.hole();
@@ -1418,7 +1483,7 @@ impl Builder<'_> {
                 let start = self.hole();
                 let entry = self.run(body, start, Some(next), Some(start))?;
                 let cond = self.condition_at(*line, "while (");
-                let test = self.test(*line, &cond, entry, next);
+                let test = self.test(*line, &cond, entry, next, None);
                 self.fill(start, vec![test]);
                 start
             }
@@ -1438,7 +1503,7 @@ impl Builder<'_> {
                 let start = self.hole();
                 let inc = self.chain(*line, Some(step), start);
                 let entry = self.run(body, inc, Some(next), Some(inc))?;
-                let test = self.test(*line, test_part, entry, next);
+                let test = self.test(*line, test_part, entry, next, None);
                 self.fill(start, vec![test]);
                 self.chain(*line, Some(init), start)
             }
@@ -1446,7 +1511,7 @@ impl Builder<'_> {
                 let start = self.hole();
                 let entry = self.run(body, start, Some(next), Some(start))?;
                 let cond = self.condition_at(*line, "while (");
-                let test = self.test(*line, &cond, entry, next);
+                let test = self.test(*line, &cond, entry, next, None);
                 self.fill(start, vec![test]);
                 entry
             }
@@ -1483,7 +1548,8 @@ impl Builder<'_> {
             }
             Stmt::Halt(line) => self.chain(*line, None, self.halt),
             Stmt::Try(..) => return Err("a guarded region"),
-        })
+        };
+        Ok([entry; 2])
     }
 }
 
@@ -1528,6 +1594,7 @@ fn text_graph(
         gotos: Vec::new(),
         blocks,
         halt: 0,
+        taken: OnceCell::new(),
     };
     b.halt = b.g.add(Node::Halt, 0);
     let end = b.g.add(Node::Ret, u64::try_from(all.len()).unwrap_or(0));

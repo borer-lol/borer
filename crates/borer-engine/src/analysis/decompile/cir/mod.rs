@@ -40,7 +40,7 @@ mod print;
 mod wrap;
 
 pub(super) use crate::analysis::utypes::KEYWORDS;
-pub(super) use build::build;
+pub(super) use build::{build, expression};
 pub(super) use check::{Holds, Violation, check};
 /// Reads the structurer's text into the tree, wraps its guarded regions,
 /// folds its jumps when asked, and prints it.
@@ -83,7 +83,7 @@ pub(super) fn fold(
     }
     print(&tree)
 }
-pub(super) use gotos::Tails;
+pub(super) use gotos::{Tails, raw_taken, raw_writes, register_names, visit_expr};
 pub(super) use print::{print, print_decls, print_items};
 pub(super) use wrap::{Region, RegionHandler, wrap};
 

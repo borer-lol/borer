@@ -23,7 +23,8 @@ use super::{Cx, Facts, RUN_MAX, idle, labelled, larger, meetings, negate, run_to
 ///
 /// Keep a lone guard opposite an `else`. Lifting it would leave an empty
 /// arm and make fallthrough from the `else` depend on testing `p` again.
-/// The structure check follows those two decisions independently.
+/// The structure check reads the second decision off the first only where
+/// the text itself shows that nothing between them changed it.
 ///
 /// # Arguments
 ///
@@ -68,22 +69,11 @@ pub(super) fn lifts(
         if other.is_some() && then[..last].iter().all(idle) {
             continue;
         }
-        let mut names = BTreeSet::new();
-        visit(p, &mut |e| {
-            if let ExprKind::Name(n) = &e.kind {
-                names.insert(n.as_str().to_owned());
-            }
-        });
-        let register = |n: &String| {
-            ["a", "var"].iter().any(|lead| {
-                n.strip_prefix(lead)
-                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-            })
+        let Some(names) = register_names(p) else {
+            continue;
         };
         let arms = then[..last].iter().chain(else_arm(other.as_ref()));
-        if !pure(p)
-            || !pure(q)
-            || !names.iter().all(register)
+        if !pure(q)
             || names.iter().any(|n| taken.contains(n))
             || arms.into_iter().any(|s| touches(s, &names))
         {
@@ -122,6 +112,33 @@ pub(super) fn lifts(
         return true;
     }
     false
+}
+
+/// Returns the names an expression reads, when it reads nothing but
+/// parameters and variables in registers (`aN`, `varN`) and constants.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+///
+/// # Returns
+///
+/// The names, or `None` when it reads another name or memory, or does more
+/// than read.
+pub(in crate::analysis::decompile) fn register_names(e: &Expr) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    visit(e, &mut |x| {
+        if let ExprKind::Name(n) = &x.kind {
+            names.insert(n.as_str().to_owned());
+        }
+    });
+    let register = |n: &String| {
+        ["a", "var"].iter().any(|lead| {
+            n.strip_prefix(lead)
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    (pure(e) && names.iter().all(register)).then_some(names)
 }
 
 /// Returns the statements of an `else`: its block, or the `else if` that
@@ -314,7 +331,7 @@ fn writes(e: &Expr, names: &BTreeSet<String>) -> bool {
 ///
 /// * `e` - The expression.
 /// * `f` - The visitor.
-fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub(in crate::analysis::decompile) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
         ExprKind::Lit(_) | ExprKind::Name(_) | ExprKind::Raw(_) => {}
@@ -354,7 +371,7 @@ fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 ///
 /// * `text` - The text, one line.
 /// * `name` - The name, an identifier.
-fn raw_writes(text: &str, name: &str) -> bool {
+pub(in crate::analysis::decompile) fn raw_writes(text: &str, name: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices(name).any(|(at, _)| {
         let head = &text[..at];
@@ -390,7 +407,7 @@ fn raw_writes(text: &str, name: &str) -> bool {
 ///
 /// * `text` - The text, one line.
 /// * `out` - The names.
-fn raw_taken(text: &str, out: &mut BTreeSet<String>) {
+pub(in crate::analysis::decompile) fn raw_taken(text: &str, out: &mut BTreeSet<String>) {
     for (at, _) in text.match_indices('&') {
         let (head, tail) = (&text[..at], &text[at + 1..]);
         if head.ends_with('&') || tail.starts_with('&') {
