@@ -19,7 +19,7 @@
 //! whether or not anything calls it. Callers that all discard the result make it nothing too, unless
 //! every return hands back a value an instruction of its own put in `r0`.
 
-use crate::analysis::call_returns::references;
+use crate::analysis::call_returns::{block_index, references};
 use crate::analysis::{
     Analysis, BlockTerm, Function, RefKind, RefSite, striped, striped_groups, syscalls,
 };
@@ -277,12 +277,7 @@ fn exits(program: &Program, analysis: &Analysis, f: &Function) -> Exits {
         out.unknown = true;
         return out;
     }
-    let index: std::collections::BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(k, b)| (b.start, k))
-        .collect();
+    let index = block_index(f);
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     let mut todo: Vec<usize> = Vec::new();
     for (k, b) in f.blocks.iter().enumerate() {

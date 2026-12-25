@@ -3,31 +3,71 @@
 use super::uses::blocks_ordered;
 use super::*;
 
-/// Collects reads of the incoming `rdx` and block ordering in function order.
+/// What one function's body says without asking about another function,
+/// each fact as [`EntryFacts`] lists it.
+struct EntryFact {
+    /// It reads `rdx` as an argument.
+    rdx_arg: bool,
+    /// Its blocks are in order.
+    ordered: bool,
+    /// It hands rax back untouched.
+    rax_kept: bool,
+    /// It hands rdx back untouched.
+    rdx_kept: bool,
+    /// It hands xmm0 back untouched.
+    xmm0_kept: bool,
+}
+
+/// What every function's body says without asking about another function,
+/// one flag per function in each list, in order.
+pub(super) struct EntryFacts {
+    /// Whether it reads `rdx` as an argument ([`reads_rdx_arg`]).
+    pub(super) rdx_args: Vec<bool>,
+    /// Whether its blocks are in order ([`blocks_ordered`]).
+    pub(super) ordered: Vec<bool>,
+    /// Whether it hands rax back untouched ([`preserves`]).
+    pub(super) rax_kept: Vec<bool>,
+    /// Whether it hands rdx back untouched, so a caller reading it after
+    /// the call reads its own value, not a second result.
+    pub(super) rdx_kept: Vec<bool>,
+    /// Whether it hands xmm0 back untouched.
+    pub(super) xmm0_kept: Vec<bool>,
+}
+
+/// Collects the facts the call sites and the exits of other functions are
+/// read with.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `bitness` - Decoder bitness.
 /// * `functions` - Bodies to inspect.
-pub(super) fn entry_facts(
-    program: &Program,
-    bitness: u32,
-    functions: &[Function],
-) -> (Vec<bool>, Vec<bool>) {
-    striped_with(
+pub(super) fn entry_facts(program: &Program, bitness: u32, functions: &[Function]) -> EntryFacts {
+    let facts: Vec<EntryFact> = striped_with(
         functions,
         CLASSIFY_MIN,
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
+            let factory = &mut *factory.borrow_mut();
             let ordered = blocks_ordered(&f.blocks);
-            let reads = bitness == 64
-                && reads_rdx_arg(program, &mut factory.borrow_mut(), bitness, f, ordered);
-            (reads, ordered)
+            let body = Body::new(program, bitness, f);
+            EntryFact {
+                rdx_arg: bitness == 64 && reads_rdx_arg(program, factory, bitness, f, ordered),
+                ordered,
+                rax_kept: preserves(&body, factory, ResultReg::Rax),
+                rdx_kept: preserves(&body, factory, ResultReg::Rdx),
+                xmm0_kept: preserves(&body, factory, ResultReg::Xmm0),
+            }
         },
-    )
-    .into_iter()
-    .unzip()
+    );
+    let each = |fact: fn(&EntryFact) -> bool| facts.iter().map(fact).collect();
+    EntryFacts {
+        rdx_args: each(|f| f.rdx_arg),
+        ordered: each(|f| f.ordered),
+        rax_kept: each(|f| f.rax_kept),
+        rdx_kept: each(|f| f.rdx_kept),
+        xmm0_kept: each(|f| f.xmm0_kept),
+    }
 }
 
 /// Tells whether a function reads the argument the x64 convention passes in
@@ -124,8 +164,8 @@ fn the_rdx_call_site_check_is_specific_to_x64() {
     let p = Program::raw_x64(&[0x89, 0xd0, 0xc3]);
     let a = Analysis::compute(&p);
     let f = std::slice::from_ref(a.function(0x1000).expect("entry"));
-    assert_eq!(entry_facts(&p, 32, f).0, [false]);
-    assert_eq!(entry_facts(&p, 64, f).0, [true]);
+    assert_eq!(entry_facts(&p, 32, f).rdx_args, [false]);
+    assert_eq!(entry_facts(&p, 64, f).rdx_args, [true]);
 }
 
 /// Checks that overwriting `rdx` on one path leaves it live on the other.
