@@ -1130,20 +1130,24 @@ impl<'t> Caller<'t> {
             }
             let code = code_of(line);
             let start = code.len() - code.trim_start().len();
-            each_call(code, |at, w, n| {
-                out.arities.entry(w).or_default().push(n);
-                let before = code[start..at].trim_end();
-                let assigned = before.ends_with('=')
-                    && !["==", "!=", "<=", ">="].iter().any(|o| before.ends_with(o));
-                if assigned || before == "return" {
-                    out.read.insert(w);
-                }
-                let whole = matching_paren(code, at + w.len())
-                    .is_some_and(|close| code[close + 1..].trim() == ";");
-                if before == "return" && whole {
-                    out.returned.insert(w);
-                }
-            });
+            each_call(
+                code,
+                |_| true,
+                |at, w, n| {
+                    out.arities.entry(w).or_default().push(n);
+                    let before = code[start..at].trim_end();
+                    let assigned = before.ends_with('=')
+                        && !["==", "!=", "<=", ">="].iter().any(|o| before.ends_with(o));
+                    if assigned || before == "return" {
+                        out.read.insert(w);
+                    }
+                    let whole = matching_paren(code, at + w.len())
+                        .is_some_and(|close| code[close + 1..].trim() == ";");
+                    if before == "return" && whole {
+                        out.returned.insert(w);
+                    }
+                },
+            );
         }
         out
     }
@@ -1871,23 +1875,27 @@ fn called_as_declared(
 fn identifier_arities(text: &str, wanted: impl Fn(&str) -> bool) -> BTreeMap<&str, Vec<usize>> {
     let mut out: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for line in text.lines().filter(|l| !l.starts_with("//")) {
-        each_call(code_of(line), |_, w, n| {
-            if wanted(w) {
-                out.entry(w).or_default().push(n);
-            }
+        each_call(code_of(line), &wanted, |_, w, n| {
+            out.entry(w).or_default().push(n);
         });
     }
     out
 }
 
-/// Hands each call one line of code makes to `f`: where its name starts,
-/// the name, and its argument count ([`arity_at`]).
+/// Hands each call one line of code makes of a callee `wanted` accepts to
+/// `f`: where its name starts, the name, and its argument count
+/// ([`arity_at`]).
 ///
 /// # Arguments
 ///
 /// * `code` - One line's code ([`code_of`]).
+/// * `wanted` - Picks the callees, before their arguments are split.
 /// * `f` - Takes each call.
-fn each_call<'c>(code: &'c str, mut f: impl FnMut(usize, &'c str, usize)) {
+fn each_call<'c>(
+    code: &'c str,
+    wanted: impl Fn(&str) -> bool,
+    mut f: impl FnMut(usize, &'c str, usize),
+) {
     let mut start: Option<usize> = None;
     for (i, c) in code
         .char_indices()
@@ -1899,7 +1907,10 @@ fn each_call<'c>(code: &'c str, mut f: impl FnMut(usize, &'c str, usize)) {
         }
         let Some(s) = start.take() else { continue };
         let w = &code[s..i];
-        if let Some(n) = arity_at(code, s, w.len()) {
+        if c == '('
+            && wanted(w)
+            && let Some(n) = arity_at(code, s, w.len())
+        {
             f(s, w, n);
         }
     }
