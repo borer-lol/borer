@@ -1126,8 +1126,23 @@ pub(super) fn note_line_writes<'a>(line: &'a str, assigned: &mut BTreeMap<&'a st
     }
 }
 
+/// Returns the code of each line of a text that holds any, from its first
+/// token on ([`step_block_comment`]).
+///
+/// # Arguments
+///
+/// * `text` - The function's text.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut in_comment = false;
+    text.lines()
+        .filter_map(move |line| line.get(step_block_comment(line, &mut in_comment)?..))
+}
+
 /// Infers single-assigned SDK structure tags `(variable, tag)` from declared
 /// API calls across `text`.
+///
+/// The writes are counted only once a call gave some variable a tag, as
+/// they can do no more than take it away.
 ///
 /// # Arguments
 ///
@@ -1138,14 +1153,7 @@ pub(super) fn api_pointee_tags<'a>(
     format: crate::program::BinaryFormat,
 ) -> BTreeMap<&'a str, &'static str> {
     let mut found: BTreeMap<&'a str, Option<&'static str>> = BTreeMap::new();
-    let mut assigned: BTreeMap<&'a str, usize> = BTreeMap::new();
-    let mut in_comment = false;
-    for line in text.lines() {
-        let Some(code_at) = step_block_comment(line, &mut in_comment) else {
-            continue;
-        };
-        let t = line.get(code_at..).unwrap_or("");
-        note_line_writes(t, &mut assigned);
+    for t in code_lines(text).filter(|t| t.contains('(')) {
         let bytes = t.as_bytes();
         for open in code_open_parens(t) {
             let Some(callee) = callee_before_paren(t, open) else {
@@ -1175,6 +1183,13 @@ pub(super) fn api_pointee_tags<'a>(
                     .or_insert(Some(s.tag));
             }
         }
+    }
+    if found.values().all(Option::is_none) {
+        return BTreeMap::new();
+    }
+    let mut assigned: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for t in code_lines(text) {
+        note_line_writes(t, &mut assigned);
     }
     found
         .into_iter()
