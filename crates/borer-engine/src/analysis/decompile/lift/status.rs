@@ -45,10 +45,16 @@ impl Env {
     /// there, `fsincos` clears `C2`, `fninit` and `fldenv` replace them all.
     /// The decoder lists no flag for the ones that load the whole x87 state.
     ///
+    /// PERF: this runs for every instruction, so the decoder's tables are
+    /// asked only while a compare waits.
+    ///
     /// # Arguments
     ///
     /// * `instr` - The instruction about to run.
     pub(super) fn overwrite_status(&mut self, instr: &Instruction) {
+        if self.status.is_none() {
+            return;
+        }
         let written = instr.rflags_written() | instr.rflags_cleared();
         let loaded = matches!(
             instr.mnemonic(),
