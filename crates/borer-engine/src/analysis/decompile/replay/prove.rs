@@ -45,6 +45,7 @@ use super::super::verify::{
 };
 use super::super::{Ctx, new_ctx};
 use super::frame;
+use super::subset::float_flags;
 use super::term::{
     self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
 };
@@ -2117,14 +2118,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             written: &none,
             temps: &probe.temps,
             held: &held,
-            floats: {
-                let setters = <super::super::arch::X86 as Replay>::flag_setters(code).0;
-                match (setters.iter().any(|s| s.1), setters.iter().all(|s| s.1)) {
-                    (true, true) => Some(true),
-                    (false, _) => Some(false),
-                    (true, false) => None,
-                }
-            },
+            floats: float_flags(code),
             lost: &run.lost,
             hidden: &run.hidden,
         };

@@ -1,10 +1,11 @@
-use super::{Flagged, compare, fcmp_pred, flags_pred, float_pred};
+use super::{Flagged, compare, fcmp_pred, flags_pred, float_flags, float_pred};
 use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, float_cc};
 use crate::analysis::decompile::fcmp::FPred;
 use crate::analysis::decompile::floats::float_of;
+use crate::analysis::decompile::replay::subset::flag_setters;
 use crate::analysis::decompile::replay::term::{Point, Term, holds};
 use crate::fxmap::FxHashMap;
-use crate::isa::x86::{ConditionCode, Register};
+use crate::isa::x86::{ConditionCode, Decoder, DecoderOptions, Instruction, Register};
 
 /// Every condition code.
 const CODES: [ConditionCode; 17] = [
@@ -196,5 +197,33 @@ fn a_float_condition_holds_where_the_machine_s_does() {
                 }
             }
         }
+    }
+}
+
+/// The flags of some instructions are a float compare's, an integer one's or
+/// both, as the list of their setters says, for every run of four drawn from
+/// a move, an integer compare and two float compares.
+#[test]
+fn the_kind_of_flags_is_what_the_list_of_setters_says() {
+    let forms: [&[u8]; 4] = [
+        &[0x89, 0xc8],             // ASM: mov eax, ecx
+        &[0x39, 0xc8],             // ASM: cmp eax, ecx
+        &[0x0f, 0x2f, 0xc1],       // ASM: comiss xmm0, xmm1
+        &[0x66, 0x0f, 0x2e, 0xc1], // ASM: ucomisd xmm0, xmm1
+    ];
+    for draw in 0..256usize {
+        let bytes: Vec<u8> = (0..4)
+            .flat_map(|k| forms[(draw >> (2 * k)) & 3])
+            .copied()
+            .collect();
+        let code: Vec<Instruction> = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let floats: Vec<bool> = flag_setters(&code).0.into_iter().map(|(_, f)| f).collect();
+        let kind = match (floats.contains(&true), floats.contains(&false)) {
+            (true, true) => None,
+            (float, _) => Some(float),
+        };
+        assert_eq!(float_flags(&code), kind, "{code:?}");
     }
 }
