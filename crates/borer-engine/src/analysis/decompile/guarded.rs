@@ -17,7 +17,9 @@ use crate::analysis::eh::by_parent;
 use crate::analysis::guards::{ClauseKind, Dialect, Guard};
 use crate::analysis::{Analysis, Function, Overlay, name_of};
 use crate::isa::Isa;
-use crate::isa::x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+use crate::isa::x86::{
+    Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register, immediate_dword,
+};
 use crate::program::Program;
 use crate::unwind::frame;
 
@@ -454,7 +456,7 @@ fn dispatch(
         {
             break;
         }
-        let k = i64::from(cmp.immediate32().cast_signed());
+        let k = i64::from(immediate_dword(cmp, 1).cast_signed());
         let target = index.get(&jump.near_branch_target()).copied()?;
         let fall = index.get(&b.end).copied()?;
         let (equal, other) = if equal_on_jump {
@@ -466,4 +468,41 @@ fn dispatch(
         at = other;
     }
     Some(out)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::dispatch;
+    use crate::analysis::Analysis;
+    use crate::program::{Arch, Program, Section};
+
+    /// A selector compared with a negative filter in one byte is that
+    /// filter, not the byte.
+    #[test]
+    fn a_selector_test_reads_a_negative_filter() {
+        let code = vec![
+            0x83, 0xfa, 0xff, // ASM: cmp edx, -1
+            0x74, 0x06, // ASM: je 0x100b
+            0x83, 0xfa, 0x01, // ASM: cmp edx, 1
+            0x74, 0x02, // ASM: je 0x100c
+            0xc3, // ASM: ret
+            0xc3, // ASM: ret
+            0xc3, // ASM: ret
+        ];
+        let text = Section::mapped(".text", 0x1000, 0, 0xd, false, true);
+        let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let analysis = Analysis::compute(&p);
+        let f = analysis.function(0x1000).expect("entry");
+        let starts = f.blocks.iter().map(|b| b.start);
+        let index: BTreeMap<u64, usize> = starts.zip(0..).collect();
+        let found = dispatch(&p, f, index[&0x1000], &index, 64);
+        let clauses = [(-1, index[&0x100b]), (1, index[&0x100c])];
+        assert_eq!(found, Some(BTreeMap::from(clauses)));
+    }
 }
