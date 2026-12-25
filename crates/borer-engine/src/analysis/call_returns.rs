@@ -11,6 +11,8 @@
 //! caller's return counts as the caller's verdict, run to a fixpoint so a
 //! chain of wrappers settles from its far end.
 
+use std::collections::BTreeMap;
+
 use crate::analysis::{
     Analysis, BasicBlock, BlockTerm, Function, RefKind, RefSite, striped, striped_groups,
 };
@@ -162,18 +164,24 @@ pub(crate) enum Own {
     Through,
 }
 
-/// Returns each block's predecessors within the function, by block index.
+/// Returns each block start of a function with the block's index.
 ///
 /// # Arguments
 ///
 /// * `f` - The function.
-pub(crate) fn preds(f: &Function) -> Vec<Vec<usize>> {
-    let index: std::collections::BTreeMap<u64, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(k, b)| (b.start, k))
-        .collect();
+pub(crate) fn block_index(f: &Function) -> BTreeMap<u64, usize> {
+    let blocks = f.blocks.iter().enumerate();
+    blocks.map(|(k, b)| (b.start, k)).collect()
+}
+
+/// Returns each block's predecessors within the function, by block index,
+/// in the order the successor lists name them.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `index` - Its [`block_index`].
+pub(crate) fn preds(f: &Function, index: &BTreeMap<u64, usize>) -> Vec<Vec<usize>> {
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     for (k, b) in f.blocks.iter().enumerate() {
         for s in &b.successors {
@@ -203,7 +211,7 @@ pub(crate) fn preds(f: &Function) -> Vec<Vec<usize>> {
 /// `false` as well when the function has no return or the walk runs past
 /// [`OWN_BLOCKS_MAX`] blocks.
 pub(crate) fn hands_back_own(f: &Function, block: impl Fn(&BasicBlock) -> Option<Own>) -> bool {
-    let preds = preds(f);
+    let preds = preds(f, &block_index(f));
     let mut todo: Vec<usize> = f
         .blocks
         .iter()

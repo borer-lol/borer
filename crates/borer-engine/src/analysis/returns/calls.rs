@@ -156,12 +156,12 @@ fn a_busy_function_keeps_every_site_in_order() {
         },
     );
     let analysis = Analysis::compute(&program);
-    let (rdx_args, ordered) = super::args::entry_facts(&program, 64, &analysis.functions);
+    let entries = super::args::entry_facts(&program, 64, &analysis.functions);
     let callers = Sites {
-        ordered: &ordered,
+        ordered: &entries.ordered,
         ..Sites::unordered(&program, &analysis, 64)
     };
-    let called = read(&callers, &rdx_args, &vec![false; ordered.len()]);
+    let called = read(&callers, &entries.rdx_args, &entries.xmm0_kept);
     let want = Called {
         rax: (0..CALLERS)
             .map(|k| match k {

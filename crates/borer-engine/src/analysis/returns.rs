@@ -35,15 +35,17 @@ use crate::isa::x86::{
 };
 
 use super::decompile::lift::sets_without_reading;
-use super::functions::{decode_at, decode_block};
+use super::functions::decode_at;
 use super::typelib;
 use super::{Analysis, BasicBlock, BlockTerm, Function, RefKind, is_imm, striped_with, x87};
 use crate::program::{Program, SymbolKind};
+use body::Body;
 use calls::Called;
 use exits::Scan;
 use uses::{Call, Decoded, FloatUse, Sites, block_holding, block_starting, float_use};
 
 mod args;
+mod body;
 mod calls;
 mod exits;
 mod tails;
@@ -100,11 +102,6 @@ struct Facts {
     /// ([`body_lane`]): a byte or word partial write, not a value that
     /// merely fits one.
     body_write: u8,
-    /// The function hands rax back untouched ([`preserves`]).
-    preserves: bool,
-    /// The function hands rdx back untouched ([`preserves`]), so a caller
-    /// reading it after the call reads its own value, not a second result.
-    preserves_rdx: bool,
     /// The writes nearest the exits leave a float in xmm0 ([`float_last`]).
     float_last: bool,
 }
@@ -180,81 +177,49 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         return;
     };
     let shared: &Analysis = analysis;
-    let (rdx_args, ordered) = args::entry_facts(program, bitness, &shared.functions);
+    let wide = bitness == 64;
+    let entries = args::entry_facts(program, bitness, &shared.functions);
     let callers = Sites {
         program,
         analysis: shared,
         bitness,
-        ordered: &ordered,
+        ordered: &entries.ordered,
     };
-    let preserving_float: Vec<bool> = striped_with(
-        &shared.functions,
-        CLASSIFY_MIN,
-        || RefCell::new(InstructionInfoFactory::new()),
-        |factory, f| {
-            preserves(
-                program,
-                &mut factory.borrow_mut(),
-                bitness,
-                f,
-                ResultReg::Xmm0,
-            )
-        },
-    );
-    let called = calls::read(&callers, &rdx_args, &preserving_float);
-    let facts: Vec<Facts> = striped_with(
+    let called = calls::read(&callers, &entries.rdx_args, &entries.xmm0_kept);
+    let (facts, (handed, handed_float)): (Vec<Facts>, (Vec<Handed>, Vec<Handed>)) = striped_with(
         &shared.functions,
         CLASSIFY_MIN,
         || RefCell::new(InstructionInfoFactory::new()),
         |factory, f| {
             let factory = &mut *factory.borrow_mut();
-            Facts {
-                body_lane: body_lane(program, factory, bitness, f),
-                body_write: body_write(program, factory, bitness, f),
-                preserves: preserves(program, factory, bitness, f, ResultReg::Rax),
-                preserves_rdx: preserves(program, factory, bitness, f, ResultReg::Rdx),
-                float_last: bitness == 64 && float_last(program, factory, bitness, f),
-            }
+            let body = Body::new(program, bitness, f);
+            let facts = Facts {
+                body_lane: body_lane(&body, factory),
+                body_write: body_write(&body, factory),
+                float_last: wide && float_last(&body, factory),
+            };
+            let rax = handed_back(&body, shared, factory, &entries.rax_kept, ResultReg::Rax);
+            let xmm0 = if wide {
+                handed_back(&body, shared, factory, &entries.xmm0_kept, ResultReg::Xmm0)
+            } else {
+                Handed::default()
+            };
+            (facts, (rax, xmm0))
         },
-    );
-    let hand_back = |preserving: &[bool], reg: ResultReg| -> Vec<Handed> {
-        striped_with(
-            &shared.functions,
-            CLASSIFY_MIN,
-            || RefCell::new(InstructionInfoFactory::new()),
-            |factory, f| {
-                handed_back(
-                    program,
-                    shared,
-                    &mut factory.borrow_mut(),
-                    bitness,
-                    f,
-                    preserving,
-                    reg,
-                )
-            },
-        )
-    };
-    let preserving_rax: Vec<bool> = facts.iter().map(|f| f.preserves).collect();
-    let handed = hand_back(&preserving_rax, ResultReg::Rax);
+    )
+    .into_iter()
+    .unzip();
     let read: Vec<bool> = called
         .iter()
         .map(|c| c.rax.iter().any(|site| matches!(site, Site::Used(_))))
         .collect();
-    let floats = if bitness == 64 {
+    let floats = if wide {
         let last: Vec<bool> = facts.iter().map(|f| f.float_last).collect();
-        float_results(
-            program,
-            analysis,
-            &called,
-            &hand_back(&preserving_float, ResultReg::Xmm0),
-            &read,
-            &last,
-        )
+        float_results(program, analysis, &called, &handed_float, &read, &last)
     } else {
         x87_results(program, shared, &x87_kept(program, shared))
     };
-    let nothing = produces_nothing(analysis, &facts, &handed, &read, &floats);
+    let nothing = produces_nothing(analysis, &entries.rax_kept, &handed, &read, &floats);
     let mut verdicts: Vec<Option<bool>> = called
         .iter()
         .zip(&read)
@@ -304,55 +269,22 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         })
     });
     tails::hand_on(tails, &nothing, &floats, &mut verdicts);
-    for ((((((f, verdict), width), partial), facts), called), float) in analysis
+    for (i, ((((f, verdict), width), partial), float)) in analysis
         .functions
         .iter_mut()
         .zip(verdicts)
         .zip(widths)
         .zip(partials)
-        .zip(facts)
-        .zip(called)
         .zip(floats)
+        .enumerate()
     {
         f.returns_value = verdict.filter(|_| !analysis.noreturn.contains(&f.entry));
         f.ret_width = width;
         f.ret_partial = partial;
-        f.preserves_rax = facts.preserves;
-        f.hands_back_rdx = !facts.preserves_rdx && called.rdx;
+        f.preserves_rax = entries.rax_kept[i];
+        f.hands_back_rdx = !entries.rdx_kept[i] && called[i].rdx;
         f.ret_float = float;
     }
-}
-
-/// Block start to its index in the function's blocks.
-///
-/// # Arguments
-///
-/// * `f` - The function.
-fn block_index(f: &Function) -> BTreeMap<u64, usize> {
-    f.blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start, i))
-        .collect()
-}
-
-/// The predecessor indices of every block, in the order the successor
-/// lists name them.
-///
-/// # Arguments
-///
-/// * `f` - The function.
-/// * `idx` - Its [`block_index`].
-fn predecessors(f: &Function, idx: &BTreeMap<u64, usize>) -> Vec<Vec<usize>> {
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
-    for (i, b) in f.blocks.iter().enumerate() {
-        for s in &b.successors {
-            if let Some(p) = idx.get(s).and_then(|&j| preds.get_mut(j)) {
-                p.push(i);
-            }
-        }
-    }
-    preds
 }
 
 /// The register an instruction writes rax through, when it writes it:
@@ -466,31 +398,28 @@ enum Writer {
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `analysis` - The functions, for the callees' entries.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 /// * `preserving` - Per function, in order, whether it hands the register
 ///   back untouched.
 /// * `reg` - The result register followed.
 fn handed_back(
-    program: &Program,
+    body: &Body<'_>,
     analysis: &Analysis,
     factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
     preserving: &[bool],
     reg: ResultReg,
 ) -> Handed {
+    let f = body.f;
     if f.instr_count <= 1 && f.blocks.iter().all(|b| b.term == BlockTerm::Ret) {
         return Handed::UNKNOWN;
     }
-    let idx = block_index(f);
+    let idx = body.index();
     let Some(&entry) = idx.get(&f.entry) else {
         return Handed::UNKNOWN;
     };
-    let preds = predecessors(f, &idx);
+    let preds = body.preds();
     let mut out = Handed::default();
     let mut stack: Vec<(usize, bool)> = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
@@ -524,21 +453,18 @@ fn handed_back(
     };
     let mut seen = vec![[false; 2]; f.blocks.len()];
     while let Some((b, read)) = stack.pop() {
-        let Some(blk) = f.blocks.get(b) else {
-            continue;
-        };
         if std::mem::replace(&mut seen[b][usize::from(read)], true) {
             continue;
         }
-        let instrs = decode_block(program, bitness, blk);
+        let instrs = body.code(b);
         let skip = usize::from(b == entry && instrs.first().is_some_and(frame_idiom));
         let rest = instrs.get(skip..).unwrap_or_default();
-        match exits::scan(factory, rest, &instrs, reg, &preserves) {
+        match exits::scan(factory, rest, instrs, reg, &preserves) {
             Scan::Wrote(Writer::Call(callee), _) => out.calls.push(callee),
             Scan::Wrote(Writer::Indirect, _) => out.unknown = true,
             Scan::Wrote(Writer::Own(bits), later) => {
                 out.own = true;
-                let restores = exits::undoes_alignment(program, bitness, f, rest);
+                let restores = exits::undoes_alignment(body, rest);
                 out.bare |= !(read || later || restores);
                 out.const_exit |= !(read || later)
                     && rest.len() <= 2
@@ -558,11 +484,9 @@ fn handed_back(
     out.calls.sort_unstable();
     out.calls.dedup();
     if reg == ResultReg::Xmm0 && out.own && out.float_bits.is_empty() {
-        let mut named: Vec<u8> = f
-            .blocks
-            .iter()
-            .flat_map(|blk| decode_block(program, bitness, blk))
-            .filter_map(|i| float_bits(&i))
+        let mut named: Vec<u8> = (0..f.blocks.len())
+            .flat_map(|b| body.code(b))
+            .filter_map(float_bits)
             .collect();
         named.sort_unstable();
         named.dedup();
@@ -598,23 +522,15 @@ fn handed_back(
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 ///
 /// # Returns
 ///
 /// True when some exit's nearest result write is to xmm0 and nothing
 /// decides against a float.
-fn float_last(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-) -> bool {
-    let idx = block_index(f);
-    let preds = predecessors(f, &idx);
+fn float_last(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> bool {
+    let (f, preds) = (body.f, body.preds());
     let mut stack: Vec<(usize, u8)> = f
         .blocks
         .iter()
@@ -625,14 +541,10 @@ fn float_last(
     let mut seen = vec![false; f.blocks.len()];
     let (mut votes, mut scratch) = (false, Vec::new());
     while let Some((b, depth)) = stack.pop() {
-        let Some(blk) = f.blocks.get(b) else {
-            return false;
-        };
         if std::mem::replace(&mut seen[b], true) {
             continue;
         }
-        let instrs = decode_block(program, bitness, blk);
-        let nearest = instrs.iter().rev().find(|i| {
+        let nearest = body.code(b).iter().rev().find(|i| {
             i.mnemonic() != Mnemonic::Vzeroupper
                 && (is_call(i)
                     || rax_write(factory, i).is_some()
@@ -650,7 +562,7 @@ fn float_last(
             Some(_) => votes = true,
         }
     }
-    votes && (scratch.is_empty() || argument_kept(program, factory, bitness, f, &scratch))
+    votes && (scratch.is_empty() || argument_kept(body, factory, &scratch))
 }
 
 /// Tells whether xmm0 still holds the float the function was handed at
@@ -664,19 +576,11 @@ fn float_last(
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 /// * `at` - Addresses of writes of rax in its body.
-fn argument_kept(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-    at: &[u64],
-) -> bool {
-    let idx = block_index(f);
+fn argument_kept(body: &Body<'_>, factory: &mut InstructionInfoFactory, at: &[u64]) -> bool {
+    let (f, idx) = (body.f, body.index());
     let mut touched: Vec<Option<bool>> = vec![None; f.blocks.len()];
     let mut passes = vec![(false, true); f.blocks.len()];
     let mut work: Vec<(usize, bool)> = idx.get(&f.entry).map(|&e| (e, false)).into_iter().collect();
@@ -686,10 +590,10 @@ fn argument_kept(
         };
         touched[b] = Some(t);
         let (mut read, mut kept) = (false, true);
-        for i in decode_block(program, bitness, blk) {
-            read |= !t && reads_vector(factory, &i, Register::ZMM0);
+        for i in body.code(b) {
+            read |= !t && reads_vector(factory, i, Register::ZMM0);
             kept &= !t || !at.contains(&i.ip());
-            t |= is_call(&i) || writes_xmm0(factory, &i);
+            t |= is_call(i) || writes_xmm0(factory, i);
         }
         passes[b] = (read, kept);
         for s in &blk.successors {
@@ -1140,7 +1044,7 @@ fn x87_results(program: &Program, analysis: &Analysis, kept: &BTreeSet<u64>) -> 
 /// # Arguments
 ///
 /// * `analysis` - The functions, in the order of the other arguments.
-/// * `facts` - Their call-site facts.
+/// * `kept` - Whether each one hands rax back untouched ([`preserves`]).
 /// * `handed` - What their exits hand back ([`handed_back`]).
 /// * `read` - Whether some caller reads each one's result.
 /// * `floats` - The float result each hands back ([`float_results`]).
@@ -1150,7 +1054,7 @@ fn x87_results(program: &Program, analysis: &Analysis, kept: &BTreeSet<u64>) -> 
 /// One flag per function, in order.
 fn produces_nothing(
     analysis: &Analysis,
-    facts: &[Facts],
+    kept: &[bool],
     handed: &[Handed],
     read: &[bool],
     floats: &[Option<u8>],
@@ -1163,10 +1067,8 @@ fn produces_nothing(
             .as_ref()
             .map(|s| s.ret == "void")
     };
-    let open: Vec<bool> = (0..facts.len())
-        .map(|i| {
-            !read[i] && (!facts[i].preserves || !handed[i].calls.is_empty()) && floats[i].is_none()
-        })
+    let open: Vec<bool> = (0..handed.len())
+        .map(|i| !read[i] && (!kept[i] || !handed[i].calls.is_empty()) && floats[i].is_none())
         .collect();
     let mut nothing: Vec<bool> = open
         .iter()
@@ -1213,40 +1115,31 @@ fn produces_nothing(
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 /// * `reg` - The result register.
-fn preserves(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-    reg: ResultReg,
-) -> bool {
+fn preserves(body: &Body<'_>, factory: &mut InstructionInfoFactory, reg: ResultReg) -> bool {
     let floor = match reg {
         ResultReg::Rdx => 0,
         ResultReg::Rax | ResultReg::Xmm0 => 1,
     };
-    if f.instr_count <= floor || f.instr_count > PRESERVE_MAX {
+    let instr_count = body.f.instr_count;
+    if instr_count <= floor || instr_count > PRESERVE_MAX {
         return false;
     }
-    let Some(reaching) = ret_reaching(f) else {
+    let Some(reaching) = ret_reaching(body) else {
         return false;
     };
-    f.blocks
+    reaching
         .iter()
-        .zip(&reaching)
+        .enumerate()
         .filter(|(_, r)| **r)
-        .all(|(blk, _)| {
-            decode_block(program, bitness, blk)
-                .iter()
-                .all(|i| match reg {
-                    ResultReg::Rax => !writes_rax(factory, i),
-                    ResultReg::Rdx => !writes_rdx(factory, i),
-                    ResultReg::Xmm0 => !is_call(i) && !writes_xmm0(factory, i),
-                })
+        .all(|(b, _)| {
+            body.code(b).iter().all(|i| match reg {
+                ResultReg::Rax => !writes_rax(factory, i),
+                ResultReg::Rdx => !writes_rdx(factory, i),
+                ResultReg::Xmm0 => !is_call(i) && !writes_xmm0(factory, i),
+            })
         })
 }
 
@@ -1261,20 +1154,24 @@ pub(crate) fn preserves_float(program: &Program, f: &Function) -> bool {
         return false;
     };
     let mut factory = InstructionInfoFactory::new();
-    preserves(program, &mut factory, bitness, f, ResultReg::Xmm0)
+    preserves(
+        &Body::new(program, bitness, f),
+        &mut factory,
+        ResultReg::Xmm0,
+    )
 }
 
 /// Marks the blocks of a function that reach one of its `ret`s.
 ///
 /// # Arguments
 ///
-/// * `f` - The function.
+/// * `body` - The function's body.
 ///
 /// # Returns
 ///
 /// One flag per block, in order, or `None` when the function has no `ret`.
-fn ret_reaching(f: &Function) -> Option<Vec<bool>> {
-    let preds = predecessors(f, &block_index(f));
+fn ret_reaching(body: &Body<'_>) -> Option<Vec<bool>> {
+    let (f, preds) = (body.f, body.preds());
     let mut reaching = vec![false; f.blocks.len()];
     let mut stack: Vec<usize> = f
         .blocks
@@ -1304,30 +1201,23 @@ fn ret_reaching(f: &Function) -> Option<Vec<bool>> {
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 ///
 /// # Returns
 ///
 /// The callees, or `None` when an x87 instruction or a call through a
 /// pointer lies on a path to a `ret`, the function never returns, or it is
 /// an import's thunk.
-fn x87_free_calls(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-) -> Option<Vec<u64>> {
-    if f.thunk.is_some() {
+fn x87_free_calls(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> Option<Vec<u64>> {
+    if body.f.thunk.is_some() {
         return None;
     }
-    let reaching = ret_reaching(f)?;
+    let reaching = ret_reaching(body)?;
     let mut calls = Vec::new();
-    for (blk, _) in f.blocks.iter().zip(&reaching).filter(|(_, r)| **r) {
-        for i in decode_block(program, bitness, blk) {
-            if x87::touches(factory, &i) {
+    for (b, _) in reaching.iter().enumerate().filter(|(_, r)| **r) {
+        for i in body.code(b) {
+            if x87::touches(factory, i) {
                 return None;
             }
             match i.flow_control() {
@@ -1375,7 +1265,7 @@ pub(crate) fn x87_kept(program: &Program, analysis: &Analysis) -> Arc<BTreeSet<u
             CLASSIFY_MIN,
             || RefCell::new(InstructionInfoFactory::new()),
             |factory, f| {
-                x87_free_calls(program, &mut factory.borrow_mut(), bitness, f)
+                x87_free_calls(&Body::new(program, bitness, f), &mut factory.borrow_mut())
                     .map(|calls| (f.entry, calls))
             },
         )
@@ -1488,7 +1378,8 @@ pub(crate) fn sse_call(program: &Program, analysis: &Analysis, f: &Function) -> 
         Register::ZMM4,
         Register::ZMM5,
     ];
-    let idx = block_index(f);
+    let body = Body::new(program, bitness, f);
+    let idx = body.index();
     let mut open_at: Vec<u8> = vec![0; f.blocks.len()];
     let mut work: Vec<usize> = Vec::new();
     if let Some(&entry) = idx.get(&f.entry) {
@@ -1497,26 +1388,23 @@ pub(crate) fn sse_call(program: &Program, analysis: &Analysis, f: &Function) -> 
     }
     let (mut read, mut fuel) = (0u8, VECTOR_SCAN_MAX);
     while let Some(b) = work.pop() {
-        let Some(blk) = f.blocks.get(b) else {
-            continue;
-        };
         if fuel == 0 {
             break;
         }
         fuel -= 1;
         let mut open = open_at[b];
-        for i in decode_block(program, bitness, blk) {
-            if is_call(&i) {
+        for i in body.code(b) {
+            if is_call(i) {
                 open = 0;
                 continue;
             }
             for (k, &full) in vectors.iter().enumerate() {
                 let bit = 1u8 << k;
-                if open & bit != 0 && reads_vector(&mut factory, &i, full) {
+                if open & bit != 0 && reads_vector(&mut factory, i, full) {
                     read |= bit;
                 }
             }
-            for ur in factory.info(&i).used_registers() {
+            for ur in factory.info(i).used_registers() {
                 if let Some(k) = vectors
                     .iter()
                     .position(|v| *v == ur.register().full_register())
@@ -1526,22 +1414,14 @@ pub(crate) fn sse_call(program: &Program, analysis: &Analysis, f: &Function) -> 
                 }
             }
         }
-        for &s in blk.successors.iter().filter_map(|s| idx.get(s)) {
+        for &s in f.blocks[b].successors.iter().filter_map(|s| idx.get(s)) {
             if open_at[s] | open != open_at[s] {
                 open_at[s] |= open;
                 work.push(s);
             }
         }
     }
-    let h = handed_back(
-        program,
-        analysis,
-        &mut factory,
-        bitness,
-        f,
-        &[],
-        ResultReg::Xmm0,
-    );
+    let h = handed_back(&body, analysis, &mut factory, &[], ResultReg::Xmm0);
     let helper = |c: &u64| {
         analysis
             .function(*c)
@@ -1549,13 +1429,13 @@ pub(crate) fn sse_call(program: &Program, analysis: &Analysis, f: &Function) -> 
             .and_then(sse_helper)
             .is_some_and(|s| s.returns)
     };
-    let body = f.ret_float.is_none()
+    let leaves_float = f.ret_float.is_none()
         && !h.unknown
         && (h.own || !h.calls.is_empty())
         && h.calls.iter().all(helper);
     let sites = Sites::unordered(program, analysis, bitness);
     let mut code = Decoded::default();
-    let returns = body
+    let returns = leaves_float
         && analysis
             .xrefs_to(f.entry)
             .iter()
@@ -1618,33 +1498,21 @@ fn write_bits(r: Register) -> u8 {
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 ///
 /// # Returns
 ///
 /// 8 or 16 for a narrow result, 64 for the whole register (a function
 /// without a `ret` included).
-fn body_lane(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-) -> u8 {
-    let preds = predecessors(f, &block_index(f));
-    let mut code: BTreeMap<usize, Vec<Instruction>> = BTreeMap::new();
+fn body_lane(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> u8 {
+    let f = body.f;
     let mut known = |b: usize, from: Option<usize>| -> Option<u8> {
         match from {
-            None => {
-                let instrs = decoded(&mut code, program, bitness, f, b);
-                last_rax_write(factory, instrs).map(|(_, value)| value)
-            }
+            None => last_rax_write(factory, body.code(b)).map(|(_, value)| value),
             Some(p) => {
                 let target = f.blocks.get(b)?.start;
-                let instrs = decoded(&mut code, program, bitness, f, p);
-                zero_edge(instrs, target).then_some(8)
+                zero_edge(body.code(p), target).then_some(8)
             }
         }
     };
@@ -1653,7 +1521,7 @@ fn body_lane(
         .iter()
         .enumerate()
         .filter(|(_, b)| matches!(b.term, BlockTerm::Ret))
-        .map(|(b, _)| lane_before(b, &mut known, &preds, RET_LANE_DEPTH))
+        .map(|(b, _)| lane_before(b, &mut known, body.preds(), RET_LANE_DEPTH))
         .max()
         .unwrap_or(0);
     if lane == 0 { 64 } else { lane }
@@ -1672,25 +1540,17 @@ fn body_lane(
 ///
 /// # Arguments
 ///
-/// * `program` - The image the function is decoded from.
+/// * `body` - The function's body.
 /// * `factory` - Register-access facts.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
 ///
 /// # Returns
 ///
 /// The widest lane written, 8 or 16, or 64 when some write (or a call)
 /// covers the register fully or nothing writes it.
-fn body_write(
-    program: &Program,
-    factory: &mut InstructionInfoFactory,
-    bitness: u32,
-    f: &Function,
-) -> u8 {
+fn body_write(body: &Body<'_>, factory: &mut InstructionInfoFactory) -> u8 {
     let mut lane = 0u8;
-    let mut code: BTreeMap<usize, Vec<Instruction>> = BTreeMap::new();
-    for b in 0..f.blocks.len() {
-        for i in decoded(&mut code, program, bitness, f, b) {
+    for b in 0..body.f.blocks.len() {
+        for i in body.code(b) {
             if is_call(i) {
                 return 64;
             }
@@ -1704,30 +1564,6 @@ fn body_write(
         }
     }
     if lane == 0 { 64 } else { lane }
-}
-
-/// Decodes block `b` of `f` once, keeping it in `code`; one decoder runs
-/// over the block's bytes.
-///
-/// # Arguments
-///
-/// * `code` - Blocks decoded so far, by index.
-/// * `program` - The image.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
-/// * `b` - Block index; one past the blocks decodes to nothing.
-fn decoded<'a>(
-    code: &'a mut BTreeMap<usize, Vec<Instruction>>,
-    program: &Program,
-    bitness: u32,
-    f: &Function,
-    b: usize,
-) -> &'a [Instruction] {
-    code.entry(b).or_insert_with(|| {
-        f.blocks
-            .get(b)
-            .map_or_else(Vec::new, |blk| decode_block(program, bitness, blk))
-    })
 }
 
 /// Tells whether the edge from a block into `target` is taken only when rax

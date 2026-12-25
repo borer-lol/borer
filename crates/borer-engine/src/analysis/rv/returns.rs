@@ -297,7 +297,7 @@ fn hands_back_own(program: &Program, xlen: Xlen, f: &Function) -> bool {
 /// 32 or 64 when some return's nearest result write is a float one and
 /// none is `a0`; `None` otherwise.
 fn float_left(program: &Program, xlen: Xlen, f: &Function) -> Option<u8> {
-    let preds = call_returns::preds(f);
+    let preds = call_returns::preds(f, &call_returns::block_index(f));
     let mut todo: Vec<(usize, u8)> = f
         .blocks
         .iter()

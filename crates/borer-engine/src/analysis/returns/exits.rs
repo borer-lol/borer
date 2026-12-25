@@ -236,16 +236,9 @@ fn reads_rax(factory: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 ///
 /// # Arguments
 ///
-/// * `program` - The image the entry block is decoded from.
-/// * `bitness` - 32 or 64.
-/// * `f` - The function.
+/// * `body` - The function's body.
 /// * `rest` - The block's instructions, after any skipped at its start.
-pub(super) fn undoes_alignment(
-    program: &Program,
-    bitness: u32,
-    f: &Function,
-    rest: &[Instruction],
-) -> bool {
+pub(super) fn undoes_alignment(body: &Body<'_>, rest: &[Instruction]) -> bool {
     let rax = |i: &Instruction, m: Mnemonic| {
         i.mnemonic() == m
             && i.op0_kind() == OpKind::Register
@@ -253,12 +246,9 @@ pub(super) fn undoes_alignment(
     };
     matches!(rest, [.., pop, ret] if rax(pop, Mnemonic::Pop)
         && ret.flow_control() == FlowControl::Return)
-        && f.blocks
-            .iter()
-            .find(|blk| blk.start == f.entry)
-            .is_some_and(|blk| {
-                decode_block(program, bitness, blk)
-                    .first()
-                    .is_some_and(|i| rax(i, Mnemonic::Push))
-            })
+        && body
+            .index()
+            .get(&body.f.entry)
+            .and_then(|&entry| body.code(entry).first())
+            .is_some_and(|i| rax(i, Mnemonic::Push))
 }
