@@ -259,7 +259,7 @@ pub(super) fn emit_block<L: Lifter>(
                 "  if ({}) break;",
                 guard.render(&names, body_side.other())
             );
-            out.push_str(&indent(&buf));
+            indent(out, &buf);
             out.push_str("}\n");
             let _ = writeln!(out, "{}", goto(st.start(exit)));
             return exit;
@@ -314,20 +314,14 @@ pub(super) fn emit_block<L: Lifter>(
                 out.replace_range(start..end + 1, "");
                 let body_wo_inc = &buf[..body_wo_nl.len()];
                 let _ = writeln!(out, "for ({v} = {init}; {cond}; {v} += 1) {{");
-                for l in body_wo_inc.lines() {
-                    if !l.is_empty() {
-                        out.push_str("  ");
-                    }
-                    out.push_str(l);
-                    out.push('\n');
-                }
+                indent(out, body_wo_inc);
                 out.push_str("}\n");
                 for_sugar = true;
             }
         }
         if !for_sugar {
             let _ = writeln!(out, "while ({cond}) {{");
-            out.push_str(&indent(&buf));
+            indent(out, &buf);
             out.push_str("}\n");
         }
         let _ = writeln!(out, "{}", goto(st.start(exit)));
@@ -467,9 +461,9 @@ pub(super) fn emit_block<L: Lifter>(
                     );
                 } else {
                     let _ = writeln!(out, "if ({}) {{", guard.render(&names, Side::Target));
-                    out.push_str(&indent(&then_buf));
+                    indent(out, &then_buf);
                     out.push_str("} else {\n");
-                    out.push_str(&indent(&else_buf));
+                    indent(out, &else_buf);
                     out.push_str("}\n");
                 }
                 if !joins.is_empty() || (escapes && !common.is_empty()) {
@@ -1482,7 +1476,7 @@ pub(super) fn push_if(out: &mut String, cond: &str, body: &str, calls: bool) {
         return;
     }
     let _ = writeln!(out, "if ({cond}) {{");
-    out.push_str(&indent(body));
+    indent(out, body);
     out.push_str("}\n");
 }
 
@@ -1780,7 +1774,7 @@ pub(super) fn emit_switch<L: Lifter>(
         if !buf.lines().last().is_some_and(transfers) {
             buf.push_str("break;\n");
         }
-        out.push_str(&indent(&buf));
+        indent(out, &buf);
         out.push_str("}\n");
     }
     out.push_str("}\n");
@@ -1834,7 +1828,7 @@ fn arm_region<L: Lifter>(
 /// * `join_start` - Address of the block the region continues at, `None`
 ///   when the text ends with the region.
 /// * `loop_exit` - Inside a loop body, the address of the loop's exit.
-/// * `out` - Receives the text.
+/// * `out` - Receives the text, after whole lines.
 /// * `depth` - Structuring nesting depth.
 ///
 /// A jump to the loop's exit becomes `break` and one to its header
@@ -1849,7 +1843,8 @@ pub(super) fn emit_run<L: Lifter>(
     out: &mut String,
     depth: usize,
 ) {
-    let mut kept: Vec<String> = Vec::new();
+    let from = out.len();
+    let mut block = String::new();
     let mut order = region.order.clone();
     if let Some(j) = join_start.and_then(|va| st.index_of(va))
         && !order.contains(&j)
@@ -1861,24 +1856,25 @@ pub(super) fn emit_run<L: Lifter>(
     for (pos, &b) in region.order.iter().enumerate() {
         st.set_pos(pos);
         if region.dups.contains(&b) {
-            let jump = goto(st.blocks[b].start);
-            let jumped = kept.last().is_some_and(|l| l.trim() == jump);
+            let jumped = ends_in_jump(&out[from..], st.blocks[b].start);
             if pos != 0 && !jumped {
                 continue;
             }
             if jumped {
-                kept.pop();
+                drop_last_line(out);
             }
             let copy = run_block(ctx, st, b);
-            kept.extend(copied(ctx, st, b, &copy));
+            for l in copied(ctx, st, b, &copy) {
+                let _ = writeln!(out, "{l}");
+            }
             let target = if let Some(t) = copy.goto {
-                kept.push(jump_to(st, t));
+                let _ = writeln!(out, "{}", jump_to(st, t));
                 st.index_of(t)
             } else if let Some(s) = runs_on(st, b) {
-                kept.push(goto(st.start(s)));
+                let _ = writeln!(out, "{}", goto(st.start(s)));
                 Some(s)
             } else if let Some(t) = falls_outside(ctx, st, b) {
-                kept.push(jump_to(st, t));
+                let _ = writeln!(out, "{}", jump_to(st, t));
                 st.index_of(t)
             } else {
                 None
@@ -1889,36 +1885,72 @@ pub(super) fn emit_run<L: Lifter>(
         if st.emitted[b] {
             continue;
         }
-        let mut buf = String::new();
-        emit_block(ctx, st, b, &mut buf, depth);
-        kept.extend(buf.lines().map(str::to_owned));
+        block.clear();
+        emit_block(ctx, st, b, &mut block, depth);
+        out.push_str(&block);
     }
     st.orders.pop();
     st.dup_stack.pop();
-    let join_goto = join_start.map(goto);
-    if let Some(j) = &join_goto
-        && kept.last().is_some_and(|l| l.trim() == j)
-    {
-        kept.pop();
+    if join_start.is_some_and(|j| ends_in_jump(&out[from..], j)) {
+        drop_last_line(out);
     }
-    if let Some(exit_start) = loop_exit {
-        let mut open: Vec<Scope> = Vec::new();
-        let mut open_continue: Vec<Scope> = Vec::new();
-        for l in &mut kept {
-            let level = at_loop_level(l, &mut open);
-            let at_continue = at_continue_level(l, &mut open_continue);
-            let Some((prefix, va)) = loop_jump(l) else {
-                continue;
-            };
-            if level && va == exit_start {
-                *l = format!("{prefix}break;");
-            } else if at_continue && va != exit_start && join_start == Some(va) {
-                *l = format!("{prefix}continue;");
+    let Some(exit_start) = loop_exit else {
+        return;
+    };
+    let text = out.split_off(from);
+    out.reserve(text.len());
+    let mut open: Vec<Scope> = Vec::new();
+    let mut open_continue: Vec<Scope> = Vec::new();
+    for l in text.lines() {
+        let level = at_loop_level(l, &mut open);
+        let at_continue = at_continue_level(l, &mut open_continue);
+        let (kept, leaves) = match loop_jump(l) {
+            Some((prefix, va)) if level && va == exit_start => (prefix, "break;"),
+            Some((prefix, va)) if at_continue && va != exit_start && join_start == Some(va) => {
+                (prefix, "continue;")
             }
-        }
+            Some(_) | None => (l, ""),
+        };
+        out.push_str(kept);
+        out.push_str(leaves);
+        out.push('\n');
     }
-    for l in kept {
-        out.push_str(&l);
+}
+
+/// Tells whether the last line of a text is the jump to an address.
+///
+/// # Arguments
+///
+/// * `text` - The lines.
+/// * `va` - The address.
+fn ends_in_jump(text: &str, va: u64) -> bool {
+    let last = text.lines().next_back();
+    last.is_some_and(|l| l.trim() == goto(va))
+}
+
+/// Removes the last line of a text.
+///
+/// # Arguments
+///
+/// * `text` - The lines, each ended.
+fn drop_last_line(text: &mut String) {
+    text.pop();
+    text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
+}
+
+/// Adds a structured body one level deeper (two spaces; empty lines stay empty).
+///
+/// # Arguments
+///
+/// * `out` - Receives the lines.
+/// * `body` - The lines to indent.
+fn indent(out: &mut String, body: &str) {
+    out.reserve(body.len());
+    for l in body.lines() {
+        if !l.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(l);
         out.push('\n');
     }
 }
@@ -1944,4 +1976,49 @@ fn loop_jump(line: &str) -> Option<(&str, u64)> {
         return None;
     }
     Some((prefix, label_address(name)?))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::super::verify::Rng;
+    use super::{drop_last_line, ends_in_jump, indent};
+
+    /// A text answers as the list of its lines does: which jump it ends in,
+    /// what is left without its last line, and each line one level deeper.
+    #[test]
+    fn a_text_answers_as_the_list_of_its_lines() {
+        const LINES: [&str; 6] = [
+            "",
+            "rax = 1;",
+            "goto L_1000;",
+            "  goto L_1000;",
+            "goto L_10001;",
+            "if (rax) goto L_1000;",
+        ];
+        let join = |lines: &[&str]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let mut draw = Rng(7);
+        for n in (0..200).map(|k| k % 5) {
+            let mut lines: Vec<&str> = (0..n).map(|_| draw.pick(&LINES)).collect();
+            let mut text = join(&lines);
+            assert_eq!(
+                ends_in_jump(&text, 0x1000),
+                lines.last().is_some_and(|l| l.trim() == "goto L_1000;"),
+                "{lines:?}"
+            );
+            let mut deeper = "{\n".to_owned();
+            indent(&mut deeper, &text);
+            let padded = lines.iter().map(|l| match *l {
+                "" => "\n".to_owned(),
+                l => format!("  {l}\n"),
+            });
+            assert_eq!(deeper, format!("{{\n{}", padded.collect::<String>()));
+            drop_last_line(&mut text);
+            lines.pop();
+            assert_eq!(text, join(&lines));
+        }
+    }
 }
