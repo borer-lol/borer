@@ -366,9 +366,9 @@ impl Exec<'_, '_> {
             return false;
         };
         let own = crate::analysis::classes::class_of(&self.ctx.own_name);
-        let theirs = name_of(self.ctx.analysis, self.ctx.overlay, t);
+        let theirs = || name_of(self.ctx.analysis, self.ctx.overlay, t);
         own.is_some()
-            && own == crate::analysis::classes::class_of(crate::analysis::bare_name(&theirs))
+            && own == crate::analysis::classes::class_of(crate::analysis::bare_name(&theirs()))
     }
 
     /// Reads the outgoing stack arguments a call passes above its register slots.
