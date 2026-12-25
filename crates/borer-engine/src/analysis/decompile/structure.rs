@@ -1,6 +1,7 @@
 //! Structuring: guards, regions, gotos and switches recovered from the block
 //! graph.
 
+use super::lift::{Lifted, Noted};
 use super::*;
 use crate::fxmap::FxHashMap;
 
@@ -279,7 +280,30 @@ pub(super) fn note_jumps(text: &str, named: &mut BTreeSet<u64>) {
 /// Body lines plus phi assignments, with the captured branch condition and
 /// switch index kept consistent with them.
 pub(super) fn run_block<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, i: usize) -> BlockOut {
-    run_block_env(ctx, st, i).0
+    lift_block(ctx, st, i).out
+}
+
+/// Returns block `i`'s lift for emission: the one held from its last lift
+/// where a new one would repeat it ([`Lifted::held`]), else a new one.
+///
+/// # Arguments
+///
+/// * `ctx` - Per-function state.
+/// * `st` - Emission state.
+/// * `i` - Block index.
+fn lift_block<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, i: usize) -> Lifted {
+    if let Some(held) = Lifted::held(ctx, i, &st.succs[i]) {
+        held.check(ctx, st.blocks[i].start, |copy| run_block_env(copy, st, i));
+        return held;
+    }
+    let under = Noted::of(ctx);
+    let (out, env) = run_block_env(ctx, st, i);
+    Lifted {
+        block: i,
+        out,
+        env,
+        under,
+    }
 }
 
 /// Executes block `i` for emission, also returning the environment after it.
@@ -289,11 +313,7 @@ pub(super) fn run_block<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, i: usize
 /// * `ctx` - Per-function state.
 /// * `st` - Emission state.
 /// * `i` - Block index.
-pub(super) fn run_block_env<L: Lifter>(
-    ctx: &mut Ctx<'_>,
-    st: &Emit<'_, L>,
-    i: usize,
-) -> (BlockOut, Env) {
+fn run_block_env<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, i: usize) -> (BlockOut, Env) {
     let mut env = st.in_envs[i].clone();
     let succs = &st.succs[i];
     let ins = st.in_envs;
@@ -1058,14 +1078,28 @@ pub(super) fn pure_condition<L: Lifter>(
     {
         return None;
     }
-    let (out, env) = match st.blocks[b].term {
-        BlockTerm::Cond | BlockTerm::Call => run_block_env(ctx, st, b),
+    let lifted = match st.blocks[b].term {
+        BlockTerm::Cond | BlockTerm::Call => lift_block(ctx, st, b),
         BlockTerm::Fall
         | BlockTerm::Jmp
         | BlockTerm::Ret
         | BlockTerm::Indirect
         | BlockTerm::Invalid => return None,
     };
+    let decision = decision(ctx, st, &lifted);
+    lifted.hold(ctx, &st.succs[b]);
+    decision
+}
+
+/// Returns what a block's lift decides, for [`pure_condition`].
+///
+/// # Arguments
+///
+/// * `ctx` - Per-function state.
+/// * `st` - Emission state.
+/// * `lifted` - The block's lift.
+fn decision<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, lifted: &Lifted) -> Option<Decision> {
+    let (b, out, env) = (lifted.block, &lifted.out, &lifted.env);
     if out.switch_idx.is_some() || env.sp != st.in_envs[b].sp {
         return None;
     }
@@ -1074,12 +1108,12 @@ pub(super) fn pure_condition<L: Lifter>(
             let call = if out.lines.is_empty() {
                 None
             } else {
-                Some(call_in_cond(ctx, st, b, &out, &br.cond)?)
+                Some(call_in_cond(ctx, st, b, out, &br.cond)?)
             };
             (None, br.clone(), call)
         }
         None => {
-            let (s, br, call) = call_then_test(ctx, st, b, &out)?;
+            let (s, br, call) = call_then_test(ctx, st, b, out)?;
             (Some(s), br, Some(call))
         }
     };
@@ -1131,15 +1165,16 @@ pub(super) fn call_then_test<L: Lifter>(
     {
         return None;
     }
-    let (test, env) = run_block_env(ctx, st, s);
-    let br = test.branch?;
-    if !test.lines.is_empty()
-        || test.switch_idx.is_some()
-        || env.sp != st.in_envs[s].sp
-        || br.cond.eval().is_some()
-    {
-        return None;
-    }
+    let lifted = lift_block(ctx, st, s);
+    let test = &lifted.out;
+    let br = test.branch.clone().filter(|br| {
+        test.lines.is_empty()
+            && test.switch_idx.is_none()
+            && lifted.env.sp == st.in_envs[s].sp
+            && br.cond.eval().is_none()
+    });
+    lifted.hold(ctx, &st.succs[s]);
+    let br = br?;
     let call = call_in_cond(ctx, st, s, out, &br.cond)?;
     Some((s, br, call))
 }
@@ -1733,45 +1768,82 @@ pub(super) fn return_tail<L: Lifter>(
     let mut cur = t;
     loop {
         body += L::body_len(&st.code[cur]);
-        let (out, env) = run_block_env(ctx, st, cur);
-        if body > TAIL_BODY_MAX
-            || out.branch.is_some()
-            || out.switch_idx.is_some()
-            || out.unmodeled > 0
-            || env.sp != st.in_envs[cur].sp
-        {
+        let lifted = lift_block(ctx, st, cur);
+        let part = TailPart::of(&lifted, st.in_envs[cur].sp);
+        lifted.hold(ctx, &st.succs[cur]);
+        if body > TAIL_BODY_MAX {
             return None;
         }
-        let assign_only = |effects: &[lift::Effect]| {
-            effects
-                .iter()
-                .all(|e| matches!(e.kind, lift::EffectKind::Assign(..)))
-        };
-        match out.effects.last().map(|e| &e.kind) {
-            Some(lift::EffectKind::Return(_)) => {
-                if !assign_only(&out.effects[..out.effects.len() - 1])
-                    || !out.lines.last().is_some_and(|l| is_return(l))
-                    || chain.len() >= DUP_CHAIN_MAX
-                {
+        match part? {
+            TailPart::Returns(last) => {
+                if chain.len() >= DUP_CHAIN_MAX {
                     return None;
                 }
-                lines.extend(out.lines.iter().cloned());
+                lines.extend(last);
                 st.tail_clones += 1;
                 return Some(lines.join("\n"));
             }
-            _ if assign_only(&out.effects) => {
+            TailPart::Runs(on) => {
                 let &[next] = st.succs[cur].as_slice() else {
                     return None;
                 };
                 if chain.len() + 1 >= DUP_CHAIN_MAX || next == t || chain.contains(&next) {
                     return None;
                 }
-                lines.extend(out.lines.iter().cloned());
+                lines.extend(on);
                 chain.push(cur);
                 cur = next;
             }
-            _ => return None,
         }
+    }
+}
+
+/// The lines of one block of a pure return tail ([`return_tail`]).
+enum TailPart {
+    /// Assignments the next block follows.
+    Runs(Vec<String>),
+    /// Assignments and the function's `return`.
+    Returns(Vec<String>),
+}
+
+impl TailPart {
+    /// Reads a block's lift as part of such a tail.
+    ///
+    /// # Arguments
+    ///
+    /// * `lifted` - The block's lift.
+    /// * `sp` - The stack pointer the block is entered with.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the block branches, holds an instruction without a model,
+    /// moves the stack pointer, or does more than assign and return.
+    fn of(lifted: &Lifted, sp: Option<i64>) -> Option<Self> {
+        let out = &lifted.out;
+        if out.branch.is_some()
+            || out.switch_idx.is_some()
+            || out.unmodeled > 0
+            || lifted.env.sp != sp
+        {
+            return None;
+        }
+        let (assigned, returns) = match out.effects.split_last() {
+            Some((last, before)) if matches!(last.kind, lift::EffectKind::Return(_)) => {
+                (before, true)
+            }
+            Some(_) | None => (out.effects.as_slice(), false),
+        };
+        if !assigned
+            .iter()
+            .all(|e| matches!(e.kind, lift::EffectKind::Assign(..)))
+        {
+            return None;
+        }
+        if !returns {
+            return Some(Self::Runs(out.lines.clone()));
+        }
+        let ends = out.lines.last().is_some_and(|l| is_return(l));
+        ends.then(|| Self::Returns(out.lines.clone()))
     }
 }
 

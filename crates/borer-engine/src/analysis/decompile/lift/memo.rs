@@ -32,6 +32,12 @@ pub(in crate::analysis::decompile) struct Memo {
     /// The variables the instructions the emission left as `/* asm */` read
     /// ([`Exec::asm_line`]).
     pub(in crate::analysis::decompile) asm_reads: BTreeSet<Key>,
+    /// The lifts the emission made and did not write ([`Lifted::hold`]),
+    /// until its last block is written ([`Memo::drop_refused`]).
+    pub(super) refused: Vec<refused::Held>,
+    /// How often a note on a callee's result took the place of another
+    /// ([`Exec::note_result_type`]).
+    pub(super) results_replaced: usize,
 }
 
 impl Memo {
@@ -48,6 +54,17 @@ impl Memo {
     /// `None` before the lift looked at the callee.
     pub(super) fn arity(&self, target: u64) -> Option<(usize, u8, bool)> {
         self.callee_arity.get(&target).copied()
+    }
+
+    /// Drops the lifts held for a next one, once no block is lifted for the
+    /// emission again.
+    pub(in crate::analysis::decompile) fn drop_refused(&mut self) {
+        self.refused = Vec::new();
+    }
+
+    /// Returns how many callees' arities the lift learnt.
+    pub(super) fn arities(&self) -> usize {
+        self.callee_arity.len()
     }
 
     /// Notes what `target` takes, unless the lift already learnt it: an
@@ -158,7 +175,7 @@ pub(super) fn block_read_counts(
 /// * `ctx` - The lift's context.
 pub(in crate::analysis::decompile) fn arities_read(ctx: &Ctx<'_>) -> usize {
     if reads_by_arity(ctx) {
-        ctx.memo.callee_arity.len()
+        ctx.memo.arities()
     } else {
         0
     }
