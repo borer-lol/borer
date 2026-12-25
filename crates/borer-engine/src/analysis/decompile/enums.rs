@@ -481,9 +481,9 @@ pub fn enum_table(body: &str, params: &[String]) -> Option<EnumTable> {
     if !body.contains('"') {
         return None;
     }
-    let raw: Vec<&str> = body.lines().collect();
-    let indents: Vec<usize> = raw.iter().map(|l| indent_of(l)).collect();
-    let lines: Vec<&str> = raw.iter().map(|l| l.trim()).collect();
+    let indents: Vec<usize> = body.lines().map(indent_of).collect();
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let elses = elses(&indents, &lines);
     let mut forward: Vec<(u64, String)> = Vec::new();
     let mut comparator: Option<String> = None;
     let mut reverse: Vec<(u64, String)> = Vec::new();
@@ -558,13 +558,7 @@ pub fn enum_table(body: &str, params: &[String]) -> Option<EnumTable> {
         if let Some((var, k)) = guard_opener(line)
             .and_then(|c| c.split_once(" != "))
             .and_then(|(v, k)| parse_const(k).map(|k| (v, k)))
-            && let Some(else_at) = raw
-                .get(i + 1..)
-                .and_then(|rest| {
-                    rest.iter()
-                        .position(|l| indent_of(l) == indents[i] && l.trim() == "} else {")
-                })
-                .map(|pos| i + 1 + pos)
+            && let Some(else_at) = else_after(&elses, indents[i], i)
             && next(else_at - i + 2) == "}"
             && let Some(lit) = literal_set(next(else_at - i + 1))
             && tested.as_deref().is_none_or(|t| t == var)
@@ -616,6 +610,39 @@ pub fn enum_table(body: &str, params: &[String]) -> Option<EnumTable> {
         members,
         param,
     })
+}
+
+/// Returns the `} else {` lines of a body, each as its indentation and its
+/// index, in that order.
+///
+/// # Arguments
+///
+/// * `indents` - Each line's indentation.
+/// * `lines` - The trimmed lines.
+fn elses(indents: &[usize], lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = (indents.iter().copied())
+        .zip(0..)
+        .zip(lines)
+        .filter(|(_, line)| **line == "} else {")
+        .map(|(at, _)| at)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Returns the index of the first `} else {` past a line at one
+/// indentation.
+///
+/// # Arguments
+///
+/// * `elses` - The body's `} else {` lines ([`elses`]).
+/// * `indent` - The indentation.
+/// * `at` - The line's index.
+fn else_after(elses: &[(usize, usize)], indent: usize, at: usize) -> Option<usize> {
+    elses
+        .get(elses.partition_point(|e| *e <= (indent, at)))
+        .filter(|(depth, _)| *depth == indent)
+        .map(|(_, line)| *line)
 }
 
 /// The name literal a `return "LIT";` or `v = "LIT";` statement sets.
@@ -1402,4 +1429,32 @@ pub(super) fn apply_user_enums(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{else_after, elses};
+    use crate::analysis::decompile::line::{drawn_lines, indent_of};
+
+    /// The `else` found through the sorted list is the first one a scan of
+    /// the lines below finds at the same depth, over drawn bodies.
+    ///
+    /// # Panics
+    ///
+    /// When the two disagree for a line.
+    #[test]
+    fn the_next_else_is_the_one_a_scan_finds() {
+        let pool = ["  ", "    ", "} else {", "}", "x = 1;"];
+        for seed in 1..=40 {
+            let body = drawn_lines(&pool, seed, 80);
+            let indents: Vec<usize> = body.iter().map(|l| indent_of(l)).collect();
+            let lines: Vec<&str> = body.iter().map(|l| l.trim()).collect();
+            let listed = elses(&indents, &lines);
+            for (at, &indent) in indents.iter().enumerate() {
+                let scanned =
+                    (at + 1..lines.len()).find(|&k| indents[k] == indent && lines[k] == "} else {");
+                assert_eq!(else_after(&listed, indent, at), scanned, "line {at}");
+            }
+        }
+    }
 }
