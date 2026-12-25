@@ -8,6 +8,41 @@ use super::super::lift::{Callee, Effect, EffectKind};
 use super::super::verify::low;
 use super::{Function, Replay, cond_exprs, covering, overwritten_first};
 
+/// The addresses a set of bytes lies at, in order, so whether a range holds
+/// one of them takes one search.
+#[derive(Default)]
+pub(super) struct Near(Vec<u64>);
+
+impl Near {
+    /// Collects the addresses.
+    ///
+    /// # Arguments
+    ///
+    /// * `addresses` - The addresses, in any order, repeats allowed.
+    /// * `mask` - The highest address there is.
+    pub(super) fn of<'a>(addresses: impl Iterator<Item = &'a u64>, mask: u64) -> Self {
+        let mut at: Vec<u64> = addresses.copied().filter(|&x| x <= mask).collect();
+        at.sort_unstable();
+        Self(at)
+    }
+
+    /// Tells whether one of the `n` bytes from `a` on is in the set, the
+    /// range running on from zero past the highest address.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The first byte's address.
+    /// * `n` - How many bytes.
+    /// * `mask` - The highest address there is.
+    fn within(&self, a: u64, n: u64, mask: u64) -> bool {
+        let next = self.0.partition_point(|&x| x < a);
+        self.0
+            .get(next)
+            .or_else(|| self.0.first())
+            .is_some_and(|x| x.wrapping_sub(a) & mask < n)
+    }
+}
+
 /// Which bytes of memory each side of a check holds of its own where a
 /// block ends, by address.
 pub(super) struct Held<'a> {
@@ -17,6 +52,8 @@ pub(super) struct Held<'a> {
     pub(super) pending: &'a dyn Fn(u64) -> bool,
     /// Tells whether the machine wrote a byte.
     pub(super) machine: &'a dyn Fn(u64) -> bool,
+    /// Every byte one of the three answers for.
+    pub(super) near: &'a Near,
 }
 
 /// Returns what a statement does to the frame byte at `off`, `None` when it
@@ -161,6 +198,9 @@ impl<L: Replay> Function<'_, '_, L> {
                 continue;
             }
             let a = sp0.wrapping_add_signed(o) & mask;
+            if !held.near.within(a, n, mask) {
+                continue;
+            }
             let bytes: Vec<u64> = (0i64..)
                 .zip(0..n)
                 .map(|(i, _)| (o + i, a.wrapping_add_signed(i) & mask))
@@ -182,5 +222,52 @@ impl<L: Replay> Function<'_, '_, L> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Near, low};
+
+    /// A range holds an address of the set exactly when one of its bytes
+    /// does, over drawn sets and ranges at both widths, the end of the
+    /// address space among them.
+    ///
+    /// # Panics
+    ///
+    /// When a range near an address leaves it out.
+    #[test]
+    fn a_range_near_an_address_holds_it() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let (mut inside, mut outside) = (0, 0);
+        for mask in [low(32), low(64)] {
+            for _ in 0..4000 {
+                let start = mask - 31;
+                let mut place = || start.wrapping_add(draw(64)) & mask;
+                let a = place();
+                let set: Vec<u64> = std::iter::repeat_with(&mut place).take(4).collect();
+                let set = &set[..usize::try_from(draw(5)).expect("below five")];
+                let n = draw(17);
+                let holds = (0..n).any(|i| set.contains(&(a.wrapping_add(i) & mask)));
+                assert_eq!(
+                    Near::of(set.iter(), mask).within(a, n, mask),
+                    holds,
+                    "{n} from {a:#x} in {set:x?}"
+                );
+                if holds {
+                    inside += 1;
+                } else {
+                    outside += 1;
+                }
+            }
+        }
+        assert!(inside > 500 && outside > 500, "{inside} {outside}");
+        assert!(!Near::of([1 << 32].iter(), low(32)).within(0, 8, low(32)));
     }
 }

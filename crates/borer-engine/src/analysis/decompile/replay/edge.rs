@@ -34,7 +34,7 @@ use super::super::expr::{Flags, Key};
 use super::super::lift::{Callee, EffectKind};
 use super::super::liveness::WHOLE;
 use super::term::{self, Term};
-use super::{Bench, Claim, End, Function, Replay, Replayed, Rig, Transfer, Trial, low, mix};
+use super::{Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, low, mix};
 use crate::analysis::BasicBlock;
 use crate::analysis::render::preserving_helper;
 use crate::emulate::Stop;
@@ -445,11 +445,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         out: &mut Replayed,
     ) {
         let w = self.w;
+        let near = if t.called || t.text.lost_all {
+            Near::default()
+        } else {
+            let own = t.text.mem.keys().chain(&t.pending).chain(&t.written);
+            Near::of(own, low(self.width))
+        };
         for &s in self.succs.get(t.b).map_or(&[][..], Vec::as_slice) {
             if !w.processed.get(s).copied().unwrap_or(false) {
                 continue;
             }
-            self.successor(t, start, at, s, out);
+            self.successor(t, start, at, s, &near, out);
             let Some((k, c, n)) = w.assumes.get(s).copied().flatten() else {
                 continue;
             };
