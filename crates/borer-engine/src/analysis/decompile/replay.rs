@@ -82,7 +82,7 @@ use super::floats::{
     agree, cast_float, float_arith, float_of, float_scale_at, float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
-use super::lift::region::STORE_BYTES_MAX;
+use super::lift::region::{STORE_BYTES_MAX, Touch};
 use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
@@ -101,6 +101,7 @@ use subset::{integer_or_zero_fill, outside_subset, reads_whole_lanes};
 
 mod answer;
 mod edge;
+mod frame;
 mod grade;
 mod prove;
 mod report;
@@ -109,6 +110,7 @@ mod term;
 
 pub(crate) use answer::check_answer;
 pub(super) use answer::check_decompiled;
+use frame::touched;
 use grade::{DIFFERED, REFUTED, Sampling};
 
 pub use grade::*;
@@ -1093,21 +1095,26 @@ fn named_slots(effects: &[Vec<Effect>], word: u64) -> BTreeMap<i64, u64> {
 }
 
 /// Marks lost the frame bytes a run wrote that the text holds no value
-/// for: none pending from the block's start, and no store of the block
-/// covering them.
+/// for: no store of the block covers them.
+///
+/// The save of a register is none the text shows. It ends a value pending
+/// from the block's start for a word popped before and pushed again, which
+/// the machine no longer holds. The text still says that value where it
+/// reads the word, and there the claim stands.
 ///
 /// # Arguments
 ///
 /// * `written` - The bytes the machine wrote.
 /// * `defs` - The block's stores, each with its longest length in bytes.
-/// * `pending` - Whether a byte's value is pending from the block's start.
+/// * `said` - Whether the text reads a byte, by its address and its frame
+///   offset, for a value pending from the block's start.
 /// * `frame` - The stack pointer at the function's entry and at the
 ///   block's start, and the address mask.
 /// * `lost` - Collects the bytes lost.
 fn lose_frame_writes(
     written: &FxHashSet<u64>,
     defs: Option<&BTreeMap<i64, i64>>,
-    pending: impl Fn(&u64) -> bool,
+    said: impl Fn(u64, i64) -> bool,
     (sp0, rsp, mask): (u64, u64, u64),
     lost: &mut impl Extend<u64>,
 ) {
@@ -1118,7 +1125,7 @@ fn lose_frame_writes(
     for &x in written {
         let off = x.wrapping_sub(sp0).cast_signed();
         let frame = (x.wrapping_sub(rsp).wrapping_add(FRAME_SPAN) & mask) < 2 * FRAME_SPAN;
-        if frame && !pending(&x) && defs.is_none_or(|d| covering(d, off).next().is_none()) {
+        if frame && defs.is_none_or(|d| covering(d, off).next().is_none()) && !said(x, off) {
             lost.extend([x]);
         }
     }
@@ -1150,65 +1157,17 @@ fn covering(defs: &BTreeMap<i64, i64>, off: i64) -> impl Iterator<Item = i64> + 
 /// * `off` - The byte's frame offset.
 /// * `held` - The variables that hold a frame address at the block's entry.
 fn overwritten_first(effects: &[Effect], off: i64, held: &FramePointers) -> bool {
-    let covers = |o: i64, n: u64| off >= o && off.abs_diff(o) < n;
     for e in effects {
-        let mut reads: Vec<&Expr> = Vec::new();
-        let mut wrote = false;
-        match &e.kind {
-            EffectKind::Assign(k, v, bits) => {
-                reads.push(v);
-                if let Key::Slot(o) = k {
-                    wrote = covers(*o, u64::from(*bits / 8).max(1));
-                }
-            }
-            EffectKind::Store(st) => {
-                reads.push(&st.0);
-                reads.push(&st.2);
-            }
-            EffectKind::Branch(c) => cond_exprs(c, &mut reads),
-            EffectKind::Switch(v) | EffectKind::Jump(v) | EffectKind::Return(Some(v)) => {
-                reads.push(v);
-            }
-            EffectKind::Return(None) | EffectKind::Call(_) | EffectKind::Unmodeled => {
-                return false;
-            }
+        if matches!(
+            e.kind,
+            EffectKind::Return(None) | EffectKind::Call(_) | EffectKind::Unmodeled
+        ) {
+            return false;
         }
-        while let Some(r) = reads.pop() {
-            match r {
-                Expr::Deref(a, ty) => {
-                    if let Expr::Sp(o) = **a {
-                        if covers(o, u64::from(ty.bits() / 8).max(1)) {
-                            return false;
-                        }
-                    } else if a.frame_base(held).is_some() {
-                        return false;
-                    }
-                    reads.push(a);
-                }
-                Expr::Var(Key::Slot(o)) => {
-                    if covers(*o, 8) {
-                        return false;
-                    }
-                }
-                Expr::Bin(_, l, rr) => {
-                    reads.push(l);
-                    reads.push(rr);
-                }
-                Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
-                    reads.push(x);
-                }
-                Expr::Cond(c) => cond_exprs(c, &mut reads),
-                Expr::Ternary(c, a, b) => {
-                    cond_exprs(c, &mut reads);
-                    reads.push(a);
-                    reads.push(b);
-                }
-                Expr::Call(_, args) | Expr::Helper(_, args) => reads.extend(args.iter()),
-                Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => {}
-            }
-        }
-        if wrote {
-            return true;
+        match touched(e, off, held) {
+            None => {}
+            Some(Touch::Write) => return true,
+            Some(Touch::Read | Touch::Update) => return false,
         }
     }
     false
@@ -3226,8 +3185,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let written: FxHashSet<u64> = run.history.iter().map(|x| x.addr).collect();
         text.rsp = emu.register(<L::Rig<'p> as Bench>::SP);
         let frame = (sp0, rsp, mask);
-        let pending_at = |x: &u64| pending.contains(x);
-        lose_frame_writes(&written, w.defs.get(b), pending_at, frame, &mut text.lost);
+        let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
+        lose_frame_writes(&written, w.defs.get(b), said, frame, &mut text.lost);
         let taken = Self::taken(&emu, end);
         let mut t = Trial {
             emu,
