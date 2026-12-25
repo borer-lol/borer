@@ -1091,6 +1091,27 @@ fn a_local_shown_as_a_guessed_argument_is_stored_for_its_address() {
     ordered(&text, "(&local_20, 0, 0, 0, 7)", "return local_20;");
 }
 
+/// So is one whose address only a later call is handed.
+#[test]
+fn a_local_shown_as_a_guessed_argument_is_stored_for_a_later_callee() {
+    let text = beside_two_callees(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],7
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xff, 0xd0, // ASM: call rax
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    ordered(&text, "local_20 = 7;", "(0, 0, 0, 0, 7)");
+    ordered(&text, "(0, 0, 0, 0, 7)", "sub_140001050(&local_20)");
+}
+
 /// The argument of a callee that states five is not stored for an address
 /// that escaped before it, nor for the calls after.
 #[test]

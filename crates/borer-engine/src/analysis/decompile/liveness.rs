@@ -25,20 +25,16 @@ pub(super) struct Live {
     pub(super) past_calls: Option<PastCalls>,
 }
 
-/// The slots live at each block's exit, its handlers' among them, for the
-/// function's own reads.
-///
-/// What a callee reads through an address it was handed
-/// is left out, as a call knows it by the addresses that escaped
-/// (`Exec::exposed`).
+/// The slots live at each block's exit, its handlers' among them.
 #[derive(Debug)]
 pub(super) struct PastCalls {
-    /// Those a call that loses its slots has to leave in the text
+    /// Those the function or a later callee handed their address may read:
+    /// what a call that loses its slots has to leave in the text
     /// (`Exec::kept_past_call`).
     pub(super) lost: SlotLive,
-    /// Those of them a read names or its index steps up to: what a call may
-    /// not drop of the stack arguments it is stated to take
-    /// (`Exec::handed_over`).
+    /// Those of them a read of the function's own names, or its index steps
+    /// up to: what a call may not drop of the stack arguments it is stated to
+    /// take (`Exec::handed_over`).
     pub(super) passed: SlotLive,
 }
 
