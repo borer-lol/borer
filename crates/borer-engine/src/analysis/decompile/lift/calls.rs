@@ -100,6 +100,9 @@ impl Exec<'_, '_> {
         let emit = self.emit;
         let mut open = true;
         if self.bitness() == 32 {
+            if cap.is_none() {
+                self.note_handed(FASTCALL_X86.args.iter().map(|r| Key::Reg(*r)));
+            }
             let regs32 = match prototype {
                 Some(p) => usize::from(p.this),
                 None => cap.unwrap_or(self.this_in_ecx(target, method)),
@@ -1016,7 +1019,9 @@ impl Exec<'_, '_> {
     /// The `__chkstk` constant is captured from rax, and the pending values
     /// of the volatile registers the transfer does not read die here.
     /// Readers of volatile registers are written out (they lose their source
-    /// at the call); memory readers are written out; and every slot that is
+    /// at the call); so are readers of memory and of a slot the callee may
+    /// change ([`Env::callee_reach`]), but a slot's value the call renders
+    /// as an argument, which it reads before it runs; and every slot that is
     /// exposed, or written in this block inside the outgoing argument
     /// window, is stored so the callee sees it, except the ones the call
     /// renders as its arguments, which the reader sees there and which the
@@ -1083,15 +1088,7 @@ impl Exec<'_, '_> {
         }
         let start = self.effects.len();
         let only_read_here: Vec<Key> = held.iter().copied().filter(|k| self.dead_reg(*k)).collect();
-        let mut added: Vec<Key> = Vec::new();
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &held {
-                if !m.contains_key(k) {
-                    m.insert(*k, 64);
-                    added.push(*k);
-                }
-            }
-        }
+        let kept = self.keep_reads(held.iter().copied());
         let outlives = |k: &Key| !volatile.contains(k) && !only_read_here.contains(k);
         let readers: Vec<Key> = self
             .env
@@ -1103,17 +1100,18 @@ impl Exec<'_, '_> {
         for r in readers {
             self.write_out_for_call(r, &held);
         }
-        let memory: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(k, v)| outlives(k) && v.mem_dependent())
+        let reach = self.env.callee_reach(self.ctx.conv, rendered);
+        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.rendered_arg(*o, rendered));
+        let vals = self.env.vals.iter();
+        let memory: Vec<Key> = vals
+            .filter(|(k, v)| outlives(k) && (v.mem_dependent() || !passed(k)))
+            .filter(|(_, v)| v.mem_dependent() || self.env.reads_reached(v, reach))
             .map(|(k, _)| *k)
             .collect();
         for r in memory {
             self.write_out_for_call(r, &held);
         }
-        self.protect_flags(&|e: &Expr| e.mem_dependent());
+        self.protect_flags_from(reach);
         let slots: Vec<i64> = self
             .env
             .vals
@@ -1133,11 +1131,7 @@ impl Exec<'_, '_> {
         for o in slots {
             self.write_out_for_call(Key::Slot(o), &held);
         }
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &added {
-                m.remove(k);
-            }
-        }
+        self.release_reads(&kept);
         self.effects[start..]
             .iter()
             .filter_map(|e| match e.kind {
@@ -1608,20 +1602,19 @@ impl Exec<'_, '_> {
     /// forces out that an operand reads, so the operand reads the text the
     /// way the call line will see it.
     ///
-    /// A callee-saved register whose pending value reads a volatile one,
-    /// any value read from memory that is no argument, and a slot whose
-    /// address escaped (the call writes it out in any case) is written out
-    /// before the call; written out after the arguments rendered, `rdi =
-    /// rdi + rax` would make an argument that read `rdi + rax` read it as
-    /// `rdi + rax + rax`. An argument that reads such a value whole reads
-    /// the variable instead ([`Exec::rebase_arguments`]); one that reads it
+    /// A callee-saved register whose pending value reads a volatile one, any
+    /// value the callee may change ([`Env::callee_reach`]) that is no
+    /// argument, and a slot whose address escaped (the call writes it out in any
+    /// case) is written out before the call; written out after the arguments
+    /// rendered, `rdi = rdi + rax` would make an argument that read `rdi + rax`
+    /// read it as `rdi + rax + rax`. An argument that reads such a value whole
+    /// reads the variable instead ([`Exec::rebase_arguments`]); one that reads it
     /// otherwise is written out first itself, since the call reads it: the
-    /// argument registers and those the call goes through count as needed
-    /// while this runs. The registers the call goes through keep their
-    /// values: the call reads them before it runs (`mov edi, [__imp_f]; call
-    /// edi` calls `f`), and so do the x87 registers an x87 helper takes its
-    /// operands from and the vector registers a 32-bit callee takes its
-    /// floats in.
+    /// argument registers and those the call goes through count as needed while
+    /// this runs. The registers the call goes through keep their values: the call
+    /// reads them before it runs (`mov edi, [__imp_f]; call edi` calls `f`), and
+    /// so do the x87 registers an x87 helper takes its operands from and the
+    /// vector registers a 32-bit callee takes its floats in.
     ///
     /// # Arguments
     ///
@@ -1643,10 +1636,9 @@ impl Exec<'_, '_> {
             let lo = sp + self.ctx.conv.shadow;
             lo..(lo + STACK_ARG_WINDOW).min(0)
         });
-        let pending: Vec<Key> = self
-            .env
-            .vals
-            .iter()
+        let reach = self.env.callee_reach(self.ctx.conv, 0);
+        let vals = self.env.vals.iter();
+        let pending: Vec<Key> = vals
             .filter(|(k, v)| {
                 !volatile.contains(k)
                     && !args.contains(k)
@@ -1654,6 +1646,7 @@ impl Exec<'_, '_> {
                     && !matches!(k, Key::Slot(o) if window.as_ref().is_some_and(|w| w.contains(o)))
                     && (v.any_var(&|x| volatile.contains(&x))
                         || v.mem_dependent()
+                        || self.env.reads_reached(v, reach)
                         || Self::saved_time(v)
                         || matches!(k, Key::Slot(o) if self.exposed(*o)))
             })
@@ -1662,15 +1655,7 @@ impl Exec<'_, '_> {
         if pending.is_empty() {
             return;
         }
-        let mut added: Vec<Key> = Vec::new();
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in args.iter().chain(&through) {
-                if !m.contains_key(k) {
-                    m.insert(*k, 64);
-                    added.push(*k);
-                }
-            }
-        }
+        let kept = self.keep_reads(args.iter().chain(&through).copied());
         for k in pending {
             if !self.env.vals.contains_key(&k) {
                 continue;
@@ -1683,11 +1668,7 @@ impl Exec<'_, '_> {
                 self.put(rebased);
             }
         }
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &added {
-                m.remove(k);
-            }
-        }
+        self.release_reads(&kept);
     }
 
     /// Takes out of the environment, rewritten, the arguments that read a

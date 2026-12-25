@@ -977,7 +977,7 @@ pub(super) fn either_width(a: Option<u8>, b: Option<u8>) -> Option<u8> {
 ///
 /// * `a` - First offset.
 /// * `b` - Second offset.
-fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+pub(super) fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, None) => a,
