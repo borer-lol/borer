@@ -27,8 +27,8 @@
 use std::collections::BTreeMap;
 
 use super::{decode, paired, upper};
-use crate::analysis::call_returns::{self, Facts, Own, Site};
-use crate::analysis::{Analysis, Function, striped};
+use crate::analysis::call_returns::{self, Own, Site};
+use crate::analysis::{Analysis, Function};
 use crate::isa::rv::{FOp, Flow, Fmt, Insn, Op, Reg, Xlen};
 use crate::program::Program;
 
@@ -359,10 +359,8 @@ fn float_left(program: &Program, xlen: Xlen, f: &Function) -> Option<u8> {
 /// * `xlen` - The register width.
 pub(crate) fn infer(program: &Program, analysis: &mut Analysis, xlen: Xlen) {
     let shared: &Analysis = analysis;
-    let facts: Vec<Facts> = striped(&shared.functions, |f| {
-        call_returns::facts(shared, f, [A0, FA0, A1], |va, from, r| {
-            classify(program, shared, xlen, (va, from), r)
-        })
+    let facts = call_returns::facts(shared, [A0, FA0, A1], |va, from, r| {
+        classify(program, shared, xlen, (va, from), r)
     });
     call_returns::settle(
         analysis,

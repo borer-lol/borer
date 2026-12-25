@@ -5,6 +5,10 @@ use super::reads;
 
 /// Fewest functions worth spreading over the cores in a sweep.
 const STRIPE_MIN: usize = 256;
+/// Items of one group a worker of [`striped_groups`] takes at a time.
+const GROUP_RUN: usize = 64;
+/// Fewest runs of groups worth spreading over the cores.
+const GROUP_RUNS_MIN: usize = 64;
 
 /// Maps `f` over `items` across the cores, results in the items' order.
 ///
@@ -118,6 +122,52 @@ pub(crate) fn striped_on<T: Sync, S, R: Send>(
     });
     (0..items.len())
         .filter_map(|i| stripes.get_mut(i % threads)?.next())
+        .collect()
+}
+
+/// Maps groups of items across the cores, a large group's items spread over
+/// the workers too, results in the groups' order.
+///
+/// A group is cut into runs of 64 items, each run mapped whole, and what
+/// a group's runs gave is joined in the items' order. For work whose
+/// groups differ in size by thousands, the calls of each function: a map
+/// over the groups waits for the largest.
+///
+/// # Arguments
+///
+/// * `groups` - The items of each group.
+/// * `init` - Makes one worker's state, which no result may depend on
+///   ([`striped_with`]).
+/// * `f` - Maps some items of a group, told the group's index.
+/// * `join` - Adds what a group's next run gave to what those before it
+///   gave.
+///
+/// # Returns
+///
+/// One result per group, in order; the default for a group of none.
+pub(crate) fn striped_groups<T: Sync, S, R: Default + Send>(
+    groups: &[&[T]],
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&S, usize, &[T]) -> R + Sync,
+    join: impl Fn(&mut R, R),
+) -> Vec<R> {
+    let runs: Vec<(usize, &[T])> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(at, items)| items.chunks(GROUP_RUN).map(move |run| (at, run)))
+        .collect();
+    let mapped = striped_with(&runs, GROUP_RUNS_MIN, init, |state, &(at, run)| {
+        f(state, at, run)
+    });
+    let mut mapped = mapped.into_iter();
+    groups
+        .iter()
+        .map(|items| {
+            let mut of_group = mapped.by_ref().take(items.len().div_ceil(GROUP_RUN));
+            let mut whole = of_group.next().unwrap_or_default();
+            of_group.for_each(|run| join(&mut whole, run));
+            whole
+        })
         .collect()
 }
 

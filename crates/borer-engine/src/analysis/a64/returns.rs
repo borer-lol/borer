@@ -30,8 +30,8 @@
 //! reads a second result, which a function returning a pair of words or a
 //! 128-bit integer hands back there.
 
-use crate::analysis::call_returns::{self, Facts, Own, Site};
-use crate::analysis::{Analysis, BlockTerm, Function, striped};
+use crate::analysis::call_returns::{self, Own, Site};
+use crate::analysis::{Analysis, BlockTerm, Function};
 use crate::isa::a64::{self, Flow, Insn, Reg};
 use crate::program::Program;
 
@@ -303,10 +303,8 @@ fn float_left(program: &Program, f: &Function) -> Option<u8> {
 pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
     let shared: &Analysis = analysis;
     let regs = [Reg::X(0), Reg::V(0), Reg::X(1)];
-    let facts: Vec<Facts> = striped(&shared.functions, |f| {
-        call_returns::facts(shared, f, regs, |va, from, r| {
-            classify(program, shared, va, from, r)
-        })
+    let facts = call_returns::facts(shared, regs, |va, from, r| {
+        classify(program, shared, va, from, r)
     });
     call_returns::settle(
         analysis,
@@ -314,4 +312,53 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         |f| float_left(program, f),
         |f| hands_back_own(program, f),
     );
+}
+
+/// A function called from more sites than one run holds keeps every site's
+/// answer in order, the widest float read and the one read of `x1`, both
+/// at the last site.
+///
+/// # Panics
+///
+/// When what a later run of sites says is lost, moved or wrong.
+#[test]
+fn a_busy_function_joins_what_every_run_of_its_sites_says() {
+    use crate::analysis::tests::{Busy, CALLERS};
+    use crate::program::Arch;
+    let busy = Busy::new(
+        Arch::Arm64,
+        |by| {
+            let words = (crate::num::lo32(by) >> 2) & 0x03ff_ffff;
+            (0x9400_0000u32 | words).to_le_bytes() // ASM: bl
+        },
+        &[0xc0, 0x03, 0x5f, 0xd6], // ASM: ret
+        &[0x20, 0x00, 0x80, 0x52], // ASM: mov w0, #1
+        |k| match k {
+            _ if k == CALLERS - 1 => &[
+                0x41, 0x00, 0x00, 0xf9, // ASM: str x1, [x2]
+                0x40, 0x00, 0x00, 0xfd, // ASM: str d0, [x2]
+            ],
+            _ if k % 3 == 0 => &[0x40, 0x00, 0x00, 0xb9], // ASM: str w0, [x2]
+            _ if k % 3 == 1 => &[0x00, 0x00, 0x80, 0x52], // ASM: mov w0, #0
+            _ => &[0x40, 0x00, 0x00, 0xbd],               // ASM: str s0, [x2]
+        },
+    );
+    let analysis = Analysis::compute(&busy.program);
+    let regs = [Reg::X(0), Reg::V(0), Reg::X(1)];
+    let facts = call_returns::facts(&analysis, regs, |va, from, r| {
+        classify(&busy.program, &analysis, va, from, r)
+    });
+    let sites = busy.callers.iter().enumerate();
+    let want = call_returns::Facts {
+        sites: sites
+            .map(|(k, &caller)| match k % 3 {
+                0 => Site::Used(32),
+                1 => Site::Dead,
+                _ => Site::Tail(caller),
+            })
+            .collect(),
+        float: Some(64),
+        second: true,
+    };
+    assert_eq!(facts[analysis.entry_index[&busy.entry]], want);
 }

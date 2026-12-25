@@ -3,12 +3,78 @@
 //! panic on one item costs.
 //!
 //! Also which symbol an address is looked up as, what [`Derived`] keeps for
-//! a cut request, and what an [`ItemKind`] peeks at and lets go of.
+//! a cut request, and what an [`ItemKind`] peeks at and lets go of. [`Busy`]
+//! is the image the tests of the return passes share.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{Analysis, Derived, ItemKind, striped_on};
-use crate::program::{Program, Symbol, SymbolKind};
+use super::{Analysis, Derived, ItemKind, striped_groups, striped_on};
+use crate::num::from_usize;
+use crate::program::{Arch, Program, Symbol, SymbolKind};
+
+/// Functions calling the one of a [`Busy`]: more than two of the runs
+/// [`striped_groups`] cuts a group into.
+pub(super) const CALLERS: usize = 150;
+
+/// An image in which [`CALLERS`] functions call one function, for the
+/// passes that read a function's call sites in runs and join them.
+pub(super) struct Busy {
+    /// The image: its entry calls each caller once.
+    pub(super) program: Program,
+    /// The entry of the function they call.
+    pub(super) entry: u64,
+    /// The callers' entries, in address order.
+    pub(super) callers: Vec<u64>,
+}
+
+impl Busy {
+    /// Lays the image out from hand-built instructions.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - What the code runs on.
+    /// * `call` - Encodes a call to a target that many bytes past the
+    ///   call's own address, wrapping for one before it.
+    /// * `ret` - The return every function ends with.
+    /// * `value` - What the called function does before its return.
+    /// * `after` - What each caller, by number, does between its call and
+    ///   its return.
+    pub(super) fn new<const CALL: usize>(
+        arch: Arch,
+        call: impl Fn(u64) -> [u8; CALL],
+        ret: &[u8],
+        value: &[u8],
+        after: impl Fn(usize) -> &'static [u8],
+    ) -> Busy {
+        /// Bytes each function past the entry's is laid out in.
+        const SLOT: usize = 16;
+        let entry = (CALL * CALLERS + ret.len()).next_multiple_of(SLOT);
+        let callers = (1..=CALLERS).map(|k| entry + k * SLOT);
+        let call_to = |code: &mut Vec<u8>, to: usize| {
+            let from = from_usize(code.len());
+            code.extend(call(from_usize(to).wrapping_sub(from)));
+        };
+        let mut code = Vec::new();
+        for caller in callers.clone() {
+            call_to(&mut code, caller);
+        }
+        code.extend(ret);
+        code.resize(entry, 0xcc);
+        code.extend([value, ret].concat());
+        for (k, caller) in callers.clone().enumerate() {
+            code.resize(caller, 0xcc);
+            call_to(&mut code, entry);
+            code.extend([after(k), ret].concat());
+        }
+        let program = Program::raw_page(arch, &code);
+        let va = |at: usize| program.sections[0].va.0 + from_usize(at);
+        Busy {
+            entry: va(entry),
+            callers: callers.map(va).collect(),
+            program,
+        }
+    }
+}
 
 /// Maps 300 items on `threads` threads, each item to itself, with `bad`
 /// panicking.
@@ -49,6 +115,37 @@ fn results_keep_the_items_order_at_any_thread_count() {
         assert_eq!(got, want, "{threads} threads");
     }
     assert_eq!(striped_on(8, &[], || (), |(), x: &usize| *x), [0usize; 0]);
+}
+
+/// Groups of every size come back whole and in order, as a plain map over
+/// each group gives them.
+///
+/// # Panics
+///
+/// When a group misses an item, or holds another group's.
+#[test]
+fn groups_keep_their_items_and_order() {
+    let mut draw = super::decompile::verify::Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..50 {
+        let sizes = (0..100).map(|_| match draw.below(8) {
+            0 => 0,
+            1 => draw.below(1000),
+            _ => draw.below(70),
+        });
+        let groups: Vec<Vec<usize>> = sizes.map(|n| (0..n).collect()).collect();
+        let of: Vec<&[usize]> = groups.iter().map(Vec::as_slice).collect();
+        let got: Vec<Vec<(usize, usize)>> = striped_groups(
+            &of,
+            || (),
+            |(), at, run| run.iter().map(|&x| (at, x)).collect(),
+            |whole, run: Vec<_>| whole.extend(run),
+        );
+        let want: Vec<Vec<(usize, usize)>> = (0..)
+            .zip(&groups)
+            .map(|(at, g)| g.iter().map(|&x| (at, x)).collect())
+            .collect();
+        assert_eq!(got, want);
+    }
 }
 
 /// A panic on one item fails the whole call with the item's own message,

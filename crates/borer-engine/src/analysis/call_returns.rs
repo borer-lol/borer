@@ -11,7 +11,9 @@
 //! caller's return counts as the caller's verdict, run to a fixpoint so a
 //! chain of wrappers settles from its far end.
 
-use crate::analysis::{Analysis, BasicBlock, BlockTerm, Function, RefKind};
+use crate::analysis::{
+    Analysis, BasicBlock, BlockTerm, Function, RefKind, RefSite, striped, striped_groups,
+};
 
 /// Most rounds of the hand-on rule.
 const PASS_ROUNDS_MAX: usize = 64;
@@ -64,7 +66,7 @@ impl Site {
 }
 
 /// What the call sites of one function say about its results.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     /// What each call or tail jump into the function does with the integer
     /// result register.
@@ -77,41 +79,75 @@ pub(crate) struct Facts {
     pub(crate) second: bool,
 }
 
-/// Reads what one function's callers do with its results.
+impl Facts {
+    /// Adds what the function's next call sites say.
+    ///
+    /// # Arguments
+    ///
+    /// * `next` - What they say.
+    fn join(&mut self, next: Self) {
+        self.sites.extend(next.sites);
+        self.float = self.float.max(next.float);
+        self.second |= next.second;
+    }
+}
+
+/// Returns the references to each function's entry, one slice per function,
+/// in order.
 ///
 /// # Arguments
 ///
 /// * `analysis` - The functions and their references.
-/// * `f` - The function.
+pub(crate) fn references(analysis: &Analysis) -> Vec<&[RefSite]> {
+    striped(&analysis.functions, |f| analysis.xrefs_to(f.entry))
+}
+
+/// Reads what every function's callers do with its results, the call sites
+/// of one function spread over the cores too ([`striped_groups`]).
+///
+/// # Arguments
+///
+/// * `analysis` - The functions and their references.
 /// * `regs` - The integer result register, the float one and the second
 ///   integer one.
 /// * `classify` - What the code after a call (its address and the calling
 ///   function's entry) does with a register.
-pub(crate) fn facts<R: Copy>(
+///
+/// # Returns
+///
+/// The facts, one per function, in order.
+pub(crate) fn facts<R: Copy + Sync>(
     analysis: &Analysis,
-    f: &Function,
     [int, float, second]: [R; 3],
-    classify: impl Fn(u64, Option<u64>, R) -> Site,
-) -> Facts {
-    let mut out = Facts::default();
-    for s in analysis.xrefs_to(f.entry) {
-        match s.kind {
-            RefKind::Call => {
-                out.sites.push(classify(s.va, s.from_entry, int));
-                if let Site::Used(bits) = classify(s.va, s.from_entry, float) {
-                    out.float = Some(out.float.map_or(bits, |b| b.max(bits)));
+    classify: impl Fn(u64, Option<u64>, R) -> Site + Sync,
+) -> Vec<Facts> {
+    striped_groups(
+        &references(analysis),
+        || (),
+        |(), at, run| {
+            let own = analysis.functions.get(at).map(|f| f.entry);
+            let mut out = Facts::default();
+            for s in run {
+                let after = |r| classify(s.va, s.from_entry, r);
+                match s.kind {
+                    RefKind::Call => {
+                        out.sites.push(after(int));
+                        if let Site::Used(bits) = after(float) {
+                            out.float = out.float.max(Some(bits));
+                        }
+                        out.second = out.second || matches!(after(second), Site::Used(_));
+                    }
+                    RefKind::Jmp if s.from_entry.is_some() && s.from_entry == own => {}
+                    RefKind::Jmp => out
+                        .sites
+                        .push(s.from_entry.map_or(Site::Unknown, Site::Tail)),
+                    RefKind::Data | RefKind::Index | RefKind::Table | RefKind::Ptr => {}
                 }
-                out.second |= matches!(classify(s.va, s.from_entry, second), Site::Used(_));
             }
-            RefKind::Jmp => match s.from_entry {
-                Some(from) if from == f.entry => {}
-                Some(from) => out.sites.push(Site::Tail(from)),
-                None => out.sites.push(Site::Unknown),
-            },
-            RefKind::Data | RefKind::Index | RefKind::Table | RefKind::Ptr => {}
-        }
-    }
-    out
+            out
+        },
+        Facts::join,
+    )
 }
 
 /// What a block's instructions, read back from its end, do last with the

@@ -19,7 +19,10 @@
 //! whether or not anything calls it. Callers that all discard the result make it nothing too, unless
 //! every return hands back a value an instruction of its own put in `r0`.
 
-use crate::analysis::{Analysis, BlockTerm, Function, RefKind, striped, syscalls};
+use crate::analysis::call_returns::references;
+use crate::analysis::{
+    Analysis, BlockTerm, Function, RefKind, RefSite, striped, striped_groups, syscalls,
+};
 use crate::isa::a32::{Flow, Insn, ItState, Op, Reg};
 use crate::program::Program;
 
@@ -378,31 +381,23 @@ struct Facts {
     exits: Exits,
 }
 
-/// Reads one function's call sites and returns.
+/// Reads what some of the references to one function do with its result.
 ///
 /// # Arguments
 ///
 /// * `program` - The image.
 /// * `analysis` - The functions and their references.
-/// * `f` - The function.
-fn facts(program: &Program, analysis: &Analysis, f: &Function) -> Facts {
-    let sites = analysis
-        .xrefs_to(f.entry)
-        .iter()
+/// * `own` - The function's entry.
+/// * `run` - The references.
+fn sites(program: &Program, analysis: &Analysis, own: Option<u64>, run: &[RefSite]) -> Vec<Site> {
+    run.iter()
         .filter_map(|s| match s.kind {
             RefKind::Call => Some(classify(program, analysis, s.va, s.from_entry)),
-            RefKind::Jmp => match s.from_entry {
-                Some(from) if from == f.entry => None,
-                Some(from) => Some(Site::Tail(from)),
-                None => Some(Site::Unknown),
-            },
+            RefKind::Jmp if s.from_entry.is_some() && s.from_entry == own => None,
+            RefKind::Jmp => Some(s.from_entry.map_or(Site::Unknown, Site::Tail)),
             RefKind::Data | RefKind::Index | RefKind::Table | RefKind::Ptr => None,
         })
-        .collect();
-    Facts {
-        sites,
-        exits: exits(program, analysis, f),
-    }
+        .collect()
 }
 
 /// Fills [`Function::returns_value`] of every ARM32 function from its
@@ -415,7 +410,19 @@ fn facts(program: &Program, analysis: &Analysis, f: &Function) -> Facts {
 ///   written in place.
 pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
     let shared: &Analysis = analysis;
-    let facts: Vec<Facts> = striped(&shared.functions, |f| facts(program, shared, f));
+    let entry = |at: usize| shared.functions.get(at).map(|f| f.entry);
+    let sites: Vec<Vec<Site>> = striped_groups(
+        &references(shared),
+        || (),
+        |(), at, run| sites(program, shared, entry(at), run),
+        |whole, run| whole.extend(run),
+    );
+    let exits = striped(&shared.functions, |f| exits(program, shared, f));
+    let facts: Vec<Facts> = sites
+        .into_iter()
+        .zip(exits)
+        .map(|(sites, exits)| Facts { sites, exits })
+        .collect();
     let read: Vec<bool> = facts
         .iter()
         .map(|f| f.sites.contains(&Site::Used))
@@ -485,5 +492,37 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
     }
     for (f, verdict) in analysis.functions.iter_mut().zip(verdicts) {
         f.returns_value = verdict;
+    }
+}
+
+/// A read of `r0` at the last of more call sites than one run holds is
+/// seen, and without it nothing says the function returns a value.
+///
+/// # Panics
+///
+/// When what a later run of sites says is lost, or a read is made up.
+#[test]
+fn a_busy_function_joins_what_every_run_of_its_sites_says() {
+    use crate::analysis::tests::{Busy, CALLERS};
+    use crate::program::Arch;
+    /// What a caller that drops the result does.
+    const CLEAR: &[u8] = &[0x00, 0x00, 0xa0, 0xe3]; // ASM: mov r0, #0
+    /// What a caller that reads it does.
+    const STORE: &[u8] = &[0x00, 0x00, 0x82, 0xe5]; // ASM: str r0, [r2]
+    for (last, want) in [(STORE, Some(true)), (CLEAR, None)] {
+        let busy = Busy::new(
+            Arch::Arm,
+            |by| {
+                let words = (crate::num::lo32(by.wrapping_sub(8)) >> 2) & 0x00ff_ffff;
+                (0xeb00_0000u32 | words).to_le_bytes() // ASM: bl
+            },
+            &[0x1e, 0xff, 0x2f, 0xe1], // ASM: bx lr
+            &[0x01, 0x00, 0xa0, 0xe3], // ASM: mov r0, #1
+            |k| if k == CALLERS - 1 { last } else { CLEAR },
+        );
+        let analysis = Analysis::compute(&busy.program);
+        assert_eq!(analysis.xrefs_to(busy.entry).len(), CALLERS);
+        let function = analysis.function(busy.entry).expect("called");
+        assert_eq!(function.returns_value, want);
     }
 }
