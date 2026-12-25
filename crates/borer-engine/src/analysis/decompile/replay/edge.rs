@@ -253,7 +253,9 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// Checks one block ([`Function::check`]) and refuses one whose claims
     /// agree when a call may have changed a value it leaves: no claim
     /// compares such a value ([`CHANGED`]), so they say too little of the
-    /// block. A claim that disagrees is told all the same.
+    /// block. What its states counted is taken back, as of a block never
+    /// compared. A claim that disagrees is told all the same. No such block
+    /// is proved: [`Function::prove`] refuses it first.
     ///
     /// # Arguments
     ///
@@ -276,12 +278,19 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         room: &mut usize,
         out: &mut Replayed,
     ) -> Result<Option<&'static str>, &'static str> {
-        let before = out.disagreements.len();
+        let Err(changed) = self.saved_past_call(b) else {
+            return self.check(b, block, room, out);
+        };
+        let rows = out.disagreements.len();
+        let (trials, compared, unreadable) =
+            (out.trials, out.compared.clone(), out.unreadable.clone());
         let why = self.check(b, block, room, out)?;
-        if why.is_some() && out.disagreements.iter().skip(before).all(|d| d.lane) {
-            self.saved_past_call(b)?;
+        if out.disagreements.iter().skip(rows).any(|d| !d.lane) {
+            return Ok(why);
         }
-        Ok(why)
+        out.disagreements.truncate(rows);
+        (out.trials, out.compared, out.unreadable) = (trials, compared, unreadable);
+        Err(changed)
     }
 
     /// Checks that a block's call changes no slot a live value is still to

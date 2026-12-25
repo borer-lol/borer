@@ -8,7 +8,9 @@ use super::super::tests::{
     agrees, claims, counted_as_replayed, replayed_in, replayed_sampled, replayed_under,
     replayed_with,
 };
-use super::super::{Claim, Disagreement, Grade, Replayed, Sampling, Witness, replay_tsv};
+use super::super::{
+    BlockCheck, Claim, Disagreement, Grade, Replayed, Sampling, Witness, replay_tsv,
+};
 use super::{ASSUMED, CHANGED, start_term};
 use crate::analysis::decompile::decompile;
 use crate::analysis::decompile::expr::{Expr, Key, Op, Ty};
@@ -637,7 +639,7 @@ fn an_unborne_equality_is_charged_to_its_own_block() {
             (Grade::Unchecked, Some(ASSUMED)),
             "seed {seed}"
         );
-        let stale = |b: &&super::super::BlockCheck| {
+        let stale = |b: &&BlockCheck| {
             b.disagreements
                 .iter()
                 .any(|d| d.block == 0x1005 && d.claim == Claim::Branch)
@@ -691,8 +693,9 @@ fn a_recheck_of_an_unborne_block_finds_what_the_sweep_found() {
 /// A block is not checked when the text reads a slot after its call for a
 /// value the machine read before, and the callee may change the slot.
 ///
-/// It is when the slot is out of the callee's reach, and when another of its
-/// claims disagrees, which is still told.
+/// Its record then counts no state. It is checked when the slot is out of
+/// the callee's reach, and when another of its claims disagrees, which is
+/// still told.
 #[test]
 fn a_slot_read_past_a_call_that_may_change_it_is_not_checked() {
     let p = Program::raw_x64(&[
@@ -720,6 +723,8 @@ fn a_slot_read_past_a_call_that_may_change_it_is_not_checked() {
         let left = r.skipped.get(CHANGED).copied().unwrap_or(0);
         assert_eq!(left, unchecked, "{slot}: {}", replay_tsv(&r));
         counted_as_replayed(&r);
+        let stated = |b: &BlockCheck| (b.states > 0) == (b.grade != Grade::Unchecked);
+        assert!(r.records.iter().all(stated), "{slot}: {}", replay_tsv(&r));
     }
     let told = |w: &mut Witness| {
         let read = Expr::deref(Expr::Sp(-0x18), Ty::U64);
