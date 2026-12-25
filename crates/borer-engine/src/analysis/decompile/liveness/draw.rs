@@ -173,7 +173,7 @@ pub(super) fn drawn_env(draw: &mut Rng) -> Env {
         env.pointers.join(draw.pick(&KEYS), at);
     }
     if draw.below(2) == 0 {
-        env.status = Some(lift::Status::new(drawn_compare(draw)));
+        env.status = Some(Box::new(lift::Status::new(drawn_compare(draw))));
     }
     env
 }

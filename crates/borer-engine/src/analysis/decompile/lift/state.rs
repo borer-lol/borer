@@ -2299,18 +2299,19 @@ impl<'a> Exec<'_, 'a> {
     /// * `pred` - Selects the operands about to become stale.
     pub(super) fn protect_flags(&mut self, pred: &dyn Fn(&Expr) -> bool) {
         self.end_fact(pred);
-        if let Some((held, saved)) = self.env.status_ah.take()
-            && !pred(&held)
+        if let Some(mut ah) = self.env.status_ah.take()
+            && !pred(&ah.0)
             && self.reads_ah_later()
-            && matches!(saved, Flags::Float(..))
+            && matches!(ah.1, Flags::Float(..))
         {
-            self.env.status_ah = Some((held, self.held_flags(saved, pred)));
+            ah.1 = self.held_flags(ah.1, pred);
+            self.env.status_ah = Some(ah);
         }
-        if let Some(Status { flags, read }) = self.env.status.take()
-            && !(read && flags.any_operand(pred))
+        if let Some(mut status) = self.env.status.take()
+            && !(status.read && status.flags.any_operand(pred))
         {
-            let flags = self.held_flags(flags, pred);
-            self.env.status = Some(Status { flags, read });
+            status.flags = self.held_flags(status.flags, pred);
+            self.env.status = Some(status);
         }
         let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
         if self.flags_needed != 0 {

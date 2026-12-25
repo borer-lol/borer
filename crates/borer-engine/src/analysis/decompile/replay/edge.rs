@@ -92,7 +92,7 @@ pub(super) fn start_sp(w: &Witness, b: usize) -> Result<i64, &'static str> {
 /// * `start` - What holds at the block's start.
 /// * `code` - The block's instructions.
 fn reads_compare(start: &Env, code: &[Instruction]) -> bool {
-    let Some((held, _)) = &start.status_ah else {
+    let Some((held, _)) = start.status_ah.as_deref() else {
         return false;
     };
     let eax = |k: Key| matches!(k, Key::Reg(Register::EAX | Register::RAX));

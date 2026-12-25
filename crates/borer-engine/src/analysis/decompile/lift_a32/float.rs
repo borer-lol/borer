@@ -215,7 +215,7 @@ impl Lift<'_, '_> {
                     as_float(self.float(i, m), ty(vd))
                 });
                 let width = u8::try_from(bits(vd)).ok()?;
-                self.ex.env.status = Some(Status::new(Flags::Float(a, b, width)));
+                self.ex.env.status = Some(Box::new(Status::new(Flags::Float(a, b, width))));
             }
             AOp::Vmrs { rt: PC } => {
                 self.ex.flags = self.ex.env.read_status().unwrap_or(Flags::Unknown);

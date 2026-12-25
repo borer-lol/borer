@@ -1379,7 +1379,7 @@ impl Exec<'_, '_> {
                 if matches!(mn, M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip) {
                     self.flags = Flags::Float(st0, src, 64);
                 } else {
-                    self.env.status = Some(Status::new(Flags::Float(st0, src, 64)));
+                    self.env.status = Some(Box::new(Status::new(Flags::Float(st0, src, 64))));
                 }
                 let pops = match mn {
                     M::Fcompp | M::Fucompp => 2,
