@@ -96,6 +96,18 @@ impl Ahead {
             .copied()
             .unwrap_or(0)
     }
+
+    /// Tells whether the current instruction is the block's last: a system
+    /// call the walk goes on past has more of its block after it.
+    ///
+    /// # Returns
+    ///
+    /// `false` as well where the block's instructions were not counted.
+    pub(super) fn is_last(&self) -> bool {
+        self.counts
+            .as_deref()
+            .is_some_and(|counts| counts.len() == self.step + 1)
+    }
 }
 
 /// Returns [`read_counts`] of `instrs`, counted once per decompile.

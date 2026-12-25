@@ -464,8 +464,10 @@ impl Exec<'_, '_> {
 
     /// Tells whether a call has to leave a slot's pending value in the text:
     /// the callee may reach it, or the call loses it
-    /// ([`Exec::lost_to_call`]) and something after the call's block, which
-    /// the call ends, may read the slot ([`BlockFacts::past_calls`]).
+    /// ([`Exec::lost_to_call`]) and something after the call may read the
+    /// slot: the rest of the call's block ([`Ahead::is_last`]), taken to read
+    /// every slot, or what runs after the block
+    /// ([`BlockFacts::past_calls`]).
     ///
     /// # Arguments
     ///
@@ -473,6 +475,7 @@ impl Exec<'_, '_> {
     pub(super) fn kept_past_call(&self, o: i64) -> bool {
         let read = || {
             self.past_calls
+                .filter(|_| self.ahead.is_last())
                 .is_none_or(|(slots, b)| slots.contains(b, o))
         };
         self.exposed(o) || self.lost_to_call(o) && read()
