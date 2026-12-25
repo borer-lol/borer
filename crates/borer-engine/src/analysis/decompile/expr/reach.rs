@@ -291,7 +291,8 @@ impl Expr {
     /// variable that holds a frame address, plus other terms (`&local_28 +
     /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
-    /// null), or an address rounded down (`&local_28 & ~15`), never a stack
+    /// null), or an address with a tag set in its low bits (`&local_28 | 1`)
+    /// or rounded down (`&local_28 & ~15`), never a stack
     /// address read out of memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
@@ -304,7 +305,7 @@ impl Expr {
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Var(k) => held.0.get(k).map(|at| at.base),
-            Expr::Bin(Op::Add, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
+            Expr::Bin(Op::Add | Op::Or, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
             Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
             Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
             Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
@@ -320,7 +321,9 @@ impl Expr {
     /// (`&local_40 - a1 * 8`) may reach any slot. A variable that holds a
     /// frame address with no floor ([`Expr::frame_floor`]) says of no object
     /// it stays in: a loop may have stepped it down past the one it started
-    /// from.
+    /// from. Nor does an address in a variable once it is encoded
+    /// ([`Expr::frame_address`]): the callee may take it apart again. A value
+    /// too small to be an address (`p & 7`) hands none on.
     ///
     /// # Arguments
     ///
@@ -336,7 +339,7 @@ impl Expr {
         held: &FramePointers,
         lowest: Option<i64>,
     ) -> Option<i64> {
-        let base = self.frame_base(held);
+        let base = self.frame_address(held).filter(|_| bound(self) > SMALL);
         let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
@@ -359,7 +362,7 @@ impl Expr {
     ) -> bool {
         match self {
             Expr::Ternary(_, a, b) => a.names_caller(held, from) || b.names_caller(held, from),
-            _ => self.frame_base(held).is_some_and(|base| base >= from),
+            _ => self.frame_address(held).is_some_and(|base| base >= from),
         }
     }
 
@@ -375,7 +378,7 @@ impl Expr {
             Expr::Bin(Op::Sub, l, r) => {
                 based(l) && !based(r) && (index(r, held).is_none() || l.steps_down(held))
             }
-            Expr::Bin(Op::Add, l, r) => [(l, r), (r, l)]
+            Expr::Bin(Op::Add | Op::Or, l, r) => [(l, r), (r, l)]
                 .into_iter()
                 .any(|(at, by)| based(at) && (negated(by) || at.steps_down(held))),
             Expr::Bin(Op::And, l, r) => {
@@ -456,7 +459,7 @@ impl Expr {
     pub(in crate::analysis::decompile) fn chooses_frame(&self, held: &FramePointers) -> bool {
         match self {
             Expr::Ternary(..) => self.frame_address(held).is_some(),
-            Expr::Bin(Op::Add | Op::Sub | Op::And, l, r) => {
+            Expr::Bin(Op::Add | Op::Or | Op::Sub | Op::And, l, r) => {
                 l.chooses_frame(held) || r.chooses_frame(held)
             }
             _ => false,
@@ -487,7 +490,7 @@ impl Expr {
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Var(k) => held.0.get(k)?.floor,
-            Expr::Bin(Op::Add, l, r) => match (index(l, held), index(r, held)) {
+            Expr::Bin(Op::Add | Op::Or, l, r) => match (index(l, held), index(r, held)) {
                 (None, Some(_)) => l.frame_floor(held),
                 (Some(_), None) => r.frame_floor(held),
                 (Some(_), Some(_)) | (None, None) => None,
