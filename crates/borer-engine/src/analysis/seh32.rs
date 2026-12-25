@@ -166,31 +166,38 @@ fn decode(program: &Program, start: u64, end: u64) -> Vec<Instruction> {
         })
 }
 
-/// Reads what a store to the registration's index writes.
+/// Returns the registration's index after an instruction.
+///
+/// A byte store, which the compiler moves between small states with,
+/// replaces the low byte and keeps the rest.
 ///
 /// # Arguments
 ///
 /// * `i` - The instruction.
+/// * `level` - The index before it.
 ///
 /// # Returns
 ///
-/// `None` when the instruction does not write the index, `Some(None)`
-/// when it writes something other than a constant, else the value.
-fn stored(i: &Instruction) -> Option<Option<i64>> {
+/// The index, or `None` when the instruction writes something other than a
+/// constant.
+fn level_after(i: &Instruction, level: i64) -> Option<i64> {
     if !(i.op0_kind() == OpKind::Memory
         && i.memory_base() == Register::EBP
         && i.memory_index() == Register::None
         && crate::disasm::displacement(i, 32) == -4
         && matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::And | Mnemonic::Or))
     {
-        return None;
+        return Some(level);
+    }
+    if i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Immediate8 {
+        return Some((level & !0xff) | i64::from(i.immediate8()));
     }
     let imm = matches!(i.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32)
         .then(|| i64::from(immediate_dword(i, 1).cast_signed()));
     let m = i.mnemonic();
-    Some(imm.filter(|&v| {
+    imm.filter(|&v| {
         m == Mnemonic::Mov || (m == Mnemonic::And && v == 0) || (m == Mnemonic::Or && v == -1)
-    }))
+    })
 }
 
 /// Follows the registration's index through the function.
@@ -230,9 +237,7 @@ fn spans(program: &Program, f: &Function, outermost: i64) -> Option<Vec<(u64, u6
         }
         let mut level = at_entry[b]?;
         for i in &code[b] {
-            if let Some(v) = stored(i) {
-                level = v?;
-            }
+            level = level_after(i, level)?;
         }
         for s in &f.blocks[b].successors {
             let Some(&t) = index.get(s) else {
@@ -255,9 +260,7 @@ fn spans(program: &Program, f: &Function, outermost: i64) -> Option<Vec<(u64, u6
         };
         for i in instrs {
             out.push((i.ip(), i.next_ip(), level));
-            if let Some(v) = stored(i) {
-                level = v?;
-            }
+            level = level_after(i, level)?;
         }
     }
     Some(out)
@@ -282,6 +285,55 @@ fn try_level_changes_after_the_store() {
     let f = analysis.function(0x1000).expect("entry");
     let levels = spans(&p, f, -1).expect("constant stores");
     assert_eq!(in_levels(&levels, &BTreeSet::from([0])), [(0x1007, 0x100f)]);
+}
+
+/// Checks that a byte store replaces the low byte of the index, after an
+/// `and` that clears it or a store of the whole.
+///
+/// # Panics
+///
+/// When a call is not in the state stored before it.
+#[test]
+fn a_byte_store_replaces_the_low_byte_of_the_try_level() {
+    let whole: [u8; 7] = [0xc7, 0x45, 0xfc, 0, 0, 0, 0]; // ASM: mov dword [ebp-4],0
+    let cleared: [u8; 7] = [
+        0x83, 0x65, 0xfc, 0x00, // ASM: and dword [ebp-4],0
+        0x0f, 0x1f, 0x00, // ASM: nop dword [eax]
+    ];
+    let rest = [
+        0xe8, 0x14, 0, 0, 0, // ASM: call 0x1020
+        0xc6, 0x45, 0xfc, 0x01, // ASM: mov byte [ebp-4],1
+        0xe8, 0x0b, 0, 0, 0, // ASM: call 0x1020
+        0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff, // ASM: mov dword [ebp-4],-1
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, // ASM: int3; int3; int3
+        0xc3, // ASM: ret
+    ];
+    for (enter, first) in [(whole, 0x1007), (cleared, 0x1004)] {
+        let code = [&enter[..], &rest].concat();
+        let text = crate::program::Section::mapped(".text", 0x1000, 0, 0x21, false, true);
+        let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1000), vec![text]);
+        let analysis = Analysis::compute(&p);
+        let f = analysis.function(0x1000).expect("entry");
+        let levels = spans(&p, f, -1).expect("constant stores");
+        let of = |level| in_levels(&levels, &BTreeSet::from([level]));
+        assert_eq!(of(0), [(first, 0x1010)]);
+        assert_eq!(of(1), [(0x1010, 0x101c)]);
+    }
+}
+
+/// Checks that a byte store into the outermost level gives no state of its
+/// own: the bytes above it stay set.
+///
+/// # Panics
+///
+/// When the store is taken for the whole index.
+#[test]
+fn a_byte_store_keeps_the_bytes_above_it() {
+    let byte = [0xc6, 0x45, 0xfc, 0x01]; // ASM: mov byte [ebp-4],1
+    let store = Decoder::with_ip(32, &byte, 0x1000, DecoderOptions::NONE).decode();
+    assert_eq!(level_after(&store, -1), Some(-0xff));
+    assert_eq!(level_after(&store, 0x102), Some(0x101));
 }
 
 /// Lists a region's own index and those of every region it encloses.
