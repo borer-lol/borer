@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::guards::{Clause, ClauseKind, Dialect, Guard, merged};
 use super::{Analysis, Function, read_u32};
-use crate::isa::x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use crate::isa::x86::{
+    Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register, immediate_dword,
+};
 use crate::program::Program;
 
 /// Most passes the index is followed through the blocks.
@@ -184,7 +186,7 @@ fn stored(i: &Instruction) -> Option<Option<i64>> {
         return None;
     }
     let imm = matches!(i.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32)
-        .then(|| i64::from(i.immediate32().cast_signed()));
+        .then(|| i64::from(immediate_dword(i, 1).cast_signed()));
     let m = i.mnemonic();
     Some(imm.filter(|&v| {
         m == Mnemonic::Mov || (m == Mnemonic::And && v == 0) || (m == Mnemonic::Or && v == -1)

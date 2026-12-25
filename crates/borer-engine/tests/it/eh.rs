@@ -3,7 +3,7 @@
 //! handler, for each kind of exception metadata.
 
 use borer_engine::headers::ExceptionHandler;
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 use crate::decompiled::decompiled;
 
@@ -215,52 +215,74 @@ fn an_except_body_s_loop_is_entered_with_any_register() {
     );
 }
 
-/// Builds a 32-bit image whose function registers `_except_handler4`
-/// inline, enters `__try` 0 around a call by storing its index at
-/// `[ebp-4]`, and leaves it by storing `-2`.
+/// The 32-bit runtime's handler for a scope table.
+#[derive(Clone, Copy)]
+enum Handler {
+    /// `_except_handler3`, whose outermost level is -1.
+    Eh3,
+    /// `_except_handler4`, whose outermost level is -2.
+    Eh4,
+}
+
+/// Builds a 32-bit image whose function registers a handler inline and calls
+/// inside `__try` 0.
+///
+/// It enters the `__try` by storing its index at `[ebp-4]`, and leaves it for
+/// the outermost level, which the older compiler sets with an `or`.
+///
+/// # Arguments
+///
+/// * `handler` - The handler.
 ///
 /// # Panics
 ///
 /// Never: the layout is fixed.
-fn seh32() -> Program {
+fn seh32(handler: Handler) -> Program {
     const IMAGE: u64 = 0x40_0000;
+    let (name, push, leave, header): (_, [u8; 2], [u8; 7], &[u32]) = match handler {
+        Handler::Eh3 => (
+            "_except_handler3",
+            [0x6a, 0xff],                               // ASM: push -1
+            [0x83, 0x4d, 0xfc, 0xff, 0x0f, 0x1f, 0x00], // ASM: or dword [ebp-4], -1; nop dword [eax]
+            &[],
+        ),
+        Handler::Eh4 => (
+            "_except_handler4",
+            [0x6a, 0xfe],                               // ASM: push -2
+            [0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff], // ASM: mov dword [ebp-4], -2
+            &[0xffff_fffe, 0, 0xffff_fffe, 0],
+        ),
+    };
+    let outermost = i32::from(push[1].cast_signed()).cast_unsigned();
     let mut bytes = vec![0xccu8; 0x2100];
     let code: &[(usize, &[u8])] = &[
-        (0x1000, &[0x55]),                                     // ASM: push ebp
-        (0x1001, &[0x8b, 0xec]),                               // ASM: mov ebp, esp
-        (0x1003, &[0x6a, 0xfe]),                               // ASM: push -2
-        (0x1005, &[0x68, 0x00, 0x20, 0x40, 0x00]),             // ASM: push 0x402000
-        (0x100a, &[0x68, 0x80, 0x11, 0x40, 0x00]),             // ASM: push 0x401180
-        (0x100f, &[0x64, 0xa1, 0x00, 0x00, 0x00, 0x00]),       // ASM: mov eax, fs:[0]
-        (0x1015, &[0x50]),                                     // ASM: push eax
+        (0x1000, &[0x55]),       // ASM: push ebp
+        (0x1001, &[0x8b, 0xec]), // ASM: mov ebp, esp
+        (0x1003, &push),
+        (0x1005, &[0x68, 0x00, 0x20, 0x40, 0x00]), // ASM: push 0x402000
+        (0x100a, &[0x68, 0x80, 0x11, 0x40, 0x00]), // ASM: push 0x401180
+        (0x100f, &[0x64, 0xa1, 0x00, 0x00, 0x00, 0x00]), // ASM: mov eax, fs:[0]
+        (0x1015, &[0x50]),                         // ASM: push eax
         (0x1016, &[0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00]), // ASM: mov dword [ebp-4], 0
-        (0x101d, &[0xe8, 0xde, 0x00, 0x00, 0x00]),             // ASM: call 0x401100
-        (0x1022, &[0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff]), // ASM: mov dword [ebp-4], -2
-        (0x1029, &[0x8b, 0xe5]),                               // ASM: mov esp, ebp
-        (0x102b, &[0x5d]),                                     // ASM: pop ebp
-        (0x102c, &[0xc3]),                                     // ASM: ret
-        (0x1030, &[0xb8, 0xff, 0xff, 0xff, 0xff]),             // ASM: mov eax, -1
-        (0x1035, &[0x8b, 0xe5]),                               // ASM: mov esp, ebp
-        (0x1037, &[0x5d]),                                     // ASM: pop ebp
-        (0x1038, &[0xc3]),                                     // ASM: ret
-        (0x1040, &[0xb8, 0x01, 0x00, 0x00, 0x00]),             // ASM: mov eax, 1
-        (0x1045, &[0xc3]),                                     // ASM: ret
-        (0x1100, &[0x33, 0xc0]),                               // ASM: xor eax, eax
-        (0x1102, &[0xc3]),                                     // ASM: ret
-        (0x1180, &[0xc3]),                                     // ASM: ret
+        (0x101d, &[0xe8, 0xde, 0x00, 0x00, 0x00]), // ASM: call 0x401100
+        (0x1022, &leave),
+        (0x1029, &[0x8b, 0xe5]),                   // ASM: mov esp, ebp
+        (0x102b, &[0x5d]),                         // ASM: pop ebp
+        (0x102c, &[0xc3]),                         // ASM: ret
+        (0x1030, &[0xb8, 0xff, 0xff, 0xff, 0xff]), // ASM: mov eax, -1
+        (0x1035, &[0x8b, 0xe5]),                   // ASM: mov esp, ebp
+        (0x1037, &[0x5d]),                         // ASM: pop ebp
+        (0x1038, &[0xc3]),                         // ASM: ret
+        (0x1040, &[0xb8, 0x01, 0x00, 0x00, 0x00]), // ASM: mov eax, 1
+        (0x1045, &[0xc3]),                         // ASM: ret
+        (0x1100, &[0x33, 0xc0]),                   // ASM: xor eax, eax
+        (0x1102, &[0xc3]),                         // ASM: ret
+        (0x1180, &[0xc3]),                         // ASM: ret
     ];
     for (at, b) in code {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
-    let table = [
-        0xffff_fffe_u32,
-        0,
-        0xffff_fffe,
-        0,
-        0xffff_fffe,
-        0x40_1040,
-        0x40_1030,
-    ];
+    let table = [header, &[outermost, 0x40_1040, 0x40_1030]].concat();
     for (k, v) in table.iter().enumerate() {
         bytes[0x2000 + 4 * k..0x2004 + 4 * k].copy_from_slice(&v.to_le_bytes());
     }
@@ -268,7 +290,13 @@ fn seh32() -> Program {
         Section::mapped(".text", IMAGE + 0x1000, 0x1000, 0x1000, false, true),
         Section::mapped(".rdata", IMAGE + 0x2000, 0x2000, 0x100, false, false),
     ];
-    Program::raw(bytes, Arch::X86, IMAGE, Some(IMAGE + 0x1000), sections)
+    let mut p = Program::raw(bytes, Arch::X86, IMAGE, Some(IMAGE + 0x1000), sections);
+    p.symbols.push(Symbol {
+        name: name.to_owned(),
+        addr: IMAGE + 0x1180,
+        kind: SymbolKind::Local,
+    });
+    p
 }
 
 /// A 32-bit `__try` is the instructions run while the frame's index is
@@ -280,7 +308,7 @@ fn seh32() -> Program {
 /// When the `__try` or the `__except` is missing.
 #[test]
 fn a_32_bit_try_level_is_a_try_except() {
-    let text = decompiled(&seh32(), 0x40_1000);
+    let text = decompiled(&seh32(Handler::Eh4), 0x40_1000);
     in_order(
         &text,
         &[
@@ -292,4 +320,16 @@ fn a_32_bit_try_level_is_a_try_except() {
             "}\n",
         ],
     );
+}
+
+/// Leaving a `__try` with `or dword [ebp-4], -1`, whose immediate is one
+/// byte, ends it like a store of the whole level.
+///
+/// # Panics
+///
+/// When the `__try` or the `__except` is missing.
+#[test]
+fn a_32_bit_try_level_left_with_an_or_is_a_try_except() {
+    let text = decompiled(&seh32(Handler::Eh3), 0x40_1000);
+    in_order(&text, &["__try {\n", "sub_401100(", "} __except ("]);
 }
