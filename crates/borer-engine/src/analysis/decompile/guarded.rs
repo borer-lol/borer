@@ -71,7 +71,7 @@ impl Plan {
     /// * `f` - The function.
     /// * `guards` - Its guarded regions.
     fn of_funclets(program: &Program, analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
-        let by_parent = by_parent(program, analysis);
+        let by_parent = by_parent(analysis);
         let named = guards.iter().flat_map(|g| &g.clauses).flat_map(|c| {
             let filter = match c.kind {
                 ClauseKind::Except(filter) => filter,
