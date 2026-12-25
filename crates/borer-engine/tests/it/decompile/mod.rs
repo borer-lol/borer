@@ -44,6 +44,7 @@ mod results;
 mod rounding;
 mod shifts;
 mod sigstrings;
+mod slot_reads;
 mod solve;
 mod switches;
 mod tables;

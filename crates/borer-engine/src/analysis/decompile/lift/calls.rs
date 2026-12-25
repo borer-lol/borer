@@ -91,15 +91,7 @@ impl Exec<'_, '_> {
         let method = self.same_class(target);
         let stack: Vec<Expr> = self.outgoing_stack_args(target);
         let word = self.ctx.conv.word;
-        let first = self
-            .env
-            .sp
-            .map(|sp| sp + if self.forwarding { word } else { 0 } + self.ctx.conv.shadow);
-        for (i, e) in (0i64..).zip(&stack) {
-            let own = first.map(|f| f + i * word);
-            if matches!(e, Expr::Deref(a, _) if own.is_some_and(|o| **a == Expr::Sp(o))) {
-                continue;
-            }
+        for e in &stack {
             self.note_escape(e);
         }
         let n = self.names();

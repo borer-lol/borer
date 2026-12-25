@@ -460,6 +460,8 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
 /// A choice lands no lower than its arms do, less a parameter, and anywhere
 /// once one has no floor or may hold an address stored earlier.
 ///
+/// A loaded one handed to a callee is not the address of the slot it was loaded from.
+///
 /// # Panics
 ///
 /// When a floor is another.
@@ -481,7 +483,9 @@ fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
     assert_eq!(either(param.clone(), param.clone()), None);
     let loaded = Expr::Deref(Box::new(param), super::Ty::U64);
     let result = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
-    for unknown in [Expr::Var(Key::Slot(-0x28)), loaded, result] {
+    let spilled = Expr::Deref(Box::new(Expr::Sp(-0x28)), super::Ty::U64);
+    assert_eq!(spilled.frame_escape(&held, Some(-0x78)), None);
+    for unknown in [Expr::Var(Key::Slot(-0x28)), spilled, loaded, result] {
         assert_eq!(either(unknown, Expr::Sp(-0x18)), None);
     }
 }
