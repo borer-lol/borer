@@ -78,7 +78,7 @@ fn rejoin(s: &mut Stmt) -> bool {
 ///
 /// * `a` - One list.
 /// * `b` - The other.
-fn same(a: &[Stmt], b: &[Stmt]) -> bool {
+pub(super) fn same(a: &[Stmt], b: &[Stmt]) -> bool {
     let text = |list: &[Stmt]| {
         let mut out = String::new();
         super::super::print::stmts(list, 0, &mut out);
