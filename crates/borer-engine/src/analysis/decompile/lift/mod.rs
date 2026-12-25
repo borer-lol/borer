@@ -750,11 +750,14 @@ pub(super) struct BlockOut {
     pub unmodeled: usize,
 }
 
-/// Which slots a callee may read.
+/// Which slots a read of the frame may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlotUse {
-    /// Any slot (the stack pointer is unknown at the call).
+    /// Any slot: the read's own address may name each.
     All,
+    /// What a callee may see where the stack pointer is unknown: any slot
+    /// may hold an argument of it.
+    Callee,
     /// Offsets in `lo..hi` (the outgoing stack-argument window).
     Window(i64, i64),
 }
