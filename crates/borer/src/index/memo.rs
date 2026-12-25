@@ -15,13 +15,14 @@ use super::{CodeIndex, IndexKey, index_key, load_from};
 /// worked out once per analysis.
 ///
 /// The key hashes every byte of the program and renders its whole symbol
-/// and section tables, which every `grep` paid for again.
+/// and section tables, which every `grep` paid for again, and a build for
+/// a second time after the look for a file it could read.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - Its analysis, whose packs are part of the key.
-fn key(program: &Program, analysis: &Analysis) -> IndexKey {
+pub(super) fn key(program: &Program, analysis: &Analysis) -> IndexKey {
     *analysis
         .derived
         .get_or_build("index_key", (), || index_key(program, &analysis.packs))
@@ -98,8 +99,9 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// When a read of an unchanged file reads it again, a rewrite is not
-    /// seen, an older copy stays held, or a removed file is still found.
+    /// When the build's key is not kept, a read of an unchanged file reads
+    /// it again, a rewrite is not seen, an older copy stays held, or a
+    /// removed file is still found.
     #[test]
     fn a_rewritten_index_replaces_the_copy_held() {
         let dir = std::env::temp_dir().join(format!("borer_memo_{}", std::process::id()));
@@ -108,6 +110,8 @@ mod tests {
         let program = Program::raw(vec![0xc3; 0x10], Arch::X86_64, 0, Some(0x1000), vec![text]);
         let analysis = Analysis::default();
         let index = build(&program, &analysis, &Overlay::default());
+        let keys = analysis.derived.held("index_key");
+        assert_eq!(keys, 1, "a build keeps the key it worked out");
         let path = dir.join(index.key.file_name());
         save_to(&index, &path).expect("writes");
 

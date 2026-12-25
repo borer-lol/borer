@@ -426,7 +426,7 @@ pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeI
         })
         .collect();
     CodeIndex {
-        key: index_key(program, &analysis.packs),
+        key: memo::key(program, analysis),
         postings: trigram_postings(&functions),
         functions,
     }
