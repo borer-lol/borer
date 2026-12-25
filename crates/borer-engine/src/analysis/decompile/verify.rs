@@ -1312,7 +1312,7 @@ fn straight_line(
 ///
 /// * `instrs` - The block's instructions.
 /// * `width` - The register width, 32 or 64.
-pub(super) fn written_registers(instrs: &[Instruction], width: u8) -> Vec<Register> {
+fn written_registers(instrs: &[Instruction], width: u8) -> Vec<Register> {
     let mut written = Vec::new();
     let mut info = InstructionInfoFactory::new();
     for i in instrs {
