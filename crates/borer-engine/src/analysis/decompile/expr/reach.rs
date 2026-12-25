@@ -410,12 +410,23 @@ impl Expr {
     }
 
     /// Tells whether the value is no address into this frame, whatever ran
-    /// before: it is made of parameters, constants and strings alone, where
-    /// a load or a register may hand back an address stored earlier.
+    /// before: it is made of parameters, constants, strings and truth values
+    /// alone, where a load or a register may hand back an address stored
+    /// earlier.
     pub(in crate::analysis::decompile) fn never_frame(&self) -> bool {
-        !self.mem_dependent()
-            && self.min_sp().is_none()
-            && !self.any_var(&|k| !matches!(k, Key::Param(_)))
+        match self {
+            Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::FConst(..)
+            | Expr::Cond(_)
+            | Expr::Var(Key::Param(_)) => true,
+            Expr::Var(_) | Expr::Sp(_) | Expr::Deref(..) => false,
+            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => a.never_frame() && b.never_frame(),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.never_frame()
+            }
+            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().all(Expr::never_frame),
+        }
     }
 
     /// Tells whether a frame address is a choice, alone or with an index:
