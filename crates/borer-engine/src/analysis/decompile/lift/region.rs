@@ -464,15 +464,18 @@ impl Exec<'_, '_> {
 
     /// Tells whether a call has to leave a slot's pending value in the text:
     /// the callee may reach it, or the call loses it
-    /// ([`Exec::lost_to_call`]) and a block reads the slot
-    /// ([`Ctx::slot_readers`]; a call ends its own block).
+    /// ([`Exec::lost_to_call`]) and something after the call's block, which
+    /// the call ends, may read the slot ([`BlockFacts::past_calls`]).
     ///
     /// # Arguments
     ///
     /// * `o` - The slot's offset.
     pub(super) fn kept_past_call(&self, o: i64) -> bool {
-        let read = self.ctx.slot_readers.blocks.as_ref();
-        self.exposed(o) || self.lost_to_call(o) && read.is_none_or(|read| read.contains(&o))
+        let read = || {
+            self.past_calls
+                .is_none_or(|(slots, b)| slots.contains(b, o))
+        };
+        self.exposed(o) || self.lost_to_call(o) && read()
     }
 
     /// Lifts a push: moves the stack pointer down a word and stores there,

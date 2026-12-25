@@ -753,6 +753,69 @@ fn a_slot_of_an_earlier_block_is_stored_before_a_call_at_an_unknown_depth() {
     );
 }
 
+/// So is one the code after it may read through an index, which names no
+/// slot of its own.
+#[test]
+fn slots_read_through_an_index_are_stored_before_a_call_at_an_unknown_depth() {
+    let code = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp,esp
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0xc7, 0x45, 0xf0, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-0x10],5
+        0xc7, 0x45, 0xf4, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-0xc],7
+        0x8b, 0x45, 0x08, // ASM: mov eax,[ebp+8]
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x02, // ASM: je 0x40101d
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x0e, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x8b, 0x4d, 0x08, // ASM: mov ecx,[ebp+8]
+        0x83, 0xe1, 0x01, // ASM: and ecx,1
+        0x8b, 0x44, 0x8d, 0xf0, // ASM: mov eax,[ebp+ecx*4-0x10]
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+        0xcc, 0xcc, // ASM: int3; int3
+        0xff, 0x05, 0x00, 0x20, 0x40, 0x00, // ASM: inc dword [0x402000]
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&raw::image(Arch::X86, &code, &[0; 4]), 0x40_1000);
+    ordered(&text, "= 5;", "sub_401030(");
+    ordered(&text, "= 7;", "sub_401030(");
+}
+
+/// An argument an earlier call took and the caller popped is no read of the
+/// later call's, whose depth is unknown, nor of anything after it.
+#[test]
+fn a_popped_argument_is_not_stored_before_a_call_at_an_unknown_depth() {
+    let mut code = vec![
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp,esp
+        0x6a, 0x07, // ASM: push 7
+        0x6a, 0x06, // ASM: push 6
+        0xe8, 0x24, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0x8b, 0x45, 0x08, // ASM: mov eax,[ebp+8]
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x02, // ASM: je 0x401018
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x23, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc); // ASM: int3
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0xa3, 0x00, 0x20, 0x40, 0x00, // ASM: mov [0x402000],eax
+        0xc3, // ASM: ret
+        0xcc, 0xcc, // ASM: int3; int3
+        0xff, 0x05, 0x00, 0x20, 0x40, 0x00, // ASM: inc dword [0x402000]
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&raw::image(Arch::X86, &code, &[0; 4]), 0x40_1000);
+    ordered(&text, "sub_401030(6, 7);", "sub_401040(");
+    assert!(!text.contains("= 6;"), "{text}");
+}
+
 /// Without a handler to read it, a slot no callee may change stays the
 /// value it was given, across a call as well.
 #[test]

@@ -224,8 +224,11 @@ struct Ctx<'a> {
     /// `__except` body, a catch's continuation), each with the protected
     /// blocks whose frame it starts from ([`guarded::Plan::roots`]).
     eh_roots: Vec<(usize, Vec<usize>)>,
-    /// Who reads the function's slots by name ([`settle_slots`]).
-    slot_readers: SlotReaders,
+    /// The slots a handler may read, in the function or a funclet of it
+    /// ([`settle_slots`]): any instruction before it may be the one that
+    /// throws, so a store to one is written where it happens
+    /// ([`lift::Exec::slot_write`]).
+    handler_slots: BTreeSet<i64>,
     /// A Go function's stack-growth check ([`go_stack_check`]): the address
     /// of its `jbe` to the `runtime.morestack` call, which the lifter takes
     /// as never taken, and the header's note of what was folded.
@@ -732,7 +735,7 @@ fn new_ctx<'a>(
         probe: None,
         seh_frame: false,
         eh_roots: Vec::new(),
-        slot_readers: SlotReaders::default(),
+        handler_slots: BTreeSet::new(),
         go_check: None,
         params: Vec::new(),
         declared: BTreeMap::new(),
@@ -1465,7 +1468,7 @@ fn decompile_in<L: Lifter>(
     ctx.float_params = params.floats.clone();
     ctx.frame.solve(&ctx.overlay.choices);
     ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
-    live.slots = settle_slots(&mut ctx, &mut recorded, &succs, &ins, &plan.funclets);
+    settle_slots(&mut ctx, &mut live, &mut recorded, &succs, &ins, &plan)?;
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &recorded);
     let (in_envs, processed, recorded, assumes) =
         dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);

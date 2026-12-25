@@ -1066,6 +1066,7 @@ fn on_bare_emit(
         regs: Vec::new(),
         need: Vec::new(),
         slots: None,
+        past_calls: None,
     };
     let n = preds.len();
     let blocks: Vec<super::BasicBlock> = (0..n)

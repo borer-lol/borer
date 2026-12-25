@@ -297,7 +297,7 @@ pub(super) fn run_block_env<L: Lifter>(
     let processed = st.processed;
     let phi = |out: &Env| phi_keys(out, succs, ins, live, processed, None);
     let live_out = |k: Key| succs.iter().any(|&s| live.is_live(s, k));
-    let facts = block_facts::<L>(ctx, st.code, &st.succs, &st.live.need, st.assumes, i);
+    let facts = block_facts::<L>(ctx, st.code, &st.succs, st.live, st.assumes, i);
     let mut out = L::exec_block(
         ctx,
         &st.code[i],
