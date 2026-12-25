@@ -473,6 +473,23 @@ fn a_vfp_compare_keeps_what_changes_before_it_is_read() {
     }
 }
 
+/// A single that comes in a core register is compared as the float its bits
+/// are: the text declares the parameter an integer, which C would convert.
+#[test]
+fn a_vfp_compare_reads_a_core_register_by_its_bits() {
+    let code = [
+        0xee00_0a10, // ASM: vmov s0, r0
+        0xeeb4_0a60, // ASM: vcmp.f32 s0, s1
+        0xe3a0_0000, // ASM: mov r0, #0
+        0xeef1_fa10, // ASM: vmrs APSR_nzcv, fpscr
+        0xc3a0_0001, // ASM: movgt r0, #1
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    replayed(Code::Arm(&code));
+    let text = lifted_words(Arch::Arm, &code);
+    assert!(text.contains("isgreater(*(float*)&a1, a3)"), "{text}");
+}
+
 /// `vmrs` after a compare the lifter leaves as assembly does not read the
 /// compare before it.
 #[test]
