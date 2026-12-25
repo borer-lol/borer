@@ -999,12 +999,16 @@ impl Exec<'_, '_> {
         };
         if let Some(group) = group {
             let bits = pass.map_or(word, |p| p.bits(word));
-            self.ctx
-                .result_groups
-                .insert(callee.to_owned(), (group, bits.max(8)));
+            let noted = (group, bits.max(8));
+            let was = self.ctx.result_groups.insert(callee.to_owned(), noted);
+            self.ctx.memo.results_replaced += usize::from(was.is_some_and(|w| w != noted));
         }
         if let Some(spelled) = spelled {
-            self.ctx.result_types.insert(callee.to_owned(), spelled);
+            let was = self
+                .ctx
+                .result_types
+                .insert(callee.to_owned(), spelled.clone());
+            self.ctx.memo.results_replaced += usize::from(was.is_some_and(|w| w != spelled));
         }
     }
 
