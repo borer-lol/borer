@@ -154,7 +154,7 @@ impl Exec<'_, '_> {
         let shown = n.key(raxk);
         emit_line!(self, format!("{shown} = {callee}({});", args.join(", ")));
         self.record(EffectKind::Unmodeled);
-        self.after_call(false);
+        self.after_call(false, 0);
         self.preserved.clear();
         self.env.result_in_rax = true;
     }

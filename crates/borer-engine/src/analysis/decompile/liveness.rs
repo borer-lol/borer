@@ -20,17 +20,27 @@ pub(super) struct Live {
     pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
     pub(super) slots: Option<SlotLive>,
-    /// Slots live at each block's exit, its handlers' among them, where a
-    /// call at an unknown stack pointer reads only what it was handed: those
-    /// the block's call may not lose (`Exec::kept_past_call`). `None` treats
-    /// every slot as live.
-    pub(super) past_calls: Option<SlotLive>,
+    /// Slots live at each block's exit, for the call that ends it; `None`
+    /// treats every slot as live.
+    pub(super) past_calls: Option<PastCalls>,
+}
+
+/// The slots live at each block's exit, its handlers' among them, where a
+/// call at an unknown stack pointer reads only what it was handed.
+#[derive(Debug)]
+pub(super) struct PastCalls {
+    /// Those a call that loses its slots has to leave in the text
+    /// (`Exec::kept_past_call`).
+    pub(super) lost: SlotLive,
+    /// Those of them a read names or its index steps up to: what a call may
+    /// not drop of its own stack arguments (`Exec::handed_over`).
+    pub(super) passed: SlotLive,
 }
 
 /// The slots live at one point of each block, its entry
 /// ([`slot_liveness`]) or its exit ([`SlotLive::joined`]): one row of bits
 /// per block over the offsets the blocks touch.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct SlotLive {
     /// The offsets the blocks touch, ascending: bit `i` of a row stands
     /// for `universe[i]`.
@@ -481,15 +491,17 @@ fn widen_slots(recorded: &mut [SlotRec]) {
         r.frame_reads.cover(&span, reach);
         let covered = r.frame_reads.covered();
         for (seen, before) in r.frame_reads.reads() {
-            if let SlotUse::Window(lo, _) = *seen {
-                r.uses.extend(
-                    near(lo, 0)
-                        .filter(|&(&o, &len)| {
-                            o.saturating_add(len) > lo && covered.get(&o).is_none_or(|t| t > before)
-                        })
-                        .map(|(&o, _)| o),
-                );
-            }
+            let lo = match *seen {
+                SlotUse::Window(lo, _) | SlotUse::All(lo) => lo,
+                SlotUse::Callee => continue,
+            };
+            r.uses.extend(
+                near(lo, 0)
+                    .filter(|&(&o, &len)| {
+                        o.saturating_add(len) > lo && covered.get(&o).is_none_or(|t| t > before)
+                    })
+                    .map(|(&o, _)| o),
+            );
         }
     }
 }
@@ -646,7 +658,7 @@ fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
     let mut claims: BTreeMap<usize, (usize, lift::StoreCount)> = BTreeMap::new();
     for (seen, before) in frame.reads() {
         let (a, b) = match *seen {
-            SlotUse::All | SlotUse::Callee => (0, universe.len()),
+            SlotUse::All(_) | SlotUse::Callee => (0, universe.len()),
             SlotUse::Window(lo, hi) => (
                 universe.partition_point(|&o| o < lo),
                 universe.partition_point(|&o| o < hi),
@@ -1563,7 +1575,7 @@ mod tests {
                         .map(|(&o, _)| o)
                         .collect();
                     let seen: Vec<i64> = match cu {
-                        SlotUse::All | SlotUse::Callee => universe.iter().copied().collect(),
+                        SlotUse::All(_) | SlotUse::Callee => universe.iter().copied().collect(),
                         SlotUse::Window(lo, hi) => universe.range(*lo..*hi).copied().collect(),
                     };
                     u.extend(seen.into_iter().filter(|o| !before.contains(o)));
@@ -1622,7 +1634,7 @@ mod tests {
             })
             .collect();
         recorded[2].frame_reads = frame(&[SlotUse::Window(-40, -8)], &[-16]);
-        recorded[5].frame_reads = frame(&[SlotUse::All], &[-48, -340]);
+        recorded[5].frame_reads = frame(&[SlotUse::All(-200)], &[-48, -340]);
         let succs: Vec<Vec<usize>> = (0..12)
             .map(|b| match b {
                 3 => vec![4, 1],
@@ -1785,7 +1797,7 @@ mod tests {
                     .filter(|&(&o, &len)| whole(o, len))
                     .map(|(&o, _)| o)
                     .collect();
-                if let SlotUse::Window(lo, _) = *seen {
+                if let SlotUse::Window(lo, _) | SlotUse::All(lo) = *seen {
                     for (&o, &len) in span.range(..lo) {
                         if o.saturating_add(len) > lo && !covered.contains(&o) {
                             seen_by_reads.insert(o);
@@ -1843,7 +1855,7 @@ mod tests {
         for k in 0..=stores {
             while draw.below(3) == 0 {
                 let seen = match draw.below(3) {
-                    0 => SlotUse::All,
+                    0 => SlotUse::All(draw.pick(&OFFSETS)),
                     1 => SlotUse::Window(draw.pick(&OFFSETS), i64::MAX),
                     _ => {
                         let lo = draw.pick(&OFFSETS);

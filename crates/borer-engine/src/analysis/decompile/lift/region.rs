@@ -43,8 +43,10 @@ pub(super) enum Region {
     Span(i64, i64),
     /// Those that end past an offset.
     From(i64),
-    /// Every one.
-    Any,
+    /// Every one, its address having no floor ([`Expr::frame_floor`]). With
+    /// the offset it starts at where its index only steps up
+    /// ([`Expr::frame_start`]), `i64::MIN` where nothing says one.
+    Any(i64),
 }
 
 impl Region {
@@ -58,7 +60,7 @@ impl Region {
         match self {
             Region::Span(lo, hi) => start < hi && lo < end,
             Region::From(lo) => end > lo,
-            Region::Any => true,
+            Region::Any(_) => true,
         }
     }
 
@@ -97,7 +99,7 @@ impl Region {
     fn first(self) -> i64 {
         match self {
             Region::Span(lo, _) | Region::From(lo) => lo.saturating_sub(STORE_BYTES_MAX),
-            Region::Any => i64::MIN,
+            Region::Any(_) => i64::MIN,
         }
     }
 
@@ -105,7 +107,7 @@ impl Region {
     fn end(self) -> Bound<i64> {
         match self {
             Region::Span(_, hi) => Bound::Excluded(hi),
-            Region::From(_) | Region::Any => Bound::Included(i64::MAX),
+            Region::From(_) | Region::Any(_) => Bound::Included(i64::MAX),
         }
     }
 
@@ -114,7 +116,7 @@ impl Region {
         match self {
             Region::Span(lo, hi) => SlotUse::Window(lo, hi),
             Region::From(lo) => SlotUse::Window(lo, i64::MAX),
-            Region::Any => SlotUse::All,
+            Region::Any(start) => SlotUse::All(start),
         }
     }
 }
@@ -474,11 +476,86 @@ impl Exec<'_, '_> {
     /// * `o` - The slot's offset.
     pub(super) fn kept_past_call(&self, o: i64) -> bool {
         let read = || {
-            self.past_calls
-                .filter(|_| self.ahead.is_last())
-                .is_none_or(|(slots, b)| slots.contains(b, o))
+            self.past_call()
+                .is_none_or(|(slots, b)| slots.lost.contains(b, o))
         };
         self.exposed(o) || self.lost_to_call(o) && read()
+    }
+
+    /// Returns the slots something after the current call may read, with the
+    /// block's row in them; `None` where every slot counts as read, as in the
+    /// middle of a block.
+    fn past_call(&self) -> Option<(&PastCalls, usize)> {
+        self.past_calls.filter(|_| self.ahead.is_last())
+    }
+
+    /// Tells whether a slot's value ends at a call: the call loses it
+    /// ([`Exec::lost_to_call`]), or took it for good
+    /// ([`Exec::handed_over`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - How many stack arguments the call shows
+    ///   ([`Exec::rendered_arg`]).
+    pub(super) fn ends_at_call(&self, o: i64, rendered: usize) -> bool {
+        self.lost_to_call(o) || self.handed_over(o, rendered)
+    }
+
+    /// Tells whether a call takes a slot's pending value as a stack argument
+    /// the text shows there, and nothing of the function reads it after.
+    ///
+    /// A stack argument is the callee's from the call on, so a later call has
+    /// none of it without a new store. A value left pending would be written
+    /// out once what it reads changes, or before an access that may reach any
+    /// slot. A store some of whose bytes the call did not take stays, for the
+    /// call they are meant for.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - How many stack arguments the call shows
+    ///   ([`Exec::rendered_arg`]).
+    pub(super) fn handed_over(&self, o: i64, rendered: usize) -> bool {
+        let bits = self.env.slot_bits.get(&o).copied().unwrap_or(0);
+        let last = o.saturating_add(self.stored_bytes(o, bits) - 1);
+        self.env.vals.contains_key(&Key::Slot(o))
+            && self.rendered_arg(o, rendered)
+            && self.rendered_arg(last, rendered)
+            && self
+                .past_call()
+                .is_some_and(|(slots, b)| !slots.passed.contains(b, o))
+    }
+
+    /// Lifts a pop: reads the word at the stack pointer into the operand and
+    /// moves the stack pointer up past it.
+    ///
+    /// A word popped into a register nothing reads later is no read of its
+    /// slot: `pop ecx` after a call only takes its argument off the stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `word` - The bytes popped.
+    /// * `ty` - Their type.
+    pub(super) fn pop(&mut self, instr: &Instruction, word: i64, ty: Ty) {
+        let unread = (instr.op0_kind() == OpKind::Register)
+            .then(|| self.canon(instr.op0_register()))
+            .filter(|k| self.dead_reg(*k));
+        match (self.sp_slot(), unread) {
+            (Some(sp), _) => {
+                let read = self.slot_use.contains_key(&sp);
+                let v = self.slot_read(sp, ty);
+                if unread.is_some() && !read {
+                    self.slot_use.remove(&sp);
+                }
+                self.env.sp = sp.checked_add(word);
+                self.pop_arg(word);
+                self.write_op0(instr, v);
+            }
+            (None, Some(k)) => self.clobber(k),
+            (None, None) => self.unmodeled(instr),
+        }
     }
 
     /// Lifts a push: moves the stack pointer down a word and stores there,
@@ -964,7 +1041,7 @@ impl Exec<'_, '_> {
         if reads {
             match place {
                 Some((at, len)) => self.settle_load(at, *len),
-                None => self.settle_region(Region::Any, false),
+                None => self.settle_region(Region::Any(i64::MIN), false),
             }
         }
         if writes {
@@ -973,7 +1050,7 @@ impl Exec<'_, '_> {
             }
             match place {
                 Some((at, len)) => self.settle_store(at, *len),
-                None => self.settle_region(Region::Any, true),
+                None => self.settle_region(Region::Any(i64::MIN), true),
             }
             self.protect_memory();
         }
@@ -1208,7 +1285,7 @@ impl Exec<'_, '_> {
                 .filter(|&(_, access)| repeats(instr) || access_reads(access))
                 .filter_map(|(place, _)| match place {
                     Some((at, len)) => self.read_region(&at, len),
-                    None => Some(Region::Any),
+                    None => Some(Region::Any(i64::MIN)),
                 })
                 .collect(),
             None => return false,
@@ -1333,7 +1410,8 @@ impl Exec<'_, '_> {
         let held = &self.env.pointers;
         addr.frame_base(held)?;
         let Some(lo) = addr.frame_floor(held).filter(|_| !backward) else {
-            return Some(Region::Any);
+            let start = addr.frame_start(held).filter(|_| !backward);
+            return Some(Region::Any(start.unwrap_or(i64::MIN)));
         };
         let len = match len {
             Some(Expr::Const(n)) => i64::try_from(*n).ok(),

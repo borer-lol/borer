@@ -466,6 +466,38 @@ impl Expr {
         }
     }
 
+    /// Returns the lowest frame offset an address reaches where an index added
+    /// to it only steps up: an array's own address stays in the array, however
+    /// large the index (`&local_40 + a1 * 8`).
+    ///
+    /// The index is taken so although nothing says it is not negative, which
+    /// [`Expr::frame_floor`] does not do; one that takes a frame address off
+    /// is the distance to some other object. One known to step down, or that
+    /// reads a variable that holds a frame address, may reach anywhere.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the address may land anywhere or is no frame address.
+    pub(in crate::analysis::decompile) fn frame_start(&self, held: &FramePointers) -> Option<i64> {
+        let up = |by: &Expr| {
+            !negated(by)
+                && !matches!(by, Expr::Const(c) if *c > SMALL)
+                && !by.any_var(&|k| held.holds(k))
+        };
+        match self {
+            Expr::Bin(Op::Add | Op::Or, l, r) => match (l.frame_base(held), r.frame_base(held)) {
+                (Some(_), None) if up(r) => l.frame_start(held),
+                (None, Some(_)) if up(l) => r.frame_start(held),
+                (Some(_) | None, Some(_) | None) => None,
+            },
+            _ => self.frame_floor(held),
+        }
+    }
+
     /// Returns the lowest frame offset a frame address may land on: its base,
     /// less an index subtracted from it.
     ///

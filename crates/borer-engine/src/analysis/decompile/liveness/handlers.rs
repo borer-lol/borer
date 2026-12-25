@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
+use super::{Live, PastCalls, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::guarded::Plan;
@@ -121,7 +121,9 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 /// one of which may be its argument. What such a call reads itself is no
 /// more than the slots whose address escaped: taken to read every slot, one
 /// call would have every store of the function written, old arguments
-/// included.
+/// included. Of the stack arguments a call took, a read at an index of no
+/// known bound keeps only those from its own address up: it reads its array,
+/// not the outgoing words below.
 ///
 /// # Arguments
 ///
@@ -130,7 +132,9 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 /// * `live` - The liveness, whose slots are set here.
 /// * `recorded` - The first dataflow round's block records, widened in
 ///   place ([`widen_slots`]), their calls then narrowed
-///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)).
+///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)), and
+///   then their indexed reads
+///   ([`FrameReads::narrow_indexed`](lift::FrameReads::narrow_indexed)).
 /// * `succs` - Successor block indices per block.
 /// * `plan` - The function's guarded regions, for the functions the runtime
 ///   runs on its frame.
@@ -160,7 +164,7 @@ pub(in crate::analysis::decompile) fn settle_slots(
     }
     let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
     let past = |entries: &SlotLive| (entries.joined(&succs), entries.joined(&roots));
-    let (exits, handlers) = if narrowed {
+    let (lost, handlers) = if narrowed {
         past(&slot_liveness(recorded, &succs)?)
     } else {
         past(&every)
@@ -168,8 +172,17 @@ pub(in crate::analysis::decompile) fn settle_slots(
     let slots = handlers.universe.iter().copied();
     ctx.handler_slots
         .extend(slots.filter(|&o| handlers.contains(0, o)));
+    let mut indexed = false;
+    for r in recorded.iter_mut() {
+        indexed |= r.frame_reads.narrow_indexed();
+    }
+    let passed = if indexed {
+        slot_liveness(recorded, &succs)?.joined(&succs)
+    } else {
+        lost.clone()
+    };
     live.slots = Some(every);
-    live.past_calls = Some(exits);
+    live.past_calls = Some(PastCalls { lost, passed });
     Some(())
 }
 

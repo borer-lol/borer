@@ -1036,7 +1036,8 @@ impl Exec<'_, '_> {
     /// written in this block inside the outgoing argument window, is stored
     /// so the callee and the code after the call see it, except the ones the
     /// call renders as its arguments, which the reader sees there and which
-    /// the callee owns from then on.
+    /// the callee owns from then on. One the code reads again is written out
+    /// too where the callee may change what it reads.
     ///
     /// The registers the transfer reads (its argument registers, its other
     /// operands, the registers its target is computed from) keep their
@@ -1112,7 +1113,7 @@ impl Exec<'_, '_> {
             self.write_out_for_call(r, &held);
         }
         let reach = self.env.callee_reach(self.ctx.conv, rendered);
-        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.rendered_arg(*o, rendered));
+        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.handed_over(*o, rendered));
         let vals = self.env.vals.iter();
         let memory: Vec<Key> = vals
             .filter(|(k, v)| outlives(k) && (v.mem_dependent() || !passed(k)))
@@ -1343,7 +1344,7 @@ impl Exec<'_, '_> {
 
     /// Forgets what a call destroyed: volatile registers (rax excepted when
     /// the callee hands it back untouched), the flags, and every slot whose
-    /// value does not outlive it ([`Exec::lost_to_call`]). The
+    /// value does not outlive it ([`Exec::ends_at_call`]). The
     /// direction flag comes back clear, as the ABI requires of a callee,
     /// nothing written before the call is set for the next one, and the
     /// registers it clobbered are recorded as such ([`Env::clobbered`]).
@@ -1351,7 +1352,9 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `keep_rax` - The callee preserves rax.
-    pub(super) fn after_call(&mut self, keep_rax: bool) {
+    /// * `rendered` - How many stack arguments the call shows
+    ///   ([`Exec::rendered_arg`]).
+    pub(super) fn after_call(&mut self, keep_rax: bool, rendered: usize) {
         self.env.df = Some(false);
         self.env.fresh.clear();
         self.args_short = false;
@@ -1362,7 +1365,7 @@ impl Exec<'_, '_> {
         }
         self.flags = Flags::Unknown;
         let slots = self.env.slot_bits.keys().copied();
-        let dead: Vec<i64> = slots.filter(|o| self.lost_to_call(*o)).collect();
+        let dead: Vec<i64> = slots.filter(|o| self.ends_at_call(*o, rendered)).collect();
         for o in dead {
             self.env.vals.remove(&Key::Slot(o));
             self.env.slot_bits.remove(&o);
@@ -2301,7 +2304,7 @@ impl Exec<'_, '_> {
         } else {
             None
         };
-        self.after_call(preserves);
+        self.after_call(preserves, rendered);
         if result == Some(rax)
             && let Some(c) = self.result_class(target, reached, arg0_class.as_deref())
         {

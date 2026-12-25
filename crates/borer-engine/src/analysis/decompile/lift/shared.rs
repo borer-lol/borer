@@ -130,7 +130,7 @@ impl FrameReads {
     pub(in crate::analysis::decompile) fn narrow_calls(&mut self, floor: Option<i64>) -> bool {
         let mut narrowed = false;
         self.reads.retain_mut(|(seen, _)| match seen {
-            SlotUse::All | SlotUse::Window(..) => true,
+            SlotUse::All(_) | SlotUse::Window(..) => true,
             SlotUse::Callee => {
                 narrowed = true;
                 if let Some(f) = floor {
@@ -139,6 +139,26 @@ impl FrameReads {
                 floor.is_some()
             }
         });
+        narrowed
+    }
+
+    /// Narrows what a read at an index of no known bound sees, any slot, to
+    /// those from where it starts up.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was such a read.
+    pub(in crate::analysis::decompile) fn narrow_indexed(&mut self) -> bool {
+        let mut narrowed = false;
+        for (seen, _) in &mut self.reads {
+            match *seen {
+                SlotUse::All(start) if start > i64::MIN => {
+                    *seen = SlotUse::Window(start, i64::MAX);
+                    narrowed = true;
+                }
+                SlotUse::All(_) | SlotUse::Callee | SlotUse::Window(..) => {}
+            }
+        }
         narrowed
     }
 
