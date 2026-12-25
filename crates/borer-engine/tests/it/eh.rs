@@ -53,6 +53,34 @@ fn an_itanium_landing_pad_is_a_catch() {
     );
 }
 
+/// A landing pad's test of a negative filter, an exception specification,
+/// written in one byte is not the test of the type whose number that byte
+/// is: the `catch` of type 255 keeps its own code.
+///
+/// # Panics
+///
+/// When the `catch` runs the specification's code.
+#[test]
+fn a_negative_filter_takes_no_catch_s_code() {
+    let pad = [
+        0x81, 0xfa, 0xff, 0x00, 0x00, 0x00, // ASM: cmp edx, 255
+        0x74, 0x06, // ASM: je 0x104e
+        0x83, 0xfa, 0xff, // ASM: cmp edx, -1
+        0x74, 0x07, // ASM: je 0x1054
+        0xc3, // ASM: ret
+        0xb8, 0x02, 0x00, 0x00, 0x00, // ASM: mov eax, 2
+        0xc3, // ASM: ret
+        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax, 3
+        0xc3, // ASM: ret
+    ];
+    let p = crate::lsda::throwing_to(&pad, &[0xff, 0x01, 0x00], true);
+    let text = decompiled(&p, 0x1000);
+    in_order(&text, &["try {\n", "} catch (type_255) {\n"]);
+    let body = text.split_once("catch (type_255) {").map_or("", |(_, b)| b);
+    let body = body.split_once('}').map_or("", |(b, _)| b);
+    assert!(body.contains("return 2;"), "{text}");
+}
+
 /// The code of [`seh64`]'s guarded function: a call the scope table
 /// guards, and the `__except` body that returns -1.
 const SEH64_CALL: &[(usize, &[u8])] = &[
@@ -991,14 +1019,17 @@ fn a_decompile_knows_the_parents_of_a_cleanup_from_the_load() {
 enum Handler {
     /// `_except_handler3`, whose outermost level is -1.
     Eh3,
+    /// `_except_handler3` around a second `__try` inside the first, entered
+    /// by storing its index as one byte.
+    Eh3Nested,
     /// `_except_handler4`, whose outermost level is -2.
     Eh4,
 }
 
 /// Builds a 32-bit image whose function registers a handler inline and calls
-/// inside `__try` 0.
+/// inside each `__try`.
 ///
-/// It enters the `__try` by storing its index at `[ebp-4]`, and leaves it for
+/// It enters a `__try` by storing its index at `[ebp-4]`, and leaves it for
 /// the outermost level, which the older compiler sets with an `or`. Only
 /// `_except_handler3` has a name: the other's table is read without one.
 ///
@@ -1011,18 +1042,41 @@ enum Handler {
 /// Never: the layout is fixed.
 fn seh32(handler: Handler) -> Program {
     const IMAGE: u64 = 0x40_0000;
-    let (push, leave, header): ([u8; 2], [u8; 7], &[u32]) = match handler {
-        Handler::Eh3 => (
-            [0x6a, 0xff],                               // ASM: push -1
-            [0x83, 0x4d, 0xfc, 0xff, 0x0f, 0x1f, 0x00], // ASM: or dword [ebp-4], -1; nop dword [eax]
+    const CALL: u8 = 0xe8; // ASM: call rel32
+    let enter: &[&[u8]] = match handler {
+        Handler::Eh3 | Handler::Eh4 => &[
+            &[0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00], // ASM: mov dword [ebp-4], 0
+        ],
+        Handler::Eh3Nested => &[
+            &[0x83, 0x65, 0xfc, 0x00], // ASM: and dword [ebp-4], 0
+            &[0xc6, 0x45, 0xfc, 0x01], // ASM: mov byte [ebp-4], 1
+        ],
+    };
+    let (push, leave, header): ([u8; 2], &[u8], &[u32]) = match handler {
+        Handler::Eh3 | Handler::Eh3Nested => (
+            [0x6a, 0xff],              // ASM: push -1
+            &[0x83, 0x4d, 0xfc, 0xff], // ASM: or dword [ebp-4], -1
             &[],
         ),
         Handler::Eh4 => (
-            [0x6a, 0xfe],                               // ASM: push -2
-            [0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff], // ASM: mov dword [ebp-4], -2
+            [0x6a, 0xfe],                                // ASM: push -2
+            &[0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff], // ASM: mov dword [ebp-4], -2
             &[0xffff_fffe, 0, 0xffff_fffe, 0],
         ),
     };
+    let mut body = Vec::new();
+    for store in enter {
+        body.extend_from_slice(store);
+        let next = 0x1016 + body.len() + 5;
+        body.push(CALL);
+        body.extend_from_slice(
+            &u32::try_from(0x1100 - next)
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
+    }
+    body.extend_from_slice(leave);
+    body.extend_from_slice(&[0x8b, 0xe5, 0x5d, 0xc3]); // ASM: mov esp, ebp; pop ebp; ret
     let outermost = i32::from(push[1].cast_signed()).cast_unsigned();
     let mut bytes = vec![0xccu8; 0x2100];
     let code: &[(usize, &[u8])] = &[
@@ -1033,18 +1087,17 @@ fn seh32(handler: Handler) -> Program {
         (0x100a, &[0x68, 0x80, 0x11, 0x40, 0x00]), // ASM: push 0x401180
         (0x100f, &[0x64, 0xa1, 0x00, 0x00, 0x00, 0x00]), // ASM: mov eax, fs:[0]
         (0x1015, &[0x50]),                         // ASM: push eax
-        (0x1016, &[0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00]), // ASM: mov dword [ebp-4], 0
-        (0x101d, &[0xe8, 0xde, 0x00, 0x00, 0x00]), // ASM: call 0x401100
-        (0x1022, &leave),
-        (0x1029, &[0x8b, 0xe5]),                   // ASM: mov esp, ebp
-        (0x102b, &[0x5d]),                         // ASM: pop ebp
-        (0x102c, &[0xc3]),                         // ASM: ret
+        (0x1016, &body),
         (0x1030, &[0xb8, 0xff, 0xff, 0xff, 0xff]), // ASM: mov eax, -1
         (0x1035, &[0x8b, 0xe5]),                   // ASM: mov esp, ebp
         (0x1037, &[0x5d]),                         // ASM: pop ebp
         (0x1038, &[0xc3]),                         // ASM: ret
         (0x1040, &[0xb8, 0x01, 0x00, 0x00, 0x00]), // ASM: mov eax, 1
         (0x1045, &[0xc3]),                         // ASM: ret
+        (0x1050, &[0xb8, 0xfe, 0xff, 0xff, 0xff]), // ASM: mov eax, -2
+        (0x1055, &[0x8b, 0xe5]),                   // ASM: mov esp, ebp
+        (0x1057, &[0x5d]),                         // ASM: pop ebp
+        (0x1058, &[0xc3]),                         // ASM: ret
         (0x1100, &[0x33, 0xc0]),                   // ASM: xor eax, eax
         (0x1102, &[0xc3]),                         // ASM: ret
         (0x1180, &[0xc3]),                         // ASM: ret
@@ -1052,7 +1105,11 @@ fn seh32(handler: Handler) -> Program {
     for (at, b) in code {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
-    let table = [header, &[outermost, 0x40_1040, 0x40_1030]].concat();
+    let nested: &[u32] = match handler {
+        Handler::Eh3Nested => &[0, 0x40_1040, 0x40_1050],
+        Handler::Eh3 | Handler::Eh4 => &[],
+    };
+    let table = [header, &[outermost, 0x40_1040, 0x40_1030], nested].concat();
     for (k, v) in table.iter().enumerate() {
         bytes[0x2000 + 4 * k..0x2004 + 4 * k].copy_from_slice(&v.to_le_bytes());
     }
@@ -1061,7 +1118,7 @@ fn seh32(handler: Handler) -> Program {
         Section::mapped(".rdata", IMAGE + 0x2000, 0x2000, 0x100, false, false),
     ];
     let mut p = Program::raw(bytes, Arch::X86, IMAGE, Some(IMAGE + 0x1000), sections);
-    if matches!(handler, Handler::Eh3) {
+    if matches!(handler, Handler::Eh3 | Handler::Eh3Nested) {
         p.symbols.push(Symbol {
             name: "_except_handler3".to_owned(),
             addr: IMAGE + 0x1180,
@@ -1104,4 +1161,28 @@ fn a_32_bit_try_level_is_a_try_except() {
 fn a_32_bit_try_level_left_with_an_or_is_a_try_except() {
     let text = decompiled(&seh32(Handler::Eh3), 0x40_1000);
     in_order(&text, &["__try {\n", "sub_401100(", "} __except ("]);
+}
+
+/// A nested `__try` entered by storing its index as one byte guards the call
+/// after the store, inside the `__try` around it.
+///
+/// # Panics
+///
+/// When a `__try` or an `__except` is missing or misplaced.
+#[test]
+fn a_32_bit_try_level_stored_as_a_byte_is_a_try_except() {
+    let text = decompiled(&seh32(Handler::Eh3Nested), 0x40_1000);
+    in_order(
+        &text,
+        &[
+            "__try {\n",
+            "sub_401100(",
+            "__try {\n",
+            "sub_401100(",
+            "} __except (",
+            "// runs sub_401050 @",
+            "} __except (",
+            "// runs sub_401030 @",
+        ],
+    );
 }

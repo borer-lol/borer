@@ -14,6 +14,21 @@ const LSDA: u64 = 0x2100;
 /// The one landing pad both call sites name, inside the function.
 const PAD: u64 = FUNC + 0x40;
 
+/// Builds the image of [`throwing_to`] whose pad returns 1 and catches the
+/// one type the table names, then cleans up.
+///
+/// # Arguments
+///
+/// * `eh_frame` - Whether the image carries the `.eh_frame` section at all.
+///
+/// # Panics
+///
+/// When the fixture layout arithmetic overflows a conversion.
+pub(crate) fn throwing(eh_frame: bool) -> Program {
+    let pad = [0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]; // ASM: mov eax,1; ret
+    throwing_to(&pad, &[0x01, 0x01, 0x00, 0x00], eh_frame)
+}
+
 /// Builds a 64-bit image whose `.text` is one throwing function and whose
 /// `.eh_frame` ties it to a two-call-site LSDA.
 ///
@@ -25,6 +40,8 @@ const PAD: u64 = FUNC + 0x40;
 ///
 /// # Arguments
 ///
+/// * `pad` - The code of the landing pad.
+/// * `actions` - The action table, whose first record is the first site's.
 /// * `eh_frame` - Whether the image carries the `.eh_frame` section at all.
 ///
 /// # Panics
@@ -34,13 +51,13 @@ const PAD: u64 = FUNC + 0x40;
     clippy::expect_used,
     reason = "a fixture that does not parse has no useful recovery"
 )]
-pub(crate) fn throwing(eh_frame: bool) -> Program {
+pub(crate) fn throwing_to(pad: &[u8], actions: &[u8], eh_frame: bool) -> Program {
     let mut text: Vec<u8> = vec![0xcc; 0x100];
     text[0..5].copy_from_slice(&[0xbf, 0x07, 0x00, 0x00, 0x00]); // ASM: mov edi,7
     text[5..10].copy_from_slice(&[0xe8, 0x20, 0x00, 0x00, 0x00]); // ASM: call +0x20
     text[10..16].copy_from_slice(&[0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90]); // ASM: xor eax,eax; ret
     let pad_off = usize::try_from(PAD - FUNC).expect("fits");
-    text[pad_off..pad_off + 6].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax,1; ret
+    text[pad_off..pad_off + pad.len()].copy_from_slice(pad);
 
     let mut eh: Vec<u8> = Vec::new();
     let cie: Vec<u8> = vec![
@@ -68,7 +85,6 @@ pub(crate) fn throwing(eh_frame: bool) -> Program {
             table.push(u8::try_from(*v).expect("fits"));
         }
     }
-    let actions: [u8; 4] = [0x01, 0x01, 0x00, 0x00];
     let lsda_len = 4 + 1 + table.len() + actions.len();
     let base = LSDA + u64::try_from(lsda_len + 4).expect("fits");
     let ttype_off = u8::try_from(base - (LSDA + 3)).expect("fits");
@@ -78,7 +94,7 @@ pub(crate) fn throwing(eh_frame: bool) -> Program {
     eh.push(0x01);
     eh.push(u8::try_from(table.len()).expect("fits"));
     eh.extend_from_slice(&table);
-    eh.extend_from_slice(&actions);
+    eh.extend_from_slice(actions);
     eh.extend_from_slice(&i32::try_from(base).expect("fits").to_le_bytes());
     eh.extend_from_slice(&EH.to_le_bytes());
     eh.extend_from_slice(&(base + 16).to_le_bytes());
