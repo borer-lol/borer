@@ -266,6 +266,23 @@ impl Line<'_> {
         self.toks.get(k).is_some_and(|t| t.lex == Lex::Punct) && self.word(k) == p
     }
 
+    /// Returns token `k` when it is punctuation, and an empty text for any
+    /// other token or past the end.
+    ///
+    /// Read once, it tells a token from several operators; [`Self::is`]
+    /// reads it again for each.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The token's index.
+    pub(super) fn punct(&self, k: usize) -> &str {
+        self.toks
+            .get(k)
+            .filter(|t| t.lex == Lex::Punct)
+            .and_then(|t| self.text.get(t.at..t.end))
+            .unwrap_or("")
+    }
+
     /// Returns the index of the token that starts at byte `at`.
     ///
     /// The tokens are in order of their first byte, so this is a binary
@@ -290,13 +307,15 @@ impl Line<'_> {
     pub(super) fn closing(&self, open: usize) -> Option<usize> {
         let mut depth = 0usize;
         for k in open..self.toks.len() {
-            if self.is(k, "(") || self.is(k, "[") {
-                depth += 1;
-            } else if self.is(k, ")") || self.is(k, "]") {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(k);
+            match self.punct(k) {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(k);
+                    }
                 }
+                _ => {}
             }
         }
         None

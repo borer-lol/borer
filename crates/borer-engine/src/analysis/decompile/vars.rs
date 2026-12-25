@@ -593,14 +593,12 @@ fn occs(
     let mut eqs: Vec<usize> = Vec::new();
     let mut compound: Option<usize> = None;
     for k in start..end {
-        if l.is(k, "(") || l.is(k, "[") {
-            depth += 1;
-        } else if l.is(k, ")") || l.is(k, "]") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && l.is(k, "=") {
-            eqs.push(k);
-        } else if depth == 0 && compound.is_none() && COMPOUND.iter().any(|c| l.is(k, c)) {
-            compound = Some(k);
+        match l.punct(k) {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
+            "=" if depth == 0 => eqs.push(k),
+            p if depth == 0 && compound.is_none() && COMPOUND.contains(&p) => compound = Some(k),
+            _ => {}
         }
     }
     if let (Some(&last), None) = (eqs.last(), compound) {
