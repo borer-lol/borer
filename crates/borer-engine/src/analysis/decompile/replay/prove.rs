@@ -41,7 +41,6 @@ use super::super::lift::{
 };
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
-    written_registers,
 };
 use super::super::{Ctx, new_ctx};
 use super::frame;
@@ -2083,7 +2082,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             entry.flags = shape.clone();
         }
         let (env, probe, branch) = self.lift(code, entry, !whole)?;
-        let written_regs: Vec<Register> = written_registers(code, width);
+        let mut written_regs: Vec<Register> = Vec::new();
         let mut partial: BTreeSet<Register> = BTreeSet::new();
         let mut vectors: BTreeSet<Register> = BTreeSet::new();
         let mut info = InstructionInfoFactory::new();
@@ -2096,15 +2095,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     continue;
                 }
                 let r = u.register();
+                let root = if width == 32 {
+                    r.full_register32()
+                } else {
+                    r.full_register()
+                };
+                written_regs.push(root);
                 if r.is_xmm() || r.is_ymm() || r.is_zmm() {
                     vectors.insert(r.full_register());
                 }
                 if r.is_gpr() && r.size() < 4 {
-                    partial.insert(if width == 32 {
-                        r.full_register32()
-                    } else {
-                        r.full_register()
-                    });
+                    partial.insert(root);
                 }
             }
         }
