@@ -2043,21 +2043,13 @@ fn decompile_in<L: Lifter>(
                 .into_iter()
                 .chain(std::mem::take(&mut ctx.dispatches))
                 .collect(),
+            escapes: recorded.iter().map(|r| r.escapes).collect(),
             defs: recorded.into_iter().map(|r| r.stores).collect(),
             seh_frame: ctx.seh_frame,
             slot_bits: ctx
-                .declared
+                .slot_types
                 .iter()
-                .filter_map(|(k, ty)| match k {
-                    Key::Slot(o) => Some((*o, ty.bits())),
-                    Key::Reg(_)
-                    | Key::Tmp(_)
-                    | Key::Param(_)
-                    | Key::Global(..)
-                    | Key::A64(_)
-                    | Key::A32(_)
-                    | Key::Rv(_) => None,
-                })
+                .map(|(o, ty)| (*o, ty.bits()))
                 .collect(),
             reg_ty: ctx
                 .reg_ty

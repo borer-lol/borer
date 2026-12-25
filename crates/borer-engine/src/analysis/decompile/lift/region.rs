@@ -263,6 +263,15 @@ pub(in crate::analysis::decompile) struct CalleeReach {
 }
 
 impl CalleeReach {
+    /// Returns the bytes a call may write when other addresses escaped.
+    ///
+    /// # Arguments
+    ///
+    /// * `escapes` - What escaped.
+    pub(in crate::analysis::decompile) fn given(self, escapes: Escapes) -> CalleeReach {
+        CalleeReach { escapes, ..self }
+    }
+
     /// Returns the parts of the frame they make up.
     fn regions(self) -> impl Iterator<Item = Region> {
         let Escapes {

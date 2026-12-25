@@ -82,7 +82,7 @@ use super::floats::{
     agree, cast_float, float_arith, float_of, float_scale_at, float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
-use super::lift::region::{STORE_BYTES_MAX, Touch};
+use super::lift::region::{Escapes, STORE_BYTES_MAX, Touch};
 use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
@@ -207,6 +207,8 @@ pub(super) struct Witness {
     /// The stack slots each block stores a value to, by offset from the
     /// entry stack pointer, each with the longest store in bytes.
     pub(super) defs: Vec<BTreeMap<i64, i64>>,
+    /// The frame addresses that escaped on some path to each block's end.
+    pub(super) escapes: Vec<Escapes>,
     /// The function registers a structured exception handler, whose
     /// try-level stores the text leaves out ([`try_level_store`]).
     pub(super) seh_frame: bool,
@@ -1010,7 +1012,7 @@ fn replay_effects<L: Replay>(
         }
         out.blocks += 1;
         let before = mark(&out);
-        let checked = function.check(b, block, &mut room, &mut out);
+        let checked = function.vouched(b, block, &mut room, &mut out);
         match checked {
             Ok(_) => out.checked += 1,
             Err(why) => *out.skipped.entry(why).or_default() += 1,
@@ -2686,9 +2688,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let (code, sp) = self.admit(b)?;
         let end = End::of::<L>(code)?;
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
-        if !self.borne(b, out) {
-            return Err(edge::ASSUMED);
-        }
+        self.borne(b, out).then_some(()).ok_or(edge::ASSUMED)?;
         let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
@@ -2842,6 +2842,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 out.proved += 1;
                 return None;
             }
+            prove::Proof::Unknown(edge::CHANGED) => return Some(edge::CHANGED),
             prove::Proof::Unknown(why) => {
                 *out.unproved.entry(why).or_default() += 1;
                 return Some(why);

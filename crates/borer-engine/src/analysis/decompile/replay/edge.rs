@@ -20,14 +20,23 @@
 //! equality no such run bears out is not checked at all ([`ASSUMED`]),
 //! since every state it would be tried from rests on the equality. One
 //! state tests the equality; it does not prove it.
+//!
+//! What a callee writes is known on neither side, so a value left pending
+//! past a call as a read of a slot the callee may change compares with
+//! nothing. The machine read it before the call and the text reads it
+//! after, so a block that calls so is still tried, and where nothing else
+//! of it disagrees it counts as not checked
+//! ([`Function::saved_past_call`]).
 
 use std::collections::BTreeSet;
 
 use super::super::expr::{Flags, Key};
-use super::super::lift::EffectKind;
+use super::super::lift::{Callee, EffectKind};
 use super::super::liveness::WHOLE;
 use super::term::{self, Term};
 use super::{Bench, Claim, End, Function, Replay, Replayed, Transfer, Trial, low, mix};
+use crate::analysis::BasicBlock;
+use crate::analysis::render::preserving_helper;
 use crate::emulate::Stop;
 use crate::fxmap::FxHashMap;
 use crate::num::lo8;
@@ -39,6 +48,10 @@ const GIVEN: &str = "the value the branch into the block gives it";
 /// Why a block is not checked when no run into it bore out the equality
 /// it starts under.
 pub(super) const ASSUMED: &str = "an equality at its start no run into it bore out";
+
+/// Why a block is not checked when the text reads a slot after the call
+/// ending it for a value the machine read before.
+pub(super) const CHANGED: &str = "a slot read past a call that may change it";
 
 /// Tells whether a fact's variable is held in the state and not in memory:
 /// a register, a parameter or a temporary.
@@ -235,6 +248,88 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             | None => self.width,
         };
         n.min(self.width)
+    }
+
+    /// Checks one block ([`Function::check`]) and refuses one whose claims
+    /// agree when a call may have changed a value it leaves: no claim
+    /// compares such a value ([`CHANGED`]), so they say too little of the
+    /// block. A claim that disagrees is told all the same.
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - The block's index.
+    /// * `block` - The block.
+    /// * `room` - Blocks still to be tried.
+    /// * `out` - Where the counts and disagreements go.
+    ///
+    /// # Returns
+    ///
+    /// `None` for a block proved, else why it is not.
+    ///
+    /// # Errors
+    ///
+    /// Why the block was not checked.
+    pub(super) fn vouched(
+        &self,
+        b: usize,
+        block: &BasicBlock,
+        room: &mut usize,
+        out: &mut Replayed,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let before = out.disagreements.len();
+        let why = self.check(b, block, room, out)?;
+        if why.is_some() && out.disagreements.iter().skip(before).all(|d| d.lane) {
+            self.saved_past_call(b)?;
+        }
+        Ok(why)
+    }
+
+    /// Checks that a block's call changes no slot a live value is still to
+    /// be read from after it ([`Env::reads_reached`](super::Env::reads_reached)).
+    /// What escaped is the block's own ([`Witness::escapes`](super::Witness::escapes)),
+    /// not what a path that made no such call adds where the two meet. A
+    /// helper that leaves its caller's frame alone changes none
+    /// ([`preserving_helper`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `b` - The block's index.
+    ///
+    /// # Errors
+    ///
+    /// [`CHANGED`] for a call that may.
+    pub(super) fn saved_past_call(&self, b: usize) -> Result<(), &'static str> {
+        let last = self.code.get(b).and_then(|code| code.last());
+        if last.is_none_or(|i| L::transfer(i) != Transfer::Call) {
+            return Ok(());
+        }
+        let mut effects = self.effects.get(b).into_iter().flatten().rev();
+        let spares = effects.find_map(|e| {
+            if let EffectKind::Call(c) = &e.kind {
+                Some(matches!(c.callee, Callee::Direct(t)
+                    if preserving_helper(self.analysis, self.overlay, t)))
+            } else {
+                None
+            }
+        });
+        if spares == Some(true) {
+            return Ok(());
+        }
+        let w = self.w;
+        let escapes = w.escapes.get(b).copied().unwrap_or_default();
+        let changed = |s: usize| {
+            w.ins.get(s).is_some_and(|env| {
+                let reach = env.callee_reach(w.conv, 0).given(escapes);
+                let mut live = env.vals.iter().filter(|&(&k, _)| w.live.is_live(s, k));
+                live.any(|(_, v)| env.reads_reached(v, reach))
+            })
+        };
+        let mut after = self.succs.get(b).into_iter().flatten().copied();
+        if after.any(changed) {
+            Err(CHANGED)
+        } else {
+            Ok(())
+        }
     }
 
     /// Tells whether the equality block `s` starts under is one a run into
