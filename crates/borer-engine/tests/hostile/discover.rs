@@ -397,10 +397,9 @@ fn wide_text(callees: usize) -> Program {
 #[test]
 fn a_walker_allocates_nothing_image_sized() {
     let _held = serial();
-    let p = wide_text(256);
     let heap = |lanes: usize| {
         let cap = Workers(NonZeroUsize::new(lanes).expect("lanes"));
-        let (a, extra) = comparable(|| cap.within(|| Analysis::compute(&p)));
+        let (_, a, extra) = comparable(|| wide_text(256), |p| cap.within(|| Analysis::compute(p)));
         assert!(
             a.function(IMAGE_BASE + 0x1000 + 0x1_0000 + 255 * 16)
                 .is_some()
@@ -471,14 +470,19 @@ fn a_section_table_that_overstates_code_sizes_no_bits() {
         &[],
     );
     let heap = |bytes: Vec<u8>| {
-        let p = Program::from_bytes(PathBuf::from("table.exe"), bytes).expect("the image loads");
+        let (p, a, extra) = comparable(
+            || {
+                Program::from_bytes(PathBuf::from("table.exe"), bytes.clone())
+                    .expect("the image loads")
+            },
+            Analysis::compute,
+        );
         let code = p.sections.iter().filter(|s| s.executable).count();
         assert_eq!(
             code,
             if p.sections.len() == 14 { 14 } else { 1 },
             "every row is mapped"
         );
-        let (a, extra) = comparable(|| Analysis::compute(&p));
         let text = IMAGE_BASE + 0x1000..IMAGE_BASE + 0x10_1000;
         let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
         let inside = entries
@@ -616,9 +620,8 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
         )
     };
     let heap = |bytes: Vec<u8>| {
-        let p = load(bytes);
+        let (p, a, extra) = comparable(|| load(bytes.clone()), Analysis::compute);
         let words = p.relocated_words().len();
-        let (a, extra) = comparable(|| Analysis::compute(&p));
         let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
         (words, extra, entries)
     };

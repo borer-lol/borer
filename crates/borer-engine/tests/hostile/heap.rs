@@ -34,26 +34,30 @@ pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, counts.peak)
 }
 
-/// Runs `f` twice and reports the most heap the second run held, to compare
-/// with another run's.
+/// Runs `run` on two fresh inputs and reports the most heap the second run
+/// held, to compare with another's.
 ///
 /// The first run pays for what a process builds once, and every block
 /// resized is charged as one that moved, so the peak depends neither on the
 /// tests run before nor on what the system heap has free beside a block.
+/// An input may keep results, an `Analysis` does, so each run gets its own
+/// and the second does the whole work again.
 ///
 /// # Arguments
 ///
-/// * `f` - The work to measure.
+/// * `fresh` - Builds an input, outside the measured run.
+/// * `run` - The work to measure.
 ///
 /// # Returns
 ///
-/// The second run's result and the extra bytes at its peak.
-pub(crate) fn comparable<T>(f: impl Fn() -> T) -> (T, usize) {
-    f();
+/// The second run's input, its result and the extra bytes at its peak.
+pub(crate) fn comparable<S, T>(fresh: impl Fn() -> S, run: impl Fn(&S) -> T) -> (S, T, usize) {
+    run(&fresh());
+    let input = fresh();
     AS_MOVED.store(true, Ordering::Relaxed);
-    let run = measured(f);
+    let (out, peak) = measured(|| run(&input));
     AS_MOVED.store(false, Ordering::Relaxed);
-    run
+    (input, out, peak)
 }
 
 /// Runs `f` and reports the heap it left held.
@@ -226,7 +230,7 @@ fn the_counter_charges_a_real_realloc_by_whether_it_moved() {
 }
 
 /// A peak to compare counts both blocks of one that grows, moved or not,
-/// and nothing a first run builds for the process.
+/// and what the input keeps, but nothing kept for the process.
 ///
 /// The peak of a plain run counts the kept block, and one block of a buffer
 /// the system heap grows in place. One comparison of two such peaks failed
@@ -236,13 +240,14 @@ fn a_peak_to_compare_counts_a_grown_block_as_moved() {
     static KEPT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let _serial = serial();
     let mib = 1 << 20;
-    let (_, peak) = comparable(|| {
+    let (_, _, peak) = comparable(std::sync::OnceLock::<Vec<u8>>::new, |input| {
         let kept = KEPT.get_or_init(|| Vec::with_capacity(8 * mib));
+        let held = input.get_or_init(|| Vec::with_capacity(2 * mib));
         let mut grown: Vec<u8> = Vec::with_capacity(4 * mib);
         grown.reserve_exact(4 * mib + 8);
-        kept.capacity() + grown.capacity()
+        kept.capacity() + held.capacity() + grown.capacity()
     });
-    let both = 8 * mib + 8;
+    let both = 2 * mib + 8 * mib + 8;
     assert!(
         (both - 65_536..both + 65_536).contains(&peak),
         "the peak was {peak}, not {both}"

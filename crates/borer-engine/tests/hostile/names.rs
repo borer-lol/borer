@@ -1240,8 +1240,8 @@ fn bound_signatures_stay_within_the_name_and_heap_bars() {
         let mut rdata: String = (0..BOUND).map(text).collect();
         assert_eq!(rdata.len(), width * BOUND);
         rdata.push_str(&"\0".repeat((1 << 20) - rdata.len()));
-        let p = referencing(BOUND, rdata.as_bytes(), |k| [width * k, width * k]);
-        let (a, extra) = comparable(|| Analysis::compute(&p));
+        let image = || referencing(BOUND, rdata.as_bytes(), |k| [width * k, width * k]);
+        let (p, a, extra) = comparable(image, Analysis::compute);
         let longest = a
             .functions
             .iter()

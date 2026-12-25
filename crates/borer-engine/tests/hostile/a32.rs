@@ -343,10 +343,15 @@ fn many_holders_spanning_many_starts_stay_small() {
 /// When one gives no text or the longer takes more.
 fn assert_flags_stay_small(sizes: [u32; 2], build: impl Fn(u32) -> Vec<u32>) {
     let [short, long] = sizes.map(|size| {
-        let code = build(size).iter().flat_map(|w| w.to_le_bytes()).collect();
-        let p = image(code, Arch::Arm);
-        let a = Analysis::compute(&p);
-        let (text, heap) = comparable(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+        let analyzed = || {
+            let code = build(size).iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = image(code, Arch::Arm);
+            let a = Analysis::compute(&p);
+            (p, a)
+        };
+        let (_, text, heap) = comparable(analyzed, |(p, a)| {
+            decompile(p, a, &Overlay::default(), ENTRY)
+        });
         assert!(text.is_some_and(|t| !t.is_empty()), "size {size}");
         heap
     });
