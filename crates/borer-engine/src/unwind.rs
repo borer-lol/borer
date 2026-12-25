@@ -45,6 +45,27 @@ const IP_MAP_MAX: u32 = 1 << 16;
 /// The `FuncInfo` magic numbers `__CxxFrameHandler3` accepts.
 const MAGIC: std::ops::RangeInclusive<u32> = 0x1993_0520..=0x1993_0522;
 
+/// The bits of the unwind info's first byte below its flags, its version.
+const VERSION_BITS: u32 = 3;
+/// The unwind code of a pushed register.
+const PUSH_NONVOL: u8 = 0;
+/// The unwind code of an allocation too long for [`ALLOC_SMALL`].
+const ALLOC_LARGE: u8 = 1;
+/// The unwind code of an allocation whose length it holds itself.
+const ALLOC_SMALL: u8 = 2;
+/// The unwind code of the frame register's setting.
+const SET_FPREG: u8 = 3;
+/// The unwind code of a register stored within reach of one operand.
+const SAVE_NONVOL: u8 = 4;
+/// The unwind code of a register stored past that.
+const SAVE_NONVOL_FAR: u8 = 5;
+/// The unwind code of an epilogue's place, in version 2.
+const EPILOG: u8 = 6;
+/// The unwind code of a vector register stored within reach of one operand.
+const SAVE_XMM128: u8 = 8;
+/// The unwind code of a vector register stored past that.
+const SAVE_XMM128_FAR: u8 = 9;
+
 /// A funclet the tables name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Funclet {
@@ -141,10 +162,9 @@ fn named(program: &Program) -> Vec<Funclet> {
 /// Tells whether the x64 exception table registers a handler for the code
 /// at `va`, understood or not.
 ///
-/// The entry is found by the binary search Windows dispatches an exception
-/// with, in the file's own table: the loader keeps no handler of an entry
-/// past the heap bar or of unwind info whose version it does not know. The
-/// flags sit in the same bits in every version. A chained or indirect entry
+/// It reads the file's own table ([`runtime_function`]): the loader keeps no
+/// handler of an entry past the heap bar or of unwind info whose version it
+/// does not know. The flags sit in the same bits in every version. A chained or indirect entry
 /// leaves the handler to another one, and counts as registering it.
 ///
 /// # Arguments
@@ -157,12 +177,31 @@ fn named(program: &Program) -> Vec<Funclet> {
 /// `Some(false)` without a table or an entry covering `va`, `None` when the
 /// entry or its unwind info cannot be read.
 pub(crate) fn registers_handler(program: &Program, va: u64) -> Option<bool> {
+    let Some((_, unwind)) = runtime_function(program, va)? else {
+        return Some(false);
+    };
+    let head = *program.read_va(unwind, 1)?.first()?;
+    Some(unwind & 1 != 0 || head >> VERSION_BITS != 0)
+}
+
+/// Finds the x64 exception table's entry that covers `va`, by the binary
+/// search Windows dispatches an exception with.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `va` - The address.
+///
+/// # Returns
+///
+/// Where the entry's code begins and its unwind info's address, whose low
+/// bit marks an indirect entry; `Some(None)` without a table or an entry
+/// covering `va`, `None` when an entry cannot be read.
+fn runtime_function(program: &Program, va: u64) -> Option<Option<(u64, u64)>> {
     /// Bytes of one `RUNTIME_FUNCTION` entry.
     const ENTRY_LEN: u64 = 12;
-    /// The bits of the unwind info's first byte below its flags.
-    const VERSION_BITS: u32 = 3;
     let Some((table, len)) = program.headers.exception_table.filter(|_| program.is_64) else {
-        return Some(false);
+        return Some(None);
     };
     let field = |k: u64, at: u64| {
         let entry = table.checked_add(k.checked_mul(ENTRY_LEN)?)?;
@@ -179,14 +218,66 @@ pub(crate) fn registers_handler(program: &Program, va: u64) -> Option<bool> {
         }
     }
     let Some(entry) = from.checked_sub(1) else {
-        return Some(false);
+        return Some(None);
     };
     if field(entry, 4)? <= va {
-        return Some(false);
+        return Some(None);
     }
-    let unwind = field(entry, 8)?;
-    let head = *program.read_va(unwind, 1)?.first()?;
-    Some(unwind & 1 != 0 || head >> VERSION_BITS != 0)
+    Some(Some((field(entry, 0)?, field(entry, 8)?)))
+}
+
+/// Returns how far below its entry stack pointer an x64 function's frame
+/// lies, as its unwind info states it: the address the runtime hands a
+/// funclet of the function in `rdx`.
+///
+/// It is the stack pointer the prologue leaves, or, where the prologue sets
+/// a frame register, the stack pointer then: what it allocates later, the
+/// runtime does not count. The codes stand last instruction first.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// The bytes, or `None` where no unwind info of the function's own states
+/// them: none covers it, the entry is chained or indirect, or a code is not
+/// one a compiler's prologue has.
+pub(crate) fn frame_size(program: &Program, entry: u64) -> Option<i64> {
+    /// The flag of unwind info that continues another entry's.
+    const CHAINED: u8 = 4;
+    let (begin, unwind) = runtime_function(program, entry)??;
+    let &[first, _, count, _] = program.read_va(unwind, 4)?.first_chunk::<4>()?;
+    let version = first & ((1 << VERSION_BITS) - 1);
+    let chained = unwind & 1 != 0 || (first >> VERSION_BITS) & CHAINED != 0;
+    if begin != entry || chained || !(1..=2).contains(&version) {
+        return None;
+    }
+    let codes = program.read_va(unwind.checked_add(4)?, 2 * usize::from(count))?;
+    let mut codes = codes.as_chunks::<2>().0.iter().copied();
+    let mut size = 0i64;
+    while let Some([_, code]) = codes.next() {
+        let info = i64::from(code >> 4);
+        let mut operand = || Some(i64::from(u16::from_le_bytes(codes.next()?)));
+        match (code & 0xf, info) {
+            (PUSH_NONVOL, _) => size += 8,
+            (ALLOC_SMALL, _) => size += info * 8 + 8,
+            (ALLOC_LARGE, 0) => size += operand()? * 8,
+            (ALLOC_LARGE, 1) => size += operand()? + (operand()? << 16),
+            (SET_FPREG, _) => size = 0,
+            (SAVE_NONVOL | SAVE_XMM128, _) => {
+                operand()?;
+            }
+            (SAVE_NONVOL_FAR | SAVE_XMM128_FAR, _) => {
+                operand()?;
+                operand()?;
+            }
+            (EPILOG, _) if version == 2 => {}
+            _ => return None,
+        }
+    }
+    Some(size)
 }
 
 /// Lists where the functions the x64 exception tables name resume after
@@ -1061,7 +1152,7 @@ fn seh(program: &Program, parent: u64, data: u64) -> Option<Vec<Funclet>> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Funclet, continuations, funclets, guards};
+    use super::{Funclet, continuations, frame_size, funclets, guards};
     use crate::analysis::FuncletRole;
     use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
     use crate::headers::{ExceptionHandler, Headers};
@@ -1515,5 +1606,42 @@ mod tests {
             ]),
             "{found:x?}"
         );
+    }
+
+    /// A frame is as large as the codes of its function's own unwind info
+    /// add up to, but what follows a frame register's setting.
+    ///
+    /// # Panics
+    ///
+    /// When a size is misread, or one is claimed that nothing states.
+    #[test]
+    fn unwind_codes_state_a_frame() {
+        let size = |first: u8, codes: &[[u8; 2]]| {
+            let mut data = Vec::new();
+            for v in [0x1000u32, 0x1010, 0x200c] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            data.extend([first, 0x10, u8::try_from(codes.len()).unwrap_or(0), 0]);
+            data.extend(codes.concat());
+            let mut p = image(&data, None);
+            p.headers.exception_table = Some((BASE + 0x2000, 12));
+            frame_size(&p, BASE + 0x1000)
+        };
+        let small = [0x05, 0x52];
+        let push = [0x01, 0x50];
+        let far = [[0x10, 0x74], [0x08, 0x00]];
+        assert_eq!(size(0x01, &[]), Some(0));
+        assert_eq!(size(0x19, &[small, push]), Some(0x38));
+        assert_eq!(size(0x01, &[far[0], far[1], small, push]), Some(0x38));
+        let epilogues = [[0x01, 0x16], [0x20, 0x06]];
+        assert_eq!(size(0x02, &[epilogues[0], epilogues[1], push]), Some(8));
+        assert_eq!(size(0x01, &[[0x07, 0x01], [0x41, 0x00], push]), Some(0x210));
+        let large = [[0x07, 0x11], [0x10, 0x00], [0x02, 0x00]];
+        assert_eq!(size(0x01, &large), Some(0x2_0010));
+        let framed = [[0x0a, 0x02], [0x06, 0x03], push];
+        assert_eq!(size(0x01, &framed), Some(8));
+        assert_eq!(size(0x21, &[small]), None);
+        assert_eq!(size(0x01, &[[0x01, 0x0a]]), None);
+        assert_eq!(size(0x01, &[[0x07, 0x01]]), None);
     }
 }

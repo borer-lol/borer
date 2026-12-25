@@ -14,12 +14,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::cir;
 use crate::analysis::guards::{ClauseKind, Dialect, Guard};
 use crate::analysis::{Analysis, Function, Overlay, name_of};
+use crate::isa::Isa;
 use crate::isa::x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 use crate::program::Program;
+use crate::unwind::frame_size;
 
 /// Most blocks an Itanium landing pad's selector tests are followed
 /// through.
 const DISPATCH_MAX: usize = 16;
+/// Bytes of the caller's `ebp`, which a 32-bit prologue pushes and points
+/// its own at.
+const SAVED_EBP: i64 = 4;
 
 /// The guarded regions of one function, in its blocks.
 #[derive(Debug, Default)]
@@ -32,6 +37,9 @@ pub(super) struct Plan {
     /// The entries of the functions the runtime runs on this one's frame:
     /// its filters, `__finally` bodies, catch handlers and cleanups.
     pub(super) funclets: BTreeSet<u64>,
+    /// The register the runtime hands them the frame in, and the slot offset
+    /// it points at; `None` without funclets, or where nothing states it.
+    pub(super) handed: Option<(Register, i64)>,
 }
 
 impl Plan {
@@ -51,12 +59,17 @@ impl Plan {
     /// unwind are no clause of one, and name their parent themselves
     /// ([`Function::funclet`]).
     ///
+    /// A 64-bit funclet is handed the frame in `rdx`, as deep as the unwind
+    /// info says ([`frame_size`]), a 32-bit one the `ebp` its parent set in
+    /// its first two instructions.
+    ///
     /// # Arguments
     ///
+    /// * `program` - The loaded image.
     /// * `analysis` - Discovery results.
     /// * `f` - The function.
     /// * `guards` - Its guarded regions.
-    fn of_funclets(analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
+    fn of_funclets(program: &Program, analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
         let by_parent = analysis.derived.get_or_build("funclets_of", (), || {
             let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
             for g in &analysis.functions {
@@ -74,8 +87,17 @@ impl Plan {
             [c.funclet, filter]
         });
         let marked = by_parent.get(&f.entry).into_iter().flatten().copied();
+        let funclets: BTreeSet<u64> = named.flatten().chain(marked).collect();
+        let handed = match program.arch.isa().filter(|_| !funclets.is_empty()) {
+            Some(Isa::X86 { bits: 64 }) => {
+                frame_size(program, f.entry).map(|size| (Register::RDX, -size))
+            }
+            Some(Isa::X86 { .. }) => Some((Register::RBP, -SAVED_EBP)),
+            Some(Isa::A64 | Isa::A32 | Isa::Rv(_)) | None => None,
+        };
         Self {
-            funclets: named.flatten().chain(marked).collect(),
+            funclets,
+            handed,
             ..Self::default()
         }
     }
@@ -105,7 +127,7 @@ pub(super) fn plan(
     entry: usize,
 ) -> Plan {
     let guards = crate::analysis::guards::of(program, analysis, f);
-    let mut out = Plan::of_funclets(analysis, f, &guards);
+    let mut out = Plan::of_funclets(program, analysis, f, &guards);
     if guards.is_empty() {
         return out;
     }
@@ -117,8 +139,8 @@ pub(super) fn plan(
         .collect();
     let main = reach(succs, &[entry]);
     let x86 = match program.arch.isa() {
-        Some(crate::isa::Isa::X86 { bits }) => Some(bits),
-        Some(crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_)) | None => None,
+        Some(Isa::X86 { bits }) => Some(bits),
+        Some(Isa::A64 | Isa::A32 | Isa::Rv(_)) | None => None,
     };
     for g in &guards {
         let pad = g
