@@ -111,6 +111,28 @@ return saddo16(a1, a2) + parity8(a1) + uaddo64(a1, a2);
     assert_eq!(r.end, End::Returned(Some(2)));
 }
 
+/// `isunordered` answers 1 for a NaN on either side, and 0 for two numbers.
+///
+/// # Panics
+///
+/// When the run stops unchecked or returns another value.
+#[test]
+fn isunordered_asks_for_a_nan_on_either_side() {
+    let p = Program::raw_x64(&[0xc3; 0x10]);
+    let a = Analysis::compute(&p);
+    for (args, nan) in [
+        ("1.5, 2.5", 0),
+        ("NAN, 2.5", 1),
+        ("1.5, NAN", 1),
+        ("NAN, NAN", 1),
+    ] {
+        let source = format!("// signature: uint32_t f()\n\nreturn isunordered({args});\n");
+        let s = Script::read(&p, &a, &Overlay::default(), 0x1000, &source).unwrap();
+        let r = s.run(&[], &[], 100).unwrap();
+        assert_eq!(r.end, End::Returned(Some(nan)), "{args}");
+    }
+}
+
 /// On a 32-bit target an address wraps at 32 bits, as the machine's do:
 /// `((uint16_t*)a2)[a1]` with `a1` all ones reads the word before `a2`.
 ///
