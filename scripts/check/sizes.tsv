@@ -63,7 +63,7 @@ crates/borer-engine/src/analysis/decompile/replay.rs::packed_op#1	136
 crates/borer-engine/src/analysis/decompile/replay.rs::replay_effect#1	192
 crates/borer-engine/src/analysis/decompile/replay.rs::successor#1	313
 crates/borer-engine/src/analysis/decompile/replay.rs::trial#1	172
-crates/borer-engine/src/analysis/decompile/replay/prove.rs	1976
+crates/borer-engine/src/analysis/decompile/replay/prove.rs	1975
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::prove_or#1	298
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::step#1	250
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::successor_claims#1	159
