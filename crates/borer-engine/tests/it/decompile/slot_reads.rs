@@ -724,3 +724,31 @@ fn a_local_address_mixed_with_the_cookie_escapes() {
     let text = lifted(&p, 0x1_4000_1000);
     holds_lines(&text, &["rbx = local_10;", "return rbx;"]);
 }
+
+/// A call made where the stack pointer is unknown may change any slot, so
+/// one stored in an earlier block is written before it.
+#[test]
+fn a_slot_of_an_earlier_block_is_stored_before_a_call_at_an_unknown_depth() {
+    let code = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp,esp
+        0x83, 0xec, 0x10, // ASM: sub esp,0x10
+        0x8b, 0x45, 0x08, // ASM: mov eax,[ebp+8]
+        0x89, 0x45, 0xfc, // ASM: mov [ebp-4],eax
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x02, // ASM: je 0x401012
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x8b, 0x45, 0xfc, // ASM: mov eax,[ebp-4]
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3; int3; int3; int3
+        0xff, 0x05, 0x00, 0x20, 0x40, 0x00, // ASM: inc dword [0x402000]
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&raw::image(Arch::X86, &code, &[0; 4]), 0x40_1000);
+    holds_lines(
+        &text,
+        &["local_4 = a1;", "sub_401020();", "return local_4;"],
+    );
+}

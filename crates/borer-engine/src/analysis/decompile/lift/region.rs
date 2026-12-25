@@ -447,6 +447,20 @@ impl Exec<'_, '_> {
                     .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
     }
 
+    /// Tells whether a slot's value does not outlive a call: the callee may
+    /// reach it ([`Exec::exposed`]), it lies in the callee's home slots, or
+    /// an unknown stack pointer leaves open that it does.
+    ///
+    /// What a call forgets it writes out first, so both ask this.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn lost_to_call(&self, o: i64) -> bool {
+        let home = |sp: i64| (sp..sp.saturating_add(self.ctx.conv.shadow)).contains(&o);
+        self.exposed(o) || self.env.sp.is_none_or(home)
+    }
+
     /// Lifts a push: moves the stack pointer down a word and stores there,
     /// or only makes room where the register holds nothing
     /// ([`Exec::makes_room`]).
