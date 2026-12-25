@@ -417,16 +417,16 @@ impl Exec<'_, '_> {
                 .unwrap_or(0)
         };
         let variadic = !self.forwarding && self.callee_variadic(target);
-        let registers = self.ctx.conv.reg_args();
-        let short = self
-            .callee_reg_params(target)
-            .is_some_and(|n| n < registers);
+        let short = stated.is_none()
+            && set > 0
+            && !variadic
+            && self
+                .callee_reg_params(target)
+                .is_some_and(|n| n < self.ctx.conv.reg_args());
         let count = match stated {
             Some(c) if variadic => i64::from(c).max(set),
             Some(c) => i64::from(c),
-            None if self.bitness() == 32 || self.forwarding || short && !variadic => {
-                return Vec::new();
-            }
+            None if self.bitness() == 32 || self.forwarding || short => return Vec::new(),
             None => set,
         };
         let mut out = Vec::new();
