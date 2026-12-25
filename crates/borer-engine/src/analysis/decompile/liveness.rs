@@ -7,7 +7,7 @@ use super::lift::region::Escapes;
 use super::*;
 use handlers::eh_env;
 use readers::close_readers;
-use rounds::{Ran, Start};
+use rounds::{Lifts, Ran, Round, Start};
 
 mod handlers;
 mod readers;
@@ -969,6 +969,38 @@ pub(super) fn join_rebase(
     common?.iter().next().copied().map(Rebase::Alias)
 }
 
+/// Decides how the predecessors of a join that reads their flags make them
+/// agree: in place of what each compared ([`join_rebase`]), else in a fresh
+/// temporary under the join's condition.
+///
+/// # Arguments
+///
+/// * `ctx` - Per-function state, whose count a new temporary is taken from.
+/// * `active` - The predecessors that ran.
+/// * `outs` - OUT environments per block.
+/// * `recorded` - Each block's record.
+/// * `join` - The join's instructions.
+///
+/// # Returns
+///
+/// The way, or `None` when the join's condition is not known.
+fn agree_on_flags<L: Lifter>(
+    ctx: &mut Ctx<'_>,
+    active: &[usize],
+    outs: &[Env],
+    recorded: &[SlotRec],
+    join: &[L::Insn],
+) -> Option<Rebase> {
+    let shared = (active.len() > 1)
+        .then(|| join_rebase(active, outs, recorded, ctx.bitness))
+        .flatten();
+    shared.or_else(|| {
+        let cc = L::join_reader_cc(join)?;
+        ctx.tmp_count += 1;
+        Some(Rebase::Truth(cc, ctx.tmp_count))
+    })
+}
+
 /// Decides how flags that read a block's own temporaries reach the
 /// successor that reads them, and records it for the block's next lift.
 ///
@@ -1093,11 +1125,14 @@ thread_local! {
 /// * `live` - Liveness oracle for phi placement.
 /// * `edges` - Per block, what the equality branch into it establishes
 ///   ([`block_assumptions`]).
+/// * `earlier` - The round before this one over the same blocks. A block it
+///   last lifted from the state and facts the block is first reached with
+///   here keeps that lift ([`Round::take`]).
 ///
 /// # Returns
 ///
-/// `(IN environments, processed flags, slot records, equality facts)` per
-/// block. A block's fact is its edge's where this round's branch gives it
+/// What the round found per block, and what only a next round reads of its
+/// lifts. A block's fact is its edge's where this round's branch gives it
 /// too ([`held_fact`]), and none where its predecessor assigns the compared
 /// variable at its end: the branch read the value the variable held before,
 /// and says nothing of the one it holds in the block.
@@ -1108,7 +1143,8 @@ pub(super) fn dataflow<L: Lifter>(
     preds: &[Vec<usize>],
     live: &Live,
     edges: &[Option<Fact>],
-) -> (Vec<Env>, Vec<bool>, Vec<SlotRec>, Vec<Option<Fact>>) {
+    earlier: Option<(Round, Lifts)>,
+) -> (Round, Lifts) {
     let n = code.len();
     let mut ins: Vec<Env> = vec![Env::unknown(); n];
     let mut outs: Vec<Env> = vec![Env::unknown(); n];
@@ -1116,9 +1152,7 @@ pub(super) fn dataflow<L: Lifter>(
     let mut recorded: Vec<SlotRec> = vec![SlotRec::default(); n];
     let mut ran: Vec<Option<Ran>> = vec![None; n];
     let mut assumes = vec![None; n];
-    if n == 0 {
-        return (ins, processed, recorded, assumes);
-    }
+    let mut earlier = earlier.filter(|_| Round::holds(ctx));
     let mut passes = 0usize;
     let mut escapes_seen = ctx.escape_floor;
     let mut clock = 0u64;
@@ -1183,16 +1217,7 @@ pub(super) fn dataflow<L: Lifter>(
                         .any(|&p| matches!(ctx.rebase_flags[p], None | Some(Rebase::Held(_))))
                     && active.iter().all(|&p| outs[p].flags != Flags::Unknown)
                 {
-                    let how = if active.len() > 1 {
-                        join_rebase(&active, &outs, &recorded, ctx.bitness)
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        let cc = L::join_reader_cc(&code[b])?;
-                        ctx.tmp_count += 1;
-                        Some(Rebase::Truth(cc, ctx.tmp_count))
-                    });
+                    let how = agree_on_flags::<L>(ctx, &active, &outs, &recorded, &code[b]);
                     if let Some(how) = how {
                         for &p in &active {
                             ctx.rebase_flags[p] = Some(how);
@@ -1236,7 +1261,7 @@ pub(super) fn dataflow<L: Lifter>(
                 start.check(ctx, &last, &recorded[b], &outs[b]);
                 ran[b] = Some(last.under(now.floor));
             } else {
-                let lifted = start.run(ctx);
+                let lifted = start.run(ctx, earlier.as_mut());
                 (ran[b], recorded[b]) = (Some(lifted.ran), lifted.record);
                 changed |= outs[b].settle(lifted.out);
             }
@@ -1252,7 +1277,13 @@ pub(super) fn dataflow<L: Lifter>(
             break;
         }
     }
-    (ins, processed, recorded, assumes)
+    let round = Round {
+        ins,
+        processed,
+        recorded,
+        assumes,
+    };
+    (round, Lifts { outs, ran })
 }
 
 #[cfg(test)]
