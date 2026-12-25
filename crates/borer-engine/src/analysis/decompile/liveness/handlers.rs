@@ -12,7 +12,16 @@ use crate::analysis::decompile::lift::raising::{Depth, covered};
 use crate::analysis::decompile::lift::region::Escapes;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
-use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Register};
+use crate::isa::x86::{
+    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register,
+};
+use crate::num::lo32;
+
+/// How often [`frame_accesses`] runs a funclet's blocks, for each block.
+///
+/// A block runs again for a register or an offset another path adds, so only
+/// a loop that steps an address down comes this far.
+const VISITS_MAX: usize = 16;
 
 /// The state a block only the exception runtime enters starts from: every
 /// register and local its own value, on the frame the protected blocks
@@ -178,7 +187,7 @@ fn read_by_funclets(ctx: &Ctx<'_>, recorded: &[SlotRec], plan: &Plan) -> Option<
             return None;
         }
         if let Some(f) = ctx.analysis.function(entry) {
-            frame_accesses(ctx, f, given, &mut read);
+            frame_accesses(ctx, f, given, &mut read)?;
         }
     }
     let longest = read.named.values().copied().max().unwrap_or(0);
@@ -201,15 +210,208 @@ struct Accesses {
     from: Option<i64>,
 }
 
+impl Accesses {
+    /// Counts every slot from an offset up as read.
+    ///
+    /// # Arguments
+    ///
+    /// * `low` - The offset.
+    fn reach(&mut self, low: i64) {
+        self.from = min_opt(self.from, Some(low));
+    }
+}
+
+/// An address in the parent's frame a funclet's register holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// That of a slot offset.
+    At(i64),
+    /// One of no known offset, with the lowest it may be.
+    From(i64),
+}
+
+impl Held {
+    /// Returns the lowest offset it may be.
+    fn low(self) -> i64 {
+        match self {
+            Held::At(low) | Held::From(low) => low,
+        }
+    }
+
+    /// Returns the address a constant further up.
+    ///
+    /// # Arguments
+    ///
+    /// * `by` - The constant.
+    fn moved(self, by: i64) -> Held {
+        match self {
+            Held::At(o) => Held::At(o.saturating_add(by)),
+            Held::From(low) => Held::From(low.saturating_add(by)),
+        }
+    }
+
+    /// Returns what a register holds that holds either address, each on a
+    /// path of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other address.
+    fn joined(self, other: Held) -> Held {
+        if self == other {
+            self
+        } else {
+            Held::From(self.low().min(other.low()))
+        }
+    }
+}
+
+/// The registers of a funclet that hold an address in its parent's frame on
+/// some path to a point.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Registers {
+    /// Each full register, with the address.
+    frame: BTreeMap<Register, Held>,
+}
+
+impl Registers {
+    /// Returns what they hold where two paths meet.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What they hold on the other path.
+    fn joined(mut self, other: &Registers) -> Registers {
+        for (&r, &held) in &other.frame {
+            let entry = self.frame.entry(r).or_insert(held);
+            *entry = entry.joined(held);
+        }
+        self
+    }
+
+    /// Returns the frame address an instruction's memory operand names.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `bitness` - 32 or 64.
+    fn place(&self, i: &Instruction, bitness: u32) -> Option<Held> {
+        let base = self.frame.get(&i.memory_base().full_register())?;
+        let at = base.moved(crate::disasm::displacement(i, bitness));
+        Some(match i.memory_index() {
+            Register::None => at,
+            _ => Held::From(at.low()),
+        })
+    }
+
+    /// Returns the frame address an instruction leaves in the register it
+    /// writes: a copy, or one a constant away.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, its first operand that register.
+    /// * `place` - What its memory operand names ([`Registers::place`]).
+    fn result(&self, i: &Instruction, place: Option<Held>) -> Option<Held> {
+        let held = |r: Register| self.frame.get(&r.full_register()).copied();
+        let constant = || {
+            let by = i.try_immediate(1).ok()?;
+            Some(match i.op0_register().size() {
+                4 => i64::from(lo32(by).cast_signed()),
+                _ => by.cast_signed(),
+            })
+        };
+        let by = match i.mnemonic() {
+            Mnemonic::Lea => return place,
+            Mnemonic::Mov if i.op1_kind() == OpKind::Register => return held(i.op1_register()),
+            Mnemonic::Add => constant()?,
+            Mnemonic::Sub => constant()?.saturating_neg(),
+            Mnemonic::Inc => 1,
+            Mnemonic::Dec => -1,
+            _ => return None,
+        };
+        held(i.op0_register()).map(|h| h.moved(by))
+    }
+}
+
+/// The walk of a funclet's instructions, for what they access of its
+/// parent's frame.
+struct Walk {
+    /// The registers a call preserves, whole.
+    saved: Vec<Register>,
+    /// The frame the runtime hands over ([`Plan::handed`]), a slot offset.
+    home: i64,
+    /// 32 or 64.
+    bitness: u32,
+    /// A word's size in bytes.
+    word: i64,
+    /// Tells which registers an instruction reads and writes.
+    factory: InstructionInfoFactory,
+}
+
+impl Walk {
+    /// Runs one instruction.
+    ///
+    /// An address left in a register a call preserves is the funclet's own
+    /// way to the frame. One anywhere else is there to be passed on (`lea
+    /// rcx, [rdx+0x20]; jmp ~T`), and so is an address stored, but for the
+    /// frame itself, which a prologue saves.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `held` - What the registers hold, before it and then after it.
+    /// * `out` - Where its accesses are added.
+    fn step(&mut self, i: &Instruction, held: &mut Registers, out: &mut Accesses) {
+        let place = held.place(i, self.bitness);
+        let target = (i.op0_kind() == OpKind::Register).then(|| i.op0_register());
+        let result = target
+            .filter(|r| r.size() >= 4)
+            .and_then(|r| Some((r.full_register(), held.result(i, place)?)));
+        match place.filter(|_| i.mnemonic() != Mnemonic::Lea) {
+            Some(Held::At(at)) => {
+                let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
+                let bytes = if bytes == 0 { self.word } else { bytes };
+                let longest = out.named.entry(at).or_default();
+                *longest = (*longest).max(bytes);
+            }
+            Some(Held::From(low)) => out.reach(low),
+            None => {}
+        }
+        if let Some((_, address)) = result.filter(|(r, _)| !self.saved.contains(r)) {
+            out.reach(address.low());
+        }
+        let saves = i.mnemonic() == Mnemonic::Push || i.op0_kind() == OpKind::Memory;
+        let base = i.memory_base().full_register();
+        let used = self.factory.info(i).used_registers();
+        for r in used.iter().filter(|u| lift::access_reads(u.access())) {
+            let r = r.register().full_register();
+            let Some(&address) = held.frame.get(&r).filter(|_| r != base && result.is_none())
+            else {
+                continue;
+            };
+            if !(saves && address == Held::At(self.home)) {
+                out.reach(address.low());
+            }
+        }
+        for r in used.iter().filter(|u| lift::access_writes(u.access())) {
+            held.frame.remove(&r.register().full_register());
+        }
+        if matches!(
+            i.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            held.frame.retain(|r, _| self.saved.contains(r));
+        }
+        held.frame.extend(result);
+    }
+}
+
 /// Adds the accesses a funclet makes to its parent's frame.
 ///
 /// The register the runtime hands it ([`Plan::handed`]) is followed through
 /// the copies the funclet makes of it (`mov rbp, rdx`, `lea rbp,
-/// [rdx+0x20]`) down the first block, and what a call preserves of them into
-/// every other. A copy in a register a call preserves is the funclet's own
-/// way to the frame. One anywhere else is there to be passed on (`lea rcx,
-/// [rdx+0x20]; jmp ~T`), and so is an address stored, but for the frame
-/// itself, which a prologue saves.
+/// [rdx+0x20]`) along the edges between its blocks, until a write or a call
+/// removes them. Every slot counts as read when the walk is cut short
+/// ([`VISITS_MAX`]), and for a block no edge leads to, whose registers
+/// nothing states.
 ///
 /// # Arguments
 ///
@@ -218,64 +420,59 @@ struct Accesses {
 /// * `given` - The register that holds the frame at its entry, and the slot
 ///   offset it stands for.
 /// * `out` - Where they are added.
-fn frame_accesses(ctx: &Ctx<'_>, f: &Function, given: (Register, i64), out: &mut Accesses) {
-    let mut factory = InstructionInfoFactory::new();
-    let saved: Vec<Register> = ctx
-        .conv
-        .callee_saved
-        .iter()
-        .map(|r| r.full_register())
-        .collect();
-    let mut start: BTreeMap<Register, i64> = BTreeMap::from([given]);
-    for (b, code) in decode_blocks(ctx, f).iter().enumerate() {
-        let mut held = start.clone();
-        for i in code {
-            let base = i.memory_base().full_register();
-            let at = held
-                .get(&base)
-                .map(|b| b.saturating_add(crate::disasm::displacement(i, ctx.bitness)));
-            let indexed = i.memory_index() != Register::None;
-            let target = (i.op0_kind() == OpKind::Register).then(|| i.op0_register());
-            let target = target.map(Register::full_register);
-            let copied = match i.mnemonic() {
-                Mnemonic::Mov if i.op1_kind() == OpKind::Register => {
-                    held.get(&i.op1_register().full_register()).copied()
-                }
-                Mnemonic::Lea if !indexed => at,
-                _ => None,
-            };
-            let kept = copied.is_some() && target.is_some_and(|r| saved.contains(&r));
-            let saves = i.mnemonic() == Mnemonic::Push || i.op0_kind() == OpKind::Memory;
-            let mut passed = at.filter(|_| indexed || i.mnemonic() == Mnemonic::Lea && !kept);
-            if let Some(at) = at.filter(|_| !indexed && i.mnemonic() != Mnemonic::Lea) {
-                let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
-                let bytes = if bytes == 0 { ctx.conv.word } else { bytes };
-                let longest = out.named.entry(at).or_default();
-                *longest = (*longest).max(bytes);
-            }
-            for used in factory.info(i).used_registers() {
-                let r = used.register().full_register();
-                let read = lift::access_reads(used.access()) && r != base && !kept;
-                let value = held.get(&r).copied().filter(|_| read);
-                passed = min_opt(passed, value.filter(|&o| !(saves && o == given.1)));
-                if lift::access_writes(used.access()) {
-                    held.remove(&r);
-                }
-            }
-            out.from = min_opt(out.from, passed);
-            if matches!(
-                i.flow_control(),
-                FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                held.retain(|r, _| saved.contains(r));
-            }
-            if let (Some(r), Some(v)) = (target, copied) {
-                held.insert(r, v);
-            }
+///
+/// # Returns
+///
+/// `None` when the request was cancelled first.
+fn frame_accesses(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    given: (Register, i64),
+    out: &mut Accesses,
+) -> Option<()> {
+    let (register, home) = given;
+    let saved = ctx.conv.callee_saved.iter().map(|r| r.full_register());
+    let mut walk = Walk {
+        saved: saved.collect(),
+        home,
+        bitness: ctx.bitness,
+        word: ctx.conv.word,
+        factory: InstructionInfoFactory::new(),
+    };
+    let code = decode_blocks(ctx, f);
+    let block_at = |va: &u64| f.blocks.binary_search_by_key(va, |b| b.start).ok();
+    let mut starts: Vec<Option<Registers>> = vec![None; f.blocks.len()];
+    let mut todo: BTreeSet<usize> = block_at(&f.entry).into_iter().collect();
+    for &b in &todo {
+        starts[b] = Some(Registers {
+            frame: BTreeMap::from([(register, Held::At(home))]),
+        });
+    }
+    let mut left = f.blocks.len().saturating_mul(VISITS_MAX);
+    while left > 0
+        && let Some(b) = todo.pop_first()
+    {
+        if crate::cancel::Cancel::raised() {
+            return None;
         }
-        if b == 0 {
-            held.retain(|r, _| saved.contains(r));
-            start = held;
+        left -= 1;
+        let mut held = starts[b].clone().unwrap_or_default();
+        for i in &code[b] {
+            walk.step(i, &mut held, out);
+        }
+        for s in f.blocks[b].successors.iter().filter_map(block_at) {
+            let start = match starts[s].clone() {
+                Some(start) => start.joined(&held),
+                None => held.clone(),
+            };
+            if starts[s].as_ref() != Some(&start) {
+                starts[s] = Some(start);
+                todo.insert(s);
+            }
         }
     }
+    if !todo.is_empty() || starts.iter().any(Option::is_none) {
+        out.reach(i64::MIN);
+    }
+    Some(())
 }

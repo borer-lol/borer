@@ -666,14 +666,18 @@ fn a_slot_a_funclet_reads_is_stored_in_a_function_that_allocates_later() {
     in_order(&text, &["local_8 = a2;\n", "sub_140001100("]);
 }
 
-/// A funclet that indexes the frame, or hands on an address in it, may read
-/// every slot from there up.
+/// Returns the text of a function that stores 5 at `rsp + 0x20` and 7 at
+/// `rsp + 0x30` before a guarded call, reads neither, and has a `__finally`
+/// body handed `rsp` ([`through_a_finally`]).
+///
+/// # Arguments
+///
+/// * `body` - The `__finally` body's instructions.
 ///
 /// # Panics
 ///
-/// When a store is missing or does not stand before the call.
-#[test]
-fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
+/// When the body reaches past the text section.
+fn two_stores_and_a_finally(body: &[u8]) -> String {
     let code: &[(usize, &[u8])] = &[
         (0x1000, &[0x48, 0x83, 0xec, 0x38]), // ASM: sub rsp, 0x38
         (0x1004, &[0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x20], 5
@@ -684,6 +688,18 @@ fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
         (0x101c, &[0x48, 0x83, 0xc4, 0x38]), // ASM: add rsp, 0x38
         (0x1020, &[0xc3]),                   // ASM: ret
     ];
+    let prologue = [4, 1, 0, 0x04, 0x62];
+    through_a_finally(code, [0x1014, 0x1019], 0x1021, &prologue, body)
+}
+
+/// A funclet that indexes the frame, or hands on an address in it, may read
+/// every slot from there up.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
     let handed_on = [
         0x48, 0x8d, 0x4a, 0x20, // ASM: lea rcx, [rdx+0x20]
         0xe9, 0xb7, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
@@ -693,9 +709,59 @@ fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
         0x48, 0x8b, 0x4c, 0xc2, 0x20, // ASM: mov rcx, [rdx+rax*8+0x20]
         0xe9, 0xb3, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
     ];
-    let prologue = [4, 1, 0, 0x04, 0x62];
     for body in [&handed_on[..], &indexed] {
-        let text = through_a_finally(code, [0x1014, 0x1019], 0x1021, &prologue, body);
+        let text = two_stores_and_a_finally(body);
+        in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+    }
+}
+
+/// The frame stays in the register the runtime hands it in past a branch.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_funclet_reads_past_a_branch_is_stored_before_the_guarded_call() {
+    let body = [
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x74, 0x04, // ASM: jz 0x1048
+        0x48, 0x8b, 0x4a, 0x30, // ASM: mov rcx, [rdx+0x30]
+        0xc3, // ASM: ret
+    ];
+    let text = two_stores_and_a_finally(&body);
+    in_order(&text, &["= 7;\n", "sub_140001100("]);
+}
+
+/// A register two paths leave at two offsets may be at any from the lower
+/// one up, and one a loop steps down may be anywhere.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn slots_a_funclet_reads_at_an_offset_paths_disagree_on_are_all_stored() {
+    let joined = [
+        0x53, // ASM: push rbx
+        0x48, 0x8d, 0x5a, 0x20, // ASM: lea rbx, [rdx+0x20]
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x74, 0x04, // ASM: jz 0x104d
+        0x48, 0x8d, 0x5a, 0x30, // ASM: lea rbx, [rdx+0x30]
+        0x48, 0x8b, 0x03, // ASM: mov rax, [rbx]
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    let stepped = [
+        0x53, // ASM: push rbx
+        0x48, 0x8d, 0x5a, 0x30, // ASM: lea rbx, [rdx+0x30]
+        0x48, 0x83, 0xeb, 0x08, // ASM: sub rbx, 8
+        0xff, 0xc9, // ASM: dec ecx
+        0x75, 0xf8, // ASM: jnz 0x1045
+        0x48, 0x8b, 0x03, // ASM: mov rax, [rbx]
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    for body in [&joined[..], &stepped] {
+        let text = two_stores_and_a_finally(body);
         in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
     }
 }
