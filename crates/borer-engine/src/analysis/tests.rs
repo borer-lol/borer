@@ -8,6 +8,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use super::stripes::{held_or_built, striped_decompiles};
 use super::{Analysis, Derived, ItemKind, striped_groups, striped_on};
 use crate::num::from_usize;
 use crate::program::{Arch, Program, Symbol, SymbolKind};
@@ -115,6 +116,81 @@ fn results_keep_the_items_order_at_any_thread_count() {
         assert_eq!(got, want, "{threads} threads");
     }
     assert_eq!(striped_on(8, &[], || (), |(), x: &usize| *x), [0usize; 0]);
+}
+
+/// A sweep of decompiles inside another sweep's worker starts no thread, and
+/// neither does one on a thread that worker made for a decompile; the
+/// calling thread spreads the next one again.
+///
+/// # Panics
+///
+/// When a nested item runs off the thread its sweep was started on, or one
+/// started outside every sweep stays on the calling thread.
+#[test]
+fn a_nested_sweep_of_decompiles_starts_no_thread() {
+    use super::reads::Handle;
+    let on = || std::thread::current().id();
+    let items: Vec<usize> = (0..64).collect();
+    let stays = || {
+        striped_decompiles(&items, |_| false, |_| on())
+            .iter()
+            .all(|&at| at == on())
+    };
+    let nested = striped_on(
+        4,
+        &items,
+        || (),
+        |(), _| {
+            let beside = Handle::scope(|here| {
+                std::thread::scope(|s| s.spawn(|| here.clone().enter(stays)).join())
+            });
+            (stays(), beside.is_ok_and(|stayed| stayed))
+        },
+    );
+    assert_eq!(nested, vec![(true, true); items.len()]);
+    let here = Handle::scope(|here| here.clone().enter(stays));
+    assert!(here, "a sweep under a handle spread");
+    assert_eq!(stays(), crate::progress::cores() == 1);
+}
+
+/// A sweep of what a memo holds starts no thread, builds nothing it holds,
+/// and asks for a held item once.
+///
+/// # Panics
+///
+/// When a result is out of place, a held item is built or asked for twice,
+/// or few missing ones leave the calling thread.
+#[test]
+fn a_sweep_builds_only_what_no_memo_holds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let on = || std::thread::current().id();
+    let items: Vec<usize> = (0..64).collect();
+    let sweep = |holds: &dyn Fn(usize) -> bool| {
+        let (asked, built) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let held = |&x: &usize| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            holds(x).then(|| (x, on()))
+        };
+        let build = |&x: &usize| {
+            built.fetch_add(1, Ordering::Relaxed);
+            (x, on())
+        };
+        let made: Vec<_> = held_or_built(&items, held, build).collect();
+        assert!(made.iter().map(|&(x, _)| x).eq(items.iter().copied()));
+        let stayed = made.iter().all(|&(_, at)| at == on());
+        (asked.into_inner(), built.into_inner(), stayed)
+    };
+    let one_core = crate::progress::cores() == 1;
+    assert_eq!(sweep(&|_| true), (64, 0, true));
+    let (_, built, stayed) = sweep(&|x| x % 2 == 0);
+    assert_eq!((built, stayed), (32, one_core));
+    let (_, built, stayed) = sweep(&|x| x % 10 != 9);
+    assert_eq!((built, stayed), (6, true));
+    let (_, built, stayed) = sweep(&|_| false);
+    assert_eq!((built, stayed), (64, one_core));
+
+    let made = striped_decompiles(&items, |&x| x > 6, |_| on());
+    assert!(made.iter().all(|&at| at == on()), "seven missing spread");
 }
 
 /// Groups of every size come back whole and in order, as a plain map over

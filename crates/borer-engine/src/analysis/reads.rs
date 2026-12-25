@@ -39,7 +39,7 @@
 //! to go.
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -583,6 +583,10 @@ type Shared = Arc<Mutex<Frame>>;
 thread_local! {
     /// The frames of the builds running on this thread, innermost last.
     static FRAMES: RefCell<Vec<Shared>> = const { RefCell::new(Vec::new()) };
+
+    /// Whether this thread runs work under a [`Handle`] now
+    /// ([`Handle::entered`]).
+    static ENTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Applies `f` to the innermost frame on this thread, when a build runs.
@@ -819,6 +823,13 @@ impl Handle {
         }
     }
 
+    /// Tells whether this thread runs work under a handle: it is a worker of
+    /// a sweep, or a thread one of its decompiles runs on, so other cores
+    /// are likely at work beside it.
+    pub(crate) fn entered() -> bool {
+        ENTERED.get()
+    }
+
     /// Runs `f`, on whatever thread, noting its reads into the build this
     /// handle names, under the cancel flag, the progress and the worker
     /// cap it carries.
@@ -843,11 +854,13 @@ impl Handle {
             seen,
         } = self;
         /// Keeps the thread's mark in the handle when dropped, on return
-        /// and on unwind alike.
-        struct Carry(Arc<AtomicBool>);
+        /// and on unwind alike, and puts back whether the thread was under
+        /// a handle before.
+        struct Carry(Arc<AtomicBool>, bool);
         impl Drop for Carry {
-            /// Keeps the thread's mark in the handle.
+            /// Keeps the thread's mark in the handle and leaves it.
             fn drop(&mut self) {
+                ENTERED.set(self.1);
                 if crate::cancel::Cancel::seen() {
                     self.0.store(true, Ordering::Relaxed);
                 }
@@ -857,7 +870,7 @@ impl Handle {
             if seen.load(Ordering::Relaxed) {
                 crate::cancel::Cancel::mark_seen();
             }
-            let _carry = Carry(seen);
+            let _carry = Carry(seen, ENTERED.replace(true));
             crate::progress::Progress::carried(progress.as_ref(), || {
                 crate::progress::Workers::carried(workers, || match frame {
                     Some(frame) => within(frame, f),
