@@ -684,7 +684,7 @@ pub(in crate::analysis::decompile) fn body_reads(
 /// # Arguments
 ///
 /// * `access` - How the instruction uses it.
-pub(super) fn access_reads(access: OpAccess) -> bool {
+pub(in crate::analysis::decompile) fn access_reads(access: OpAccess) -> bool {
     matches!(
         access,
         OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
