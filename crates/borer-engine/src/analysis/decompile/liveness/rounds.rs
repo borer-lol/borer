@@ -190,13 +190,8 @@ impl<L: Lifter> Start<'_, L> {
     }
 
     /// Holds a lift that is kept to the fresh one it stands for, in a build
-    /// with debug assertions; any other build does nothing.
-    ///
-    /// The fresh lift runs on a copy of the function's state, which it must
-    /// leave as it was, and notes no read. It takes what the lift learnt
-    /// once ([`lift::Memo`]) along, as a lift in place would find it. Once
-    /// the request is cancelled an answer may be cut short, so nothing is
-    /// compared.
+    /// with debug assertions ([`lift::lifted_again`]); any other build does
+    /// nothing.
     ///
     /// # Arguments
     ///
@@ -206,17 +201,10 @@ impl<L: Lifter> Start<'_, L> {
     /// * `out` - The state it left at the block's end. Its rounding may join
     ///   that of lifts before it ([`Env::settle`]).
     pub(super) fn check(&self, ctx: &mut Ctx<'_>, ran: &Ran, record: &SlotRec, out: &Env) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let mut copy = ctx.clone();
-        std::mem::swap(&mut copy.memo, &mut ctx.memo);
-        let fresh = crate::analysis::reads::unnoted(|| self.lift(&mut copy));
-        std::mem::swap(&mut copy.memo, &mut ctx.memo);
-        if crate::cancel::Cancel::raised() {
-            return;
-        }
         let at = self.code[self.b].first().map_or(0, L::start);
+        let Some(fresh) = lift::lifted_again(ctx, at, |copy| self.lift(copy)) else {
+            return;
+        };
         debug_assert!(
             fresh.out == *out,
             "block {at:#x} kept the state {out:?}, its lift gives {:?}",
@@ -243,11 +231,6 @@ impl<L: Lifter> Start<'_, L> {
             self.now.beside.arities == arities,
             "block {at:#x} had {:?}, its lift learnt arities up to {arities}",
             self.now
-        );
-        let noted = noted_apart(&copy, ctx);
-        debug_assert!(
-            noted.is_empty(),
-            "block {at:#x} kept a lift whose repetition changes {noted:?}"
         );
     }
 }
@@ -287,47 +270,6 @@ impl SlotRec {
             && *escapes == other.escapes
             && *depths == other.depths
     }
-}
-
-/// Returns which of all a lift may note in a function's state differ between
-/// two states: its votes on the frame, the temporaries it numbered, the ways
-/// it gave flags and what it says of calls and results.
-///
-/// # Arguments
-///
-/// * `a` - One state.
-/// * `b` - The other.
-///
-/// # Returns
-///
-/// The names of the fields of [`Ctx`] that differ.
-fn noted_apart(a: &Ctx<'_>, b: &Ctx<'_>) -> Vec<&'static str> {
-    [
-        ("frame", a.frame == b.frame),
-        ("escape_floor", a.escape_floor == b.escape_floor),
-        ("tmp_count", a.tmp_count == b.tmp_count),
-        ("rebase_flags", a.rebase_flags == b.rebase_flags),
-        ("reg_ty", a.reg_ty == b.reg_ty),
-        ("declared", a.declared == b.declared),
-        ("globals", a.globals == b.globals),
-        ("realigned", a.realigned == b.realigned),
-        ("ret_bits", a.ret_bits == b.ret_bits),
-        ("sites", a.sites == b.sites),
-        ("vcalls", a.vcalls == b.vcalls),
-        ("empty_calls", a.empty_calls == b.empty_calls),
-        ("read_in_place", a.read_in_place == b.read_in_place),
-        ("dispatches", a.dispatches == b.dispatches),
-        (
-            "pointer_dispatches",
-            a.pointer_dispatches == b.pointer_dispatches,
-        ),
-        ("result_types", a.result_types == b.result_types),
-        ("result_groups", a.result_groups == b.result_groups),
-        ("effects", a.effects == b.effects),
-    ]
-    .into_iter()
-    .filter_map(|(name, same)| (!same).then_some(name))
-    .collect()
 }
 
 /// What a block's lift ran under, beside its entry state and its facts.

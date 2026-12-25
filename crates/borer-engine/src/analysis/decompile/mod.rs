@@ -1589,10 +1589,10 @@ fn decompile_in<L: Lifter>(
     if let Some((_, save)) = vector_saves {
         run_block(&mut ctx, &st, save);
     }
+    ctx.memo.drop_refused();
     let skip = overlay.passes;
     let ends = st.ends(&ctx, cleanup, skip);
-    let spelled = ctx.spelled.take();
-    let body = Traced::seeded(body, spelled.as_ref());
+    let body = Traced::seeded(body, ctx.spelled.as_ref());
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
     let body = body.map_if(drops, drop_returned_values);
@@ -2069,7 +2069,7 @@ fn decompile_in<L: Lifter>(
         text,
         ret_sse: ctx.ret_sse,
         origins,
-        spelled: spelled.filter(|_| kept.has(Kept::SPELLED)),
+        spelled: ctx.spelled.take().filter(|_| kept.has(Kept::SPELLED)),
         virtual_calls: ctx.vcalls.iter().copied().collect(),
         blocks: n,
         cut: unreachable,

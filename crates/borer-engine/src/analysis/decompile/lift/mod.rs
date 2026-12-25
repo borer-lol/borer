@@ -19,6 +19,7 @@ macro_rules! emit_line {
     };
 }
 
+mod again;
 mod bits;
 mod calls;
 mod classes;
@@ -35,6 +36,7 @@ mod needs;
 mod pack;
 pub(super) mod raising;
 mod record;
+mod refused;
 pub(super) mod region;
 mod regs;
 mod shared;
@@ -45,6 +47,7 @@ mod step;
 mod strings;
 mod switch;
 
+pub(in crate::analysis::decompile) use again::lifted_again;
 pub(in crate::analysis::decompile) use classes::Edge;
 pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use crossing::LocalFlags;
@@ -60,6 +63,7 @@ pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
 use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
+pub(in crate::analysis::decompile) use refused::{Lifted, Noted};
 use region::{Asked, Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
