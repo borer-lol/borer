@@ -22,7 +22,7 @@ pub(super) struct Live {
     /// Per block and instruction, the registers read later ([`Lifter::need_after`]).
     pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
-    pub(super) slots: Option<SlotLive>,
+    pub(super) slots: Option<Arc<SlotLive>>,
     /// Slots live at each block's exit, for the call that ends it; `None`
     /// treats every slot as live.
     pub(super) past_calls: Option<PastCalls>,
@@ -36,11 +36,11 @@ pub(super) struct PastCalls {
     /// Those the function or a later callee handed their address may read:
     /// what a call that loses its slots has to leave in the text
     /// (`Exec::kept_past_call`).
-    pub(super) lost: SlotLive,
+    pub(super) lost: Arc<SlotLive>,
     /// Those of them a read of the function's own names, or its index steps
     /// up to: what a call may not drop of the stack arguments it is stated to
     /// take (`Exec::handed_over`).
-    pub(super) passed: SlotLive,
+    pub(super) passed: Arc<SlotLive>,
 }
 
 /// The slots live at one point of each block, its entry
@@ -1260,6 +1260,7 @@ pub(super) fn dataflow<L: Lifter>(
 )]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use super::{
         Cc, Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse, Ty,
@@ -1539,8 +1540,10 @@ mod tests {
         agrees(&recorded, &succs, None);
         agrees(&recorded, &succs, Some(-100));
         let empty = vec![SlotRec::default(); 3];
-        for live in slot_liveness(&empty, &[vec![1], vec![2], vec![0]], None).unwrap() {
+        let shared = slot_liveness(&empty, &[vec![1], vec![2], vec![0]], None).unwrap();
+        for live in &shared {
             assert_eq!(live.sets(3), vec![BTreeSet::new(); 3]);
+            assert!(Arc::ptr_eq(live, &shared[0]));
         }
     }
 
