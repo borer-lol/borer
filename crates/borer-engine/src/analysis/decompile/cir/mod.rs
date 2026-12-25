@@ -70,16 +70,8 @@ pub(super) fn fold(
     tails: Tails,
 ) -> String {
     let (mut tree, _) = wrap(build(text), regions);
-    if let Some(ends) = ends
-        && gotos::fold_jumps(&mut tree, ends, Tails::Copied)
-        && tails == Tails::Once
-    {
-        let (mut once, _) = wrap(build(text), regions);
-        gotos::fold_jumps(&mut once, ends, Tails::Once);
-        gotos::fold_jumps(&mut once, ends, Tails::Copied);
-        if gotos::goto_count(&once) <= gotos::goto_count(&tree) {
-            tree = once;
-        }
+    if let Some(ends) = ends {
+        gotos::fold_jumps(&mut tree, ends, tails);
     }
     print(&tree)
 }
