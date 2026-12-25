@@ -526,6 +526,15 @@ fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
     ] {
         assert_eq!(down.frame_escape(&held, lowest), lowest);
     }
+    let tagged = bin(Op::Or, &p, &Expr::Const(1));
+    assert_eq!(tagged.frame_escape(&held, lowest), Some(-0x20));
+    let copy = Key::Tmp(2);
+    held.join(copy, held.of(&tagged));
+    assert_eq!(Expr::Var(copy).frame_escape(&held, lowest), Some(-0x20));
+    let encoded = bin(Op::Xor, &p, &Expr::Var(Key::Param(0)));
+    assert_eq!(encoded.frame_escape(&held, lowest), lowest);
+    let offset = bin(Op::And, &p, &Expr::Const(7));
+    assert_eq!(offset.frame_escape(&held, lowest), None);
     held.join(key, held.of(&bin(Op::Sub, &p, &bit)));
     assert_eq!(p.frame_escape(&held, lowest), lowest);
     assert_eq!(p.frame_escape(&held, None), Some(-0x20));
