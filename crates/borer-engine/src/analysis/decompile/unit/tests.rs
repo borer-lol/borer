@@ -1,9 +1,9 @@
 //! Tests of the translation-unit closure.
 
 use super::{
-    ALIASES_MAX, CTy, Caller, Declared, Index, Item, call_arities, code_of, declarable,
+    ALIASES_MAX, CTy, Caller, Declared, Index, Item, Table, call_arities, code_of, declarable,
     declare_globals, implementation_named, library_items, own_prototype, param, parse_proto,
-    plain_type, platform_declarations, undeclared_words, words,
+    plain_type, platform_declarations, undeclared_words, under_header, words,
 };
 
 /// A parameter whose last character outside a name is wider than a byte
@@ -100,6 +100,7 @@ fn undeclared_words_leave_out_the_declared_names() {
     assert_eq!(undeclared_words(&big), ["other"]);
 }
 use crate::analysis::decompile::cir;
+use crate::analysis::decompile::line::{drawn_lines, header_len};
 use crate::program::BinaryFormat;
 use std::collections::BTreeMap;
 
@@ -625,4 +626,58 @@ fn the_alias_cap_counts_written_aliases() {
         .collect();
     assert_eq!(out, expected);
     assert_eq!(kept, ["Foo"]);
+}
+
+/// The declarations go under the header comments and a table takes its
+/// name on every line of code, as splicing them into the list of lines
+/// writes them.
+///
+/// The texts are drawn with and without a last newline, with carriage
+/// returns and with no code at all.
+///
+/// # Panics
+///
+/// When the two texts differ.
+#[test]
+fn a_unit_s_head_goes_under_the_header_comments() {
+    let table = |spelled: &str, renamed: &str| Table {
+        spelled: spelled.to_owned(),
+        renamed: renamed.to_owned(),
+        name: String::new(),
+        entries: Vec::new(),
+    };
+    let all = [
+        table("((uint64_t*)0x4050)", "((uint64_t*)g64_4050)"),
+        table("&ops", "&ops"),
+        table("g64_4050", "again"),
+    ];
+    let pool = [
+        "//",
+        " ",
+        "((uint64_t*)0x4050)",
+        "&ops",
+        "x = ",
+        ";",
+        "\r",
+        "\n",
+        "g64_4050",
+    ];
+    let head = "extern void f(void);\r\nstatic void (*const t[1])(void) = {f};\n";
+    for seed in 1..=60 {
+        for (count, end) in [(0, ""), (1, ""), (9, ""), (9, "\n"), (9, "\r\n")] {
+            let text = drawn_lines(&pool, seed, count).join("\n") + end;
+            for tables in [&all[..], &all[..1], &[]] {
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
+                    for t in tables {
+                        *line = line.replace(&t.spelled, &t.renamed);
+                    }
+                }
+                let at = header_len(&lines);
+                lines.splice(at..at, head.lines().map(str::to_owned));
+                let expected = lines.join("\n") + "\n";
+                assert_eq!(under_header(&text, head, tables), expected, "{text:?}");
+            }
+        }
+    }
 }
