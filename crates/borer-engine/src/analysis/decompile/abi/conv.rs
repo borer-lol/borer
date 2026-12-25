@@ -39,6 +39,10 @@ pub(crate) struct Conv {
     /// passes by address what a word does not hold: the address of one reaches
     /// no other. The others pass a structure of several words by value.
     pub lone_params: bool,
+    /// The most bytes of a structure passed in argument registers when the
+    /// rest of it is passed on the stack. The function stores them right below
+    /// its stack parameters, so the address of one reaches the other.
+    pub split_bytes: i64,
 }
 
 /// Microsoft x64: four register arguments, 32 bytes of shadow space.
@@ -88,6 +92,7 @@ pub(in crate::analysis::decompile) const MS_X64: Conv = Conv {
     word: 8,
     shadow: 0x20,
     lone_params: true,
+    split_bytes: 0,
     float_seq: false,
 };
 
@@ -149,6 +154,7 @@ pub(in crate::analysis::decompile) const SYSV_X64: Conv = Conv {
     word: 8,
     shadow: 0,
     lone_params: false,
+    split_bytes: 0,
     float_seq: true,
 };
 
@@ -174,6 +180,7 @@ pub(in crate::analysis::decompile) const CDECL_X86: Conv = Conv {
     word: 4,
     shadow: 0,
     lone_params: false,
+    split_bytes: 0,
     float_seq: false,
 };
 
@@ -261,6 +268,7 @@ pub(in crate::analysis::decompile) const GO_X64: Conv = Conv {
     word: 8,
     shadow: 0,
     lone_params: false,
+    split_bytes: 0,
     float_seq: true,
 };
 
@@ -280,6 +288,7 @@ pub(crate) const AAPCS64: Conv = Conv {
     word: 8,
     shadow: 0,
     lone_params: false,
+    split_bytes: 0,
 };
 
 /// The ARM32 procedure call standard (AAPCS, hard-float).
@@ -297,6 +306,7 @@ pub(crate) const AAPCS32: Conv = Conv {
     word: 4,
     shadow: 0,
     lone_params: false,
+    split_bytes: 16,
 };
 
 /// The RISC-V LP64D convention (RV64).
@@ -314,6 +324,7 @@ pub(crate) const RISCV_LP64: Conv = Conv {
     word: 8,
     shadow: 0,
     lone_params: false,
+    split_bytes: 8,
 };
 
 /// The RISC-V ILP32D convention (RV32): [`RISCV_LP64`] with a four-byte
@@ -327,6 +338,7 @@ pub(crate) const RISCV_ILP32: Conv = Conv {
     word: 4,
     shadow: 0,
     lone_params: false,
+    split_bytes: 4,
 };
 
 impl Conv {

@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::abi::Conv;
 use super::choice::{Choices, Site};
 use super::expr::{Expr, Op, Ty, mask_bits};
 use super::floats::fields;
@@ -193,9 +194,27 @@ pub(super) struct Frame {
     long: BTreeMap<i64, i64>,
     /// The slots of [`Frame::long`] the text reads past those bytes.
     read_past: BTreeSet<i64>,
+    /// A register the function preserves is saved right below the stack
+    /// parameters, so no part of a structure passed in registers lies there
+    /// ([`Conv::split_bytes`]).
+    pub(super) saved_on_top: bool,
 }
 
 impl Frame {
+    /// Returns the offset from which an address reaches the stack parameters:
+    /// zero, or where a structure's part passed in registers may start.
+    ///
+    /// # Arguments
+    ///
+    /// * `conv` - The calling convention.
+    pub(super) fn reaches_parameters_from(&self, conv: &Conv) -> i64 {
+        if self.saved_on_top {
+            0
+        } else {
+            -conv.split_bytes
+        }
+    }
+
     /// Records one access, until the frame is solved.
     ///
     /// # Arguments

@@ -21,6 +21,7 @@ use super::Lift;
 use super::shape::{arg_reg, arg_regs};
 use crate::analysis::syscalls;
 use crate::isa::a32::{Insn, Op as AOp, PC, Reg};
+use crate::num::saturating_usize;
 
 /// The register the function at hand hands its result back in.
 ///
@@ -331,6 +332,23 @@ impl Lift<'_, '_> {
         out
     }
 
+    /// Returns the integer registers that may hand a callee an address.
+    ///
+    /// A callee of no known body may write a result through a register its
+    /// declaration does not count, so it may take any.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when its body is known.
+    fn handed(&self, target: Option<u64>) -> Vec<Key> {
+        let taken = target.and_then(|t| self.callee_args(Some(t), None));
+        (0..a32_abi::INT_ARGS)
+            .map(Reg::R)
+            .filter(|r| taken.as_ref().is_none_or(|regs| regs.contains(r)))
+            .map(Key::A32)
+            .collect()
+    }
+
     /// Lifts a call: writes out every value pending outside the registers
     /// the call changes, passes the callee its arguments, assigns its
     /// result, and forgets what the call may change.
@@ -348,11 +366,13 @@ impl Lift<'_, '_> {
         if target.is_none() && through.is_none() {
             return self.unmodeled(i);
         }
-        let stack_args = target
-            .and_then(|t| {
-                super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
-            })
-            .map_or(0, |s| i64::from(s.stack));
+        let body = target.and_then(|t| {
+            super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
+        });
+        let words = body.as_ref().map_or(0, |s| s.stack);
+        let stack_args = i64::from(words);
+        let handed = self.handed(target.filter(|_| body.is_some()));
+        self.ex.note_handed(handed);
         let stack_arg_slot = |k: &Key| {
             matches!(
                 (k, self.ex.env.sp),
@@ -360,15 +380,18 @@ impl Lift<'_, '_> {
             )
         };
         let dying: Vec<Key> = a32_abi::clobbered().map(Key::A32).collect();
-        let outlives: Vec<Key> = self
-            .ex
-            .env
+        let env = &self.ex.env;
+        let reach = env.callee_reach(self.ex.ctx.conv, saturating_usize(words.into()));
+        let outlives: Vec<Key> = env
             .vals
             .iter()
             .filter(|(k, v)| {
                 !dying.contains(k)
                     && ((!stack_arg_slot(k) && matches!(k, Key::Slot(_)))
                         || v.mem_dependent()
+                        || env.reads_reached(v, reach)
+                            && !stack_arg_slot(k)
+                            && !self.ex.dead_reg(**k)
                         || v.any_var(&|x| dying.contains(&x)))
             })
             .map(|(k, _)| *k)

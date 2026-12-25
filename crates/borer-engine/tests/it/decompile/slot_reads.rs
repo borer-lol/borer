@@ -219,6 +219,42 @@ fn an_arm64_slot_read_between_two_calls_given_it_is_saved() {
     assert!(!text.contains("x19 = "), "{text}");
 }
 
+/// An ARM32 function that hands `sub_401028` the address of `local_10`
+/// twice and returns what it read of the slot between.
+const BETWEEN_CALLS_ARM: [u32; 12] = [
+    0xe92d_4010, // ASM: push {r4, lr}
+    0xe24d_d010, // ASM: sub sp, sp, #0x10
+    0xe28d_0008, // ASM: add r0, sp, #8
+    0xeb00_0005, // ASM: bl 0x401028
+    0xe59d_4008, // ASM: ldr r4, [sp, #8]
+    0xe28d_0008, // ASM: add r0, sp, #8
+    0xeb00_0002, // ASM: bl 0x401028
+    0xe1a0_0004, // ASM: mov r0, r4
+    0xe28d_d010, // ASM: add sp, sp, #0x10
+    0xe8bd_8010, // ASM: pop {r4, pc}
+    0xe580_0000, // ASM: str r0, [r0]
+    0xe12f_ff1e, // ASM: bx lr
+];
+
+/// So does an ARM32 call.
+#[test]
+fn an_arm32_slot_read_between_two_calls_given_it_is_saved() {
+    let call = "sub_401028(&local_10);";
+    let text = lifted_words(Arch::Arm, &BETWEEN_CALLS_ARM);
+    holds_lines(&text, &[call, "r4 = local_10;", call, "return r4;"]);
+    let mut below = BETWEEN_CALLS_ARM;
+    below[4] = 0xe59d_4004; // ASM: ldr r4, [sp, #4]
+    let text = lifted_words(Arch::Arm, &below);
+    assert!(text.contains("return local_14;"), "{text}");
+    assert!(!text.contains("r4 = "), "{text}");
+    let mut passed = BETWEEN_CALLS_ARM;
+    passed[5] = 0xe1a0_0004; // ASM: mov r0, r4
+    passed[7] = 0xe3a0_0000; // ASM: mov r0, #0
+    let text = lifted_words(Arch::Arm, &passed);
+    holds_lines(&text, &[call, "sub_401028(local_10);"]);
+    assert!(!text.contains("r4 = "), "{text}");
+}
+
 /// So does a RISC-V call.
 #[test]
 fn a_riscv_slot_read_between_two_calls_given_it_is_saved() {
@@ -523,4 +559,64 @@ fn an_arm64_slot_passed_as_the_ninth_argument_is_saved() {
     let text = lifted_importing(Arch::Arm64, &code, "?put@@YAXHHHHHHHH@Z");
     assert!(text.contains("return local_30;"), "{text}");
     assert!(!text.contains("x19 = "), "{text}");
+}
+
+/// An import's mangled name lists no hidden result among its parameters, so
+/// the address of one escapes from whatever register holds it.
+#[test]
+fn a_result_an_import_writes_is_read_before_the_next_call() {
+    let mut code = BETWEEN_CALLS_ARM[..10].to_vec();
+    code.extend([
+        0xe302_c000, // ASM: movw r12, #0x2000
+        0xe340_c040, // ASM: movt r12, #0x40
+        0xe59c_f000, // ASM: ldr pc, [r12]
+    ]);
+    let text = lifted_importing(Arch::Arm, &code, "?make@@YA?AUBig@@XZ");
+    holds_lines(&text, &["r4 = local_10;", "return r4;"]);
+    let mut code = RESULT_BETWEEN_CALLS[..14].to_vec();
+    code[4] = 0x9100_43e1; // ASM: add x1, sp, #0x10
+    code[5] = 0x9400_0009; // ASM: bl 0x401038
+    code[7] = 0x9100_43e1; // ASM: add x1, sp, #0x10
+    code[8] = 0x9400_0006; // ASM: bl 0x401038
+    code.extend([
+        0xb000_0010, // ASM: adrp x16, 0x402000
+        0xf940_0210, // ASM: ldr x16, [x16]
+        0xd61f_0200, // ASM: br x16
+    ]);
+    let text = lifted_importing(Arch::Arm64, &code, "?get@Maker@@QEAA?AUBig@@XZ");
+    holds_lines(&text, &["x19 = local_30;", "return x19;"]);
+}
+
+/// An ARM32 structure split between `r2`, `r3` and the stack lies whole in the
+/// frame once the callee stores the registers right below the stack, so its
+/// address reaches the words passed there.
+///
+/// Below a saved register no local is part of one.
+#[test]
+fn an_arm32_structure_split_over_the_registers_reaches_the_stack() {
+    let words = [
+        0xe24d_d008, // ASM: sub sp, sp, #8
+        0xe92d_4010, // ASM: push {r4, lr}
+        0xe28d_c008, // ASM: add ip, sp, #8
+        0xe88c_000c, // ASM: stm ip, {r2, r3}
+        0xe28d_0008, // ASM: add r0, sp, #8
+        0xeb00_0006, // ASM: bl 0x401034
+        0xe59d_4010, // ASM: ldr r4, [sp, #0x10]
+        0xe28d_0008, // ASM: add r0, sp, #8
+        0xeb00_0003, // ASM: bl 0x401034
+        0xe1a0_0004, // ASM: mov r0, r4
+        0xe8bd_4010, // ASM: pop {r4, lr}
+        0xe28d_d008, // ASM: add sp, sp, #8
+        0xe12f_ff1e, // ASM: bx lr
+        0xe580_0000, // ASM: str r0, [r0]
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    let call = "sub_401034(&local_8);";
+    holds_lines(&text, &[call, "r4 = a5;", call, "return r4;"]);
+    let mut saved = BETWEEN_CALLS_ARM;
+    saved[4] = 0xe59d_4018; // ASM: ldr r4, [sp, #0x18]
+    let text = lifted_words(Arch::Arm, &saved);
+    assert!(text.contains("return a5;"), "{text}");
+    assert!(!text.contains("r4 = "), "{text}");
 }

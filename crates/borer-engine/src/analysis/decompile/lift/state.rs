@@ -983,7 +983,9 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
-            let reached = Escapes::of(e, k, &self.env.pointers, self.ctx.conv);
+            let conv = self.ctx.conv;
+            let joined = self.ctx.frame.reaches_parameters_from(conv);
+            let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
             self.env.escapes = self.env.escapes.join(reached);
         }
     }
@@ -1108,6 +1110,7 @@ impl<'a> Exec<'_, 'a> {
             return;
         }
         if self.is_register_save(ty, &v) {
+            self.ctx.frame.saved_on_top |= k.saturating_add(bytes) == 0;
             self.env.vals.remove(&Key::Slot(k));
             self.env.slot_bits.remove(&k);
             return;
