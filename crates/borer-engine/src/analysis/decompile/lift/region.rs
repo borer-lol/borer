@@ -452,6 +452,25 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Records a read of a slot for slot liveness, unless one store of the
+    /// block wrote all of it before.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - Slot offset from the entry rsp.
+    /// * `bits` - The width read.
+    pub(super) fn note_slot_use(&mut self, k: i64, bits: u8) {
+        let end = k.saturating_add(bytes_of(bits));
+        let covered = self
+            .slot_def
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
+            .any(|(d, n)| d.saturating_add(*n) >= end);
+        if !covered {
+            let widest = self.slot_use.entry(k).or_default();
+            *widest = (*widest).max(bits);
+        }
+    }
+
     /// Tells whether a callee may reach bytes of a slot: its last store
     /// ends past the escape floor, wherever it starts (`movups [rsp+0x60],
     /// xmm0; lea rcx, [rsp+0x68]; call f`).
