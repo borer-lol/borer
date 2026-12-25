@@ -38,6 +38,9 @@ pub(in crate::analysis::decompile) struct Memo {
     /// How often a note on a callee's result took the place of another
     /// ([`Exec::note_result_type`]).
     pub(super) results_replaced: usize,
+    /// The addresses of the try level stores the emission left out
+    /// ([`Exec::keeps_handler`]).
+    pub(in crate::analysis::decompile) level_stores: BTreeSet<u64>,
 }
 
 impl Memo {
@@ -79,15 +82,16 @@ impl Memo {
     }
 }
 
-/// Copies the callees' arities and what the assembly lines read, and starts
-/// the caches empty: a copy is the replay's snapshot to undo a failed proof
-/// with, and the caches it would carry are only rebuilt from the arities it
-/// keeps.
+/// Copies the callees' arities, what the assembly lines read and the try
+/// level stores left out, and starts the caches empty: a copy is the
+/// replay's snapshot to undo a failed proof with, and the caches it would
+/// carry are only rebuilt from the arities it keeps.
 impl Clone for Memo {
     fn clone(&self) -> Self {
         Self {
             callee_arity: self.callee_arity.clone(),
             asm_reads: self.asm_reads.clone(),
+            level_stores: self.level_stores.clone(),
             ..Self::default()
         }
     }

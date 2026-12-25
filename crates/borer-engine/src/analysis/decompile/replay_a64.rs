@@ -268,8 +268,4 @@ impl Replay for A64 {
     fn dispatch(_emu: &Machine<'_>, _w: &Witness, to: u64, _width: u8) -> Option<u64> {
         Some(to)
     }
-
-    fn kept(_emu: &Machine<'_>, _code: Option<&Vec<Insn>>, _w: &Witness, _width: u8) -> Vec<u64> {
-        Vec::new()
-    }
 }

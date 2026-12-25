@@ -2,6 +2,9 @@
 //! belongs to, high-byte registers, float operand sizes and stack cleanup.
 
 use super::*;
+use crate::analysis::decompile::{block_depths, sp_after};
+use crate::analysis::seh32::{Builder, Level, is_seh_link};
+use crate::analysis::{FuncletRole, Function};
 
 /// Returns the canonical register a text variable is named after.
 ///
@@ -69,45 +72,152 @@ pub(super) fn cleans_stack(next: Option<&Instruction>) -> bool {
     })
 }
 
-/// Tells whether an instruction stores to `fs:[0]`, the head of the
-/// structured exception handler chain: the registration in a prologue,
-/// the unlink before a return.
-///
-/// # Arguments
-///
-/// * `instr` - The instruction.
-pub(in crate::analysis::decompile) fn is_seh_link(instr: &Instruction) -> bool {
-    instr.mnemonic() == Mnemonic::Mov
-        && instr.op0_kind() == OpKind::Memory
-        && instr.segment_prefix() == Register::FS
-        && instr.memory_base() == Register::None
-        && instr.memory_index() == Register::None
-        && instr.memory_displacement64() == 0
+/// The structured exception handler a function registers.
+#[derive(Debug, Default, Clone, Copy)]
+pub(in crate::analysis::decompile) struct SehFrame {
+    /// It writes the head of the handler chain: its prologue is a frame
+    /// helper or links a record of its own, or it puts the previous head
+    /// back.
+    pub(in crate::analysis::decompile) registered: bool,
+    /// Where the registration keeps the try level; `None` when no
+    /// registration a compiler writes is recognized, or the function uses
+    /// the slot itself.
+    pub(in crate::analysis::decompile) level: Option<Level>,
 }
 
-/// Recognizes a write to the try level, `[ebp-4]`, in a 32-bit function
-/// with a registered handler: `mov` of a constant or a register, or the
-/// `or [ebp-4], -1` and `and [ebp-4], 0` the compiler prefers.
+impl SehFrame {
+    /// Tells whether a store keeps the try level.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The store.
+    /// * `addr` - Its address.
+    fn keeps_level(&self, instr: &Instruction, addr: &Expr) -> bool {
+        let at = if let Expr::Sp(k) = addr {
+            Some(*k)
+        } else {
+            None
+        };
+        self.level.is_some_and(|level| level.kept_by(instr, at))
+    }
+}
+
+impl Exec<'_, '_> {
+    /// Tells whether a store is the compiler's own, the link of the handler
+    /// or a store of its try level, and notes what it says of the handler.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The store.
+    /// * `addr` - Its address.
+    pub(super) fn keeps_handler(&mut self, instr: &Instruction, addr: &Expr) -> bool {
+        if self.ctx.seh_frame.registered && is_seh_link(instr) {
+            self.seh_registered = true;
+            return true;
+        }
+        let keeps = self.ctx.seh_frame.keeps_level(instr, addr);
+        if keeps && self.emit {
+            self.ctx.memo.level_stores.insert(instr.ip());
+        }
+        keeps
+    }
+}
+
+/// Finds the structured exception handler the function runs under.
+///
+/// A frame helper (`__SEH_prolog4`) does the registration in the callee;
+/// an inline prologue stores `esp`, or a frame address, to `fs:[0]`
+/// itself. A fragment that discovery split off its function has no
+/// prologue, but the unlink it runs before returning, `fs:[0]` restored
+/// from the frame, is the same evidence; in a function with a frame of its
+/// own, that store alone restores a head the function read.
 ///
 /// # Arguments
 ///
-/// * `instr` - The instruction (operand 0 is the destination).
-/// * `bitness` - 32 or 64; only 32-bit code keeps a try level there.
-pub(in crate::analysis::decompile) fn try_level_store(instr: &Instruction, bitness: u32) -> bool {
-    bitness == 32
-        && matches!(
-            instr.mnemonic(),
-            Mnemonic::Mov | Mnemonic::Or | Mnemonic::And
-        )
-        && instr.op0_kind() == OpKind::Memory
-        && instr.memory_base() == Register::EBP
-        && instr.memory_index() == Register::None
-        && crate::disasm::displacement(instr, 32) == -4
-        && matches!(
-            instr.op1_kind(),
-            OpKind::Register
-                | OpKind::Immediate32
-                | OpKind::Immediate8to32
-                | OpKind::Immediate32to64
-        )
+/// * `ctx` - Names, for the frame helper.
+/// * `f` - The function.
+/// * `code` - Decoded instructions per block.
+/// * `succs` - Successor block indices per block.
+pub(in crate::analysis::decompile) fn seh_frame(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) -> SehFrame {
+    let registers = |i: &Instruction| {
+        is_seh_link(i) && i.op1_kind() == OpKind::Register && i.op1_register() == Register::ESP
+    };
+    let framed = code.first().is_some_and(|entry| {
+        entry.iter().any(|i| {
+            i.mnemonic() == Mnemonic::Mov
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == Register::EBP
+                && i.op1_kind() == OpKind::Register
+                && i.op1_register() == Register::ESP
+        })
+    });
+    let registered = code.first().is_some_and(|entry| {
+        entry
+            .last()
+            .is_some_and(|i| crate::analysis::render::frame_helper(ctx.analysis, ctx.overlay, i))
+            || entry.iter().any(registers)
+            || (framed && entry.iter().any(is_seh_link))
+    }) || (!framed
+        && code
+            .iter()
+            .flatten()
+            .any(|i| is_seh_link(i) && !registers(i)));
+    SehFrame {
+        registered,
+        level: unread_level(ctx, f, code, succs),
+    }
+}
+
+/// Finds where the function keeps a try level that only the exception
+/// runtime reads.
+///
+/// The catch and unwind funclets of a C++ function move the level of their
+/// parent. A function that loads the slot or takes its address uses it as a
+/// variable, and its stores stay in the text. A frame address that only
+/// covers the slot is no such use: the registration's own is one.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the callees and the parent.
+/// * `f` - The function.
+/// * `code` - Decoded instructions per block.
+/// * `succs` - Successor block indices per block.
+fn unread_level(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) -> Option<Level> {
+    if let Some(funclet) = f.funclet {
+        return match funclet.role {
+            FuncletRole::Catch(..) | FuncletRole::Unwind(_) => {
+                Level::inherited(ctx.program, ctx.analysis, funclet.parent, f)
+            }
+            FuncletRole::Handler
+            | FuncletRole::Filter(_)
+            | FuncletRole::Finally(_)
+            | FuncletRole::Except(_) => None,
+        };
+    }
+    let level = Level::unread(ctx.program, ctx.analysis, f)?;
+    let known = match level.builder {
+        Builder::Helper { past, esp } => Some((past, esp)),
+        Builder::Inline | Builder::Parent => None,
+    };
+    let depths = block_depths(ctx, code, succs, ctx.entry_block, known);
+    let mut factory = InstructionInfoFactory::new();
+    let read = code.iter().enumerate().any(|(b, block)| {
+        let mut esp = depths.get(b).copied().flatten();
+        block.iter().any(|i| {
+            let read = level.read_by(&mut factory, i, esp);
+            esp = sp_after(ctx, &mut factory, i, esp, known);
+            read
+        })
+    });
+    (!read).then_some(level)
 }

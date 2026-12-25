@@ -34,9 +34,7 @@ use crate::isa::x86::{
 use super::super::expr::{CastKind, FloatCast, IntCast};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
 use super::super::helper::Helper;
-use super::super::lift::{
-    ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
-};
+use super::super::lift::{ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block};
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
 };
@@ -1663,7 +1661,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if code.iter().any(|i| statement_only(i) || aligns_stack(i)) {
             return Err("an instruction the lifter writes as a statement");
         }
-        if w.seh_frame && code.iter().any(|i| try_level_store(i, u32::from(width))) {
+        if code.iter().any(|i| w.level_stores.contains(&i.ip())) {
             return Err("a try level the text leaves out");
         }
         let end = End::of::<super::super::arch::X86>(code)?;

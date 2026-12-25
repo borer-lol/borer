@@ -201,8 +201,15 @@ pub(super) trait Lifter {
     /// # Arguments
     ///
     /// * `ctx` - Names, for a frame helper.
+    /// * `f` - The function.
     /// * `code` - Each block's instructions.
-    fn seh_frame(ctx: &Ctx<'_>, code: &[Vec<Self::Insn>]) -> bool;
+    /// * `succs` - Successor block indices per block.
+    fn seh_frame(
+        ctx: &Ctx<'_>,
+        f: &Function,
+        code: &[Vec<Self::Insn>],
+        succs: &[Vec<usize>],
+    ) -> SehFrame;
 
     /// Finds a variadic prologue's guarded saves of the vector argument
     /// registers, which the text leaves out ([`lift::vector_saves`]).
@@ -432,8 +439,13 @@ impl Lifter for X86 {
         Some((j.near_branch_target(), j.next_ip()))
     }
 
-    fn seh_frame(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
-        seh_frame(ctx, code)
+    fn seh_frame(
+        ctx: &Ctx<'_>,
+        f: &Function,
+        code: &[Vec<Instruction>],
+        succs: &[Vec<usize>],
+    ) -> SehFrame {
+        lift::seh_frame(ctx, f, code, succs)
     }
 
     fn vector_saves(
@@ -577,8 +589,13 @@ impl Lifter for A64 {
         None
     }
 
-    fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<a64::Insn>]) -> bool {
-        false
+    fn seh_frame(
+        _ctx: &Ctx<'_>,
+        _f: &Function,
+        _code: &[Vec<a64::Insn>],
+        _succs: &[Vec<usize>],
+    ) -> SehFrame {
+        SehFrame::default()
     }
 
     fn go_check(
@@ -699,8 +716,13 @@ impl Lifter for A32 {
         Some((j.target()?, j.next() & !a32::SKIP))
     }
 
-    fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<a32::Insn>]) -> bool {
-        false
+    fn seh_frame(
+        _ctx: &Ctx<'_>,
+        _f: &Function,
+        _code: &[Vec<a32::Insn>],
+        _succs: &[Vec<usize>],
+    ) -> SehFrame {
+        SehFrame::default()
     }
 
     fn go_check(
@@ -822,8 +844,13 @@ impl Lifter for Rv {
         Some((target, j.next()))
     }
 
-    fn seh_frame(_ctx: &Ctx<'_>, _code: &[Vec<rv::Insn>]) -> bool {
-        false
+    fn seh_frame(
+        _ctx: &Ctx<'_>,
+        _f: &Function,
+        _code: &[Vec<rv::Insn>],
+        _succs: &[Vec<usize>],
+    ) -> SehFrame {
+        SehFrame::default()
     }
 
     fn go_check(

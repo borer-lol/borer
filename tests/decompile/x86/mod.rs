@@ -85,20 +85,34 @@ fn dc_data(code: &[u8], data: &[u8], names: &[(u64, &str)]) -> String {
 ///
 /// * `handler` - The code at 0x401040, where the thunk jumps.
 fn funclet_image(handler: &[u8]) -> Program {
-    let mut code = vec![
+    let parent = [
         0x55, 0x8b, 0xec, 0x83, 0xec, 0x08, 0xb8, 0x30, 0x10, 0x40, 0x00, 0x89, 0x45, 0xf8, 0x8b,
         0x45, 0xfc, 0xc9, 0xc3,
     ];
+    let unwind = [0x8b, 0x45, 0xfc, 0xc3]; // ASM: mov eax, [ebp-4]; ret
+    funclets_of(&parent, handler, &unwind, &[0x8b, 0x45, 0xf8, 0xc3])
+}
+
+/// Builds the image of [`funclet_image`] around another parent.
+///
+/// # Arguments
+///
+/// * `parent` - The code at 0x401000, which takes the thunk's address.
+/// * `handler` - The code at 0x401040, where the thunk jumps.
+/// * `unwind` - The code at 0x401050, the first unwind action's.
+/// * `catch` - The code at 0x401070, the catch clause's.
+fn funclets_of(parent: &[u8], handler: &[u8], unwind: &[u8], catch: &[u8]) -> Program {
+    let mut code = parent.to_vec();
     code.resize(0x30, 0xcc);
     code.extend_from_slice(&[0xb8, 0x00, 0x20, 0x40, 0x00, 0xe9, 0x06, 0x00, 0x00, 0x00]);
     code.resize(0x40, 0xcc);
     code.extend_from_slice(handler);
     code.resize(0x50, 0xcc);
-    code.extend_from_slice(&[0x8b, 0x45, 0xfc, 0xc3]);
+    code.extend_from_slice(unwind);
     code.resize(0x60, 0xcc);
     code.extend_from_slice(&[0x8d, 0x4d, 0xf8, 0xc3]);
     code.resize(0x70, 0xcc);
-    code.extend_from_slice(&[0x8b, 0x45, 0xf8, 0xc3]);
+    code.extend_from_slice(catch);
     let le = |v: u32| v.to_le_bytes();
     let mut data = vec![0u8; 0x110];
     let words = |data: &mut Vec<u8>, at: usize, values: &[u32]| {

@@ -597,7 +597,7 @@ pub(super) fn block_facts<'n, L: Lifter>(
         assume: assumes.get(b).copied().flatten(),
         after: succs[b].first().and_then(|&s| L::after(code, s)),
         entry: L::prologue_block(ctx, code, b),
-        unregistered: ctx.seh_frame && b == ctx.entry_block,
+        unregistered: ctx.seh_frame.registered && b == ctx.entry_block,
         rebase_flags: ctx.rebase_flags.get(b).copied().flatten(),
     }
 }

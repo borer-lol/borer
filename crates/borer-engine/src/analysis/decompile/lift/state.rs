@@ -1123,17 +1123,19 @@ impl<'a> Exec<'_, 'a> {
 
     /// Stores to the instruction's memory operand: slot stores stay lazy, real stores emit.
     ///
+    /// A store of the handler's bookkeeping ([`Exec::keeps_handler`])
+    /// renders as nothing.
+    ///
     /// # Arguments
     ///
     /// * `instr` - The instruction (operand 0 is the destination).
     /// * `v` - The stored value.
     pub(super) fn store(&mut self, instr: &Instruction, v: Expr) {
-        if self.ctx.seh_frame && (is_seh_link(instr) || try_level_store(instr, self.ctx.bitness)) {
-            self.seh_registered |= is_seh_link(instr);
+        let addr = self.addr(instr, 0);
+        if self.keeps_handler(instr, &addr) {
             return;
         }
         let ty = Self::mem_ty(instr);
-        let addr = self.addr(instr, 0);
         let addr = self.tls_to_global(addr);
         self.store_spanning(addr, ty, operand_bytes(instr), v);
     }

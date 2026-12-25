@@ -2,7 +2,7 @@
 //! is written inside one, and the code its handler runs inside the
 //! handler, for each kind of exception metadata.
 
-use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::decompile::{checked_header, decompile};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::headers::ExceptionHandler;
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
@@ -1149,6 +1149,28 @@ fn a_32_bit_try_level_is_a_try_except() {
             "}\n",
         ],
     );
+}
+
+/// An `__except` body that takes the stack pointer back and leaves the
+/// `__try` agrees with the machine: its store of the level is left out of
+/// the text on purpose.
+///
+/// # Panics
+///
+/// When the header claims a disagreement.
+#[test]
+fn a_level_an_except_body_stores_is_no_disagreement() {
+    let mut p = seh32(Handler::Eh4);
+    let body = [
+        0x8b, 0x65, 0xe8, // ASM: mov esp, [ebp-0x18]
+        0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff, // ASM: mov dword [ebp-4], -2
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xeb, 0xeb, // ASM: jmp 0x401029
+    ];
+    p.bytes[0x1030..0x1030 + body.len()].copy_from_slice(&body);
+    let a = Analysis::compute(&p);
+    let header = checked_header(&p, &a, &Overlay::default(), 0x40_1000).expect("a header");
+    assert!(!header.contains("disagree"), "{header}");
 }
 
 /// Leaving a `__try` with `or dword [ebp-4], -1`, whose immediate is one

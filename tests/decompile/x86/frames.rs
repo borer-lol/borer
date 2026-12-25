@@ -1,6 +1,7 @@
 //! Frames, SEH helpers, handlers and funclets.
 
 use super::*;
+use borer_engine::analysis::decompile::checked_header;
 
 /// A frame aligned with `and esp, -16` keeps its stack pointer: the locals
 /// are locals, the argument is read through the entry pointer's copy, and
@@ -380,6 +381,395 @@ fn handler_bookkeeping_renders_as_nothing() {
     assert!(!text.contains("fs"), "{text}");
     assert!(!text.contains("= -1;"), "{text}");
     assert!(!text.contains("= 0;"), "{text}");
+}
+
+/// The body [`leveled`] gives a frame: `mov dword [ebp-4],0; mov eax,[ebp+8];
+/// mov byte [ebp-4],1; or dword [ebp-4],-1; jmp next; mov ecx,[ebp-0xc]; mov
+/// fs:[0],ecx; leave; ret`.
+///
+/// The jump ends the block the level is stored in before the write through
+/// `fs`, which the check of the text against the code reads no block with.
+const LEVELED: [u8; 31] = [
+    0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x8b, 0x45, 0x08, 0xc6, 0x45, 0xfc, 0x01, 0x83, 0x4d,
+    0xfc, 0xff, 0xeb, 0x00, 0x8b, 0x4d, 0xf4, 0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, 0xc9,
+];
+
+/// Checks that the text of a frame's function holds no store of its level.
+///
+/// # Arguments
+///
+/// * `prologue` - The prologue, before [`LEVELED`]; one with a helper ends
+///   before its call.
+/// * `helper` - The helper it calls, laid at 0x401080, with its symbol, empty
+///   for none.
+fn leveled(prologue: &[u8], helper: Option<(&[u8], &str)>) {
+    let mut code = prologue.to_vec();
+    if helper.is_some() {
+        let past = u32::try_from(code.len() + 5).unwrap_or(0);
+        code.push(0xe8); // ASM: call 0x401080
+        code.extend_from_slice(&(0x80 - past).to_le_bytes());
+    }
+    code.extend_from_slice(&LEVELED);
+    code.push(0xc3); // ASM: ret
+    code.resize(0x80, 0xcc);
+    code.extend_from_slice(helper.map_or(&[][..], |h| h.0));
+    code.resize(0x100, 0xcc);
+    code.push(0xc3); // ASM: ret
+    let mut p = image_with_data(&code, &[0; 0x20]);
+    p.symbols = helper
+        .filter(|h| !h.1.is_empty())
+        .map(|(_, name)| Symbol {
+            name: name.to_owned(),
+            addr: 0x401080,
+            kind: SymbolKind::Local,
+        })
+        .into_iter()
+        .collect();
+    let text = decompiled(&p, 0x401000);
+    assert!(text.contains("return "), "{text}");
+    for store in ["= 0;", "= 1;", "= -1;", "= 0xffffffff;"] {
+        assert!(!text.contains(store), "{store}: {text}");
+    }
+    let a = Analysis::compute(&p);
+    let header = checked_header(&p, &a, &Overlay::default(), 0x401000);
+    let agrees = header.as_ref().is_some_and(|h| !h.contains("disagree"));
+    assert!(agrees, "{header:?}");
+}
+
+/// The level of an inline `_except_handler3` frame renders as nothing: its
+/// slot is the word above the scope table's address.
+#[test]
+fn the_level_of_an_inline_handler3_frame_renders_as_nothing() {
+    leveled(
+        &[
+            0x55, // ASM: push ebp
+            0x8b, 0xec, // ASM: mov ebp, esp
+            0x6a, 0xff, // ASM: push -1
+            0x68, 0x00, 0x20, 0x40, 0x00, // ASM: push 0x402000
+            0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+            0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+            0x50, // ASM: push eax
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+            0x83, 0xec, 0x08, // ASM: sub esp, 8
+        ],
+        None,
+    );
+}
+
+/// So does that of an inline `_except_handler4` frame, whose outermost level
+/// is -2.
+#[test]
+fn the_level_of_an_inline_handler4_frame_renders_as_nothing() {
+    leveled(
+        &[
+            0x55, // ASM: push ebp
+            0x8b, 0xec, // ASM: mov ebp, esp
+            0x6a, 0xfe, // ASM: push -2
+            0x68, 0x00, 0x20, 0x40, 0x00, // ASM: push 0x402000
+            0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+            0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+            0x50, // ASM: push eax
+            0x83, 0xec, 0x08, // ASM: sub esp, 8
+            0x8d, 0x45, 0xf0, // ASM: lea eax, [ebp-0x10]
+            0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], eax
+        ],
+        None,
+    );
+}
+
+/// So does the state of an inline C++ frame, the word above the handler.
+#[test]
+fn the_state_of_an_inline_cxx_frame_renders_as_nothing() {
+    leveled(
+        &[
+            0x55, // ASM: push ebp
+            0x8b, 0xec, // ASM: mov ebp, esp
+            0x6a, 0xff, // ASM: push -1
+            0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+            0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+            0x50, // ASM: push eax
+            0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+            0x83, 0xec, 0x08, // ASM: sub esp, 8
+        ],
+        None,
+    );
+}
+
+/// So does the level of a frame a CRT helper builds: `__EH_prolog`,
+/// `__EH_prolog3`, `__SEH_prolog` and `__SEH_prolog4`.
+#[test]
+fn the_level_of_a_frame_a_helper_builds_renders_as_nothing() {
+    let handler_in_eax = [0xb8, 0x00, 0x11, 0x40, 0x00]; // ASM: mov eax, 0x401100
+    let sized = [
+        0x6a, 0x04, // ASM: push 4
+        0xb8, 0x00, 0x11, 0x40, 0x00, // ASM: mov eax, 0x401100
+    ];
+    let tabled = [
+        0x6a, 0x0c, // ASM: push 0xc
+        0x68, 0x10, 0x20, 0x40, 0x00, // ASM: push 0x402010
+    ];
+    let eh_prolog3 = [
+        0x50, // ASM: push eax
+        0x64, 0xff, 0x35, 0x00, 0x00, 0x00, 0x00, // ASM: push dword fs:[0]
+        0x8d, 0x44, 0x24, 0x0c, // ASM: lea eax, [esp+0xc]
+        0x2b, 0x64, 0x24, 0x0c, // ASM: sub esp, [esp+0xc]
+        0x53, 0x56, 0x57, // ASM: push ebx; push esi; push edi
+        0x89, 0x28, // ASM: mov [eax], ebp
+        0x8b, 0xe8, // ASM: mov ebp, eax
+        0xa1, 0x00, 0x20, 0x40, 0x00, // ASM: mov eax, [0x402000]
+        0x33, 0xc5, // ASM: xor eax, ebp
+        0x50, // ASM: push eax
+        0xff, 0x75, 0xfc, // ASM: push dword [ebp-4]
+        0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff, // ASM: mov dword [ebp-4], -1
+        0x8d, 0x45, 0xf4, // ASM: lea eax, [ebp-0xc]
+        0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], eax
+        0xc3, // ASM: ret
+    ];
+    let seh_prolog = [
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax, [esp+0x10]
+        0x89, 0x6c, 0x24, 0x10, // ASM: mov [esp+0x10], ebp
+        0x8d, 0x6c, 0x24, 0x10, // ASM: lea ebp, [esp+0x10]
+        0x2b, 0xe0, // ASM: sub esp, eax
+        0x53, 0x56, 0x57, // ASM: push ebx; push esi; push edi
+        0x8b, 0x45, 0xf8, // ASM: mov eax, [ebp-8]
+        0x89, 0x65, 0xe8, // ASM: mov [ebp-0x18], esp
+        0x50, // ASM: push eax
+        0x8b, 0x45, 0xfc, // ASM: mov eax, [ebp-4]
+        0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff, // ASM: mov dword [ebp-4], -1
+        0x89, 0x45, 0xf8, // ASM: mov [ebp-8], eax
+        0x8d, 0x45, 0xf0, // ASM: lea eax, [ebp-0x10]
+        0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], eax
+        0xc3, // ASM: ret
+    ];
+    leveled(&handler_in_eax, Some((&SEH_PROLOG4[..], "__EH_prolog")));
+    leveled(&sized, Some((&eh_prolog3[..], "__EH_prolog3")));
+    leveled(&tabled, Some((&seh_prolog[..], "__SEH_prolog")));
+    leveled(&tabled, Some((&SEH_PROLOG4_HANDLER[..], "")));
+}
+
+/// A `mov` of a word is no compiler's store of the level, and stays in the
+/// text.
+#[test]
+fn an_odd_store_to_the_level_stays_in_the_text() {
+    let text = dc(&[
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0x66, 0xc7, 0x45, 0xfc, 0x07, 0x00, // ASM: mov word [ebp-4], 7
+        0x0f, 0xb7, 0x45, 0xfc, // ASM: movzx eax, word [ebp-4]
+        0x8b, 0x4d, 0xf4, // ASM: mov ecx, [ebp-0xc]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("return 7;"), "{text}");
+}
+
+/// Where `ebp` is a plain pointer, a store at `[ebp-4]` is the program's,
+/// whatever the function registers.
+#[test]
+fn a_store_below_a_pointer_in_ebp_is_no_try_level() {
+    let text = dc(&[
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0x55, // ASM: push ebp
+        0x8b, 0x6c, 0x24, 0x14, // ASM: mov ebp, [esp+0x14]
+        0x85, 0xed, // ASM: test ebp, ebp
+        0x74, 0x07, // ASM: je 0x401025
+        0xc7, 0x45, 0xfc, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-4], 1
+        0x5d, // ASM: pop ebp
+        0x8b, 0x0c, 0x24, // ASM: mov ecx, [esp]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0x83, 0xc4, 0x0c, // ASM: add esp, 0xc
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("= 1;"), "{text}");
+}
+
+/// A handler registered by hand, with no level below its frame, leaves
+/// `[ebp-4]` a local like any other, which the text returns as the machine
+/// does.
+#[test]
+fn a_local_of_a_handler_registered_by_hand_is_no_try_level() {
+    let opened = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x83, 0xec, 0x08, // ASM: sub esp, 8
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xff, 0x35, 0x00, 0x00, 0x00, 0x00, // ASM: push dword fs:[0]
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+    ];
+    let rest = [
+        0x83, 0x7d, 0x08, 0x00, // ASM: cmp dword [ebp+8], 0
+        0x74, 0x07, // ASM: je 0x40102d
+        0xc7, 0x45, 0xfc, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-4], 1
+        0x8b, 0x45, 0xfc, // ASM: mov eax, [ebp-4]
+        0x8b, 0x0c, 0x24, // ASM: mov ecx, [esp]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    let zero = [0xc7, 0x45, 0xfc, 0x00, 0x00, 0x00, 0x00]; // ASM: mov dword [ebp-4], 0
+    let outermost = [0xc7, 0x45, 0xfc, 0xff, 0xff, 0xff, 0xff]; // ASM: mov dword [ebp-4], -1
+    for first in [zero, outermost] {
+        runs_agree(&image(&[&opened[..], &first, &rest].concat()), 0x401000);
+    }
+}
+
+/// A callee with a C++ frame of its own gives its caller none: the caller's
+/// store of the result at `[ebp-4]` stays.
+#[test]
+fn a_local_past_a_callee_with_a_handler_is_no_try_level() {
+    let mut code = vec![
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x83, 0xec, 0x08, // ASM: sub esp, 8
+        0xe8, 0x15, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x89, 0x45, 0xfc, // ASM: mov [ebp-4], eax
+        0x8b, 0x45, 0xfc, // ASM: mov eax, [ebp-4]
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0xa1, 0x00, 0x20, 0x40, 0x00, // ASM: mov eax, [0x402000]
+        0x8b, 0x4d, 0xf4, // ASM: mov ecx, [ebp-0xc]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&image_with_data(&code, &[0; 4]), 0x401000);
+    assert!(
+        text.contains("return sub_401020();") || text.contains("local_4 = sub_401020();"),
+        "{text}"
+    );
+}
+
+/// A callee that links a handler by hand and pops it again leaves its
+/// caller's arguments alone, a -1 above its record among them.
+#[test]
+fn an_argument_above_a_popped_record_is_no_try_level() {
+    let mut code = vec![
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x83, 0xec, 0x18, // ASM: sub esp, 0x18
+        0xc7, 0x04, 0x24, 0xff, 0xff, 0xff, 0xff, // ASM: mov dword [esp], -1
+        0xe8, 0x1e, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0xc7, 0x04, 0x24, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [esp], 5
+        0xe8, 0x42, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend_from_slice(&[
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xff, 0x35, 0x00, 0x00, 0x00, 0x00, // ASM: push dword fs:[0]
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax, [esp+0xc]
+        0x64, 0x8f, 0x05, 0x00, 0x00, 0x00, 0x00, // ASM: pop dword fs:[0]
+        0x83, 0xc4, 0x04, // ASM: add esp, 4
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[0x8b, 0x44, 0x24, 0x04, 0xc3]); // ASM: mov eax, [esp+4]; ret
+    let text = decompiled(&image(&code), 0x401000);
+    assert!(
+        text.contains("sub_401030(-1)") || text.contains("sub_401030(0xffffffff)"),
+        "{text}"
+    );
+    assert!(text.contains("sub_401060(5)"), "{text}");
+}
+
+/// A pushed -1 below which the function links a handler is a variable where
+/// the function reads it, through `ebp` or `esp`: its stores stay.
+#[test]
+fn a_level_the_function_reads_is_a_local() {
+    let record = [
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+    ];
+    let framed = [
+        0xc7, 0x45, 0xfc, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-4], 5
+        0x8b, 0x45, 0xfc, // ASM: mov eax, [ebp-4]
+        0x8b, 0x4d, 0xf4, // ASM: mov ecx, [ebp-0xc]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    let frameless = [
+        0xc7, 0x44, 0x24, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [esp+8], 5
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax, [esp+8]
+        0x8b, 0x0c, 0x24, // ASM: mov ecx, [esp]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0x83, 0xc4, 0x0c, // ASM: add esp, 0xc
+        0xc3, // ASM: ret
+    ];
+    let opened = [0x55, 0x8b, 0xec]; // ASM: push ebp; mov ebp, esp
+    for code in [
+        [&opened[..], &record, &framed].concat(),
+        [&record[..], &frameless].concat(),
+    ] {
+        let text = dc(&code);
+        assert!(text.contains("return 5;"), "{text}");
+    }
+}
+
+/// A catch clause moves the state of the function it belongs to, and that
+/// store renders as nothing there too.
+#[test]
+fn the_state_a_catch_clause_moves_renders_as_nothing() {
+    let parent = [
+        0x55, // ASM: push ebp
+        0x8b, 0xec, // ASM: mov ebp, esp
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x30, 0x10, 0x40, 0x00, // ASM: push 0x401030
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0x8b, 0x45, 0x08, // ASM: mov eax, [ebp+8]
+        0x8b, 0x4d, 0xf4, // ASM: mov ecx, [ebp-0xc]
+        0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], ecx
+        0xc9, // ASM: leave
+        0xc3, // ASM: ret
+    ];
+    let catch = [
+        0xc6, 0x45, 0xfc, 0x02, // ASM: mov byte [ebp-4], 2
+        0x8b, 0x45, 0x08, // ASM: mov eax, [ebp+8]
+        0xc3, // ASM: ret
+    ];
+    let handler = [0x55, 0x8b, 0xec, 0x5d, 0xc3]; // ASM: push ebp; mov ebp,esp; pop ebp; ret
+    let unwind = [0x8b, 0x45, 0xf0, 0xc3]; // ASM: mov eax, [ebp-0x10]; ret
+    let p = funclets_of(&parent, &handler, &unwind, &catch);
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        a.function(0x401070)
+            .and_then(|f| f.funclet)
+            .map(|f| f.parent),
+        Some(0x401000)
+    );
+    let text = decompile(&p, &a, &Overlay::default(), 0x401070).unwrap_or_default();
+    assert!(text.contains("return "), "{text}");
+    assert!(!text.contains("= 2;"), "{text}");
 }
 
 /// An inline handler prologue leaves nothing either: the head read from

@@ -157,7 +157,7 @@ use crate::isa::x86::{
 
 use abi::Conv;
 use expr::{Cc, Expr, Flags, Key, Names, Ty};
-use lift::{BlockFacts, BlockOut, Branch, Edge, Env, Rebase, SlotUse, exec_block};
+use lift::{BlockFacts, BlockOut, Branch, Edge, Env, Rebase, SehFrame, SlotUse, exec_block};
 
 use super::{
     Analysis, BasicBlock, BlockTerm, EnumSource, Funclet, Function, Overlay, classes,
@@ -223,12 +223,10 @@ struct Ctx<'a> {
     probe: Option<verify::Probe>,
     /// Block starts shared by the function's lifting and replay snapshots.
     block_starts: std::sync::Arc<BTreeSet<u64>>,
-    /// The function registers a structured exception handler: its prologue
-    /// is a frame helper or stores `esp` to `fs:[0]`. The handler's
-    /// bookkeeping, the try-level stores at `[ebp-4]` and the unlink that
-    /// restores `fs:[0]` before every return, is the compiler's and renders
-    /// as nothing ([`lift::Exec::store`]).
-    seh_frame: bool,
+    /// The structured exception handler the function registers, whose
+    /// bookkeeping is the compiler's and renders as nothing
+    /// ([`lift::Exec::store`]).
+    seh_frame: SehFrame,
     /// Blocks only the exception runtime enters (a landing pad, an
     /// `__except` body, a catch's continuation), each with the frame it
     /// starts from ([`guarded::Plan::roots`]).
@@ -756,7 +754,7 @@ fn new_ctx<'a>(
         block_starts: std::sync::Arc::new(block_starts),
         symbolic_only: false,
         probe: None,
-        seh_frame: false,
+        seh_frame: SehFrame::default(),
         eh_roots: std::sync::Arc::default(),
         handler_slots: BTreeSet::new(),
         go_check: None,
@@ -1412,7 +1410,7 @@ fn decompile_in<L: Lifter>(
         }
     }
     let at = |va: &u64| idx.get(va).map(|&i| twins.get(&i).copied().unwrap_or(i));
-    ctx.seh_frame = L::seh_frame(&ctx, &code);
+    ctx.seh_frame = L::seh_frame(&ctx, f, &code, &succs);
     ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
     let entry_block = ctx.entry_block;
     let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
@@ -2025,7 +2023,7 @@ fn decompile_in<L: Lifter>(
                 .collect(),
             escapes: round.recorded.iter().map(|r| r.escapes).collect(),
             defs: round.recorded.into_iter().map(|r| r.stores).collect(),
-            seh_frame: ctx.seh_frame,
+            level_stores: std::mem::take(&mut ctx.memo.level_stores),
             slot_bits: ctx
                 .slot_types
                 .iter()

@@ -116,7 +116,7 @@ pub(super) fn param_types(
     for (r, p) in vector_params(ctx) {
         holds.insert(lift::canon(r, ctx.bitness), (p, 0));
     }
-    let depths = block_depths(ctx, code, succs, entry);
+    let depths = block_depths(ctx, code, succs, entry, None);
     let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
     let mut floats: BTreeMap<usize, BTreeSet<LaneRead>> = BTreeMap::new();
     let mut factory = InstructionInfoFactory::new();
@@ -1199,6 +1199,8 @@ pub(super) const STACK_PARAMS_MAX: u32 = 32;
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
 /// * `entry` - Index of the entry block.
+/// * `known` - An address and where the stack pointer stands there, after a
+///   call that moves it in a way it does not show.
 ///
 /// # Returns
 ///
@@ -1209,6 +1211,7 @@ pub(super) fn block_depths(
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
     entry: usize,
+    known: Option<(u64, i64)>,
 ) -> Vec<Option<i64>> {
     /// Where the stack pointer stands at a block's start.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1232,7 +1235,7 @@ pub(super) fn block_depths(
             _ => None,
         };
         for i in code.get(b).into_iter().flatten() {
-            sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
+            sp = sp_after(ctx, &mut factory, i, sp, known);
         }
         for &s in succs.get(b).into_iter().flatten() {
             let Some(d) = depth.get_mut(s) else { continue };
@@ -1328,7 +1331,7 @@ pub(super) fn stack_params_read(
     entry: usize,
 ) -> u32 {
     let mut factory = InstructionInfoFactory::new();
-    let depths = block_depths(ctx, code, succs, entry);
+    let depths = block_depths(ctx, code, succs, entry, None);
     let frame = frame_pointer(ctx, code, entry);
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
@@ -1370,6 +1373,32 @@ pub(super) fn stack_params_read(
         }
     }
     most
+}
+
+/// Returns where the stack pointer stands after an instruction.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the callees.
+/// * `factory` - Reused instruction-info factory.
+/// * `i` - The instruction.
+/// * `sp` - Where it stands before it, from where it stood at the entry.
+/// * `known` - An address and where it stands there ([`block_depths`]).
+///
+/// # Returns
+///
+/// The bytes from where it stood at the entry, or `None` when nothing says.
+pub(super) fn sp_after(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+    sp: Option<i64>,
+    known: Option<(u64, i64)>,
+) -> Option<i64> {
+    match known {
+        Some((past, at)) if i.next_ip() == past => Some(at),
+        _ => sp?.checked_add(sp_move(ctx, factory, i)?),
+    }
 }
 
 /// Returns how far an instruction moves the stack pointer, when that is
@@ -2113,47 +2142,6 @@ pub(super) fn wide_params(
         })
         .map(|(&i, _)| i)
         .collect()
-}
-
-/// Tells whether the function runs under a structured exception handler.
-///
-/// A frame helper (`__SEH_prolog4`) does the registration in the callee;
-/// an inline prologue stores `esp`, or a frame address, to `fs:[0]`
-/// itself. A fragment that discovery split off its function has no
-/// prologue, but the unlink it runs before returning, `fs:[0]` restored
-/// from the frame, is the same evidence; in a function with a frame of its
-/// own, that store alone restores a head the function read.
-///
-/// # Arguments
-///
-/// * `ctx` - Names, for the frame helper.
-/// * `code` - Decoded instructions per block.
-pub(super) fn seh_frame(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
-    let registers = |i: &Instruction| {
-        lift::is_seh_link(i)
-            && i.op1_kind() == OpKind::Register
-            && i.op1_register() == Register::ESP
-    };
-    let framed = code.first().is_some_and(|entry| {
-        entry.iter().any(|i| {
-            i.mnemonic() == Mnemonic::Mov
-                && i.op0_kind() == OpKind::Register
-                && i.op0_register() == Register::EBP
-                && i.op1_kind() == OpKind::Register
-                && i.op1_register() == Register::ESP
-        })
-    });
-    code.first().is_some_and(|entry| {
-        entry
-            .last()
-            .is_some_and(|i| crate::analysis::render::frame_helper(ctx.analysis, ctx.overlay, i))
-            || entry.iter().any(registers)
-            || (framed && entry.iter().any(lift::is_seh_link))
-    }) || (!framed
-        && code
-            .iter()
-            .flatten()
-            .any(|i| lift::is_seh_link(i) && !registers(i)))
 }
 
 /// Finds a Go function's stack-growth check, to fold it.

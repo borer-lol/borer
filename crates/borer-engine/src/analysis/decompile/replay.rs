@@ -83,7 +83,7 @@ use super::floats::{
 };
 use super::helper::{Helper, eval_call};
 use super::lift::region::{Escapes, STORE_BYTES_MAX, Touch};
-use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
+use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
 use super::verify::{
@@ -209,9 +209,8 @@ pub(super) struct Witness {
     pub(super) defs: Vec<BTreeMap<i64, i64>>,
     /// The frame addresses that escaped on some path to each block's end.
     pub(super) escapes: Vec<Escapes>,
-    /// The function registers a structured exception handler, whose
-    /// try-level stores the text leaves out ([`try_level_store`]).
-    pub(super) seh_frame: bool,
+    /// The addresses of the try level stores the text leaves out.
+    pub(super) level_stores: BTreeSet<u64>,
     /// The width in bits each stack slot the text declares is declared
     /// with: what the slot's name reads.
     pub(super) slot_bits: BTreeMap<i64, u8>,
@@ -506,21 +505,25 @@ pub(super) trait Replay: Lifter {
     /// * `width` - The register width.
     fn dispatch(emu: &Self::Rig<'_>, w: &Witness, to: u64, width: u8) -> Option<u64>;
 
-    /// Returns the frame bytes a block writes as the compiler's own
-    /// bookkeeping, which the text leaves out on purpose.
+    /// Returns the bytes a block's try level stores write through the frame
+    /// pointer, which the text leaves out.
+    ///
+    /// The default has none, for an instruction set without a try level.
     ///
     /// # Arguments
     ///
-    /// * `emu` - The machine after the block.
-    /// * `code` - The block's instructions.
-    /// * `w` - The witness.
-    /// * `width` - The register width.
+    /// * `_emu` - The machine before the block: a `leave` in it ends the frame.
+    /// * `_code` - The block's instructions.
+    /// * `_w` - The witness.
+    /// * `_width` - The register width.
     fn kept(
-        emu: &Self::Rig<'_>,
-        code: Option<&Vec<Self::Insn>>,
-        w: &Witness,
-        width: u8,
-    ) -> Vec<u64>;
+        _emu: &Self::Rig<'_>,
+        _code: &[Self::Insn],
+        _w: &Witness,
+        _width: u8,
+    ) -> FxHashSet<u64> {
+        FxHashSet::default()
+    }
 }
 
 impl Replay for arch::X86 {
@@ -646,21 +649,19 @@ impl Replay for arch::X86 {
         }
     }
 
-    fn kept(
-        emu: &Emulator<'_>,
-        code: Option<&Vec<Instruction>>,
-        w: &Witness,
-        width: u8,
-    ) -> Vec<u64> {
-        let mask = low(width);
-        let bitness = u32::from(width);
-        if w.seh_frame
-            && code.is_some_and(|c| c.iter().any(|i| try_level_store(i, bitness)))
-            && let Some(ebp) = reg_value(emu, Register::EBP, width)
-        {
-            return (1..=4).map(|i| ebp.wrapping_sub(i) & mask).collect();
-        }
-        Vec::new()
+    fn kept(emu: &Emulator<'_>, code: &[Instruction], w: &Witness, width: u8) -> FxHashSet<u64> {
+        let Some(ebp) = reg_value(emu, Register::EBP, width) else {
+            return FxHashSet::default();
+        };
+        code.iter()
+            .filter(|i| i.memory_base() == Register::EBP && w.level_stores.contains(&i.ip()))
+            .flat_map(|i| {
+                let at = ebp.wrapping_add_signed(crate::disasm::displacement(i, u32::from(width)));
+                (0u64..)
+                    .take(i.memory_size().size())
+                    .map(move |k| at.wrapping_add(k) & low(width))
+            })
+            .collect()
     }
 }
 
@@ -2644,6 +2645,8 @@ struct Trial<'t, M> {
     rsp: u64,
     /// Bytes the emulator wrote.
     written: FxHashSet<u64>,
+    /// Bytes of them the text leaves out ([`Replay::kept`]).
+    kept: FxHashSet<u64>,
     /// Bytes of values pending in the block's IN environment, which the
     /// machine holds and the text does not hold yet.
     pending: FxHashSet<u64>,
@@ -3191,6 +3194,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 }
             }
         }
+        let kept = L::kept(&emu, code, w, self.width);
         emu.stop_at(Some(end.stop::<L>()));
         let run = emu.run(block.start);
         ran_to(&run, end.stop::<L>(), block.start..block.end)?;
@@ -3199,31 +3203,30 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let frame = (sp0, rsp, mask);
         let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
         lose_frame_writes(&written, w.defs.get(b), said, frame, &mut text.lost);
-        let taken = Self::taken(&mut emu, end);
         let mut t = Trial {
+            taken: Self::taken(&mut emu, end),
             emu,
             text,
             rsp,
             written,
+            kept,
             pending,
-            taken,
             called: false,
             settled: false,
             b,
             seen: std::mem::take(seen),
         };
-        let start = block.start;
         for e in &self.effects[b] {
-            self.replay_effect(&mut t, start, end, block, e, out);
+            self.replay_effect(&mut t, block.start, end, block, e, out);
         }
         t.text.flag_setters = (Vec::new(), Vec::new());
         let last = end.last();
         t.called |= last.is_some_and(|i| L::transfer(&i) == Transfer::Call);
-        let last = last.as_ref().map_or(start, L::start);
+        let last = last.as_ref().map_or(block.start, L::start);
         if !t.called && !t.settled {
-            self.memory(&mut t, start, last, Some(b), out);
+            self.memory(&mut t, block.start, last, Some(b), out);
         }
-        self.successors(&mut t, start, last, end, out);
+        self.successors(&mut t, block.start, last, end, out);
         *seen = t.seen;
         Ok((t.written, t.taken))
     }
@@ -3470,9 +3473,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 .iter()
                 .any(|sp| (x.wrapping_sub(*sp).wrapping_add(FRAME_SPAN) & mask) < 2 * FRAME_SPAN)
         };
-        let mut kept: FxHashSet<u64> = L::kept(&t.emu, self.code.get(t.b), self.w, self.width)
-            .into_iter()
-            .collect();
+        let mut kept = t.kept.clone();
         for &s in b
             .and_then(|b| self.succs.get(b))
             .map_or(&[][..], Vec::as_slice)
