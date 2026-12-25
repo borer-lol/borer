@@ -39,7 +39,7 @@ mod stubs;
 
 pub(crate) use conv::*;
 pub(crate) use function::{ResultAt, indirect_result_position, of, result_at};
-pub(in crate::analysis::decompile) use function::{own_shape, saved, shape};
+pub(in crate::analysis::decompile) use function::{callee, own_shape, saved, shape};
 pub(in crate::analysis) use object::{
     Arg, ArgReads, Elsewhere, Passed, Placement, returns_address, tells_this,
 };
