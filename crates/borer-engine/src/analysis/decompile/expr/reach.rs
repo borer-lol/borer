@@ -623,7 +623,9 @@ fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
 
 /// Tells whether an index may be below zero by its shape: a constant that
 /// wraps, a complement, a difference (`8 - i`), or a sum or product with one
-/// of those. What a frame address is taken off is no index but a distance.
+/// of those.
+///
+/// What a frame address is taken off is no index but a distance.
 ///
 /// # Arguments
 ///

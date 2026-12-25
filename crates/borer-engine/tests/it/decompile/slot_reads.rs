@@ -1032,6 +1032,50 @@ fn an_array_shown_as_guessed_arguments_is_stored_for_its_loop() {
     }
 }
 
+/// A local shown as a guessed argument is stored before the call that is
+/// handed its address, which may read it there and change it.
+#[test]
+fn a_local_shown_as_a_guessed_argument_is_stored_for_its_address() {
+    let text = beside_two_callees(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],7
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xff, 0xd0, // ASM: call rax
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    ordered(&text, "local_20 = 7;", "(&local_20, 0, 0, 0, 7)");
+    ordered(&text, "(&local_20, 0, 0, 0, 7)", "return local_20;");
+}
+
+/// The argument of a callee that states five is not stored for an address
+/// that escaped before it, nor for the calls after.
+#[test]
+fn a_stated_argument_is_not_stored_for_an_escaped_address() {
+    let text = beside_two_callees(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x42, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],7
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xe8, 0x3a, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x48, 0x8d, 0x4c, 0x24, 0x38, // ASM: lea rcx,[rsp+0x38]
+        0xe8, 0x20, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("sub_140001060(0, 0, 0, 0, 7)"), "{text}");
+    assert!(!text.contains("local_20 ="), "{text}");
+}
+
 /// Returns the lifted text of a 32-bit function that pushes what `local_4`
 /// holds for each of two calls, in `local_8` and `local_c`, and takes both
 /// words off the stack after the second.

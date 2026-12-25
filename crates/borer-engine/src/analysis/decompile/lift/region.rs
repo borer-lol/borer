@@ -308,6 +308,16 @@ impl CalleeReach {
             .chain(alone)
     }
 
+    /// Tells whether they reach the bytes between two offsets.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Their first offset.
+    /// * `end` - The offset they end before.
+    fn covers(self, start: i64, end: i64) -> bool {
+        self.regions().any(|part| part.covers(start, end))
+    }
+
     /// Tells whether a value reads any of them.
     ///
     /// # Arguments
@@ -536,15 +546,68 @@ impl Exec<'_, '_> {
         let Some((slots, b)) = self.past_call() else {
             return false;
         };
-        let bits = self.env.slot_bits.get(&o).copied().unwrap_or(0);
-        let last = o.saturating_add(self.stored_bytes(o, bits) - 1);
-        let whole = |n: usize| self.rendered_arg(o, n) && self.rendered_arg(last, n);
-        let read = if whole(rendered.stated) {
+        let read = if self.taken_whole(o, rendered.stated) {
             &slots.passed
         } else {
             &slots.lost
         };
-        self.env.vals.contains_key(&Key::Slot(o)) && whole(rendered.shown) && !read.contains(b, o)
+        self.env.vals.contains_key(&Key::Slot(o))
+            && self.taken_whole(o, rendered.shown)
+            && !read.contains(b, o)
+    }
+
+    /// Tells whether every byte of a slot's last store lies in the first
+    /// stack words of a call.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `words` - How many words.
+    fn taken_whole(&self, o: i64, words: usize) -> bool {
+        self.rendered_arg(o, words) && self.rendered_arg(self.stored_end(o) - 1, words)
+    }
+
+    /// Returns the offset a slot's last store ends before.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    fn stored_end(&self, o: i64) -> i64 {
+        let bits = self.env.slot_bits.get(&o).copied().unwrap_or(0);
+        o.saturating_add(self.stored_bytes(o, bits))
+    }
+
+    /// Tells whether a stack word a call shows needs no store where the callee
+    /// may change what its value reads: nothing reads the word again
+    /// ([`Exec::handed_over`]), or the first dataflow round, which knows no
+    /// later reads, is running and writes nothing for them.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn left_to_callee(&self, o: i64, rendered: StackWords) -> bool {
+        self.rendered_arg(o, rendered.shown)
+            && (self.past_calls.is_none() || self.handed_over(o, rendered))
+    }
+
+    /// Tells whether a stack word a call shows is stored before it as well:
+    /// the call loses the value ([`Exec::lost_to_call`]) and the function
+    /// reads it again, or the word is only guessed to be an argument and its
+    /// address escaped, so the callee may read it as a local (`x = 0;
+    /// f(&x);`).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn stored_for_call(&self, o: i64, rendered: StackWords) -> bool {
+        let read = || self.lost_to_call(o) && !self.handed_over(o, rendered);
+        let local = || {
+            let escaped = self.env.callee_reach(self.ctx.conv, 0);
+            !self.taken_whole(o, rendered.stated) && escaped.covers(o, self.stored_end(o))
+        };
+        self.past_calls.is_some() && self.rendered_arg(o, rendered.shown) && (read() || local())
     }
 
     /// Returns the stack words a call shows, with how many of them its callee
