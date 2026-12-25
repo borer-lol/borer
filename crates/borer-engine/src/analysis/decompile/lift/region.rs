@@ -122,6 +122,17 @@ impl Region {
     }
 }
 
+/// Which facts a block's lift read that other blocks' lifts change while
+/// the dataflow runs: with none of them, a lift from the same state gives the
+/// same result whatever they became.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Asked {
+    /// The lowest frame offset whose address escaped
+    /// ([`Exec::escape_floor`]). A lift that only lowers it asks nothing:
+    /// lowered again to the same offset, it stays as it is.
+    pub(in crate::analysis::decompile) floor: bool,
+}
+
 /// The outgoing stack words a call shows as its arguments, counted up from
 /// the home space.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -472,6 +483,13 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the lowest frame offset whose address escaped so far, and
+    /// notes that the block's lift depends on it ([`Asked::floor`]).
+    pub(super) fn escape_floor(&self) -> Option<i64> {
+        self.asked.set(Asked { floor: true });
+        self.ctx.escape_floor
+    }
+
     /// Tells whether a callee may reach bytes of a slot: its last store
     /// ends past the escape floor, wherever it starts (`movups [rsp+0x60],
     /// xmm0; lea rcx, [rsp+0x68]; call f`).
@@ -480,7 +498,7 @@ impl Exec<'_, '_> {
     ///
     /// * `o` - The slot's offset.
     pub(super) fn exposed(&self, o: i64) -> bool {
-        let Some(floor) = self.ctx.escape_floor else {
+        let Some(floor) = self.escape_floor() else {
             return false;
         };
         o >= floor
@@ -861,7 +879,7 @@ impl Exec<'_, '_> {
     /// address the callee was handed. The callee may have filled the rooms
     /// there too ([`Env::rooms`]).
     pub(super) fn end_exposed_tails(&mut self) {
-        if let Some(floor) = self.ctx.escape_floor {
+        if let Some(floor) = self.escape_floor() {
             self.fill_rooms(Region::From(floor));
             self.env.wide_stores.retain(|&at, tail| {
                 tail.end = tail.end.min(floor);

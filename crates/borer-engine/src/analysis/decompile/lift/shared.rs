@@ -56,6 +56,16 @@ impl FrameReads {
         self.reads.push((seen, StoreCount(self.stores.len())));
     }
 
+    /// Tells whether another block run stored and read the same in the same
+    /// order, whether or not [`FrameReads::cover`] ran on either.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What the other run recorded.
+    pub(in crate::analysis::decompile) fn same_accesses(&self, other: &Self) -> bool {
+        self.stores == other.stores && self.reads == other.reads
+    }
+
     /// Finds after how many of the block's stores each slot is first
     /// covered whole ([`FrameReads::covered`]).
     ///
@@ -287,7 +297,7 @@ impl Exec<'_, '_> {
     /// from the lowest escaped one up while the stack pointer is a tracked
     /// offset, every slot when it is not.
     pub(super) fn note_callee_reads(&mut self) {
-        match (self.env.sp, self.ctx.escape_floor) {
+        match (self.env.sp, self.escape_floor()) {
             (Some(_), Some(f)) => self.note_frame_read(SlotUse::Escaped(f)),
             (Some(_), None) => {}
             (None, _) => self.note_frame_read(SlotUse::Callee),

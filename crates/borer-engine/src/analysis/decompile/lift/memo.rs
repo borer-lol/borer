@@ -137,11 +137,7 @@ pub(super) fn block_read_counts(
     instrs: &[Instruction],
 ) -> ReadCounts {
     let line = (instrs.first().map_or(0, Instruction::ip), instrs.len());
-    let arities = if reads_by_arity(ctx) {
-        ctx.memo.callee_arity.len()
-    } else {
-        0
-    };
+    let arities = arities_read(ctx);
     if let Some((known, counts)) = ctx.memo.read_counts.get(&line)
         && *known == arities
     {
@@ -152,6 +148,20 @@ pub(super) fn block_read_counts(
         .read_counts
         .insert(line, (arities, std::sync::Arc::clone(&counts)));
     counts
+}
+
+/// Returns how many callees' arities the lift learnt, where a block's later
+/// reads depend on them ([`reads_by_arity`]), else 0.
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context.
+pub(in crate::analysis::decompile) fn arities_read(ctx: &Ctx<'_>) -> usize {
+    if reads_by_arity(ctx) {
+        ctx.memo.callee_arity.len()
+    } else {
+        0
+    }
 }
 
 /// Tells whether a call in `ctx`'s code reads `ecx` and `edx` only as far
@@ -198,26 +208,11 @@ mod tests {
         block_read_counts, preserved_volatiles, read_counts,
     };
     use crate::analysis::decompile::params::callee_shape;
-    use crate::analysis::decompile::stack::worker;
+    use crate::analysis::decompile::verify_testing::on_a_worker;
     use crate::analysis::decompile::{decompile, new_ctx};
     use crate::analysis::reads::{Edit, recording};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{Arch, Program};
-
-    /// Runs `f` on a sweep's worker, which runs a decompile in place, so
-    /// a thread-local count `f` reads is the decompile's.
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - The work.
-    fn on_a_worker<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| {
-            worker(scope, f)
-                .expect("a worker thread")
-                .join()
-                .expect("the worker ends")
-        })
-    }
 
     /// A copy of the memo, the replay's undo snapshot, keeps the arities
     /// and none of the counts.

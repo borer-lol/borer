@@ -2,6 +2,7 @@
 //! routine, and one block checked from several seeds, as lifted and with a
 //! lift the test gets wrong on purpose.
 
+use super::stack::worker;
 use super::verify::{Bench, Ran, Verified};
 use crate::emulate::Stop;
 use crate::program::{Arch, Program, Section};
@@ -24,6 +25,25 @@ pub(super) fn image(arch: Arch, words: &[u32]) -> Program {
     let len = u64::try_from(code.len()).expect("a small image");
     let text = Section::mapped(".text", AT, 0, len, false, true);
     Program::raw(code, arch, 0, Some(AT), vec![text])
+}
+
+/// Runs `f` on a sweep's worker, which runs a decompile in place, so a
+/// thread-local count `f` reads is the decompile's.
+///
+/// # Arguments
+///
+/// * `f` - The work.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+pub(super) fn on_a_worker<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        worker(scope, f)
+            .expect("a worker thread")
+            .join()
+            .expect("the worker ends")
+    })
 }
 
 /// Checks one block from seeds 1 to 8, as lifted, which must agree, and
