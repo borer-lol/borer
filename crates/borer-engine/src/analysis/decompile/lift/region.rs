@@ -121,6 +121,19 @@ impl Region {
     }
 }
 
+/// The outgoing stack words a call shows as its arguments, counted up from
+/// the home space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StackWords {
+    /// How many the call's argument list shows.
+    pub(super) shown: usize,
+    /// How many of the callee's parameters lie there, as its prototype, the
+    /// format it is passed or its own body states
+    /// ([`Exec::callee_stack_args`]). A word shown past them is a guess from
+    /// what the caller stored, and may be a local of its own.
+    stated: usize,
+}
+
 /// Where an instruction touches memory: the address, and the length in
 /// bytes when known.
 pub(in crate::analysis::decompile) type Place = (Expr, Option<u32>);
@@ -496,9 +509,8 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `o` - The slot's offset.
-    /// * `rendered` - How many stack arguments the call shows
-    ///   ([`Exec::rendered_arg`]).
-    pub(super) fn ends_at_call(&self, o: i64, rendered: usize) -> bool {
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn ends_at_call(&self, o: i64, rendered: StackWords) -> bool {
         self.lost_to_call(o) || self.handed_over(o, rendered)
     }
 
@@ -511,20 +523,63 @@ impl Exec<'_, '_> {
     /// slot. A store some of whose bytes the call did not take stays, for the
     /// call they are meant for.
     ///
+    /// A word the callee is stated to take is no part of a local array, so an
+    /// index of no known bound reads it only from its own address up. A
+    /// guessed one may be the array's first, which such an index reaches
+    /// however it counts.
+    ///
     /// # Arguments
     ///
     /// * `o` - The slot's offset.
-    /// * `rendered` - How many stack arguments the call shows
-    ///   ([`Exec::rendered_arg`]).
-    pub(super) fn handed_over(&self, o: i64, rendered: usize) -> bool {
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn handed_over(&self, o: i64, rendered: StackWords) -> bool {
+        let Some((slots, b)) = self.past_call() else {
+            return false;
+        };
         let bits = self.env.slot_bits.get(&o).copied().unwrap_or(0);
         let last = o.saturating_add(self.stored_bytes(o, bits) - 1);
-        self.env.vals.contains_key(&Key::Slot(o))
-            && self.rendered_arg(o, rendered)
-            && self.rendered_arg(last, rendered)
-            && self
-                .past_call()
-                .is_some_and(|(slots, b)| !slots.passed.contains(b, o))
+        let whole = |n: usize| self.rendered_arg(o, n) && self.rendered_arg(last, n);
+        let read = if whole(rendered.stated) {
+            &slots.passed
+        } else {
+            &slots.lost
+        };
+        self.env.vals.contains_key(&Key::Slot(o)) && whole(rendered.shown) && !read.contains(b, o)
+    }
+
+    /// Returns the stack words a call shows, with how many of them its callee
+    /// is stated to take.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `shown` - How many the call's argument list shows.
+    pub(super) fn stack_words(&self, target: Option<u64>, shown: usize) -> StackWords {
+        let stated = self
+            .callee_stack_args(target)
+            .and_then(|n| usize::try_from(n).ok());
+        StackWords {
+            shown,
+            stated: stated.unwrap_or(0),
+        }
+    }
+
+    /// Tells whether slot `o` is one of the outgoing stack arguments the
+    /// next call's rendering shows.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - Slot offset.
+    /// * `rendered` - How many argument slots above the shadow space the
+    ///   call renders; zero when the stack pointer is unknown.
+    pub(super) fn rendered_arg(&self, o: i64, rendered: usize) -> bool {
+        let Some(sp) = self.env.sp else {
+            return false;
+        };
+        let lo = sp + self.ctx.conv.shadow;
+        let len = i64::try_from(rendered).unwrap_or(0) * self.ctx.conv.word;
+        o >= lo && o < lo + len
     }
 
     /// Lifts a pop: reads the word at the stack pointer into the operand and

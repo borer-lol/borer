@@ -472,8 +472,12 @@ impl Expr {
     ///
     /// The index is taken so although nothing says it is not negative, which
     /// [`Expr::frame_floor`] does not do; one that takes a frame address off
-    /// is the distance to some other object. One known to step down, or that
-    /// reads a variable that holds a frame address, may reach anywhere.
+    /// is the distance to some other object. One whose shape says it may step
+    /// down ([`counts_down`]), or that reads a variable that holds a frame
+    /// address, may reach anywhere. A variable that counts up from below zero
+    /// (`v[i + 1]` from `i = -1`) does not show it: its reads start lower
+    /// than this says, so only a slot known to be no part of the array may be
+    /// told apart by it.
     ///
     /// # Arguments
     ///
@@ -483,11 +487,7 @@ impl Expr {
     ///
     /// `None` when the address may land anywhere or is no frame address.
     pub(in crate::analysis::decompile) fn frame_start(&self, held: &FramePointers) -> Option<i64> {
-        let up = |by: &Expr| {
-            !negated(by)
-                && !matches!(by, Expr::Const(c) if *c > SMALL)
-                && !by.any_var(&|k| held.holds(k))
-        };
+        let up = |by: &Expr| !counts_down(by, held) && !by.any_var(&|k| held.holds(k));
         match self {
             Expr::Bin(Op::Add | Op::Or, l, r) => match (l.frame_base(held), r.frame_base(held)) {
                 (Some(_), None) if up(r) => l.frame_start(held),
@@ -619,6 +619,36 @@ fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
         .ok()
         .filter(|_| cleared < SMALL)
         .map(|cleared| (e, cleared))
+}
+
+/// Tells whether an index may be below zero by its shape: a constant that
+/// wraps, a complement, a difference (`8 - i`), or a sum or product with one
+/// of those. What a frame address is taken off is no index but a distance.
+///
+/// # Arguments
+///
+/// * `e` - The index.
+/// * `held` - The variables that hold a frame address.
+fn counts_down(e: &Expr, held: &FramePointers) -> bool {
+    match e {
+        Expr::Const(c) => *c > SMALL,
+        Expr::Bin(Op::Sub, _, r) => r.frame_address(held).is_none(),
+        Expr::Un(UnOp::Neg | UnOp::Not, _) => true,
+        Expr::Bin(Op::Add | Op::Or | Op::Mul | Op::Shl, l, r) | Expr::Ternary(_, l, r) => {
+            counts_down(l, held) || counts_down(r, held)
+        }
+        Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => counts_down(e, held),
+        Expr::Bin(..)
+        | Expr::Un(..)
+        | Expr::Var(_)
+        | Expr::Sp(_)
+        | Expr::Str(_)
+        | Expr::FConst(..)
+        | Expr::Deref(..)
+        | Expr::Call(..)
+        | Expr::Helper(..)
+        | Expr::Cond(_) => false,
+    }
 }
 
 /// Tells whether an index is a negated value, scaled or not: added to an

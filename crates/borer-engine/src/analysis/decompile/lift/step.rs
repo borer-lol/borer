@@ -65,7 +65,7 @@ impl Exec<'_, '_> {
             false,
             Shown::Tail,
         );
-        self.after_call(false, 0);
+        self.after_call(false, StackWords::default());
     }
 
     /// Lifts an indirect jump that is not a resolved jump table.
@@ -135,7 +135,7 @@ impl Exec<'_, '_> {
                 }
             }
         }
-        self.after_call(false, 0);
+        self.after_call(false, StackWords::default());
     }
 
     /// Returns the value a 64-bit integer return hands back, as its choice

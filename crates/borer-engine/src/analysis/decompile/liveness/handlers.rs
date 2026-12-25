@@ -121,7 +121,7 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 /// one of which may be its argument. What such a call reads itself is no
 /// more than the slots whose address escaped: taken to read every slot, one
 /// call would have every store of the function written, old arguments
-/// included. Of the stack arguments a call took, a read at an index of no
+/// included. Of the stack arguments a callee states, a read at an index of no
 /// known bound keeps only those from its own address up: it reads its array,
 /// not the outgoing words below.
 ///

@@ -33,7 +33,8 @@ pub(super) struct PastCalls {
     /// (`Exec::kept_past_call`).
     pub(super) lost: SlotLive,
     /// Those of them a read names or its index steps up to: what a call may
-    /// not drop of its own stack arguments (`Exec::handed_over`).
+    /// not drop of the stack arguments it is stated to take
+    /// (`Exec::handed_over`).
     pub(super) passed: SlotLive,
 }
 

@@ -485,11 +485,16 @@ fn an_index_added_to_a_frame_address_starts_at_it() {
         assert_eq!(at.frame_floor(&held), None, "{at:?}");
         assert_eq!(at.frame_start(&held), Some(-0x20), "{at:?}");
     }
-    let taken_off = Expr::Un(super::UnOp::Neg, Box::new(index.clone()));
+    let un = |op| Expr::Un(op, Box::new(index.clone()));
+    let below = |n: u64| Expr::Const(n.wrapping_neg());
     for at in [
         bin(Op::Sub, &array, &index),
-        bin(Op::Add, &array, &taken_off),
-        bin(Op::Add, &array, &Expr::Const(0x10_u64.wrapping_neg())),
+        bin(Op::Add, &array, &un(super::UnOp::Neg)),
+        bin(Op::Add, &array, &un(super::UnOp::Not)),
+        bin(Op::Add, &array, &below(0x10)),
+        bin(Op::Add, &array, &bin(Op::Add, &index, &below(1))),
+        bin(Op::Add, &array, &bin(Op::Mul, &index, &below(8))),
+        bin(Op::Add, &array, &bin(Op::Sub, &Expr::Const(8), &index)),
         bin(Op::Add, &array, &bin(Op::Mul, &p, &index)),
         index,
     ] {
