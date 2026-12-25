@@ -14,6 +14,7 @@ use super::super::helper::Helper;
 use super::super::lift::Status;
 use super::super::lift_a64::mem::{as_integer_bits, bear_width, put_at};
 use super::super::round_to_int::RoundToInt;
+use super::shape::{arg_regs, entry_of};
 use super::{Lift, offset};
 use crate::isa::a32::{Block, Cvt, FpOp, FpUn, Insn, Op as AOp, PC, Reg, run};
 
@@ -38,22 +39,6 @@ pub(super) fn bits(r: Reg) -> u16 {
     match r {
         Reg::D(_) => 64,
         Reg::R(_) | Reg::S(_) => 32,
-    }
-}
-
-/// A register's value as the float of type `t` its bits are: a float
-/// expression or a bare register as it is, any other integer bits
-/// reinterpreted, not converted.
-///
-/// # Arguments
-///
-/// * `x` - The value.
-/// * `t` - The float type, [`Ty::F32`] or [`Ty::F64`].
-fn as_float(x: Expr, t: Ty) -> Expr {
-    if x.is_float() || float_lane(&x).is_some() || matches!(x, Expr::Var(_)) {
-        x
-    } else {
-        Expr::Bitcast(Box::new(x), t)
     }
 }
 
@@ -86,6 +71,33 @@ impl Lift<'_, '_> {
         match self.get(i, r) {
             Expr::Const(c) => Expr::FConst(c, ty(r)),
             other => other.float_load_at(ty(r)),
+        }
+    }
+
+    /// A register's value as the float of type `t` its bits are: a float
+    /// expression or a bare VFP register as it is, any other integer bits
+    /// reinterpreted, not converted.
+    ///
+    /// The text declares a core register, and a parameter that comes in one,
+    /// as an integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The value.
+    /// * `t` - The float type, [`Ty::F32`] or [`Ty::F64`].
+    fn as_float(&self, x: Expr, t: Ty) -> Expr {
+        let bare = match x {
+            Expr::Var(Key::A32(r)) => !matches!(r, Reg::R(_)),
+            Expr::Var(Key::Param(p)) => !entry_of(self.ex.ctx)
+                .and_then(|entry| arg_regs(self.ex.ctx, entry))
+                .is_some_and(|regs| matches!(regs.get(usize::from(p)), Some(Reg::R(_)))),
+            Expr::Var(_) => true,
+            _ => false,
+        };
+        if bare || x.is_float() || float_lane(&x).is_some() {
+            x
+        } else {
+            Expr::Bitcast(Box::new(x), t)
         }
     }
 
@@ -210,9 +222,9 @@ impl Lift<'_, '_> {
                 self.write(vd, Expr::FConst(v, ty(vd)));
             }
             AOp::FpCmp { vd, vm } => {
-                let a = as_float(self.float(i, vd), ty(vd));
+                let a = self.as_float(self.float(i, vd), ty(vd));
                 let b = vm.map_or(Expr::FConst(0, ty(vd)), |m| {
-                    as_float(self.float(i, m), ty(vd))
+                    self.as_float(self.float(i, m), ty(vd))
                 });
                 let width = u8::try_from(bits(vd)).ok()?;
                 self.ex.env.status = Some(Box::new(Status::new(Flags::Float(a, b, width))));
@@ -224,7 +236,7 @@ impl Lift<'_, '_> {
                 let x = self.float(i, vm);
                 let v = match cvt {
                     Cvt::SingleToDouble | Cvt::DoubleToSingle => {
-                        FloatCast::Resize.cast(as_float(x, ty(vm)), ty(vd))
+                        FloatCast::Resize.cast(self.as_float(x, ty(vm)), ty(vd))
                     }
                     Cvt::SignedToFloat => {
                         let raw = integer(self.get(i, vm));
