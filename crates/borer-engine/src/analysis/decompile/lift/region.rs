@@ -13,6 +13,7 @@ use super::*;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::expr::reach::FrameRead;
 use crate::analysis::prototypes::Prototype;
+use crate::isa::Isa;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
 pub(in crate::analysis::decompile) const STORE_BYTES_MAX: i64 = 64;
@@ -1383,14 +1384,47 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Writes out the stores to the stack a system call may read arguments
+    /// from.
+    ///
+    /// Linux takes every argument in a register, so it reads none. Another
+    /// kernel may read some there, and nothing says how many: on x86 those
+    /// from the first a callee would find past its return address and its
+    /// home space (Windows' fifth, all of a BSD's `int 0x80`) up, elsewhere
+    /// any slot. A function with home space above its return address passes
+    /// them below that address once it moved the stack pointer down, since
+    /// what it saves to its homes is no argument. A stub that did not move it
+    /// passes on those its caller stored.
+    pub(super) fn store_kernel_stack(&mut self) {
+        let program = self.ctx.program;
+        if program.calls_linux() {
+            return;
+        }
+        let x86 = matches!(program.arch.isa(), Some(Isa::X86 { .. }));
+        let conv = self.ctx.conv;
+        let region = match self.env.sp.filter(|_| x86) {
+            None => Region::Any(i64::MIN),
+            Some(sp) => {
+                let first = sp.saturating_add(conv.shadow + conv.word);
+                if conv.shadow == 0 || sp >= 0 {
+                    Region::From(first)
+                } else if first < 0 {
+                    Region::Span(first, 0)
+                } else {
+                    return;
+                }
+            }
+        };
+        self.settle_region(region, false);
+    }
+
     /// Settles memory before the kernel runs, once the addresses it is
     /// handed are noted ([`Exec::kernel_arguments`]): it may read and write
     /// any of it, the frame from the lowest address that escaped up, as a
     /// callee may.
     ///
-    /// Linux takes every argument in a register. Another kernel may read
-    /// some from the stack, and nothing says how many, so any slot may be
-    /// one.
+    /// The stack words it may take arguments from are stored first
+    /// ([`Exec::store_kernel_stack`]).
     ///
     /// The registers it reads are read after this, since a value read from
     /// memory is written out here.
@@ -1400,9 +1434,7 @@ impl Exec<'_, '_> {
     /// * `read` - The registers the text shows it reading.
     pub(in crate::analysis::decompile) fn enter_kernel(&mut self, read: &[Key]) {
         let kept = self.keep_reads(read.iter().copied());
-        if !self.ctx.program.calls_linux() {
-            self.settle_region(Region::Any(i64::MIN), false);
-        }
+        self.store_kernel_stack();
         self.protect_memory();
         self.note_callee_reads();
         let reached = match (self.env.sp, self.ctx.escape_floor) {

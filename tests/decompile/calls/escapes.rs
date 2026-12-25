@@ -472,6 +472,95 @@ fn a_stack_word_is_stored_before_a_system_call_of_another_system() {
     assert!(!linux.contains("local_20"), "{linux}");
 }
 
+/// Windows reads the fifth argument and those after it from the stack, by
+/// `syscall` and by `int 0x2e`, and nothing says how many there are: the
+/// store of one stays, and the call lists none.
+#[test]
+fn a_stack_argument_is_stored_before_a_windows_system_call() {
+    let gates = [
+        ([0x0f, 0x05], "syscall(85, a1);"), // ASM: syscall
+        ([0xcd, 0x2e], "__interrupt(46);"), // ASM: int 0x2e
+    ];
+    for (gate, call) in gates {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x48, 0xc7, 0x44, 0x24, 0x28, 0x05, 0x00, 0x00,
+            0x00, // ASM: mov qword [rsp+0x28],5
+            0x49, 0x89, 0xca, // ASM: mov r10,rcx
+            0xb8, 0x55, 0x00, 0x00, 0x00, // ASM: mov eax,0x55
+        ];
+        code.extend(gate);
+        code.extend([
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ]);
+        let text = lifted(&program64(&code), 0x1_4000_1000);
+        ordered(&text, "local_10 = 5;", call);
+    }
+    let through_edx = program32(&[
+        0x6a, 0x05, // ASM: push 5
+        0x6a, 0x07, // ASM: push 7
+        0x89, 0xe2, // ASM: mov edx,esp
+        0xb8, 0x55, 0x00, 0x00, 0x00, // ASM: mov eax,0x55
+        0xcd, 0x2e, // ASM: int 0x2e
+    ]);
+    let text = lifted(&through_edx, 0x40_1000);
+    for store in ["local_8 = 7;", "local_4 = 5;"] {
+        ordered(&text, store, "__interrupt(46);");
+    }
+}
+
+/// The arguments end below the return address: a parameter saved to its home
+/// above it is no argument of the call.
+#[test]
+fn a_saved_parameter_is_no_stack_argument_of_a_windows_system_call() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x49, 0x89, 0xca, // ASM: mov r10,rcx
+            0xb8, 0x55, 0x00, 0x00, 0x00, // ASM: mov eax,0x55
+            0x0f, 0x05, // ASM: syscall
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("syscall(85, a1);"), "{text}");
+    assert!(!text.contains("= a1;"), "{text}");
+}
+
+/// A BSD reads every argument of `int 0x80` from the stack, past the word a
+/// call would leave its return address in. Linux reads none there.
+#[test]
+fn a_pushed_argument_is_stored_before_a_bsd_system_call() {
+    let code = [
+        0x6a, 0x05, // ASM: push 5
+        0x6a, 0x00, // ASM: push 0
+        0xb8, 0x14, 0x00, 0x00, 0x00, // ASM: mov eax,20
+        0xcd, 0x80, // ASM: int 0x80
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc3, // ASM: ret
+    ];
+    let mut bsd = raw::image(Arch::X86, &code, &[]);
+    bsd.format = BinaryFormat::Elf;
+    bsd.headers.system = ElfSystem::Other("FreeBSD (OSABI 9)".to_owned());
+    ordered(&lifted(&bsd, 0x40_1000), "local_4 = 5;", "syscall(20);");
+    let linux = lifted_linux(Arch::X86, &code);
+    assert!(!linux.contains("local_4"), "{linux}");
+    let over_the_return_address = [
+        0x59, // ASM: pop ecx
+        0x6a, 0x05, // ASM: push 5
+        0x6a, 0x00, // ASM: push 0
+        0xb8, 0x14, 0x00, 0x00, 0x00, // ASM: mov eax,20
+        0xcd, 0x80, // ASM: int 0x80
+    ];
+    bsd = raw::image(Arch::X86, &over_the_return_address, &[]);
+    bsd.format = BinaryFormat::Elf;
+    bsd.headers.system = ElfSystem::Other("FreeBSD (OSABI 9)".to_owned());
+    ordered(&lifted(&bsd, 0x40_1000), "= 5;", "syscall(20);");
+}
+
 /// A system call handed no address of the frame leaves what a slot holds
 /// known.
 #[test]
