@@ -680,13 +680,27 @@ fn negated(e: &Expr) -> bool {
 )]
 mod tests {
     use super::{Expr, FramePointer, FramePointers, Key, Op, Ty, UnOp};
-    use crate::analysis::decompile::expr::{Cc, Cond, Flags};
+    use crate::analysis::decompile::expr::{CastKind, Cc, Cond, Flags, IntCast};
+    use crate::analysis::decompile::helper::Helper;
     use crate::isa::x86::ConditionCode;
 
     /// A value with no frame address has no floor, whatever its operators:
     /// [`Expr::frame_escape`] asks for none there.
     #[test]
     fn a_value_with_no_frame_address_has_no_floor() {
+        /// The operators joined with: those [`Expr::frame_floor`] reads
+        /// through, and others.
+        const OPS: [Op; 9] = [
+            Op::Add,
+            Op::Or,
+            Op::Sub,
+            Op::And,
+            Op::Mul,
+            Op::Shl,
+            Op::Shr,
+            Op::Sar,
+            Op::Xor,
+        ];
         let mut held = FramePointers::default();
         for (n, floor) in [(1, Some(-40)), (2, None)] {
             held.join(Key::Tmp(n), Some(FramePointer { base: -32, floor }));
@@ -706,13 +720,23 @@ mod tests {
                 cc: Cc(ConditionCode::e),
                 flags: Flags::Unknown,
             };
+            let compared = Cond {
+                cc: Cc(ConditionCode::e),
+                flags: Flags::Cmp((*l).clone(), (*r).clone(), 64),
+            };
+            let args = vec![(*l).clone(), (*r).clone()];
             let mut all = vec![
                 Expr::Un(UnOp::Neg, l.clone()),
+                Expr::Sext(l.clone(), 32),
+                Expr::Cast(l.clone(), Ty::U32, CastKind::Int(IntCast::Trunc)),
+                Expr::Bitcast(l.clone(), Ty::F64),
+                Expr::Deref(l.clone(), Ty::U64),
+                Expr::Cond(Box::new(compared)),
+                Expr::Call("pshufb".to_owned(), args.clone()),
+                Expr::Helper(Helper::UMin, args),
                 Expr::Ternary(Box::new(cond), l.clone(), r.clone()),
             ];
-            for op in [Op::Add, Op::Or, Op::Sub, Op::And, Op::Mul] {
-                all.push(Expr::Bin(op, l.clone(), r.clone()));
-            }
+            all.extend(OPS.map(|op| Expr::Bin(op, l.clone(), r.clone())));
             all
         };
         let pairs = |ls: &[Expr], rs: &[Expr]| -> Vec<Expr> {
@@ -720,13 +744,21 @@ mod tests {
             each.flat_map(|(l, r)| joined(l, r)).collect()
         };
         let small = pairs(&leaves, &leaves);
-        let (left, right) = (pairs(&small, &leaves), pairs(&leaves, &small));
         let mut without = 0;
-        for e in leaves.iter().chain(&small).chain(&left).chain(&right) {
-            if e.frame_address(&held).is_none() {
+        let mut check = |all: &[Expr]| {
+            for e in all.iter().filter(|e| e.frame_address(&held).is_none()) {
                 without += 1;
                 assert_eq!(e.frame_floor(&held), None, "{e:?}");
             }
+        };
+        check(&leaves);
+        check(&small);
+        for (s, l) in small
+            .iter()
+            .flat_map(|s| leaves.iter().map(move |l| (s, l)))
+        {
+            check(&joined(s, l));
+            check(&joined(l, s));
         }
         assert!(without > 1000, "{without}");
     }
