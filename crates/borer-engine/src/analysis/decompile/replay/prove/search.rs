@@ -113,31 +113,25 @@ pub(super) fn search(c: &Claimed, width: u8, owned: Owned) -> Option<FxHashMap<K
     near.sort_unstable();
     near.dedup();
     let len = from_usize(near.len()).max(1);
-    for p in 0..SEARCH_POINTS {
-        let Some(ins) = inputs
-            .iter()
-            .zip(0u64..)
-            .map(|((k, bits), j)| {
-                let h = splitmix(p.wrapping_mul(0x9e37) ^ j.rotate_left(17));
-                let v = if p > 0 && h & 3 == 0 {
-                    h
-                } else {
-                    near[usize::try_from((h >> 2) % len).unwrap_or(0)]
-                };
-                let lift = SIGNS[usize::try_from((h >> 3) % from_usize(SIGNS.len())).unwrap_or(0)];
-                let mut value = v.wrapping_add(lift) & low(*bits);
+    let mut ins: FxHashMap<Key, u64> = FxHashMap::default();
+    'points: for p in 0..SEARCH_POINTS {
+        for ((k, bits), j) in inputs.iter().zip(0u64..) {
+            let h = splitmix(p.wrapping_mul(0x9e37) ^ j.rotate_left(17));
+            let v = if p > 0 && h & 3 == 0 {
+                h
+            } else {
+                near[usize::try_from((h >> 2) % len).unwrap_or(0)]
+            };
+            let lift = SIGNS[usize::try_from((h >> 3) % from_usize(SIGNS.len())).unwrap_or(0)];
+            let mut value = v.wrapping_add(lift) & low(*bits);
+            if owned.holds(value) {
+                value = splitmix(h) & low(*bits);
                 if owned.holds(value) {
-                    value = splitmix(h) & low(*bits);
-                    if owned.holds(value) {
-                        return None;
-                    }
+                    continue 'points;
                 }
-                Some((*k, value))
-            })
-            .collect::<Option<FxHashMap<Key, u64>>>()
-        else {
-            continue;
-        };
+            }
+            ins.insert(*k, value);
+        }
         let at = Point {
             ins: &ins,
             seed: splitmix(p),
@@ -188,4 +182,39 @@ fn redraws_frame_addresses_without_admitting_them() {
         assert!(point.get(&k).is_some_and(|x| (200..=255).contains(x)));
     }
     assert_ne!(point.get(&Key::Tmp(0)), point.get(&Key::Tmp(1)));
+}
+
+/// A state found after others were given up gives every variable a value of
+/// its own drawing, outside the frame, that tells the sides apart.
+///
+/// The frames turn away from none to nearly all of the draws.
+///
+/// # Panics
+///
+/// When a state lacks a variable, holds a frame address or refutes nothing.
+#[test]
+fn a_state_found_after_rejected_ones_is_whole() {
+    let keys = [0, 1, 2].map(Key::Tmp);
+    let [x, y, z] = keys.map(|k| term::Term::In(k, 8));
+    let claim = Claimed {
+        text: term::add(64, &x, &z),
+        machine: term::add(64, &y, &z),
+        bits: 8,
+    };
+    let mut found = 0;
+    for len in 0..=255 {
+        let owned = Owned {
+            lo: 0,
+            len,
+            mask: u64::MAX,
+        };
+        let Some(point) = search(&claim, 64, owned) else {
+            continue;
+        };
+        found += 1;
+        assert_eq!(point.len(), keys.len(), "{point:?}");
+        assert!(point.values().all(|&v| v >= len), "{len}: {point:?}");
+        assert_ne!(point.get(&keys[0]), point.get(&keys[1]), "{len}");
+    }
+    assert!(found > 128, "{found}");
 }
