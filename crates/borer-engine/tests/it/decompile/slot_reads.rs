@@ -620,3 +620,33 @@ fn an_arm32_structure_split_over_the_registers_reaches_the_stack() {
     assert!(text.contains("return a5;"), "{text}");
     assert!(!text.contains("r4 = "), "{text}");
 }
+
+/// A double read after the call, whose one single nothing else reads, is
+/// saved in both halves.
+#[test]
+fn an_arm32_double_made_of_two_slot_reads_is_saved_whole() {
+    let words = [
+        0xe92d_4010, // ASM: push {r4, lr}
+        0xed2d_8b02, // ASM: vpush {d8}
+        0xe24d_d010, // ASM: sub sp, sp, #0x10
+        0xed9d_8a02, // ASM: vldr s16, [sp, #8]
+        0xeddd_8a03, // ASM: vldr s17, [sp, #12]
+        0xe28d_0008, // ASM: add r0, sp, #8
+        0xeb00_0005, // ASM: bl 0x401034
+        0xee18_0a10, // ASM: vmov r0, s16
+        0xec53_2b18, // ASM: vmov r2, r3, d8
+        0xe080_0003, // ASM: add r0, r0, r3
+        0xe28d_d010, // ASM: add sp, sp, #0x10
+        0xecbd_8b02, // ASM: vpop {d8}
+        0xe8bd_8010, // ASM: pop {r4, pc}
+        0xe580_0000, // ASM: str r0, [r0]
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    let text = lifted_words(Arch::Arm, &words);
+    let call = "sub_401034(&local_18);";
+    ordered(&text, "s16 = ", call);
+    ordered(&text, "s17 = ", call);
+    let after = text.split_once(call).map_or("", |(_, after)| after);
+    assert!(after.contains("s17"), "{text}");
+    assert!(!after.contains("local_14"), "{text}");
+}

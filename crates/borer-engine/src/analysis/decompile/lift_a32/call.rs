@@ -389,9 +389,7 @@ impl Lift<'_, '_> {
                 !dying.contains(k)
                     && ((!stack_arg_slot(k) && matches!(k, Key::Slot(_)))
                         || v.mem_dependent()
-                        || env.reads_reached(v, reach)
-                            && !stack_arg_slot(k)
-                            && !self.ex.dead_reg(**k)
+                        || env.reads_reached(v, reach) && !stack_arg_slot(k) && !self.unread(**k)
                         || v.any_var(&|x| dying.contains(&x)))
             })
             .map(|(k, _)| *k)
@@ -442,6 +440,18 @@ impl Lift<'_, '_> {
         if let Some(rem) = rem {
             self.write(Reg::R(1), rem);
         }
+    }
+
+    /// Tells whether nothing reads a register later, by its own name or as
+    /// half of its double: `d8` is made again of both its singles once a call
+    /// writes them out ([`Lift::view_again`]), so `s17` is read with it.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    fn unread(&self, k: Key) -> bool {
+        self.ex.dead_reg(k)
+            && !matches!(k, Key::A32(Reg::S(n)) if !self.ex.dead_reg(Key::A32(Reg::D(n / 2))))
     }
 
     /// Tells whether a register outliving a call holds only the other view
