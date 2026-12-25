@@ -7,6 +7,7 @@
 //! makes, without the repair search, and the batch counts the lines of
 //! [`answer_header`].
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -168,12 +169,12 @@ pub fn answer_with_origins(
 /// * `analysis` - Its analysis.
 /// * `overlay` - Names in force.
 /// * `entry` - The function's entry.
-fn answered(
+fn answered<'o>(
     program: &Program,
     analysis: &Analysis,
-    overlay: &Overlay,
+    overlay: &'o Overlay,
     entry: u64,
-) -> (Overlay, Option<String>) {
+) -> (Cow<'o, Overlay>, Option<String>) {
     let (overlay, differs) = render::answered_flagged(program, analysis, overlay, entry);
     let header = answer_header(program, analysis, &overlay, entry, differs.as_deref());
     (overlay, header)

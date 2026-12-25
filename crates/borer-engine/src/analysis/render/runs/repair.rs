@@ -16,6 +16,7 @@
 //! inputs, the order and the budget are functions of the function and a
 //! fixed seed, so the same binary gets the same answer.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -458,23 +459,24 @@ pub fn answered(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> (Overlay,
 ///
 /// # Returns
 ///
-/// [`answered`]'s overlay and note for a flagged function, else a copy
-/// of `o` and no note.
+/// [`answered`]'s overlay and note for a flagged function, else `o` itself
+/// and no note.
 #[must_use]
-pub fn answered_flagged(
+pub fn answered_flagged<'o>(
     p: &Program,
     a: &Analysis,
-    o: &Overlay,
+    o: &'o Overlay,
     entry: u64,
-) -> (Overlay, Option<String>) {
+) -> (Cow<'o, Overlay>, Option<String>) {
     let flagged = text_check(p, a, o, entry)
         .as_ref()
         .as_ref()
         .is_some_and(|c| !c.disagree().is_empty());
     if flagged {
-        answered(p, a, o, entry)
+        let (moved, note) = answered(p, a, o, entry);
+        (Cow::Owned(moved), note)
     } else {
-        (o.clone(), None)
+        (Cow::Borrowed(o), None)
     }
 }
 
