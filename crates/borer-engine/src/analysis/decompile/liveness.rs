@@ -2023,7 +2023,7 @@ mod tests {
                     env.vals.insert(RAX, drawn_value(&mut draw, 1));
                 }
                 if draw.below(4) > 0 {
-                    env.status_ah = Some(drawn_ah(&mut draw, env));
+                    env.status_ah = Some(Box::new(drawn_ah(&mut draw, env)));
                 }
             }
             for (k, v) in &out.vals {
