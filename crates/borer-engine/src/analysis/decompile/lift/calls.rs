@@ -1022,10 +1022,12 @@ impl Exec<'_, '_> {
     /// at the call); so are readers of memory and of a slot the callee may
     /// change ([`Env::callee_reach`]), but a slot's value the call renders
     /// as an argument, which it reads before it runs; and every slot that is
-    /// exposed, or written in this block inside the outgoing argument
-    /// window, is stored so the callee sees it, except the ones the call
-    /// renders as its arguments, which the reader sees there and which the
-    /// callee owns from then on.
+    /// exposed, whose value [`Exec::after_call`] forgets
+    /// ([`Exec::lost_to_call`]; nothing reads one after a tail jump), or
+    /// written in this block inside the outgoing argument window, is stored
+    /// so the callee and the code after the call see it, except the ones the
+    /// call renders as its arguments, which the reader sees there and which
+    /// the callee owns from then on.
     ///
     /// The registers the transfer reads (its argument registers, its other
     /// operands, the registers its target is computed from) keep their
@@ -1125,6 +1127,7 @@ impl Exec<'_, '_> {
                         .get(&Key::Slot(*o))
                         .is_some_and(|v| self.is_save(v))
                     && (self.exposed(*o)
+                        || !self.forwarding && self.lost_to_call(*o)
                         || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))
             })
             .collect();
@@ -1336,8 +1339,8 @@ impl Exec<'_, '_> {
     }
 
     /// Forgets what a call destroyed: volatile registers (rax excepted when
-    /// the callee hands it back untouched), the flags, every slot the
-    /// callee may reach ([`Exec::exposed`]), and its own home slots. The
+    /// the callee hands it back untouched), the flags, and every slot whose
+    /// value does not outlive it ([`Exec::lost_to_call`]). The
     /// direction flag comes back clear, as the ABI requires of a callee,
     /// nothing written before the call is set for the next one, and the
     /// registers it clobbered are recorded as such ([`Env::clobbered`]).
@@ -1355,21 +1358,8 @@ impl Exec<'_, '_> {
             self.env.narrow.remove(&k);
         }
         self.flags = Flags::Unknown;
-        let sp = self.env.sp;
-        let shadow = self.ctx.conv.shadow;
-        let dead: Vec<i64> = self
-            .env
-            .slot_bits
-            .keys()
-            .copied()
-            .filter(|o| {
-                self.exposed(*o)
-                    || match sp {
-                        Some(sp) => *o >= sp && *o < sp + shadow,
-                        None => true,
-                    }
-            })
-            .collect();
+        let slots = self.env.slot_bits.keys().copied();
+        let dead: Vec<i64> = slots.filter(|o| self.lost_to_call(*o)).collect();
         for o in dead {
             self.env.vals.remove(&Key::Slot(o));
             self.env.slot_bits.remove(&o);
@@ -1604,8 +1594,8 @@ impl Exec<'_, '_> {
     ///
     /// A callee-saved register whose pending value reads a volatile one, any
     /// value the callee may change ([`Env::callee_reach`]) that is no
-    /// argument, and a slot whose address escaped (the call writes it out in any
-    /// case) is written out before the call; written out after the arguments
+    /// argument, and a slot the call loses ([`Exec::lost_to_call`], which the call
+    /// writes out in any case) is written out before the call; written out after the arguments
     /// rendered, `rdi = rdi + rax` would make an argument that read `rdi + rax`
     /// read it as `rdi + rax + rax`. An argument that reads such a value whole
     /// reads the variable instead ([`Exec::rebase_arguments`]); one that reads it
@@ -1648,7 +1638,7 @@ impl Exec<'_, '_> {
                         || v.mem_dependent()
                         || self.env.reads_reached(v, reach)
                         || Self::saved_time(v)
-                        || matches!(k, Key::Slot(o) if self.exposed(*o)))
+                        || matches!(k, Key::Slot(o) if self.lost_to_call(*o)))
             })
             .map(|(k, _)| *k)
             .collect();
