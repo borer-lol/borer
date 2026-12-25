@@ -11,6 +11,11 @@ use crate::analysis::utypes::FAST_FAIL;
 /// The vector of `int` that enters the Linux i386 kernel.
 const LINUX_GATE_VECTOR: u8 = 0x80;
 
+/// The vector of `int` that enters the Windows kernel, which finds the
+/// arguments through `edx` in a 32-bit process and where `syscall` does in a
+/// 64-bit one.
+const WINDOWS_GATE_VECTOR: u8 = 0x2e;
+
 /// The vector of `int` that is Windows' fast fail: the kernel ends the
 /// process with the code in [`FAST_FAIL_CODE`], and the instruction never
 /// returns.
@@ -197,7 +202,8 @@ impl Exec<'_, '_> {
     /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]).
     /// Windows' fast fail ([`is_fast_fail`]) is written as [`FAST_FAIL`]
     /// with the code [`FAST_FAIL_CODE`] holds: a line that ends the text's
-    /// path where the graph ends it. Every other vector is
+    /// path where the graph ends it. Every other vector, Windows' own entry
+    /// into its kernel ([`WINDOWS_GATE_VECTOR`]) among them, is
     /// `__interrupt(n);`, after which the text runs on. The graph ends its
     /// path at every such `int` but `int 0x2d`, which it also runs on past
     /// (`crate::analysis::functions`' walk).
@@ -210,6 +216,10 @@ impl Exec<'_, '_> {
         if vector == LINUX_GATE_VECTOR {
             self.kernel_call(instr, KernelGate::Int80);
             return;
+        }
+        if vector == WINDOWS_GATE_VECTOR && self.ctx.program.format == BinaryFormat::Pe {
+            self.note_handed(NT_ARGS.map(|r| self.canon(r)));
+            self.enter_kernel(&[]);
         }
         emit_line!(
             self,
@@ -252,7 +262,9 @@ impl Exec<'_, '_> {
     /// arguments are in `r10`, `rdx`, `r8` and `r9`; inside a native API's
     /// stub (a function named `NtClose` or `ZwClose`, the service the
     /// number stands for) they are as many as the API takes, the first
-    /// four of them.
+    /// four of them. What the caller stored where the rest are read stays in
+    /// the text ([`Exec::store_kernel_stack`]), as a BSD's arguments do, with
+    /// no claim of how many the call takes.
     ///
     /// # Arguments
     ///
@@ -274,6 +286,9 @@ impl Exec<'_, '_> {
             .collect();
         let operands: Vec<Key> = read.iter().map(|r| self.canon(*r)).collect();
         self.preserved = keys;
+        let kept = self.keep_reads(operands.iter().copied());
+        self.store_kernel_stack();
+        self.release_reads(&kept);
         self.before_call(Some(0), false, StackWords::default(), &[], &operands);
         let n = self.names();
         let args = printed(self.emit, || {
