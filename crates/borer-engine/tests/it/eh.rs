@@ -83,16 +83,17 @@ const SEH64_CALL: &[(usize, &[u8])] = &[
 /// When `code` reaches past the text section.
 fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u32) -> Program {
     let [start, stop, target] = record;
-    scoped64(code, [start, stop, 1, target], end, &[])
+    scoped64(code, &[[start, stop, 1, target]], end, &[])
 }
 
-/// Builds the image of [`seh64`] with any scope record.
+/// Builds the image of [`seh64`] with any scope records.
 ///
 /// # Arguments
 ///
 /// * `code` - The instructions, each at its offset.
-/// * `record` - The scope record: guarded start and end, the filter or
-///   `__finally` body, and the `__except` body or 0, each an offset.
+/// * `records` - The scope records, three at most: guarded start and end,
+///   the filter or `__finally` body, and the `__except` body or 0, each an
+///   offset.
 /// * `end` - The offset the function ends at.
 /// * `prologue` - Its unwind info past the first byte: the prologue's
 ///   length, how many codes, the frame register, the codes; empty for no
@@ -101,7 +102,7 @@ fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u32) -> Program {
 /// # Panics
 ///
 /// When `code` reaches past the text section.
-fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u32, prologue: &[u8]) -> Program {
+fn scoped64(code: &[(usize, &[u8])], records: &[[u32; 4]], end: u32, prologue: &[u8]) -> Program {
     let mut bytes = vec![0xccu8; 0x2100];
     let callee: &[(usize, &[u8])] = &[
         (0x1100, &[0x8b, 0x01]), // ASM: mov eax, [rcx]
@@ -111,10 +112,10 @@ fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u32, prologue: &[u8]
     for (at, b) in code.iter().chain(callee) {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
-    let [start, stop, handler, target] = record;
-    let scope: &[u32] = &[1, start, stop, handler, target];
+    let count = u32::try_from(records.len()).unwrap_or(0);
+    let scope = [[count].as_slice(), records.as_flattened()].concat();
     let entry: &[u32] = &[0x1000, end, 0x2060];
-    for (at, words) in [(0x2000, scope), (0x2040, entry)] {
+    for (at, words) in [(0x2000, scope.as_slice()), (0x2040, entry)] {
         for (k, v) in words.iter().enumerate() {
             bytes[at + 4 * k..at + 4 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
@@ -164,7 +165,7 @@ fn through_a_finally(
     let mut code = code.to_vec();
     code.push((0x1040, body));
     let [start, stop] = guarded;
-    let mut p = scoped64(&code, [start, stop, 0x1040, 0], end, prologue);
+    let mut p = scoped64(&code, &[[start, stop, 0x1040, 0]], end, prologue);
     let len = u64::try_from(body.len()).unwrap_or(0);
     let range = (BASE + 0x1040, BASE + 0x1040 + len);
     p.function_ranges.insert(1, range);
@@ -313,7 +314,8 @@ fn a_slot_an_except_body_reads_is_stored_before_the_guarded_call() {
     );
 }
 
-/// So is one where the instruction that may throw is a plain load.
+/// So is one where the instruction that may throw is a plain load, whose
+/// block runs on through the epilogue.
 ///
 /// # Panics
 ///
@@ -330,10 +332,9 @@ fn a_slot_an_except_body_reads_is_stored_before_a_guarded_load() {
         (0x1019, &[0x48, 0x83, 0xc4, 0x18]),       // ASM: add rsp, 0x18
         (0x101d, &[0xc3]),                         // ASM: ret
     ];
-    let text = decompiled(
-        &seh64(code, [0x1009, 0x100c, 0x1014], 0x101e),
-        BASE + 0x1000,
-    );
+    let record = [0x1009, 0x100c, 1, 0x1014];
+    let p = scoped64(code, &[record], 0x101e, &[4, 1, 0, 0x04, 0x22]);
+    let text = decompiled(&p, BASE + 0x1000);
     in_order(
         &text,
         &[
@@ -342,6 +343,110 @@ fn a_slot_an_except_body_reads_is_stored_before_a_guarded_load() {
             "return local_0;\n",
         ],
     );
+}
+
+/// So is one an `__except` body stores before a guarded call of its own,
+/// for the `__except` body of that.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_nested_except_body_reads_is_stored_before_the_guarded_call() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x38]),       // ASM: sub rsp, 0x38
+        (0x1004, &[0xe8, 0xf7, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1009, &[0x31, 0xc0]),                   // ASM: xor eax, eax
+        (0x100b, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x100f, &[0xc3]),                         // ASM: ret
+        (
+            0x1010,
+            &[0x48, 0xc7, 0x44, 0x24, 0x30, 0x05, 0x00, 0x00, 0x00],
+        ), // ASM: mov qword [rsp+0x30], 5
+        (0x1019, &[0xe8, 0xe2, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x101e, &[0x31, 0xc0]),                   // ASM: xor eax, eax
+        (0x1020, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x1024, &[0xc3]),                         // ASM: ret
+        (0x1028, &[0x48, 0x8b, 0x44, 0x24, 0x30]), // ASM: mov rax, [rsp+0x30]
+        (0x102d, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x1031, &[0xc3]),                         // ASM: ret
+    ];
+    let records = [[0x1004, 0x1009, 1, 0x1010], [0x1019, 0x101e, 1, 0x1028]];
+    let p = scoped64(code, &records, 0x1032, &[4, 1, 0, 0x04, 0x62]);
+    let text = decompiled(&p, BASE + 0x1000);
+    in_order(
+        &text,
+        &["local_0 = 5;\n", "sub_140001100(", "return local_0;\n"],
+    );
+}
+
+/// Returns the text of an x64 function that sets `rbp` before it allocates
+/// its frame and stores `local_8`, and of its `__except` body alone, which
+/// reads that slot through `rsp`.
+///
+/// # Arguments
+///
+/// * `room` - The instruction between the store and the guarded load.
+///
+/// # Panics
+///
+/// When the text has no `__except`.
+#[expect(
+    clippy::panic,
+    reason = "a test helper; the panic shows the text without the handler"
+)]
+fn on_a_frame_register(room: &[u8; 3]) -> (String, String) {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x55]),                         // ASM: push rbp
+        (0x1001, &[0x48, 0x89, 0xe5]),             // ASM: mov rbp, rsp
+        (0x1004, &[0x48, 0x83, 0xec, 0x20]),       // ASM: sub rsp, 0x20
+        (0x1008, &[0x48, 0x89, 0x54, 0x24, 0x18]), // ASM: mov [rsp+0x18], rdx
+        (0x100d, room),
+        (0x1010, &[0x48, 0x8b, 0x01]),       // ASM: mov rax, [rcx]
+        (0x1013, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
+        (0x1017, &[0x5d]),                   // ASM: pop rbp
+        (0x1018, &[0xc3]),                   // ASM: ret
+        (0x101c, &[0x48, 0x8b, 0x44, 0x24, 0x18]), // ASM: mov rax, [rsp+0x18]
+        (0x1021, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
+        (0x1025, &[0x5d]),                   // ASM: pop rbp
+        (0x1026, &[0xc3]),                   // ASM: ret
+    ];
+    let prologue = [8, 3, 0x05, 0x08, 0x32, 0x04, 0x03, 0x01, 0x50];
+    let p = scoped64(code, &[[0x1010, 0x1013, 1, 0x101c]], 0x1027, &prologue);
+    let text = decompiled(&p, BASE + 0x1000);
+    let Some((_, handler)) = text.split_once("} __except (") else {
+        panic!("no __except:\n{text}");
+    };
+    let handler = handler.to_owned();
+    (text, handler)
+}
+
+/// What the prologue allocates past a frame register's setting is part of
+/// the frame an `__except` body runs on.
+///
+/// # Panics
+///
+/// When the store is missing or the body reads another slot.
+#[test]
+fn an_except_body_runs_below_what_a_frame_register_was_set_to() {
+    let (text, handler) = on_a_frame_register(&[0x0f, 0x1f, 0x00]); // ASM: nop dword [rax]
+    assert!(text.contains("local_8 = a2;\n"), "{text}");
+    assert!(handler.contains("local_8"), "{text}");
+}
+
+/// An `alloca` moves the stack pointer the runtime resumes an `__except`
+/// body with, so no slot is named for what the body reads through it.
+///
+/// # Panics
+///
+/// When the body names one.
+#[test]
+fn an_except_body_after_an_alloca_names_no_slot_through_the_stack_pointer() {
+    let (text, handler) = on_a_frame_register(&[0x48, 0x29, 0xcc]); // ASM: sub rsp, rcx
+    assert!(text.contains("alloca("), "{text}");
+    for slot in ["local_", "home_", "arg_"] {
+        assert!(!handler.contains(slot), "{slot}: {text}");
+    }
 }
 
 /// So is every one where the `__except` body reads through an index that
@@ -522,7 +627,7 @@ fn folded_cleanup() -> (Program, [u64; 2]) {
         (0x20a0, &func_info),
         (0x20c0, &unwind_map),
     ]);
-    let mut p = scoped64(&code, [0; 4], 0x1020, &[4, 1, 0, 0x04, 0x62]);
+    let mut p = scoped64(&code, &[[0; 4]], 0x1020, &[4, 1, 0, 0x04, 0x62]);
     let ranges = [
         (0x1000, 0x1020),
         (0x1040, 0x1060),

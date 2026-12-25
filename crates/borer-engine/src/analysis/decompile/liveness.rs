@@ -2,6 +2,7 @@
 
 use super::lift::region::Escapes;
 use super::*;
+use handlers::eh_env;
 use readers::close_readers;
 
 mod handlers;
@@ -369,7 +370,7 @@ fn block_assumption<L: Lifter>(
     let [p] = preds[b].as_slice() else {
         return None;
     };
-    if b == ctx.entry_block || ctx.eh_roots.iter().any(|r| r.0 == b) {
+    if b == ctx.entry_block || ctx.eh_roots.iter().any(|r| r.block == b) {
         return None;
     }
     let start = L::start(code[b].first()?);
@@ -1157,41 +1158,6 @@ fn carry_flags<L: Lifter>(
 /// facts are exactly those of the fixpoint it reaches.
 const WIDEN_AFTER: usize = MAX_PASSES / 4;
 
-/// The state a block only the exception runtime enters starts from: every
-/// register and local its own value, on the frame the protected blocks
-/// share.
-///
-/// The runtime restores the stack pointer of the frame it resumes, and
-/// nothing a register held survives the throw that a reader may assume,
-/// so only the stack pointer is carried, the one every protected block
-/// that has run leaves, when they agree, and the addresses that escaped in
-/// any of them.
-///
-/// # Arguments
-///
-/// * `feeders` - The protected blocks.
-/// * `outs` - The OUT state of each block.
-/// * `processed` - Which blocks have run.
-///
-/// # Returns
-///
-/// The state.
-fn eh_env(feeders: &[usize], outs: &[Env], processed: &[bool]) -> Env {
-    let mut env = Env::unknown();
-    let left = feeders
-        .iter()
-        .filter(|&&p| processed.get(p).copied().unwrap_or(false))
-        .filter_map(|&p| outs.get(p));
-    env.escapes = left
-        .clone()
-        .map(|o| o.escapes)
-        .fold(env.escapes, Escapes::join);
-    let mut sps = left.map(|o| o.sp);
-    let first = sps.next().flatten();
-    env.sp = first.filter(|_| sps.all(|sp| sp == first));
-    env
-}
-
 #[cfg(test)]
 thread_local! {
     /// How many times [`dataflow`] stopped at the pass budget on this
@@ -1301,8 +1267,8 @@ pub(super) fn dataflow<L: Lifter>(
             let root = ctx
                 .eh_roots
                 .iter()
-                .find(|r| r.0 == b)
-                .map(|r| eh_env(&r.1, &outs, &processed));
+                .find(|r| r.block == b)
+                .map(|r| eh_env(r, &outs, &processed));
             let joined = b != entry && root.is_none();
             let unchanged = joined
                 && met[b].is_some_and(|t| {
