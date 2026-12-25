@@ -2,7 +2,7 @@
 //! it, and any other reads as its slot where it is used.
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::Arch;
+use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::overlaps::{holds_lines, lifted, lifted_words, ordered};
 use crate::decompiled::{program64, replays_clean};
@@ -181,6 +181,44 @@ fn a_parameter_stays_as_read_past_a_call_given_a_local() {
     }
 }
 
+/// An arm64 function that hands `sub_40102c` the address of `local_20`
+/// twice and returns what it read of the slot between.
+const BETWEEN_CALLS_ARM64: [u32; 13] = [
+    0xd100_c3ff, // ASM: sub sp, sp, #0x30
+    0xa902_7bf3, // ASM: stp x19, x30, [sp, #0x20]
+    0x9100_43e0, // ASM: add x0, sp, #0x10
+    0x9400_0008, // ASM: bl 0x40102c
+    0xf940_0bf3, // ASM: ldr x19, [sp, #0x10]
+    0x9100_43e0, // ASM: add x0, sp, #0x10
+    0x9400_0005, // ASM: bl 0x40102c
+    0xaa13_03e0, // ASM: mov x0, x19
+    0xa942_7bf3, // ASM: ldp x19, x30, [sp, #0x20]
+    0x9100_c3ff, // ASM: add sp, sp, #0x30
+    0xd65f_03c0, // ASM: ret
+    0xf900_0000, // ASM: str x0, [x0]
+    0xd65f_03c0, // ASM: ret
+];
+
+/// An arm64 call saves what it may change under its reader, and nothing
+/// else.
+#[test]
+fn an_arm64_slot_read_between_two_calls_given_it_is_saved() {
+    let call = "sub_40102c(&local_20);";
+    let text = lifted_words(Arch::Arm64, &BETWEEN_CALLS_ARM64);
+    holds_lines(&text, &[call, "x19 = local_20;", call, "return x19;"]);
+    let mut below = BETWEEN_CALLS_ARM64;
+    below[4] = 0xf940_07f3; // ASM: ldr x19, [sp, #8]
+    let text = lifted_words(Arch::Arm64, &below);
+    assert!(text.contains("return local_28;"), "{text}");
+    assert!(!text.contains("x19 = "), "{text}");
+    let mut passed = BETWEEN_CALLS_ARM64;
+    passed[5] = 0xaa13_03e0; // ASM: mov x0, x19
+    passed[7] = 0xd280_0000; // ASM: mov x0, #0
+    let text = lifted_words(Arch::Arm64, &passed);
+    holds_lines(&text, &[call, "sub_40102c(local_20);"]);
+    assert!(!text.contains("x19 = "), "{text}");
+}
+
 /// So does a RISC-V call.
 #[test]
 fn a_riscv_slot_read_between_two_calls_given_it_is_saved() {
@@ -261,6 +299,47 @@ fn a_stack_word_read_before_the_call_passing_it_is_saved() {
     let text = lifted(&raw::image(Arch::X86, &code, &[]), 0x40_1000);
     let call = "sub_401020(local_4);";
     holds_lines(&text, &["ebx = local_4;", call, "return ebx;"]);
+}
+
+/// An arm64 function that calls through `x20` twice with the address of
+/// `local_30` in `x8`, where a large result is written, and returns what it
+/// read of the slot between.
+const RESULT_BETWEEN_CALLS: [u32; 16] = [
+    0xd101_03ff, // ASM: sub sp, sp, #0x40
+    0xa902_53f3, // ASM: stp x19, x20, [sp, #0x20]
+    0xf900_1bfe, // ASM: str x30, [sp, #0x30]
+    0xaa00_03f4, // ASM: mov x20, x0
+    0x9100_43e8, // ASM: add x8, sp, #0x10
+    0xd63f_0280, // ASM: blr x20
+    0xf940_0bf3, // ASM: ldr x19, [sp, #0x10]
+    0x9100_43e8, // ASM: add x8, sp, #0x10
+    0xd63f_0280, // ASM: blr x20
+    0xaa13_03e0, // ASM: mov x0, x19
+    0xa942_53f3, // ASM: ldp x19, x20, [sp, #0x20]
+    0xf940_1bfe, // ASM: ldr x30, [sp, #0x30]
+    0x9101_03ff, // ASM: add sp, sp, #0x40
+    0xd65f_03c0, // ASM: ret
+    0xd280_0000, // ASM: mov x0, #0
+    0xd65f_03c0, // ASM: ret
+];
+
+/// A result's address in `x8` escapes to a callee nothing shows the body
+/// of, and to no callee whose body leaves `x8` alone.
+#[test]
+fn an_arm64_result_read_between_two_indirect_calls_is_saved() {
+    let text = lifted_words(Arch::Arm64, &RESULT_BETWEEN_CALLS);
+    holds_lines(&text, &["x19 = local_30;", "return x19;"]);
+    let mut below = RESULT_BETWEEN_CALLS;
+    below[6] = 0xf940_07f3; // ASM: ldr x19, [sp, #8]
+    let text = lifted_words(Arch::Arm64, &below);
+    assert!(text.contains("return local_38;"), "{text}");
+    assert!(!text.contains("x19 = "), "{text}");
+    let mut known = RESULT_BETWEEN_CALLS;
+    known[5] = 0x9400_0009; // ASM: bl 0x401038
+    known[8] = 0x9400_0006; // ASM: bl 0x401038
+    let text = lifted_words(Arch::Arm64, &known);
+    assert!(text.contains("return local_30;"), "{text}");
+    assert!(!text.contains("x19 = "), "{text}");
 }
 
 /// An address stored in a slot comes back from it where a choice loads one
@@ -400,4 +479,48 @@ fn a_parameter_is_reached_from_the_one_before_only_where_structures_are_passed_w
     holds_lines(&past_a_call_given_a5(0x50), &["rbx = a5;", "return rbx;"]);
     let text = between_calls_x86(0x20, 0x24);
     holds_lines(&text, &["ebx = a2;", "return ebx;"]);
+}
+
+/// Returns the lifted text of a function that calls an import through a
+/// stub reading its slot at 0x402000.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `words` - The function and the stub.
+/// * `import` - The import's mangled name.
+fn lifted_importing(arch: Arch, words: &[u32], import: &str) -> String {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut p = raw::image(arch, &code, &[]);
+    p.format = BinaryFormat::Pe;
+    p.symbols.push(Symbol {
+        name: format!("maker.dll!{import}"),
+        addr: 0x40_2000,
+        kind: SymbolKind::Import,
+    });
+    lifted(&p, 0x40_1000)
+}
+
+/// A callee may change the words it is passed on the stack, and a call
+/// that passes none leaves the caller's lowest slot alone.
+#[test]
+fn an_arm64_slot_passed_as_the_ninth_argument_is_saved() {
+    let code = [
+        0xd100_c3ff, // ASM: sub sp, sp, #0x30
+        0xa902_7bf3, // ASM: stp x19, x30, [sp, #0x20]
+        0xf940_03f3, // ASM: ldr x19, [sp]
+        0x9400_0005, // ASM: bl 0x401020
+        0xaa13_03e0, // ASM: mov x0, x19
+        0xa942_7bf3, // ASM: ldp x19, x30, [sp, #0x20]
+        0x9100_c3ff, // ASM: add sp, sp, #0x30
+        0xd65f_03c0, // ASM: ret
+        0xb000_0010, // ASM: adrp x16, 0x402000
+        0xf940_0210, // ASM: ldr x16, [x16]
+        0xd61f_0200, // ASM: br x16
+    ];
+    let text = lifted_importing(Arch::Arm64, &code, "?put@@YAXHHHHHHHHH@Z");
+    holds_lines(&text, &["x19 = local_30;", "return x19;"]);
+    let text = lifted_importing(Arch::Arm64, &code, "?put@@YAXHHHHHHHH@Z");
+    assert!(text.contains("return local_30;"), "{text}");
+    assert!(!text.contains("x19 = "), "{text}");
 }
