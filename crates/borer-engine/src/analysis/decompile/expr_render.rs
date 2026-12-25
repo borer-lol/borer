@@ -297,49 +297,15 @@ impl Names<'_> {
     /// (else `g{bits}_{addr}`), `tmp_N`, or `aN` for an incoming argument;
     /// a name that opens with a control word takes `_` after it
     /// ([`super::unreserved`]), whoever named it.
+    ///
+    /// Only a file or a user can choose such a name, a global's here,
+    /// a parameter's in [`Names::param`] or a local's in [`Names::slot`].
     pub(super) fn key(&self, k: Key) -> String {
-        super::unreserved(std::borrow::Cow::Owned(self.named_key(k))).into_owned()
-    }
-
-    /// Renders the text name of a variable as its source names it
-    /// ([`Names::key`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `k` - The variable.
-    fn named_key(&self, k: Key) -> String {
         match k {
-            Key::Reg(r) => format!("{r:?}").to_lowercase(),
+            Key::Reg(r) => reg_name(r),
             Key::Slot(off) => self.slot(off),
             Key::Global(addr, bits) => {
-                if let Some(off) = tls_slot(addr) {
-                    return match self.analysis.classes.tls_slots.get(&off) {
-                        Some(c) => format!("{c}::{}", self.analysis.packs.name_for("singleton")),
-                        None => format!("tls_{off:#x}"),
-                    };
-                }
-                if let Some(n) = self.overlay.names.get(&addr) {
-                    return n.clone();
-                }
-                if let Some(n) = self.objc_ref(addr) {
-                    return n;
-                }
-                if let Some(n) = self.import_at(addr) {
-                    return n;
-                }
-                if let Some(s) = self.analysis.symbol_at(self.program, addr) {
-                    return data_name(&s.name);
-                }
-                let homes = self.analysis.derived.get_or_build("id_homes", (), || {
-                    crate::analysis::messages::id_homes(self.program, self.analysis)
-                });
-                if let Some(class) = homes.get(&addr) {
-                    return format!("{class}::{}", self.analysis.packs.name_for("class_id"));
-                }
-                if let Some(class) = self.analysis.classes.descriptors.get(&addr) {
-                    return format!("{class}::{}", self.analysis.packs.name_for("class_info"));
-                }
-                format!("g{bits}_{addr:x}")
+                super::unreserved(self.global_name(addr, bits).into()).into_owned()
             }
             Key::Tmp(n) => tmp_name(n),
             Key::A64(r) => a64_name(r),
@@ -349,6 +315,44 @@ impl Names<'_> {
             Key::Param(i) if Some(i) == self.result_param => "result".to_owned(),
             Key::Param(i) => self.param(usize::from(i)),
         }
+    }
+
+    /// Renders the name of a global as its source names it
+    /// ([`Names::key`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The global's address.
+    /// * `bits` - The access width in bits.
+    fn global_name(&self, addr: u64, bits: u8) -> String {
+        if let Some(off) = tls_slot(addr) {
+            return match self.analysis.classes.tls_slots.get(&off) {
+                Some(c) => format!("{c}::{}", self.analysis.packs.name_for("singleton")),
+                None => format!("tls_{off:#x}"),
+            };
+        }
+        if let Some(n) = self.overlay.names.get(&addr) {
+            return n.clone();
+        }
+        if let Some(n) = self.objc_ref(addr) {
+            return n;
+        }
+        if let Some(n) = self.import_at(addr) {
+            return n;
+        }
+        if let Some(s) = self.analysis.symbol_at(self.program, addr) {
+            return data_name(&s.name);
+        }
+        let homes = self.analysis.derived.get_or_build("id_homes", (), || {
+            crate::analysis::messages::id_homes(self.program, self.analysis)
+        });
+        if let Some(class) = homes.get(&addr) {
+            return format!("{class}::{}", self.analysis.packs.name_for("class_id"));
+        }
+        if let Some(class) = self.analysis.classes.descriptors.get(&addr) {
+            return format!("{class}::{}", self.analysis.packs.name_for("class_info"));
+        }
+        format!("g{bits}_{addr:x}")
     }
 
     /// Renders the name of the parameter at a position: its debug name,
@@ -384,6 +388,17 @@ impl Names<'_> {
             .map(|i| self.key(Key::Param(i)))
             .collect()
     }
+}
+
+/// Returns the text's name of an x86 register's variable: `rax`, `xmm0`.
+///
+/// # Arguments
+///
+/// * `r` - The register.
+pub(in crate::analysis) fn reg_name(r: Register) -> String {
+    let mut name = format!("{r:?}");
+    name.make_ascii_lowercase();
+    name
 }
 
 /// Returns the text's name of a temporary: `tmp_N`.
@@ -449,7 +464,7 @@ pub(super) fn a64_reg(code: u8) -> Option<a64::Reg> {
 /// # Arguments
 ///
 /// * `r` - The register.
-fn a64_name(r: a64::Reg) -> String {
+pub(super) fn a64_name(r: a64::Reg) -> String {
     match r {
         a64::Reg::X(n) => format!("x{n}"),
         a64::Reg::Sp => "sp".to_owned(),

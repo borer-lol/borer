@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use super::super::super::expr::Key;
+use super::super::super::expr_render::reg_name;
 use super::super::super::lift::{BlockFacts, Env, Pass, exec_block};
 use super::super::super::new_ctx;
 use super::super::super::verify::{Effect, Probe};
@@ -59,7 +60,7 @@ fn show(body: &Body, v: Val, depth: u8) -> String {
             }
         }
         Inst::FConst { bits, .. } => format!("f{bits:#x}"),
-        Inst::Reg(Key::Reg(r)) => format!("{r:?}").to_lowercase(),
+        Inst::Reg(Key::Reg(r)) => reg_name(*r),
         Inst::Reg(k) => format!("{k:?}"),
         Inst::Frame(off) => format!("sp{off:+}"),
         Inst::Tls => "tls".to_owned(),

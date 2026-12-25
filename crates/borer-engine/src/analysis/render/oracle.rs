@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::decompile_named;
+use crate::analysis::decompile::expr_render::reg_name;
 use crate::analysis::decompile::signature::{Passing, passing, printed};
 use crate::text::{one_line, quoted};
 
@@ -369,7 +370,7 @@ fn heading(
             )
         },
         |&r| {
-            let reg = partial::reg_name(r.full_register());
+            let reg = reg_name(r.full_register());
             (reg.clone(), format!("the first argument register ({reg})"))
         },
     );
