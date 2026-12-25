@@ -661,7 +661,7 @@ impl Lift<'_, '_> {
         if let Some((test, target, fall)) = jcc {
             let cond = self.branch_cond(test, tested);
             out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-            self.ex.record(EffectKind::Branch(cond.clone()));
+            self.ex.record_branch(&cond);
             out.branch = Some(Branch { cond, target, fall });
             out.branch_tail = self.tail_text(target);
         }

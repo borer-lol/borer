@@ -168,6 +168,18 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Records the block's conditional branch, whose condition is copied in
+    /// the emission pass only.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - What it tests.
+    pub(in crate::analysis::decompile) fn record_branch(&mut self, cond: &Cond) {
+        if self.emit {
+            self.record(EffectKind::Branch(cond.clone()));
+        }
+    }
+
     /// Records a call, in the emission pass only.
     ///
     /// A call shown as a statement or a tail call carries whether the
@@ -198,6 +210,9 @@ impl Exec<'_, '_> {
             && !matches!(callee, Callee::Builtin(..));
         let contradicted = std::mem::take(&mut self.stated_contradicted)
             && matches!(shown, Shown::Statement | Shown::Tail);
+        if !self.emit {
+            return;
+        }
         self.record(EffectKind::Call(Box::new(Call {
             callee,
             args,
