@@ -1,5 +1,7 @@
 //! Dataflow: liveness, phi placement at joins, and flags carried across blocks.
 
+use std::sync::Arc;
+
 use super::lift::raising::Depths;
 use super::lift::region::Escapes;
 use super::*;
@@ -8,6 +10,7 @@ use readers::close_readers;
 
 mod handlers;
 mod readers;
+mod slots;
 
 pub(super) use handlers::settle_slots;
 
@@ -39,13 +42,13 @@ pub(super) struct PastCalls {
 }
 
 /// The slots live at one point of each block, its entry
-/// ([`slot_liveness`]) or its exit ([`SlotLive::joined`]): one row of bits
-/// per block over the offsets the blocks touch.
-#[derive(Debug, Clone)]
+/// ([`slots::slot_liveness`]) or its exit ([`SlotLive::joined`]): one row of
+/// bits per block over the offsets the blocks touch.
+#[derive(Debug)]
 pub(super) struct SlotLive {
     /// The offsets the blocks touch, ascending: bit `i` of a row stands
     /// for `universe[i]`.
-    universe: Vec<i64>,
+    universe: Arc<[i64]>,
     /// Words in one block's row.
     words: usize,
     /// The rows, block after block.
@@ -84,7 +87,7 @@ impl SlotLive {
             }
         }
         SlotLive {
-            universe: self.universe.clone(),
+            universe: Arc::clone(&self.universe),
             words: self.words,
             live,
         }
@@ -557,162 +560,6 @@ pub(super) fn settle_backward(
         below = b;
         if visit(b, &succs[b]) {
             due.extend(preds[b].iter().copied());
-        }
-    }
-}
-
-/// Computes backward liveness over slot offsets.
-///
-/// A call reads whatever a callee may see (the argument window, or
-/// everything once an address escaped), minus what the block already wrote
-/// before the call.
-///
-/// A raised cancel flag ([`crate::cancel::Cancel`]) stops the iteration
-/// before the next block, as it stops the dataflow.
-///
-/// PERF: the sets are bit vectors over the offsets the blocks touch, one
-/// word per 64 of them, so a function of a thousand blocks ORs words
-/// instead of merging trees. The blocks settle from a worklist
-/// ([`settle_backward`]); a row only gains bits as its successors' do, so
-/// the fixpoint is the least one above the uses. The answer is the rows
-/// themselves, a bit per block and slot.
-///
-/// # Arguments
-///
-/// * `recorded` - Per-block slot accesses from a dataflow round, widened
-///   ([`widen_slots`]).
-/// * `succs` - Successor block indices per block.
-///
-/// # Returns
-///
-/// For every block, the slots live at its entry, or `None` when the
-/// request was cancelled first: every slot then counts as live.
-fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Option<SlotLive> {
-    let universe: Vec<i64> = recorded
-        .iter()
-        .flat_map(|r| r.uses.iter().chain(r.defs.iter()).copied())
-        .collect::<BTreeSet<i64>>()
-        .into_iter()
-        .collect();
-    let words = universe.len().div_ceil(64);
-    let bits_of = |set: &mut [u64], offs: &mut dyn Iterator<Item = i64>| {
-        for o in offs {
-            if let Ok(i) = universe.binary_search(&o) {
-                set[i / 64] |= 1 << (i % 64);
-            }
-        }
-    };
-    let mut uses = vec![0u64; recorded.len() * words];
-    let mut defs = vec![0u64; recorded.len() * words];
-    for ((r, u), d) in recorded
-        .iter()
-        .zip(uses.chunks_mut(words.max(1)))
-        .zip(defs.chunks_mut(words.max(1)))
-    {
-        frame_bits(u, &universe, &r.frame_reads);
-        bits_of(u, &mut r.uses.iter().copied());
-        bits_of(d, &mut r.defs.iter().copied());
-    }
-    let mut live = uses.clone();
-    let mut out = vec![0u64; words];
-    settle_backward(succs, |b, next| {
-        out.fill(0);
-        for &s in next {
-            for (o, l) in out.iter_mut().zip(&live[s * words..(s + 1) * words]) {
-                *o |= l;
-            }
-        }
-        let mut changed = false;
-        for (w, o) in out.iter().enumerate() {
-            let at = b * words + w;
-            let inn = uses[at] | (o & !defs[at]);
-            if inn != live[at] {
-                live[at] = inn;
-                changed = true;
-            }
-        }
-        changed
-    })?;
-    Some(SlotLive {
-        universe,
-        words,
-        live,
-    })
-}
-
-/// Sets in a block's row the slots its frame reads see that its stores
-/// before them do not cover whole.
-///
-/// A slot counts at the first read whose window holds it: the stores only
-/// grow, so a slot covered then is covered at every later read as well.
-/// The windows are ranges of the sorted offsets, so each read claims the
-/// runs no earlier read did, a word at a time.
-///
-/// # Arguments
-///
-/// * `row` - The block's row of uses, zero so far; bit `i` stands for
-///   `universe[i]`.
-/// * `universe` - The offsets the blocks touch, ascending.
-/// * `frame` - The block's frame reads, widened ([`widen_slots`]).
-fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
-    let mut held: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut claims: BTreeMap<usize, (usize, lift::StoreCount)> = BTreeMap::new();
-    for (seen, before) in frame.reads() {
-        let (a, b) = match *seen {
-            SlotUse::All(_) | SlotUse::Callee => (0, universe.len()),
-            SlotUse::Escaped(lo) => (universe.partition_point(|&o| o < lo), universe.len()),
-            SlotUse::Window(lo, hi) => (
-                universe.partition_point(|&o| o < lo),
-                universe.partition_point(|&o| o < hi),
-            ),
-        };
-        if a >= b {
-            continue;
-        }
-        let mut met: Vec<(usize, usize)> = held
-            .range(..=a)
-            .next_back()
-            .filter(|&(_, &e)| e >= a)
-            .map(|(&s, &e)| (s, e))
-            .into_iter()
-            .collect();
-        met.extend(held.range(a + 1..=b).map(|(&s, &e)| (s, e)));
-        let mut at = a;
-        for &(s, e) in &met {
-            if s > at {
-                claims.insert(at, (s, *before));
-            }
-            at = at.max(e);
-            held.remove(&s);
-        }
-        if at < b {
-            claims.insert(at, (b, *before));
-        }
-        let first = met.first().map_or(a, |&(s, _)| s.min(a));
-        let last = met.last().map_or(b, |&(_, e)| e.max(b));
-        held.insert(first, last);
-    }
-    for (&from, &(to, _)) in &claims {
-        let mut i = from;
-        while i < to {
-            let (word, bit) = (i / 64, i % 64);
-            let n = (to - i).min(64 - bit);
-            if let Some(w) = row.get_mut(word) {
-                *w |= (u64::MAX >> (64 - n)) << bit;
-            }
-            i += n;
-        }
-    }
-    for (&o, &t) in frame.covered() {
-        let Ok(i) = universe.binary_search(&o) else {
-            continue;
-        };
-        if let Some((_, &(to, before))) = claims.range(..=i).next_back()
-            && i < to
-            && t <= before
-            && let Some(w) = row.get_mut(i / 64)
-        {
-            *w &= !(1 << (i % 64));
         }
     }
 }
@@ -1413,7 +1260,8 @@ mod tests {
 
     use super::{
         Cc, Env, Expr, Flags, FxHashMap, Key, Lifter, Live, SlotLive, SlotRec, SlotUse, Ty,
-        drop_key, forget_assigned, live_out, new_ctx, settle_backward, slot_liveness, widen_slots,
+        drop_key, forget_assigned, live_out, new_ctx, settle_backward, slots::slot_liveness,
+        widen_slots,
     };
     use crate::analysis::decompile::arch::{A32, A64, Rv, X86};
     use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
@@ -1559,7 +1407,12 @@ mod tests {
     ///
     /// * `recorded` - Per-block slot accesses, widened.
     /// * `succs` - Successor block indices per block.
-    fn reference(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Vec<BTreeSet<i64>> {
+    /// * `as_read` - What a read counts as, `None` for one that does not.
+    fn reference(
+        recorded: &[SlotRec],
+        succs: &[Vec<usize>],
+        as_read: &dyn Fn(&SlotUse) -> Option<SlotUse>,
+    ) -> Vec<BTreeSet<i64>> {
         let universe: BTreeSet<i64> = recorded
             .iter()
             .flat_map(|r| r.uses.iter().chain(&r.defs).copied())
@@ -1569,6 +1422,9 @@ mod tests {
             .map(|r| {
                 let mut u = r.uses.clone();
                 for (cu, n) in r.frame_reads.reads() {
+                    let Some(cu) = as_read(cu) else {
+                        continue;
+                    };
                     let before: BTreeSet<i64> = r
                         .frame_reads
                         .covered()
@@ -1578,8 +1434,8 @@ mod tests {
                         .collect();
                     let seen: Vec<i64> = match cu {
                         SlotUse::All(_) | SlotUse::Callee => universe.iter().copied().collect(),
-                        SlotUse::Escaped(lo) => universe.range(*lo..).copied().collect(),
-                        SlotUse::Window(lo, hi) => universe.range(*lo..*hi).copied().collect(),
+                        SlotUse::Escaped(lo) => universe.range(lo..).copied().collect(),
+                        SlotUse::Window(lo, hi) => universe.range(lo..hi).copied().collect(),
                     };
                     u.extend(seen.into_iter().filter(|o| !before.contains(o)));
                 }
@@ -1602,6 +1458,35 @@ mod tests {
                 return live;
             }
         }
+    }
+
+    /// Checks the liveness of every reader against the plain one, each found
+    /// alone over the reads narrowed for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `recorded` - Per-block slot accesses, widened.
+    /// * `succs` - Successor block indices per block.
+    /// * `floor` - The lowest slot whose address escaped.
+    fn agrees(recorded: &[SlotRec], succs: &[Vec<usize>], floor: Option<i64>) {
+        let handed = |seen: &SlotUse| match seen {
+            SlotUse::Callee => floor.map(SlotUse::Escaped),
+            SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Window(..) => Some(seen.clone()),
+        };
+        let own = |seen: &SlotUse| match *seen {
+            SlotUse::Escaped(_) | SlotUse::Callee => None,
+            SlotUse::All(start) if start > i64::MIN => Some(SlotUse::Window(start, i64::MAX)),
+            SlotUse::All(_) | SlotUse::Window(..) => Some(seen.clone()),
+        };
+        let found = slot_liveness(recorded, succs, floor).unwrap();
+        assert_eq!(
+            found.map(|live| live.sets(recorded.len())),
+            [
+                reference(recorded, succs, &|seen| Some(seen.clone())),
+                reference(recorded, succs, &handed),
+                reference(recorded, succs, &own),
+            ]
+        );
     }
 
     /// Returns reads that each see a window after a one-byte store to each
@@ -1638,6 +1523,7 @@ mod tests {
             .collect();
         recorded[2].frame_reads = frame(&[SlotUse::Window(-40, -8)], &[-16]);
         recorded[5].frame_reads = frame(&[SlotUse::All(-200)], &[-48, -340]);
+        recorded[8].frame_reads = frame(&[SlotUse::Callee], &[-64]);
         let succs: Vec<Vec<usize>> = (0..12)
             .map(|b| match b {
                 3 => vec![4, 1],
@@ -1647,17 +1533,12 @@ mod tests {
                 _ => vec![b + 1],
             })
             .collect();
-        assert_eq!(
-            slot_liveness(&recorded, &succs).unwrap().sets(12),
-            reference(&recorded, &succs)
-        );
+        agrees(&recorded, &succs, None);
+        agrees(&recorded, &succs, Some(-100));
         let empty = vec![SlotRec::default(); 3];
-        assert_eq!(
-            slot_liveness(&empty, &[vec![1], vec![2], vec![0]])
-                .unwrap()
-                .sets(3),
-            vec![BTreeSet::new(); 3]
-        );
+        for live in slot_liveness(&empty, &[vec![1], vec![2], vec![0]], None).unwrap() {
+            assert_eq!(live.sets(3), vec![BTreeSet::new(); 3]);
+        }
     }
 
     /// Returns block `b`'s bits from its successors': its own, and theirs
@@ -1857,9 +1738,11 @@ mod tests {
         let stores = draw.below(9);
         for k in 0..=stores {
             while draw.below(3) == 0 {
-                let seen = match draw.below(3) {
+                let seen = match draw.below(5) {
                     0 => SlotUse::All(draw.pick(&OFFSETS)),
-                    1 => SlotUse::Escaped(draw.pick(&OFFSETS)),
+                    1 => SlotUse::All(i64::MIN),
+                    2 => SlotUse::Escaped(draw.pick(&OFFSETS)),
+                    3 => SlotUse::Callee,
                     _ => {
                         let lo = draw.pick(&OFFSETS);
                         SlotUse::Window(lo, lo.saturating_add(draw.pick(&[4, 16, 40])))
@@ -1921,10 +1804,8 @@ mod tests {
             let succs: Vec<Vec<usize>> = (0..n)
                 .map(|_| (0..draw.below(3)).map(|_| draw.below(n)).collect())
                 .collect();
-            assert_eq!(
-                slot_liveness(&recorded, &succs).unwrap().sets(n),
-                reference(&recorded, &succs)
-            );
+            let floor = (draw.below(3) > 0).then(|| -8 * i64::try_from(draw.below(10)).unwrap());
+            agrees(&recorded, &succs, floor);
         }
     }
 

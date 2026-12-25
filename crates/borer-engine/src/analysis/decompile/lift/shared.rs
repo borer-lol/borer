@@ -116,55 +116,6 @@ impl FrameReads {
         &self.reads
     }
 
-    /// Narrows what a call at an unknown stack pointer reads, any slot, to
-    /// the slots a callee was handed.
-    ///
-    /// # Arguments
-    ///
-    /// * `floor` - The lowest slot whose address escaped; with none such a
-    ///   call reads nothing.
-    ///
-    /// # Returns
-    ///
-    /// Whether there was such a call.
-    pub(in crate::analysis::decompile) fn narrow_calls(&mut self, floor: Option<i64>) -> bool {
-        let mut narrowed = false;
-        self.reads.retain_mut(|(seen, _)| match seen {
-            SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Window(..) => true,
-            SlotUse::Callee => {
-                narrowed = true;
-                if let Some(f) = floor {
-                    *seen = SlotUse::Escaped(f);
-                }
-                floor.is_some()
-            }
-        });
-        narrowed
-    }
-
-    /// Leaves the block's own reads: what callees read is dropped, and a read
-    /// at an index of no known bound sees the slots from where it starts up.
-    ///
-    /// # Returns
-    ///
-    /// Whether that changed a read.
-    pub(in crate::analysis::decompile) fn narrow_to_own(&mut self) -> bool {
-        let mut narrowed = false;
-        self.reads.retain_mut(|(seen, _)| match *seen {
-            SlotUse::Escaped(_) | SlotUse::Callee => {
-                narrowed = true;
-                false
-            }
-            SlotUse::All(start) if start > i64::MIN => {
-                *seen = SlotUse::Window(start, i64::MAX);
-                narrowed = true;
-                true
-            }
-            SlotUse::All(_) | SlotUse::Window(..) => true,
-        });
-        narrowed
-    }
-
     /// Returns each slot the stores cover whole, with how many of them
     /// first do; empty until [`FrameReads::cover`].
     pub(in crate::analysis::decompile) fn covered(&self) -> &BTreeMap<i64, StoreCount> {

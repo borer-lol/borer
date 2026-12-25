@@ -2,9 +2,11 @@
 //! liveness over the edges it takes, and the slots the code it runs on the
 //! function's frame reads.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Live, PastCalls, SlotRec, slot_liveness, widen_slots};
+use super::slots::slot_liveness;
+use super::{Live, PastCalls, SlotRec, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::guarded::Plan;
@@ -131,10 +133,7 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 ///   are set here.
 /// * `live` - The liveness, whose slots are set here.
 /// * `recorded` - The first dataflow round's block records, widened in
-///   place ([`widen_slots`]), their calls then narrowed
-///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)), then
-///   left with the function's own reads
-///   ([`FrameReads::narrow_to_own`](lift::FrameReads::narrow_to_own)).
+///   place ([`widen_slots`]).
 /// * `succs` - Successor block indices per block.
 /// * `plan` - The function's guarded regions, for the functions the runtime
 ///   runs on its frame.
@@ -151,54 +150,26 @@ pub(in crate::analysis::decompile) fn settle_slots(
 ) -> Option<()> {
     widen_slots(recorded);
     ctx.handler_slots = read_by_funclets(ctx, recorded, plan)?;
-    let mut succs = succs.to_vec();
+    let mut succs = Cow::Borrowed(succs);
     for root in &ctx.eh_roots {
         for &p in &root.feeders {
-            succs[p].push(root.block);
+            succs.to_mut()[p].push(root.block);
         }
     }
-    let every = slot_liveness(recorded, &succs)?;
-    let called = narrow(recorded, |reads| reads.narrow_calls(ctx.escape_floor));
-    let narrowed = if called {
-        Some(slot_liveness(recorded, &succs)?)
-    } else {
-        None
-    };
-    let known = narrowed.as_ref().unwrap_or(&every);
+    let [every, handed, own] = slot_liveness(recorded, &succs, ctx.escape_floor)?;
     if !ctx.eh_roots.is_empty() {
         let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
-        let handlers = known.joined(&roots);
+        let handlers = handed.joined(&roots);
         let slots = handlers.universe.iter().copied();
         ctx.handler_slots
             .extend(slots.filter(|&o| handlers.contains(0, o)));
     }
-    let lost = known.joined(&succs);
-    let passed = if narrow(recorded, lift::FrameReads::narrow_to_own) {
-        slot_liveness(recorded, &succs)?.joined(&succs)
-    } else {
-        lost.clone()
-    };
     live.slots = Some(every);
-    live.past_calls = Some(PastCalls { lost, passed });
+    live.past_calls = Some(PastCalls {
+        lost: handed.joined(&succs),
+        passed: own.joined(&succs),
+    });
     Some(())
-}
-
-/// Narrows what every block's reads of the frame see.
-///
-/// # Arguments
-///
-/// * `recorded` - The block records.
-/// * `by` - Narrows one block's, and says whether it changed any.
-///
-/// # Returns
-///
-/// Whether any block's changed.
-fn narrow(recorded: &mut [SlotRec], by: impl Fn(&mut lift::FrameReads) -> bool) -> bool {
-    let mut any = false;
-    for r in recorded {
-        any |= by(&mut r.frame_reads);
-    }
-    any
 }
 
 /// Returns the stored slots the function's funclets read or point at.
