@@ -521,13 +521,13 @@ fn library_items(
     }
     let objects: Vec<(&String, &'static str)> = used
         .iter()
-        .filter(|w| {
+        .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
+        .filter(|(w, _)| {
             *w != own
                 && !declared.contains(w.as_str())
                 && !decls.contains_key(*w)
                 && (ix.data.contains_key(*w) || ix.imports.contains_key(*w))
         })
-        .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
         .collect();
     let stated: BTreeSet<&str> = decls
         .values()
