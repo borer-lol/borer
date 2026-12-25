@@ -68,7 +68,7 @@ crates/borer-engine/src/analysis/decompile/replay/prove.rs::prove_or#1	298
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::step#1	250
 crates/borer-engine/src/analysis/decompile/replay/prove.rs::successor_claims#1	159
 crates/borer-engine/src/analysis/decompile/traces.rs::included#1	106
-crates/borer-engine/src/analysis/decompile/types.rs	2112
+crates/borer-engine/src/analysis/decompile/types.rs	2110
 crates/borer-engine/src/analysis/decompile/types.rs::callable_pointers#1	113
 crates/borer-engine/src/analysis/decompile/vars.rs	2083
 crates/borer-engine/src/analysis/decompile/vars.rs::plan#1	104
