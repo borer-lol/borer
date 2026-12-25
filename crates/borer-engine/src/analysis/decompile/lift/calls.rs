@@ -382,6 +382,11 @@ impl Exec<'_, '_> {
     /// takes its fixed ones and those. A word a push only made room in
     /// ([`Env::rooms`]) is a temporary nothing sets.
     ///
+    /// A word the callee states and no value is known for is listed by its
+    /// name where the text sets that name, which only the emission knows
+    /// ([`Ctx::declared`]). The dataflow takes every such word as read, so the
+    /// store of one the text names is never left out.
+    ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
@@ -430,14 +435,7 @@ impl Exec<'_, '_> {
             let e = match self.slot_arg(o) {
                 _ if self.env.rooms.contains(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
-                Some(e) => {
-                    if !self.slot_def.contains_key(&o) {
-                        let word = self.word_ty().bits();
-                        let widest = self.slot_use.entry(o).or_default();
-                        *widest = (*widest).max(word);
-                    }
-                    e
-                }
+                Some(e) if self.slot_def.contains_key(&o) => e,
                 None if self.forwarding
                     || stated.is_none()
                     || self.env.fresh.contains(&Key::Slot(o))
@@ -445,7 +443,11 @@ impl Exec<'_, '_> {
                 {
                     self.slot_read(o, self.word_ty())
                 }
-                None => break,
+                held if held.is_some() || !self.emit => {
+                    self.note_slot_use(o, self.word_ty().bits());
+                    held.unwrap_or_else(|| Expr::deref(Expr::Sp(o), self.word_ty()))
+                }
+                _ => break,
             };
             out.push(e);
         }

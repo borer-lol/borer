@@ -565,15 +565,7 @@ impl<'a> Exec<'_, 'a> {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
             }
         }
-        let end = k.saturating_add(i64::from(ty.bits() / 8).max(1));
-        let covered = self
-            .slot_def
-            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
-            .any(|(d, n)| d.saturating_add(*n) >= end);
-        if !covered {
-            let widest = self.slot_use.entry(k).or_default();
-            *widest = (*widest).max(ty.bits());
-        }
+        self.note_slot_use(k, ty.bits());
         if self.env.slot_bits.get(&k) == Some(&ty.bits())
             && let Some(v) = self.env.vals.get(&Key::Slot(k))
         {

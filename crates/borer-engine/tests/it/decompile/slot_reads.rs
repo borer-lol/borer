@@ -1193,3 +1193,78 @@ fn a_pushed_argument_is_stored_past_its_call_only_for_a_pop_that_is_read() {
     assert_eq!(calls, Some(2), "{text}");
     assert!(text.contains("return local_8;"), "{text}");
 }
+
+/// Returns the lifted text of a 32-bit function beside two callees: one at
+/// `0x401030` that reads two stack words, and one at `0x401040` that reads
+/// three.
+///
+/// # Arguments
+///
+/// * `code` - The function's code, at most `0x30` bytes.
+fn beside_two_stack_callees(code: &[u8]) -> String {
+    let mut code = code.to_vec();
+    code.resize(0x30, 0xcc); // ASM: int3
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0xa3, 0x00, 0x20, 0x40, 0x00, // ASM: mov [0x402000],eax
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0x03, 0x44, 0x24, 0x0c, // ASM: add eax,[esp+0xc]
+        0xa3, 0x00, 0x20, 0x40, 0x00, // ASM: mov [0x402000],eax
+        0xc3, // ASM: ret
+    ]);
+    lifted(&raw::image(Arch::X86, &code, &[0; 4]), 0x40_1000)
+}
+
+/// A computed word a call shows is stored when a later call in another block,
+/// which pushes fewer words than its callee reads, names its slot, after the
+/// register it was computed from changed.
+#[test]
+fn a_stack_word_a_call_of_another_block_lists_is_stored() {
+    let text = beside_two_stack_callees(&[
+        0x57, // ASM: push edi
+        0x8d, 0x47, 0x01, // ASM: lea eax,[edi+1]
+        0x50, // ASM: push eax
+        0x6a, 0x07, // ASM: push 7
+        0xe8, 0x24, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x59, // ASM: pop ecx
+        0x31, 0xff, // ASM: xor edi,edi
+        0x6a, 0x08, // ASM: push 8
+        0xe8, 0x1a, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x59, // ASM: pop ecx
+        0x47, // ASM: inc edi
+        0x83, 0xff, 0x03, // ASM: cmp edi,3
+        0x75, 0xf2, // ASM: jne 0x40100f
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x5f, // ASM: pop edi
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("sub_401030(8, local_4)"), "{text}");
+    ordered(&text, "local_4 = ", "sub_401030(8, local_4)");
+}
+
+/// One that a double's store in the later call's block covers is not: what
+/// that call is handed there is the double's upper half.
+#[test]
+fn a_stack_word_a_later_double_covers_is_not_stored() {
+    let text = beside_two_stack_callees(&[
+        0x6a, 0x09, // ASM: push 9
+        0x6a, 0x07, // ASM: push 7
+        0xe8, 0x27, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xdd, 0x44, 0x24, 0x04, // ASM: fld qword [esp+4]
+        0x83, 0xec, 0x08, // ASM: sub esp,8
+        0xdd, 0x1c, 0x24, // ASM: fstp qword [esp]
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x23, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x83, 0xc4, 0x0c, // ASM: add esp,0xc
+        0xc3, // ASM: ret
+    ]);
+    ordered(&text, "sub_401030(7, 9)", "sub_401040(1, ");
+    assert!(!text.contains("local_0 = 9;"), "{text}");
+}
