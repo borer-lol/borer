@@ -44,12 +44,13 @@ use super::super::verify::{
     written_registers,
 };
 use super::super::{Ctx, new_ctx};
+use super::frame;
 use super::term::{
     self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
 };
 use super::{
-    Bench, Code, End, Function, Replay, Rig, Transfer, covering, edge, floating, lose_frame_writes,
-    op_width, overwritten_first, strays, value_lane,
+    Bench, Code, End, Function, Replay, Rig, Transfer, edge, floating, lose_frame_writes, op_width,
+    strays, value_lane,
 };
 use crate::analysis::BasicBlock;
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -2580,43 +2581,12 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 bits,
             });
         }
-        let defs = w.defs.get(b);
-        let defined = |off: i64| {
-            defs.is_some_and(|d| covering(d, off).any(|d| w.live.is_live(s, Key::Slot(d))))
+        let sides = frame::Held {
+            text: &|x| text.mem.contains_key(&x),
+            pending: &|x| pending.contains(&x),
+            machine: &|x| machine.written.contains(&x),
         };
-        let next = self.effects.get(s).map_or(&[][..], Vec::as_slice);
-        let inn = &w.ins[b];
-        let sp0 = text.sp0;
-        let pending_live = |x: u64| {
-            inn.slot_bits.iter().any(|(&p, &bits)| {
-                let lo = sp0.wrapping_add_signed(p) & mask;
-                x.wrapping_sub(lo) & mask < u64::from(bits / 8).max(1)
-                    && inn.vals.contains_key(&Key::Slot(p))
-                    && w.live.is_live(s, Key::Slot(p))
-            })
-        };
-        let floor = sin.sp.unwrap_or(i64::MIN);
-        for (&o, &n) in self.named {
-            if !w.live.is_live(s, Key::Slot(o)) {
-                continue;
-            }
-            let a = sp0.wrapping_add_signed(o) & mask;
-            let bytes: Vec<u64> = (0i64..)
-                .zip(0..n)
-                .map(|(i, _)| (o + i, a.wrapping_add_signed(i) & mask))
-                .filter(|&(off, x)| {
-                    off >= floor
-                        && !covered
-                            .iter()
-                            .any(|&(c, len)| x.wrapping_sub(c) & mask < len)
-                        && (text.mem.contains_key(&x)
-                            || (pending.contains(&x)
-                                && pending_live(x)
-                                && !overwritten_first(next, off, &sin.pointers))
-                            || (machine.written.contains(&x) && defined(off)))
-                })
-                .map(|(_, x)| x)
-                .collect();
+        for (_, bytes) in self.slot_bytes((b, s), text.sp0, &covered, &sides) {
             if bytes.iter().any(|x| text.byte(*x) == Byte::Lost) {
                 continue;
             }
@@ -2630,7 +2600,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         if let Some(ssp) = sin.sp {
             claims.push(Claimed {
-                text: Term::Const(sp0.wrapping_add_signed(ssp) & mask),
+                text: Term::Const(text.sp0.wrapping_add_signed(ssp) & mask),
                 machine: Term::Const(machine.sp),
                 bits: width,
             });
