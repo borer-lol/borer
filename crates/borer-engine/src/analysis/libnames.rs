@@ -248,15 +248,13 @@ fn find_with(
         .iter()
         .chain(shipped.iter().flat_map(|(_, set)| set.iter()))
         .collect();
-    let mut known: FxHashMap<u64, String> = FxHashMap::default();
+    let mut known: FxHashMap<u64, &str> = FxHashMap::default();
     for s in &program.symbols {
         let name = match s.kind {
             SymbolKind::Import => super::bare_name(&s.name),
             _ => &s.name,
         };
-        known
-            .entry(s.addr)
-            .or_insert_with(|| key(name, is_64).to_owned());
+        known.entry(s.addr).or_insert_with(|| key(name, is_64));
     }
     let mut by_key: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (k, f) in fns.iter().enumerate() {
@@ -280,13 +278,13 @@ fn find_with(
     let mut ambiguous: std::collections::BTreeMap<u64, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
     let mut named: FxHashMap<u64, usize> = FxHashMap::default();
-    let mut named_keys: FxHashSet<&str> = known.values().map(String::as_str).collect();
+    let mut named_keys: FxHashSet<&str> = known.values().copied().collect();
     let mut placed = vec![false; fns.len()];
     let name_at = |named: &FxHashMap<u64, usize>, va: u64| -> Option<&str> {
         named
             .get(&va)
             .map(|&k| key(&fns[k].name, is_64))
-            .or_else(|| known.get(&va).map(String::as_str))
+            .or_else(|| known.get(&va).copied())
     };
     for _ in 0..ROUNDS_MAX {
         let mut want: FxHashMap<u64, FxHashSet<&str>> = FxHashMap::default();
