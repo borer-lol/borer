@@ -2294,6 +2294,9 @@ impl<'a> Exec<'_, 'a> {
     /// `ah` holds is forgotten once its own expression goes stale: read again
     /// it would be another value.
     ///
+    /// PERF: every store, call and value written out asks, and most make no
+    /// operand stale, so the flags are taken apart only for one that is.
+    ///
     /// # Arguments
     ///
     /// * `pred` - Selects the operands about to become stale.
@@ -2313,8 +2316,10 @@ impl<'a> Exec<'_, 'a> {
             status.flags = self.held_flags(status.flags, pred);
             self.env.status = Some(status);
         }
-        let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
-        if self.flags_needed != 0 {
+        if self.flags_needed == 0 {
+            self.flags = Flags::Unknown;
+        } else if self.flags.any_operand(pred) {
+            let flags = std::mem::replace(&mut self.flags, Flags::Unknown);
             self.flags = self.held_flags(flags, pred);
         }
         if let Some(idx) = self.switch_idx.take() {
