@@ -741,7 +741,9 @@ fn handler_name(text: &str) -> Option<String> {
 pub(crate) fn infer_handlers(program: &Program, analysis: &mut Analysis) {
     let mut chosen: BTreeMap<u64, String> = BTreeMap::new();
     for (&target, sites) in &analysis.xrefs {
-        if !in_data(program, target) {
+        let opens =
+            program.read_va(target, HANDLER_PREFIX.len()) == Some(HANDLER_PREFIX.as_bytes());
+        if !opens || !in_data(program, target) {
             continue;
         }
         let Some(name) =
