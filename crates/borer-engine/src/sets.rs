@@ -6,6 +6,9 @@
 pub(crate) struct Sets {
     /// Each element's parent.
     parent: Vec<usize>,
+    /// The elements that stopped being their own root: only these have
+    /// another parent.
+    joined: Vec<usize>,
 }
 
 impl Sets {
@@ -17,6 +20,17 @@ impl Sets {
     pub(crate) fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
+            joined: Vec::new(),
+        }
+    }
+
+    /// Takes every join back, in the time the joins took: each element is a
+    /// set of its own again.
+    pub(crate) fn reset(&mut self) {
+        for x in self.joined.drain(..) {
+            if let Some(slot) = self.parent.get_mut(x) {
+                *slot = x;
+            }
         }
     }
 
@@ -48,8 +62,11 @@ impl Sets {
     pub(crate) fn union(&mut self, a: usize, b: usize) {
         let (ra, rb) = (self.find(a), self.find(b));
         let (lo, hi) = (ra.min(rb), ra.max(rb));
-        if let Some(slot) = self.parent.get_mut(hi) {
+        if lo != hi
+            && let Some(slot) = self.parent.get_mut(hi)
+        {
             *slot = lo;
+            self.joined.push(hi);
         }
     }
 }
