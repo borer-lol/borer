@@ -1541,13 +1541,16 @@ fn designators(
             let Ok(addr) = u64::from_str_radix(&rest[..digits], 16) else {
                 continue;
             };
+            if found.contains_key(&addr) || function_words(program, analysis, addr).is_none() {
+                continue;
+            }
             let name = format!("g{bits}_{addr:x}");
             if mentions_ident(text, &name) {
                 continue;
             }
             let spelled = format!("{cast}{})", &rest[..digits]);
             let renamed = format!("((uint{bits}_t*){name})");
-            found.entry(addr).or_insert((spelled, renamed, name));
+            found.insert(addr, (spelled, renamed, name));
         }
     }
     found
