@@ -104,7 +104,7 @@ fn program_hash(p: &Program) -> u64 {
 /// # Arguments
 ///
 /// * `a` - The analysis.
-fn analysis_fields(a: &Analysis) -> [Field<'_>; 22] {
+fn analysis_fields(a: &Analysis) -> [Field<'_>; 23] {
     [
         ("functions", &a.functions),
         ("xrefs", &a.xrefs),
@@ -118,6 +118,7 @@ fn analysis_fields(a: &Analysis) -> [Field<'_>; 22] {
         ("pack_imports", &a.pack_imports),
         ("library_names", &a.library_names),
         ("pack_scripts", &a.pack_scripts),
+        ("further_parents", &a.further_parents),
         ("incomplete", &a.incomplete),
         ("noreturn", &a.noreturn),
         ("qt", &a.qt),

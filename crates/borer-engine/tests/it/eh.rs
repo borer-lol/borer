@@ -2,6 +2,8 @@
 //! is written inside one, and the code its handler runs inside the
 //! handler, for each kind of exception metadata.
 
+use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::headers::ExceptionHandler;
 use borer_engine::program::{Arch, Program, Section};
 
@@ -489,14 +491,14 @@ fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
     }
 }
 
-/// A cleanup the linker folded for two functions runs on the frame of
-/// either, so both store what it reads.
+/// Returns two x64 functions that share one folded cleanup, and their
+/// entries: each stores 5 and 7 and calls, and the cleanup hands on the
+/// address of the slot that holds the 5.
 ///
 /// # Panics
 ///
-/// When a store is missing or does not stand before the call.
-#[test]
-fn a_cleanup_two_functions_share_is_a_reader_of_both() {
+/// Never: the layout is fixed.
+fn folded_cleanup() -> (Program, [u64; 2]) {
     let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
     let second_entry = words(&[0x1040, 0x1060, 0x2060]);
     let func_info = words(&[0x20a4, 0x1993_0522, 1, 0x20c0, 0, 0, 0, 0]);
@@ -537,8 +539,37 @@ fn a_cleanup_two_functions_share_is_a_reader_of_both() {
             data: BASE + 0x20a0,
         })
         .to_vec();
+    (p, parents)
+}
+
+/// A cleanup the linker folded for two functions runs on the frame of
+/// either, so both store what it reads.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn a_cleanup_two_functions_share_is_a_reader_of_both() {
+    let (p, parents) = folded_cleanup();
     for parent in parents {
         let text = decompiled(&p, parent);
+        in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+    }
+}
+
+/// The load keeps every parent of a shared cleanup, so a decompile reads no
+/// exception table: with the tables gone the text is the same.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn a_decompile_knows_the_parents_of_a_cleanup_from_the_load() {
+    let (mut p, parents) = folded_cleanup();
+    let analysis = Analysis::compute(&p);
+    p.headers.exception_handlers.clear();
+    for parent in parents {
+        let text = decompile(&p, &analysis, &Overlay::default(), parent).unwrap_or_default();
         in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
     }
 }

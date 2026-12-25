@@ -1596,6 +1596,11 @@ pub struct Analysis {
     /// whole-program catalogs (the attribute registry, the message routes,
     /// the message catalog), so a second query reads the first one's work.
     pub derived: Derived,
+    /// `(parent, funclet)` entries, sorted, for each function a funclet runs
+    /// on the frame of beside the one [`Function::funclet`] names: a linker
+    /// folds the identical cleanups of several functions into one. At most
+    /// one for every `eh::FURTHER_PARENT_BYTES` of the file.
+    pub further_parents: Vec<(u64, u64)>,
     /// Entry address to index into [`Analysis::functions`].
     entry_index: BTreeMap<u64, usize>,
     /// Disjoint block stretches sorted by address ([`Analysis::block_at`]).
