@@ -255,7 +255,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// compares such a value ([`CHANGED`]), so they say too little of the
     /// block. What its states counted is taken back, as of a block never
     /// compared. A claim that disagrees is told all the same. No such block
-    /// is proved: [`Function::prove`] refuses it first.
+    /// is proved: [`Function::check`] tries no proof of it.
     ///
     /// # Arguments
     ///
@@ -278,13 +278,14 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         room: &mut usize,
         out: &mut Replayed,
     ) -> Result<Option<&'static str>, &'static str> {
-        let Err(changed) = self.saved_past_call(b) else {
-            return self.check(b, block, room, out);
+        let saved = self.saved_past_call(b);
+        let Err(changed) = saved else {
+            return self.check(b, block, saved, room, out);
         };
         let rows = out.disagreements.len();
         let (trials, compared, unreadable) =
             (out.trials, out.compared.clone(), out.unreadable.clone());
-        let why = self.check(b, block, room, out)?;
+        let why = self.check(b, block, saved, room, out)?;
         if out.disagreements.iter().skip(rows).any(|d| !d.lane) {
             return Ok(why);
         }
@@ -307,21 +308,9 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// # Errors
     ///
     /// [`CHANGED`] for a call that may.
-    pub(super) fn saved_past_call(&self, b: usize) -> Result<(), &'static str> {
+    fn saved_past_call(&self, b: usize) -> Result<(), &'static str> {
         let last = self.code.get(b).and_then(|code| code.last());
         if last.is_none_or(|i| L::transfer(i) != Transfer::Call) {
-            return Ok(());
-        }
-        let mut effects = self.effects.get(b).into_iter().flatten().rev();
-        let spares = effects.find_map(|e| {
-            if let EffectKind::Call(c) = &e.kind {
-                Some(matches!(c.callee, Callee::Direct(t)
-                    if preserving_helper(self.analysis, self.overlay, t)))
-            } else {
-                None
-            }
-        });
-        if spares == Some(true) {
             return Ok(());
         }
         let w = self.w;
@@ -334,10 +323,22 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             })
         };
         let mut after = self.succs.get(b).into_iter().flatten().copied();
-        if after.any(changed) {
-            Err(CHANGED)
-        } else {
+        if !after.any(changed) {
+            return Ok(());
+        }
+        let mut effects = self.effects.get(b).into_iter().flatten().rev();
+        let spares = effects.find_map(|e| {
+            if let EffectKind::Call(c) = &e.kind {
+                Some(matches!(c.callee, Callee::Direct(t)
+                    if preserving_helper(self.analysis, self.overlay, t)))
+            } else {
+                None
+            }
+        });
+        if spares == Some(true) {
             Ok(())
+        } else {
+            Err(CHANGED)
         }
     }
 

@@ -1610,8 +1610,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// Proved, the states that may refute a claim, or why the block is
     /// left to the samples.
     pub(super) fn prove(&self, b: usize, block: &BasicBlock, written: &FxHashSet<u64>) -> Proof {
-        self.saved_past_call(b)
-            .and_then(|()| self.prove_or(b, block, written))
+        self.prove_or(b, block, written)
             .unwrap_or_else(Proof::Unknown)
     }
 

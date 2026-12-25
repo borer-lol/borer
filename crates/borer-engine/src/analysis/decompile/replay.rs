@@ -2667,6 +2667,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
+    /// * `saved` - Whether its call changes no value it leaves
+    ///   ([`Function::saved_past_call`]); one that may is not proved.
     /// * `room` - Blocks still to be tried; this one spends one.
     /// * `out` - Where the counts and disagreements go.
     ///
@@ -2682,9 +2684,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
+        saved: Result<(), &'static str>,
         room: &mut usize,
         out: &mut Replayed,
     ) -> Result<Option<&'static str>, &'static str> {
+        let prove = |w: &_| saved.map_or_else(prove::Proof::Unknown, |()| self.prove(b, block, w));
         let (code, sp) = self.admit(b)?;
         let end = End::of::<L>(code)?;
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
@@ -2692,9 +2696,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
-        let mut why = "no state compared";
-        let mut compared = 0;
-        let mut tried = 0;
+        let (mut compared, mut tried, mut why) = (0, 0, "no state compared");
         let mut wrote = None;
         let mut early = None;
         let trials = self.sampling.trials();
@@ -2709,7 +2711,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     if wrote.is_none() && self.sampling == Sampling::UntilProved && seen.is_empty()
                     {
                         let undo = (self.lifting.borrow().clone(), self.proof_nodes.get());
-                        let proof = self.prove(b, block, &w);
+                        let proof = prove(&w);
                         if matches!(proof, prove::Proof::Proved) {
                             out.trials += compared;
                             out.proved += 1;
@@ -2736,7 +2738,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 self.settle(b, block, code, sp, end, proof, out)
             }
             (Some(wrote), None) if seen.is_empty() => {
-                let proof = self.prove(b, block, &wrote);
+                let proof = prove(&wrote);
                 self.settle(b, block, code, sp, end, proof, out)
             }
             (_, Some((_, (lifting, nodes)))) => {
