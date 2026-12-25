@@ -1011,6 +1011,8 @@ pub(super) struct PeTables {
     pub(super) notes: Vec<String>,
     /// What [`read_tls`] read of the TLS directory.
     pub(super) tls: Tls,
+    /// The address of the security cookie ([`security_cookie`]).
+    security_cookie: Option<u64>,
     /// The symbols the tables were allowed between them.
     pub(super) allowance: TableAllowance,
     /// What the exception directory states ([`pdata`]), read first so
@@ -1035,7 +1037,8 @@ pub(super) struct Tls {
 
 impl PeTables {
     /// Moves why each table was not read, what the tables were allowed,
-    /// and where the exception directory lies into the header facts `h`.
+    /// where the exception directory lies and where the security cookie is
+    /// into the header facts `h`.
     ///
     /// # Arguments
     ///
@@ -1045,6 +1048,7 @@ impl PeTables {
         h.implausible_exports = self.refused_exports;
         h.table_allowance = self.allowance;
         h.exception_table = self.exception_table;
+        h.security_cookie = self.security_cookie;
     }
 }
 
@@ -1148,6 +1152,7 @@ pub(super) fn pe_symbols(
         unwinds,
         allowance: whole,
         exception_table,
+        security_cookie: security_cookie(pe),
         ..PeTables::default()
     };
     let mut damage = Damages::default();
@@ -1507,6 +1512,17 @@ fn tls_slot(
         Some(w) if layout.holds(w) || headers.contains(&w) => Slot::Callback(w),
         Some(w) => Slot::NotAddress(at, w),
     }
+}
+
+/// Returns the address of the `/GS` security cookie a PE's load
+/// configuration states, `None` when it states none.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image.
+fn security_cookie(pe: &goblin::pe::PE<'_>) -> Option<u64> {
+    let stated = pe.load_config_data.as_ref()?.directory.security_cookie;
+    stated.filter(|at| *at != 0)
 }
 
 /// What a PE's readers by raw file offset need once the file has its own

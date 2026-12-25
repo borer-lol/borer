@@ -1137,7 +1137,9 @@ impl<'a> Exec<'_, 'a> {
             self.env.slot_bits.remove(&o);
         }
         self.note_wide_store(k, bytes);
-        self.note_escape(&v);
+        if !self.mixes_cookie(&v) {
+            self.note_escape(&v);
+        }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
         let big = v.size() > MAX_EXPR;
