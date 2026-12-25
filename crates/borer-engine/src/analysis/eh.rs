@@ -10,6 +10,7 @@
 //! lists as a function of its own since a table points at it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::isa::x86::{FlowControl, Mnemonic, OpKind, Register};
 
@@ -60,47 +61,98 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
         return;
     };
     let mut phases = crate::timing::Phases::new();
-    let found = match bitness {
-        32 => found_x86(program, analysis, bitness),
-        64 => found_x64(program, analysis),
-        _ => return,
-    };
+    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
+    each_funclet(program, analysis, bitness, |entry, funclet| {
+        found.entry(entry).or_insert(funclet);
+    });
     phases.mark("eh found");
     apply(analysis, &found);
     phases.mark("eh apply");
 }
 
-/// Lists the funclets the x64 unwind tables name, by entry.
+/// Returns the funclets that run on each function's frame, by the
+/// function's entry.
+///
+/// [`Function::funclet`] names one parent; one several functions share is
+/// listed under each. A record spends four bytes or more on each funclet it
+/// names, so a list longer than the file has room for is cut.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-/// * `analysis` - The analysis, for which entries are functions.
-fn found_x64(program: &Program, analysis: &Analysis) -> BTreeMap<u64, Funclet> {
-    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
-    for f in crate::unwind::funclets(program) {
-        if f.entry != f.parent
-            && analysis.function(f.entry).is_some()
-            && analysis.function(f.parent).is_some()
-        {
-            found.entry(f.entry).or_insert(Funclet {
-                parent: f.parent,
-                role: f.role,
-            });
-        }
-    }
-    found
+/// * `analysis` - Discovery results.
+///
+/// [`Function::funclet`]: super::Function::funclet
+pub(super) fn by_parent(program: &Program, analysis: &Analysis) -> Arc<BTreeMap<u64, Vec<u64>>> {
+    analysis.derived.get_or_build("funclets_of", (), || {
+        let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let bitness = program.arch.bitness().unwrap_or(0);
+        let mut left = program.bytes.len() / 4;
+        each_funclet(program, analysis, bitness, |entry, funclet| {
+            if left > 0 {
+                left -= 1;
+                out.entry(funclet.parent).or_default().push(entry);
+            }
+        });
+        out
+    })
 }
 
-/// Lists the funclets the 32-bit handler thunks name, by entry.
+/// Visits the funclets the exception metadata names, each once or more for
+/// every parent it has.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - The analysis, for which entries are functions.
 /// * `bitness` - Decoder bitness.
-fn found_x86(program: &Program, analysis: &Analysis, bitness: u32) -> BTreeMap<u64, Funclet> {
-    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
+/// * `visit` - Takes a funclet's entry and what it is.
+fn each_funclet(
+    program: &Program,
+    analysis: &Analysis,
+    bitness: u32,
+    visit: impl FnMut(u64, Funclet),
+) {
+    match bitness {
+        32 => each_x86(program, analysis, bitness, visit),
+        64 => each_x64(program, analysis, visit),
+        _ => {}
+    }
+}
+
+/// Visits the funclets the x64 unwind tables name.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - The analysis, for which entries are functions.
+/// * `visit` - Takes a funclet's entry and what it is.
+fn each_x64(program: &Program, analysis: &Analysis, mut visit: impl FnMut(u64, Funclet)) {
+    for f in crate::unwind::parented(program) {
+        let (parent, role) = (f.parent, f.role);
+        if f.entry != parent
+            && analysis.function(f.entry).is_some()
+            && analysis.function(parent).is_some()
+        {
+            visit(f.entry, Funclet { parent, role });
+        }
+    }
+}
+
+/// Visits the funclets the 32-bit handler thunks name.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - The analysis, for which entries are functions.
+/// * `bitness` - Decoder bitness.
+/// * `visit` - Takes a funclet's entry and what it is.
+fn each_x86(
+    program: &Program,
+    analysis: &Analysis,
+    bitness: u32,
+    mut visit: impl FnMut(u64, Funclet),
+) {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
     for &entry in &entries {
         let Some(info) = handler_thunk(program, analysis, bitness, entry) else {
@@ -115,28 +167,21 @@ fn found_x86(program: &Program, analysis: &Analysis, bitness: u32) -> BTreeMap<u
         else {
             continue;
         };
-        found.entry(entry).or_insert(Funclet {
-            parent,
-            role: FuncletRole::Handler,
-        });
+        let role = FuncletRole::Handler;
+        visit(entry, Funclet { parent, role });
         for (state, action) in unwind_actions(program, info) {
             if action != parent && analysis.function(action).is_some() {
-                found.entry(action).or_insert(Funclet {
-                    parent,
-                    role: FuncletRole::Unwind(state),
-                });
+                let role = FuncletRole::Unwind(state);
+                visit(action, Funclet { parent, role });
             }
         }
         for (block, clause, handler) in catch_handlers(program, info) {
             if handler != parent && analysis.function(handler).is_some() {
-                found.entry(handler).or_insert(Funclet {
-                    parent,
-                    role: FuncletRole::Catch(block, clause),
-                });
+                let role = FuncletRole::Catch(block, clause);
+                visit(handler, Funclet { parent, role });
             }
         }
     }
-    found
 }
 
 /// Marks and names the funclets found.
