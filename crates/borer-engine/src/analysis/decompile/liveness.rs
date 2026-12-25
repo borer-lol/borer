@@ -1465,14 +1465,18 @@ mod tests {
     }
 
     /// Checks the liveness of every reader against the plain one, each found
-    /// alone over the reads narrowed for it.
+    /// alone over the reads narrowed for it, and returns it.
     ///
     /// # Arguments
     ///
     /// * `recorded` - Per-block slot accesses, widened.
     /// * `succs` - Successor block indices per block.
     /// * `floor` - The lowest slot whose address escaped.
-    fn agrees(recorded: &[SlotRec], succs: &[Vec<usize>], floor: Option<i64>) {
+    fn agrees(
+        recorded: &[SlotRec],
+        succs: &[Vec<usize>],
+        floor: Option<i64>,
+    ) -> [Arc<SlotLive>; 3] {
         let handed = |seen: &SlotUse| match seen {
             SlotUse::Callee => floor.map(SlotUse::Escaped),
             SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Window(..) => Some(seen.clone()),
@@ -1484,13 +1488,14 @@ mod tests {
         };
         let found = slot_liveness(recorded, succs, floor).unwrap();
         assert_eq!(
-            found.map(|live| live.sets(recorded.len())),
+            found.each_ref().map(|live| live.sets(recorded.len())),
             [
                 reference(recorded, succs, &|seen| Some(seen.clone())),
                 reference(recorded, succs, &handed),
                 reference(recorded, succs, &own),
             ]
         );
+        found
     }
 
     /// Returns reads that each see a window after a one-byte store to each
@@ -1544,6 +1549,57 @@ mod tests {
         for live in &shared {
             assert_eq!(live.sets(3), vec![BTreeSet::new(); 3]);
             assert!(Arc::ptr_eq(live, &shared[0]));
+        }
+    }
+
+    /// Two readers share one answer exactly where each read counts as the
+    /// same for both, and the answer shared is the one each has alone.
+    #[test]
+    fn readers_share_an_answer_where_every_read_counts_the_same() {
+        /// A read of the slots it names.
+        const WINDOW: SlotUse = SlotUse::Window(-24, -8);
+        /// A read at an index that only steps up.
+        const FROM: SlotUse = SlotUse::All(-24);
+        /// A read that may see any slot.
+        const ANY: SlotUse = SlotUse::All(i64::MIN);
+        /// A callee's read through an address it was handed.
+        const ESCAPED: SlotUse = SlotUse::Escaped(-24);
+        let cases: [(&[SlotUse], Option<i64>, [bool; 3]); 9] = [
+            (&[], None, [true, true, true]),
+            (&[WINDOW], Some(-24), [true, true, true]),
+            (&[WINDOW, ANY], None, [true, true, true]),
+            (&[ESCAPED], None, [true, false, false]),
+            (&[WINDOW, ESCAPED], Some(-24), [true, false, false]),
+            (&[FROM], None, [true, false, false]),
+            (&[SlotUse::Callee], None, [false, true, false]),
+            (&[WINDOW, SlotUse::Callee], None, [false, true, false]),
+            (&[SlotUse::Callee], Some(-24), [false, false, false]),
+        ];
+        let set = |offs: &[i64]| offs.iter().copied().collect::<BTreeSet<i64>>();
+        for (reads, floor, shared) in cases {
+            let recorded = [
+                SlotRec {
+                    defs: set(&[-40, -16]),
+                    ..SlotRec::default()
+                },
+                SlotRec {
+                    uses: set(&[-32]),
+                    frame_reads: frame(reads, &[-20]),
+                    ..SlotRec::default()
+                },
+                SlotRec {
+                    uses: set(&[-20, -8]),
+                    ..SlotRec::default()
+                },
+            ];
+            let succs = [vec![1], vec![2, 0], vec![]];
+            let [any, handed, own] = agrees(&recorded, &succs, floor);
+            let same = [
+                Arc::ptr_eq(&any, &handed),
+                Arc::ptr_eq(&handed, &own),
+                Arc::ptr_eq(&any, &own),
+            ];
+            assert_eq!(same, shared, "{reads:?} {floor:?}");
         }
     }
 
