@@ -60,7 +60,7 @@ pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
 use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
-use region::{Escapes, WideTail, raise};
+use region::{Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;

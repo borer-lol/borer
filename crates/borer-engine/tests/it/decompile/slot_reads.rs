@@ -1004,6 +1004,34 @@ fn a_stack_argument_is_stored_for_an_indexed_read_from_it_up_only() {
     assert!(from.contains("local_20 = 7;"), "{from}");
 }
 
+/// An array at the bottom of the frame is not taken for the stack arguments
+/// of a callee nothing is known of: its words stay stored for a loop that
+/// counts up to its end from below zero.
+#[test]
+fn an_array_shown_as_guessed_arguments_is_stored_for_its_loop() {
+    let text = beside_two_callees(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+        0x48, 0xc7, 0x44, 0x24, 0x28, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x28],2
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xff, 0xd0, // ASM: call rax
+        0x48, 0xc7, 0xc1, 0xf0, 0xff, 0xff, 0xff, // ASM: mov rcx,-0x10
+        0x31, 0xc0, // ASM: xor eax,eax
+        0x48, 0x03, 0x44, 0x0c, 0x30, // ASM: add rax,[rsp+rcx+0x30]
+        0x48, 0x83, 0xc1, 0x08, // ASM: add rcx,8
+        0x75, 0xf5, // ASM: jne 0x14000102e
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    for stored in ["local_20 = 1;", "local_18 = 2;"] {
+        assert!(text.contains(stored), "{stored}\n{text}");
+    }
+}
+
 /// Returns the lifted text of a 32-bit function that pushes what `local_4`
 /// holds for each of two calls, in `local_8` and `local_c`, and takes both
 /// words off the stack after the second.

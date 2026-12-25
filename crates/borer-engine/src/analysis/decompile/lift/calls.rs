@@ -80,7 +80,7 @@ impl Exec<'_, '_> {
     pub(super) fn args_for(
         &mut self,
         target: Option<u64>,
-    ) -> (Vec<String>, usize, Vec<(ArgAt, Expr)>) {
+    ) -> (Vec<String>, StackWords, Vec<(ArgAt, Expr)>) {
         let cap = self.callee_reg_params(target);
         let variadic = self.callee_variadic(target);
         let prototype = self.callee_prototype(target);
@@ -208,11 +208,11 @@ impl Exec<'_, '_> {
                 None => open = false,
             }
         }
-        let rendered = if open { stack.len() } else { 0 };
+        let rendered = self.stack_words(target, if open { stack.len() } else { 0 });
         self.args_short = self
             .call_stack_args(target)
             .and_then(|c| usize::try_from(c).ok())
-            .is_some_and(|c| rendered < c);
+            .is_some_and(|c| rendered.shown < c);
         if open {
             out.extend(stack.iter().map(|e| e.render_argument(&n)));
             if emit && let Some(sp) = self.env.sp {
@@ -1055,8 +1055,8 @@ impl Exec<'_, '_> {
     ///
     /// * `stack_args` - How many stack arguments the callee reads, when known.
     /// * `keep_rax` - The callee preserves rax.
-    /// * `rendered` - How many outgoing stack slots, counted up from the
-    ///   shadow space, the call's argument list shows.
+    /// * `rendered` - The outgoing stack words the call's argument list
+    ///   shows.
     /// * `values` - The arguments as rendered, each with where the callee
     ///   finds it.
     /// * `operands` - The registers the transfer reads beyond its
@@ -1071,7 +1071,7 @@ impl Exec<'_, '_> {
         &mut self,
         stack_args: Option<u32>,
         keep_rax: bool,
-        rendered: usize,
+        rendered: StackWords,
         values: &[(ArgAt, Expr)],
         operands: &[Key],
     ) -> Vec<Key> {
@@ -1112,7 +1112,7 @@ impl Exec<'_, '_> {
         for r in readers {
             self.write_out_for_call(r, &held);
         }
-        let reach = self.env.callee_reach(self.ctx.conv, rendered);
+        let reach = self.env.callee_reach(self.ctx.conv, rendered.shown);
         let passed = |k: &Key| matches!(k, Key::Slot(o) if self.handed_over(*o, rendered));
         let vals = self.env.vals.iter();
         let memory: Vec<Key> = vals
@@ -1129,7 +1129,7 @@ impl Exec<'_, '_> {
             .filter(|(_, v)| !self.is_save(v))
             .filter_map(|(k, _)| if let Key::Slot(o) = k { Some(*o) } else { None })
             .filter(|o| {
-                !self.rendered_arg(*o, rendered)
+                !self.rendered_arg(*o, rendered.shown)
                     && (self.exposed(*o)
                         || !self.forwarding && self.kept_past_call(*o)
                         || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))
@@ -1305,23 +1305,6 @@ impl Exec<'_, '_> {
             .collect()
     }
 
-    /// Tells whether slot `o` is one of the outgoing stack arguments the
-    /// next call's rendering shows.
-    ///
-    /// # Arguments
-    ///
-    /// * `o` - Slot offset.
-    /// * `rendered` - How many argument slots above the shadow space the
-    ///   call renders; zero when the stack pointer is unknown.
-    pub(super) fn rendered_arg(&self, o: i64, rendered: usize) -> bool {
-        let Some(sp) = self.env.sp else {
-            return false;
-        };
-        let lo = sp + self.ctx.conv.shadow;
-        let len = i64::try_from(rendered).unwrap_or(0) * self.ctx.conv.word;
-        o >= lo && o < lo + len
-    }
-
     /// Tells whether slot `o` is an outgoing stack argument of the next call.
     ///
     /// # Arguments
@@ -1352,9 +1335,8 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `keep_rax` - The callee preserves rax.
-    /// * `rendered` - How many stack arguments the call shows
-    ///   ([`Exec::rendered_arg`]).
-    pub(super) fn after_call(&mut self, keep_rax: bool, rendered: usize) {
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn after_call(&mut self, keep_rax: bool, rendered: StackWords) {
         self.env.df = Some(false);
         self.env.fresh.clear();
         self.args_short = false;
@@ -2017,7 +1999,7 @@ impl Exec<'_, '_> {
                     .map(|k| (ArgAt::Reg(st_register(k)), self.st(k)))
                     .collect();
             }
-            rendered = 0;
+            rendered = StackWords::default();
             for _ in 0..e.takes {
                 self.pop_st();
             }

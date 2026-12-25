@@ -146,7 +146,7 @@ impl Exec<'_, '_> {
             }
         }
         self.preserved = regs.iter().map(|r| self.canon(*r)).collect();
-        self.before_call(Some(0), false, 0, &values, &[]);
+        self.before_call(Some(0), false, StackWords::default(), &values, &[]);
         self.enter_call(false, &[]);
         self.clobber(raxk);
         self.declare(raxk, self.word_ty());
@@ -154,7 +154,7 @@ impl Exec<'_, '_> {
         let shown = n.key(raxk);
         emit_line!(self, format!("{shown} = {callee}({});", args.join(", ")));
         self.record(EffectKind::Unmodeled);
-        self.after_call(false, 0);
+        self.after_call(false, StackWords::default());
         self.preserved.clear();
         self.env.result_in_rax = true;
     }
