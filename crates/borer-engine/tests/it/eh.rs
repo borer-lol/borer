@@ -760,6 +760,23 @@ fn a_slot_below_an_index_of_a_funclet_is_stored_unless_it_is_not_negative() {
     }
 }
 
+/// A body outlined on the frame register a funclet restores reads the locals
+/// below it, so the frame handed on reaches every slot.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn slots_below_the_frame_a_funclet_hands_on_are_stored_before_the_guarded_call() {
+    let body = [
+        0x48, 0x8d, 0x6a, 0x40, // ASM: lea rbp, [rdx+0x40]
+        0x48, 0x89, 0xea, // ASM: mov rdx, rbp
+        0xe9, 0xb4, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
+    ];
+    let text = two_stores_and_a_finally(&body);
+    in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+}
+
 /// The frame stays in the register the runtime hands it in past a branch.
 ///
 /// # Panics

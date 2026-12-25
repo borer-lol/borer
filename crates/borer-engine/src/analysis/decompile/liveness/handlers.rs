@@ -355,6 +355,28 @@ impl Registers {
         held(i.op0_register()).map(|h| h.moved(by))
     }
 
+    /// Returns the lowest slot offset whoever an address is passed on to may
+    /// read from.
+    ///
+    /// The address of a local gives the slots from there up. The frame
+    /// itself gives every slot, since a body outlined on it reads locals
+    /// below it (`lea rbp, [rdx+0x40]; mov rdx, rbp; call ?fin$0` reads
+    /// `[rdx-4]`). The frame is the address the runtime hands over, and the
+    /// one the funclet has in `rbp`, where it restores its parent's frame
+    /// register.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address.
+    /// * `home` - The offset the runtime hands over.
+    fn passed(&self, address: Held, home: i64) -> i64 {
+        if address == Held::At(home) || self.frame.get(&Register::RBP) == Some(&address) {
+            i64::MIN
+        } else {
+            address.low()
+        }
+    }
+
     /// Tells whether an instruction leaves an index that is not negative in
     /// the register it writes.
     ///
@@ -387,8 +409,9 @@ impl Registers {
 struct Walk {
     /// The registers a call preserves, whole.
     saved: Vec<Register>,
-    /// The frame the runtime hands over ([`Plan::handed`]), a slot offset.
-    home: i64,
+    /// The register the runtime hands the frame in, and the slot offset it
+    /// stands for ([`Plan::handed`]).
+    given: (Register, i64),
     /// 32 or 64.
     bitness: u32,
     /// A word's size in bytes.
@@ -402,9 +425,10 @@ impl Walk {
     ///
     /// An address left in a register a call preserves is the funclet's own
     /// way to the frame. One anywhere else is there to be passed on (`lea
-    /// rcx, [rdx+0x20]; jmp ~T`), and so is an address stored, but for the
-    /// frame itself, which a prologue saves. One an instruction computes
-    /// another value from (`add rdx, rax`) may be anywhere after it.
+    /// rcx, [rdx+0x20]; jmp ~T`), and so is an address stored, but for
+    /// the frame in the 64-bit register it comes in, which a prologue saves.
+    /// One an instruction computes another value from (`add rdx, rax`) may be
+    /// anywhere after it.
     ///
     /// # Arguments
     ///
@@ -412,6 +436,7 @@ impl Walk {
     /// * `held` - What the registers hold, before it and then after it.
     /// * `out` - Where its accesses are added.
     fn step(&mut self, i: &Instruction, held: &mut Registers, out: &mut Accesses) {
+        let (given, home) = self.given;
         let place = held.place(i, self.bitness);
         let target = (i.op0_kind() == OpKind::Register).then(|| i.op0_register());
         let wide = target.filter(|r| r.size() >= 4);
@@ -427,9 +452,10 @@ impl Walk {
             None => {}
         }
         if let Some((_, address)) = result.filter(|(r, _)| !self.saved.contains(r)) {
-            out.reach(address.low());
+            out.reach(held.passed(address, home));
         }
-        let saves = i.mnemonic() == Mnemonic::Push || i.op0_kind() == OpKind::Memory;
+        let saves = self.bitness == 64
+            && (i.mnemonic() == Mnemonic::Push || i.op0_kind() == OpKind::Memory);
         let addressing = [i.memory_base(), i.memory_index()].map(Register::full_register);
         let info = self.factory.info(i);
         let operand = |r: Register| {
@@ -452,8 +478,8 @@ impl Walk {
             };
             if computes {
                 out.reach(i64::MIN);
-            } else if !(saves && address == Held::At(self.home)) {
-                out.reach(address.low());
+            } else if !(saves && (r, address) == (given, Held::At(home))) {
+                out.reach(held.passed(address, home));
             }
         }
         for r in used.iter().filter(|u| lift::access_writes(u.access())) {
@@ -499,11 +525,10 @@ fn frame_accesses(
     given: (Register, i64),
     out: &mut Accesses,
 ) -> Option<()> {
-    let (register, home) = given;
     let saved = ctx.conv.callee_saved.iter().map(|r| r.full_register());
     let mut walk = Walk {
         saved: saved.collect(),
-        home,
+        given,
         bitness: ctx.bitness,
         word: ctx.conv.word,
         factory: InstructionInfoFactory::new(),
@@ -514,7 +539,7 @@ fn frame_accesses(
     let mut todo: BTreeSet<usize> = block_at(&f.entry).into_iter().collect();
     for &b in &todo {
         starts[b] = Some(Registers {
-            frame: BTreeMap::from([(register, Held::At(home))]),
+            frame: BTreeMap::from([(given.0, Held::At(given.1))]),
             index: BTreeSet::new(),
         });
     }
