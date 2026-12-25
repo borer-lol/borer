@@ -86,7 +86,7 @@ use super::expr::{
 };
 use super::fcmp::FPred;
 use super::helper::Helper;
-use super::liveness::{Fact, SlotLive, WHOLE};
+use super::liveness::{Fact, PastCalls, WHOLE};
 use super::{Ctx, callee_shape, literal_at};
 use crate::analysis::name_of;
 use crate::analysis::returns::{RET_LANE_DEPTH, lane_before, last_rax_write};
@@ -630,7 +630,7 @@ pub(super) struct BlockFacts<'n> {
     pub need: Option<&'n Needs>,
     /// The slots read after each block, and the block's row in them;
     /// `None` treats every slot as read.
-    pub past_calls: Option<(&'n SlotLive, usize)>,
+    pub past_calls: Option<(&'n PastCalls, usize)>,
     /// A variable known to hold a constant throughout the block (the edge
     /// into it was an equality branch).
     pub assume: Option<Fact>,
@@ -761,8 +761,10 @@ pub(super) struct BlockOut {
 /// Which slots a read of the frame may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlotUse {
-    /// Any slot: the read's own address may name each.
-    All,
+    /// Any slot: the read's own address may name each. With the offset the
+    /// address starts at where its index only steps up, `i64::MIN` where
+    /// nothing says one.
+    All(i64),
     /// What a callee may see where the stack pointer is unknown: any slot
     /// may hold an argument of it.
     Callee,
@@ -981,8 +983,8 @@ pub(super) struct Exec<'c, 'a> {
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
     /// The slots read after each block, and this block's row in them
-    /// ([`Exec::kept_past_call`]).
-    past_calls: Option<(&'c SlotLive, usize)>,
+    /// ([`Exec::past_call`]).
+    past_calls: Option<(&'c PastCalls, usize)>,
     /// Where the block stands in its needs ([`Exec::need_at`]).
     needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the

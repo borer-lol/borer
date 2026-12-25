@@ -457,6 +457,46 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_floor(&held), None);
 }
 
+/// An index of no known bound has no floor, yet starts at the array it is
+/// added to.
+///
+/// So does the distance to another object. One that steps down, or that reads
+/// a variable that holds a frame address, starts nowhere.
+///
+/// # Panics
+///
+/// When a start is another.
+#[test]
+fn an_index_added_to_a_frame_address_starts_at_it() {
+    let bin = |op, l: &Expr, r: &Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, array, index) = (
+        Key::Tmp(1),
+        Expr::Sp(-0x20),
+        Expr::Var(Key::Reg(crate::isa::x86::Register::RAX)),
+    );
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&array));
+    let p = Expr::Var(key);
+    for at in [
+        bin(Op::Add, &array, &index),
+        bin(Op::Add, &index, &p),
+        bin(Op::Add, &p, &bin(Op::Sub, &index, &array)),
+    ] {
+        assert_eq!(at.frame_floor(&held), None, "{at:?}");
+        assert_eq!(at.frame_start(&held), Some(-0x20), "{at:?}");
+    }
+    let taken_off = Expr::Un(super::UnOp::Neg, Box::new(index.clone()));
+    for at in [
+        bin(Op::Sub, &array, &index),
+        bin(Op::Add, &array, &taken_off),
+        bin(Op::Add, &array, &Expr::Const(0x10_u64.wrapping_neg())),
+        bin(Op::Add, &array, &bin(Op::Mul, &p, &index)),
+        index,
+    ] {
+        assert_eq!(at.frame_start(&held), None, "{at:?}");
+    }
+}
+
 /// A choice lands no lower than its arms do, less a parameter, and anywhere
 /// once one has no floor or may hold an address stored earlier.
 ///

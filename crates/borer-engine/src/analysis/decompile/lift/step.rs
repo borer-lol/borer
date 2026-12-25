@@ -65,7 +65,7 @@ impl Exec<'_, '_> {
             false,
             Shown::Tail,
         );
-        self.after_call(false);
+        self.after_call(false, 0);
     }
 
     /// Lifts an indirect jump that is not a resolved jump table.
@@ -135,7 +135,7 @@ impl Exec<'_, '_> {
                 }
             }
         }
-        self.after_call(false);
+        self.after_call(false, 0);
     }
 
     /// Returns the value a 64-bit integer return hands back, as its choice
@@ -1121,21 +1121,9 @@ impl Exec<'_, '_> {
                 let v = self.val(instr, 0);
                 self.push(word, ty, v);
             }
-            Mnemonic::Pop if let Some((word, ty)) = stack_value(instr) => match self.sp_slot() {
-                Some(sp) => {
-                    let v = self.slot_read(sp, ty);
-                    self.env.sp = sp.checked_add(word);
-                    self.pop_arg(word);
-                    self.write_op0(instr, v);
-                }
-                None if instr.op0_kind() == OpKind::Register
-                    && self.dead_reg(self.canon(instr.op0_register())) =>
-                {
-                    let k = self.canon(instr.op0_register());
-                    self.clobber(k);
-                }
-                None => self.unmodeled(instr),
-            },
+            Mnemonic::Pop if let Some((word, ty)) = stack_value(instr) => {
+                self.pop(instr, word, ty);
+            }
             Mnemonic::Leave if let Some((word, ty)) = stack_value(instr) => {
                 let rbp = if self.bitness() == 32 {
                     Register::EBP

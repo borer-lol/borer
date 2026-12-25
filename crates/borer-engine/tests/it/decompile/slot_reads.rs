@@ -895,3 +895,170 @@ fn stack_arguments_of_a_declared_system_call_are_listed() {
     ordered(&text, "local_8 = a1;", call);
     ordered(&text, call, "return local_8;");
 }
+
+/// Returns the lifted text of an x64 function at `0x140001000` with two
+/// callees: one at `0x140001050` that writes through its argument, one at
+/// `0x140001060` that returns the sum of its five.
+///
+/// # Arguments
+///
+/// * `code` - The function, at most `0x50` bytes.
+fn beside_two_callees(code: &[u8]) -> String {
+    let mut code = code.to_vec();
+    code.resize(0x50, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x89, 0x09, // ASM: mov [rcx],rcx
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x01, 0xd1, // ASM: add rcx,rdx
+        0x4c, 0x01, 0xc1, // ASM: add rcx,r8
+        0x4c, 0x01, 0xc9, // ASM: add rcx,r9
+        0x48, 0x03, 0x4c, 0x24, 0x28, // ASM: add rcx,[rsp+0x28]
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc3, // ASM: ret
+    ]);
+    lifted(&program64(&code), 0x1_4000_1000)
+}
+
+/// Returns the lifted text of an x64 function that stores what `local_8`
+/// holds as a fifth argument, in `local_20`, makes a call, and then one that
+/// may change `local_8`.
+///
+/// # Arguments
+///
+/// * `callee` - How far the first call reaches: `0x39` is the callee that
+///   takes five arguments, `0x29` the one that takes one.
+/// * `read` - The displacement returned last: `0x20` is `local_20`, `0x38`
+///   is `local_8`.
+fn past_a_fifth_argument(callee: u8, read: u8) -> String {
+    beside_two_callees(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x4c, 0x24, 0x38, // ASM: lea rcx,[rsp+0x38]
+        0xe8, 0x42, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x31, 0xc9, // ASM: xor ecx,ecx
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xe8, callee, 0x00, 0x00, 0x00, // ASM: call callee
+        0x48, 0x8d, 0x4c, 0x24, 0x38, // ASM: lea rcx,[rsp+0x38]
+        0xe8, 0x1f, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x48, 0x8b, 0x44, 0x24, read, // ASM: mov rax,[rsp+read]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ])
+}
+
+/// A stack argument is the callee's once it is called, so the word is not
+/// stored for the calls after it.
+#[test]
+fn a_stack_argument_is_not_stored_past_the_call_that_took_it() {
+    let text = past_a_fifth_argument(0x39, 0x38);
+    let call = "sub_140001060(0, 0, 0, 0, local_8);";
+    holds_lines(&text, &[call, "sub_140001050(&local_8);"]);
+    assert!(!text.contains("local_20 ="), "{text}");
+}
+
+/// One the call before does not take stays stored for a later one.
+#[test]
+fn a_stack_word_no_call_took_is_stored() {
+    let text = past_a_fifth_argument(0x29, 0x38);
+    ordered(&text, "local_20 = local_8;", "sub_140001050(&local_8);");
+}
+
+/// A stack argument the function reads again is stored before the call that
+/// may change what it was read from.
+#[test]
+fn a_stack_argument_read_after_the_call_is_stored_before_it() {
+    let text = past_a_fifth_argument(0x39, 0x20);
+    ordered(&text, "local_20 = local_8;", "sub_140001060(0, 0, 0, 0, ");
+    ordered(&text, "sub_140001060(", "return local_20;");
+}
+
+/// An array read at an index of no known bound is no read of the stack
+/// arguments below it, and one that starts at them is.
+#[test]
+fn a_stack_argument_is_stored_for_an_indexed_read_from_it_up_only() {
+    let text = |start: u8| {
+        beside_two_callees(&[
+            0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+            0x48, 0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00,
+            0x00, // ASM: mov qword [rsp+0x20],7
+            0x31, 0xc9, // ASM: xor ecx,ecx
+            0x31, 0xd2, // ASM: xor edx,edx
+            0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+            0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+            0xe8, 0x44, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+            0x0f, 0xb6, 0x44, 0x04, start, // ASM: movzx eax,byte [rsp+rax+start]
+            0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+            0xc3, // ASM: ret
+        ])
+    };
+    let (above, from) = (text(0x30), text(0x20));
+    let call = "sub_140001060(0, 0, 0, 0, 7)";
+    assert!(above.contains(call), "{above}");
+    assert!(!above.contains("local_20 ="), "{above}");
+    assert!(from.contains("local_20 = 7;"), "{from}");
+}
+
+/// Returns the lifted text of a 32-bit function that pushes what `local_4`
+/// holds for each of two calls, in `local_8` and `local_c`, and takes both
+/// words off the stack after the second.
+///
+/// # Arguments
+///
+/// * `last` - The pop of `local_8`.
+fn past_two_pushed_arguments(last: u8) -> String {
+    let mut code = vec![
+        0x83, 0xec, 0x08, // ASM: sub esp,8
+        0x8d, 0x04, 0x24, // ASM: lea eax,[esp]
+        0x50, // ASM: push eax
+        0xe8, 0x24, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x59, // ASM: pop ecx
+        0x8b, 0x04, 0x24, // ASM: mov eax,[esp]
+        0x50, // ASM: push eax
+        0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x50, // ASM: push eax
+        0xe8, 0x20, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x59, // ASM: pop ecx
+        last, // ASM: pop reg
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc); // ASM: int3
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc7, 0x00, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [eax],5
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xa3, 0x00, 0x20, 0x40, 0x00, // ASM: mov [0x402000],eax
+        0xc3, // ASM: ret
+    ]);
+    lifted(&raw::image(Arch::X86, &code, &[0; 4]), 0x40_1000)
+}
+
+/// So is a pushed one, also where a pop into a register nothing reads takes
+/// it off the stack.
+///
+/// One popped into a register that is read is stored, before the first of the
+/// calls that may change what it was read from.
+#[test]
+fn a_pushed_argument_is_stored_past_its_call_only_for_a_pop_that_is_read() {
+    let call = "sub_401040(local_4);";
+    let text = past_two_pushed_arguments(0x59); // ASM: pop ecx
+    ordered(&text, call, call);
+    assert!(!text.contains("local_8 ="), "{text}");
+    assert!(!text.contains("local_c ="), "{text}");
+    let text = past_two_pushed_arguments(0x58); // ASM: pop eax
+    let stored = text.split_once("local_8 = local_4;").map(|(_, rest)| rest);
+    let calls = stored.map(|rest| rest.matches("sub_401040(").count());
+    assert_eq!(calls, Some(2), "{text}");
+    assert!(text.contains("return local_8;"), "{text}");
+}
