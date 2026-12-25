@@ -806,20 +806,26 @@ fn frame_accesses(
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Accesses, Register, frame_accesses};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{
+        Accesses, Ctx, Function, Live, PastCalls, Plan, Register, SlotRec, frame_accesses,
+        settle_slots,
+    };
+    use crate::analysis::decompile::lift::{FrameReads, SlotUse};
     use crate::analysis::decompile::new_ctx;
     use crate::analysis::decompile::verify_testing::{AT, image};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Arch;
 
-    /// Returns the fixed accesses, each with its length, and the lowest
-    /// offset anything else reads from, of a 32-bit funclet handed an `ebp`
-    /// that points at slot offset -4.
+    /// Runs a check in the context of a 32-bit function.
     ///
     /// # Arguments
     ///
     /// * `body` - Its instructions.
-    fn accesses_32(body: &[u8]) -> (Vec<(i64, i64)>, Option<i64>) {
+    /// * `check` - The check, handed the context and the function.
+    fn in_ctx_32<R>(body: &[u8], check: impl FnOnce(&mut Ctx<'_>, &Function) -> R) -> R {
         let mut code = body.to_vec();
         code.resize(body.len().next_multiple_of(4), 0xcc);
         let words = code.as_chunks::<4>().0.iter().copied();
@@ -831,9 +837,22 @@ mod tests {
         let overlay = Overlay::default();
         let f = analysis.function(AT).expect("the entry is a function");
         let starts = f.blocks.iter().map(|b| b.start).collect();
-        let ctx = new_ctx(&p, &analysis, &overlay, f, 32, starts, &[]);
+        let mut ctx = new_ctx(&p, &analysis, &overlay, f, 32, starts, &[]);
+        check(&mut ctx, f)
+    }
+
+    /// Returns the fixed accesses, each with its length, and the lowest
+    /// offset anything else reads from, of a 32-bit funclet handed an `ebp`
+    /// that points at slot offset -4.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - Its instructions.
+    fn accesses_32(body: &[u8]) -> (Vec<(i64, i64)>, Option<i64>) {
         let mut out = Accesses::default();
-        frame_accesses(&ctx, f, (Register::RBP, -4), &mut out).expect("nothing cancels it");
+        in_ctx_32(body, |ctx, f| {
+            frame_accesses(ctx, f, (Register::RBP, -4), &mut out).expect("nothing cancels it");
+        });
         (out.named.into_iter().collect(), out.from)
     }
 
@@ -865,5 +884,69 @@ mod tests {
         assert_eq!(accesses_32(&moved).1, Some(i64::MIN));
         assert_eq!(accesses_32(&copied), (vec![], Some(i64::MIN)));
         assert_eq!(accesses_32(&widened), (vec![], Some(-0x24)));
+    }
+
+    /// Returns what a block's call leaves live, of the slots at -24 and -8
+    /// it stores, when the next block reads the frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `seen` - What that read sees.
+    fn past_call(seen: SlotUse) -> PastCalls {
+        let mut frame_reads = FrameReads::default();
+        frame_reads.push_read(seen);
+        let mut recorded = [
+            SlotRec {
+                stores: BTreeMap::from([(-24, 8), (-8, 8)]),
+                ..SlotRec::default()
+            },
+            SlotRec {
+                frame_reads,
+                ..SlotRec::default()
+            },
+        ];
+        // ASM: ret
+        in_ctx_32(&[0xc3], |ctx, _| {
+            let mut live = Live {
+                regs: Vec::new(),
+                need: Vec::new(),
+                slots: None,
+                past_calls: None,
+                lanes: ctx.lanes,
+            };
+            let succs = [vec![1], vec![]];
+            settle_slots(ctx, &mut live, &mut recorded, &succs, &Plan::default())
+                .expect("nothing cancels it");
+            live.past_calls.expect("the slots are settled")
+        })
+    }
+
+    /// What a call may not drop of its own arguments is the answer for what
+    /// it loses only where every read names its slots or may name any.
+    ///
+    /// Of a read through an escaped address, or at an index that only steps
+    /// up, it keeps less.
+    #[test]
+    fn a_call_shares_what_it_loses_only_where_its_own_reads_say_the_same() {
+        let cases = [
+            (SlotUse::Window(-8, 0), [false, true], [false, true], true),
+            (SlotUse::All(i64::MIN), [true, true], [true, true], true),
+            (SlotUse::Escaped(-8), [false, true], [false, false], false),
+            (SlotUse::All(-8), [true, true], [false, true], false),
+        ];
+        for (seen, lost, passed, shared) in cases {
+            let past = past_call(seen.clone());
+            assert_eq!(
+                [-24, -8].map(|o| past.lost.contains(0, o)),
+                lost,
+                "{seen:?}"
+            );
+            assert_eq!(
+                [-24, -8].map(|o| past.passed.contains(0, o)),
+                passed,
+                "{seen:?}"
+            );
+            assert_eq!(Arc::ptr_eq(&past.lost, &past.passed), shared, "{seen:?}");
+        }
     }
 }
