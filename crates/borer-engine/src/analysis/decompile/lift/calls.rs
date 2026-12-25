@@ -1500,7 +1500,7 @@ impl Exec<'_, '_> {
                 };
                 va = i.next_ip();
                 if i.mnemonic() == Mnemonic::Push && is_imm(i.op0_kind()) {
-                    pushed.push(u64::from(crate::num::lo32(i.immediate(0))));
+                    pushed.push(u64::from(crate::isa::x86::immediate_dword(&i, 0)));
                 }
             }
             let slots = (0i64..).map_while(|k| sp.checked_add(k.checked_mul(word)?));

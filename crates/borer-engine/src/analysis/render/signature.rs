@@ -495,7 +495,9 @@ fn is_sp_adjust(instr: &Instruction) -> bool {
     match (instr.op0_register(), instr.mnemonic()) {
         (Register::RSP | Register::ESP, Mnemonic::Sub | Mnemonic::And) => true,
         (Register::RSP, Mnemonic::Add) => instr.immediate(1).cast_signed() < 0,
-        (Register::ESP, Mnemonic::Add) => crate::num::lo32(instr.immediate(1)).cast_signed() < 0,
+        (Register::ESP, Mnemonic::Add) => {
+            crate::isa::x86::immediate_dword(instr, 1).cast_signed() < 0
+        }
         _ => false,
     }
 }
