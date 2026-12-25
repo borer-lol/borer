@@ -433,22 +433,36 @@ pub(super) fn close(
     }
     let mut head = String::new();
     cir::print_items(&items, &mut head);
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let mut l = l.to_owned();
-            if !l.starts_with("//") {
-                for t in &tables {
-                    l = l.replace(&t.spelled, &t.renamed);
-                }
-            }
-            l
-        })
-        .collect();
-    let at = header_len(&lines);
-    lines.splice(at..at, head.lines().map(str::to_owned));
-    let mut out = lines.join("\n");
-    out.push('\n');
+    under_header(text, &head, &tables)
+}
+
+/// Returns a text with a unit's declarations under its header comments
+/// and its tables spelled by their names.
+///
+/// # Arguments
+///
+/// * `text` - The decompilation.
+/// * `head` - The declarations, one per line.
+/// * `tables` - The function tables the declarations define.
+fn under_header(text: &str, head: &str, tables: &[Table]) -> String {
+    let mut out = String::with_capacity(text.len() + head.len() + 1);
+    let mut write = |line: &str| {
+        out.push_str(line);
+        out.push('\n');
+    };
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next_if(|l| l.starts_with("//")) {
+        write(line);
+    }
+    head.lines().for_each(&mut write);
+    for line in lines {
+        if line.starts_with("//") || !tables.iter().any(|t| line.contains(&t.spelled)) {
+            write(line);
+            continue;
+        }
+        let renamed = |l: String, t: &Table| l.replace(&t.spelled, &t.renamed);
+        write(&tables.iter().fold(line.to_owned(), renamed));
+    }
     out
 }
 
