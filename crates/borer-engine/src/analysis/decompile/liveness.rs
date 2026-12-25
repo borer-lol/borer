@@ -25,8 +25,12 @@ pub(super) struct Live {
     pub(super) past_calls: Option<PastCalls>,
 }
 
-/// The slots live at each block's exit, its handlers' among them, where a
-/// call at an unknown stack pointer reads only what it was handed.
+/// The slots live at each block's exit, its handlers' among them, for the
+/// function's own reads.
+///
+/// What a callee reads through an address it was handed
+/// is left out, as a call knows it by the addresses that escaped
+/// (`Exec::exposed`).
 #[derive(Debug)]
 pub(super) struct PastCalls {
     /// Those a call that loses its slots has to leave in the text
@@ -493,7 +497,7 @@ fn widen_slots(recorded: &mut [SlotRec]) {
         let covered = r.frame_reads.covered();
         for (seen, before) in r.frame_reads.reads() {
             let lo = match *seen {
-                SlotUse::Window(lo, _) | SlotUse::All(lo) => lo,
+                SlotUse::Window(lo, _) | SlotUse::All(lo) | SlotUse::Escaped(lo) => lo,
                 SlotUse::Callee => continue,
             };
             r.uses.extend(
@@ -660,6 +664,7 @@ fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
     for (seen, before) in frame.reads() {
         let (a, b) = match *seen {
             SlotUse::All(_) | SlotUse::Callee => (0, universe.len()),
+            SlotUse::Escaped(lo) => (universe.partition_point(|&o| o < lo), universe.len()),
             SlotUse::Window(lo, hi) => (
                 universe.partition_point(|&o| o < lo),
                 universe.partition_point(|&o| o < hi),
@@ -1577,6 +1582,7 @@ mod tests {
                         .collect();
                     let seen: Vec<i64> = match cu {
                         SlotUse::All(_) | SlotUse::Callee => universe.iter().copied().collect(),
+                        SlotUse::Escaped(lo) => universe.range(*lo..).copied().collect(),
                         SlotUse::Window(lo, hi) => universe.range(*lo..*hi).copied().collect(),
                     };
                     u.extend(seen.into_iter().filter(|o| !before.contains(o)));
@@ -1798,7 +1804,7 @@ mod tests {
                     .filter(|&(&o, &len)| whole(o, len))
                     .map(|(&o, _)| o)
                     .collect();
-                if let SlotUse::Window(lo, _) | SlotUse::All(lo) = *seen {
+                if let SlotUse::Window(lo, _) | SlotUse::All(lo) | SlotUse::Escaped(lo) = *seen {
                     for (&o, &len) in span.range(..lo) {
                         if o.saturating_add(len) > lo && !covered.contains(&o) {
                             seen_by_reads.insert(o);
@@ -1857,7 +1863,7 @@ mod tests {
             while draw.below(3) == 0 {
                 let seen = match draw.below(3) {
                     0 => SlotUse::All(draw.pick(&OFFSETS)),
-                    1 => SlotUse::Window(draw.pick(&OFFSETS), i64::MAX),
+                    1 => SlotUse::Escaped(draw.pick(&OFFSETS)),
                     _ => {
                         let lo = draw.pick(&OFFSETS);
                         SlotUse::Window(lo, lo.saturating_add(draw.pick(&[4, 16, 40])))

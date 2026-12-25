@@ -1036,8 +1036,8 @@ impl Exec<'_, '_> {
     /// written in this block inside the outgoing argument window, is stored
     /// so the callee and the code after the call see it, except the ones the
     /// call renders as its arguments, which the reader sees there and which
-    /// the callee owns from then on. One the code reads again is written out
-    /// too where the callee may change what it reads.
+    /// the callee owns from then on ([`Exec::left_to_callee`],
+    /// [`Exec::stored_for_call`]).
     ///
     /// The registers the transfer reads (its argument registers, its other
     /// operands, the registers its target is computed from) keep their
@@ -1113,7 +1113,7 @@ impl Exec<'_, '_> {
             self.write_out_for_call(r, &held);
         }
         let reach = self.env.callee_reach(self.ctx.conv, rendered.shown);
-        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.handed_over(*o, rendered));
+        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.left_to_callee(*o, rendered));
         let vals = self.env.vals.iter();
         let memory: Vec<Key> = vals
             .filter(|(k, v)| outlives(k) && (v.mem_dependent() || !passed(k)))
@@ -1129,10 +1129,12 @@ impl Exec<'_, '_> {
             .filter(|(_, v)| !self.is_save(v))
             .filter_map(|(k, _)| if let Key::Slot(o) = k { Some(*o) } else { None })
             .filter(|o| {
-                !self.rendered_arg(*o, rendered.shown)
-                    && (self.exposed(*o)
-                        || !self.forwarding && self.kept_past_call(*o)
-                        || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))
+                self.stored_for_call(*o, rendered)
+                    || !self.rendered_arg(*o, rendered.shown)
+                        && (self.exposed(*o)
+                            || !self.forwarding && self.kept_past_call(*o)
+                            || (self.in_arg_window(*o, stack_args)
+                                && self.slot_def.contains_key(o)))
             })
             .collect();
         for o in slots {
@@ -1206,14 +1208,7 @@ impl Exec<'_, '_> {
                 self.forget_dead(*k);
             }
         }
-        match self.env.sp {
-            Some(_) => {
-                if let Some(f) = self.ctx.escape_floor {
-                    self.note_frame_read(SlotUse::Window(f, i64::MAX));
-                }
-            }
-            None => self.note_frame_read(SlotUse::Callee),
-        }
+        self.note_callee_reads();
     }
 
     /// Records a read of the frame the block makes now, for slot liveness:

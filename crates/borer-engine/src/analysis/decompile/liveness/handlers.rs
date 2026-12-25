@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Live, PastCalls, SlotLive, SlotRec, slot_liveness, widen_slots};
+use super::{Live, PastCalls, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::guarded::Plan;
@@ -118,12 +118,12 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 ///
 /// A protected block leads to its handlers as well as to its successors.
 /// Stores are kept as if a call at an unknown stack pointer read every slot,
-/// one of which may be its argument. What such a call reads itself is no
-/// more than the slots whose address escaped: taken to read every slot, one
-/// call would have every store of the function written, old arguments
-/// included. Of the stack arguments a callee states, a read at an index of no
-/// known bound keeps only those from its own address up: it reads its array,
-/// not the outgoing words below.
+/// one of which may be its argument. For a handler, such a call reads no more
+/// than the slots whose address escaped; for what a call loses or takes, no
+/// later call reads any. Otherwise one call would have every store of the
+/// function written, old arguments included. Of the stack arguments a callee
+/// states, a read at an index of no known bound keeps only those from its own
+/// address up: it reads its array, not the outgoing words below.
 ///
 /// # Arguments
 ///
@@ -132,8 +132,9 @@ fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
 /// * `live` - The liveness, whose slots are set here.
 /// * `recorded` - The first dataflow round's block records, widened in
 ///   place ([`widen_slots`]), their calls then narrowed
-///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)), and
-///   then their indexed reads
+///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)) and
+///   dropped ([`FrameReads::drop_calls`](lift::FrameReads::drop_calls)), and
+///   then their indexed reads narrowed
 ///   ([`FrameReads::narrow_indexed`](lift::FrameReads::narrow_indexed)).
 /// * `succs` - Successor block indices per block.
 /// * `plan` - The function's guarded regions, for the functions the runtime
@@ -158,25 +159,26 @@ pub(in crate::analysis::decompile) fn settle_slots(
         }
     }
     let every = slot_liveness(recorded, &succs)?;
-    let mut narrowed = false;
-    for r in recorded.iter_mut() {
-        narrowed |= r.frame_reads.narrow_calls(ctx.escape_floor);
+    let mut called = false;
+    if !ctx.eh_roots.is_empty() {
+        let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
+        called = narrow(recorded, |reads| reads.narrow_calls(ctx.escape_floor));
+        let handlers = if called {
+            slot_liveness(recorded, &succs)?.joined(&roots)
+        } else {
+            every.joined(&roots)
+        };
+        let slots = handlers.universe.iter().copied();
+        ctx.handler_slots
+            .extend(slots.filter(|&o| handlers.contains(0, o)));
     }
-    let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
-    let past = |entries: &SlotLive| (entries.joined(&succs), entries.joined(&roots));
-    let (lost, handlers) = if narrowed {
-        past(&slot_liveness(recorded, &succs)?)
+    called |= narrow(recorded, lift::FrameReads::drop_calls);
+    let lost = if called {
+        slot_liveness(recorded, &succs)?.joined(&succs)
     } else {
-        past(&every)
+        every.joined(&succs)
     };
-    let slots = handlers.universe.iter().copied();
-    ctx.handler_slots
-        .extend(slots.filter(|&o| handlers.contains(0, o)));
-    let mut indexed = false;
-    for r in recorded.iter_mut() {
-        indexed |= r.frame_reads.narrow_indexed();
-    }
-    let passed = if indexed {
+    let passed = if narrow(recorded, lift::FrameReads::narrow_indexed) {
         slot_liveness(recorded, &succs)?.joined(&succs)
     } else {
         lost.clone()
@@ -184,6 +186,24 @@ pub(in crate::analysis::decompile) fn settle_slots(
     live.slots = Some(every);
     live.past_calls = Some(PastCalls { lost, passed });
     Some(())
+}
+
+/// Narrows what every block's reads of the frame see.
+///
+/// # Arguments
+///
+/// * `recorded` - The block records.
+/// * `by` - Narrows one block's, and says whether it changed any.
+///
+/// # Returns
+///
+/// Whether any block's changed.
+fn narrow(recorded: &mut [SlotRec], by: impl Fn(&mut lift::FrameReads) -> bool) -> bool {
+    let mut any = false;
+    for r in recorded {
+        any |= by(&mut r.frame_reads);
+    }
+    any
 }
 
 /// Returns the stored slots the function's funclets read or point at.

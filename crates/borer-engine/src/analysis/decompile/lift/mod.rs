@@ -765,6 +765,9 @@ pub(super) enum SlotUse {
     /// address starts at where its index only steps up, `i64::MIN` where
     /// nothing says one.
     All(i64),
+    /// What a callee may see through an address it was handed: the slots from
+    /// an offset up, the lowest whose address escaped.
+    Escaped(i64),
     /// What a callee may see where the stack pointer is unknown: any slot
     /// may hold an argument of it.
     Callee,

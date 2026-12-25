@@ -130,16 +130,30 @@ impl FrameReads {
     pub(in crate::analysis::decompile) fn narrow_calls(&mut self, floor: Option<i64>) -> bool {
         let mut narrowed = false;
         self.reads.retain_mut(|(seen, _)| match seen {
-            SlotUse::All(_) | SlotUse::Window(..) => true,
+            SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Window(..) => true,
             SlotUse::Callee => {
                 narrowed = true;
                 if let Some(f) = floor {
-                    *seen = SlotUse::Window(f, i64::MAX);
+                    *seen = SlotUse::Escaped(f);
                 }
                 floor.is_some()
             }
         });
         narrowed
+    }
+
+    /// Drops what callees read, so that the block's own reads are left.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was a call that reads the frame.
+    pub(in crate::analysis::decompile) fn drop_calls(&mut self) -> bool {
+        let before = self.reads.len();
+        self.reads.retain(|(seen, _)| match seen {
+            SlotUse::All(_) | SlotUse::Window(..) => true,
+            SlotUse::Escaped(_) | SlotUse::Callee => false,
+        });
+        self.reads.len() < before
     }
 
     /// Narrows what a read at an index of no known bound sees, any slot, to
@@ -156,7 +170,7 @@ impl FrameReads {
                     *seen = SlotUse::Window(start, i64::MAX);
                     narrowed = true;
                 }
-                SlotUse::All(_) | SlotUse::Callee | SlotUse::Window(..) => {}
+                SlotUse::All(_) | SlotUse::Escaped(_) | SlotUse::Callee | SlotUse::Window(..) => {}
             }
         }
         narrowed
@@ -307,18 +321,23 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Records the stack slots a call's callee may read, for slot
-    /// liveness: a window from the lowest escaped slot up while the stack
-    /// pointer is a tracked offset, every slot when it is not. The bytes it
-    /// may have written are no wide store's after it
-    /// ([`Exec::end_exposed_tails`]).
+    /// Records the stack slots a call's callee may read
+    /// ([`Exec::note_callee_reads`]). The bytes it may have written are no
+    /// wide store's after it ([`Exec::end_exposed_tails`]).
     pub(in crate::analysis::decompile) fn note_call_slots(&mut self) {
+        self.note_callee_reads();
+        self.end_exposed_tails();
+    }
+
+    /// Records the stack slots a callee may read, for slot liveness: those
+    /// from the lowest escaped one up while the stack pointer is a tracked
+    /// offset, every slot when it is not.
+    pub(super) fn note_callee_reads(&mut self) {
         match (self.env.sp, self.ctx.escape_floor) {
-            (Some(_), Some(f)) => self.note_frame_read(SlotUse::Window(f, i64::MAX)),
+            (Some(_), Some(f)) => self.note_frame_read(SlotUse::Escaped(f)),
             (Some(_), None) => {}
             (None, _) => self.note_frame_read(SlotUse::Callee),
         }
-        self.end_exposed_tails();
     }
 
     /// The functions of the table an indirect jump's target is read from:
