@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::super::cir;
 use super::super::expr::Key;
-use super::super::{Shape, header, lift_a32, lift_a64, lift_rv, shape_built};
+use super::super::{Ctx, Shape, header, lift_a32, lift_a64, lift_rv, shape_built};
 use super::conv::{
     AAPCS32, AAPCS64, CDECL_X86, Conv, FASTCALL_X86, GO_X64, MS_X64, SYSV_X64, THISCALL_X86,
 };
@@ -277,6 +277,37 @@ pub(in crate::analysis::decompile) fn shape(
         },
         |shape| shape.params.capacity() * size_of::<Register>(),
     )
+}
+
+/// Returns a callee's [`shape`] within a lift.
+///
+/// The store is asked once per callee and decompile
+/// ([`Memo::shapes`](super::super::lift::Memo::shapes)): a call's lift asks
+/// several times and every pass lifts the call again. The first ask notes
+/// what the answer read into the decompile's read-set, which a later one
+/// would only note again.
+///
+/// # Arguments
+///
+/// * `ctx` - The calling function's context.
+/// * `f` - The callee.
+pub(in crate::analysis::decompile) fn callee(ctx: &Ctx<'_>, f: &Function) -> Arc<Shape> {
+    if let Some(known) = ctx.memo.shapes.borrow().get(&f.entry) {
+        return Arc::clone(known);
+    }
+    let read = shape(
+        ctx.program,
+        ctx.analysis,
+        ctx.overlay,
+        ctx.overlay_key,
+        f,
+        ctx.bitness,
+    );
+    ctx.memo
+        .shapes
+        .borrow_mut()
+        .insert(f.entry, Arc::clone(&read));
+    read
 }
 
 /// Returns a function's [`shape`] outside a lift, which has the overlay's

@@ -1447,14 +1447,7 @@ pub(super) fn callee_shape(ctx: &Ctx<'_>, target: u64) -> Option<std::sync::Arc<
         .analysis
         .function(target)
         .filter(|f| f.thunk.is_none() && lift::body_reads(ctx, f))?;
-    Some(abi::shape(
-        ctx.program,
-        ctx.analysis,
-        ctx.overlay,
-        ctx.overlay_key,
-        f,
-        ctx.bitness,
-    ))
+    Some(abi::callee(ctx, f))
 }
 
 /// Reads a function's [`Shape`] afresh: its blocks decoded, its context

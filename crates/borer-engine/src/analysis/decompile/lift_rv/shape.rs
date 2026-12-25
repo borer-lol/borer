@@ -380,14 +380,7 @@ pub(in crate::analysis::decompile) fn callee_shape(
         .analysis
         .function(target)
         .filter(|f| f.entry == target && f.thunk.is_none())?;
-    Some(abi::shape(
-        ctx.program,
-        ctx.analysis,
-        ctx.overlay,
-        ctx.overlay_key,
-        f,
-        bitness(ctx.program),
-    ))
+    Some(abi::callee(ctx, f))
 }
 
 /// Reads a function's [`Shape`] afresh.

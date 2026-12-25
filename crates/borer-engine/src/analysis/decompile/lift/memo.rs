@@ -25,6 +25,10 @@ pub(in crate::analysis::decompile) struct Memo {
     /// What each direct callee asked about so far may write, as the store
     /// answered (`effects::call_writes`).
     pub(super) call_writes: std::cell::RefCell<BTreeMap<u64, CallWrites>>,
+    /// What each callee asked about so far takes, by its entry
+    /// ([`abi::callee`]).
+    pub(in crate::analysis::decompile) shapes:
+        std::cell::RefCell<BTreeMap<u64, std::sync::Arc<super::super::Shape>>>,
     /// The variables the instructions the emission left as `/* asm */` read
     /// ([`Exec::asm_line`]).
     pub(in crate::analysis::decompile) asm_reads: BTreeSet<Key>,
@@ -193,6 +197,7 @@ mod tests {
         Ctx, Instruction, InstructionInfoFactory, Key, Memo, ReadCounts, Register,
         block_read_counts, preserved_volatiles, read_counts,
     };
+    use crate::analysis::decompile::params::callee_shape;
     use crate::analysis::decompile::stack::worker;
     use crate::analysis::decompile::{decompile, new_ctx};
     use crate::analysis::reads::{Edit, recording};
@@ -437,6 +442,25 @@ mod tests {
             let overlay = Overlay::default();
             let (text, whole) = recording(|| decompile(p, &fresh, &overlay, 0x1000));
             assert!(edit.touches(&whole), "{text:?}");
+        });
+    }
+
+    /// The one ask of what a callee takes notes what the answer read, and a
+    /// later ask in the same decompile hands the same shape back and notes
+    /// nothing more. A copy of the context asks the store again.
+    #[test]
+    fn the_one_ask_of_a_callees_shape_notes_what_it_read() {
+        on_a_callee_chain(|_, ctx, _| {
+            let ask = |ctx: &Ctx<'_>| {
+                recording(|| callee_shape(ctx, 0x1040).expect("the callee has a shape"))
+            };
+            let (first, read) = ask(&ctx);
+            let (again, read_again) = ask(&ctx);
+            let (_, read_by_copy) = ask(&ctx.clone());
+            assert!(!read.is_empty());
+            assert!(read_again.is_empty());
+            assert!(!read_by_copy.is_empty());
+            assert!(std::sync::Arc::ptr_eq(&first, &again));
         });
     }
 
