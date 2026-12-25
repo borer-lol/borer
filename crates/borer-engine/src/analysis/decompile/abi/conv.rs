@@ -35,6 +35,10 @@ pub(crate) struct Conv {
     pub word: i64,
     /// Bytes of callee-owned shadow space above the return address.
     pub shadow: i64,
+    /// Whether every parameter is an object of its own, since the convention
+    /// passes by address what a word does not hold: the address of one reaches
+    /// no other. The others pass a structure of several words by value.
+    pub lone_params: bool,
 }
 
 /// Microsoft x64: four register arguments, 32 bytes of shadow space.
@@ -83,6 +87,7 @@ pub(in crate::analysis::decompile) const MS_X64: Conv = Conv {
     ],
     word: 8,
     shadow: 0x20,
+    lone_params: true,
     float_seq: false,
 };
 
@@ -143,6 +148,7 @@ pub(in crate::analysis::decompile) const SYSV_X64: Conv = Conv {
     ],
     word: 8,
     shadow: 0,
+    lone_params: false,
     float_seq: true,
 };
 
@@ -167,6 +173,7 @@ pub(in crate::analysis::decompile) const CDECL_X86: Conv = Conv {
     ],
     word: 4,
     shadow: 0,
+    lone_params: false,
     float_seq: false,
 };
 
@@ -253,6 +260,7 @@ pub(in crate::analysis::decompile) const GO_X64: Conv = Conv {
     ],
     word: 8,
     shadow: 0,
+    lone_params: false,
     float_seq: true,
 };
 
@@ -271,6 +279,7 @@ pub(crate) const AAPCS64: Conv = Conv {
     callee_saved: &[],
     word: 8,
     shadow: 0,
+    lone_params: false,
 };
 
 /// The ARM32 procedure call standard (AAPCS, hard-float).
@@ -287,6 +296,7 @@ pub(crate) const AAPCS32: Conv = Conv {
     callee_saved: &[],
     word: 4,
     shadow: 0,
+    lone_params: false,
 };
 
 /// The RISC-V LP64D convention (RV64).
@@ -303,6 +313,7 @@ pub(crate) const RISCV_LP64: Conv = Conv {
     callee_saved: &[],
     word: 8,
     shadow: 0,
+    lone_params: false,
 };
 
 /// The RISC-V ILP32D convention (RV32): [`RISCV_LP64`] with a four-byte
@@ -315,6 +326,7 @@ pub(crate) const RISCV_ILP32: Conv = Conv {
     callee_saved: &[],
     word: 4,
     shadow: 0,
+    lone_params: false,
 };
 
 impl Conv {

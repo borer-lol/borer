@@ -195,6 +195,9 @@ pub(in crate::analysis::decompile) struct Escapes {
     local: Option<i64>,
     /// The lowest offset in the caller's frame, zero or up.
     caller: Option<i64>,
+    /// The words of the caller's frame handed out each as an object of its
+    /// own ([`Conv::lone_params`]), a bit per word from offset zero up.
+    words: u64,
 }
 
 impl Escapes {
@@ -209,11 +212,19 @@ impl Escapes {
     /// * `e` - The value.
     /// * `lowest` - The lowest offset it reaches ([`Expr::frame_escape`]).
     /// * `held` - The variables that hold a frame address.
-    pub(super) fn of(e: &Expr, lowest: i64, held: &FramePointers) -> Escapes {
-        let above = lowest >= 0 || e.names_caller(held);
+    /// * `conv` - The calling convention.
+    pub(super) fn of(e: &Expr, lowest: i64, held: &FramePointers, conv: &Conv) -> Escapes {
+        let word = match e {
+            Expr::Sp(k) if conv.lone_params => u32::try_from(k.div_euclid(conv.word))
+                .ok()
+                .and_then(|n| 1u64.checked_shl(n)),
+            _ => None,
+        };
+        let above = word.is_none() && (lowest >= 0 || e.names_caller(held));
         Escapes {
             local: (lowest < 0).then_some(lowest),
             caller: above.then_some(lowest.max(0)),
+            words: word.unwrap_or(0),
         }
     }
 
@@ -226,6 +237,7 @@ impl Escapes {
         Escapes {
             local: min_opt(self.local, other.local),
             caller: min_opt(self.caller, other.caller),
+            words: self.words | other.words,
         }
     }
 }
@@ -244,10 +256,23 @@ pub(in crate::analysis::decompile) struct CalleeReach {
 impl CalleeReach {
     /// Returns the parts of the frame they make up.
     fn regions(self) -> impl Iterator<Item = Region> {
-        let Escapes { local, caller } = self.escapes;
+        let Escapes {
+            local,
+            caller,
+            words,
+        } = self.escapes;
+        let alone = (0..words.bit_width())
+            .filter(move |n| (words >> n) & 1 == 1)
+            .map(move |n| {
+                let start = i64::from(n).saturating_mul(self.word);
+                Region::Span(start, start.saturating_add(self.word))
+            });
         let local = local.map(|lo| Region::Span(lo, 0));
         let above = caller.map(Region::From);
-        [local, above, self.passed].into_iter().flatten()
+        [local, above, self.passed]
+            .into_iter()
+            .flatten()
+            .chain(alone)
     }
 
     /// Tells whether a value reads any of them.

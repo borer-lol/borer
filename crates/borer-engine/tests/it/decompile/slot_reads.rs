@@ -362,3 +362,42 @@ fn a_slot_is_saved_only_once_its_address_has_left() {
     ordered(&text, "rbx = local_10;", "sub_14000102f(");
     ordered(&text, "sub_14000102b(rbx)", address);
 }
+
+/// Returns the lifted text of an x64 function that reads a parameter off
+/// the stack, hands a callee `&a5`, and returns what it read.
+///
+/// # Arguments
+///
+/// * `read` - The displacement read: `0x50` is `a5`, `0x58` is `a6`.
+fn past_a_call_given_a5(read: u8) -> String {
+    let p = program64(&[
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x48, 0x8b, 0x5c, 0x24, read, // ASM: mov rbx,[rsp+read]
+        0x48, 0x8d, 0x4c, 0x24, 0x50, // ASM: lea rcx,[rsp+0x50]
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x14000101d
+        0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+        0x48, 0x89, 0x09, // ASM: mov [rcx],rcx
+        0xc3, // ASM: ret
+    ]);
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+    lifted(&p, 0x1_4000_1000)
+}
+
+/// An x64 parameter is an object of its own, so the address of one reaches
+/// no other.
+///
+/// 32-bit code passes a structure's words by value, one after the
+/// other, and the address of the first reaches the next.
+#[test]
+fn a_parameter_is_reached_from_the_one_before_only_where_structures_are_passed_whole() {
+    let text = past_a_call_given_a5(0x58);
+    assert!(text.contains("return a6;"), "{text}");
+    assert!(!text.contains("rbx = "), "{text}");
+    holds_lines(&past_a_call_given_a5(0x50), &["rbx = a5;", "return rbx;"]);
+    let text = between_calls_x86(0x20, 0x24);
+    holds_lines(&text, &["ebx = a2;", "return ebx;"]);
+}
