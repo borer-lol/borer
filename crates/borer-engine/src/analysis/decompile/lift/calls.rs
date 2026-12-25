@@ -2,6 +2,7 @@
 //! call leaves behind.
 
 use super::*;
+use crate::analysis::prototypes::Prototype;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -68,6 +69,10 @@ impl Exec<'_, '_> {
     /// of the count: a local whose address the callee may hold must be
     /// reloaded after the call.
     ///
+    /// The prototype is read again after the stack arguments: reading one may
+    /// write out the slot a format's address is in, and what a format asks
+    /// for is part of the prototype.
+    ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
@@ -82,14 +87,14 @@ impl Exec<'_, '_> {
         target: Option<u64>,
     ) -> (Vec<String>, StackWords, Vec<(ArgAt, Expr)>) {
         let cap = self.callee_reg_params(target);
-        let variadic = self.callee_variadic(target);
         let prototype = self.callee_prototype(target);
+        let variadic = self.callee_variadic(target, prototype);
         let stated = cap
-            .or_else(|| self.callee_import_arity(target).map(usize::from))
+            .or_else(|| self.callee_import_arity(prototype).map(usize::from))
             .or_else(|| (self.arity_floor > 0).then_some(self.arity_floor));
-        let floats = self.callee_float_slots(target);
+        let floats = self.callee_float_slots(target, prototype);
         let method = self.same_class(target);
-        let stack: Vec<Expr> = self.outgoing_stack_args(target);
+        let stack: Vec<Expr> = self.outgoing_stack_args(target, prototype);
         let word = self.ctx.conv.word;
         for e in &stack {
             self.note_escape(e);
@@ -208,11 +213,11 @@ impl Exec<'_, '_> {
                 None => open = false,
             }
         }
-        let rendered = self.stack_words(target, if open { stack.len() } else { 0 });
-        self.args_short = self
-            .call_stack_args(target)
-            .and_then(|c| usize::try_from(c).ok())
-            .is_some_and(|c| rendered.shown < c);
+        let prototype = self.callee_prototype(target);
+        let rendered = self.stack_words(target, prototype, if open { stack.len() } else { 0 });
+        let passed = self.call_stack_args(target, prototype);
+        self.args_short =
+            passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
             out.extend(stack.iter().map(|e| e.render_argument(&n)));
             if emit && let Some(sp) = self.env.sp {
@@ -390,14 +395,19 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// The argument values in order, empty when the callee takes no stack
     /// arguments, when nothing says it does, or when the stack pointer is
     /// not tracked at the call.
-    pub(super) fn outgoing_stack_args(&mut self, target: Option<u64>) -> Vec<Expr> {
-        let stated = self.call_stack_args(target);
+    pub(super) fn outgoing_stack_args(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Vec<Expr> {
+        let stated = self.call_stack_args(target, prototype);
         let Some(sp) = self.env.sp else {
             return Vec::new();
         };
@@ -416,7 +426,7 @@ impl Exec<'_, '_> {
                 .try_into()
                 .unwrap_or(0)
         };
-        let variadic = !self.forwarding && self.callee_variadic(target);
+        let variadic = !self.forwarding && self.callee_variadic(target, prototype);
         let short = stated.is_none()
             && set > 0
             && !variadic
@@ -454,27 +464,6 @@ impl Exec<'_, '_> {
         out
     }
 
-    /// Returns how many stack words the call being lifted passes.
-    ///
-    /// What the callee is stated to read ([`Exec::callee_stack_args`]),
-    /// or the words its caller cleans up after it when those are more
-    /// ([`Exec::cleaned`]); for an unknown callee on a 32-bit target, what
-    /// was pushed for it since the last call.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry when the call is direct, or the
-    ///   import slot it calls through.
-    ///
-    /// # Returns
-    ///
-    /// The count, or `None` when nothing states it.
-    fn call_stack_args(&self, target: Option<u64>) -> Option<u32> {
-        self.callee_stack_args(target)
-            .map(|c| self.cleaned.map_or(c, |n| c.max(n)))
-            .or_else(|| self.fallback_stack_args(target))
-    }
-
     /// Returns the declared argument count of the import a call reaches.
     ///
     /// A call to an import lands on a thunk, so the scan that counts the
@@ -483,15 +472,14 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `target` - The callee's entry when the call is direct, or the
-    ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// The total arity, `this` included, or `None` when the target is not a
     /// named import or nothing declares its prototype.
-    pub(super) fn callee_import_arity(&self, target: Option<u64>) -> Option<u8> {
-        let p = self.callee_prototype(target)?;
+    pub(super) fn callee_import_arity(&self, prototype: Option<Prototype>) -> Option<u8> {
+        let p = prototype?;
         let params = if self.bitness() == 32 {
             p.stack_params()
         } else {
@@ -506,10 +494,7 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
-    pub(super) fn callee_prototype(
-        &self,
-        target: Option<u64>,
-    ) -> Option<crate::analysis::prototypes::Prototype> {
+    pub(super) fn callee_prototype(&self, target: Option<u64>) -> Option<Prototype> {
         let p = import_prototype(self.ctx, target)?;
         Some(self.format_prototype(target, p).unwrap_or(p))
     }
@@ -530,11 +515,7 @@ impl Exec<'_, '_> {
     /// The prototype, or `None` when the callee is no variadic format
     /// function of the library, or its format is not a literal the call
     /// passes.
-    fn format_prototype(
-        &self,
-        target: Option<u64>,
-        p: crate::analysis::prototypes::Prototype,
-    ) -> Option<crate::analysis::prototypes::Prototype> {
+    fn format_prototype(&self, target: Option<u64>, p: Prototype) -> Option<Prototype> {
         if !p.variadic || self.forwarding {
             return None;
         }
@@ -559,7 +540,7 @@ impl Exec<'_, '_> {
             .filter_map(|(i, _)| u32::try_from(fixed + i).ok())
             .filter(|i| *i < 8)
             .fold(p.floats, |m, i| m | (1u8 << i));
-        Some(crate::analysis::prototypes::Prototype {
+        Some(Prototype {
             params,
             variadic: false,
             floats,
@@ -739,8 +720,13 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
-    pub(super) fn callee_variadic(&mut self, target: Option<u64>) -> bool {
-        if let Some(p) = self.callee_prototype(target) {
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    pub(super) fn callee_variadic(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> bool {
+        if let Some(p) = prototype {
             return p.variadic;
         }
         let _ = self.callee_reg_params(target);
@@ -755,14 +741,19 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// A bit per slot, `this` first when the callee takes one, or zero for
     /// an unknown callee, which leaves the call reading the integer
     /// registers.
-    pub(super) fn callee_float_slots(&mut self, target: Option<u64>) -> u8 {
-        if let Some(p) = self.callee_prototype(target) {
+    pub(super) fn callee_float_slots(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> u8 {
+        if let Some(p) = prototype {
             return p.positions().1;
         }
         let _ = self.callee_reg_params(target);
@@ -789,29 +780,6 @@ impl Exec<'_, '_> {
                 .function(t)
                 .is_none_or(|f| f.thunk.is_some() || f.instr_count <= 1),
         }
-    }
-
-    /// Returns how many stack arguments the callee at `target` reads.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry, when the call is direct.
-    ///
-    /// # Returns
-    ///
-    /// The count, as an import's prototype or the callee's own signature
-    /// states it ([`callee_shape`]), or `None` for an unknown callee, an
-    /// import thunk without a prototype, a system call stub nothing declares
-    /// ([`stack_passed`]) or code outside the analysis.
-    pub(super) fn callee_stack_args(&self, target: Option<u64>) -> Option<u32> {
-        if let Some(p) = self.callee_prototype(target) {
-            if self.bitness() == 32 {
-                return Some(u32::from(p.stack_params()));
-            }
-            let (count, floats) = p.positions();
-            return Some(self.ctx.conv.stack_words(count, floats));
-        }
-        callee_shape(self.ctx, target?)?.passed
     }
 
     /// Reads the code after a 32-bit call whose callee states no pop
@@ -883,7 +851,8 @@ impl Exec<'_, '_> {
                     unproved |= !pop.proved;
                     match pop.bytes {
                         Some(0) => {
-                            let wants = self.callee_stack_args(reached).unwrap_or(0);
+                            let prototype = self.callee_prototype(reached);
+                            let wants = self.callee_stack_args(reached, prototype).unwrap_or(0);
                             let beyond = wants.saturating_sub(pushed);
                             stated += beyond;
                             pushed += beyond;
@@ -2001,7 +1970,7 @@ impl Exec<'_, '_> {
                 self.pop_st();
             }
         }
-        let arity = self.call_stack_args(reached);
+        let arity = self.call_stack_args(reached, self.callee_prototype(reached));
         let preserves = self.callee_preserves_rax(target);
         let mut held = self.target_registers(instr);
         held.extend_from_slice(&operands);
