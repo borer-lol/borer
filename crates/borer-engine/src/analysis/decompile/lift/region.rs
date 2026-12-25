@@ -611,7 +611,8 @@ impl Exec<'_, '_> {
     }
 
     /// Returns the stack words a call shows, with how many of them its callee
-    /// is stated to take.
+    /// is stated to take: none where it takes more parameters than say where
+    /// each passes ([`Conv::masks`]), so one may be a local.
     ///
     /// # Arguments
     ///
@@ -619,8 +620,15 @@ impl Exec<'_, '_> {
     ///   import slot it calls through.
     /// * `shown` - How many the call's argument list shows.
     pub(super) fn stack_words(&self, target: Option<u64>, shown: usize) -> StackWords {
-        let stated = self
-            .callee_stack_args(target)
+        let positions = match self.callee_prototype(target) {
+            Some(p) => Some(p.positions().0),
+            None => target
+                .and_then(|t| callee_shape(self.ctx, t))
+                .map(|s| s.count),
+        };
+        let stated = positions
+            .filter(|&n| self.ctx.conv.masks(n))
+            .and_then(|_| self.callee_stack_args(target))
             .and_then(|n| usize::try_from(n).ok());
         StackWords {
             shown,

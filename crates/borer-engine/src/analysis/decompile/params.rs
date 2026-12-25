@@ -887,11 +887,7 @@ pub(super) fn shape_of(
             );
             params.sort_by_key(|r| (ctx.conv.slot(*r), ctx.conv.args.iter().all(|a| a != r)));
             params.dedup_by_key(|r| ctx.conv.slot(*r));
-            (
-                count,
-                u32::try_from(count.saturating_sub(ctx.conv.args.len())).unwrap_or(0),
-                variadic,
-            )
+            (count, ctx.conv.stack_words(count, floats), variadic)
         }
         None if fixed.is_some() => (used.max(lead), 0, true),
         None => (
@@ -1154,8 +1150,8 @@ pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
         .filter_map(|t| match lift::import_prototype(ctx, Some(t)) {
             Some(p) if ctx.bitness == 32 => Some(u32::from(p.stack_params())),
             Some(p) => {
-                let total = usize::from(p.params) + usize::from(p.this);
-                u32::try_from(total.saturating_sub(ctx.conv.args.len())).ok()
+                let (count, floats) = p.positions();
+                Some(ctx.conv.stack_words(count, floats))
             }
             None => ctx
                 .analysis

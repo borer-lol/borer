@@ -401,6 +401,37 @@ impl Conv {
         }
     }
 
+    /// Counts the stack words the positions past the registers take.
+    ///
+    /// Where the vector registers count apart, a float leaves the integers'
+    /// registers alone. A signature longer than its mask ([`Conv::masks`])
+    /// counts as all integers, which is the most words it may take.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many positions the signature lists.
+    /// * `floats` - A bit per position of the first eight that is floating
+    ///   point: no more than there are vector registers to count apart.
+    pub(crate) fn stack_words(&self, count: usize, floats: u8) -> u32 {
+        let vectors = if self.float_seq && self.masks(count) {
+            (0..count).filter(|&i| (floats >> i) & 1 != 0).count()
+        } else {
+            0
+        };
+        u32::try_from((count - vectors).saturating_sub(self.args.len())).unwrap_or(u32::MAX)
+    }
+
+    /// Tells whether a float mask says in which registers `count` positions
+    /// pass: those of a signature no longer than the mask, and any where the
+    /// position alone names the register.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many positions the signature lists.
+    pub(crate) fn masks(&self, count: usize) -> bool {
+        !self.float_seq || count <= 8
+    }
+
     /// The signature position a parameter register holds among the
     /// parameters a body reads.
     ///
@@ -544,5 +575,21 @@ mod tests {
                 assert_eq!(i == j, a == b, "{i} against {j}");
             }
         }
+    }
+
+    /// Six doubles and a format take no stack word on System V, whose vector
+    /// registers count apart, and three on Microsoft x64.
+    ///
+    /// # Panics
+    ///
+    /// When a count differs.
+    #[test]
+    fn the_stack_words_of_a_signature_count_each_bank_apart() {
+        assert_eq!(SYSV_X64.stack_words(7, 0b0111_1110), 0);
+        assert_eq!(SYSV_X64.stack_words(8, 0b1000_0000), 1);
+        assert_eq!(SYSV_X64.stack_words(8, 0), 2);
+        assert_eq!(SYSV_X64.stack_words(9, 0b0000_0010), 3);
+        assert_eq!(MS_X64.stack_words(7, 0b0111_1110), 3);
+        assert_eq!(MS_X64.stack_words(4, 0b0000_1111), 0);
     }
 }
