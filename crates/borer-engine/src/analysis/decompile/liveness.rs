@@ -610,7 +610,7 @@ fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
     let mut claims: BTreeMap<usize, (usize, lift::StoreCount)> = BTreeMap::new();
     for (seen, before) in frame.reads() {
         let (a, b) = match *seen {
-            SlotUse::All => (0, universe.len()),
+            SlotUse::All | SlotUse::Callee => (0, universe.len()),
             SlotUse::Window(lo, hi) => (
                 universe.partition_point(|&o| o < lo),
                 universe.partition_point(|&o| o < hi),
@@ -1563,7 +1563,7 @@ mod tests {
                         .map(|(&o, _)| o)
                         .collect();
                     let seen: Vec<i64> = match cu {
-                        SlotUse::All => universe.iter().copied().collect(),
+                        SlotUse::All | SlotUse::Callee => universe.iter().copied().collect(),
                         SlotUse::Window(lo, hi) => universe.range(*lo..*hi).copied().collect(),
                     };
                     u.extend(seen.into_iter().filter(|o| !before.contains(o)));

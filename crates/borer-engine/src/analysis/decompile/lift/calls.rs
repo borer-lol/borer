@@ -1211,7 +1211,7 @@ impl Exec<'_, '_> {
                     self.note_frame_read(SlotUse::Window(f, i64::MAX));
                 }
             }
-            None => self.note_frame_read(SlotUse::All),
+            None => self.note_frame_read(SlotUse::Callee),
         }
     }
 

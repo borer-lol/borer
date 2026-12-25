@@ -113,6 +113,7 @@ fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u64) -> Program {
     let sections = vec![
         Section::mapped(".text", BASE + 0x1000, 0x1000, 0x1000, false, true),
         Section::mapped(".rdata", BASE + 0x2000, 0x2000, 0x100, false, false),
+        Section::mapped(".data", BASE + 0x3000, 0x2080, 0x10, true, false),
     ];
     let mut p = Program::raw(bytes, Arch::X86_64, BASE, Some(BASE + 0x1000), sections);
     p.function_ranges = vec![(BASE + 0x1000, BASE + end), (BASE + 0x1100, BASE + 0x1103)];
@@ -295,6 +296,34 @@ fn a_slot_an_except_body_reads_is_stored_before_a_guarded_load() {
             "return local_0;\n",
         ],
     );
+}
+
+/// So is every one where the `__except` body reads through an index that
+/// may be negative, so may read any.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn slots_an_except_body_may_read_through_an_index_are_stored_before_the_call() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x48]), // ASM: sub rsp, 0x48
+        (0x1004, &[0xc7, 0x44, 0x24, 0x38, 0x05, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x38], 5
+        (0x100c, &[0xc7, 0x44, 0x24, 0x3c, 0x07, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x3c], 7
+        (0x1014, &[0xe8, 0xe7, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1019, &[0x31, 0xc0]),             // ASM: xor eax, eax
+        (0x101b, &[0x48, 0x83, 0xc4, 0x48]), // ASM: add rsp, 0x48
+        (0x101f, &[0xc3]),                   // ASM: ret
+        (0x1020, &[0x48, 0x63, 0x05, 0xd9, 0x1f, 0x00, 0x00]), // ASM: movsxd rax, dword [0x3000]
+        (0x1027, &[0x8b, 0x44, 0x84, 0x38]), // ASM: mov eax, [rsp+rax*4+0x38]
+        (0x102b, &[0x48, 0x83, 0xc4, 0x48]), // ASM: add rsp, 0x48
+        (0x102f, &[0xc3]),                   // ASM: ret
+    ];
+    let text = decompiled(
+        &seh64(code, [0x1014, 0x1019, 0x1020], 0x1030),
+        BASE + 0x1000,
+    );
+    in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
 }
 
 /// So is one only the `__finally` body reads, a function of its own the

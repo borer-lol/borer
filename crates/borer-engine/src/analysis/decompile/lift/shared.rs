@@ -116,8 +116,8 @@ impl FrameReads {
         &self.reads
     }
 
-    /// Returns the reads with one of any slot, made where the stack pointer
-    /// is unknown, seen as one of the slots a callee was handed.
+    /// Returns the reads with a call's at an unknown stack pointer seen as
+    /// one of the slots a callee was handed.
     ///
     /// # Arguments
     ///
@@ -125,8 +125,8 @@ impl FrameReads {
     ///   read is left out.
     pub(in crate::analysis::decompile) fn of_handed(&self, floor: Option<i64>) -> FrameReads {
         let handed = |seen: &SlotUse| match seen {
-            SlotUse::All => floor.map(|f| SlotUse::Window(f, i64::MAX)),
-            SlotUse::Window(..) => Some(seen.clone()),
+            SlotUse::Callee => floor.map(|f| SlotUse::Window(f, i64::MAX)),
+            SlotUse::All | SlotUse::Window(..) => Some(seen.clone()),
         };
         FrameReads {
             stores: self.stores.clone(),
@@ -293,7 +293,7 @@ impl Exec<'_, '_> {
         match (self.env.sp, self.ctx.escape_floor) {
             (Some(_), Some(f)) => self.note_frame_read(SlotUse::Window(f, i64::MAX)),
             (Some(_), None) => {}
-            (None, _) => self.note_frame_read(SlotUse::All),
+            (None, _) => self.note_frame_read(SlotUse::Callee),
         }
         self.end_exposed_tails();
     }
