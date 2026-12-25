@@ -229,11 +229,14 @@ pub(super) struct Env {
     /// The last compare whose outcome sits in the status word (`fcom`,
     /// `fcompp`, `ficomp`, `vcmp`), until `fnstsw ax; sahf` or `vmrs` moves
     /// it into the flags; `None` where paths disagree.
-    pub status: Option<Status>,
+    ///
+    /// PERF: this and [`Env::status_ah`] are boxed, since a state is copied
+    /// and moved at every block and few hold either.
+    pub status: Option<Box<Status>>,
     /// `ah` holds the status bits of these floating-point compare flags,
     /// as a read of `ah` gives them right after `lahf` or `fnstsw ax`
     /// put them there; `test ah, 0x44` reads the compare through them.
-    pub status_ah: Option<(Expr, Flags)>,
+    pub status_ah: Option<Box<(Expr, Flags)>>,
     /// Registers and stack slots some instruction wrote since the last
     /// call, on every path here; empty at the entry, where a register holds
     /// only what the caller left. A call whose callee states no arity passes
@@ -471,12 +474,7 @@ impl Env {
         if self.df != other.df {
             self.df = None;
         }
-        let status = self.status.take().zip(other.status.as_ref());
-        self.status = status.and_then(|(status, other)| status.meet(other));
-        self.status_ah = self
-            .status_ah
-            .take()
-            .filter(|ah| other.status_ah.as_ref() == Some(ah));
+        self.meet_status(other);
         self
     }
 

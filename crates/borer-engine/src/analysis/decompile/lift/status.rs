@@ -33,13 +33,28 @@ impl Status {
     /// # Returns
     ///
     /// `None` when the paths compared different values.
-    pub(super) fn meet(self, other: &Self) -> Option<Self> {
-        let read = self.read && other.read;
-        (self.flags == other.flags).then_some(Self { read, ..self })
+    fn meet(mut self: Box<Self>, other: &Self) -> Option<Box<Self>> {
+        self.read &= other.read;
+        (self.flags == other.flags).then_some(self)
     }
 }
 
 impl Env {
+    /// Keeps the compares waiting in the status word and in `ah` that another
+    /// path to the same place left too.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other path's state.
+    pub(super) fn meet_status(&mut self, other: &Self) {
+        let status = self.status.take().zip(other.status.as_deref());
+        self.status = status.and_then(|(status, other)| status.meet(other));
+        self.status_ah = self
+            .status_ah
+            .take()
+            .filter(|ah| other.status_ah.as_ref() == Some(ah));
+    }
+
     /// Forgets the compare an instruction writes the condition bits of the
     /// status word over: `fxam` and `fprem` leave an outcome of their own
     /// there, `fsincos` clears `C2`, `fninit` and `fldenv` replace them all.
@@ -89,7 +104,7 @@ impl Env {
     /// * `key` - The variable written out.
     /// * `val` - What it held.
     pub(super) fn rename_ah(&mut self, key: Key, val: &Expr) {
-        if let Some((held, _)) = &mut self.status_ah
+        if let Some((held, _)) = self.status_ah.as_deref_mut()
             && matches!(key, Key::Reg(Register::EAX | Register::RAX))
             && *held == high_byte(val.clone())
         {
@@ -118,8 +133,9 @@ impl Env {
         }
         self.status_ah = out
             .status_ah
-            .clone()
-            .filter(|(held, flags)| !stale(held) && !flags.any_operand(stale));
+            .as_ref()
+            .filter(|ah| !stale(&ah.0) && !ah.1.any_operand(stale))
+            .cloned();
         for key in assigned {
             if !self.vals.contains_key(key)
                 && let Some(val) = out.vals.get(key)
@@ -147,7 +163,7 @@ impl Exec<'_, '_> {
         let word = Helper::FpuStatus(self.nonce());
         self.reg_write(Register::AX, Expr::Helper(word, Vec::new()));
         let read = self.env.read_status();
-        self.env.status_ah = read.map(|flags| (self.reg_read(Register::AH), flags));
+        self.env.status_ah = read.map(|flags| Box::new((self.reg_read(Register::AH), flags)));
     }
 
     /// Models `lahf`: `ah` holds the float compare in the flags. The byte of
@@ -160,15 +176,15 @@ impl Exec<'_, '_> {
         let saved = self.flags.clone();
         let byte = Helper::Lahf(self.nonce());
         self.reg_write(Register::AH, Expr::Helper(byte, Vec::new()));
-        self.env.status_ah = Some((self.reg_read(Register::AH), saved));
+        self.env.status_ah = Some(Box::new((self.reg_read(Register::AH), saved)));
     }
 
     /// Models `sahf`: the flags are the compare `ah` holds, unknown when it
     /// holds anything else.
     pub(super) fn restore_flags(&mut self) {
         let ah = self.reg_read(Register::AH);
-        self.flags = match self.env.status_ah.clone() {
-            Some((held, saved)) if held == ah => saved,
+        self.flags = match self.env.status_ah.as_deref() {
+            Some((held, saved)) if *held == ah => saved.clone(),
             _ => Flags::Unknown,
         };
     }
@@ -185,13 +201,50 @@ impl Exec<'_, '_> {
     /// still holds it, one of them reads `ah` and it reads no temporary of
     /// the block.
     pub(super) fn leave_ah(&mut self) {
-        let Some((held, flags)) = self.env.status_ah.take() else {
+        let Some(ah) = self.env.status_ah.take() else {
             return;
         };
         let before = self.tmp_before;
         let own = |k: Key| matches!(k, Key::Tmp(id) if id > before);
-        if self.reads_ah_later() && held == self.reg_read(Register::AH) && !flags.any_var(&own) {
-            self.env.status_ah = Some((held, flags));
+        if self.reads_ah_later() && ah.0 == self.reg_read(Register::AH) && !ah.1.any_var(&own) {
+            self.env.status_ah = Some(ah);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two paths into a block keep the compare they share, read only when
+    /// both have read it, and no compare when theirs differ.
+    ///
+    /// # Panics
+    ///
+    /// When a join keeps another compare.
+    #[test]
+    fn a_join_keeps_the_compare_both_paths_left() {
+        let left = |id: u32, read: bool| {
+            let tmp = |id: u32| Expr::Var(Key::Tmp(id));
+            let mut env = Env::unknown();
+            env.status = Some(Box::new(Status {
+                flags: Flags::Float(tmp(id), tmp(9), 64),
+                read,
+            }));
+            env
+        };
+        let joined = |a: Env, b: &Env| a.meet(b).status;
+        assert_eq!(joined(left(1, true), &left(1, true)), left(1, true).status);
+        assert_eq!(
+            joined(left(1, true), &left(1, false)),
+            left(1, false).status
+        );
+        assert_eq!(
+            joined(left(1, false), &left(1, true)),
+            left(1, false).status
+        );
+        assert_eq!(joined(left(1, true), &left(2, true)), None);
+        assert_eq!(joined(left(1, true), &Env::unknown()), None);
+        assert_eq!(joined(Env::unknown(), &left(1, true)), None);
     }
 }
