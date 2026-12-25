@@ -562,7 +562,8 @@ impl Exec<'_, '_> {
     /// * `o` - The slot's offset.
     /// * `rendered` - The stack words the call shows as arguments.
     pub(super) fn handed_over(&self, o: i64, rendered: StackWords) -> bool {
-        let Some((slots, b)) = self.past_call() else {
+        let taken = self.past_call().filter(|_| rendered.shown > 0);
+        let Some((slots, b)) = taken else {
             return false;
         };
         let read = if self.taken_whole(o, rendered.stated) {
@@ -633,12 +634,18 @@ impl Exec<'_, '_> {
     /// is stated to take: none where it takes more parameters than say where
     /// each passes ([`Conv::masks`]), so one may be a local.
     ///
+    /// PERF: what the callee is stated to take only tells the words shown
+    /// apart, so a call that shows none, as most 64-bit ones, does not ask.
+    ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
     /// * `shown` - How many the call's argument list shows.
     pub(super) fn stack_words(&self, target: Option<u64>, shown: usize) -> StackWords {
+        if shown == 0 {
+            return StackWords::default();
+        }
         let positions = match self.callee_prototype(target) {
             Some(p) => Some(p.positions().0),
             None => target
