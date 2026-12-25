@@ -33,23 +33,40 @@ pub const SIG_MAX: usize = 128;
 /// Shortest signature, in bytes, however unique fewer would be.
 pub const SIG_MIN: usize = 12;
 
-/// One function entry's first bytes.
+/// One function entry's first bytes; rows sort by them, then by entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Row {
+struct Row<'a> {
+    /// The first sixteen of the bytes as one number ([`head`]), which
+    /// settles most comparisons without reading them.
+    head: u128,
     /// The first bytes, up to [`SIG_MAX`], fewer at the end of the section.
-    bytes: Vec<u8>,
+    bytes: &'a [u8],
     /// The entry.
     entry: u64,
 }
 
-/// Every function entry's first bytes, sorted, for matching signatures.
-#[derive(Debug, Default)]
-pub struct EntryIndex {
-    /// Each entry's row, sorted by the bytes.
-    rows: Vec<Row>,
+/// Returns the first sixteen bytes as one number, zeros after the last, so
+/// that where the numbers of two runs differ the runs sort the same way.
+///
+/// # Arguments
+///
+/// * `bytes` - The run.
+fn head(bytes: &[u8]) -> u128 {
+    let mut first = [0; 16];
+    for (to, from) in first.iter_mut().zip(bytes) {
+        *to = *from;
+    }
+    u128::from_be_bytes(first)
 }
 
-impl EntryIndex {
+/// Every function entry's first bytes, sorted, for matching signatures.
+#[derive(Debug, Default)]
+pub struct EntryIndex<'a> {
+    /// Each entry's row, sorted by the bytes.
+    rows: Vec<Row<'a>>,
+}
+
+impl<'a> EntryIndex<'a> {
     /// Indexes every function the analysis found.
     ///
     /// # Arguments
@@ -57,14 +74,15 @@ impl EntryIndex {
     /// * `program` - The loaded image.
     /// * `analysis` - The functions.
     #[must_use]
-    pub fn build(program: &Program, analysis: &Analysis) -> EntryIndex {
-        let mut rows: Vec<Row> = analysis
+    pub fn build(program: &'a Program, analysis: &Analysis) -> Self {
+        let mut rows: Vec<Row<'a>> = analysis
             .functions
             .iter()
             .filter_map(|f| {
                 let bytes = program.read_va_upto(f.entry, SIG_MAX)?;
                 Some(Row {
-                    bytes: bytes.to_vec(),
+                    head: head(bytes),
+                    bytes,
                     entry: f.entry,
                 })
             })
@@ -79,11 +97,9 @@ impl EntryIndex {
     /// # Arguments
     ///
     /// * `pattern` - The signature.
-    fn candidates(&self, pattern: &[Option<u8>]) -> &[Row] {
+    fn candidates(&self, pattern: &[Option<u8>]) -> &[Row<'a>] {
         let fixed: Vec<u8> = pattern.iter().map_while(|b| *b).collect();
-        let lo = self
-            .rows
-            .partition_point(|r| r.bytes.as_slice() < fixed.as_slice());
+        let lo = self.rows.partition_point(|r| r.bytes < fixed.as_slice());
         let hi = lo
             + self.rows.get(lo..).map_or(0, |rest| {
                 rest.partition_point(|r| r.bytes.starts_with(&fixed))
@@ -100,7 +116,7 @@ impl EntryIndex {
     pub fn matches(&self, pattern: &[Option<u8>]) -> Vec<u64> {
         self.candidates(pattern)
             .iter()
-            .filter(|r| agreement(pattern, &r.bytes) == pattern.len())
+            .filter(|r| agreement(pattern, r.bytes) == pattern.len())
             .map(|r| r.entry)
             .collect()
     }
@@ -225,7 +241,7 @@ pub(crate) fn immediate_operand(instr: &Instruction) -> Option<u32> {
 pub fn signature(
     program: &Program,
     analysis: &Analysis,
-    index: &EntryIndex,
+    index: &EntryIndex<'_>,
     entry: u64,
 ) -> Option<Vec<Option<u8>>> {
     let full = masked_bytes(program, analysis, entry)?;
@@ -234,7 +250,7 @@ pub fn signature(
         .candidates(head)
         .iter()
         .filter(|r| r.entry != entry)
-        .map(|r| agreement(&full, &r.bytes) + 1)
+        .map(|r| agreement(&full, r.bytes) + 1)
         .max()
         .unwrap_or(0)
         .max(SIG_MIN);
@@ -684,5 +700,43 @@ mod tests {
             assert_eq!(sig.len(), 22, "{}", format_signature(&sig));
             assert_eq!(index.matches(&sig), vec![entry]);
         }
+    }
+
+    /// Rows sort as their bytes and entries do, runs that share their first
+    /// sixteen bytes, end inside them or end in zeros included.
+    ///
+    /// # Panics
+    ///
+    /// When two rows sort the other way round than their bytes.
+    #[test]
+    fn rows_sort_by_their_bytes() {
+        let mut draw = crate::analysis::decompile::verify::Rng(0x9e37_79b9_7f4a_7c15);
+        let runs: Vec<Vec<u8>> = (0..400)
+            .map(|_| {
+                let len = draw.below(20);
+                let bytes = (0..len).map(|k| {
+                    let odds = if k < 14 { 12 } else { 2 };
+                    if draw.below(odds) == 0 {
+                        draw.pick(&[1, 0xff])
+                    } else {
+                        0
+                    }
+                });
+                bytes.collect()
+            })
+            .collect();
+        let mut plain: Vec<(&[u8], u64)> = runs.iter().map(Vec::as_slice).zip(0..).collect();
+        let mut rows: Vec<Row<'_>> = plain
+            .iter()
+            .map(|&(bytes, entry)| Row {
+                head: head(bytes),
+                bytes,
+                entry,
+            })
+            .collect();
+        plain.sort_unstable();
+        rows.sort_unstable();
+        let sorted: Vec<(&[u8], u64)> = rows.iter().map(|r| (r.bytes, r.entry)).collect();
+        assert_eq!(sorted, plain);
     }
 }
