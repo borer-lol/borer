@@ -169,7 +169,8 @@ fn decode(program: &Program, start: u64, end: u64) -> Vec<Instruction> {
 /// Returns the registration's index after an instruction.
 ///
 /// A byte store, which the compiler moves between small states with,
-/// replaces the low byte and keeps the rest.
+/// replaces the low byte and keeps the rest, and a byte `and` with 0 clears
+/// it.
 ///
 /// # Arguments
 ///
@@ -189,12 +190,14 @@ fn level_after(i: &Instruction, level: i64) -> Option<i64> {
     {
         return Some(level);
     }
-    if i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Immediate8 {
-        return Some((level & !0xff) | i64::from(i.immediate8()));
-    }
     let imm = matches!(i.op1_kind(), OpKind::Immediate32 | OpKind::Immediate8to32)
         .then(|| i64::from(immediate_dword(i, 1).cast_signed()));
     let m = i.mnemonic();
+    if i.op1_kind() == OpKind::Immediate8 {
+        let byte = i64::from(i.immediate8());
+        let replaces = m == Mnemonic::Mov || (m == Mnemonic::And && byte == 0);
+        return replaces.then_some((level & !0xff) | byte);
+    }
     imm.filter(|&v| {
         m == Mnemonic::Mov || (m == Mnemonic::And && v == 0) || (m == Mnemonic::Or && v == -1)
     })
@@ -330,10 +333,18 @@ fn a_byte_store_replaces_the_low_byte_of_the_try_level() {
 /// When the store is taken for the whole index.
 #[test]
 fn a_byte_store_keeps_the_bytes_above_it() {
-    let byte = [0xc6, 0x45, 0xfc, 0x01]; // ASM: mov byte [ebp-4],1
-    let store = Decoder::with_ip(32, &byte, 0x1000, DecoderOptions::NONE).decode();
-    assert_eq!(level_after(&store, -1), Some(-0xff));
-    assert_eq!(level_after(&store, 0x102), Some(0x101));
+    let one = [0xc6, 0x45, 0xfc, 0x01]; // ASM: mov byte [ebp-4],1
+    let cleared = [0x80, 0x65, 0xfc, 0x00]; // ASM: and byte [ebp-4],0
+    let masked = [0x80, 0x65, 0xfc, 0x01]; // ASM: and byte [ebp-4],1
+    for (code, past_outermost, past_a_wide_one) in [
+        (one, Some(-0xff), Some(0x101)),
+        (cleared, Some(-0x100), Some(0x100)),
+        (masked, None, None),
+    ] {
+        let store = Decoder::with_ip(32, &code, 0x1000, DecoderOptions::NONE).decode();
+        assert_eq!(level_after(&store, -1), past_outermost);
+        assert_eq!(level_after(&store, 0x102), past_a_wide_one);
+    }
 }
 
 /// Lists a region's own index and those of every region it encloses.
