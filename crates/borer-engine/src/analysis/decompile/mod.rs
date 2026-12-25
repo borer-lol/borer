@@ -2039,23 +2039,6 @@ fn decompile_in<L: Lifter>(
     })
 }
 
-/// Indents a structured body by one level (two spaces; empty lines stay empty).
-///
-/// # Arguments
-///
-/// * `body` - The lines to indent.
-fn indent(body: &str) -> String {
-    let mut out = String::with_capacity(body.len() + body.lines().count() * 2);
-    for l in body.lines() {
-        if !l.is_empty() {
-            out.push_str("  ");
-        }
-        out.push_str(l);
-        out.push('\n');
-    }
-    out
-}
-
 /// Returns the header note on the signed pointers a function refers to.
 ///
 /// Each address the function's code refers to whose word the loader signs
