@@ -10,9 +10,10 @@
 //! *stdout;`, and a struct the pointer points at names its fields,
 //! `stdout->_IO_write_ptr`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::expr::{Key, Names, Ty};
+use super::cir;
+use super::expr::{Key, Names, Ty, tls_slot};
 use super::fields::{TypedFields, struct_fields};
 use crate::analysis::utypes::{TypeExpr, UserType, pointee_struct, width_of};
 use crate::dwarf::Global;
@@ -377,6 +378,99 @@ pub(super) fn debug_typed(
         }
     }
     out
+}
+
+/// A global a function's text may declare, under the name it would take.
+pub(super) struct Nameable {
+    /// The address the function accesses.
+    addr: u64,
+    /// How the function accesses it.
+    ty: Ty,
+    /// The stated array that holds the address, declared in its place.
+    table: Option<Table>,
+    /// The name of the global, or of the array that holds it.
+    pub(super) name: String,
+}
+
+/// Returns the globals a function's text may declare, in address order.
+///
+/// One accessed at another type than the one its name reads and writes
+/// ([`Names::global_types`]) is left out, unless a stated array holds it.
+///
+/// # Arguments
+///
+/// * `globals` - The globals the function reads and writes.
+/// * `names` - The name resolver.
+pub(super) fn nameable(globals: &BTreeSet<(u64, Ty)>, names: &Names<'_>) -> Vec<Nameable> {
+    globals
+        .iter()
+        .filter_map(|&(addr, ty)| {
+            let table = table_holding(names.program, addr);
+            let key = match &table {
+                Some(t) => Key::Global(t.start, 8),
+                None if names.global_types.get(&addr).is_none_or(|t| *t == ty) => {
+                    Key::Global(addr, ty.bits())
+                }
+                None => return None,
+            };
+            Some(Nameable {
+                addr,
+                ty,
+                table,
+                name: names.key(key),
+            })
+        })
+        .collect()
+}
+
+/// Returns the declarations of the globals a text uses: the stated arrays
+/// in address order, then every other global but an import, each with its
+/// address as the note.
+///
+/// # Arguments
+///
+/// * `globals` - The globals the text may declare ([`nameable`]).
+/// * `names` - The name resolver.
+/// * `used` - The words of the text.
+pub(super) fn declared(
+    globals: &[Nameable],
+    names: &Names<'_>,
+    used: &BTreeSet<&str>,
+) -> Vec<cir::Decl> {
+    let word = u64::try_from(names.word).unwrap_or(8);
+    let mut tables: BTreeMap<u64, cir::Decl> = BTreeMap::new();
+    let mut others = Vec::new();
+    for g in globals.iter().filter(|g| used.contains(g.name.as_str())) {
+        if let Some(t) = &g.table {
+            tables.entry(t.start).or_insert_with(|| cir::Decl {
+                ty: cir::CTy::parse(&t.declared),
+                names: vec![cir::Name::of(&format!("{}[{}]", g.name, t.len))],
+                note: Some(format!("@ {:#x}", t.start)),
+            });
+            continue;
+        }
+        if names.import_at(g.addr).is_some_and(|n| n == g.name) {
+            continue;
+        }
+        let (base, stars) = stated(names.program, g.addr, &g.name)
+            .filter(|s| s.is_pointer() && s.fits(g.ty, word))
+            .map_or_else(
+                || (g.ty.name().to_owned(), String::new()),
+                |s| {
+                    let base = s.spelled.trim_end_matches(['*', ' ']);
+                    (base.to_owned(), s.spelled[base.len()..].replace(' ', ""))
+                },
+            );
+        others.push(cir::Decl {
+            ty: cir::CTy::parse(&base),
+            names: vec![cir::Name::of(&format!("{stars}{}", g.name))],
+            note: Some(match tls_slot(g.addr) {
+                Some(off) => format!("TLS slot {off:#x}"),
+                None => format!("@ {:#x}", g.addr),
+            }),
+        });
+    }
+    tables.into_values().chain(others).collect()
 }
 
 /// Returns the data addresses the program computes from its own position
