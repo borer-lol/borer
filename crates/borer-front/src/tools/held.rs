@@ -122,18 +122,17 @@ pub fn tabled(o: &Overlay) -> Overlay {
     }
 }
 
-/// Returns `o` as tools read it ([`tabled`]), shared with no copy when it
-/// already reads the binary's tables.
+/// Returns `o` as tools read it ([`tabled`]), copied only when it reads
+/// other tables and somebody else holds it too.
 ///
 /// # Arguments
 ///
 /// * `o` - The overlay as the user left it.
-fn tabled_shared(o: Arc<Overlay>) -> Arc<Overlay> {
-    if o.enum_source == EnumSource::Binary {
-        o
-    } else {
-        Arc::new(tabled(&o))
+fn tabled_shared(mut o: Arc<Overlay>) -> Arc<Overlay> {
+    if o.enum_source != EnumSource::Binary {
+        Arc::make_mut(&mut o).enum_source = EnumSource::Binary;
     }
+    o
 }
 
 /// The program a front end holds and its analysis, taken together.
