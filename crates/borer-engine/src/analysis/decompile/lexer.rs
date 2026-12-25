@@ -241,6 +241,19 @@ impl<'t> Line<'t> {
             toks: lex(text),
         }
     }
+
+    /// Lists the identifiers among the line's tokens.
+    ///
+    /// # Returns
+    ///
+    /// Each identifier's text, in line order.
+    pub(super) fn names(&self) -> impl Iterator<Item = &'t str> {
+        let text = self.text;
+        self.toks
+            .iter()
+            .filter(|t| t.lex == Lex::Name)
+            .filter_map(move |t| text.get(t.at..t.end))
+    }
 }
 
 impl Line<'_> {
@@ -319,18 +332,6 @@ impl Line<'_> {
             }
         }
         None
-    }
-
-    /// Lists the identifiers among the line's tokens.
-    ///
-    /// # Returns
-    ///
-    /// Each identifier's text, in line order.
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        self.toks
-            .iter()
-            .filter(|t| t.lex == Lex::Name)
-            .filter_map(|t| self.text.get(t.at..t.end))
     }
 
     /// The first token at or after `from` that is the punctuation `p`.
