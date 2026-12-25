@@ -1318,8 +1318,9 @@ fn named_among(a: &Analysis, o: &Overlay, entry: u64, names: &[&str]) -> bool {
 ///
 /// Whether the callee is one of the frame helpers.
 pub(in crate::analysis) fn frame_helper(a: &Analysis, o: &Overlay, i: &Instruction) -> bool {
-    /// The MSVC prologue helpers, as [`crate::analysis::functions::helpers::frame_helper_name`] names them.
-    const HELPERS: [&str; 2] = ["__SEH_prolog4", "__EH_prolog3"];
+    /// The MSVC prologue helpers, as [`crate::analysis::functions::helpers::frame_helper_name`] names them,
+    /// and the older CRT's, which only a symbol names.
+    const HELPERS: [&str; 3] = ["__SEH_prolog4", "__EH_prolog3", "__EH_prolog"];
     is_near_call(i) && named_among(a, o, i.near_branch_target(), &HELPERS)
 }
 

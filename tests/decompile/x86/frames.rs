@@ -242,6 +242,30 @@ fn seh_prolog_helper_builds_the_frame() {
     assert!(!text.contains("= esi;"), "{text}");
 }
 
+/// The older CRT's helper, known by its symbol, builds the frame too: its
+/// caller's `[ebp+8]` is the first parameter.
+///
+/// `mov eax,0x401100; call 0x401040; mov eax,[ebp+8]; mov ecx,[ebp-0xc];
+/// mov fs:[0],ecx; leave; ret`, with `__EH_prolog` at 0x401040.
+#[test]
+fn eh_prolog_named_by_a_symbol_builds_the_frame() {
+    let mut code = vec![
+        0xb8, 0x00, 0x11, 0x40, 0x00, 0xe8, 0x36, 0x00, 0x00, 0x00, 0x8b, 0x45, 0x08, 0x8b, 0x4d,
+        0xf4, 0x64, 0x89, 0x0d, 0x00, 0x00, 0x00, 0x00, 0xc9, 0xc3,
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&SEH_PROLOG4);
+    let mut p = image(&code);
+    p.symbols.push(Symbol {
+        name: "__EH_prolog".to_owned(),
+        addr: 0x401040,
+        kind: SymbolKind::Local,
+    });
+    let text = decompiled(&p, 0x401000);
+    assert!(text.contains("return a1;"), "{text}");
+    assert!(!text.contains("__EH_prolog("), "{text}");
+}
+
 /// The block after the frame helper's call starts with the handler
 /// registered, so an argument pushed there reaches the call.
 ///
