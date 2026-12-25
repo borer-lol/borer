@@ -116,27 +116,30 @@ impl FrameReads {
         &self.reads
     }
 
-    /// Returns the reads with a call's at an unknown stack pointer seen as
-    /// one of the slots a callee was handed.
+    /// Narrows what a call at an unknown stack pointer reads, any slot, to
+    /// the slots a callee was handed.
     ///
     /// # Arguments
     ///
     /// * `floor` - The lowest slot whose address escaped; with none such a
-    ///   read is left out.
-    pub(in crate::analysis::decompile) fn of_handed(&self, floor: Option<i64>) -> FrameReads {
-        let handed = |seen: &SlotUse| match seen {
-            SlotUse::Callee => floor.map(|f| SlotUse::Window(f, i64::MAX)),
-            SlotUse::All | SlotUse::Window(..) => Some(seen.clone()),
-        };
-        FrameReads {
-            stores: self.stores.clone(),
-            reads: self
-                .reads
-                .iter()
-                .filter_map(|(seen, before)| Some((handed(seen)?, *before)))
-                .collect(),
-            covered: self.covered.clone(),
-        }
+    ///   call reads nothing.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was such a call.
+    pub(in crate::analysis::decompile) fn narrow_calls(&mut self, floor: Option<i64>) -> bool {
+        let mut narrowed = false;
+        self.reads.retain_mut(|(seen, _)| match seen {
+            SlotUse::All | SlotUse::Window(..) => true,
+            SlotUse::Callee => {
+                narrowed = true;
+                if let Some(f) = floor {
+                    *seen = SlotUse::Window(f, i64::MAX);
+                }
+                floor.is_some()
+            }
+        });
+        narrowed
     }
 
     /// Returns each slot the stores cover whole, with how many of them

@@ -3,67 +3,74 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{SlotLive, SlotRec, slot_liveness, widen_slots};
+use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
+use crate::analysis::decompile::guarded::Plan;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
 use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Register};
 
-/// The slots some code of the function may read by name, which says where a
-/// pending store has to be in the text.
-#[derive(Debug, Clone, Default)]
-pub(in crate::analysis::decompile) struct SlotReaders {
-    /// Those a handler may read, in the function or a funclet of it: any instruction before it may be the one
-    /// that throws, so a store to one is written where it happens
-    /// (`Exec::slot_write`).
-    pub(in crate::analysis::decompile) handlers: BTreeSet<i64>,
-    /// Those a block reads before it writes them, `None` until the first
-    /// dataflow round has found them: a call that makes any other unknown
-    /// loses nothing (`Exec::kept_past_call`).
-    pub(in crate::analysis::decompile) blocks: Option<BTreeSet<i64>>,
-}
-
-/// Finds the slots live at each block's entry, and who reads the function's
-/// slots ([`SlotReaders`]).
+/// Finds the slots live at each block's entry and past its call
+/// ([`Live::slots`], [`Live::past_calls`]), and those a handler may read
+/// ([`Ctx::handler_slots`]).
 ///
 /// A protected block leads to its handlers as well as to its successors.
+/// Stores are kept as if a call at an unknown stack pointer read every slot,
+/// one of which may be its argument. What such a call reads itself is no
+/// more than the slots whose address escaped: taken to read every slot, one
+/// call would have every store of the function written, old arguments
+/// included.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The function's handlers and escape floor; its slot readers are
-///   set here.
+/// * `ctx` - The function's handlers and escape floor; its handlers' slots
+///   are set here.
+/// * `live` - The liveness, whose slots are set here.
 /// * `recorded` - The first dataflow round's block records, widened in
-///   place ([`widen_slots`]).
+///   place ([`widen_slots`]), their calls then narrowed
+///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)).
 /// * `succs` - Successor block indices per block.
 /// * `ins` - The round's state at each block's entry.
-/// * `funclets` - The functions the runtime runs on this one's frame.
+/// * `plan` - The function's guarded regions, for the functions the runtime
+///   runs on its frame.
 ///
 /// # Returns
 ///
-/// The live slots, or `None` when the request was cancelled first.
+/// `None` when the request was cancelled first.
 pub(in crate::analysis::decompile) fn settle_slots(
     ctx: &mut Ctx<'_>,
+    live: &mut Live,
     recorded: &mut [SlotRec],
     succs: &[Vec<usize>],
     ins: &[Env],
-    funclets: &BTreeSet<u64>,
-) -> Option<SlotLive> {
+    plan: &Plan,
+) -> Option<()> {
     widen_slots(recorded);
-    let read = recorded.iter().flat_map(|r| r.uses.iter().copied());
-    ctx.slot_readers.blocks = Some(read.collect());
-    ctx.slot_readers.handlers = read_by_funclets(ctx, recorded, ins, funclets);
-    if ctx.eh_roots.is_empty() {
-        return slot_liveness(recorded, succs);
-    }
+    ctx.handler_slots = read_by_funclets(ctx, recorded, ins, &plan.funclets);
     let mut succs = succs.to_vec();
     for (root, feeders) in &ctx.eh_roots {
         for &p in feeders {
             succs[p].push(*root);
         }
     }
-    let inline = read_by_handlers(ctx, recorded, &succs)?;
-    ctx.slot_readers.handlers.extend(inline);
-    slot_liveness(recorded, &succs)
+    let every = slot_liveness(recorded, &succs)?;
+    let mut narrowed = false;
+    for r in recorded.iter_mut() {
+        narrowed |= r.frame_reads.narrow_calls(ctx.escape_floor);
+    }
+    let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.0).collect()];
+    let past = |entries: &SlotLive| (entries.joined(&succs), entries.joined(&roots));
+    let (exits, handlers) = if narrowed {
+        past(&slot_liveness(recorded, &succs)?)
+    } else {
+        past(&every)
+    };
+    let slots = handlers.universe.iter().copied();
+    ctx.handler_slots
+        .extend(slots.filter(|&o| handlers.contains(0, o)));
+    live.slots = Some(every);
+    live.past_calls = Some(exits);
+    Some(())
 }
 
 /// Returns the stored slots the function's funclets read or point at.
@@ -179,46 +186,4 @@ fn frame_accesses(
             start = held;
         }
     }
-}
-
-/// Returns the slots live at the entry of some handler.
-///
-/// A call there at an unknown stack pointer reads the slots whose address
-/// escaped, not every slot of the frame as it does for the liveness that
-/// keeps stores: taken so, one such call would have every store of the
-/// function written at once.
-///
-/// # Arguments
-///
-/// * `ctx` - The function's handlers and escape floor.
-/// * `recorded` - The block records, widened ([`widen_slots`]).
-/// * `succs` - Successor block indices per block, handlers included.
-///
-/// # Returns
-///
-/// The slots' offsets, or `None` when the request was cancelled first.
-fn read_by_handlers(
-    ctx: &Ctx<'_>,
-    recorded: &[SlotRec],
-    succs: &[Vec<usize>],
-) -> Option<BTreeSet<i64>> {
-    let handed: Vec<SlotRec> = recorded
-        .iter()
-        .map(|r| SlotRec {
-            uses: r.uses.clone(),
-            defs: r.defs.clone(),
-            frame_reads: r.frame_reads.of_handed(ctx.escape_floor),
-            ..SlotRec::default()
-        })
-        .collect();
-    let live = slot_liveness(&handed, succs)?;
-    let mut held = vec![0u64; live.words];
-    for (root, _) in &ctx.eh_roots {
-        for (h, row) in held.iter_mut().zip(&live.live[root * live.words..]) {
-            *h |= row;
-        }
-    }
-    let at = |i: usize| held[i / 64] & (1 << (i % 64)) != 0;
-    let slots = live.universe.iter().enumerate();
-    Some(slots.filter(|&(i, _)| at(i)).map(|(_, &o)| o).collect())
 }

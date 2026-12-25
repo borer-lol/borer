@@ -1096,7 +1096,7 @@ impl<'a> Exec<'_, 'a> {
     /// written out so is copied into a temporary first, since it was read
     /// before that store (`mov ecx,[rsp+58h]; mov [rsp+58h],rbx; ...; mov
     /// [rsp+58h],ecx`). A store to a slot a handler may read is written at
-    /// once ([`Ctx::slot_readers`]).
+    /// once ([`Ctx::handler_slots`]).
     ///
     /// # Arguments
     ///
@@ -1143,7 +1143,7 @@ impl<'a> Exec<'_, 'a> {
         }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
-        let written = v.size() > MAX_EXPR || self.ctx.slot_readers.handlers.contains(&k);
+        let written = v.size() > MAX_EXPR || self.ctx.handler_slots.contains(&k);
         self.set(Key::Slot(k), v);
         if written {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);

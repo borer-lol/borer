@@ -84,7 +84,7 @@ use super::expr::{
 };
 use super::fcmp::FPred;
 use super::helper::Helper;
-use super::liveness::{Fact, WHOLE};
+use super::liveness::{Fact, SlotLive, WHOLE};
 use super::{Ctx, callee_shape, literal_at};
 use crate::analysis::name_of;
 use crate::analysis::returns::{RET_LANE_DEPTH, lane_before, last_rax_write};
@@ -626,6 +626,9 @@ pub(super) struct BlockFacts<'n> {
     /// Per instruction, the registers read later with the lane width
     /// ([`Needs`]); `None` treats every register as needed.
     pub need: Option<&'n Needs>,
+    /// The slots read after each block, and the block's row in them;
+    /// `None` treats every slot as read.
+    pub past_calls: Option<(&'n SlotLive, usize)>,
     /// A variable known to hold a constant throughout the block (the edge
     /// into it was an equality branch).
     pub assume: Option<Fact>,
@@ -972,6 +975,9 @@ pub(super) struct Exec<'c, 'a> {
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
+    /// The slots read after each block, and this block's row in them
+    /// ([`Exec::kept_past_call`]).
+    past_calls: Option<(&'c SlotLive, usize)>,
     /// Where the block stands in its needs ([`Exec::need_at`]).
     needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the
@@ -1078,6 +1084,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_flags: false,
             status_ah: None,
             regs_needed: None,
+            past_calls: facts.past_calls,
             needs: facts.need.map(Needs::walk),
             ahead: Ahead::default(),
             unmodeled: 0,

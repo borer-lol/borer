@@ -7,7 +7,7 @@ use readers::close_readers;
 mod handlers;
 mod readers;
 
-pub(super) use handlers::{SlotReaders, settle_slots};
+pub(super) use handlers::settle_slots;
 
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.
@@ -18,10 +18,17 @@ pub(super) struct Live {
     pub(super) need: Vec<lift::Needs>,
     /// Slots live at each block's entry; `None` treats every slot as live.
     pub(super) slots: Option<SlotLive>,
+    /// Slots live at each block's exit, its handlers' among them, where a
+    /// call at an unknown stack pointer reads only what it was handed: those
+    /// the block's call may not lose (`Exec::kept_past_call`). `None` treats
+    /// every slot as live.
+    pub(super) past_calls: Option<SlotLive>,
 }
 
-/// The slots live at each block's entry ([`slot_liveness`]): one row of
-/// bits per block over the offsets the blocks touch.
+/// The slots live at one point of each block, its entry
+/// ([`slot_liveness`]) or its exit ([`SlotLive::joined`]): one row of bits
+/// per block over the offsets the blocks touch.
+#[derive(Debug)]
 pub(super) struct SlotLive {
     /// The offsets the blocks touch, ascending: bit `i` of a row stands
     /// for `universe[i]`.
@@ -33,18 +40,41 @@ pub(super) struct SlotLive {
 }
 
 impl SlotLive {
-    /// Tells whether slot `o` is live at the entry of block `b`.
+    /// Tells whether slot `o` is live in block `b`'s row.
     ///
     /// # Arguments
     ///
     /// * `b` - Block index.
     /// * `o` - The slot's offset.
-    fn contains(&self, b: usize, o: i64) -> bool {
+    pub(super) fn contains(&self, b: usize, o: i64) -> bool {
         self.universe.binary_search(&o).is_ok_and(|i| {
             self.live
                 .get(b * self.words + i / 64)
                 .is_some_and(|w| w & (1 << (i % 64)) != 0)
         })
+    }
+
+    /// Joins rows: one for each list of blocks, with the slots live in any
+    /// of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `lists` - The lists; a function's successors give what is live at
+    ///   each block's exit.
+    fn joined(&self, lists: &[Vec<usize>]) -> SlotLive {
+        let mut live = vec![0u64; lists.len() * self.words];
+        for (row, blocks) in live.chunks_mut(self.words.max(1)).zip(lists) {
+            for &b in blocks {
+                for (w, l) in row.iter_mut().zip(&self.live[b * self.words..]) {
+                    *w |= l;
+                }
+            }
+        }
+        SlotLive {
+            universe: self.universe.clone(),
+            words: self.words,
+            live,
+        }
     }
 }
 
@@ -77,6 +107,7 @@ impl Live {
             regs: regs.iter().map(lift::LiveRegs::of).collect(),
             need,
             slots: None,
+            past_calls: None,
         })
     }
 
@@ -676,19 +707,21 @@ fn frame_bits(row: &mut [u64], universe: &[i64], frame: &lift::FrameReads) {
 /// * `ctx` - Per-function state (flag readers, the frame, the rebases).
 /// * `code` - Decoded instructions per block.
 /// * `succs` - Successor block indices per block.
-/// * `need` - Per block and instruction, the registers read later.
+/// * `live` - The registers read after each instruction, and the slots
+///   after each block.
 /// * `assumes` - Per block, the equality fact it may read under.
 /// * `b` - The block.
 pub(super) fn block_facts<'n, L: Lifter>(
     ctx: &Ctx<'_>,
     code: &[Vec<L::Insn>],
     succs: &[Vec<usize>],
-    need: &'n [lift::Needs],
+    live: &'n Live,
     assumes: &[Option<Fact>],
     b: usize,
 ) -> BlockFacts<'n> {
     BlockFacts {
-        need: Some(&need[b]),
+        need: Some(&live.need[b]),
+        past_calls: live.past_calls.as_ref().map(|slots| (slots, b)),
         flags_out: succs[b].iter().any(|&s| ctx.flag_readers[s]),
         assume: assumes.get(b).copied().flatten(),
         after: succs[b].first().and_then(|&s| L::after(code, s)),
@@ -1358,7 +1391,7 @@ pub(super) fn dataflow<L: Lifter>(
             ran_under[b] = Some(floor);
             let (out, env) = loop {
                 let mut env = ins[b].clone();
-                let facts = block_facts::<L>(ctx, code, succs, &live.need, &assumes, b);
+                let facts = block_facts::<L>(ctx, code, succs, live, &assumes, b);
                 let out = L::exec_block(
                     ctx,
                     &code[b],
