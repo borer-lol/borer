@@ -400,8 +400,9 @@ const ALLOCA: [u8; 8] = [
 ///
 /// * `before` - The instruction before the store.
 /// * `after` - The instructions between the store and the load.
-/// * `guarded` - The guarded ranges, each its start and end as an offset; the
-///   store lies at `0x100c`, `after` at `0x1011`, the load at `0x1019`.
+/// * `guarded` - The guarded ranges, two at most, each its start and end as
+///   an offset; the store lies at `0x100c`, `after` at `0x1011`, the load at
+///   `0x1019`. The second has a filter function, so is a `__try` of its own.
 ///
 /// # Panics
 ///
@@ -426,7 +427,8 @@ fn on_a_frame_register(before: [u8; 4], after: [u8; 8], guarded: &[[u32; 2]]) ->
     let prologue = [8, 3, 0x05, 0x08, 0x32, 0x04, 0x03, 0x01, 0x50];
     let records: Vec<[u32; 4]> = guarded
         .iter()
-        .map(|&[start, stop]| [start, stop, 1, 0x1024])
+        .zip([1, 0x1100])
+        .map(|(&[start, stop], filter)| [start, stop, filter, 0x1024])
         .collect();
     decompiled(&scoped64(code, &records, 0x102f, &prologue), BASE + 0x1000)
 }
@@ -491,17 +493,25 @@ fn an_access_past_the_teardown_of_a_frame_moves_no_except_body() {
     assert!(except_body(&text).contains("local_8"), "{text}");
 }
 
-/// What the body allocates by a constant before the guarded load lies in
-/// that frame too.
+/// What the body allocates by a constant before the guarded code lies in
+/// that frame too, whether that is a load or an instruction not known to
+/// raise.
 ///
 /// # Panics
 ///
 /// When the store is missing or the body reads another slot.
 #[test]
 fn an_except_body_runs_below_what_the_body_allocated_by_a_constant() {
-    let text = on_a_frame_register(DROP, STEADY, &[[0x1011, 0x101c]]);
-    assert!(text.contains("local_48 = a2;\n"), "{text}");
-    assert!(except_body(&text).contains("local_48"), "{text}");
+    let privileged = [
+        0x0f, 0x32, // ASM: rdmsr
+        0x48, 0x89, 0xec, // ASM: mov rsp, rbp
+        0x0f, 0x1f, 0x00, // ASM: nop dword [rax]
+    ];
+    for (after, stop) in [(STEADY, 0x101c), (privileged, 0x1013)] {
+        let text = on_a_frame_register(DROP, after, &[[0x1011, stop]]);
+        assert!(text.contains("local_48 = a2;\n"), "{text}");
+        assert!(except_body(&text).contains("local_48"), "{text}");
+    }
 }
 
 /// An `alloca`, on every path or on one, moves the stack pointer the runtime
@@ -525,6 +535,22 @@ fn an_except_body_after_an_alloca_names_no_slot_through_the_stack_pointer() {
             assert!(!except_body(&text).contains(slot), "{slot}: {text}");
         }
     }
+}
+
+/// Two `__try` blocks may resume at one `__except` body: it runs on the frame
+/// either leaves, so an `alloca` before the second leaves its slots unnamed.
+///
+/// # Panics
+///
+/// When the body names the slot of the first's frame.
+#[test]
+fn an_except_body_of_two_tries_runs_on_the_frame_of_either() {
+    let guarded = [[0x100c, 0x1011], [0x1019, 0x101c]];
+    let steady = on_a_frame_register(NO_DROP, STEADY, &guarded);
+    assert!(steady.contains("return local_8;"), "{steady}");
+    let moved = on_a_frame_register(NO_DROP, ALLOCA, &guarded);
+    assert!(moved.contains("alloca("), "{moved}");
+    assert!(!moved.contains("return local_8;"), "{moved}");
 }
 
 /// So is every one where the `__except` body reads through an index that
