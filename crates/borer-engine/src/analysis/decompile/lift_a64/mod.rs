@@ -520,19 +520,21 @@ impl Lift<'_, '_> {
     /// its address up among it: the decoder does not say how many it moves.
     /// A word of the scalable extensions does not say where it moves any, so
     /// it may touch any slot, unless its top bit is clear: every load, store
-    /// and prefetch of SVE sets it, and so does all of SME. A supervisor
-    /// call may touch what its registers reach ([`Exec::enter_kernel`]).
+    /// and prefetch of SVE sets it, and so does all of SME. An `svc` may
+    /// touch what its registers reach, as any other call into the kernel
+    /// ([`Exec::enter_kernel`]). Nothing says what the hypervisor or the
+    /// monitor an `hvc` or an `smc` enters touches, so it may be any slot.
     ///
     /// The registers are its first operand, the old value an atomic hands
     /// its second, the `v` register a vector form names in its low five
     /// bits, a written-back base, and those a call out of the program
     /// (`svc`, `hvc`, `smc`) hands its results back in
-    /// ([`live::handed_back`]); such a call may write any memory. What the
-    /// instruction reads is written out first ([`Exec::show_reads`]), so the
-    /// text holds the values it takes. A frame address among them may be in
-    /// what it writes, whose value nothing follows from here on, so it counts
-    /// as escaped ([`Lift::note_carried`]). It counts as unmodeled whatever it
-    /// writes, since a check cannot tell what it left.
+    /// ([`live::handed_back`]). What the instruction reads is written out
+    /// first ([`Exec::show_reads`]), so the text holds the values it takes. A
+    /// frame address among them may be in what it writes, whose value nothing
+    /// follows from here on, so it counts as escaped ([`Lift::note_carried`]).
+    /// It counts as unmodeled whatever it writes, since a check cannot tell
+    /// what it left.
     ///
     /// # Arguments
     ///
@@ -579,7 +581,8 @@ impl Lift<'_, '_> {
         if leaves {
             self.enter_kernel();
         }
-        if place.is_some() || scalable || leaves {
+        let past_kernel = leaves && i.mnemonic != Mnemonic::Svc;
+        if place.is_some() || scalable || past_kernel {
             self.ex.settle_unmodeled(place.as_ref(), Touch::Update);
         }
         self.ex.show_reads(&read, &kept);

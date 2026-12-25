@@ -471,6 +471,79 @@ fn a_system_call_given_no_address_leaves_the_frame() {
     }
 }
 
+/// So does an `svc` the text shows as its assembly, but not a call to a
+/// hypervisor or a monitor, which may write any slot.
+#[test]
+fn an_unmodeled_supervisor_call_leaves_a_slot_that_never_escaped() {
+    let calls = [
+        (0xd400_1001, true),  // ASM: svc #0x80
+        (0xd400_0002, false), // ASM: hvc #0
+        (0xd400_0003, false), // ASM: smc #0
+    ];
+    for (call, known) in calls {
+        let code = code_of(&[
+            0xd100_83ff, // ASM: sub sp, sp, #0x20
+            0xd280_00a9, // ASM: mov x9, #5
+            0xf900_07e9, // ASM: str x9, [sp, #8]
+            call,
+            0xf940_07e0, // ASM: ldr x0, [sp, #8]
+            0x9100_83ff, // ASM: add sp, sp, #0x20
+            0xd65f_03c0, // ASM: ret
+        ]);
+        let text = lifted_linux(Arch::Arm64, &code);
+        ordered(&text, "asm: ", "return ");
+        assert_eq!(text.contains("return 5;"), known, "{text}");
+    }
+}
+
+/// An `svc` the text shows as its assembly writes over the slots from the
+/// lowest address it is handed up, and leaves those below.
+#[test]
+fn an_unmodeled_supervisor_call_ends_only_the_slots_it_reaches() {
+    let code = code_of(&[
+        0xd100_83ff, // ASM: sub sp, sp, #0x20
+        0xd280_00a9, // ASM: mov x9, #5
+        0xf900_07e9, // ASM: str x9, [sp, #8]
+        0xd280_00ea, // ASM: mov x10, #7
+        0xf900_0bea, // ASM: str x10, [sp, #0x10]
+        0x9100_43e0, // ASM: add x0, sp, #0x10
+        0xd400_1001, // ASM: svc #0x80
+        0xf940_07e0, // ASM: ldr x0, [sp, #8]
+        0xf940_0be1, // ASM: ldr x1, [sp, #0x10]
+        0x8b01_0000, // ASM: add x0, x0, x1
+        0x9100_83ff, // ASM: add sp, sp, #0x20
+        0xd65f_03c0, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::Arm64, &code);
+    ordered(&text, "local_10 = 7;", "asm: svc");
+    let (_, after) = text.split_once("asm: svc").unwrap_or_default();
+    let after: String = after.lines().skip(1).collect();
+    assert!(after.contains("local_10"), "{text}");
+    assert!(!after.contains("local_18"), "{text}");
+}
+
+/// A value read from a slot is written out before an `svc` handed the slot's
+/// address through an instruction the text shows as its assembly.
+#[test]
+fn a_slot_read_is_kept_before_an_svc_given_its_address_by_an_unmodeled_instruction() {
+    let text = lifted_words(
+        Arch::Arm64,
+        &[
+            0xd100_83ff, // ASM: sub sp, sp, #0x20
+            0xf900_03e0, // ASM: str x0, [sp]
+            0xd400_1001, // ASM: svc #0x80
+            0xf940_03e9, // ASM: ldr x9, [sp]
+            0x9adf_13e1, // ASM: irg x1, sp
+            0xd400_1001, // ASM: svc #0x80
+            0xaa09_03e0, // ASM: mov x0, x9
+            0x9100_83ff, // ASM: add sp, sp, #0x20
+            0xd65f_03c0, // ASM: ret
+        ],
+    );
+    ordered(&text, "= local_20;", "asm: svc");
+    assert!(!text.contains("return local_20;"), "{text}");
+}
+
 /// Builds a program whose entry stores `a3` to the frame, stores its address
 /// to `*a1` and calls a function that reads `*a1`.
 ///
