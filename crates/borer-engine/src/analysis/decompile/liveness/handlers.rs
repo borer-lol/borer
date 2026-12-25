@@ -1,15 +1,58 @@
-//! Slot liveness over the edges only the exception runtime takes, and the
-//! slots the code it runs on the function's frame reads.
+//! The state the code only the exception runtime enters starts from, slot
+//! liveness over the edges it takes, and the slots the code it runs on the
+//! function's frame reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
-use crate::analysis::decompile::guarded::Plan;
-use crate::analysis::decompile::lift;
+use crate::analysis::decompile::guarded::{Plan, Root};
+use crate::analysis::decompile::lift::region::Escapes;
+use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
 use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Register};
+
+/// The state a block only the exception runtime enters starts from: every
+/// register and local its own value, on the frame the protected blocks
+/// share.
+///
+/// The runtime restores the stack pointer of the frame it resumes, and
+/// nothing a register held survives the throw that a reader may assume,
+/// so only the stack pointer is carried and the addresses that escaped in
+/// any protected block. The stack pointer is the one the body runs with, not
+/// what a block leaves past an epilogue of its own: the unwind info states
+/// it, and where it does not, it is the one every protected block that has
+/// run leaves, when they agree. An `alloca` in any of them moved it by what
+/// nothing states.
+///
+/// # Arguments
+///
+/// * `root` - The block, with the protected blocks and the stated frame.
+/// * `outs` - The OUT state of each block.
+/// * `processed` - Which blocks have run.
+///
+/// # Returns
+///
+/// The state.
+pub(super) fn eh_env(root: &Root, outs: &[Env], processed: &[bool]) -> Env {
+    let mut env = Env::unknown();
+    let left = root
+        .feeders
+        .iter()
+        .filter(|&&p| processed.get(p).copied().unwrap_or(false))
+        .filter_map(|&p| outs.get(p));
+    env.escapes = left
+        .clone()
+        .map(|o| o.escapes)
+        .fold(env.escapes, Escapes::join);
+    let moved = left.clone().any(|o| !o.allocas.is_empty());
+    let mut sps = left.map(|o| o.sp);
+    let first = sps.next().flatten();
+    let shared = first.filter(|_| sps.all(|sp| sp == first));
+    env.sp = root.sp.or(shared).filter(|_| !moved);
+    env
+}
 
 /// Finds the slots live at each block's entry and past its call
 /// ([`Live::slots`], [`Live::past_calls`]), and those a handler may read
@@ -47,9 +90,9 @@ pub(in crate::analysis::decompile) fn settle_slots(
     widen_slots(recorded);
     ctx.handler_slots = read_by_funclets(ctx, recorded, plan)?;
     let mut succs = succs.to_vec();
-    for (root, feeders) in &ctx.eh_roots {
-        for &p in feeders {
-            succs[p].push(*root);
+    for root in &ctx.eh_roots {
+        for &p in &root.feeders {
+            succs[p].push(root.block);
         }
     }
     let every = slot_liveness(recorded, &succs)?;
@@ -57,7 +100,7 @@ pub(in crate::analysis::decompile) fn settle_slots(
     for r in recorded.iter_mut() {
         narrowed |= r.frame_reads.narrow_calls(ctx.escape_floor);
     }
-    let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.0).collect()];
+    let roots: [Vec<usize>; 1] = [ctx.eh_roots.iter().map(|r| r.block).collect()];
     let past = |entries: &SlotLive| (entries.joined(&succs), entries.joined(&roots));
     let (exits, handlers) = if narrowed {
         past(&slot_liveness(recorded, &succs)?)

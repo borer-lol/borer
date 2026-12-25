@@ -221,9 +221,9 @@ struct Ctx<'a> {
     /// as nothing ([`lift::Exec::store`]).
     seh_frame: bool,
     /// Blocks only the exception runtime enters (a landing pad, an
-    /// `__except` body, a catch's continuation), each with the protected
-    /// blocks whose frame it starts from ([`guarded::Plan::roots`]).
-    eh_roots: Vec<(usize, Vec<usize>)>,
+    /// `__except` body, a catch's continuation), each with the frame it
+    /// starts from ([`guarded::Plan::roots`]).
+    eh_roots: Vec<guarded::Root>,
     /// The slots a handler may read, in the function or a funclet of it
     /// ([`settle_slots`]): any instruction before it may be the one that
     /// throws, so a store to one is written where it happens
