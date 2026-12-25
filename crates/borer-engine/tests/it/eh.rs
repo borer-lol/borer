@@ -825,6 +825,33 @@ fn a_slot_a_funclet_reads_through_a_reloaded_frame_is_stored() {
     }
 }
 
+/// The usual funclet, which saves the frame it is handed, takes it for its own
+/// frame register and hands on the address of one local, reaches no slot
+/// below that local.
+///
+/// # Panics
+///
+/// When the local's store is missing or does not stand before the call, or
+/// the store below it is written.
+#[test]
+fn a_funclet_handing_on_one_local_leaves_the_slots_below_it_unstored() {
+    let body = [
+        0x48, 0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+0x10], rdx
+        0x55, // ASM: push rbp
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp, 0x20
+        0x48, 0x8b, 0xea, // ASM: mov rbp, rdx
+        0x48, 0x8d, 0x4d, 0x28, // ASM: lea rcx, [rbp+0x28]
+        0xe8, 0xaa, 0x00, 0x00, 0x00, // ASM: call 0x1100
+        0x90, // ASM: nop
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp, 0x20
+        0x5d, // ASM: pop rbp
+        0xc3, // ASM: ret
+    ];
+    let text = two_stores_and_a_finally(&body);
+    in_order(&text, &["= 7;\n", "sub_140001100("]);
+    assert!(!text.contains("= 5;"), "{text}");
+}
+
 /// The frame stays in the register the runtime hands it in past a branch.
 ///
 /// # Panics
