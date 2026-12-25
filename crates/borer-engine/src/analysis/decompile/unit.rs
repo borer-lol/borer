@@ -395,17 +395,7 @@ pub(super) fn close(
     {
         items.push(Item::Extern(p.clone()));
     }
-    items.extend(
-        decls
-            .values()
-            .filter(|d| d.body.is_none())
-            .map(|d| Item::Extern(d.proto.clone())),
-    );
-    items.extend(decls.values().filter_map(|d| {
-        d.body
-            .as_ref()
-            .map(|b| Item::Inline(d.proto.clone(), b.clone()))
-    }));
+    let mut arrays = Vec::with_capacity(tables.len());
     for t in &tables {
         let tys: Vec<Option<CTy>> = t
             .entries
@@ -423,12 +413,21 @@ pub(super) fn close(
             .cloned()
             .flatten()
             .filter(|first| tys.iter().all(|t| t.as_ref() == Some(first)));
-        items.push(Item::Table {
+        arrays.push(Item::Table {
             name: Name::of(&t.name),
             ty,
             entries: t.entries.iter().map(|e| Name::of(e)).collect(),
         });
     }
+    let mut inlines = Vec::new();
+    for d in decls.into_values() {
+        match d.body {
+            Some(body) => inlines.push(Item::Inline(d.proto, body)),
+            None => items.push(Item::Extern(d.proto)),
+        }
+    }
+    items.extend(inlines);
+    items.extend(arrays);
     if items.is_empty() {
         return text.to_owned();
     }
