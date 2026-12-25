@@ -2,7 +2,9 @@
 //! a virtual address or a function entry, with the nearest names offered
 //! when nothing matches.
 
+use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::*;
+use crate::search::demangled_or_raw;
 
 /// Parses an address as typed by an agent.
 ///
@@ -482,7 +484,10 @@ pub fn nearest_names(
 
 /// What [`resolve`] finds a name by besides the overlay: a function, by its
 /// entry, or a mapped symbol, by its place in [`Program::symbols`].
-#[derive(Debug, Clone, Copy)]
+///
+/// Ordered as [`NameRow`]s of one name are: functions first, each kind in
+/// its table's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Named {
     /// The function with this entry.
     Function(u64),
@@ -490,44 +495,202 @@ enum Named {
     Symbol(usize),
 }
 
-/// Returns every function and mapped symbol by each lowercased name
-/// [`resolve`] matches it by, built once per analysis.
+/// Longest lowercased name, in bytes, the index holds as text.
 ///
-/// A function goes under its name and bare name, a symbol under its name,
-/// bare name and demangled form. A lookup walked every function and
-/// symbol, demangling each, per name: most of a millisecond on a DLL of a
-/// few thousand functions, in every tool given a name.
+/// It is meant to hold an ordinary C++ signature whole, and bounds what a
+/// symbol of thirty bytes, which can spell a megabyte, makes the index hold.
+const NAME_KEPT: usize = 256;
+
+/// A lowercased name as [`name_index`] holds it, a function of the name
+/// alone, so equal keys are equal names.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NameKey {
+    /// The name.
+    Text(Box<str>),
+    /// The first bytes of the SHA-256 of a name past [`NAME_KEPT`]; a file
+    /// can aim a weaker hash at another's name.
+    Digest([u8; 16]),
+}
+
+impl NameKey {
+    /// Returns the key of a name.
+    ///
+    /// # Arguments
+    ///
+    /// * `lower` - The lowercased name.
+    fn of(lower: String) -> Self {
+        if lower.len() <= NAME_KEPT {
+            return Self::Text(lower.into_boxed_str());
+        }
+        let digest = crate::hashing::sha256(lower.as_bytes());
+        Self::Digest(digest.first_chunk().copied().unwrap_or_default())
+    }
+
+    /// Returns the hash [`name_index`] sorts by before the key itself.
+    fn hash(&self) -> u64 {
+        let mut h = reads::FNV_BASIS;
+        match self {
+            Self::Text(text) => reads::fnv1a(&mut h, text.as_bytes()),
+            Self::Digest(digest) => reads::fnv1a(&mut h, digest),
+        }
+        h
+    }
+}
+
+/// One name and one thing that goes by it, as [`name_index`] gathers them.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NameRow {
+    /// The key's hash, which tells most names apart without reading them.
+    /// Names made to share one still differ by their key.
+    hash: u64,
+    /// The name.
+    key: NameKey,
+    /// What goes by it.
+    named: Named,
+}
+
+/// One name of a [`NameIndex`].
+#[derive(Debug)]
+struct NameEntry {
+    /// The key's hash.
+    hash: u64,
+    /// The name.
+    key: NameKey,
+    /// The first place in [`NameIndex::named`] of what goes by it, up to the
+    /// next name's.
+    from: usize,
+}
+
+/// What goes by each lowercased name, a name many symbols share held once.
+#[derive(Debug)]
+struct NameIndex {
+    /// Each name once, by hash, then by key.
+    names: Vec<NameEntry>,
+    /// What goes by the names, one name after another, in the order of
+    /// [`Named`] under each.
+    named: Vec<Named>,
+}
+
+impl NameIndex {
+    /// Indexes rows in any order.
+    ///
+    /// The rows are sorted, not hashed into a table, so no choice of names
+    /// makes them collide.
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - A row for each name of each function and symbol.
+    fn of(mut rows: Vec<NameRow>) -> Self {
+        rows.sort_unstable();
+        let named = rows.iter().map(|row| row.named).collect();
+        let mut names: Vec<NameEntry> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(from, NameRow { hash, key, .. })| NameEntry { hash, key, from })
+            .collect();
+        names.dedup_by(|next, kept| next.hash == kept.hash && next.key == kept.key);
+        names.shrink_to_fit();
+        Self { names, named }
+    }
+
+    /// Returns what goes by a name, functions first.
+    ///
+    /// # Arguments
+    ///
+    /// * `lower` - The lowercased name.
+    fn named(&self, lower: &str) -> &[Named] {
+        let key = NameKey::of(lower.to_owned());
+        let sought = (key.hash(), &key);
+        let Ok(at) = self
+            .names
+            .binary_search_by(|name| (name.hash, &name.key).cmp(&sought))
+        else {
+            return &[];
+        };
+        let mut starts = self.names.iter().skip(at).map(|name| name.from);
+        let from = starts.next().unwrap_or_default();
+        let to = starts.next().unwrap_or(self.named.len());
+        self.named.get(from..to).unwrap_or_default()
+    }
+}
+
+/// Files a function or a symbol under each lowercased name it is matched by:
+/// its name, then its bare name and its demangled form where they differ.
+///
+/// # Arguments
+///
+/// * `rows` - Receives a row per name.
+/// * `named` - The function or symbol.
+/// * `name` - The name as stored.
+/// * `shown` - Its demangled form, for a name matched by that too.
+fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&str>) {
+    let bare = bare_name(name);
+    let bare_differs = Some(bare).filter(|&bare| bare != name);
+    let shown_differs = shown.filter(|&shown| shown != name && shown != bare);
+    let names = [Some(name), bare_differs, shown_differs];
+    rows.extend(names.into_iter().flatten().map(|name| {
+        let key = NameKey::of(name.to_lowercase());
+        NameRow {
+            hash: key.hash(),
+            key,
+            named,
+        }
+    }));
+}
+
+/// Files the mapped symbols of a run of the symbol table ([`file_names`]).
+///
+/// # Arguments
+///
+/// * `rows` - Receives the rows.
+/// * `first` - The place of the run's first symbol in the table.
+/// * `symbols` - The run.
+fn file_symbols(rows: &mut Vec<NameRow>, first: usize, symbols: &[Symbol]) {
+    for (at, s) in (first..).zip(symbols).filter(|(_, s)| s.addr != 0) {
+        let shown = demangled_or_raw(&s.name);
+        file_names(rows, Named::Symbol(at), &s.name, Some(&shown));
+    }
+}
+
+/// Returns every function and mapped symbol by each lowercased name
+/// [`resolve`] matches it by ([`file_names`]), built once per analysis.
+///
+/// A lookup walked every function and symbol, demangling each, per name:
+/// most of a millisecond on a DLL of a few thousand functions, in every tool
+/// given a name.
 ///
 /// # Arguments
 ///
 /// * `program` - Supplies the symbol table.
 /// * `analysis` - Supplies function names and entries, and holds the index.
-fn name_index(program: &Program, analysis: &Analysis) -> Arc<FxHashMap<String, Vec<Named>>> {
+fn name_index(program: &Program, analysis: &Analysis) -> Arc<NameIndex> {
     analysis.derived.get_or_build("name_index", (), || {
-        let mut ix: FxHashMap<String, Vec<Named>> = FxHashMap::default();
+        let mut rows = Vec::new();
         for f in &analysis.functions {
-            if let Some(n) = &f.name {
-                for key in [n.to_lowercase(), bare_name(n).to_lowercase()] {
-                    ix.entry(key).or_default().push(Named::Function(f.entry));
-                }
+            if let Some(name) = &f.name {
+                file_names(&mut rows, Named::Function(f.entry), name, None);
             }
         }
-        for (i, s) in program
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.addr != 0)
-        {
-            let demangled = crate::search::demangled_or_raw(&s.name).to_lowercase();
-            for key in [
-                s.name.to_lowercase(),
-                bare_name(&s.name).to_lowercase(),
-                demangled,
-            ] {
-                ix.entry(key).or_default().push(Named::Symbol(i));
-            }
+        let (few, many) = split_decorated(&program.symbols);
+        file_symbols(&mut rows, 0, few);
+        let firsts = (few.len()..).step_by(NAME_BLOCK);
+        let blocks: Vec<(usize, &[Symbol])> = firsts.zip(many.chunks(NAME_BLOCK)).collect();
+        let filed = striped_with(
+            &blocks,
+            NAME_BLOCKS_MIN,
+            || (),
+            |(), &(first, symbols)| {
+                let mut rows = Vec::new();
+                file_symbols(&mut rows, first, symbols);
+                rows.shrink_to_fit();
+                rows
+            },
+        );
+        rows.reserve_exact(filed.iter().map(Vec::len).sum());
+        for block in filed {
+            rows.extend(block);
         }
-        ix
+        NameIndex::of(rows)
     })
 }
 
@@ -628,14 +791,15 @@ pub fn resolve_name(
         }
     }
     let index = name_index(program, analysis);
-    let named = index.get(&want).map_or(&[][..], Vec::as_slice);
-    let symbols = || {
-        named.iter().filter_map(|n| match *n {
+    let named = index.named(&want);
+    let symbols: Vec<&Symbol> = named
+        .iter()
+        .filter_map(|named| match *named {
             Named::Symbol(i) => program.symbols.get(i),
             Named::Function(_) => None,
         })
-    };
-    hits.extend(named.iter().filter_map(|n| match *n {
+        .collect();
+    hits.extend(named.iter().filter_map(|named| match *named {
         Named::Function(entry) => analysis.function(entry)?.name.clone().map(|n| (entry, n)),
         Named::Symbol(_) => None,
     }));
@@ -653,15 +817,20 @@ pub fn resolve_name(
             }
         }
     }
-    hits.extend(symbols().map(|s| (s.addr, format!("{} {}", s.kind.name(), s.name))));
+    hits.extend(
+        symbols
+            .iter()
+            .map(|s| (s.addr, format!("{} {}", s.kind.name(), s.name))),
+    );
     hits.sort();
     hits.dedup_by_key(|h| h.0);
     if hits.iter().any(|(va, _)| analysis.function(*va).is_some()) {
         hits.retain(|(va, _)| analysis.function(*va).is_some());
     }
-    let own: BTreeSet<u64> = symbols()
+    let own: BTreeSet<u64> = symbols
+        .iter()
         .filter(|s| s.kind != SymbolKind::Import)
-        .filter(|s| s.name.to_lowercase() == want || bare_name(&s.name).to_lowercase() == want)
+        .filter(|s| lower_eq(&s.name, &want) || lower_eq(bare_name(&s.name), &want))
         .map(|s| s.addr)
         .collect();
     if hits.len() > 1 && hits.iter().any(|(va, _)| own.contains(va)) {
@@ -679,5 +848,81 @@ pub fn resolve_name(
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Names on both sides of the longest kept as text resolve by the raw
+    /// and the demangled spelling in any case, and to no other name of their
+    /// length.
+    ///
+    /// # Panics
+    ///
+    /// When a name resolves to another's address or to none.
+    #[test]
+    fn a_name_too_long_to_keep_resolves_as_a_short_one_does() {
+        let spelled = |len: usize, last: char| format!("{}{last}", "n".repeat(len - 1));
+        let lengths = [NAME_KEPT - 1, NAME_KEPT, NAME_KEPT + 1, 4 * NAME_KEPT];
+        let names: Vec<String> = lengths
+            .iter()
+            .flat_map(|&len| ['a', 'b'].map(|last| spelled(len, last)))
+            .collect();
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        p.symbols = (0x1000..)
+            .zip(&names)
+            .map(|(addr, name)| Symbol {
+                name: format!("_Z{}{name}v", name.len()),
+                addr,
+                kind: SymbolKind::Data,
+            })
+            .collect();
+        let (a, o) = (Analysis::default(), Overlay::default());
+        for (s, name) in p.symbols.iter().zip(&names) {
+            for text in [s.name.clone(), format!("{name}()")] {
+                assert_eq!(resolve_name(&p, &a, &o, &text), Ok(Some(s.addr)), "{text}");
+                let upper = text.to_uppercase();
+                assert_eq!(resolve_name(&p, &a, &o, &upper), Ok(Some(s.addr)), "{text}");
+            }
+        }
+        for len in lengths {
+            let absent = format!("{}()", spelled(len, 'c'));
+            assert_eq!(resolve_name(&p, &a, &o, &absent), Ok(None), "{absent}");
+        }
+    }
+
+    /// A name three thousand symbols share is held once and names each of
+    /// them in the table's order.
+    ///
+    /// # Panics
+    ///
+    /// When a shared name is held twice, or names something else.
+    #[test]
+    fn a_name_many_symbols_share_is_held_once() {
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        p.symbols = (0x1000..0x2770)
+            .map(|addr| Symbol {
+                name: match addr % 2 {
+                    0 => "_ZN3app3getEv".to_owned(),
+                    _ => "_ZN3app3setEv".to_owned(),
+                },
+                addr,
+                kind: SymbolKind::Data,
+            })
+            .collect();
+        let (few, many) = split_decorated(&p.symbols);
+        assert!(!few.is_empty() && many.len() > NAME_BLOCK * NAME_BLOCKS_MIN);
+        let index = name_index(&p, &Analysis::default());
+        assert_eq!((index.names.len(), index.named.len()), (4, 2 * 0x1770));
+        let every_other = |first: usize| (first..0x1770).step_by(2).map(Named::Symbol);
+        let get: Vec<Named> = every_other(0).collect();
+        let set: Vec<Named> = every_other(1).collect();
+        assert_eq!(index.named("_zn3app3getev"), get);
+        assert_eq!(index.named("app::get()"), get);
+        assert_eq!(index.named("_zn3app3setev"), set);
+        assert_eq!(index.named("app::set()"), set);
+        assert_eq!(index.named("app::put()"), []);
     }
 }
