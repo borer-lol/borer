@@ -1544,7 +1544,7 @@ impl Machine {
 
 /// One claim as two terms: what the text says and what the machine holds,
 /// compared in the low bits.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Claimed {
     /// The text's side.
     text: Term,
@@ -1555,6 +1555,9 @@ struct Claimed {
 }
 
 /// Decides a block from its claims.
+///
+/// A claim made twice is searched once, and a state found twice is given
+/// once, since a repeat changes no answer.
 ///
 /// # Arguments
 ///
@@ -1580,11 +1583,16 @@ fn decide(claims: &[Claimed], width: u8, owned: Owned) -> Proof {
         });
     }
     if !differ.is_empty() {
-        let found: Vec<FxHashMap<Key, u64>> = differ
-            .iter()
-            .take(SEARCHED_CLAIMS)
-            .filter_map(|c| search(c, width, owned))
-            .collect();
+        differ.truncate(SEARCHED_CLAIMS);
+        let mut found: Vec<FxHashMap<Key, u64>> = Vec::new();
+        for (i, c) in differ.iter().enumerate() {
+            if !differ[..i].contains(c)
+                && let Some(state) = search(c, width, owned)
+                && !found.contains(&state)
+            {
+                found.push(state);
+            }
+        }
         return if found.is_empty() {
             Proof::Unknown("a claim whose two sides the normal form does not equate")
         } else {

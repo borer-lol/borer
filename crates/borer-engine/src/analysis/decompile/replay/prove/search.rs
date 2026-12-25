@@ -218,3 +218,35 @@ fn a_state_found_after_rejected_ones_is_whole() {
     }
     assert!(found > 128, "{found}");
 }
+
+/// Claims made twice find the states they find made once, and the same
+/// state found through two claims is given once.
+///
+/// # Panics
+///
+/// When a repeated claim or state changes the states given.
+#[test]
+fn a_claim_made_twice_gives_its_state_once() {
+    let owned = Owned {
+        lo: 0,
+        len: 0,
+        mask: u64::MAX,
+    };
+    let claim = |text: u32, machine: u32| Claimed {
+        text: term::Term::In(Key::Tmp(text), 64),
+        machine: term::Term::In(Key::Tmp(machine), 64),
+        bits: 64,
+    };
+    let states = |claims: &[Claimed]| {
+        if let super::Proof::Differ(states) = super::decide(claims, 64, owned) {
+            states
+        } else {
+            Vec::new()
+        }
+    };
+    let once = states(&[claim(0, 1)]);
+    assert_eq!(once.len(), 1);
+    assert_eq!(states(&[claim(0, 1), claim(0, 1)]), once);
+    assert_eq!(states(&[claim(0, 1), claim(1, 0)]), once);
+    assert_eq!(states(&[claim(0, 1), claim(0, 2)]).len(), 2);
+}
