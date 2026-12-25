@@ -8,7 +8,8 @@ use crate::isa::x86::OpAccess;
 ///
 /// It touches general registers only, takes no `lock`, reads memory no
 /// wider than a word, and reaches through `fs` or `gs` only to read a field
-/// of the thread block the machine plants ([`reads_field`]).
+/// of the thread block the machine plants ([`reads_field`]), which takes a
+/// segment prefix naming it.
 ///
 /// # Arguments
 ///
@@ -20,8 +21,9 @@ fn integer(
     info: &mut InstructionInfoFactory,
     thread: Option<&ThreadBlock>,
 ) -> bool {
-    let field = reads_field(i, info, thread);
-    let segment = |r: Register| !field && matches!(r, Register::FS | Register::GS);
+    let threaded = |r: Register| matches!(r, Register::FS | Register::GS);
+    let field = threaded(i.segment_prefix()) && reads_field(i, info, thread);
+    let segment = |r: Register| !field && threaded(r);
     if i.has_lock_prefix() || segment(i.segment_prefix()) {
         return false;
     }
