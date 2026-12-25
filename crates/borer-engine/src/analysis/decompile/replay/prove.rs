@@ -2358,8 +2358,6 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 &[],
             );
             ctx.symbolic_only = true;
-            ctx.flag_readers = vec![false; f.blocks.len()];
-            ctx.rebase_flags = vec![None; f.blocks.len()];
             *slot = Some(ctx);
         }
         let ctx: &mut Ctx<'_> = slot.as_mut().ok_or("no lifter")?;
