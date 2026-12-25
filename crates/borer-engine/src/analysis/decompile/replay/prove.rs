@@ -229,8 +229,8 @@ fn spend(fuel: &Cell<usize>, t: &Term) -> Result<(), Why> {
 /// One byte of memory as a side holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Byte {
-    /// Byte `i` of a value, little-endian.
-    Of(Term, u8),
+    /// Byte `i` of a value, little-endian, which every byte of it shares.
+    Of(Rc<Term>, u8),
     /// The byte memory held at this address where the block started.
     Was(u64),
     /// A byte no state of the replay reads.
@@ -322,7 +322,7 @@ fn assemble(bytes: &[Byte], mask: u64) -> Term {
                 && usize::from(*k) + n <= 8 =>
         {
             let shifted = if *k == 0 {
-                t.clone()
+                Term::clone(t)
             } else {
                 term::bin(Op::Shr, 64, t, &Term::Const(8 * u64::from(*k)))
             };
@@ -775,6 +775,7 @@ impl Sym<'_> {
             return;
         }
         let undef = *value == Term::Undef;
+        let value = Rc::new(value.clone());
         for i in 0..n {
             let a = at.wrapping_add(i) & self.mask();
             if undef {
@@ -782,7 +783,7 @@ impl Sym<'_> {
             } else {
                 self.mem.insert(
                     a,
-                    Byte::Of(value.clone(), u8::try_from(i).unwrap_or(u8::MAX)),
+                    Byte::Of(Rc::clone(&value), u8::try_from(i).unwrap_or(u8::MAX)),
                 );
                 self.lost.remove(&a);
             }
@@ -1675,11 +1676,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
 
         let mut base: BTreeMap<u64, Byte> = BTreeMap::new();
         let assumed = w.assumes.get(b).copied().flatten();
-        for (at, i) in assumed
-            .into_iter()
-            .flat_map(|f| self.fact_bytes(b, f.0, f.2, sp0))
-        {
-            base.insert(at, Byte::Of(Term::Const(assumed.map_or(0, |f| f.1)), i));
+        if let Some((k, c, n)) = assumed {
+            let value = Rc::new(Term::Const(c));
+            for (at, i) in self.fact_bytes(b, k, n, sp0) {
+                base.insert(at, Byte::Of(Rc::clone(&value), i));
+            }
         }
         let mut entry: FxHashMap<Key, Term> = FxHashMap::default();
         let narrowed = |entry: &mut FxHashMap<Key, Term>, k: Key, nb: u8| {
@@ -1775,14 +1776,14 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 Key::Global(..) | Key::Tmp(_) | Key::Param(_) => continue,
                 Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => continue,
             };
-            let value = text.wide(e, n)?;
+            let value = Rc::new(text.wide(e, n)?);
             for i in 0..n {
                 let a = at.wrapping_add(i) & mask;
                 pending.insert(a);
-                if value == Term::Undef {
+                if *value == Term::Undef {
                     text.lost.insert(a);
                 } else {
-                    overlay.insert(a, Byte::Of(value.clone(), u8::try_from(i).unwrap_or(0)));
+                    overlay.insert(a, Byte::Of(Rc::clone(&value), u8::try_from(i).unwrap_or(0)));
                 }
             }
         }
@@ -2191,10 +2192,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             lifted.eval(addr, EVAL_DEPTH)?;
             let v = lifted.eval(value, EVAL_DEPTH)?;
             spend(&self.proof_nodes, &v)?;
+            let v = Rc::new(v);
             for i in 0..n {
                 bytes.push((
                     a.wrapping_add(i) & mask,
-                    Byte::Of(v.clone(), u8::try_from(i).unwrap_or(0)),
+                    Byte::Of(Rc::clone(&v), u8::try_from(i).unwrap_or(0)),
                 ));
             }
         }
@@ -2210,10 +2212,12 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 None => Term::Undef,
             };
             spend(&self.proof_nodes, &v)?;
+            let v = Rc::new(v);
             for i in 0..n {
-                let byte = match &v {
-                    Term::Undef => Byte::Lost,
-                    v => Byte::Of(v.clone(), u8::try_from(i).unwrap_or(0)),
+                let byte = if *v == Term::Undef {
+                    Byte::Lost
+                } else {
+                    Byte::Of(Rc::clone(&v), u8::try_from(i).unwrap_or(0))
                 };
                 bytes.push((a.wrapping_add(i) & mask, byte));
             }
