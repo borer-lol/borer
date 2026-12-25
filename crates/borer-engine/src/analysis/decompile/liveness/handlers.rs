@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
-use crate::analysis::decompile::guarded::{Plan, Root};
+use crate::analysis::decompile::guarded::Plan;
+use crate::analysis::decompile::lift::raising::covered;
 use crate::analysis::decompile::lift::region::Escapes;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
@@ -20,22 +21,35 @@ use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Reg
 /// The runtime restores the stack pointer of the frame it resumes, and
 /// nothing a register held survives the throw that a reader may assume,
 /// so only the stack pointer is carried and the addresses that escaped in
-/// any protected block. The stack pointer is the one the body runs with, not
-/// what a block leaves past an epilogue of its own: the unwind info states
-/// it, and where it does not, it is the one every protected block that has
-/// run leaves, when they agree. An `alloca` in any of them moved it by what
-/// nothing states.
+/// any protected block. Where unwind info states the frame, the stack pointer
+/// is the one the protected instructions that may raise run with: nothing an
+/// epilogue or a push does elsewhere matters, and an `alloca` before them
+/// does. It is the one the prologue leaves while none is known to raise.
+/// Where nothing states the frame, it is the one every protected block that
+/// has run leaves, when they agree and none has an `alloca`.
 ///
 /// # Arguments
 ///
-/// * `root` - The block, with the protected blocks and the stated frame.
+/// * `ctx` - The function's context, for its roots.
+/// * `b` - The block.
 /// * `outs` - The OUT state of each block.
 /// * `processed` - Which blocks have run.
+/// * `recorded` - The record of each block's last run.
+/// * `last` - The state the block started from before, once the dataflow
+///   widens: a stack pointer that still moves then is unknown.
 ///
 /// # Returns
 ///
-/// The state.
-pub(super) fn eh_env(root: &Root, outs: &[Env], processed: &[bool]) -> Env {
+/// The state, or `None` when the block is no such block.
+pub(super) fn eh_env(
+    ctx: &Ctx<'_>,
+    b: usize,
+    outs: &[Env],
+    processed: &[bool],
+    recorded: &[SlotRec],
+    last: Option<&Env>,
+) -> Option<Env> {
+    let root = ctx.eh_roots.iter().find(|r| r.block == b)?;
     let mut env = Env::unknown();
     let left = root
         .feeders
@@ -46,12 +60,30 @@ pub(super) fn eh_env(root: &Root, outs: &[Env], processed: &[bool]) -> Env {
         .clone()
         .map(|o| o.escapes)
         .fold(env.escapes, Escapes::join);
-    let moved = left.clone().any(|o| !o.allocas.is_empty());
-    let mut sps = left.map(|o| o.sp);
-    let first = sps.next().flatten();
-    let shared = first.filter(|_| sps.all(|sp| sp == first));
-    env.sp = root.sp.or(shared).filter(|_| !moved);
-    env
+    let sp = if root.sp.is_some() {
+        let runs = root.feeders.iter().filter_map(|&p| recorded.get(p));
+        let raising = runs.flat_map(|r| covered(&r.raising, &root.ranges));
+        agreed(raising.map(|run| run.sp)).unwrap_or(root.sp)
+    } else {
+        let fixed = left.clone().all(|o| o.allocas.is_empty());
+        agreed(left.map(|o| o.sp)).flatten().filter(|_| fixed)
+    };
+    env.sp = sp.filter(|_| last.is_none_or(|l| l.sp == sp));
+    Some(env)
+}
+
+/// Returns the stack pointer several places share.
+///
+/// # Arguments
+///
+/// * `sps` - The one at each place.
+///
+/// # Returns
+///
+/// `None` without a place, `Some(None)` where one is unknown or two differ.
+fn agreed(mut sps: impl Iterator<Item = Option<i64>>) -> Option<Option<i64>> {
+    let first = sps.next()?;
+    Some(first.filter(|_| sps.all(|sp| sp == first)))
 }
 
 /// Finds the slots live at each block's entry and past its call

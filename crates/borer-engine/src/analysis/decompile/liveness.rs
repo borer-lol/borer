@@ -1,5 +1,6 @@
 //! Dataflow: liveness, phi placement at joins, and flags carried across blocks.
 
+use super::lift::raising::Raising;
 use super::lift::region::Escapes;
 use super::*;
 use handlers::eh_env;
@@ -172,6 +173,8 @@ pub(super) struct SlotRec {
     pub(super) flag_src: Option<Instruction>,
     /// The frame addresses that escaped on some path to the block's end.
     pub(super) escapes: Escapes,
+    /// The instructions that may raise, by the stack pointer they run with.
+    pub(super) raising: Vec<Raising>,
 }
 
 impl SlotRec {
@@ -198,6 +201,7 @@ impl SlotRec {
             branch: out.branch,
             flag_src: out.flag_src,
             escapes,
+            raising: out.raising,
         }
     }
 }
@@ -1264,11 +1268,8 @@ pub(super) fn dataflow<L: Lifter>(
         let mut changed = false;
         let entry = ctx.entry_block;
         for b in (entry..n).chain(0..entry) {
-            let root = ctx
-                .eh_roots
-                .iter()
-                .find(|r| r.block == b)
-                .map(|r| eh_env(r, &outs, &processed));
+            let last = (passes > WIDEN_AFTER).then_some(&ins[b]);
+            let root = eh_env(ctx, b, &outs, &processed, &recorded, last);
             let joined = b != entry && root.is_none();
             let unchanged = joined
                 && met[b].is_some_and(|t| {
