@@ -396,9 +396,13 @@ pub(super) fn byte_arithmetic(text: &str, word: &str) -> String {
     let mut out: Vec<String> = text.lines().map(str::to_owned).collect();
     for line in out.iter_mut().filter(|l| !l.trim_start().starts_with("//")) {
         for (var, ty) in &typed {
-            *line = bytes_of(line, var, ty, word);
+            if line.contains(var.as_str()) {
+                *line = bytes_of(line, var, ty, word);
+            }
         }
-        *line = addresses_in(line, &bytes);
+        if line.contains('&') {
+            *line = addresses_in(line, &bytes);
+        }
     }
     out.join("\n") + "\n"
 }
@@ -1836,7 +1840,7 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
         read
     };
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
-    let mut retyped: Vec<String> = Vec::new();
+    let mut retyped: Vec<(String, &'static str)> = Vec::new();
     for line in lines.iter() {
         let (decl, note) = line.split_once("; //").unwrap_or((line.as_str(), ""));
         let names: Vec<&str> = decl
@@ -1861,23 +1865,14 @@ fn sign_signed_reads(lines: &mut Vec<String>) -> bool {
             out.push(format!("uint32_t {};{note}", kept.join(", ")));
         }
         out.push(format!("int32_t {};{note}", signed.join(", ")));
-        retyped.extend(signed.iter().map(|n| (*n).to_owned()));
+        retyped.extend(signed.iter().map(|n| ((*n).to_owned(), "int32_t")));
+    }
+    if retyped.is_empty() {
+        return false;
     }
     *lines = out;
-    let Some((casts, mask)) = narrow_type("int32_t") else {
-        return false;
-    };
-    for line in lines
-        .iter_mut()
-        .filter(|l| !l.starts_with("//") && !declares(l))
-    {
-        for name in &retyped {
-            if line.contains(name.as_str()) {
-                *line = strip_width(line, name, casts, mask);
-            }
-        }
-    }
-    !retyped.is_empty()
+    strip_widths(lines, &retyped, |l| !l.starts_with("//") && !declares(l));
+    true
 }
 
 /// Tells whether a line declares variables: a [`is_declaration`] line, or
@@ -2571,6 +2566,9 @@ fn strip_zero_casts(line: &str, wide: &BTreeSet<String>) -> String {
         "(uint8_t)",
         "(int8_t)",
     ];
+    if !line.contains("= 0") {
+        return line.to_owned();
+    }
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some((at, cast)) = CASTS
