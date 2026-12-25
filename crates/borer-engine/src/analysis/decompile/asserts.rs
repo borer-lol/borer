@@ -80,6 +80,9 @@ pub fn asserts_of(body: &str) -> Option<String> {
 #[must_use]
 pub fn assert_calls(line: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
+    if !line.contains('"') {
+        return out;
+    }
     for start in call_starts(line) {
         let Some(open) = line
             .get(start..)
