@@ -8,7 +8,7 @@ use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::guarded::Plan;
-use crate::analysis::decompile::lift::raising::covered;
+use crate::analysis::decompile::lift::raising::{Depth, covered};
 use crate::analysis::decompile::lift::region::Escapes;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
@@ -16,7 +16,7 @@ use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Reg
 
 /// The state a block only the exception runtime enters starts from: every
 /// register and local its own value, on the frame the protected blocks
-/// share.
+/// share, those of every `try` that resumes there.
 ///
 /// The runtime restores the stack pointer of the frame it resumes, and
 /// nothing a register held survives the throw that a reader may assume,
@@ -24,7 +24,8 @@ use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Reg
 /// any protected block. Where unwind info states the frame, the stack pointer
 /// is the one the protected instructions that may raise run with: nothing an
 /// epilogue or a push does elsewhere matters, and an `alloca` before them
-/// does. It is the one the prologue leaves while none is known to raise.
+/// does. Where none may raise, it is the one all of them run with, and the one
+/// the prologue leaves while none has run.
 /// Where nothing states the frame, it is the one every protected block that
 /// has run leaves, when they agree and none has an `alloca`.
 ///
@@ -49,21 +50,29 @@ pub(super) fn eh_env(
     recorded: &[SlotRec],
     last: Option<&Env>,
 ) -> Option<Env> {
-    let root = ctx.eh_roots.iter().find(|r| r.block == b)?;
+    let roots = ctx.eh_roots.iter().filter(|r| r.block == b);
+    let stated = roots.clone().next()?.sp;
     let mut env = Env::unknown();
-    let left = root
-        .feeders
-        .iter()
+    let left = roots
+        .clone()
+        .flat_map(|r| &r.feeders)
         .filter(|&&p| processed.get(p).copied().unwrap_or(false))
         .filter_map(|&p| outs.get(p));
     env.escapes = left
         .clone()
         .map(|o| o.escapes)
         .fold(env.escapes, Escapes::join);
-    let sp = if root.sp.is_some() {
-        let runs = root.feeders.iter().filter_map(|&p| recorded.get(p));
-        let raising = runs.flat_map(|r| covered(&r.raising, &root.ranges));
-        agreed(raising.map(|run| run.sp)).unwrap_or(root.sp)
+    let sp = if stated.is_some() {
+        let at = |list: fn(&SlotRec) -> &[Depth]| {
+            let depths = roots.clone().flat_map(move |root| {
+                let feeders = root.feeders.iter().filter_map(move |&p| recorded.get(p));
+                feeders.flat_map(move |r| covered(list(r), &root.ranges))
+            });
+            agreed(depths.map(|d| d.sp))
+        };
+        at(|r| &r.depths.raising)
+            .or_else(|| at(|r| &r.depths.every))
+            .unwrap_or(stated)
     } else {
         let fixed = left.clone().all(|o| o.allocas.is_empty());
         agreed(left.map(|o| o.sp)).flatten().filter(|_| fixed)

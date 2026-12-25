@@ -58,7 +58,7 @@ pub(in crate::analysis::decompile) use memo::*;
 use needs::Walk;
 pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
-use raising::Raising;
+use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
 use region::{Escapes, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
@@ -753,9 +753,9 @@ pub(super) struct BlockOut {
     /// register: every expression after one reads that register as the text
     /// variable the comment left, not as a value the block computed.
     pub unmodeled: usize,
-    /// The instructions that may raise, by the stack pointer they run with,
-    /// in address order; empty where no unwind info states the frame.
-    pub raising: Vec<Raising>,
+    /// The stack pointer at its instructions; empty where no unwind info
+    /// states the frame.
+    pub depths: Depths,
 }
 
 /// Which slots a read of the frame may see.
@@ -1242,7 +1242,7 @@ pub(super) fn exec_block(
     let mut go_folded = false;
     ex.ahead.counts = Some(block_read_counts(ex.ctx, &mut ex.info, instrs));
     for (idx, instr) in instrs.iter().enumerate() {
-        ex.arrive(instr, &mut out.raising);
+        ex.arrive(instr, &mut out.depths);
         ex.ahead.step = idx;
         ex.flags_needed = flags_live_after[idx];
         ex.need_at(idx);
