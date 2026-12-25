@@ -2116,7 +2116,7 @@ impl<'a> Exec<'_, 'a> {
     /// # Arguments
     ///
     /// * `k` - The variable; only registers can be dead here.
-    pub(super) fn dead_reg(&self, k: Key) -> bool {
+    pub(in crate::analysis::decompile) fn dead_reg(&self, k: Key) -> bool {
         is_register(k)
             && !k.is_x87()
             && self
