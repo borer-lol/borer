@@ -28,7 +28,10 @@
 use super::lexer::{Lex, Line, Tok, lex};
 use super::traces::{Handler, Stmt, blank, statements};
 use super::*;
-use crate::sets::Sets;
+
+mod webs;
+
+use webs::Webs;
 
 /// Most nodes times tracked variables one text is analysed for: the
 /// liveness and web walks are linear in each, and a text past this keeps
@@ -652,147 +655,6 @@ fn occs(
     (o, None)
 }
 
-/// One variable's webs: the web of each definition and read.
-#[derive(Debug)]
-struct Webs {
-    /// The forest: element `n` is the value at node `n`'s entry, `N + n`
-    /// node `n`'s definition, `2N` the entry's value and `2N + 1` the
-    /// machine's.
-    sets: Sets,
-    /// The node count `N`.
-    n: usize,
-    /// The roots of webs something reads outside its own compound
-    /// assignments.
-    read: BTreeSet<usize>,
-    /// Whether the variable is live where each node starts.
-    live: Vec<bool>,
-}
-
-impl Webs {
-    /// The web of the value read at node `n`.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - The node.
-    fn read_at(&mut self, n: usize) -> usize {
-        self.sets.find(n)
-    }
-
-    /// The web of the value node `n` defines.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - The node.
-    fn def_at(&mut self, n: usize) -> usize {
-        self.sets.find(self.n + n)
-    }
-
-    /// Tells whether a web is the register itself: the entry's value or
-    /// one the machine reads or writes.
-    ///
-    /// # Arguments
-    ///
-    /// * `root` - The web's root.
-    fn pinned(&mut self, root: usize) -> bool {
-        root == self.sets.find(2 * self.n) || root == self.sets.find(2 * self.n + 1)
-    }
-}
-
-/// Finds one variable's webs over the graph.
-///
-/// The value a node reads joins every definition reaching it; a value is
-/// carried across a node that does not define the variable only where the
-/// variable is live, so two definitions join only when some use reads
-/// both.
-///
-/// # Arguments
-///
-/// * `v` - The variable.
-/// * `nodes` - The graph's nodes.
-/// * `preds` - Each node's predecessors.
-/// * `occs` - What each node reads and writes.
-/// * `live_out` - The variables the exit reads.
-fn webs_of(
-    v: usize,
-    nodes: &[Node],
-    preds: &[Vec<usize>],
-    occs: &[Occs],
-    live_out: &BTreeSet<usize>,
-    touch: &[usize],
-) -> Webs {
-    let n = nodes.len();
-    let reads = |i: usize| {
-        occs.get(i).is_some_and(|o| {
-            o.reads_all
-                || o.machine.contains(&v)
-                || o.uses.iter().chain(&o.rmw).any(|(u, _)| *u == v)
-        }) || (i == EXIT && live_out.contains(&v))
-    };
-    let writes = |i: usize| {
-        occs.get(i)
-            .is_some_and(|o| o.writes_all || o.defs.iter().chain(&o.rmw).any(|(d, _)| *d == v))
-    };
-    let mut uses = vec![false; n];
-    let mut defs = vec![false; n];
-    for &i in touch.iter().chain(std::iter::once(&EXIT)) {
-        if let (Some(u), Some(d)) = (uses.get_mut(i), defs.get_mut(i)) {
-            *u = reads(i);
-            *d = writes(i);
-        }
-    }
-    let mut live = uses;
-    let mut work: Vec<usize> = (0..n).filter(|&i| live[i]).collect();
-    while let Some(i) = work.pop() {
-        for &p in preds.get(i).map_or(&[][..], Vec::as_slice) {
-            if !live[p] && !defs[p] {
-                live[p] = true;
-                work.push(p);
-            }
-        }
-    }
-    let (entry, machine) = (2 * n, 2 * n + 1);
-    let mut sets = Sets::new(2 * n + 2);
-    sets.union(n, entry);
-    let mut read = BTreeSet::new();
-    for (i, _) in live.iter().enumerate().filter(|(_, l)| **l) {
-        for &p in preds.get(i).map_or(&[][..], Vec::as_slice) {
-            if defs[p] {
-                sets.union(i, n + p);
-            } else {
-                sets.union(i, p);
-            }
-        }
-    }
-    for (i, o) in touch.iter().filter_map(|&i| Some((i, occs.get(i)?))) {
-        if o.rmw.iter().any(|(r, _)| *r == v) {
-            sets.union(n + i, i);
-        }
-        if o.pins_all || o.machine.contains(&v) {
-            sets.union(i, machine);
-        }
-        if o.writes_all && nodes.get(i).is_some_and(|x| x.form == Form::Machine) {
-            sets.union(n + i, machine);
-        }
-    }
-    if live_out.contains(&v) {
-        sets.union(EXIT, machine);
-    }
-    for &i in touch.iter().chain(std::iter::once(&EXIT)) {
-        let real = occs.get(i).is_some_and(|o| {
-            o.reads_all || o.machine.contains(&v) || o.uses.iter().any(|(u, _)| *u == v)
-        }) || (i == EXIT && live_out.contains(&v));
-        if real {
-            read.insert(sets.find(i));
-        }
-    }
-    Webs {
-        sets,
-        n,
-        read,
-        live,
-    }
-}
-
 /// The parts of a function's text.
 #[derive(Debug)]
 pub(super) struct Parts<'t> {
@@ -1054,15 +916,16 @@ fn fold(text: &str) -> Option<String> {
     let t = Text::read(text, |n| is_var_name(n) || splits(n))?;
     let ret = return_type(&t.parts.head);
     let mut plans: Vec<Plan> = Vec::new();
+    let mut webs = Webs::over(t.graph.nodes.len());
     for &v in &t.tracked {
         let Some(ty) = t.vars.names.get(v).and_then(|n| t.types.get(n)) else {
             continue;
         };
-        for (def, uses) in t.single_def_webs(v) {
+        for (def, uses) in t.single_def_webs(v, &mut webs) {
             plans.extend(t.plan(def, &uses, ty, ret.as_deref()));
         }
     }
-    plans.extend(t.merges());
+    plans.extend(t.merges(&mut webs));
     let mut edits: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     let mut touched: BTreeSet<usize> = BTreeSet::new();
@@ -1449,20 +1312,21 @@ impl<'t> Text<'t> {
         self.touch.get(v).map_or(&[][..], Vec::as_slice)
     }
 
-    /// The webs of one variable over what the nodes still do.
+    /// Finds the webs of one variable over what the nodes still do.
     ///
     /// # Arguments
     ///
     /// * `v` - The variable.
-    fn webs(&self, v: usize) -> Webs {
-        webs_of(
+    /// * `webs` - Where they go, over the graph's nodes.
+    fn webs(&self, v: usize, webs: &mut Webs) {
+        webs.of(
             v,
             &self.graph.nodes,
             &self.preds,
             &self.occs,
             &self.live_out,
             self.nodes_of(v),
-        )
+        );
     }
 
     /// Drops one round of definitions nothing reads.
@@ -1484,12 +1348,13 @@ impl<'t> Text<'t> {
     /// Whether anything was dropped, which can leave more dead.
     fn drop_dead(&mut self, round: u8, last_change: &mut [u8]) -> bool {
         let mut changed = false;
+        let mut w = Webs::over(self.graph.nodes.len());
         for &v in &self.tracked {
             let touch = &self.touch[v];
             if round > 1 && !touch.iter().any(|&i| last_change[i] >= round - 1) {
                 continue;
             }
-            let mut w = self.webs(v);
+            self.webs(v, &mut w);
             for &i in touch {
                 let (Some(node), Some(o)) = (self.graph.nodes.get(i), self.occs.get(i)) else {
                     continue;
@@ -1550,8 +1415,9 @@ impl<'t> Text<'t> {
     /// order.
     fn seen(&self) -> Vec<Seen> {
         let mut seen: Vec<Seen> = Vec::new();
+        let mut w = Webs::over(self.graph.nodes.len());
         for &v in &self.tracked {
-            let mut w = self.webs(v);
+            self.webs(v, &mut w);
             for (i, o) in self
                 .nodes_of(v)
                 .iter()
@@ -1774,11 +1640,12 @@ impl<'t> Text<'t> {
     /// # Arguments
     ///
     /// * `v` - The variable.
+    /// * `w` - Where its webs are found ([`Text::webs`]).
     ///
     /// # Returns
     ///
     /// Each web's defining node and its reads: node and token.
-    fn single_def_webs(&self, v: usize) -> Vec<(usize, Vec<(usize, usize)>)> {
+    fn single_def_webs(&self, v: usize, w: &mut Webs) -> Vec<(usize, Vec<(usize, usize)>)> {
         /// One web's definitions and reads, as found.
         #[derive(Debug, Default)]
         struct Web {
@@ -1789,7 +1656,7 @@ impl<'t> Text<'t> {
             /// Whether a compound assignment writes it.
             rmw: bool,
         }
-        let mut w = self.webs(v);
+        self.webs(v, w);
         let mut webs: BTreeMap<usize, Web> = BTreeMap::new();
         for (i, o) in self
             .nodes_of(v)
@@ -2052,10 +1919,14 @@ impl<'t> Text<'t> {
     /// Only this pass's own variables of one type merge; a register's name
     /// is never spread.
     ///
+    /// # Arguments
+    ///
+    /// * `w` - Where each target's webs are found ([`Text::webs`]).
+    ///
     /// # Returns
     ///
     /// The merges, at most one per copy line.
-    fn merges(&self) -> Vec<Plan> {
+    fn merges(&self, w: &mut Webs) -> Vec<Plan> {
         let mut out = Vec::new();
         for (c, node) in self.graph.nodes.iter().enumerate() {
             let (Some(line), Some(a)) = (node.line, self.assigns.get(c).and_then(Option::as_ref))
@@ -2082,7 +1953,7 @@ impl<'t> Text<'t> {
                 continue;
             };
             for &(av, tok) in &o.defs {
-                if let Some(plan) = self.merge(c, (av, tok), b, b_name, a) {
+                if let Some(plan) = self.merge(c, (av, tok), b, b_name, a, w) {
                     out.push(plan);
                     break;
                 }
@@ -2100,6 +1971,7 @@ impl<'t> Text<'t> {
     /// * `b` - The copied variable.
     /// * `b_name` - Its name.
     /// * `copy` - The copy's assignment.
+    /// * `w` - Where the target's webs are found ([`Text::webs`]).
     fn merge(
         &self,
         c: usize,
@@ -2107,6 +1979,7 @@ impl<'t> Text<'t> {
         b: usize,
         b_name: &str,
         copy: &Assign,
+        w: &mut Webs,
     ) -> Option<Plan> {
         let (av, tok) = target;
         let a_name = self.vars.names.get(av)?;
@@ -2128,7 +2001,7 @@ impl<'t> Text<'t> {
         {
             return None;
         }
-        let mut w = self.webs(av);
+        self.webs(av, w);
         let root = w.def_at(c);
         if w.pinned(root) {
             return None;
@@ -2141,7 +2014,7 @@ impl<'t> Text<'t> {
                 self.graph
                     .nodes
                     .get(m)
-                    .is_some_and(|x| x.succ.iter().any(|s| w.live.get(*s) == Some(&true)))
+                    .is_some_and(|x| x.succ.iter().any(|s| w.live_at(*s)))
             });
         if clash {
             return None;
