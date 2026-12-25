@@ -278,6 +278,17 @@ pub(super) trait Rig: Bench {
         None
     }
 
+    /// Tells whether stepping the instruction at an address moves control
+    /// and changes nothing else, so a step needs no copy of the machine. A
+    /// machine that does not say answers `false`.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The address.
+    fn only_jumps(&self, _at: u64) -> bool {
+        false
+    }
+
     /// Writes a run of bytes of memory before a run, as [`Bench::poke`]
     /// writes each one.
     ///
@@ -307,6 +318,10 @@ impl Rig for Emulator<'_> {
 
     fn thread_block(&self) -> Option<ThreadBlock> {
         Some(Emulator::thread_block(self))
+    }
+
+    fn only_jumps(&self, at: u64) -> bool {
+        Emulator::only_jumps(self, at)
     }
 
     fn poke_run(&mut self, at: u64, bytes: &[u8]) {
@@ -3190,7 +3205,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let frame = (sp0, rsp, mask);
         let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
         lose_frame_writes(&written, w.defs.get(b), said, frame, &mut text.lost);
-        let taken = Self::taken(&emu, end);
+        let taken = Self::taken(&mut emu, end);
         let mut t = Trial {
             emu,
             text,

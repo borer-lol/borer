@@ -2049,3 +2049,57 @@ fn every_write_over_the_trusted_flags_slot_ends_its_trust() {
     }
     assert!(trusted.is_empty(), "still trusted after {trusted:?}");
 }
+
+/// Stepping a jump [`Emulator::only_jumps`] admits leaves the machine as it
+/// was, under every setting of the flags.
+///
+/// A `loop`, which counts down `rcx`, is not admitted, and neither is a
+/// jump the run or a poke has written another instruction over.
+///
+/// # Panics
+///
+/// When a step changes a register, a flag or memory, or an instruction is
+/// admitted or refused against what it does.
+#[test]
+fn a_jump_stepped_in_place_changes_nothing() {
+    for op in (0x70..=0x7f).chain([0xe3]) {
+        let p = image(&[op, 0x02, 0x90, 0x90, 0xc3], &[]);
+        for draw in 0..96u64 {
+            let mut emu = Emulator::new(&p, 1).expect("emulator");
+            emu.flags_zero = draw & 1 != 0;
+            emu.flags_carry = draw & 2 != 0;
+            emu.flags_sign = draw & 4 != 0;
+            emu.flags_parity = draw & 8 != 0;
+            emu.flags_over = [None, Some(false), Some(true)][usize::from(lo8(draw >> 5))];
+            emu.set_register("rcx", (draw >> 4) & 1);
+            let state = |e: &Emulator<'_>| {
+                let flags = [e.flags_zero, e.flags_carry, e.flags_sign, e.flags_parity];
+                (
+                    e.regs,
+                    flags,
+                    e.flags_over,
+                    e.flags_df,
+                    e.xmm,
+                    format!("{:?}", e.mem),
+                )
+            };
+            let before = state(&emu);
+            assert!(emu.only_jumps(0x1000), "{op:#x}");
+            emu.stop_at(Some(0x1004));
+            let stop = emu.run(0x1000).stop;
+            assert!(
+                matches!(stop, Stop::Stopped(_) | Stop::Budget | Stop::Unmodeled(_)),
+                "{op:#x}: {stop}"
+            );
+            assert_eq!(state(&emu), before, "{op:#x} under {draw:#x}");
+        }
+    }
+    for op in 0xe0..=0xe2 {
+        let p = image(&[op, 0x02, 0x90, 0x90, 0xc3], &[]);
+        assert!(!Emulator::new(&p, 1).expect("emulator").only_jumps(0x1000));
+    }
+    let p = image(&[0x74, 0x02, 0x90, 0x90, 0xc3], &[]);
+    let mut emu = Emulator::new(&p, 1).expect("emulator");
+    emu.poke(0x1000, 0x50);
+    assert!(!emu.only_jumps(0x1000), "a push is written over the jump");
+}
