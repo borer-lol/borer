@@ -131,6 +131,9 @@ pub(in crate::analysis::decompile) struct Asked {
     /// ([`Exec::escape_floor`]). A lift that only lowers it asks nothing:
     /// lowered again to the same offset, it stays as it is.
     pub(in crate::analysis::decompile) floor: bool,
+    /// Which slots are read after the block ([`Exec::read_later`]), which
+    /// only the second dataflow round knows.
+    pub(in crate::analysis::decompile) past_calls: bool,
 }
 
 /// The outgoing stack words a call shows as its arguments, counted up from
@@ -486,8 +489,22 @@ impl Exec<'_, '_> {
     /// Returns the lowest frame offset whose address escaped so far, and
     /// notes that the block's lift depends on it ([`Asked::floor`]).
     pub(super) fn escape_floor(&self) -> Option<i64> {
-        self.asked.set(Asked { floor: true });
+        self.asked.set(Asked {
+            floor: true,
+            ..self.asked.get()
+        });
         self.ctx.escape_floor
+    }
+
+    /// Returns the slots read after each block and this block's row in them
+    /// ([`BlockFacts::past_calls`]), and notes that the block's lift depends
+    /// on them ([`Asked::past_calls`]).
+    fn read_later(&self) -> Option<(&PastCalls, usize)> {
+        self.asked.set(Asked {
+            past_calls: true,
+            ..self.asked.get()
+        });
+        self.past_calls
     }
 
     /// Tells whether a callee may reach bytes of a slot: its last store
@@ -547,7 +564,7 @@ impl Exec<'_, '_> {
     /// block's row in them; `None` where every slot counts as read, as in the
     /// middle of a block.
     fn past_call(&self) -> Option<(&PastCalls, usize)> {
-        self.past_calls.filter(|_| self.ahead.is_last())
+        self.ahead.is_last().then(|| self.read_later()).flatten()
     }
 
     /// Tells whether a slot's value ends at a call: the call loses it
@@ -581,8 +598,13 @@ impl Exec<'_, '_> {
     /// * `o` - The slot's offset.
     /// * `rendered` - The stack words the call shows as arguments.
     pub(super) fn handed_over(&self, o: i64, rendered: StackWords) -> bool {
-        let taken = self.past_call().filter(|_| rendered.shown > 0);
-        let Some((slots, b)) = taken else {
+        if rendered.shown == 0
+            || !self.env.vals.contains_key(&Key::Slot(o))
+            || !self.taken_whole(o, rendered.shown)
+        {
+            return false;
+        }
+        let Some((slots, b)) = self.past_call() else {
             return false;
         };
         let read = if self.taken_whole(o, rendered.stated) {
@@ -590,9 +612,7 @@ impl Exec<'_, '_> {
         } else {
             &slots.lost
         };
-        self.env.vals.contains_key(&Key::Slot(o))
-            && self.taken_whole(o, rendered.shown)
-            && !read.contains(b, o)
+        !read.contains(b, o)
     }
 
     /// Tells whether every byte of a slot's last store lies in the first
@@ -627,7 +647,7 @@ impl Exec<'_, '_> {
     /// * `rendered` - The stack words the call shows as arguments.
     fn left_to_callee(&self, o: i64, rendered: StackWords) -> bool {
         self.rendered_arg(o, rendered.shown)
-            && (self.past_calls.is_none() || self.handed_over(o, rendered))
+            && (self.read_later().is_none() || self.handed_over(o, rendered))
     }
 
     /// Tells whether a call may change what a pending value reads: memory, or
@@ -667,7 +687,7 @@ impl Exec<'_, '_> {
             let escaped = self.env.callee_reach(self.ctx.conv, 0);
             !self.taken_whole(o, rendered.stated) && escaped.covers(o, self.stored_end(o))
         };
-        self.past_calls.is_some() && self.rendered_arg(o, rendered.shown) && (read() || local())
+        self.rendered_arg(o, rendered.shown) && self.read_later().is_some() && (read() || local())
     }
 
     /// Returns how many stack words the call being lifted passes.

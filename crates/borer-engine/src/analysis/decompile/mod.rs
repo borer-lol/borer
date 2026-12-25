@@ -1463,26 +1463,26 @@ fn decompile_in<L: Lifter>(
     ctx.rebase_flags = vec![None; code.len()];
     let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);
-    let (_, _, mut recorded, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[]);
+    let (mut first, lifts) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[], None);
     let params = header::params::<L>(&ctx, f, &shape, &code, &succs);
     ctx.float_params = params.floats.clone();
     ctx.frame.solve(&ctx.overlay.choices);
     ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
-    settle_slots(&mut ctx, &mut live, &mut recorded, &succs, &plan)?;
-    let edges = block_assumptions::<L>(&ctx, &code, &preds, &recorded);
-    let (in_envs, processed, recorded, assumes) =
-        dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);
+    settle_slots(&mut ctx, &mut live, &mut first.recorded, &succs, &plan)?;
+    let edges = block_assumptions::<L>(&ctx, &code, &preds, &first.recorded);
+    let earlier = Some((first, lifts));
+    let (round, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges, earlier);
     lap.end(crate::timing::Step::Lift);
     (!crate::cancel::Cancel::raised()).then_some(())?;
 
     let vector_saves =
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
-            recorded[test].branch_const.is_none() && unread_elsewhere(&recorded, save)
+            round.recorded[test].branch_const.is_none() && unread_elsewhere(&round.recorded, save)
         });
     let (succs_live, preds_live) = live_edges(
         analysis,
         blocks,
-        &recorded,
+        &round.recorded,
         (&succs, &preds),
         at,
         vector_saves,
@@ -1500,10 +1500,10 @@ fn decompile_in<L: Lifter>(
         cycles: vec![Cycles::of(&succs_live)],
         succs: succs_live,
         preds: preds_live,
-        in_envs: &in_envs,
+        in_envs: &round.ins,
         live: &live,
-        processed: &processed,
-        assumes: &assumes,
+        processed: &round.processed,
+        assumes: &round.assumes,
         emitted: vec![false; n],
         dead: vec![false; n],
         twins,
@@ -1552,7 +1552,7 @@ fn decompile_in<L: Lifter>(
         succs: st.succs.clone(),
     };
     let mut body = String::new();
-    if let Some(joined) = in_envs.get(entry_block) {
+    if let Some(joined) = round.ins.get(entry_block) {
         let names = ctx.names();
         for (k, v) in &L::entry_env(&ctx).vals {
             if !joined.vals.contains_key(k) && live.is_live(entry_block, *k) {
@@ -2025,9 +2025,9 @@ fn decompile_in<L: Lifter>(
     let witness = kept.has(Kept::WITNESS).then(|| {
         Box::new(replay::Witness {
             code: L::witness(code),
-            ins: in_envs,
-            processed,
-            assumes,
+            ins: round.ins,
+            processed: round.processed,
+            assumes: round.assumes,
             live,
             param_names: names.params(params.len()),
             emitted,
@@ -2042,8 +2042,8 @@ fn decompile_in<L: Lifter>(
                 .into_iter()
                 .chain(std::mem::take(&mut ctx.dispatches))
                 .collect(),
-            escapes: recorded.iter().map(|r| r.escapes).collect(),
-            defs: recorded.into_iter().map(|r| r.stores).collect(),
+            escapes: round.recorded.iter().map(|r| r.escapes).collect(),
+            defs: round.recorded.into_iter().map(|r| r.stores).collect(),
             seh_frame: ctx.seh_frame,
             slot_bits: ctx
                 .slot_types
