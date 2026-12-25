@@ -362,21 +362,20 @@ pub(super) fn emit_block<L: Lifter>(
             let els_is_copy = els.dups.contains(&f);
             let then_first = target_first(st, ctx, (&then, t, then_ok), (&els, f, els_ok));
             if then_first {
+                let cond = guard.render(&names, Side::Target);
+                drop(names);
                 let mut buf = String::new();
                 emit_run(ctx, st, &then, st.start_of(f), None, &mut buf, depth + 1);
-                push_if(
-                    out,
-                    &guard.render(&names, Side::Target),
-                    &buf,
-                    guard.calls(),
-                );
+                push_if(out, &cond, &buf, guard.calls());
                 let _ = writeln!(out, "{}", goto(st.start(f)));
                 return f;
             }
             if els_ok {
+                let cond = guard.render(&names, Side::Fall);
+                drop(names);
                 let mut buf = String::new();
                 emit_run(ctx, st, &els, st.start_of(t), None, &mut buf, depth + 1);
-                push_if(out, &guard.render(&names, Side::Fall), &buf, guard.calls());
+                push_if(out, &cond, &buf, guard.calls());
                 let _ = writeln!(out, "{}", goto(st.start(t)));
                 return t;
             }
