@@ -1955,7 +1955,6 @@ impl<'a> Emulator<'a> {
                 self.fpu_trig(m);
                 Ok(None)
             }
-            _ if let Some(pops) = fpu_compare_pops(m) => self.fpu_compare(i, m, pops),
             Mnemonic::Fnstsw | Mnemonic::Fstsw if i.op0_register() == Register::AX => {
                 self.set_reg_sized(Register::AX, self.fpu_status());
                 Ok(None)
@@ -2085,6 +2084,7 @@ impl<'a> Emulator<'a> {
             }
             other => self
                 .vector_op(i, other)
+                .or_else(|| fpu_compare_pops(m).map(|pops| self.fpu_compare(i, m, pops)))
                 .unwrap_or_else(|| Err(Stop::Unmodeled(format!("{other:?}")))),
         }
     }
