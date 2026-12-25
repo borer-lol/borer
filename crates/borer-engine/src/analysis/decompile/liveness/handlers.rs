@@ -430,6 +430,10 @@ impl Walk {
     /// One an instruction computes another value from (`add rdx, rax`) may be
     /// anywhere after it.
     ///
+    /// A 32-bit funclet that moves `ebp` was handed the end of its parent's
+    /// registration, not the parent's `ebp` (LLVM's start with `add ebp,
+    /// 12`), and nothing here states which slot that is, so it may read any.
+    ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
@@ -484,6 +488,9 @@ impl Walk {
         }
         for r in used.iter().filter(|u| lift::access_writes(u.access())) {
             let r = r.register().full_register();
+            if self.bitness == 32 && r == Register::RBP {
+                out.reach(i64::MIN);
+            }
             held.frame.remove(&r);
             held.index.remove(&r);
         }
@@ -570,4 +577,72 @@ fn frame_accesses(
         out.reach(i64::MIN);
     }
     Some(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Accesses, Register, frame_accesses};
+    use crate::analysis::decompile::new_ctx;
+    use crate::analysis::decompile::verify_testing::{AT, image};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::program::Arch;
+
+    /// Returns the fixed accesses, each with its length, and the lowest
+    /// offset anything else reads from, of a 32-bit funclet handed an `ebp`
+    /// that points at slot offset -4.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - Its instructions.
+    fn accesses_32(body: &[u8]) -> (Vec<(i64, i64)>, Option<i64>) {
+        let mut code = body.to_vec();
+        code.resize(body.len().next_multiple_of(4), 0xcc);
+        let words = code.as_chunks::<4>().0.iter().copied();
+        let p = image(
+            Arch::X86,
+            &words.map(u32::from_le_bytes).collect::<Vec<_>>(),
+        );
+        let analysis = Analysis::compute(&p);
+        let overlay = Overlay::default();
+        let f = analysis.function(AT).expect("the entry is a function");
+        let starts = f.blocks.iter().map(|b| b.start).collect();
+        let ctx = new_ctx(&p, &analysis, &overlay, f, 32, starts, &[]);
+        let mut out = Accesses::default();
+        frame_accesses(&ctx, f, (Register::RBP, -4), &mut out).expect("nothing cancels it");
+        (out.named.into_iter().collect(), out.from)
+    }
+
+    /// A 32-bit funclet names a slot only off the `ebp` it was handed, and
+    /// an index bounds its reads only when it is small: a 32-bit write
+    /// proves nothing there.
+    #[test]
+    fn a_32_bit_funclet_names_no_slot_by_a_guess() {
+        let named = [
+            0x8b, 0x45, 0xec, // ASM: mov eax, [ebp-0x14]
+            0xc3, // ASM: ret
+        ];
+        let moved = [
+            0x83, 0xc5, 0x0c, // ASM: add ebp, 12
+            0x8b, 0x45, 0xec, // ASM: mov eax, [ebp-0x14]
+            0xc3, // ASM: ret
+        ];
+        let copied = [
+            0x89, 0xc8, // ASM: mov eax, ecx
+            0x8b, 0x44, 0x85, 0xe0, // ASM: mov eax, [ebp+eax*4-0x20]
+            0xc3, // ASM: ret
+        ];
+        let widened = [
+            0x0f, 0xb6, 0xc1, // ASM: movzx eax, cl
+            0x8b, 0x44, 0x85, 0xe0, // ASM: mov eax, [ebp+eax*4-0x20]
+            0xc3, // ASM: ret
+        ];
+        assert_eq!(accesses_32(&named), (vec![(-0x18, 4)], None));
+        assert_eq!(accesses_32(&moved).1, Some(i64::MIN));
+        assert_eq!(accesses_32(&copied), (vec![], Some(i64::MIN)));
+        assert_eq!(accesses_32(&widened), (vec![], Some(-0x24)));
+    }
 }
