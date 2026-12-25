@@ -141,6 +141,19 @@ fn address_bits(i: &Instruction, bits: u32) -> u32 {
         })
 }
 
+/// Returns operand `n`'s immediate as a 32-bit operation reads it.
+///
+/// `Instruction::immediate32` gives one the encoding holds in a byte without
+/// its sign: 255 for the -1 of `cmp edx, -1`.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+/// * `n` - The index of an immediate operand.
+pub(crate) fn immediate_dword(i: &Instruction, n: u32) -> u32 {
+    crate::num::lo32(i.immediate(n))
+}
+
 /// Returns the predicate from an SSE or VEX floating-point comparison.
 /// Legacy instructions use three low bits, VEX uses five.
 ///

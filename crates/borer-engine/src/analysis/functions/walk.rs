@@ -28,7 +28,9 @@ use super::{
 };
 use crate::analysis::{BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, is_imm};
 use crate::fxmap::{FxHashMap, FxHashSet};
-use crate::isa::x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use crate::isa::x86::{
+    Code, FlowControl, Instruction, Mnemonic, OpKind, Register, immediate_dword,
+};
 use crate::program::{Program, SymbolKind};
 use smallvec::SmallVec;
 
@@ -1820,7 +1822,7 @@ pub(super) fn walk_function(
                     OpKind::Immediate32 | OpKind::Immediate8to32
                 )
             {
-                let table = instr.immediate(0) & 0xffff_ffff;
+                let table = u64::from(immediate_dword(&instr, 0));
                 let roots = seh_scope_roots(program, table, entry);
                 if trace_seeds() && !roots.is_empty() {
                     eprintln!("scope table {table:#x} of {entry:#x}: {roots:x?}");
@@ -1848,7 +1850,7 @@ pub(super) fn walk_function(
                     || (matches!(
                         instr.op1_kind(),
                         OpKind::Immediate32 | OpKind::Immediate8to32
-                    ) && matches!(instr.immediate(1) & 0xffff_ffff, 0xffff_fffe | 0..=0x3f)))
+                    ) && matches!(immediate_dword(&instr, 1), 0xffff_fffe | 0..=0x3f)))
             {
                 trylevel_at = Some(next);
             }

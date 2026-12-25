@@ -13,7 +13,6 @@ use crate::isa::x86::{
     Code, ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
     OpKind, Register,
 };
-use crate::num::lo32;
 use crate::program::{BinaryFormat, Program, SymbolKind};
 
 /// Most instructions in an MSVC epilogue helper: the unlink, the pops, the
@@ -276,7 +275,7 @@ pub(super) fn sets_nonzero_status(
             return i.mnemonic() == Mnemonic::Mov
                 && i.op0_kind() == OpKind::Register
                 && is_imm(i.op1_kind())
-                && lo32(i.immediate(1)) != 0;
+                && crate::isa::x86::immediate_dword(i, 1) != 0;
         }
     }
     false
@@ -552,7 +551,7 @@ pub(crate) fn frame_helper_name(program: &Program, bitness: u32, va: u64) -> Opt
             first.op0_kind(),
             OpKind::Immediate8to32 | OpKind::Immediate32
         )
-        && first.immediate(0) & 0xffff_ffff == 0xffff_ffff;
+        && crate::isa::x86::immediate_dword(&first, 0) == u32::MAX;
     let pushes_fs0 = second.mnemonic() == Mnemonic::Push
         && second.op0_kind() == OpKind::Memory
         && second.segment_prefix() == Register::FS
