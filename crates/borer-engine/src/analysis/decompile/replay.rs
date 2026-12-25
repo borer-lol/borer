@@ -3540,6 +3540,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// pending or named slot it reads, and the stack pointer; after a call
     /// only the registers the callee keeps.
     ///
+    /// A general register is compared up to the width something reads it
+    /// at. A vector register is compared over both halves, but for the upper
+    /// half of one the text names by a variable typed a float
+    /// ([`Witness::reg_ty`]) where nothing in the function reads that half
+    /// ([`Lanes::reads_upper`]). Such a variable is a `float`, a `double` or
+    /// the word an argument declares it as, with no upper half in C. Any
+    /// other value keeps the claim though the machine reads 64 bits of it:
+    /// C may compute with the bits above, as `*(uint128_t*)a1 >> 32` does.
+    ///
+    /// [`Lanes::reads_upper`]: super::lanes::Lanes::reads_upper
+    ///
     /// # Arguments
     ///
     /// * `t` - The state at the block's end.
@@ -3629,22 +3640,6 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 };
                 if let Some(v) = whole {
                     let machine = t.emu.vector(n);
-                    if let Some(nb) = narrow {
-                        self.compare(
-                            t,
-                            out,
-                            start,
-                            at,
-                            Claim::Register,
-                            || format!("xmm{n} at {succ:#x}"),
-                            Some(low64(v)),
-                            low64(machine),
-                            nb,
-                            false,
-                            shown,
-                        );
-                        continue;
-                    }
                     self.compare(
                         t,
                         out,
@@ -3654,10 +3649,20 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         || format!("xmm{n} at {succ:#x}"),
                         Some(low64(v)),
                         low64(machine),
-                        64,
+                        narrow.unwrap_or(64),
                         false,
                         shown,
                     );
+                    let named = match held {
+                        Some(Expr::Var(v)) => Some(*v),
+                        Some(_) => None,
+                        None => Some(k),
+                    };
+                    let scalar = named.is_some_and(|v| w.reg_ty.contains_key(&v));
+                    let unread = matches!(k, Key::Reg(r) if !w.live.lanes.reads_upper(r));
+                    if narrow.is_some() || (scalar && unread) {
+                        continue;
+                    }
                     self.compare(
                         t,
                         out,

@@ -1437,7 +1437,7 @@ fn decompile_in<L: Lifter>(
         }),
     }
     .filter(|_| bitness == 64 || ctx.ret_sse);
-    ctx.lanes = L::lanes(&code, ret_width);
+    ctx.lanes = L::lanes(&code, ret_width, ctx.conv);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
         let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());
