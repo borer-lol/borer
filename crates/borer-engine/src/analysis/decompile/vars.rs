@@ -26,11 +26,13 @@
 //! and no value moves into or out of the region.
 
 use super::lexer::{Lex, Line, Tok, lex};
-use super::traces::{Handler, Stmt, blank, statements};
+use super::traces::{Handler, Stmt, statements};
 use super::*;
 
+mod source;
 mod webs;
 
+use source::{FreshNames, Rewrite, Source};
 use webs::Webs;
 
 /// Most nodes times tracked variables one text is analysed for: the
@@ -460,17 +462,17 @@ struct Assign {
 
 /// What the tracked variables are and how the text reads them.
 #[derive(Debug)]
-struct Vars {
+struct Vars<'t> {
     /// The tracked names, by index.
-    names: Vec<String>,
+    names: &'t [String],
     /// Each tracked name's index.
-    index: BTreeMap<String, usize>,
+    index: &'t BTreeMap<String, usize>,
     /// Variables this leaves alone: their address is taken, or an
     /// expression assigns them inside itself.
     unsafe_vars: BTreeSet<usize>,
 }
 
-impl Vars {
+impl Vars<'_> {
     /// The tracked variable token `k` of a line names, if it names one.
     ///
     /// A field after `->` or `.` and a part of a qualified name are not
@@ -548,7 +550,7 @@ impl Vars {
 ///
 /// The reads and writes, and the assignment a statement makes.
 fn occs(
-    vars: &Vars,
+    vars: &Vars<'_>,
     node: &Node,
     l: Option<&Line<'_>>,
     bad: &mut BTreeSet<usize>,
@@ -836,14 +838,8 @@ fn floating(ty: &str) -> bool {
 /// The text with webs as variables, or unchanged when it holds nothing to
 /// split or a shape this does not read.
 pub(super) fn split_webs(text: &str) -> String {
-    let mut out = split(text).unwrap_or_else(|| text.to_owned());
-    for _ in 0..FOLDS {
-        match fold(&out) {
-            Some(next) => out = next,
-            None => break,
-        }
-    }
-
+    let split = split(text).unwrap_or_else(|| text.to_owned());
+    let out = fold(&split, FOLDS).unwrap_or(split);
     if out == text {
         return out;
     }
@@ -863,26 +859,30 @@ const REACH: usize = 8;
 ///
 /// * `text` - A decompiled function.
 fn split(text: &str) -> Option<String> {
-    let mut t = Text::read(text, splits)?;
+    let source = Source::read(text, splits)?;
+    let (rewrite, fresh_of) = renamed(&source)?;
+    let respelled = source.respelled(rewrite.edits, &rewrite.gone);
+    let mut next: Source<'_> = source;
+    next.change(&respelled, &rewrite.gone);
+    Some(next.written(&fresh_of))
+}
+
+/// Drops what nothing reads in a text and names its webs ([`Text::rename`]).
+///
+/// # Arguments
+///
+/// * `source` - The text.
+fn renamed(source: &Source<'_>) -> Option<(Rewrite, FreshNames)> {
+    let mut t = Text::of(source)?;
     let mut last_change = vec![0; t.graph.nodes.len()];
     for round in 1..=ROUNDS {
         if !t.drop_dead(round, &mut last_change) {
             break;
         }
     }
-    t.rename(text.ends_with('\n'))
+    t.rename()
 }
 
-/// One round of folding: each single-use temporary into its use, each
-/// constant into the uses that convert it.
-///
-/// # Arguments
-///
-/// * `text` - A decompiled function, its webs split.
-///
-/// # Returns
-///
-/// The folded text, or `None` when nothing folds.
 /// Tells whether a condition's line short-circuits before token `k`: a
 /// `&&` or `||` ahead of the use, at any depth, can skip evaluating it.
 ///
@@ -900,19 +900,64 @@ fn short_circuits_before(l: &Line<'_>, k: usize) -> bool {
         .any(|t| t.lex == Lex::Punct && matches!(l.text.get(t.at..t.end), Some("&&" | "||")))
 }
 
-/// Folds the single-use definitions it can into their reads, and the
-/// copies whose sources read the same.
+/// Folds the single-use definitions into their reads, and the copies whose
+/// sources read the same, round after round until nothing folds.
 ///
 /// # Arguments
 ///
-/// * `text` - A decompiled function.
+/// * `text` - A decompiled function, its webs split.
+/// * `rounds` - The most rounds.
 ///
 /// # Returns
 ///
 /// The folded text, or `None` when nothing folds.
-fn fold(text: &str) -> Option<String> {
-    let t = Text::read(text, |n| is_var_name(n) || splits(n))?;
-    let ret = return_type(&t.parts.head);
+fn fold(text: &str, rounds: usize) -> Option<String> {
+    let source = Source::read(text, |n| is_var_name(n) || splits(n))?;
+    let ret = return_type(&source.head);
+    settle(source, ret.as_deref(), rounds)
+}
+
+/// Runs the rounds of [`fold`] left on a text already read.
+///
+/// A round reads again only the lines the last one rewrote. The text is
+/// written once, after the last round: a name's declaration goes when a
+/// line that named it changed and no line names it at the end, as no fold
+/// brings back a name the body lost.
+///
+/// # Arguments
+///
+/// * `source` - The text as the rounds before left it.
+/// * `ret` - The function's return type, if the signature says.
+/// * `rounds` - The rounds left.
+///
+/// # Returns
+///
+/// The folded text, or `None` when no round folded anything.
+fn settle(source: Source<'_>, ret: Option<&str>, rounds: usize) -> Option<String> {
+    let left = rounds.checked_sub(1);
+    let round = left.and_then(|left| Some((left, folds(&source, ret)?)));
+    let Some((left, rewrite)) = round else {
+        return source.changed().then(|| source.written(&BTreeMap::new()));
+    };
+    let respelled = source.respelled(rewrite.edits, &rewrite.gone);
+    let mut next: Source<'_> = source;
+    next.change(&respelled, &rewrite.gone);
+    settle(next, ret, left)
+}
+
+/// Plans one round of folding: each single-use temporary into its use, each
+/// constant into the uses that convert it, each copy into its source.
+///
+/// # Arguments
+///
+/// * `source` - The text.
+/// * `ret` - The function's return type, if the signature says.
+///
+/// # Returns
+///
+/// What the round rewrites, or `None` when nothing folds.
+fn folds(source: &Source<'_>, ret: Option<&str>) -> Option<Rewrite> {
+    let t = Text::of(source)?;
     let mut plans: Vec<Plan> = Vec::new();
     let mut webs = Webs::over(t.graph.nodes.len());
     for &v in &t.tracked {
@@ -920,12 +965,11 @@ fn fold(text: &str) -> Option<String> {
             continue;
         };
         for (def, uses) in t.single_def_webs(v, &mut webs) {
-            plans.extend(t.plan(def, &uses, ty, ret.as_deref()));
+            plans.extend(t.plan(def, &uses, ty, ret));
         }
     }
     plans.extend(t.merges(&mut webs));
-    let mut edits: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
-    let mut gone: BTreeSet<usize> = BTreeSet::new();
+    let mut out = Rewrite::default();
     let mut touched: BTreeSet<usize> = BTreeSet::new();
     for plan in plans {
         let lines: BTreeSet<usize> = std::iter::once(plan.line)
@@ -935,23 +979,17 @@ fn fold(text: &str) -> Option<String> {
             continue;
         }
         touched.extend(&lines);
-        match plan.cut {
-            Some((at, end)) => edits
-                .entry(plan.line)
-                .or_default()
-                .push((at, end, String::new())),
-            None => {
-                gone.insert(plan.line);
-            }
+        if let Some((at, end)) = plan.cut {
+            let cuts = out.edits.entry(plan.line).or_default();
+            cuts.push((at, end, String::new()));
+        } else {
+            out.gone.insert(plan.line);
         }
         for (line, at, end, with) in plan.uses {
-            edits.entry(line).or_default().push((at, end, with));
+            out.edits.entry(line).or_default().push((at, end, with));
         }
     }
-    if touched.is_empty() {
-        return None;
-    }
-    Some(t.respell(&mut edits, &gone, &BTreeMap::new(), text.ends_with('\n')))
+    (!touched.is_empty()).then_some(out)
 }
 
 /// Numbers the variables this pass made `var1` up in the order the body
@@ -966,7 +1004,8 @@ fn fold(text: &str) -> Option<String> {
 ///
 /// The text renumbered.
 fn renumber(text: &str, before: &str) -> String {
-    let theirs: BTreeSet<&str> = names_in_order(before.lines())
+    let spells = |l: &&str| l.contains(PREFIX);
+    let theirs: BTreeSet<&str> = names_in_order(before.lines().filter(spells))
         .filter(|w| is_var_name(w))
         .collect();
     let Some(p) = parts(text) else {
@@ -974,7 +1013,7 @@ fn renumber(text: &str, before: &str) -> String {
     };
     let mut order: Vec<&str> = Vec::new();
     let mut placed: BTreeSet<&str> = BTreeSet::new();
-    for w in names_in_order(p.body.iter().copied()) {
+    for w in names_in_order(p.body.iter().copied().filter(spells)) {
         if is_var_name(w) && !theirs.contains(w) && placed.insert(w) {
             order.push(w);
         }
@@ -1087,16 +1126,16 @@ enum Place {
 /// does to them.
 #[derive(Debug)]
 struct Text<'t> {
-    /// The text's parts.
-    parts: Parts<'t>,
+    /// The lines before the body: header comments and declarations.
+    head: &'t [&'t str],
     /// The body's lines and their tokens.
-    lines: Vec<Line<'t>>,
+    lines: &'t [Line<'t>],
     /// The control flow.
     graph: Graph,
     /// Each node's predecessors.
     preds: Vec<Vec<usize>>,
     /// The tracked variables.
-    vars: Vars,
+    vars: Vars<'t>,
     /// The variables split, the unsafe ones left out.
     tracked: Vec<usize>,
     /// What each node reads and writes.
@@ -1106,7 +1145,7 @@ struct Text<'t> {
     /// The variables the exit reads.
     live_out: BTreeSet<usize>,
     /// Every declared name's type.
-    types: BTreeMap<String, String>,
+    types: &'t BTreeMap<String, String>,
     /// The nodes whose line goes.
     dropped: BTreeSet<usize>,
     /// The assignment targets that go: node and token.
@@ -1114,7 +1153,7 @@ struct Text<'t> {
     /// Per variable, ascending, every node whose reads or writes could
     /// name it ([`Text::touching`]): its own occurrences, then the nodes
     /// that read, write or pin every variable. Nodes only lose
-    /// occurrences after [`Text::read`], so the lists stay a superset.
+    /// occurrences after [`Text::of`], so the lists stay a superset.
     touch: Vec<Vec<usize>>,
 }
 
@@ -1134,42 +1173,31 @@ struct Seen {
 }
 
 impl<'t> Text<'t> {
-    /// Reads a text: its parts, its graph and what each node does to the
-    /// declared names `track` accepts.
+    /// Reads the graph of a text and what each node does to its variables.
     ///
     /// # Arguments
     ///
-    /// * `text` - A decompiled function.
-    /// * `track` - Which declared names are variables to analyse.
+    /// * `source` - The text's lines and variables.
     ///
     /// # Returns
     ///
-    /// The reading, or `None` when the text has nothing to track, holds a
-    /// shape this does not read, or is past [`WORK_MAX`].
-    fn read(text: &'t str, track: fn(&str) -> bool) -> Option<Self> {
-        let parts = parts(text)?;
-        let types = declared(parts.head.get(parts.decls..)?);
-        let names: Vec<String> = types.keys().filter(|n| track(n)).cloned().collect();
-        if names.is_empty() {
-            return None;
-        }
-        let lines: Vec<Line<'t>> = parts.body.iter().map(|t| Line::of(t)).collect();
-        let blanked: Vec<String> = parts
-            .body
-            .iter()
-            .map(|l| {
-                if l.trim_start().starts_with("/* asm") {
-                    "__asm;".to_owned()
-                } else {
-                    blank(l)
-                }
-            })
-            .collect();
-        let stmts = statements(&blanked, 0).ok()?;
+    /// The reading, or `None` when the text holds a shape this does not
+    /// read, or is past [`WORK_MAX`].
+    fn of(source: &'t Source<'t>) -> Option<Self> {
+        let Source {
+            head,
+            types,
+            names,
+            index,
+            lines,
+            blanked,
+            ..
+        } = source;
+        let stmts = statements(blanked, 0).ok()?;
         let mut graph = Graph::default();
         graph.add(None, (0, 0), Form::Entry);
         graph.add(None, (0, 0), Form::Exit);
-        let outs = graph.run(&stmts, vec![0], None, None, &lines)?;
+        let outs = graph.run(&stmts, vec![0], None, None, lines)?;
         graph.link(&outs, EXIT);
         for (from, addr) in std::mem::take(&mut graph.gotos) {
             let to = *graph.labels.get(&addr)?;
@@ -1179,12 +1207,8 @@ impl<'t> Text<'t> {
             return None;
         }
         let mut vars = Vars {
-            index: names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.clone(), i))
-                .collect(),
             names,
+            index,
             unsafe_vars: BTreeSet::new(),
         };
         let mut bad = BTreeSet::new();
@@ -1200,8 +1224,7 @@ impl<'t> Text<'t> {
             o.rmw.retain(|(v, _)| !vars.unsafe_vars.contains(v));
             o.uses.retain(|(v, _)| !vars.unsafe_vars.contains(v));
         }
-        let live_out: BTreeSet<usize> = parts
-            .head
+        let live_out: BTreeSet<usize> = head
             .iter()
             .filter_map(|h| {
                 h.strip_prefix("// hands back ")
@@ -1209,7 +1232,7 @@ impl<'t> Text<'t> {
                     .and_then(|(reg, _)| vars.index.get(reg.trim()).copied())
             })
             .collect();
-        for (thunk, reg) in parts.head.iter().filter_map(|h| {
+        for (thunk, reg) in head.iter().filter_map(|h| {
             let (name, rest) = h
                 .strip_prefix("// note: ")?
                 .split_once(" only jumps through ")?;
@@ -1239,7 +1262,7 @@ impl<'t> Text<'t> {
             .collect();
         let touch = Self::touching(&occs_of, vars.names.len());
         Some(Self {
-            parts,
+            head,
             lines,
             graph,
             preds,
@@ -1456,20 +1479,17 @@ impl<'t> Text<'t> {
     /// pin takes a new name, the dead lines and targets go, and the
     /// declarations follow.
     ///
-    /// # Arguments
-    ///
-    /// * `newline` - Whether the text ends in a newline.
-    ///
     /// # Returns
     ///
-    /// The new text, or `None` when nothing changes.
-    fn rename(&self, newline: bool) -> Option<String> {
+    /// The rewrite, and per split variable its webs' numbers and names, or
+    /// `None` when nothing changes.
+    fn rename(&self) -> Option<(Rewrite, FreshNames)> {
         let seen = self.seen();
         let taken: BTreeSet<&str> = self
             .lines
             .iter()
             .flat_map(Line::names)
-            .chain(self.parts.head.iter().flat_map(|h| tokens(h)))
+            .chain(self.head.iter().flat_map(|h| tokens(h)))
             .filter(|n| is_var_name(n))
             .collect();
         let mut named: BTreeMap<(usize, usize), (usize, String)> = BTreeMap::new();
@@ -1522,12 +1542,12 @@ impl<'t> Text<'t> {
                     .push((from.at, to.at, String::new()));
             }
         }
-        let gone_lines: BTreeSet<usize> = self
+        let gone: BTreeSet<usize> = self
             .dropped
             .iter()
             .filter_map(|&i| self.graph.nodes.get(i).and_then(|n| n.line))
             .collect();
-        let mut fresh_of: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        let mut fresh_of = FreshNames::new();
         for ((v, _), (number, name)) in &named {
             if let Some(var) = self.vars.names.get(*v) {
                 fresh_of
@@ -1536,100 +1556,7 @@ impl<'t> Text<'t> {
                     .push((*number, name.clone()));
             }
         }
-        Some(self.respell(&mut edits, &gone_lines, &fresh_of, newline))
-    }
-
-    /// Writes the text out with byte edits on its body lines, some lines
-    /// gone, and the declarations rewritten to match: a variable split into
-    /// webs declares their names at its type, and a name the body no
-    /// longer mentions is no longer declared.
-    ///
-    /// # Arguments
-    ///
-    /// * `edits` - Per body line, byte spans and what replaces each.
-    /// * `gone` - The body lines that go.
-    /// * `fresh_of` - Per split variable, its webs' numbers and names.
-    /// * `newline` - Whether the text ends in a newline.
-    fn respell(
-        &self,
-        edits: &mut BTreeMap<usize, Vec<(usize, usize, String)>>,
-        gone: &BTreeSet<usize>,
-        fresh_of: &BTreeMap<String, Vec<(usize, String)>>,
-        newline: bool,
-    ) -> String {
-        let mut body: Vec<String> = Vec::with_capacity(self.lines.len());
-        let mut respelled: Vec<usize> = Vec::new();
-        let (mut before, mut after): (BTreeSet<&str>, BTreeSet<&str>) = Default::default();
-        for (i, l) in self.lines.iter().enumerate() {
-            if gone.contains(&i) {
-                before.extend(l.names());
-                continue;
-            }
-            let mut text = l.text.to_owned();
-            if let Some(es) = edits.get_mut(&i) {
-                before.extend(l.names());
-                es.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
-                for (at, end, with) in es.iter() {
-                    if text.get(*at..*end).is_some() {
-                        text.replace_range(*at..*end, with);
-                    }
-                }
-                respelled.push(body.len());
-            } else {
-                after.extend(l.names());
-            }
-            body.push(text);
-        }
-        after.extend(names_in_order(
-            respelled
-                .iter()
-                .filter_map(|k| body.get(*k).map(String::as_str)),
-        ));
-        let gone_name = |n: &str| before.contains(n) && !after.contains(n);
-        let mut out: Vec<String> = self
-            .parts
-            .head
-            .iter()
-            .take(self.parts.decls)
-            .map(|l| (*l).to_owned())
-            .collect();
-        for line in self.parts.head.iter().skip(self.parts.decls) {
-            let global = line
-                .split_once("; //")
-                .and_then(|(decl, _)| decl.rsplit(' ').next())
-                .map(|n| n.trim_start_matches('*'));
-            if global.is_some_and(gone_name) {
-                continue;
-            }
-            let Some((ty, items)) = declaration(line) else {
-                out.push((*line).to_owned());
-                continue;
-            };
-            let mut fresh: Vec<(usize, String)> = Vec::new();
-            let mut kept: Vec<String> = Vec::new();
-            for (stars, name) in items {
-                for (number, n) in fresh_of.get(name).map_or(&[][..], Vec::as_slice) {
-                    if after.contains(n.as_str()) {
-                        fresh.push((*number, format!("{stars}{n}")));
-                    }
-                }
-                if !gone_name(name) {
-                    kept.push(format!("{stars}{name}"));
-                }
-            }
-            fresh.sort_unstable();
-            let all: Vec<String> = fresh.into_iter().map(|(_, n)| n).chain(kept).collect();
-            if !all.is_empty() {
-                out.push(format!("{ty} {};", all.join(", ")));
-            }
-        }
-        out.push(String::new());
-        out.extend(body);
-        let mut joined = out.join("\n");
-        if newline {
-            joined.push('\n');
-        }
-        joined
+        Some((Rewrite { edits, gone }, fresh_of))
     }
 
     /// The webs of a variable with exactly one definition, a plain one, and
@@ -2584,7 +2511,7 @@ mod tests {
                 "return 0;",
             ],
         );
-        let out = fold(&t).expect("folds");
+        let out = fold(&t, 1).expect("folds");
         assert_eq!(
             body(&out),
             ["if (sub_1(a1) != 0) {", "  return 1;", "}", "return 0;"],
@@ -2605,7 +2532,7 @@ mod tests {
                 "return 0;",
             ],
         );
-        assert_eq!(fold(&t), None);
+        assert_eq!(fold(&t, 1), None);
     }
 
     /// A call does not fold across a join: the label starts another
@@ -2629,7 +2556,7 @@ mod tests {
                 "return 1;",
             ],
         );
-        assert_eq!(fold(&t), None);
+        assert_eq!(fold(&t, 1), None);
     }
 
     /// A narrow variable's assignment truncates, so it folds into no
@@ -2640,7 +2567,7 @@ mod tests {
             &["uint32_t var1;"],
             &["var1 = sub_1(a1);", "sub_2(var1);", "return 0;"],
         );
-        assert_eq!(fold(&t), None);
+        assert_eq!(fold(&t, 1), None);
     }
 
     /// A variable set once to a small constant reads as the constant where
@@ -2651,7 +2578,7 @@ mod tests {
             &["uint64_t var1;"],
             &["var1 = 0;", "sub_1(a1);", "return var1;"],
         );
-        let out = fold(&t).expect("folds");
+        let out = fold(&t, 1).expect("folds");
         assert_eq!(body(&out), ["sub_1(a1);", "return 0;"], "{out}");
     }
 
@@ -2715,7 +2642,7 @@ mod tests {
                 "return 0;",
             ],
         );
-        let out = fold(&t).expect("merges");
+        let out = fold(&t, 1).expect("merges");
         assert_eq!(
             body(&out),
             [
@@ -2822,7 +2749,7 @@ mod tests {
                 "return sub_2(var1, var2);",
             ],
         );
-        assert_eq!(fold(&t), None);
+        assert_eq!(fold(&t, 1), None);
     }
 
     /// A value folds past statements that cannot change it: a sum of
@@ -2841,7 +2768,7 @@ mod tests {
                 "return 0;",
             ],
         );
-        let out = fold(&t).expect("folds");
+        let out = fold(&t, 1).expect("folds");
         assert_eq!(
             body(&out),
             [
