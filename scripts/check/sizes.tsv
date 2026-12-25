@@ -27,7 +27,7 @@ crates/borer-engine/src/analysis/decompile/expr_render.rs::render_plain#1	171
 crates/borer-engine/src/analysis/decompile/format.rs::arguments#1	115
 crates/borer-engine/src/analysis/decompile/guarded.rs::plan#1	128
 crates/borer-engine/src/analysis/decompile/helper.rs::define#1	141
-crates/borer-engine/src/analysis/decompile/interp.rs	2069
+crates/borer-engine/src/analysis/decompile/interp.rs	2063
 crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	173
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140
@@ -38,8 +38,8 @@ crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	450
 crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	108
 crates/borer-engine/src/analysis/decompile/lift/float.rs::x87#1	248
 crates/borer-engine/src/analysis/decompile/lift/pack.rs::effects_unpack_as_they_were#1	120
-crates/borer-engine/src/analysis/decompile/lift/step.rs	1511
-crates/borer-engine/src/analysis/decompile/lift/step.rs::step#1	994
+crates/borer-engine/src/analysis/decompile/lift/step.rs	1501
+crates/borer-engine/src/analysis/decompile/lift/step.rs::step#1	984
 crates/borer-engine/src/analysis/decompile/lift_a32/float.rs::vfp#1	217
 crates/borer-engine/src/analysis/decompile/lift_a32/mem.rs::memory#1	127
 crates/borer-engine/src/analysis/decompile/lift_a32/step.rs::step#1	255
@@ -55,7 +55,7 @@ crates/borer-engine/src/analysis/decompile/mir/eval.rs::value#1	116
 crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	694
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	142
 crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	104
-crates/borer-engine/src/analysis/decompile/replay.rs	2666
+crates/borer-engine/src/analysis/decompile/replay.rs	2665
 crates/borer-engine/src/analysis/decompile/replay.rs::packed_op#1	136
 crates/borer-engine/src/analysis/decompile/replay.rs::replay_effect#1	192
 crates/borer-engine/src/analysis/decompile/replay.rs::successor#1	280
