@@ -1083,11 +1083,9 @@ impl Exec<'_, '_> {
             self.write_out_for_call(r, &held);
         }
         let reach = self.env.callee_reach(self.ctx.conv, rendered.shown);
-        let passed = |k: &Key| matches!(k, Key::Slot(o) if self.left_to_callee(*o, rendered));
         let vals = self.env.vals.iter();
         let memory: Vec<Key> = vals
-            .filter(|(k, v)| outlives(k) && (v.mem_dependent() || !passed(k)))
-            .filter(|(_, v)| v.mem_dependent() || self.env.reads_reached(v, reach))
+            .filter(|(k, v)| outlives(k) && self.changed_by_call(**k, v, reach, rendered))
             .map(|(k, _)| *k)
             .collect();
         for r in memory {
