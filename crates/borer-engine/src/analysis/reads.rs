@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::fxmap::FxHashSet;
 
@@ -167,15 +167,28 @@ impl FactKey for u64 {
 }
 
 /// The FNV-1a 64-bit offset basis, where a text's fact starts.
-const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub(super) const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// The FNV-1a 64-bit prime, each byte of a text's fact multiplied in.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(super) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Folds `bytes` into the FNV-1a hash `h`.
+///
+/// # Arguments
+///
+/// * `h` - The hash so far.
+/// * `bytes` - The bytes.
+pub(super) fn fnv1a(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h = (*h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+    }
+}
 
 impl FactKey for str {
     fn fact(&self) -> u64 {
-        self.bytes()
-            .fold(FNV_BASIS, |h, b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+        let mut h = FNV_BASIS;
+        fnv1a(&mut h, self.as_bytes());
+        h
     }
 }
 
@@ -184,6 +197,28 @@ impl FactKey for String {
         self.as_str().fact()
     }
 }
+
+/// The digest of a [`Tracked`] map's entries, worked out once and gone when
+/// the map is written.
+///
+/// It follows from the entries, so two maps compare and print alike whether
+/// or not either has one.
+#[derive(Default, Clone)]
+struct Digest(OnceLock<u64>);
+
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Digest")
+    }
+}
+
+impl PartialEq for Digest {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Digest {}
 
 /// A map of an [`Overlay`] that notes what a build reads of it.
 ///
@@ -199,8 +234,11 @@ impl FactKey for String {
 )]
 #[serde(bound(deserialize = "K: serde::Deserialize<'de> + Ord, V: serde::Deserialize<'de>"))]
 pub struct Tracked<K, V, T> {
-    /// The entries.
+    /// The entries, written through [`DerefMut`] alone.
     map: BTreeMap<K, V>,
+    /// The entries' digest ([`Tracked::digest`]).
+    #[serde(skip)]
+    digest: Digest,
     /// Which field the map is.
     #[serde(skip)]
     tag: PhantomData<T>,
@@ -208,10 +246,7 @@ pub struct Tracked<K, V, T> {
 
 impl<K, V, T> Default for Tracked<K, V, T> {
     fn default() -> Self {
-        Self {
-            map: BTreeMap::new(),
-            tag: PhantomData,
-        }
+        BTreeMap::new().into()
     }
 }
 
@@ -219,6 +254,7 @@ impl<K, V, T> From<BTreeMap<K, V>> for Tracked<K, V, T> {
     fn from(map: BTreeMap<K, V>) -> Self {
         Self {
             map,
+            digest: Digest::default(),
             tag: PhantomData,
         }
     }
@@ -275,6 +311,16 @@ impl<K, V, T> Tracked<K, V, T> {
     pub(crate) const fn raw(&self) -> &BTreeMap<K, V> {
         &self.map
     }
+
+    /// Returns the digest `fold` makes of the entries, once until the map is
+    /// next written, without noting a read ([`Tracked::raw`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `fold` - Digests the entries, the same way at every call.
+    pub(crate) fn digest(&self, fold: impl FnOnce(&BTreeMap<K, V>) -> u64) -> u64 {
+        *self.digest.0.get_or_init(|| fold(&self.map))
+    }
 }
 
 impl<K, V, T: Tag> Deref for Tracked<K, V, T> {
@@ -289,6 +335,7 @@ impl<K, V, T: Tag> Deref for Tracked<K, V, T> {
 impl<K, V, T: Tag> DerefMut for Tracked<K, V, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         note_whole(T::FIELD);
+        self.digest = Digest::default();
         &mut self.map
     }
 }

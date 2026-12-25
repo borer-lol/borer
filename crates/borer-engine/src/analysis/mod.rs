@@ -31,6 +31,7 @@ mod components;
 pub(crate) use components::{components, predecessors};
 pub mod decompile;
 mod descriptors;
+mod digests;
 mod discover;
 pub mod edit;
 pub mod eh;
@@ -1489,10 +1490,10 @@ fn in_force(overlay: &Overlay) -> [u64; 4] {
     ]
 }
 
-/// Whether a fingerprint folds the name tables and what is tried with them.
+/// Whether a key of an overlay's names folds the name tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tables {
-    /// Folds them: [`Overlay::fingerprint`].
+    /// Folds them: [`Overlay::names_key`].
     Kept,
     /// Leaves them out, as [`Overlay::without_tables`] would.
     Left,
@@ -2329,11 +2330,11 @@ pub fn plain_text_cached(
 }
 
 impl Overlay {
-    /// A fingerprint of everything that changes a decompilation's text: the
-    /// names and the comments, folded in address order, the user types,
-    /// their applications, the stated prototypes, variables and class
-    /// fields, then the name tables, folded by the function each is keyed
-    /// under, then where the tables come from.
+    /// A fingerprint of everything that changes a decompilation's text.
+    ///
+    /// That is the names and the comments, the user types, their
+    /// applications, the stated prototypes, variables and class fields, the
+    /// name tables and where the tables come from.
     ///
     /// The tables are in it because a decompilation renders constants by
     /// their member names ([`decompile::apply_enums`]): the memo keyed by
@@ -2342,115 +2343,59 @@ impl Overlay {
     /// own tables ([`EnumSource::Binary`]) follow from the names and the
     /// binary, so their source alone tells them apart.
     ///
-    /// Each name and comment starts with its field's own byte and its
-    /// length, so the two maps fold different bytes: a name and a comment
-    /// of one text at one address fingerprinted alike, and each was handed
-    /// the other's text.
+    /// Each map is digested alone, in key order, and the digests are folded
+    /// in the maps' order, so a name and a comment of one text at one
+    /// address differ. A map keeps its digest until it is written, so a
+    /// decompilation asking again per callee folds nothing twice.
+    ///
+    /// The number keys what this process holds and is never stored.
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
-        self.folded(Tables::Kept)
-    }
-
-    /// Returns [`Overlay::fingerprint`], or with [`Tables::Left`] the
-    /// fingerprint of [`Overlay::without_tables`], folded in place.
-    ///
-    /// # Arguments
-    ///
-    /// * `tables` - Whether the name tables, their source, the passes left
-    ///   out and the choice points moved are folded in.
-    fn folded(&self, tables: Tables) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut fold = |bytes: &[u8]| {
-            for b in bytes {
-                h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
-        for (field, map) in [(7, self.names.raw()), (8, self.comments.raw())] {
-            for (addr, text) in map {
-                fold(&[field]);
-                fold(&addr.to_le_bytes());
-                fold(&crate::num::from_usize(text.len()).to_le_bytes());
-                fold(text.as_bytes());
-            }
-        }
-        for (name, ty) in self.types.raw() {
-            fold(&[1]);
-            fold(&crate::num::from_usize(name.len()).to_le_bytes());
-            fold(name.as_bytes());
-            ty.fold(&mut fold);
-            fold(&[0]);
-        }
-        for (addr, ty) in self.applied.raw() {
-            fold(&[2]);
-            fold(&addr.to_le_bytes());
-            let text = ty.spell();
-            fold(&crate::num::from_usize(text.len()).to_le_bytes());
-            fold(text.as_bytes());
-        }
-        for (addr, proto) in self.prototypes.raw() {
-            fold(&[3]);
-            fold(&addr.to_le_bytes());
-            fold(proto.spell().as_bytes());
-            fold(&[0]);
-        }
-        for (addr, vars) in self.vars.raw() {
-            for (key, var) in vars {
-                fold(&[4]);
-                fold(&addr.to_le_bytes());
-                match key {
-                    protos::VarKey::Param(i) => fold(&[0, *i]),
-                    protos::VarKey::Slot(off) => {
-                        fold(&[1]);
-                        fold(&off.to_le_bytes());
-                    }
-                }
-                fold(var.spell().as_bytes());
-                fold(&[0]);
-            }
-        }
-        for (class, fields) in self.fields.raw() {
-            for (off, field) in fields {
-                fold(&[9]);
-                fold(class.as_bytes());
-                fold(&[0]);
-                fold(&off.to_le_bytes());
-                fold(field.spell().as_bytes());
-                fold(&[0]);
-            }
-        }
-        if tables == Tables::Left {
-            fold(&[0]);
-            return h;
-        }
-        for (function, table) in self.enums.raw() {
-            fold(function.as_bytes());
-            fold(&[0]);
-            fold(table.name.as_bytes());
-            fold(&[0]);
-            fold(&table.param.map_or(0, |p| p + 1).to_le_bytes());
-            for (value, member) in &table.members {
-                fold(&value.to_le_bytes());
-                fold(member.as_bytes());
-                fold(&[0]);
-            }
-        }
-        fold(&[match self.enum_source {
-            EnumSource::Given => 0,
-            EnumSource::Binary => 1,
-        }]);
+        let mut h = self.names_key();
         if !self.passes.is_empty() {
-            fold(&[5]);
-            fold(&self.passes.bits().to_le_bytes());
+            reads::fnv1a(&mut h, &[5]);
+            reads::fnv1a(&mut h, &self.passes.bits().to_le_bytes());
         }
         for site in self.choices.sites() {
-            fold(&[6]);
+            reads::fnv1a(&mut h, &[6]);
             match site {
-                decompile::Site::Pass(p) => fold(p.name().as_bytes()),
-                decompile::Site::Slot(k) => fold(&k.to_le_bytes()),
-                decompile::Site::Return => fold(&[1]),
+                decompile::Site::Pass(p) => reads::fnv1a(&mut h, p.name().as_bytes()),
+                decompile::Site::Slot(k) => reads::fnv1a(&mut h, &k.to_le_bytes()),
+                decompile::Site::Return => reads::fnv1a(&mut h, &[1]),
             }
         }
         h
+    }
+
+    /// Folds the digests of the maps, without the passes left out and the
+    /// choice points moved.
+    ///
+    /// # Arguments
+    ///
+    /// * `tables` - Whether the name tables and their source are folded in.
+    fn folded(&self, tables: Tables) -> u64 {
+        let (enums, source) = match tables {
+            Tables::Kept => (self.enums.digest(digests::tables), self.enum_source),
+            Tables::Left => (digests::tables(&BTreeMap::new()), EnumSource::Given),
+        };
+        [
+            self.names.digest(digests::texts),
+            self.comments.digest(digests::texts),
+            self.types.digest(digests::types),
+            self.applied.digest(digests::applied),
+            self.prototypes.digest(digests::prototypes),
+            self.vars.digest(digests::vars),
+            self.fields.digest(digests::fields),
+            enums,
+            match source {
+                EnumSource::Given => 0,
+                EnumSource::Binary => 1,
+            },
+        ]
+        .into_iter()
+        .fold(reads::FNV_BASIS, |h, part| {
+            (h ^ part).wrapping_mul(reads::FNV_PRIME)
+        })
     }
 
     /// Returns the fingerprint of the facts an edit writes: the
@@ -2465,22 +2410,9 @@ impl Overlay {
     /// passes left out and the choice points moved: the key of a table read
     /// over the whole program under the names, which the renderings a
     /// repair search tries then share instead of each building its own.
-    ///
-    /// # Returns
-    ///
-    /// The fingerprint itself when nothing is left out or moved, the common
-    /// case, which costs no copy.
     #[must_use]
     pub(crate) fn names_key(&self) -> u64 {
-        if self.passes.is_empty() && self.choices.is_empty() {
-            return self.fingerprint();
-        }
-        Self {
-            passes: decompile::Passes::NONE,
-            choices: decompile::Choices::default(),
-            ..self.clone()
-        }
-        .fingerprint()
+        self.folded(Tables::Kept)
     }
 
     /// Returns the names, comments, types, applications, prototypes,
