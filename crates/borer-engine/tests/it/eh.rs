@@ -80,6 +80,23 @@ const SEH64_CALL: &[(usize, &[u8])] = &[
 ///
 /// When `code` reaches past the text section.
 fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u64) -> Program {
+    let [start, stop, target] = record;
+    scoped64(code, [start, stop, 1, target], end)
+}
+
+/// Builds the image of [`seh64`] with any scope record.
+///
+/// # Arguments
+///
+/// * `code` - The instructions, each at its offset.
+/// * `record` - The scope record: guarded start and end, the filter or
+///   `__finally` body, and the `__except` body or 0, each an offset.
+/// * `end` - The offset the function ends at.
+///
+/// # Panics
+///
+/// When `code` reaches past the text section.
+fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u64) -> Program {
     let mut bytes = vec![0xccu8; 0x2100];
     let callee: &[(usize, &[u8])] = &[
         (0x1100, &[0x8b, 0x01]), // ASM: mov eax, [rcx]
@@ -89,8 +106,8 @@ fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u64) -> Program {
     for (at, b) in code.iter().chain(callee) {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
-    let [start, stop, target] = record;
-    for (k, v) in [1u32, start, stop, 1, target].iter().enumerate() {
+    let [start, stop, handler, target] = record;
+    for (k, v) in [1u32, start, stop, handler, target].iter().enumerate() {
         bytes[0x2000 + 4 * k..0x2004 + 4 * k].copy_from_slice(&v.to_le_bytes());
     }
     let sections = vec![
@@ -278,6 +295,37 @@ fn a_slot_an_except_body_reads_is_stored_before_a_guarded_load() {
             "return local_0;\n",
         ],
     );
+}
+
+/// So is one only the `__finally` body reads, a function of its own the
+/// runtime hands the frame in `rdx`.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_finally_funclet_reads_is_stored_before_the_guarded_call() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x38]),       // ASM: sub rsp, 0x38
+        (0x1004, &[0x48, 0x89, 0x54, 0x24, 0x30]), // ASM: mov [rsp+0x30], rdx
+        (0x1009, &[0xe8, 0xf2, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x100e, &[0x90]),                         // ASM: nop
+        (0x100f, &[0x31, 0xc0]),                   // ASM: xor eax, eax
+        (0x1011, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x1015, &[0xc3]),                         // ASM: ret
+        (0x1040, &[0x55]),                         // ASM: push rbp
+        (0x1041, &[0x48, 0x83, 0xec, 0x20]),       // ASM: sub rsp, 0x20
+        (0x1045, &[0x48, 0x8b, 0xea]),             // ASM: mov rbp, rdx
+        (0x1048, &[0x48, 0x8b, 0x4d, 0x30]),       // ASM: mov rcx, [rbp+0x30]
+        (0x104c, &[0xe8, 0xaf, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1051, &[0x48, 0x83, 0xc4, 0x20]),       // ASM: add rsp, 0x20
+        (0x1055, &[0x5d]),                         // ASM: pop rbp
+        (0x1056, &[0xc3]),                         // ASM: ret
+    ];
+    let mut p = scoped64(code, [0x1009, 0x100e, 0x1040, 0], 0x1016);
+    p.function_ranges.insert(1, (BASE + 0x1040, BASE + 0x1057));
+    let text = decompiled(&p, BASE + 0x1000);
+    in_order(&text, &["local_0 = a2;\n", "sub_140001100("]);
 }
 
 /// Builds a 32-bit image whose function registers `_except_handler4`
