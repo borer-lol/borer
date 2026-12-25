@@ -30,6 +30,9 @@ use super::{
 };
 use early::flattens;
 use hoist::lifts;
+pub(in crate::analysis::decompile) use hoist::{
+    raw_taken, raw_writes, register_names, visit as visit_expr,
+};
 use moves::relocate;
 use rejoin::rejoins;
 
