@@ -999,7 +999,8 @@ enum Handler {
 /// inside `__try` 0.
 ///
 /// It enters the `__try` by storing its index at `[ebp-4]`, and leaves it for
-/// the outermost level, which the older compiler sets with an `or`.
+/// the outermost level, which the older compiler sets with an `or`. Only
+/// `_except_handler3` has a name: the other's table is read without one.
 ///
 /// # Arguments
 ///
@@ -1010,15 +1011,13 @@ enum Handler {
 /// Never: the layout is fixed.
 fn seh32(handler: Handler) -> Program {
     const IMAGE: u64 = 0x40_0000;
-    let (name, push, leave, header): (_, [u8; 2], [u8; 7], &[u32]) = match handler {
+    let (push, leave, header): ([u8; 2], [u8; 7], &[u32]) = match handler {
         Handler::Eh3 => (
-            "_except_handler3",
             [0x6a, 0xff],                               // ASM: push -1
             [0x83, 0x4d, 0xfc, 0xff, 0x0f, 0x1f, 0x00], // ASM: or dword [ebp-4], -1; nop dword [eax]
             &[],
         ),
         Handler::Eh4 => (
-            "_except_handler4",
             [0x6a, 0xfe],                               // ASM: push -2
             [0xc7, 0x45, 0xfc, 0xfe, 0xff, 0xff, 0xff], // ASM: mov dword [ebp-4], -2
             &[0xffff_fffe, 0, 0xffff_fffe, 0],
@@ -1062,11 +1061,13 @@ fn seh32(handler: Handler) -> Program {
         Section::mapped(".rdata", IMAGE + 0x2000, 0x2000, 0x100, false, false),
     ];
     let mut p = Program::raw(bytes, Arch::X86, IMAGE, Some(IMAGE + 0x1000), sections);
-    p.symbols.push(Symbol {
-        name: name.to_owned(),
-        addr: IMAGE + 0x1180,
-        kind: SymbolKind::Local,
-    });
+    if matches!(handler, Handler::Eh3) {
+        p.symbols.push(Symbol {
+            name: "_except_handler3".to_owned(),
+            addr: IMAGE + 0x1180,
+            kind: SymbolKind::Local,
+        });
+    }
     p
 }
 
