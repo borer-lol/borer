@@ -607,9 +607,30 @@ impl Exec<'_, '_> {
     ///
     /// * `o` - The slot's offset.
     /// * `rendered` - The stack words the call shows as arguments.
-    pub(super) fn left_to_callee(&self, o: i64, rendered: StackWords) -> bool {
+    fn left_to_callee(&self, o: i64, rendered: StackWords) -> bool {
         self.rendered_arg(o, rendered.shown)
             && (self.past_calls.is_none() || self.handed_over(o, rendered))
+    }
+
+    /// Tells whether a call may change what a pending value reads: memory, or
+    /// bytes of the frame the callee may write. A slot's value left to the
+    /// callee ([`Exec::left_to_callee`]) is read before those change.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its value.
+    /// * `reach` - The bytes the callee may write.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn changed_by_call(
+        &self,
+        k: Key,
+        v: &Expr,
+        reach: CalleeReach,
+        rendered: StackWords,
+    ) -> bool {
+        let passed = || matches!(k, Key::Slot(o) if self.left_to_callee(o, rendered));
+        v.mem_dependent() || !passed() && self.env.reads_reached(v, reach)
     }
 
     /// Tells whether a stack word a call shows is stored before it as well:
