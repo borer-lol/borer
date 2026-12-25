@@ -478,6 +478,9 @@ fn without_width_cast(call: &str) -> &str {
 pub fn enum_table(body: &str, params: &[String]) -> Option<EnumTable> {
     /// Fewest pairs that make a table.
     const MIN_MEMBERS: usize = 3;
+    if !body.contains('"') {
+        return None;
+    }
     let raw: Vec<&str> = body.lines().collect();
     let indents: Vec<usize> = raw.iter().map(|l| indent_of(l)).collect();
     let lines: Vec<&str> = raw.iter().map(|l| l.trim()).collect();
@@ -489,13 +492,10 @@ pub fn enum_table(body: &str, params: &[String]) -> Option<EnumTable> {
         let next = |k: usize| lines.get(i + k).copied().unwrap_or("");
         let assigned = || {
             let (var, call) = line.split_once(" = ")?;
-            let test = |op: &str| next(1) == format!("if ({var} {op} 0) {{");
-            let unequal = if test("!=") {
-                true
-            } else if test("==") {
-                false
-            } else {
-                return None;
+            let unequal = match if_opener(next(1))?.strip_prefix(var)? {
+                " != 0" => true,
+                " == 0" => false,
+                _ => return None,
             };
             Some((without_width_cast(call.strip_suffix(';')?), unequal, 1))
         };
