@@ -761,7 +761,7 @@ impl Exec<'_, '_> {
     /// registers.
     pub(super) fn callee_float_slots(&mut self, target: Option<u64>) -> u8 {
         if let Some(p) = self.callee_prototype(target) {
-            return p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
+            return p.positions().1;
         }
         let _ = self.callee_reg_params(target);
         target
@@ -806,8 +806,8 @@ impl Exec<'_, '_> {
             if self.bitness() == 32 {
                 return Some(u32::from(p.stack_params()));
             }
-            let regs = u32::try_from(self.ctx.conv.args.len()).unwrap_or(0);
-            return Some(u32::from(p.params.saturating_add(u8::from(p.this))).saturating_sub(regs));
+            let (count, floats) = p.positions();
+            return Some(self.ctx.conv.stack_words(count, floats));
         }
         callee_shape(self.ctx, target?)?.passed
     }
