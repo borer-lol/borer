@@ -45,7 +45,7 @@ pub(in crate::analysis::decompile) fn settle_slots(
     plan: &Plan,
 ) -> Option<()> {
     widen_slots(recorded);
-    ctx.handler_slots = read_by_funclets(ctx, recorded, plan);
+    ctx.handler_slots = read_by_funclets(ctx, recorded, plan)?;
     let mut succs = succs.to_vec();
     for (root, feeders) in &ctx.eh_roots {
         for &p in feeders {
@@ -82,30 +82,29 @@ pub(in crate::analysis::decompile) fn settle_slots(
 ///
 /// # Returns
 ///
-/// The slots' offsets, none where nothing says which frame that is.
-fn read_by_funclets(ctx: &Ctx<'_>, recorded: &[SlotRec], plan: &Plan) -> BTreeSet<i64> {
+/// The slots' offsets, none where nothing says which frame that is, or
+/// `None` when the request was cancelled first.
+fn read_by_funclets(ctx: &Ctx<'_>, recorded: &[SlotRec], plan: &Plan) -> Option<BTreeSet<i64>> {
     let Some(given) = plan.handed else {
-        return BTreeSet::new();
+        return Some(BTreeSet::new());
     };
     let mut read = Accesses::default();
-    for f in plan
-        .funclets
-        .iter()
-        .filter_map(|&e| ctx.analysis.function(e))
-    {
-        frame_accesses(ctx, f, given, &mut read);
+    for &entry in &plan.funclets {
+        if crate::cancel::Cancel::raised() {
+            return None;
+        }
+        if let Some(f) = ctx.analysis.function(entry) {
+            frame_accesses(ctx, f, given, &mut read);
+        }
     }
     let longest = read.named.values().copied().max().unwrap_or(0);
     let stores = recorded.iter().flat_map(|r| &r.stores);
-    stores
-        .filter(|&(&o, &bytes)| {
-            let end = o.saturating_add(bytes);
-            let mut near = read.named.range(o.saturating_sub(longest)..end);
-            read.from.is_some_and(|low| end > low)
-                || near.any(|(&at, &len)| at.saturating_add(len) > o)
-        })
-        .map(|(&o, _)| o)
-        .collect()
+    let reached = stores.filter(|&(&o, &bytes)| {
+        let end = o.saturating_add(bytes);
+        let mut near = read.named.range(o.saturating_sub(longest)..end);
+        read.from.is_some_and(|low| end > low) || near.any(|(&at, &len)| at.saturating_add(len) > o)
+    });
+    Some(reached.map(|(&o, _)| o).collect())
 }
 
 /// What funclets access of their parent's frame, in its slot offsets.
