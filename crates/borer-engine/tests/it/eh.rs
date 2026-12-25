@@ -380,13 +380,62 @@ fn a_slot_a_nested_except_body_reads_is_stored_before_the_guarded_call() {
     );
 }
 
+/// `sub rsp, 0x40`: the body moves the stack pointer by a constant.
+const DROP: [u8; 4] = [0x48, 0x83, 0xec, 0x40]; // ASM: sub rsp, 0x40
+/// Four bytes that do nothing in its place.
+const NO_DROP: [u8; 4] = [0x0f, 0x1f, 0x40, 0x00]; // ASM: nop dword [rax]
+/// Eight bytes that do nothing before the guarded load.
+const STEADY: [u8; 8] = [0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]; // ASM: nop dword [rax+rax]
+/// Room made by an amount no constant gives.
+const ALLOCA: [u8; 8] = [
+    0x48, 0x29, 0xcc, // ASM: sub rsp, rcx
+    0x0f, 0x1f, 0x44, 0x00, 0x00, // ASM: nop dword [rax+rax]
+];
+
 /// Returns the text of an x64 function that sets `rbp` before it allocates
-/// its frame and stores `local_8`, and of its `__except` body alone, which
-/// reads that slot through `rsp`.
+/// its frame, stores `a2` at `[rsp+0x18]` and loads through `a1`, its
+/// `__except` body reading the slot through `rsp`.
 ///
 /// # Arguments
 ///
-/// * `room` - The instruction between the store and the guarded load.
+/// * `before` - The instruction before the store.
+/// * `after` - The instructions between the store and the load.
+/// * `guarded` - The guarded ranges, each its start and end as an offset; the
+///   store lies at `0x100c`, `after` at `0x1011`, the load at `0x1019`.
+///
+/// # Panics
+///
+/// When the code reaches past the text section.
+fn on_a_frame_register(before: [u8; 4], after: [u8; 8], guarded: &[[u32; 2]]) -> String {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x55]),                   // ASM: push rbp
+        (0x1001, &[0x48, 0x89, 0xe5]),       // ASM: mov rbp, rsp
+        (0x1004, &[0x48, 0x83, 0xec, 0x20]), // ASM: sub rsp, 0x20
+        (0x1008, &before),
+        (0x100c, &[0x48, 0x89, 0x54, 0x24, 0x18]), // ASM: mov [rsp+0x18], rdx
+        (0x1011, &after),
+        (0x1019, &[0x48, 0x8b, 0x01]),       // ASM: mov rax, [rcx]
+        (0x101c, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
+        (0x1020, &[0x5d]),                   // ASM: pop rbp
+        (0x1021, &[0xc3]),                   // ASM: ret
+        (0x1024, &[0x48, 0x8b, 0x44, 0x24, 0x18]), // ASM: mov rax, [rsp+0x18]
+        (0x1029, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
+        (0x102d, &[0x5d]),                   // ASM: pop rbp
+        (0x102e, &[0xc3]),                   // ASM: ret
+    ];
+    let prologue = [8, 3, 0x05, 0x08, 0x32, 0x04, 0x03, 0x01, 0x50];
+    let records: Vec<[u32; 4]> = guarded
+        .iter()
+        .map(|&[start, stop]| [start, stop, 1, 0x1024])
+        .collect();
+    decompiled(&scoped64(code, &records, 0x102f, &prologue), BASE + 0x1000)
+}
+
+/// Returns the text of a function's `__except` body and what follows it.
+///
+/// # Arguments
+///
+/// * `text` - The function's text.
 ///
 /// # Panics
 ///
@@ -395,57 +444,86 @@ fn a_slot_a_nested_except_body_reads_is_stored_before_the_guarded_call() {
     clippy::panic,
     reason = "a test helper; the panic shows the text without the handler"
 )]
-fn on_a_frame_register(room: &[u8; 3]) -> (String, String) {
-    let code: &[(usize, &[u8])] = &[
-        (0x1000, &[0x55]),                         // ASM: push rbp
-        (0x1001, &[0x48, 0x89, 0xe5]),             // ASM: mov rbp, rsp
-        (0x1004, &[0x48, 0x83, 0xec, 0x20]),       // ASM: sub rsp, 0x20
-        (0x1008, &[0x48, 0x89, 0x54, 0x24, 0x18]), // ASM: mov [rsp+0x18], rdx
-        (0x100d, room),
-        (0x1010, &[0x48, 0x8b, 0x01]),       // ASM: mov rax, [rcx]
-        (0x1013, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
-        (0x1017, &[0x5d]),                   // ASM: pop rbp
-        (0x1018, &[0xc3]),                   // ASM: ret
-        (0x101c, &[0x48, 0x8b, 0x44, 0x24, 0x18]), // ASM: mov rax, [rsp+0x18]
-        (0x1021, &[0x48, 0x8d, 0x65, 0x00]), // ASM: lea rsp, [rbp]
-        (0x1025, &[0x5d]),                   // ASM: pop rbp
-        (0x1026, &[0xc3]),                   // ASM: ret
-    ];
-    let prologue = [8, 3, 0x05, 0x08, 0x32, 0x04, 0x03, 0x01, 0x50];
-    let p = scoped64(code, &[[0x1010, 0x1013, 1, 0x101c]], 0x1027, &prologue);
-    let text = decompiled(&p, BASE + 0x1000);
-    let Some((_, handler)) = text.split_once("} __except (") else {
+fn except_body(text: &str) -> &str {
+    let Some((_, body)) = text.split_once("} __except (") else {
         panic!("no __except:\n{text}");
     };
-    let handler = handler.to_owned();
-    (text, handler)
+    body
 }
 
 /// What the prologue allocates past a frame register's setting is part of
 /// the frame an `__except` body runs on.
+///
+/// A push the guarded code takes back before the load, and the epilogue after
+/// it, are not.
 ///
 /// # Panics
 ///
 /// When the store is missing or the body reads another slot.
 #[test]
 fn an_except_body_runs_below_what_a_frame_register_was_set_to() {
-    let (text, handler) = on_a_frame_register(&[0x0f, 0x1f, 0x00]); // ASM: nop dword [rax]
-    assert!(text.contains("local_8 = a2;\n"), "{text}");
-    assert!(handler.contains("local_8"), "{text}");
+    let pushed_and_popped = [
+        0x52, // ASM: push rdx
+        0x5a, // ASM: pop rdx
+        0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, // ASM: nop word [rax+rax]
+    ];
+    for after in [STEADY, pushed_and_popped] {
+        let text = on_a_frame_register(NO_DROP, after, &[[0x1011, 0x101c]]);
+        assert!(text.contains("local_8 = a2;\n"), "{text}");
+        assert!(except_body(&text).contains("local_8"), "{text}");
+    }
 }
 
-/// An `alloca` moves the stack pointer the runtime resumes an `__except`
-/// body with, so no slot is named for what the body reads through it.
+/// An access above the frame the prologue leaves is an epilogue's and says
+/// nothing of the frame an `__except` body runs on.
+///
+/// # Panics
+///
+/// When the store is missing or the body reads another slot.
+#[test]
+fn an_access_past_the_teardown_of_a_frame_moves_no_except_body() {
+    let teardown = [
+        0x48, 0x89, 0xec, // ASM: mov rsp, rbp
+        0x0f, 0x1f, 0x44, 0x00, 0x00, // ASM: nop dword [rax+rax]
+    ];
+    let text = on_a_frame_register(NO_DROP, teardown, &[[0x100c, 0x101c]]);
+    assert!(text.contains("local_8 = a2;\n"), "{text}");
+    assert!(except_body(&text).contains("local_8"), "{text}");
+}
+
+/// What the body allocates by a constant before the guarded load lies in
+/// that frame too.
+///
+/// # Panics
+///
+/// When the store is missing or the body reads another slot.
+#[test]
+fn an_except_body_runs_below_what_the_body_allocated_by_a_constant() {
+    let text = on_a_frame_register(DROP, STEADY, &[[0x1011, 0x101c]]);
+    assert!(text.contains("local_48 = a2;\n"), "{text}");
+    assert!(except_body(&text).contains("local_48"), "{text}");
+}
+
+/// An `alloca`, on every path or on one, moves the stack pointer the runtime
+/// resumes an `__except` body with, so no slot is named for what the body
+/// reads through it.
 ///
 /// # Panics
 ///
 /// When the body names one.
 #[test]
 fn an_except_body_after_an_alloca_names_no_slot_through_the_stack_pointer() {
-    let (text, handler) = on_a_frame_register(&[0x48, 0x29, 0xcc]); // ASM: sub rsp, rcx
-    assert!(text.contains("alloca("), "{text}");
-    for slot in ["local_", "home_", "arg_"] {
-        assert!(!handler.contains(slot), "{slot}: {text}");
+    let on_one_path = [
+        0x4d, 0x85, 0xc0, // ASM: test r8, r8
+        0x74, 0x03, // ASM: je 0x1019
+        0x48, 0x29, 0xcc, // ASM: sub rsp, rcx
+    ];
+    for after in [ALLOCA, on_one_path] {
+        let text = on_a_frame_register(NO_DROP, after, &[[0x1019, 0x101c]]);
+        assert!(text.contains("alloca("), "{text}");
+        for slot in ["local_", "home_", "arg_"] {
+            assert!(!except_body(&text).contains(slot), "{slot}: {text}");
+        }
     }
 }
 

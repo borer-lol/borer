@@ -10,6 +10,7 @@
 //! code after the body; [`cir::wrap`] then moves it into the handlers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::cir;
 use crate::analysis::eh::by_parent;
@@ -34,6 +35,9 @@ pub(super) struct Root {
     pub(super) block: usize,
     /// The protected blocks whose frame it starts from.
     pub(super) feeders: Vec<usize>,
+    /// The protected addresses, as sorted, disjoint ranges the roots of one
+    /// guard share.
+    pub(super) ranges: Arc<[(u64, u64)]>,
     /// The slot offset the stack pointer has after the prologue, where the
     /// unwind info states it.
     pub(super) sp: Option<i64>,
@@ -227,15 +231,14 @@ pub(super) fn plan(
             set.filter_map(|i| f.blocks.get(i).map(|b| b.start))
                 .collect()
         };
-        let mut rooted: BTreeSet<usize> = BTreeSet::new();
-        rooted.extend(dropped_from);
-        if dropped_from.is_none() {
-            rooted.extend(entries.iter().flatten().copied());
-        }
+        let rooted: BTreeSet<usize> =
+            dropped_from.map_or_else(|| resumed.into_iter().collect(), |pad| [pad].into());
+        let ranges: Arc<[(u64, u64)]> = g.ranges.as_slice().into();
         for block in rooted.into_iter().filter(|r| !main.contains(r)) {
             out.roots.push(Root {
                 block,
                 feeders: protected.clone(),
+                ranges: Arc::clone(&ranges),
                 sp: out.sp,
             });
         }
