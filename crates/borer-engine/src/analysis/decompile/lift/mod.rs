@@ -1312,9 +1312,7 @@ pub(super) fn exec_block(
         };
         let cond = Cond { cc, flags };
         out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-        if ex.emit {
-            ex.record(EffectKind::Branch(cond.clone()));
-        }
+        ex.record_branch(&cond);
         out.branch = Some(Branch { cond, target, fall });
     }
     out.local_flags = ex.leave_flags(flags_out);

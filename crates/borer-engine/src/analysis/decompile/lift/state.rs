@@ -1272,6 +1272,9 @@ impl<'a> Exec<'_, 'a> {
 
     /// Emits a store to non-slot memory after protecting memory readers.
     ///
+    /// The dataflow pass prints no store, so it copies the value only for a
+    /// probe ([`Ctx::probe`]).
+    ///
     /// # Arguments
     ///
     /// * `addr` - The destination address.
@@ -1283,6 +1286,10 @@ impl<'a> Exec<'_, 'a> {
     ///   ([`crate::analysis::decompile::expr::low_bits_read`]).
     pub(super) fn emit_store(&mut self, mut addr: Expr, ty: Ty, v: &Expr) {
         self.note_escape(v);
+        if !self.emit && self.ctx.probe.is_none() {
+            self.protect_memory();
+            return;
+        }
         let mut v = match ty {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
@@ -1359,10 +1366,8 @@ impl<'a> Exec<'_, 'a> {
         if self.ctx.symbolic_only {
             return;
         }
-        let Some(val) = self.env.vals.get(&key).cloned() else {
-            return;
-        };
-        if val == Expr::Var(key) {
+        let own = Expr::Var(key);
+        if self.env.vals.get(&key).is_none_or(|v| *v == own) {
             self.env.vals.remove(&key);
             return;
         }
@@ -1373,7 +1378,7 @@ impl<'a> Exec<'_, 'a> {
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
-        if val == Expr::Var(key) {
+        if val == own {
             self.env.vals.remove(&key);
             return;
         }

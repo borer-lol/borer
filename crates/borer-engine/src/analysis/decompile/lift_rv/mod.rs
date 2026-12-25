@@ -549,7 +549,7 @@ impl Lift<'_, '_> {
                 flags: std::mem::replace(&mut self.ex.flags, Flags::Unknown),
             };
             out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-            self.ex.record(EffectKind::Branch(cond.clone()));
+            self.ex.record_branch(&cond);
             out.branch = Some(Branch { cond, target, fall });
         }
         let mut ex = self.ex;
