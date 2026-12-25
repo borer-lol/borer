@@ -25,10 +25,10 @@ pub(super) const SYSCALL_NR: Reg = Reg::X(17);
 /// Returns the name and argument registers of the Linux system call `nr`
 /// names in an image of `ctx`.
 ///
-/// The call is one the generic table names, other than an exit, that the
-/// C library declares with a fixed parameter list: a variable one (`openat`,
-/// `fcntl`) does not say which registers the kernel reads. RISC-V Linux
-/// numbers its calls from the table arm64 uses.
+/// The call is one the generic table names, other than an exit, of a known
+/// count of arguments ([`lift::KernelArity`]): one of a variable list
+/// (`openat`, `fcntl`) does not say which registers the kernel reads. RISC-V
+/// Linux numbers its calls from the table arm64 uses.
 ///
 /// # Arguments
 ///

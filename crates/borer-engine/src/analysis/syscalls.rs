@@ -432,21 +432,24 @@ pub(crate) fn declared_at(
     Some((name, typelib::declared(name, BinaryFormat::Elf)?))
 }
 
-/// Returns how many registers a call reads whose arguments the program
-/// packed in memory, `None` for any other.
+/// Returns how many registers a call reads that the C library's
+/// declarations do not tell, `None` for any other.
 ///
 /// The first i386 calls of more than five arguments take the address of a
 /// block that holds them (`old_mmap(struct mmap_arg_struct *)`), and
 /// `socketcall` takes which socket call it makes and the address of that
-/// call's own. The C library declares no function of either name.
+/// call's own. The C library declares no function of either name. Its
+/// `syslog(priority, format, ...)` is another function than the kernel's
+/// `syslog(type, buf, len)`, which it calls `klogctl`.
 ///
 /// # Arguments
 ///
-/// * `name` - The name, as [`i386_syscall_name`] gives it.
-pub(crate) fn packed_arguments(name: &str) -> Option<usize> {
+/// * `name` - The name, as the syscall tables give it.
+pub(crate) fn undeclared_arguments(name: &str) -> Option<usize> {
     match name {
         "old_mmap" => Some(1),
         "socketcall" => Some(2),
+        "syslog" => Some(3),
         _ => None,
     }
 }

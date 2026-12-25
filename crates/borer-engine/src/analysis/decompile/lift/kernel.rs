@@ -37,7 +37,7 @@ pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instru
 }
 
 /// How many arguments a system call takes, as the C library declares the
-/// function of its name.
+/// function of its name where that is the kernel's too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) enum KernelArity {
     /// This many.
@@ -54,15 +54,16 @@ pub(in crate::analysis::decompile) enum KernelArity {
 
 impl KernelArity {
     /// Returns how many arguments the Linux system call of a name takes,
-    /// `None` when it packs none in memory ([`syscalls::packed_arguments`])
-    /// and the C library declares no function of that name, or one of a
-    /// variable list [`VariadicCall`] does not know.
+    /// `None` when neither the kernel's own count is known
+    /// ([`syscalls::undeclared_arguments`]) nor the C library declares a
+    /// function of that name, or declares one of a variable list
+    /// [`VariadicCall`] does not know.
     ///
     /// # Arguments
     ///
     /// * `name` - The call's name.
     pub(in crate::analysis::decompile) fn of(name: &str) -> Option<Self> {
-        if let Some(count) = syscalls::packed_arguments(name) {
+        if let Some(count) = syscalls::undeclared_arguments(name) {
             return Some(Self::Exactly(count));
         }
         let d = crate::analysis::typelib::declared(name, BinaryFormat::Elf)?;
@@ -638,5 +639,82 @@ impl KernelGate {
             Code::Int_imm8 if instr.immediate8() == LINUX_GATE_VECTOR => Some(Self::Int80),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::KernelArity;
+    use crate::analysis::syscalls::{arm_syscall_name, i386_syscall_name, linux_syscall_name};
+    use crate::analysis::typelib::declared;
+    use crate::emulate::a64::a64_syscall_name;
+    use crate::program::BinaryFormat;
+
+    /// Every call of the Linux tables that the C library declares has a count,
+    /// and it is the one of the kernel's own function.
+    ///
+    /// The counts are those of `include/linux/syscalls.h` in the Linux source.
+    #[test]
+    fn a_declared_system_call_takes_what_the_kernel_reads() {
+        /// One past the highest number looked up.
+        const NUMBERS_END: u64 = 1024;
+        let kernel: [(usize, &[&str]); 7] = [
+            (0, &["fork", "getpid", "getppid", "getuid"]),
+            (1, &["close", "exit", "old_mmap", "unlink"]),
+            (
+                2,
+                &[
+                    "access",
+                    "chmod",
+                    "clock_gettime",
+                    "dup2",
+                    "fstat",
+                    "getcwd",
+                    "gettimeofday",
+                    "kill",
+                    "listen",
+                    "mkdir",
+                    "munmap",
+                    "nanosleep",
+                    "pipe2",
+                    "rename",
+                    "socketcall",
+                    "stat",
+                ],
+            ),
+            (
+                3,
+                &[
+                    "accept", "bind", "connect", "dup3", "execve", "fcntl", "ioctl", "lseek",
+                    "mprotect", "open", "read", "socket", "syslog", "waitpid", "write",
+                ],
+            ),
+            (4, &["openat", "pread64", "prlimit64", "ptrace"]),
+            (5, &["prctl"]),
+            (6, &["mmap", "recvfrom", "sendto"]),
+        ];
+        let expected: BTreeMap<&str, Option<usize>> = kernel
+            .iter()
+            .flat_map(|(count, names)| names.iter().map(move |name| (*name, Some(*count))))
+            .collect();
+        let tables = [
+            linux_syscall_name,
+            i386_syscall_name,
+            arm_syscall_name,
+            a64_syscall_name,
+        ];
+        let counted: BTreeMap<&str, Option<usize>> = tables
+            .iter()
+            .flat_map(|table| (0..NUMBERS_END).filter_map(table))
+            .map(|name| (name, KernelArity::of(name).map(KernelArity::most)))
+            .filter(|(name, count)| count.is_some() || declared(name, BinaryFormat::Elf).is_some())
+            .collect();
+        assert_eq!(counted, expected);
     }
 }
