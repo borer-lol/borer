@@ -205,7 +205,7 @@ pub(crate) struct Planted {
     /// The stub cells, by address, with the API each stands for.
     apis: std::sync::Arc<BTreeMap<u64, String>>,
     /// The planted dll images, by base, with the dll each stands for.
-    modules: BTreeMap<u64, String>,
+    modules: std::sync::Arc<BTreeMap<u64, String>>,
 }
 
 /// A step-bounded machine over one program image.
@@ -341,8 +341,9 @@ pub struct Emulator<'a> {
     resolved: BTreeMap<String, u64>,
     /// The dll images planted in memory, by base (the handle `LoadLibrary`
     /// answers), with the dll's name as the image's imports spell it, so a
-    /// `GetProcAddress` names the module its handle stands for.
-    modules: BTreeMap<u64, String>,
+    /// `GetProcAddress` names the module its handle stands for. Shared
+    /// between clones until one plants another image.
+    modules: std::sync::Arc<BTreeMap<u64, String>>,
     /// Synthetic stub address to imported API name. The import table is
     /// prefilled so each slot holds its stub; a call to a stub is modeled as
     /// that API rather than executed, the way the OS would service it.
@@ -787,7 +788,7 @@ impl<'a> Emulator<'a> {
             last_ip: 0,
             apis: std::sync::Arc::default(),
             resolved: BTreeMap::new(),
-            modules: BTreeMap::new(),
+            modules: std::sync::Arc::default(),
             cancel: crate::cancel::Cancel::current(),
             calls: Vec::new(),
             alloc_next,
