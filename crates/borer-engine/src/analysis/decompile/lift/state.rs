@@ -983,7 +983,7 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
-            let reached = Escapes::of(e, k, &self.env.pointers);
+            let reached = Escapes::of(e, k, &self.env.pointers, self.ctx.conv);
             self.env.escapes = self.env.escapes.join(reached);
         }
     }
