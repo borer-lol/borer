@@ -235,7 +235,7 @@ fn a_local_copied_from_each_link_of_a_chain_holds_little_heap() {
 fn polish_grows_linearly(size: u64, polish: fn(&str) -> String, build: impl Fn(u64) -> String) {
     let [short, long] = [size, 2 * size].map(|n| {
         let text = build(n);
-        super::measured(|| polish(&text)).1
+        super::comparable(|| polish(&text)).1
     });
     assert!(
         long < 3 * short,

@@ -28,8 +28,8 @@ use borer_engine::program::Program;
 use borer_engine::progress::Workers;
 
 use super::{
-    BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured,
-    pe, pe32, put16, put32, put64, serial, text,
+    BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, comparable, elfgen,
+    load, pe, pe32, put16, put32, put64, serial, text,
 };
 
 /// The exception directory's slot.
@@ -400,7 +400,7 @@ fn a_walker_allocates_nothing_image_sized() {
     let p = wide_text(256);
     let heap = |lanes: usize| {
         let cap = Workers(NonZeroUsize::new(lanes).expect("lanes"));
-        let (a, extra) = measured(|| cap.within(|| Analysis::compute(&p)));
+        let (a, extra) = comparable(|| cap.within(|| Analysis::compute(&p)));
         assert!(
             a.function(IMAGE_BASE + 0x1000 + 0x1_0000 + 255 * 16)
                 .is_some()
@@ -478,7 +478,7 @@ fn a_section_table_that_overstates_code_sizes_no_bits() {
             if p.sections.len() == 14 { 14 } else { 1 },
             "every row is mapped"
         );
-        let (a, extra) = measured(|| Analysis::compute(&p));
+        let (a, extra) = comparable(|| Analysis::compute(&p));
         let text = IMAGE_BASE + 0x1000..IMAGE_BASE + 0x10_1000;
         let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
         let inside = entries
@@ -618,7 +618,7 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
     let heap = |bytes: Vec<u8>| {
         let p = load(bytes);
         let words = p.relocated_words().len();
-        let (a, extra) = measured(|| Analysis::compute(&p));
+        let (a, extra) = comparable(|| Analysis::compute(&p));
         let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
         (words, extra, entries)
     };

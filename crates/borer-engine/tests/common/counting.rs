@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) static HEAP: Counter = Counter::new();
 /// Whether [`Counting`] counts.
 static ON: AtomicBool = AtomicBool::new(true);
+/// Whether every `realloc` is charged as one that moved.
+///
+/// The inner allocator grows a block in place or moves it by what lies
+/// beside it, so two peaks measured without this can differ by a whole block
+/// for no work of theirs.
+pub(crate) static AS_MOVED: AtomicBool = AtomicBool::new(false);
 
 /// An allocator, counting into [`HEAP`].
 pub(crate) struct Counting<A>(pub(crate) A);
@@ -115,7 +121,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
         // SAFETY: `ptr` came from the inner allocator through this one with `layout`.
         let p = unsafe { self.0.realloc(ptr, layout, new_size) };
         if !p.is_null() && ON.load(Ordering::Relaxed) {
-            HEAP.charge_realloc(p != ptr, layout.size(), new_size);
+            let moved = p != ptr || AS_MOVED.load(Ordering::Relaxed);
+            HEAP.charge_realloc(moved, layout.size(), new_size);
             HEAP.tally(new_size.saturating_sub(layout.size()));
         }
         p

@@ -13,8 +13,8 @@ use borer_engine::program::{Arch, Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
 use super::{
-    CODE, DATA, FILE_ALIGN, IMPORT_DIR, LOAD_HEAP_PER_BYTE, OPTIONAL, PE_AT, Sec, descriptor,
-    elfgen, machogen, measured, pe, put16, put32, put64, serial, text,
+    CODE, DATA, FILE_ALIGN, IMPORT_DIR, LOAD_HEAP_PER_BYTE, OPTIONAL, PE_AT, Sec, comparable,
+    descriptor, elfgen, machogen, measured, pe, put16, put32, put64, serial, text,
 };
 
 /// Function or local symbols that all name one string.
@@ -1241,7 +1241,7 @@ fn bound_signatures_stay_within_the_name_and_heap_bars() {
         assert_eq!(rdata.len(), width * BOUND);
         rdata.push_str(&"\0".repeat((1 << 20) - rdata.len()));
         let p = referencing(BOUND, rdata.as_bytes(), |k| [width * k, width * k]);
-        let (a, extra) = measured(|| Analysis::compute(&p));
+        let (a, extra) = comparable(|| Analysis::compute(&p));
         let longest = a
             .functions
             .iter()

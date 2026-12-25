@@ -6,7 +6,7 @@ use borer_engine::analysis::Analysis;
 use borer_engine::program::{Arch, Program};
 
 use super::rtti::{Spread, rtti_classes};
-use super::{LOAD_HEAP_PER_BYTE, kept, measured, serial};
+use super::{LOAD_HEAP_PER_BYTE, comparable, kept, measured, serial};
 
 /// Classes with a locator of their own.
 const RTTI_CLASSES: usize = 2000;
@@ -46,7 +46,7 @@ fn classes_sharing_a_hierarchy_share_its_bases() {
     let _serial = serial();
     let analyzed = |entries: u32| {
         let p = rtti_classes(RTTI_CLASSES, entries, Spread::OneBase);
-        let (a, extra) = measured(|| Analysis::compute(&p));
+        let (a, extra) = comparable(|| Analysis::compute(&p));
         assert_read_back(&p, &a, 1);
         extra
     };
@@ -69,7 +69,7 @@ fn classes_with_hierarchies_of_their_own_share_equal_bases() {
     let _serial = serial();
     let heap = |spread: Spread| {
         let p = rtti_classes(RTTI_CLASSES, 64, spread);
-        let (a, extra) = measured(|| Analysis::compute(&p));
+        let (a, extra) = comparable(|| Analysis::compute(&p));
         (p, a, extra)
     };
     let (_, _, shared) = heap(Spread::OneBase);
@@ -184,7 +184,7 @@ fn a_class_graph_of_classes_sharing_their_bases_holds_what_it_draws() {
     for focus in [None, Some("B00")] {
         let heap = |n: usize| {
             let a = classes_sharing_their_bases(n);
-            let (g, extra) = measured(|| class_graph(&p, &a, focus, GRAPH_NODES_MAX));
+            let (g, extra) = comparable(|| class_graph(&p, &a, focus, GRAPH_NODES_MAX));
             let g = g.expect("a graph");
             let cut = g.cut.expect("the cap cuts");
             assert_eq!((g.nodes.len(), cut.edges_total), (GRAPH_NODES_MAX, 63 * n));

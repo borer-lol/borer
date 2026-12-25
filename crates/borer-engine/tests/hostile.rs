@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use borer_engine::program::{FileOff, Program, Section, SymbolKind, read_regular};
 use borer_engine::{analysis::Analysis, num::from_usize};
-use heap::{assert_scales, kept, measured, serial, timed};
+use heap::{assert_scales, comparable, kept, measured, serial, timed};
 use pegen::{
     CODE, DATA, FILE_ALIGN, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, lay_sections, pe, put16,
     put32, put64, signed_headers,

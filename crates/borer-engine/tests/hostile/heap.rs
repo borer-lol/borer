@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use borer_engine::program::read_regular;
 
-use super::counting::{Counter, Counting, HEAP, counted};
+use super::counting::{AS_MOVED, Counter, Counting, HEAP, counted};
 
 /// One test at a time, since the counters are process-wide: every test in
 /// this binary holds it, or what it allocates on its own thread is charged
@@ -32,6 +32,28 @@ static GLOBAL: Counting<System> = Counting(System);
 pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let (out, counts) = counted(f);
     (out, counts.peak)
+}
+
+/// Runs `f` twice and reports the most heap the second run held, to compare
+/// with another run's.
+///
+/// The first run pays for what a process builds once, and every block
+/// resized is charged as one that moved, so the peak depends neither on the
+/// tests run before nor on what the system heap has free beside a block.
+///
+/// # Arguments
+///
+/// * `f` - The work to measure.
+///
+/// # Returns
+///
+/// The second run's result and the extra bytes at its peak.
+pub(crate) fn comparable<T>(f: impl Fn() -> T) -> (T, usize) {
+    f();
+    AS_MOVED.store(true, Ordering::Relaxed);
+    let run = measured(f);
+    AS_MOVED.store(false, Ordering::Relaxed);
+    run
 }
 
 /// Runs `f` and reports the heap it left held.
@@ -101,11 +123,14 @@ pub(crate) fn assert_scales(
     );
 }
 
-/// Takes the serial lock, poisoned or not.
+/// Takes the serial lock, poisoned or not, and counts a resize as the
+/// system heap makes it, whatever a test that failed left set.
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
+    let guard = SERIAL
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    AS_MOVED.store(false, Ordering::Relaxed);
+    guard
 }
 
 /// Every test in this binary, its submodules' too, holds [`serial`].
@@ -198,4 +223,28 @@ fn the_counter_charges_a_real_realloc_by_whether_it_moved() {
             "{old} to {new} bytes, moved {moved}: peak {extra}, not {peak}"
         );
     }
+}
+
+/// A peak to compare counts both blocks of one that grows, moved or not,
+/// and nothing a first run builds for the process.
+///
+/// The peak of a plain run counts the kept block, and one block of a buffer
+/// the system heap grows in place. One comparison of two such peaks failed
+/// on Linux with the same code that passed on the next run.
+#[test]
+fn a_peak_to_compare_counts_a_grown_block_as_moved() {
+    static KEPT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let _serial = serial();
+    let mib = 1 << 20;
+    let (_, peak) = comparable(|| {
+        let kept = KEPT.get_or_init(|| Vec::with_capacity(8 * mib));
+        let mut grown: Vec<u8> = Vec::with_capacity(4 * mib);
+        grown.reserve_exact(4 * mib + 8);
+        kept.capacity() + grown.capacity()
+    });
+    let both = 8 * mib + 8;
+    assert!(
+        (both - 65_536..both + 65_536).contains(&peak),
+        "the peak was {peak}, not {both}"
+    );
 }
