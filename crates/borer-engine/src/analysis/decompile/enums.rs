@@ -1036,18 +1036,23 @@ pub(super) fn apply_results(body: &str, groups: &BTreeMap<String, (&'static str,
     let mut carriers: BTreeMap<String, (&crate::analysis::typelib::Group, u8)> = BTreeMap::new();
     let mut out = String::with_capacity(body.len());
     for line in body.lines() {
-        let mut text = line.to_owned();
-        for (var, (group, bits)) in &carriers {
-            text = rename_against(&text, var, |v| {
-                crate::analysis::typelib::render(group, v, *bits)
-            });
-        }
-        for (callee, (g, bits)) in groups {
-            if let Some(group) = crate::analysis::typelib::group(g) {
-                text = rename_call_compared(&text, callee, |v| {
+        if line.contains(" == ") || line.contains(" != ") {
+            let mut text = line.to_owned();
+            for (var, (group, bits)) in &carriers {
+                text = rename_against(&text, var, |v| {
                     crate::analysis::typelib::render(group, v, *bits)
                 });
             }
+            for (callee, (g, bits)) in groups {
+                if let Some(group) = crate::analysis::typelib::group(g) {
+                    text = rename_call_compared(&text, callee, |v| {
+                        crate::analysis::typelib::render(group, v, *bits)
+                    });
+                }
+            }
+            out.push_str(&text);
+        } else {
+            out.push_str(line);
         }
         let t = line.trim();
         if let Some((lhs, rhs)) = t.split_once(" = ")
@@ -1066,7 +1071,6 @@ pub(super) fn apply_results(body: &str, groups: &BTreeMap<String, (&'static str,
                 }
             }
         }
-        out.push_str(&text);
         out.push('\n');
     }
     out
