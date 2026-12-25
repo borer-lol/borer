@@ -187,8 +187,9 @@ pub(in crate::analysis::decompile) fn ranges_overlap(
 /// The bytes of the frame whose address reached a callee or memory on some
 /// path to a point ([`Exec::note_escape`]), which a callee may write.
 ///
-/// A local's address reaches the locals above it, and never the parameters,
-/// which lie in the caller's frame.
+/// A local's address reaches the locals above it. The parameters lie in the
+/// caller's frame, and only the part of a structure passed in registers
+/// ([`Conv::split_bytes`]) reaches them from below.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Escapes {
     /// The lowest local, below offset zero.
@@ -213,14 +214,22 @@ impl Escapes {
     /// * `lowest` - The lowest offset it reaches ([`Expr::frame_escape`]).
     /// * `held` - The variables that hold a frame address.
     /// * `conv` - The calling convention.
-    pub(super) fn of(e: &Expr, lowest: i64, held: &FramePointers, conv: &Conv) -> Escapes {
+    /// * `joined` - The offset from which an address reaches the parameters:
+    ///   zero, or that of a structure's part passed in registers.
+    pub(super) fn of(
+        e: &Expr,
+        lowest: i64,
+        held: &FramePointers,
+        conv: &Conv,
+        joined: i64,
+    ) -> Escapes {
         let word = match e {
             Expr::Sp(k) if conv.lone_params => u32::try_from(k.div_euclid(conv.word))
                 .ok()
                 .and_then(|n| 1u64.checked_shl(n)),
             _ => None,
         };
-        let above = word.is_none() && (lowest >= 0 || e.names_caller(held));
+        let above = word.is_none() && (lowest >= joined || e.names_caller(held, joined));
         Escapes {
             local: (lowest < 0).then_some(lowest),
             caller: above.then_some(lowest.max(0)),

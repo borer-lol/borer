@@ -346,15 +346,20 @@ impl Expr {
     }
 
     /// Tells whether the address, or one a choice may take, is based in the
-    /// caller's part of the frame, from offset zero up.
+    /// caller's part of the frame.
     ///
     /// # Arguments
     ///
     /// * `held` - The variables that hold a frame address.
-    pub(in crate::analysis::decompile) fn names_caller(&self, held: &FramePointers) -> bool {
+    /// * `from` - The offset that part starts at.
+    pub(in crate::analysis::decompile) fn names_caller(
+        &self,
+        held: &FramePointers,
+        from: i64,
+    ) -> bool {
         match self {
-            Expr::Ternary(_, a, b) => a.names_caller(held) || b.names_caller(held),
-            _ => self.frame_base(held).is_some_and(|base| base >= 0),
+            Expr::Ternary(_, a, b) => a.names_caller(held, from) || b.names_caller(held, from),
+            _ => self.frame_base(held).is_some_and(|base| base >= from),
         }
     }
 
