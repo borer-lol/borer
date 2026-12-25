@@ -55,13 +55,15 @@ impl Exec<'_, '_> {
             self.kernel_call(KernelGate::Int80);
             return;
         }
-        let line = if is_fast_fail(self.ctx, instr) {
-            let code = self.reg_read(FAST_FAIL_CODE).render(&self.names());
-            format!("{FAST_FAIL}({code});")
-        } else {
-            format!("__interrupt({vector});")
-        };
-        emit_line!(self, line);
+        emit_line!(
+            self,
+            if is_fast_fail(self.ctx, instr) {
+                let code = self.reg_read(FAST_FAIL_CODE).render(&self.names());
+                format!("{FAST_FAIL}({code});")
+            } else {
+                format!("__interrupt({vector});")
+            }
+        );
         self.record(EffectKind::Unmodeled);
     }
 
@@ -126,11 +128,12 @@ impl Exec<'_, '_> {
             name.and_then(|n| crate::analysis::typelib::declared(n, BinaryFormat::Elf))
                 .map(|d| d.params.len())
         };
-        let n = self.names();
+        let (n, emit) = (self.names(), self.emit);
+        let text = |e: &Expr| printed(emit, || e.render(&n));
         let mut args = Vec::new();
         let mut values = Vec::new();
         if name.is_none() {
-            args.push(self.reg_read(self.rax()).render(&n));
+            args.push(text(&self.reg_read(self.rax())));
         }
         for (i, r) in regs.iter().enumerate() {
             let k = self.canon(*r);
@@ -140,8 +143,8 @@ impl Exec<'_, '_> {
                 None if self.env.fresh.contains(&k) => self.reg_read(*r),
                 None => break,
             };
-            args.push(value.render(&n));
-            if self.emit {
+            args.push(text(&value));
+            if emit {
                 values.push((ArgAt::Reg(*r), value));
             }
         }
@@ -151,8 +154,10 @@ impl Exec<'_, '_> {
         self.clobber(raxk);
         self.declare(raxk, self.word_ty());
         let callee = name.unwrap_or("syscall");
-        let shown = n.key(raxk);
-        emit_line!(self, format!("{shown} = {callee}({});", args.join(", ")));
+        emit_line!(
+            self,
+            format!("{} = {callee}({});", n.key(raxk), args.join(", "))
+        );
         self.record(EffectKind::Unmodeled);
         self.after_call(false, StackWords::default());
         self.preserved.clear();
