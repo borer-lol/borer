@@ -34,7 +34,7 @@ pub(in crate::analysis::decompile) use hoist::{
     raw_taken, raw_writes, register_names, visit as visit_expr,
 };
 use moves::relocate;
-use rejoin::rejoins;
+use rejoin::{rejoins, same};
 
 mod early;
 mod hoist;
@@ -806,11 +806,13 @@ fn calls_out(e: &Expr) -> bool {
     } else {
         e
     };
+    if !matches!(value.kind, ExprKind::Call(..)) {
+        return false;
+    }
     let mut line = String::new();
     super::print::expr(e, &mut line);
     line.push(';');
-    matches!(value.kind, ExprKind::Call(..))
-        && crate::analysis::decompile::canary::fail_callee(&line).is_none()
+    crate::analysis::decompile::canary::fail_callee(&line).is_none()
 }
 
 /// Tells whether control never falls off the end of a list.
@@ -997,12 +999,6 @@ fn leaves(list: &mut [Stmt]) -> bool {
 ///
 /// Whether any statement moved.
 fn hoists(list: &mut Vec<Stmt>) -> bool {
-    let print = |s: &Stmt| {
-        super::print::print(&Body {
-            stmts: vec![s.clone()],
-            prov: Vec::new(),
-        })
-    };
     let mut changed = false;
     let mut k = 0;
     while k < list.len() {
@@ -1019,7 +1015,10 @@ fn hoists(list: &mut Vec<Stmt>) -> bool {
             };
             if let (Some(a), Some(b)) = (last(then), last(other))
                 && (word(&then[a]).is_some() || matches!(then[a].kind, StmtKind::Expr(_)))
-                && print(&then[a]) == print(&other[b])
+                && same(
+                    std::slice::from_ref(&then[a]),
+                    std::slice::from_ref(&other[b]),
+                )
             {
                 other.remove(b);
                 moved = Some(then.remove(a));
