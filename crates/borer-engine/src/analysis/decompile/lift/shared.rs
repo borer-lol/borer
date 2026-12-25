@@ -162,6 +162,17 @@ const FN_TABLE_MIN: usize = 2;
 /// Most entries of a function table read ([`Exec::function_table`]).
 const FN_TABLE_MAX: u64 = 64;
 
+/// Returns a piece of the text in the emission pass, and none in the
+/// dataflow pass, which prints nothing.
+///
+/// # Arguments
+///
+/// * `emit` - The block is lifted for the emission.
+/// * `render` - Renders the text.
+pub(super) fn printed(emit: bool, render: impl FnOnce() -> String) -> String {
+    if emit { render() } else { String::new() }
+}
+
 impl Exec<'_, '_> {
     /// Writes a register out for an instruction without a model that reads
     /// it, so its assembly line names a value the text holds.
@@ -379,6 +390,18 @@ impl Exec<'_, '_> {
                 .iter()
                 .all(|(_, r, b)| b == back && r.iter().all(|k| regs.contains(k)));
         (alike && regs.iter().all(|k| self.env.vals.contains_key(k))).then_some(*like)
+    }
+
+    /// Returns the bare name the text calls a function by ([`printed`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(super) fn callee_text(&self, entry: u64) -> String {
+        let (analysis, overlay) = (self.ctx.analysis, self.ctx.overlay);
+        printed(self.emit, || {
+            bare(&name_of(analysis, overlay, entry)).into_owned()
+        })
     }
 
     /// Emits a tail call as the function's return: `return f(a);` when

@@ -79,9 +79,9 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The rendered arguments, how many of them are stack arguments, and,
-    /// in the emission pass, each argument's value with where the callee
-    /// finds it (empty in the dataflow pass).
+    /// The rendered arguments, how many of them are stack arguments, and
+    /// each argument's value with where the callee finds it. The dataflow
+    /// pass prints nothing: there each text is empty, and no value is listed.
     pub(super) fn args_for(
         &mut self,
         target: Option<u64>,
@@ -99,10 +99,10 @@ impl Exec<'_, '_> {
         for e in &stack {
             self.note_escape(e);
         }
-        let n = self.names();
-        let mut out = Vec::new();
-        let mut values = Vec::new();
-        let emit = self.emit;
+        let (n, emit) = (self.names(), self.emit);
+        let text = |e: &Expr| printed(emit, || e.render_argument(&n));
+        let name = |k: Key| printed(emit, || n.key(k));
+        let (mut out, mut values) = (Vec::new(), Vec::new());
         let mut open = true;
         if self.bitness() == 32 {
             if cap.is_none() {
@@ -128,20 +128,20 @@ impl Exec<'_, '_> {
                 }
                 match value {
                     Some(e) if passed => {
-                        out.push(e.render_argument(&n));
+                        out.push(text(&e));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
                     }
                     None if passed && self.names_register(k) => {
-                        out.push(n.key(k));
+                        out.push(name(k));
                         if emit {
                             values.push((ArgAt::Reg(*r), Expr::Var(k)));
                         }
                     }
                     None if known && follows => {
                         self.declare(k, self.word_ty());
-                        out.push(n.key(k));
+                        out.push(name(k));
                         if emit {
                             values.push((ArgAt::Reg(*r), Expr::Var(k)));
                         }
@@ -179,8 +179,7 @@ impl Exec<'_, '_> {
             if !open || (takes == Some(false) && !variadic) {
                 continue;
             }
-            let bridged = stated.is_none() && self.later_set_here(i, floats);
-            let takes = if bridged { Some(true) } else { takes };
+            let takes = takes.or_else(|| self.later_set_here(i, floats).then_some(true));
             if takes != Some(true) && !self.passes(k, value.as_ref(), i == 0 && method) {
                 open = false;
                 continue;
@@ -188,27 +187,27 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    out.push(e.render_argument(&n));
+                    out.push(text(&e));
                     if emit {
                         values.push((ArgAt::Reg(r), e));
                     }
                 }
                 None if takes == Some(true) && self.later_argument_binds(i, floats) => {
                     self.declare(k, self.word_ty());
-                    out.push(n.key(k));
+                    out.push(name(k));
                 }
                 None if self.names_register(k) => {
-                    out.push(n.key(k));
+                    out.push(name(k));
                     if emit {
                         values.push((ArgAt::Reg(r), Expr::Var(k)));
                     }
                 }
                 None if takes == Some(true) && self.holds_own_param(k, i) => {
-                    out.push(n.key(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
+                    out.push(name(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
                 }
                 None if takes == Some(true) && self.callee_skips(target, r) => {
                     self.declare(k, self.word_ty());
-                    out.push(n.key(k));
+                    out.push(name(k));
                 }
                 None => open = false,
             }
@@ -219,7 +218,7 @@ impl Exec<'_, '_> {
         self.args_short =
             passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
-            out.extend(stack.iter().map(|e| e.render_argument(&n)));
+            out.extend(stack.iter().map(text));
             if emit && let Some(sp) = self.env.sp {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
                 let full = u8::try_from(word * 8).unwrap_or(64);
@@ -1329,19 +1328,14 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The bare name of a near target, the import or pointer form for a
-    /// memory operand, the resolved form for a register operand, or `None`
+    /// The bare name of a near target ([`Exec::callee_text`]), the import
+    /// or pointer form for a memory operand, the resolved form for a register operand, or `None`
     /// for an operand kind that cannot be resolved.
     pub(super) fn callee(&mut self, instr: &Instruction) -> Option<String> {
         match instr.op0_kind() {
-            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => Some(
-                bare(&name_of(
-                    self.ctx.analysis,
-                    self.ctx.overlay,
-                    instr.near_branch_target(),
-                ))
-                .into_owned(),
-            ),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Some(self.callee_text(instr.near_branch_target()))
+            }
             OpKind::Memory => {
                 let addr = self.addr(instr, 0);
                 self.pointer_callee(addr, Self::mem_ty(instr))
@@ -2052,8 +2046,7 @@ impl Exec<'_, '_> {
                     },
                     |k| n.key(k),
                 );
-                let full =
-                    bare(&name_of(self.ctx.analysis, self.ctx.overlay, v.entry)).into_owned();
+                let full = self.callee_text(v.entry);
                 let method = match crate::analysis::classes::class_of(&full) {
                     Some(c) if c == v.class => {
                         slot_method(full.get(c.len() + 2..).unwrap_or(&full))
@@ -2175,7 +2168,7 @@ impl Exec<'_, '_> {
             self.env.forget_object(rdxk);
             rdxk
         });
-        let call = abi::call_text(&callee, &args);
+        let call = printed(self.emit, || abi::call_text(&callee, &args));
         let call = match (second.take(), result) {
             (Some(line), Some(k)) if names_variable(&args, &self.names().key(k)) => {
                 let t = self.fresh_tmp(if k == xmm0 { Ty::F64 } else { self.word_ty() });
