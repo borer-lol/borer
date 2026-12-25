@@ -62,6 +62,8 @@ impl Reader {
 /// the fixpoint is the least one above the uses. The readers settle in one
 /// walk: no bit of one depends on another's, so each reaches the fixpoint it
 /// has alone, and the offsets, the stores and the worklist are built once.
+/// A reader that takes every read recorded as the one before does shares its
+/// answer.
 ///
 /// # Arguments
 ///
@@ -73,43 +75,42 @@ impl Reader {
 /// # Returns
 ///
 /// For every block, the slots live at its entry for [`Reader::Any`],
-/// [`Reader::Handed`] and [`Reader::Own`], or `None` when the request was
-/// cancelled first: every slot then counts as live.
+/// [`Reader::Handed`] and [`Reader::Own`], one shared where two readers
+/// agree on every read, or `None` when the request was cancelled first:
+/// every slot then counts as live.
 pub(super) fn slot_liveness(
     recorded: &[SlotRec],
     succs: &[Vec<usize>],
     floor: Option<i64>,
-) -> Option<[SlotLive; 3]> {
+) -> Option<[Arc<SlotLive>; 3]> {
     let touched = recorded.iter().flat_map(|r| r.uses.iter().chain(&r.defs));
     let mut universe: Vec<i64> = touched.copied().collect();
     universe.sort_unstable();
     universe.dedup();
     let words = universe.len().div_ceil(64);
     let mut defs = vec![0u64; recorded.len() * words];
-    let mut live = [defs.clone(), defs.clone(), defs.clone()];
-    for (b, r) in recorded.iter().enumerate() {
-        let row = b * words..(b + 1) * words;
-        let reads = r.frame_reads.reads();
-        let [any, handed, own] = &mut live;
-        frame_bits(
-            &mut any[row.clone()],
-            &universe,
-            &r.frame_reads,
-            Reader::Any,
-        );
-        if reads.iter().any(|(seen, _)| *seen == SlotUse::Callee) {
-            let reader = Reader::Handed(floor);
-            frame_bits(&mut handed[row.clone()], &universe, &r.frame_reads, reader);
-        } else {
-            handed[row.clone()].copy_from_slice(&any[row.clone()]);
+    let agree = |a: Reader, b: Reader| {
+        let mut reads = recorded.iter().flat_map(|r| r.frame_reads.reads());
+        reads.all(|(seen, _)| a.bounds(seen) == b.bounds(seen))
+    };
+    let mut live: Vec<(Reader, Vec<u64>)> = Vec::new();
+    let sets = [Reader::Any, Reader::Handed(floor), Reader::Own].map(|reader| {
+        if live.last().is_none_or(|(last, _)| !agree(*last, reader)) {
+            live.push((reader, defs.clone()));
         }
-        frame_bits(&mut own[row], &universe, &r.frame_reads, Reader::Own);
+        live.len() - 1
+    });
+    for (b, r) in recorded.iter().enumerate() {
+        for (reader, live) in &mut live {
+            let row = &mut live[b * words..(b + 1) * words];
+            frame_bits(row, &universe, &r.frame_reads, *reader);
+        }
         let bit = |o: &i64| {
             let i = universe.binary_search(o).ok()?;
             Some((b * words + i / 64, 1u64 << (i % 64)))
         };
         for (at, bit) in r.uses.iter().filter_map(bit) {
-            for live in &mut live {
+            for (_, live) in &mut live {
                 live[at] |= bit;
             }
         }
@@ -121,7 +122,7 @@ pub(super) fn slot_liveness(
     settle_backward(succs, |b, next| {
         let row = b * words..(b + 1) * words;
         let mut changed = false;
-        for live in &mut live {
+        for (_, live) in &mut live {
             out.fill(0);
             for &s in next {
                 for (o, l) in out.iter_mut().zip(&live[s * words..(s + 1) * words]) {
@@ -137,11 +138,17 @@ pub(super) fn slot_liveness(
         changed
     })?;
     let universe: Arc<[i64]> = universe.into();
-    Some(live.map(|live| SlotLive {
-        universe: Arc::clone(&universe),
-        words,
-        live,
-    }))
+    let live: Vec<Arc<SlotLive>> = live
+        .into_iter()
+        .map(|(_, live)| {
+            Arc::new(SlotLive {
+                universe: Arc::clone(&universe),
+                words,
+                live,
+            })
+        })
+        .collect();
+    Some(sets.map(|n| Arc::clone(&live[n])))
 }
 
 /// Sets in a block's row the slots its frame reads see that its stores

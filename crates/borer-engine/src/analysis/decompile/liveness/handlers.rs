@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::slots::slot_liveness;
 use super::{Live, PastCalls, SlotRec, widen_slots};
@@ -165,10 +166,13 @@ pub(in crate::analysis::decompile) fn settle_slots(
             .extend(slots.filter(|&o| handlers.contains(0, o)));
     }
     live.slots = Some(every);
-    live.past_calls = Some(PastCalls {
-        lost: handed.joined(&succs),
-        passed: own.joined(&succs),
-    });
+    let lost = Arc::new(handed.joined(&succs));
+    let passed = if Arc::ptr_eq(&handed, &own) {
+        Arc::clone(&lost)
+    } else {
+        Arc::new(own.joined(&succs))
+    };
+    live.past_calls = Some(PastCalls { lost, passed });
     Some(())
 }
 
