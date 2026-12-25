@@ -1022,8 +1022,8 @@ impl Exec<'_, '_> {
     /// at the call); so are readers of memory and of a slot the callee may
     /// change ([`Env::callee_reach`]), but a slot's value the call renders
     /// as an argument, which it reads before it runs; and every slot that is
-    /// exposed, whose value [`Exec::after_call`] forgets
-    /// ([`Exec::lost_to_call`]; nothing reads one after a tail jump), or
+    /// exposed, is read after a call that forgets it
+    /// ([`Exec::kept_past_call`]; nothing reads one after a tail jump), or
     /// written in this block inside the outgoing argument window, is stored
     /// so the callee and the code after the call see it, except the ones the
     /// call renders as its arguments, which the reader sees there and which
@@ -1127,7 +1127,7 @@ impl Exec<'_, '_> {
                         .get(&Key::Slot(*o))
                         .is_some_and(|v| self.is_save(v))
                     && (self.exposed(*o)
-                        || !self.forwarding && self.lost_to_call(*o)
+                        || !self.forwarding && self.kept_past_call(*o)
                         || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))
             })
             .collect();
@@ -1594,8 +1594,8 @@ impl Exec<'_, '_> {
     ///
     /// A callee-saved register whose pending value reads a volatile one, any
     /// value the callee may change ([`Env::callee_reach`]) that is no
-    /// argument, and a slot the call loses ([`Exec::lost_to_call`], which the call
-    /// writes out in any case) is written out before the call; written out after the arguments
+    /// argument, and a slot the call has to leave in the text
+    /// ([`Exec::kept_past_call`]) is written out before the call; written out after the arguments
     /// rendered, `rdi = rdi + rax` would make an argument that read `rdi + rax`
     /// read it as `rdi + rax + rax`. An argument that reads such a value whole
     /// reads the variable instead ([`Exec::rebase_arguments`]); one that reads it
@@ -1638,7 +1638,7 @@ impl Exec<'_, '_> {
                         || v.mem_dependent()
                         || self.env.reads_reached(v, reach)
                         || Self::saved_time(v)
-                        || matches!(k, Key::Slot(o) if self.lost_to_call(*o)))
+                        || matches!(k, Key::Slot(o) if self.kept_past_call(*o)))
             })
             .map(|(k, _)| *k)
             .collect();

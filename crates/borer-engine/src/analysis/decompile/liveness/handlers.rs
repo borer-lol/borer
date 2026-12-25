@@ -5,15 +5,29 @@ use std::collections::BTreeSet;
 use super::{SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::decompile::Ctx;
 
-/// Finds the slots live at each block's entry, and those a handler of the
-/// function may read ([`Ctx::handler_slots`]).
+/// The slots some code of the function may read by name, which says where a
+/// pending store has to be in the text.
+#[derive(Debug, Clone, Default)]
+pub(in crate::analysis::decompile) struct SlotReaders {
+    /// Those a handler may read: any instruction before it may be the one
+    /// that throws, so a store to one is written where it happens
+    /// (`Exec::slot_write`).
+    pub(in crate::analysis::decompile) handlers: BTreeSet<i64>,
+    /// Those a block reads before it writes them, `None` until the first
+    /// dataflow round has found them: a call that makes any other unknown
+    /// loses nothing (`Exec::kept_past_call`).
+    pub(in crate::analysis::decompile) blocks: Option<BTreeSet<i64>>,
+}
+
+/// Finds the slots live at each block's entry, and who reads the function's
+/// slots ([`SlotReaders`]).
 ///
 /// A protected block leads to its handlers as well as to its successors.
 ///
 /// # Arguments
 ///
-/// * `ctx` - The function's handlers and escape floor; its handler slots
-///   are set here.
+/// * `ctx` - The function's handlers and escape floor; its slot readers are
+///   set here.
 /// * `recorded` - The first dataflow round's block records, widened in
 ///   place ([`widen_slots`]).
 /// * `succs` - Successor block indices per block.
@@ -27,6 +41,8 @@ pub(in crate::analysis::decompile) fn settle_slots(
     succs: &[Vec<usize>],
 ) -> Option<SlotLive> {
     widen_slots(recorded);
+    let read = recorded.iter().flat_map(|r| r.uses.iter().copied());
+    ctx.slot_readers.blocks = Some(read.collect());
     if ctx.eh_roots.is_empty() {
         return slot_liveness(recorded, succs);
     }
@@ -36,7 +52,7 @@ pub(in crate::analysis::decompile) fn settle_slots(
             succs[p].push(*root);
         }
     }
-    ctx.handler_slots = read_by_handlers(ctx, recorded, &succs)?;
+    ctx.slot_readers.handlers = read_by_handlers(ctx, recorded, &succs)?;
     slot_liveness(recorded, &succs)
 }
 
