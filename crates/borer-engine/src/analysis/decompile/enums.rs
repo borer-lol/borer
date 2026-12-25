@@ -220,7 +220,7 @@ pub fn enum_tables(
     let tables = crate::analysis::stripes::held_or_built(
         &shaped,
         |&entry| ENUM_TABLES.peek(&analysis.derived, key, entry),
-        |&entry| table_at(program, analysis, overlay, key, entry),
+        |&entry| table_at(program, analysis, &overlay, key, entry),
     );
     shaped
         .iter()
@@ -266,7 +266,8 @@ const ENUM_TABLES: ItemKind<u64, Option<EnumTable>> = ItemKind::new("enum_table"
 ///
 /// * `program` - The loaded binary.
 /// * `analysis` - Its analysis, holding the memo.
-/// * `overlay` - Names and comments to apply.
+/// * `overlay` - Names and comments to apply, reached for only to read a
+///   table no memo holds.
 /// * `overlay_key` - [`Overlay::fingerprint`] of `overlay`.
 /// * `entry` - The function's entry.
 ///
@@ -276,7 +277,7 @@ const ENUM_TABLES: ItemKind<u64, Option<EnumTable>> = ItemKind::new("enum_table"
 fn table_at(
     program: &Program,
     analysis: &Analysis,
-    overlay: &Overlay,
+    overlay: &impl std::ops::Deref<Target = Overlay>,
     overlay_key: u64,
     entry: u64,
 ) -> std::sync::Arc<Option<EnumTable>> {
@@ -384,8 +385,8 @@ pub(super) fn called_tables(
     overlay: &Overlay,
     body: &str,
 ) -> BTreeMap<String, EnumTable> {
-    let plain = overlay.without_tables();
-    let key = plain.fingerprint();
+    let plain = std::cell::LazyCell::new(|| overlay.without_tables());
+    let key = overlay.tables_left_key();
     let rows = crate::analysis::reads::unnoted(|| {
         analysis
             .derived
