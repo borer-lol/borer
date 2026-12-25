@@ -335,9 +335,7 @@ impl<'a> Emulator<'a> {
     ///
     /// The bytes to decode, or `None` when neither memory nor image backs `ip`.
     pub(super) fn fetch(&self, ip: u64) -> Option<Cow<'a, [u8]>> {
-        let window = ip..ip.saturating_add(16);
-        if !self.mem.any_dirty(window.clone())
-            && !self.mem.any_patched(window)
+        if !self.mem.any_changed(ip..ip.saturating_add(16))
             && let Some(s) = self.program.read_va_upto(ip, 16)
         {
             return Some(Cow::Borrowed(s));
