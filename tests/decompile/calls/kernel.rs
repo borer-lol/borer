@@ -197,6 +197,26 @@ fn an_i386_system_call_of_packed_arguments_takes_their_address() {
     assert!(text.contains("socketcall(1, &local_14)"), "{text}");
 }
 
+/// The kernel's `syslog` takes three arguments, though the C library declares
+/// another function of that name with a variable list.
+#[test]
+fn a_syslog_system_call_takes_the_arguments_of_the_kernel() {
+    let arm64 = [
+        0x5280_0e88, // ASM: mov w8, #116
+        0xd400_0001, // ASM: svc #0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let riscv = [
+        0x0740_0893, // ASM: li a7, 116
+        0x0000_0073, // ASM: ecall
+        0x0000_8067, // ASM: ret
+    ];
+    for (arch, words) in [(Arch::Arm64, arm64), (Arch::RiscV64, riscv)] {
+        let text = lifted_linux(arch, &code_of(&words));
+        assert!(text.contains("syslog(a1, a2, a3)"), "{text}");
+    }
+}
+
 /// An argument the command says the kernel reads is shown though it was set
 /// before the loop that makes the call: the lock of an `F_SETLKW` tried
 /// again while a signal interrupts it.
