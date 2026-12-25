@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use super::state::{memory_len, operand_bytes};
 use super::*;
+use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::expr::reach::FrameRead;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
@@ -71,6 +72,24 @@ impl Region {
     fn named_by(self, e: &Expr, wide: &BTreeMap<i64, i64>) -> bool {
         let length = |o: i64| wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX);
         e.any_var(&|k| matches!(k, Key::Slot(o) if self.covers(o, o.saturating_add(length(o)))))
+    }
+
+    /// Tells whether a read of the frame may read bytes the access touches.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The read.
+    /// * `word` - The bytes a slot read by its name alone is read for.
+    /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
+    ///   ([`Env::wide_reads`]).
+    fn reaches(self, read: FrameRead, word: i64, wide: &BTreeMap<i64, i64>) -> bool {
+        let (start, bytes) = match read {
+            FrameRead::At(o, Ty::U128) => (o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX)),
+            FrameRead::At(o, ty) => (o, bytes_of(ty.bits())),
+            FrameRead::Named(o) => (o, word),
+            FrameRead::From(b) => (b, i64::MAX),
+        };
+        self.covers(start, start.saturating_add(bytes))
     }
 
     /// Returns the lowest offset a store the access touches may start at,
@@ -165,7 +184,164 @@ pub(in crate::analysis::decompile) fn ranges_overlap(
     a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
 }
 
+/// The bytes of the frame whose address reached a callee or memory on some
+/// path to a point ([`Exec::note_escape`]), which a callee may write.
+///
+/// A local's address reaches the locals above it, and never the parameters,
+/// which lie in the caller's frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Escapes {
+    /// The lowest local, below offset zero.
+    local: Option<i64>,
+    /// The lowest offset in the caller's frame, zero or up.
+    caller: Option<i64>,
+}
+
+impl Escapes {
+    /// Returns what a value reaches once it escapes.
+    ///
+    /// An address based in the caller's frame that may land anywhere (`&a1 +
+    /// eax * 4` once a register holds it) reaches every parameter, wherever
+    /// below them it lands.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `lowest` - The lowest offset it reaches ([`Expr::frame_escape`]).
+    /// * `held` - The variables that hold a frame address.
+    pub(super) fn of(e: &Expr, lowest: i64, held: &FramePointers) -> Escapes {
+        let above = lowest >= 0 || e.names_caller(held);
+        Escapes {
+            local: (lowest < 0).then_some(lowest),
+            caller: above.then_some(lowest.max(0)),
+        }
+    }
+
+    /// Returns what escaped on either of two paths.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What escaped on the other.
+    pub(in crate::analysis::decompile) fn join(self, other: Escapes) -> Escapes {
+        Escapes {
+            local: min_opt(self.local, other.local),
+            caller: min_opt(self.caller, other.caller),
+        }
+    }
+}
+
+/// The bytes of the frame a call may write ([`Env::callee_reach`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::analysis::decompile) struct CalleeReach {
+    /// Those whose address escaped.
+    escapes: Escapes,
+    /// The stack words the callee owns: its home space and its arguments.
+    passed: Option<Region>,
+    /// A word's size in bytes.
+    word: i64,
+}
+
+impl CalleeReach {
+    /// Returns the parts of the frame they make up.
+    fn regions(self) -> impl Iterator<Item = Region> {
+        let Escapes { local, caller } = self.escapes;
+        let local = local.map(|lo| Region::Span(lo, 0));
+        let above = caller.map(Region::From);
+        [local, above, self.passed].into_iter().flatten()
+    }
+
+    /// Tells whether a value reads any of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `held` - The variables that hold a frame address.
+    /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
+    ///   ([`Env::wide_reads`]).
+    fn read_by(self, e: &Expr, held: &FramePointers, wide: &BTreeMap<i64, i64>) -> bool {
+        self.regions().next().is_some()
+            && e.reads_frame(held, &|read| {
+                self.regions()
+                    .any(|part| part.reaches(read, self.word, wide))
+            })
+    }
+}
+
+impl Env {
+    /// Returns the bytes of the frame a call made here may write: those whose
+    /// address escaped on some path here, and the stack words it is passed. A
+    /// slot no address was handed out for is none of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `conv` - The calling convention.
+    /// * `words` - The stack words the call passes past the home space.
+    pub(in crate::analysis::decompile) fn callee_reach(
+        &self,
+        conv: &Conv,
+        words: usize,
+    ) -> CalleeReach {
+        let words = i64::try_from(words).unwrap_or(i64::MAX);
+        let bytes = conv.shadow.saturating_add(words.saturating_mul(conv.word));
+        let own = self.sp.filter(|_| bytes > 0);
+        CalleeReach {
+            escapes: self.escapes,
+            passed: own.map(|sp| Region::Span(sp, sp.saturating_add(bytes))),
+            word: conv.word,
+        }
+    }
+
+    /// Tells whether a value reads bytes of the frame a call may write: after
+    /// the call the same text reads what the callee left.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `reach` - Those bytes.
+    pub(in crate::analysis::decompile) fn reads_reached(
+        &self,
+        e: &Expr,
+        reach: CalleeReach,
+    ) -> bool {
+        reach.read_by(e, &self.pointers, &self.wide_reads)
+    }
+}
+
 impl Exec<'_, '_> {
+    /// Notes the addresses argument registers hand a callee
+    /// ([`Exec::note_escape`]), before the call decides which values the
+    /// callee may change.
+    ///
+    /// A callee of no known body may use a register no argument shows, so a
+    /// call to one names them all.
+    ///
+    /// # Arguments
+    ///
+    /// * `registers` - The registers the callee may read.
+    pub(in crate::analysis::decompile) fn note_handed(
+        &mut self,
+        registers: impl IntoIterator<Item = Key>,
+    ) {
+        for k in registers {
+            let held = self.env.get(k);
+            self.note_escape(&held);
+        }
+    }
+
+    /// Copies the pending flag operands a call may change under them into
+    /// temporaries ([`Exec::protect_flags`]): those that read memory, and
+    /// those that read the frame bytes it may write.
+    ///
+    /// # Arguments
+    ///
+    /// * `reach` - Those bytes.
+    pub(super) fn protect_flags_from(&mut self, reach: CalleeReach) {
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let held = self.env.pointers.clone();
+        self.protect_flags(&|e: &Expr| e.mem_dependent() || reach.read_by(e, &held, &wide));
+        self.env.wide_reads = wide;
+    }
+
     /// Returns how many bytes the last store to a slot wrote.
     ///
     /// The tail of a `ymm` store outlives an `xmm` store over its first
@@ -1019,14 +1195,12 @@ impl Exec<'_, '_> {
             return;
         };
         let word = self.ctx.conv.word;
-        let changed = |read: FrameRead| match read {
-            FrameRead::At(o, ty) => region.covers(o, o.saturating_add(bytes_of(ty.bits()))),
-            FrameRead::Named(o) => region.covers(o, o.saturating_add(word)),
-            FrameRead::From(b) => region.covers(b, i64::MAX),
-        };
         let pending = self.pending(true);
         for e in flight.iter_mut() {
-            **e = if self.flags_needed != 0 && e.reads_frame(&self.env.pointers, &changed) {
+            let changed = e.reads_frame(&self.env.pointers, &|read| {
+                region.reaches(read, word, &self.env.wide_reads)
+            });
+            **e = if self.flags_needed != 0 && changed {
                 self.tmp_of(e, ty)
             } else {
                 self.hold_pending_reads(e.clone(), ty, &pending)

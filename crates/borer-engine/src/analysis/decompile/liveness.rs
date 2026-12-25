@@ -1,5 +1,6 @@
 //! Dataflow: liveness, phi placement at joins, and flags carried across blocks.
 
+use super::lift::region::Escapes;
 use super::*;
 use readers::close_readers;
 
@@ -1096,8 +1097,9 @@ const WIDEN_AFTER: usize = MAX_PASSES / 4;
 ///
 /// The runtime restores the stack pointer of the frame it resumes, and
 /// nothing a register held survives the throw that a reader may assume,
-/// so only the stack pointer is carried: the one every protected block
-/// that has run leaves, when they agree.
+/// so only the stack pointer is carried, the one every protected block
+/// that has run leaves, when they agree, and the addresses that escaped in
+/// any of them.
 ///
 /// # Arguments
 ///
@@ -1110,10 +1112,15 @@ const WIDEN_AFTER: usize = MAX_PASSES / 4;
 /// The state.
 fn eh_env(feeders: &[usize], outs: &[Env], processed: &[bool]) -> Env {
     let mut env = Env::unknown();
-    let mut sps = feeders
+    let left = feeders
         .iter()
         .filter(|&&p| processed.get(p).copied().unwrap_or(false))
-        .filter_map(|&p| outs.get(p).map(|o| o.sp));
+        .filter_map(|&p| outs.get(p));
+    env.escapes = left
+        .clone()
+        .map(|o| o.escapes)
+        .fold(env.escapes, Escapes::join);
+    let mut sps = left.map(|o| o.sp);
     let first = sps.next().flatten();
     env.sp = first.filter(|_| sps.all(|sp| sp == first));
     env

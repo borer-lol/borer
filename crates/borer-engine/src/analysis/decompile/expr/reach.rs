@@ -345,6 +345,19 @@ impl Expr {
         min_opt(self.min_sp(), min_opt(base, floor))
     }
 
+    /// Tells whether the address, or one a choice may take, is based in the
+    /// caller's part of the frame, from offset zero up.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn names_caller(&self, held: &FramePointers) -> bool {
+        match self {
+            Expr::Ternary(_, a, b) => a.names_caller(held) || b.names_caller(held),
+            _ => self.frame_base(held).is_some_and(|base| base >= 0),
+        }
+    }
+
     /// Tells whether an index of no known bound is taken off the frame
     /// address the expression is based on ([`Expr::frame_base`]).
     ///

@@ -58,7 +58,7 @@ use needs::Walk;
 pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
-use region::{WideTail, raise};
+use region::{Escapes, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
@@ -186,6 +186,9 @@ pub(super) struct Env {
     /// Text variables that may hold an address into the stack frame, from
     /// the statement that last assigned each on some path here.
     pub pointers: FramePointers,
+    /// The frame bytes whose address escaped on some path here, which a call
+    /// may write.
+    pub escapes: Escapes,
     /// Width in bits of the value a text variable holds when it is narrower
     /// than the register: a call's result (the callee's declared return
     /// type, or the widest read any of its callers makes) or a value that
@@ -291,6 +294,7 @@ impl Env {
             tls_arrays: BTreeSet::new(),
             tls_blocks: BTreeSet::new(),
             pointers: FramePointers::default(),
+            escapes: Escapes::default(),
             narrow: FxHashMap::default(),
             unset: RegSet::default(),
             inherited: RegSet::default(),
@@ -414,6 +418,7 @@ impl Env {
         raise(&mut self.wide_reads, &other.wide_reads);
         raise(&mut self.wide_stores, &other.wide_stores);
         self.pointers.meet(&other.pointers);
+        self.escapes = self.escapes.join(other.escapes);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));
