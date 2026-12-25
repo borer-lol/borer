@@ -3,12 +3,49 @@
 
 use super::*;
 use crate::analysis::decompile::abi::function::prototype;
+use crate::analysis::decompile::expr::abs_bits;
 
 /// Most argument positions a call passing a float is checked with: the
 /// positions a float mask holds ([`float_mask`]).
 const FLOAT_POSITIONS: usize = 8;
 
 impl Running<'_, '_> {
+    /// Returns what `abs` hands back for an integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The argument.
+    ///
+    /// # Errors
+    ///
+    /// Unchecked for the most negative value, whose magnitude does not fit.
+    pub(super) fn absolute(&self, v: Val) -> Eval<Val> {
+        let ty = CTy::int(self.word(), true);
+        let v = self.convert(v, ty)?;
+        abs_bits(v.bits, self.word()).map_or_else(
+            || unchecked("abs is not a value at this width"),
+            |bits| Ok(self.int(bits, ty)),
+        )
+    }
+
+    /// Returns what `isunordered` hands back: 1 when either argument is a
+    /// NaN, else 0.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The first argument.
+    /// * `b` - The second.
+    ///
+    /// # Errors
+    ///
+    /// Whatever stops the conversion of either to a `double`.
+    pub(super) fn unordered(&self, a: Val, b: Val) -> Eval<Val> {
+        let double = CTy::of(Base::Float(64));
+        let (a, b) = (self.convert(a, double)?, self.convert(b, double)?);
+        let nan = float_of(a.bits, 64).is_nan() || float_of(b.bits, 64).is_nan();
+        Ok(self.int(u64::from(nan), CTy::int(32, true)))
+    }
+
     /// Returns a call's argument values as the words its callee takes, a
     /// floating one as its bits.
     ///
