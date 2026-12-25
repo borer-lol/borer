@@ -715,6 +715,51 @@ fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
     }
 }
 
+/// An index that may be negative reaches the slots below the address it is
+/// added to as well, on one path or on all, and one proven not negative
+/// leaves them out.
+///
+/// # Panics
+///
+/// When a store the funclet may read is missing or does not stand before the
+/// call, or the one it never reads is written.
+#[test]
+fn a_slot_below_an_index_of_a_funclet_is_stored_unless_it_is_not_negative() {
+    let signed = [
+        0x48, 0x63, 0xc1, // ASM: movsxd rax, ecx
+        0x48, 0x8b, 0x4c, 0xc2, 0x28, // ASM: mov rcx, [rdx+rax*8+0x28]
+        0xc3, // ASM: ret
+    ];
+    let signed_on_a_path = [
+        0x48, 0x63, 0xc1, // ASM: movsxd rax, ecx
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x74, 0x02, // ASM: jz 0x1049
+        0x89, 0xc8, // ASM: mov eax, ecx
+        0x48, 0x8b, 0x4c, 0xc2, 0x28, // ASM: mov rcx, [rdx+rax*8+0x28]
+        0xc3, // ASM: ret
+    ];
+    for body in [&signed[..], &signed_on_a_path] {
+        let text = two_stores_and_a_finally(body);
+        in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+    }
+    let widened = [
+        0x89, 0xc8, // ASM: mov eax, ecx
+        0x48, 0x8b, 0x4c, 0xc2, 0x28, // ASM: mov rcx, [rdx+rax*8+0x28]
+        0xc3, // ASM: ret
+    ];
+    let masked = [
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0x48, 0x83, 0xe0, 0x07, // ASM: and rax, 7
+        0x48, 0x8b, 0x4c, 0xc2, 0x28, // ASM: mov rcx, [rdx+rax*8+0x28]
+        0xc3, // ASM: ret
+    ];
+    for body in [&widened[..], &masked] {
+        let text = two_stores_and_a_finally(body);
+        in_order(&text, &["= 7;\n", "sub_140001100("]);
+        assert!(!text.contains("= 5;"), "{text}");
+    }
+}
+
 /// The frame stays in the register the runtime hands it in past a branch.
 ///
 /// # Panics
