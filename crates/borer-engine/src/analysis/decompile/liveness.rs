@@ -7,7 +7,7 @@ use readers::close_readers;
 mod handlers;
 mod readers;
 
-pub(super) use handlers::settle_slots;
+pub(super) use handlers::{SlotReaders, settle_slots};
 
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.

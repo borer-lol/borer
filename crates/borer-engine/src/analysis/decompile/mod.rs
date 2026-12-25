@@ -224,10 +224,8 @@ struct Ctx<'a> {
     /// `__except` body, a catch's continuation), each with the protected
     /// blocks whose frame it starts from ([`guarded::Plan::roots`]).
     eh_roots: Vec<(usize, Vec<usize>)>,
-    /// The slots a handler of the function may read ([`settle_slots`]): any
-    /// instruction before it may be the one that throws, so a store to one
-    /// is written where it happens ([`lift::Exec::slot_write`]).
-    handler_slots: BTreeSet<i64>,
+    /// Who reads the function's slots by name ([`settle_slots`]).
+    slot_readers: SlotReaders,
     /// A Go function's stack-growth check ([`go_stack_check`]): the address
     /// of its `jbe` to the `runtime.morestack` call, which the lifter takes
     /// as never taken, and the header's note of what was folded.
@@ -734,7 +732,7 @@ fn new_ctx<'a>(
         probe: None,
         seh_frame: false,
         eh_roots: Vec::new(),
-        handler_slots: BTreeSet::new(),
+        slot_readers: SlotReaders::default(),
         go_check: None,
         params: Vec::new(),
         declared: BTreeMap::new(),
