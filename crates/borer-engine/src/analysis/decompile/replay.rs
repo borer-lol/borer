@@ -110,7 +110,7 @@ mod term;
 
 pub(crate) use answer::check_answer;
 pub(super) use answer::check_decompiled;
-use frame::{Held, touched};
+use frame::{Held, Near, touched};
 use grade::{DIFFERED, REFUTED, Sampling};
 
 pub use grade::*;
@@ -3574,6 +3574,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// * `start` - The block's start.
     /// * `at` - The block's last instruction.
     /// * `s` - The successor's index.
+    /// * `near` - The bytes a side holds of its own at the block's end.
     /// * `out` - Where the counts and disagreements go.
     fn successor(
         &self,
@@ -3581,6 +3582,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         start: u64,
         at: u64,
         s: usize,
+        near: &Near,
         out: &mut Replayed,
     ) {
         let w = self.w;
@@ -3782,6 +3784,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             text: &|x| t.text.mem.contains_key(&x),
             pending: &|x| t.pending.contains(&x),
             machine: &|x| t.written.contains(&x),
+            near,
         };
         for (o, bytes) in self.slot_bytes((t.b, s), t.text.sp0, &covered, &held) {
             let pairs: Option<Vec<(u8, u8)>> = bytes

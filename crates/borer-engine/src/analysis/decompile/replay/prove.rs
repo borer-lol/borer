@@ -43,7 +43,7 @@ use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
 };
 use super::super::{Ctx, new_ctx};
-use super::frame;
+use super::frame::{self, Near};
 use super::subset::float_flags;
 use super::term::{
     self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
@@ -2578,6 +2578,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             text: &|x| text.mem.contains_key(&x),
             pending: &|x| pending.contains(&x),
             machine: &|x| machine.written.contains(&x),
+            near: &Near::of(text.mem.keys().chain(pending).chain(&machine.written), mask),
         };
         for (_, bytes) in self.slot_bytes((b, s), text.sp0, &covered, &sides) {
             if bytes.iter().any(|x| text.byte(*x) == Byte::Lost) {
