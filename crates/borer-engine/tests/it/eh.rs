@@ -79,9 +79,9 @@ const SEH64_CALL: &[(usize, &[u8])] = &[
 /// # Panics
 ///
 /// When `code` reaches past the text section.
-fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u64) -> Program {
+fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u32) -> Program {
     let [start, stop, target] = record;
-    scoped64(code, [start, stop, 1, target], end)
+    scoped64(code, [start, stop, 1, target], end, &[])
 }
 
 /// Builds the image of [`seh64`] with any scope record.
@@ -92,11 +92,14 @@ fn seh64(code: &[(usize, &[u8])], record: [u32; 3], end: u64) -> Program {
 /// * `record` - The scope record: guarded start and end, the filter or
 ///   `__finally` body, and the `__except` body or 0, each an offset.
 /// * `end` - The offset the function ends at.
+/// * `prologue` - Its unwind info past the first byte: the prologue's
+///   length, how many codes, the frame register, the codes; empty for no
+///   unwind info.
 ///
 /// # Panics
 ///
 /// When `code` reaches past the text section.
-fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u64) -> Program {
+fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u32, prologue: &[u8]) -> Program {
     let mut bytes = vec![0xccu8; 0x2100];
     let callee: &[(usize, &[u8])] = &[
         (0x1100, &[0x8b, 0x01]), // ASM: mov eax, [rcx]
@@ -107,22 +110,63 @@ fn scoped64(code: &[(usize, &[u8])], record: [u32; 4], end: u64) -> Program {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
     let [start, stop, handler, target] = record;
-    for (k, v) in [1u32, start, stop, handler, target].iter().enumerate() {
-        bytes[0x2000 + 4 * k..0x2004 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    let scope: &[u32] = &[1, start, stop, handler, target];
+    let entry: &[u32] = &[0x1000, end, 0x2060];
+    for (at, words) in [(0x2000, scope), (0x2040, entry)] {
+        for (k, v) in words.iter().enumerate() {
+            bytes[at + 4 * k..at + 4 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
     }
+    bytes[0x2060] = 0x19;
+    bytes[0x2061..0x2061 + prologue.len()].copy_from_slice(prologue);
     let sections = vec![
         Section::mapped(".text", BASE + 0x1000, 0x1000, 0x1000, false, true),
         Section::mapped(".rdata", BASE + 0x2000, 0x2000, 0x100, false, false),
         Section::mapped(".data", BASE + 0x3000, 0x2080, 0x10, true, false),
     ];
     let mut p = Program::raw(bytes, Arch::X86_64, BASE, Some(BASE + 0x1000), sections);
-    p.function_ranges = vec![(BASE + 0x1000, BASE + end), (BASE + 0x1100, BASE + 0x1103)];
+    p.function_ranges = vec![
+        (BASE + 0x1000, BASE + u64::from(end)),
+        (BASE + 0x1100, BASE + 0x1103),
+    ];
     p.headers.exception_handlers = vec![ExceptionHandler {
         function: BASE + 0x1000,
         handler: BASE + 0x1180,
         data: BASE + 0x2000,
     }];
+    p.headers.exception_table = (!prologue.is_empty()).then_some((BASE + 0x2040, 12));
     p
+}
+
+/// Returns the text of an x64 function whose `__finally` body, a function
+/// of its own the runtime hands the frame in `rdx`, lies at `0x1040`.
+///
+/// # Arguments
+///
+/// * `code` - The function's instructions, each at its offset.
+/// * `guarded` - The guarded range's start and end, each an offset.
+/// * `end` - The offset the function ends at.
+/// * `prologue` - Its unwind info ([`scoped64`]).
+/// * `body` - The `__finally` body's instructions.
+///
+/// # Panics
+///
+/// When the code reaches past the text section.
+fn through_a_finally(
+    code: &[(usize, &[u8])],
+    guarded: [u32; 2],
+    end: u32,
+    prologue: &[u8],
+    body: &[u8],
+) -> String {
+    let mut code = code.to_vec();
+    code.push((0x1040, body));
+    let [start, stop] = guarded;
+    let mut p = scoped64(&code, [start, stop, 0x1040, 0], end, prologue);
+    let len = u64::try_from(body.len()).unwrap_or(0);
+    let range = (BASE + 0x1040, BASE + 0x1040 + len);
+    p.function_ranges.insert(1, range);
+    decompiled(&p, BASE + 0x1000)
 }
 
 /// A scope-table record is a `__try` around its range, its `__except`
@@ -342,19 +386,73 @@ fn a_slot_a_finally_funclet_reads_is_stored_before_the_guarded_call() {
         (0x100f, &[0x31, 0xc0]),                   // ASM: xor eax, eax
         (0x1011, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
         (0x1015, &[0xc3]),                         // ASM: ret
-        (0x1040, &[0x55]),                         // ASM: push rbp
-        (0x1041, &[0x48, 0x83, 0xec, 0x20]),       // ASM: sub rsp, 0x20
-        (0x1045, &[0x48, 0x8b, 0xea]),             // ASM: mov rbp, rdx
-        (0x1048, &[0x48, 0x8b, 0x4d, 0x30]),       // ASM: mov rcx, [rbp+0x30]
-        (0x104c, &[0xe8, 0xaf, 0x00, 0x00, 0x00]), // ASM: call 0x1100
-        (0x1051, &[0x48, 0x83, 0xc4, 0x20]),       // ASM: add rsp, 0x20
-        (0x1055, &[0x5d]),                         // ASM: pop rbp
-        (0x1056, &[0xc3]),                         // ASM: ret
     ];
-    let mut p = scoped64(code, [0x1009, 0x100e, 0x1040, 0], 0x1016);
-    p.function_ranges.insert(1, (BASE + 0x1040, BASE + 0x1057));
-    let text = decompiled(&p, BASE + 0x1000);
+    let body = [
+        0x55, // ASM: push rbp
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp, 0x20
+        0x48, 0x8b, 0xea, // ASM: mov rbp, rdx
+        0x48, 0x8b, 0x4d, 0x30, // ASM: mov rcx, [rbp+0x30]
+        0xe8, 0xaf, 0x00, 0x00, 0x00, // ASM: call 0x1100
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp, 0x20
+        0x5d, // ASM: pop rbp
+        0xc3, // ASM: ret
+    ];
+    let prologue = [4, 1, 0, 0x04, 0x62];
+    let text = through_a_finally(code, [0x1009, 0x100e], 0x1016, &prologue, &body);
     in_order(&text, &["local_0 = a2;\n", "sub_140001100("]);
+}
+
+/// The frame a funclet is handed is the one the unwind info states, in a
+/// function that never leaves its first block too.
+///
+/// # Panics
+///
+/// When the store is missing.
+#[test]
+fn a_slot_a_funclet_reads_is_stored_in_a_function_of_one_block() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x18]),       // ASM: sub rsp, 0x18
+        (0x1004, &[0x48, 0x89, 0x54, 0x24, 0x08]), // ASM: mov [rsp+8], rdx
+        (0x1009, &[0x48, 0x8b, 0x01]),             // ASM: mov rax, [rcx]
+        (0x100c, &[0x48, 0x83, 0xc4, 0x18]),       // ASM: add rsp, 0x18
+        (0x1010, &[0xc3]),                         // ASM: ret
+    ];
+    let body = [
+        0x48, 0x8b, 0x4a, 0x08, // ASM: mov rcx, [rdx+8]
+        0xe9, 0xb7, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
+    ];
+    let prologue = [4, 1, 0, 0x04, 0x22];
+    let text = through_a_finally(code, [0x1009, 0x100c], 0x1011, &prologue, &body);
+    in_order(&text, &["local_8 = a2;\n", "return "]);
+}
+
+/// What the function allocates after its prologue is below that frame.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_funclet_reads_is_stored_in_a_function_that_allocates_later() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x55]),                         // ASM: push rbp
+        (0x1001, &[0x48, 0x83, 0xec, 0x30]),       // ASM: sub rsp, 0x30
+        (0x1005, &[0x48, 0x8d, 0x6c, 0x24, 0x20]), // ASM: lea rbp, [rsp+0x20]
+        (0x100a, &[0x48, 0x89, 0x55, 0x08]),       // ASM: mov [rbp+8], rdx
+        (0x100e, &[0x48, 0x83, 0xec, 0x20]),       // ASM: sub rsp, 0x20
+        (0x1012, &[0xe8, 0xe9, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1017, &[0x90]),                         // ASM: nop
+        (0x1018, &[0x31, 0xc0]),                   // ASM: xor eax, eax
+        (0x101a, &[0x48, 0x8d, 0x65, 0x10]),       // ASM: lea rsp, [rbp+0x10]
+        (0x101e, &[0x5d]),                         // ASM: pop rbp
+        (0x101f, &[0xc3]),                         // ASM: ret
+    ];
+    let body = [
+        0x48, 0x8b, 0x4a, 0x28, // ASM: mov rcx, [rdx+0x28]
+        0xe9, 0xb7, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
+    ];
+    let prologue = [0x0a, 3, 0x25, 0x0a, 0x03, 0x05, 0x52, 0x01, 0x50];
+    let text = through_a_finally(code, [0x1012, 0x1017], 0x1020, &prologue, &body);
+    in_order(&text, &["local_8 = a2;\n", "sub_140001100("]);
 }
 
 /// Builds a 32-bit image whose function registers `_except_handler4`

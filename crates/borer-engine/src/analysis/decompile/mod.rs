@@ -1463,12 +1463,12 @@ fn decompile_in<L: Lifter>(
     ctx.rebase_flags = vec![None; code.len()];
     let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);
-    let (ins, _, mut recorded, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[]);
+    let (_, _, mut recorded, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[]);
     let params = header::params::<L>(&ctx, f, &shape, &code, &succs);
     ctx.float_params = params.floats.clone();
     ctx.frame.solve(&ctx.overlay.choices);
     ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
-    settle_slots(&mut ctx, &mut live, &mut recorded, &succs, &ins, &plan)?;
+    settle_slots(&mut ctx, &mut live, &mut recorded, &succs, &plan)?;
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &recorded);
     let (in_envs, processed, recorded, assumes) =
         dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);

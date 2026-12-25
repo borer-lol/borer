@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Live, SlotLive, SlotRec, slot_liveness, widen_slots};
 use crate::analysis::Function;
 use crate::analysis::decompile::guarded::Plan;
-use crate::analysis::decompile::lift::{self, Env};
+use crate::analysis::decompile::lift;
 use crate::analysis::decompile::{Ctx, decode_blocks};
 use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Register};
 
@@ -30,7 +30,6 @@ use crate::isa::x86::{FlowControl, InstructionInfoFactory, Mnemonic, OpKind, Reg
 ///   place ([`widen_slots`]), their calls then narrowed
 ///   ([`FrameReads::narrow_calls`](lift::FrameReads::narrow_calls)).
 /// * `succs` - Successor block indices per block.
-/// * `ins` - The round's state at each block's entry.
 /// * `plan` - The function's guarded regions, for the functions the runtime
 ///   runs on its frame.
 ///
@@ -42,11 +41,10 @@ pub(in crate::analysis::decompile) fn settle_slots(
     live: &mut Live,
     recorded: &mut [SlotRec],
     succs: &[Vec<usize>],
-    ins: &[Env],
     plan: &Plan,
 ) -> Option<()> {
     widen_slots(recorded);
-    ctx.handler_slots = read_by_funclets(ctx, recorded, ins, &plan.funclets);
+    ctx.handler_slots = read_by_funclets(ctx, recorded, plan);
     let mut succs = succs.to_vec();
     for (root, feeders) in &ctx.eh_roots {
         for &p in feeders {
@@ -79,29 +77,21 @@ pub(in crate::analysis::decompile) fn settle_slots(
 ///
 /// * `ctx` - The function's context.
 /// * `recorded` - The block records, for the stores.
-/// * `ins` - The state at each block's entry.
-/// * `funclets` - The funclets' entries.
+/// * `plan` - The funclets and the frame they are handed.
 ///
 /// # Returns
 ///
-/// The slots' offsets, none where the frame's depth is unknown.
-fn read_by_funclets(
-    ctx: &Ctx<'_>,
-    recorded: &[SlotRec],
-    ins: &[Env],
-    funclets: &BTreeSet<u64>,
-) -> BTreeSet<i64> {
-    let depth = ins.iter().filter_map(|e| e.sp).min();
-    let given = match ctx.program.arch.bitness() {
-        Some(64) => depth.map(|sp| (Register::RDX, sp)),
-        Some(_) => Some((Register::RBP, -ctx.conv.word)),
-        None => None,
-    };
-    let Some(given) = given.filter(|_| !funclets.is_empty()) else {
+/// The slots' offsets, none where nothing says which frame that is.
+fn read_by_funclets(ctx: &Ctx<'_>, recorded: &[SlotRec], plan: &Plan) -> BTreeSet<i64> {
+    let Some(given) = plan.handed else {
         return BTreeSet::new();
     };
     let mut read: BTreeMap<i64, i64> = BTreeMap::new();
-    for f in funclets.iter().filter_map(|&e| ctx.analysis.function(e)) {
+    for f in plan
+        .funclets
+        .iter()
+        .filter_map(|&e| ctx.analysis.function(e))
+    {
         frame_accesses(ctx, f, given, &mut read);
     }
     let longest = read.values().copied().max().unwrap_or(0);
@@ -118,9 +108,7 @@ fn read_by_funclets(
 /// Adds the accesses a funclet makes to its parent's frame, each at its
 /// offset in the parent with its length in bytes.
 ///
-/// The runtime hands a 64-bit funclet the frame in `rdx`, the parent's
-/// stack pointer as its prologue left it, and a 32-bit one the parent's
-/// `ebp`. The register is followed through the copies the funclet makes of
+/// The register the runtime hands it ([`Plan::handed`]) is followed through the copies the funclet makes of
 /// it (`mov rbp, rdx`, `lea rbp, [rdx+0x20]`) down the first block, and
 /// what a call preserves of them into every other. An address taken stands
 /// for the word there, the least a cleanup handed it reads.
