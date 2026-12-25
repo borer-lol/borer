@@ -4,6 +4,10 @@
 use super::*;
 use crate::fxmap::FxHashMap;
 
+mod shared_exits;
+
+pub(super) use shared_exits::{guard_checks, varying_exits};
+
 /// Emission state of the structurer for one function.
 pub(super) struct Emit<'e, L: Lifter> {
     /// The function's basic blocks in address order.
@@ -1945,61 +1949,6 @@ pub(super) fn base_of<L: Lifter>(
     Base { members, closed }
 }
 
-/// Finds the terminal blocks a shared differing return makes copyable
-/// though their self-zeroing epilogue is long ([`Emit::varying`]).
-///
-/// A block with no successor, ending in `ret`, whose statements without the
-/// zeroing render at most [`DUP_MAX_INSTRS`] ([`Lifter::return_len`]), and
-/// that returns a register the block's entry state knows no single value
-/// for, so each path reaches it with its own value. A shared return of one
-/// value, a frame slot or nothing stays shared, written once.
-///
-/// The blocks are read on a copy of the state, changing nothing the
-/// emission records later.
-///
-/// # Arguments
-///
-/// * `ctx` - Per-function state, for the blocks' text.
-/// * `st` - Emission state.
-pub(super) fn varying_exits<L: Lifter>(ctx: &Ctx<'_>, st: &Emit<'_, L>) -> BTreeSet<usize> {
-    let mut probe: Option<Ctx<'_>> = None;
-    let mut varying = BTreeSet::new();
-    for (b, succs) in st.succs.iter().enumerate() {
-        if !succs.is_empty()
-            || st.blocks[b].term != BlockTerm::Ret
-            || L::body_len(&st.code[b]) <= DUP_MAX_INSTRS
-            || L::return_len(&st.code[b]) > DUP_MAX_INSTRS
-        {
-            continue;
-        }
-        let probe = probe.get_or_insert_with(|| ctx.clone());
-        if returns_varying(probe, st, b) {
-            varying.insert(b);
-        }
-    }
-    varying
-}
-
-/// Tells whether block `b` returns a register whose value differs by the
-/// path into it, so each path reaches it with its own value.
-///
-/// Its last statement is `return k;` for a variable `k` the block's entry
-/// state knows no single value for (the paths in disagree). A return of one
-/// known value, a frame slot the paths agree on, or nothing is not varying,
-/// and a shared copy of it reads better written once.
-///
-/// # Arguments
-///
-/// * `ctx` - Per-function state (a copy, read only), for the block's text.
-/// * `st` - Emission state.
-/// * `b` - The block.
-fn returns_varying<L: Lifter>(ctx: &mut Ctx<'_>, st: &Emit<'_, L>, b: usize) -> bool {
-    run_block(ctx, st, b).effects.last().is_some_and(|e| {
-        matches!(&e.kind, lift::EffectKind::Return(Some(Expr::Var(k)))
-            if !st.in_envs[b].vals.contains_key(k))
-    })
-}
-
 /// Tells whether a block is small enough to copy ([`DUP_MAX_INSTRS`]), the
 /// long self-zeroing epilogue of a differing return counted out
 /// ([`Emit::varying`]).
@@ -2034,59 +1983,6 @@ pub(super) fn onward<L: Lifter>(st: &Emit<'_, L>, b: usize) -> Option<usize> {
         }
         _ => None,
     }
-}
-
-/// Finds the stack protector's checks a shared exit may be copied with.
-///
-/// A check ends in a branch whose failing side is a block that only calls
-/// `__stack_chk_fail` and has no way on, and whose condition on that side
-/// compares the guard with its slot as [`canary::fold`] reads one. Its copy
-/// writes the failing call under the condition and goes on one way
-/// ([`onward`]), and every copy leaves the text with the fold. Only a
-/// check whose other side returns a register the check's state knows no
-/// single value for, so the paths in disagree, is one: there each copy
-/// returns its own path's value, where a shared `return` of one value, of
-/// a frame slot or of nothing reads better written once.
-///
-/// The blocks are read on a copy of the state, so reading them here
-/// changes nothing the emission records later.
-///
-/// # Arguments
-///
-/// * `ctx` - Per-function state, for the blocks' text.
-/// * `st` - Emission state.
-///
-/// # Returns
-///
-/// Each check's block mapped to the block it fails into.
-pub(super) fn guard_checks<L: Lifter>(ctx: &Ctx<'_>, st: &Emit<'_, L>) -> BTreeMap<usize, usize> {
-    let mut probe: Option<Ctx<'_>> = None;
-    let mut guards = BTreeMap::new();
-    for (b, succs) in st.succs.iter().enumerate() {
-        let &[x, y] = succs.as_slice() else {
-            continue;
-        };
-        let ends = |f: usize| st.blocks[f].term == BlockTerm::Call && st.succs[f].is_empty();
-        let (fail, ok) = match (ends(x), ends(y)) {
-            (true, false) => (x, y),
-            (false, true) => (y, x),
-            _ => continue,
-        };
-        let probe = probe.get_or_insert_with(|| ctx.clone());
-        let fails = matches!(run_block(probe, st, fail).lines.as_slice(),
-            [l] if canary::fail_callee(l).is_some());
-        let differs = returns_varying(probe, st, ok);
-        let Some(br) = run_block(probe, st, b).branch.filter(|_| fails && differs) else {
-            continue;
-        };
-        let cond = br
-            .cond
-            .render(&probe.names(), st.index_of(br.target) != Some(fail));
-        if canary::compared(&cond, " != ").is_some() {
-            guards.insert(b, fail);
-        }
-    }
-    guards
 }
 
 /// Tells whether a block is a small one that goes on to one other block

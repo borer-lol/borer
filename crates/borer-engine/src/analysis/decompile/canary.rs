@@ -103,6 +103,9 @@ fn fails(t: &str) -> bool {
     fail_callee(t).is_some() || t.starts_with("goto *0x") && t.ends_with(';')
 }
 
+/// How the name of the function a failed check calls starts.
+pub(super) const FAIL: &str = "__stack_chk_fail";
+
 /// The `__stack_chk_fail` a line calls, its result assigned or not.
 ///
 /// # Arguments
@@ -111,7 +114,7 @@ fn fails(t: &str) -> bool {
 pub(super) fn fail_callee(t: &str) -> Option<&str> {
     let call = t.split_once(" = ").map_or(t, |(_, c)| c);
     let (name, _) = call.strip_suffix(");")?.split_once('(')?;
-    name.starts_with("__stack_chk_fail").then_some(name)
+    name.starts_with(FAIL).then_some(name)
 }
 
 /// What a protector's fold found: the line spans that leave, the line
