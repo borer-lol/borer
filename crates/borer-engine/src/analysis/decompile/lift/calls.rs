@@ -376,9 +376,11 @@ impl Exec<'_, '_> {
     /// callee nothing states the arity of takes the outgoing slots the
     /// caller wrote for it, in the call's block since the last call
     /// ([`Env::fresh`]), up to the first it did not: the outgoing area holds
-    /// nothing else. A variadic callee takes its fixed ones and those. A
-    /// word a push only made room in ([`Env::rooms`]) is a temporary nothing
-    /// sets.
+    /// nothing else. Where the callee's body reads fewer registers than come
+    /// before them, as a system call stub's does, a list would show them in
+    /// the wrong place, so they stay the stores they are. A variadic callee
+    /// takes its fixed ones and those. A word a push only made room in
+    /// ([`Env::rooms`]) is a temporary nothing sets.
     ///
     /// # Arguments
     ///
@@ -410,11 +412,17 @@ impl Exec<'_, '_> {
                 .unwrap_or(0)
         };
         let variadic = !self.forwarding && self.callee_variadic(target);
+        let registers = self.ctx.conv.reg_args();
+        let short = self
+            .callee_reg_params(target)
+            .is_some_and(|n| n < registers);
         let count = match stated {
             Some(c) if variadic => i64::from(c).max(set),
             Some(c) => i64::from(c),
-            None if self.bitness() == 64 && !self.forwarding => set,
-            None => return Vec::new(),
+            None if self.bitness() == 32 || self.forwarding || short && !variadic => {
+                return Vec::new();
+            }
+            None => set,
         };
         let mut out = Vec::new();
         for i in 0..count {
@@ -791,7 +799,8 @@ impl Exec<'_, '_> {
     ///
     /// The count, as an import's prototype or the callee's own signature
     /// states it ([`callee_shape`]), or `None` for an unknown callee, an
-    /// import thunk without a prototype or code outside the analysis.
+    /// import thunk without a prototype, a system call stub nothing declares
+    /// ([`stack_passed`]) or code outside the analysis.
     pub(super) fn callee_stack_args(&self, target: Option<u64>) -> Option<u32> {
         if let Some(p) = self.callee_prototype(target) {
             if self.bitness() == 32 {
@@ -800,7 +809,7 @@ impl Exec<'_, '_> {
             let regs = u32::try_from(self.ctx.conv.args.len()).unwrap_or(0);
             return Some(u32::from(p.params.saturating_add(u8::from(p.this))).saturating_sub(regs));
         }
-        callee_shape(self.ctx, target?).map(|s| s.stack)
+        callee_shape(self.ctx, target?)?.passed
     }
 
     /// Reads the code after a 32-bit call whose callee states no pop
@@ -1114,18 +1123,12 @@ impl Exec<'_, '_> {
             self.write_out_for_call(r, &held);
         }
         self.protect_flags_from(reach);
-        let slots: Vec<i64> = self
-            .env
-            .vals
-            .keys()
-            .filter_map(|k| if let Key::Slot(o) = k { Some(*o) } else { None })
+        let vals = self.env.vals.iter();
+        let slots: Vec<i64> = vals
+            .filter(|(_, v)| !self.is_save(v))
+            .filter_map(|(k, _)| if let Key::Slot(o) = k { Some(*o) } else { None })
             .filter(|o| {
                 !self.rendered_arg(*o, rendered)
-                    && !self
-                        .env
-                        .vals
-                        .get(&Key::Slot(*o))
-                        .is_some_and(|v| self.is_save(v))
                     && (self.exposed(*o)
                         || !self.forwarding && self.kept_past_call(*o)
                         || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))

@@ -3,6 +3,8 @@
 //! other software interrupts, Windows' fast fail among them.
 
 use super::*;
+use crate::analysis::Function;
+use crate::analysis::decompile::params::declared_arity;
 use crate::analysis::utypes::FAST_FAIL;
 
 /// The vector of `int` that enters the Linux i386 kernel.
@@ -194,6 +196,52 @@ fn native_service(own: &str) -> Option<usize> {
         .then(|| crate::analysis::typelib::declared(&service, BinaryFormat::Pe))
         .flatten()
         .map(|d| d.params.len())
+}
+
+/// Returns how many stack words a call of a function passes it.
+///
+/// The body of a Windows system call stub (`mov r10, rcx; mov eax, nr;
+/// syscall; ret`) reads none: the kernel does, above the return address the
+/// stub leaves the stack pointer at. The number is then what a declaration
+/// states, for the function ([`declared_arity`]) or for the service its name
+/// names ([`native_service`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context.
+/// * `f` - The function.
+/// * `code` - Its instructions, block by block.
+/// * `stack` - The stack words its signature lists.
+///
+/// # Returns
+///
+/// The count, or `None` for a stub nothing declares.
+pub(in crate::analysis::decompile) fn stack_passed(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    code: &[Vec<Instruction>],
+    stack: u32,
+) -> Option<u32> {
+    let windows = ctx.program.format == BinaryFormat::Pe && ctx.bitness == 64;
+    let body = || code.iter().flatten();
+    let stub = windows
+        && body().any(|i| i.mnemonic() == Mnemonic::Syscall)
+        && body().all(|i| i.flow_control() == FlowControl::Return || keeps_stack(i));
+    if !stub || declared_arity(ctx, f, 0).is_some() {
+        return Some(stack);
+    }
+    let words = native_service(&ctx.own_name)?.saturating_sub(NT_ARGS.len());
+    u32::try_from(words).ok()
+}
+
+/// Tells whether an instruction leaves the stack pointer where it is.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn keeps_stack(i: &Instruction) -> bool {
+    i.stack_pointer_increment() == 0
+        && !(i.op0_kind() == OpKind::Register && i.op0_register().full_register() == Register::RSP)
 }
 
 /// Returns the argument registers a Linux `syscall` reads.

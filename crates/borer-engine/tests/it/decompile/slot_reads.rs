@@ -772,3 +772,63 @@ fn a_slot_of_a_function_without_handlers_is_not_stored() {
     holds_lines(&text, &["sub_140001019(a1);", "return a2;"]);
     assert!(!text.contains("local_0"), "{text}");
 }
+
+/// Returns the lifted text of an x64 function that passes a system call
+/// stub `&local_8` in its fifth and sixth arguments and returns what
+/// `local_8` then holds.
+///
+/// # Arguments
+///
+/// * `service` - The stub's name.
+fn through_a_system_call_stub(service: &str) -> String {
+    let mut p = program64(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x89, 0x4c, 0x24, 0x38, // ASM: mov [rsp+0x38],rcx
+        0x48, 0x8d, 0x44, 0x24, 0x38, // ASM: lea rax,[rsp+0x38]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0x45, 0x31, 0xc9, // ASM: xor r9d,r9d
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+        0xcc, // ASM: int3
+        0x4c, 0x8b, 0xd1, // ASM: mov r10,rcx
+        0xb8, 0x41, 0x00, 0x00, 0x00, // ASM: mov eax,0x41
+        0x0f, 0x05, // ASM: syscall
+        0xc3, // ASM: ret
+    ]);
+    p.symbols.push(Symbol {
+        name: service.to_owned(),
+        addr: 0x1_4000_1030,
+        kind: SymbolKind::Local,
+    });
+    lifted(&p, 0x1_4000_1000)
+}
+
+/// The kernel reads the stack arguments of a system call stub whose body
+/// reads none, so with no declaration to count them they stay stored.
+#[test]
+fn stack_arguments_of_an_undeclared_system_call_stay_stored() {
+    let text = through_a_system_call_stub("NtNoSuchService");
+    let call = "NtNoSuchService(a1);";
+    for store in [
+        "local_8 = a1;",
+        "local_20 = &local_8;",
+        "local_18 = &local_8;",
+    ] {
+        ordered(&text, store, call);
+    }
+    ordered(&text, call, "return local_8;");
+}
+
+/// A declared service says how many it takes, so the call lists them.
+#[test]
+fn stack_arguments_of_a_declared_system_call_are_listed() {
+    let text = through_a_system_call_stub("NtAdjustPrivilegesToken");
+    let call = "NtAdjustPrivilegesToken(a1, 0, 0, 0, &local_8, &local_8);";
+    ordered(&text, "local_8 = a1;", call);
+    ordered(&text, call, "return local_8;");
+}
