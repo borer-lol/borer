@@ -99,7 +99,7 @@ impl<'a> Emulator<'a> {
         Planted {
             mem: self.mem.clone(),
             apis: std::sync::Arc::clone(&self.apis),
-            modules: self.modules.clone(),
+            modules: std::sync::Arc::clone(&self.modules),
         }
     }
 
@@ -126,7 +126,7 @@ impl<'a> Emulator<'a> {
         let mut emu = Self::bare(program, budget)?;
         emu.mem = planted.mem.clone();
         emu.apis = std::sync::Arc::clone(&planted.apis);
-        emu.modules.clone_from(&planted.modules);
+        emu.modules = std::sync::Arc::clone(&planted.modules);
         Some(emu)
     }
 }
