@@ -55,7 +55,7 @@ impl Exec<'_, '_> {
         }
         self.forwarding = false;
         self.enter_call(false, &[]);
-        let name = bare(&name_of(self.ctx.analysis, self.ctx.overlay, target)).into_owned();
+        let name = self.callee_text(target);
         self.return_call(&format!("{name}({})", args.join(", ")), true);
         self.record_call(
             Callee::Direct(target),
