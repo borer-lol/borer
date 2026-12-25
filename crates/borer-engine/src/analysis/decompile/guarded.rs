@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cir;
-use crate::analysis::guards::{ClauseKind, Dialect};
+use crate::analysis::guards::{ClauseKind, Dialect, Guard};
 use crate::analysis::{Analysis, Function, Overlay, name_of};
 use crate::isa::x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 use crate::program::Program;
@@ -29,6 +29,9 @@ pub(super) struct Plan {
     pub(super) roots: Vec<(usize, Vec<usize>)>,
     /// The regions to wrap once the body is structured.
     pub(super) regions: Vec<cir::Region>,
+    /// The entries of the functions the runtime runs on this one's frame:
+    /// its filters, `__finally` bodies, catch handlers and cleanups.
+    pub(super) funclets: BTreeSet<u64>,
 }
 
 impl Plan {
@@ -39,6 +42,42 @@ impl Plan {
     /// Each root's block index.
     pub(super) fn root_blocks(&self) -> impl Iterator<Item = usize> + '_ {
         self.roots.iter().map(|r| r.0)
+    }
+
+    /// Starts a plan with the functions the runtime runs on a function's
+    /// frame.
+    ///
+    /// The guards name what a `try` or `__try` runs; the cleanups of an
+    /// unwind are no clause of one, and name their parent themselves
+    /// ([`Function::funclet`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `analysis` - Discovery results.
+    /// * `f` - The function.
+    /// * `guards` - Its guarded regions.
+    fn of_funclets(analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
+        let by_parent = analysis.derived.get_or_build("funclets_of", (), || {
+            let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for g in &analysis.functions {
+                if let Some(funclet) = &g.funclet {
+                    out.entry(funclet.parent).or_default().push(g.entry);
+                }
+            }
+            out
+        });
+        let named = guards.iter().flat_map(|g| &g.clauses).flat_map(|c| {
+            let filter = match c.kind {
+                ClauseKind::Except(filter) => filter,
+                ClauseKind::Catch(_) | ClauseKind::Finally => None,
+            };
+            [c.funclet, filter]
+        });
+        let marked = by_parent.get(&f.entry).into_iter().flatten().copied();
+        Self {
+            funclets: named.flatten().chain(marked).collect(),
+            ..Self::default()
+        }
     }
 }
 
@@ -55,7 +94,8 @@ impl Plan {
 ///
 /// # Returns
 ///
-/// The plan; empty when nothing in the function is guarded.
+/// The plan; without roots and regions when nothing in the function is
+/// guarded.
 pub(super) fn plan(
     program: &Program,
     analysis: &Analysis,
@@ -65,8 +105,9 @@ pub(super) fn plan(
     entry: usize,
 ) -> Plan {
     let guards = crate::analysis::guards::of(program, analysis, f);
+    let mut out = Plan::of_funclets(analysis, f, &guards);
     if guards.is_empty() {
-        return Plan::default();
+        return out;
     }
     let index: BTreeMap<u64, usize> = f
         .blocks
@@ -75,7 +116,6 @@ pub(super) fn plan(
         .map(|(i, b)| (b.start, i))
         .collect();
     let main = reach(succs, &[entry]);
-    let mut out = Plan::default();
     let x86 = match program.arch.isa() {
         Some(crate::isa::Isa::X86 { bits }) => Some(bits),
         Some(crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_)) | None => None,
