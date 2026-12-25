@@ -947,6 +947,41 @@ fn a_control_word_prints_renamed() {
     assert_eq!(unreserved("returns".into()), "returns");
 }
 
+/// A name no file and no user chooses opens with no control word, so
+/// [`Names::key`](super::Names::key) asks it of none: every register's and
+/// every placeholder's. An x86 register's is its lowercase name.
+#[test]
+fn no_name_of_the_text_itself_opens_with_a_control_word() {
+    use super::expr_render::{a64_name, a64_reg, reg_name, slot_name, tmp_name};
+    use super::line::opening_control_word;
+    use crate::isa::{a32, rv, x86::Register};
+    for r in Register::values() {
+        assert_eq!(reg_name(r), format!("{r:?}").to_lowercase());
+    }
+    let numbered = (0..=u8::MAX).flat_map(|n| {
+        [
+            a64_reg(n).map_or_else(String::new, a64_name),
+            a32::name(a32::Reg::R(n)),
+            a32::name(a32::Reg::S(n)),
+            a32::name(a32::Reg::D(n)),
+            rv::var_name(rv::Reg::X(n)),
+            rv::var_name(rv::Reg::F(n)),
+            tmp_name(n.into()),
+            crate::analysis::protos::unnamed_param(n.into(), |_| false),
+        ]
+    });
+    let slots = (-0x200..0x200).map(|off| slot_name(off, 8, 32, 8));
+    let fixed = ["this", "result", "arg_0"].map(str::to_owned);
+    for name in Register::values()
+        .map(reg_name)
+        .chain(numbered)
+        .chain(slots)
+        .chain(fixed)
+    {
+        assert_eq!(opening_control_word(&name), None, "{name}");
+    }
+}
+
 use super::verify::Rng;
 
 /// Returns a seeded x86 block: up to four of two tests, then a `jz`, `jnz`

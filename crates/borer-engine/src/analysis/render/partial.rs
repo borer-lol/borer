@@ -9,6 +9,7 @@
 //! so that is the next step, and it does not itself reduce the lattice.
 
 use super::*;
+use crate::analysis::decompile::expr_render::reg_name;
 use crate::isa::x86::{ConditionCode, RflagsBits};
 use crate::num::{lo32, sext32};
 use std::collections::VecDeque;
@@ -1782,19 +1783,6 @@ fn imm_op(i: &Instruction) -> Option<u64> {
         | OpKind::Immediate64 => Some(i.immediate(n)),
         _ => None,
     })
-}
-
-/// A register's name in the listing, lowercase.
-///
-/// # Arguments
-///
-/// * `reg` - The register.
-///
-/// # Returns
-///
-/// The name.
-pub(super) fn reg_name(reg: Register) -> String {
-    format!("{reg:?}").to_lowercase()
 }
 
 #[cfg(test)]
