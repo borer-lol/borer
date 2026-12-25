@@ -13,7 +13,8 @@ use crate::analysis::decompile::lift::region::Escapes;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
 use crate::isa::x86::{
-    FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+    ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register,
 };
 use crate::num::lo32;
 
@@ -328,7 +329,8 @@ impl Registers {
     }
 
     /// Returns the frame address an instruction leaves in the register it
-    /// writes: a copy, or one a constant away.
+    /// writes: a copy, one a constant away, or either of the two a conditional
+    /// move chooses from.
     ///
     /// # Arguments
     ///
@@ -336,6 +338,13 @@ impl Registers {
     /// * `place` - What its memory operand names ([`Registers::place`]).
     fn result(&self, i: &Instruction, place: Option<Held>) -> Option<Held> {
         let held = |r: Register| self.frame.get(&r.full_register()).copied();
+        if i.condition_code() != ConditionCode::None {
+            let source = held(i.op1_register()).filter(|_| i.op1_kind() == OpKind::Register);
+            return match (held(i.op0_register()), source) {
+                (Some(old), Some(new)) => Some(old.joined(new)),
+                (old, new) => old.or(new),
+            };
+        }
         let constant = || {
             let by = i.try_immediate(1).ok()?;
             Some(match i.op0_register().size() {
@@ -486,12 +495,14 @@ impl Walk {
                 out.reach(held.passed(address, home));
             }
         }
-        for r in used.iter().filter(|u| lift::access_writes(u.access())) {
-            let r = r.register().full_register();
+        for u in used.iter().filter(|u| lift::access_writes(u.access())) {
+            let r = u.register().full_register();
             if self.bitness == 32 && r == Register::RBP {
                 out.reach(i64::MIN);
             }
-            held.frame.remove(&r);
+            if matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                held.frame.remove(&r);
+            }
             held.index.remove(&r);
         }
         if matches!(

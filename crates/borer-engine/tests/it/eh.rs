@@ -777,6 +777,24 @@ fn slots_below_the_frame_a_funclet_hands_on_are_stored_before_the_guarded_call()
     in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
 }
 
+/// A conditional move may leave the frame in the register it writes.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_funclet_reads_past_a_conditional_move_is_stored() {
+    let body = [
+        0x48, 0x89, 0xd3, // ASM: mov rbx, rdx
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x48, 0x0f, 0x44, 0xd9, // ASM: cmovz rbx, rcx
+        0x48, 0x8b, 0x43, 0x30, // ASM: mov rax, [rbx+0x30]
+        0xc3, // ASM: ret
+    ];
+    let text = two_stores_and_a_finally(&body);
+    in_order(&text, &["= 7;\n", "sub_140001100("]);
+}
+
 /// The frame stays in the register the runtime hands it in past a branch.
 ///
 /// # Panics
