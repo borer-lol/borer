@@ -46,7 +46,7 @@ use super::ctext::{
     Ast, Base, Bin, CTy, Clause, Tok, Un, expression, float_bits, float_of, pieces, split_top,
     tokens,
 };
-use super::expr::{Expr, Op, Sign, Ty, UnOp, abs_bits, fold, unary};
+use super::expr::{Expr, Op, Sign, Ty, UnOp, fold, unary};
 use super::floats::integer_to_float;
 use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
@@ -2822,14 +2822,8 @@ impl Running<'_, '_> {
                 let n = self.string_length(name, arg(0)?.bits)?;
                 Ok(self.int(n, CTy::int(word, false)))
             }
-            "abs" => {
-                let ty = CTy::int(word, true);
-                let a = self.convert(arg(0)?, ty)?;
-                let Some(bits) = abs_bits(a.bits, word) else {
-                    return unchecked(format!("{name} is not a value at this width"));
-                };
-                Ok(self.int(bits, ty))
-            }
+            "abs" => self.absolute(arg(0)?),
+            "isunordered" => self.unordered(arg(0)?, arg(1)?),
             _ => unchecked(format!("{name} is not modeled")),
         }
     }
