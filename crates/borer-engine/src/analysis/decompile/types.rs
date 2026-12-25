@@ -2843,9 +2843,8 @@ pub(super) fn typed_results(
         return BTreeMap::new();
     }
     let mut typed: BTreeMap<String, Option<&str>> = BTreeMap::new();
-    let code = || body.lines().filter(|l| !l.trim_start().starts_with("//"));
-    for line in code() {
-        let t = line.trim();
+    let code = || body.lines().map(str::trim).filter(|l| !l.starts_with("//"));
+    for t in code() {
         let Some((lhs, rhs)) = t.split_once(" = ") else {
             continue;
         };
@@ -2863,23 +2862,21 @@ pub(super) fn typed_results(
         }
     }
     typed.retain(|_, ty| ty.is_some());
-    for line in code() {
-        let t = line.trim();
-        for (var, ty) in &mut typed {
-            for (i, _) in t.match_indices(var.as_str()) {
-                let before = t.get(..i).unwrap_or("");
-                let after = t.get(i + var.len()..).unwrap_or("");
-                if before.ends_with(is_ident_char) || after.starts_with(is_ident_char) {
-                    continue;
-                }
-                let plain_write = before.is_empty() && after.starts_with(" = ");
+    if typed.is_empty() {
+        return BTreeMap::new();
+    }
+    for t in code() {
+        let read: BTreeSet<&str> = tokens(t).filter(|w| typed.contains_key(*w)).collect();
+        for var in read {
+            for i in word_positions(t, var) {
+                let (before, after) = (&t[..i], &t[i + var.len()..]);
                 let other_write = (!before.is_empty() && after.trim_start().starts_with("= "))
                     || WRITES.iter().any(|w| after.trim_start().starts_with(w))
                     || before.ends_with("++")
                     || before.ends_with("--")
                     || before.ends_with('&');
-                if other_write && !plain_write {
-                    *ty = None;
+                if other_write {
+                    typed.insert(var.to_owned(), None);
                 }
             }
         }
@@ -2898,6 +2895,9 @@ mod pointer_call_tests;
 
 #[cfg(test)]
 mod stack_array_tests;
+
+#[cfg(test)]
+mod typed_result_tests;
 
 #[cfg(test)]
 #[expect(
