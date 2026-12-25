@@ -5,11 +5,12 @@ use std::borrow::Cow;
 
 use super::sse::Width;
 use super::{
-    Emulator, HISTORY_MAX, PAGE, Stop, Written, branch_target, canon, lane_shift, lo64, mask,
-    mem_bytes, reg_bits, seg_slot,
+    Emulator, HISTORY_MAX, PAGE, Stop, Written, branch_target, canon, is_jcc, lane_shift, lo64,
+    mask, mem_bytes, reg_bits, seg_slot,
 };
 use crate::isa::x86::{
-    EncodingKind, Instruction, Mnemonic, OpKind, Register, gpr_bank_index, sized_register, xmm_slot,
+    Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register, gpr_bank_index,
+    sized_register, xmm_slot,
 };
 use crate::num::{from_usize, lo8};
 
@@ -342,6 +343,25 @@ impl<'a> Emulator<'a> {
         }
         let out = self.code_at(ip, 16);
         (!out.is_empty()).then_some(Cow::Owned(out))
+    }
+
+    /// Tells whether the instruction at `ip` is a conditional jump that only
+    /// reads the machine, as every one but the `loop` forms is.
+    ///
+    /// Stepping one leaves the registers, the flags and memory as they are.
+    ///
+    /// # Arguments
+    ///
+    /// * `ip` - The address, decoded as the run would fetch it.
+    pub(crate) fn only_jumps(&self, ip: u64) -> bool {
+        if self.apis.contains_key(&ip) {
+            return false;
+        }
+        self.fetch(ip).is_some_and(|bytes| {
+            let mut decoder = Decoder::with_ip(self.bitness, &bytes, ip, DecoderOptions::NONE);
+            let m = decoder.decode().mnemonic();
+            is_jcc(m) || matches!(m, Mnemonic::Jrcxz | Mnemonic::Jecxz | Mnemonic::Jcxz)
+        })
     }
 
     /// Loads `bytes` bytes from `addr`, little-endian.
