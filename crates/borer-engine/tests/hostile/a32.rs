@@ -6,7 +6,7 @@ use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, Program};
 
-use super::heap::{measured, serial};
+use super::heap::{comparable, measured, serial};
 use super::shapes::{ENTRY, image};
 
 /// Where `.text` is mapped.
@@ -346,7 +346,7 @@ fn assert_flags_stay_small(sizes: [u32; 2], build: impl Fn(u32) -> Vec<u32>) {
         let code = build(size).iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = image(code, Arch::Arm);
         let a = Analysis::compute(&p);
-        let (text, heap) = measured(|| decompile(&p, &a, &Overlay::default(), ENTRY));
+        let (text, heap) = comparable(|| decompile(&p, &a, &Overlay::default(), ENTRY));
         assert!(text.is_some_and(|t| !t.is_empty()), "size {size}");
         heap
     });

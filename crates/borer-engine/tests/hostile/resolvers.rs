@@ -9,7 +9,7 @@ use borer_engine::num::{from_usize, lo32};
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
 
-use super::{measured, serial};
+use super::{comparable, serial};
 
 /// The dynamic imports of 2,000 resolver symbols at one slot peak under
 /// 1 `MiB` when its 6 callers are read on the calling thread, below the
@@ -41,13 +41,11 @@ const SECOND_WORKER_BYTES: usize = 32 << 10;
 /// The process-wide heap counter counts the workers' heap with the calling
 /// thread's, so a copy per worker of what the read shares would show.
 ///
-/// A first read, not measured against, pays the decompiler's one-time
-/// setup. A one-core host runs both reads inline, and they peak alike.
+/// A one-core host runs both reads inline, and they peak alike.
 #[test]
 fn the_parallel_resolver_read_stays_small() {
     let _serial = serial();
     let one = Workers(NonZeroUsize::MIN);
-    one.within(|| read_shared_slot(16));
     let (serial_text, serial_peak) = one.within(|| read_shared_slot(16));
     let two = Workers(NonZeroUsize::MIN.saturating_add(1));
     let (text, peak) = two.within(|| read_shared_slot(16));
@@ -128,5 +126,5 @@ fn read_shared_slot(count: usize) -> (String, usize) {
         .collect();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
-    measured(|| dynamic_imports_tsv(&p, &a, &o))
+    comparable(|| dynamic_imports_tsv(&p, &a, &o))
 }
