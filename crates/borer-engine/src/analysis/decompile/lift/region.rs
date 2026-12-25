@@ -385,6 +385,30 @@ impl Exec<'_, '_> {
         self.env.wide_reads = wide;
     }
 
+    /// Tells whether a value is the security cookie mixed with the stack or
+    /// the frame pointer, what a `/GS` prologue stores in its guard slot
+    /// ([`Headers::security_cookie`](crate::headers::Headers::security_cookie)).
+    ///
+    /// Only the check at the return reads it, so no address leaves with it.
+    /// Any other address mixed with the cookie is an encoded pointer, which
+    /// may be taken apart again, and escapes.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value stored to a slot.
+    pub(super) fn mixes_cookie(&self, v: &Expr) -> bool {
+        let Expr::Bin(Op::Xor, l, r) = v else {
+            return false;
+        };
+        let cookie = |e: &Expr| {
+            matches!(e, Expr::Var(Key::Global(a, _))
+                if self.ctx.program.headers.security_cookie == Some(*a))
+        };
+        let frame = self.env.get(self.canon(Register::RBP));
+        let own = |e: &Expr| *e == frame || self.env.sp.is_some_and(|sp| *e == Expr::Sp(sp));
+        cookie(l) && own(r) || cookie(r) && own(l)
+    }
+
     /// Returns how many bytes the last store to a slot wrote.
     ///
     /// The tail of a `ymm` store outlives an `xmm` store over its first

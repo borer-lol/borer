@@ -2,10 +2,11 @@
 //! it, and any other reads as its slot where it is used.
 
 use borer_engine::analysis::Analysis;
+use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
 use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::overlaps::{holds_lines, lifted, lifted_words, ordered};
-use crate::decompiled::{program64, replays_clean};
+use crate::decompiled::{program64, program64_with_data, replays_clean};
 use crate::raw;
 
 /// A callee handed what a slot holds knows nothing of the slot, so a value
@@ -649,4 +650,77 @@ fn an_arm32_double_made_of_two_slot_reads_is_saved_whole() {
     let after = text.split_once(call).map_or("", |(_, after)| after);
     assert!(after.contains("s17"), "{text}");
     assert!(!after.contains("local_14"), "{text}");
+}
+
+/// The `/GS` cookie mixed with the stack pointer hands no address out, so a
+/// slot read across a call gains no line.
+///
+/// Mixed with a global that is not
+/// known as the cookie, the address may be taken apart again.
+#[test]
+fn the_cookie_a_prologue_stores_escapes_nothing() {
+    let code = [
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x8b, 0x05, 0xf4, 0x0f, 0x00, 0x00, // ASM: mov rax,[0x140002000]
+        0x48, 0x31, 0xe0, // ASM: xor rax,rsp
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x5c, 0x24, 0x20, // ASM: mov rbx,[rsp+0x20]
+        0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x140001034
+        0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+        0x48, 0x8b, 0x4c, 0x24, 0x28, // ASM: mov rcx,[rsp+0x28]
+        0x48, 0x31, 0xe1, // ASM: xor rcx,rsp
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 (padding)
+        0x48, 0x3b, 0x0d, 0xb9, 0x0f, 0x00, 0x00, // ASM: cmp rcx,[0x140002000]
+        0x75, 0x10, // ASM: jne 0x140001059
+        0x48, 0xc1, 0xc1, 0x10, // ASM: rol rcx,0x10
+        0x66, 0xf7, 0xc1, 0xff, 0xff, // ASM: test cx,0xffff
+        0x75, 0x01, // ASM: jne 0x140001055
+        0xc3, // ASM: ret
+        0x48, 0xc1, 0xc9, 0x10, // ASM: ror rcx,0x10
+        0xcc, // ASM: int3
+    ];
+    let mut p = program64_with_data(&code, &0x2b99_2ddf_a232_u64.to_le_bytes());
+    let entry = 0x1_4000_1000;
+    holds_lines(&lifted(&p, entry), &["rbx = local_10;", "return rbx;"]);
+    p.headers.security_cookie = Some(0x1_4000_2000);
+    let a = Analysis::compute(&p);
+    let r = replay(&p, &a, &[entry], 1);
+    assert_eq!((r.checked, r.blocks), (3, 3), "{}", replay_tsv(&r));
+    replays_clean(&p, &a, &[entry]);
+    let text = lifted(&p, entry);
+    assert!(text.contains("return local_10;"), "{text}");
+    assert!(!text.contains("rbx = "), "{text}");
+    assert!(!text.contains("escapes"), "{text}");
+}
+
+/// A local's address mixed with the cookie is no guard but an encoded
+/// pointer, and escapes.
+#[test]
+fn a_local_address_mixed_with_the_cookie_escapes() {
+    let code = [
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x33, 0x05, 0xef, 0x0f, 0x00, 0x00, // ASM: xor rax,[0x140002000]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x5c, 0x24, 0x20, // ASM: mov rbx,[rsp+0x20]
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x140001029
+        0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, &0x2b99_2ddf_a232_u64.to_le_bytes());
+    p.headers.security_cookie = Some(0x1_4000_2000);
+    let text = lifted(&p, 0x1_4000_1000);
+    holds_lines(&text, &["rbx = local_10;", "return rbx;"]);
 }

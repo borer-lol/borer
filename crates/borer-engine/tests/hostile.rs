@@ -1774,3 +1774,34 @@ fn a_huge_name_finds_no_near_names_quickly() {
         "the search took {took:?}"
     );
 }
+
+/// The load configuration states where the security cookie is, on both
+/// widths. A zero there, a table cut before the field and no table state
+/// none.
+#[test]
+fn the_load_configuration_states_the_security_cookie() {
+    let _serial = serial();
+    const LOAD_CONFIG_DIR: usize = 10;
+    let secs = |at: usize, cookie: u32| {
+        let mut data = vec![0u8; 0x100];
+        put32(&mut data, at, cookie);
+        [
+            Sec::sound(".text", 0x1000, text(), CODE),
+            Sec::sound(".rdata", 0x2000, data, DATA),
+        ]
+    };
+    let cookie = |bytes| load(bytes).headers.security_cookie;
+    let dirs = [(LOAD_CONFIG_DIR, 0x2000, 0x70)];
+    assert_eq!(
+        cookie(pe(&secs(0x58, 0x4000_2080), &dirs)),
+        Some(0x4000_2080)
+    );
+    assert_eq!(
+        cookie(pe32(&secs(0x3c, 0x0040_2080), &dirs)),
+        Some(0x0040_2080)
+    );
+    assert_eq!(cookie(pe(&secs(0x58, 0), &dirs)), None);
+    let cut = [(LOAD_CONFIG_DIR, 0x2000, 0x58)];
+    assert_eq!(cookie(pe(&secs(0x58, 0x4000_2080), &cut)), None);
+    assert_eq!(cookie(pe(&secs(0x58, 0x4000_2080), &[])), None);
+}
