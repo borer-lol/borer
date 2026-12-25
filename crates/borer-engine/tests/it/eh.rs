@@ -455,6 +455,40 @@ fn a_slot_a_funclet_reads_is_stored_in_a_function_that_allocates_later() {
     in_order(&text, &["local_8 = a2;\n", "sub_140001100("]);
 }
 
+/// A funclet that indexes the frame, or hands on an address in it, may read
+/// every slot from there up.
+///
+/// # Panics
+///
+/// When a store is missing or does not stand before the call.
+#[test]
+fn slots_above_an_address_a_funclet_takes_are_stored_before_the_guarded_call() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x38]), // ASM: sub rsp, 0x38
+        (0x1004, &[0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x20], 5
+        (0x100c, &[0xc7, 0x44, 0x24, 0x30, 0x07, 0x00, 0x00, 0x00]), // ASM: mov dword [rsp+0x30], 7
+        (0x1014, &[0xe8, 0xe7, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x1019, &[0x90]),                   // ASM: nop
+        (0x101a, &[0x31, 0xc0]),             // ASM: xor eax, eax
+        (0x101c, &[0x48, 0x83, 0xc4, 0x38]), // ASM: add rsp, 0x38
+        (0x1020, &[0xc3]),                   // ASM: ret
+    ];
+    let handed_on = [
+        0x48, 0x8d, 0x4a, 0x20, // ASM: lea rcx, [rdx+0x20]
+        0xe9, 0xb7, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
+    ];
+    let indexed = [
+        0x0f, 0xb6, 0xc1, // ASM: movzx eax, cl
+        0x48, 0x8b, 0x4c, 0xc2, 0x20, // ASM: mov rcx, [rdx+rax*8+0x20]
+        0xe9, 0xb3, 0x00, 0x00, 0x00, // ASM: jmp 0x1100
+    ];
+    let prologue = [4, 1, 0, 0x04, 0x62];
+    for body in [&handed_on[..], &indexed] {
+        let text = through_a_finally(code, [0x1014, 0x1019], 0x1021, &prologue, body);
+        in_order(&text, &["= 5;\n", "= 7;\n", "sub_140001100("]);
+    }
+}
+
 /// Builds a 32-bit image whose function registers `_except_handler4`
 /// inline, enters `__try` 0 around a call by storing its index at
 /// `[ebp-4]`, and leaves it by storing `-2`.
