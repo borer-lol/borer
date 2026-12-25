@@ -26,6 +26,8 @@ pub(super) struct Live {
     /// Slots live at each block's exit, for the call that ends it; `None`
     /// treats every slot as live.
     pub(super) past_calls: Option<PastCalls>,
+    /// Which vector registers something in the function reads whole.
+    pub(super) lanes: lanes::Lanes,
 }
 
 /// The slots live at each block's exit, its handlers' among them.
@@ -124,6 +126,7 @@ impl Live {
             need,
             slots: None,
             past_calls: None,
+            lanes: ctx.lanes,
         })
     }
 

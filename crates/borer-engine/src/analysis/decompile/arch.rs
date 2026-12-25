@@ -297,7 +297,8 @@ pub(super) trait Lifter {
     /// * `code` - Each block's instructions.
     /// * `ret_float` - The width in bits of the float the function returns,
     ///   or `None` when it returns none.
-    fn lanes(code: &[Vec<Self::Insn>], ret_float: Option<u8>) -> lanes::Lanes;
+    /// * `conv` - The calling convention.
+    fn lanes(code: &[Vec<Self::Insn>], ret_float: Option<u8>, conv: &Conv) -> lanes::Lanes;
 
     /// Returns the width in bits of the value a return hands back.
     ///
@@ -462,8 +463,8 @@ impl Lifter for X86 {
         writes_rax(ctx, code)
     }
 
-    fn lanes(code: &[Vec<Instruction>], ret_float: Option<u8>) -> lanes::Lanes {
-        lanes::solve(code, ret_float)
+    fn lanes(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Conv) -> lanes::Lanes {
+        lanes::solve(code, ret_float, conv)
     }
 
     fn ret_lane(
@@ -589,7 +590,7 @@ impl Lifter for A64 {
         lift_a64::writes_result(ctx, code)
     }
 
-    fn lanes(_code: &[Vec<a64::Insn>], _ret_float: Option<u8>) -> lanes::Lanes {
+    fn lanes(_code: &[Vec<a64::Insn>], _ret_float: Option<u8>, _conv: &Conv) -> lanes::Lanes {
         lanes::Lanes::default()
     }
 
@@ -715,7 +716,7 @@ impl Lifter for A32 {
         lift_a32::writes_result(ctx, code)
     }
 
-    fn lanes(_code: &[Vec<a32::Insn>], _ret_float: Option<u8>) -> lanes::Lanes {
+    fn lanes(_code: &[Vec<a32::Insn>], _ret_float: Option<u8>, _conv: &Conv) -> lanes::Lanes {
         lanes::Lanes::default()
     }
 
@@ -842,7 +843,7 @@ impl Lifter for Rv {
         lift_rv::writes_result(ctx, code)
     }
 
-    fn lanes(_code: &[Vec<rv::Insn>], _ret_float: Option<u8>) -> lanes::Lanes {
+    fn lanes(_code: &[Vec<rv::Insn>], _ret_float: Option<u8>, _conv: &Conv) -> lanes::Lanes {
         lanes::Lanes::default()
     }
 

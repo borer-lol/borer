@@ -6,7 +6,9 @@
     reason = "assertions are the point of a test"
 )]
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::decompile::decompile_raw;
+use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Program;
 
 use crate::decompiled::{decompiled, program64, replays_clean};
@@ -196,4 +198,113 @@ fn a_call_through_a_dispatch_thunk_keeps_the_register_it_jumps_through() {
     code.extend([0xff, 0xe0]);
     let text = replayed(&program64(&code));
     assert!(text.contains("(a1 + 0x38)"), "{text}");
+}
+
+/// Returns a function that keeps its callee's double in the slot
+/// `[rsp+0x28]`, loads it back in a later block and hands the register to
+/// `next`, which a branch skips when `[rbx]` is zero.
+///
+/// The loading block holds an `xorps`, a packed instruction, for which the
+/// replay draws the upper half of every vector register.
+///
+/// # Arguments
+///
+/// * `load` - The load's `ModRM` byte: `0x44` for `xmm0`, `0x4c` for `xmm1`.
+/// * `next` - The last block's code, at most 20 bytes.
+fn reloaded_double(load: u8, next: &[u8]) -> Program {
+    let skip = |code: &[u8]| u8::try_from(code.len()).unwrap_or(u8::MAX);
+    let body = [
+        &[
+            0x0f, 0x57, 0xd2, // ASM: xorps xmm2,xmm2
+            0xf2, 0x0f, 0x10, load, 0x24, 0x28, // ASM: movsd xmm,[rsp+0x28]
+            0x83, 0x3b, 0x00, // ASM: cmp dword [rbx],0
+            0x74, // ASM: je past next
+        ][..],
+        &[skip(next)],
+        next,
+    ]
+    .concat();
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xcb, // ASM: mov rbx,rcx
+        0xe8, 0x33, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28, // ASM: movsd [rsp+0x28],xmm0
+        0x48, 0x85, 0xdb, // ASM: test rbx,rbx
+        0x74, // ASM: je past the body
+    ];
+    code.push(skip(&body));
+    code.extend(&body);
+    code.extend([
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend([0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xc3]); // ASM: cvtsi2sd xmm0,rcx; ret
+    program64(&code)
+}
+
+/// A `double` has no upper half in C, so where nothing reads the register
+/// whole, a load that clears that half agrees though the text names the
+/// register the slot was filled from.
+///
+/// Debug builds of two functions of borer's own reload a callee's double
+/// before a compare, one into the register it came in and one into another.
+#[test]
+fn a_reloaded_double_nothing_reads_whole_agrees() {
+    for (load, stored) in [(0x44, 0x03), (0x4c, 0x0b)] {
+        let p = reloaded_double(load, &[0xf2, 0x0f, 0x11, stored]); // ASM: movsd [rbx],xmm
+        let a = Analysis::compute(&p);
+        replays_clean(&p, &a, &[0x1_4000_1000]);
+        let text = decompile_raw(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default();
+        assert!(text.contains(" = xmm0;"), "{text}");
+        assert!(!text.contains("= local_10"), "{text}");
+    }
+}
+
+/// Requires the replay of a program's first function to report a wrong value.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `place` - How the wrong value's place starts.
+fn reported(p: &Program, place: &str) {
+    let r = replay(p, &Analysis::compute(p), &[0x1_4000_1000], 1);
+    assert!(
+        r.wrong().iter().any(|d| d.place.starts_with(place)),
+        "{}",
+        replay_tsv(&r)
+    );
+}
+
+/// Where the next block stores the whole register, the upper half the load
+/// cleared and the text did not is a wrong value, and it is reported.
+#[test]
+fn a_reloaded_double_a_later_block_stores_whole_is_reported() {
+    for (load, stored, place) in [(0x44, 0x03, "xmm0+8 at"), (0x4c, 0x0b, "xmm1+8 at")] {
+        let p = reloaded_double(load, &[0x0f, 0x11, stored]); // ASM: movups [rbx],xmm
+        reported(&p, place);
+    }
+}
+
+/// A 128-bit value the text shifts in C reads bits the machine's 64-bit
+/// shift does not, so the upper half a `movq` through a slot cleared is
+/// still claimed where the machine reads 64 bits alone.
+#[test]
+fn a_whole_load_kept_past_a_qword_reload_is_reported() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+        0x66, 0x0f, 0xd6, 0x44, 0x24, 0x28, // ASM: movq [rsp+0x28],xmm0
+        0xf3, 0x0f, 0x7e, 0x4c, 0x24, 0x28, // ASM: movq xmm1,[rsp+0x28]
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x0c, // ASM: je 0x140001025
+        0x66, 0x48, 0x0f, 0x7e, 0xc8, // ASM: movq rax,xmm1
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,0x20
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    reported(&p, "xmm1+8 at");
 }

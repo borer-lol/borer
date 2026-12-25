@@ -1136,6 +1136,33 @@ fn a_vector_move_is_compared_and_a_wrong_one_flagged() {
     ]);
 }
 
+/// A register's upper half a later block stores is still compared at the
+/// end of the block that writes it, and one the text cleared is flagged.
+#[test]
+fn a_wrong_upper_half_a_successor_reads_is_flagged() {
+    let p = Program::raw_x64(&[
+        0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+        0xf3, 0x0f, 0x6f, 0x49, 0x10, // ASM: movdqu xmm1,[rcx+0x10]
+        0x66, 0x0f, 0xef, 0xc1, // ASM: pxor xmm0,xmm1
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x04, // ASM: je 0x1015
+        0x66, 0x0f, 0xdb, 0xc1, // ASM: pand xmm0,xmm1
+        0xf3, 0x0f, 0x7f, 0x41, 0x20, // ASM: movdqu [rcx+0x20],xmm0
+        0xc3, // ASM: ret
+    ]);
+    agrees(&p, 0x1000);
+    let r = replayed_with(&p, 0x1000, 1, |e| {
+        if let EffectKind::Assign(Key::Reg(Register::XMM0), v, 128) = &mut e.kind {
+            *v = Expr::Call("punpcklqdq".to_owned(), vec![v.clone(), Expr::Const(0)]);
+        }
+    });
+    assert!(
+        r.wrong().iter().any(|d| d.place.starts_with("xmm0+8 at")),
+        "{}",
+        replay_tsv(&r)
+    );
+}
+
 /// The packed bitwise operations over whole lanes are checked against
 /// the machine.
 #[test]

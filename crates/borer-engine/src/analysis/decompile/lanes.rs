@@ -19,7 +19,14 @@
 //! ([`Lanes::single`]). An instruction this does not know reads and writes
 //! the whole of every vector register it uses, so a guess never drops a bit
 //! something reads nor calls an integer a float.
+//!
+//! The same reads say whose upper half the machine may read
+//! ([`Lanes::reads_upper`]). A call counts there by what its convention
+//! hands over in a vector register: a scalar alone, or a whole vector.
 
+use std::collections::BTreeSet;
+
+use super::abi::Conv;
 use crate::isa::x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
@@ -45,6 +52,31 @@ pub(super) struct Lanes {
     pub(super) read: u32,
     /// Bit `n` set when everything `xmm{n}` is given is a single or a zero.
     pub(super) single: u32,
+    /// Bit `n` set when nothing reads `xmm{n}` above its low 64 bits, a
+    /// call counted by its convention.
+    lower: u32,
+}
+
+impl Lanes {
+    /// Tells whether something in the function may read a register above
+    /// its low 64 bits.
+    ///
+    /// Every instruction not modeled here reads whole what it uses, and a
+    /// callee or a jump out of the function reads whole every register its
+    /// convention may pass a vector in. A Microsoft x64 callee takes a
+    /// vector by address ([`Conv::lone_params`]) and reads a scalar. A
+    /// return reads the float the function returns.
+    ///
+    /// This is what the machine reads. The text may compute with more: an
+    /// argument or a store of 64 bits can be written as an expression over
+    /// a 128-bit value.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register.
+    pub(super) fn reads_upper(self, r: Register) -> bool {
+        index(r).is_none_or(|n| self.lower & (1 << n) == 0)
+    }
 }
 
 /// Solves the vector registers of a function.
@@ -54,7 +86,14 @@ pub(super) struct Lanes {
 /// * `code` - Each block's instructions.
 /// * `ret_float` - The width in bits of the float the function returns in
 ///   `xmm0`, or `None` when it returns none there.
-pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>) -> Lanes {
+/// * `conv` - The calling convention.
+pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>, conv: &Conv) -> Lanes {
+    let starts: BTreeSet<u64> = code
+        .iter()
+        .filter_map(|b| b.first())
+        .map(Instruction::ip)
+        .collect();
+    let (mut calls, mut leaves) = (false, false);
     let mut parent: [usize; REGS] = std::array::from_fn(|i| i);
     let mut read = [0u8; REGS];
     let mut written = [0u8; REGS];
@@ -87,9 +126,7 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>) -> Lanes {
         }
         match i.flow_control() {
             FlowControl::Call | FlowControl::IndirectCall => {
-                for r in read.iter_mut().take(CALL_ARGS) {
-                    *r = WHOLE;
-                }
+                calls = true;
                 for w in written.iter_mut().take(CALL_CLOBBERS) {
                     *w = WHOLE;
                 }
@@ -99,30 +136,38 @@ pub(super) fn solve(code: &[Vec<Instruction>], ret_float: Option<u8>) -> Lanes {
                     read[0] = read[0].max(w);
                 }
             }
-            FlowControl::Next
-            | FlowControl::UnconditionalBranch
+            FlowControl::UnconditionalBranch
             | FlowControl::IndirectBranch
-            | FlowControl::ConditionalBranch
+            | FlowControl::ConditionalBranch => {
+                leaves |= !starts.contains(&i.near_branch_target());
+            }
+            FlowControl::Next
             | FlowControl::Interrupt
             | FlowControl::XbeginXabortXend
             | FlowControl::Exception => {}
         }
     }
-    let mut widest = [0u8; REGS];
-    let mut wrote = [0u8; REGS];
-    for r in 0..REGS {
-        let top = root(&parent, r);
-        widest[top] = widest[top].max(read[r]);
-        wrote[top] = wrote[top].max(written[r]);
-    }
-    let mask = |of: &[u8; REGS]| {
+    let handed = |mut read: [u8; REGS], hands: bool| {
+        if hands {
+            read.iter_mut().take(CALL_ARGS).for_each(|r| *r = WHOLE);
+        }
+        read
+    };
+    let mask = |of: &[u8; REGS], bits: u8| {
+        let mut widest = [0u8; REGS];
+        for (r, &width) in of.iter().enumerate() {
+            let top = root(&parent, r);
+            widest[top] = widest[top].max(width);
+        }
         (0..REGS)
-            .filter(|&r| of[root(&parent, r)] <= 32)
+            .filter(|&r| widest[root(&parent, r)] <= bits)
             .fold(0u32, |m, r| m | (1 << r))
     };
+    let seen = handed(read, (calls || leaves) && !conv.lone_params);
     Lanes {
-        read: mask(&widest),
-        single: mask(&wrote),
+        read: mask(&handed(read, calls), 32),
+        single: mask(&written, 32),
+        lower: mask(&seen, 64),
     }
 }
 
@@ -459,4 +504,64 @@ fn result_width(mn: Mnemonic) -> Option<u8> {
         | Mnemonic::Vmovsd => 64,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::super::abi::{MS_X64, SYSV_X64};
+    use super::{Conv, Lanes, Register, solve};
+    use crate::isa::x86::{Decoder, DecoderOptions};
+
+    /// Solves one block of code at 0x1000.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Its bytes.
+    /// * `conv` - The calling convention.
+    fn solved(code: &[u8], conv: &Conv) -> Lanes {
+        let block = Decoder::with_ip(64, code, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        solve(&[block], None, conv)
+    }
+
+    /// A callee that may take a whole vector in a register reads the
+    /// argument registers whole, reached by a call or by a jump out of the
+    /// function.
+    ///
+    /// One handed scalars alone does not, and a jump inside the
+    /// function hands over nothing.
+    #[test]
+    fn a_callee_reads_whole_what_its_convention_passes_whole() {
+        let call = [0xe8, 0x00, 0x10, 0x00, 0x00]; // ASM: call 0x2005
+        let leave = [0xe9, 0x00, 0x10, 0x00, 0x00]; // ASM: jmp 0x2005
+        let stay = [0xeb, 0xfe]; // ASM: jmp 0x1000
+        for code in [&call[..], &leave] {
+            let sysv = solved(code, &SYSV_X64);
+            assert!(sysv.reads_upper(Register::XMM0), "{code:x?}");
+            assert!(!sysv.reads_upper(Register::XMM8), "{code:x?}");
+            let ms = solved(code, &MS_X64);
+            assert!(!ms.reads_upper(Register::XMM0), "{code:x?}");
+        }
+        assert!(!solved(&stay, &SYSV_X64).reads_upper(Register::XMM0));
+    }
+
+    /// A read counts at its own width, and through a copy.
+    #[test]
+    fn an_upper_half_is_read_through_a_copy() {
+        let double = [
+            0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+            0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        ];
+        assert!(!solved(&double, &MS_X64).reads_upper(Register::XMM0));
+        let whole = [
+            0x0f, 0x28, 0xc8, // ASM: movaps xmm1,xmm0
+            0x0f, 0x11, 0x09, // ASM: movups [rcx],xmm1
+        ];
+        assert!(solved(&whole, &MS_X64).reads_upper(Register::XMM0));
+    }
 }
