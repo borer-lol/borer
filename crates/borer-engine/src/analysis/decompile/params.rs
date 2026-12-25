@@ -2194,7 +2194,7 @@ pub(super) fn go_stack_check(
         .filter_map(lift::near_target)
         .map(|t| name_of(ctx.analysis, ctx.overlay, t))
         .find(|name| name.starts_with("runtime.morestack"))?;
-    let reg = format!("{:?}", cmp.op0_register()).to_lowercase();
+    let reg = expr_render::reg_name(cmp.op0_register());
     Some((
         jbe.ip(),
         format!("cmp {reg}, [r14+{STACKGUARD:#x}]; jbe {callee}"),
