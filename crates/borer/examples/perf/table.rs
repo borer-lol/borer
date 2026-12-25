@@ -3,13 +3,14 @@
 use std::path::PathBuf;
 
 use borer::index::{self, CodeIndex, FNV_SEED, Matcher, fnv1a};
+use borer_engine::analysis::classes::{ClassLayout, class_layout};
 use borer_engine::analysis::decompile::{Detail, answer, decompile_shown_all};
 use borer_engine::analysis::find::{Query, everywhere};
 use borer_engine::analysis::libnames::find_library_names;
 use borer_engine::analysis::render::{
-    GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph,
+    GRAPH_DEPTH_MAX, GRAPH_NODES_MAX, Level, Walk, call_children, call_graph, symbol_rows,
 };
-use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::analysis::{Analysis, Analyzed, Overlay, resolve};
 use borer_engine::program::{Arch, Program};
 use borer_engine::search::{find_bytes, find_masked, find_text, form, parse_masked};
 use borer_engine::table::Window;
@@ -35,6 +36,8 @@ pub(crate) fn all() -> Vec<Scenario> {
         sweeps(),
         indexes(),
         searches(),
+        symbol_lookups(),
+        class_queries(),
         graphs(),
         real_binaries(),
     ]
@@ -399,6 +402,12 @@ fn sweeps() -> Vec<Scenario> {
             Sizes::Of("steps", &[400, 1_600]),
             |n| ready(programs::one_huge(n)),
         ),
+        of(
+            "sweep/named",
+            "small functions a project names, every one",
+            Sizes::Of("functions", &[500, 2_000, 8_000]),
+            programs::one_class,
+        ),
     ]
 }
 
@@ -520,6 +529,71 @@ fn searches() -> Vec<Scenario> {
     ]
 }
 
+/// The `search` area's other part: names a symbol table holds mangled.
+fn symbol_lookups() -> Vec<Scenario> {
+    let sizes = || Sizes::Of("symbols", &[10_000, 40_000, 160_000]);
+    vec![
+        scenario(
+            "search/symbols",
+            "one page of the symbols whose demangled name holds a text",
+            sizes(),
+            |n| ready(programs::mangled(n)),
+            |r| {
+                let filter = Some("::get(");
+                symbol_rows(&r.p, &Analyzed::Held(&r.a), None, filter, 0, PAGE)
+            },
+            shown,
+        ),
+        scenario(
+            "search/first-name",
+            "the first address asked for by name",
+            sizes(),
+            |n| ready(programs::mangled(n)),
+            |r| resolve(&r.p, &r.a, &r.o, "_ZN3app7c0000013getERKNS_6StringEi"),
+            shown,
+        ),
+        scenario(
+            "search/first-find",
+            "the first find over every table",
+            sizes(),
+            |n| ready(programs::mangled(n)),
+            |r| everywhere(&r.p, &r.a, &r.o, &Query::parse("c000001"), PAGE),
+            shown,
+        ),
+    ]
+}
+
+/// The `class` area: what a class's methods show of it.
+fn class_queries() -> Vec<Scenario> {
+    /// Reads the layout of the one class of [`programs::one_class`].
+    fn layout(r: &mut Ready) -> ClassLayout {
+        class_layout(&r.p, &r.a, &r.o, "app::Big").expect("it has methods")
+    }
+    let sizes = || Sizes::Of("methods", &[50, 100, 200, 400]);
+    vec![
+        scenario(
+            "class/layout",
+            "a layout, no method decompiled before",
+            sizes(),
+            programs::one_class,
+            layout,
+            shown,
+        ),
+        scenario(
+            "class/again",
+            "a layout asked for again",
+            sizes(),
+            |n| {
+                let mut r = programs::one_class(n);
+                layout(&mut r);
+                r
+            },
+            layout,
+            shown,
+        ),
+    ]
+}
+
 /// The `graph` area: who calls whom.
 fn graphs() -> Vec<Scenario> {
     vec![
@@ -597,8 +671,9 @@ mod tests {
     use super::*;
 
     /// Every area this table promises.
-    const AREAS: [&str; 8] = [
+    const AREAS: [&str; 9] = [
         "analysis",
+        "class",
         "decompile",
         "graph",
         "index",

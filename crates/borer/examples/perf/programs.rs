@@ -415,6 +415,35 @@ pub(crate) fn noise(kib: usize) -> Program {
     data_only(bytes)
 }
 
+/// Returns an image of no code whose `n` data symbols have mangled names.
+///
+/// # Arguments
+///
+/// * `n` - The symbols, at most a million.
+pub(crate) fn mangled(n: usize) -> Program {
+    let mut p = data_only(vec![0; n * size_of::<u64>()]);
+    p.symbols = (0..n)
+        .map(|k| Symbol {
+            name: format!("_ZN3app7c{k:06}3getERKNS_6StringEi"),
+            addr: nth(k, size_of::<u64>()),
+            kind: SymbolKind::Data,
+        })
+        .collect();
+    p
+}
+
+/// Returns [`family`] with every function named as a method of one class.
+///
+/// # Arguments
+///
+/// * `n` - The functions.
+pub(crate) fn one_class(n: usize) -> Ready {
+    let mut r = ready(family(n));
+    let method = |(k, &entry): (usize, &u64)| (entry, format!("app::Big::m{k:06}"));
+    r.o.names = r.entries.iter().enumerate().map(method).collect();
+    r
+}
+
 /// Returns an image of `n` messages and no code.
 ///
 /// # Arguments
