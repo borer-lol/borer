@@ -265,8 +265,9 @@ pub(super) fn function_named(
 struct Declared {
     /// The prototype.
     proto: Proto,
-    /// The body, `None` for a function defined outside the unit.
-    body: Option<cir::Body>,
+    /// The body, shared with the memo that keeps it ([`definition`]);
+    /// `None` for a function defined outside the unit.
+    body: Option<Arc<cir::Body>>,
     /// The type names a stated prototype spells that the unit must define
     /// before it ([`stated_words`]); empty for any other declaration.
     words: Vec<String>,
@@ -1032,7 +1033,7 @@ fn defined_body(
     });
     let size: usize = code.lines().map(|l| l.trim().len() + 1).sum();
     (closed && plain && size <= BODY_MAX).then(|| Declared {
-        body: Some(cir::build(&code)),
+        body: Some(Arc::new(cir::build(&code))),
         proto,
         words: Vec::new(),
     })
