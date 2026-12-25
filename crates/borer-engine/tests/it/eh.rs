@@ -795,6 +795,36 @@ fn a_slot_a_funclet_reads_past_a_conditional_move_is_stored() {
     in_order(&text, &["= 7;\n", "sub_140001100("]);
 }
 
+/// The frame a funclet saves in its own frame, by a store or a push, is the
+/// frame again once loaded back.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_a_funclet_reads_through_a_reloaded_frame_is_stored() {
+    let stored = [
+        0x48, 0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+0x10], rdx
+        0xe8, 0xb6, 0x00, 0x00, 0x00, // ASM: call 0x1100
+        0x48, 0x8b, 0x4c, 0x24, 0x10, // ASM: mov rcx, [rsp+0x10]
+        0x48, 0x8b, 0x41, 0x30, // ASM: mov rax, [rcx+0x30]
+        0xc3, // ASM: ret
+    ];
+    let pushed = [
+        0x52, // ASM: push rdx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp, 0x20
+        0xe8, 0xb6, 0x00, 0x00, 0x00, // ASM: call 0x1100
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp, 0x20
+        0x5b, // ASM: pop rbx
+        0x48, 0x8b, 0x43, 0x30, // ASM: mov rax, [rbx+0x30]
+        0xc3, // ASM: ret
+    ];
+    for body in [&stored[..], &pushed] {
+        let text = two_stores_and_a_finally(body);
+        in_order(&text, &["= 7;\n", "sub_140001100("]);
+    }
+}
+
 /// The frame stays in the register the runtime hands it in past a branch.
 ///
 /// # Panics

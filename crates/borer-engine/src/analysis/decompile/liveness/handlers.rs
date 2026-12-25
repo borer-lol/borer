@@ -13,8 +13,8 @@ use crate::analysis::decompile::lift::region::Escapes;
 use crate::analysis::decompile::lift::{self, Env};
 use crate::analysis::decompile::{Ctx, decode_blocks};
 use crate::isa::x86::{
-    ConditionCode, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register,
+    ConditionCode, FlowControl, Instruction, InstructionInfo, InstructionInfoFactory, Mnemonic,
+    OpAccess, OpKind, Register,
 };
 use crate::num::lo32;
 
@@ -27,6 +27,9 @@ const VISITS_MAX: usize = 16;
 /// The largest mask that proves an index not negative ([`Registers::counts`]):
 /// eight times it, the largest scale, is positive in 32 bits too.
 const INDEX_MAX: u64 = 0x0fff_ffff;
+
+/// Most words of its own frame a funclet's walk follows an address through.
+const WORDS_MAX: usize = 16;
 
 /// The state a block only the exception runtime enters starts from: every
 /// register and local its own value, on the frame the protected blocks
@@ -224,6 +227,25 @@ impl Accesses {
     fn reach(&mut self, low: i64) {
         self.from = min_opt(self.from, Some(low));
     }
+
+    /// Counts what an instruction's memory operand reads or writes.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `place` - The address the operand names.
+    /// * `word` - A word's size in bytes, for an access of no stated length.
+    fn touch(&mut self, i: &Instruction, place: Held, word: i64) {
+        match place {
+            Held::At(at) => {
+                let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
+                let bytes = if bytes == 0 { word } else { bytes };
+                let longest = self.named.entry(at).or_default();
+                *longest = (*longest).max(bytes);
+            }
+            Held::From(low) => self.reach(low),
+        }
+    }
 }
 
 /// An address in the parent's frame a funclet's register holds.
@@ -273,7 +295,7 @@ impl Held {
     }
 }
 
-/// What the registers of a funclet hold at a point.
+/// What the registers and the frame of a funclet hold at a point.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Registers {
     /// The full registers that hold an address in the parent's frame on some
@@ -282,6 +304,47 @@ struct Registers {
     /// Those that hold on every path an index that is not negative, scaled
     /// or not.
     index: BTreeSet<Register>,
+    /// The stack pointer of a 64-bit funclet, from the one it is entered
+    /// with; `None` where it is unknown.
+    sp: Option<i64>,
+    /// The words of the funclet's own frame it stored an address in, by
+    /// their offset from that same stack pointer.
+    words: BTreeMap<i64, Held>,
+}
+
+/// Adds what is held on another path.
+///
+/// # Arguments
+///
+/// * `into` - The addresses held on one path, each by where.
+/// * `from` - Those held on the other.
+fn join<K: Copy + Ord>(into: &mut BTreeMap<K, Held>, from: &BTreeMap<K, Held>) {
+    for (&k, &held) in from {
+        let entry = into.entry(k).or_insert(held);
+        *entry = entry.joined(held);
+    }
+}
+
+/// Returns the constant an instruction adds to the register it writes.
+///
+/// # Arguments
+///
+/// * `i` - The instruction, its first operand that register.
+fn added(i: &Instruction) -> Option<i64> {
+    let constant = || {
+        let by = i.try_immediate(1).ok()?;
+        Some(match i.op0_register().size() {
+            4 => i64::from(lo32(by).cast_signed()),
+            _ => by.cast_signed(),
+        })
+    };
+    match i.mnemonic() {
+        Mnemonic::Add => constant(),
+        Mnemonic::Sub => constant().map(i64::saturating_neg),
+        Mnemonic::Inc => Some(1),
+        Mnemonic::Dec => Some(-1),
+        _ => None,
+    }
 }
 
 impl Registers {
@@ -291,10 +354,9 @@ impl Registers {
     ///
     /// * `other` - What they hold on the other path.
     fn joined(mut self, other: &Registers) -> Registers {
-        for (&r, &held) in &other.frame {
-            let entry = self.frame.entry(r).or_insert(held);
-            *entry = entry.joined(held);
-        }
+        join(&mut self.frame, &other.frame);
+        join(&mut self.words, &other.words);
+        self.sp = self.sp.filter(|_| self.sp == other.sp);
         self.index.retain(|r| other.index.contains(r));
         self
     }
@@ -329,8 +391,8 @@ impl Registers {
     }
 
     /// Returns the frame address an instruction leaves in the register it
-    /// writes: a copy, one a constant away, or either of the two a conditional
-    /// move chooses from.
+    /// writes: a copy, one a constant away, one loaded from the funclet's own
+    /// frame, or either of the two a conditional move chooses from.
     ///
     /// # Arguments
     ///
@@ -338,30 +400,94 @@ impl Registers {
     /// * `place` - What its memory operand names ([`Registers::place`]).
     fn result(&self, i: &Instruction, place: Option<Held>) -> Option<Held> {
         let held = |r: Register| self.frame.get(&r.full_register()).copied();
+        let source = || match i.op1_kind() {
+            OpKind::Register => held(i.op1_register()),
+            _ => self.reloaded(i),
+        };
         if i.condition_code() != ConditionCode::None {
-            let source = held(i.op1_register()).filter(|_| i.op1_kind() == OpKind::Register);
-            return match (held(i.op0_register()), source) {
+            return match (held(i.op0_register()), source()) {
                 (Some(old), Some(new)) => Some(old.joined(new)),
                 (old, new) => old.or(new),
             };
         }
-        let constant = || {
-            let by = i.try_immediate(1).ok()?;
-            Some(match i.op0_register().size() {
-                4 => i64::from(lo32(by).cast_signed()),
-                _ => by.cast_signed(),
-            })
-        };
+        match i.mnemonic() {
+            Mnemonic::Lea => place,
+            Mnemonic::Mov => source(),
+            Mnemonic::Pop => self.reloaded(i),
+            _ => held(i.op0_register()).and_then(|h| Some(h.moved(added(i)?))),
+        }
+    }
+
+    /// Tells whether an instruction accesses the funclet's own frame: it
+    /// pushes or pops a register, or its memory operand is based on `rsp`.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    fn owns(i: &Instruction) -> bool {
+        let moves = matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Pop);
+        moves && i.op0_kind() == OpKind::Register
+            || i.memory_base().full_register() == Register::RSP
+    }
+
+    /// Returns which word of the funclet's own frame an instruction accesses,
+    /// by its offset ([`Registers::words`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - An instruction that does ([`Registers::owns`]).
+    ///
+    /// # Returns
+    ///
+    /// `None` when the stack pointer is unknown or an index is added to it.
+    fn word(&self, i: &Instruction) -> Option<i64> {
         let by = match i.mnemonic() {
-            Mnemonic::Lea => return place,
-            Mnemonic::Mov if i.op1_kind() == OpKind::Register => return held(i.op1_register()),
-            Mnemonic::Add => constant()?,
-            Mnemonic::Sub => constant()?.saturating_neg(),
-            Mnemonic::Inc => 1,
-            Mnemonic::Dec => -1,
+            Mnemonic::Push if i.op0_kind() == OpKind::Register => {
+                i64::from(i.stack_pointer_increment())
+            }
+            Mnemonic::Pop if i.op0_kind() == OpKind::Register => 0,
+            _ if i.memory_index() == Register::None => i.memory_displacement64().cast_signed(),
             _ => return None,
         };
-        held(i.op0_register()).map(|h| h.moved(by))
+        Some(self.sp?.saturating_add(by))
+    }
+
+    /// Returns the address an instruction loads back from the funclet's own
+    /// frame, any where which word it loads is unknown and one holds an
+    /// address.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    fn reloaded(&self, i: &Instruction) -> Option<Held> {
+        if self.words.is_empty() || !Registers::owns(i) {
+            return None;
+        }
+        match self.word(i) {
+            Some(at) => self.words.get(&at).copied(),
+            None => Some(Held::ANYWHERE),
+        }
+    }
+
+    /// Returns the stack pointer after an instruction that writes it.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, no call: that leaves it as it was.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it moves by no constant.
+    fn moved_sp(&self, i: &Instruction) -> Option<i64> {
+        let set = i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register() == Register::RSP
+            && i.mnemonic() != Mnemonic::Push;
+        let by = if set {
+            added(i)?
+        } else {
+            Some(i64::from(i.stack_pointer_increment())).filter(|&by| by != 0)?
+        };
+        Some(self.sp?.saturating_add(by))
     }
 
     /// Returns the lowest slot offset whoever an address is passed on to may
@@ -411,6 +537,86 @@ impl Registers {
             _ => false,
         }
     }
+
+    /// Adds what an instruction does with the addresses it reads, one that
+    /// leaves none in the register it writes: it compares or stores them, or
+    /// computes another value from them.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `info` - What it reads and writes.
+    /// * `given` - The register the frame comes in, and its slot offset.
+    /// * `saves` - Whether it stores one in a word that is followed.
+    /// * `out` - Where the slots are added.
+    fn read(
+        &self,
+        i: &Instruction,
+        info: &InstructionInfo,
+        given: (Register, i64),
+        saves: bool,
+        out: &mut Accesses,
+    ) {
+        let reads = |n: u32| lift::access_reads(info.op_access(n));
+        let loads = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory && reads(n));
+        if loads && self.reloaded(i).is_some() {
+            out.reach(i64::MIN);
+        }
+        let operand = |r: Register| {
+            (0..i.op_count()).any(|n| {
+                i.op_kind(n) == OpKind::Register
+                    && i.op_register(n).full_register() == r
+                    && reads(n)
+            })
+        };
+        let addressing = [i.memory_base(), i.memory_index()].map(Register::full_register);
+        let computes = i.op0_kind() == OpKind::Register
+            && i.op0_register().is_gpr()
+            && lift::access_writes(info.op0_access());
+        let used = info.used_registers().iter();
+        for u in used.filter(|u| lift::access_reads(u.access())) {
+            let r = u.register().full_register();
+            let read = !addressing.contains(&r) || operand(r);
+            let Some(&address) = self.frame.get(&r).filter(|_| read) else {
+                continue;
+            };
+            if computes {
+                out.reach(i64::MIN);
+            } else if !(saves && (r, address) == (given.0, Held::At(given.1))) {
+                out.reach(self.passed(address, given.1));
+            }
+        }
+    }
+
+    /// Forgets what the registers an instruction writes held, and what a
+    /// call leaves in none.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `info` - What it writes.
+    /// * `saved` - The registers a call preserves, whole.
+    fn write(&mut self, i: &Instruction, info: &InstructionInfo, saved: &[Register]) {
+        let calls = matches!(
+            i.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        );
+        let used = info.used_registers().iter();
+        let written = || used.clone().filter(|u| lift::access_writes(u.access()));
+        if calls {
+            self.frame.retain(|r, _| saved.contains(r));
+            self.index.retain(|r| saved.contains(r));
+        } else if written().any(|u| u.register().full_register() == Register::RSP) {
+            self.sp = self.moved_sp(i);
+        }
+        for u in written() {
+            let r = u.register().full_register();
+            if matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                self.frame.remove(&r);
+            }
+            self.index.remove(&r);
+        }
+    }
 }
 
 /// The walk of a funclet's instructions, for what they access of its
@@ -427,9 +633,46 @@ struct Walk {
     word: i64,
     /// Tells which registers an instruction reads and writes.
     factory: InstructionInfoFactory,
+    /// The words of its own frame the funclet stored an address in, on any
+    /// path, [`WORDS_MAX`] at most.
+    words: BTreeSet<i64>,
 }
 
 impl Walk {
+    /// Follows an address a 64-bit funclet stores in its own frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    /// * `held` - What the registers and the frame hold.
+    /// * `out` - Every slot counts as read when the word the address goes to
+    ///   is unknown or one too many.
+    ///
+    /// # Returns
+    ///
+    /// Whether it stores one and the word is followed.
+    fn save(&mut self, i: &Instruction, held: &mut Registers, out: &mut Accesses) -> bool {
+        let stored = match i.mnemonic() {
+            Mnemonic::Push if i.op0_kind() == OpKind::Register => i.op0_register(),
+            Mnemonic::Mov if i.op1_kind() == OpKind::Register => i.op1_register(),
+            _ => return false,
+        };
+        let address = held.frame.get(&stored.full_register()).copied();
+        let Some(address) = address.filter(|_| self.bitness == 64 && Registers::owns(i)) else {
+            return false;
+        };
+        let word = held.word(i).filter(|at| {
+            self.words.contains(at) || self.words.len() < WORDS_MAX && self.words.insert(*at)
+        });
+        match word {
+            Some(at) => {
+                held.words.insert(at, address);
+            }
+            None => out.reach(i64::MIN),
+        }
+        word.is_some()
+    }
+
     /// Runs one instruction.
     ///
     /// An address left in a register a call preserves is the funclet's own
@@ -449,69 +692,31 @@ impl Walk {
     /// * `held` - What the registers hold, before it and then after it.
     /// * `out` - Where its accesses are added.
     fn step(&mut self, i: &Instruction, held: &mut Registers, out: &mut Accesses) {
-        let (given, home) = self.given;
         let place = held.place(i, self.bitness);
         let target = (i.op0_kind() == OpKind::Register).then(|| i.op0_register());
         let wide = target.filter(|r| r.size() >= 4);
         let result = wide.and_then(|r| Some((r.full_register(), held.result(i, place)?)));
-        match place.filter(|_| i.mnemonic() != Mnemonic::Lea) {
-            Some(Held::At(at)) => {
-                let bytes = i64::try_from(i.memory_size().size()).unwrap_or(0);
-                let bytes = if bytes == 0 { self.word } else { bytes };
-                let longest = out.named.entry(at).or_default();
-                *longest = (*longest).max(bytes);
-            }
-            Some(Held::From(low)) => out.reach(low),
-            None => {}
+        if let Some(place) = place.filter(|_| i.mnemonic() != Mnemonic::Lea) {
+            out.touch(i, place, self.word);
         }
         if let Some((_, address)) = result.filter(|(r, _)| !self.saved.contains(r)) {
-            out.reach(held.passed(address, home));
+            out.reach(held.passed(address, self.given.1));
         }
-        let saves = self.bitness == 64
-            && (i.mnemonic() == Mnemonic::Push || i.op0_kind() == OpKind::Memory);
-        let addressing = [i.memory_base(), i.memory_index()].map(Register::full_register);
+        let saves = self.save(i, held, out);
         let info = self.factory.info(i);
-        let operand = |r: Register| {
-            (0..i.op_count()).any(|n| {
-                i.op_kind(n) == OpKind::Register
-                    && i.op_register(n).full_register() == r
-                    && lift::access_reads(info.op_access(n))
-            })
-        };
-        let computes =
-            target.is_some_and(Register::is_gpr) && lift::access_writes(info.op0_access());
+        if result.is_none() {
+            held.read(i, info, self.given, saves, out);
+        }
         let sure = matches!(info.op0_access(), OpAccess::Write | OpAccess::ReadWrite);
         let index = wide.filter(|_| sure && held.counts(i, self.bitness));
-        let used = info.used_registers();
-        for r in used.iter().filter(|u| lift::access_reads(u.access())) {
-            let r = r.register().full_register();
-            let read = result.is_none() && (!addressing.contains(&r) || operand(r));
-            let Some(&address) = held.frame.get(&r).filter(|_| read) else {
-                continue;
-            };
-            if computes {
-                out.reach(i64::MIN);
-            } else if !(saves && (r, address) == (given, Held::At(home))) {
-                out.reach(held.passed(address, home));
-            }
+        let mut used = info.used_registers().iter();
+        let moves_frame = used.any(|u| {
+            lift::access_writes(u.access()) && u.register().full_register() == Register::RBP
+        });
+        if self.bitness == 32 && moves_frame {
+            out.reach(i64::MIN);
         }
-        for u in used.iter().filter(|u| lift::access_writes(u.access())) {
-            let r = u.register().full_register();
-            if self.bitness == 32 && r == Register::RBP {
-                out.reach(i64::MIN);
-            }
-            if matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite) {
-                held.frame.remove(&r);
-            }
-            held.index.remove(&r);
-        }
-        if matches!(
-            i.flow_control(),
-            FlowControl::Call | FlowControl::IndirectCall
-        ) {
-            held.frame.retain(|r, _| self.saved.contains(r));
-            held.index.retain(|r| self.saved.contains(r));
-        }
+        held.write(i, info, &self.saved);
         held.frame.extend(result);
         held.index.extend(index.map(Register::full_register));
     }
@@ -521,10 +726,10 @@ impl Walk {
 ///
 /// The register the runtime hands it ([`Plan::handed`]) is followed through
 /// the copies the funclet makes of it (`mov rbp, rdx`, `lea rbp,
-/// [rdx+0x20]`) along the edges between its blocks, until a write or a call
-/// removes them. Every slot counts as read when the walk is cut short
-/// ([`VISITS_MAX`]), and for a block no edge leads to, whose registers
-/// nothing states.
+/// [rdx+0x20]`), those in its own frame included, along the edges between its
+/// blocks, until a write or a call removes them. Every slot counts as read
+/// when the walk is cut short ([`VISITS_MAX`]), and for a block no edge leads
+/// to, whose registers nothing states.
 ///
 /// # Arguments
 ///
@@ -550,6 +755,7 @@ fn frame_accesses(
         bitness: ctx.bitness,
         word: ctx.conv.word,
         factory: InstructionInfoFactory::new(),
+        words: BTreeSet::new(),
     };
     let code = decode_blocks(ctx, f);
     let block_at = |va: &u64| f.blocks.binary_search_by_key(va, |b| b.start).ok();
@@ -558,7 +764,8 @@ fn frame_accesses(
     for &b in &todo {
         starts[b] = Some(Registers {
             frame: BTreeMap::from([(given.0, Held::At(given.1))]),
-            index: BTreeSet::new(),
+            sp: (ctx.bitness == 64).then_some(0),
+            ..Registers::default()
         });
     }
     let mut left = f.blocks.len().saturating_mul(VISITS_MAX);
