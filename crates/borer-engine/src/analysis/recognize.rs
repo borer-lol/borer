@@ -729,15 +729,16 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
             names.insert(entry, n);
         }
     }
-    let taken: BTreeSet<&str> = analysis
-        .functions
-        .iter()
-        .filter_map(|f| f.name.as_deref())
-        .collect();
     let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
     for n in names.values() {
         *uses.entry(n).or_default() += 1;
     }
+    let taken: BTreeSet<&str> = analysis
+        .functions
+        .iter()
+        .filter_map(|f| f.name.as_deref())
+        .filter(|n| uses.contains_key(n))
+        .collect();
     let names: Vec<(u64, String)> = names
         .iter()
         .map(|(&entry, n)| {
