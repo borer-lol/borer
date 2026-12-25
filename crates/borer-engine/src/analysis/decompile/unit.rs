@@ -300,12 +300,13 @@ fn callee_declarations(
         .for_each(|n| crate::analysis::reads::note_name(n));
     let mut decls: BTreeMap<String, Declared> = BTreeMap::new();
     let mut bodies = 0usize;
+    let imports = lift::LiftImports::default();
     for name in names {
         if name == own || decls.contains_key(name) || Helper::parse(name).is_some() {
             continue;
         }
         let define = bodies < BODIES_MAX;
-        if let Some(d) = declaration(program, analysis, overlay, ix, name, define) {
+        if let Some(d) = declaration(program, analysis, overlay, ix, &imports, name, define) {
             bodies += usize::from(d.body.is_some());
             decls.insert(name.clone(), d);
         }
@@ -719,13 +720,15 @@ fn pointer_ty(p: &Proto) -> Option<CTy> {
 /// * `analysis` - Its functions.
 /// * `overlay` - User names.
 /// * `ix` - The program's names.
+/// * `imports` - What the unit read of the imports so far.
 /// * `name` - The name.
 /// * `define` - Whether the unit may define one more body.
-fn declaration(
+fn declaration<'a>(
     program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
+    analysis: &'a Analysis,
+    overlay: &'a Overlay,
     ix: &Index,
+    imports: &lift::LiftImports<'a>,
     name: &str,
     define: bool,
 ) -> Option<Declared> {
@@ -742,13 +745,13 @@ fn declaration(
     if function.is_none() && slot.is_none() {
         return None;
     }
-    let names = import_tables(program, analysis);
-    let memo = lift::ImportsStated::default();
+    let (names, memo) = imports;
+    let names = names.get_or_init(|| import_tables(program, analysis));
     let stated_at = [function, slot.copied().flatten()]
         .into_iter()
         .flatten()
         .find_map(
-            |r| match declared_at(program, analysis, overlay, &names, &memo, r) {
+            |r| match declared_at(program, analysis, overlay, names, memo, r) {
                 Some(Stated(p)) => Some(p),
                 Some(lift::Declared::Library(_)) | None => None,
             },
