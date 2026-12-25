@@ -321,7 +321,7 @@ fn stores_each_before_a_call_taking_an_address_decompile_in_linear_time_and_memo
         (code, Arch::X86_64)
     });
     assert_scales("calls", 300, 8, 32, &decompile);
-    let held = |rungs| comparable(|| decompile(rungs)).1;
+    let held = |rungs| comparable(|| rungs, |&rungs| decompile(rungs)).2;
     let (few, many) = (held(600), held(4800));
     assert!(
         many <= few * 16,
@@ -362,7 +362,7 @@ fn registers_live_over_many_stores_cost_no_heap_at_each() {
                 code.push(0xc3); // ASM: ret
                 (code, Arch::X86_64)
             });
-            comparable(|| run(LENGTH)).1
+            comparable(|| LENGTH, |&length| run(length)).2
         };
         let few = held(&[[0x48, 0x01, 0xc8]; 13]); // ASM: add rax, rcx
         let many = held(&[
@@ -426,7 +426,7 @@ fn registers_live_over_many_blocks_cost_no_heap_at_each() {
             code.push(0xc3); // ASM: ret
             (code, Arch::X86_64)
         });
-        comparable(|| run(RUNGS)).1
+        comparable(|| RUNGS, |&rungs| run(rungs)).2
     };
     let few = held(&[[0x48, 0x01, 0xc8]; 12]); // ASM: add rax, rcx
     let mut adds = vec![
@@ -463,7 +463,7 @@ fn a_call_before_many_blocks_costs_no_set_at_each() {
             code.push(0xc3); // ASM: ret
             (code, Arch::X86_64)
         });
-        comparable(|| run(RUNGS)).1
+        comparable(|| RUNGS, |&rungs| run(rungs)).2
     };
     let bare = held(&[]);
     let called = held(&[0xff, 0xd1]); // ASM: call rcx

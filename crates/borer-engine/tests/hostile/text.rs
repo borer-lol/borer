@@ -233,10 +233,8 @@ fn a_local_copied_from_each_link_of_a_chain_holds_little_heap() {
 ///
 /// When the heap grows more, or `polish` panics.
 fn polish_grows_linearly(size: u64, polish: fn(&str) -> String, build: impl Fn(u64) -> String) {
-    let [short, long] = [size, 2 * size].map(|n| {
-        let text = build(n);
-        super::comparable(|| polish(&text)).1
-    });
+    let [short, long] =
+        [size, 2 * size].map(|n| super::comparable(|| build(n), |text| polish(text)).2);
     assert!(
         long < 3 * short,
         "{short} bytes at {size}, {long} at twice that"

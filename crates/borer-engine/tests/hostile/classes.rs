@@ -45,8 +45,8 @@ fn assert_read_back(p: &Program, a: &Analysis, bases: usize) {
 fn classes_sharing_a_hierarchy_share_its_bases() {
     let _serial = serial();
     let analyzed = |entries: u32| {
-        let p = rtti_classes(RTTI_CLASSES, entries, Spread::OneBase);
-        let (a, extra) = comparable(|| Analysis::compute(&p));
+        let image = || rtti_classes(RTTI_CLASSES, entries, Spread::OneBase);
+        let (p, a, extra) = comparable(image, Analysis::compute);
         assert_read_back(&p, &a, 1);
         extra
     };
@@ -68,9 +68,8 @@ fn classes_sharing_a_hierarchy_share_its_bases() {
 fn classes_with_hierarchies_of_their_own_share_equal_bases() {
     let _serial = serial();
     let heap = |spread: Spread| {
-        let p = rtti_classes(RTTI_CLASSES, 64, spread);
-        let (a, extra) = comparable(|| Analysis::compute(&p));
-        (p, a, extra)
+        let image = || rtti_classes(RTTI_CLASSES, 64, spread);
+        comparable(image, Analysis::compute)
     };
     let (_, _, shared) = heap(Spread::OneBase);
     let (p, a, own) = heap(Spread::OwnHierarchies);
@@ -183,8 +182,10 @@ fn a_class_graph_of_classes_sharing_their_bases_holds_what_it_draws() {
     let p = Program::raw(Vec::new(), Arch::X86, 0, None, Vec::new());
     for focus in [None, Some("B00")] {
         let heap = |n: usize| {
-            let a = classes_sharing_their_bases(n);
-            let (g, extra) = comparable(|| class_graph(&p, &a, focus, GRAPH_NODES_MAX));
+            let (_, g, extra) = comparable(
+                || classes_sharing_their_bases(n),
+                |a| class_graph(&p, a, focus, GRAPH_NODES_MAX),
+            );
             let g = g.expect("a graph");
             let cut = g.cut.expect("the cap cuts");
             assert_eq!((g.nodes.len(), cut.edges_total), (GRAPH_NODES_MAX, 63 * n));

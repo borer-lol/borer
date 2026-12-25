@@ -61,8 +61,24 @@ fn the_parallel_resolver_read_stays_small() {
     );
 }
 
-/// Returns the dynamic imports of an image naming one resolver slot 2,000
-/// times, with the heap the read peaked at.
+/// Returns the dynamic imports of [`shared_slot`]'s image, with the heap
+/// the read peaked at.
+///
+/// # Arguments
+///
+/// * `count` - How many callers, at most 256.
+fn read_shared_slot(count: usize) -> (String, usize) {
+    let analyzed = || {
+        let p = shared_slot(count);
+        let a = Analysis::compute(&p);
+        (p, a)
+    };
+    let o = Overlay::default();
+    let (_, text, peak) = comparable(analyzed, |(p, a)| dynamic_imports_tsv(p, a, &o));
+    (text, peak)
+}
+
+/// Returns an image naming one resolver slot 2,000 times.
 ///
 /// The image holds 2,000 `GetProcAddress` symbols at one slot, as import
 /// descriptors sharing their tables give, 1,024 `jmp [slot]` thunks, and
@@ -72,7 +88,7 @@ fn the_parallel_resolver_read_stays_small() {
 /// # Arguments
 ///
 /// * `count` - How many callers, at most 256.
-fn read_shared_slot(count: usize) -> (String, usize) {
+fn shared_slot(count: usize) -> Program {
     let slot: usize = 0x4800;
     let mut bytes = vec![0xccu8; 0x5000];
     let thunks: Vec<usize> = (0..1024).map(|i| 0x1000 + i * 8).collect();
@@ -124,7 +140,5 @@ fn read_shared_slot(count: usize) -> (String, usize) {
                 .map(|&at| (from_usize(at), from_usize(at + 0x10))),
         )
         .collect();
-    let a = Analysis::compute(&p);
-    let o = Overlay::default();
-    comparable(|| dynamic_imports_tsv(&p, &a, &o))
+    p
 }
