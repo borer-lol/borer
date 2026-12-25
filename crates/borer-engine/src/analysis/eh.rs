@@ -178,25 +178,23 @@ fn each_x86(
     }
 }
 
-/// Marks and names the funclets found.
+/// Marks and names the funclets found, each after the name its parent had
+/// before any funclet was named.
 ///
 /// # Arguments
 ///
 /// * `analysis` - The analysis to mark.
 /// * `found` - Funclet entries and what they are.
 fn apply(analysis: &mut Analysis, found: &BTreeMap<u64, Funclet>) {
-    let names: BTreeMap<u64, String> = analysis
-        .functions
-        .iter()
-        .map(|f| {
-            (
-                f.entry,
-                f.name
-                    .clone()
-                    .unwrap_or_else(|| format!("sub_{:x}", f.entry)),
-            )
-        })
-        .collect();
+    let mut names: BTreeMap<u64, String> = BTreeMap::new();
+    for funclet in found.values() {
+        names.entry(funclet.parent).or_insert_with(|| {
+            let parent = analysis.function(funclet.parent);
+            parent
+                .and_then(|f| f.name.clone())
+                .unwrap_or_else(|| format!("sub_{:x}", funclet.parent))
+        });
+    }
     for f in &mut analysis.functions {
         let Some(funclet) = found.get(&f.entry) else {
             continue;
@@ -205,10 +203,9 @@ fn apply(analysis: &mut Analysis, found: &BTreeMap<u64, Funclet>) {
         if f.name.is_some() && !f.name_inferred {
             continue;
         }
-        let parent = names
-            .get(&funclet.parent)
-            .cloned()
-            .unwrap_or_else(|| format!("sub_{:x}", funclet.parent));
+        let Some(parent) = names.get(&funclet.parent) else {
+            continue;
+        };
         let suffix = match funclet.role {
             FuncletRole::Handler => "__ehhandler".to_owned(),
             FuncletRole::Unwind(state) => format!("__unwind_{state}"),
