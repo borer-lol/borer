@@ -25,6 +25,9 @@ use stepped::{Stepped, added_pointer, sum_tail};
 ///
 /// Whether any local declaration changed.
 pub(in crate::analysis::decompile) fn refine_locals(lines: &mut Vec<String>) -> bool {
+    if declared_locals(lines).next().is_none() {
+        return false;
+    }
     let mut ptrs = Pointers::default();
     let mut arrays: Vec<(String, u64)> = Vec::new();
     let mut words: Vec<(String, Vec<usize>)> = Vec::new();
