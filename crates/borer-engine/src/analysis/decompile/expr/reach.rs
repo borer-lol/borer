@@ -325,6 +325,9 @@ impl Expr {
     /// ([`Expr::frame_address`]): the callee may take it apart again. A value
     /// too small to be an address (`p & 7`) hands none on.
     ///
+    /// PERF: a value with no frame address has no floor either, so the walk
+    /// for one is left out: most values a call or a store names are such.
+    ///
     /// # Arguments
     ///
     /// * `held` - The variables that hold a frame address.
@@ -339,7 +342,10 @@ impl Expr {
         held: &FramePointers,
         lowest: Option<i64>,
     ) -> Option<i64> {
-        let base = self.frame_address(held).filter(|_| bound(self) > SMALL);
+        let Some(at) = self.frame_address(held) else {
+            return self.min_sp();
+        };
+        let base = (bound(self) > SMALL).then_some(at);
         let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
@@ -664,5 +670,64 @@ fn negated(e: &Expr) -> bool {
         Expr::Un(UnOp::Neg, _) => true,
         Expr::Bin(Op::Mul | Op::Shl, x, by) => matches!(**by, Expr::Const(_)) && negated(x),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Expr, FramePointer, FramePointers, Key, Op, Ty, UnOp};
+    use crate::analysis::decompile::expr::{Cc, Cond, Flags};
+    use crate::isa::x86::ConditionCode;
+
+    /// A value with no frame address has no floor, whatever its operators:
+    /// [`Expr::frame_escape`] asks for none there.
+    #[test]
+    fn a_value_with_no_frame_address_has_no_floor() {
+        let mut held = FramePointers::default();
+        for (n, floor) in [(1, Some(-40)), (2, None)] {
+            held.join(Key::Tmp(n), Some(FramePointer { base: -32, floor }));
+        }
+        let leaves = [
+            Expr::Sp(-16),
+            Expr::Var(Key::Tmp(1)),
+            Expr::Var(Key::Tmp(2)),
+            Expr::Var(Key::Param(0)),
+            Expr::Const(4),
+            Expr::Const(!15),
+            Expr::deref(Expr::Sp(-16), Ty::U64),
+        ];
+        let joined = |l: &Expr, r: &Expr| -> Vec<Expr> {
+            let (l, r) = (Box::new(l.clone()), Box::new(r.clone()));
+            let cond = Cond {
+                cc: Cc(ConditionCode::e),
+                flags: Flags::Unknown,
+            };
+            let mut all = vec![
+                Expr::Un(UnOp::Neg, l.clone()),
+                Expr::Ternary(Box::new(cond), l.clone(), r.clone()),
+            ];
+            for op in [Op::Add, Op::Or, Op::Sub, Op::And, Op::Mul] {
+                all.push(Expr::Bin(op, l.clone(), r.clone()));
+            }
+            all
+        };
+        let pairs = |ls: &[Expr], rs: &[Expr]| -> Vec<Expr> {
+            let each = ls.iter().flat_map(|l| rs.iter().map(move |r| (l, r)));
+            each.flat_map(|(l, r)| joined(l, r)).collect()
+        };
+        let small = pairs(&leaves, &leaves);
+        let (left, right) = (pairs(&small, &leaves), pairs(&leaves, &small));
+        let mut without = 0;
+        for e in leaves.iter().chain(&small).chain(&left).chain(&right) {
+            if e.frame_address(&held).is_none() {
+                without += 1;
+                assert_eq!(e.frame_floor(&held), None, "{e:?}");
+            }
+        }
+        assert!(without > 1000, "{without}");
     }
 }
