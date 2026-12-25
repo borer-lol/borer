@@ -2458,6 +2458,21 @@ impl Overlay {
     }
 }
 
+/// Returns the name a function entry is given: the overlay's, else the
+/// symbol's, `None` for one that goes by its address.
+///
+/// # Arguments
+///
+/// * `analysis` - Supplies symbol-table names.
+/// * `overlay` - User names, which win over everything else.
+/// * `entry` - The function entry address.
+fn given_name<'a>(analysis: &'a Analysis, overlay: &'a Overlay, entry: u64) -> Option<&'a str> {
+    match analysis.function(entry) {
+        Some(f) => f.name_in_force(overlay),
+        None => overlay.names.get(&entry).map(String::as_str),
+    }
+}
+
 /// Resolves the display name of a function entry.
 ///
 /// # Arguments
@@ -2470,11 +2485,7 @@ impl Overlay {
 ///
 /// The overlay name, else the symbol name, else `sub_<hex>`.
 pub fn name_of(analysis: &Analysis, overlay: &Overlay, entry: u64) -> String {
-    let named = match analysis.function(entry) {
-        Some(f) => f.name_in_force(overlay),
-        None => overlay.names.get(&entry).map(String::as_str),
-    };
-    named.map_or_else(|| format!("sub_{entry:x}"), str::to_owned)
+    given_name(analysis, overlay, entry).map_or_else(|| format!("sub_{entry:x}"), str::to_owned)
 }
 
 /// Names one vtable slot for a listing: the function its word holds, or
