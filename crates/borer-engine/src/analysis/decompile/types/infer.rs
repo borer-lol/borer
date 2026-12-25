@@ -1269,10 +1269,8 @@ fn agreed_slot(lines: &[String], msgid: &str, index: usize) -> Option<Slot> {
     if !is_ident(msgid) || assigned_values(lines, msgid) > 0 {
         return None;
     }
-    let prefix = format!("// formats {msgid}:");
-    let line = lines.iter().find(|l| l.starts_with(&prefix))?;
     let mut found = None;
-    for lit in quoted(line.get(prefix.len()..)?)? {
+    for lit in quoted(header_note(lines, &format!("// formats {msgid}:"))?)? {
         if lit.contains('$') || !caller_format_readable(&lit) {
             return None;
         }
@@ -1384,6 +1382,22 @@ fn quoted(rest: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Returns what follows `prefix` on the header line that starts with it.
+///
+/// The notes for this pass stand under the signature, so the body is not
+/// searched: every read of a local asks for one.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines first.
+/// * `prefix` - What the note starts with, `// callee sub_1000: `.
+fn header_note<'l>(lines: &'l [String], prefix: &str) -> Option<&'l str> {
+    lines
+        .iter()
+        .take_while(|l| l.starts_with("//"))
+        .find_map(|l| l.strip_prefix(prefix))
+}
+
 /// [`slot_at`], the callee notes ([`callee_slot`]), and the format a
 /// `gettext` hides from it.
 ///
@@ -1420,8 +1434,7 @@ fn known_slot(text: &Text<'_>, l: &Line<'_>, k: usize, before: usize) -> Option<
 /// note names, or the note gives that parameter no type.
 fn callee_slot(lines: &[String], l: &Line<'_>, k: usize) -> Option<Slot> {
     let (callee, index, _) = argument_of(l, k)?;
-    let head = format!("// callee {callee}: ");
-    let types = lines.iter().find_map(|n| n.strip_prefix(head.as_str()))?;
+    let types = header_note(lines, &format!("// callee {callee}: "))?;
     let ty = types.split('|').nth(index)?;
     (ty != "-").then(|| slot_of(ty))
 }
