@@ -5,7 +5,7 @@ use super::Exec;
 use crate::isa::x86::{FlowControl, Instruction, Mnemonic, OpKind};
 
 /// The stack pointer one instruction runs with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Depth {
     /// The instruction's address.
     start: u64,
@@ -20,7 +20,7 @@ pub(in crate::analysis::decompile) struct Depth {
 }
 
 /// The stack pointer at a block's instructions, in address order.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(in crate::analysis::decompile) struct Depths {
     /// At every one.
     pub(in crate::analysis::decompile) every: Vec<Depth>,

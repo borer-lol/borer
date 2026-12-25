@@ -60,7 +60,7 @@ pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
 use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
-use region::{Escapes, StackWords, WideTail, raise};
+use region::{Asked, Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
@@ -587,7 +587,7 @@ fn is_tls_block_expr(e: &Expr, arrays: &BTreeSet<Key>, blocks: &BTreeSet<Key>) -
 }
 
 /// Conditional branch captured at a block's end.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Branch {
     /// The condition under which the branch is taken.
     pub cond: Cond,
@@ -756,6 +756,8 @@ pub(super) struct BlockOut {
     /// The stack pointer at its instructions; empty where no unwind info
     /// states the frame.
     pub depths: Depths,
+    /// What the lift asked of facts that change while the dataflow runs.
+    pub asked: Asked,
 }
 
 /// Which slots a read of the frame may see.
@@ -996,6 +998,8 @@ pub(super) struct Exec<'c, 'a> {
     /// Instructions of this block without a model that wrote a register
     /// ([`Exec::unmodeled`]).
     pub(super) unmodeled: usize,
+    /// What the block asked so far ([`BlockOut::asked`]).
+    asked: std::cell::Cell<Asked>,
 }
 
 impl<'c, 'a> Exec<'c, 'a> {
@@ -1026,6 +1030,7 @@ impl<'c, 'a> Exec<'c, 'a> {
         out.slot_def = self.slot_def;
         out.frame_reads = self.frame_reads;
         out.unmodeled = self.unmodeled;
+        out.asked = self.asked.get();
         out
     }
 
@@ -1098,6 +1103,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             needs: facts.need.map(Needs::walk),
             ahead: Ahead::default(),
             unmodeled: 0,
+            asked: std::cell::Cell::default(),
         }
     }
 }

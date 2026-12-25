@@ -7,9 +7,11 @@ use super::lift::region::Escapes;
 use super::*;
 use handlers::eh_env;
 use readers::close_readers;
+use rounds::{Ran, Start};
 
 mod handlers;
 mod readers;
+mod rounds;
 mod slots;
 
 pub(super) use handlers::settle_slots;
@@ -1052,10 +1054,10 @@ thread_local! {
 /// the `eax` it reads is written out for reading a slot written out; `edx = a2`
 /// pending while `a2 = ebx` is written out for `ebx`). A block reruns only when its IN, the
 /// equality fact it reads under or the escape floor it last ran under changed; a floor change restarts the
-/// pass budget. `ran_under` holds that per block: `None` before it has run
-/// and once a flag rebase a join asks of it lands, `Some(None)` when it
-/// last ran with the escape floor unknown, and `Some(Some(k))` when it last
-/// ran under floor `k`.
+/// pass budget, and a block whose lift never asked for it counts as run again
+/// without a lift ([`Ran::repeats`]). `ran` holds what each block last ran
+/// under: `None` before it has run and once a flag rebase a join asks of it
+/// lands.
 ///
 /// A block whose own flags need a rebase to leave it ([`carry_flags`]) is
 /// lifted under it at once: a pass later, a chain of blocks that each read
@@ -1112,7 +1114,7 @@ pub(super) fn dataflow<L: Lifter>(
     let mut outs: Vec<Env> = vec![Env::unknown(); n];
     let mut processed = vec![false; n];
     let mut recorded: Vec<SlotRec> = vec![SlotRec::default(); n];
-    let mut ran_under: Vec<Option<Option<i64>>> = vec![None; n];
+    let mut ran: Vec<Option<Ran>> = vec![None; n];
     let mut assumes = vec![None; n];
     if n == 0 {
         return (ins, processed, recorded, assumes);
@@ -1194,7 +1196,7 @@ pub(super) fn dataflow<L: Lifter>(
                     if let Some(how) = how {
                         for &p in &active {
                             ctx.rebase_flags[p] = Some(how);
-                            ran_under[p] = None;
+                            ran[p] = None;
                             clock += 1;
                             stamp[p] = clock;
                         }
@@ -1215,29 +1217,29 @@ pub(super) fn dataflow<L: Lifter>(
                 clock += 1;
                 stamp[b] = clock;
             }
-            let floor = ctx.escape_floor;
-            if !in_changed && ran_under[b] == Some(floor) {
+            let now = Ran::now(ctx, &ins[b]);
+            let last = ran[b].filter(|_| !in_changed);
+            if last.is_some_and(|last| last.floor == now.floor) {
                 continue;
             }
-            ran_under[b] = Some(floor);
-            let (out, env) = loop {
-                let mut env = ins[b].clone();
-                let facts = block_facts::<L>(ctx, code, succs, live, &assumes, b);
-                let out = L::exec_block(
-                    ctx,
-                    &code[b],
-                    b.checked_sub(1).map(|p| code[p].as_slice()),
-                    &mut env,
-                    lift::Pass::Dataflow,
-                    None,
-                    facts,
-                );
-                if !carry_flags::<L>(ctx, code, succs, preds, b, out.local_flags) {
-                    break (out, env);
-                }
+            let start = Start::<L> {
+                code,
+                succs,
+                preds,
+                live,
+                assumes: &assumes,
+                b,
+                at_entry: &ins[b],
+                now,
             };
-            recorded[b] = SlotRec::of(ctx.program, out, env.escapes);
-            changed |= outs[b].settle(env);
+            if let Some(last) = last.filter(|last| last.repeats(ctx, &now)) {
+                start.check(ctx, &last, &recorded[b], &outs[b]);
+                ran[b] = Some(last.under(now.floor));
+            } else {
+                let lifted = start.run(ctx);
+                (ran[b], recorded[b]) = (Some(lifted.ran), lifted.record);
+                changed |= outs[b].settle(lifted.out);
+            }
             clock += 1;
             stamp[b] = clock;
         }
