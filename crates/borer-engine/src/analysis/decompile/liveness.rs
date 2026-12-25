@@ -135,6 +135,36 @@ pub(super) struct SlotRec {
     pub(super) branch: Option<Branch>,
     /// The `cmp`/`test` whose flags the block leaves to its successors.
     pub(super) flag_src: Option<Instruction>,
+    /// The frame addresses that escaped on some path to the block's end.
+    pub(super) escapes: Escapes,
+}
+
+impl SlotRec {
+    /// Returns what the dataflow keeps of one block's run.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image, for a jump table's entries.
+    /// * `out` - What the run found.
+    /// * `escapes` - The frame addresses that escaped by its end.
+    fn of(program: &Program, out: BlockOut, escapes: Escapes) -> SlotRec {
+        SlotRec {
+            uses: out.slot_use.keys().copied().collect(),
+            defs: out.slot_def.keys().copied().collect(),
+            reads: out.slot_use,
+            stores: out.slot_def,
+            frame_reads: out.frame_reads,
+            branch_const: out.branch_const,
+            switch_const: out.switch_idx.as_ref().and_then(const_index),
+            switch_dest: out
+                .switch_target
+                .as_ref()
+                .and_then(|t| fold_static(program, t, FOLD_DEPTH)),
+            branch: out.branch,
+            flag_src: out.flag_src,
+            escapes,
+        }
+    }
 }
 
 /// Tells whether no other block reads any byte of the frame one block
@@ -1339,21 +1369,7 @@ pub(super) fn dataflow<L: Lifter>(
                     break (out, env);
                 }
             };
-            recorded[b] = SlotRec {
-                uses: out.slot_use.keys().copied().collect(),
-                defs: out.slot_def.keys().copied().collect(),
-                reads: out.slot_use,
-                stores: out.slot_def,
-                frame_reads: out.frame_reads,
-                branch_const: out.branch_const,
-                switch_const: out.switch_idx.as_ref().and_then(const_index),
-                switch_dest: out
-                    .switch_target
-                    .as_ref()
-                    .and_then(|t| fold_static(ctx.program, t, FOLD_DEPTH)),
-                branch: out.branch,
-                flag_src: out.flag_src,
-            };
+            recorded[b] = SlotRec::of(ctx.program, out, env.escapes);
             changed |= outs[b].settle(env);
             clock += 1;
             stamp[b] = clock;

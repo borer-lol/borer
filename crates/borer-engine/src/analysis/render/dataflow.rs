@@ -1244,6 +1244,18 @@ pub(super) fn callee_name(a: &Analysis, o: &Overlay, i: &Instruction) -> String 
 ///
 /// Whether the callee leaves every register as it found it.
 pub(in crate::analysis) fn preserves_registers(a: &Analysis, o: &Overlay, i: &Instruction) -> bool {
+    is_near_call(i) && preserving_helper(a, o, i.near_branch_target())
+}
+
+/// Whether a function is one of the helpers [`preserves_registers`] knows,
+/// which write no slot of their caller's either.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, to name the function.
+/// * `o` - User names.
+/// * `entry` - The function.
+pub(in crate::analysis) fn preserving_helper(a: &Analysis, o: &Overlay, entry: u64) -> bool {
     /// Helpers that preserve every register.
     const PRESERVING: [&str; 5] = [
         "__chkstk",
@@ -1252,7 +1264,7 @@ pub(in crate::analysis) fn preserves_registers(a: &Analysis, o: &Overlay, i: &In
         "__security_check_cookie",
         "_alloca",
     ];
-    is_near_call(i) && PRESERVING.contains(&short_name(a, o, i.near_branch_target()).as_str())
+    PRESERVING.contains(&short_name(a, o, entry).as_str())
 }
 
 /// Whether a call goes to a prologue helper that builds the caller's frame.
