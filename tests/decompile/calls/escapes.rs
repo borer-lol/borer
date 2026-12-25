@@ -223,6 +223,37 @@ fn a_system_call_passes_what_was_read_before_a_store_is_written_out() {
     assert!(!text.contains("write(1, &local_8, local_8)"), "{text}");
 }
 
+/// A value read from a slot between two system calls given its address is
+/// saved before the second, which may change the slot.
+#[test]
+fn a_slot_read_between_two_system_calls_given_it_is_saved() {
+    let read = [
+        0x31, 0xff, // ASM: xor edi,edi
+        0x48, 0x8d, 0x74, 0x24, 0x08, // ASM: lea rsi,[rsp+8]
+        0xba, 0x08, 0x00, 0x00, 0x00, // ASM: mov edx,8
+        0x31, 0xc0, // ASM: xor eax,eax
+        0x0f, 0x05, // ASM: syscall
+    ];
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x10, // ASM: sub rsp,0x10
+    ];
+    code.extend(read);
+    code.extend([0x48, 0x8b, 0x5c, 0x24, 0x08]); // ASM: mov rbx,[rsp+8]
+    code.extend(read);
+    code.extend([
+        0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+        0x48, 0x83, 0xc4, 0x10, // ASM: add rsp,0x10
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted_linux(Arch::X86_64, &code);
+    let (call, saved) = ("read(0, &local_10, 8);", "rbx = local_10;");
+    ordered(&text, call, saved);
+    ordered(&text, saved, call);
+    ordered(&text, saved, "return rbx;");
+}
+
 /// So does the arm64 kernel, whatever says which call it is, and the RISC-V
 /// one.
 #[test]
