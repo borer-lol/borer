@@ -48,15 +48,17 @@ impl Exec<'_, '_> {
     pub(super) fn tail_call(&mut self, target: u64) {
         self.forwarding = true;
         let (mut args, rendered, mut values) = self.args_for(Some(target));
-        let arity = self.callee_stack_args(Some(target));
+        let arity = self.callee_stack_args(Some(target), self.callee_prototype(Some(target)));
         let written = self.before_call(arity, false, rendered, &values, &[]);
         if Self::reads_any(&values, &written) {
             (args, _, values) = self.args_for(Some(target));
         }
         self.forwarding = false;
         self.enter_call(false, &[]);
-        let name = bare(&name_of(self.ctx.analysis, self.ctx.overlay, target)).into_owned();
-        self.return_call(&format!("{name}({})", args.join(", ")), true);
+        let call = printed(self.emit, || {
+            format!("{}({})", self.callee_name(target), args.join(", "))
+        });
+        self.return_call(&call, true);
         self.record_call(
             Callee::Direct(target),
             values,
@@ -65,7 +67,7 @@ impl Exec<'_, '_> {
             false,
             Shown::Tail,
         );
-        self.after_call(false);
+        self.after_call(false, StackWords::default());
     }
 
     /// Lifts an indirect jump that is not a resolved jump table.
@@ -97,7 +99,7 @@ impl Exec<'_, '_> {
             .flatten();
         let (mut args, rendered, mut values) = self.args_for(reached);
         let arity = self
-            .callee_stack_args(reached)
+            .callee_stack_args(reached, self.callee_prototype(reached))
             .or_else(|| self.fallback_stack_args(reached));
         let held = self.target_registers(instr);
         let written = self.before_call(arity, false, rendered, &values, &held);
@@ -115,27 +117,26 @@ impl Exec<'_, '_> {
         self.enter_call(false, &held);
         match callee {
             Some(c) => {
-                self.return_call(&format!("{c}({})", args.join(", ")), true);
+                let call = printed(self.emit, || format!("{c}({})", args.join(", ")));
+                self.return_call(&call, true);
                 if let Some(t) = through {
                     self.record_call(t, values, None, None, false, Shown::Tail);
                 }
             }
             None => {
-                let n = self.names();
-                let shown = target.render(&n);
-                emit_line!(
-                    self,
+                emit_line!(self, {
+                    let shown = target.render(&self.names());
                     match target {
                         Expr::Var(_) | Expr::Const(_) => format!("goto *{shown};"),
                         _ => format!("goto *({shown});"),
                     }
-                );
+                });
                 if self.emit {
                     self.record(EffectKind::Jump(target));
                 }
             }
         }
-        self.after_call(false);
+        self.after_call(false, StackWords::default());
     }
 
     /// Returns the value a 64-bit integer return hands back, as its choice
@@ -503,8 +504,7 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr if instr.op_count() == 1 => {
                 let v = self.val(instr, 0);
-                let n = self.names();
-                emit_line!(self, format!("ldmxcsr({});", v.render(&n)));
+                emit_line!(self, format!("ldmxcsr({});", v.render(&self.names())));
                 self.record(EffectKind::Unmodeled);
             }
             Mnemonic::Addss
@@ -1121,21 +1121,9 @@ impl Exec<'_, '_> {
                 let v = self.val(instr, 0);
                 self.push(word, ty, v);
             }
-            Mnemonic::Pop if let Some((word, ty)) = stack_value(instr) => match self.sp_slot() {
-                Some(sp) => {
-                    let v = self.slot_read(sp, ty);
-                    self.env.sp = sp.checked_add(word);
-                    self.pop_arg(word);
-                    self.write_op0(instr, v);
-                }
-                None if instr.op0_kind() == OpKind::Register
-                    && self.dead_reg(self.canon(instr.op0_register())) =>
-                {
-                    let k = self.canon(instr.op0_register());
-                    self.clobber(k);
-                }
-                None => self.unmodeled(instr),
-            },
+            Mnemonic::Pop if let Some((word, ty)) = stack_value(instr) => {
+                self.pop(instr, word, ty);
+            }
             Mnemonic::Leave if let Some((word, ty)) = stack_value(instr) => {
                 let rbp = if self.bitness() == 32 {
                     Register::EBP

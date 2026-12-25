@@ -300,6 +300,81 @@ impl Pass {
         }
     }
 
+    /// The phrases one of which a text must hold for the pass to change it;
+    /// none for a pass that has to read the text to tell.
+    ///
+    /// [`Passes::apply`] hands a text that holds none of them back unread,
+    /// and in a debug build runs the pass there to check that it agrees.
+    const fn needs(self) -> &'static [&'static str] {
+        match self {
+            Self::NameOwnFields => &["this->"],
+            Self::SourceFile => &["\"", "// at "],
+            Self::WireFormat => &[">::operator ->("],
+            Self::DecidedLoops | Self::GuardedLoops => &["do {"],
+            Self::NormalizeTemps => &["tmp_"],
+            Self::SpellIndex => &[")[", "int8_t*)"],
+            Self::InlineTables => &["; // @ 0x", "*)0x"],
+            Self::FloatParamBits
+            | Self::FoldJumps
+            | Self::DropReturnedValues
+            | Self::MergeChains
+            | Self::FoldTempCopies
+            | Self::MergeReturnAssignments
+            | Self::UnnamedLabels
+            | Self::FlattenElseIf
+            | Self::HoistCommonTails
+            | Self::FlipJumpPairs
+            | Self::FlattenEarlyExits
+            | Self::AbsorbElse
+            | Self::FoldUnorderedCompares
+            | Self::DropDeadAssignments
+            | Self::StrlenLoops
+            | Self::FoldContainedGotos
+            | Self::InlineTerminalTails
+            | Self::MoveSingleUseBlocks
+            | Self::UnreachableRuns
+            | Self::RecoverLoops
+            | Self::Canary
+            | Self::PanicChecks
+            | Self::DropDeadResults
+            | Self::ApplyEnums
+            | Self::ApplyResults
+            | Self::RenameTyped
+            | Self::UserEnums
+            | Self::NameFields
+            | Self::SplitReturns
+            | Self::SplitWebs
+            | Self::ApplyLayouts
+            | Self::FloatLanes
+            | Self::LaneLocals
+            | Self::CalleeTypes
+            | Self::TypeParameters
+            | Self::TypeLocals
+            | Self::SignedWords
+            | Self::ByteArithmetic
+            | Self::NameVars
+            | Self::QuietZeroTests
+            | Self::GuardedCompares
+            | Self::DropRepeatedAssignments
+            | Self::SelectStatements
+            | Self::CompoundAssign
+            | Self::Elvis
+            | Self::SpellOwnEnum
+            | Self::SpellNullptr
+            | Self::StoreStrings
+            | Self::CopyRuns
+            | Self::StackArrays
+            | Self::CallablePointers
+            | Self::FloatBitCopies
+            | Self::RefoldJumps
+            | Self::SpellFloatRelations
+            | Self::UnitClosure
+            | Self::VectorDeclare
+            | Self::HelperDeclare
+            | Self::TypeDeclare => &[],
+        }
+    }
+
     /// The pass's bit in a [`Passes`] set: its position in [`Pass::ALL`].
     ///
     /// # Returns
@@ -372,8 +447,9 @@ impl Passes {
         self.0 & pass.bit() == 0
     }
 
-    /// Runs a rewrite of a text when its pass is not left out, carrying the
-    /// origins of its lines over the rewrite ([`Traced::map`]).
+    /// Runs a rewrite of a text when its pass is not left out and the text
+    /// holds a phrase the pass needs ([`Pass::needs`]), carrying the origins
+    /// of its lines over the rewrite ([`Traced::map`]).
     ///
     /// # Arguments
     ///
@@ -383,20 +459,38 @@ impl Passes {
     ///
     /// # Returns
     ///
-    /// The rewritten text, or the text as it was when the pass is left out.
+    /// The rewritten text, or the text as it was when the pass is left out
+    /// or has nothing to change.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the rewrite changes a text that holds none of
+    /// the phrases its pass needs.
     pub(super) fn apply(
         self,
         pass: Pass,
         text: Traced,
         rewrite: impl FnOnce(&str) -> String,
     ) -> Traced {
-        text.map_if(self.runs(pass), rewrite)
+        if !self.runs(pass) {
+            return text;
+        }
+        let needs = pass.needs();
+        if needs.is_empty() || needs.iter().any(|phrase| text.contains(phrase)) {
+            return text.map(rewrite);
+        }
+        debug_assert!(
+            rewrite(&text) == *text,
+            "{} changed a text that holds none of {needs:?}",
+            pass.name()
+        );
+        text
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Pass, Passes};
+    use super::{Pass, Passes, Traced};
 
     /// Every pass is listed once in [`Pass::ALL`] and fits a set's bits.
     ///
@@ -414,5 +508,20 @@ mod tests {
         assert!(Pass::ALL.len() <= 128);
         assert_eq!(Passes::after(0), seen);
         assert!(Passes::after(Pass::ALL.len()).is_empty());
+    }
+
+    /// A debug build names the pass whose rewrite changes a text that holds
+    /// no phrase the pass needs.
+    ///
+    /// # Panics
+    ///
+    /// Always, as the test expects.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "normalize_temps changed a text")]
+    fn a_pass_that_acts_without_its_phrase_is_caught() {
+        let text = Traced::new("x = 1;\n".to_owned(), None);
+        let out = Passes::NONE.apply(Pass::NormalizeTemps, text, |_| "x = 2;\n".to_owned());
+        assert_eq!(out.into_text(), "x = 1;\n");
     }
 }

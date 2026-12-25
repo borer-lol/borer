@@ -457,8 +457,55 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_floor(&held), None);
 }
 
+/// An index of no known bound has no floor, yet starts at the array it is
+/// added to.
+///
+/// So does the distance to another object. One that steps down, or that reads
+/// a variable that holds a frame address, starts nowhere.
+///
+/// # Panics
+///
+/// When a start is another.
+#[test]
+fn an_index_added_to_a_frame_address_starts_at_it() {
+    let bin = |op, l: &Expr, r: &Expr| Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
+    let (key, array, index) = (
+        Key::Tmp(1),
+        Expr::Sp(-0x20),
+        Expr::Var(Key::Reg(crate::isa::x86::Register::RAX)),
+    );
+    let mut held = super::reach::FramePointers::default();
+    held.join(key, held.of(&array));
+    let p = Expr::Var(key);
+    for at in [
+        bin(Op::Add, &array, &index),
+        bin(Op::Add, &index, &p),
+        bin(Op::Add, &p, &bin(Op::Sub, &index, &array)),
+    ] {
+        assert_eq!(at.frame_floor(&held), None, "{at:?}");
+        assert_eq!(at.frame_start(&held), Some(-0x20), "{at:?}");
+    }
+    let un = |op| Expr::Un(op, Box::new(index.clone()));
+    let below = |n: u64| Expr::Const(n.wrapping_neg());
+    for at in [
+        bin(Op::Sub, &array, &index),
+        bin(Op::Add, &array, &un(super::UnOp::Neg)),
+        bin(Op::Add, &array, &un(super::UnOp::Not)),
+        bin(Op::Add, &array, &below(0x10)),
+        bin(Op::Add, &array, &bin(Op::Add, &index, &below(1))),
+        bin(Op::Add, &array, &bin(Op::Mul, &index, &below(8))),
+        bin(Op::Add, &array, &bin(Op::Sub, &Expr::Const(8), &index)),
+        bin(Op::Add, &array, &bin(Op::Mul, &p, &index)),
+        index,
+    ] {
+        assert_eq!(at.frame_start(&held), None, "{at:?}");
+    }
+}
+
 /// A choice lands no lower than its arms do, less a parameter, and anywhere
 /// once one has no floor or may hold an address stored earlier.
+///
+/// A loaded one handed to a callee is not the address of the slot it was loaded from.
 ///
 /// # Panics
 ///
@@ -481,7 +528,9 @@ fn a_choice_of_frame_addresses_lands_no_lower_than_its_arms() {
     assert_eq!(either(param.clone(), param.clone()), None);
     let loaded = Expr::Deref(Box::new(param), super::Ty::U64);
     let result = Expr::Var(Key::Reg(crate::isa::x86::Register::RAX));
-    for unknown in [Expr::Var(Key::Slot(-0x28)), loaded, result] {
+    let spilled = Expr::Deref(Box::new(Expr::Sp(-0x28)), super::Ty::U64);
+    assert_eq!(spilled.frame_escape(&held, Some(-0x78)), None);
+    for unknown in [Expr::Var(Key::Slot(-0x28)), spilled, loaded, result] {
         assert_eq!(either(unknown, Expr::Sp(-0x18)), None);
     }
 }
@@ -522,6 +571,15 @@ fn a_callee_reaches_from_the_floor_of_the_address_it_is_given() {
     ] {
         assert_eq!(down.frame_escape(&held, lowest), lowest);
     }
+    let tagged = bin(Op::Or, &p, &Expr::Const(1));
+    assert_eq!(tagged.frame_escape(&held, lowest), Some(-0x20));
+    let copy = Key::Tmp(2);
+    held.join(copy, held.of(&tagged));
+    assert_eq!(Expr::Var(copy).frame_escape(&held, lowest), Some(-0x20));
+    let encoded = bin(Op::Xor, &p, &Expr::Var(Key::Param(0)));
+    assert_eq!(encoded.frame_escape(&held, lowest), lowest);
+    let offset = bin(Op::And, &p, &Expr::Const(7));
+    assert_eq!(offset.frame_escape(&held, lowest), None);
     held.join(key, held.of(&bin(Op::Sub, &p, &bit)));
     assert_eq!(p.frame_escape(&held, lowest), lowest);
     assert_eq!(p.frame_escape(&held, None), Some(-0x20));

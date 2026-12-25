@@ -162,6 +162,20 @@ const FN_TABLE_MIN: usize = 2;
 /// Most entries of a function table read ([`Exec::function_table`]).
 const FN_TABLE_MAX: u64 = 64;
 
+/// Returns a piece of the text in the emission pass, and none in the
+/// dataflow pass, which prints nothing.
+///
+/// # Arguments
+///
+/// * `emit` - The block is lifted for the emission.
+/// * `render` - Renders the text.
+pub(in crate::analysis::decompile) fn printed(
+    emit: bool,
+    render: impl FnOnce() -> String,
+) -> String {
+    if emit { render() } else { String::new() }
+}
+
 impl Exec<'_, '_> {
     /// Writes a register out for an instruction without a model that reads
     /// it, so its assembly line names a value the text holds.
@@ -261,18 +275,23 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Records the stack slots a call's callee may read, for slot
-    /// liveness: a window from the lowest escaped slot up while the stack
-    /// pointer is a tracked offset, every slot when it is not. The bytes it
-    /// may have written are no wide store's after it
-    /// ([`Exec::end_exposed_tails`]).
+    /// Records the stack slots a call's callee may read
+    /// ([`Exec::note_callee_reads`]). The bytes it may have written are no
+    /// wide store's after it ([`Exec::end_exposed_tails`]).
     pub(in crate::analysis::decompile) fn note_call_slots(&mut self) {
-        match (self.env.sp, self.ctx.escape_floor) {
-            (Some(_), Some(f)) => self.note_frame_read(SlotUse::Window(f, i64::MAX)),
-            (Some(_), None) => {}
-            (None, _) => self.note_frame_read(SlotUse::All),
-        }
+        self.note_callee_reads();
         self.end_exposed_tails();
+    }
+
+    /// Records the stack slots a callee may read, for slot liveness: those
+    /// from the lowest escaped one up while the stack pointer is a tracked
+    /// offset, every slot when it is not.
+    pub(super) fn note_callee_reads(&mut self) {
+        match (self.env.sp, self.ctx.escape_floor) {
+            (Some(_), Some(f)) => self.note_frame_read(SlotUse::Escaped(f)),
+            (Some(_), None) => {}
+            (None, _) => self.note_frame_read(SlotUse::Callee),
+        }
     }
 
     /// The functions of the table an indirect jump's target is read from:
@@ -374,6 +393,49 @@ impl Exec<'_, '_> {
                 .iter()
                 .all(|(_, r, b)| b == back && r.iter().all(|k| regs.contains(k)));
         (alike && regs.iter().all(|k| self.env.vals.contains_key(k))).then_some(*like)
+    }
+
+    /// Returns the bare name of a function.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(in crate::analysis::decompile) fn callee_name(&self, entry: u64) -> String {
+        bare(&name_of(self.ctx.analysis, self.ctx.overlay, entry)).into_owned()
+    }
+
+    /// Returns the bare name the text calls a function by ([`printed`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    pub(in crate::analysis::decompile) fn callee_text(&self, entry: u64) -> String {
+        printed(self.emit, || self.callee_name(entry))
+    }
+
+    /// Returns the text an ARM32 or RISC-V call names its callee by
+    /// ([`printed`]), and the import slot its stub reaches, else its entry,
+    /// or `None` for a call through a value or of a built-in.
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - What it calls.
+    pub(in crate::analysis::decompile) fn callee_named(
+        &self,
+        callee: &Callee,
+    ) -> (String, Option<u64>) {
+        match callee {
+            Callee::Direct(t) => {
+                let f = self.ctx.analysis.function(*t).filter(|f| f.entry == *t);
+                let reached = f.and_then(|f| f.thunk);
+                (self.callee_text(*t), reached.or(Some(*t)))
+            }
+            Callee::Through(e) => {
+                let text = printed(self.emit, || format!("(*{})", e.render(&self.names())));
+                (text, None)
+            }
+            Callee::Builtin(..) => (String::new(), None),
+        }
     }
 
     /// Emits a tail call as the function's return: `return f(a);` when

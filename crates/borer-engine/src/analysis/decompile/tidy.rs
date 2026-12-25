@@ -932,10 +932,10 @@ fn drop_fallthrough_gotos(lines: &mut Vec<String>) -> bool {
 ///
 /// The text with those jumps folded, newline-terminated.
 pub(super) fn refold_jumps(text: &str) -> String {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if !lines.iter().any(|l| l.contains("goto ")) {
+    if !text.contains("goto ") {
         return text.to_owned();
     }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for _ in 0..CLEANUP_PASSES {
         let mut changed = collapse_lone_gotos(&mut lines);
         changed |= hoist_common_tails(&mut lines);

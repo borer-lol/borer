@@ -62,7 +62,11 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
             Some(Step::Next) | None => k + 1,
         };
     }
-    let flags = byte_names(&lines);
+    let flags = if lines.iter().any(|l| joins_conditions(l)) {
+        byte_names(&lines)
+    } else {
+        BTreeSet::new()
+    };
     for line in lines
         .iter_mut()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -301,6 +305,16 @@ fn byte_names(lines: &[String]) -> BTreeSet<String> {
     out
 }
 
+/// Tells whether a line joins conditions with `&&` or `||`, the only lines
+/// [`quiet_flags`] rewrites.
+///
+/// # Arguments
+///
+/// * `line` - One line.
+fn joins_conditions(line: &str) -> bool {
+    line.contains(" && ") || line.contains(" || ")
+}
+
 /// Writes the zero tests on byte-wide truth values that stand as operands
 /// of a short-circuit chain as the values themselves: `f != 0 && g == 0`
 /// as `f && !g`.
@@ -319,7 +333,7 @@ fn byte_names(lines: &[String]) -> BTreeSet<String> {
 ///
 /// The line rewritten, or `None` when no such test is in it.
 fn quiet_flags(line: &str, flags: &BTreeSet<String>) -> Option<String> {
-    if !(line.contains(" && ") || line.contains(" || ")) || line.contains(['"', '\'']) {
+    if !joins_conditions(line) || line.contains(['"', '\'']) {
         return None;
     }
     let mut out = line.to_owned();

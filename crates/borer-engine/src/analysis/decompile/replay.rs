@@ -82,7 +82,7 @@ use super::floats::{
     agree, cast_float, float_arith, float_of, float_scale_at, float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
-use super::lift::region::STORE_BYTES_MAX;
+use super::lift::region::{Escapes, STORE_BYTES_MAX, Touch};
 use super::lift::{ArgAt, Call, Callee, Effect, EffectKind, Env, Routine, Shown, try_level_store};
 use super::liveness::Live;
 use super::round_to_int::fcvt_float_width;
@@ -101,6 +101,7 @@ use subset::{integer_or_zero_fill, outside_subset, reads_whole_lanes};
 
 mod answer;
 mod edge;
+mod frame;
 mod grade;
 mod prove;
 mod report;
@@ -109,6 +110,7 @@ mod term;
 
 pub(crate) use answer::check_answer;
 pub(super) use answer::check_decompiled;
+use frame::touched;
 use grade::{DIFFERED, REFUTED, Sampling};
 
 pub use grade::*;
@@ -205,6 +207,8 @@ pub(super) struct Witness {
     /// The stack slots each block stores a value to, by offset from the
     /// entry stack pointer, each with the longest store in bytes.
     pub(super) defs: Vec<BTreeMap<i64, i64>>,
+    /// The frame addresses that escaped on some path to each block's end.
+    pub(super) escapes: Vec<Escapes>,
     /// The function registers a structured exception handler, whose
     /// try-level stores the text leaves out ([`try_level_store`]).
     pub(super) seh_frame: bool,
@@ -1008,7 +1012,7 @@ fn replay_effects<L: Replay>(
         }
         out.blocks += 1;
         let before = mark(&out);
-        let checked = function.check(b, block, &mut room, &mut out);
+        let checked = function.vouched(b, block, &mut room, &mut out);
         match checked {
             Ok(_) => out.checked += 1,
             Err(why) => *out.skipped.entry(why).or_default() += 1,
@@ -1093,21 +1097,26 @@ fn named_slots(effects: &[Vec<Effect>], word: u64) -> BTreeMap<i64, u64> {
 }
 
 /// Marks lost the frame bytes a run wrote that the text holds no value
-/// for: none pending from the block's start, and no store of the block
-/// covering them.
+/// for: no store of the block covers them.
+///
+/// The save of a register is none the text shows. It ends a value pending
+/// from the block's start for a word popped before and pushed again, which
+/// the machine no longer holds. The text still says that value where it
+/// reads the word, and there the claim stands.
 ///
 /// # Arguments
 ///
 /// * `written` - The bytes the machine wrote.
 /// * `defs` - The block's stores, each with its longest length in bytes.
-/// * `pending` - Whether a byte's value is pending from the block's start.
+/// * `said` - Whether the text reads a byte, by its address and its frame
+///   offset, for a value pending from the block's start.
 /// * `frame` - The stack pointer at the function's entry and at the
 ///   block's start, and the address mask.
 /// * `lost` - Collects the bytes lost.
 fn lose_frame_writes(
     written: &FxHashSet<u64>,
     defs: Option<&BTreeMap<i64, i64>>,
-    pending: impl Fn(&u64) -> bool,
+    said: impl Fn(u64, i64) -> bool,
     (sp0, rsp, mask): (u64, u64, u64),
     lost: &mut impl Extend<u64>,
 ) {
@@ -1118,7 +1127,7 @@ fn lose_frame_writes(
     for &x in written {
         let off = x.wrapping_sub(sp0).cast_signed();
         let frame = (x.wrapping_sub(rsp).wrapping_add(FRAME_SPAN) & mask) < 2 * FRAME_SPAN;
-        if frame && !pending(&x) && defs.is_none_or(|d| covering(d, off).next().is_none()) {
+        if frame && defs.is_none_or(|d| covering(d, off).next().is_none()) && !said(x, off) {
             lost.extend([x]);
         }
     }
@@ -1150,65 +1159,17 @@ fn covering(defs: &BTreeMap<i64, i64>, off: i64) -> impl Iterator<Item = i64> + 
 /// * `off` - The byte's frame offset.
 /// * `held` - The variables that hold a frame address at the block's entry.
 fn overwritten_first(effects: &[Effect], off: i64, held: &FramePointers) -> bool {
-    let covers = |o: i64, n: u64| off >= o && off.abs_diff(o) < n;
     for e in effects {
-        let mut reads: Vec<&Expr> = Vec::new();
-        let mut wrote = false;
-        match &e.kind {
-            EffectKind::Assign(k, v, bits) => {
-                reads.push(v);
-                if let Key::Slot(o) = k {
-                    wrote = covers(*o, u64::from(*bits / 8).max(1));
-                }
-            }
-            EffectKind::Store(st) => {
-                reads.push(&st.0);
-                reads.push(&st.2);
-            }
-            EffectKind::Branch(c) => cond_exprs(c, &mut reads),
-            EffectKind::Switch(v) | EffectKind::Jump(v) | EffectKind::Return(Some(v)) => {
-                reads.push(v);
-            }
-            EffectKind::Return(None) | EffectKind::Call(_) | EffectKind::Unmodeled => {
-                return false;
-            }
+        if matches!(
+            e.kind,
+            EffectKind::Return(None) | EffectKind::Call(_) | EffectKind::Unmodeled
+        ) {
+            return false;
         }
-        while let Some(r) = reads.pop() {
-            match r {
-                Expr::Deref(a, ty) => {
-                    if let Expr::Sp(o) = **a {
-                        if covers(o, u64::from(ty.bits() / 8).max(1)) {
-                            return false;
-                        }
-                    } else if a.frame_base(held).is_some() {
-                        return false;
-                    }
-                    reads.push(a);
-                }
-                Expr::Var(Key::Slot(o)) => {
-                    if covers(*o, 8) {
-                        return false;
-                    }
-                }
-                Expr::Bin(_, l, rr) => {
-                    reads.push(l);
-                    reads.push(rr);
-                }
-                Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
-                    reads.push(x);
-                }
-                Expr::Cond(c) => cond_exprs(c, &mut reads),
-                Expr::Ternary(c, a, b) => {
-                    cond_exprs(c, &mut reads);
-                    reads.push(a);
-                    reads.push(b);
-                }
-                Expr::Call(_, args) | Expr::Helper(_, args) => reads.extend(args.iter()),
-                Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => {}
-            }
-        }
-        if wrote {
-            return true;
+        match touched(e, off, held) {
+            None => {}
+            Some(Touch::Write) => return true,
+            Some(Touch::Read | Touch::Update) => return false,
         }
     }
     false
@@ -2706,6 +2667,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// * `b` - The block's index.
     /// * `block` - The block.
+    /// * `saved` - Whether its call changes no value it leaves
+    ///   ([`Function::saved_past_call`]); one that may is not proved.
     /// * `room` - Blocks still to be tried; this one spends one.
     /// * `out` - Where the counts and disagreements go.
     ///
@@ -2721,21 +2684,19 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         b: usize,
         block: &BasicBlock,
+        saved: Result<(), &'static str>,
         room: &mut usize,
         out: &mut Replayed,
     ) -> Result<Option<&'static str>, &'static str> {
+        let prove = |w: &_| saved.map_or_else(prove::Proof::Unknown, |()| self.prove(b, block, w));
         let (code, sp) = self.admit(b)?;
         let end = End::of::<L>(code)?;
         *room = room.checked_sub(1).ok_or(OVER_BUDGET)?;
-        if !self.borne(b, out) {
-            return Err(edge::ASSUMED);
-        }
+        self.borne(b, out).then_some(()).ok_or(edge::ASSUMED)?;
         let pool = LazyCell::new(|| L::comparands(code, self.width));
         let none = FxHashMap::default();
         let mut seen = BTreeSet::new();
-        let mut why = "no state compared";
-        let mut compared = 0;
-        let mut tried = 0;
+        let (mut compared, mut tried, mut why) = (0, 0, "no state compared");
         let mut wrote = None;
         let mut early = None;
         let trials = self.sampling.trials();
@@ -2750,7 +2711,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     if wrote.is_none() && self.sampling == Sampling::UntilProved && seen.is_empty()
                     {
                         let undo = (self.lifting.borrow().clone(), self.proof_nodes.get());
-                        let proof = self.prove(b, block, &w);
+                        let proof = prove(&w);
                         if matches!(proof, prove::Proof::Proved) {
                             out.trials += compared;
                             out.proved += 1;
@@ -2777,7 +2738,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 self.settle(b, block, code, sp, end, proof, out)
             }
             (Some(wrote), None) if seen.is_empty() => {
-                let proof = self.prove(b, block, &wrote);
+                let proof = prove(&wrote);
                 self.settle(b, block, code, sp, end, proof, out)
             }
             (_, Some((_, (lifting, nodes)))) => {
@@ -2883,6 +2844,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 out.proved += 1;
                 return None;
             }
+            prove::Proof::Unknown(edge::CHANGED) => return Some(edge::CHANGED),
             prove::Proof::Unknown(why) => {
                 *out.unproved.entry(why).or_default() += 1;
                 return Some(why);
@@ -3226,8 +3188,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         let written: FxHashSet<u64> = run.history.iter().map(|x| x.addr).collect();
         text.rsp = emu.register(<L::Rig<'p> as Bench>::SP);
         let frame = (sp0, rsp, mask);
-        let pending_at = |x: &u64| pending.contains(x);
-        lose_frame_writes(&written, w.defs.get(b), pending_at, frame, &mut text.lost);
+        let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
+        lose_frame_writes(&written, w.defs.get(b), said, frame, &mut text.lost);
         let taken = Self::taken(&emu, end);
         let mut t = Trial {
             emu,
@@ -3580,6 +3542,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// pending or named slot it reads, and the stack pointer; after a call
     /// only the registers the callee keeps.
     ///
+    /// A general register is compared up to the width something reads it
+    /// at. A vector register is compared over both halves, but for the upper
+    /// half of one the text names by a variable typed a float
+    /// ([`Witness::reg_ty`]) where nothing in the function reads that half
+    /// ([`Lanes::reads_upper`]). Such a variable is a `float`, a `double` or
+    /// the word an argument declares it as, with no upper half in C. Any
+    /// other value keeps the claim though the machine reads 64 bits of it:
+    /// C may compute with the bits above, as `*(uint128_t*)a1 >> 32` does.
+    ///
+    /// [`Lanes::reads_upper`]: super::lanes::Lanes::reads_upper
+    ///
     /// # Arguments
     ///
     /// * `t` - The state at the block's end.
@@ -3669,22 +3642,6 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 };
                 if let Some(v) = whole {
                     let machine = t.emu.vector(n);
-                    if let Some(nb) = narrow {
-                        self.compare(
-                            t,
-                            out,
-                            start,
-                            at,
-                            Claim::Register,
-                            || format!("xmm{n} at {succ:#x}"),
-                            Some(low64(v)),
-                            low64(machine),
-                            nb,
-                            false,
-                            shown,
-                        );
-                        continue;
-                    }
                     self.compare(
                         t,
                         out,
@@ -3694,10 +3651,20 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         || format!("xmm{n} at {succ:#x}"),
                         Some(low64(v)),
                         low64(machine),
-                        64,
+                        narrow.unwrap_or(64),
                         false,
                         shown,
                     );
+                    let named = match held {
+                        Some(Expr::Var(v)) => Some(*v),
+                        Some(_) => None,
+                        None => Some(k),
+                    };
+                    let scalar = named.is_some_and(|v| w.reg_ty.contains_key(&v));
+                    let unread = matches!(k, Key::Reg(r) if !w.live.lanes.reads_upper(r));
+                    if narrow.is_some() || (scalar && unread) {
+                        continue;
+                    }
                     self.compare(
                         t,
                         out,

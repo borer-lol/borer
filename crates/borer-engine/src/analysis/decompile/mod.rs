@@ -221,9 +221,14 @@ struct Ctx<'a> {
     /// as nothing ([`lift::Exec::store`]).
     seh_frame: bool,
     /// Blocks only the exception runtime enters (a landing pad, an
-    /// `__except` body, a catch's continuation), each with the protected
-    /// blocks whose frame it starts from ([`guarded::Plan::roots`]).
-    eh_roots: Vec<(usize, Vec<usize>)>,
+    /// `__except` body, a catch's continuation), each with the frame it
+    /// starts from ([`guarded::Plan::roots`]).
+    eh_roots: Vec<guarded::Root>,
+    /// The slots a handler may read, in the function or a funclet of it
+    /// ([`settle_slots`]): any instruction before it may be the one that
+    /// throws, so a store to one is written where it happens
+    /// ([`lift::Exec::slot_write`]).
+    handler_slots: BTreeSet<i64>,
     /// A Go function's stack-growth check ([`go_stack_check`]): the address
     /// of its `jbe` to the `runtime.morestack` call, which the lifter takes
     /// as never taken, and the header's note of what was folded.
@@ -730,6 +735,7 @@ fn new_ctx<'a>(
         probe: None,
         seh_frame: false,
         eh_roots: Vec::new(),
+        handler_slots: BTreeSet::new(),
         go_check: None,
         params: Vec::new(),
         declared: BTreeMap::new(),
@@ -1431,7 +1437,7 @@ fn decompile_in<L: Lifter>(
         }),
     }
     .filter(|_| bitness == 64 || ctx.ret_sse);
-    ctx.lanes = L::lanes(&code, ret_width);
+    ctx.lanes = L::lanes(&code, ret_width, ctx.conv);
     ctx.ret_rdx = bitness == 64 && f.hands_back_rdx && ctx.stated.is_none();
     if let Some(sig) = &f.signature {
         let hidden = usize::from(ctx.stated.is_none() && shape.placement.lists_result());
@@ -1462,14 +1468,7 @@ fn decompile_in<L: Lifter>(
     ctx.float_params = params.floats.clone();
     ctx.frame.solve(&ctx.overlay.choices);
     ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
-    widen_slots(&mut recorded);
-    let mut succs_eh = succs.clone();
-    for (root, feeders) in &plan.roots {
-        for &p in feeders {
-            succs_eh[p].push(*root);
-        }
-    }
-    live.slots = slot_liveness(&recorded, &succs_eh);
+    settle_slots(&mut ctx, &mut live, &mut recorded, &succs, &plan)?;
     let edges = block_assumptions::<L>(&ctx, &code, &preds, &recorded);
     let (in_envs, processed, recorded, assumes) =
         dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);
@@ -2043,21 +2042,13 @@ fn decompile_in<L: Lifter>(
                 .into_iter()
                 .chain(std::mem::take(&mut ctx.dispatches))
                 .collect(),
+            escapes: recorded.iter().map(|r| r.escapes).collect(),
             defs: recorded.into_iter().map(|r| r.stores).collect(),
             seh_frame: ctx.seh_frame,
             slot_bits: ctx
-                .declared
+                .slot_types
                 .iter()
-                .filter_map(|(k, ty)| match k {
-                    Key::Slot(o) => Some((*o, ty.bits())),
-                    Key::Reg(_)
-                    | Key::Tmp(_)
-                    | Key::Param(_)
-                    | Key::Global(..)
-                    | Key::A64(_)
-                    | Key::A32(_)
-                    | Key::Rv(_) => None,
-                })
+                .map(|(o, ty)| (*o, ty.bits()))
                 .collect(),
             reg_ty: ctx
                 .reg_ty

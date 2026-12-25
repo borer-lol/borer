@@ -9,12 +9,13 @@
 //! with `ebp` set to the function's own frame, which the discovery walk
 //! lists as a function of its own since a table points at it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::isa::x86::{FlowControl, Mnemonic, OpKind, Register};
 
 use super::{Analysis, Funclet, FuncletRole, NameSource, RefKind, bare_name, read_u32};
-use crate::program::{Program, SymbolKind};
+use crate::program::Program;
 
 /// Lowest `FuncInfo` magic number `__CxxFrameHandler` accepts.
 const MAGIC_MIN: u32 = 0x1993_0520;
@@ -26,6 +27,13 @@ const STATES_MAX: u32 = 4096;
 const TRY_BLOCKS_MAX: u32 = 1024;
 /// Most catch clauses read from one try block.
 const CATCHES_MAX: u32 = 64;
+/// Bytes of the file for each parent a funclet has beyond its first
+/// ([`Analysis::further_parents`]); the parents past that are not kept.
+///
+/// A crafted table many functions share fills no memory so. An unwind map
+/// spends five bytes or more on each action, and few of a program's are
+/// folded into another's.
+const FURTHER_PARENT_BYTES: usize = 32;
 /// The frame handlers a thunk may jump to, by bare import name.
 const HANDLERS: [&str; 4] = [
     "__CxxFrameHandler3",
@@ -49,6 +57,9 @@ const HANDLERS: [&str; 4] = [
 /// the same way: `parent::__filter_N`, `parent::__finally_N`,
 /// `parent::__except_N`.
 ///
+/// A funclet several functions share is marked and named after the first;
+/// the others are kept in [`Analysis::further_parents`].
+///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
@@ -60,47 +71,82 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
         return;
     };
     let mut phases = crate::timing::Phases::new();
-    let found = match bitness {
-        32 => found_x86(program, analysis, bitness),
-        64 => found_x64(program, analysis),
-        _ => return,
+    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
+    let mut further = BTreeSet::new();
+    let most = program.bytes.len() / FURTHER_PARENT_BYTES;
+    let visit = |entry, funclet: Funclet| {
+        let first = found.entry(entry).or_insert(funclet);
+        if first.parent != funclet.parent && further.len() < most {
+            further.insert((funclet.parent, entry));
+        }
     };
+    match bitness {
+        32 => each_x86(program, analysis, bitness, visit),
+        64 => each_x64(program, analysis, visit),
+        _ => {}
+    }
+    analysis.further_parents = further.into_iter().collect();
     phases.mark("eh found");
     apply(analysis, &found);
     phases.mark("eh apply");
 }
 
-/// Lists the funclets the x64 unwind tables name, by entry.
+/// Returns the funclets that run on each function's frame, by the
+/// function's entry, from what [`infer`] kept.
+///
+/// [`Function::funclet`] names one parent, and one several functions share
+/// is listed under each ([`Analysis::further_parents`]).
+///
+/// # Arguments
+///
+/// * `analysis` - Discovery results.
+///
+/// [`Function::funclet`]: super::Function::funclet
+pub(super) fn by_parent(analysis: &Analysis) -> Arc<BTreeMap<u64, Vec<u64>>> {
+    analysis.derived.get_or_build("funclets_of", (), || {
+        let first = analysis.functions.iter();
+        let first = first.filter_map(|f| Some((f.funclet?.parent, f.entry)));
+        let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (parent, entry) in first.chain(analysis.further_parents.iter().copied()) {
+            out.entry(parent).or_default().push(entry);
+        }
+        out
+    })
+}
+
+/// Visits the funclets the x64 unwind tables name.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - The analysis, for which entries are functions.
-fn found_x64(program: &Program, analysis: &Analysis) -> BTreeMap<u64, Funclet> {
-    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
-    for f in crate::unwind::funclets(program) {
-        if f.entry != f.parent
+/// * `visit` - Takes a funclet's entry and what it is.
+fn each_x64(program: &Program, analysis: &Analysis, mut visit: impl FnMut(u64, Funclet)) {
+    for f in crate::unwind::parented(program) {
+        let (parent, role) = (f.parent, f.role);
+        if f.entry != parent
             && analysis.function(f.entry).is_some()
-            && analysis.function(f.parent).is_some()
+            && analysis.function(parent).is_some()
         {
-            found.entry(f.entry).or_insert(Funclet {
-                parent: f.parent,
-                role: f.role,
-            });
+            visit(f.entry, Funclet { parent, role });
         }
     }
-    found
 }
 
-/// Lists the funclets the 32-bit handler thunks name, by entry.
+/// Visits the funclets the 32-bit handler thunks name.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `analysis` - The analysis, for which entries are functions.
 /// * `bitness` - Decoder bitness.
-fn found_x86(program: &Program, analysis: &Analysis, bitness: u32) -> BTreeMap<u64, Funclet> {
-    let mut found: BTreeMap<u64, Funclet> = BTreeMap::new();
+/// * `visit` - Takes a funclet's entry and what it is.
+fn each_x86(
+    program: &Program,
+    analysis: &Analysis,
+    bitness: u32,
+    mut visit: impl FnMut(u64, Funclet),
+) {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
     for &entry in &entries {
         let Some(info) = handler_thunk(program, analysis, bitness, entry) else {
@@ -115,28 +161,21 @@ fn found_x86(program: &Program, analysis: &Analysis, bitness: u32) -> BTreeMap<u
         else {
             continue;
         };
-        found.entry(entry).or_insert(Funclet {
-            parent,
-            role: FuncletRole::Handler,
-        });
+        let role = FuncletRole::Handler;
+        visit(entry, Funclet { parent, role });
         for (state, action) in unwind_actions(program, info) {
             if action != parent && analysis.function(action).is_some() {
-                found.entry(action).or_insert(Funclet {
-                    parent,
-                    role: FuncletRole::Unwind(state),
-                });
+                let role = FuncletRole::Unwind(state);
+                visit(action, Funclet { parent, role });
             }
         }
         for (block, clause, handler) in catch_handlers(program, info) {
             if handler != parent && analysis.function(handler).is_some() {
-                found.entry(handler).or_insert(Funclet {
-                    parent,
-                    role: FuncletRole::Catch(block, clause),
-                });
+                let role = FuncletRole::Catch(block, clause);
+                visit(handler, Funclet { parent, role });
             }
         }
     }
-    found
 }
 
 /// Marks and names the funclets found.
@@ -229,9 +268,9 @@ pub(super) fn handler_thunk(
             analysis
                 .function(target)
                 .and_then(|f| f.name.clone())
-                .or_else(|| import_jump(program, bitness, target))
+                .or_else(|| import_jump(program, analysis, bitness, target))
         }
-        OpKind::Memory => Some(import_jump(program, bitness, jump.ip())?),
+        OpKind::Memory => Some(import_jump(program, analysis, bitness, jump.ip())?),
         _ => return None,
     };
     if handler.is_some_and(|h| !HANDLERS.contains(&bare_name(&h))) {
@@ -247,6 +286,7 @@ pub(super) fn handler_thunk(
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - The program analysis, for its import index.
 /// * `bitness` - Decoder bitness.
 /// * `va` - The jump's address.
 ///
@@ -254,7 +294,7 @@ pub(super) fn handler_thunk(
 ///
 /// The import's raw symbol name, or `None` when the instruction is not a
 /// jump through an import slot.
-fn import_jump(program: &Program, bitness: u32, va: u64) -> Option<String> {
+fn import_jump(program: &Program, analysis: &Analysis, bitness: u32, va: u64) -> Option<String> {
     let jump = super::functions::decode_at(program, bitness, va)?;
     if jump.flow_control() != FlowControl::IndirectBranch
         || jump.op0_kind() != OpKind::Memory
@@ -263,11 +303,8 @@ fn import_jump(program: &Program, bitness: u32, va: u64) -> Option<String> {
     {
         return None;
     }
-    let slot = jump.memory_displacement64();
-    program
-        .symbols
-        .iter()
-        .find(|s| s.kind == SymbolKind::Import && s.addr == slot)
+    analysis
+        .import_at(program, jump.memory_displacement64())
         .map(|s| s.name.clone())
 }
 
@@ -340,7 +377,7 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
 /// When a handler jump is accepted without its corresponding import slot.
 #[test]
 fn an_indirect_handler_must_jump_through_its_import_slot() {
-    use crate::program::{Arch, Section, Symbol};
+    use crate::program::{Arch, Section, Symbol, SymbolKind};
 
     let thunk = |operand| {
         // ASM: mov eax, 0x100b; jmp [0x1020] or [ecx+0x1020]; FuncInfo magic

@@ -21,6 +21,7 @@ use super::Lift;
 use super::shape::{arg_reg, arg_regs};
 use crate::analysis::syscalls;
 use crate::isa::a32::{Insn, Op as AOp, PC, Reg};
+use crate::num::saturating_usize;
 
 /// The register the function at hand hands its result back in.
 ///
@@ -111,7 +112,7 @@ pub(super) fn runtime_words(name: &str) -> Option<u8> {
 ///
 /// # Arguments
 ///
-/// * `callee` - The callee's name as the call prints it.
+/// * `callee` - Names the callee, asked only of a call of two arguments.
 /// * `args` - The arguments the call passes.
 /// * `dying` - The registers the call changes.
 ///
@@ -120,16 +121,20 @@ pub(super) fn runtime_words(name: &str) -> Option<u8> {
 /// The remainder, or `None` for another callee, or operands that read a
 /// register the call changes or memory, which no longer hold what the
 /// call read once it returns.
-fn remainder(callee: &str, args: &[(ArgAt, Expr)], dying: &[Key]) -> Option<Expr> {
-    let (op, dividend_first) = match callee {
+fn remainder(
+    callee: impl FnOnce() -> String,
+    args: &[(ArgAt, Expr)],
+    dying: &[Key],
+) -> Option<Expr> {
+    let [(_, x), (_, y)] = args else {
+        return None;
+    };
+    let (op, dividend_first) = match callee().as_str() {
         "__aeabi_idivmod" => (Op::SRem, true),
         "__aeabi_uidivmod" => (Op::Rem, true),
         "__rt_sdiv" => (Op::SRem, false),
         "__rt_udiv" => (Op::Rem, false),
         _ => return None,
-    };
-    let [(_, x), (_, y)] = args else {
-        return None;
     };
     if [x, y]
         .iter()
@@ -250,37 +255,6 @@ impl Lift<'_, '_> {
         v
     }
 
-    /// The text a call names its callee by, and the import slot it reaches.
-    ///
-    /// # Arguments
-    ///
-    /// * `callee` - What it calls.
-    fn callee_named(&self, callee: &Callee) -> (String, Option<u64>) {
-        let names = self.ex.names();
-        match callee {
-            Callee::Direct(t) => {
-                let reached = self
-                    .ex
-                    .ctx
-                    .analysis
-                    .function(*t)
-                    .filter(|f| f.entry == *t)
-                    .and_then(|f| f.thunk);
-                (
-                    super::super::expr::bare(&crate::analysis::name_of(
-                        self.ex.ctx.analysis,
-                        self.ex.ctx.overlay,
-                        *t,
-                    ))
-                    .into_owned(),
-                    reached.or(Some(*t)),
-                )
-            }
-            Callee::Through(e) => (format!("(*{})", e.render(&names)), None),
-            Callee::Builtin(..) => (String::new(), None),
-        }
-    }
-
     /// What a callee hands back.
     ///
     /// # Arguments
@@ -331,6 +305,23 @@ impl Lift<'_, '_> {
         out
     }
 
+    /// Returns the integer registers that may hand a callee an address.
+    ///
+    /// A callee of no known body may write a result through a register its
+    /// declaration does not count, so it may take any.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when its body is known.
+    fn handed(&self, target: Option<u64>) -> Vec<Key> {
+        let taken = target.and_then(|t| self.callee_args(Some(t), None));
+        (0..a32_abi::INT_ARGS)
+            .map(Reg::R)
+            .filter(|r| taken.as_ref().is_none_or(|regs| regs.contains(r)))
+            .map(Key::A32)
+            .collect()
+    }
+
     /// Lifts a call: writes out every value pending outside the registers
     /// the call changes, passes the callee its arguments, assigns its
     /// result, and forgets what the call may change.
@@ -348,11 +339,13 @@ impl Lift<'_, '_> {
         if target.is_none() && through.is_none() {
             return self.unmodeled(i);
         }
-        let stack_args = target
-            .and_then(|t| {
-                super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
-            })
-            .map_or(0, |s| i64::from(s.stack));
+        let body = target.and_then(|t| {
+            super::shape::callee_shape(self.ex.ctx, abi::reached(self.ex.ctx.analysis, t))
+        });
+        let words = body.as_ref().map_or(0, |s| s.stack);
+        let stack_args = i64::from(words);
+        let handed = self.handed(target.filter(|_| body.is_some()));
+        self.ex.note_handed(handed);
         let stack_arg_slot = |k: &Key| {
             matches!(
                 (k, self.ex.env.sp),
@@ -360,15 +353,16 @@ impl Lift<'_, '_> {
             )
         };
         let dying: Vec<Key> = a32_abi::clobbered().map(Key::A32).collect();
-        let outlives: Vec<Key> = self
-            .ex
-            .env
+        let env = &self.ex.env;
+        let reach = env.callee_reach(self.ex.ctx.conv, saturating_usize(words.into()));
+        let outlives: Vec<Key> = env
             .vals
             .iter()
             .filter(|(k, v)| {
                 !dying.contains(k)
                     && ((!stack_arg_slot(k) && matches!(k, Key::Slot(_)))
                         || v.mem_dependent()
+                        || env.reads_reached(v, reach) && !stack_arg_slot(k) && !self.unread(**k)
                         || v.any_var(&|x| dying.contains(&x)))
             })
             .map(|(k, _)| *k)
@@ -389,7 +383,7 @@ impl Lift<'_, '_> {
             (None, Some(r)) => Callee::Through(self.get(i, r)),
             (None, None) => return self.unmodeled(i),
         };
-        let (text, reached) = self.callee_named(&callee);
+        let (text, reached) = self.ex.callee_named(&callee);
         let returns = self.returns(target, reached);
         let args = self.arguments(target, reached, false);
         let result = result_of(returns);
@@ -412,13 +406,25 @@ impl Lift<'_, '_> {
             self.ex.lines.push(line);
         }
         let result = result.map(|(k, _)| k);
-        let rem = remainder(&text, &args, &dying);
+        let rem = target.and_then(|t| remainder(|| self.ex.callee_name(t), &args, &dying));
         self.ex
             .record_call(callee, args, result, None, false, Shown::Statement);
         self.after_call(result);
         if let Some(rem) = rem {
             self.write(Reg::R(1), rem);
         }
+    }
+
+    /// Tells whether nothing reads a register later, by its own name or as
+    /// half of its double: `d8` is made again of both its singles once a call
+    /// writes them out ([`Lift::view_again`]), so `s17` is read with it.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The register.
+    fn unread(&self, k: Key) -> bool {
+        self.ex.dead_reg(k)
+            && !matches!(k, Key::A32(Reg::S(n)) if !self.ex.dead_reg(Key::A32(Reg::D(n / 2))))
     }
 
     /// Tells whether a register outliving a call holds only the other view
@@ -521,7 +527,7 @@ impl Lift<'_, '_> {
     /// * `like` - The function it goes to, or one of the table's, whose
     ///   signature they share.
     pub(super) fn tail_call(&mut self, callee: Callee, like: u64) {
-        let (text, reached) = self.callee_named(&callee);
+        let (text, reached) = self.ex.callee_named(&callee);
         let returns = self.returns(Some(like), reached);
         let args = self.arguments(Some(like), reached, true);
         self.ex.emit_tail(&text, &args, reached, returns);

@@ -27,27 +27,72 @@ impl Exec<'_, '_> {
             .get(slot)
     }
 
+    /// Returns how a call through a vtable of the program's renders:
+    /// `recv->method`, the receiver dropped from the arguments when it is
+    /// passed first, `delete` for a destructor's slot passed only `1`, else
+    /// the function's own name.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The virtual call.
+    /// * `args` - The rendered arguments; `delete` takes the receiver
+    ///   instead.
+    pub(super) fn method_callee(&self, v: &Virtual, args: &mut Vec<String>) -> String {
+        let n = self.names();
+        let recv = v.receiver.render(&n);
+        let shown = v.shown.map_or_else(
+            || {
+                if recv.starts_with('*') {
+                    format!("({recv})")
+                } else {
+                    recv.clone()
+                }
+            },
+            |k| n.key(k),
+        );
+        let full = self.callee_name(v.entry);
+        let method = match crate::analysis::classes::class_of(&full) {
+            Some(c) if c == v.class => slot_method(full.get(c.len() + 2..).unwrap_or(&full)),
+            _ => full.as_str(),
+        };
+        if args.first() == Some(&recv) {
+            args.remove(0);
+            if self.ctx.analysis.classes.dtor_slots.contains(&v.slot) && *args == ["1"] {
+                *args = vec![recv];
+                "delete".to_owned()
+            } else {
+                format!("{shown}->{method}")
+            }
+        } else if args.is_empty() {
+            format!("{shown}->{method}")
+        } else {
+            full
+        }
+    }
+
     /// Returns how a call through vtable slot `slot` of a receiver with no
     /// class of the program's renders: the method of the SDK COM interface
     /// the receiver is shown to be, its IID arguments spelled
     /// ([`spelled_guid`]), `delete` for a destructor's slot passed only
-    /// `1`, else `vtable[slot]`.
+    /// `1`, else `vtable[slot]`. The receiver is dropped from the arguments
+    /// when it is passed first.
     ///
     /// # Arguments
     ///
     /// * `recv` - The receiver.
     /// * `slot` - The vtable slot.
-    /// * `shown` - The receiver as the call shows it.
-    /// * `rendered` - The receiver's own text.
-    /// * `args` - The other arguments; `delete` takes the receiver instead.
-    pub(super) fn slot_callee(
-        &self,
-        recv: &Expr,
-        slot: usize,
-        shown: &str,
-        rendered: String,
-        args: &mut Vec<String>,
-    ) -> String {
+    /// * `args` - The rendered arguments; `delete` takes the receiver
+    ///   instead.
+    pub(super) fn slot_callee(&self, recv: &Expr, slot: usize, args: &mut Vec<String>) -> String {
+        let rendered = recv.render(&self.names());
+        let shown = if matches!(recv, Expr::Var(_)) {
+            rendered.clone()
+        } else {
+            format!("({rendered})")
+        };
+        if args.first() == Some(&rendered) {
+            args.remove(0);
+        }
         match self.com_method(recv, slot) {
             Some(m) => {
                 for (_, out) in &m.outs {
@@ -140,10 +185,14 @@ impl Exec<'_, '_> {
             .iter()
             .map(|r| self.env.vals.get(&Key::Reg(*r)).cloned())
             .collect();
-        args.extend(self.outgoing_stack_args(reached).into_iter().map(Some));
-        let method = self
-            .vtable_shape(instr)
-            .and_then(|(recv, slot)| self.com_method(&recv, slot));
+        let prototype = self.callee_prototype(reached);
+        let stack = self.outgoing_stack_args(reached, prototype);
+        args.extend(stack.into_iter().map(Some));
+        let shape = self.vtable_shape(instr);
+        if !args.iter().any(|arg| matches!(arg, Some(Expr::Sp(_)))) {
+            return Vec::new();
+        }
+        let method = shape.and_then(|(recv, slot)| self.com_method(&recv, slot));
         let (outs, lead) = match (method, callee_declared(self.ctx, reached)) {
             (Some(m), _) => (m.outs.clone(), 1),
             (None, Some(d)) => (

@@ -565,15 +565,7 @@ impl<'a> Exec<'_, 'a> {
                 self.materialize(Key::Slot(o), &mut Vec::new(), None);
             }
         }
-        let end = k.saturating_add(i64::from(ty.bits() / 8).max(1));
-        let covered = self
-            .slot_def
-            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
-            .any(|(d, n)| d.saturating_add(*n) >= end);
-        if !covered {
-            let widest = self.slot_use.entry(k).or_default();
-            *widest = (*widest).max(ty.bits());
-        }
+        self.note_slot_use(k, ty.bits());
         if self.env.slot_bits.get(&k) == Some(&ty.bits())
             && let Some(v) = self.env.vals.get(&Key::Slot(k))
         {
@@ -724,16 +716,15 @@ impl<'a> Exec<'_, 'a> {
     /// * `size` - The bytes made room for.
     pub(super) fn alloca(&mut self, sp: Key, v: &Expr, size: Expr) {
         let t = self.fresh_tmp(Ty::U64);
-        let n = self.names();
-        let asked = match &size {
-            Expr::Helper(Helper::AlignUp, args) if args.len() == 2 => args.first(),
-            _ => None,
-        }
-        .unwrap_or(&size);
-        emit_line!(
-            self,
+        emit_line!(self, {
+            let n = self.names();
+            let asked = match &size {
+                Expr::Helper(Helper::AlignUp, args) if args.len() == 2 => args.first(),
+                _ => None,
+            }
+            .unwrap_or(&size);
             format!("{} = alloca({});", n.key(t), asked.render(&n))
-        );
+        });
         self.record(EffectKind::Assign(t, v.clone(), 64));
         for (k, held) in &mut self.env.vals {
             if held == v {
@@ -973,8 +964,9 @@ impl<'a> Exec<'_, 'a> {
 
     /// Lowers the escape floor when a stack address flows somewhere a callee can see it.
     ///
-    /// Everything from that offset up to the caller frame may then be read or
-    /// written by calls.
+    /// Everything from that offset up to the caller frame may then be read by
+    /// calls anywhere in the function, and the calls this point reaches may
+    /// write what the address does ([`Env::escapes`]).
     ///
     /// # Arguments
     ///
@@ -982,6 +974,10 @@ impl<'a> Exec<'_, 'a> {
     pub(in crate::analysis::decompile) fn note_escape(&mut self, e: &Expr) {
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
+            let conv = self.ctx.conv;
+            let joined = self.ctx.frame.reaches_parameters_from(conv);
+            let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
+            self.env.escapes = self.env.escapes.join(reached);
         }
     }
 
@@ -1090,7 +1086,8 @@ impl<'a> Exec<'_, 'a> {
     /// ([`Exec::settle_overwritten`]). A stored value that reads a slot
     /// written out so is copied into a temporary first, since it was read
     /// before that store (`mov ecx,[rsp+58h]; mov [rsp+58h],rbx; ...; mov
-    /// [rsp+58h],ecx`).
+    /// [rsp+58h],ecx`). A store to a slot a handler may read is written at
+    /// once ([`Ctx::handler_slots`]).
     ///
     /// # Arguments
     ///
@@ -1105,6 +1102,7 @@ impl<'a> Exec<'_, 'a> {
             return;
         }
         if self.is_register_save(ty, &v) {
+            self.ctx.frame.saved_on_top |= k.saturating_add(bytes) == 0;
             self.env.vals.remove(&Key::Slot(k));
             self.env.slot_bits.remove(&k);
             return;
@@ -1131,12 +1129,14 @@ impl<'a> Exec<'_, 'a> {
             self.env.slot_bits.remove(&o);
         }
         self.note_wide_store(k, bytes);
-        self.note_escape(&v);
+        if !self.mixes_cookie(&v) {
+            self.note_escape(&v);
+        }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
-        let big = v.size() > MAX_EXPR;
+        let written = v.size() > MAX_EXPR || self.ctx.handler_slots.contains(&k);
         self.set(Key::Slot(k), v);
-        if big {
+        if written {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);
         }
     }
@@ -1272,6 +1272,9 @@ impl<'a> Exec<'_, 'a> {
 
     /// Emits a store to non-slot memory after protecting memory readers.
     ///
+    /// The dataflow pass prints no store, so it copies the value only for a
+    /// probe ([`Ctx::probe`]).
+    ///
     /// # Arguments
     ///
     /// * `addr` - The destination address.
@@ -1283,6 +1286,10 @@ impl<'a> Exec<'_, 'a> {
     ///   ([`crate::analysis::decompile::expr::low_bits_read`]).
     pub(super) fn emit_store(&mut self, mut addr: Expr, ty: Ty, v: &Expr) {
         self.note_escape(v);
+        if !self.emit && self.ctx.probe.is_none() {
+            self.protect_memory();
+            return;
+        }
         let mut v = match ty {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
@@ -1359,10 +1366,8 @@ impl<'a> Exec<'_, 'a> {
         if self.ctx.symbolic_only {
             return;
         }
-        let Some(val) = self.env.vals.get(&key).cloned() else {
-            return;
-        };
-        if val == Expr::Var(key) {
+        let own = Expr::Var(key);
+        if self.env.vals.get(&key).is_none_or(|v| *v == own) {
             self.env.vals.remove(&key);
             return;
         }
@@ -1373,7 +1378,7 @@ impl<'a> Exec<'_, 'a> {
         let Some(val) = self.env.vals.get(&key).cloned() else {
             return;
         };
-        if val == Expr::Var(key) {
+        if val == own {
             self.env.vals.remove(&key);
             return;
         }
@@ -1563,7 +1568,7 @@ impl<'a> Exec<'_, 'a> {
         let replaced = replaces_register(bits).then_some(rax_key);
         let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], replaced);
         let old = self.old_value(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
-        self.atomic_line(old, &format!("cmpxchg{bits}"), &[&loc, &expected, &new]);
+        self.atomic_line(old, format_args!("cmpxchg{bits}"), &[&loc, &expected, &new]);
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
             Flags::Cmp(Expr::Var(old), expected, bits)
         } else {
@@ -1617,9 +1622,9 @@ impl<'a> Exec<'_, 'a> {
     /// * `result` - The variable it assigns.
     /// * `name` - The intrinsic's name.
     /// * `operands` - Its operands, the memory first.
-    fn atomic_line(&mut self, result: Key, name: &str, operands: &[&Expr]) {
-        let n = self.names();
+    fn atomic_line(&mut self, result: Key, name: std::fmt::Arguments<'_>, operands: &[&Expr]) {
         emit_line!(self, {
+            let n = self.names();
             let shown: Vec<String> = operands.iter().map(|e| e.render(&n)).collect();
             format!("{} = {name}({});", n.key(result), shown.join(", "))
         });
@@ -1733,7 +1738,7 @@ impl<'a> Exec<'_, 'a> {
         let replaced = replaces_register(bits).then_some(key);
         let mut loc = self.atomic_location(instr, &mut flight, replaced);
         let result = self.old_value(key, &mut loc, &mut flight, bits);
-        self.atomic_line(result, &format!("xadd{bits}"), &[&loc, &add]);
+        self.atomic_line(result, format_args!("xadd{bits}"), &[&loc, &add]);
         let loaded = (!replaces_register(bits)).then_some(Expr::Var(result));
         (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
@@ -1766,11 +1771,10 @@ impl<'a> Exec<'_, 'a> {
         let mut v = v.clone();
         let loc = self.atomic_location(instr, &mut [&mut v], None);
         if self.flags_needed == 0 {
-            let n = self.names();
-            emit_line!(
-                self,
+            emit_line!(self, {
+                let n = self.names();
                 format!("atomic_{name}{bits}({}, {});", loc.render(&n), v.render(&n))
-            );
+            });
             self.record(EffectKind::Unmodeled);
             self.flags = Flags::Unknown;
             return;
@@ -1787,7 +1791,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let key = Key::Tmp(id);
         self.declare(key, Self::mem_ty(instr));
-        self.atomic_line(key, &format!("atomic_{name}{bits}"), &[&loc, &v]);
+        self.atomic_line(key, format_args!("atomic_{name}{bits}"), &[&loc, &v]);
         let new = Expr::Var(key);
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
@@ -2113,7 +2117,7 @@ impl<'a> Exec<'_, 'a> {
     /// # Arguments
     ///
     /// * `k` - The variable; only registers can be dead here.
-    pub(super) fn dead_reg(&self, k: Key) -> bool {
+    pub(in crate::analysis::decompile) fn dead_reg(&self, k: Key) -> bool {
         is_register(k)
             && !k.is_x87()
             && self
@@ -2490,9 +2494,10 @@ impl<'a> Exec<'_, 'a> {
         if let (Some(p), Key::Tmp(id)) = (&mut self.ctx.probe, key) {
             p.temp(id, e);
         }
-        let n = self.names();
-        emit_line!(self, format!("{} = {};", n.key(key), e.render(&n)));
         if self.emit {
+            let n = self.names();
+            let line = format!("{} = {};", n.key(key), e.render(&n));
+            self.lines.push(line);
             self.record(EffectKind::Assign(key, e.clone(), ty.bits()));
         }
         self.env.pointers.join(key, self.env.pointers.of(e));

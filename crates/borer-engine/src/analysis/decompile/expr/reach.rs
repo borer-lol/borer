@@ -291,7 +291,8 @@ impl Expr {
     /// variable that holds a frame address, plus other terms (`&local_28 +
     /// (eax >> 5) * 4`) or less one (`&local_8 - r2 * 4`), or the lower of a
     /// choice's two arms (`a2 ?: &local_58`, which is the slot when `a2` is
-    /// null), or an address rounded down (`&local_28 & ~15`), never a stack
+    /// null), or an address with a tag set in its low bits (`&local_28 | 1`)
+    /// or rounded down (`&local_28 & ~15`), never a stack
     /// address read out of memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
@@ -304,7 +305,7 @@ impl Expr {
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Var(k) => held.0.get(k).map(|at| at.base),
-            Expr::Bin(Op::Add, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
+            Expr::Bin(Op::Add | Op::Or, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
             Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
             Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
             Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
@@ -320,7 +321,12 @@ impl Expr {
     /// (`&local_40 - a1 * 8`) may reach any slot. A variable that holds a
     /// frame address with no floor ([`Expr::frame_floor`]) says of no object
     /// it stays in: a loop may have stepped it down past the one it started
-    /// from.
+    /// from. Nor does an address in a variable once it is encoded
+    /// ([`Expr::frame_address`]): the callee may take it apart again. A value
+    /// too small to be an address (`p & 7`) hands none on.
+    ///
+    /// PERF: a value with no frame address has no floor either, so the walk
+    /// for one is left out: most values a call or a store names are such.
     ///
     /// # Arguments
     ///
@@ -336,13 +342,34 @@ impl Expr {
         held: &FramePointers,
         lowest: Option<i64>,
     ) -> Option<i64> {
-        let base = self.frame_base(held);
+        let Some(at) = self.frame_address(held) else {
+            return self.min_sp();
+        };
+        let base = (bound(self) > SMALL).then_some(at);
         let sinks = || self.steps_down(held) || self.any_var(&|k| held.0.contains_key(&k));
         let floor = match self.frame_floor(held) {
             None if base.is_some() && sinks() => lowest,
             floor => floor,
         };
         min_opt(self.min_sp(), min_opt(base, floor))
+    }
+
+    /// Tells whether the address, or one a choice may take, is based in the
+    /// caller's part of the frame.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    /// * `from` - The offset that part starts at.
+    pub(in crate::analysis::decompile) fn names_caller(
+        &self,
+        held: &FramePointers,
+        from: i64,
+    ) -> bool {
+        match self {
+            Expr::Ternary(_, a, b) => a.names_caller(held, from) || b.names_caller(held, from),
+            _ => self.frame_address(held).is_some_and(|base| base >= from),
+        }
     }
 
     /// Tells whether an index of no known bound is taken off the frame
@@ -357,7 +384,7 @@ impl Expr {
             Expr::Bin(Op::Sub, l, r) => {
                 based(l) && !based(r) && (index(r, held).is_none() || l.steps_down(held))
             }
-            Expr::Bin(Op::Add, l, r) => [(l, r), (r, l)]
+            Expr::Bin(Op::Add | Op::Or, l, r) => [(l, r), (r, l)]
                 .into_iter()
                 .any(|(at, by)| based(at) && (negated(by) || at.steps_down(held))),
             Expr::Bin(Op::And, l, r) => {
@@ -410,12 +437,23 @@ impl Expr {
     }
 
     /// Tells whether the value is no address into this frame, whatever ran
-    /// before: it is made of parameters, constants and strings alone, where
-    /// a load or a register may hand back an address stored earlier.
+    /// before: it is made of parameters, constants, strings and truth values
+    /// alone, where a load or a register may hand back an address stored
+    /// earlier.
     pub(in crate::analysis::decompile) fn never_frame(&self) -> bool {
-        !self.mem_dependent()
-            && self.min_sp().is_none()
-            && !self.any_var(&|k| !matches!(k, Key::Param(_)))
+        match self {
+            Expr::Const(_)
+            | Expr::Str(_)
+            | Expr::FConst(..)
+            | Expr::Cond(_)
+            | Expr::Var(Key::Param(_)) => true,
+            Expr::Var(_) | Expr::Sp(_) | Expr::Deref(..) => false,
+            Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => a.never_frame() && b.never_frame(),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.never_frame()
+            }
+            Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().all(Expr::never_frame),
+        }
     }
 
     /// Tells whether a frame address is a choice, alone or with an index:
@@ -427,10 +465,42 @@ impl Expr {
     pub(in crate::analysis::decompile) fn chooses_frame(&self, held: &FramePointers) -> bool {
         match self {
             Expr::Ternary(..) => self.frame_address(held).is_some(),
-            Expr::Bin(Op::Add | Op::Sub | Op::And, l, r) => {
+            Expr::Bin(Op::Add | Op::Or | Op::Sub | Op::And, l, r) => {
                 l.chooses_frame(held) || r.chooses_frame(held)
             }
             _ => false,
+        }
+    }
+
+    /// Returns the lowest frame offset an address reaches where an index added
+    /// to it only steps up: an array's own address stays in the array, however
+    /// large the index (`&local_40 + a1 * 8`).
+    ///
+    /// The index is taken so although nothing says it is not negative, which
+    /// [`Expr::frame_floor`] does not do; one that takes a frame address off
+    /// is the distance to some other object. One whose shape says it may step
+    /// down ([`counts_down`]), or that reads a variable that holds a frame
+    /// address, may reach anywhere. A variable that counts up from below zero
+    /// (`v[i + 1]` from `i = -1`) does not show it: its reads start lower
+    /// than this says, so only a slot known to be no part of the array may be
+    /// told apart by it.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the address may land anywhere or is no frame address.
+    pub(in crate::analysis::decompile) fn frame_start(&self, held: &FramePointers) -> Option<i64> {
+        let up = |by: &Expr| !counts_down(by, held) && !by.any_var(&|k| held.holds(k));
+        match self {
+            Expr::Bin(Op::Add | Op::Or, l, r) => match (l.frame_base(held), r.frame_base(held)) {
+                (Some(_), None) if up(r) => l.frame_start(held),
+                (None, Some(_)) if up(l) => r.frame_start(held),
+                (Some(_) | None, Some(_) | None) => None,
+            },
+            _ => self.frame_floor(held),
         }
     }
 
@@ -458,7 +528,7 @@ impl Expr {
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Var(k) => held.0.get(k)?.floor,
-            Expr::Bin(Op::Add, l, r) => match (index(l, held), index(r, held)) {
+            Expr::Bin(Op::Add | Op::Or, l, r) => match (index(l, held), index(r, held)) {
                 (None, Some(_)) => l.frame_floor(held),
                 (Some(_), None) => r.frame_floor(held),
                 (Some(_), Some(_)) | (None, None) => None,
@@ -557,6 +627,38 @@ fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
         .map(|cleared| (e, cleared))
 }
 
+/// Tells whether an index may be below zero by its shape: a constant that
+/// wraps, a complement, a difference (`8 - i`), or a sum or product with one
+/// of those.
+///
+/// What a frame address is taken off is no index but a distance.
+///
+/// # Arguments
+///
+/// * `e` - The index.
+/// * `held` - The variables that hold a frame address.
+fn counts_down(e: &Expr, held: &FramePointers) -> bool {
+    match e {
+        Expr::Const(c) => *c > SMALL,
+        Expr::Bin(Op::Sub, _, r) => r.frame_address(held).is_none(),
+        Expr::Un(UnOp::Neg | UnOp::Not, _) => true,
+        Expr::Bin(Op::Add | Op::Or | Op::Mul | Op::Shl, l, r) | Expr::Ternary(_, l, r) => {
+            counts_down(l, held) || counts_down(r, held)
+        }
+        Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => counts_down(e, held),
+        Expr::Bin(..)
+        | Expr::Un(..)
+        | Expr::Var(_)
+        | Expr::Sp(_)
+        | Expr::Str(_)
+        | Expr::FConst(..)
+        | Expr::Deref(..)
+        | Expr::Call(..)
+        | Expr::Helper(..)
+        | Expr::Cond(_) => false,
+    }
+}
+
 /// Tells whether an index is a negated value, scaled or not: added to an
 /// address, it only takes it down.
 ///
@@ -568,5 +670,96 @@ fn negated(e: &Expr) -> bool {
         Expr::Un(UnOp::Neg, _) => true,
         Expr::Bin(Op::Mul | Op::Shl, x, by) => matches!(**by, Expr::Const(_)) && negated(x),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Expr, FramePointer, FramePointers, Key, Op, Ty, UnOp};
+    use crate::analysis::decompile::expr::{CastKind, Cc, Cond, Flags, IntCast};
+    use crate::analysis::decompile::helper::Helper;
+    use crate::isa::x86::ConditionCode;
+
+    /// A value with no frame address has no floor, whatever its operators:
+    /// [`Expr::frame_escape`] asks for none there.
+    #[test]
+    fn a_value_with_no_frame_address_has_no_floor() {
+        /// The operators joined with: those [`Expr::frame_floor`] reads
+        /// through, and others.
+        const OPS: [Op; 9] = [
+            Op::Add,
+            Op::Or,
+            Op::Sub,
+            Op::And,
+            Op::Mul,
+            Op::Shl,
+            Op::Shr,
+            Op::Sar,
+            Op::Xor,
+        ];
+        let mut held = FramePointers::default();
+        for (n, floor) in [(1, Some(-40)), (2, None)] {
+            held.join(Key::Tmp(n), Some(FramePointer { base: -32, floor }));
+        }
+        let leaves = [
+            Expr::Sp(-16),
+            Expr::Var(Key::Tmp(1)),
+            Expr::Var(Key::Tmp(2)),
+            Expr::Var(Key::Param(0)),
+            Expr::Const(4),
+            Expr::Const(!15),
+            Expr::deref(Expr::Sp(-16), Ty::U64),
+        ];
+        let joined = |l: &Expr, r: &Expr| -> Vec<Expr> {
+            let (l, r) = (Box::new(l.clone()), Box::new(r.clone()));
+            let cond = Cond {
+                cc: Cc(ConditionCode::e),
+                flags: Flags::Unknown,
+            };
+            let compared = Cond {
+                cc: Cc(ConditionCode::e),
+                flags: Flags::Cmp((*l).clone(), (*r).clone(), 64),
+            };
+            let args = vec![(*l).clone(), (*r).clone()];
+            let mut all = vec![
+                Expr::Un(UnOp::Neg, l.clone()),
+                Expr::Sext(l.clone(), 32),
+                Expr::Cast(l.clone(), Ty::U32, CastKind::Int(IntCast::Trunc)),
+                Expr::Bitcast(l.clone(), Ty::F64),
+                Expr::Deref(l.clone(), Ty::U64),
+                Expr::Cond(Box::new(compared)),
+                Expr::Call("pshufb".to_owned(), args.clone()),
+                Expr::Helper(Helper::UMin, args),
+                Expr::Ternary(Box::new(cond), l.clone(), r.clone()),
+            ];
+            all.extend(OPS.map(|op| Expr::Bin(op, l.clone(), r.clone())));
+            all
+        };
+        let pairs = |ls: &[Expr], rs: &[Expr]| -> Vec<Expr> {
+            let each = ls.iter().flat_map(|l| rs.iter().map(move |r| (l, r)));
+            each.flat_map(|(l, r)| joined(l, r)).collect()
+        };
+        let small = pairs(&leaves, &leaves);
+        let mut without = 0;
+        let mut check = |all: &[Expr]| {
+            for e in all.iter().filter(|e| e.frame_address(&held).is_none()) {
+                without += 1;
+                assert_eq!(e.frame_floor(&held), None, "{e:?}");
+            }
+        };
+        check(&leaves);
+        check(&small);
+        for (s, l) in small
+            .iter()
+            .flat_map(|s| leaves.iter().map(move |l| (s, l)))
+        {
+            check(&joined(s, l));
+            check(&joined(l, s));
+        }
+        assert!(without > 1000, "{without}");
     }
 }

@@ -73,6 +73,14 @@ impl Prototype {
     pub fn stack_params(&self) -> u8 {
         self.params.saturating_add(u8::from(self.hidden_return))
     }
+
+    /// Positions a 64-bit call fills, `this` first when the callee takes
+    /// one, and a bit per one of the first eight that is floating point.
+    #[must_use]
+    pub fn positions(&self) -> (usize, u8) {
+        let floats = self.floats.checked_shl(u32::from(self.this)).unwrap_or(0);
+        (usize::from(self.params) + usize::from(self.this), floats)
+    }
 }
 
 /// Reads an import's prototype from its MSVC-mangled name.

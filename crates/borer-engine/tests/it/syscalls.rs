@@ -372,6 +372,36 @@ fn another_systems_int80_shows_its_number_alone() {
     assert!(other.contains("syscall(17)"), "{other}");
 }
 
+/// A block goes on after `int 0x80`, so what it reads there is stored before
+/// the call where the stack pointer is unknown, though nothing after the
+/// block reads the slot.
+#[test]
+fn a_slot_read_after_int80_in_its_block_is_stored() {
+    let p = raw_elf(
+        Arch::X86,
+        &[
+            0x55, // ASM: push ebp
+            0x89, 0xe5, // ASM: mov ebp,esp
+            0x83, 0xec, 0x10, // ASM: sub esp,0x10
+            0xc7, 0x45, 0xf8, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [ebp-8],5
+            0x8b, 0x45, 0x08, // ASM: mov eax,[ebp+8]
+            0x85, 0xc0, // ASM: test eax,eax
+            0x74, 0x02, // ASM: je 0x1016
+            0x6a, 0x01, // ASM: push 1
+            0xb8, 0x14, 0x00, 0x00, 0x00, // ASM: mov eax,20
+            0xcd, 0x80, // ASM: int 0x80
+            0x8b, 0x45, 0xf8, // ASM: mov eax,[ebp-8]
+            0xc9, // ASM: leave
+            0xc3, // ASM: ret
+        ],
+    );
+    let a = Analysis::compute(&p);
+    let out = decompile(&p, &a, &Overlay::default(), 0x1000).expect("decompiles");
+    let store = out.find("local_8 = 5;");
+    let read = out.find("return local_8;");
+    assert!(store.is_some() && store < read, "{out}");
+}
+
 /// A static ELF with no imports reports network and process capability
 /// from its `socket`, `connect` and `execve` syscalls.
 ///

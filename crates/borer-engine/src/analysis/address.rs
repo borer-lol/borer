@@ -270,11 +270,7 @@ pub fn function_entry(program: &Program, analysis: &Analysis, va: u64) -> Result
     if let Some(f) = analysis.function_at(va) {
         return Ok(f.entry);
     }
-    match program
-        .symbols
-        .iter()
-        .find(|s| s.kind == SymbolKind::Import && s.addr == va && va != 0)
-    {
+    match analysis.import_at(program, va) {
         Some(s) => Err(format!(
             "{va:#x} is the import slot of {}: its code is in another module, so no function here; xrefs {va:#x} lists its callers",
             s.name

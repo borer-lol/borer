@@ -2,6 +2,7 @@
 //! call leaves behind.
 
 use super::*;
+use crate::analysis::prototypes::Prototype;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -68,46 +69,45 @@ impl Exec<'_, '_> {
     /// of the count: a local whose address the callee may hold must be
     /// reloaded after the call.
     ///
+    /// The prototype is read again after the stack arguments: reading one may
+    /// write out the slot a format's address is in, and what a format asks
+    /// for is part of the prototype.
+    ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
     ///
     /// # Returns
     ///
-    /// The rendered arguments, how many of them are stack arguments, and,
-    /// in the emission pass, each argument's value with where the callee
-    /// finds it (empty in the dataflow pass).
+    /// The rendered arguments, how many of them are stack arguments, and
+    /// each argument's value with where the callee finds it. The dataflow
+    /// pass prints nothing: there each text is empty, and no value is listed.
     pub(super) fn args_for(
         &mut self,
         target: Option<u64>,
-    ) -> (Vec<String>, usize, Vec<(ArgAt, Expr)>) {
+    ) -> (Vec<String>, StackWords, Vec<(ArgAt, Expr)>) {
         let cap = self.callee_reg_params(target);
-        let variadic = self.callee_variadic(target);
         let prototype = self.callee_prototype(target);
+        let variadic = self.callee_variadic(target, prototype);
         let stated = cap
-            .or_else(|| self.callee_import_arity(target).map(usize::from))
+            .or_else(|| self.callee_import_arity(prototype).map(usize::from))
             .or_else(|| (self.arity_floor > 0).then_some(self.arity_floor));
-        let floats = self.callee_float_slots(target);
+        let floats = self.callee_float_slots(target, prototype);
         let method = self.same_class(target);
-        let stack: Vec<Expr> = self.outgoing_stack_args(target);
+        let stack: Vec<Expr> = self.outgoing_stack_args(target, prototype);
         let word = self.ctx.conv.word;
-        let first = self
-            .env
-            .sp
-            .map(|sp| sp + if self.forwarding { word } else { 0 } + self.ctx.conv.shadow);
-        for (i, e) in (0i64..).zip(&stack) {
-            let own = first.map(|f| f + i * word);
-            if matches!(e, Expr::Deref(a, _) if own.is_some_and(|o| **a == Expr::Sp(o))) {
-                continue;
-            }
+        for e in &stack {
             self.note_escape(e);
         }
-        let n = self.names();
-        let mut out = Vec::new();
-        let mut values = Vec::new();
-        let emit = self.emit;
+        let (n, emit) = (self.names(), self.emit);
+        let text = |e: &Expr| printed(emit, || e.render_argument(&n));
+        let name = |k: Key| printed(emit, || n.key(k));
+        let (mut out, mut values) = (Vec::new(), Vec::new());
         let mut open = true;
         if self.bitness() == 32 {
+            if cap.is_none() {
+                self.note_handed(FASTCALL_X86.args.iter().map(|r| Key::Reg(*r)));
+            }
             let regs32 = match prototype {
                 Some(p) => usize::from(p.this),
                 None => cap.unwrap_or(self.this_in_ecx(target, method)),
@@ -128,20 +128,20 @@ impl Exec<'_, '_> {
                 }
                 match value {
                     Some(e) if passed => {
-                        out.push(e.render_argument(&n));
+                        out.push(text(&e));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
                     }
                     None if passed && self.names_register(k) => {
-                        out.push(n.key(k));
+                        out.push(name(k));
                         if emit {
                             values.push((ArgAt::Reg(*r), Expr::Var(k)));
                         }
                     }
                     None if known && follows => {
                         self.declare(k, self.word_ty());
-                        out.push(n.key(k));
+                        out.push(name(k));
                         if emit {
                             values.push((ArgAt::Reg(*r), Expr::Var(k)));
                         }
@@ -179,8 +179,7 @@ impl Exec<'_, '_> {
             if !open || (takes == Some(false) && !variadic) {
                 continue;
             }
-            let bridged = stated.is_none() && self.later_set_here(i, floats);
-            let takes = if bridged { Some(true) } else { takes };
+            let takes = takes.or_else(|| self.later_set_here(i, floats).then_some(true));
             if takes != Some(true) && !self.passes(k, value.as_ref(), i == 0 && method) {
                 open = false;
                 continue;
@@ -188,38 +187,38 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    out.push(e.render_argument(&n));
+                    out.push(text(&e));
                     if emit {
                         values.push((ArgAt::Reg(r), e));
                     }
                 }
                 None if takes == Some(true) && self.later_argument_binds(i, floats) => {
                     self.declare(k, self.word_ty());
-                    out.push(n.key(k));
+                    out.push(name(k));
                 }
                 None if self.names_register(k) => {
-                    out.push(n.key(k));
+                    out.push(name(k));
                     if emit {
                         values.push((ArgAt::Reg(r), Expr::Var(k)));
                     }
                 }
                 None if takes == Some(true) && self.holds_own_param(k, i) => {
-                    out.push(n.key(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
+                    out.push(name(Key::Param(u8::try_from(i).unwrap_or(u8::MAX))));
                 }
                 None if takes == Some(true) && self.callee_skips(target, r) => {
                     self.declare(k, self.word_ty());
-                    out.push(n.key(k));
+                    out.push(name(k));
                 }
                 None => open = false,
             }
         }
-        let rendered = if open { stack.len() } else { 0 };
-        self.args_short = self
-            .call_stack_args(target)
-            .and_then(|c| usize::try_from(c).ok())
-            .is_some_and(|c| rendered < c);
+        let prototype = self.callee_prototype(target);
+        let rendered = self.stack_words(target, prototype, if open { stack.len() } else { 0 });
+        let passed = self.call_stack_args(target, prototype);
+        self.args_short =
+            passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
-            out.extend(stack.iter().map(|e| e.render_argument(&n)));
+            out.extend(stack.iter().map(text));
             if emit && let Some(sp) = self.env.sp {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
                 let full = u8::try_from(word * 8).unwrap_or(64);
@@ -367,9 +366,9 @@ impl Exec<'_, '_> {
             return false;
         };
         let own = crate::analysis::classes::class_of(&self.ctx.own_name);
-        let theirs = name_of(self.ctx.analysis, self.ctx.overlay, t);
+        let theirs = || name_of(self.ctx.analysis, self.ctx.overlay, t);
         own.is_some()
-            && own == crate::analysis::classes::class_of(crate::analysis::bare_name(&theirs))
+            && own == crate::analysis::classes::class_of(crate::analysis::bare_name(&theirs()))
     }
 
     /// Reads the outgoing stack arguments a call passes above its register slots.
@@ -381,21 +380,33 @@ impl Exec<'_, '_> {
     /// callee nothing states the arity of takes the outgoing slots the
     /// caller wrote for it, in the call's block since the last call
     /// ([`Env::fresh`]), up to the first it did not: the outgoing area holds
-    /// nothing else. A variadic callee takes its fixed ones and those. A
-    /// word a push only made room in ([`Env::rooms`]) is a temporary nothing
-    /// sets.
+    /// nothing else. Where the callee's body reads fewer registers than come
+    /// before them, as a system call stub's does, a list would show them in
+    /// the wrong place, so they stay the stores they are. A variadic callee
+    /// takes its fixed ones and those. A word a push only made room in
+    /// ([`Env::rooms`]) is a temporary nothing sets.
+    ///
+    /// A word the callee states and no value is known for is listed by its
+    /// name where the text sets that name, which only the emission knows
+    /// ([`Ctx::declared`]). The dataflow takes every such word as read, so the
+    /// store of one the text names is never left out.
     ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// The argument values in order, empty when the callee takes no stack
     /// arguments, when nothing says it does, or when the stack pointer is
     /// not tracked at the call.
-    pub(super) fn outgoing_stack_args(&mut self, target: Option<u64>) -> Vec<Expr> {
-        let stated = self.call_stack_args(target);
+    pub(super) fn outgoing_stack_args(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Vec<Expr> {
+        let stated = self.call_stack_args(target, prototype);
         let Some(sp) = self.env.sp else {
             return Vec::new();
         };
@@ -414,12 +425,18 @@ impl Exec<'_, '_> {
                 .try_into()
                 .unwrap_or(0)
         };
-        let variadic = !self.forwarding && self.callee_variadic(target);
+        let variadic = !self.forwarding && self.callee_variadic(target, prototype);
+        let short = stated.is_none()
+            && set > 0
+            && !variadic
+            && self
+                .callee_reg_params(target)
+                .is_some_and(|n| n < self.ctx.conv.reg_args());
         let count = match stated {
             Some(c) if variadic => i64::from(c).max(set),
             Some(c) => i64::from(c),
-            None if self.bitness() == 64 && !self.forwarding => set,
-            None => return Vec::new(),
+            None if self.bitness() == 32 || self.forwarding || short => return Vec::new(),
+            None => set,
         };
         let mut out = Vec::new();
         for i in 0..count {
@@ -427,14 +444,7 @@ impl Exec<'_, '_> {
             let e = match self.slot_arg(o) {
                 _ if self.env.rooms.contains(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
-                Some(e) => {
-                    if !self.slot_def.contains_key(&o) {
-                        let word = self.word_ty().bits();
-                        let widest = self.slot_use.entry(o).or_default();
-                        *widest = (*widest).max(word);
-                    }
-                    e
-                }
+                Some(e) if self.slot_def.contains_key(&o) => e,
                 None if self.forwarding
                     || stated.is_none()
                     || self.env.fresh.contains(&Key::Slot(o))
@@ -442,32 +452,15 @@ impl Exec<'_, '_> {
                 {
                     self.slot_read(o, self.word_ty())
                 }
-                None => break,
+                held if held.is_some() || !self.emit => {
+                    self.note_slot_use(o, self.word_ty().bits());
+                    held.unwrap_or_else(|| Expr::deref(Expr::Sp(o), self.word_ty()))
+                }
+                _ => break,
             };
             out.push(e);
         }
         out
-    }
-
-    /// Returns how many stack words the call being lifted passes.
-    ///
-    /// What the callee is stated to read ([`Exec::callee_stack_args`]),
-    /// or the words its caller cleans up after it when those are more
-    /// ([`Exec::cleaned`]); for an unknown callee on a 32-bit target, what
-    /// was pushed for it since the last call.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry when the call is direct, or the
-    ///   import slot it calls through.
-    ///
-    /// # Returns
-    ///
-    /// The count, or `None` when nothing states it.
-    fn call_stack_args(&self, target: Option<u64>) -> Option<u32> {
-        self.callee_stack_args(target)
-            .map(|c| self.cleaned.map_or(c, |n| c.max(n)))
-            .or_else(|| self.fallback_stack_args(target))
     }
 
     /// Returns the declared argument count of the import a call reaches.
@@ -478,15 +471,14 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `target` - The callee's entry when the call is direct, or the
-    ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// The total arity, `this` included, or `None` when the target is not a
     /// named import or nothing declares its prototype.
-    pub(super) fn callee_import_arity(&self, target: Option<u64>) -> Option<u8> {
-        let p = self.callee_prototype(target)?;
+    pub(super) fn callee_import_arity(&self, prototype: Option<Prototype>) -> Option<u8> {
+        let p = prototype?;
         let params = if self.bitness() == 32 {
             p.stack_params()
         } else {
@@ -501,10 +493,7 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
-    pub(super) fn callee_prototype(
-        &self,
-        target: Option<u64>,
-    ) -> Option<crate::analysis::prototypes::Prototype> {
+    pub(super) fn callee_prototype(&self, target: Option<u64>) -> Option<Prototype> {
         let p = import_prototype(self.ctx, target)?;
         Some(self.format_prototype(target, p).unwrap_or(p))
     }
@@ -525,11 +514,7 @@ impl Exec<'_, '_> {
     /// The prototype, or `None` when the callee is no variadic format
     /// function of the library, or its format is not a literal the call
     /// passes.
-    fn format_prototype(
-        &self,
-        target: Option<u64>,
-        p: crate::analysis::prototypes::Prototype,
-    ) -> Option<crate::analysis::prototypes::Prototype> {
+    fn format_prototype(&self, target: Option<u64>, p: Prototype) -> Option<Prototype> {
         if !p.variadic || self.forwarding {
             return None;
         }
@@ -554,7 +539,7 @@ impl Exec<'_, '_> {
             .filter_map(|(i, _)| u32::try_from(fixed + i).ok())
             .filter(|i| *i < 8)
             .fold(p.floats, |m, i| m | (1u8 << i));
-        Some(crate::analysis::prototypes::Prototype {
+        Some(Prototype {
             params,
             variadic: false,
             floats,
@@ -734,8 +719,13 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
-    pub(super) fn callee_variadic(&mut self, target: Option<u64>) -> bool {
-        if let Some(p) = self.callee_prototype(target) {
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    pub(super) fn callee_variadic(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> bool {
+        if let Some(p) = prototype {
             return p.variadic;
         }
         let _ = self.callee_reg_params(target);
@@ -750,15 +740,20 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
     ///
     /// # Returns
     ///
     /// A bit per slot, `this` first when the callee takes one, or zero for
     /// an unknown callee, which leaves the call reading the integer
     /// registers.
-    pub(super) fn callee_float_slots(&mut self, target: Option<u64>) -> u8 {
-        if let Some(p) = self.callee_prototype(target) {
-            return p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
+    pub(super) fn callee_float_slots(
+        &mut self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> u8 {
+        if let Some(p) = prototype {
+            return p.positions().1;
         }
         let _ = self.callee_reg_params(target);
         target
@@ -784,28 +779,6 @@ impl Exec<'_, '_> {
                 .function(t)
                 .is_none_or(|f| f.thunk.is_some() || f.instr_count <= 1),
         }
-    }
-
-    /// Returns how many stack arguments the callee at `target` reads.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - The callee's entry, when the call is direct.
-    ///
-    /// # Returns
-    ///
-    /// The count, as an import's prototype or the callee's own signature
-    /// states it ([`callee_shape`]), or `None` for an unknown callee, an
-    /// import thunk without a prototype or code outside the analysis.
-    pub(super) fn callee_stack_args(&self, target: Option<u64>) -> Option<u32> {
-        if let Some(p) = self.callee_prototype(target) {
-            if self.bitness() == 32 {
-                return Some(u32::from(p.stack_params()));
-            }
-            let regs = u32::try_from(self.ctx.conv.args.len()).unwrap_or(0);
-            return Some(u32::from(p.params.saturating_add(u8::from(p.this))).saturating_sub(regs));
-        }
-        callee_shape(self.ctx, target?).map(|s| s.stack)
     }
 
     /// Reads the code after a 32-bit call whose callee states no pop
@@ -877,7 +850,8 @@ impl Exec<'_, '_> {
                     unproved |= !pop.proved;
                     match pop.bytes {
                         Some(0) => {
-                            let wants = self.callee_stack_args(reached).unwrap_or(0);
+                            let prototype = self.callee_prototype(reached);
+                            let wants = self.callee_stack_args(reached, prototype).unwrap_or(0);
                             let beyond = wants.saturating_sub(pushed);
                             stated += beyond;
                             pushed += beyond;
@@ -1024,11 +998,16 @@ impl Exec<'_, '_> {
     /// The `__chkstk` constant is captured from rax, and the pending values
     /// of the volatile registers the transfer does not read die here.
     /// Readers of volatile registers are written out (they lose their source
-    /// at the call); memory readers are written out; and every slot that is
-    /// exposed, or written in this block inside the outgoing argument
-    /// window, is stored so the callee sees it, except the ones the call
-    /// renders as its arguments, which the reader sees there and which the
-    /// callee owns from then on.
+    /// at the call); so are readers of memory and of a slot the callee may
+    /// change ([`Env::callee_reach`]), but a slot's value the call renders
+    /// as an argument, which it reads before it runs; and every slot that is
+    /// exposed, is read after a call that forgets it
+    /// ([`Exec::kept_past_call`]; nothing reads one after a tail jump), or
+    /// written in this block inside the outgoing argument window, is stored
+    /// so the callee and the code after the call see it, except the ones the
+    /// call renders as its arguments, which the reader sees there and which
+    /// the callee owns from then on ([`Exec::left_to_callee`],
+    /// [`Exec::stored_for_call`]).
     ///
     /// The registers the transfer reads (its argument registers, its other
     /// operands, the registers its target is computed from) keep their
@@ -1046,8 +1025,8 @@ impl Exec<'_, '_> {
     ///
     /// * `stack_args` - How many stack arguments the callee reads, when known.
     /// * `keep_rax` - The callee preserves rax.
-    /// * `rendered` - How many outgoing stack slots, counted up from the
-    ///   shadow space, the call's argument list shows.
+    /// * `rendered` - The outgoing stack words the call's argument list
+    ///   shows.
     /// * `values` - The arguments as rendered, each with where the callee
     ///   finds it.
     /// * `operands` - The registers the transfer reads beyond its
@@ -1062,7 +1041,7 @@ impl Exec<'_, '_> {
         &mut self,
         stack_args: Option<u32>,
         keep_rax: bool,
-        rendered: usize,
+        rendered: StackWords,
         values: &[(ArgAt, Expr)],
         operands: &[Key],
     ) -> Vec<Key> {
@@ -1091,15 +1070,7 @@ impl Exec<'_, '_> {
         }
         let start = self.effects.len();
         let only_read_here: Vec<Key> = held.iter().copied().filter(|k| self.dead_reg(*k)).collect();
-        let mut added: Vec<Key> = Vec::new();
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &held {
-                if !m.contains_key(k) {
-                    m.insert(*k, 64);
-                    added.push(*k);
-                }
-            }
-        }
+        let kept = self.keep_reads(held.iter().copied());
         let outlives = |k: &Key| !volatile.contains(k) && !only_read_here.contains(k);
         let readers: Vec<Key> = self
             .env
@@ -1111,41 +1082,33 @@ impl Exec<'_, '_> {
         for r in readers {
             self.write_out_for_call(r, &held);
         }
-        let memory: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(k, v)| outlives(k) && v.mem_dependent())
+        let reach = self.env.callee_reach(self.ctx.conv, rendered.shown);
+        let vals = self.env.vals.iter();
+        let memory: Vec<Key> = vals
+            .filter(|(k, v)| outlives(k) && self.changed_by_call(**k, v, reach, rendered))
             .map(|(k, _)| *k)
             .collect();
         for r in memory {
             self.write_out_for_call(r, &held);
         }
-        self.protect_flags(&|e: &Expr| e.mem_dependent());
-        let slots: Vec<i64> = self
-            .env
-            .vals
-            .keys()
-            .filter_map(|k| if let Key::Slot(o) = k { Some(*o) } else { None })
+        self.protect_flags_from(reach);
+        let vals = self.env.vals.iter();
+        let slots: Vec<i64> = vals
+            .filter(|(_, v)| !self.is_save(v))
+            .filter_map(|(k, _)| if let Key::Slot(o) = k { Some(*o) } else { None })
             .filter(|o| {
-                !self.rendered_arg(*o, rendered)
-                    && !self
-                        .env
-                        .vals
-                        .get(&Key::Slot(*o))
-                        .is_some_and(|v| self.is_save(v))
-                    && (self.exposed(*o)
-                        || (self.in_arg_window(*o, stack_args) && self.slot_def.contains_key(o)))
+                self.stored_for_call(*o, rendered)
+                    || !self.rendered_arg(*o, rendered.shown)
+                        && (self.exposed(*o)
+                            || !self.forwarding && self.kept_past_call(*o)
+                            || (self.in_arg_window(*o, stack_args)
+                                && self.slot_def.contains_key(o)))
             })
             .collect();
         for o in slots {
             self.write_out_for_call(Key::Slot(o), &held);
         }
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &added {
-                m.remove(k);
-            }
-        }
+        self.release_reads(&kept);
         self.effects[start..]
             .iter()
             .filter_map(|e| match e.kind {
@@ -1213,14 +1176,7 @@ impl Exec<'_, '_> {
                 self.forget_dead(*k);
             }
         }
-        match self.env.sp {
-            Some(_) => {
-                if let Some(f) = self.ctx.escape_floor {
-                    self.note_frame_read(SlotUse::Window(f, i64::MAX));
-                }
-            }
-            None => self.note_frame_read(SlotUse::All),
-        }
+        self.note_callee_reads();
     }
 
     /// Records a read of the frame the block makes now, for slot liveness:
@@ -1312,23 +1268,6 @@ impl Exec<'_, '_> {
             .collect()
     }
 
-    /// Tells whether slot `o` is one of the outgoing stack arguments the
-    /// next call's rendering shows.
-    ///
-    /// # Arguments
-    ///
-    /// * `o` - Slot offset.
-    /// * `rendered` - How many argument slots above the shadow space the
-    ///   call renders; zero when the stack pointer is unknown.
-    pub(super) fn rendered_arg(&self, o: i64, rendered: usize) -> bool {
-        let Some(sp) = self.env.sp else {
-            return false;
-        };
-        let lo = sp + self.ctx.conv.shadow;
-        let len = i64::try_from(rendered).unwrap_or(0) * self.ctx.conv.word;
-        o >= lo && o < lo + len
-    }
-
     /// Tells whether slot `o` is an outgoing stack argument of the next call.
     ///
     /// # Arguments
@@ -1350,8 +1289,8 @@ impl Exec<'_, '_> {
     }
 
     /// Forgets what a call destroyed: volatile registers (rax excepted when
-    /// the callee hands it back untouched), the flags, every slot the
-    /// callee may reach ([`Exec::exposed`]), and its own home slots. The
+    /// the callee hands it back untouched), the flags, and every slot whose
+    /// value does not outlive it ([`Exec::ends_at_call`]). The
     /// direction flag comes back clear, as the ABI requires of a callee,
     /// nothing written before the call is set for the next one, and the
     /// registers it clobbered are recorded as such ([`Env::clobbered`]).
@@ -1359,7 +1298,8 @@ impl Exec<'_, '_> {
     /// # Arguments
     ///
     /// * `keep_rax` - The callee preserves rax.
-    pub(super) fn after_call(&mut self, keep_rax: bool) {
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn after_call(&mut self, keep_rax: bool, rendered: StackWords) {
         self.env.df = Some(false);
         self.env.fresh.clear();
         self.args_short = false;
@@ -1369,21 +1309,8 @@ impl Exec<'_, '_> {
             self.env.narrow.remove(&k);
         }
         self.flags = Flags::Unknown;
-        let sp = self.env.sp;
-        let shadow = self.ctx.conv.shadow;
-        let dead: Vec<i64> = self
-            .env
-            .slot_bits
-            .keys()
-            .copied()
-            .filter(|o| {
-                self.exposed(*o)
-                    || match sp {
-                        Some(sp) => *o >= sp && *o < sp + shadow,
-                        None => true,
-                    }
-            })
-            .collect();
+        let slots = self.env.slot_bits.keys().copied();
+        let dead: Vec<i64> = slots.filter(|o| self.ends_at_call(*o, rendered)).collect();
         for o in dead {
             self.env.vals.remove(&Key::Slot(o));
             self.env.slot_bits.remove(&o);
@@ -1399,26 +1326,21 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The bare name of a near target, the import or pointer form for a
-    /// memory operand, the resolved form for a register operand, or `None`
+    /// The bare name of a near target ([`Exec::callee_text`]), the import
+    /// or pointer form for a memory operand, the resolved form for a register operand, or `None`
     /// for an operand kind that cannot be resolved.
     pub(super) fn callee(&mut self, instr: &Instruction) -> Option<String> {
         match instr.op0_kind() {
-            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => Some(
-                bare(&name_of(
-                    self.ctx.analysis,
-                    self.ctx.overlay,
-                    instr.near_branch_target(),
-                ))
-                .into_owned(),
-            ),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Some(self.callee_text(instr.near_branch_target()))
+            }
             OpKind::Memory => {
                 let addr = self.addr(instr, 0);
                 self.pointer_callee(addr, Self::mem_ty(instr))
             }
             OpKind::Register => {
                 let v = self.reg_read(instr.op0_register());
-                self.value_callee(v)
+                Some(self.value_callee(&v))
             }
             _ => None,
         }
@@ -1439,14 +1361,16 @@ impl Exec<'_, '_> {
             }
             if self.is_data(a) {
                 self.note_global(a, ty);
-                return Some(format!("(*{})", n.global_place(a, ty.bits()).0));
+                return Some(printed(self.emit, || {
+                    format!("(*{})", n.global_place(a, ty.bits()).0)
+                }));
             }
         }
         let v = match addr {
             Expr::Sp(k) => self.slot_read(k, ty),
             other => Expr::deref(other, ty),
         };
-        Some(call_through(&v, &self.names()))
+        Some(printed(self.emit, || call_through(&v, &self.names())))
     }
 
     /// Applies a frame-building prologue helper's effect without rendering
@@ -1542,20 +1466,24 @@ impl Exec<'_, '_> {
 
     /// Renders `call reg`: a loaded import pointer names the import; a
     /// constant that is a function is a direct target; anything else is a
-    /// call through the value.
+    /// call through the value. The dataflow pass prints none of them
+    /// ([`printed`]).
     ///
     /// # Arguments
     ///
     /// * `v` - The register's value.
-    pub(super) fn value_callee(&mut self, v: Expr) -> Option<String> {
-        let n = self.names();
-        match v {
-            Expr::Var(Key::Global(a, _)) if n.import_at(a).is_some() => n.import_at(a),
-            Expr::Const(a) if self.ctx.analysis.function(a).is_some() => {
-                Some(bare(&name_of(self.ctx.analysis, self.ctx.overlay, a)).into_owned())
+    fn value_callee(&self, v: &Expr) -> String {
+        printed(self.emit, || {
+            let n = self.names();
+            let import = match v {
+                Expr::Var(Key::Global(a, _)) => n.import_at(*a),
+                _ => None,
+            };
+            match v {
+                Expr::Const(a) if self.ctx.analysis.function(*a).is_some() => self.callee_text(*a),
+                _ => import.unwrap_or_else(|| call_through(v, &n)),
             }
-            other => Some(call_through(&other, &n)),
-        }
+        })
     }
 
     /// The loads an unnamed 64-bit callee makes before it returns or jumps
@@ -1616,20 +1544,19 @@ impl Exec<'_, '_> {
     /// forces out that an operand reads, so the operand reads the text the
     /// way the call line will see it.
     ///
-    /// A callee-saved register whose pending value reads a volatile one,
-    /// any value read from memory that is no argument, and a slot whose
-    /// address escaped (the call writes it out in any case) is written out
-    /// before the call; written out after the arguments rendered, `rdi =
-    /// rdi + rax` would make an argument that read `rdi + rax` read it as
-    /// `rdi + rax + rax`. An argument that reads such a value whole reads
-    /// the variable instead ([`Exec::rebase_arguments`]); one that reads it
+    /// A callee-saved register whose pending value reads a volatile one, any
+    /// value the callee may change ([`Env::callee_reach`]) that is no
+    /// argument, and a slot the call has to leave in the text
+    /// ([`Exec::kept_past_call`]) is written out before the call; written out after the arguments
+    /// rendered, `rdi = rdi + rax` would make an argument that read `rdi + rax`
+    /// read it as `rdi + rax + rax`. An argument that reads such a value whole
+    /// reads the variable instead ([`Exec::rebase_arguments`]); one that reads it
     /// otherwise is written out first itself, since the call reads it: the
-    /// argument registers and those the call goes through count as needed
-    /// while this runs. The registers the call goes through keep their
-    /// values: the call reads them before it runs (`mov edi, [__imp_f]; call
-    /// edi` calls `f`), and so do the x87 registers an x87 helper takes its
-    /// operands from and the vector registers a 32-bit callee takes its
-    /// floats in.
+    /// argument registers and those the call goes through count as needed while
+    /// this runs. The registers the call goes through keep their values: the call
+    /// reads them before it runs (`mov edi, [__imp_f]; call edi` calls `f`), and
+    /// so do the x87 registers an x87 helper takes its operands from and the
+    /// vector registers a 32-bit callee takes its floats in.
     ///
     /// # Arguments
     ///
@@ -1651,10 +1578,9 @@ impl Exec<'_, '_> {
             let lo = sp + self.ctx.conv.shadow;
             lo..(lo + STACK_ARG_WINDOW).min(0)
         });
-        let pending: Vec<Key> = self
-            .env
-            .vals
-            .iter()
+        let reach = self.env.callee_reach(self.ctx.conv, 0);
+        let vals = self.env.vals.iter();
+        let pending: Vec<Key> = vals
             .filter(|(k, v)| {
                 !volatile.contains(k)
                     && !args.contains(k)
@@ -1662,23 +1588,16 @@ impl Exec<'_, '_> {
                     && !matches!(k, Key::Slot(o) if window.as_ref().is_some_and(|w| w.contains(o)))
                     && (v.any_var(&|x| volatile.contains(&x))
                         || v.mem_dependent()
+                        || self.env.reads_reached(v, reach)
                         || Self::saved_time(v)
-                        || matches!(k, Key::Slot(o) if self.exposed(*o)))
+                        || matches!(k, Key::Slot(o) if self.kept_past_call(*o)))
             })
             .map(|(k, _)| *k)
             .collect();
         if pending.is_empty() {
             return;
         }
-        let mut added: Vec<Key> = Vec::new();
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in args.iter().chain(&through) {
-                if !m.contains_key(k) {
-                    m.insert(*k, 64);
-                    added.push(*k);
-                }
-            }
-        }
+        let kept = self.keep_reads(args.iter().chain(&through).copied());
         for k in pending {
             if !self.env.vals.contains_key(&k) {
                 continue;
@@ -1691,11 +1610,7 @@ impl Exec<'_, '_> {
                 self.put(rebased);
             }
         }
-        if let Some(m) = self.regs_needed.as_mut() {
-            for k in &added {
-                m.remove(k);
-            }
-        }
+        self.release_reads(&kept);
     }
 
     /// Takes out of the environment, rewritten, the arguments that read a
@@ -1921,15 +1836,17 @@ impl Exec<'_, '_> {
                 _ => None,
             };
             self.env.chkstk = size;
-            let name = bare(&name_of(self.ctx.analysis, self.ctx.overlay, t)).into_owned();
+            let name = self.callee_name(t);
             let probe = self.bitness() == 64 && name.contains("chkstk");
             let shown = match size {
                 None if probe => Shown::Elided,
                 _ => {
-                    let arg = size.map_or(String::new(), |c| {
-                        crate::analysis::decompile::expr::render_const(c, true)
+                    emit_line!(self, {
+                        let arg = size.map_or(String::new(), |c| {
+                            crate::analysis::decompile::expr::render_const(c, true)
+                        });
+                        format!("{name}({arg});")
                     });
-                    emit_line!(self, format!("{name}({arg});"));
                     Shown::Statement
                 }
             };
@@ -2037,23 +1954,20 @@ impl Exec<'_, '_> {
         let (mut args, mut rendered, mut values) = self.args_for(reached);
         let outputs = self.com_outputs(instr, reached);
         if let x87::Call::Helper(e) = x87 {
-            let n = self.names();
-            args = (0..usize::from(e.takes))
-                .rev()
-                .map(|k| self.st(k).render(&n))
-                .collect();
             if self.emit {
+                let n = self.names();
                 values = (0..usize::from(e.takes))
                     .rev()
                     .map(|k| (ArgAt::Reg(st_register(k)), self.st(k)))
                     .collect();
+                args = values.iter().map(|(_, v)| v.render(&n)).collect();
             }
-            rendered = 0;
+            rendered = StackWords::default();
             for _ in 0..e.takes {
                 self.pop_st();
             }
         }
-        let arity = self.call_stack_args(reached);
+        let arity = self.call_stack_args(reached, self.callee_prototype(reached));
         let preserves = self.callee_preserves_rax(target);
         let mut held = self.target_registers(instr);
         held.extend_from_slice(&operands);
@@ -2098,18 +2012,13 @@ impl Exec<'_, '_> {
         } else {
             virt
         };
-        let n = self.names();
-        args.extend(sse_args(sse).map(|r| {
-            let k = Key::Reg(r);
-            self.env
-                .vals
-                .get(&k)
-                .cloned()
-                .unwrap_or(Expr::Var(k))
-                .render(&n)
-        }));
         if self.emit {
-            values.extend(sse_args(sse).map(|r| (ArgAt::Reg(r), self.env.get(Key::Reg(r)))));
+            let n = self.names();
+            for r in sse_args(sse) {
+                let v = self.env.get(Key::Reg(r));
+                args.push(v.render(&n));
+                values.push((ArgAt::Reg(r), v));
+            }
             self.name_arguments(reached, &mut args);
         }
         let callee_value = self.emit.then(|| match direct {
@@ -2122,55 +2031,11 @@ impl Exec<'_, '_> {
         self.type_slot_arguments(target);
         let arg0_class = self.arg_class(0);
         let callee = match virt.as_ref().filter(|v| !v.pure) {
-            Some(v) => {
-                let n = self.names();
-                let recv = v.receiver.render(&n);
-                let shown = v.shown.map_or_else(
-                    || {
-                        if recv.starts_with('*') {
-                            format!("({recv})")
-                        } else {
-                            recv.clone()
-                        }
-                    },
-                    |k| n.key(k),
-                );
-                let full =
-                    bare(&name_of(self.ctx.analysis, self.ctx.overlay, v.entry)).into_owned();
-                let method = match crate::analysis::classes::class_of(&full) {
-                    Some(c) if c == v.class => {
-                        slot_method(full.get(c.len() + 2..).unwrap_or(&full))
-                    }
-                    _ => full.as_str(),
-                };
-                if args.first() == Some(&recv) {
-                    args.remove(0);
-                    if self.ctx.analysis.classes.dtor_slots.contains(&v.slot) && args == ["1"] {
-                        args = vec![recv];
-                        "delete".to_owned()
-                    } else {
-                        format!("{shown}->{method}")
-                    }
-                } else if args.is_empty() {
-                    format!("{shown}->{method}")
-                } else {
-                    full.clone()
-                }
-            }
+            Some(v) => printed(self.emit, || self.method_callee(v, &mut args)),
             None => match self.vtable_shape(instr) {
                 Some((recv, slot)) => {
-                    let n = self.names();
-                    let rendered = recv.render(&n);
                     let slot = virt.as_ref().map_or(slot, |v| v.slot);
-                    let shown = if matches!(recv, Expr::Var(_)) {
-                        rendered.clone()
-                    } else {
-                        format!("({rendered})")
-                    };
-                    if args.first() == Some(&rendered) {
-                        args.remove(0);
-                    }
-                    self.slot_callee(&recv, slot, &shown, rendered, &mut args)
+                    printed(self.emit, || self.slot_callee(&recv, slot, &mut args))
                 }
                 None => self
                     .callee(instr)
@@ -2250,17 +2115,19 @@ impl Exec<'_, '_> {
             && uses_rdx
             && hands_back_rdx)
             .then(|| {
-                let n = self.names();
-                format!("{} = {callee}__rdx({});", n.key(rdxk), args.join(", "))
+                printed(self.emit, || {
+                    let second = self.names().key(rdxk);
+                    format!("{second} = {callee}__rdx({});", args.join(", "))
+                })
             });
         let result2 = second.is_some().then(|| {
             self.declare(rdxk, self.word_ty());
             self.env.forget_object(rdxk);
             rdxk
         });
-        let call = abi::call_text(&callee, &args);
+        let call = printed(self.emit, || abi::call_text(&callee, &args));
         let call = match (second.take(), result) {
-            (Some(line), Some(k)) if names_variable(&args, &self.names().key(k)) => {
+            (Some(line), Some(k)) if self.emit && names_variable(&args, &self.names().key(k)) => {
                 let t = self.fresh_tmp(if k == xmm0 { Ty::F64 } else { self.word_ty() });
                 let n = self.names();
                 emit_line!(self, format!("{} = {call};", n.key(t)));
@@ -2281,8 +2148,7 @@ impl Exec<'_, '_> {
             self.push_st(Expr::Var(k));
             if shown {
                 self.declare(k, Ty::F64);
-                let n = self.names();
-                emit_line!(self, format!("{} = {call};", n.key(k)));
+                emit_line!(self, format!("{} = {call};", self.names().key(k)));
             } else {
                 emit_line!(self, format!("{call};"));
             }
@@ -2299,16 +2165,14 @@ impl Exec<'_, '_> {
             };
             self.ctx.reg_ty.entry(xmm0).or_insert(ty);
             self.declare(xmm0, ty);
-            let n = self.names();
-            emit_line!(self, format!("{} = {call};", n.key(xmm0)));
+            emit_line!(self, format!("{} = {call};", self.names().key(xmm0)));
         } else if uses_result {
             self.declare(rax, self.word_ty());
             if self.emit {
                 self.note_result_type(target, reached, &callee);
             }
-            let n = self.names();
-            emit_line!(
-                self,
+            emit_line!(self, {
+                let n = self.names();
                 match (&merge_pre, narrow_result) {
                     (Some(pre), Some(bits)) => {
                         let m = if bits == 8 { "0xff" } else { "0xffff" };
@@ -2320,7 +2184,7 @@ impl Exec<'_, '_> {
                     }
                     _ => format!("{} = {call};", n.key(rax)),
                 }
-            );
+            });
         } else {
             emit_line!(self, format!("{call};"));
         }
@@ -2335,7 +2199,7 @@ impl Exec<'_, '_> {
         } else {
             None
         };
-        self.after_call(preserves);
+        self.after_call(preserves, rendered);
         if result == Some(rax)
             && let Some(c) = self.result_class(target, reached, arg0_class.as_deref())
         {

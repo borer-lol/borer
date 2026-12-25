@@ -238,6 +238,45 @@ pub(super) fn agrees(p: &Program, entry: u64) {
     }
 }
 
+/// A register saved over a popped word ends the value still pending there.
+///
+/// `push [ecx]; pop eax` leaves the word pending at -4 on both paths. One
+/// writes it out and reads it by name. The other saves `ebx` over it, which
+/// the text does not show, and only the restore reads it. Where a statement
+/// reads the saved word, the text says the old value and is told wrong.
+#[test]
+fn a_save_over_a_pending_word_claims_nothing_of_it() {
+    let code = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx, [esp+4]
+        0xff, 0x31, // ASM: push dword [ecx]
+        0x58, // ASM: pop eax
+        0x85, 0xc0, // ASM: test eax, eax
+        0x74, 0x0b, // ASM: je 0x1016
+        0xc7, 0x01, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [ecx], 1
+        0x8b, 0x44, 0x24, 0xfc, // ASM: mov eax, [esp-4]
+        0xc3, // ASM: ret
+        0x53, // ASM: push ebx
+        0x8b, 0x59, 0x04, // ASM: mov ebx, [ecx+4]
+        0x85, 0xdb, // ASM: test ebx, ebx
+        0x74, 0x02, // ASM: je 0x1020
+        0x89, 0x19, // ASM: mov [ecx], ebx
+        0x5b, // ASM: pop ebx
+        0xc3, // ASM: ret
+    ];
+    agrees(&x86(&code), 0x1000);
+    let mut read = code[..0x16].to_vec();
+    read.extend([
+        0x53, // ASM: push ebx
+        0x8b, 0x04, 0x24, // ASM: mov eax, [esp]
+        0x89, 0x01, // ASM: mov [ecx], eax
+        0x5b, // ASM: pop ebx
+        0xc3, // ASM: ret
+    ]);
+    let p = x86(&read);
+    let r = replay_function(&p, &Analysis::compute(&p), 0x1000, 1);
+    assert_ne!(claims(&r), [], "{}", replay_tsv(&r));
+}
+
 /// A value parked in a temporary while a reader of its variable was
 /// written out is written from the temporary.
 ///
@@ -1095,6 +1134,33 @@ fn a_vector_move_is_compared_and_a_wrong_one_flagged() {
         0xf3, 0x0f, 0x7f, 0x41, 0x10, // ASM: movdqu [rcx+0x10],xmm0
         0xc3, // ASM: ret
     ]);
+}
+
+/// A register's upper half a later block stores is still compared at the
+/// end of the block that writes it, and one the text cleared is flagged.
+#[test]
+fn a_wrong_upper_half_a_successor_reads_is_flagged() {
+    let p = Program::raw_x64(&[
+        0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+        0xf3, 0x0f, 0x6f, 0x49, 0x10, // ASM: movdqu xmm1,[rcx+0x10]
+        0x66, 0x0f, 0xef, 0xc1, // ASM: pxor xmm0,xmm1
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x04, // ASM: je 0x1015
+        0x66, 0x0f, 0xdb, 0xc1, // ASM: pand xmm0,xmm1
+        0xf3, 0x0f, 0x7f, 0x41, 0x20, // ASM: movdqu [rcx+0x20],xmm0
+        0xc3, // ASM: ret
+    ]);
+    agrees(&p, 0x1000);
+    let r = replayed_with(&p, 0x1000, 1, |e| {
+        if let EffectKind::Assign(Key::Reg(Register::XMM0), v, 128) = &mut e.kind {
+            *v = Expr::Call("punpcklqdq".to_owned(), vec![v.clone(), Expr::Const(0)]);
+        }
+    });
+    assert!(
+        r.wrong().iter().any(|d| d.place.starts_with("xmm0+8 at")),
+        "{}",
+        replay_tsv(&r)
+    );
 }
 
 /// The packed bitwise operations over whole lanes are checked against

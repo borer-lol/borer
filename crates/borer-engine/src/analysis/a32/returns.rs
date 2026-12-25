@@ -127,7 +127,7 @@ fn reads_first_argument(
     else {
         return Some(false);
     };
-    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, f) {
+    if let Some(takes) = crate::analysis::typelib::stub_takes_arguments(program, analysis, f) {
         return Some(takes);
     }
     let mut it = ItState::default();

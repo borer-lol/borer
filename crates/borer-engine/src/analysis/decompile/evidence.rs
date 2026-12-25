@@ -804,17 +804,11 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
         let Some((var, _)) = init.split_once(" = ") else {
             continue;
         };
-        let steps = [
-            format!("{var} += 1"),
-            format!("{var}++"),
-            format!("++{var}"),
-            format!("{var} -= 1"),
-            format!("{var}--"),
-            format!("--{var}"),
-        ];
-        let is_sole = Some(var) == sole_local;
-        let stepped = (is_var_name(var) || is_sole) && steps.iter().any(|s| s == step);
-        if !stepped || word_positions(cond, var).is_empty() {
+        let after = step.strip_prefix(var);
+        let stepped = after.is_some_and(|op| matches!(op, " += 1" | "++" | " -= 1" | "--"))
+            || matches!(step.strip_suffix(var), Some("++" | "--"));
+        let named = is_var_name(var) || Some(var) == sole_local;
+        if !(stepped && named) || word_positions(cond, var).is_empty() {
             continue;
         }
         let pad = indent_of(l.text);
@@ -825,18 +819,22 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
         }) else {
             continue;
         };
-        let alone = lines
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| *k < a || *k > b)
-            .all(|(k, o)| {
-                word_positions(o.text, var).is_empty()
-                    || (is_sole && k == b + 1 && o.text.trim_start().starts_with("return "))
-            });
-        if alone {
-            loops.push((var, a, b));
-        }
+        loops.push((var, a, b));
     }
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let texts: Vec<&str> = lines.iter().map(|l| l.text).collect();
+    let counters: Vec<String> = loops.iter().map(|(var, ..)| (*var).to_owned()).collect();
+    let uses = WordLines::of_words(&texts, &counters);
+    loops.retain(|&(var, a, b)| {
+        uses.on(var).iter().all(|&k| {
+            let returned = Some(var) == sole_local
+                && k == b + 1
+                && texts[k].trim_start().starts_with("return ");
+            (a..=b).contains(&k) || returned
+        })
+    });
     loops
         .iter()
         .map(|&(var, a, b)| {
@@ -855,7 +853,9 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::name_vars;
+    use super::{Line, loop_counters, name_vars};
+    use crate::analysis::decompile::line::word_positions;
+    use crate::analysis::decompile::verify::Rng;
     use crate::program::BinaryFormat;
 
     /// The machine word the tests read as.
@@ -990,6 +990,59 @@ HANDLE hProcessHeap;"
             ],
             "{out}"
         );
+    }
+
+    /// The counters found from the lines each is on are those a search of
+    /// every line outside each loop finds.
+    #[test]
+    fn a_counter_agrees_with_a_search_of_every_line() {
+        const POOL: [&str; 12] = [
+            "for (var1 = 0; var1 < a1; var1 += 1) {",
+            "for (var2 = 9; var2 > var1; --var2) {",
+            "for (local_8 = 0; local_8 < 4; local_8++) {",
+            "for (var12 = 0; var12 < 4; var12 += 2) {",
+            "}",
+            "}",
+            "}",
+            "// var1",
+            "var12 = xvar1;",
+            "f(\"var2\");",
+            "return local_8;",
+            "f(a1);",
+        ];
+        let mut rng = Rng(77);
+        let mut named = 0;
+        for _ in 0..4000 {
+            let text: Vec<&str> = (0..2 + rng.below(7)).map(|_| rng.pick(&POOL)).collect();
+            let sole = rng.pick(&[None, Some("local_8")]);
+            let mut want = Vec::new();
+            for (a, line) in text.iter().enumerate() {
+                let header = line.strip_prefix("for (").filter(|h| !h.contains("+= 2"));
+                let (Some((var, _)), Some(len)) = (
+                    header.and_then(|h| h.split_once(" = ")),
+                    text[a + 1..].iter().position(|l| *l == "}"),
+                ) else {
+                    continue;
+                };
+                let b = a + 1 + len;
+                let alone = text.iter().enumerate().all(|(k, l)| {
+                    (a..=b).contains(&k)
+                        || word_positions(l, var).is_empty()
+                        || sole == Some(var) && k == b + 1 && l.starts_with("return ")
+                });
+                if alone && (var.starts_with("var") || sole == Some(var)) {
+                    want.push(var);
+                }
+            }
+            let lines: Vec<Line<'_>> = text.iter().map(|t| Line::of(t)).collect();
+            let found: Vec<&str> = loop_counters(&lines, sole)
+                .into_iter()
+                .map(|(var, _)| var)
+                .collect();
+            assert_eq!(found, want, "{sole:?} {text:#?}");
+            named += found.len();
+        }
+        assert!(named > 400, "{named} counters");
     }
 
     /// A `for` header's counter no line outside the loop names is `i`, a

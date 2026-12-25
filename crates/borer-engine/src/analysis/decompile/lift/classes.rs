@@ -288,8 +288,11 @@ impl Env {
         for k in open {
             self.pointers.lose_floor(k);
         }
-        for (k, at) in last.into_iter().flat_map(|l| l.pointers.entries()) {
-            self.pointers.join(k, Some(at));
+        if let Some(last) = last {
+            for (k, at) in last.pointers.entries() {
+                self.pointers.join(k, Some(at));
+            }
+            self.escapes = self.escapes.join(last.escapes);
         }
         let own = |k: &Key| matches!(k, Key::Tmp(id) if *id >= BLOCK_TMP);
         let left: Vec<Key> = self

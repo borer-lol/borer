@@ -847,17 +847,19 @@ impl Expr {
         }
     }
 
-    /// Returns the lowest stack offset whose address appears in the expression.
+    /// Returns the lowest stack offset whose address appears in the
+    /// expression, past what it loads: a load through one hands on the bytes
+    /// there, not the address.
     pub(super) fn min_sp(&self) -> Option<i64> {
         match self {
             Expr::Sp(k) => Some(*k),
-            Expr::Const(_) | Expr::Str(_) | Expr::Var(_) | Expr::FConst(..) => None,
+            Expr::Const(_) | Expr::Str(_) | Expr::Var(_) | Expr::FConst(..) | Expr::Deref(..) => {
+                None
+            }
             Expr::Bin(_, l, r) => min_opt(l.min_sp(), r.min_sp()),
-            Expr::Un(_, e)
-            | Expr::Deref(e, _)
-            | Expr::Sext(e, _)
-            | Expr::Cast(e, ..)
-            | Expr::Bitcast(e, _) => e.min_sp(),
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
+                e.min_sp()
+            }
             Expr::Call(_, args) | Expr::Helper(_, args) => {
                 args.iter().filter_map(Expr::min_sp).min()
             }
@@ -975,7 +977,7 @@ pub(super) fn either_width(a: Option<u8>, b: Option<u8>) -> Option<u8> {
 ///
 /// * `a` - First offset.
 /// * `b` - Second offset.
-fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+pub(super) fn min_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, None) => a,

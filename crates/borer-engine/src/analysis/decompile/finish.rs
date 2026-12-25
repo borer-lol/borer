@@ -154,10 +154,10 @@ pub(super) fn polish_skipping(
     let text = skip.apply(Pass::SourceFile, text, source_file);
     let text = skip.apply(Pass::WireFormat, text, |t| wire_format(t, &streams));
     let text = skip.apply(Pass::SplitWebs, text, vars::split_webs);
-    let decide = skip.runs(Pass::DecidedLoops) && text.contains("do {");
-    let text = text.map_if(decide, |t| loops::decided_loops(t.to_owned(), word_bits));
-    let guard = skip.runs(Pass::GuardedLoops) && text.contains("do {");
-    let text = text.map_if(guard, |t| {
+    let text = skip.apply(Pass::DecidedLoops, text, |t| {
+        loops::decided_loops(t.to_owned(), word_bits)
+    });
+    let text = skip.apply(Pass::GuardedLoops, text, |t| {
         loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
     });
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);

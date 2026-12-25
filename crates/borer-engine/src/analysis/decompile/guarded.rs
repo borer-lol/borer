@@ -10,27 +10,57 @@
 //! code after the body; [`cir::wrap`] then moves it into the handlers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::cir;
-use crate::analysis::guards::{ClauseKind, Dialect};
+use crate::analysis::eh::by_parent;
+use crate::analysis::guards::{ClauseKind, Dialect, Guard};
 use crate::analysis::{Analysis, Function, Overlay, name_of};
+use crate::isa::Isa;
 use crate::isa::x86::{
     Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register, immediate_dword,
 };
 use crate::program::Program;
+use crate::unwind::frame;
 
 /// Most blocks an Itanium landing pad's selector tests are followed
 /// through.
 const DISPATCH_MAX: usize = 16;
+/// Bytes of the caller's `ebp`, which a 32-bit prologue pushes and points
+/// its own at.
+const SAVED_EBP: i64 = 4;
+
+/// A block only the exception runtime enters.
+#[derive(Debug, Clone)]
+pub(super) struct Root {
+    /// Its index.
+    pub(super) block: usize,
+    /// The protected blocks whose frame it starts from.
+    pub(super) feeders: Vec<usize>,
+    /// The protected addresses, as sorted, disjoint ranges the roots of one
+    /// guard share.
+    pub(super) ranges: Arc<[(u64, u64)]>,
+    /// The slot offset the stack pointer has after the prologue, where the
+    /// unwind info states it.
+    pub(super) sp: Option<i64>,
+}
 
 /// The guarded regions of one function, in its blocks.
 #[derive(Debug, Default)]
 pub(super) struct Plan {
-    /// Each handler entry's block and the protected blocks whose frame it
-    /// starts from.
-    pub(super) roots: Vec<(usize, Vec<usize>)>,
+    /// The handler entries.
+    pub(super) roots: Vec<Root>,
     /// The regions to wrap once the body is structured.
     pub(super) regions: Vec<cir::Region>,
+    /// The entries of the functions the runtime runs on this one's frame:
+    /// its filters, `__finally` bodies, catch handlers and cleanups.
+    pub(super) funclets: BTreeSet<u64>,
+    /// The register the runtime hands them the frame in, and the slot offset
+    /// it points at; `None` where nothing states it.
+    pub(super) handed: Option<(Register, i64)>,
+    /// The slot offset of the stack pointer its handlers run with
+    /// ([`Root::sp`]).
+    sp: Option<i64>,
 }
 
 impl Plan {
@@ -40,7 +70,51 @@ impl Plan {
     ///
     /// Each root's block index.
     pub(super) fn root_blocks(&self) -> impl Iterator<Item = usize> + '_ {
-        self.roots.iter().map(|r| r.0)
+        self.roots.iter().map(|r| r.block)
+    }
+
+    /// Starts a plan with a function's frame and the functions the runtime
+    /// runs on it.
+    ///
+    /// The guards name what a `try` or `__try` runs; the cleanups of an
+    /// unwind are no clause of one, and are listed by their parents
+    /// ([`by_parent`]).
+    ///
+    /// A 64-bit funclet is handed the frame in `rdx`, as deep as the unwind
+    /// info says ([`frame`]), a 32-bit one the `ebp` its parent set in
+    /// its first two instructions.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `analysis` - Discovery results.
+    /// * `f` - The function.
+    /// * `guards` - Its guarded regions.
+    fn of_funclets(program: &Program, analysis: &Analysis, f: &Function, guards: &[Guard]) -> Self {
+        let by_parent = by_parent(analysis);
+        let named = guards.iter().flat_map(|g| &g.clauses).flat_map(|c| {
+            let filter = match c.kind {
+                ClauseKind::Except(filter) => filter,
+                ClauseKind::Catch(_) | ClauseKind::Finally => None,
+            };
+            [c.funclet, filter]
+        });
+        let marked = by_parent.get(&f.entry).into_iter().flatten().copied();
+        let funclets: BTreeSet<u64> = named.flatten().chain(marked).collect();
+        let framed = !(funclets.is_empty() && guards.is_empty());
+        let (handed, sp) = match program.arch.isa().filter(|_| framed) {
+            Some(Isa::X86 { bits: 64 }) => frame(program, f.entry)
+                .map(|at| ((Register::RDX, -at.handed), -at.body))
+                .unzip(),
+            Some(Isa::X86 { .. }) => (Some((Register::RBP, -SAVED_EBP)), None),
+            Some(Isa::A64 | Isa::A32 | Isa::Rv(_)) | None => (None, None),
+        };
+        Self {
+            funclets,
+            handed,
+            sp,
+            ..Self::default()
+        }
     }
 }
 
@@ -57,7 +131,8 @@ impl Plan {
 ///
 /// # Returns
 ///
-/// The plan; empty when nothing in the function is guarded.
+/// The plan; without roots and regions when nothing in the function is
+/// guarded.
 pub(super) fn plan(
     program: &Program,
     analysis: &Analysis,
@@ -67,8 +142,9 @@ pub(super) fn plan(
     entry: usize,
 ) -> Plan {
     let guards = crate::analysis::guards::of(program, analysis, f);
+    let mut out = Plan::of_funclets(program, analysis, f, &guards);
     if guards.is_empty() {
-        return Plan::default();
+        return out;
     }
     let index: BTreeMap<u64, usize> = f
         .blocks
@@ -77,10 +153,9 @@ pub(super) fn plan(
         .map(|(i, b)| (b.start, i))
         .collect();
     let main = reach(succs, &[entry]);
-    let mut out = Plan::default();
     let x86 = match program.arch.isa() {
-        Some(crate::isa::Isa::X86 { bits }) => Some(bits),
-        Some(crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_)) | None => None,
+        Some(Isa::X86 { bits }) => Some(bits),
+        Some(Isa::A64 | Isa::A32 | Isa::Rv(_)) | None => None,
     };
     for g in &guards {
         let pad = g
@@ -154,22 +229,20 @@ pub(super) fn plan(
         if protected.is_empty() {
             continue;
         }
-        let feeders: Vec<usize> = protected
-            .iter()
-            .copied()
-            .filter(|b| main.contains(b))
-            .collect();
         let starts = |set: &mut dyn Iterator<Item = usize>| -> BTreeSet<u64> {
             set.filter_map(|i| f.blocks.get(i).map(|b| b.start))
                 .collect()
         };
-        let mut rooted: BTreeSet<usize> = BTreeSet::new();
-        rooted.extend(dropped_from);
-        if dropped_from.is_none() {
-            rooted.extend(entries.iter().flatten().copied());
-        }
-        for r in rooted.into_iter().filter(|r| !main.contains(r)) {
-            out.roots.push((r, feeders.clone()));
+        let rooted: BTreeSet<usize> =
+            dropped_from.map_or_else(|| resumed.into_iter().collect(), |pad| [pad].into());
+        let ranges: Arc<[(u64, u64)]> = g.ranges.as_slice().into();
+        for block in rooted.into_iter().filter(|r| !main.contains(r)) {
+            out.roots.push(Root {
+                block,
+                feeders: protected.clone(),
+                ranges: Arc::clone(&ranges),
+                sp: out.sp,
+            });
         }
         out.regions.push(cir::Region {
             seh: g.dialect == Dialect::Seh,

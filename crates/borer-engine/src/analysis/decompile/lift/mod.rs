@@ -33,6 +33,7 @@ mod kernel;
 mod memo;
 mod needs;
 mod pack;
+pub(super) mod raising;
 mod record;
 pub(super) mod region;
 mod regs;
@@ -52,13 +53,14 @@ pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};
-pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail};
+pub(in crate::analysis::decompile) use kernel::{implicit_reads, is_fast_fail, stack_passed};
 pub(in crate::analysis::decompile) use memo::*;
 use needs::Walk;
 pub(in crate::analysis::decompile) use needs::{Needed, Needs};
 pub(in crate::analysis::decompile) use pack::*;
+use raising::Depths;
 pub(in crate::analysis::decompile) use record::*;
-use region::{WideTail, raise};
+use region::{Escapes, StackWords, WideTail, raise};
 pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
@@ -84,7 +86,7 @@ use super::expr::{
 };
 use super::fcmp::FPred;
 use super::helper::Helper;
-use super::liveness::{Fact, WHOLE};
+use super::liveness::{Fact, PastCalls, WHOLE};
 use super::{Ctx, callee_shape, literal_at};
 use crate::analysis::name_of;
 use crate::analysis::returns::{RET_LANE_DEPTH, lane_before, last_rax_write};
@@ -186,6 +188,9 @@ pub(super) struct Env {
     /// Text variables that may hold an address into the stack frame, from
     /// the statement that last assigned each on some path here.
     pub pointers: FramePointers,
+    /// The frame bytes whose address escaped on some path here, which a call
+    /// may write.
+    pub escapes: Escapes,
     /// Width in bits of the value a text variable holds when it is narrower
     /// than the register: a call's result (the callee's declared return
     /// type, or the widest read any of its callers makes) or a value that
@@ -291,6 +296,7 @@ impl Env {
             tls_arrays: BTreeSet::new(),
             tls_blocks: BTreeSet::new(),
             pointers: FramePointers::default(),
+            escapes: Escapes::default(),
             narrow: FxHashMap::default(),
             unset: RegSet::default(),
             inherited: RegSet::default(),
@@ -414,6 +420,7 @@ impl Env {
         raise(&mut self.wide_reads, &other.wide_reads);
         raise(&mut self.wide_stores, &other.wide_stores);
         self.pointers.meet(&other.pointers);
+        self.escapes = self.escapes.join(other.escapes);
         self.classes.retain(|k, v| other.classes.get(k) == Some(v));
         self.slot_types
             .retain(|k, v| other.slot_types.get(k) == Some(v));
@@ -621,6 +628,9 @@ pub(super) struct BlockFacts<'n> {
     /// Per instruction, the registers read later with the lane width
     /// ([`Needs`]); `None` treats every register as needed.
     pub need: Option<&'n Needs>,
+    /// The slots read after each block, and the block's row in them;
+    /// `None` treats every slot as read.
+    pub past_calls: Option<(&'n PastCalls, usize)>,
     /// A variable known to hold a constant throughout the block (the edge
     /// into it was an equality branch).
     pub assume: Option<Fact>,
@@ -743,13 +753,24 @@ pub(super) struct BlockOut {
     /// register: every expression after one reads that register as the text
     /// variable the comment left, not as a value the block computed.
     pub unmodeled: usize,
+    /// The stack pointer at its instructions; empty where no unwind info
+    /// states the frame.
+    pub depths: Depths,
 }
 
-/// Which slots a callee may read.
+/// Which slots a read of the frame may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlotUse {
-    /// Any slot (the stack pointer is unknown at the call).
-    All,
+    /// Any slot: the read's own address may name each. With the offset the
+    /// address starts at where its index only steps up, `i64::MIN` where
+    /// nothing says one.
+    All(i64),
+    /// What a callee may see through an address it was handed: the slots from
+    /// an offset up, the lowest whose address escaped.
+    Escaped(i64),
+    /// What a callee may see where the stack pointer is unknown: any slot
+    /// may hold an argument of it.
+    Callee,
     /// Offsets in `lo..hi` (the outgoing stack-argument window).
     Window(i64, i64),
 }
@@ -964,6 +985,9 @@ pub(super) struct Exec<'c, 'a> {
     /// Registers some later instruction reads once the current one has run,
     /// with the lane width needed; `None` when unknown (everything is needed).
     pub(in crate::analysis::decompile) regs_needed: Option<Needed>,
+    /// The slots read after each block, and this block's row in them
+    /// ([`Exec::past_call`]).
+    past_calls: Option<(&'c PastCalls, usize)>,
     /// Where the block stands in its needs ([`Exec::need_at`]).
     needs: Option<Walk<'c>>,
     /// For the current instruction, how many later instructions of the
@@ -1070,6 +1094,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             float_flags: false,
             status_ah: None,
             regs_needed: None,
+            past_calls: facts.past_calls,
             needs: facts.need.map(Needs::walk),
             ahead: Ahead::default(),
             unmodeled: 0,
@@ -1222,9 +1247,8 @@ pub(super) fn exec_block(
     let mut go_folded = false;
     ex.ahead.counts = Some(block_read_counts(ex.ctx, &mut ex.info, instrs));
     for (idx, instr) in instrs.iter().enumerate() {
-        ex.at = instr.ip();
+        ex.arrive(instr, &mut out.depths);
         ex.ahead.step = idx;
-        ex.comment(instr.ip());
         ex.flags_needed = flags_live_after[idx];
         ex.need_at(idx);
         match instr.flow_control() {
@@ -1288,9 +1312,7 @@ pub(super) fn exec_block(
         };
         let cond = Cond { cc, flags };
         out.branch_const = cond.eval().map(|taken| (taken, target, fall));
-        if ex.emit {
-            ex.record(EffectKind::Branch(cond.clone()));
-        }
+        ex.record_branch(&cond);
         out.branch = Some(Branch { cond, target, fall });
     }
     out.local_flags = ex.leave_flags(flags_out);

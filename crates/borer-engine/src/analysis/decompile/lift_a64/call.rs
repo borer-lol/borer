@@ -24,7 +24,7 @@ use super::super::abi::{self, a64 as a64_abi};
 use super::super::expr::{Expr, Key, Ty};
 use super::super::header;
 use super::super::lift::{
-    ArgAt, Callee, EffectKind, Returns, Shown, returned_text, stated_returns,
+    ArgAt, Callee, EffectKind, Returns, Shown, printed, returned_text, stated_returns,
 };
 use super::Lift;
 use super::shape::{self, FLOAT_ARGS, INT_ARGS, RESULT_REG, arg_reg};
@@ -42,8 +42,40 @@ struct Signature {
     /// Where its source prototype lists the address it writes its result
     /// at ([`abi::indirect_result_position`]), when it takes one in `x8`.
     result_at: Option<usize>,
+    /// Its body is not known, so whether it takes one is not either.
+    bodyless: bool,
     /// What it hands back.
     returns: Returns,
+}
+
+/// Returns the integer registers that may hand a callee an address.
+///
+/// A callee of no known body may write a result through `x8`, or through an
+/// argument register its declaration does not count, so it may take any.
+///
+/// # Arguments
+///
+/// * `sig` - What the callee takes, `None` for one the call does not name.
+fn handed(sig: Option<Signature>) -> impl Iterator<Item = Key> {
+    let known = sig.filter(|s| !s.bodyless && !s.variadic);
+    let taken = move |n: &u8| {
+        known.is_none_or(|s| {
+            s.args.is_none_or(|(fixed, _)| usize::from(*n) < fixed)
+                || *n == RESULT_REG && s.result_at.is_some()
+        })
+    };
+    (0..=RESULT_REG).filter(taken).map(|n| Key::A64(Reg::X(n)))
+}
+
+/// Returns the stack words a callee is passed and owns, zero when nothing
+/// says what it takes.
+///
+/// # Arguments
+///
+/// * `sig` - What the callee takes, `None` for one the call does not name.
+fn stack_words(sig: Option<Signature>) -> usize {
+    let (fixed, floats) = sig.and_then(|s| s.args).unwrap_or((0, 0));
+    (0..fixed).filter(|&p| arg_reg(p, floats).is_none()).count()
 }
 
 /// The import slot a call through a register reaches, when the register
@@ -116,6 +148,7 @@ impl Lift<'_, '_> {
             args,
             variadic,
             result_at,
+            bodyless: body.is_none(),
             returns,
         }
     }
@@ -220,28 +253,24 @@ impl Lift<'_, '_> {
         out
     }
 
-    /// The text a call names its callee by, and the import slot it
-    /// reaches, if any.
+    /// The text a call names its callee by, empty in the dataflow, which
+    /// prints none, and the import slot it reaches, if any.
     ///
     /// # Arguments
     ///
     /// * `callee` - What it calls.
     fn callee_named(&self, callee: &Callee) -> (String, Option<u64>) {
-        let names = self.ex.names();
         match callee {
-            Callee::Direct(t) => (
-                super::super::expr::bare(&crate::analysis::name_of(
-                    self.ex.ctx.analysis,
-                    self.ex.ctx.overlay,
-                    *t,
-                ))
-                .into_owned(),
-                Some(*t),
-            ),
-            Callee::Through(e) => match slot_of(e).and_then(|s| Some((names.import_at(s)?, s))) {
-                Some((name, slot)) => (name, Some(slot)),
-                None => (format!("(*{})", e.render(&names)), slot_of(e)),
-            },
+            Callee::Direct(t) => (self.ex.callee_text(*t), Some(*t)),
+            Callee::Through(e) => {
+                let slot = slot_of(e);
+                let text = printed(self.ex.emit, || {
+                    let names = self.ex.names();
+                    slot.and_then(|s| names.import_at(s))
+                        .unwrap_or_else(|| format!("(*{})", e.render(&names)))
+                });
+                (text, slot)
+            }
             Callee::Builtin(..) => (String::new(), None),
         }
     }
@@ -270,15 +299,18 @@ impl Lift<'_, '_> {
             return self.unmodeled(i);
         }
         let dying: Vec<Key> = a64_abi::clobbered().map(Key::A64).collect();
-        let outlives: Vec<Key> = self
-            .ex
-            .env
+        let sig = target.map(|t| self.signature(Some(t), Some(t)));
+        self.ex.note_handed(handed(sig));
+        let env = &self.ex.env;
+        let reach = env.callee_reach(self.ex.ctx.conv, stack_words(sig));
+        let outlives: Vec<Key> = env
             .vals
             .iter()
             .filter(|(k, v)| {
                 !dying.contains(k)
                     && (matches!(k, Key::Slot(_))
                         || v.mem_dependent()
+                        || env.reads_reached(v, reach) && !self.ex.dead_reg(**k)
                         || v.any_var(&|x| dying.contains(&x)))
             })
             .map(|(k, _)| *k)
@@ -292,7 +324,7 @@ impl Lift<'_, '_> {
             (None, None) => return self.unmodeled(i),
         };
         let (text, reached) = self.callee_named(&callee);
-        let sig = self.signature(target, reached);
+        let sig = sig.unwrap_or_else(|| self.signature(None, reached));
         let args = self.arguments(sig, false);
         let result = match sig.returns {
             Returns::Nothing => None,

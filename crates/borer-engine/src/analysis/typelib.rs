@@ -324,6 +324,7 @@ pub fn declared(name: &str, format: BinaryFormat) -> Option<&'static Decl> {
 /// # Arguments
 ///
 /// * `program` - The image, for its symbols and its format.
+/// * `analysis` - Its import index.
 /// * `f` - The function.
 ///
 /// # Returns
@@ -331,15 +332,13 @@ pub fn declared(name: &str, format: BinaryFormat) -> Option<&'static Decl> {
 /// `None` when the function is no stub ([`super::Function::thunk`]).
 pub(crate) fn stub_takes_arguments(
     program: &crate::program::Program,
+    analysis: &super::Analysis,
     f: &super::Function,
 ) -> Option<bool> {
     let slot = f.thunk?;
-    let import = program
-        .symbols
-        .iter()
-        .find(|s| s.kind == crate::program::SymbolKind::Import && s.addr == slot);
     Some(
-        import
+        analysis
+            .import_at(program, slot)
             .and_then(|s| {
                 declared(
                     super::bare_name(&crate::search::demangled_name(&s.name)),

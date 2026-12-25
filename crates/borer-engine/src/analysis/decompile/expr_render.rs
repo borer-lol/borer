@@ -259,12 +259,7 @@ impl Names<'_> {
     ///
     /// * `addr` - A candidate IAT slot address.
     pub(super) fn import_at(&self, addr: u64) -> Option<String> {
-        let name = self
-            .program
-            .symbols
-            .iter()
-            .find(|s| s.kind == SymbolKind::Import && s.addr == addr && s.addr != 0)
-            .map(|s| import_spelling(&s.name))?;
+        let name = import_spelling(&self.analysis.import_at(self.program, addr)?.name);
         Some(if name == *self.own_name {
             format!("__imp_{name}")
         } else {

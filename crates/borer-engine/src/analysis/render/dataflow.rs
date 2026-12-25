@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::abi;
+use crate::analysis::given_name;
 use crate::dwarf::{Extent, Subprogram};
 
 /// Where a value pass starts and what it follows: `<address>[,<register>]`.
@@ -1244,6 +1245,18 @@ pub(super) fn callee_name(a: &Analysis, o: &Overlay, i: &Instruction) -> String 
 ///
 /// Whether the callee leaves every register as it found it.
 pub(in crate::analysis) fn preserves_registers(a: &Analysis, o: &Overlay, i: &Instruction) -> bool {
+    is_near_call(i) && preserving_helper(a, o, i.near_branch_target())
+}
+
+/// Whether a function is one of the helpers [`preserves_registers`] knows,
+/// which write no slot of their caller's either.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, to name the function.
+/// * `o` - User names.
+/// * `entry` - The function.
+pub(in crate::analysis) fn preserving_helper(a: &Analysis, o: &Overlay, entry: u64) -> bool {
     /// Helpers that preserve every register.
     const PRESERVING: [&str; 5] = [
         "__chkstk",
@@ -1252,7 +1265,23 @@ pub(in crate::analysis) fn preserves_registers(a: &Analysis, o: &Overlay, i: &In
         "__security_check_cookie",
         "_alloca",
     ];
-    is_near_call(i) && PRESERVING.contains(&short_name(a, o, i.near_branch_target()).as_str())
+    named_among(a, o, entry, &PRESERVING)
+}
+
+/// Whether the name a function is given ([`given_name`]), without its
+/// module prefix, is one of some names, none of them an address's.
+///
+/// PERF: the lifter asks this of a direct call's target three times, each
+/// time it lifts the call, so no name is copied.
+///
+/// # Arguments
+///
+/// * `a` - The analysis, to name the function.
+/// * `o` - User names.
+/// * `entry` - The function.
+/// * `names` - The names.
+fn named_among(a: &Analysis, o: &Overlay, entry: u64, names: &[&str]) -> bool {
+    given_name(a, o, entry).is_some_and(|name| names.contains(&bare_name(name)))
 }
 
 /// Whether a call goes to a prologue helper that builds the caller's frame.
@@ -1274,7 +1303,7 @@ pub(in crate::analysis) fn preserves_registers(a: &Analysis, o: &Overlay, i: &In
 pub(in crate::analysis) fn frame_helper(a: &Analysis, o: &Overlay, i: &Instruction) -> bool {
     /// The MSVC prologue helpers, as [`crate::analysis::functions::helpers::frame_helper_name`] names them.
     const HELPERS: [&str; 2] = ["__SEH_prolog4", "__EH_prolog3"];
-    is_near_call(i) && HELPERS.contains(&short_name(a, o, i.near_branch_target()).as_str())
+    is_near_call(i) && named_among(a, o, i.near_branch_target(), &HELPERS)
 }
 
 /// Whether a call goes to an epilogue helper that tears the caller's frame
@@ -1297,7 +1326,7 @@ pub(in crate::analysis) fn frame_helper(a: &Analysis, o: &Overlay, i: &Instructi
 pub(in crate::analysis) fn epilog_helper(a: &Analysis, o: &Overlay, i: &Instruction) -> bool {
     /// The MSVC epilogue helpers, as [`crate::analysis::functions::helpers::epilog_helper_name`] names them.
     const HELPERS: [&str; 2] = ["__SEH_epilog4", "__EH_epilog3"];
-    is_near_call(i) && HELPERS.contains(&short_name(a, o, i.near_branch_target()).as_str())
+    is_near_call(i) && named_among(a, o, i.near_branch_target(), &HELPERS)
 }
 
 /// Whether an instruction is a call to a near, direct target of any width.

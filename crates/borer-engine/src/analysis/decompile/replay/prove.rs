@@ -1610,10 +1610,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// Proved, the states that may refute a claim, or why the block is
     /// left to the samples.
     pub(super) fn prove(&self, b: usize, block: &BasicBlock, written: &FxHashSet<u64>) -> Proof {
-        match self.prove_or(b, block, written) {
-            Ok(p) => p,
-            Err(why) => Proof::Unknown(why),
-        }
+        self.prove_or(b, block, written)
+            .unwrap_or_else(Proof::Unknown)
     }
 
     /// [`Function::prove`] with what it leaves to the samples as an error.
@@ -1789,8 +1787,8 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
 
         let frame = (sp0, rsp, mask);
-        let pending_at = |x: &u64| pending.contains(x);
-        lose_frame_writes(observed, w.defs.get(b), pending_at, frame, &mut text.lost);
+        let said = |x: u64, off: i64| pending.contains(&x) && self.reads_from(b, off);
+        lose_frame_writes(observed, w.defs.get(b), said, frame, &mut text.lost);
         let none = BTreeSet::new();
         let mut machine = self.machine(code, end, rsp, &regs, &overlay, &text.lost, &none)?;
         if !machine.written.iter().all(|x| observed.contains(x)) {

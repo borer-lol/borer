@@ -27,32 +27,32 @@ impl Exec<'_, '_> {
         self.settle_reads(instr);
         let (rsi, rdi, rcx) = self.string_registers();
         let (a, b) = (self.reg_read(rsi), self.reg_read(rdi));
-        let literal = |e: &Expr| match e {
-            Expr::Const(at) => crate::strings::cstr_at(self.ctx.program, *at, 0, 1)
-                .is_some_and(|(len, _)| crate::num::from_usize(len) + 1 == count),
-            Expr::Str(quoted) => {
-                use crate::analysis::decompile::ctext::{Tok, tokens};
-                matches!(tokens(quoted).as_deref(), Ok([Tok::Str(bytes)])
-                    if crate::num::from_usize(bytes.len()) == count
-                        && bytes.iter().position(|b| *b == 0) == bytes.len().checked_sub(1))
-            }
-            _ => false,
-        };
-        let strcmp = literal(&b);
         let t = self.fresh_tmp(Ty::U32);
-        let n = self.names();
-        let line = if strcmp {
-            format!("{} = strcmp({}, {});", n.key(t), a.render(&n), b.render(&n))
-        } else {
-            format!(
-                "{} = memcmp({}, {}, {});",
-                n.key(t),
-                a.render(&n),
-                b.render(&n),
-                crate::analysis::decompile::expr::render_const(count, true)
-            )
-        };
-        emit_line!(self, line);
+        emit_line!(self, {
+            let literal = |e: &Expr| match e {
+                Expr::Const(at) => crate::strings::cstr_at(self.ctx.program, *at, 0, 1)
+                    .is_some_and(|(len, _)| crate::num::from_usize(len) + 1 == count),
+                Expr::Str(quoted) => {
+                    use crate::analysis::decompile::ctext::{Tok, tokens};
+                    matches!(tokens(quoted).as_deref(), Ok([Tok::Str(bytes)])
+                        if crate::num::from_usize(bytes.len()) == count
+                            && bytes.iter().position(|b| *b == 0) == bytes.len().checked_sub(1))
+                }
+                _ => false,
+            };
+            let n = self.names();
+            if literal(&b) {
+                format!("{} = strcmp({}, {});", n.key(t), a.render(&n), b.render(&n))
+            } else {
+                format!(
+                    "{} = memcmp({}, {}, {});",
+                    n.key(t),
+                    a.render(&n),
+                    b.render(&n),
+                    crate::analysis::decompile::expr::render_const(count, true)
+                )
+            }
+        });
         self.record(EffectKind::Unmodeled);
         for r in [rsi, rdi, rcx] {
             let k = self.canon(r);
@@ -170,7 +170,6 @@ impl Exec<'_, '_> {
                 (&mut value, ty),
                 (&mut count, word),
             ]);
-            let n = self.names();
             let total = fold(Op::Mul, count, Expr::Const(size), 64);
             let low = |p: Expr| region_start(p, &total, size, backward);
             let region = self.emit.then(|| {
@@ -186,27 +185,29 @@ impl Exec<'_, '_> {
                 ];
                 (Callee::Builtin(routine, element), args)
             });
-            let line = if is_stos {
-                let byte_value = if bits == 8 {
-                    value.render(&n)
+            emit_line!(self, {
+                let n = self.names();
+                if is_stos {
+                    let byte_value = if bits == 8 {
+                        value.render(&n)
+                    } else {
+                        format!("/*{}-bit pattern*/ {}", bits, value.render(&n))
+                    };
+                    format!(
+                        "memset({}, {byte_value}, {});",
+                        low(dst).render(&n),
+                        total.render(&n)
+                    )
                 } else {
-                    format!("/*{}-bit pattern*/ {}", bits, value.render(&n))
-                };
-                format!(
-                    "memset({}, {byte_value}, {});",
-                    low(dst).render(&n),
-                    total.render(&n)
-                )
-            } else {
-                format!(
-                    "{}({}, {}, {});",
-                    if backward { "memmove" } else { "memcpy" },
-                    low(dst).render(&n),
-                    low(src_ptr).render(&n),
-                    total.render(&n)
-                )
-            };
-            emit_line!(self, line);
+                    format!(
+                        "{}({}, {}, {});",
+                        if backward { "memmove" } else { "memcpy" },
+                        low(dst).render(&n),
+                        low(src_ptr).render(&n),
+                        total.render(&n)
+                    )
+                }
+            });
             if let Some((callee, args)) = region {
                 self.record_call(callee, args, None, None, false, Shown::Statement);
             }

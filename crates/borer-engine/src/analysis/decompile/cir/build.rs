@@ -653,7 +653,7 @@ fn lex(text: &str) -> Option<Vec<(Tok<'_>, usize)>> {
 ///
 /// The tree, or [`ExprKind::Raw`] holding the text when it does not read
 /// as C or its reading prints otherwise.
-pub(super) fn expression(text: &str, prov: Prov) -> Expr {
+pub(in crate::analysis::decompile) fn expression(text: &str, prov: Prov) -> Expr {
     let read = lex(text).and_then(|toks| {
         let mut p = Parser {
             src: text,

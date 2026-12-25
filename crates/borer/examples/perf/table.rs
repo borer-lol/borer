@@ -104,7 +104,7 @@ fn program_hash(p: &Program) -> u64 {
 /// # Arguments
 ///
 /// * `a` - The analysis.
-fn analysis_fields(a: &Analysis) -> [Field<'_>; 22] {
+fn analysis_fields(a: &Analysis) -> [Field<'_>; 23] {
     [
         ("functions", &a.functions),
         ("xrefs", &a.xrefs),
@@ -118,6 +118,7 @@ fn analysis_fields(a: &Analysis) -> [Field<'_>; 22] {
         ("pack_imports", &a.pack_imports),
         ("library_names", &a.library_names),
         ("pack_scripts", &a.pack_scripts),
+        ("further_parents", &a.further_parents),
         ("incomplete", &a.incomplete),
         ("noreturn", &a.noreturn),
         ("qt", &a.qt),
@@ -639,7 +640,13 @@ mod tests {
         /// `bytes`, both private.
         const PROGRAM: [&str; 3] = ["bytes", "section_index", "digest"];
         /// The memo store, and private indexes of the public fields.
-        const ANALYSIS: [&str; 4] = ["derived", "entry_index", "block_index", "symbol_index"];
+        const ANALYSIS: [&str; 5] = [
+            "derived",
+            "entry_index",
+            "block_index",
+            "symbol_index",
+            "import_index",
+        ];
         let r = ready(programs::family(2));
         let named = |fields: &[Field<'_>], others: &[&str]| -> BTreeSet<String> {
             let fields = fields.iter().map(|(field, _)| *field);

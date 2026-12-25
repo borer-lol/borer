@@ -566,6 +566,7 @@ pub(in crate::analysis::decompile) fn shape(
         result_param,
         count: count + usize::from(result_param.is_some()),
         stack: 0,
+        passed: Some(0),
         placement,
         stated_short: None,
         float_mask: Some(floats),

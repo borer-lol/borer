@@ -267,6 +267,9 @@ pub struct Headers {
     /// holds at most 65,536 callbacks and no more than the file has words.
     /// A warning ([`Headers::lenient`]) names a list that stops early.
     pub tls_callbacks: Vec<u64>,
+    /// Address of the `/GS` security cookie, as a PE's load configuration
+    /// states it; `None` when it states none.
+    pub security_cookie: Option<u64>,
     /// Address of the module's TLS index (`_tls_index`), the slot of the
     /// thread's TLS array that holds this module's block: the TLS
     /// directory's `AddressOfIndex`, `None` when zero or below the image

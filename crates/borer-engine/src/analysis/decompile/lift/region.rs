@@ -10,7 +10,9 @@ use smallvec::SmallVec;
 
 use super::state::{memory_len, operand_bytes};
 use super::*;
+use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::expr::reach::FrameRead;
+use crate::analysis::prototypes::Prototype;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
 pub(in crate::analysis::decompile) const STORE_BYTES_MAX: i64 = 64;
@@ -42,8 +44,10 @@ pub(super) enum Region {
     Span(i64, i64),
     /// Those that end past an offset.
     From(i64),
-    /// Every one.
-    Any,
+    /// Every one, its address having no floor ([`Expr::frame_floor`]). With
+    /// the offset it starts at where its index only steps up
+    /// ([`Expr::frame_start`]), `i64::MIN` where nothing says one.
+    Any(i64),
 }
 
 impl Region {
@@ -57,7 +61,7 @@ impl Region {
         match self {
             Region::Span(lo, hi) => start < hi && lo < end,
             Region::From(lo) => end > lo,
-            Region::Any => true,
+            Region::Any(_) => true,
         }
     }
 
@@ -73,12 +77,30 @@ impl Region {
         e.any_var(&|k| matches!(k, Key::Slot(o) if self.covers(o, o.saturating_add(length(o)))))
     }
 
+    /// Tells whether a read of the frame may read bytes the access touches.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The read.
+    /// * `word` - The bytes a slot read by its name alone is read for.
+    /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
+    ///   ([`Env::wide_reads`]).
+    fn reaches(self, read: FrameRead, word: i64, wide: &BTreeMap<i64, i64>) -> bool {
+        let (start, bytes) = match read {
+            FrameRead::At(o, Ty::U128) => (o, wide.get(&o).copied().unwrap_or(SLOT_BYTES_MAX)),
+            FrameRead::At(o, ty) => (o, bytes_of(ty.bits())),
+            FrameRead::Named(o) => (o, word),
+            FrameRead::From(b) => (b, i64::MAX),
+        };
+        self.covers(start, start.saturating_add(bytes))
+    }
+
     /// Returns the lowest offset a store the access touches may start at,
     /// whatever its length.
     fn first(self) -> i64 {
         match self {
             Region::Span(lo, _) | Region::From(lo) => lo.saturating_sub(STORE_BYTES_MAX),
-            Region::Any => i64::MIN,
+            Region::Any(_) => i64::MIN,
         }
     }
 
@@ -86,7 +108,7 @@ impl Region {
     fn end(self) -> Bound<i64> {
         match self {
             Region::Span(_, hi) => Bound::Excluded(hi),
-            Region::From(_) | Region::Any => Bound::Included(i64::MAX),
+            Region::From(_) | Region::Any(_) => Bound::Included(i64::MAX),
         }
     }
 
@@ -95,9 +117,22 @@ impl Region {
         match self {
             Region::Span(lo, hi) => SlotUse::Window(lo, hi),
             Region::From(lo) => SlotUse::Window(lo, i64::MAX),
-            Region::Any => SlotUse::All,
+            Region::Any(start) => SlotUse::All(start),
         }
     }
+}
+
+/// The outgoing stack words a call shows as its arguments, counted up from
+/// the home space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StackWords {
+    /// How many the call's argument list shows.
+    pub(super) shown: usize,
+    /// How many of the callee's parameters lie there, as its prototype, the
+    /// format it is passed or its own body states
+    /// ([`Exec::callee_stack_args`]). A word shown past them is a guess from
+    /// what the caller stored, and may be a local of its own.
+    stated: usize,
 }
 
 /// Where an instruction touches memory: the address, and the length in
@@ -165,7 +200,241 @@ pub(in crate::analysis::decompile) fn ranges_overlap(
     a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
 }
 
+/// The bytes of the frame whose address reached a callee or memory on some
+/// path to a point ([`Exec::note_escape`]), which a callee may write.
+///
+/// A local's address reaches the locals above it. The parameters lie in the
+/// caller's frame, and only the part of a structure passed in registers
+/// ([`Conv::split_bytes`]) reaches them from below.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::analysis::decompile) struct Escapes {
+    /// The lowest local, below offset zero.
+    local: Option<i64>,
+    /// The lowest offset in the caller's frame, zero or up.
+    caller: Option<i64>,
+    /// The words of the caller's frame handed out each as an object of its
+    /// own ([`Conv::lone_params`]), a bit per word from offset zero up.
+    words: u64,
+}
+
+impl Escapes {
+    /// Returns what a value reaches once it escapes.
+    ///
+    /// An address based in the caller's frame that may land anywhere (`&a1 +
+    /// eax * 4` once a register holds it) reaches every parameter, wherever
+    /// below them it lands.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `lowest` - The lowest offset it reaches ([`Expr::frame_escape`]).
+    /// * `held` - The variables that hold a frame address.
+    /// * `conv` - The calling convention.
+    /// * `joined` - The offset from which an address reaches the parameters:
+    ///   zero, or that of a structure's part passed in registers.
+    pub(super) fn of(
+        e: &Expr,
+        lowest: i64,
+        held: &FramePointers,
+        conv: &Conv,
+        joined: i64,
+    ) -> Escapes {
+        let word = match e {
+            Expr::Sp(k) if conv.lone_params => u32::try_from(k.div_euclid(conv.word))
+                .ok()
+                .and_then(|n| 1u64.checked_shl(n)),
+            _ => None,
+        };
+        let above = word.is_none() && (lowest >= joined || e.names_caller(held, joined));
+        Escapes {
+            local: (lowest < 0).then_some(lowest),
+            caller: above.then_some(lowest.max(0)),
+            words: word.unwrap_or(0),
+        }
+    }
+
+    /// Returns what escaped on either of two paths.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What escaped on the other.
+    pub(in crate::analysis::decompile) fn join(self, other: Escapes) -> Escapes {
+        Escapes {
+            local: min_opt(self.local, other.local),
+            caller: min_opt(self.caller, other.caller),
+            words: self.words | other.words,
+        }
+    }
+}
+
+/// The bytes of the frame a call may write ([`Env::callee_reach`]).
+#[derive(Debug, Clone, Copy)]
+pub(in crate::analysis::decompile) struct CalleeReach {
+    /// Those whose address escaped.
+    escapes: Escapes,
+    /// The stack words the callee owns: its home space and its arguments.
+    passed: Option<Region>,
+    /// A word's size in bytes.
+    word: i64,
+}
+
+impl CalleeReach {
+    /// Returns the bytes a call may write when other addresses escaped.
+    ///
+    /// # Arguments
+    ///
+    /// * `escapes` - What escaped.
+    pub(in crate::analysis::decompile) fn given(self, escapes: Escapes) -> CalleeReach {
+        CalleeReach { escapes, ..self }
+    }
+
+    /// Returns the parts of the frame they make up.
+    fn regions(self) -> impl Iterator<Item = Region> {
+        let Escapes {
+            local,
+            caller,
+            words,
+        } = self.escapes;
+        let alone = (0..words.bit_width())
+            .filter(move |n| (words >> n) & 1 == 1)
+            .map(move |n| {
+                let start = i64::from(n).saturating_mul(self.word);
+                Region::Span(start, start.saturating_add(self.word))
+            });
+        let local = local.map(|lo| Region::Span(lo, 0));
+        let above = caller.map(Region::From);
+        [local, above, self.passed]
+            .into_iter()
+            .flatten()
+            .chain(alone)
+    }
+
+    /// Tells whether they reach the bytes between two offsets.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Their first offset.
+    /// * `end` - The offset they end before.
+    fn covers(self, start: i64, end: i64) -> bool {
+        self.regions().any(|part| part.covers(start, end))
+    }
+
+    /// Tells whether a value reads any of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `held` - The variables that hold a frame address.
+    /// * `wide` - The bytes a slot read past [`SLOT_BYTES_MAX`] is read for
+    ///   ([`Env::wide_reads`]).
+    fn read_by(self, e: &Expr, held: &FramePointers, wide: &BTreeMap<i64, i64>) -> bool {
+        self.regions().next().is_some()
+            && e.reads_frame(held, &|read| {
+                self.regions()
+                    .any(|part| part.reaches(read, self.word, wide))
+            })
+    }
+}
+
+impl Env {
+    /// Returns the bytes of the frame a call made here may write: those whose
+    /// address escaped on some path here, and the stack words it is passed. A
+    /// slot no address was handed out for is none of them.
+    ///
+    /// # Arguments
+    ///
+    /// * `conv` - The calling convention.
+    /// * `words` - The stack words the call passes past the home space.
+    pub(in crate::analysis::decompile) fn callee_reach(
+        &self,
+        conv: &Conv,
+        words: usize,
+    ) -> CalleeReach {
+        let words = i64::try_from(words).unwrap_or(i64::MAX);
+        let bytes = conv.shadow.saturating_add(words.saturating_mul(conv.word));
+        let own = self.sp.filter(|_| bytes > 0);
+        CalleeReach {
+            escapes: self.escapes,
+            passed: own.map(|sp| Region::Span(sp, sp.saturating_add(bytes))),
+            word: conv.word,
+        }
+    }
+
+    /// Tells whether a value reads bytes of the frame a call may write: after
+    /// the call the same text reads what the callee left.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    /// * `reach` - Those bytes.
+    pub(in crate::analysis::decompile) fn reads_reached(
+        &self,
+        e: &Expr,
+        reach: CalleeReach,
+    ) -> bool {
+        reach.read_by(e, &self.pointers, &self.wide_reads)
+    }
+}
+
 impl Exec<'_, '_> {
+    /// Notes the addresses argument registers hand a callee
+    /// ([`Exec::note_escape`]), before the call decides which values the
+    /// callee may change.
+    ///
+    /// A callee of no known body may use a register no argument shows, so a
+    /// call to one names them all.
+    ///
+    /// # Arguments
+    ///
+    /// * `registers` - The registers the callee may read.
+    pub(in crate::analysis::decompile) fn note_handed(
+        &mut self,
+        registers: impl IntoIterator<Item = Key>,
+    ) {
+        for k in registers {
+            let held = self.env.get(k);
+            self.note_escape(&held);
+        }
+    }
+
+    /// Copies the pending flag operands a call may change under them into
+    /// temporaries ([`Exec::protect_flags`]): those that read memory, and
+    /// those that read the frame bytes it may write.
+    ///
+    /// # Arguments
+    ///
+    /// * `reach` - Those bytes.
+    pub(super) fn protect_flags_from(&mut self, reach: CalleeReach) {
+        let wide = std::mem::take(&mut self.env.wide_reads);
+        let held = self.env.pointers.clone();
+        self.protect_flags(&|e: &Expr| e.mem_dependent() || reach.read_by(e, &held, &wide));
+        self.env.wide_reads = wide;
+    }
+
+    /// Tells whether a value is the security cookie mixed with the stack or
+    /// the frame pointer, what a `/GS` prologue stores in its guard slot
+    /// ([`Headers::security_cookie`](crate::headers::Headers::security_cookie)).
+    ///
+    /// Only the check at the return reads it, so no address leaves with it.
+    /// Any other address mixed with the cookie is an encoded pointer, which
+    /// may be taken apart again, and escapes.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value stored to a slot.
+    pub(super) fn mixes_cookie(&self, v: &Expr) -> bool {
+        let Expr::Bin(Op::Xor, l, r) = v else {
+            return false;
+        };
+        let cookie = |e: &Expr| {
+            matches!(e, Expr::Var(Key::Global(a, _))
+                if self.ctx.program.headers.security_cookie == Some(*a))
+        };
+        let frame = self.env.get(self.canon(Register::RBP));
+        let own = |e: &Expr| *e == frame || self.env.sp.is_some_and(|sp| *e == Expr::Sp(sp));
+        cookie(l) && own(r) || cookie(r) && own(l)
+    }
+
     /// Returns how many bytes the last store to a slot wrote.
     ///
     /// The tail of a `ymm` store outlives an `xmm` store over its first
@@ -181,6 +450,25 @@ impl Exec<'_, '_> {
         match self.env.wide_stores.get(&past) {
             Some(tail) if bytes_of(bits) == SLOT_BYTES_MAX => tail.end.saturating_sub(k),
             _ => bytes_of(bits),
+        }
+    }
+
+    /// Records a read of a slot for slot liveness, unless one store of the
+    /// block wrote all of it before.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - Slot offset from the entry rsp.
+    /// * `bits` - The width read.
+    pub(super) fn note_slot_use(&mut self, k: i64, bits: u8) {
+        let end = k.saturating_add(bytes_of(bits));
+        let covered = self
+            .slot_def
+            .range(k.saturating_sub(STORE_BYTES_MAX - 1)..=k)
+            .any(|(d, n)| d.saturating_add(*n) >= end);
+        if !covered {
+            let widest = self.slot_use.entry(k).or_default();
+            *widest = (*widest).max(bits);
         }
     }
 
@@ -202,6 +490,306 @@ impl Exec<'_, '_> {
                     .slot_bits
                     .get(&o)
                     .is_some_and(|&bits| o.saturating_add(self.stored_bytes(o, bits)) > floor)
+    }
+
+    /// Tells whether a slot's value does not outlive a call: the callee may
+    /// reach it ([`Exec::exposed`]), it lies in the callee's home slots, or
+    /// an unknown stack pointer leaves open that it does.
+    ///
+    /// What a call forgets it writes out first where something may read it
+    /// ([`Exec::kept_past_call`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn lost_to_call(&self, o: i64) -> bool {
+        let home = |sp: i64| (sp..sp.saturating_add(self.ctx.conv.shadow)).contains(&o);
+        self.exposed(o) || self.env.sp.is_none_or(home)
+    }
+
+    /// Tells whether a call has to leave a slot's pending value in the text:
+    /// the callee may reach it, or the call loses it
+    /// ([`Exec::lost_to_call`]) and something after the call may read the
+    /// slot: the rest of the call's block ([`Ahead::is_last`]), taken to read
+    /// every slot, or what runs after the block
+    /// ([`BlockFacts::past_calls`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn kept_past_call(&self, o: i64) -> bool {
+        let read = || {
+            self.past_call()
+                .is_none_or(|(slots, b)| slots.lost.contains(b, o))
+        };
+        self.exposed(o) || self.lost_to_call(o) && read()
+    }
+
+    /// Returns the slots something after the current call may read, with the
+    /// block's row in them; `None` where every slot counts as read, as in the
+    /// middle of a block.
+    fn past_call(&self) -> Option<(&PastCalls, usize)> {
+        self.past_calls.filter(|_| self.ahead.is_last())
+    }
+
+    /// Tells whether a slot's value ends at a call: the call loses it
+    /// ([`Exec::lost_to_call`]), or took it for good
+    /// ([`Exec::handed_over`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn ends_at_call(&self, o: i64, rendered: StackWords) -> bool {
+        self.lost_to_call(o) || self.handed_over(o, rendered)
+    }
+
+    /// Tells whether a call takes a slot's pending value as a stack argument
+    /// the text shows there, and nothing of the function reads it after.
+    ///
+    /// A stack argument is the callee's from the call on, so a later call has
+    /// none of it without a new store. A value left pending would be written
+    /// out once what it reads changes, or before an access that may reach any
+    /// slot. A store some of whose bytes the call did not take stays, for the
+    /// call they are meant for.
+    ///
+    /// A word the callee is stated to take is no part of a local array, so an
+    /// index of no known bound reads it only from its own address up. A
+    /// guessed one may be the array's first, which such an index reaches
+    /// however it counts, or a local a later call is handed the address of.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn handed_over(&self, o: i64, rendered: StackWords) -> bool {
+        let taken = self.past_call().filter(|_| rendered.shown > 0);
+        let Some((slots, b)) = taken else {
+            return false;
+        };
+        let read = if self.taken_whole(o, rendered.stated) {
+            &slots.passed
+        } else {
+            &slots.lost
+        };
+        self.env.vals.contains_key(&Key::Slot(o))
+            && self.taken_whole(o, rendered.shown)
+            && !read.contains(b, o)
+    }
+
+    /// Tells whether every byte of a slot's last store lies in the first
+    /// stack words of a call.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `words` - How many words.
+    fn taken_whole(&self, o: i64, words: usize) -> bool {
+        self.rendered_arg(o, words) && self.rendered_arg(self.stored_end(o) - 1, words)
+    }
+
+    /// Returns the offset a slot's last store ends before.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    fn stored_end(&self, o: i64) -> i64 {
+        let bits = self.env.slot_bits.get(&o).copied().unwrap_or(0);
+        o.saturating_add(self.stored_bytes(o, bits))
+    }
+
+    /// Tells whether a stack word a call shows needs no store where the callee
+    /// may change what its value reads: nothing reads the word again
+    /// ([`Exec::handed_over`]), or the first dataflow round, which knows no
+    /// later reads, is running and writes nothing for them.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    fn left_to_callee(&self, o: i64, rendered: StackWords) -> bool {
+        self.rendered_arg(o, rendered.shown)
+            && (self.past_calls.is_none() || self.handed_over(o, rendered))
+    }
+
+    /// Tells whether a call may change what a pending value reads: memory, or
+    /// bytes of the frame the callee may write. A slot's value left to the
+    /// callee ([`Exec::left_to_callee`]) is read before those change.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `v` - Its value.
+    /// * `reach` - The bytes the callee may write.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn changed_by_call(
+        &self,
+        k: Key,
+        v: &Expr,
+        reach: CalleeReach,
+        rendered: StackWords,
+    ) -> bool {
+        let passed = || matches!(k, Key::Slot(o) if self.left_to_callee(o, rendered));
+        v.mem_dependent() || !passed() && self.env.reads_reached(v, reach)
+    }
+
+    /// Tells whether a stack word a call shows is stored before it as well:
+    /// the call loses the value ([`Exec::lost_to_call`]) and the function
+    /// reads it again, or the word is only guessed to be an argument and its
+    /// address escaped, so the callee may read it as a local (`x = 0;
+    /// f(&x);`).
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn stored_for_call(&self, o: i64, rendered: StackWords) -> bool {
+        let read = || self.lost_to_call(o) && !self.handed_over(o, rendered);
+        let local = || {
+            let escaped = self.env.callee_reach(self.ctx.conv, 0);
+            !self.taken_whole(o, rendered.stated) && escaped.covers(o, self.stored_end(o))
+        };
+        self.past_calls.is_some() && self.rendered_arg(o, rendered.shown) && (read() || local())
+    }
+
+    /// Returns how many stack words the call being lifted passes.
+    ///
+    /// What the callee is stated to read ([`Exec::callee_stack_args`]),
+    /// or the words its caller cleans up after it when those are more
+    /// ([`Exec::cleaned`]); for an unknown callee on a 32-bit target, what
+    /// was pushed for it since the last call.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    ///
+    /// # Returns
+    ///
+    /// The count, or `None` when nothing states it.
+    pub(super) fn call_stack_args(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Option<u32> {
+        self.callee_stack_args(target, prototype)
+            .map(|c| self.cleaned.map_or(c, |n| c.max(n)))
+            .or_else(|| self.fallback_stack_args(target))
+    }
+
+    /// Returns how many stack arguments the callee at `target` reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when the call is direct.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    ///
+    /// # Returns
+    ///
+    /// The count, as an import's prototype or the callee's own signature
+    /// states it ([`callee_shape`]), or `None` for an unknown callee, an
+    /// import thunk without a prototype, a system call stub nothing declares
+    /// ([`stack_passed`]) or code outside the analysis.
+    pub(super) fn callee_stack_args(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+    ) -> Option<u32> {
+        if let Some(p) = prototype {
+            if self.bitness() == 32 {
+                return Some(u32::from(p.stack_params()));
+            }
+            let (count, floats) = p.positions();
+            return Some(self.ctx.conv.stack_words(count, floats));
+        }
+        callee_shape(self.ctx, target?)?.passed
+    }
+
+    /// Returns the stack words a call shows, with how many of them its callee
+    /// is stated to take: none where it takes more parameters than say where
+    /// each passes ([`Conv::masks`]), so one may be a local.
+    ///
+    /// PERF: what the callee is stated to take only tells the words shown
+    /// apart, so a call that shows none, as most 64-bit ones, does not ask.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `prototype` - What declares it ([`Exec::callee_prototype`]).
+    /// * `shown` - How many the call's argument list shows.
+    pub(super) fn stack_words(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+        shown: usize,
+    ) -> StackWords {
+        if shown == 0 {
+            return StackWords::default();
+        }
+        let positions = match prototype {
+            Some(p) => Some(p.positions().0),
+            None => target
+                .and_then(|t| callee_shape(self.ctx, t))
+                .map(|s| s.count),
+        };
+        let stated = positions
+            .filter(|&n| self.ctx.conv.masks(n))
+            .and_then(|_| self.callee_stack_args(target, prototype))
+            .and_then(|n| usize::try_from(n).ok());
+        StackWords {
+            shown,
+            stated: stated.unwrap_or(0),
+        }
+    }
+
+    /// Tells whether slot `o` is one of the outgoing stack arguments the
+    /// next call's rendering shows.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - Slot offset.
+    /// * `rendered` - How many argument slots above the shadow space the
+    ///   call renders; zero when the stack pointer is unknown.
+    pub(super) fn rendered_arg(&self, o: i64, rendered: usize) -> bool {
+        let Some(sp) = self.env.sp else {
+            return false;
+        };
+        let lo = sp + self.ctx.conv.shadow;
+        let len = i64::try_from(rendered).unwrap_or(0) * self.ctx.conv.word;
+        o >= lo && o < lo + len
+    }
+
+    /// Lifts a pop: reads the word at the stack pointer into the operand and
+    /// moves the stack pointer up past it.
+    ///
+    /// A word popped into a register nothing reads later is no read of its
+    /// slot: `pop ecx` after a call only takes its argument off the stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    /// * `word` - The bytes popped.
+    /// * `ty` - Their type.
+    pub(super) fn pop(&mut self, instr: &Instruction, word: i64, ty: Ty) {
+        let unread = (instr.op0_kind() == OpKind::Register)
+            .then(|| self.canon(instr.op0_register()))
+            .filter(|k| self.dead_reg(*k));
+        match (self.sp_slot(), unread) {
+            (Some(sp), _) => {
+                let read = self.slot_use.contains_key(&sp);
+                let v = self.slot_read(sp, ty);
+                if unread.is_some() && !read {
+                    self.slot_use.remove(&sp);
+                }
+                self.env.sp = sp.checked_add(word);
+                self.pop_arg(word);
+                self.write_op0(instr, v);
+            }
+            (None, Some(k)) => self.clobber(k),
+            (None, None) => self.unmodeled(instr),
+        }
     }
 
     /// Lifts a push: moves the stack pointer down a word and stores there,
@@ -687,7 +1275,7 @@ impl Exec<'_, '_> {
         if reads {
             match place {
                 Some((at, len)) => self.settle_load(at, *len),
-                None => self.settle_region(Region::Any, false),
+                None => self.settle_region(Region::Any(i64::MIN), false),
             }
         }
         if writes {
@@ -696,7 +1284,7 @@ impl Exec<'_, '_> {
             }
             match place {
                 Some((at, len)) => self.settle_store(at, *len),
-                None => self.settle_region(Region::Any, true),
+                None => self.settle_region(Region::Any(i64::MIN), true),
             }
             self.protect_memory();
         }
@@ -931,7 +1519,7 @@ impl Exec<'_, '_> {
                 .filter(|&(_, access)| repeats(instr) || access_reads(access))
                 .filter_map(|(place, _)| match place {
                     Some((at, len)) => self.read_region(&at, len),
-                    None => Some(Region::Any),
+                    None => Some(Region::Any(i64::MIN)),
                 })
                 .collect(),
             None => return false,
@@ -1019,14 +1607,12 @@ impl Exec<'_, '_> {
             return;
         };
         let word = self.ctx.conv.word;
-        let changed = |read: FrameRead| match read {
-            FrameRead::At(o, ty) => region.covers(o, o.saturating_add(bytes_of(ty.bits()))),
-            FrameRead::Named(o) => region.covers(o, o.saturating_add(word)),
-            FrameRead::From(b) => region.covers(b, i64::MAX),
-        };
         let pending = self.pending(true);
         for e in flight.iter_mut() {
-            **e = if self.flags_needed != 0 && e.reads_frame(&self.env.pointers, &changed) {
+            let changed = e.reads_frame(&self.env.pointers, &|read| {
+                region.reaches(read, word, &self.env.wide_reads)
+            });
+            **e = if self.flags_needed != 0 && changed {
                 self.tmp_of(e, ty)
             } else {
                 self.hold_pending_reads(e.clone(), ty, &pending)
@@ -1058,7 +1644,8 @@ impl Exec<'_, '_> {
         let held = &self.env.pointers;
         addr.frame_base(held)?;
         let Some(lo) = addr.frame_floor(held).filter(|_| !backward) else {
-            return Some(Region::Any);
+            let start = addr.frame_start(held).filter(|_| !backward);
+            return Some(Region::Any(start.unwrap_or(i64::MIN)));
         };
         let len = match len {
             Some(Expr::Const(n)) => i64::try_from(*n).ok(),

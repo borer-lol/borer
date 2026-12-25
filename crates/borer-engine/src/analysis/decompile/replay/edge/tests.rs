@@ -8,11 +8,13 @@ use super::super::tests::{
     agrees, claims, counted_as_replayed, replayed_in, replayed_sampled, replayed_under,
     replayed_with,
 };
-use super::super::{Claim, Grade, Replayed, Sampling, Witness, replay_tsv};
-use super::{ASSUMED, start_term};
+use super::super::{
+    BlockCheck, Claim, Disagreement, Grade, Replayed, Sampling, Witness, replay_tsv,
+};
+use super::{ASSUMED, CHANGED, start_term};
 use crate::analysis::decompile::decompile;
-use crate::analysis::decompile::expr::{Expr, Key, Op};
-use crate::analysis::decompile::lift::EffectKind;
+use crate::analysis::decompile::expr::{Expr, Key, Op, Ty};
+use crate::analysis::decompile::lift::{Effect, EffectKind};
 use crate::analysis::decompile::liveness::WHOLE;
 use crate::analysis::{Analysis, Overlay};
 use crate::isa::x86::Register;
@@ -460,7 +462,7 @@ fn an_equality_is_not_borne_out_by_a_run_the_text_gets_wrong() {
     ];
     let p = with_data(&code);
     agrees(&p, 0x1000);
-    let zero = |e: &mut crate::analysis::decompile::lift::Effect| {
+    let zero = |e: &mut Effect| {
         if let EffectKind::Store(s) = &mut e.kind {
             s.2 = Expr::Const(0);
         }
@@ -468,7 +470,7 @@ fn an_equality_is_not_borne_out_by_a_run_the_text_gets_wrong() {
     let r = replayed_with(&p, 0x1000, 1, zero);
     assert_eq!(claims(&r), [Claim::Memory], "{}", replay_tsv(&r));
     assert_eq!((r.checked, unborne(&r)), (2, 1), "{}", replay_tsv(&r));
-    let half = |e: &mut crate::analysis::decompile::lift::Effect| {
+    let half = |e: &mut Effect| {
         if let EffectKind::Store(s) = &mut e.kind {
             let low = Expr::Const(0xffff_ffff);
             s.2 = Expr::Bin(Op::And, Box::new(s.2.clone()), Box::new(low));
@@ -520,7 +522,7 @@ fn an_equality_of_a_slots_low_half_fixes_four_bytes() {
     let low = |w: &mut Witness| w.assumes[1] = Some((Key::Slot(8), 5, 32));
     let p = Program::raw_x64(&stores);
     agrees(&p, 0x1000);
-    let five = |e: &mut crate::analysis::decompile::lift::Effect| {
+    let five = |e: &mut Effect| {
         if let EffectKind::Store(s) = &mut e.kind {
             s.2 = Expr::Const(5);
         }
@@ -531,7 +533,7 @@ fn an_equality_of_a_slots_low_half_fixes_four_bytes() {
     assert_eq!(unborne(&r), 0, "{}", replay_tsv(&r));
     let p = Program::raw_x64(&tests);
     agrees(&p, 0x1000);
-    let zero = |e: &mut crate::analysis::decompile::lift::Effect| {
+    let zero = |e: &mut Effect| {
         if let EffectKind::Return(Some(v)) = &mut e.kind {
             *v = Expr::Const(0);
         }
@@ -637,7 +639,7 @@ fn an_unborne_equality_is_charged_to_its_own_block() {
             (Grade::Unchecked, Some(ASSUMED)),
             "seed {seed}"
         );
-        let stale = |b: &&super::super::BlockCheck| {
+        let stale = |b: &&BlockCheck| {
             b.disagreements
                 .iter()
                 .any(|d| d.block == 0x1005 && d.claim == Claim::Branch)
@@ -686,4 +688,126 @@ fn a_recheck_of_an_unborne_block_finds_what_the_sweep_found() {
         compared += 1;
     }
     assert!(compared > 0, "no seed reached the run into the block");
+}
+
+/// A block is not checked when the text reads a slot after its call for a
+/// value the machine read before, and the callee may change the slot.
+///
+/// Its record then counts no state. It is checked when the slot is out of
+/// the callee's reach, and when another of its claims disagrees, which is
+/// still told.
+#[test]
+fn a_slot_read_past_a_call_that_may_change_it_is_not_checked() {
+    let p = Program::raw_x64(&[
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x40, // ASM: sub rsp, 0x40
+        0x48, 0x8d, 0x4c, 0x24, 0x30, // ASM: lea rcx, [rsp+0x30]
+        0xe8, 0x18, 0x00, 0x00, 0x00, // ASM: call 0x1027
+        0x48, 0x8b, 0x5c, 0x24, 0x30, // ASM: mov rbx, [rsp+0x30]
+        0x48, 0x8d, 0x4c, 0x24, 0x30, // ASM: lea rcx, [rsp+0x30]
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x1027
+        0x48, 0x89, 0xd8, // ASM: mov rax, rbx
+        0x48, 0x83, 0xc4, 0x40, // ASM: add rsp, 0x40
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+        0x48, 0x89, 0x09, // ASM: mov [rcx], rcx
+        0xc3, // ASM: ret
+    ]);
+    agrees(&p, 0x1000);
+    for (slot, unchecked) in [(-0x18, 1), (-0x20, 0)] {
+        let read = Expr::deref(Expr::Sp(slot), Ty::U64);
+        let told = |w: &mut Witness| {
+            w.ins[2].vals.insert(Key::Reg(Register::RBX), read);
+        };
+        let r = replayed_under(&p, 0x1000, 1, |_| {}, told);
+        let left = r.skipped.get(CHANGED).copied().unwrap_or(0);
+        assert_eq!(left, unchecked, "{slot}: {}", replay_tsv(&r));
+        counted_as_replayed(&r);
+        let stated = |b: &BlockCheck| (b.states > 0) == (b.grade != Grade::Unchecked);
+        assert!(r.records.iter().all(stated), "{slot}: {}", replay_tsv(&r));
+    }
+    let told = |w: &mut Witness| {
+        let read = Expr::deref(Expr::Sp(-0x18), Ty::U64);
+        w.ins[2].vals.insert(Key::Reg(Register::RBX), read);
+    };
+    let other = |e: &mut Effect| {
+        if e.at == 0x1019
+            && let EffectKind::Call(c) = &mut e.kind
+        {
+            c.args[0].1 = Expr::Sp(-0x20);
+        }
+    };
+    let r = replayed_under(&p, 0x1000, 1, other, told);
+    assert_eq!(r.skipped.get(CHANGED), None, "{}", replay_tsv(&r));
+    let wrong = r.wrong();
+    let at_call = |d: &&Disagreement| (d.claim, d.at) == (Claim::Argument, 0x1019);
+    assert!(wrong.iter().any(at_call), "{}", replay_tsv(&r));
+}
+
+/// The check of the `/GS` cookie writes no slot, so a block that calls it
+/// with a slot read still pending is checked.
+#[test]
+fn a_slot_read_past_the_cookie_check_is_checked() {
+    let p = with_data(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp, 0x38
+        0x48, 0x8b, 0x05, 0xf5, 0x0f, 0x00, 0x00, // ASM: mov rax, [0x2000] (cookie)
+        0x48, 0x31, 0xe0, // ASM: xor rax, rsp
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28], rax
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx, [rsp+0x20]
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call 0x1034
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax, [rsp+0x20]
+        0x48, 0x8b, 0x4c, 0x24, 0x28, // ASM: mov rcx, [rsp+0x28]
+        0x48, 0x31, 0xe1, // ASM: xor rcx, rsp
+        0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp, 0x38
+        0xc3, // ASM: ret
+        0x48, 0x89, 0x09, // ASM: mov [rcx], rcx
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 (padding)
+        0x48, 0x3b, 0x0d, 0xb9, 0x0f, 0x00, 0x00, // ASM: cmp rcx, [0x2000]
+        0x75, 0x10, // ASM: jne 0x1059
+        0x48, 0xc1, 0xc1, 0x10, // ASM: rol rcx, 0x10
+        0x66, 0xf7, 0xc1, 0xff, 0xff, // ASM: test cx, 0xffff
+        0x75, 0x01, // ASM: jne 0x1055
+        0xc3, // ASM: ret
+        0x48, 0xc1, 0xc9, 0x10, // ASM: ror rcx, 0x10
+        0xcc, // ASM: int3
+    ]);
+    agrees(&p, 0x1000);
+    let text = decompile(&p, &Analysis::compute(&p), &Overlay::default(), 0x1000);
+    assert!(
+        text.as_deref()
+            .is_some_and(|t| t.contains("return local_10;")),
+        "{text:?}"
+    );
+}
+
+/// An address that leaves on the path past a call only reaches nothing the
+/// call may write, so the block that calls is checked.
+#[test]
+fn a_call_is_judged_by_what_escaped_before_it() {
+    let p = Program::raw_x64(&[
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x40, // ASM: sub rsp, 0x40
+        0x48, 0x8b, 0x5c, 0x24, 0x30, // ASM: mov rbx, [rsp+0x30]
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x0a, // ASM: je 0x1018
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax, [rsp+0x30]
+        0x48, 0x89, 0x01, // ASM: mov [rcx], rax
+        0xeb, 0x05, // ASM: jmp 0x101d
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x1026
+        0x48, 0x89, 0xd8, // ASM: mov rax, rbx
+        0x48, 0x83, 0xc4, 0x40, // ASM: add rsp, 0x40
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ]);
+    agrees(&p, 0x1000);
+    let text = decompile(&p, &Analysis::compute(&p), &Overlay::default(), 0x1000);
+    assert!(
+        text.as_deref()
+            .is_some_and(|t| t.contains("return local_10;")),
+        "{text:?}"
+    );
 }

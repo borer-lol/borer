@@ -444,16 +444,15 @@ fn string_run<'t>(
     i: usize,
     decls: &BTreeMap<&str, &str>,
 ) -> Option<(usize, Rewrite<'t>)> {
-    let pad = indent_of(body.get(i)?);
-    let (first, _) = constant_stores(body.get(i)?, decls)?;
-    let base = first.first()?.base;
+    let line = body.get(i)?;
+    let pad = indent_of(line);
+    let first = constant_stores(line, decls)?;
+    let base = first.0.first()?.base;
+    let mut next = Some(first);
     let mut bytes: BTreeMap<i64, u8> = BTreeMap::new();
     let mut stores = 0;
     let mut end = i;
-    while let Some(line) = body.get(end).filter(|l| indent_of(l) == pad) {
-        let Some((targets, value)) = constant_stores(line, decls) else {
-            break;
-        };
+    while let Some((targets, value)) = next {
         if stores >= RUN_MAX || targets.iter().any(|t| t.base != base) {
             break;
         }
@@ -465,6 +464,10 @@ fn string_run<'t>(
             stores += 1;
         }
         end += 1;
+        next = body
+            .get(end)
+            .filter(|l| indent_of(l) == pad)
+            .and_then(|l| constant_stores(l, decls));
     }
     let (&lo, _) = bytes.first_key_value()?;
     let run: Vec<u8> = bytes.values().copied().collect();
@@ -653,6 +656,9 @@ fn copy_run<'t>(
 /// Reads a statement that assigns one constant to stores: `local_18 = 47;`,
 /// `local_18 = local_14 = 47;`, `*(uint64_t*)a1 = 0x6c6c6568;`.
 ///
+/// The places are read first: few statements write one, and telling that
+/// costs less than splitting the value into tokens.
+///
 /// # Arguments
 ///
 /// * `line` - The line.
@@ -667,16 +673,19 @@ fn constant_stores<'t>(
     decls: &BTreeMap<&str, &str>,
 ) -> Option<(Vec<Store<'t>>, u64)> {
     let body = line.trim().strip_suffix(';')?;
-    let mut parts: Vec<&str> = body.split(" = ").collect();
-    let value = signed_const(parts.pop()?)?;
-    if parts.is_empty() {
-        return None;
-    }
-    let stores = parts
-        .into_iter()
+    let (places, value) = body.rsplit_once(" = ")?;
+    let stores = places
+        .split(" = ")
         .map(|t| store_at(t, decls))
         .collect::<Option<Vec<Store<'t>>>>()?;
-    Some((stores, value))
+    Some((stores, signed_const(value)?))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many values [`signed_const`] read on this thread: a test's
+    /// evidence of which statements had theirs read.
+    static VALUES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reads a constant: a number, a character literal (`'dcba'` is
@@ -686,6 +695,8 @@ fn constant_stores<'t>(
 ///
 /// * `t` - The text.
 fn signed_const(t: &str) -> Option<u64> {
+    #[cfg(test)]
+    VALUES_READ.with(|c| c.set(c.get() + 1));
     match ctext::tokens(t.trim()).ok()?.as_slice() {
         [Tok::Int(v, _)] => Some(*v),
         [Tok::Punct("-"), Tok::Int(v, _)] => Some(v.wrapping_neg()),
@@ -826,6 +837,20 @@ mod tests {
         });
         assert_eq!(out, text);
         assert_eq!(seen.into_inner(), r#"{"a1": "uint64_t", "a2": "float"}"#);
+    }
+
+    /// Only a statement that writes a store has its value read, and once.
+    #[test]
+    fn a_value_is_read_only_for_a_store() {
+        let copies: String = (1..=50)
+            .map(|n| format!("var{n} = var{} + 1;\n", n + 1))
+            .collect();
+        let text = format!(
+            "// signature: void f(uint64_t a1)\nuint64_t var1;\n\n{copies}*(uint32_t*)a1 = 5;\nreturn;\n"
+        );
+        super::VALUES_READ.with(|c| c.set(0));
+        assert_eq!(store_strings(&text), text);
+        assert_eq!(super::VALUES_READ.with(std::cell::Cell::get), 1);
     }
 
     /// Wide moves from one pointer's object to another's, one through a

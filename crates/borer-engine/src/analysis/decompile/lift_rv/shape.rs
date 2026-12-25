@@ -354,6 +354,7 @@ pub(in crate::analysis::decompile) fn shape(
         result_param: None,
         count: regs.len() + stack,
         stack: u32::try_from(stack).unwrap_or(0),
+        passed: u32::try_from(stack).ok(),
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
         float_mask: Some(float_mask(&regs)),

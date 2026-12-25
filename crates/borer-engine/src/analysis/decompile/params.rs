@@ -659,6 +659,9 @@ pub(super) struct Shape {
     pub(super) count: usize,
     /// Stack words its parameters past the register ones take.
     pub(super) stack: u32,
+    /// Stack words a call passes it, `None` where the kernel it hands them
+    /// on to takes a number nothing states ([`lift::stack_passed`]).
+    pub(super) passed: Option<u32>,
     /// Where the parameters its signature declares stand.
     pub(super) placement: Placement,
     /// The positions the body reads, when a stated prototype lists fewer:
@@ -860,7 +863,6 @@ pub(super) fn shape_of(
     let hidden = stated.is_none() && placement.lists_result();
     let result_param = hidden.then_some(u8::from(this_param));
     let lead = usize::from(this_param) + usize::from(hidden);
-    let regs = ctx.conv.args.len();
     let read = used.max(positions_of(ctx.conv, stack));
     let mut stated_short = None;
     let (mut count, stack, variadic) = match declared_arity(ctx, f, lead) {
@@ -885,11 +887,7 @@ pub(super) fn shape_of(
             );
             params.sort_by_key(|r| (ctx.conv.slot(*r), ctx.conv.args.iter().all(|a| a != r)));
             params.dedup_by_key(|r| ctx.conv.slot(*r));
-            (
-                count,
-                u32::try_from(count.saturating_sub(regs)).unwrap_or(0),
-                variadic,
-            )
+            (count, ctx.conv.stack_words(count, floats), variadic)
         }
         None if fixed.is_some() => (used.max(lead), 0, true),
         None => (
@@ -924,6 +922,7 @@ pub(super) fn shape_of(
         result_param,
         count,
         stack,
+        passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
         float_mask,
     }
@@ -1151,8 +1150,8 @@ pub(super) fn forwarded_stack(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> u32 {
         .filter_map(|t| match lift::import_prototype(ctx, Some(t)) {
             Some(p) if ctx.bitness == 32 => Some(u32::from(p.stack_params())),
             Some(p) => {
-                let total = usize::from(p.params) + usize::from(p.this);
-                u32::try_from(total.saturating_sub(ctx.conv.args.len())).ok()
+                let (count, floats) = p.positions();
+                Some(ctx.conv.stack_words(count, floats))
             }
             None => ctx
                 .analysis
