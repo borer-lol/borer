@@ -173,11 +173,28 @@ fn token(b: &[u8], rest: &str, i: usize, c: u8) -> (Lex, usize) {
         }
         return (Lex::Name, j);
     }
-    let len = PUNCTS.iter().find(|p| rest.starts_with(**p)).map_or_else(
+    let long = b
+        .get(i + 1)
+        .is_some_and(|d| continues_punct(*d))
+        .then(|| PUNCTS.iter().find(|p| rest.starts_with(**p)))
+        .flatten();
+    let len = long.map_or_else(
         || rest.chars().next().map_or(1, char::len_utf8),
         |p| p.len(),
     );
     (Lex::Punct, i + len)
+}
+
+/// Tells whether a byte is the second of an operator in [`PUNCTS`].
+///
+/// Most punctuation is one character (`(`, `)`, `;`, `,`), and the byte
+/// after it says so without a comparison with every operator.
+///
+/// # Arguments
+///
+/// * `b` - The byte.
+const fn continues_punct(b: u8) -> bool {
+    matches!(b, b'<' | b'>' | b'=' | b'+' | b'-' | b'&' | b'|' | b':')
 }
 
 /// Splits a line into tokens, leaving out whitespace and comments: the
@@ -473,8 +490,36 @@ pub fn c_kinds(line: &str) -> Vec<(Range<usize>, Kind)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lex, Piece, c_kinds, lex, scan};
+    use super::{Lex, PUNCTS, Piece, c_kinds, lex, scan};
     use crate::view::Kind;
+
+    /// Every run of three operator characters splits where the longest
+    /// operator that starts there ends.
+    ///
+    /// # Panics
+    ///
+    /// When a run splits elsewhere.
+    #[test]
+    fn an_operator_is_the_longest_that_starts_there() {
+        const CHARS: &str = "<>=+-*%&|^:!(;x";
+        for run in CHARS.chars().flat_map(|a| {
+            CHARS
+                .chars()
+                .flat_map(move |b| CHARS.chars().map(move |c| format!("{a}{b}{c}")))
+        }) {
+            let mut want = Vec::new();
+            let mut at = 0;
+            while let Some(rest) = run.get(at..).filter(|r| !r.is_empty()) {
+                let name = rest.len() - rest.trim_start_matches('x').len();
+                let long = PUNCTS.iter().find(|p| rest.starts_with(**p));
+                let end = at + long.map_or(name.max(1), |p| p.len());
+                want.push((at, end));
+                at = end;
+            }
+            let split: Vec<(usize, usize)> = lex(&run).iter().map(|t| (t.at, t.end)).collect();
+            assert_eq!(split, want, "{run}");
+        }
+    }
 
     /// A line of C reads as keywords, types, functions, literals and
     /// comments from the line alone, and its pieces spell it back.
