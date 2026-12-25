@@ -116,6 +116,29 @@ impl FrameReads {
         &self.reads
     }
 
+    /// Returns the reads with one of any slot, made where the stack pointer
+    /// is unknown, seen as one of the slots a callee was handed.
+    ///
+    /// # Arguments
+    ///
+    /// * `floor` - The lowest slot whose address escaped; with none such a
+    ///   read is left out.
+    pub(in crate::analysis::decompile) fn of_handed(&self, floor: Option<i64>) -> FrameReads {
+        let handed = |seen: &SlotUse| match seen {
+            SlotUse::All => floor.map(|f| SlotUse::Window(f, i64::MAX)),
+            SlotUse::Window(..) => Some(seen.clone()),
+        };
+        FrameReads {
+            stores: self.stores.clone(),
+            reads: self
+                .reads
+                .iter()
+                .filter_map(|(seen, before)| Some((handed(seen)?, *before)))
+                .collect(),
+            covered: self.covered.clone(),
+        }
+    }
+
     /// Returns each slot the stores cover whole, with how many of them
     /// first do; empty until [`FrameReads::cover`].
     pub(in crate::analysis::decompile) fn covered(&self) -> &BTreeMap<i64, StoreCount> {

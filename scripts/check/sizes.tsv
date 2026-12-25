@@ -54,8 +54,8 @@ crates/borer-engine/src/analysis/decompile/mir/egraph/rules.rs::boolean#1	102
 crates/borer-engine/src/analysis/decompile/mir/egraph/rules.rs::mba#1	152
 crates/borer-engine/src/analysis/decompile/mir/egraph/rules.rs::ufloor_node#1	101
 crates/borer-engine/src/analysis/decompile/mir/eval.rs::value#1	116
-crates/borer-engine/src/analysis/decompile/mod.rs	1535
-crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	753
+crates/borer-engine/src/analysis/decompile/mod.rs	1530
+crates/borer-engine/src/analysis/decompile/mod.rs::decompile_in#1	746
 crates/borer-engine/src/analysis/decompile/params.rs::param_types#1	142
 crates/borer-engine/src/analysis/decompile/params.rs::shape_of#1	115
 crates/borer-engine/src/analysis/decompile/replay.rs	2702
