@@ -143,9 +143,11 @@ impl Exec<'_, '_> {
         let prototype = self.callee_prototype(reached);
         let stack = self.outgoing_stack_args(reached, prototype);
         args.extend(stack.into_iter().map(Some));
-        let method = self
-            .vtable_shape(instr)
-            .and_then(|(recv, slot)| self.com_method(&recv, slot));
+        let shape = self.vtable_shape(instr);
+        if !args.iter().any(|arg| matches!(arg, Some(Expr::Sp(_)))) {
+            return Vec::new();
+        }
+        let method = shape.and_then(|(recv, slot)| self.com_method(&recv, slot));
         let (outs, lead) = match (method, callee_declared(self.ctx, reached)) {
             (Some(m), _) => (m.outs.clone(), 1),
             (None, Some(d)) => (
