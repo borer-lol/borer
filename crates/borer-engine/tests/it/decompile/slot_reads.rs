@@ -752,3 +752,23 @@ fn a_slot_of_an_earlier_block_is_stored_before_a_call_at_an_unknown_depth() {
         &["local_4 = a1;", "sub_401020();", "return local_4;"],
     );
 }
+
+/// Without a handler to read it, a slot no callee may change stays the
+/// value it was given, across a call as well.
+#[test]
+fn a_slot_of_a_function_without_handlers_is_not_stored() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x89, 0x54, 0x24, 0x30, // ASM: mov [rsp+0x30],rdx
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001019
+        0x48, 0x8b, 0x44, 0x24, 0x30, // ASM: mov rax,[rsp+0x30]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+        0xcc, // ASM: int3
+        0x48, 0x89, 0x09, // ASM: mov [rcx],rcx
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    holds_lines(&text, &["sub_140001019(a1);", "return a2;"]);
+    assert!(!text.contains("local_0"), "{text}");
+}

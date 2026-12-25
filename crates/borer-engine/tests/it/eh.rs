@@ -215,6 +215,71 @@ fn an_except_body_s_loop_is_entered_with_any_register() {
     );
 }
 
+/// A slot stored before a guarded call and read by the `__except` body is
+/// stored in the text before the call that may throw.
+///
+/// # Panics
+///
+/// When the store is missing or does not stand before the call.
+#[test]
+fn a_slot_an_except_body_reads_is_stored_before_the_guarded_call() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x38]),       // ASM: sub rsp, 0x38
+        (0x1004, &[0x48, 0x89, 0x54, 0x24, 0x30]), // ASM: mov [rsp+0x30], rdx
+        (0x1009, &[0xe8, 0xf2, 0x00, 0x00, 0x00]), // ASM: call 0x1100
+        (0x100e, &[0x31, 0xc0]),                   // ASM: xor eax, eax
+        (0x1010, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x1014, &[0xc3]),                         // ASM: ret
+        (0x1018, &[0x48, 0x8b, 0x44, 0x24, 0x30]), // ASM: mov rax, [rsp+0x30]
+        (0x101d, &[0x48, 0x83, 0xc4, 0x38]),       // ASM: add rsp, 0x38
+        (0x1021, &[0xc3]),                         // ASM: ret
+    ];
+    let text = decompiled(
+        &seh64(code, [0x1009, 0x100e, 0x1018], 0x1022),
+        BASE + 0x1000,
+    );
+    in_order(
+        &text,
+        &[
+            "local_0 = a2;\n",
+            "sub_140001100(",
+            "} __except (EXCEPTION_EXECUTE_HANDLER) {\n",
+            "return local_0;\n",
+        ],
+    );
+}
+
+/// So is one where the instruction that may throw is a plain load.
+///
+/// # Panics
+///
+/// When the store is missing.
+#[test]
+fn a_slot_an_except_body_reads_is_stored_before_a_guarded_load() {
+    let code: &[(usize, &[u8])] = &[
+        (0x1000, &[0x48, 0x83, 0xec, 0x18]),       // ASM: sub rsp, 0x18
+        (0x1004, &[0x48, 0x89, 0x54, 0x24, 0x10]), // ASM: mov [rsp+0x10], rdx
+        (0x1009, &[0x48, 0x8b, 0x01]),             // ASM: mov rax, [rcx]
+        (0x100c, &[0x48, 0x83, 0xc4, 0x18]),       // ASM: add rsp, 0x18
+        (0x1010, &[0xc3]),                         // ASM: ret
+        (0x1014, &[0x48, 0x8b, 0x44, 0x24, 0x10]), // ASM: mov rax, [rsp+0x10]
+        (0x1019, &[0x48, 0x83, 0xc4, 0x18]),       // ASM: add rsp, 0x18
+        (0x101d, &[0xc3]),                         // ASM: ret
+    ];
+    let text = decompiled(
+        &seh64(code, [0x1009, 0x100c, 0x1014], 0x101e),
+        BASE + 0x1000,
+    );
+    in_order(
+        &text,
+        &[
+            "local_0 = a2;\n",
+            "} __except (EXCEPTION_EXECUTE_HANDLER) {\n",
+            "return local_0;\n",
+        ],
+    );
+}
+
 /// Builds a 32-bit image whose function registers `_except_handler4`
 /// inline, enters `__try` 0 around a call by storing its index at
 /// `[ebp-4]`, and leaves it by storing `-2`.

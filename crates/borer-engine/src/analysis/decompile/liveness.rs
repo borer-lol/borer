@@ -4,7 +4,10 @@ use super::lift::region::Escapes;
 use super::*;
 use readers::close_readers;
 
+mod handlers;
 mod readers;
+
+pub(super) use handlers::settle_slots;
 
 /// Per-block liveness: registers syntactically, slots from the recorded
 /// accesses of a first dataflow round.
@@ -402,7 +405,7 @@ fn held_fact<L: Lifter>(
 /// # Arguments
 ///
 /// * `recorded` - Per-block slot accesses, widened in place.
-pub(super) fn widen_slots(recorded: &mut [SlotRec]) {
+fn widen_slots(recorded: &mut [SlotRec]) {
     let bytes = |b: u8| i64::from(b / 8).max(1);
     let mut span: BTreeMap<i64, i64> = BTreeMap::new();
     for r in recorded.iter() {
@@ -535,7 +538,7 @@ pub(super) fn settle_backward(
 ///
 /// For every block, the slots live at its entry, or `None` when the
 /// request was cancelled first: every slot then counts as live.
-pub(super) fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Option<SlotLive> {
+fn slot_liveness(recorded: &[SlotRec], succs: &[Vec<usize>]) -> Option<SlotLive> {
     let universe: Vec<i64> = recorded
         .iter()
         .flat_map(|r| r.uses.iter().chain(r.defs.iter()).copied())
