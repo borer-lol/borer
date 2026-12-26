@@ -1528,6 +1528,7 @@ fn designators(
     let bits = if program.is_64 { 64 } else { 32 };
     let cast = format!("((uint{bits}_t*)0x");
     let mut found: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut read: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
     let declared = std::cell::LazyCell::new(|| {
         words(&declarations(text))
             .into_iter()
@@ -1558,7 +1559,12 @@ fn designators(
             let Ok(addr) = u64::from_str_radix(&rest[..digits], 16) else {
                 continue;
             };
-            if found.contains_key(&addr) || function_words(program, analysis, addr).is_none() {
+            if found.contains_key(&addr)
+                || read
+                    .entry(addr)
+                    .or_insert_with(|| function_words(program, analysis, addr))
+                    .is_none()
+            {
                 continue;
             }
             let name = format!("g{bits}_{addr:x}");
@@ -1573,7 +1579,9 @@ fn designators(
     found
         .into_iter()
         .filter_map(|(addr, (spelled, renamed, name))| {
-            let entries = function_words(program, analysis, addr)?
+            let entries = read
+                .remove(&addr)
+                .unwrap_or_else(|| function_words(program, analysis, addr))?
                 .into_iter()
                 .map(|e| expr::bare(&name_of(analysis, overlay, e)).into_owned())
                 .collect();
