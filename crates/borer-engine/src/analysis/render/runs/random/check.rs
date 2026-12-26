@@ -11,7 +11,7 @@ use super::super::{
     run_machine,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
-use crate::analysis::decompile::interp::{Mode, Unset};
+use crate::analysis::decompile::interp::{Mode, Undefined};
 use crate::analysis::decompile::replay::Grade;
 use crate::analysis::decompile::signature::{passing, printed};
 use crate::analysis::decompile::{decompile_named, text_check};
@@ -34,6 +34,9 @@ pub(super) enum Family {
     Overlap,
     /// The text reads something else no line sets.
     Unset,
+    /// The text shifts by the width of a type or more, which C leaves
+    /// undefined.
+    Shift,
     /// The text declares a result narrower than the binary's, and loses
     /// bits of it.
     Narrow,
@@ -55,6 +58,7 @@ impl std::fmt::Display for Family {
             Self::Unchecked => "text unchecked",
             Self::Overlap => "overlapping slots read unset",
             Self::Unset => "other unset read",
+            Self::Shift => "undefined shift",
             Self::Narrow => "return type too narrow",
             Self::Upper => "wrong upper half",
             Self::Result => "wrong result",
@@ -300,8 +304,9 @@ fn judged(
             let memory = matches!(judge(None), Verdict::Differs(..)).then_some(Family::Memory);
             result.into_iter().chain(memory).collect()
         }
-        End::Refused(Unset::Local(_)) => found(Family::Overlap),
-        End::Refused(Unset::Register(_) | Unset::Parameter(_) | Unset::Variable(_)) => {
+        End::Refused(Undefined::Local(_)) => found(Family::Overlap),
+        End::Refused(Undefined::Shift { .. }) => found(Family::Shift),
+        End::Refused(Undefined::Register(_) | Undefined::Parameter(_) | Undefined::Variable(_)) => {
             found(Family::Unset)
         }
         End::Trap | End::Fault(_) | End::Budget | End::Callee(..) | End::Unchecked(_) => {

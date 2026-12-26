@@ -1,4 +1,4 @@
-use super::{End, Script, Slot, Unset, literals};
+use super::{End, Script, Slot, Undefined, literals};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -508,7 +508,7 @@ uint64_t rax;
 
 return rax + a1;
 ";
-    assert!(matches!(run_iso(unset, &[1]), End::Refused(Unset::Variable(n)) if n == "rax"));
+    assert!(matches!(run_iso(unset, &[1]), End::Refused(Undefined::Variable(n)) if n == "rax"));
     assert_eq!(run(unset, &[1]).0, End::Returned(Some(1)));
     let past = "// signature: uint64_t f(void)
 uint8_t local_30;
@@ -516,20 +516,65 @@ uint8_t local_30;
 local_30 = 11;
 return *(uint64_t*)&local_30;
 ";
-    assert!(matches!(run_iso(past, &[]), End::Refused(Unset::Local(_))));
+    assert!(matches!(
+        run_iso(past, &[]),
+        End::Refused(Undefined::Local(_))
+    ));
     let register = "// signature: uint64_t f(uint64_t a1)
 
 return rdx;
 ";
-    assert!(matches!(run_iso(register, &[1]), End::Refused(Unset::Register(n)) if n == "rdx"));
+    assert!(matches!(run_iso(register, &[1]), End::Refused(Undefined::Register(n)) if n == "rdx"));
     let unlisted = "// signature: uint64_t f(uint64_t a1)
 
 return a2;
 ";
     assert!(matches!(
         run_iso(unlisted, &[1]),
-        End::Refused(Unset::Parameter(2))
+        End::Refused(Undefined::Parameter(2))
     ));
+}
+
+/// A shift by the width of its type or more, after C's promotion, ends the
+/// run with its count and that width, a difference in either mode.
+///
+/// # Panics
+///
+/// When an undefined shift runs on, or a defined one ends the run.
+#[test]
+fn a_shift_past_the_width_of_its_type_is_undefined() {
+    let shifted = |value: &str| {
+        format!("// signature: uint64_t f(uint64_t a1, uint64_t a2)\n\nreturn {value};\n")
+    };
+    for (value, count, end) in [
+        ("a1 << a2", 63, Ok(1 << 63)),
+        ("(uint32_t)a1 << a2", 31, Ok(1 << 31)),
+        ("(uint8_t)a1 << a2", 8, Ok(1 << 8)),
+        ("a1 << (a2 & 0x3f)", 64, Ok(1)),
+        ("a2 < 32 ? (uint32_t)a1 << a2 : 0", 32, Ok(0)),
+        ("a1 << a2", 64, Err((64, 64))),
+        ("a1 >> a2", 200, Err((200, 64))),
+        ("(uint32_t)a1 >> a2", 32, Err((32, 32))),
+        ("(int64_t)a1 >> a2", 64, Err((64, 64))),
+        ("(uint16_t)a1 >> a2", 32, Err((32, 32))),
+        ("1 << a2", 32, Err((32, 32))),
+        ("a1 << ~a2", 0, Err((18_446_744_073_709_551_615, 64))),
+        ("a1 << (int32_t)a2", 0xffff_ffff, Err((-1, 64))),
+    ] {
+        let text = shifted(value);
+        let args = [1, count];
+        match end {
+            Ok(want) => {
+                assert_eq!(run_iso(&text, &args), End::Returned(Some(want)), "{value}");
+                assert_eq!(run(&text, &args).0, End::Returned(Some(want)), "{value}");
+            }
+            Err((by, bits)) => {
+                let refused = End::Refused(Undefined::Shift { by, bits });
+                assert_eq!(run_iso(&text, &args), refused, "{value}");
+                assert_eq!(run(&text, &args).0, refused, "{value}");
+            }
+        }
+    }
 }
 
 /// A callee finds the text's register variables in the registers no

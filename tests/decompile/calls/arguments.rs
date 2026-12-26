@@ -42,7 +42,7 @@ fn sysv(code: &[u8]) -> Program {
     clippy::expect_used,
     reason = "a text that does not read has no useful recovery"
 )]
-fn iso_agrees(p: &Program, entry: u64) -> String {
+pub(crate) fn iso_agrees(p: &Program, entry: u64) -> String {
     let a = Analysis::compute(p);
     let o = Overlay::default();
     let text = decompile(p, &a, &o, entry).unwrap_or_default();

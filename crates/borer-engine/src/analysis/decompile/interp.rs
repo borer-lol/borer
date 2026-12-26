@@ -32,7 +32,9 @@
 //! reading it ends the run as [`End::Refused`], as does a name the text
 //! never declares (a register, a parameter the signature does not list).
 //! A callee gets the arguments the text passes and nothing of the text's
-//! registers. The operators, conversions and builtins are the same.
+//! registers. The operators, conversions and builtins are the same, and in
+//! both modes a shift by the width of its type or more, which C does not
+//! define, ends the run as [`End::Refused`].
 
 use std::collections::BTreeMap;
 
@@ -58,9 +60,10 @@ use crate::program::{Program, SymbolKind};
 mod compile;
 pub(super) mod header;
 mod names;
-mod unset;
+mod shift;
+mod undefined;
 
-pub(crate) use unset::Unset;
+pub(crate) use undefined::Undefined;
 
 use header::global_name;
 use names::resolve_names;
@@ -337,8 +340,9 @@ pub(crate) enum End {
     Callee(String, Stop),
     /// Something this reader does not run.
     Unchecked(String),
-    /// A read ISO C does not define, in [`Mode::Iso`].
-    Refused(Unset),
+    /// What ISO C does not define: a shift by its type's width or more in
+    /// either mode, and a read of what nothing set in [`Mode::Iso`].
+    Refused(Undefined),
 }
 
 /// What running the text on one input did.
@@ -1206,8 +1210,7 @@ impl<'p> Script<'p> {
                                     })
                                 })
                         }
-                        Bin::Shl => k(b).and_then(|s| {
-                            let s = s & 63;
+                        Bin::Shl => k(b).filter(|&s| s < u64::from(word)).and_then(|s| {
                             (want & mask(u8::try_from(s).unwrap_or(64)) == 0)
                                 .then(|| invert(a, want >> s, param, word, depth - 1))
                                 .flatten()
@@ -2106,10 +2109,10 @@ impl Running<'_, '_> {
                 ty: CTy::of(Base::Float(64)),
             }),
             _ if named_register(n).is_some() || n.starts_with("xmm") || n.starts_with("st") => {
-                let unset = Unset::Register(n.to_owned());
+                let undefined = Undefined::Register(n.to_owned());
                 match self.s.mode {
-                    Mode::Machine => unchecked(unset.to_string()),
-                    Mode::Iso => Err(End::Refused(unset)),
+                    Mode::Machine => unchecked(undefined.to_string()),
+                    Mode::Iso => Err(End::Refused(undefined)),
                 }
             }
             "NULL" | "nullptr" => Ok(self.int(0, CTy::int(self.word(), false))),
@@ -2136,7 +2139,7 @@ impl Running<'_, '_> {
     /// A fault when its stack slot is unbacked.
     fn parameter(&mut self, i: usize) -> Eval<Val> {
         if self.s.mode == Mode::Iso {
-            return Err(End::Refused(Unset::Parameter(i + 1)));
+            return Err(End::Refused(Undefined::Parameter(i + 1)));
         }
         let word = CTy::int(self.word(), false);
         if i < self.s.passing.conv.args.len() {
@@ -2177,7 +2180,7 @@ impl Running<'_, '_> {
                     && self.s.inputs.get(k) == Some(&false)
                 {
                     let name = self.s.cells.get(k).map_or("?", |c| c.0.as_str());
-                    return Err(End::Refused(Unset::Variable(name.to_owned())));
+                    return Err(End::Refused(Undefined::Variable(name.to_owned())));
                 }
                 Ok(Val {
                     bits: self.vals.get(k).copied().unwrap_or(0),
@@ -2198,7 +2201,7 @@ impl Running<'_, '_> {
                                 return unchecked(format!("a read of {why}"));
                             }
                             if a >= self.s.objects.0 && a < self.s.objects.1 {
-                                return Err(End::Refused(Unset::Local(a)));
+                                return Err(End::Refused(Undefined::Local(a)));
                             }
                             if self.handed.is_some_and(|h| a >= h && a < self.s.entry_sp) {
                                 return unchecked(
@@ -2556,7 +2559,7 @@ impl Running<'_, '_> {
     /// # Errors
     ///
     /// Unchecked for a pointer step of no known size or a division by
-    /// zero.
+    /// zero, and as [`Running::shift`].
     fn binary(&mut self, op: Bin, x: Val, y: Val) -> Eval<Val> {
         let word = self.word();
         if matches!(op, Bin::Add | Bin::Sub) && (x.ty.is_ptr() || y.ty.is_ptr()) {
@@ -2574,26 +2577,7 @@ impl Running<'_, '_> {
             return Ok(self.int(c, CTy::int(word, false)));
         }
         if matches!(op, Bin::Shl | Bin::Shr) {
-            if x.ty.float().is_some() || y.ty.float().is_some() {
-                return unchecked("a shift of a float");
-            }
-            let ty = if x.ty.is_ptr() {
-                CTy::int(word, false)
-            } else {
-                x.ty.promote(self.word())
-            };
-            let a = self.convert(x, ty)?;
-            let count = self.convert(y, CTy::int(64, false))?.bits;
-            let bits = ty.bits(word).unwrap_or(64);
-            let lop = match (op, ty.signed()) {
-                (Bin::Shl, _) => Op::Shl,
-                (_, true) => Op::Sar,
-                (_, false) => Op::Shr,
-            };
-            return match fold(lop, Expr::Const(a.bits), Expr::Const(count), bits) {
-                Expr::Const(c) => Ok(self.int(c, ty)),
-                _ => unchecked("a shift the lifter does not fold"),
-            };
+            return self.shift(op, x, y);
         }
         let ty = x.ty.common(y.ty, self.word());
         let (a, b) = (self.convert(x, ty)?, self.convert(y, ty)?);

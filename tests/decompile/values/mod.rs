@@ -1,6 +1,7 @@
 //! Values: widths, casts, idioms, literals, globals and folded checks.
 
 use super::*;
+use crate::calls::arguments::iso_agrees;
 
 mod atomics;
 mod cpuid;
@@ -1293,7 +1294,8 @@ fn a_logical_shift_of_all_ones_shifts_in_zeros() {
 }
 
 /// A 64-bit shift by a computed count takes its low six bits, which the
-/// text spells: C leaves a count of 64 or more undefined.
+/// text spells: C leaves a count of 64 or more undefined, and the text read
+/// as ISO C never shifts by one.
 #[test]
 fn a_64_bit_shift_by_a_computed_count_is_masked_to_six_bits() {
     for code in [
@@ -1319,6 +1321,7 @@ fn a_64_bit_shift_by_a_computed_count_is_masked_to_six_bits() {
     ] {
         let text = runs_agree(&program64(code), 0x1_4000_1000);
         assert!(text.contains("& 0x3f)"), "{text}");
+        iso_agrees(&program64(code), 0x1_4000_1000);
     }
 }
 
