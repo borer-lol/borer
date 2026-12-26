@@ -1,6 +1,7 @@
 //! Integer arithmetic, logic and shifts, with the flags each sets.
 
 use super::{Emulator, Stop, lo64, mask, op_bits, rotate_left, rotate_right, sign_extend};
+use crate::analysis::is_imm;
 use crate::isa::x86::{Instruction, Mnemonic};
 use crate::num::lo32;
 
@@ -100,6 +101,14 @@ impl Shift {
 impl Emulator<'_> {
     /// An arithmetic or logic instruction that writes operand 0 and flags.
     ///
+    /// Memory nothing set faults when its value can reach the result or a
+    /// flag. `and` with an immediate zero and `or` with an immediate all
+    /// ones leave the same result whatever operand 0 held, so they write it
+    /// without that fault, as the plain store a compiler uses them for
+    /// would. A register that happens to hold such a value does not make
+    /// the instruction that store, and a locked one is a read by intent, so
+    /// both still fault.
+    ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
@@ -110,10 +119,22 @@ impl Emulator<'_> {
     /// When an operand cannot be read or written.
     pub(super) fn alu(&mut self, i: &Instruction, op: Alu) -> Result<Option<u64>, Stop> {
         let bits = op_bits(i);
-        let a = u128::from(mask(self.dest(i)?, bits));
-        let b = u128::from(mask(self.source(i)?, bits));
-        let cin = u128::from(self.flags_carry);
         let top = 1u128 << bits;
+        let b = u128::from(mask(self.source(i)?, bits));
+        let fixed = is_imm(i.op1_kind())
+            && !i.has_lock_prefix()
+            && match op {
+                Alu::And => b == 0,
+                Alu::Or => b == top - 1,
+                Alu::Add | Alu::Adc | Alu::Sub | Alu::Sbb | Alu::Xor | Alu::Cmp | Alu::Test => {
+                    false
+                }
+            };
+        let a = match self.dest(i) {
+            Err(Stop::Fault(_)) if fixed => 0,
+            read => u128::from(mask(read?, bits)),
+        };
+        let cin = u128::from(self.flags_carry);
         let (r, carry) = match op {
             Alu::Add => {
                 let s = a + b;
@@ -248,5 +269,66 @@ impl Emulator<'_> {
         self.flags_over = Some(over);
         self.store(i, r)?;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{image, returned};
+    use super::{Emulator, Stop};
+
+    /// `and` with zero and `or` with all ones set a word nothing wrote.
+    #[test]
+    fn a_word_nothing_wrote_is_cleared_and_filled() {
+        let emu = returned(image(
+            &[
+                0xb9, 0x00, 0x00, 0x00, 0x50, // ASM: mov ecx,0x50000000
+                0x83, 0x21, 0x00, // ASM: and dword [rcx],0
+                0x83, 0x49, 0x04, 0xff, // ASM: or dword [rcx+4],-1
+                0x8b, 0x01, // ASM: mov eax,[rcx]
+                0x03, 0x41, 0x04, // ASM: add eax,[rcx+4]
+                0xc3, // ASM: ret
+            ],
+            &[],
+        ));
+        assert_eq!(emu.register("rax"), Some(0xffff_ffff));
+    }
+
+    /// Clearing a word nothing wrote leaves the flags of the zero result.
+    #[test]
+    fn clearing_a_word_nothing_wrote_sets_the_zero_flag() {
+        let emu = returned(image(
+            &[
+                0xb9, 0x00, 0x00, 0x00, 0x50, // ASM: mov ecx,0x50000000
+                0x83, 0x21, 0x00, // ASM: and dword [rcx],0
+                0x0f, 0x94, 0xc0, // ASM: sete al
+                0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+                0xc3, // ASM: ret
+            ],
+            &[],
+        ));
+        assert_eq!(emu.register("rax"), Some(1));
+    }
+
+    /// An `and` or `or` that reads a word nothing wrote faults: one that
+    /// keeps a bit of it, one whose mask is a register that happens to hold
+    /// zero or all ones, and a locked one.
+    #[test]
+    fn a_mask_that_reads_a_word_nothing_wrote_faults() {
+        let ops: [&[u8]; 5] = [
+            &[0x83, 0x21, 0x01],                         // ASM: and dword [rcx],1
+            &[0x83, 0x09, 0x00],                         // ASM: or dword [rcx],0
+            &[0x31, 0xd2, 0x21, 0x11],                   // ASM: xor edx,edx; and [rcx],edx
+            &[0xba, 0xff, 0xff, 0xff, 0xff, 0x09, 0x11], // ASM: mov edx,-1; or [rcx],edx
+            &[0xf0, 0x83, 0x21, 0x00],                   // ASM: lock and dword [rcx],0
+        ];
+        for op in ops {
+            let mut code = vec![0xb9, 0x00, 0x00, 0x00, 0x50]; // ASM: mov ecx,0x50000000
+            code.extend_from_slice(op);
+            code.push(0xc3); // ASM: ret
+            let p = image(&code, &[]);
+            let mut emu = Emulator::new(&p, 200).expect("emulator");
+            assert_eq!(emu.run(0x1000).stop, Stop::Fault(0x5000_0000), "{op:x?}");
+        }
     }
 }

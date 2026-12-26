@@ -2,9 +2,10 @@
 //! nothing set.
 //!
 //! Each fixture is a hand-assembled System V caller at 0x401000 and its
-//! callee after it in a raw image. The caller's text runs beside the binary
-//! as ISO C, as certify reads it ([`iso_agrees`]), so an argument that
-//! reads a register no line sets fails the run as it fails certify.
+//! callee after it in a raw image, unless the test says otherwise. The
+//! caller's text runs beside the binary as ISO C, as certify reads it
+//! ([`iso_agrees`]), so an argument that reads a register no line sets
+//! fails the run as it fails certify.
 
 #![expect(
     clippy::missing_panics_doc,
@@ -550,4 +551,39 @@ fn a_spill_beside_a_parameter_s_address_is_no_variable_list() {
         signature.contains("a7)") && !signature.contains("..."),
         "{text}"
     );
+}
+
+/// A callee that clears the local it is handed with `and dword [rcx], 0`
+/// returns, though no line of the caller sets that local.
+///
+/// The instruction reads the word before it clears it, and as ISO C the
+/// local is an object no byte of which is set, so the read faulted and the
+/// text was said to differ from the binary. The image is a PE, whose first
+/// argument is `rcx`. The callee calls another function because a small
+/// leaf is printed inline and runs as C, not in the emulator.
+#[test]
+fn a_callee_clears_a_local_nothing_set() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x32, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x8b, 0x44, 0x24, 0x20, // ASM: mov eax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x83, 0x21, 0x00, // ASM: and dword [rcx],0
+        0xe8, 0x14, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(&[
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ]);
+    let text = iso_agrees(&crate::decompiled::program64(&code), 0x1_4000_1000);
+    assert!(text.contains("sub_140001040("), "{text}");
 }
