@@ -16,6 +16,7 @@ use super::super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
 use super::super::helper::Helper;
+use super::super::lift::bits::{subtrahend, whole};
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
 use super::{Lift, low, low64, vector, width8};
@@ -324,10 +325,10 @@ impl Lift<'_, '_> {
             Mnemonic::Rbit => self.unary_op(i, |x, w| call(Helper::Rbit, x, w)),
             Mnemonic::Rev16 => self.unary_op(i, |x, w| call(Helper::Rev16, x, w)),
             Mnemonic::Rev32 => self.unary_op(i, |x, w| call(Helper::Rev32, x, w)),
-            Mnemonic::Csel => self.select(i, |m| m),
-            Mnemonic::Csinc => self.select(i, |m| fold(Op::Add, m, Expr::Const(1), 64)),
-            Mnemonic::Csinv => self.select(i, |m| unary(UnOp::Not, m, 64)),
-            Mnemonic::Csneg => self.select(i, |m| unary(UnOp::Neg, m, 64)),
+            Mnemonic::Csel => self.select(i, |m, _| m),
+            Mnemonic::Csinc => self.select(i, |m, _| fold(Op::Add, m, Expr::Const(1), 64)),
+            Mnemonic::Csinv => self.select(i, |m, w| unary(UnOp::Not, whole(m, w), 64)),
+            Mnemonic::Csneg => self.select(i, |m, w| unary(UnOp::Neg, whole(m, w), 64)),
             Mnemonic::Ccmp => self.compare_if(i, later, false),
             Mnemonic::Ccmn => self.compare_if(i, later, true),
             Mnemonic::Fmov => self.fmov(i),
@@ -536,7 +537,7 @@ impl Lift<'_, '_> {
         let w = width8(bits);
         let v = match form {
             Form::Add => fold(Op::Add, x.clone(), y.clone(), w),
-            Form::Sub => fold(Op::Sub, x.clone(), y.clone(), w),
+            Form::Sub => fold(Op::Sub, x.clone(), subtrahend(Op::Sub, &x, y.clone(), w), w),
             Form::Adc => fold(Op::Add, fold(Op::Add, x.clone(), y.clone(), w), carry()?, w),
             Form::Sbc => fold(
                 Op::Add,
@@ -578,7 +579,11 @@ impl Lift<'_, '_> {
         let (rd, bits) = dest(i)?;
         let x = self.source(i, 1, bits)?;
         let y = self.source(i, 2, bits)?;
-        let y = if invert { unary(UnOp::Not, y, 64) } else { y };
+        let y = if invert {
+            unary(UnOp::Not, whole(y, width8(bits)), 64)
+        } else {
+            y
+        };
         let v = fold(op, x.clone(), y.clone(), width8(bits));
         if sets {
             self.ex.flags = Flags::Test(x, y, width8(bits));
@@ -722,13 +727,17 @@ impl Lift<'_, '_> {
     /// # Arguments
     ///
     /// * `i` - The instruction: destination, `Rn`, `Rm`, condition.
-    /// * `f` - What the second source becomes when the condition fails.
-    fn select(&mut self, i: &Insn, f: impl Fn(Expr) -> Expr) -> Option<()> {
+    /// * `f` - What the second source becomes when the condition fails, given the
+    ///   operation's width.
+    fn select(&mut self, i: &Insn, f: impl Fn(Expr, u8) -> Expr) -> Option<()> {
         let (rd, bits) = dest(i)?;
         let Opnd::Cond(c) = i.operands[3] else {
             return None;
         };
-        let (a, b) = (self.source(i, 1, bits)?, f(self.source(i, 2, bits)?));
+        let (a, b) = (
+            self.source(i, 1, bits)?,
+            f(self.source(i, 2, bits)?, width8(bits)),
+        );
         let v = ternary(flags::condition(&self.ex.flags, c), a, b);
         self.write(rd, bits, v);
         Some(())

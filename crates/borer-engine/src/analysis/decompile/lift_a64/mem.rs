@@ -19,6 +19,7 @@ use super::super::expr::{
 };
 use super::super::helper::Helper;
 use super::super::lift::EffectKind;
+use super::super::lift::bits::whole;
 use super::float::packed_name;
 use super::simd::lane_of;
 use super::{Lift, low, shifted};
@@ -728,7 +729,7 @@ impl Lift<'_, '_> {
         };
         let new = match op {
             Rmw::Add => fold(Op::Add, old.clone(), s, n),
-            Rmw::Clr => fold(Op::And, old.clone(), unary(UnOp::Not, s, n), n),
+            Rmw::Clr => fold(Op::And, old.clone(), unary(UnOp::Not, whole(s, n), n), n),
             Rmw::Eor => fold(Op::Xor, old.clone(), s, n),
             Rmw::Set => fold(Op::Or, old.clone(), s, n),
             Rmw::Smax => pick(ConditionCode::ge, old.clone(), s),

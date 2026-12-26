@@ -184,3 +184,39 @@ fn a_mask_keeps_the_parentheses_of_a_call_through_an_expression() {
         assert_eq!(super::strip_width(line, "a1", &[], Some(32)), stripped);
     }
 }
+
+/// A mask under a cast to the word goes without a second cast, a call's
+/// argument is not what stands beside the call, and the negation of an
+/// `int32_t` stays 64 bits wide.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_negated_name_is_cast_to_the_word_once() {
+    let unsigned: &[&str] = &["(uint32_t)"];
+    let signed: &[&str] = &["(int64_t)(int32_t)", "(int32_t)"];
+    for (line, casts, mask, stripped) in [
+        (
+            "return ~(uint64_t)(a1 & 0xffffffff) + 1;",
+            unsigned,
+            Some(32),
+            "return ~(uint64_t)a1 + 1;",
+        ),
+        (
+            "return ~(f(a1 & 0xffffffff) + 1);",
+            unsigned,
+            Some(32),
+            "return ~(f(a1) + 1);",
+        ),
+        (
+            "return -(int64_t)(int32_t)a1;",
+            signed,
+            None,
+            "return -(int64_t)a1;",
+        ),
+        ("return ~(int64_t)(int32_t)a1;", signed, None, "return ~a1;"),
+    ] {
+        assert_eq!(super::strip_width(line, "a1", casts, mask), stripped);
+    }
+}

@@ -1,7 +1,7 @@
 //! The selects [`super::ternary`] reads as something else: an `abs`, a
 //! signed remainder, and the arms a select on the same condition decides.
 
-use super::{Cond, ConditionCode, Expr, Flags, Helper, Op, UnOp, const_of};
+use super::{CastKind, Cond, ConditionCode, Expr, Flags, Helper, IntCast, Op, Ty, UnOp, const_of};
 
 /// Returns the operation a select computes, when it is one this module
 /// reads: an `abs` ([`absolute`]) or a signed remainder ([`signed_power_remainder`]).
@@ -92,16 +92,21 @@ fn absolute(cond: &Cond, a: &Expr, b: &Expr) -> Option<Expr> {
 /// `x % 2^k`, the 32-bit `x` read through its sign extension, or `None`
 /// when the select is not that shape.
 fn signed_power_remainder(cond: &Cond, a: &Expr, b: &Expr) -> Option<Expr> {
-    /// Returns what `e` negates, as `-v` or `0 - v`.
+    /// Returns what `e` negates, as `-v` or `0 - v`, without the zero
+    /// extension that widens `v` to the register.
     ///
     /// # Arguments
     ///
     /// * `e` - The expression.
     fn negated(e: &Expr) -> Option<&Expr> {
-        match e {
-            Expr::Un(UnOp::Neg, v) => Some(v),
-            Expr::Bin(Op::Sub, z, v) if matches!(**z, Expr::Const(0)) => Some(v),
-            _ => None,
+        let v = match e {
+            Expr::Un(UnOp::Neg, v) => v,
+            Expr::Bin(Op::Sub, z, v) if matches!(**z, Expr::Const(0)) => v,
+            _ => return None,
+        };
+        match v.as_ref() {
+            Expr::Cast(v, Ty::U64, CastKind::Int(IntCast::Zext)) => Some(v),
+            v => Some(v),
         }
     }
     let Flags::Cmp(Expr::Const(0), x, bits @ (32 | 64)) = &cond.flags else {

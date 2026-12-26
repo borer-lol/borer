@@ -290,16 +290,16 @@ fn a_pair_store_over_its_second_register_agrees_with_the_emulator() {
     }
 }
 
-/// GCC's remainder by a power of two on a `w` register agrees with the
-/// emulator.
+/// GCC's remainder by a power of two on a `w` and on an `x` register agrees
+/// with the emulator.
 ///
 /// The form through the magnitude (`negs`, two masks, `csneg ..., mi`) is
 /// read as the signed `%` the `w` write zero-extends: on any word and on
 /// one that is always negative. `INT_MIN` is the fold tests' (its low bits
 /// fold away in any routine that makes it).
 #[test]
-fn a_signed_remainder_on_a_w_register_agrees_with_the_emulator() {
-    let tail = [
+fn a_signed_remainder_by_a_power_of_two_agrees_with_the_emulator() {
+    let word = [
         // ASM: negs w8, w0
         0x6b00_03e8,
         // ASM: and w9, w0, #0x7f
@@ -311,10 +311,25 @@ fn a_signed_remainder_on_a_w_register_agrees_with_the_emulator() {
         // ASM: ret
         0xd65f_03c0,
     ];
-    for head in [
-        None,
+    let long = [
+        // ASM: negs x8, x0
+        0xeb00_03e8,
+        // ASM: and x9, x0, #0x7f
+        0x9240_1809,
+        // ASM: and x8, x8, #0x7f
+        0x9240_1908,
+        // ASM: csneg x0, x9, x8, mi
+        0xda88_4520,
+        // ASM: ret
+        0xd65f_03c0,
+    ];
+    for (head, tail) in [
+        (None, word),
         // ASM: mvn w0, w0, lsr #1
-        Some(0x2a60_07e0),
+        (Some(0x2a60_07e0), word),
+        (None, long),
+        // ASM: mvn x0, x0, lsr #1
+        (Some(0xaa60_07e0), long),
     ] {
         let words: Vec<u32> = head.into_iter().chain(tail).collect();
         agrees(&words, 1);

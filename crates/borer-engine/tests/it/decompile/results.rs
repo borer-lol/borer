@@ -925,3 +925,167 @@ fn the_replay_report_counts_refutations_toward_its_limit() {
         LISTED_MAX + 2
     )));
 }
+
+/// A 32-bit value the machine negates or complements in 64 bits is computed
+/// in 64 bits by the text too, where C would clear the upper half.
+///
+/// The value is a register, a load, a sum, a choice, or a byte beside a
+/// 32-bit operand.
+#[test]
+fn a_dword_negated_in_the_whole_register_is_widened_first() {
+    for (code, expected) in [
+        (
+            &[0x89, 0xc8, 0x48, 0xf7, 0xd0, 0xc3][..], // ASM: mov eax,ecx; not rax; ret
+            "return ~(uint64_t)a1;",
+        ),
+        (
+            &[0x89, 0xc8, 0x48, 0xf7, 0xd8, 0xc3], // ASM: mov eax,ecx; neg rax; ret
+            "return -(uint64_t)a1;",
+        ),
+        (
+            &[0x89, 0xc8, 0x48, 0xf7, 0xd0, 0x48, 0x01, 0xd0, 0xc3], // ASM: mov eax,ecx; not rax; add rax,rdx; ret
+            "~(uint64_t)a1 + a2",
+        ),
+        (
+            &[0x89, 0xc8, 0x48, 0xf7, 0xd0, 0x48, 0x89, 0x02, 0xc3], // ASM: mov eax,ecx; not rax; mov [rdx],rax; ret
+            "= ~(uint64_t)a1;",
+        ),
+        (
+            &[0x8b, 0x01, 0x48, 0xf7, 0xd0, 0xc3], // ASM: mov eax,[rcx]; not rax; ret
+            "return ~(uint64_t)*(uint32_t*)a1;",
+        ),
+        (
+            &[0x8b, 0x01, 0x48, 0xf7, 0xd0, 0x48, 0x21, 0xd0, 0xc3], // ASM: mov eax,[rcx]; not rax; and rax,rdx; ret
+            "return ~(uint64_t)*(uint32_t*)a1 & a2;",
+        ),
+        (
+            &[0x89, 0xc8, 0x83, 0xc0, 0x03, 0x48, 0xf7, 0xd0, 0xc3], // ASM: mov eax,ecx; add eax,3; not rax; ret
+            "return ~(uint64_t)(",
+        ),
+        (
+            &[
+                0x0f, 0xb6, 0xc1, 0x48, 0xf7, 0xd0, // ASM: movzx eax,cl; not rax
+                0x89, 0xd2, 0x48, 0x09, 0xd0, 0xc3, // ASM: mov edx,edx; or rax,rdx; ret
+            ],
+            "return ~(uint64_t)a1 | a2;",
+        ),
+        (
+            &[
+                0x41, 0x89, 0xc8, 0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov r8d,ecx; mov eax,3
+                0x85, 0xd2, 0x49, 0x0f, 0x45, 0xc0, // ASM: test edx,edx; cmovne rax,r8
+                0x48, 0xf7, 0xd0, 0xc3, // ASM: not rax; ret
+            ],
+            "return ~(uint64_t)(a2 != 0 ? a1 : 3);",
+        ),
+        (
+            &[
+                0x89, 0xc8, 0x48, 0xf7, 0xd8, // ASM: mov eax,ecx; neg rax
+                0x48, 0x39, 0xd0, 0x0f, 0x92, 0xc0, 0xc3, // ASM: cmp rax,rdx; setb al; ret
+            ],
+            "-(uint64_t)a1 < a2",
+        ),
+        (
+            &[0x8b, 0x01, 0x83, 0xe0, 0x01, 0x48, 0xf7, 0xd8, 0xc3], // ASM: mov eax,[rcx]; and eax,1; neg rax; ret
+            "return -(uint64_t)(*(uint32_t*)a1 & 1);",
+        ),
+        (
+            &[
+                0x8b, 0x01, 0xc1, 0xe8, 0x0c, // ASM: mov eax,[rcx]; shr eax,0xc
+                0x48, 0xff, 0xc0, 0x48, 0xf7, 0xd8, 0xc3, // ASM: inc rax; neg rax; ret
+            ],
+            "return -(uint64_t)((*(uint32_t*)a1 >> 12) + 1);",
+        ),
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// An arm64 `mvn` and `csneg` and a RISC-V `neg` of a whole register a
+/// 32-bit load filled widen the load, and the lift agrees with the machine.
+#[test]
+fn a_loaded_dword_is_widened_first_on_arm64_and_riscv() {
+    use borer_engine::analysis::decompile::verify::{verify, verify_tsv};
+    use borer_engine::program::Arch;
+    for (arch, words, expected) in [
+        (
+            Arch::Arm64,
+            &[
+                0xb940_0000_u32, // ASM: ldr w0,[x0]
+                0xaa20_03e0,     // ASM: mvn x0,x0
+                0xd65f_03c0,     // ASM: ret
+            ][..],
+            "return ~(uint64_t)*(uint32_t*)a1;",
+        ),
+        (
+            Arch::Arm64,
+            &[
+                0xb940_0008, // ASM: ldr w8,[x0]
+                0xf100_003f, // ASM: cmp x1,#0
+                0xda88_0440, // ASM: csneg x0,x2,x8,eq
+                0xd65f_03c0, // ASM: ret
+            ],
+            "-(uint64_t)*(uint32_t*)a1",
+        ),
+        (
+            Arch::RiscV64,
+            &[
+                0x0005_6503, // ASM: lwu a0,0(a0)
+                0x40a0_0533, // ASM: neg a0,a0
+                0x0000_8067, // ASM: ret
+            ],
+            "return -(uint64_t)*(uint32_t*)a1;",
+        ),
+    ] {
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let p = crate::raw::image(arch, &code, &[]);
+        let a = Analysis::compute(&p);
+        let lift = verify(&p, &a, &[0x40_1000], 1);
+        assert_eq!(lift.checked, 1, "{}", verify_tsv(&lift));
+        assert!(lift.mismatches.is_empty(), "{}", verify_tsv(&lift));
+        let text = decompile(&p, &a, &Overlay::default(), 0x40_1000).unwrap_or_default();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// A complement or a negation in 32 bits takes no cast, a load's and one
+/// that goes into a sum among them, and neither does a 64-bit one only the
+/// low bits of are read.
+#[test]
+fn a_dword_negated_in_32_bits_takes_no_cast() {
+    for (code, expected) in [
+        (
+            &[0x89, 0xc8, 0xf7, 0xd0, 0xc3][..], // ASM: mov eax,ecx; not eax; ret
+            "return ~a1;",
+        ),
+        (
+            &[0x89, 0xc8, 0xf7, 0xd8, 0xc3], // ASM: mov eax,ecx; neg eax; ret
+            "return -a1;",
+        ),
+        (
+            &[0x8b, 0x01, 0xf7, 0xd0, 0xc3], // ASM: mov eax,[rcx]; not eax; ret
+            "return ~*(uint32_t*)a1;",
+        ),
+        (
+            &[0x8b, 0x01, 0xf7, 0xd0, 0x01, 0xd0, 0xc3], // ASM: mov eax,[rcx]; not eax; add eax,edx; ret
+            "~*(uint32_t*)a1 + a2",
+        ),
+        (
+            &[0x8b, 0x01, 0x48, 0xf7, 0xd8, 0x83, 0xe0, 0x07, 0xc3], // ASM: mov eax,[rcx]; neg rax; and eax,7; ret
+            "return -*(uint32_t*)a1 & 7;",
+        ),
+        (
+            &[
+                0x8b, 0x01, 0x48, 0xf7, 0xd8, // ASM: mov eax,[rcx]; neg rax
+                0x89, 0x02, 0x31, 0xc0, 0xc3, // ASM: mov [rdx],eax; xor eax,eax; ret
+            ],
+            "*(uint32_t*)a2 = -*(uint32_t*)a1;",
+        ),
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(
+            text.contains(expected) && !text.contains("(uint64_t)"),
+            "{text}"
+        );
+    }
+}

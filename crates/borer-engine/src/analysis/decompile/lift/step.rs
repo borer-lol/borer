@@ -755,7 +755,7 @@ impl Exec<'_, '_> {
                         fold(Op::And, r, Expr::Const(31), bits)
                     }
                     (Op::Shl | Op::Shr | Op::Sar, Expr::Const(n)) => Expr::Const(n & 0x3f),
-                    (_, r) => r,
+                    (_, r) => bits::subtrahend(op, &l, r, bits),
                 };
                 let (l, r) = if bits == 64 && self.bitness() == 64 {
                     (widen64(l), widen64(r))
@@ -913,12 +913,12 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Neg if instr.op_count() == 1 => {
                 let src = self.val(instr, 0);
-                let v = unary(UnOp::Neg, src.clone(), bits);
+                let v = unary(UnOp::Neg, bits::whole(src.clone(), bits), bits);
                 self.flags = Flags::Cmp(Expr::Const(0), src, bits);
                 self.write_op0(instr, v);
             }
             Mnemonic::Not if instr.op_count() == 1 => {
-                let v = unary(UnOp::Not, self.val(instr, 0), bits);
+                let v = unary(UnOp::Not, bits::whole(self.val(instr, 0), bits), bits);
                 self.write_op0(instr, v);
             }
             Mnemonic::Bswap if instr.op_count() == 1 => {
