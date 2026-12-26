@@ -34,8 +34,25 @@ const BUFFER_STARTS: usize = 40;
 /// Most turns a loop takes.
 const COUNT_MAX: u8 = 8;
 
-/// The registers the drawn instructions compute in.
-const POOL: [Register; 3] = [Register::RAX, Register::RCX, Register::RDX];
+/// The bits of a parameter a loop takes its turns from, at most
+/// [`COUNT_MAX`] of them.
+const TURNS_MASK: i32 = 7;
+
+/// The registers the drawn instructions compute in, all lost to a call.
+/// The first three are drawn twice as often in 64-bit code: the others need
+/// a longer encoding, and `r9` on start unset.
+const POOL: &[Register] = &[
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
 
 /// The immediates an instruction takes besides random ones.
 const IMMEDIATES: [i32; 8] = [1, -1, 2, 7, 0x10, 0x7f, -0x80, 0x55];
@@ -177,6 +194,13 @@ pub(super) const SHAPES: &[Code] = &[
     Code::Cmovl_r64_rm64,
     Code::Xchg_rm32_r32,
     Code::Bswap_r32,
+    Code::Mul_rm32,
+    Code::Mul_rm64,
+    Code::Bt_rm32_imm8,
+    Code::Bt_rm64_imm8,
+    Code::Shld_rm32_r32_imm8,
+    Code::Shrd_rm32_r32_imm8,
+    Code::Shrd_rm64_r64_imm8,
 ];
 
 /// What a function is assembled for.
@@ -200,6 +224,14 @@ impl Target {
     /// The width of a register, in bits.
     pub(super) fn bits(self) -> u8 {
         self.arch().word_bits()
+    }
+
+    /// The registers of [`POOL`] the target has.
+    fn pool(self) -> &'static [Register] {
+        match self {
+            Self::X64 => POOL,
+            Self::X86 => &POOL[..3],
+        }
     }
 
     /// The size of a register, in bytes.
@@ -349,6 +381,15 @@ pub(super) enum Operand {
     Imm(i32),
 }
 
+/// How many turns a loop takes.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Turns {
+    /// This many, not zero.
+    Fixed(i32),
+    /// The low bits of a register ([`TURNS_MASK`]), none at zero.
+    Masked(Register),
+}
+
 /// One part of a function's body.
 #[derive(Debug, Clone)]
 pub(super) enum Piece {
@@ -359,18 +400,24 @@ pub(super) enum Piece {
     Call(Register, Register),
     /// A push of the first register, the body, and a pop of the second.
     Push(Register, Register, [Vec<Piece>; 1]),
-    /// The body, run this many times, with the turns left in `rbx`.
-    Loop(i32, [Vec<Piece>; 1]),
+    /// An unsigned division of `rax` by `rcx` at this width, `rdx` cleared
+    /// and the lowest bit of `rcx` set first, so it never faults.
+    Divide(u8),
+    /// The body, run in turns, with those left in `rbx`.
+    Loop(Turns, [Vec<Piece>; 1]),
     /// A conditional jump over the first body to the second.
     If(Code, [Vec<Piece>; 2]),
+    /// A conditional jump over the body and a return. It stands in no push
+    /// and no loop, whose stack it would have to give back.
+    Return(Code, [Vec<Piece>; 1]),
 }
 
 impl Piece {
     /// The bodies inside.
     pub(super) fn arms(&self) -> &[Vec<Self>] {
         match self {
-            Self::Op(_) | Self::Call(..) => &[],
-            Self::Push(_, _, arms) | Self::Loop(_, arms) => arms,
+            Self::Op(_) | Self::Call(..) | Self::Divide(_) => &[],
+            Self::Push(_, _, arms) | Self::Loop(_, arms) | Self::Return(_, arms) => arms,
             Self::If(_, arms) => arms,
         }
     }
@@ -378,8 +425,8 @@ impl Piece {
     /// The bodies inside, to change.
     pub(super) fn arms_mut(&mut self) -> &mut [Vec<Self>] {
         match self {
-            Self::Op(_) | Self::Call(..) => &mut [],
-            Self::Push(_, _, arms) | Self::Loop(_, arms) => arms,
+            Self::Op(_) | Self::Call(..) | Self::Divide(_) => &mut [],
+            Self::Push(_, _, arms) | Self::Loop(_, arms) | Self::Return(_, arms) => arms,
             Self::If(_, arms) => arms,
         }
     }
@@ -405,9 +452,15 @@ impl Piece {
                 out.push_str(" call");
                 return;
             }
+            Self::Divide(_) => {
+                out.push_str(" divide");
+                return;
+            }
             Self::Push(..) => " push",
-            Self::Loop(..) => " loop",
+            Self::Loop(Turns::Fixed(_), _) => " loop",
+            Self::Loop(Turns::Masked(_), _) => " count",
             Self::If(..) => " if",
+            Self::Return(..) => " return",
         };
         out.push_str(name);
         for (n, arm) in self.arms().iter().enumerate() {
@@ -456,7 +509,7 @@ impl Function {
     /// which no compiler writes and no text can state.
     fn emit(&self) -> Option<(Vec<Instruction>, u8)> {
         let t = self.target;
-        let mut e = Emitter::new(t, self.frame);
+        let mut e = Emitter::new(self);
         let mut held = 0;
         if self.pointer {
             e.raw(t.push(Register::RSI));
@@ -490,12 +543,7 @@ impl Function {
             }
         }
         e.body(&self.body);
-        if self.frame {
-            e.raw(t.give(t.frame()));
-        }
-        if self.pointer {
-            e.raw(t.pop(Register::RSI));
-        }
+        e.leave();
         e.finish()
     }
 
@@ -562,10 +610,12 @@ impl State {
     /// * `i` - The instruction, about to run in this state.
     /// * `n` - Its operand that writes the register.
     fn computed(&self, i: &Instruction, n: u32) -> u8 {
-        let bits = match i.op_register(n).size() {
-            1 => 8,
-            2 => 16,
-            4 => 32,
+        let to = i.op_register(n);
+        let bits = match (to, to.size()) {
+            (Register::AH | Register::CH | Register::DH, _) => return 16,
+            (_, 1) => 8,
+            (_, 2) => 16,
+            (_, 4) => 32,
             _ => 64,
         };
         let copied = |from: u32| match i.op_kind(from) {
@@ -611,6 +661,8 @@ fn least_width(v: u64, bits: u8) -> u8 {
 struct Emitter {
     /// What the code runs on.
     target: Target,
+    /// Whether the function keeps a pointer in `rsi`.
+    pointer: bool,
     /// Whether the function has slots.
     frame: bool,
     /// The instructions, each at an address of its own ([`Emitter::here`])
@@ -622,7 +674,10 @@ struct Emitter {
     calls: Vec<usize>,
     /// What is set here.
     state: State,
-    /// Whether every read so far was of something set.
+    /// The fewest bits of `rax` computed at a return so far.
+    returned: u8,
+    /// Whether every read so far was of something set, and every return
+    /// outside a push and a loop.
     sound: bool,
     /// Says what registers an instruction reads and writes.
     uses: InstructionInfoFactory,
@@ -633,13 +688,19 @@ impl Emitter {
     ///
     /// # Arguments
     ///
-    /// * `target` - What the code runs on.
-    /// * `frame` - Whether the function has slots.
-    fn new(target: Target, frame: bool) -> Self {
-        let regs = POOL.iter().fold(bit(Register::RSP), |m, r| m | bit(*r));
+    /// * `f` - The function.
+    fn new(f: &Function) -> Self {
+        let third = match f.target {
+            Target::X64 => bit(Register::R8),
+            Target::X86 => 0,
+        };
+        let regs = [Register::RAX, Register::RCX, Register::RDX, Register::RSP]
+            .iter()
+            .fold(third, |m, r| m | bit(*r));
         Self {
-            target,
-            frame,
+            target: f.target,
+            pointer: f.pointer,
+            frame: f.frame,
             code: Vec::new(),
             depth: 0,
             calls: Vec::new(),
@@ -648,6 +709,7 @@ impl Emitter {
                 flags: 0,
                 widths: [f.target.bits(); 16],
             },
+            returned: 64,
             sound: true,
             uses: InstructionInfoFactory::new(),
         }
@@ -703,6 +765,12 @@ impl Emitter {
                 widths[i.op_register(n).full_register().number()] = self.state.computed(&i, n);
             }
         }
+        if matches!(i.mnemonic(), Mnemonic::Mul | Mnemonic::Div) {
+            let bits = general(i.code().op_code().op_kind(0)).map_or(0, |(bits, _)| bits);
+            for r in [Register::RAX, Register::RDX] {
+                widths[r.number()] = bits;
+            }
+        }
         for used in info.used_registers() {
             let r = used.register();
             if !r.is_gpr() {
@@ -746,14 +814,65 @@ impl Emitter {
                     self.op(t.pop(*to));
                     self.state.widths[to.number()] = pushed;
                 }
-                Piece::Loop(count, [inner]) => self.turns(*count, inner),
+                Piece::Divide(bits) => self.divide(*bits),
+                Piece::Loop(turns, [inner]) => self.turns(*turns, inner),
                 Piece::If(jump, [then, other]) => self.either(*jump, then, other),
+                Piece::Return(jump, [inner]) => self.early(*jump, inner),
             }
         }
     }
 
-    /// Adds a call of the second function, which leaves `rax` set and
-    /// `rcx`, `rdx` and the flags not.
+    /// Adds a division that cannot fault ([`Piece::Divide`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - Its width, 32 or 64.
+    fn divide(&mut self, bits: u8) {
+        let (or, div) = if bits == 64 {
+            (Code::Or_rm64_imm8, Code::Div_rm64)
+        } else {
+            (Code::Or_rm32_imm8, Code::Div_rm32)
+        };
+        let divisor = Operand::Reg(sized_register(Register::RCX, bits));
+        let edx = Operand::Reg(Register::EDX);
+        self.op(build(or, &[divisor, Operand::Imm(1)]));
+        self.op(build(Code::Xor_r32_rm32, &[edx, edx]));
+        self.op(build(div, &[divisor]));
+    }
+
+    /// Gives back what the function took and returns.
+    fn leave(&mut self) {
+        let t = self.target;
+        if self.frame {
+            self.raw(t.give(t.frame()));
+        }
+        if self.pointer {
+            self.raw(t.pop(Register::RSI));
+        }
+        self.raw(ret(t));
+        let width = self.state.widths[Register::RAX.number()];
+        self.returned = self.returned.min(width);
+    }
+
+    /// Adds a return some paths jump over.
+    ///
+    /// # Arguments
+    ///
+    /// * `jump` - The jump over it.
+    /// * `inner` - What runs before it returns.
+    fn early(&mut self, jump: Code, inner: &[Piece]) {
+        self.sound &= self.depth == 0;
+        let over = self.code.len();
+        self.op(branch(jump));
+        let before = self.state;
+        self.body(inner);
+        self.leave();
+        self.state = before;
+        self.land(over);
+    }
+
+    /// Adds a call of the second function, which leaves `rax` set and the
+    /// rest of [`POOL`] and the flags not.
     ///
     /// # Arguments
     ///
@@ -777,7 +896,7 @@ impl Emitter {
         self.calls.push(self.code.len());
         self.raw(branch(t.code(Code::Call_rel32_64, Code::Call_rel32_32)));
         self.raw(t.give(given));
-        self.state.regs &= !(bit(Register::RCX) | bit(Register::RDX));
+        self.state.regs &= !POOL.iter().fold(0, |m, r| m | bit(*r));
         self.state.regs |= bit(Register::RAX);
         self.state.flags = 0;
         self.state.widths = [0; 16];
@@ -791,15 +910,27 @@ impl Emitter {
     ///
     /// # Arguments
     ///
-    /// * `count` - How many turns.
+    /// * `turns` - How many turns.
     /// * `inner` - The body.
-    fn turns(&mut self, count: i32, inner: &[Piece]) {
+    fn turns(&mut self, turns: Turns, inner: &[Piece]) {
         let t = self.target;
         let ebx = Operand::Reg(Register::EBX);
         let outer = self.state.regs;
         self.raw(t.push(Register::RBX));
         self.depth += t.word();
-        self.raw(build(Code::Mov_r32_imm32, &[ebx, Operand::Imm(count)]));
+        let none = match turns {
+            Turns::Fixed(count) => {
+                self.raw(build(Code::Mov_r32_imm32, &[ebx, Operand::Imm(count)]));
+                None
+            }
+            Turns::Masked(r) => {
+                let from = Operand::Reg(sized_register(r, 32));
+                self.op(build(Code::Mov_r32_rm32, &[ebx, from]));
+                self.raw(build(Code::And_rm32_imm8, &[ebx, Operand::Imm(TURNS_MASK)]));
+                self.raw(branch(t.code(Code::Je_rel8_64, Code::Je_rel8_32)));
+                Some(self.code.len() - 1)
+            }
+        };
         let (top, target) = (self.code.len(), self.here());
         let start = State {
             regs: outer | bit(Register::RBX),
@@ -816,6 +947,10 @@ impl Emitter {
         let mut back = branch(t.code(Code::Jne_rel8_64, Code::Jne_rel8_32));
         back.set_near_branch64(target);
         self.raw(back);
+        if let Some(none) = none {
+            self.land(none);
+            self.state = self.state.met(start);
+        }
         self.depth -= t.word();
         self.raw(t.pop(Register::RBX));
         self.state.regs &= !bit(Register::RBX) | outer;
@@ -848,8 +983,8 @@ impl Emitter {
         self.state = self.state.met(after);
     }
 
-    /// Returns from the function and adds the second one, which subtracts
-    /// its second 32-bit argument from its first, if anything calls it.
+    /// Adds the second function, which subtracts its second 32-bit argument
+    /// from its first, if anything calls it.
     ///
     /// # Returns
     ///
@@ -857,9 +992,6 @@ impl Emitter {
     /// something not set.
     fn finish(mut self) -> Option<(Vec<Instruction>, u8)> {
         let t = self.target;
-        let mut ret = Instruction::default();
-        ret.set_code(t.code(Code::Retnq, Code::Retnd));
-        self.raw(ret);
         if !self.calls.is_empty() {
             for at in std::mem::take(&mut self.calls) {
                 self.land(at);
@@ -871,11 +1003,19 @@ impl Emitter {
             let eax = Operand::Reg(Register::EAX);
             self.raw(build(Code::Mov_r32_rm32, &[eax, first]));
             self.raw(build(Code::Sub_r32_rm32, &[eax, second]));
-            self.raw(ret);
+            self.raw(ret(t));
         }
-        self.sound
-            .then_some((self.code, self.state.widths[Register::RAX.number()]))
+        self.sound.then_some((self.code, self.returned))
     }
+}
+
+/// A return.
+///
+/// # Arguments
+///
+/// * `target` - What it runs on.
+fn ret(target: Target) -> Instruction {
+    build(target.code(Code::Retnq, Code::Retnd), &[])
 }
 
 /// A near branch to nowhere yet.
@@ -957,7 +1097,13 @@ fn immediate_kind(kind: OpCodeOperandKind) -> OpKind {
 fn is_shift(code: Code) -> bool {
     matches!(
         code.mnemonic(),
-        Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror
+        Mnemonic::Shl
+            | Mnemonic::Shr
+            | Mnemonic::Sar
+            | Mnemonic::Rol
+            | Mnemonic::Ror
+            | Mnemonic::Shld
+            | Mnemonic::Shrd
     )
 }
 
@@ -1030,7 +1176,8 @@ pub(super) fn draw(target: Target, seed: u64) -> Function {
 /// * `f` - The function it is for.
 /// * `nest` - How many levels deep it may go; zero draws an instruction.
 fn draw_piece(rng: &mut Rng, f: &Function, nest: usize) -> Piece {
-    let kind = if nest == 0 { 4 } else { rng.below(8) };
+    let kind = if nest == 0 { 6 } else { rng.below(12) };
+    let pool = f.target.pool();
     let arm = |rng: &mut Rng| {
         let pieces = 1 + rng.below(3);
         (0..pieces)
@@ -1049,11 +1196,20 @@ fn draw_piece(rng: &mut Rng, f: &Function, nest: usize) -> Piece {
             Piece::If(f.target.code(x64, x86), [then, other])
         }
         1 => {
-            let count = draw_count(rng, COUNT_MAX);
-            Piece::Loop(count, [arm(rng)])
+            let turns = if rng.below(2) == 0 {
+                Turns::Fixed(draw_count(rng, COUNT_MAX))
+            } else {
+                Turns::Masked(rng.pick(pool))
+            };
+            Piece::Loop(turns, [arm(rng)])
         }
-        2 => Piece::Push(rng.pick(&POOL), rng.pick(&POOL), [arm(rng)]),
-        3 => Piece::Call(rng.pick(&POOL), rng.pick(&POOL)),
+        2 => Piece::Push(rng.pick(pool), rng.pick(pool), [arm(rng)]),
+        3 => Piece::Call(rng.pick(pool), rng.pick(pool)),
+        4 => Piece::Divide(rng.pick(&[32, f.target.bits()])),
+        5 => {
+            let (x64, x86) = rng.pick(&JUMPS);
+            Piece::Return(f.target.code(x64, x86), [arm(rng)])
+        }
         _ => Piece::Op(draw_op(rng, f)),
     }
 }
@@ -1068,24 +1224,53 @@ fn draw_count(rng: &mut Rng, most: u8) -> i32 {
     1 + i32::from(lo8(rng.next()) % most)
 }
 
-/// Draws one instruction of [`SHAPES`] the target has.
+/// Draws one instruction of [`SHAPES`] the target has. Operands that do not
+/// go together, as `ah` beside `r8`, do not encode and are drawn again.
 ///
 /// # Arguments
 ///
 /// * `rng` - The draws.
 /// * `f` - The function it is for.
 fn draw_op(rng: &mut Rng, f: &Function) -> Instruction {
-    let code = loop {
+    loop {
         let code = rng.pick(SHAPES);
-        if runs(code, f.target) {
-            break code;
+        if !runs(code, f.target) {
+            continue;
         }
-    };
-    let form = code.op_code();
-    let operands: Vec<Operand> = (0..form.op_count())
-        .map(|n| draw_operand(rng, f, code, form.op_kind(n)))
-        .collect();
-    build(code, &operands)
+        let form = code.op_code();
+        let operands: Vec<Operand> = (0..form.op_count())
+            .map(|n| draw_operand(rng, f, code, form.op_kind(n)))
+            .collect();
+        let i = build(code, &operands);
+        if crate::patch::assemble(&[i], ENTRY, u32::from(f.target.bits())).is_ok() {
+            return i;
+        }
+    }
+}
+
+/// Draws a register of the pool at a width: for a byte of one of the first
+/// three, its second byte one time in four.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `pool` - The registers.
+/// * `bits` - The width.
+fn draw_register(rng: &mut Rng, pool: &[Register], bits: u8) -> Register {
+    let r = rng.pick(pool);
+    if bits != 8 {
+        return sized_register(r, bits);
+    }
+    match r {
+        Register::RAX if rng.below(4) == 0 => Register::AH,
+        Register::RCX if rng.below(4) == 0 => Register::CH,
+        Register::RDX if rng.below(4) == 0 => Register::DH,
+        Register::R8 => Register::R8L,
+        Register::R9 => Register::R9L,
+        Register::R10 => Register::R10L,
+        Register::R11 => Register::R11L,
+        _ => sized_register(r, bits),
+    }
 }
 
 /// Tells whether a target has an instruction.
@@ -1115,7 +1300,7 @@ fn draw_operand(rng: &mut Rng, f: &Function, code: Code, kind: OpCodeOperandKind
             0..=3 if memory => draw_memory(rng, f, bits),
             _ => None,
         }
-        .unwrap_or_else(|| Operand::Reg(sized_register(rng.pick(&POOL), bits)));
+        .unwrap_or_else(|| Operand::Reg(draw_register(rng, f.target.pool(), bits)));
     }
     let small = if rng.below(2) == 0 {
         rng.pick(&IMMEDIATES)
@@ -1125,8 +1310,8 @@ fn draw_operand(rng: &mut Rng, f: &Function, code: Code, kind: OpCodeOperandKind
     match kind {
         OpCodeOperandKind::cl => Operand::Reg(Register::CL),
         OpCodeOperandKind::mem => f.target.indexed(
-            rng.pick(&POOL),
-            Some((rng.pick(&POOL), rng.pick(&[1, 2, 4, 8]))),
+            rng.pick(f.target.pool()),
+            Some((rng.pick(f.target.pool()), rng.pick(&[1, 2, 4, 8]))),
             i64::from(small).cast_unsigned(),
         ),
         OpCodeOperandKind::imm8 if is_shift(code) => {

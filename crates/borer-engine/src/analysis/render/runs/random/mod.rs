@@ -17,7 +17,7 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use check::{Family, Seen, Side, check};
-use generate::{Function, INPUTS, Operand, Piece, SHAPES, Target, build, draw, runs};
+use generate::{Function, INPUTS, Operand, Piece, SHAPES, Target, Turns, build, draw, runs};
 use report::{Change, Record, causes, shown, shrink, sweep, work};
 
 use crate::analysis::striped;
@@ -152,7 +152,17 @@ fn every_shape_is_drawn() {
             .filter(|(t, _)| *t == target)
             .flat_map(|(_, shape)| shape.split(' '))
             .collect();
-        for word in ["if", "else", "loop", "push", "call", "Mov_r32_rm32[]"] {
+        for word in [
+            "if",
+            "else",
+            "loop",
+            "count",
+            "push",
+            "call",
+            "divide",
+            "return",
+            "Mov_r32_rm32[]",
+        ] {
             assert!(drawn.contains(word), "{target} never draws {word}");
         }
         for code in SHAPES.iter().filter(|c| runs(**c, target)) {
@@ -330,6 +340,11 @@ fn a_copy_keeps_the_width_of_what_it_copies() {
     assert_eq!(width(vec![sum().body[0].clone(), copy]), 32);
     let whole = t.load(Register::RAX, t.reg(Register::RDX));
     assert_eq!(width(vec![Piece::Op(whole)]), 64);
+    let ah = Operand::Reg(Register::AH);
+    assert_eq!(
+        width(vec![Piece::Op(build(Code::Mov_r8_rm8, &[ah, dl]))]),
+        16
+    );
     for (value, bits) in [(0x1234_5678, 32), (0x1234, 16), (-1, 8), (0x80, 8)] {
         let load = build(Code::Mov_r32_imm32, &[eax, Operand::Imm(value)]);
         assert_eq!(width(vec![Piece::Op(load)]), bits, "{value:#x}");
@@ -350,7 +365,7 @@ fn shrinking_keeps_only_what_matters() {
         Code::Je_rel8_64,
         [vec![op(Code::Sub_r64_rm64)], vec![op(Code::Imul_r64_rm64)]],
     );
-    let around = Piece::Loop(3, [vec![op(Code::Add_r64_rm64), inner]]);
+    let around = Piece::Loop(Turns::Fixed(3), [vec![op(Code::Add_r64_rm64), inner]]);
     let f = Function {
         target: t,
         pointer: true,
