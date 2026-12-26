@@ -7,6 +7,9 @@ use super::*;
 /// Tells whether an assignment's target is part of one of the function's own
 /// locals (`*(uint32_t*)&local_40`, or a constant element of one).
 ///
+/// A slot is named by its offset in hexadecimal, so a data symbol such as
+/// `local_counter` is none.
+///
 /// # Arguments
 ///
 /// * `lhs` - The text left of the assignment.
@@ -22,7 +25,7 @@ fn into_local(lhs: &str) -> bool {
         Some((name, at)) if parse_const(at).is_some() => name,
         _ => slot,
     };
-    name.starts_with("local_") && is_ident(name)
+    crate::analysis::protos::local_depth(name).is_some()
 }
 
 /// Summarizes what a body mutates, from its cleaned text.

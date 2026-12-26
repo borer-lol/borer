@@ -452,6 +452,7 @@ fn the_effects_leave_out_stores_to_the_functions_own_locals() {
     assert_eq!(effects_line(own), None);
     for outside in [
         "*(uint32_t*)local_40 = 1;",
+        "*(uint32_t*)&local_counter = 1;",
         "*(uint32_t*)(*(uint64_t*)&local_40 + 8) = 1;",
         "*(uint32_t*)&local_8c[rax] = 1;",
         "*(uint32_t*)*(uint64_t*)&local_40 = 1;",
