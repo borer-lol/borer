@@ -492,35 +492,31 @@ impl Store {
         self.chunk(key).is_some_and(|c| c.dirty & (1 << k) != 0)
     }
 
-    /// Whether any byte in `range` was written outside the stack.
+    /// Whether any byte in `range` was written outside the stack or set up
+    /// before the run, so code there is not the image's.
     ///
     /// # Arguments
     ///
     /// * `range` - The addresses, start included, end excluded.
-    pub(super) fn any_dirty(&self, range: Range<u64>) -> bool {
-        if range.is_empty() {
-            return false;
-        }
-        let (first, _) = place(range.start);
-        let (last, _) = place(range.end - 1);
-        self.shown(first..=last).any(|(key, c)| {
-            (0..8).any(|k| c.dirty & (1 << k) != 0 && range.contains(&address(key, k)))
-        })
+    pub(super) fn any_changed(&self, range: Range<u64>) -> bool {
+        self.any_marked(range, |c| c.dirty | c.patched)
     }
 
-    /// Whether any byte in `range` was set up before the run.
+    /// Whether any byte in `range` has a mark.
     ///
     /// # Arguments
     ///
     /// * `range` - The addresses, start included, end excluded.
-    pub(super) fn any_patched(&self, range: Range<u64>) -> bool {
+    /// * `marks` - The marked bytes of a chunk, a bit each.
+    fn any_marked(&self, range: Range<u64>, marks: impl Fn(&Chunk) -> u8) -> bool {
         if range.is_empty() {
             return false;
         }
         let (first, _) = place(range.start);
         let (last, _) = place(range.end - 1);
         self.shown(first..=last).any(|(key, c)| {
-            (0..8).any(|k| c.patched & (1 << k) != 0 && range.contains(&address(key, k)))
+            let set = marks(c);
+            set != 0 && (0..8).any(|k| set & (1 << k) != 0 && range.contains(&address(key, k)))
         })
     }
 
@@ -601,7 +597,42 @@ impl super::Emulator<'_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
+    use std::ops::Range;
+
     use super::Store;
+
+    impl Store {
+        /// Whether any byte in `range` was written outside the stack.
+        fn any_dirty(&self, range: Range<u64>) -> bool {
+            self.any_marked(range, |c| c.dirty)
+        }
+
+        /// Whether any byte in `range` was set up before the run.
+        fn any_patched(&self, range: Range<u64>) -> bool {
+            self.any_marked(range, |c| c.patched)
+        }
+    }
+
+    /// A window is changed exactly when a byte in it is dirty or patched,
+    /// in a shared layer, a poked run and a store's own chunks alike.
+    #[test]
+    fn a_changed_window_holds_a_dirty_or_a_patched_byte() {
+        let mut s = Store::default();
+        s.set(0x1003, 1, true);
+        s.poke(0x1021, 2);
+        s.plant(0x1040, [3; 9]);
+        s.freeze();
+        s.poke_run(0x1066, &[4; 5]);
+        s.set(0x1090, 5, true);
+        s.set(0x10a0, 6, false);
+        for at in 0xff0..0x10c0u64 {
+            let byte = [0x1003, 0x1021, 0x1090].contains(&at) || (0x1066..0x106b).contains(&at);
+            assert_eq!(s.any_changed(at..at + 1), byte, "{at:#x}");
+            let window = at..at + 16;
+            let either = s.any_dirty(window.clone()) || s.any_patched(window.clone());
+            assert_eq!(s.any_changed(window), either, "{at:#x}");
+        }
+    }
 
     /// A way of writing one byte to a store at an address.
     type Write = fn(&mut Store, u64);

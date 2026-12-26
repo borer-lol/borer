@@ -34,7 +34,7 @@ use super::super::expr::{Flags, Key};
 use super::super::lift::{Callee, EffectKind};
 use super::super::liveness::WHOLE;
 use super::term::{self, Term};
-use super::{Bench, Claim, End, Function, Replay, Replayed, Transfer, Trial, low, mix};
+use super::{Bench, Claim, End, Function, Near, Replay, Replayed, Rig, Transfer, Trial, low, mix};
 use crate::analysis::BasicBlock;
 use crate::analysis::render::preserving_helper;
 use crate::emulate::Stop;
@@ -168,14 +168,21 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     ///
     /// # Arguments
     ///
-    /// * `emu` - The machine, stopped before the branch.
+    /// * `emu` - The machine, stopped before the branch: its registers,
+    ///   flags and memory stay as they are.
     /// * `end` - How the block ends.
-    pub(super) fn taken(emu: &L::Rig<'p>, end: End<L::Insn>) -> Option<bool> {
+    pub(super) fn taken(emu: &mut L::Rig<'p>, end: End<L::Insn>) -> Option<bool> {
         match end.last().map(|jcc| (jcc, L::transfer(&jcc))) {
             Some((jcc, Transfer::Branch { target, next }))
                 if matches!(end, End::Branch(_)) && target != next =>
             {
-                let mut step = emu.clone();
+                let mut copy;
+                let step = if emu.only_jumps(L::start(&jcc)) {
+                    emu
+                } else {
+                    copy = emu.clone();
+                    &mut copy
+                };
                 step.set_budget(1);
                 step.stop_at(Some(target));
                 match step.run(L::start(&jcc)).stop {
@@ -438,11 +445,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         out: &mut Replayed,
     ) {
         let w = self.w;
+        let near = if t.called || t.text.lost_all {
+            Near::default()
+        } else {
+            let own = t.text.mem.keys().chain(&t.pending).chain(&t.written);
+            Near::of(own, low(self.width))
+        };
         for &s in self.succs.get(t.b).map_or(&[][..], Vec::as_slice) {
             if !w.processed.get(s).copied().unwrap_or(false) {
                 continue;
             }
-            self.successor(t, start, at, s, out);
+            self.successor(t, start, at, s, &near, out);
             let Some((k, c, n)) = w.assumes.get(s).copied().flatten() else {
                 continue;
             };

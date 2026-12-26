@@ -216,8 +216,8 @@ fn the_rules_measured_on_real_binaries() {
             let starts = f.blocks.iter().map(|b| b.start).collect();
             let mut ctx = new_ctx(&p, &a, &overlay, f, bitness, starts, &[]);
             ctx.symbolic_only = true;
-            ctx.flag_readers = vec![false; f.blocks.len()];
-            ctx.rebase_flags = vec![None; f.blocks.len()];
+            ctx.flag_readers = std::sync::Arc::new(vec![false; f.blocks.len()]);
+            ctx.rebase_flags = std::sync::Arc::new(vec![None; f.blocks.len()]);
             for block in &f.blocks {
                 let mut instrs = Vec::new();
                 let mut va = block.start;

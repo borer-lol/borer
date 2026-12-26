@@ -8,7 +8,8 @@ use crate::isa::x86::OpAccess;
 ///
 /// It touches general registers only, takes no `lock`, reads memory no
 /// wider than a word, and reaches through `fs` or `gs` only to read a field
-/// of the thread block the machine plants ([`reads_field`]).
+/// of the thread block the machine plants ([`reads_field`]), which takes a
+/// segment prefix naming it.
 ///
 /// # Arguments
 ///
@@ -20,8 +21,9 @@ fn integer(
     info: &mut InstructionInfoFactory,
     thread: Option<&ThreadBlock>,
 ) -> bool {
-    let field = reads_field(i, info, thread);
-    let segment = |r: Register| !field && matches!(r, Register::FS | Register::GS);
+    let threaded = |r: Register| matches!(r, Register::FS | Register::GS);
+    let field = threaded(i.segment_prefix()) && reads_field(i, info, thread);
+    let segment = |r: Register| !field && threaded(r);
     if i.has_lock_prefix() || segment(i.segment_prefix()) {
         return false;
     }
@@ -188,8 +190,43 @@ fn scalar_float(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
         })
 }
 
+/// Whether an instruction that sets the flags is a float compare
+/// (`comiss` and its kin), `None` for one that leaves the flags alone.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn sets_float_flags(i: &Instruction) -> Option<bool> {
+    (i.rflags_modified() != 0).then(|| {
+        matches!(
+            i.mnemonic(),
+            Mnemonic::Comiss
+                | Mnemonic::Ucomiss
+                | Mnemonic::Comisd
+                | Mnemonic::Ucomisd
+                | Mnemonic::Vcomiss
+                | Mnemonic::Vucomiss
+                | Mnemonic::Vcomisd
+                | Mnemonic::Vucomisd
+        )
+    })
+}
+
+/// Whether the flags some instructions set are of float compares: `None`
+/// where both a float compare and another instruction set them, `false`
+/// where nothing does.
+///
+/// # Arguments
+///
+/// * `code` - The instructions.
+pub(super) fn float_flags(code: &[Instruction]) -> Option<bool> {
+    let mut setters = code.iter().filter_map(sets_float_flags);
+    let first = setters.next().unwrap_or(false);
+    setters.all(|float| float == first).then_some(first)
+}
+
 /// The instructions of a block that set the flags, each as its address
-/// and whether it was a float compare (`comiss` and its kin), beside the
+/// and whether it was a float compare ([`sets_float_flags`]), beside the
 /// addresses of those that read them.
 ///
 /// The lifter writes a float compare's condition as a `Cmp` no differently
@@ -205,23 +242,7 @@ fn scalar_float(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
 pub(super) fn flag_setters(code: &[Instruction]) -> (Vec<(u64, bool)>, Vec<u64>) {
     (
         code.iter()
-            .filter(|i| i.rflags_modified() != 0)
-            .map(|i| {
-                (
-                    i.ip(),
-                    matches!(
-                        i.mnemonic(),
-                        Mnemonic::Comiss
-                            | Mnemonic::Ucomiss
-                            | Mnemonic::Comisd
-                            | Mnemonic::Ucomisd
-                            | Mnemonic::Vcomiss
-                            | Mnemonic::Vucomiss
-                            | Mnemonic::Vcomisd
-                            | Mnemonic::Vucomisd
-                    ),
-                )
-            })
+            .filter_map(|i| Some((i.ip(), sets_float_flags(i)?)))
             .collect(),
         code.iter()
             .filter(|i| i.rflags_read() != 0)

@@ -152,7 +152,7 @@ pub(in crate::analysis::decompile) fn settle_slots(
     widen_slots(recorded);
     ctx.handler_slots = read_by_funclets(ctx, recorded, plan)?;
     let mut succs = Cow::Borrowed(succs);
-    for root in &ctx.eh_roots {
+    for root in ctx.eh_roots.iter() {
         for &p in &root.feeders {
             succs.to_mut()[p].push(root.block);
         }

@@ -1312,7 +1312,7 @@ fn straight_line(
 ///
 /// * `instrs` - The block's instructions.
 /// * `width` - The register width, 32 or 64.
-pub(super) fn written_registers(instrs: &[Instruction], width: u8) -> Vec<Register> {
+fn written_registers(instrs: &[Instruction], width: u8) -> Vec<Register> {
     let mut written = Vec::new();
     let mut info = InstructionInfoFactory::new();
     for i in instrs {
@@ -1430,8 +1430,8 @@ pub(super) fn function_ctx<'a>(
     let bitness = program.arch.isa().map_or(64, Isa::bits);
     let mut ctx = new_ctx(program, analysis, overlay, f, bitness, starts, &[]);
     ctx.symbolic_only = true;
-    ctx.flag_readers = vec![false; f.blocks.len()];
-    ctx.rebase_flags = vec![None; f.blocks.len()];
+    ctx.flag_readers = std::sync::Arc::new(vec![false; f.blocks.len()]);
+    ctx.rebase_flags = std::sync::Arc::new(vec![None; f.blocks.len()]);
     ctx
 }
 

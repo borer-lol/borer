@@ -354,7 +354,7 @@ impl Emulator<'_> {
             entries.push(entry);
             let start = align16(at);
             let end = self.plant_dll_image(start, m, &layout);
-            self.modules.insert(start, m.dll.clone());
+            std::sync::Arc::make_mut(&mut self.modules).insert(start, m.dll.clone());
             self.plant(entry + layout.dll_base, start, word);
             self.plant(
                 entry + layout.image_size,
@@ -433,7 +433,7 @@ impl Emulator<'_> {
             };
             let layout = self.layout();
             self.plant_dll_image(at, &module, &layout);
-            self.modules.insert(at, module.dll);
+            std::sync::Arc::make_mut(&mut self.modules).insert(at, module.dll);
         }
         at
     }

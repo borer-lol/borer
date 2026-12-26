@@ -41,15 +41,16 @@ use super::super::lift::{
 };
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
-    written_registers,
 };
 use super::super::{Ctx, new_ctx};
+use super::frame::{self, Near};
+use super::subset::float_flags;
 use super::term::{
     self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
 };
 use super::{
-    Bench, Code, End, Function, Replay, Rig, Transfer, covering, edge, floating, lose_frame_writes,
-    op_width, overwritten_first, strays, value_lane,
+    Bench, Code, End, Function, Replay, Rig, Transfer, edge, floating, lose_frame_writes, op_width,
+    strays, value_lane,
 };
 use crate::analysis::BasicBlock;
 use crate::fxmap::{FxHashMap, FxHashSet};
@@ -228,8 +229,8 @@ fn spend(fuel: &Cell<usize>, t: &Term) -> Result<(), Why> {
 /// One byte of memory as a side holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Byte {
-    /// Byte `i` of a value, little-endian.
-    Of(Term, u8),
+    /// Byte `i` of a value, little-endian, which every byte of it shares.
+    Of(Rc<Term>, u8),
     /// The byte memory held at this address where the block started.
     Was(u64),
     /// A byte no state of the replay reads.
@@ -321,7 +322,7 @@ fn assemble(bytes: &[Byte], mask: u64) -> Term {
                 && usize::from(*k) + n <= 8 =>
         {
             let shifted = if *k == 0 {
-                t.clone()
+                Term::clone(t)
             } else {
                 term::bin(Op::Shr, 64, t, &Term::Const(8 * u64::from(*k)))
             };
@@ -774,6 +775,7 @@ impl Sym<'_> {
             return;
         }
         let undef = *value == Term::Undef;
+        let value = Rc::new(value.clone());
         for i in 0..n {
             let a = at.wrapping_add(i) & self.mask();
             if undef {
@@ -781,7 +783,7 @@ impl Sym<'_> {
             } else {
                 self.mem.insert(
                     a,
-                    Byte::Of(value.clone(), u8::try_from(i).unwrap_or(u8::MAX)),
+                    Byte::Of(Rc::clone(&value), u8::try_from(i).unwrap_or(u8::MAX)),
                 );
                 self.lost.remove(&a);
             }
@@ -1542,7 +1544,7 @@ impl Machine {
 
 /// One claim as two terms: what the text says and what the machine holds,
 /// compared in the low bits.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Claimed {
     /// The text's side.
     text: Term,
@@ -1553,6 +1555,9 @@ struct Claimed {
 }
 
 /// Decides a block from its claims.
+///
+/// A claim made twice is searched once, and a state found twice is given
+/// once, since a repeat changes no answer.
 ///
 /// # Arguments
 ///
@@ -1578,11 +1583,16 @@ fn decide(claims: &[Claimed], width: u8, owned: Owned) -> Proof {
         });
     }
     if !differ.is_empty() {
-        let found: Vec<FxHashMap<Key, u64>> = differ
-            .iter()
-            .take(SEARCHED_CLAIMS)
-            .filter_map(|c| search(c, width, owned))
-            .collect();
+        differ.truncate(SEARCHED_CLAIMS);
+        let mut found: Vec<FxHashMap<Key, u64>> = Vec::new();
+        for (i, c) in differ.iter().enumerate() {
+            if !differ[..i].contains(c)
+                && let Some(state) = search(c, width, owned)
+                && !found.contains(&state)
+            {
+                found.push(state);
+            }
+        }
         return if found.is_empty() {
             Proof::Unknown("a claim whose two sides the normal form does not equate")
         } else {
@@ -1674,11 +1684,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
 
         let mut base: BTreeMap<u64, Byte> = BTreeMap::new();
         let assumed = w.assumes.get(b).copied().flatten();
-        for (at, i) in assumed
-            .into_iter()
-            .flat_map(|f| self.fact_bytes(b, f.0, f.2, sp0))
-        {
-            base.insert(at, Byte::Of(Term::Const(assumed.map_or(0, |f| f.1)), i));
+        if let Some((k, c, n)) = assumed {
+            let value = Rc::new(Term::Const(c));
+            for (at, i) in self.fact_bytes(b, k, n, sp0) {
+                base.insert(at, Byte::Of(Rc::clone(&value), i));
+            }
         }
         let mut entry: FxHashMap<Key, Term> = FxHashMap::default();
         let narrowed = |entry: &mut FxHashMap<Key, Term>, k: Key, nb: u8| {
@@ -1774,14 +1784,14 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 Key::Global(..) | Key::Tmp(_) | Key::Param(_) => continue,
                 Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => continue,
             };
-            let value = text.wide(e, n)?;
+            let value = Rc::new(text.wide(e, n)?);
             for i in 0..n {
                 let a = at.wrapping_add(i) & mask;
                 pending.insert(a);
-                if value == Term::Undef {
+                if *value == Term::Undef {
                     text.lost.insert(a);
                 } else {
-                    overlay.insert(a, Byte::Of(value.clone(), u8::try_from(i).unwrap_or(0)));
+                    overlay.insert(a, Byte::Of(Rc::clone(&value), u8::try_from(i).unwrap_or(0)));
                 }
             }
         }
@@ -2081,7 +2091,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             entry.flags = shape.clone();
         }
         let (env, probe, branch) = self.lift(code, entry, !whole)?;
-        let written_regs: Vec<Register> = written_registers(code, width);
+        let mut written_regs: Vec<Register> = Vec::new();
         let mut partial: BTreeSet<Register> = BTreeSet::new();
         let mut vectors: BTreeSet<Register> = BTreeSet::new();
         let mut info = InstructionInfoFactory::new();
@@ -2094,15 +2104,17 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     continue;
                 }
                 let r = u.register();
+                let root = if width == 32 {
+                    r.full_register32()
+                } else {
+                    r.full_register()
+                };
+                written_regs.push(root);
                 if r.is_xmm() || r.is_ymm() || r.is_zmm() {
                     vectors.insert(r.full_register());
                 }
                 if r.is_gpr() && r.size() < 4 {
-                    partial.insert(if width == 32 {
-                        r.full_register32()
-                    } else {
-                        r.full_register()
-                    });
+                    partial.insert(root);
                 }
             }
         }
@@ -2116,14 +2128,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             written: &none,
             temps: &probe.temps,
             held: &held,
-            floats: {
-                let setters = <super::super::arch::X86 as Replay>::flag_setters(code).0;
-                match (setters.iter().any(|s| s.1), setters.iter().all(|s| s.1)) {
-                    (true, true) => Some(true),
-                    (false, _) => Some(false),
-                    (true, false) => None,
-                }
-            },
+            floats: float_flags(code),
             lost: &run.lost,
             hidden: &run.hidden,
         };
@@ -2195,10 +2200,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             lifted.eval(addr, EVAL_DEPTH)?;
             let v = lifted.eval(value, EVAL_DEPTH)?;
             spend(&self.proof_nodes, &v)?;
+            let v = Rc::new(v);
             for i in 0..n {
                 bytes.push((
                     a.wrapping_add(i) & mask,
-                    Byte::Of(v.clone(), u8::try_from(i).unwrap_or(0)),
+                    Byte::Of(Rc::clone(&v), u8::try_from(i).unwrap_or(0)),
                 ));
             }
         }
@@ -2214,10 +2220,12 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 None => Term::Undef,
             };
             spend(&self.proof_nodes, &v)?;
+            let v = Rc::new(v);
             for i in 0..n {
-                let byte = match &v {
-                    Term::Undef => Byte::Lost,
-                    v => Byte::Of(v.clone(), u8::try_from(i).unwrap_or(0)),
+                let byte = if *v == Term::Undef {
+                    Byte::Lost
+                } else {
+                    Byte::Of(Rc::clone(&v), u8::try_from(i).unwrap_or(0))
                 };
                 bytes.push((a.wrapping_add(i) & mask, byte));
             }
@@ -2362,8 +2370,6 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 &[],
             );
             ctx.symbolic_only = true;
-            ctx.flag_readers = vec![false; f.blocks.len()];
-            ctx.rebase_flags = vec![None; f.blocks.len()];
             *slot = Some(ctx);
         }
         let ctx: &mut Ctx<'_> = slot.as_mut().ok_or("no lifter")?;
@@ -2580,43 +2586,13 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 bits,
             });
         }
-        let defs = w.defs.get(b);
-        let defined = |off: i64| {
-            defs.is_some_and(|d| covering(d, off).any(|d| w.live.is_live(s, Key::Slot(d))))
+        let sides = frame::Held {
+            text: &|x| text.mem.contains_key(&x),
+            pending: &|x| pending.contains(&x),
+            machine: &|x| machine.written.contains(&x),
+            near: &Near::of(text.mem.keys().chain(pending).chain(&machine.written), mask),
         };
-        let next = self.effects.get(s).map_or(&[][..], Vec::as_slice);
-        let inn = &w.ins[b];
-        let sp0 = text.sp0;
-        let pending_live = |x: u64| {
-            inn.slot_bits.iter().any(|(&p, &bits)| {
-                let lo = sp0.wrapping_add_signed(p) & mask;
-                x.wrapping_sub(lo) & mask < u64::from(bits / 8).max(1)
-                    && inn.vals.contains_key(&Key::Slot(p))
-                    && w.live.is_live(s, Key::Slot(p))
-            })
-        };
-        let floor = sin.sp.unwrap_or(i64::MIN);
-        for (&o, &n) in self.named {
-            if !w.live.is_live(s, Key::Slot(o)) {
-                continue;
-            }
-            let a = sp0.wrapping_add_signed(o) & mask;
-            let bytes: Vec<u64> = (0i64..)
-                .zip(0..n)
-                .map(|(i, _)| (o + i, a.wrapping_add_signed(i) & mask))
-                .filter(|&(off, x)| {
-                    off >= floor
-                        && !covered
-                            .iter()
-                            .any(|&(c, len)| x.wrapping_sub(c) & mask < len)
-                        && (text.mem.contains_key(&x)
-                            || (pending.contains(&x)
-                                && pending_live(x)
-                                && !overwritten_first(next, off, &sin.pointers))
-                            || (machine.written.contains(&x) && defined(off)))
-                })
-                .map(|(_, x)| x)
-                .collect();
+        for (_, bytes) in self.slot_bytes((b, s), text.sp0, &covered, &sides) {
             if bytes.iter().any(|x| text.byte(*x) == Byte::Lost) {
                 continue;
             }
@@ -2630,7 +2606,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         if let Some(ssp) = sin.sp {
             claims.push(Claimed {
-                text: Term::Const(sp0.wrapping_add_signed(ssp) & mask),
+                text: Term::Const(text.sp0.wrapping_add_signed(ssp) & mask),
                 machine: Term::Const(machine.sp),
                 bits: width,
             });
