@@ -984,20 +984,8 @@ impl Exec<'_, '_> {
             Mnemonic::Rcr | Mnemonic::Rcl
                 if instr.op_count() == 2
                     && matches!(self.val(instr, 1), Expr::Const(1))
-                    && matches!(
-                        self.flags,
-                        Flags::Cmp(..)
-                            | Flags::Add(..)
-                            | Flags::Carry(_)
-                            | Flags::Shift(..)
-                            | Flags::Truth(_, Cc(ConditionCode::b))
-                    ) =>
+                    && let Some(cf) = self.carry() =>
             {
-                let carry = Cond {
-                    cc: Cc(ConditionCode::b),
-                    flags: self.flags.clone(),
-                };
-                let cf = carry.truth();
                 let x = self.val(instr, 0);
                 let top = Expr::Const(u64::from(bits) - 1);
                 let (v, out) = if mn == Mnemonic::Rcr {
@@ -1026,20 +1014,8 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Adc | Mnemonic::Sbb
                 if instr.op_count() == 2
-                    && matches!(
-                        self.flags,
-                        Flags::Cmp(..)
-                            | Flags::Add(..)
-                            | Flags::Carry(_)
-                            | Flags::Shift(..)
-                            | Flags::Truth(_, Cc(ConditionCode::b))
-                    ) =>
+                    && let Some(cf) = self.carry() =>
             {
-                let carry = Cond {
-                    cc: Cc(ConditionCode::b),
-                    flags: self.flags.clone(),
-                };
-                let cf = carry.truth();
                 let (op, ovf) = if mn == Mnemonic::Adc {
                     (Op::Add, Op::UAddO(bits))
                 } else {
@@ -1048,14 +1024,17 @@ impl Exec<'_, '_> {
                 let l = self.val(instr, 0);
                 let r = self.val(instr, 1);
                 let sum = fold(op, l.clone(), r.clone(), bits);
-                let carry = fold(
-                    Op::Or,
-                    fold(ovf, l, r, bits),
-                    fold(ovf, sum.clone(), cf.clone(), bits),
-                    bits,
-                );
+                self.flags = match (&cf, op) {
+                    (Expr::Const(0), Op::Add) => Flags::Add(l, r, bits),
+                    (Expr::Const(0), _) => Flags::Cmp(l, r, bits),
+                    _ => {
+                        let first = fold(ovf, l, r, bits);
+                        let second = fold(ovf, sum.clone(), cf.clone(), bits);
+                        let carry = fold(Op::Or, first, second, bits);
+                        Flags::Truth(carry, Cc(ConditionCode::b))
+                    }
+                };
                 let v = fold(op, sum, cf, bits);
-                self.flags = Flags::Truth(carry, Cc(ConditionCode::b));
                 self.write_op0(instr, v);
             }
             Mnemonic::Test if instr.op_count() == 2 => {

@@ -22,6 +22,7 @@ macro_rules! emit_line {
 mod again;
 pub(super) mod bits;
 mod calls;
+mod carry;
 mod classes;
 mod conv;
 mod crossing;
@@ -1238,7 +1239,6 @@ pub(super) fn exec_block(
     phi: Option<(&PhiFn<'_>, &LiveFn<'_>)>,
     facts: BlockFacts<'_>,
 ) -> BlockOut {
-    let flags_out = facts.flags_out;
     let mut ex = Exec::new(
         ctx,
         env,
@@ -1251,7 +1251,7 @@ pub(super) fn exec_block(
         ex.rax_live_out = Some(live(rax));
     }
     let mut flags_live_after = vec![0u32; instrs.len()];
-    let mut live_flags: u32 = if flags_out { u32::MAX } else { 0 };
+    let mut live_flags: u32 = if facts.flags_out { u32::MAX } else { 0 };
     for (idx, instr) in instrs.iter().enumerate().rev() {
         flags_live_after[idx] = live_flags;
         live_flags = (live_flags & !flags_always_written(instr)) | instr.rflags_read();
@@ -1307,7 +1307,7 @@ pub(super) fn exec_block(
         ex.bound_flags();
         ex.note_flag_source(instr);
     }
-    if jcc.is_none() && ex.switch_idx.is_none() && !flags_out {
+    if jcc.is_none() && ex.switch_idx.is_none() && !facts.flags_out {
         ex.flags = Flags::Unknown;
     }
     ex.flags_needed = u32::MAX;
@@ -1329,7 +1329,7 @@ pub(super) fn exec_block(
         ex.record_branch(&cond);
         out.branch = Some(Branch { cond, target, fall });
     }
-    out.local_flags = ex.leave_flags(flags_out);
+    out.local_flags = ex.leave_flags(facts.flags_out);
     out.switch_idx = ex.switch_idx.take();
     if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
         ex.record(EffectKind::Switch(idx.clone()));

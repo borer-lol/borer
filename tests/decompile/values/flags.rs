@@ -253,3 +253,28 @@ fn a_branch_on_the_carry_a_logic_operation_clears_is_decided() {
     assert!(text.contains("return a1 ^ a2;"), "{text}");
     assert!(!text.contains("if ("), "{text}");
 }
+
+/// `adc` after `xor` adds no carry: the text is the sum alone.
+#[test]
+fn an_add_with_carry_after_a_logic_operation_is_a_plain_sum() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0x44, 0x31, 0xc2, // ASM: xor edx, r8d
+        0x11, 0xd0, // ASM: adc eax, edx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("return a1 + (a2 ^ a3);"), "{text}");
+}
+
+/// `sbb` after an ordered compare of doubles spreads the compare's carry.
+#[test]
+fn a_subtract_with_borrow_after_a_float_compare_reads_the_compare() {
+    let code = [
+        0x66, 0x0f, 0x2f, 0xc1, // ASM: comisd xmm0, xmm1
+        0x1b, 0xc0, // ASM: sbb eax, eax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}
