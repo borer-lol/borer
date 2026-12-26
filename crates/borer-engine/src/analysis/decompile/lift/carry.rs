@@ -79,7 +79,7 @@ impl Exec<'_, '_> {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
-            | Flags::Truth(_, Cc(ConditionCode::b)) => {}
+            | Flags::Truth(_, Cc(ConditionCode::b | ConditionCode::ae)) => {}
             Flags::FCmp(..) | Flags::Result(..) | Flags::Truth(..) | Flags::Unknown => return None,
         }
         let below = Cond {

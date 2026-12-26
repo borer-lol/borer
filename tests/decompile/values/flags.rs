@@ -355,3 +355,22 @@ fn a_sum_of_the_carries_of_a_loop_reads_each_before_the_next() {
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert_flags_known(&text);
 }
+
+/// `adc` after a join whose first reader asks for a clear carry takes in the
+/// carry that answer says is set.
+#[test]
+fn an_add_with_carry_after_a_join_that_asked_for_a_clear_one_reads_it() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0x45, 0x85, 0xc0, // ASM: test r8d, r8d
+        0x74, 0x04, // ASM: je 0x14000100b
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0xeb, 0x03, // ASM: jmp 0x14000100e
+        0x44, 0x39, 0xc2, // ASM: cmp edx, r8d
+        0x41, 0x0f, 0x93, 0xc1, // ASM: setae r9b
+        0x11, 0xd0, // ASM: adc eax, edx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}
