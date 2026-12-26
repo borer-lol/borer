@@ -1520,6 +1520,7 @@ fn a_virtual_calls_argument_read_again_is_still_cut() {
     });
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x5d00).unwrap();
+    assert!(!text.contains("vfunc_1("), "{text}");
     assert!(text.contains("& 0xffffffff)"), "{text}");
 }
 
