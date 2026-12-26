@@ -682,7 +682,7 @@ fn a_result_beside_a_masked_argument_keeps_its_upper_half() {
         0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
         0xc3, // ASM: ret
     ]);
-    let text = crate::decompiled::runs_agree(&crate::decompiled::program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("uint64_t var1;"), "{text}");
 }
 
