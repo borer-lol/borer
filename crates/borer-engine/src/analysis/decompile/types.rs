@@ -2173,7 +2173,8 @@ pub(super) fn strip_width(line: &str, name: &str, casts: &[&str], mask: Option<u
 /// needs them ([`needs_parens`]). `(float)(a1 & 0xffffffff)` becomes
 /// `(float)a1`. `foo(a1 & 0xffffffff)`, `(*var1)(a1 & 0xffffffff)` and
 /// `switch (a1 & 0xffff)` keep their parentheses.
-/// Any other parentheses stay for [`unwrap_parens`].
+/// Any other parentheses stay for [`unwrap_parens`]. A mask of something
+/// the line makes of the name stays ([`masks_the_name`]).
 ///
 /// A narrow type computes in `int` or `unsigned int` where the masked or
 /// extended value computed in the machine's 64 bits: `(a2 & 0xffffffff) <<
@@ -2211,14 +2212,12 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
         });
         let found = wrapped.or_else(|| casts.iter().find(|cast| head.ends_with(*cast)));
         let start = found.map_or(at, |cast| at - cast.len() - usize::from(wrapped.is_some()));
-        let mut end = at + name.len() + usize::from(wrapped.is_some());
-        let mut masked = false;
-        if let Some(bits) = mask_width(line.get(end..).unwrap_or(""))
-            && mask == Some(bits)
-        {
-            end += mask_text(bits).len();
-            masked = true;
-        }
+        let named = at + name.len() + usize::from(wrapped.is_some());
+        let lead = line.get(..start).unwrap_or("");
+        let dropped = mask_width(line.get(named..).unwrap_or(""))
+            .filter(|&bits| mask == Some(bits) && masks_the_name(lead, bits));
+        let masked = dropped.is_some();
+        let end = named + dropped.map_or(0, |bits| mask_text(bits).len());
         let wrapped_mask = masked
             && line.get(..start).is_some_and(|h| h.ends_with('('))
             && line.get(end..).is_some_and(|t| t.starts_with(')'));

@@ -898,6 +898,30 @@ fn depth0_mask(level: &str) -> bool {
     false
 }
 
+/// Tells whether the mask of `bits` bits right after a name masks the name
+/// itself rather than what the text before makes of it.
+///
+/// C computes `~v` and `-v` of a narrower `v` in `int`, so `~v & 0xff` of a
+/// `uint8_t` is not `~v`, which is negative. At 32 bits it is: a `uint32_t`
+/// computes in `unsigned int`. A cast, a `!`, a dereference or an address
+/// taken binds before the mask, and so does an arithmetic operator, a shift
+/// or a comparison in front of the name.
+///
+/// # Arguments
+///
+/// * `before` - The text before the name and the cast that goes with it.
+/// * `bits` - The mask's width, the one the name is declared at.
+pub(super) fn masks_the_name(before: &str, bits: u8) -> bool {
+    const TIGHTER: [&str; 13] = [
+        " + ", " - ", " * ", " / ", " % ", " << ", " >> ", " < ", " <= ", " > ", " >= ", " == ",
+        " != ",
+    ];
+    if before.ends_with(['~', '-']) {
+        return bits == 32;
+    }
+    !before.ends_with([')', '*', '&', '!']) && !TIGHTER.iter().any(|op| before.ends_with(op))
+}
+
 /// The right-hand side of `name = rhs & 0xffffffff`, when the mask covers it.
 ///
 /// # Arguments
