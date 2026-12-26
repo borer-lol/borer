@@ -181,8 +181,9 @@ pub(super) fn longer_than_its_type(line: &str) -> Option<&str> {
 /// The frame's slots, their votes and, once solved, their types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Frame {
-    /// The votes, by slot offset.
-    votes: BTreeMap<i64, Votes>,
+    /// The votes, by slot offset, shared with the copies of the state a kept
+    /// lift is checked on.
+    votes: std::sync::Arc<BTreeMap<i64, Votes>>,
     /// The solved float slots and their types, once [`Frame::solve`] ran.
     solved: Option<BTreeMap<i64, Ty>>,
     /// The COM interface pointer type each slot a call hands an object
@@ -225,7 +226,9 @@ impl Frame {
         if self.solved.is_some() {
             return;
         }
-        let v = self.votes.entry(k).or_default();
+        let v = std::sync::Arc::make_mut(&mut self.votes)
+            .entry(k)
+            .or_default();
         let bits = access.bits();
         v.widths.insert(bits);
         match access {
@@ -267,7 +270,10 @@ impl Frame {
     /// * `k` - The slot's offset.
     pub(super) fn note_float_use(&mut self, k: i64) {
         if self.solved.is_none() {
-            self.votes.entry(k).or_default().float_use = true;
+            std::sync::Arc::make_mut(&mut self.votes)
+                .entry(k)
+                .or_default()
+                .float_use = true;
         }
     }
 

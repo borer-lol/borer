@@ -265,8 +265,9 @@ pub(super) fn function_named(
 struct Declared {
     /// The prototype.
     proto: Proto,
-    /// The body, `None` for a function defined outside the unit.
-    body: Option<cir::Body>,
+    /// The body, shared with the memo that keeps it ([`definition`]);
+    /// `None` for a function defined outside the unit.
+    body: Option<Arc<cir::Body>>,
     /// The type names a stated prototype spells that the unit must define
     /// before it ([`stated_words`]); empty for any other declaration.
     words: Vec<String>,
@@ -300,12 +301,13 @@ fn callee_declarations(
         .for_each(|n| crate::analysis::reads::note_name(n));
     let mut decls: BTreeMap<String, Declared> = BTreeMap::new();
     let mut bodies = 0usize;
+    let imports = lift::LiftImports::default();
     for name in names {
         if name == own || decls.contains_key(name) || Helper::parse(name).is_some() {
             continue;
         }
         let define = bodies < BODIES_MAX;
-        if let Some(d) = declaration(program, analysis, overlay, ix, name, define) {
+        if let Some(d) = declaration(program, analysis, overlay, ix, &imports, name, define) {
             bodies += usize::from(d.body.is_some());
             decls.insert(name.clone(), d);
         }
@@ -393,17 +395,7 @@ pub(super) fn close(
     {
         items.push(Item::Extern(p.clone()));
     }
-    items.extend(
-        decls
-            .values()
-            .filter(|d| d.body.is_none())
-            .map(|d| Item::Extern(d.proto.clone())),
-    );
-    items.extend(decls.values().filter_map(|d| {
-        d.body
-            .as_ref()
-            .map(|b| Item::Inline(d.proto.clone(), b.clone()))
-    }));
+    let mut arrays = Vec::with_capacity(tables.len());
     for t in &tables {
         let tys: Vec<Option<CTy>> = t
             .entries
@@ -421,33 +413,56 @@ pub(super) fn close(
             .cloned()
             .flatten()
             .filter(|first| tys.iter().all(|t| t.as_ref() == Some(first)));
-        items.push(Item::Table {
+        arrays.push(Item::Table {
             name: Name::of(&t.name),
             ty,
             entries: t.entries.iter().map(|e| Name::of(e)).collect(),
         });
     }
+    let mut inlines = Vec::new();
+    for d in decls.into_values() {
+        match d.body {
+            Some(body) => inlines.push(Item::Inline(d.proto, body)),
+            None => items.push(Item::Extern(d.proto)),
+        }
+    }
+    items.extend(inlines);
+    items.extend(arrays);
     if items.is_empty() {
         return text.to_owned();
     }
     let mut head = String::new();
     cir::print_items(&items, &mut head);
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let mut l = l.to_owned();
-            if !l.starts_with("//") {
-                for t in &tables {
-                    l = l.replace(&t.spelled, &t.renamed);
-                }
-            }
-            l
-        })
-        .collect();
-    let at = header_len(&lines);
-    lines.splice(at..at, head.lines().map(str::to_owned));
-    let mut out = lines.join("\n");
-    out.push('\n');
+    under_header(text, &head, &tables)
+}
+
+/// Returns a text with a unit's declarations under its header comments
+/// and its tables spelled by their names.
+///
+/// # Arguments
+///
+/// * `text` - The decompilation.
+/// * `head` - The declarations, one per line.
+/// * `tables` - The function tables the declarations define.
+fn under_header(text: &str, head: &str, tables: &[Table]) -> String {
+    let mut out = String::with_capacity(text.len() + head.len() + 1);
+    let mut write = |line: &str| {
+        out.push_str(line);
+        out.push('\n');
+    };
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next_if(|l| l.starts_with("//")) {
+        write(line);
+    }
+    head.lines().for_each(&mut write);
+    for line in lines {
+        if line.starts_with("//") || !tables.iter().any(|t| line.contains(&t.spelled)) {
+            write(line);
+            continue;
+        }
+        let renamed = |l: String, t: &Table| l.replace(&t.spelled, &t.renamed);
+        write(&tables.iter().fold(line.to_owned(), renamed));
+    }
     out
 }
 
@@ -521,13 +536,13 @@ fn library_items(
     }
     let objects: Vec<(&String, &'static str)> = used
         .iter()
-        .filter(|w| {
+        .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
+        .filter(|(w, _)| {
             *w != own
                 && !declared.contains(w.as_str())
                 && !decls.contains_key(*w)
                 && (ix.data.contains_key(*w) || ix.imports.contains_key(*w))
         })
-        .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
         .collect();
     let stated: BTreeSet<&str> = decls
         .values()
@@ -719,13 +734,15 @@ fn pointer_ty(p: &Proto) -> Option<CTy> {
 /// * `analysis` - Its functions.
 /// * `overlay` - User names.
 /// * `ix` - The program's names.
+/// * `imports` - What the unit read of the imports so far.
 /// * `name` - The name.
 /// * `define` - Whether the unit may define one more body.
-fn declaration(
+fn declaration<'a>(
     program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
+    analysis: &'a Analysis,
+    overlay: &'a Overlay,
     ix: &Index,
+    imports: &lift::LiftImports<'a>,
     name: &str,
     define: bool,
 ) -> Option<Declared> {
@@ -742,13 +759,13 @@ fn declaration(
     if function.is_none() && slot.is_none() {
         return None;
     }
-    let names = import_tables(program, analysis);
-    let memo = lift::ImportsStated::default();
+    let (names, memo) = imports;
+    let names = names.get_or_init(|| import_tables(program, analysis));
     let stated_at = [function, slot.copied().flatten()]
         .into_iter()
         .flatten()
         .find_map(
-            |r| match declared_at(program, analysis, overlay, &names, &memo, r) {
+            |r| match declared_at(program, analysis, overlay, names, memo, r) {
                 Some(Stated(p)) => Some(p),
                 Some(lift::Declared::Library(_)) | None => None,
             },
@@ -1029,7 +1046,7 @@ fn defined_body(
     });
     let size: usize = code.lines().map(|l| l.trim().len() + 1).sum();
     (closed && plain && size <= BODY_MAX).then(|| Declared {
-        body: Some(cir::build(&code)),
+        body: Some(Arc::new(cir::build(&code))),
         proto,
         words: Vec::new(),
     })
@@ -1130,20 +1147,24 @@ impl<'t> Caller<'t> {
             }
             let code = code_of(line);
             let start = code.len() - code.trim_start().len();
-            each_call(code, |at, w, n| {
-                out.arities.entry(w).or_default().push(n);
-                let before = code[start..at].trim_end();
-                let assigned = before.ends_with('=')
-                    && !["==", "!=", "<=", ">="].iter().any(|o| before.ends_with(o));
-                if assigned || before == "return" {
-                    out.read.insert(w);
-                }
-                let whole = matching_paren(code, at + w.len())
-                    .is_some_and(|close| code[close + 1..].trim() == ";");
-                if before == "return" && whole {
-                    out.returned.insert(w);
-                }
-            });
+            each_call(
+                code,
+                |_| true,
+                |at, w, n| {
+                    out.arities.entry(w).or_default().push(n);
+                    let before = code[start..at].trim_end();
+                    let assigned = before.ends_with('=')
+                        && !["==", "!=", "<=", ">="].iter().any(|o| before.ends_with(o));
+                    if assigned || before == "return" {
+                        out.read.insert(w);
+                    }
+                    let whole = matching_paren(code, at + w.len())
+                        .is_some_and(|close| code[close + 1..].trim() == ";");
+                    if before == "return" && whole {
+                        out.returned.insert(w);
+                    }
+                },
+            );
         }
         out
     }
@@ -1507,6 +1528,7 @@ fn designators(
     let bits = if program.is_64 { 64 } else { 32 };
     let cast = format!("((uint{bits}_t*)0x");
     let mut found: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
+    let mut read: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
     let declared = std::cell::LazyCell::new(|| {
         words(&declarations(text))
             .into_iter()
@@ -1537,19 +1559,29 @@ fn designators(
             let Ok(addr) = u64::from_str_radix(&rest[..digits], 16) else {
                 continue;
             };
+            if found.contains_key(&addr)
+                || read
+                    .entry(addr)
+                    .or_insert_with(|| function_words(program, analysis, addr))
+                    .is_none()
+            {
+                continue;
+            }
             let name = format!("g{bits}_{addr:x}");
             if mentions_ident(text, &name) {
                 continue;
             }
             let spelled = format!("{cast}{})", &rest[..digits]);
             let renamed = format!("((uint{bits}_t*){name})");
-            found.entry(addr).or_insert((spelled, renamed, name));
+            found.insert(addr, (spelled, renamed, name));
         }
     }
     found
         .into_iter()
         .filter_map(|(addr, (spelled, renamed, name))| {
-            let entries = function_words(program, analysis, addr)?
+            let entries = read
+                .remove(&addr)
+                .unwrap_or_else(|| function_words(program, analysis, addr))?
                 .into_iter()
                 .map(|e| expr::bare(&name_of(analysis, overlay, e)).into_owned())
                 .collect();
@@ -1871,23 +1903,27 @@ fn called_as_declared(
 fn identifier_arities(text: &str, wanted: impl Fn(&str) -> bool) -> BTreeMap<&str, Vec<usize>> {
     let mut out: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for line in text.lines().filter(|l| !l.starts_with("//")) {
-        each_call(code_of(line), |_, w, n| {
-            if wanted(w) {
-                out.entry(w).or_default().push(n);
-            }
+        each_call(code_of(line), &wanted, |_, w, n| {
+            out.entry(w).or_default().push(n);
         });
     }
     out
 }
 
-/// Hands each call one line of code makes to `f`: where its name starts,
-/// the name, and its argument count ([`arity_at`]).
+/// Hands each call one line of code makes of a callee `wanted` accepts to
+/// `f`: where its name starts, the name, and its argument count
+/// ([`arity_at`]).
 ///
 /// # Arguments
 ///
 /// * `code` - One line's code ([`code_of`]).
+/// * `wanted` - Picks the callees, before their arguments are split.
 /// * `f` - Takes each call.
-fn each_call<'c>(code: &'c str, mut f: impl FnMut(usize, &'c str, usize)) {
+fn each_call<'c>(
+    code: &'c str,
+    wanted: impl Fn(&str) -> bool,
+    mut f: impl FnMut(usize, &'c str, usize),
+) {
     let mut start: Option<usize> = None;
     for (i, c) in code
         .char_indices()
@@ -1899,7 +1935,10 @@ fn each_call<'c>(code: &'c str, mut f: impl FnMut(usize, &'c str, usize)) {
         }
         let Some(s) = start.take() else { continue };
         let w = &code[s..i];
-        if let Some(n) = arity_at(code, s, w.len()) {
+        if c == '('
+            && wanted(w)
+            && let Some(n) = arity_at(code, s, w.len())
+        {
             f(s, w, n);
         }
     }

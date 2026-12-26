@@ -223,7 +223,7 @@ struct Ctx<'a> {
     /// Blocks only the exception runtime enters (a landing pad, an
     /// `__except` body, a catch's continuation), each with the frame it
     /// starts from ([`guarded::Plan::roots`]).
-    eh_roots: Vec<guarded::Root>,
+    eh_roots: std::sync::Arc<[guarded::Root]>,
     /// The slots a handler may read, in the function or a funclet of it
     /// ([`settle_slots`]): any instruction before it may be the one that
     /// throws, so a store to one is written where it happens
@@ -341,10 +341,11 @@ struct Ctx<'a> {
     /// past the list are not in the text (emission pass, [`ladder`]).
     short_tables: BTreeMap<u64, String>,
     /// Per block: reads flags it did not set itself (a `jcc` at its start).
-    flag_readers: Vec<bool>,
+    /// Shared, as is the next: a kept lift is checked on a copy of this state.
+    flag_readers: std::sync::Arc<Vec<bool>>,
     /// Per block, how its out flags are re-expressed because a successor
     /// join's other predecessors compare the same value.
-    rebase_flags: Vec<Option<Rebase>>,
+    rebase_flags: std::sync::Arc<Vec<Option<Rebase>>>,
     /// Temporaries created in the emission pass (`tmp_N` numbering).
     tmp_count: u32,
     /// What each block's statements do, as its first emission recorded
@@ -734,7 +735,7 @@ fn new_ctx<'a>(
         symbolic_only: false,
         probe: None,
         seh_frame: false,
-        eh_roots: Vec::new(),
+        eh_roots: std::sync::Arc::default(),
         handler_slots: BTreeSet::new(),
         go_check: None,
         params: Vec::new(),
@@ -774,8 +775,8 @@ fn new_ctx<'a>(
         dispatches: BTreeMap::new(),
         pointer_dispatches: BTreeMap::new(),
         short_tables: BTreeMap::new(),
-        flag_readers: Vec::new(),
-        rebase_flags: Vec::new(),
+        flag_readers: std::sync::Arc::default(),
+        rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,
         effects: BTreeMap::new(),
         reg_ty: BTreeMap::new(),
@@ -1458,9 +1459,9 @@ fn decompile_in<L: Lifter>(
         ctx.param_class.entry(*i).or_insert_with(|| c.clone());
     }
     let plan = guarded::plan(program, analysis, overlay, f, &succs, ctx.entry_block);
-    ctx.eh_roots.clone_from(&plan.roots);
-    ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
-    ctx.rebase_flags = vec![None; code.len()];
+    ctx.eh_roots = plan.roots.as_slice().into();
+    ctx.flag_readers = flag_readers::<L>(&code);
+    ctx.rebase_flags = std::sync::Arc::new(vec![None; code.len()]);
     let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);
     let (mut first, lifts) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[], None);
@@ -1892,29 +1893,36 @@ fn decompile_in<L: Lifter>(
             name_of(analysis, overlay, e)
         );
     }
-    let used: BTreeSet<&str> = tokens(&body).collect();
     let mut slots = declared::collect_slots(&ctx.declared, &names);
+    let nameable = globals::nameable(&ctx.globals, &names);
+    let keyed: Vec<(Key, Ty, String)> = ctx
+        .declared
+        .iter()
+        .filter(|(k, _)| !matches!(k, Key::Slot(o) if names.stack_param(*o).is_some()))
+        .map(|(k, ty)| (*k, *ty, names.key(*k)))
+        .collect();
+    let asked = (slots.iter().map(|(_, _, name)| name))
+        .chain(keyed.iter().map(|(_, _, name)| name))
+        .chain(nameable.iter().map(|g| &g.name))
+        .chain(names.vars.locals.values());
+    let used = words_among(&body, asked.map(String::as_str), is_scratch_slot);
     slots.retain(|(_, _, name)| used.contains(name.as_str()));
     let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let result_typed = typed_results(&body, &ctx.result_types);
     let slot_stated = declared::slot_types(overlay, f.entry, &ctx.declared, word, program.format);
-    for (k, ty) in &ctx.declared {
-        if matches!(k, Key::Slot(o) if names.stack_param(*o).is_some()) {
-            continue;
-        }
-        let name = names.key(*k);
+    for (k, ty, name) in keyed {
         if !used.contains(name.as_str()) {
             continue;
         }
         if let Key::Slot(o) = k {
-            notes.extend(ctx.frame.notes((*o, *ty), &slots));
+            notes.extend(ctx.frame.notes((o, ty), &slots));
         }
         let stated = match k {
             Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 result_typed.get(&name).cloned()
             }
-            Key::Slot(o) => slot_stated.get(o).or_else(|| ctx.frame.held(*o)).cloned(),
+            Key::Slot(o) => slot_stated.get(&o).or_else(|| ctx.frame.held(o)).cloned(),
             Key::Global(..) | Key::Tmp(_) | Key::Param(_) => None,
         };
         by_type
@@ -1929,18 +1937,10 @@ fn decompile_in<L: Lifter>(
         .chain(std::iter::once("retaddr"))
         .collect();
     let debug_named: BTreeSet<&str> = names.vars.locals.values().map(String::as_str).collect();
-    let scratch_slot = |w: &str| {
-        if crate::analysis::protos::local_depth(w).is_some() {
-            return Some(());
-        }
-        let digits = w.strip_prefix("home_").or_else(|| w.strip_prefix("arg_"))?;
-        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())
-    };
     let mut escaped: Vec<String> = used
         .iter()
         .filter(|w| {
-            (scratch_slot(w).is_some() || debug_named.contains(**w))
-                && !declared_names.contains(**w)
+            (is_scratch_slot(w) || debug_named.contains(**w)) && !declared_names.contains(**w)
         })
         .map(|w| (*w).to_owned())
         .collect();
@@ -1965,51 +1965,7 @@ fn decompile_in<L: Lifter>(
         out.push_str(n);
         out.push('\n');
     }
-    let mut tables: BTreeMap<u64, cir::Decl> = BTreeMap::new();
-    for (addr, _) in &ctx.globals {
-        let Some(t) = globals::table_holding(program, *addr) else {
-            continue;
-        };
-        let table = names.key(Key::Global(t.start, 8));
-        if used.contains(table.as_str()) {
-            tables.entry(t.start).or_insert_with(|| cir::Decl {
-                ty: cir::CTy::parse(&t.declared),
-                names: vec![cir::Name::of(&format!("{table}[{}]", t.len))],
-                note: Some(format!("@ {:#x}", t.start)),
-            });
-        }
-    }
-    let globals: Vec<cir::Decl> = tables
-        .into_values()
-        .chain(
-            ctx.globals
-                .iter()
-                .filter(|(addr, ty)| ctx.global_types.get(addr).is_none_or(|t| t == ty))
-                .filter(|(addr, _)| globals::table_holding(program, *addr).is_none())
-                .filter_map(|(addr, ty)| {
-                    let g = names.key(Key::Global(*addr, ty.bits()));
-                    let import = names.import_at(*addr).is_some_and(|n| n == g);
-                    let word = u64::try_from(ctx.conv.word).unwrap_or(8);
-                    let (base, stars) = globals::stated(program, *addr, &g)
-                        .filter(|s| s.is_pointer() && s.fits(*ty, word))
-                        .map_or_else(
-                            || (ty.name().to_owned(), String::new()),
-                            |s| {
-                                let base = s.spelled.trim_end_matches(['*', ' ']);
-                                (base.to_owned(), s.spelled[base.len()..].replace(' ', ""))
-                            },
-                        );
-                    (used.contains(g.as_str()) && !import).then(|| cir::Decl {
-                        ty: cir::CTy::parse(&base),
-                        names: vec![cir::Name::of(&format!("{stars}{g}"))],
-                        note: Some(match expr::tls_slot(*addr) {
-                            Some(off) => format!("TLS slot {off:#x}"),
-                            None => format!("@ {addr:#x}"),
-                        }),
-                    })
-                }),
-        )
-        .collect();
+    let globals = globals::declared(&nameable, &names, &used);
     cir::print_decls(&globals, &mut out);
     out.push('\n');
     let (text, origins) = Traced::under(out, body).into_parts();

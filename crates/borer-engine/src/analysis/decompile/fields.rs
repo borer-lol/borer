@@ -1039,8 +1039,10 @@ pub(super) fn step_block_comment(line: &str, in_comment: &mut bool) -> Option<us
         let close = line.find("*/")?;
         *in_comment = false;
         close + 2
-    } else {
+    } else if line.contains('/') {
         0
+    } else {
+        return line.bytes().position(|b| !b.is_ascii_whitespace());
     };
     let mut first_code = None;
     for (piece, span) in lexer::scan(line, from) {
@@ -1124,8 +1126,23 @@ pub(super) fn note_line_writes<'a>(line: &'a str, assigned: &mut BTreeMap<&'a st
     }
 }
 
+/// Returns the code of each line of a text that holds any, from its first
+/// token on ([`step_block_comment`]).
+///
+/// # Arguments
+///
+/// * `text` - The function's text.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut in_comment = false;
+    text.lines()
+        .filter_map(move |line| line.get(step_block_comment(line, &mut in_comment)?..))
+}
+
 /// Infers single-assigned SDK structure tags `(variable, tag)` from declared
 /// API calls across `text`.
+///
+/// The writes are counted only once a call gave some variable a tag, as
+/// they can do no more than take it away.
 ///
 /// # Arguments
 ///
@@ -1136,14 +1153,7 @@ pub(super) fn api_pointee_tags<'a>(
     format: crate::program::BinaryFormat,
 ) -> BTreeMap<&'a str, &'static str> {
     let mut found: BTreeMap<&'a str, Option<&'static str>> = BTreeMap::new();
-    let mut assigned: BTreeMap<&'a str, usize> = BTreeMap::new();
-    let mut in_comment = false;
-    for line in text.lines() {
-        let Some(code_at) = step_block_comment(line, &mut in_comment) else {
-            continue;
-        };
-        let t = line.get(code_at..).unwrap_or("");
-        note_line_writes(t, &mut assigned);
+    for t in code_lines(text).filter(|t| t.contains('(')) {
         let bytes = t.as_bytes();
         for open in code_open_parens(t) {
             let Some(callee) = callee_before_paren(t, open) else {
@@ -1173,6 +1183,13 @@ pub(super) fn api_pointee_tags<'a>(
                     .or_insert(Some(s.tag));
             }
         }
+    }
+    if found.values().all(Option::is_none) {
+        return BTreeMap::new();
+    }
+    let mut assigned: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for t in code_lines(text) {
+        note_line_writes(t, &mut assigned);
     }
     found
         .into_iter()
@@ -1330,10 +1347,47 @@ fn call_args_at(line: &str, open: usize, limit: usize) -> Option<Vec<&str>> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{LineMap, api_typed, apply_layouts, rename_typed};
+    use super::{LineMap, api_typed, apply_layouts, lexer, rename_typed, step_block_comment};
     use crate::analysis::decompile::interp::{End, Script};
+    use crate::analysis::decompile::line::drawn_lines;
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{BinaryFormat, Program};
+
+    /// A line that opens no comment starts its code at its first token, as
+    /// a scan of the whole line finds it, over drawn lines read in order.
+    #[test]
+    fn the_code_of_a_line_starts_at_its_first_token() {
+        let pool = [
+            " ", "\t", "/*", "*/", "//", "/", "*", "x", "é", "\"/*\"", "\"", "'/'", "\u{a0}", ";",
+        ];
+        for seed in 1..=60 {
+            let (mut fast, mut plain) = (false, false);
+            for line in drawn_lines(&pool, seed, 60) {
+                let from = match (plain, line.find("*/")) {
+                    (true, None) => None,
+                    (true, Some(close)) => Some(close + 2),
+                    (false, _) => Some(0),
+                };
+                let mut first = None;
+                if let Some(from) = from {
+                    plain = false;
+                    for (piece, span) in lexer::scan(&line, from) {
+                        match piece {
+                            lexer::Piece::Space => {}
+                            lexer::Piece::Comment => {
+                                let text = &line[span];
+                                plain |= text.starts_with("/*")
+                                    && (text.len() < 4 || !text.ends_with("*/"));
+                            }
+                            lexer::Piece::Token(_) => first = first.or(Some(span.start)),
+                        }
+                    }
+                }
+                assert_eq!(step_block_comment(&line, &mut fast), first, "{line}");
+                assert_eq!(fast, plain, "{line}");
+            }
+        }
+    }
 
     /// A load whose type is not its field's keeps its own cast.
     ///
