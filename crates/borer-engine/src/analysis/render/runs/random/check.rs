@@ -1,13 +1,14 @@
 //! Runs a drawn function's text beside its binary and says how it differs.
 
-use std::collections::BTreeMap;
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::super::blame::BLAME_STEPS;
 use super::super::vectors::{Drawn, cut};
 use super::super::{
-    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, lay_out, run_machine,
-    run_one,
+    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
+    run_machine,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Unset};
@@ -18,8 +19,8 @@ use crate::analysis::{Analysis, Overlay};
 use crate::num::lo32;
 use crate::program::Program;
 
-/// What a check says against a function, the worse the later: the lift's
-/// check, then the text's runs by their typed outcome.
+/// What a check says against a function, in the order a label names them: the
+/// lift's check, then the text's runs by their typed outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Family {
     /// The lift's check compared nothing.
@@ -40,55 +41,10 @@ pub(super) enum Family {
     Upper,
     /// The result differs in its low 32 bits.
     Result,
-    /// The results agree and what was written does not.
+    /// What was written differs.
     Memory,
     /// The text does not return where the binary does.
     Stop,
-}
-
-impl Family {
-    /// Every family.
-    pub(super) const ALL: [Self; 10] = [
-        Self::LiftUnchecked,
-        Self::Lift,
-        Self::Unchecked,
-        Self::Overlap,
-        Self::Unset,
-        Self::Narrow,
-        Self::Upper,
-        Self::Result,
-        Self::Memory,
-        Self::Stop,
-    ];
-
-    /// The check that says it.
-    pub(super) fn side(self) -> Side {
-        match self {
-            Self::LiftUnchecked | Self::Lift => Side::Lift,
-            Self::Unchecked
-            | Self::Overlap
-            | Self::Unset
-            | Self::Narrow
-            | Self::Upper
-            | Self::Result
-            | Self::Memory
-            | Self::Stop => Side::Text,
-        }
-    }
-
-    /// Tells whether the check compared nothing.
-    pub(super) fn is_blind(self) -> bool {
-        matches!(self, Self::LiftUnchecked | Self::Unchecked)
-    }
-}
-
-/// One of a function's two checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Side {
-    /// The lifted statements, held to the emulator.
-    Lift,
-    /// The text, run beside the binary.
-    Text,
 }
 
 impl std::fmt::Display for Family {
@@ -111,45 +67,66 @@ impl std::fmt::Display for Family {
 /// What a text did on the inputs, read as ISO C.
 #[derive(Default)]
 pub(super) struct Runs {
-    /// The first input it differs on, by index, and what differs there.
-    differs: Option<(usize, String)>,
+    /// The first input it differs on, and what differs there.
+    differs: Option<String>,
     /// Inputs it agrees on.
     pub(super) agreed: usize,
     /// Why inputs went unchecked, with how many each.
     unchecked: BTreeMap<String, usize>,
+    /// Every way it differs on some input, [`Family::Unchecked`] when none
+    /// says anything.
+    pub(super) families: BTreeSet<Family>,
 }
 
 impl Runs {
-    /// Runs a text on every input, past the first it differs on too, so how
-    /// many go unchecked does not hang on the differences.
+    /// Runs a text on every input.
+    ///
+    /// Where it reads an unset byte of a local, its run with the locals in
+    /// one frame, as the binary's are, says what is wrong.
     ///
     /// # Arguments
     ///
     /// * `p` - The loaded image.
     /// * `a` - The analysis.
-    /// * `shared` - The text.
+    /// * `shared` - Reads the text in a mode.
     /// * `text` - Its lines.
     /// * `inputs` - The inputs.
-    fn over(
+    fn over<'s>(
         p: &Program,
         a: &Analysis,
-        shared: &Shared<'_>,
+        shared: impl Fn(Mode) -> Shared<'s>,
         text: &str,
         inputs: &[Vec<Arg>],
     ) -> Self {
         let mut out = Self::default();
-        for (n, input) in inputs.iter().enumerate() {
-            match run_one(p, a, shared, ENTRY, input, BLAME_STEPS).verdict {
+        let iso = shared(Mode::Iso);
+        let framed = LazyCell::new(|| shared(Mode::Machine));
+        for input in inputs {
+            let (verdict, mut families) = judged(p, a, &iso, input);
+            if families.contains(&Family::Overlap) {
+                let (verdict, behind) = judged(p, a, &framed, input);
+                if verdict != Verdict::Agrees {
+                    families = behind;
+                    if families.is_empty() {
+                        families.insert(Family::Unset);
+                    }
+                }
+            }
+            out.families.append(&mut families);
+            match verdict {
                 Verdict::Agrees => out.agreed += 1,
                 Verdict::Differs(line, why) => {
                     out.differs.get_or_insert_with(|| {
                         let line = line.checked_sub(1).and_then(|k| text.lines().nth(k));
                         let line = line.unwrap_or_default().trim();
-                        (n, format!("{}: {line}: {why}", args_shown(input)))
+                        format!("{}: {line}: {why}", args_shown(input))
                     });
                 }
                 Verdict::Unchecked(_, why) => *out.unchecked.entry(why).or_default() += 1,
             }
+        }
+        if out.agreed == 0 && out.families.is_empty() {
+            out.families.insert(Family::Unchecked);
         }
         out
     }
@@ -166,15 +143,22 @@ pub(super) struct Seen {
     /// The first instruction whose lift the emulator contradicts.
     lift_at: Option<u64>,
     /// What the lift's check says against it, if anything.
-    pub(super) lift: Option<Family>,
+    lift: Option<Family>,
+    /// Blocks the lift's check did not compare.
+    pub(super) blocks: usize,
     /// What the text did on the inputs.
     pub(super) runs: Runs,
-    /// What the runs say against the text, whatever the lift's check says;
-    /// `None` when an input agrees and none differs.
-    pub(super) family: Option<Family>,
 }
 
 impl Seen {
+    /// All that is wrong, by name, empty for a function the checks agree
+    /// with.
+    pub(super) fn label(&self) -> String {
+        let families = self.lift.iter().chain(&self.runs.families);
+        let names: Vec<String> = families.map(Family::to_string).collect();
+        names.join(", ")
+    }
+
     /// All a test of the function needs: its bytes, its disassembly, its
     /// text, and what the check says of it.
     pub(super) fn report(&self) -> String {
@@ -188,13 +172,11 @@ impl Seen {
             let _ = writeln!(out, "  {:#x} {}", line.va, line.text);
         }
         out.push_str(&self.text);
-        for family in self.lift.into_iter().chain(self.family) {
-            let _ = writeln!(out, "{family}");
-        }
+        let _ = writeln!(out, "{}", self.label());
         if let Some(at) = self.lift_at {
             let _ = writeln!(out, "the lift disagrees with the binary at {at:#x}");
         }
-        if let Some((_, why)) = &self.runs.differs {
+        if let Some(why) = &self.runs.differs {
             let _ = writeln!(out, "differs on {why}");
         }
         for why in self.causes().keys() {
@@ -235,7 +217,7 @@ pub(super) fn check(f: &Function, seed: u64, edit: impl Fn(String) -> String) ->
     let p = Program::raw_page(f.target.arch(), &code);
     let (a, o) = (Analysis::compute(&p), Overlay::default());
     let text = edit(decompile_named(&p, &a, &o, ENTRY).unwrap_or_default());
-    let (runs, family) = match printed(&text, f.target.bits()) {
+    let runs = match printed(&text, f.target.bits()) {
         Ok(sig) => {
             let drawn = Drawn {
                 sig,
@@ -243,35 +225,23 @@ pub(super) fn check(f: &Function, seed: u64, edit: impl Fn(String) -> String) ->
                 pass: passing(&p, &a, &o, ENTRY),
             };
             let shared = |mode| drawn.shared(&p, &a, &o, ENTRY, &text, mode);
-            let iso = shared(Mode::Iso);
-            let runs = Runs::over(&p, &a, &iso, &text, &drawn.inputs);
-            let differs = runs.differs.as_ref();
-            let family = match differs.and_then(|(n, _)| drawn.inputs.get(*n)) {
-                Some(input) => match family_of(&p, &a, &iso, input) {
-                    Family::Overlap => {
-                        let framed = shared(Mode::Machine);
-                        Some(behind(&p, &a, &framed, &drawn.inputs, input))
-                    }
-                    family => Some(family),
-                },
-                None if runs.agreed == 0 => Some(Family::Unchecked),
-                None => narrows(&p, &a, &iso, &drawn.inputs, result).then_some(Family::Narrow),
-            };
-            (runs, family)
+            let mut runs = Runs::over(&p, &a, shared, &text, &drawn.inputs);
+            if narrows(&p, &a, &shared(Mode::Iso), &drawn.inputs, result) {
+                runs.families.insert(Family::Narrow);
+            }
+            runs
         }
-        Err(why) => {
-            let unchecked = BTreeMap::from([(why, INPUTS)]);
-            let runs = Runs {
-                unchecked,
-                ..Runs::default()
-            };
-            (runs, Some(Family::Unchecked))
-        }
+        Err(why) => Runs {
+            unchecked: BTreeMap::from([(why, INPUTS)]),
+            families: BTreeSet::from([Family::Unchecked]),
+            ..Runs::default()
+        },
     };
     let lift = text_check(&p, &a, &o, ENTRY);
     let lift = lift.as_ref().as_ref();
     let lift_at = lift.and_then(|c| c.disagree().first().copied());
-    let compared = lift.is_some_and(|c| c.blocks().iter().any(|b| b.grade() != Grade::Unchecked));
+    let grades = lift.into_iter().flat_map(|c| c.blocks()).map(|b| b.grade());
+    let (unchecked, compared): (Vec<_>, Vec<_>) = grades.partition(|g| *g == Grade::Unchecked);
     Some(Seen {
         code,
         target: f.target,
@@ -279,45 +249,16 @@ pub(super) fn check(f: &Function, seed: u64, edit: impl Fn(String) -> String) ->
         lift_at,
         lift: match lift_at {
             Some(_) => Some(Family::Lift),
-            None => (!compared).then_some(Family::LiftUnchecked),
+            None => compared.is_empty().then_some(Family::LiftUnchecked),
         },
+        blocks: unchecked.len(),
         runs,
-        family,
     })
 }
 
-/// Says how a text that reads an unset byte of a local differs once its
-/// locals share the frame, as the binary's do: a wrong result the refused
-/// read hid counts before the read.
-///
-/// # Arguments
-///
-/// * `p` - The loaded image.
-/// * `a` - The analysis.
-/// * `framed` - The text, its locals in one frame.
-/// * `inputs` - Every input.
-/// * `refused` - The input whose run was refused.
-fn behind(
-    p: &Program,
-    a: &Analysis,
-    framed: &Shared<'_>,
-    inputs: &[Vec<Arg>],
-    refused: &[Arg],
-) -> Family {
-    let verdict = |input: &[Arg]| run_one(p, a, framed, ENTRY, input, BLAME_STEPS).verdict;
-    let wrong = inputs
-        .iter()
-        .find(|input| matches!(verdict(input), Verdict::Differs(..)));
-    match wrong {
-        Some(input) => family_of(p, a, framed, input),
-        None if verdict(refused) == Verdict::Agrees => Family::Overlap,
-        None => Family::Unset,
-    }
-}
-
-/// Says how a text differs on an input it is known to differ on, from the
-/// two runs themselves. A read of an unset byte of a local is taken for an
-/// overlap, which [`behind`] settles.
+/// Runs the binary and a text on one input, and says every way the text
+/// differs. A read of an unset byte of a local is taken for an overlap,
+/// which [`Runs::over`] settles.
 ///
 /// # Arguments
 ///
@@ -325,35 +266,53 @@ fn behind(
 /// * `a` - The analysis.
 /// * `shared` - The text.
 /// * `input` - The input.
-fn family_of(p: &Program, a: &Analysis, shared: &Shared<'_>, input: &[Arg]) -> Family {
+fn judged(
+    p: &Program,
+    a: &Analysis,
+    shared: &Shared<'_>,
+    input: &[Arg],
+) -> (Verdict, BTreeSet<Family>) {
+    let silent = |why: &str| (Verdict::Unchecked(None, why.to_owned()), BTreeSet::new());
     let layout = lay_out(buffer_base(p, input.len()), input);
     let ret = shared.sig.as_ref().ok().and_then(Signature::return_kind);
     let machine = run_machine(p, a, ENTRY, shared, ret, input, &layout, BLAME_STEPS, false);
-    let run = shared.script.as_ref().ok();
-    let run = run.and_then(|s| s.run(&layout.values, &layout.pokes, BLAME_STEPS));
-    let (Some(machine), Some(run)) = (machine, run) else {
-        return Family::Stop;
+    let run = match &shared.script {
+        Ok(script) => script.run(&layout.values, &layout.pokes, BLAME_STEPS),
+        Err(why) => return silent(why),
     };
-    match run.end {
-        End::Refused(Unset::Local(_)) => Family::Overlap,
+    let (Some(machine), Some(run)) = (machine, run) else {
+        return silent("nothing ran");
+    };
+    let judge = |ret| judge(&machine, &run, &layout.at, ret);
+    let verdict = judge(ret);
+    let differs = matches!(verdict, Verdict::Differs(..));
+    let families = match &run.end {
+        End::Returned(text) => {
+            let pair = text.zip(machine.value).filter(|(t, m)| differs && t != m);
+            let result = pair.map(|(text, value)| {
+                if lo32(text) == lo32(value) {
+                    Family::Upper
+                } else {
+                    Family::Result
+                }
+            });
+            let memory = matches!(judge(None), Verdict::Differs(..)).then_some(Family::Memory);
+            result.into_iter().chain(memory).collect()
+        }
+        _ if !differs => BTreeSet::new(),
+        End::Refused(Unset::Local(_)) => BTreeSet::from([Family::Overlap]),
         End::Refused(Unset::Register(_) | Unset::Parameter(_) | Unset::Variable(_)) => {
-            Family::Unset
+            BTreeSet::from([Family::Unset])
         }
-        End::Returned(text) => match (text, machine.value) {
-            (Some(text), Some(value)) if text != value && lo32(text) == lo32(value) => {
-                Family::Upper
-            }
-            (Some(text), Some(value)) if text != value => Family::Result,
-            _ => Family::Memory,
-        },
         End::Trap | End::Fault(_) | End::Budget | End::Callee(..) | End::Unchecked(_) => {
-            Family::Stop
+            BTreeSet::from([Family::Stop])
         }
-    }
+    };
+    (verdict, families)
 }
 
-/// Tells whether a text that agrees at the width it declares its result
-/// loses bits the binary set above that width.
+/// Tells whether the width a text declares its result at loses bits the
+/// binary set above it.
 ///
 /// The declared result, extended as its type says, is held to all the bits
 /// the last write of `rax` computed. A text that declares none loses all of

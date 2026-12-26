@@ -213,6 +213,9 @@ pub(super) enum Target {
 }
 
 impl Target {
+    /// Every target.
+    pub(super) const ALL: [Self; 2] = [Self::X64, Self::X86];
+
     /// The architecture the image states.
     pub(super) fn arch(self) -> Arch {
         match self {
