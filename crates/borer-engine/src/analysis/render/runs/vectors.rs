@@ -21,7 +21,7 @@ pub(super) const VERIFY_SEED: u64 = 1;
 
 /// The values a generated integer argument is drawn from besides random
 /// ones: the edges a check compares against.
-pub(super) const EDGES: [u64; 12] = [
+pub(in crate::analysis) const EDGES: [u64; 12] = [
     0,
     1,
     2,
@@ -39,7 +39,8 @@ pub(super) const EDGES: [u64; 12] = [
 /// The values a generated floating argument is drawn from besides random
 /// ones: zero of both signs, units, a half and a value past any integer
 /// a single holds exactly.
-const FLOAT_EDGES: [f64; 8] = [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, -3.25, 16_777_217.0];
+pub(in crate::analysis) const FLOAT_EDGES: [f64; 8] =
+    [0.0, -0.0, 1.0, -1.0, 0.5, 2.0, -3.25, 16_777_217.0];
 
 /// Bytes a generated buffer argument holds.
 const GENERATED_BUFFER: usize = 64;
@@ -57,7 +58,7 @@ const GENERATED_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 ,.-_/";
 /// * `v` - The value.
 /// * `bits` - The parameter's width, 1 to 64.
 /// * `signed` - Whether the parameter is signed.
-pub(super) fn cut(v: u64, bits: u8, signed: bool) -> u64 {
+pub(in crate::analysis) fn cut(v: u64, bits: u8, signed: bool) -> u64 {
     let shift = 64 - u32::from(bits.clamp(1, 64));
     if signed {
         ((v << shift).cast_signed() >> shift).cast_unsigned()

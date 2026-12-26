@@ -103,6 +103,8 @@ pub(in crate::analysis::decompile) fn type_parameters(
         })
         .collect();
     let mut params = params.into_iter();
+    #[cfg(test)]
+    retyped::enter(super::super::Pass::TypeParameters, text);
     loop {
         let found = {
             let casts = Casts::of(&lines);
@@ -121,6 +123,8 @@ pub(in crate::analysis::decompile) fn type_parameters(
             }
         }
     }
+    #[cfg(test)]
+    retyped::note(&[], &lines);
     lines.retain(|l| !l.starts_with("// formats ") && !l.starts_with("// callee "));
     let mut out = lines.join("\n");
     out.push('\n');

@@ -89,6 +89,8 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
             *line = next;
         }
     }
+    #[cfg(test)]
+    retyped::note(&[], &lines);
     let mut i = 0;
     while i < lines.len() {
         if let Some(split) = split_const_chain(&lines[i], &lanes) {
@@ -99,6 +101,8 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
             i += 1;
         }
     }
+    #[cfg(test)]
+    retyped::note(&[], &lines);
     redeclare(&mut lines, &typed);
     strip_widths(&mut lines, &typed, |l| {
         !l.starts_with("//") && !is_declaration(l)
@@ -159,7 +163,7 @@ pub(super) fn strip_widths(
         ks.dedup();
         ks.into_iter()
     };
-    for line in lines {
+    for line in &mut *lines {
         let mut ahead = named(line.as_str(), 0);
         let mut kept = None;
         while let Some(k) = ahead.next() {
@@ -178,6 +182,8 @@ pub(super) fn strip_widths(
             }
         }
     }
+    #[cfg(test)]
+    retyped::note(typed, lines);
 }
 
 /// The names a `uint64_t` declaration lists.
