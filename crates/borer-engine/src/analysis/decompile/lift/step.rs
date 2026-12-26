@@ -997,10 +997,7 @@ impl Exec<'_, '_> {
                     cc: Cc(ConditionCode::b),
                     flags: self.flags.clone(),
                 };
-                let cf = match carry.eval() {
-                    Some(b) => Expr::Const(u64::from(b)),
-                    None => Expr::Cond(Box::new(carry)),
-                };
+                let cf = carry.truth();
                 let x = self.val(instr, 0);
                 let top = Expr::Const(u64::from(bits) - 1);
                 let (v, out) = if mn == Mnemonic::Rcr {
@@ -1042,10 +1039,7 @@ impl Exec<'_, '_> {
                     cc: Cc(ConditionCode::b),
                     flags: self.flags.clone(),
                 };
-                let cf = match carry.eval() {
-                    Some(b) => Expr::Const(u64::from(b)),
-                    None => Expr::Cond(Box::new(carry)),
-                };
+                let cf = carry.truth();
                 let (op, ovf) = if mn == Mnemonic::Adc {
                     (Op::Add, Op::UAddO(bits))
                 } else {
@@ -1333,12 +1327,8 @@ impl Exec<'_, '_> {
                 cc,
                 flags: std::mem::replace(&mut self.flags, Flags::Unknown),
             };
-            let v = match cond.eval() {
-                Some(b) => Expr::Const(u64::from(b)),
-                None => Expr::Cond(Box::new(cond)),
-            };
             let key = Key::Tmp(id);
-            self.write_out(key, &v);
+            self.write_out(key, &cond.truth());
             self.flags = Flags::Truth(Expr::Var(key), cc);
             return;
         }
@@ -1364,15 +1354,10 @@ impl Exec<'_, '_> {
         if !regs.iter().any(|&r| self.env.get(r) == target) {
             return;
         }
-        let swap = |from: &Expr, to: &Expr| match &self.flags {
-            Flags::Cmp(l, r, b) => Flags::Cmp(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Test(l, r, b) => Flags::Test(l.subst(from, to), r.subst(from, to), *b),
-            other => other.clone(),
-        };
-        if swap(&target, &Expr::Const(0)).mentions(k) {
+        if self.flags.subst(&target, &Expr::Const(0)).mentions(k) {
             return;
         }
-        let rebased = swap(&target, &Expr::Var(k));
+        let rebased = self.flags.subst(&target, &Expr::Var(k));
         self.flags = Flags::Unknown;
         self.materialize(k, &mut Vec::new(), None);
         self.flags = rebased;
@@ -1616,11 +1601,7 @@ impl Exec<'_, '_> {
             cc: Cc(instr.condition_code()),
             flags: self.flags.clone(),
         };
-        let v = match cond.eval() {
-            Some(b) => Expr::Const(u64::from(b)),
-            None => Expr::Cond(Box::new(cond)),
-        };
-        self.write_op0(instr, v);
+        self.write_op0(instr, cond.truth());
     }
 
     /// Lifts `cmovcc` as a ternary over the current flags.

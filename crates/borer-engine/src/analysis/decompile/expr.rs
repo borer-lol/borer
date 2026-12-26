@@ -16,6 +16,7 @@ use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
 mod cast;
+mod flags;
 pub(super) mod reach;
 pub(super) mod rotate;
 mod select;
@@ -1177,19 +1178,10 @@ impl Cond {
     /// * `from` - The subtree to find.
     /// * `to` - Its replacement.
     pub(super) fn subst(&self, from: &Expr, to: &Expr) -> Cond {
-        let flags = match &self.flags {
-            Flags::Cmp(l, r, b) => Flags::Cmp(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Float(l, r, b) => Flags::Float(l.subst(from, to), r.subst(from, to), *b),
-            Flags::FCmp(p, l, r, b) => Flags::FCmp(*p, l.subst(from, to), r.subst(from, to), *b),
-            Flags::Test(l, r, b) => Flags::Test(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Result(e, b) => Flags::Result(e.subst(from, to), *b),
-            Flags::Add(l, r, b) => Flags::Add(l.subst(from, to), r.subst(from, to), *b),
-            Flags::Carry(e) => Flags::Carry(e.subst(from, to)),
-            Flags::Shift(e, b, c) => Flags::Shift(e.subst(from, to), *b, c.subst(from, to)),
-            Flags::Truth(e, cc) => Flags::Truth(e.subst(from, to), *cc),
-            Flags::Unknown => Flags::Unknown,
-        };
-        Cond { cc: self.cc, flags }
+        Cond {
+            cc: self.cc,
+            flags: self.flags.subst(from, to),
+        }
     }
 
     /// Evaluates the condition when every operand is a constant.
