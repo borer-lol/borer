@@ -91,14 +91,33 @@ impl Exec<'_, '_> {
 
     /// Returns the condition a code asks of the current flags.
     ///
+    /// Where `inc` or `dec` kept the carry, the code reads the one source it
+    /// needs: the count, or for the overflow the count's step by one.
+    ///
     /// # Arguments
     ///
     /// * `cc` - The code.
     pub(super) fn condition(&self, cc: Cc) -> Cond {
-        Cond {
-            cc,
-            flags: self.flags.clone(),
-        }
+        use ConditionCode as C;
+        let step = self.flag_src.map(|i| i.mnemonic());
+        let flags = match (&self.flags, step, cc.0) {
+            (_, _, C::None | C::b | C::ae | C::be | C::a) => self.flags.clone(),
+            (
+                Flags::Shift(v, bits, _),
+                Some(Mnemonic::Inc | Mnemonic::Dec),
+                C::e | C::ne | C::s | C::ns | C::p | C::np,
+            ) => Flags::Result(v.clone(), *bits),
+            (Flags::Shift(v, bits, _), Some(Mnemonic::Inc), _) => {
+                let one = Expr::Const(1);
+                Flags::Add(fold(Op::Sub, v.clone(), one.clone(), *bits), one, *bits)
+            }
+            (Flags::Shift(v, bits, _), Some(Mnemonic::Dec), _) => {
+                let one = Expr::Const(1);
+                Flags::Cmp(fold(Op::Add, v.clone(), one.clone(), *bits), one, *bits)
+            }
+            _ => self.flags.clone(),
+        };
+        Cond { cc, flags }
     }
 
     /// Returns the flags an instruction leaves that sets every flag but the
@@ -106,8 +125,8 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `v` - The result, which the other flags are read from. The overflow
-    ///   stays undecided.
+    /// * `v` - The result, which the other flags are read from, the overflow
+    ///   by [`Exec::condition`].
     /// * `bits` - Operand width.
     pub(super) fn keep_carry(&self, v: Expr, bits: u8) -> Flags {
         match self.carry() {

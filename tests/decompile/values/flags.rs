@@ -356,6 +356,49 @@ fn a_sum_of_the_carries_of_a_loop_reads_each_before_the_next() {
     assert_flags_known(&text);
 }
 
+/// A signed branch on `dec` reads the count before it, though the next round
+/// reads the carry the `dec` kept.
+#[test]
+fn a_signed_branch_on_dec_beside_a_kept_carry_is_a_comparison() {
+    let code = [
+        0x85, 0xc9, // ASM: test ecx, ecx
+        0x11, 0xd0, // ASM: adc eax, edx
+        0xff, 0xc9, // ASM: dec ecx
+        0x7f, 0xfa, // ASM: jg 0x140001002
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+    assert!(text.contains("> 1"), "{text}");
+}
+
+/// A carry kept over an `inc` of a compared operand reads that operand as
+/// the compare saw it.
+#[test]
+fn a_kept_carry_reads_a_compared_operand_from_before_the_inc() {
+    let memory = [
+        0x8b, 0xc2, // ASM: mov eax, edx
+        0x3b, 0x01, // ASM: cmp eax, [rcx]
+        0xff, 0x01, // ASM: inc dword [rcx]
+        0x0f, 0x92, 0xc0, // ASM: setb al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
+    let register = [
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0x39, 0xd0, // ASM: cmp eax, edx
+        0xff, 0xc0, // ASM: inc eax
+        0x0f, 0x92, 0xc1, // ASM: setb cl
+        0x0f, 0xb6, 0xc9, // ASM: movzx ecx, cl
+        0x01, 0xc8, // ASM: add eax, ecx
+        0xc3, // ASM: ret
+    ];
+    for code in [&memory[..], &register] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert_flags_known(&text);
+    }
+}
+
 /// `adc` after a join whose first reader asks for a clear carry takes in the
 /// carry that answer says is set.
 #[test]

@@ -1568,10 +1568,7 @@ impl Exec<'_, '_> {
             self.unmodeled(instr);
             return;
         }
-        let cond = Cond {
-            cc: Cc(instr.condition_code()),
-            flags: self.flags.clone(),
-        };
+        let cond = self.condition(Cc(instr.condition_code()));
         self.write_op0(instr, cond.truth());
     }
 
@@ -1588,10 +1585,7 @@ impl Exec<'_, '_> {
             self.unmodeled(instr);
             return;
         }
-        let cond = Cond {
-            cc: Cc(instr.condition_code()),
-            flags: self.flags.clone(),
-        };
+        let cond = self.condition(Cc(instr.condition_code()));
         let taken = self.val(instr, 1);
         let kept = self.reg_read(instr.op0_register());
         let v = crate::analysis::decompile::expr::ternary(cond, taken, kept);
