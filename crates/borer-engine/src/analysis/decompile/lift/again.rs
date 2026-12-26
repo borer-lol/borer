@@ -27,10 +27,11 @@ pub(in crate::analysis::decompile) fn lifted_again<'a, T>(
     if !cfg!(debug_assertions) {
         return None;
     }
+    let memo = std::mem::take(&mut ctx.memo);
     let mut copy = ctx.clone();
-    std::mem::swap(&mut copy.memo, &mut ctx.memo);
+    copy.memo = memo;
     let fresh = crate::analysis::reads::unnoted(|| lift(&mut copy));
-    std::mem::swap(&mut copy.memo, &mut ctx.memo);
+    ctx.memo = std::mem::take(&mut copy.memo);
     if crate::cancel::Cancel::raised() {
         return None;
     }

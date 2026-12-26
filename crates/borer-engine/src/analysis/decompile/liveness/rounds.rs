@@ -357,7 +357,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::super::{block_assumptions, dataflow, settle_slots};
+    use super::super::{block_assumptions, dataflow, flag_readers, settle_slots};
     use super::{Ctx, LIFTED, Lifter, Lifts, Live, PLAIN, Ran, Round, lift};
     use crate::analysis::decompile::arch::{A32, X86};
     use crate::analysis::decompile::expr::{Expr, Key, Ty};
@@ -469,7 +469,7 @@ mod tests {
         let shape = L::shape(&mut ctx, f, &code, &succs, entry);
         ctx.conv = shape.conv;
         ctx.params.clone_from(&shape.params);
-        ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
+        ctx.flag_readers = flag_readers::<L>(&code);
         let mut live = Live::of::<L>(&ctx, &code, &succs).expect("nothing cancels it");
         times(0);
         let (mut round, mut lifts) =
