@@ -337,3 +337,21 @@ fn a_carry_chain_through_a_counted_loop_keeps_the_carry() {
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert_flags_known(&text);
 }
+
+/// A register that adds up the carries of a loop reads the carry each round
+/// starts with, not the one the round leaves for the next.
+#[test]
+fn a_sum_of_the_carries_of_a_loop_reads_each_before_the_next() {
+    let code = [
+        0x31, 0xc0, // ASM: xor eax, eax
+        0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, // ASM: mov r8d, 0
+        0x41, 0x83, 0xd0, 0x00, // ASM: adc r8d, 0
+        0x01, 0xca, // ASM: add edx, ecx
+        0xff, 0xc9, // ASM: dec ecx
+        0x75, 0xf6, // ASM: jne 0x140001008
+        0x41, 0x8b, 0xc0, // ASM: mov eax, r8d
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}

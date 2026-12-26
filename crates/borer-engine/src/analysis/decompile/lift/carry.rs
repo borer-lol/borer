@@ -89,6 +89,18 @@ impl Exec<'_, '_> {
         Some(below.simplify().unwrap_or(below).truth())
     }
 
+    /// Returns the condition a code asks of the current flags.
+    ///
+    /// # Arguments
+    ///
+    /// * `cc` - The code.
+    pub(super) fn condition(&self, cc: Cc) -> Cond {
+        Cond {
+            cc,
+            flags: self.flags.clone(),
+        }
+    }
+
     /// Returns the flags an instruction leaves that sets every flag but the
     /// carry, which a later instruction reads.
     ///

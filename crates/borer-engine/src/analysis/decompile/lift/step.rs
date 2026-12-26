@@ -1295,35 +1295,27 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `src` - The comparison that produced the flags, when one did.
     /// * `how` - The agreed form.
-    pub(super) fn rebase_flags(&mut self, src: Option<&Instruction>, how: Rebase) {
+    /// * `asked` - The condition the block's own branch tests
+    ///   ([`Exec::share_truth`]).
+    pub(super) fn rebase_flags(&mut self, how: Rebase, asked: Option<&mut Cond>) {
         if let Rebase::Truth(cc, id) = how {
-            if self.flags == Flags::Unknown {
-                return;
-            }
-            let cond = Cond {
-                cc,
-                flags: std::mem::replace(&mut self.flags, Flags::Unknown),
-            };
-            let key = Key::Tmp(id);
-            self.write_out(key, &cond.truth());
-            self.flags = Flags::Truth(Expr::Var(key), cc);
+            self.share_truth(cc, id, asked);
             return;
         }
-        let Some(src) = src else {
+        let Some(src) = self.flag_src else {
             return;
         };
         if !matches!(self.flags, Flags::Cmp(..) | Flags::Test(..)) {
             return;
         }
-        let regs = self.compared_registers(src);
+        let regs = self.compared_registers(&src);
         let k = match how {
             Rebase::Registers => {
                 self.flags = Flags::Unknown;
-                self.write_compared(src);
+                self.write_compared(&src);
                 self.flags_needed = u32::MAX;
-                self.step(src);
+                self.step(&src);
                 return;
             }
             Rebase::Alias(k) => k,

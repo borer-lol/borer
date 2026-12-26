@@ -1316,19 +1316,18 @@ pub(super) fn exec_block(
     }
     ex.flags_needed = u32::MAX;
     ex.place_phis(phi, facts.rebase_flags);
-    let branch_flags = ex.flags.clone();
+    let mut asked = jcc.map(|(cc, ..)| ex.condition(cc));
     if let Some(how) = facts.rebase_flags {
-        let src = ex.flag_src;
-        ex.rebase_flags(src.as_ref(), how);
+        ex.rebase_flags(how, asked.as_mut());
     }
     ex.hold_flags(facts.rebase_flags);
     if let Some((cc, target, fall)) = jcc {
-        let flags = match &ex.flags {
-            _ if go_folded => Flags::Cmp(Expr::Const(1), Expr::Const(0), 64),
-            Flags::Truth(_, tcc) if *tcc != cc && tcc.invert() != cc => branch_flags,
-            _ => ex.flags.clone(),
+        let cond = if go_folded {
+            let flags = Flags::Cmp(Expr::Const(1), Expr::Const(0), 64);
+            Cond { cc, flags }
+        } else {
+            ex.branch_condition(cc, asked)
         };
-        let cond = Cond { cc, flags };
         out.branch_const = cond.eval().map(|taken| (taken, target, fall));
         ex.record_branch(&cond);
         out.branch = Some(Branch { cond, target, fall });

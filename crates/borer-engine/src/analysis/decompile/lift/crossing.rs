@@ -63,6 +63,51 @@ impl Exec<'_, '_> {
         self.flags = flags;
     }
 
+    /// Writes the truth of a join's condition to the temporary its blocks
+    /// share ([`Rebase::Truth`]) and leaves flags that say so. Unknown flags
+    /// write nothing.
+    ///
+    /// Whatever still reads the temporary's old value, a pending register or
+    /// the branch's own condition, is written out first.
+    ///
+    /// # Arguments
+    ///
+    /// * `cc` - The join's condition code.
+    /// * `id` - The temporary.
+    /// * `asked` - The condition the block's own branch tests, over the flags
+    ///   as they are. It reads the saved values after, where the temporary
+    ///   does not answer it.
+    pub(super) fn share_truth(&mut self, cc: Cc, id: u32, asked: Option<&mut Cond>) {
+        if self.flags == Flags::Unknown {
+            return;
+        }
+        let cond = self.condition(cc);
+        let apart = asked.filter(|a| a.cc != cc && a.cc != cc.invert());
+        self.flags = apart.as_ref().map_or(Flags::Unknown, |a| a.flags.clone());
+        let key = Key::Tmp(id);
+        self.put([(key, cond.truth())]);
+        self.materialize(key, &mut Vec::new(), None);
+        let saved = std::mem::replace(&mut self.flags, Flags::Truth(Expr::Var(key), cc));
+        if let Some(a) = apart {
+            a.flags = saved;
+        }
+    }
+
+    /// Returns the condition a block's branch tests once its flags are
+    /// re-expressed for its successors.
+    ///
+    /// # Arguments
+    ///
+    /// * `cc` - The branch's code.
+    /// * `asked` - The condition over the flags from before, for a code the
+    ///   shared truth does not answer.
+    pub(super) fn branch_condition(&self, cc: Cc, asked: Option<Cond>) -> Cond {
+        match (&self.flags, asked) {
+            (Flags::Truth(_, tcc), Some(a)) if *tcc != cc && tcc.invert() != cc => a,
+            _ => self.condition(cc),
+        }
+    }
+
     /// Hands the flags on to the block's successors, unless they read a
     /// temporary of the block: in another block its name is another value's
     /// or no value's.
