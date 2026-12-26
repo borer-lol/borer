@@ -2040,3 +2040,28 @@ fn a_partial_write_over_a_signed_value_compares_unsigned() {
         assert!(text.contains(kept), "{text}");
     }
 }
+
+/// A callee that sets only `al` leaves the caller's other 24 bits of `eax`,
+/// kept by an unsigned 32-bit mask.
+///
+/// `mov eax,[esp+4]; push [esp+8]; call BYTESET; add esp,4; ret`, where
+/// `BYTESET` loads a byte through its argument into `al`.
+#[test]
+fn a_narrow_callee_result_merges_into_the_callers_eax() {
+    let mut code = vec![
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xff, 0x74, 0x24, 0x08, // ASM: push dword [esp+8]
+        0xe8, 0x13, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8a, 0x01, // ASM: mov al,[ecx]
+        0x88, 0x01, // ASM: mov [ecx],al
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(text.contains("(a1 & 0xffffff00) | ("), "{text}");
+}
