@@ -100,10 +100,8 @@ impl Exec<'_, '_> {
             self.note_escape(e);
         }
         let (n, emit) = (self.names(), self.emit);
-        let text = |e: &Expr| printed(emit, || e.render_argument(&n));
         let name = |k: Key| printed(emit, || n.key(k));
-        let (mut out, mut values) = (Vec::new(), Vec::new());
-        let mut open = true;
+        let (mut out, mut values, mut open) = (Vec::new(), Vec::new(), true);
         if self.bitness() == 32 {
             if cap.is_none() {
                 self.note_handed(FASTCALL_X86.args.iter().map(|r| Key::Reg(*r)));
@@ -128,7 +126,7 @@ impl Exec<'_, '_> {
                 }
                 match value {
                     Some(e) if passed => {
-                        out.push(text(&e));
+                        out.push(self.argument_text(target, i, &e, None));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
@@ -187,7 +185,7 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    out.push(text(&e));
+                    out.push(self.argument_text(target, out.len(), &e, Some(k)));
                     if emit {
                         values.push((ArgAt::Reg(r), e));
                     }
@@ -218,7 +216,9 @@ impl Exec<'_, '_> {
         self.args_short =
             passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
-            out.extend(stack.iter().map(text));
+            for e in &stack {
+                out.push(self.argument_text(target, out.len(), e, None));
+            }
             if emit && let Some(sp) = self.env.sp {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
                 let full = u8::try_from(word * 8).unwrap_or(64);
