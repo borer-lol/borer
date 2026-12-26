@@ -1064,8 +1064,9 @@ impl Parser<'_> {
     }
 
     /// Tells whether a `(` at the next token opens a cast: its first name is
-    /// a type keyword or a known type, or a name that holds no value followed
-    /// by a pointer, or a name that holds none whose `)` an operand follows.
+    /// a type keyword or a known type, or a name that holds no value whose
+    /// `*` or `&` ends the type at the `)` (`(rcx & 0xff)` masks a register
+    /// the text never declares), or a name that holds none whose `)` an operand follows.
     fn at_cast(&self) -> bool {
         let Some(Tok::Name(n)) = self.peek2() else {
             return false;
@@ -1081,7 +1082,11 @@ impl Parser<'_> {
             return false;
         }
         match self.toks.get(self.at + 2) {
-            Some(Tok::Punct("*" | "&")) => true,
+            Some(Tok::Punct("*" | "&")) => {
+                let mut end = self.at + 1;
+                read_type(self.toks, &mut end, self.word).is_some()
+                    && matches!(self.toks.get(end), Some(Tok::Punct(")")))
+            }
             Some(Tok::Punct(")")) => matches!(
                 self.toks.get(self.at + 3),
                 Some(Tok::Name(_) | Tok::Int(..) | Tok::Float(..) | Tok::Str(_) | Tok::Punct("("))
@@ -1351,6 +1356,31 @@ mod tests {
         assert!(read_all(&format!("a{}", "[0]".repeat(50))).is_ok());
         let err = read_all(&format!("a{}", "[0]".repeat(5000))).expect_err("too deep");
         assert!(err.contains("nested too deep"), "{err}");
+    }
+
+    /// A name that holds no value opens a cast only when its `*` or `&` ends
+    /// the type: a masked register the text never declares is an operand.
+    ///
+    /// # Panics
+    ///
+    /// When a mask reads as a cast, or a cast as an operation.
+    #[test]
+    fn a_masked_undeclared_register_is_no_cast() {
+        let read = |text: &str| {
+            let is_value = |n: &str| !matches!(n, "rcx" | "Foo");
+            expression(&tokens(text).unwrap(), &is_value, 64).unwrap()
+        };
+        for text in [
+            "(rcx & 0xff)",
+            "(rcx & a1)",
+            "(rcx * 4)",
+            "(rcx & (a1 + 1))",
+        ] {
+            assert!(matches!(read(text), Ast::Bin(..)), "{text}");
+        }
+        for text in ["(Foo *)a1", "(Foo &)a1", "(Foo **)a1", "(Foo * const)a1"] {
+            assert!(matches!(read(text), Ast::Cast(..)), "{text}");
+        }
     }
 
     /// Literals take the type C gives them, strings carry their terminator,
