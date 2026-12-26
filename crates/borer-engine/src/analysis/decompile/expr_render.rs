@@ -554,12 +554,14 @@ impl Names<'_> {
     ///
     /// A C variable reads and writes as wide as it is declared, where the
     /// machine reads `mov edx, [rsp+4]` over a byte slot and the three
-    /// bytes above it: `*(uint32_t*)&local_c`, not `local_c`. A stack
+    /// bytes above it: `*(uint32_t*)&local_c`, not `local_c`, and the
+    /// low half of a 16-byte slot is `*(uint64_t*)&local_40`. A stack
     /// parameter read narrower than the word is its low bytes, `(uint16_t)
     /// a1`, and an access to bytes past its first reaches them through its
     /// address, `*(uint16_t*)((uint8_t*)&a2 + 2)`. An integer read of a
-    /// float parameter reads its bits, `*(uint64_t*)&a5`, and a 64-bit read
-    /// of a 32-bit one takes the next word with it, `*(uint64_t*)&a1`.
+    /// float parameter reads its bits, `*(uint64_t*)&a5`, and a read of an
+    /// integer wider than the word takes the words after it too,
+    /// `*(uint64_t*)&a1` in 32-bit code.
     ///
     /// # Arguments
     ///
@@ -586,8 +588,9 @@ impl Names<'_> {
         let name = self.slot(off);
         if let Some(i) = self.stack_param(off) {
             let floats = self.float_params.contains_key(&i) && !matches!(ty, Ty::F32 | Ty::F64);
-            let two_words = ty == Ty::U64 && i64::from(ty.bits()) > self.word * 8;
-            return if floats || two_words {
+            let past_word =
+                matches!(ty, Ty::U64 | Ty::U128) && i64::from(ty.bits()) > self.word * 8;
+            return if floats || past_word {
                 (format!("*({}*)&{name}", ty.name()), UNARY)
             } else if matches!(ty, Ty::U8 | Ty::U16 | Ty::U32)
                 && i64::from(ty.bits()) < self.word * 8
@@ -598,11 +601,7 @@ impl Names<'_> {
             };
         }
         match self.slot_types.get(&off) {
-            Some(declared)
-                if declared.bits() != ty.bits()
-                    && !matches!(ty, Ty::U128)
-                    && !matches!(declared, Ty::U128) =>
-            {
+            Some(declared) if declared.bits() != ty.bits() => {
                 (format!("*({}*)&{name}", ty.name()), UNARY)
             }
             _ => (name, ATOM),
