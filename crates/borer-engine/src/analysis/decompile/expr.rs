@@ -522,9 +522,10 @@ pub(super) enum Flags {
     /// CF = OF = (expr != 0): `bt`, the overflow of `mul`/`imul`, and the
     /// carry out of `adc`/`sbb` (whose OF is not modeled).
     Carry(Expr),
-    /// A shift by a constant: the result (for ZF/SF conditions, as
-    /// [`Flags::Result`]) and the bit shifted out last (CF, as
-    /// [`Flags::Carry`]).
+    /// A result and a carry of its own: the value the ZF/SF conditions read,
+    /// as [`Flags::Result`], and CF, as [`Flags::Carry`]. A shift by a
+    /// constant leaves the bit shifted out last, `inc` and `dec` the carry
+    /// from before them.
     Shift(Expr, u8, Expr),
     /// The condition code holds exactly when the value is nonzero: the
     /// truth a join's predecessors each computed into one shared temporary.
@@ -1061,17 +1062,18 @@ impl Cond {
     /// Folds an equality test of `x - c1` or `x + c1` against a constant onto
     /// `x` (`a - 1 == 1` is `a == 2`, `test` of `a - 3` against itself is
     /// `a == 3`, and the zero flag `dec` leaves on `a - 3` is `a == 3`), the
-    /// shape `dec`/`sub` compare ladders leave.
+    /// shape `dec`/`sub` compare ladders leave. A test of a kept carry folds
+    /// onto the condition that set it ([`Cond::kept_carry`]).
     ///
     /// # Returns
     ///
-    /// The folded condition, or `None` when the condition is not an equality
-    /// (ordered comparisons depend on the wrapped value) or has no such
+    /// The folded condition, or `None` when the condition is neither (other
+    /// ordered comparisons depend on the wrapped value) or has no such
     /// operand.
     pub(super) fn simplify(&self) -> Option<Cond> {
         use ConditionCode as C;
         if !matches!(self.cc.0, C::e | C::ne) {
-            return None;
+            return self.kept_carry();
         }
         let (l, c2, bits) = match &self.flags {
             Flags::Cmp(l, Expr::Const(c2), bits) => (l, *c2, *bits),

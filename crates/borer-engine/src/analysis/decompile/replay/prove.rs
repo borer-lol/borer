@@ -37,7 +37,7 @@ use super::super::fcmp::FPred;
 use super::super::floats::operand_width;
 use super::super::helper::Helper;
 use super::super::lift::{
-    ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
+    ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, flags_read_after, try_level_store,
 };
 use super::super::verify::{
     EVAL_DEPTH, Effect as Wrote, FRAME_SPAN, Probe, REGION_MAX, aligns_stack, low, statement_only,
@@ -134,6 +134,9 @@ struct Run {
     mem: BTreeMap<u64, Byte>,
     /// The bytes written so far.
     written: BTreeSet<u64>,
+    /// Which of the flags the instructions lifted next leave are read after
+    /// them.
+    facts: BlockFacts<'static>,
     /// The flags left so far, as operands named by [`FLAG_LEFT`] and
     /// [`FLAG_RIGHT`] with their values.
     flags: Option<Held>,
@@ -2002,6 +2005,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             sp: rsp,
             mem: overlay.clone(),
             written: BTreeSet::new(),
+            facts: BlockFacts::default(),
             flags: None,
             changed: BTreeSet::new(),
             taken: None,
@@ -2015,7 +2019,13 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
             Err(why) if why == STALE || why == BESIDE => {
                 run = start();
                 let last = lifted_code.len().saturating_sub(1);
+                let read = flags_read_after(lifted_code, &BlockFacts::default());
                 for (n, i) in lifted_code.iter().enumerate() {
+                    run.facts = BlockFacts {
+                        flags_out: true,
+                        carry_out: read[n].carry,
+                        ..BlockFacts::default()
+                    };
                     self.step(
                         std::slice::from_ref(i),
                         &mut run,
@@ -2087,7 +2097,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         if let Some((shape, _)) = &run.flags {
             entry.flags = shape.clone();
         }
-        let (env, probe, branch) = self.lift(code, entry, !whole)?;
+        let (env, probe, branch) = self.lift(code, entry, run.facts)?;
         let mut written_regs: Vec<Register> = Vec::new();
         let mut partial: BTreeSet<Register> = BTreeSet::new();
         let mut vectors: BTreeSet<Register> = BTreeSet::new();
@@ -2337,7 +2347,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     /// * `code` - The instructions, the conditional branch last if any.
     /// * `env` - The state they start from: every variable its own value,
     ///   the flags those an earlier instruction left.
-    /// * `flags_out` - Keep the flags they leave, for the next.
+    /// * `facts` - Which of the flags they leave the next reads.
     ///
     /// # Returns
     ///
@@ -2351,7 +2361,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         &self,
         code: &[Instruction],
         mut env: Env,
-        flags_out: bool,
+        facts: BlockFacts<'_>,
     ) -> Result<(Env, Probe, Option<Cond>), Why> {
         let mut slot = self.lifting.borrow_mut();
         if slot.is_none() {
@@ -2371,18 +2381,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
         }
         let ctx: &mut Ctx<'_> = slot.as_mut().ok_or("no lifter")?;
         ctx.probe = Some(Probe::default());
-        let out = exec_block(
-            ctx,
-            code,
-            None,
-            &mut env,
-            Pass::Dataflow,
-            None,
-            BlockFacts {
-                flags_out,
-                ..BlockFacts::default()
-            },
-        );
+        let out = exec_block(ctx, code, None, &mut env, Pass::Dataflow, None, facts);
         let probe = ctx.probe.take().unwrap_or_default();
         if out.unmodeled > 0 {
             return Err("an instruction the lifter leaves as asm");

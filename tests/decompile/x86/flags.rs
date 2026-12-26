@@ -978,3 +978,41 @@ fn an_add_with_the_carry_a_setter_decides_agrees_with_the_emulator() {
         assert!(!text.contains("asm:"), "{text}");
     }
 }
+
+/// `inc` and `dec` set every flag but the carry, so a reader of the carry
+/// after one reads the flags from before it and a reader of the zero flag
+/// the count, `seta` both.
+#[test]
+fn a_carry_kept_over_inc_and_dec_agrees_with_the_emulator() {
+    for code in [
+        &[0x39, 0xd0, 0x41, 0x0f, 0x92, 0xc0, 0xc3][..], // ASM: cmp eax, edx; inc ecx; setb al
+        &[0x39, 0xd0, 0x41, 0x0f, 0x97, 0xc0, 0xc3],     // ASM: cmp eax, edx; inc ecx; seta al
+        &[0x39, 0xd0, 0x49, 0x0f, 0x96, 0xc0, 0xc3],     // ASM: cmp eax, edx; dec ecx; setbe al
+        &[0x39, 0xd0, 0x41, 0x0f, 0x92, 0xc0, 0x0f, 0x94, 0xc2, 0xc3], // ASM: cmp eax, edx; inc ecx; setb al; sete dl
+        &[0x39, 0xd0, 0xfe, 0xc1, 0x0f, 0x42, 0xd0, 0xc3], // ASM: cmp eax, edx; inc cl; cmovb edx, eax
+        &[0x39, 0xd0, 0x49, 0x19, 0xd2, 0xc3], // ASM: cmp eax, edx; dec ecx; sbb edx, edx
+        &[0x21, 0xd0, 0x41, 0x0f, 0x93, 0xc0, 0xc3], // ASM: and eax, edx; inc ecx; setae al
+        &[0x01, 0xd0, 0x41, 0x4b, 0x11, 0xd8, 0xc3], // ASM: add eax, edx; inc ecx; dec ebx; adc eax, ebx
+    ] {
+        agrees_with_the_emulator(code);
+        let text = dc(code);
+        assert!(!text.contains("asm:"), "{text}");
+    }
+}
+
+/// `lock inc` keeps the carry as `inc` does: the `setb` after it reads the
+/// compare, not an addition of one.
+#[test]
+fn a_locked_inc_keeps_the_carry() {
+    let text = dc(&[
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx, [esp+4]
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax, [esp+8]
+        0x3b, 0x44, 0x24, 0x0c, // ASM: cmp eax, [esp+0xc]
+        0xf0, 0xff, 0x01, // ASM: lock inc dword [ecx]
+        0x0f, 0x92, 0xc0, // ASM: setb al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("a2 < a3"), "{text}");
+    assert!(!text.contains("uaddo"), "{text}");
+}

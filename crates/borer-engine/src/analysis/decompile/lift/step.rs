@@ -899,10 +899,10 @@ impl Exec<'_, '_> {
                         cc: Cc(ConditionCode::b),
                         flags: before,
                     })))
+                } else if self.carry_read {
+                    self.keep_carry(v.clone(), bits)
                 } else if needed & RflagsBits::OF == 0 {
                     Flags::Result(v.clone(), bits)
-                } else if needed & RflagsBits::CF != 0 && needed != u32::MAX {
-                    Flags::Unknown
                 } else if mn == Mnemonic::Inc {
                     Flags::Add(x, Expr::Const(1), bits)
                 } else {

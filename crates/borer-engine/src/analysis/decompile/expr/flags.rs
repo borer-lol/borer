@@ -1,6 +1,6 @@
 //! What the flags hold, rewritten and read back as a value.
 
-use super::{Cond, Expr, Flags};
+use super::{Cond, ConditionCode, Expr, Flags};
 
 impl Flags {
     /// Replaces every subtree equal to `from` with `to` in the operands.
@@ -27,6 +27,24 @@ impl Flags {
 }
 
 impl Cond {
+    /// Returns the condition a carry test is really about, where the carry
+    /// was kept as the truth of the condition that set it, however many
+    /// instructions kept it.
+    pub(super) fn kept_carry(&self) -> Option<Cond> {
+        let (mut cond, mut holds) = (self, true);
+        while let Flags::Carry(Expr::Cond(kept)) | Flags::Shift(_, _, Expr::Cond(kept)) =
+            &cond.flags
+            && matches!(cond.cc.0, ConditionCode::b | ConditionCode::ae)
+        {
+            holds ^= cond.cc.0 == ConditionCode::ae;
+            cond = kept;
+        }
+        if std::ptr::eq(cond, self) {
+            return None;
+        }
+        Some(if holds { cond.clone() } else { cond.invert() })
+    }
+
     /// Returns the condition as a value, 0 or 1: the constant it is where
     /// the flags decide it ([`Cond::eval`]).
     pub(in crate::analysis::decompile) fn truth(self) -> Expr {

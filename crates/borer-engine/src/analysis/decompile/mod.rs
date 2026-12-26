@@ -349,6 +349,9 @@ struct Ctx<'a> {
     /// Per block: reads flags it did not set itself (a `jcc` at its start).
     /// Shared, as is the next: a kept lift is checked on a copy of this state.
     flag_readers: std::sync::Arc<Vec<bool>>,
+    /// Per block: the carry it starts with is read before it is set again,
+    /// in the block or after it.
+    carry_readers: std::sync::Arc<Vec<bool>>,
     /// Per block, how its out flags are re-expressed because a successor
     /// join's other predecessors compare the same value.
     rebase_flags: std::sync::Arc<Vec<Option<Rebase>>>,
@@ -782,6 +785,7 @@ fn new_ctx<'a>(
         pointer_dispatches: BTreeMap::new(),
         short_tables: BTreeMap::new(),
         flag_readers: std::sync::Arc::default(),
+        carry_readers: std::sync::Arc::default(),
         rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,
         effects: BTreeMap::new(),
@@ -1466,7 +1470,7 @@ fn decompile_in<L: Lifter>(
     }
     let plan = guarded::plan(program, analysis, overlay, f, &succs, ctx.entry_block);
     ctx.eh_roots = plan.roots.as_slice().into();
-    ctx.flag_readers = flag_readers::<L>(&code);
+    note_flag_readers::<L>(&mut ctx, &code, &succs)?;
     ctx.rebase_flags = std::sync::Arc::new(vec![None; code.len()]);
     let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);

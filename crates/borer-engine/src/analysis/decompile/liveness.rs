@@ -590,10 +590,12 @@ pub(super) fn block_facts<'n, L: Lifter>(
     assumes: &[Option<Fact>],
     b: usize,
 ) -> BlockFacts<'n> {
+    let flags_out = succs[b].iter().any(|&s| ctx.flag_readers[s]);
     BlockFacts {
         need: Some(&live.need[b]),
         past_calls: live.past_calls.as_ref().map(|slots| (slots, b)),
-        flags_out: succs[b].iter().any(|&s| ctx.flag_readers[s]),
+        flags_out,
+        carry_out: flags_out && succs[b].iter().any(|&s| ctx.carry_readers[s]),
         assume: assumes.get(b).copied().flatten(),
         after: succs[b].first().and_then(|&s| L::after(code, s)),
         entry: L::prologue_block(ctx, code, b),
@@ -1001,14 +1003,37 @@ fn agree_on_flags<L: Lifter>(
     })
 }
 
-/// Returns, per block, whether it reads flags it did not set itself
-/// ([`Ctx::flag_readers`]).
+/// Records which blocks read flags they did not set themselves
+/// ([`Ctx::flag_readers`]), and past which the carry they start with is
+/// read ([`Ctx::carry_readers`]).
 ///
 /// # Arguments
 ///
+/// * `ctx` - Per-function state.
 /// * `code` - Per block, its decoded instructions.
-pub(super) fn flag_readers<L: Lifter>(code: &[Vec<L::Insn>]) -> Arc<Vec<bool>> {
-    Arc::new(code.iter().map(|b| L::reads_inherited_flags(b)).collect())
+/// * `succs` - Successor block indices per block.
+///
+/// # Returns
+///
+/// `None` when the request was cancelled.
+pub(super) fn note_flag_readers<L: Lifter>(
+    ctx: &mut Ctx<'_>,
+    code: &[Vec<L::Insn>],
+    succs: &[Vec<usize>],
+) -> Option<()> {
+    ctx.flag_readers = Arc::new(code.iter().map(|b| L::reads_inherited_flags(b)).collect());
+    let uses: Vec<lift::CarryUse> = code.iter().map(|b| L::carry_use(b)).collect();
+    let mut read: Vec<bool> = uses.iter().map(|u| *u == lift::CarryUse::Reads).collect();
+    if read.contains(&true) {
+        settle_backward(succs, |b, next| {
+            let rises =
+                !read[b] && uses[b] == lift::CarryUse::Keeps && next.iter().any(|&s| read[s]);
+            read[b] |= rises;
+            rises
+        })?;
+    }
+    ctx.carry_readers = Arc::new(read);
+    Some(())
 }
 
 /// Decides how flags that read a block's own temporaries reach the

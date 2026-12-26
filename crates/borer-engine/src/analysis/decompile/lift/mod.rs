@@ -49,6 +49,7 @@ mod strings;
 mod switch;
 
 pub(in crate::analysis::decompile) use again::lifted_again;
+pub(in crate::analysis::decompile) use carry::{CarryUse, carry_use, flags_read_after};
 pub(in crate::analysis::decompile) use classes::Edge;
 pub(in crate::analysis::decompile) use conv::*;
 pub(in crate::analysis::decompile) use crossing::LocalFlags;
@@ -630,6 +631,8 @@ pub(super) enum Rebase {
 pub(super) struct BlockFacts<'n> {
     /// Some successor reads the flags this block leaves.
     pub flags_out: bool,
+    /// The carry this block leaves is read before it is set again.
+    pub carry_out: bool,
     /// Per instruction, the registers read later with the lane width
     /// ([`Needs`]); `None` treats every register as needed.
     pub need: Option<&'n Needs>,
@@ -923,6 +926,10 @@ pub(super) struct Exec<'c, 'a> {
     /// the flags are dead at the current instruction, every bit when the
     /// reader is out of sight.
     pub(super) flags_needed: u32,
+    /// The carry the current instruction leaves is read before it is set
+    /// again. [`Self::flags_needed`] says so too of a carry no one reads,
+    /// where a block after this one reads some other flag.
+    carry_read: bool,
     /// A variable known to hold a constant throughout this block (the edge
     /// into it was an equality branch); substituted into the values read,
     /// as far as the constant reaches ([`Exec::assumed`]).
@@ -1084,6 +1091,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             readers: None,
             rax_live_out: None,
             flags_needed: u32::MAX,
+            carry_read: false,
             big_written: BTreeMap::new(),
             shown: BTreeSet::new(),
             deferred: None,
@@ -1250,12 +1258,7 @@ pub(super) fn exec_block(
         let rax = Key::Reg(canon(Register::RAX, ex.bitness()));
         ex.rax_live_out = Some(live(rax));
     }
-    let mut flags_live_after = vec![0u32; instrs.len()];
-    let mut live_flags: u32 = if facts.flags_out { u32::MAX } else { 0 };
-    for (idx, instr) in instrs.iter().enumerate().rev() {
-        flags_live_after[idx] = live_flags;
-        live_flags = (live_flags & !flags_always_written(instr)) | instr.rflags_read();
-    }
+    let flags_read = flags_read_after(instrs, &facts);
     let mut out = BlockOut::default();
     let mut jcc: Option<(Cc, u64, u64)> = None;
     let mut go_folded = false;
@@ -1263,7 +1266,8 @@ pub(super) fn exec_block(
     for (idx, instr) in instrs.iter().enumerate() {
         ex.arrive(instr, &mut out.depths);
         ex.ahead.step = idx;
-        ex.flags_needed = flags_live_after[idx];
+        ex.flags_needed = flags_read[idx].needed;
+        ex.carry_read = flags_read[idx].carry;
         ex.need_at(idx);
         match instr.flow_control() {
             FlowControl::ConditionalBranch => {

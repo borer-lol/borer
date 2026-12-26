@@ -82,6 +82,18 @@ pub(super) trait Lifter {
     /// * `instrs` - The block's instructions.
     fn reads_inherited_flags(instrs: &[Self::Insn]) -> bool;
 
+    /// Tells what a block does with the carry a predecessor left.
+    ///
+    /// Only x86 has instructions that set the other flags and keep the
+    /// carry, so only its lifter asks.
+    ///
+    /// # Arguments
+    ///
+    /// * `instrs` - The block's instructions.
+    fn carry_use(_instrs: &[Self::Insn]) -> lift::CarryUse {
+        lift::CarryUse::Sets
+    }
+
     /// Returns the condition the first reader of a block's inherited flags
     /// tests.
     ///
@@ -382,6 +394,10 @@ impl Lifter for X86 {
 
     fn reads_inherited_flags(instrs: &[Instruction]) -> bool {
         reads_inherited_flags(instrs)
+    }
+
+    fn carry_use(instrs: &[Instruction]) -> lift::CarryUse {
+        lift::carry_use(instrs)
     }
 
     fn join_reader_cc(instrs: &[Instruction]) -> Option<Cc> {

@@ -6,7 +6,7 @@ use borer_engine::program::Arch;
 use crate::a32::thumb::agreed_in;
 use crate::a32_image::Code;
 use crate::values::overlaps::{lifted, lifted_words};
-use crate::{program64, runs_agree};
+use crate::{program32, program64, runs_agree};
 
 /// Returns an A32 function that compares `r1` with 1, then with each number
 /// up to `last` while none has matched, and returns 7 when one did.
@@ -273,6 +273,65 @@ fn a_subtract_with_borrow_after_a_float_compare_reads_the_compare() {
     let code = [
         0x66, 0x0f, 0x2f, 0xc1, // ASM: comisd xmm0, xmm1
         0x1b, 0xc0, // ASM: sbb eax, eax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}
+
+/// A branch on the carry after `inc` reads the compare before it, where a
+/// later block reads the zero flag of the `inc`.
+#[test]
+fn a_carry_kept_over_inc_reaches_its_branch_beside_a_later_zero_test() {
+    let code = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx, [esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx, [esp+8]
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax, [esp+0xc]
+        0x66, 0x39, 0xd0, // ASM: cmp ax, dx
+        0xfe, 0xc1, // ASM: inc cl
+        0x72, 0x03, // ASM: jb 0x401016
+        0x80, 0xc8, 0xff, // ASM: or al, 0xff
+        0x0f, 0x44, 0xc8, // ASM: cmove ecx, eax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(!text.contains("uaddo"), "{text}");
+}
+
+/// The carry passes a block that only tests the zero flag of the `inc` and
+/// reaches the `jb` after it.
+#[test]
+fn a_carry_kept_over_inc_passes_a_block_that_reads_another_flag() {
+    let code = [
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xff, 0xc0, // ASM: inc r8d
+        0x78, 0x0a, // ASM: js 0x140001011
+        0x74, 0x08, // ASM: je 0x140001011
+        0x72, 0x09, // ASM: jb 0x140001014
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+        0x8b, 0xc2, // ASM: mov eax, edx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(!text.contains("uaddo"), "{text}");
+    assert_flags_known(&text);
+}
+
+/// A loop that counts down with `dec` hands the carry of its `adc` to the
+/// next round and to the `adc` after it.
+#[test]
+fn a_carry_chain_through_a_counted_loop_keeps_the_carry() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0x41, 0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov r8d, 5
+        0x85, 0xc0, // ASM: test eax, eax
+        0x11, 0xd0, // ASM: adc eax, edx
+        0x41, 0xff, 0xc8, // ASM: dec r8d
+        0x75, 0xf9, // ASM: jne 0x14000100a
+        0x83, 0xd0, 0x00, // ASM: adc eax, 0
         0xc3, // ASM: ret
     ];
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
