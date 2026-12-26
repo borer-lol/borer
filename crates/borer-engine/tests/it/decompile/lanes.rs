@@ -1162,3 +1162,33 @@ fn a_lane_is_read_only_out_of_vector_code() {
     assert!(text.contains("movlps("), "{text}");
     assert!(!text.contains(")movlps("), "{text}");
 }
+
+/// A masked register the text never sets is an operand, so the text still
+/// reads as C and a strict run names what is unset.
+///
+/// `mov rax,rcx; xor dl,dl; add eax,edx; ret` adds the caller's `rdx` with
+/// its low byte cleared, `(rdx & ~0xff)`, which once opened a cast.
+#[test]
+fn a_masked_register_nothing_sets_reads_as_an_operand() {
+    use borer_engine::analysis::render::{Verdict, check_generated_iso};
+    let code = [
+        0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+        0x32, 0xd2, // ASM: xor dl,dl
+        0x03, 0xc2, // ASM: add eax,edx
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("(rdx & ~0xff)"), "{text}");
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let rows =
+        check_generated_iso(&p, &a, &o, 0x1_4000_1000, 4, 1, 20_000).expect("the text reads");
+    assert!(
+        !rows.is_empty()
+            && rows.iter().all(
+                |(_, v)| matches!(v, Verdict::Differs(_, what) if what.contains("`rdx` is read"))
+            ),
+        "{text}\n{rows:?}"
+    );
+}
