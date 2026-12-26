@@ -84,8 +84,11 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
         return text.to_owned();
     }
     let lanes: BTreeSet<&str> = typed.iter().map(|(n, _)| n.as_str()).collect();
+    let floats = float_names(&lines);
     for line in &mut lines {
-        if let Some(next) = unwrap_lane(line, &lanes).or_else(|| unwrap_for_step(line, &lanes)) {
+        if let Some(next) =
+            unwrap_lane(line, &lanes, &floats).or_else(|| unwrap_for_step(line, &lanes))
+        {
             *line = next;
         }
     }
@@ -1039,13 +1042,15 @@ fn fits_u32(text: &str) -> bool {
 }
 
 /// Rewrites one lane's masked assignment as a compound update when it is
-/// `name = name op rhs`, otherwise as a plain assignment of the low half.
+/// `name = name op rhs`, otherwise as a plain assignment of the low half
+/// ([`low_bits`]).
 ///
 /// # Arguments
 ///
 /// * `line` - One line.
 /// * `lanes` - The locals declared at 32 bits.
-fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>) -> Option<String> {
+/// * `floats` - The names declared `float` or `double` ([`float_names`]).
+fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>, floats: &BTreeSet<String>) -> Option<String> {
     let indent_len = line.len() - line.trim_start().len();
     let (indent, trimmed) = line.split_at(indent_len);
     let (lhs, expr) = masked_assign(trimmed)?;
@@ -1053,8 +1058,123 @@ fn unwrap_lane(line: &str, lanes: &BTreeSet<&str>) -> Option<String> {
         return None;
     }
     let inner = peel(expr);
-    let rewritten = compound_of(lhs, inner).unwrap_or_else(|| format!("{lhs} = {inner}"));
+    let rewritten = match compound_of(lhs, inner) {
+        Some(update) => update,
+        None => format!("{lhs} = {}", low_bits(inner, 32, floats)?),
+    };
     Some(format!("{indent}{rewritten};"))
+}
+
+/// Drops the mask from a write of a masked value to a narrow local that
+/// the mask covers: `local_dc = v & 0xffffffff;` is `local_dc = v;` when
+/// `local_dc` is a `uint32_t`.
+///
+/// Converting a value to an integer type of `n` bits keeps its low `n`
+/// bits, and a mask at least that wide leaves those alone, so the mask
+/// changes nothing the store keeps. The mask must cover the whole value:
+/// one under a `|`, `^`, `&&`, `||` or `?:` at the top binds only to the
+/// operand beside it. A float's low bits are read as bits ([`low_bits`]).
+///
+/// # Arguments
+///
+/// * `line` - One line.
+/// * `widths` - The narrow locals, with their widths in bits.
+/// * `floats` - The names declared `float` or `double` ([`float_names`]).
+///
+/// # Returns
+///
+/// The line without the mask, or `None` when it is no such write.
+pub(super) fn unmask_write(
+    line: &str,
+    widths: &BTreeMap<&str, u8>,
+    floats: &BTreeSet<String>,
+) -> Option<String> {
+    let indent = line.len() - line.trim_start().len();
+    let (pad, trimmed) = line.split_at(indent);
+    let (lhs, rhs) = trimmed.strip_suffix(';')?.split_once(" = ")?;
+    let bits = *widths.get(lhs)?;
+    let (kept, expr) = [32u8, 16, 8]
+        .into_iter()
+        .filter(|m| *m >= bits)
+        .find_map(|m| Some((m, rhs.strip_suffix(mask_text(m))?.trim())))?;
+    let mut depth = 0i32;
+    for (i, c) in expr.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ' ' if depth == 0 => {
+                let rest = expr.get(i..).unwrap_or("");
+                if [" | ", " ^ ", " && ", " || ", " ? ", " = ", " & "]
+                    .iter()
+                    .any(|op| rest.starts_with(op))
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let value = low_bits(peel(expr), kept, floats).filter(|_| balanced(expr) && depth == 0)?;
+    Some(format!("{pad}{lhs} = {value};"))
+}
+
+/// The names the text declares `float` or `double`: its parameters and its
+/// locals.
+///
+/// # Arguments
+///
+/// * `lines` - A decompiled function, header lines first.
+pub(super) fn float_names(lines: &[String]) -> BTreeSet<String> {
+    let params = (lines.iter())
+        .find(|l| l.starts_with("// signature: "))
+        .map_or_default(|l| signature_params(l))
+        .into_iter()
+        .filter(|(_, ty)| matches!(ty.as_str(), "float" | "double"))
+        .map(|(name, _)| name);
+    let locals = lines
+        .iter()
+        .filter_map(|l| {
+            l.strip_prefix("float ")
+                .or_else(|| l.strip_prefix("double "))?
+                .strip_suffix(';')
+        })
+        .flat_map(|names| names.split(", "))
+        .filter(|name| is_ident(name))
+        .map(str::to_owned);
+    params.chain(locals).collect()
+}
+
+/// The text that gives an integer of `bits` bits or fewer the low bits of
+/// `value`, without the mask that cut them.
+///
+/// Converting an integer keeps its low bits, so the value stands as it is.
+/// Converting a float converts the number, where the machine copied its
+/// bits: a name declared a float is read through its address, as the
+/// renderer spells it (`*(uint16_t*)&local_58`).
+///
+/// # Arguments
+///
+/// * `value` - The masked value, without parentheses around it.
+/// * `bits` - The mask's width: 8, 16 or 32.
+/// * `floats` - The names declared `float` or `double` ([`float_names`]).
+///
+/// # Returns
+///
+/// The text, or `None` for any other value that starts as a float, whose
+/// mask stays.
+fn low_bits(value: &str, bits: u8, floats: &BTreeSet<String>) -> Option<String> {
+    if floats.contains(value) {
+        return Some(format!("*({}*)&{value}", Ty::from_bits(bits).name()));
+    }
+    let start = value.trim_start_matches('-');
+    let end = start
+        .find(|c: char| !is_ident_char(c))
+        .unwrap_or(start.len());
+    let float = floats.contains(start.get(..end).unwrap_or(""))
+        || ["(float)", "(double)", "*(float*)", "*(double*)"]
+            .iter()
+            .any(|cast| start.starts_with(cast));
+    (!float).then(|| value.to_owned())
 }
 
 /// The three clauses of a `for` header, when `line` is one.
@@ -1607,6 +1727,26 @@ mod lane_tests {
         assert!(out.contains("if ((int32_t)var1 > 3) {"), "{out}");
         assert!(out.contains("uint64_t var2, var3;"), "{out}");
         assert!(out.contains("var3 = (a2 - 1) & 0xffffffff;"), "{out}");
+    }
+
+    /// A 32-bit local that takes the low half of a `double` reads its bits.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_lane_reads_the_low_bits_of_a_double() {
+        let text = concat!(
+            "// signature: uint64_t f(double a1)\n",
+            "uint64_t var1;\n",
+            "\n",
+            "var1 = a1 & 0xffffffff;\n",
+            "var1 = (var1 + 1) & 0xffffffff;\n",
+            "return (uint32_t)var1;\n",
+        );
+        let out = lane_locals(text, 64, &BTreeSet::new());
+        assert!(out.contains("uint32_t var1;"), "{out}");
+        assert!(out.contains("var1 = *(uint32_t*)&a1;"), "{out}");
     }
 
     /// A local every read of which takes its low byte is left to the
