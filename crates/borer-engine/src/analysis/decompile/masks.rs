@@ -483,7 +483,7 @@ const READ_LEVELS: u8 = 16;
 /// a level ends in a 32-bit mask ([`depth0_mask`]) with no `|` or `^` beside it to take the
 /// operand out from under the mask, or where the group is masked or cast
 /// to a 32-bit integer as a whole. A shift right, a division, a
-/// comparison, a call's argument list, an index or any other cast stops
+/// comparison, a comma, a call's argument list, an index or any other cast stops
 /// it, as does a dereference, an address taken, a member read or an index
 /// of the operand itself: those read the high bits too. A statement that
 /// writes the whole
@@ -520,10 +520,13 @@ fn masked_read(line: &str, mut from: usize, mut to: usize, sinks: &BTreeSet<&str
                 .and_then(|t| t.find(';'))
                 .map_or(line.len(), |k| to + k)
         });
-        let Some(raw) = line.get(start..end) else {
+        let (first, last) = own_argument(line, (start, end), (from, to));
+        let listed = (first, last) != (start, end);
+        let Some(raw) = line.get(first..last) else {
             return false;
         };
         if open.is_none()
+            && !listed
             && let Some(rhs) = sink_rhs(raw, sinks)
         {
             let rhs_at = end - rhs.len();
@@ -538,7 +541,7 @@ fn masked_read(line: &str, mut from: usize, mut to: usize, sinks: &BTreeSet<&str
         if ops.contains(&"&") && !wide && depth0_mask(level) {
             return true;
         }
-        let (Some(o), Some(c)) = (open, close) else {
+        let (Some(o), Some(c), false) = (open, close, listed) else {
             return false;
         };
         if line.get(o..=o) != Some("(") || line.get(c..=c) != Some(")") {
@@ -787,6 +790,39 @@ fn level_close(line: &str, at: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// The part of a level between the commas around an operand: in
+/// `f(v + 1, w & 0xffffffff)` the mask is on `w` alone, and all of `v + 1`
+/// reaches the callee.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `level` - Byte range of the level's text.
+/// * `operand` - Byte range of the operand in it.
+///
+/// # Returns
+///
+/// The part's byte range, all of `level` where no comma divides it.
+fn own_argument(line: &str, level: (usize, usize), operand: (usize, usize)) -> (usize, usize) {
+    let mut depth = 0i32;
+    let mut divides = |&(_, c): &(usize, char)| {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    };
+    let before = line.get(level.0..operand.0).unwrap_or("");
+    let first = before.char_indices().rev().find(&mut divides);
+    let after = line.get(operand.1..level.1).unwrap_or("");
+    let last = after.char_indices().find(divides);
+    (
+        first.map_or(level.0, |(i, _)| level.0 + i + 1),
+        last.map_or(level.1, |(i, _)| operand.1 + i),
+    )
 }
 
 /// The binary operators of one level, outside its inner parentheses, when
