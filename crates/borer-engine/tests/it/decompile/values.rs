@@ -2038,6 +2038,7 @@ fn a_partial_write_over_a_signed_value_compares_unsigned() {
         ]);
         let text = runs_agree(&program32(&code), 0x40_1000);
         assert!(text.contains(kept), "{text}");
+        assert!(!text.contains("(uint32_t)("), "{text}");
     }
 }
 
@@ -2064,4 +2065,43 @@ fn a_narrow_callee_result_merges_into_the_callers_eax() {
     ]);
     let text = runs_agree(&program32(&code), 0x40_1000);
     assert!(text.contains("(a1 & 0xffffff00) | ("), "{text}");
+}
+
+/// A signed value under a mask that prints as an `int` (`& ~0xf`) is cast
+/// for an unsigned compare, and only there.
+///
+/// `movsx eax,word [ecx]; and eax,-16; cmp eax,0x100; setb al` finds
+/// `0xfffffff0` above `0x100` for -1, where C compared `-16 < 0x100`. The
+/// 64-bit form does the same, and so does the byte write `mov al,[rdx]`
+/// over the sign-extended word. `sete` reads no sign, and a `movzx` value
+/// has none.
+#[test]
+fn a_signed_value_under_a_clearing_mask_compares_unsigned() {
+    let tail = |set: u8| [0x0f, set, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]; // ASM: setcc al; movzx eax,al; ret
+    for (load, set, cast) in [
+        (0xbf, 0x92, true),  // ASM: movsx eax,word [ecx] with setb
+        (0xbf, 0x94, false), // ASM: movsx eax,word [ecx] with sete
+        (0xb7, 0x92, false), // ASM: movzx eax,word [ecx] with setb
+    ] {
+        let mut code = vec![
+            0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+            0x0f, load, 0x01, // ASM: movsx or movzx eax,word [ecx]
+            0x83, 0xe0, 0xf0, // ASM: and eax,-16
+            0x3d, 0x00, 0x01, 0x00, 0x00, // ASM: cmp eax,0x100
+        ];
+        code.extend_from_slice(&tail(set));
+        let text = runs_agree(&program32(&code), 0x40_1000);
+        assert_eq!(text.contains("(uint32_t)("), cast, "{text}");
+    }
+    for clear in [
+        &[0x48, 0x83, 0xe0, 0xf0][..], // ASM: and rax,-16
+        &[0x8a, 0x02][..],             // ASM: mov al,[rdx]
+    ] {
+        let mut code = vec![0x48, 0x0f, 0xbf, 0x01]; // ASM: movsx rax,word [rcx]
+        code.extend_from_slice(clear);
+        code.extend_from_slice(&[0x48, 0x3d, 0x00, 0x01, 0x00, 0x00]); // ASM: cmp rax,0x100
+        code.extend_from_slice(&tail(0x92));
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
+        assert!(text.contains("(uint64_t)("), "{text}");
+    }
 }

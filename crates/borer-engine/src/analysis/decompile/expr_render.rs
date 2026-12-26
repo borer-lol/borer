@@ -25,7 +25,7 @@ mod compare;
 use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
 pub(super) use cleared::kept_mask;
-use cleared::low_clear;
+use cleared::{clears_as_int, low_clear};
 mod reg_shift;
 use compare::{compare, int_difference};
 
@@ -1212,7 +1212,7 @@ impl Expr {
                         )
                     }
                     Op::Shr | Op::Div | Op::Rem
-                        if signed_text(l) || (*op != Op::Shr && signed_text(r)) =>
+                        if signed_text(l, n.word) || (*op != Op::Shr && signed_text(r, n.word)) =>
                     {
                         let rs = match *r {
                             Expr::Const(c) if *op != Op::Shr => c.to_string(),
@@ -2221,23 +2221,28 @@ fn ternary(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, how: (bool, bool, bool))
 /// truncated to an integer as its signed type ([`signed_cast`]), and an
 /// `int` difference goes below zero ([`int_difference`]); a sum, product
 /// or bitwise operation keeps the sign when its other operand is no
-/// unsigned 64-bit value, by the usual conversions.
+/// unsigned 64-bit value, by the usual conversions. A mask that prints as
+/// `~0xf` is an `int` and keeps it too ([`clears_as_int`]).
 ///
 /// # Arguments
 ///
 /// * `e` - The expression.
-fn signed_text(e: &Expr) -> bool {
+/// * `word` - The machine word in bytes.
+fn signed_text(e: &Expr, word: i64) -> bool {
+    let signed = |e: &Expr| signed_text(e, word);
     match e {
         Expr::Sext(..) | Expr::Bin(Op::Sar | Op::SDiv | Op::SRem, ..) => true,
         Expr::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor), l, r) => {
             let keeps = |e: &Expr| match e {
-                Expr::Const(c) => !op.hex_operands() || *c >> 63 == 0,
-                other => signed_text(other) || c_narrow(other).is_some(),
+                Expr::Const(c) => {
+                    !op.hex_operands() || *c >> 63 == 0 || *op == Op::And && clears_as_int(*c, word)
+                }
+                other => signed(other) || c_narrow(other).is_some(),
             };
-            (signed_text(l) && keeps(r)) || (signed_text(r) && keeps(l)) || int_difference(e)
+            (signed(l) && keeps(r)) || (signed(r) && keeps(l)) || int_difference(e)
         }
-        Expr::Bin(Op::Shl, l, _) => signed_text(l),
-        Expr::Un(UnOp::Neg | UnOp::Not, x) => signed_text(x) || int_difference(e),
+        Expr::Bin(Op::Shl, l, _) => signed(l),
+        Expr::Un(UnOp::Neg | UnOp::Not, x) => signed(x) || int_difference(e),
         Expr::Cast(..) => signed_cast(e).is_some(),
         _ => false,
     }
