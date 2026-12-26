@@ -110,3 +110,34 @@ fn a_mask_over_unsigned_int_arithmetic_goes() {
     assert!(out.contains("((a2 - var1) & 0xffffffff)"), "{out}");
     assert!(out.contains("((var1 ^ 0x80000000) & 0xffffffff)"), "{out}");
 }
+
+/// The mask over a float cuts its bits, where C converts the number: a
+/// float's name is read through its address, and any other float keeps its
+/// mask. An integer converted from one loses it.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_narrow_local_takes_the_bits_of_a_float() {
+    let text = concat!(
+        "// signature: uint32_t f(double a1, uint64_t a2)\n",
+        "int16_t local_8, local_a, local_c;\n",
+        "uint32_t local_10, local_14;\n",
+        "double local_58;\n",
+        "float local_5c;\n",
+        "\n",
+        "local_8 = local_58 & 0xffff;\n",
+        "local_a = *(double*)a2 & 0xffff;\n",
+        "local_c = (int32_t)local_58 & 0xffff;\n",
+        "local_10 = local_5c & 0xffffffff;\n",
+        "local_14 = a1 & 0xffffffff;\n",
+        "return local_8 + local_a + local_c + local_10 + local_14;\n",
+    );
+    let out = type_locals(text);
+    assert!(out.contains("local_8 = *(uint16_t*)&local_58;"), "{out}");
+    assert!(out.contains("local_a = *(double*)a2 & 0xffff;"), "{out}");
+    assert!(out.contains("local_c = (int32_t)local_58;"), "{out}");
+    assert!(out.contains("local_10 = *(uint32_t*)&local_5c;"), "{out}");
+    assert!(out.contains("local_14 = *(uint32_t*)&a1;"), "{out}");
+}

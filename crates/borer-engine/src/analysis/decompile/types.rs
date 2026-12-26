@@ -1729,9 +1729,9 @@ pub(super) fn type_locals(text: &str) -> String {
         .chain(&narrowed)
         .filter_map(|(n, ty)| Some((n.as_str(), integer_bits(ty)?)))
         .collect();
-    let unmasked: Vec<Option<String>> = lines.iter().map(|l| unmask_write(l, &widths)).collect();
-    for (line, next) in lines.iter_mut().zip(unmasked) {
-        if let Some(next) = next {
+    let floats = float_names(&lines);
+    for line in &mut lines {
+        if let Some(next) = unmask_write(line, &widths, &floats) {
             *line = next;
         }
     }
@@ -1957,54 +1957,6 @@ pub(super) fn integer_bits(ty: &str) -> Option<u8> {
         "int8_t" | "char" | "signed char" | "uint8_t" | "unsigned char" | "BYTE" => Some(8),
         _ => None,
     }
-}
-
-/// Drops the mask from a write of a masked value to a narrow local that
-/// the mask covers: `local_dc = v & 0xffffffff;` is `local_dc = v;` when
-/// `local_dc` is a `uint32_t`.
-///
-/// Converting a value to an integer type of `n` bits keeps its low `n`
-/// bits, and a mask at least that wide leaves those alone, so the mask
-/// changes nothing the store keeps. The mask must cover the whole value:
-/// one under a `|`, `^`, `&&`, `||` or `?:` at the top binds only to the
-/// operand beside it.
-///
-/// # Arguments
-///
-/// * `line` - One line.
-/// * `widths` - The narrow locals, with their widths in bits.
-///
-/// # Returns
-///
-/// The line without the mask, or `None` when it is no such write.
-fn unmask_write(line: &str, widths: &BTreeMap<&str, u8>) -> Option<String> {
-    let indent = line.len() - line.trim_start().len();
-    let (pad, trimmed) = line.split_at(indent);
-    let (lhs, rhs) = trimmed.strip_suffix(';')?.split_once(" = ")?;
-    let bits = *widths.get(lhs)?;
-    let expr = [32u8, 16, 8]
-        .into_iter()
-        .filter(|m| *m >= bits)
-        .find_map(|m| rhs.strip_suffix(mask_text(m)))?
-        .trim();
-    let mut depth = 0i32;
-    for (i, c) in expr.char_indices() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            ' ' if depth == 0 => {
-                let rest = expr.get(i..).unwrap_or("");
-                if [" | ", " ^ ", " && ", " || ", " ? ", " = ", " & "]
-                    .iter()
-                    .any(|op| rest.starts_with(op))
-                {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    (balanced(expr) && depth == 0).then(|| format!("{pad}{lhs} = {};", peel(expr)))
 }
 
 /// Drops each `(E) & 0xffffffff` whose `E` is already an `unsigned int`
