@@ -38,6 +38,7 @@ mod literals;
 mod origins;
 mod outline;
 mod overlaps;
+mod partial_writes;
 mod records;
 mod renames;
 mod results;

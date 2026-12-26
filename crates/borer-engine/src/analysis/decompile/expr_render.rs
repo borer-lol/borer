@@ -24,8 +24,8 @@ mod compare;
 
 use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
-pub(super) use cleared::kept_mask;
-use cleared::{clears_as_int, low_clear};
+use cleared::{clears_as_int, low_clear, operand_mask};
+pub(super) use cleared::{kept_mask, register_mask};
 mod reg_shift;
 use compare::{compare, int_difference};
 
@@ -1149,9 +1149,7 @@ impl Expr {
                 }
                 let indexes = |v: u64| matches!(op, Op::Add | Op::Sub) && n.starts_string(v);
                 let operand = |e: &Expr| match e {
-                    Expr::Const(v) if op.hex_operands() => {
-                        (render_const_in(*v, true, n.word), ATOM)
-                    }
+                    Expr::Const(v) if op.hex_operands() => (operand_mask(*v, [l, r], n), ATOM),
                     Expr::Const(v) if !sum && !indexes(*v) => number(e, n, hexo),
                     Expr::Const(v) if sum && n.empty_literal(*v) => number(e, n, hexo),
                     Expr::Call(..) if op.is_float() => super::vector::float_lane(e, n)
