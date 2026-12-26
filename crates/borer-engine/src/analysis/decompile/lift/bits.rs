@@ -31,7 +31,19 @@ pub(in crate::analysis::decompile) fn whole(e: Expr, bits: u8) -> Expr {
     let narrow = match &e {
         Expr::Const(_) | Expr::Cond(_) => false,
         Expr::Cast(_, ty, CastKind::Int(_)) => ty.bits() < 64,
-        _ => known_bits(&e) <= 0xffff_ffff || c_narrow(&e) == Some(Narrow::UInt),
+        Expr::Bin(..)
+        | Expr::Un(..)
+        | Expr::Ternary(..)
+        | Expr::Deref(..)
+        | Expr::Call(..)
+        | Expr::Helper(..)
+        | Expr::Cast(..)
+        | Expr::Bitcast(..)
+        | Expr::Sext(..)
+        | Expr::Var(_)
+        | Expr::Sp(_)
+        | Expr::Str(_)
+        | Expr::FConst(..) => known_bits(&e) <= 0xffff_ffff || c_narrow(&e) == Some(Narrow::UInt),
     };
     if bits == 64 && narrow && !e.is_float() {
         IntCast::Zext.cast(e, Ty::U64)
