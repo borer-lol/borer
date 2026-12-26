@@ -1427,9 +1427,9 @@ impl Cond {
                             ("==", "!=", "&&")
                         };
                         return format!(
-                            "({} {bit} 0 {join} {} {zero} 0)",
+                            "({} {bit} 0 {join} {})",
                             paren_if_lower(c, n, 6),
-                            paren_if_lower(e, n, 6)
+                            zero_compare(n, e, *bits, zero)
                         );
                     }
                     C::b | C::ae => Flags::Carry(c.clone()),

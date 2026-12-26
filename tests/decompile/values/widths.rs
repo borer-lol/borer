@@ -125,6 +125,32 @@ fn a_dword_beside_a_negative_int_is_widened_for_every_operator() {
     }
 }
 
+/// A constant and a word load are an `int` in C, which a 64-bit shift by a
+/// count of 32 or more leaves: the machine returns 0 there.
+#[test]
+fn an_int_shifted_by_a_64_bit_count_is_widened() {
+    let cases: [(&[u8], &str); 2] = [
+        (
+            &[
+                0xb8, 0x34, 0x12, 0x00, 0x00, // ASM: mov eax,0x1234
+                0x48, 0xd3, 0xe8, 0xc3, // ASM: shr rax,cl; ret
+            ],
+            "(uint64_t)0x1234 >>",
+        ),
+        (
+            &[
+                0x0f, 0xb7, 0x01, // ASM: movzx eax,word [rcx]
+                0x8b, 0xca, 0x48, 0xd3, 0xe8, 0xc3, // ASM: mov ecx,edx; shr rax,cl; ret
+            ],
+            "(uint64_t)*(uint16_t*)a1 >>",
+        ),
+    ];
+    for (code, expected) in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}
+
 /// A stack argument a dword store wrote is read in its low half alone, so
 /// the sum in it takes no cast.
 #[test]
@@ -257,4 +283,30 @@ fn an_arm64_hash_step_in_32_bits_takes_no_cast() {
     );
     assert!(text.contains("return "), "{text}");
     assert!(!text.contains("(uint64_t)"), "{text}");
+}
+
+/// The zero flag of a byte shift is the byte's, whose bits past it are gone:
+/// `0x80 << 2` is zero there.
+#[test]
+fn a_shifted_byte_is_tested_for_zero_at_its_own_width() {
+    let code = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[esp+12]
+        0x51, 0x50, // ASM: push ecx; push eax
+        0xe8, 0x0a, 0x00, 0x00, 0x00, // ASM: call 0x40101d
+        0x83, 0xc4, 0x08, // ASM: add esp,8
+        0xc0, 0xe0, 0x02, 0x0f, 0x97, 0xc0, 0xc3, // ASM: shl al,2; seta al; ret
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0x2b, 0x44, 0x24, 0x08, 0xc3, // ASM: sub eax,[esp+8]; ret
+    ];
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(text.contains("(uint8_t)(var1 << 2) != 0"), "{text}");
+    let code = [
+        0x89, 0xc8, 0xc0, 0xe0, 0x02, // ASM: mov eax,ecx; shl al,2
+        0x0f, 0x97, 0xc0, // ASM: seta al
+        0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax,al; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains(" << 2) != 0"), "{text}");
 }
