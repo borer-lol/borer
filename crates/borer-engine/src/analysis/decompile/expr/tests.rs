@@ -135,6 +135,34 @@ fn a_divisor_zero_in_its_width_is_no_constant() {
     );
 }
 
+/// An unsigned quotient or remainder is no larger than its dividend, and a
+/// bit count is at most 64, so a cut that keeps those bits says nothing.
+#[test]
+fn a_quotient_or_a_count_that_fits_takes_no_cut() {
+    use crate::isa::x86::Register;
+    let by_ten = |op, r| {
+        let x = Expr::Var(Key::Reg(r));
+        Expr::Bin(op, Box::new(x), Box::new(Expr::Const(10)))
+    };
+    for op in [Op::Div, Op::Rem] {
+        let low = by_ten(op, Register::EAX);
+        assert_eq!(super::mask(low.clone(), 0xffff_ffff), low);
+        let whole = by_ten(op, Register::RAX);
+        assert_ne!(super::mask(whole.clone(), 0xffff_ffff), whole);
+    }
+    let none = Expr::Bin(
+        Op::Div,
+        Box::new(Expr::Const(0)),
+        Box::new(by_ten(Op::Div, Register::RAX)),
+    );
+    assert_eq!(super::known_bits(&none), 0);
+    for op in [super::UnOp::Popcnt, super::UnOp::Tzcnt, super::UnOp::Lzcnt] {
+        let count = Expr::Un(op, Box::new(Expr::Var(Key::Reg(Register::RAX))));
+        assert_eq!(super::mask(count.clone(), 0x7f), count);
+        assert_ne!(super::mask(count.clone(), 0x3f), count);
+    }
+}
+
 /// A multiply and shift is a division only when it divides every
 /// dividend of its width.
 ///
