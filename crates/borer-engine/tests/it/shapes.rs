@@ -10,6 +10,7 @@
     reason = "assertions are the point of a test"
 )]
 
+use borer_engine::analysis::decompile::effects_line;
 use borer_engine::analysis::decompile::traces::{Structure, check_structure};
 use borer_engine::analysis::render::function_summary;
 use borer_engine::analysis::{Analysis, Overlay};
@@ -440,5 +441,22 @@ fn an_arm_compare_of_a_registers_low_half_says_nothing_of_the_rest() {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let text = decompiled(&crate::raw::image(Arch::Arm64, &code, &[]), 0x40_1000);
         assert!(text.contains("*(uint64_t*)a2 = a1;\n"), "{text}");
+    }
+}
+
+/// A store to part of a named local stays inside the function; one through a
+/// pointer the local holds, or at an index nothing bounds, may not.
+#[test]
+fn the_effects_leave_out_stores_to_the_functions_own_locals() {
+    let own = "*(uint32_t*)&local_40 = 1;\n*(uint128_t*)&local_8c[0x10] = a2;\n";
+    assert_eq!(effects_line(own), None);
+    for outside in [
+        "*(uint32_t*)local_40 = 1;",
+        "*(uint32_t*)(*(uint64_t*)&local_40 + 8) = 1;",
+        "*(uint32_t*)&local_8c[rax] = 1;",
+        "*(uint32_t*)*(uint64_t*)&local_40 = 1;",
+    ] {
+        let line = effects_line(&format!("{own}{outside}\n"));
+        assert_eq!(line.as_deref(), Some("1 other store"), "{outside}");
     }
 }

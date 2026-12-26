@@ -4,14 +4,37 @@
 use super::origin::{Lines, Shadowed, Traced};
 use super::*;
 
+/// Tells whether an assignment's target is part of one of the function's own
+/// locals (`*(uint32_t*)&local_40`, or a constant element of one).
+///
+/// # Arguments
+///
+/// * `lhs` - The text left of the assignment.
+fn into_local(lhs: &str) -> bool {
+    let Some(slot) = lhs
+        .strip_prefix("*(")
+        .and_then(|l| l.split_once(')'))
+        .and_then(|(_, target)| target.strip_prefix('&'))
+    else {
+        return false;
+    };
+    let name = match slot.strip_suffix(']').and_then(|s| s.split_once('[')) {
+        Some((name, at)) if parse_const(at).is_some() => name,
+        _ => slot,
+    };
+    name.starts_with("local_") && is_ident(name)
+}
+
 /// Summarizes what a body mutates, from its cleaned text.
 ///
 /// Writes through a parameter or `this` at a constant offset (`*(uint32_t*)
 /// (a1 + 0x38) = ...`, compound assignments and atomic intrinsics included)
 /// are listed as `a1+0x38`; globals assigned are listed by name; globals
 /// only read are listed as reads; stores through any other pointer, an
-/// indexed field included, are counted. An agent
-/// deciding whether to read a body gets the answer in one line.
+/// indexed field included, are counted. A store to part of a named local
+/// (`*(uint32_t*)&local_40 = ...`) changes nothing outside the function and is
+/// left out. An agent deciding whether to read a body gets the answer in one
+/// line.
 ///
 /// # Arguments
 ///
@@ -85,7 +108,7 @@ pub fn effects_line(body: &str) -> Option<String> {
             if seen.insert(f.clone()) {
                 writes.push(f);
             }
-        } else if lhs.starts_with("*(") {
+        } else if lhs.starts_with("*(") && !into_local(lhs) {
             other += 1;
         }
     }
