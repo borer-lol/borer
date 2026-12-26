@@ -1336,7 +1336,7 @@ mod tests {
         widen_slots,
     };
     use crate::analysis::decompile::arch::{A32, A64, Rv, X86};
-    use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, UnOp};
+    use crate::analysis::decompile::expr::{CastKind, Cond, IntCast, Op, Step, Stepped, UnOp};
     use crate::analysis::decompile::fcmp::FPred;
     use crate::analysis::decompile::helper::Helper;
     use crate::analysis::decompile::lift::{self, BLOCK_TMP, Edge, FrameReads, edges};
@@ -2067,28 +2067,34 @@ mod tests {
     /// * `depth` - How many more levels the operands may nest.
     fn drawn_flags(draw: &mut Rng, depth: u8) -> Flags {
         let operand = |draw: &mut Rng| drawn_value(draw, depth);
-        match draw.below(7) {
+        match draw.below(8) {
             0 => Flags::Cmp(operand(draw), operand(draw), 32),
             1 => Flags::Test(operand(draw), operand(draw), 32),
             2 => Flags::FCmp(FPred::Oeq, operand(draw), operand(draw), 64),
             3 => Flags::Shift(operand(draw), 1, operand(draw)),
             4 => Flags::Carry(operand(draw)),
             5 => Flags::Truth(operand(draw), Cc(ConditionCode::ne)),
+            6 => Flags::Step(Stepped {
+                value: operand(draw),
+                bits: 32,
+                by: draw.pick(&[Step::Up, Step::Down]),
+                carry: (draw.below(2) == 0).then(|| operand(draw)),
+            }),
             _ => Flags::Unknown,
         }
     }
 
-    /// Draws a condition over drawn flags.
+    /// Draws a condition over what its code reads of drawn flags
+    /// ([`Flags::asked`]).
     ///
     /// # Arguments
     ///
     /// * `draw` - The generator.
     /// * `depth` - How many more levels the operands may nest.
     fn drawn_cond(draw: &mut Rng, depth: u8) -> Cond {
-        Cond {
-            cc: Cc(ConditionCode::e),
-            flags: drawn_flags(draw, depth),
-        }
+        let cc = Cc(ConditionCode::e);
+        let flags = drawn_flags(draw, depth).asked(cc);
+        Cond { cc, flags }
     }
 
     /// Draws an environment of known values, with slot widths and, at

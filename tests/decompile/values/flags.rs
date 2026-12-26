@@ -418,9 +418,11 @@ fn a_signed_branch_reads_the_count_of_a_register_written_since() {
 }
 
 /// The signed codes and the overflow after a narrow `dec` or `inc` that
-/// keeps the carry read the count at its own width. The overflow cases count
-/// from the last positive value or the one after it, so half the runs set
-/// it.
+/// keeps the carry read the count at its own width.
+///
+/// The overflow cases count from the last positive value or the one after
+/// it, so half the runs set it. The `setl` case counts up to 0x7f or past
+/// it, where the sign alone would say less.
 #[test]
 fn signed_conditions_after_a_narrow_step_that_keeps_the_carry_agree() {
     let greater_byte = [
@@ -459,8 +461,19 @@ fn signed_conditions_after_a_narrow_step_that_keeps_the_carry_agree() {
         0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
         0xc3, // ASM: ret
     ];
+    let less_byte = [
+        0x41, 0x80, 0xe0, 0x01, // ASM: and r8b, 1
+        0x41, 0x80, 0xc0, 0x7e, // ASM: add r8b, 0x7e
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xfe, 0xc0, // ASM: inc r8b
+        0x0f, 0x9c, 0xc0, // ASM: setl al
+        0x19, 0xd2, // ASM: sbb edx, edx
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
     for code in [
-        &greater_byte[..],
+        &less_byte[..],
+        &greater_byte,
         &greater_word,
         &overflow_byte,
         &overflow_word,
