@@ -762,8 +762,9 @@ fn and_chain(lines: &mut Vec<String>, k: usize) -> bool {
     }
     let b = temps.iter().rev().fold(b, |b, (v, r)| {
         let simple = r
+            .replace("->", ".")
             .chars()
-            .all(|c| is_ident_char(c) || c == '-' || c == '>' || c == '.');
+            .all(|c| is_ident_char(c) || c == '.');
         rename_word(&b, v, &if simple { r.clone() } else { format!("({r})") })
     });
     let pad_s = " ".repeat(pad);

@@ -260,6 +260,16 @@ fn nested_tests_are_one_chain() {
     assert_eq!(select_statements(&flag, "uint64_t", &[]), flag);
 }
 
+/// A negated value written into a negation keeps its parentheses.
+#[test]
+fn a_negation_put_into_a_nested_test_is_no_decrement() {
+    let text = "uint64_t var2;\n\nif (a1 != 0) {\n  var2 = -a3;\n  if (-var2 == a2) {\n    sub_2(a1);\n  }\n}\nreturn 0;\n";
+    assert_eq!(
+        select_statements(text, "uint64_t", &[]),
+        "uint64_t var2;\n\nif (a1 != 0 && -(-a3) == a2) {\n  sub_2(a1);\n}\nreturn 0;\n"
+    );
+}
+
 /// A byte-wide flag compared with zero in a chain is the flag; a wider
 /// value, or a flag outside a chain, keeps its comparison.
 #[test]

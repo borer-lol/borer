@@ -1937,3 +1937,35 @@ fn a_zero_compared_to_an_indexed_integer_stays_numeric() {
     assert!(out.contains("0 == a1[1]"), "{out}");
     assert!(out.contains("nullptr != a1"), "{out}");
 }
+
+/// Two negations of one value cancel at the narrower width and never print
+/// as a decrement.
+///
+/// `mov rax,r8; neg eax; neg ax; ret` hands back the low word of `a3`,
+/// where the text once read `--a3`. In 32-bit code `neg ecx; neg cl;
+/// mov ax,cx` negates the whole register and gives its low byte back.
+#[test]
+fn a_negation_of_a_negation_is_no_decrement() {
+    let word = [
+        0x49, 0x8b, 0xc0, // ASM: mov rax,r8
+        0xf7, 0xd8, // ASM: neg eax
+        0x66, 0xf7, 0xd8, // ASM: neg ax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&word), 0x1_4000_1000);
+    assert!(text.contains("return a3;"), "{text}");
+    let byte = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+        0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[esp+0xc]
+        0xf7, 0xd9, // ASM: neg ecx
+        0xf6, 0xd9, // ASM: neg cl
+        0x66, 0x8b, 0xc1, // ASM: mov ax,cx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program32(&byte), 0x40_1000);
+    assert!(
+        text.contains("return (-a1 & 0xff00) | (a1 & 0xff);"),
+        "{text}"
+    );
+}
