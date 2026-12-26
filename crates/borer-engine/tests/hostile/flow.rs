@@ -150,6 +150,36 @@ fn a_ladder_of_known_stores_decompiles_in_square_time() {
     );
 }
 
+/// Blocks that each compare a fresh slot and may leave for one shared exit
+/// decompile in linear time.
+///
+/// A build with debug assertions checks each lift it keeps on a copy of the
+/// function's state, which held what every access said of every slot.
+#[test]
+fn a_ladder_of_slot_compares_decompiles_in_linear_time() {
+    let _serial = super::serial();
+    assert_scales(
+        "slot compares",
+        1000,
+        8,
+        16,
+        decompiled(|rungs| {
+            let rungs = wide(rungs);
+            let (mut code, close) = frame_of(0x20 + 8 * rungs + 8);
+            let leave = wide(code.len()) + 14 * rungs;
+            for k in 0..rungs {
+                code.extend([0x83, 0xbc, 0x24]); // ASM: cmp dword [rsp+0x20+8k], 0
+                code.extend(le32(0x20 + 8 * k));
+                code.push(0);
+                code.extend([0x0f, 0x84]); // ASM: je the exit
+                code.extend(le32(leave - (wide(code.len()) + 4)));
+            }
+            code.extend(close);
+            (code, Arch::X86_64)
+        }),
+    );
+}
+
 /// One block of stores to fresh slots, each followed by a load through a
 /// computed frame address, decompiles in linear time.
 ///

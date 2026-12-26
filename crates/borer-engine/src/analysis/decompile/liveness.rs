@@ -1001,6 +1001,16 @@ fn agree_on_flags<L: Lifter>(
     })
 }
 
+/// Returns, per block, whether it reads flags it did not set itself
+/// ([`Ctx::flag_readers`]).
+///
+/// # Arguments
+///
+/// * `code` - Per block, its decoded instructions.
+pub(super) fn flag_readers<L: Lifter>(code: &[Vec<L::Insn>]) -> Arc<Vec<bool>> {
+    Arc::new(code.iter().map(|b| L::reads_inherited_flags(b)).collect())
+}
+
 /// Decides how flags that read a block's own temporaries reach the
 /// successor that reads them, and records it for the block's next lift.
 ///
@@ -1051,7 +1061,7 @@ fn carry_flags<L: Lifter>(
     if let Rebase::Held(id) | Rebase::Truth(_, id) = how {
         ctx.tmp_count = ctx.tmp_count.max(id);
     }
-    ctx.rebase_flags[b] = Some(how);
+    Arc::make_mut(&mut ctx.rebase_flags)[b] = Some(how);
     true
 }
 
@@ -1220,7 +1230,7 @@ pub(super) fn dataflow<L: Lifter>(
                     let how = agree_on_flags::<L>(ctx, &active, &outs, &recorded, &code[b]);
                     if let Some(how) = how {
                         for &p in &active {
-                            ctx.rebase_flags[p] = Some(how);
+                            Arc::make_mut(&mut ctx.rebase_flags)[p] = Some(how);
                             ran[p] = None;
                             clock += 1;
                             stamp[p] = clock;
