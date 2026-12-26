@@ -44,6 +44,51 @@ pub(super) fn tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| !w.is_empty())
 }
 
+/// Returns the words of a text ([`tokens`]) that are among some names or
+/// that `also` takes.
+///
+/// Each word is looked up in the names alone, so the words nobody asks for
+/// are never gathered nor sorted.
+///
+/// # Arguments
+///
+/// * `text` - Any text.
+/// * `names` - The names asked for; one that is no identifier is never
+///   among the words.
+/// * `also` - Takes further words by their shape.
+pub(super) fn words_among<'t, 'n>(
+    text: &'t str,
+    names: impl Iterator<Item = &'n str>,
+    also: impl Fn(&str) -> bool,
+) -> BTreeSet<&'t str> {
+    let mut asked: BTreeMap<&str, Option<&'t str>> = names.map(|n| (n, None)).collect();
+    let mut found = BTreeSet::new();
+    for word in tokens(text) {
+        match asked.get_mut(word) {
+            Some(seen) => *seen = Some(word),
+            None if also(word) => {
+                found.insert(word);
+            }
+            None => {}
+        }
+    }
+    found.extend(asked.into_values().flatten());
+    found
+}
+
+/// Tells whether a word is a name the text gives an unnamed stack slot:
+/// `local_<hex>`, `home_<hex>` or `arg_<hex>`.
+///
+/// # Arguments
+///
+/// * `w` - The word.
+pub(super) fn is_scratch_slot(w: &str) -> bool {
+    crate::analysis::protos::local_depth(w).is_some()
+        || w.strip_prefix("home_")
+            .or_else(|| w.strip_prefix("arg_"))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Each word of a text's lines ([`tokens`]), or of a list of words, with
 /// the lines it is on.
 ///
@@ -1232,7 +1277,48 @@ pub(super) fn drawn_lines(pool: &[&str], seed: u64, count: usize) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexedLines, callee_before, drawn_lines, impure, word_positions};
+    use super::{
+        IndexedLines, callee_before, drawn_lines, impure, is_scratch_slot, tokens, word_positions,
+        words_among,
+    };
+    use std::collections::BTreeSet;
+
+    /// The words among some names are the ones a set of every word holds,
+    /// over drawn texts and names.
+    ///
+    /// # Panics
+    ///
+    /// When a word is lost or one nobody asked for is kept.
+    #[test]
+    fn the_words_among_names_are_those_of_the_whole_text() {
+        let pool = [
+            "rax",
+            "local_10",
+            "local_m8",
+            "arg_",
+            "home_18",
+            " = ",
+            "ns::var1",
+            "(",
+            "0x10",
+            "é",
+            "var1",
+            "if ",
+            ";",
+            "local_xyz",
+        ];
+        let names = ["rax", "local_10", "ns::var1", "é", "absent", "", "0x10"];
+        for seed in 1..=40 {
+            let text = drawn_lines(&pool, seed, 12).join("\n");
+            for asked in [&names[..], &names[..2], &[]] {
+                let expected: BTreeSet<&str> = tokens(&text)
+                    .filter(|w| asked.contains(w) || is_scratch_slot(w))
+                    .collect();
+                let found = words_among(&text, asked.iter().copied(), is_scratch_slot);
+                assert_eq!(found, expected, "{text}");
+            }
+        }
+    }
 
     /// A callee is read whole from its call, the parentheses its name holds
     /// included.

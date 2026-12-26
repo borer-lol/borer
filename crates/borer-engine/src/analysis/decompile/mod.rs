@@ -1893,29 +1893,36 @@ fn decompile_in<L: Lifter>(
             name_of(analysis, overlay, e)
         );
     }
-    let used: BTreeSet<&str> = tokens(&body).collect();
     let mut slots = declared::collect_slots(&ctx.declared, &names);
+    let nameable = globals::nameable(&ctx.globals, &names);
+    let keyed: Vec<(Key, Ty, String)> = ctx
+        .declared
+        .iter()
+        .filter(|(k, _)| !matches!(k, Key::Slot(o) if names.stack_param(*o).is_some()))
+        .map(|(k, ty)| (*k, *ty, names.key(*k)))
+        .collect();
+    let asked = (slots.iter().map(|(_, _, name)| name))
+        .chain(keyed.iter().map(|(_, _, name)| name))
+        .chain(nameable.iter().map(|g| &g.name))
+        .chain(names.vars.locals.values());
+    let used = words_among(&body, asked.map(String::as_str), is_scratch_slot);
     slots.retain(|(_, _, name)| used.contains(name.as_str()));
     let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let result_typed = typed_results(&body, &ctx.result_types);
     let slot_stated = declared::slot_types(overlay, f.entry, &ctx.declared, word, program.format);
-    for (k, ty) in &ctx.declared {
-        if matches!(k, Key::Slot(o) if names.stack_param(*o).is_some()) {
-            continue;
-        }
-        let name = names.key(*k);
+    for (k, ty, name) in keyed {
         if !used.contains(name.as_str()) {
             continue;
         }
         if let Key::Slot(o) = k {
-            notes.extend(ctx.frame.notes((*o, *ty), &slots));
+            notes.extend(ctx.frame.notes((o, ty), &slots));
         }
         let stated = match k {
             Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
                 result_typed.get(&name).cloned()
             }
-            Key::Slot(o) => slot_stated.get(o).or_else(|| ctx.frame.held(*o)).cloned(),
+            Key::Slot(o) => slot_stated.get(&o).or_else(|| ctx.frame.held(o)).cloned(),
             Key::Global(..) | Key::Tmp(_) | Key::Param(_) => None,
         };
         by_type
@@ -1930,18 +1937,10 @@ fn decompile_in<L: Lifter>(
         .chain(std::iter::once("retaddr"))
         .collect();
     let debug_named: BTreeSet<&str> = names.vars.locals.values().map(String::as_str).collect();
-    let scratch_slot = |w: &str| {
-        if crate::analysis::protos::local_depth(w).is_some() {
-            return Some(());
-        }
-        let digits = w.strip_prefix("home_").or_else(|| w.strip_prefix("arg_"))?;
-        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())
-    };
     let mut escaped: Vec<String> = used
         .iter()
         .filter(|w| {
-            (scratch_slot(w).is_some() || debug_named.contains(**w))
-                && !declared_names.contains(**w)
+            (is_scratch_slot(w) || debug_named.contains(**w)) && !declared_names.contains(**w)
         })
         .map(|w| (*w).to_owned())
         .collect();
@@ -1966,51 +1965,7 @@ fn decompile_in<L: Lifter>(
         out.push_str(n);
         out.push('\n');
     }
-    let mut tables: BTreeMap<u64, cir::Decl> = BTreeMap::new();
-    for (addr, _) in &ctx.globals {
-        let Some(t) = globals::table_holding(program, *addr) else {
-            continue;
-        };
-        let table = names.key(Key::Global(t.start, 8));
-        if used.contains(table.as_str()) {
-            tables.entry(t.start).or_insert_with(|| cir::Decl {
-                ty: cir::CTy::parse(&t.declared),
-                names: vec![cir::Name::of(&format!("{table}[{}]", t.len))],
-                note: Some(format!("@ {:#x}", t.start)),
-            });
-        }
-    }
-    let globals: Vec<cir::Decl> = tables
-        .into_values()
-        .chain(
-            ctx.globals
-                .iter()
-                .filter(|(addr, ty)| ctx.global_types.get(addr).is_none_or(|t| t == ty))
-                .filter(|(addr, _)| globals::table_holding(program, *addr).is_none())
-                .filter_map(|(addr, ty)| {
-                    let g = names.key(Key::Global(*addr, ty.bits()));
-                    let import = names.import_at(*addr).is_some_and(|n| n == g);
-                    let word = u64::try_from(ctx.conv.word).unwrap_or(8);
-                    let (base, stars) = globals::stated(program, *addr, &g)
-                        .filter(|s| s.is_pointer() && s.fits(*ty, word))
-                        .map_or_else(
-                            || (ty.name().to_owned(), String::new()),
-                            |s| {
-                                let base = s.spelled.trim_end_matches(['*', ' ']);
-                                (base.to_owned(), s.spelled[base.len()..].replace(' ', ""))
-                            },
-                        );
-                    (used.contains(g.as_str()) && !import).then(|| cir::Decl {
-                        ty: cir::CTy::parse(&base),
-                        names: vec![cir::Name::of(&format!("{stars}{g}"))],
-                        note: Some(match expr::tls_slot(*addr) {
-                            Some(off) => format!("TLS slot {off:#x}"),
-                            None => format!("@ {addr:#x}"),
-                        }),
-                    })
-                }),
-        )
-        .collect();
+    let globals = globals::declared(&nameable, &names, &used);
     cir::print_decls(&globals, &mut out);
     out.push('\n');
     let (text, origins) = Traced::under(out, body).into_parts();

@@ -741,7 +741,7 @@ pub(super) enum Item {
     Extern(Proto),
     /// `static inline T f(P) { ... }`: a function the unit defines, its
     /// body printed on the prototype's line.
-    Inline(Proto, Body),
+    Inline(Proto, std::sync::Arc<Body>),
     /// `static T (*const t[n])(P) = {f, g};`: a table of function
     /// designators.
     Table {

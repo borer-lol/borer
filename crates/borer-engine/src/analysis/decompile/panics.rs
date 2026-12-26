@@ -118,38 +118,37 @@ fn callee(t: &str) -> Option<&str> {
 pub(super) fn annotate(body: &str, program: &Program) -> String {
     let mut out = String::with_capacity(body.len());
     for line in body.lines() {
-        out.push_str(&with_location(line, program));
+        out.push_str(line);
+        if let Some(at) = location_in(line, program) {
+            out.push_str("  // at ");
+            out.push_str(&at);
+        }
         out.push('\n');
     }
     out
 }
 
-/// A call line with the location its arguments hand over written beside
-/// it, or the line as it was.
+/// Returns the location the arguments of a line's call hand over, `None`
+/// for a line that is no call, hands over none or holds a comment.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of the body.
 /// * `program` - The image the locations are read from.
-fn with_location(line: &str, program: &Program) -> String {
+fn location_in(line: &str, program: &Program) -> Option<String> {
     let t = line.trim_start();
     let call = t
         .strip_prefix("if (")
         .and_then(|r| r.rsplit_once(") "))
         .map_or(t, |(_, c)| c);
     if !t.ends_with(';') || callee(call).is_none() || line.contains("//") {
-        return line.to_owned();
+        return None;
     }
-    let args = call.split_once('(').map_or("", |(_, a)| a);
-    let at = args
-        .split(|c: char| !c.is_ascii_alphanumeric())
+    let (_, args) = call.split_once('(')?;
+    args.split(|c: char| !c.is_ascii_alphanumeric())
         .filter_map(|w| w.strip_prefix("0x"))
         .filter_map(|h| u64::from_str_radix(h, 16).ok())
-        .find_map(|a| location_at(program, a));
-    match at {
-        Some(at) => format!("{line}  // at {at}"),
-        None => line.to_owned(),
-    }
+        .find_map(|a| location_at(program, a))
 }
 
 /// The spaced arithmetic operators a checked statement computes with,
