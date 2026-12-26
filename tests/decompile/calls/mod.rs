@@ -2,7 +2,7 @@
 //! their prototypes give.
 
 mod abi;
-mod arguments;
+pub(crate) mod arguments;
 mod com;
 mod escapes;
 mod guids;

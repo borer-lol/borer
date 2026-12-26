@@ -279,6 +279,10 @@ fn a_wrong_text_differs() {
             Family::Unset,
         ),
         (
+            returning(&sum(), "", |v| format!("return ({v}) << 64;")),
+            Family::Shift,
+        ),
+        (
             returning(&sum(), two, |v| {
                 format!("local_10 = {v};\nreturn ((uint64_t)local_c << 32) | (uint32_t)local_10;")
             }),
