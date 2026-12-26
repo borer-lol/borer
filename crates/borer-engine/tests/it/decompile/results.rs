@@ -1151,3 +1151,20 @@ fn a_complemented_dword_goes_on_in_64_bits() {
         runs_agree(&program64(code), 0x1_4000_1000);
     }
 }
+
+/// The 32-bit cut of a word loaded through a `uint32_t` sum stays on the
+/// load.
+#[test]
+fn a_cut_load_through_a_dword_sum_keeps_its_mask() {
+    let p = program64(&[
+        0x8d, 0x41, 0x01, // ASM: lea eax,[rcx+1]
+        0x89, 0x02, // ASM: mov [rdx],eax
+        0x0f, 0xbf, 0x48, 0x04, // ASM: movsx ecx,word [rax+4]
+        0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    let (_, load) = text.split_once("*(int16_t*)(").unwrap_or_default();
+    let (_, after) = load.split_once(')').unwrap_or_default();
+    assert!(after.starts_with(" & 0xffffffff"), "{text}");
+}

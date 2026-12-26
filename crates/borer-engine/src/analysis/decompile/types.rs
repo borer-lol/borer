@@ -1963,6 +1963,10 @@ pub(super) fn integer_bits(ty: &str) -> Option<u8> {
 /// ([`is_unsigned32`]), and the parentheses that only held it together:
 /// a pair around it, an index's, or an assigned value's.
 ///
+/// Parentheses that are a call's, or whose value a cast or a load takes first
+/// (`*(int16_t*)(v + 4) & 0xffffffff`), are not what the mask cuts
+/// ([`starts_operand`]).
+///
 /// # Arguments
 ///
 /// * `line` - One line of the text.
@@ -1984,7 +1988,9 @@ fn drop_unsigned_masks(line: &str, unsigned32: &BTreeSet<String>) -> String {
         {
             continue;
         }
-        let Some(open) = opening_paren(&out, at) else {
+        let Some(open) =
+            opening_paren(&out, at).filter(|&open| starts_operand(out.get(..open).unwrap_or("")))
+        else {
             continue;
         };
         if !is_unsigned32(out.get(open + 1..at).unwrap_or(""), unsigned32) {

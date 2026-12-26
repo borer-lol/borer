@@ -141,3 +141,28 @@ fn a_narrow_local_takes_the_bits_of_a_float() {
     assert!(out.contains("local_10 = *(uint32_t*)&local_5c;"), "{out}");
     assert!(out.contains("local_14 = *(uint32_t*)&a1;"), "{out}");
 }
+
+/// A 32-bit mask over a load or a call stays though the address or the
+/// argument in its parentheses is `unsigned int` arithmetic.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_mask_over_what_parentheses_lead_to_stays() {
+    let text = concat!(
+        "uint32_t local_10;\n",
+        "uint64_t local_8;\n",
+        "\n",
+        "local_8 = (*(int16_t*)(local_10 + 4) & 0xffffffff) + a2;\n",
+        "local_8 = (f(local_10 + 4) & 0xffffffff) + a2;\n",
+        "return ((local_10 + 4) & 0xffffffff) + local_8;\n",
+    );
+    let out = type_locals(text);
+    assert!(
+        out.contains("(*(int16_t*)(local_10 + 4) & 0xffffffff) + a2"),
+        "{out}"
+    );
+    assert!(out.contains("(f(local_10 + 4) & 0xffffffff) + a2"), "{out}");
+    assert!(out.contains("return (local_10 + 4) + local_8;"), "{out}");
+}
