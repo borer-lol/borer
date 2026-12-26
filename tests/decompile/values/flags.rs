@@ -417,6 +417,59 @@ fn a_signed_branch_reads_the_count_of_a_register_written_since() {
     assert_flags_known(&text);
 }
 
+/// The signed codes and the overflow after a narrow `dec` or `inc` that
+/// keeps the carry read the count at its own width. The overflow cases count
+/// from the last positive value or the one after it, so half the runs set
+/// it.
+#[test]
+fn signed_conditions_after_a_narrow_step_that_keeps_the_carry_agree() {
+    let greater_byte = [
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xfe, 0xc8, // ASM: dec r8b
+        0x0f, 0x9f, 0xc0, // ASM: setg al
+        0x19, 0xd2, // ASM: sbb edx, edx
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
+    let greater_word = [
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x66, 0x41, 0xff, 0xc8, // ASM: dec r8w
+        0x0f, 0x9f, 0xc0, // ASM: setg al
+        0x19, 0xd2, // ASM: sbb edx, edx
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
+    let overflow_byte = [
+        0x41, 0x80, 0xe0, 0x01, // ASM: and r8b, 1
+        0x41, 0x80, 0xc0, 0x7f, // ASM: add r8b, 0x7f
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xfe, 0xc8, // ASM: dec r8b
+        0x0f, 0x90, 0xc0, // ASM: seto al
+        0x19, 0xd2, // ASM: sbb edx, edx
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
+    let overflow_word = [
+        0x66, 0x41, 0x83, 0xe0, 0x01, // ASM: and r8w, 1
+        0x66, 0x41, 0x81, 0xc0, 0xff, 0x7f, // ASM: add r8w, 0x7fff
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x66, 0x41, 0xff, 0xc0, // ASM: inc r8w
+        0x0f, 0x90, 0xc0, // ASM: seto al
+        0x19, 0xd2, // ASM: sbb edx, edx
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+        0xc3, // ASM: ret
+    ];
+    for code in [
+        &greater_byte[..],
+        &greater_word,
+        &overflow_byte,
+        &overflow_word,
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert_flags_known(&text);
+    }
+}
+
 /// A carry kept over an `inc` of a compared operand reads that operand as
 /// the compare saw it.
 #[test]
