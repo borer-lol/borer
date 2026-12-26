@@ -626,6 +626,39 @@ fn cast_ends(toks: &[lexer::Tok], code: &str, k: usize) -> bool {
         .is_some_and(|o| cast_inside(toks, code, o + 1, k))
 }
 
+/// Tells whether text that ends in `)` ends in a cast, its type a function
+/// pointer (`(uint64_t (*)(uint64_t))`) or any other pointer included.
+///
+/// No expression ends in `*`, so a group that does is a type whatever its
+/// name. A name alone may be a value and is no cast, and neither is a group
+/// right after a callee: `get(delta_t)` is a call.
+///
+/// # Arguments
+///
+/// * `head` - The text.
+pub(super) fn ends_in_cast(head: &str) -> bool {
+    let mut head = head;
+    while head.ends_with(')') {
+        let close = head.len() - 1;
+        let Some(open) = opening_paren(head, close) else {
+            return false;
+        };
+        let group = head.get(open + 1..close).unwrap_or("");
+        let ty = group
+            .split_once("(*)(")
+            .map_or(group, |(result, _)| result)
+            .trim_end();
+        let toks = lexer::lex(ty);
+        if !cast_inside(&toks, ty, 0, toks.len()) && (!ty.ends_with('*') || ty.contains('(')) {
+            return false;
+        }
+        head = head.get(..open).unwrap_or("");
+    }
+    let word = head.rsplit(|c: char| !is_ident_char(c)).next();
+    word.is_some_and(|w| KEYWORDS.contains(&w))
+        || !head.ends_with(|c: char| is_ident_char(c) || matches!(c, ']' | '>'))
+}
+
 /// Returns an expression without the parentheses that enclose it whole.
 ///
 /// # Arguments

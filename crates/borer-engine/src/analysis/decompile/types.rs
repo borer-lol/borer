@@ -11,7 +11,7 @@ mod steps;
 pub(super) use super::signature::{signature_params, signature_places};
 pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, type_parameters};
 pub(super) use regions::filled_regions;
-use steps::{BYTE_POINTEES, byte_variables, whole};
+use steps::{BYTE_POINTEES, byte_variables, ends_in_cast, whole};
 pub(super) use steps::{Dialect, iso_arithmetic, steps_bytes};
 
 /// Most singletons whose fields [`decompile_named`] names in one function.
@@ -2169,10 +2169,10 @@ pub(super) fn strip_width(line: &str, name: &str, casts: &[&str], mask: Option<u
 
 /// Removes one variable's redundant casts and masks from a line.
 ///
-/// A mask's own grouping parentheses go with it when the character before
-/// them is not a name and they are not the parentheses of `if`, `while`,
-/// or `switch`. `(float)(a1 & 0xffffffff)` becomes `(float)a1`.
-/// `foo(a1 & 0xffffffff)` and `switch (a1 & 0xffff)` keep their parentheses.
+/// A mask's own grouping parentheses go with it unless the text before
+/// needs them ([`needs_parens`]). `(float)(a1 & 0xffffffff)` becomes
+/// `(float)a1`. `foo(a1 & 0xffffffff)`, `(*var1)(a1 & 0xffffffff)` and
+/// `switch (a1 & 0xffff)` keep their parentheses.
 /// Any other parentheses stay for [`unwrap_parens`].
 ///
 /// A narrow type computes in `int` or `unsigned int` where the masked or
@@ -2221,20 +2221,12 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
         let wrapped_mask = masked
             && line.get(..start).is_some_and(|h| h.ends_with('('))
             && line.get(end..).is_some_and(|t| t.starts_with(')'));
-        let (lo, hi) = if wrapped_mask {
+        let before = line.get(..start - usize::from(wrapped_mask)).unwrap_or("");
+        let (lo, hi) = if wrapped_mask && !needs_parens(before) {
             (start - 1, end + 1)
         } else {
             (start, end)
         };
-        let before = line.get(..start - usize::from(wrapped_mask)).unwrap_or("");
-        let call = wrapped_mask && before.ends_with(is_ident_char);
-        let control = wrapped_mask
-            && ["if", "while", "switch"].iter().any(|kw| {
-                before
-                    .strip_suffix(' ')
-                    .and_then(|h| h.strip_suffix(kw))
-                    .is_some_and(|h| !h.ends_with(is_ident_char))
-            });
         let compared = line
             .get(end..)
             .and_then(|t| t.strip_prefix(" == ").or_else(|| t.strip_prefix(" != ")));
@@ -2273,17 +2265,33 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
             from = hi;
             continue;
         }
-        let (keep_from, keep_to) = if wrapped_mask && !call && !control {
-            (lo, hi)
-        } else {
-            (start, end)
-        };
-        out.push_str(line.get(from..keep_from).unwrap_or(""));
+        out.push_str(line.get(from..lo).unwrap_or(""));
         out.push_str(name);
-        from = keep_to;
+        from = hi;
     }
     out.push_str(line.get(from..).unwrap_or(""));
     out
+}
+
+/// Tells whether C needs the parentheses that open right after `head`: a
+/// call's, or those of an `if`, a `while` or a `switch`.
+///
+/// A call's follow a name, a template's `>`, an index, an operator's name or
+/// a parenthesized callee (`(*var1)`, `f(x)`), where a cast's type
+/// ([`ends_in_cast`]) takes any operand.
+///
+/// # Arguments
+///
+/// * `head` - The text before the `(`.
+fn needs_parens(head: &str) -> bool {
+    let control = ["if ", "while ", "switch "].iter().any(|kw| {
+        head.strip_suffix(kw)
+            .is_some_and(|h| !h.ends_with(is_ident_char))
+    });
+    control
+        || head.ends_with(|c: char| is_ident_char(c) || matches!(c, ']' | '>'))
+        || ends_in_operator(head)
+        || head.ends_with(')') && !ends_in_cast(head)
 }
 
 /// Tells whether a narrow operand computes in C other than in the machine.
@@ -2466,16 +2474,7 @@ pub(super) fn unwrap_parens(line: &str, name: &str) -> String {
     while let Some(i) = rest.find(&wrapped) {
         let head = rest.get(..i).unwrap_or("");
         out.push_str(head);
-        let bound = out
-            .chars()
-            .next_back()
-            .is_some_and(|c| is_ident_char(c) || matches!(c, ')' | ']'));
-        let control = ["if", "while", "switch"].iter().any(|kw| {
-            out.strip_suffix(' ')
-                .and_then(|h| h.strip_suffix(kw))
-                .is_some_and(|h| !h.ends_with(is_ident_char))
-        });
-        let kept = bound || control || ends_in_operator(&out);
+        let kept = out.ends_with(')') || needs_parens(&out);
         out.push_str(if kept { &wrapped } else { name });
         rest = rest.get(i + wrapped.len()..).unwrap_or("");
     }
