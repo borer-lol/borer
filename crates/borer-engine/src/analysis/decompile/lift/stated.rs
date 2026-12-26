@@ -1012,6 +1012,70 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Renders one argument of a call; empty in the dataflow, which prints
+    /// none.
+    ///
+    /// A fixed parameter converts what it is given to its own type, so a
+    /// 32-bit register's value is written as C computes it. A variable
+    /// argument keeps the type it is written in while `%llu` or `va_arg` may
+    /// read 64 bits, so there a value that may not fit the 32 the register
+    /// holds is cut to them and widened: `(uint64_t)(x - y)`, or
+    /// `(x - y) & 0xffffffff` where C computes it in 64 bits
+    /// ([`Exec::full_value`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `at` - The argument's position from zero.
+    /// * `e` - Its value.
+    /// * `held` - The register it is passed in, `None` for a stack word or a
+    ///   32-bit register.
+    pub(super) fn argument_text(
+        &self,
+        target: Option<u64>,
+        at: usize,
+        e: &Expr,
+        held: Option<Key>,
+    ) -> String {
+        printed(self.emit, || {
+            let names = self.names();
+            let narrow = held.and_then(|k| self.env.narrow.get(&k));
+            let text = e.render_argument(&names, narrow);
+            if narrow != Some(&32) || at < self.fixed_args(target) {
+                text
+            } else if !e.computes_uint32() {
+                mask(e.clone(), 0xffff_ffff).render_argument(&names, None)
+            } else if text == e.render_argument(&names, None) {
+                text
+            } else {
+                format!("(uint64_t)({text})")
+            }
+        })
+    }
+
+    /// Returns how many arguments a call passes before the variable ones,
+    /// `usize::MAX` when the callee is not known to take any of those.
+    ///
+    /// A `printf` whose format is a literal counts as variadic here, though
+    /// [`Exec::callee_prototype`] states what that format takes.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    fn fixed_args(&self, target: Option<u64>) -> usize {
+        let fixed = match import_prototype(self.ctx, target) {
+            Some(p) => p
+                .variadic
+                .then(|| usize::from(p.params) + usize::from(p.this)),
+            None => target
+                .and_then(|t| self.ctx.memo.arity(t))
+                .and_then(|(count, _, variadic)| variadic.then_some(count)),
+        };
+        fixed.unwrap_or(usize::MAX)
+    }
+
     /// Renders a call's constant arguments by what the callee's declaration
     /// says they are ([`callee_declared`]).
     ///

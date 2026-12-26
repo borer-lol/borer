@@ -7,7 +7,7 @@ use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::overlaps::{holds_lines, lifted, lifted_words, ordered};
 use super::program64_with_imports;
-use crate::decompiled::{program64, program64_with_data, replays_clean, runs_agree};
+use crate::decompiled::{decompiled, program64, program64_with_data, replays_clean, runs_agree};
 use crate::raw;
 
 /// A callee handed what a slot holds knows nothing of the slot, so a value
@@ -1278,17 +1278,17 @@ const FILL: [u8; 28] = [
     0xc3, // ASM: ret
 ];
 
-/// Returns the text of an x64 function beside a callee at `0x140001040`,
+/// Returns the text of an x64 function beside the code at `0x140001040`,
 /// after it ran as the binary does.
 ///
 /// # Arguments
 ///
 /// * `code` - The function's code, at most `0x40` bytes.
-/// * `callee` - The callee's code.
-fn agrees_beside(code: &[u8], callee: &[u8]) -> String {
+/// * `beside` - The code after it.
+fn agrees_beside(code: &[u8], beside: &[u8]) -> String {
     let mut code = code.to_vec();
     code.resize(0x40, 0xcc); // ASM: int3
-    code.extend(callee);
+    code.extend(beside);
     runs_agree(&program64(&code), 0x1_4000_1000)
 }
 
@@ -1312,6 +1312,83 @@ fn a_dword_of_a_16_byte_slot_agrees_with_the_emulator() {
         &FILL,
     );
     assert!(text.contains("*(uint32_t*)&local_10 == 7"), "{text}");
+}
+
+/// A 32-bit difference handed to a call wraps at 32 bits, as the register's
+/// write does.
+///
+/// The callee reads `ecx` first and hands all of `rcx` back, so bits the
+/// text leaves above the low word show in the result.
+#[test]
+fn a_dword_difference_handed_to_a_call_agrees_with_the_emulator() {
+    let mut callees = FILL.to_vec();
+    callees.resize(0x40, 0xcc); // ASM: int3
+    callees.extend([
+        0x89, 0xca, // ASM: mov edx,ecx
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc3, // ASM: ret
+    ]);
+    let text = agrees_beside(
+        &[
+            0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x8b, 0x4c, 0x24, 0x28, // ASM: mov ecx,[rsp+0x28]
+            0x2b, 0x4c, 0x24, 0x20, // ASM: sub ecx,[rsp+0x20]
+            0xe8, 0x5d, 0x00, 0x00, 0x00, // ASM: call 0x140001080
+            0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+            0xc3, // ASM: ret
+        ],
+        &callees,
+    );
+    assert!(
+        text.contains("sub_140001080(local_18 - *(uint32_t*)&local_20)"),
+        "{text}"
+    );
+}
+
+/// One handed to a variable argument is zero-extended to the 64 bits the
+/// format reads, whether C computes it in 32 bits or in 64, where a
+/// difference below zero borrows into the upper half.
+#[test]
+fn a_dword_difference_a_format_reads_whole_is_zero_extended() {
+    let dwords = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x8b, 0x11, // ASM: mov edx,[rcx]
+        0x2b, 0x51, 0x04, // ASM: sub edx,[rcx+4]
+        0x48, 0x8d, 0x0d, 0x00, 0x10, 0x00, 0x00, // ASM: lea rcx,[0x140002010]
+        0xff, 0x15, 0xea, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let from_a_qword = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x11, // ASM: mov rdx,[rcx]
+        0x2b, 0x51, 0x08, // ASM: sub edx,[rcx+8]
+        0x48, 0x8d, 0x0d, 0xff, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x140002010]
+        0xff, 0x15, 0xe9, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 0x10];
+    data.extend(b"%llu\n\0");
+    for (code, argument) in [
+        (
+            &dwords[..],
+            "(uint64_t)(*(uint32_t*)a1 - *(uint32_t*)(a1 + 4))",
+        ),
+        (
+            &from_a_qword,
+            "(*(uint64_t*)a1 - *(uint32_t*)(a1 + 8)) & 0xffffffff",
+        ),
+    ] {
+        let p = program64_with_imports(code, &data, &[(0x1_4000_2000, "msvcrt.dll!printf")]);
+        let text = decompiled(&p, 0x1_4000_1000);
+        let call = format!(r#"printf("%llu\n", {argument});"#);
+        assert!(text.contains(&call), "{text}");
+    }
 }
 
 /// A double stored over the low half of a 16-byte slot leaves the upper
