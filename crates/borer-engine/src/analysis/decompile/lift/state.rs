@@ -3,6 +3,7 @@
 
 use super::region::{Region, STORE_BYTES_MAX, bytes_of, ranges_overlap};
 use super::*;
+use crate::analysis::decompile::expr_render::register_mask;
 use crate::analysis::decompile::frame::{Access, subnormal};
 
 /// Returns how many bytes an instruction's memory operand is, and as many
@@ -1483,6 +1484,10 @@ impl<'a> Exec<'_, 'a> {
         let line = match compound {
             Some(("+=", Expr::Const(c))) if c >= 1 << 63 && c.wrapping_neg() <= 0xffff_ffff => {
                 format!("{name} -= {};", c.wrapping_neg())
+            }
+            Some((sym @ ("&=" | "|=" | "^="), Expr::Const(c))) if bits <= 32 => {
+                let mask = Expr::Const(register_mask(c, n.word));
+                format!("{name} {sym} {};", mask.render(&n))
             }
             Some((sym, rhs)) => format!("{name} {sym} {};", rhs.render(&n)),
             None => format!("{name} = {};", shown.render_at(&n, at)),
