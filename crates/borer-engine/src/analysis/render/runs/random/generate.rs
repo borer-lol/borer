@@ -1,0 +1,1209 @@
+//! Functions drawn from a seed, and the inputs they run on.
+
+use super::super::Arg;
+use super::super::vectors::{EDGES, cut};
+use crate::analysis::decompile::verify::Rng;
+use crate::isa::x86::{
+    Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpCodeOperandKind, OpKind,
+    Register, sized_register,
+};
+use crate::num::{from_usize, lo8, lo32};
+use crate::program::Arch;
+use std::fmt::Write as _;
+
+/// Inputs each function runs on.
+pub(super) const INPUTS: usize = 24;
+
+/// Most pieces a function's outermost body has.
+const PIECES_MAX: usize = 6;
+
+/// Draws spent on each piece before a body stays shorter: a piece that
+/// reads a register or a flag nothing set is drawn again.
+const TRIES: usize = 16;
+
+/// Where the function is assembled.
+pub(super) const ENTRY: u64 = 0x1000;
+
+/// Bytes the pointer argument points at.
+const BUFFER: usize = 64;
+
+/// Bytes of that buffer an access may start in: the rest is room for the
+/// loop counter, at most [`COUNT_MAX`], and the widest access.
+const BUFFER_STARTS: usize = 40;
+
+/// Most turns a loop takes.
+const COUNT_MAX: u8 = 8;
+
+/// The registers the drawn instructions compute in.
+const POOL: [Register; 3] = [Register::RAX, Register::RCX, Register::RDX];
+
+/// The immediates an instruction takes besides random ones.
+const IMMEDIATES: [i32; 8] = [1, -1, 2, 7, 0x10, 0x7f, -0x80, 0x55];
+
+/// The conditional jumps, for x64 and for x86.
+const JUMPS: [(Code, Code); 10] = [
+    (Code::Je_rel8_64, Code::Je_rel8_32),
+    (Code::Jne_rel8_64, Code::Jne_rel8_32),
+    (Code::Jb_rel8_64, Code::Jb_rel8_32),
+    (Code::Jae_rel8_64, Code::Jae_rel8_32),
+    (Code::Ja_rel8_64, Code::Ja_rel8_32),
+    (Code::Jl_rel8_64, Code::Jl_rel8_32),
+    (Code::Jge_rel8_64, Code::Jge_rel8_32),
+    (Code::Jg_rel8_64, Code::Jg_rel8_32),
+    (Code::Js_rel8_64, Code::Js_rel8_32),
+    (Code::Jns_rel8_64, Code::Jns_rel8_32),
+];
+
+/// The instructions a function is drawn from. What operands one takes, and
+/// whether 32-bit code has it, is the assembler's own table's to say.
+pub(super) const SHAPES: &[Code] = &[
+    Code::Add_r8_rm8,
+    Code::Add_rm8_r8,
+    Code::Add_rm16_r16,
+    Code::Add_rm16_imm8,
+    Code::Add_r32_rm32,
+    Code::Add_rm32_r32,
+    Code::Add_rm32_imm8,
+    Code::Add_r64_rm64,
+    Code::Add_rm64_imm8,
+    Code::Add_rm64_imm32,
+    Code::Sub_r8_rm8,
+    Code::Sub_r16_rm16,
+    Code::Sub_r32_rm32,
+    Code::Sub_rm32_imm8,
+    Code::Sub_rm64_r64,
+    Code::Adc_r8_rm8,
+    Code::Adc_r32_rm32,
+    Code::Adc_rm32_imm8,
+    Code::Adc_r64_rm64,
+    Code::Sbb_r8_rm8,
+    Code::Sbb_r32_rm32,
+    Code::Sbb_rm32_imm8,
+    Code::Sbb_r64_rm64,
+    Code::And_r8_rm8,
+    Code::And_rm16_r16,
+    Code::And_r32_rm32,
+    Code::And_rm32_imm32,
+    Code::And_r64_rm64,
+    Code::And_rm64_imm8,
+    Code::Or_rm8_imm8,
+    Code::Or_r16_rm16,
+    Code::Or_r32_rm32,
+    Code::Or_rm64_r64,
+    Code::Xor_rm8_r8,
+    Code::Xor_rm16_imm8,
+    Code::Xor_r32_rm32,
+    Code::Xor_rm32_imm32,
+    Code::Xor_r64_rm64,
+    Code::Cmp_r8_rm8,
+    Code::Cmp_rm8_imm8,
+    Code::Cmp_rm16_r16,
+    Code::Cmp_r32_rm32,
+    Code::Cmp_rm32_imm8,
+    Code::Cmp_r64_rm64,
+    Code::Cmp_rm64_imm8,
+    Code::Test_rm8_r8,
+    Code::Test_rm16_r16,
+    Code::Test_rm32_r32,
+    Code::Test_rm32_imm32,
+    Code::Test_rm64_r64,
+    Code::Mov_r8_rm8,
+    Code::Mov_rm8_r8,
+    Code::Mov_rm8_imm8,
+    Code::Mov_r16_rm16,
+    Code::Mov_rm16_r16,
+    Code::Mov_r32_rm32,
+    Code::Mov_rm32_r32,
+    Code::Mov_r32_imm32,
+    Code::Mov_r64_rm64,
+    Code::Mov_rm64_r64,
+    Code::Mov_rm64_imm32,
+    Code::Movzx_r16_rm8,
+    Code::Movzx_r32_rm8,
+    Code::Movzx_r32_rm16,
+    Code::Movsx_r16_rm8,
+    Code::Movsx_r32_rm8,
+    Code::Movsx_r32_rm16,
+    Code::Movsx_r64_rm8,
+    Code::Movsx_r64_rm16,
+    Code::Movsxd_r64_rm32,
+    Code::Lea_r32_m,
+    Code::Lea_r64_m,
+    Code::Not_rm8,
+    Code::Not_rm16,
+    Code::Not_rm32,
+    Code::Not_rm64,
+    Code::Neg_rm8,
+    Code::Neg_rm16,
+    Code::Neg_rm32,
+    Code::Neg_rm64,
+    Code::Inc_rm8,
+    Code::Inc_rm32,
+    Code::Inc_rm64,
+    Code::Dec_rm16,
+    Code::Dec_rm32,
+    Code::Shl_rm8_imm8,
+    Code::Shl_rm16_imm8,
+    Code::Shl_rm32_imm8,
+    Code::Shl_rm64_imm8,
+    Code::Shr_rm8_imm8,
+    Code::Shr_rm32_imm8,
+    Code::Shr_rm64_imm8,
+    Code::Sar_rm16_imm8,
+    Code::Sar_rm32_imm8,
+    Code::Sar_rm64_imm8,
+    Code::Rol_rm16_imm8,
+    Code::Rol_rm32_imm8,
+    Code::Rol_rm64_imm8,
+    Code::Ror_rm8_imm8,
+    Code::Ror_rm32_imm8,
+    Code::Shl_rm32_CL,
+    Code::Shr_rm64_CL,
+    Code::Sar_rm32_CL,
+    Code::Imul_r16_rm16,
+    Code::Imul_r32_rm32,
+    Code::Imul_r32_rm32_imm8,
+    Code::Imul_r64_rm64,
+    Code::Sete_rm8,
+    Code::Setb_rm8,
+    Code::Seta_rm8,
+    Code::Setl_rm8,
+    Code::Sets_rm8,
+    Code::Cmovne_r16_rm16,
+    Code::Cmove_r32_rm32,
+    Code::Cmovb_r32_rm32,
+    Code::Cmovae_r32_rm32,
+    Code::Cmovg_r32_rm32,
+    Code::Cmovl_r64_rm64,
+    Code::Xchg_rm32_r32,
+    Code::Bswap_r32,
+];
+
+/// What a function is assembled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Target {
+    /// 64-bit code, its arguments in `rcx`, `rdx` and `r8`.
+    X64,
+    /// 32-bit code, its arguments on the stack.
+    X86,
+}
+
+impl Target {
+    /// The architecture the image states.
+    pub(super) fn arch(self) -> Arch {
+        match self {
+            Self::X64 => Arch::X86_64,
+            Self::X86 => Arch::X86,
+        }
+    }
+
+    /// The width of a register, in bits.
+    pub(super) fn bits(self) -> u8 {
+        self.arch().word_bits()
+    }
+
+    /// The size of a register, in bytes.
+    fn word(self) -> u64 {
+        u64::from(self.bits() / 8)
+    }
+
+    /// Picks between the two forms of a full-width instruction.
+    ///
+    /// # Arguments
+    ///
+    /// * `x64` - The 64-bit form.
+    /// * `x86` - The 32-bit form.
+    pub(super) fn code(self, x64: Code, x86: Code) -> Code {
+        match self {
+            Self::X64 => x64,
+            Self::X86 => x86,
+        }
+    }
+
+    /// A register at full width.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - Its 64-bit name.
+    pub(super) fn reg(self, r: Register) -> Operand {
+        Operand::Reg(sized_register(r, self.bits()))
+    }
+
+    /// Memory at a base register and an offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The base's 64-bit name.
+    /// * `disp` - The offset in bytes.
+    pub(super) fn at(self, base: Register, disp: u64) -> Operand {
+        self.indexed(base, None, disp)
+    }
+
+    /// Memory at a base register, a scaled index and an offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - The base's 64-bit name.
+    /// * `index` - The index's 64-bit name and its scale, if any.
+    /// * `disp` - The offset in bytes, two's complement.
+    fn indexed(self, base: Register, index: Option<(Register, u32)>, disp: u64) -> Operand {
+        let (index, scale) = index.unwrap_or((Register::None, 1));
+        Operand::Mem {
+            base: sized_register(base, self.bits()),
+            index: if index == Register::None {
+                index
+            } else {
+                sized_register(index, self.bits())
+            },
+            scale,
+            disp,
+        }
+    }
+
+    /// A full-width move.
+    ///
+    /// # Arguments
+    ///
+    /// * `to` - The destination's 64-bit name.
+    /// * `from` - The source.
+    pub(super) fn load(self, to: Register, from: Operand) -> Instruction {
+        build(
+            self.code(Code::Mov_r64_rm64, Code::Mov_r32_rm32),
+            &[self.reg(to), from],
+        )
+    }
+
+    /// A push.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register's 64-bit name.
+    fn push(self, r: Register) -> Instruction {
+        build(self.code(Code::Push_r64, Code::Push_r32), &[self.reg(r)])
+    }
+
+    /// A pop.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register's 64-bit name.
+    fn pop(self, r: Register) -> Instruction {
+        build(self.code(Code::Pop_r64, Code::Pop_r32), &[self.reg(r)])
+    }
+
+    /// Takes stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - How much.
+    fn take(self, bytes: i32) -> Instruction {
+        let code = self.code(Code::Sub_rm64_imm8, Code::Sub_rm32_imm8);
+        build(code, &[self.reg(Register::RSP), Operand::Imm(bytes)])
+    }
+
+    /// Gives stack back.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - How much.
+    fn give(self, bytes: i32) -> Instruction {
+        let code = self.code(Code::Add_rm64_imm8, Code::Add_rm32_imm8);
+        build(code, &[self.reg(Register::RSP), Operand::Imm(bytes)])
+    }
+
+    /// Bytes of the two stack slots a function with a frame has.
+    fn frame(self) -> i32 {
+        match self {
+            Self::X64 => 0x10,
+            Self::X86 => 8,
+        }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::X64 => "x64",
+            Self::X86 => "x86",
+        })
+    }
+}
+
+/// One operand of an instruction to assemble.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Operand {
+    /// A register.
+    Reg(Register),
+    /// A memory operand.
+    Mem {
+        /// The base register.
+        base: Register,
+        /// The index register, [`Register::None`] for none.
+        index: Register,
+        /// What the index is multiplied by.
+        scale: u32,
+        /// The offset, two's complement.
+        disp: u64,
+    },
+    /// An immediate.
+    Imm(i32),
+}
+
+/// One part of a function's body.
+#[derive(Debug, Clone)]
+pub(super) enum Piece {
+    /// One instruction. A slot is addressed from the frame's base; the
+    /// emitter adds what the pushes around it moved the stack pointer by.
+    Op(Instruction),
+    /// A call of the second function on two registers.
+    Call(Register, Register),
+    /// A push of the first register, the body, and a pop of the second.
+    Push(Register, Register, [Vec<Piece>; 1]),
+    /// The body, run this many times, with the turns left in `rbx`.
+    Loop(i32, [Vec<Piece>; 1]),
+    /// A conditional jump over the first body to the second.
+    If(Code, [Vec<Piece>; 2]),
+}
+
+impl Piece {
+    /// The bodies inside.
+    pub(super) fn arms(&self) -> &[Vec<Self>] {
+        match self {
+            Self::Op(_) | Self::Call(..) => &[],
+            Self::Push(_, _, arms) | Self::Loop(_, arms) => arms,
+            Self::If(_, arms) => arms,
+        }
+    }
+
+    /// The bodies inside, to change.
+    pub(super) fn arms_mut(&mut self) -> &mut [Vec<Self>] {
+        match self {
+            Self::Op(_) | Self::Call(..) => &mut [],
+            Self::Push(_, _, arms) | Self::Loop(_, arms) => arms,
+            Self::If(_, arms) => arms,
+        }
+    }
+
+    /// Spells the piece by its shape: each instruction's form, `[]` after
+    /// one that touches memory, and a structure's name, bodies and `end`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Written with a space before each word.
+    fn spell(&self, out: &mut String) {
+        let name = match self {
+            Self::Op(i) => {
+                let memory = if i.memory_base() == Register::None {
+                    ""
+                } else {
+                    "[]"
+                };
+                let _ = write!(out, " {:?}{memory}", i.code());
+                return;
+            }
+            Self::Call(..) => {
+                out.push_str(" call");
+                return;
+            }
+            Self::Push(..) => " push",
+            Self::Loop(..) => " loop",
+            Self::If(..) => " if",
+        };
+        out.push_str(name);
+        for (n, arm) in self.arms().iter().enumerate() {
+            if n > 0 {
+                out.push_str(" else");
+            }
+            for piece in arm {
+                piece.spell(out);
+            }
+        }
+        out.push_str(" end");
+    }
+}
+
+/// A function to assemble.
+#[derive(Debug, Clone)]
+pub(super) struct Function {
+    /// What it runs on.
+    pub(super) target: Target,
+    /// Whether its third argument is a pointer, kept in `rsi`; else it is
+    /// an integer that starts in `rax`.
+    pub(super) pointer: bool,
+    /// Whether it has two stack slots, which start as its first two
+    /// arguments.
+    pub(super) frame: bool,
+    /// What it does before it returns `rax`.
+    pub(super) body: Vec<Piece>,
+}
+
+impl Function {
+    /// The function spelled by its target and the shape of each part.
+    pub(super) fn shape(&self) -> String {
+        let mut out = self.target.to_string();
+        for piece in &self.body {
+            piece.spell(&mut out);
+        }
+        out
+    }
+
+    /// The function's instructions, its callee's after them.
+    ///
+    /// # Returns
+    ///
+    /// The instructions and the width of the result ([`State::widths`]);
+    /// `None` when one reads a register, a flag or a slot nothing set,
+    /// which no compiler writes and no text can state.
+    fn emit(&self) -> Option<(Vec<Instruction>, u8)> {
+        let t = self.target;
+        let mut e = Emitter::new(t, self.frame);
+        let mut held = 0;
+        if self.pointer {
+            e.raw(t.push(Register::RSI));
+            held += t.word();
+        }
+        if self.frame {
+            e.raw(t.take(t.frame()));
+            held += 2 * t.word();
+        }
+        let third = match t {
+            Target::X64 => t.reg(Register::R8),
+            Target::X86 => {
+                let argument = |k: u64| t.at(Register::RSP, held + (k + 1) * t.word());
+                e.raw(t.load(Register::RCX, argument(0)));
+                e.raw(t.load(Register::RDX, argument(1)));
+                argument(2)
+            }
+        };
+        if self.pointer {
+            e.raw(t.load(Register::RSI, third));
+            e.raw(t.load(Register::RAX, t.reg(Register::RCX)));
+            e.state.regs |= bit(Register::RSI);
+        } else {
+            e.raw(t.load(Register::RAX, third));
+        }
+        if self.frame {
+            for (k, r) in [(0, Register::RCX), (1, Register::RDX)] {
+                let store = t.code(Code::Mov_rm64_r64, Code::Mov_rm32_r32);
+                let slot = t.at(Register::RSP, k * t.word());
+                e.raw(build(store, &[slot, t.reg(r)]));
+            }
+        }
+        e.body(&self.body);
+        if self.frame {
+            e.raw(t.give(t.frame()));
+        }
+        if self.pointer {
+            e.raw(t.pop(Register::RSI));
+        }
+        e.finish()
+    }
+
+    /// The function's bytes at [`ENTRY`] and the width of its result;
+    /// `None` as [`Function::emit`].
+    ///
+    /// # Panics
+    ///
+    /// When an instruction the generator built does not encode.
+    pub(super) fn assemble(&self) -> Option<(Vec<u8>, u8)> {
+        let (code, result) = self.emit()?;
+        let bytes = crate::patch::assemble(&code, ENTRY, u32::from(self.target.bits()))
+            .expect("the drawn instructions encode");
+        Some((bytes, result))
+    }
+}
+
+/// The bit of a general register in [`State::regs`].
+///
+/// # Arguments
+///
+/// * `r` - The register, any width.
+fn bit(r: Register) -> u32 {
+    1 << r.full_register().number()
+}
+
+/// What holds a value the code so far set.
+#[derive(Debug, Clone, Copy)]
+struct State {
+    /// The registers, a [`bit`] each.
+    regs: u32,
+    /// The flags, as `rflags_read` numbers them.
+    flags: u32,
+    /// How many low bits of each register the last write of it computed, by
+    /// number. An argument has all, an immediate as many as its value takes,
+    /// a copy as many as what it copies, and a load of a slot none: a
+    /// compiler moves a byte or a word in a whole register, so a wide copy
+    /// says nothing of its value's width.
+    widths: [u8; 16],
+}
+
+impl State {
+    /// What is set where two paths meet.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What is set at the end of the other path.
+    fn met(self, other: Self) -> Self {
+        let mut widths = self.widths;
+        for (width, other) in widths.iter_mut().zip(other.widths) {
+            *width = other.min(*width);
+        }
+        Self {
+            regs: self.regs & other.regs,
+            flags: self.flags & other.flags,
+            widths,
+        }
+    }
+
+    /// How many low bits of a register an instruction computes.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, about to run in this state.
+    /// * `n` - Its operand that writes the register.
+    fn computed(&self, i: &Instruction, n: u32) -> u8 {
+        let bits = match i.op_register(n).size() {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
+        let copied = |from: u32| match i.op_kind(from) {
+            OpKind::Register => self.widths[i.op_register(from).full_register().number()],
+            OpKind::Memory if i.memory_base().full_register() != Register::RSP => 64,
+            OpKind::Memory => 0,
+            _ => least_width(cut(i.immediate(from), bits, false), bits),
+        };
+        let value = match i.mnemonic() {
+            Mnemonic::Mov => copied(1),
+            Mnemonic::Xchg => copied(1 - n),
+            Mnemonic::Cmovne
+            | Mnemonic::Cmove
+            | Mnemonic::Cmovb
+            | Mnemonic::Cmovae
+            | Mnemonic::Cmovg
+            | Mnemonic::Cmovl => copied(0).min(copied(1)),
+            _ => 64,
+        };
+        value.min(bits)
+    }
+}
+
+/// The fewest of 8, 16, 32 and 64 bits a value is extended from, with zeros
+/// or with its sign.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+/// * `bits` - The width it is extended to.
+fn least_width(v: u64, bits: u8) -> u8 {
+    [8, 16, 32]
+        .into_iter()
+        .find(|&least| {
+            [false, true]
+                .map(|signed| cut(cut(v, least, signed), bits, false))
+                .contains(&v)
+        })
+        .unwrap_or(64)
+}
+
+/// Lays a function's instructions out and follows what each may read.
+struct Emitter {
+    /// What the code runs on.
+    target: Target,
+    /// Whether the function has slots.
+    frame: bool,
+    /// The instructions, each at an address of its own ([`Emitter::here`])
+    /// that a branch names until the encoder places them.
+    code: Vec<Instruction>,
+    /// Bytes pushed since the frame's base.
+    depth: u64,
+    /// The calls of the second function, by index.
+    calls: Vec<usize>,
+    /// What is set here.
+    state: State,
+    /// Whether every read so far was of something set.
+    sound: bool,
+    /// Says what registers an instruction reads and writes.
+    uses: InstructionInfoFactory,
+}
+
+impl Emitter {
+    /// Starts a function whose argument registers and `rax` are set.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - What the code runs on.
+    /// * `frame` - Whether the function has slots.
+    fn new(target: Target, frame: bool) -> Self {
+        let regs = POOL.iter().fold(bit(Register::RSP), |m, r| m | bit(*r));
+        Self {
+            target,
+            frame,
+            code: Vec::new(),
+            depth: 0,
+            calls: Vec::new(),
+            state: State {
+                regs,
+                flags: 0,
+                widths: [f.target.bits(); 16],
+            },
+            sound: true,
+            uses: InstructionInfoFactory::new(),
+        }
+    }
+
+    /// The address the next instruction gets, from one.
+    fn here(&self) -> u64 {
+        from_usize(self.code.len()) + 1
+    }
+
+    /// Adds an instruction of the scaffolding, whose reads are known good.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction.
+    fn raw(&mut self, mut i: Instruction) {
+        i.set_ip(self.here());
+        self.code.push(i);
+    }
+
+    /// Points a branch at the next instruction.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The branch's index.
+    fn land(&mut self, at: usize) {
+        let here = self.here();
+        self.code[at].set_near_branch64(here);
+    }
+
+    /// Adds an instruction after following what it reads and sets.
+    ///
+    /// A register written in part stays as set as it was, and a shift by
+    /// `cl` leaves no flag set, since a count of zero leaves them all.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, a slot addressed from the frame's base.
+    fn op(&mut self, mut i: Instruction) {
+        if i.memory_base().full_register() == Register::RSP {
+            self.sound &= self.frame;
+            i.set_memory_displacement64(i.memory_displacement64() + self.depth);
+        }
+        let (mut reads, mut sets) = (0, 0);
+        let mut widths = self.state.widths;
+        let info = self.uses.info(&i);
+        for n in 0..i.op_count() {
+            let written = !matches!(
+                info.op_access(n),
+                OpAccess::None | OpAccess::NoMemAccess | OpAccess::Read | OpAccess::CondRead
+            );
+            if written && i.op_kind(n) == OpKind::Register {
+                widths[i.op_register(n).full_register().number()] = self.state.computed(&i, n);
+            }
+        }
+        for used in info.used_registers() {
+            let r = used.register();
+            if !r.is_gpr() {
+                continue;
+            }
+            match used.access() {
+                OpAccess::None | OpAccess::NoMemAccess => {}
+                OpAccess::Write if r.size() < 4 => {}
+                OpAccess::Write => sets |= bit(r),
+                _ => reads |= bit(r),
+            }
+        }
+        self.sound &= reads & !self.state.regs == 0 && i.rflags_read() & !self.state.flags == 0;
+        self.state.regs |= sets;
+        self.state.widths = widths;
+        self.state.flags = if is_shift(i.code()) && i.op1_register() == Register::CL {
+            0
+        } else {
+            (self.state.flags | i.rflags_modified()) & !i.rflags_undefined()
+        };
+        self.raw(i);
+    }
+
+    /// Adds a body.
+    ///
+    /// # Arguments
+    ///
+    /// * `pieces` - Its parts, in order.
+    fn body(&mut self, pieces: &[Piece]) {
+        let t = self.target;
+        for piece in pieces {
+            match piece {
+                Piece::Op(i) => self.op(*i),
+                Piece::Call(first, second) => self.call(*first, *second),
+                Piece::Push(from, to, [inner]) => {
+                    let pushed = self.state.widths[from.number()];
+                    self.op(t.push(*from));
+                    self.depth += t.word();
+                    self.body(inner);
+                    self.depth -= t.word();
+                    self.op(t.pop(*to));
+                    self.state.widths[to.number()] = pushed;
+                }
+                Piece::Loop(count, [inner]) => self.turns(*count, inner),
+                Piece::If(jump, [then, other]) => self.either(*jump, then, other),
+            }
+        }
+    }
+
+    /// Adds a call of the second function, which leaves `rax` set and
+    /// `rcx`, `rdx` and the flags not.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The register passed first.
+    /// * `second` - The register passed second.
+    fn call(&mut self, first: Register, second: Register) {
+        let t = self.target;
+        let given = match t {
+            Target::X64 => {
+                self.op(t.load(Register::RDX, t.reg(second)));
+                self.op(t.load(Register::RCX, t.reg(first)));
+                self.raw(t.take(0x20));
+                0x20
+            }
+            Target::X86 => {
+                self.op(t.push(second));
+                self.op(t.push(first));
+                8
+            }
+        };
+        self.calls.push(self.code.len());
+        self.raw(branch(t.code(Code::Call_rel32_64, Code::Call_rel32_32)));
+        self.raw(t.give(given));
+        self.state.regs &= !(bit(Register::RCX) | bit(Register::RDX));
+        self.state.regs |= bit(Register::RAX);
+        self.state.flags = 0;
+        self.state.widths = [0; 16];
+        self.state.widths[Register::RAX.number()] = 32;
+    }
+
+    /// Adds a loop that counts `ebx` down to zero.
+    ///
+    /// The body is laid out twice: the first time says what a turn leaves
+    /// set, and only that is set where the next one starts.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many turns.
+    /// * `inner` - The body.
+    fn turns(&mut self, count: i32, inner: &[Piece]) {
+        let t = self.target;
+        let ebx = Operand::Reg(Register::EBX);
+        let outer = self.state.regs;
+        self.raw(t.push(Register::RBX));
+        self.depth += t.word();
+        self.raw(build(Code::Mov_r32_imm32, &[ebx, Operand::Imm(count)]));
+        let (top, target) = (self.code.len(), self.here());
+        let start = State {
+            regs: outer | bit(Register::RBX),
+            flags: 0,
+            ..self.state
+        };
+        self.state = start;
+        self.body(inner);
+        self.code.truncate(top);
+        self.calls.retain(|c| *c < top);
+        self.state = self.state.met(start);
+        self.body(inner);
+        self.raw(build(Code::Dec_rm32, &[ebx]));
+        let mut back = branch(t.code(Code::Jne_rel8_64, Code::Jne_rel8_32));
+        back.set_near_branch64(target);
+        self.raw(back);
+        self.depth -= t.word();
+        self.raw(t.pop(Register::RBX));
+        self.state.regs &= !bit(Register::RBX) | outer;
+        self.state.flags = 0;
+    }
+
+    /// Adds an if and its else; only what both leave set is set after.
+    ///
+    /// # Arguments
+    ///
+    /// * `jump` - The jump taken to the else.
+    /// * `then` - The body it jumps over.
+    /// * `other` - The else, empty for none.
+    fn either(&mut self, jump: Code, then: &[Piece], other: &[Piece]) {
+        let skip = self.code.len();
+        self.op(branch(jump));
+        let before = self.state;
+        self.body(then);
+        let after = std::mem::replace(&mut self.state, before);
+        let done = self.code.len();
+        if !other.is_empty() {
+            let jmp = self.target.code(Code::Jmp_rel8_64, Code::Jmp_rel8_32);
+            self.raw(branch(jmp));
+        }
+        self.land(skip);
+        if !other.is_empty() {
+            self.body(other);
+            self.land(done);
+        }
+        self.state = self.state.met(after);
+    }
+
+    /// Returns from the function and adds the second one, which subtracts
+    /// its second 32-bit argument from its first, if anything calls it.
+    ///
+    /// # Returns
+    ///
+    /// The instructions and the width of the result; `None` when one read
+    /// something not set.
+    fn finish(mut self) -> Option<(Vec<Instruction>, u8)> {
+        let t = self.target;
+        let mut ret = Instruction::default();
+        ret.set_code(t.code(Code::Retnq, Code::Retnd));
+        self.raw(ret);
+        if !self.calls.is_empty() {
+            for at in std::mem::take(&mut self.calls) {
+                self.land(at);
+            }
+            let (first, second) = match t {
+                Target::X64 => (Operand::Reg(Register::ECX), Operand::Reg(Register::EDX)),
+                Target::X86 => (t.at(Register::RSP, 4), t.at(Register::RSP, 8)),
+            };
+            let eax = Operand::Reg(Register::EAX);
+            self.raw(build(Code::Mov_r32_rm32, &[eax, first]));
+            self.raw(build(Code::Sub_r32_rm32, &[eax, second]));
+            self.raw(ret);
+        }
+        self.sound
+            .then_some((self.code, self.state.widths[Register::RAX.number()]))
+    }
+}
+
+/// A near branch to nowhere yet.
+///
+/// # Arguments
+///
+/// * `code` - Its form.
+///
+/// # Panics
+///
+/// When the form is no near branch.
+fn branch(code: Code) -> Instruction {
+    Instruction::with_branch(code, 0).expect("the form is a near branch")
+}
+
+/// Builds an instruction.
+///
+/// # Arguments
+///
+/// * `code` - Its form.
+/// * `operands` - Its operands, as many as the form takes.
+pub(super) fn build(code: Code, operands: &[Operand]) -> Instruction {
+    let mut i = Instruction::default();
+    i.set_code(code);
+    for (n, operand) in (0..).zip(operands) {
+        match *operand {
+            Operand::Reg(r) => {
+                i.set_op_kind(n, OpKind::Register);
+                i.set_op_register(n, r);
+            }
+            Operand::Mem {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                i.set_op_kind(n, OpKind::Memory);
+                i.set_memory_base(base);
+                i.set_memory_index(index);
+                i.set_memory_index_scale(scale);
+                i.set_memory_displ_size(1);
+                i.set_memory_displacement64(disp);
+            }
+            Operand::Imm(v) => {
+                i.set_op_kind(n, immediate_kind(code.op_code().op_kind(n)));
+                i.set_immediate_i32(n, v);
+            }
+        }
+    }
+    i
+}
+
+/// How an instruction holds an immediate its form takes.
+///
+/// # Arguments
+///
+/// * `kind` - The operand the form states.
+///
+/// # Panics
+///
+/// When the generator's table has no form with that operand.
+fn immediate_kind(kind: OpCodeOperandKind) -> OpKind {
+    match kind {
+        OpCodeOperandKind::imm8 => OpKind::Immediate8,
+        OpCodeOperandKind::imm8sex16 => OpKind::Immediate8to16,
+        OpCodeOperandKind::imm8sex32 => OpKind::Immediate8to32,
+        OpCodeOperandKind::imm8sex64 => OpKind::Immediate8to64,
+        OpCodeOperandKind::imm32 => OpKind::Immediate32,
+        OpCodeOperandKind::imm32sex64 => OpKind::Immediate32to64,
+        other => panic!("{other:?} is no immediate the generator draws"),
+    }
+}
+
+/// Tells a shift or a rotate, whose immediate is a count.
+///
+/// # Arguments
+///
+/// * `code` - The instruction's form.
+fn is_shift(code: Code) -> bool {
+    matches!(
+        code.mnemonic(),
+        Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror
+    )
+}
+
+/// The width of an operand a form takes from a register, or from a
+/// register or memory: its bits, and whether memory will do.
+///
+/// # Arguments
+///
+/// * `kind` - The operand the form states.
+fn general(kind: OpCodeOperandKind) -> Option<(u8, bool)> {
+    match kind {
+        OpCodeOperandKind::r8_reg | OpCodeOperandKind::r8_opcode => Some((8, false)),
+        OpCodeOperandKind::r16_reg | OpCodeOperandKind::r16_opcode => Some((16, false)),
+        OpCodeOperandKind::r32_reg | OpCodeOperandKind::r32_opcode => Some((32, false)),
+        OpCodeOperandKind::r64_reg | OpCodeOperandKind::r64_opcode => Some((64, false)),
+        OpCodeOperandKind::r8_or_mem => Some((8, true)),
+        OpCodeOperandKind::r16_or_mem => Some((16, true)),
+        OpCodeOperandKind::r32_or_mem => Some((32, true)),
+        OpCodeOperandKind::r64_or_mem => Some((64, true)),
+        _ => None,
+    }
+}
+
+/// Stirs a seed, so near seeds draw nothing alike; never zero for one that
+/// is not.
+///
+/// # Arguments
+///
+/// * `seed` - The seed, not zero.
+fn stirred(seed: u64) -> Rng {
+    Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// Draws a function: a body whose every read is of something set.
+///
+/// A third of the functions are straight lines, a third nest one level
+/// deep and a third two.
+///
+/// # Arguments
+///
+/// * `target` - What it runs on.
+/// * `seed` - The seed, not zero.
+pub(super) fn draw(target: Target, seed: u64) -> Function {
+    let mut rng = stirred(seed);
+    let mut f = Function {
+        target,
+        pointer: rng.below(3) == 0,
+        frame: rng.below(3) == 0,
+        body: Vec::new(),
+    };
+    let (nest, pieces) = (rng.below(3), 1 + rng.below(PIECES_MAX));
+    for _ in 0..pieces * TRIES {
+        if f.body.len() == pieces {
+            break;
+        }
+        let piece = draw_piece(&mut rng, &f, nest);
+        f.body.push(piece);
+        if f.emit().is_none() {
+            f.body.pop();
+        }
+    }
+    f
+}
+
+/// Draws one part of a body, which may read what nothing set.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `f` - The function it is for.
+/// * `nest` - How many levels deep it may go; zero draws an instruction.
+fn draw_piece(rng: &mut Rng, f: &Function, nest: usize) -> Piece {
+    let kind = if nest == 0 { 4 } else { rng.below(8) };
+    let arm = |rng: &mut Rng| {
+        let pieces = 1 + rng.below(3);
+        (0..pieces)
+            .map(|_| draw_piece(rng, f, nest - 1))
+            .collect::<Vec<_>>()
+    };
+    match kind {
+        0 => {
+            let (x64, x86) = rng.pick(&JUMPS);
+            let then = arm(rng);
+            let other = if rng.below(2) == 0 {
+                Vec::new()
+            } else {
+                arm(rng)
+            };
+            Piece::If(f.target.code(x64, x86), [then, other])
+        }
+        1 => {
+            let count = draw_count(rng, COUNT_MAX);
+            Piece::Loop(count, [arm(rng)])
+        }
+        2 => Piece::Push(rng.pick(&POOL), rng.pick(&POOL), [arm(rng)]),
+        3 => Piece::Call(rng.pick(&POOL), rng.pick(&POOL)),
+        _ => Piece::Op(draw_op(rng, f)),
+    }
+}
+
+/// Draws a count from one.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `most` - The largest, not zero.
+fn draw_count(rng: &mut Rng, most: u8) -> i32 {
+    1 + i32::from(lo8(rng.next()) % most)
+}
+
+/// Draws one instruction of [`SHAPES`] the target has.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `f` - The function it is for.
+fn draw_op(rng: &mut Rng, f: &Function) -> Instruction {
+    let code = loop {
+        let code = rng.pick(SHAPES);
+        if runs(code, f.target) {
+            break code;
+        }
+    };
+    let form = code.op_code();
+    let operands: Vec<Operand> = (0..form.op_count())
+        .map(|n| draw_operand(rng, f, code, form.op_kind(n)))
+        .collect();
+    build(code, &operands)
+}
+
+/// Tells whether a target has an instruction.
+///
+/// # Arguments
+///
+/// * `code` - The instruction's form.
+/// * `target` - The target.
+pub(super) fn runs(code: Code, target: Target) -> bool {
+    match target {
+        Target::X64 => code.op_code().mode64(),
+        Target::X86 => code.op_code().mode32(),
+    }
+}
+
+/// Draws one operand.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `f` - The function it is for.
+/// * `code` - The instruction's form.
+/// * `kind` - The operand the form states.
+fn draw_operand(rng: &mut Rng, f: &Function, code: Code, kind: OpCodeOperandKind) -> Operand {
+    if let Some((bits, memory)) = general(kind) {
+        return match rng.below(8) {
+            0..=3 if memory => draw_memory(rng, f, bits),
+            _ => None,
+        }
+        .unwrap_or_else(|| Operand::Reg(sized_register(rng.pick(&POOL), bits)));
+    }
+    let small = if rng.below(2) == 0 {
+        rng.pick(&IMMEDIATES)
+    } else {
+        i32::from(lo8(rng.next()).cast_signed())
+    };
+    match kind {
+        OpCodeOperandKind::cl => Operand::Reg(Register::CL),
+        OpCodeOperandKind::mem => f.target.indexed(
+            rng.pick(&POOL),
+            Some((rng.pick(&POOL), rng.pick(&[1, 2, 4, 8]))),
+            i64::from(small).cast_unsigned(),
+        ),
+        OpCodeOperandKind::imm8 if is_shift(code) => {
+            let width = general(code.op_code().op_kind(0)).map_or(8, |(bits, _)| bits);
+            Operand::Imm(draw_count(rng, width - 1))
+        }
+        OpCodeOperandKind::imm32 | OpCodeOperandKind::imm32sex64 if rng.below(2) == 0 => {
+            Operand::Imm(lo32(rng.next()).cast_signed())
+        }
+        _ => Operand::Imm(small),
+    }
+}
+
+/// Draws a memory operand the function can reach: the buffer its pointer
+/// names, that buffer from a loop's counter, or a slot.
+///
+/// # Arguments
+///
+/// * `rng` - The draws.
+/// * `f` - The function.
+/// * `bits` - The width of the access.
+///
+/// # Returns
+///
+/// The operand, `None` when the draw fell on memory the function has not.
+fn draw_memory(rng: &mut Rng, f: &Function, bits: u8) -> Option<Operand> {
+    let t = f.target;
+    let start = from_usize(rng.below(BUFFER_STARTS));
+    match rng.below(4) {
+        0 if f.pointer => Some(t.at(Register::RSI, start)),
+        1 if f.pointer => Some(t.indexed(Register::RSI, Some((Register::RBX, 1)), start)),
+        2 | 3 if f.frame => {
+            let size = u64::from(bits / 8);
+            let lanes = 2 * t.word() / size;
+            Some(t.at(Register::RSP, start % lanes * size))
+        }
+        _ => None,
+    }
+}
+
+/// Draws the inputs a function runs on: three whole registers each.
+///
+/// A value is an edge, a small negative number, an edge at the low byte,
+/// word or half with junk above it, or junk. One value in eight repeats
+/// the first, so equal arguments are seen but rarely.
+///
+/// # Arguments
+///
+/// * `f` - The function.
+/// * `seed` - The seed, not zero.
+pub(super) fn draw_inputs(f: &Function, seed: u64) -> Vec<Vec<Arg>> {
+    let mut rng = stirred(seed.rotate_left(32));
+    let mut value = |first: Option<u64>| {
+        if let Some(first) = first.filter(|_| rng.below(8) == 0) {
+            return first;
+        }
+        let (edge, junk) = (rng.pick(&EDGES), rng.next());
+        let v = match rng.below(6) {
+            0 => edge,
+            1 => (junk % 16).wrapping_neg(),
+            2 => (junk & !0xff) | (edge & 0xff),
+            3 => (junk & !0xffff) | (edge & 0xffff),
+            4 => (junk & !0xffff_ffff) | (edge & 0xffff_ffff),
+            _ => junk,
+        };
+        cut(v, f.target.bits(), false)
+    };
+    (0..INPUTS)
+        .map(|_| {
+            let first = value(None);
+            let second = value(Some(first));
+            let third = if f.pointer {
+                Arg::Bytes((0..BUFFER).map(|_| lo8(value(None))).collect())
+            } else {
+                Arg::Int(value(Some(first)))
+            };
+            vec![Arg::Int(first), Arg::Int(second), third]
+        })
+        .collect()
+}

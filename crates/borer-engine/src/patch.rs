@@ -255,7 +255,7 @@ fn decode_all(bytes: &[u8], va: u64, bits: u32) -> Result<Vec<Instruction>, Stri
 /// # Errors
 ///
 /// When iced cannot encode an instruction at `ip` (an operand out of range).
-fn assemble(instrs: &[Instruction], ip: u64, bits: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn assemble(instrs: &[Instruction], ip: u64, bits: u32) -> Result<Vec<u8>, String> {
     let block = InstructionBlock::new(instrs, ip);
     BlockEncoder::encode(bits, block, BlockEncoderOptions::NONE)
         .map(|r| r.code_buffer)
