@@ -5,8 +5,8 @@
 //! the text run as ISO C beside the binary, each on its own. The inputs are
 //! the test's own, whole registers with junk above every narrow value, so a
 //! parameter the text types too narrow shows. The functions that differ or go
-//! unchecked are those `random.tsv` lists by target and seed, so one fixed
-//! and one broken are both seen, and a new one is printed shrunk.
+//! unchecked are exactly those `random.tsv` lists by target and seed, and a
+//! new one is printed shrunk.
 
 mod check;
 mod generate;
@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use check::{Family, Seen, Side, check};
+use check::{Family, Seen, check};
 use generate::{Function, INPUTS, Operand, Piece, SHAPES, Target, Turns, build, draw, runs};
-use report::{Change, Record, causes, shown, shrink, sweep, work};
+use report::{Case, causes, list, shown, shrink, sweep, work};
 
 use crate::analysis::striped;
 use crate::isa::x86::{Code, Instruction, Register};
@@ -27,53 +27,84 @@ use crate::program::unusable_path;
 /// The seeds of the fixed run, each a function for both targets.
 const SEEDS: RangeInclusive<u64> = 1..=10_000;
 
-/// The recorded differences.
+/// The recorded list.
 const RECORDED: &str = include_str!("random.tsv");
 
-/// The variable that names a file the new record is written to when the
-/// fixed run fails.
+/// The variable that names a file the new list is written to when the fixed
+/// run fails.
 const RECORD_TO: &str = "BORER_RANDOM_RECORD";
 
-/// The functions that differ or go unchecked are those `random.tsv` lists,
-/// none in a worse way.
+/// Holds what a run found to its recorded list, line for line.
 ///
-/// A function it does not list is a new defect. One it lists that agrees is
-/// a defect fixed, whose line goes, so it cannot come back. One that differs
-/// in a less bad way passes with a hint.
+/// # Arguments
+///
+/// * `recorded` - The list.
+/// * `found` - The list the run makes.
+/// * `variable` - The environment variable that names a file `found` is
+///   written to.
+///
+/// # Returns
+///
+/// `None` when they are equal, else the lines to remove from the list and to
+/// add to it, one it has twice among the first, and where `found` is.
 ///
 /// # Panics
 ///
-/// When a function is new, agrees now, went unchecked or got worse, with the
-/// recorded lines and the functions shrunk.
+/// When the file cannot be written.
+fn unlike(recorded: &str, found: &str, variable: &str) -> Option<String> {
+    if recorded == found {
+        return None;
+    }
+    let only = |of: &str, other: &str| -> String {
+        let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in other.lines() {
+            *left.entry(line).or_default() += 1;
+        }
+        let missing = of.lines().filter(|line| match left.get_mut(line) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
+            }
+            _ => true,
+        });
+        missing.map(|line| format!("{line}\n")).collect()
+    };
+    let (remove, add) = (only(recorded, found), only(found, recorded));
+    let written = match std::env::var_os(variable).map(PathBuf::from) {
+        Some(path) => {
+            assert_eq!(unusable_path(&path), None, "{variable}");
+            std::fs::write(&path, found).expect("the list is written");
+            format!("the new list is at {}", path.display())
+        }
+        None => format!("{variable}=<path> writes the new list there"),
+    };
+    Some(format!(
+        "remove from the list:\n{remove}add to the list, each with a reason:\n{add}{written}"
+    ))
+}
+
+/// The functions that differ or go unchecked, how they do and how much went
+/// unchecked are what `random.tsv` lists. One that agrees now fails too: its
+/// line goes, so it cannot come back unseen.
+///
+/// # Panics
+///
+/// When the list is another, with the lines and the new functions shrunk.
 #[test]
 fn random_functions_differ_only_as_recorded() {
     let cases = sweep(SEEDS);
-    let (recorded, found) = (Record::parse(RECORDED), Record::of(&cases));
-    let changes = recorded.changes(&found);
-    if changes.is_empty() {
-        return;
+    if let Some(told) = unlike(RECORDED, &list(&cases), RECORD_TO) {
+        let known: BTreeSet<&str> = RECORDED.lines().collect();
+        let new = |case: &&Case| case.line().is_some_and(|l| !known.contains(l.as_str()));
+        panic!("{told}\n{}", shown(cases.iter().filter(new).collect()));
     }
-    let told = recorded.told(&changes, &cases);
-    let written = match std::env::var_os(RECORD_TO).map(PathBuf::from) {
-        Some(path) => {
-            assert_eq!(unusable_path(&path), None, "{RECORD_TO}");
-            std::fs::write(&path, found.to_string()).expect("the record is written");
-            format!("the new random.tsv is at {}", path.display())
-        }
-        None => format!("{RECORD_TO}=<path> writes the new random.tsv there"),
-    };
-    assert!(
-        changes.keys().all(|change| *change == Change::Better),
-        "{told}\n{written}"
-    );
-    println!("{told}\n{written}");
 }
 
 /// A long run over other seeds: `BORER_RANDOM_SEED` is the first,
 /// `BORER_RANDOM_COUNT` how many.
 ///
-/// It prints the smallest functions that differ, every line a record of
-/// them has and why inputs went unchecked, and holds them to nothing.
+/// It prints the smallest functions that differ, why inputs went unchecked
+/// and the list, and holds them to nothing.
 ///
 /// # Panics
 ///
@@ -90,50 +121,35 @@ fn random_functions_over_other_seeds() {
     let first = number("BORER_RANDOM_SEED").max(1);
     let last = first.saturating_add(number("BORER_RANDOM_COUNT"));
     let cases = sweep(first..=last - 1);
-    let found = Record::of(&cases);
-    println!("{}", shown(&cases, &found.0.keys().copied().collect()));
-    for target in [Target::X64, Target::X86] {
+    let wrong = |case: &&Case| case.line().is_some();
+    println!("{}", shown(cases.iter().filter(wrong).collect()));
+    for target in Target::ALL {
         println!("{target} unchecked:\n{}", causes(&cases, target));
     }
-    println!("{found}");
+    println!("{}", list(&cases));
 }
 
-/// A record reads back as it was written, and says of each line how it
-/// changed: one unchecked is no fix, and only a less bad one is no failure.
+/// A list is held line for line: one too many, one missing and one there
+/// twice are each told.
 ///
 /// # Panics
 ///
-/// When a line is lost or a change is another.
+/// When a difference is not told, or an equal list is.
 #[test]
-fn a_record_tells_how_each_line_changed() {
-    let text = |lines: &str| format!("{}\n{lines}", RECORDED.lines().next().unwrap_or_default());
-    let old = text(
-        "x64\t1\tlift disagrees\nx64\t1\twrong result\nx64\t2\twrong result\nx64\t3\twrong result\nx64\t4\tlift disagrees\nx86\t1\ttext unchecked\nx86\t2\twrong memory\n",
-    );
-    let new = text(
-        "x64\t1\twrong result\nx64\t2\ttext unchecked\nx64\t3\twrong upper half\nx64\t4\tlift unchecked\nx64\t5\twrong result\nx86\t1\toverlapping slots read unset\nx86\t2\ttext does not return\n",
-    );
-    let (was, is) = (Record::parse(&old), Record::parse(&new));
-    assert_eq!(was.to_string(), old);
-    assert_eq!(
-        was.changes(&is),
-        BTreeMap::from([
-            (Change::New, BTreeSet::from([(Target::X64, 5, Side::Text)])),
-            (Change::Gone, BTreeSet::from([(Target::X64, 1, Side::Lift)])),
-            (
-                Change::Blind,
-                BTreeSet::from([(Target::X64, 2, Side::Text), (Target::X64, 4, Side::Lift)])
-            ),
-            (
-                Change::Worse,
-                BTreeSet::from([(Target::X86, 1, Side::Text), (Target::X86, 2, Side::Text)])
-            ),
-            (
-                Change::Better,
-                BTreeSet::from([(Target::X64, 3, Side::Text)])
-            ),
-        ])
-    );
+fn a_list_is_held_line_for_line() {
+    let told = |recorded| unlike(recorded, "head\nx64\t1\ta\nx64\t2\tb\n", "BORER_UNSET");
+    assert_eq!(told("head\nx64\t1\ta\nx64\t2\tb\n"), None);
+    for (recorded, remove, add) in [
+        ("head\nx64\t1\ta\n", "", "x64\t2\tb\n"),
+        ("head\nx64\t1\ta\nx64\t2\tc\n", "x64\t2\tc\n", "x64\t2\tb\n"),
+        ("head\nx64\t1\ta\nx64\t1\ta\nx64\t2\tb\n", "x64\t1\ta\n", ""),
+    ] {
+        let lines = format!(
+            "remove from the list:\n{remove}add to the list, each with a reason:\n{add}BORER"
+        );
+        let told = told(recorded).unwrap_or_default();
+        assert!(told.starts_with(&lines), "{told}");
+    }
 }
 
 /// The fixed run draws every instruction of the table each target has, and
@@ -146,7 +162,7 @@ fn a_record_tells_how_each_line_changed() {
 fn every_shape_is_drawn() {
     let work = work(SEEDS);
     let shapes = striped(&work, |(t, seed)| (*t, draw(*t, *seed).shape()));
-    for target in [Target::X64, Target::X86] {
+    for target in Target::ALL {
         let drawn: BTreeSet<&str> = shapes
             .iter()
             .filter(|(t, _)| *t == target)
@@ -225,7 +241,7 @@ fn returning(f: &Function, locals: &str, wrong: fn(&str) -> String) -> Seen {
 #[test]
 fn a_wrong_text_differs() {
     let right = returning(&sum(), "", |v| format!("return {v};"));
-    assert_eq!(right.family, None, "{}", right.report());
+    assert!(right.runs.families.is_empty(), "{}", right.report());
     assert_eq!(right.runs.agreed, INPUTS, "{}", right.report());
     let narrow = |text: String| text.replacen("int64_t sub_", "int32_t sub_", 1);
     let narrow = check(&sum(), 1, narrow).expect("the sum is sound");
@@ -257,11 +273,32 @@ fn a_wrong_text_differs() {
             Family::Result,
         ),
     ] {
-        assert_eq!(wrong.family, Some(family), "{}", wrong.report());
+        assert_eq!(
+            wrong.runs.families,
+            BTreeSet::from([family]),
+            "{}",
+            wrong.report()
+        );
     }
 }
 
-/// A text that leaves out a store differs in memory.
+/// A text wrong in one way on some inputs and in another on others is told
+/// both.
+///
+/// # Panics
+///
+/// When the check names only one.
+#[test]
+fn every_input_is_judged() {
+    let wrong = returning(&sum(), "", |v| {
+        format!("return (a1 & 1) ? (uint32_t)({v}) : ({v}) + 1;")
+    });
+    let both = BTreeSet::from([Family::Upper, Family::Result]);
+    assert_eq!(wrong.runs.families, both, "{}", wrong.report());
+}
+
+/// A text that leaves out a store differs in memory, and a wrong result
+/// beside it does not hide that.
 ///
 /// # Panics
 ///
@@ -279,13 +316,20 @@ fn a_store_left_out_differs_in_memory() {
         ..sum()
     };
     let right = check(&f, 1, |text| text).expect("the store is sound");
-    assert_eq!(right.family, None, "{}", right.report());
-    let without = |text: String| -> String {
+    assert!(right.runs.families.is_empty(), "{}", right.report());
+    let without = |text: &str, result: &str| -> String {
         let kept = text.lines().filter(|line| !line.contains(" = "));
-        kept.map(|line| format!("{line}\n")).collect()
+        kept.map(|line| format!("{}\n", line.replace("return ", result)))
+            .collect()
     };
-    let wrong = check(&f, 1, without).expect("the store is sound");
-    assert_eq!(wrong.family, Some(Family::Memory), "{}", wrong.report());
+    let (memory, result) = (Family::Memory, Family::Result);
+    for (returned, families) in [
+        ("return ", BTreeSet::from([memory])),
+        ("return 1 + ", BTreeSet::from([result, memory])),
+    ] {
+        let wrong = check(&f, 1, |text| without(&text, returned)).expect("the store is sound");
+        assert_eq!(wrong.runs.families, families, "{}", wrong.report());
+    }
 }
 
 /// A text that declares no result, or one of a byte for a wide immediate,
@@ -297,24 +341,28 @@ fn a_store_left_out_differs_in_memory() {
 #[test]
 fn a_result_left_out_is_too_narrow() {
     let t = Target::X64;
-    let family = |body: Instruction, edit: fn(String) -> String| {
+    let families = |body: Instruction, edit: fn(String) -> String| {
         let f = Function {
             body: vec![Piece::Op(body)],
             ..sum()
         };
-        check(&f, 1, edit).expect("the function is sound").family
+        let seen = check(&f, 1, edit).expect("the function is sound");
+        seen.runs.families
     };
     let argument = t.load(Register::RAX, t.reg(Register::RDX));
     let void = |_: String| "// signature: void f(uint64_t a1, uint64_t a2)\n\nreturn;\n".to_owned();
-    assert_eq!(family(argument, void), Some(Family::Narrow));
+    assert_eq!(families(argument, void), BTreeSet::from([Family::Narrow]));
     let eax = Operand::Reg(Register::EAX);
     let wide = build(Code::Mov_r32_imm32, &[eax, Operand::Imm(0x1234_5678)]);
     let byte = |_: String| {
         "// signature: uint8_t f(uint64_t a1, uint64_t a2)\n\nreturn 0x78;\n".to_owned()
     };
-    assert_eq!(family(wide, byte), Some(Family::Narrow));
+    assert_eq!(families(wide, byte), BTreeSet::from([Family::Narrow]));
     let unread = |_: String| String::new();
-    assert_eq!(family(argument, unread), Some(Family::Unchecked));
+    assert_eq!(
+        families(argument, unread),
+        BTreeSet::from([Family::Unchecked])
+    );
 }
 
 /// A copy of a narrow value is no wide result, and a sum at full width is.

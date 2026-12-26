@@ -1,12 +1,12 @@
-//! What a sweep over seeds found, held to the recorded differences, and the
-//! smallest functions that show the new ones.
+//! What a sweep over seeds found, as a list, and the smallest functions that
+//! show it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 
 use super::super::commonest;
-use super::check::{Family, Side, check};
+use super::check::check;
 use super::generate::{Function, Piece, Target, draw};
 use crate::analysis::striped;
 
@@ -17,10 +17,7 @@ const SHOWN_MAX: usize = 10;
 const SHRUNK_MAX: usize = 40;
 
 /// The first line of the recorded differences.
-const HEADER: &str = "# random functions that differ or go unchecked, by target and seed: may shrink, a new line needs a reason";
-
-/// A target, a seed, and the check that has something to say.
-pub(super) type Key = (Target, u64, Side);
+const HEADER: &str = "# random functions that differ or go unchecked, by target and seed, after what went unchecked in all: a new line needs a reason";
 
 /// Every body one step smaller: a part gone, or a structure replaced by
 /// one of its bodies or holding a smaller one.
@@ -87,24 +84,22 @@ pub(super) struct Case {
     seed: u64,
     /// Its size in bytes.
     size: usize,
-    /// What each check says against it, nothing for one that agrees.
-    families: Vec<Family>,
+    /// All that is wrong with it, empty for one that agrees.
+    label: String,
+    /// Blocks the lift's check did not compare.
+    blocks: usize,
     /// Why inputs went unchecked, with how many each.
     causes: BTreeMap<String, usize>,
 }
 
 impl Case {
-    /// The function's lines in a record.
-    fn lines(&self) -> impl Iterator<Item = (Key, Family)> {
-        let families = self.families.iter();
-        families.map(move |&family| ((self.target, self.seed, family.side()), family))
+    /// The function's line in the list, `None` for one that agrees.
+    pub(super) fn line(&self) -> Option<String> {
+        let (target, seed, label) = (self.target, self.seed, &self.label);
+        (!label.is_empty()).then(|| format!("{target}\t{seed}\t{label}"))
     }
 
-    /// The function shrunk while a check says the same of it.
-    ///
-    /// # Arguments
-    ///
-    /// * `family` - What it says.
+    /// The function shrunk while the checks say the same of it.
     ///
     /// # Returns
     ///
@@ -113,10 +108,10 @@ impl Case {
     /// # Panics
     ///
     /// When the shrunk function reads something nothing set.
-    fn shrunk(&self, family: Family) -> (String, String) {
+    fn shrunk(&self) -> (String, String) {
         let look = |f: &Function| check(f, self.seed, |text| text);
         let least = shrink(draw(self.target, self.seed), |f| {
-            look(f).is_some_and(|s| [s.lift, s.family].contains(&Some(family)))
+            look(f).is_some_and(|s| s.label() == self.label)
         });
         let seen = look(&least).expect("a shrunk function is sound");
         (least.shape(), seen.report())
@@ -140,7 +135,8 @@ pub(super) fn sweep(seeds: RangeInclusive<u64>) -> Vec<Case> {
             target,
             seed,
             size: seen.code.len(),
-            families: seen.lift.into_iter().chain(seen.family).collect(),
+            label: seen.label(),
+            blocks: seen.blocks,
             causes: seen.causes(),
         }
     })
@@ -153,142 +149,29 @@ pub(super) fn sweep(seeds: RangeInclusive<u64>) -> Vec<Case> {
 /// * `seeds` - The seeds.
 pub(super) fn work(seeds: RangeInclusive<u64>) -> Vec<(Target, u64)> {
     seeds
-        .flat_map(|seed| [(Target::X64, seed), (Target::X86, seed)])
+        .flat_map(|seed| Target::ALL.map(|target| (target, seed)))
         .collect()
 }
 
-/// How a line of a sweep's record and the recorded one differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Change {
-    /// It is not recorded.
-    New,
-    /// It is recorded, and the check agrees.
-    Gone,
-    /// The check found a difference and compares nothing any more.
-    Blind,
-    /// The check says something worse.
-    Worse,
-    /// The check says something less bad.
-    Better,
-}
-
-impl std::fmt::Display for Change {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::New => "new. Fix the cause: a new line in random.tsv needs a reason",
-            Self::Gone => "agree now, remove these lines from random.tsv",
-            Self::Blind => "now unchecked, which is no fix",
-            Self::Worse => "worse than recorded",
-            Self::Better => "less bad than recorded, record them",
-        })
-    }
-}
-
-/// The functions a check says something against, as `random.tsv` records
-/// them.
-pub(super) struct Record(pub(super) BTreeMap<Key, Family>);
-
-impl Record {
-    /// Sums up a sweep.
-    ///
-    /// # Arguments
-    ///
-    /// * `cases` - What it found.
-    pub(super) fn of(cases: &[Case]) -> Self {
-        Self(cases.iter().flat_map(Case::lines).collect())
-    }
-
-    /// Reads a record back from the text it is spelled as.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Its lines, the header first.
-    ///
-    /// # Panics
-    ///
-    /// When a line is not one of a record.
-    pub(super) fn parse(text: &str) -> Self {
-        let line = |line: &str| {
-            let mut columns = line.splitn(3, '\t');
-            let target = columns.next()?;
-            let target = [Target::X64, Target::X86]
-                .into_iter()
-                .find(|t| t.to_string() == target)?;
-            let seed: u64 = columns.next()?.parse().ok()?;
-            let label = columns.next()?;
-            let family = Family::ALL.into_iter().find(|f| f.to_string() == label)?;
-            Some(((target, seed, family.side()), family))
-        };
-        let lines = text.lines().skip(1);
-        Self(
-            lines
-                .map(|l| line(l).unwrap_or_else(|| panic!("no line of a record: {l}")))
-                .collect(),
-        )
-    }
-
-    /// Compares a sweep's record with this one.
-    ///
-    /// # Arguments
-    ///
-    /// * `found` - The sweep's.
-    ///
-    /// # Returns
-    ///
-    /// The lines that differ, by how.
-    pub(super) fn changes(&self, found: &Self) -> BTreeMap<Change, BTreeSet<Key>> {
-        let mut out: BTreeMap<Change, BTreeSet<Key>> = BTreeMap::new();
-        for key in self.0.keys().chain(found.0.keys()) {
-            let change = match (self.0.get(key), found.0.get(key)) {
-                (Some(was), Some(is)) if was == is => continue,
-                (Some(_), Some(is)) if is.is_blind() => Change::Blind,
-                (Some(was), Some(is)) if is > was => Change::Worse,
-                (Some(_), Some(_)) => Change::Better,
-                (Some(_), None) => Change::Gone,
-                (None, _) => Change::New,
-            };
-            out.entry(change).or_default().insert(*key);
+/// Lists the functions the checks say something against, as `random.tsv`
+/// does: for each target the inputs and the blocks that went unchecked in
+/// all, then a line for each function.
+///
+/// # Arguments
+///
+/// * `cases` - What a sweep found.
+pub(super) fn list(cases: &[Case]) -> String {
+    let mut out = format!("{HEADER}\n");
+    for target in Target::ALL {
+        let of = || cases.iter().filter(move |case| case.target == target);
+        let inputs: usize = of().flat_map(|case| case.causes.values()).sum();
+        let blocks: usize = of().map(|case| case.blocks).sum();
+        let _ = writeln!(out, "{target}\tunchecked\t{inputs} inputs, {blocks} blocks");
+        for line in of().filter_map(Case::line) {
+            let _ = writeln!(out, "{line}");
         }
-        out
     }
-
-    /// Spells some changes: the recorded lines, then the functions as they
-    /// are.
-    ///
-    /// # Arguments
-    ///
-    /// * `changes` - The changes from this record.
-    /// * `cases` - What the sweep found.
-    pub(super) fn told(&self, changes: &BTreeMap<Change, BTreeSet<Key>>, cases: &[Case]) -> String {
-        let mut out = String::new();
-        for (change, keys) in changes {
-            let was = self.0.iter().filter(|(key, _)| keys.contains(key));
-            let was = Self(was.map(|(key, family)| (*key, *family)).collect());
-            let _ = writeln!(
-                out,
-                "{} {change}:\n{}{}",
-                keys.len(),
-                was.lines(),
-                shown(cases, keys)
-            );
-        }
-        out
-    }
-
-    /// The record's lines, without its header.
-    fn lines(&self) -> String {
-        let mut out = String::new();
-        for ((target, seed, _), family) in &self.0 {
-            let _ = writeln!(out, "{target}\t{seed}\t{family}");
-        }
-        out
-    }
-}
-
-impl std::fmt::Display for Record {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{HEADER}\n{}", self.lines())
-    }
+    out
 }
 
 /// Spells the smallest functions that differ, shrunk, those of one shape
@@ -296,30 +179,23 @@ impl std::fmt::Display for Record {
 ///
 /// # Arguments
 ///
-/// * `cases` - What a sweep found.
-/// * `keys` - The differences to show.
-pub(super) fn shown(cases: &[Case], keys: &BTreeSet<Key>) -> String {
-    let mut found: Vec<(&Case, Family)> = cases
-        .iter()
-        .flat_map(|case| case.lines().map(move |(key, family)| (key, case, family)))
-        .filter(|(key, ..)| keys.contains(key))
-        .map(|(_, case, family)| (case, family))
-        .collect();
-    found.sort_by_key(|(case, family)| (case.size, case.seed, case.target, *family));
-    let mut shapes: Vec<(Family, String, String, Vec<u64>)> = Vec::new();
+/// * `cases` - The functions, the ones that agree left out.
+pub(super) fn shown(mut cases: Vec<&Case>) -> String {
+    cases.sort_by_key(|case| (case.size, case.seed, case.target));
+    let mut shapes: Vec<(&str, String, String, Vec<u64>)> = Vec::new();
     let mut rest = String::new();
-    for (n, (case, family)) in found.into_iter().enumerate() {
+    for (n, case) in cases.into_iter().enumerate() {
         if n >= SHRUNK_MAX || shapes.len() == SHOWN_MAX {
             let _ = write!(rest, " {}/{}", case.target, case.seed);
             continue;
         }
-        let (shape, report) = case.shrunk(family);
+        let (shape, report) = case.shrunk();
         match shapes
             .iter_mut()
-            .find(|(f, known, ..)| *f == family && *known == shape)
+            .find(|(label, known, ..)| *label == case.label && *known == shape)
         {
             Some((.., seeds)) => seeds.push(case.seed),
-            None => shapes.push((family, shape, report, vec![case.seed])),
+            None => shapes.push((case.label.as_str(), shape, report, vec![case.seed])),
         }
     }
     let mut out = String::new();
