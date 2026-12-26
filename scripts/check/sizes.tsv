@@ -22,7 +22,7 @@ crates/borer-engine/src/analysis/decompile/expr.rs::fold#1	156
 crates/borer-engine/src/analysis/decompile/expr.rs::mba_linear#1	237
 crates/borer-engine/src/analysis/decompile/expr/fold_tests/builders.rs::builders#1	623
 crates/borer-engine/src/analysis/decompile/expr/fold_tests/mod.rs::local#1	288
-crates/borer-engine/src/analysis/decompile/expr_render.rs::render_in#1	250
+crates/borer-engine/src/analysis/decompile/expr_render.rs::render_in#1	247
 crates/borer-engine/src/analysis/decompile/expr_render.rs::render_plain#1	205
 crates/borer-engine/src/analysis/decompile/format.rs::arguments#1	115
 crates/borer-engine/src/analysis/decompile/guarded.rs::plan#1	128
@@ -33,9 +33,9 @@ crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::unset_reads#1	140
 crates/borer-engine/src/analysis/decompile/lanes.rs::uses#1	167
-crates/borer-engine/src/analysis/decompile/lift/calls.rs	1810
+crates/borer-engine/src/analysis/decompile/lift/calls.rs	1808
 crates/borer-engine/src/analysis/decompile/lift/calls.rs::args_for#1	141
-crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	453
+crates/borer-engine/src/analysis/decompile/lift/calls.rs::call#1	450
 crates/borer-engine/src/analysis/decompile/lift/effects.rs::leading_reads#1	108
 crates/borer-engine/src/analysis/decompile/lift/float.rs::x87#1	255
 crates/borer-engine/src/analysis/decompile/lift/pack.rs::effects_unpack_as_they_were#1	120
