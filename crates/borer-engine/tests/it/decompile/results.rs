@@ -1089,3 +1089,34 @@ fn a_dword_negated_in_32_bits_takes_no_cast() {
         );
     }
 }
+
+/// A byte or a word complemented or negated in its own register is added
+/// as that many bits, where C's `~` and `-` of it are a negative `int`.
+#[test]
+fn a_narrow_complement_or_negation_stays_cut() {
+    for code in [
+        [
+            0x0f, 0xb6, 0xc1, // ASM: movzx eax,cl
+            0x40, 0xf6, 0xd0, // ASM: not al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+        [
+            0x0f, 0xb6, 0xc1, // ASM: movzx eax,cl
+            0x40, 0xf6, 0xd8, // ASM: neg al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+        [
+            0x0f, 0xb7, 0xc1, // ASM: movzx eax,cx
+            0x66, 0xf7, 0xd0, // ASM: not ax
+            0x0f, 0xb7, 0xc0, // ASM: movzx eax,ax
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+    ] {
+        runs_agree(&program64(&code), 0x1_4000_1000);
+    }
+}

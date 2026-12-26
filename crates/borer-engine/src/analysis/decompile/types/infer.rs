@@ -430,7 +430,9 @@ fn retype(sig: &mut String, word: &str, param: &str, ty: &str) {
 /// a declared API's narrow integer parameter, or as the value a `printf`
 /// conversion reads, is that parameter's type ([`slot_at`]). A postfix use
 /// (`a1->field_0x8`, `a1[i]`) binds before any cast in front of it, so it
-/// says the variable is no narrow integer.
+/// says the variable is no narrow integer. An address taken
+/// (`*(uint32_t*)&v & 0xff`) reads as many bytes as its pointer says, so a
+/// mask over it says nothing narrower.
 ///
 /// Uses of one width that disagree on the sign agree on the signed type:
 /// every cast and mask of the other sign stays where it is, and says the
@@ -473,6 +475,8 @@ pub(in crate::analysis::decompile) fn inferred_type_on<'a>(
                 scalar_width(signature_result(lines)?)?
             } else if let Some(width) = assigned_width(casts, head, tail) {
                 width
+            } else if head.ends_with('&') {
+                return None;
             } else if let Some(bits) = mask_width(tail).or_else(|| offset_mask_width(head, tail)) {
                 if has_cast32
                     && bits < 32

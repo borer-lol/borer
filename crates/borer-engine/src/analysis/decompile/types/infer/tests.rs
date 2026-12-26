@@ -645,6 +645,14 @@ fn narrow_inference_uses_the_entire_cast_operand() {
     );
 }
 
+/// A mask over a read through a name's address leaves the name as wide as
+/// that read.
+#[test]
+fn a_masked_read_through_an_address_taken_types_nothing() {
+    let text = lines("v = *(uint32_t*)&a1 & 0xff;");
+    assert_eq!(inferred_type_on(&Casts::of(&text), text.iter(), "a1"), None);
+}
+
 /// A parameter only passed to `exit` and stored to a 32-bit global is
 /// an `int`; one compared unsigned and closed as a descriptor is too.
 #[test]

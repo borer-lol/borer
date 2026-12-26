@@ -220,3 +220,36 @@ fn a_negated_name_is_cast_to_the_word_once() {
         assert_eq!(super::strip_width(line, "a1", casts, mask), stripped);
     }
 }
+
+/// A mask goes only where the name itself is its operand: over a
+/// complement, a negation, a cast, a read through the name's address or a
+/// sum it cuts what C computed in `int`.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_mask_over_what_is_made_of_a_name_stays() {
+    let byte: &[&str] = &["(uint8_t)", "(int32_t)"];
+    for (line, stripped) in [
+        ("return (~a1 & 0xff) + a2;", "return (~a1 & 0xff) + a2;"),
+        ("return (-a1 & 0xff) + a2;", "return (-a1 & 0xff) + a2;"),
+        (
+            "if ((~(uint8_t)a1 & 0xff) != 0) {",
+            "if ((~a1 & 0xff) != 0) {",
+        ),
+        (
+            "var1 = *(uint32_t*)&a1 & 0xff;",
+            "var1 = *(uint32_t*)&a1 & 0xff;",
+        ),
+        ("var1 = (int64_t)a1 & 0xff;", "var1 = (int64_t)a1 & 0xff;"),
+        ("var1 = a2 - a1 & 0xff;", "var1 = a2 - a1 & 0xff;"),
+        ("var1 = a2 - (a1 & 0xff);", "var1 = a2 - a1;"),
+        ("var1 = a2 | a1 & 0xff;", "var1 = a2 | a1;"),
+        ("return ~(a1 & 0xff);", "return ~a1;"),
+    ] {
+        assert_eq!(super::strip_width(line, "a1", byte, Some(8)), stripped);
+    }
+    let whole = super::strip_width("return ~a1 & 0xffffffff;", "a1", &["(uint32_t)"], Some(32));
+    assert_eq!(whole, "return ~a1;");
+}
