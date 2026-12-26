@@ -1184,7 +1184,8 @@ impl Cond {
         }
     }
 
-    /// Evaluates the condition when every operand is a constant.
+    /// Evaluates the condition when every operand is a constant, or when the
+    /// flags answer it whatever the operands: a `test` clears the carry.
     ///
     /// # Returns
     ///
@@ -1209,13 +1210,13 @@ impl Cond {
                 };
                 return Some(self.fcmp()?.0.holds(of(*l), of(*r)));
             }
+            Flags::Test(_, _, bits) if matches!(cc, C::b | C::ae) => (0, 0, *bits),
             Flags::Test(Expr::Const(l), Expr::Const(r), bits) => (l & r, 0, *bits),
             Flags::Result(Expr::Const(e), bits) if matches!(cc, C::e | C::ne | C::s | C::ns) => {
                 (*e, 0, *bits)
             }
             Flags::Shift(e, bits, c) => match (self.cc.0, e, c) {
-                (C::b, _, Expr::Const(c)) => return Some(*c != 0),
-                (C::ae, _, Expr::Const(c)) => return Some(*c == 0),
+                (C::b | C::ae, _, Expr::Const(c)) => return Some((cc == C::b) == (*c != 0)),
                 (C::be, Expr::Const(e), Expr::Const(c)) => {
                     return Some(*c != 0 || e & mask_bits(*bits) == 0);
                 }

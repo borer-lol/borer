@@ -237,3 +237,19 @@ fn a_later_block_reads_the_carry_a_long_run_leaves() {
     assert_flags_known(&text);
     runs_agree(&p, 0x1_4000_1000);
 }
+
+/// `xor` clears the carry, so the `jae` after it is always taken and the
+/// text holds no branch and nothing of the block it skips.
+#[test]
+fn a_branch_on_the_carry_a_logic_operation_clears_is_decided() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0x31, 0xd0, // ASM: xor eax, edx
+        0x73, 0x02, // ASM: jae 0x140001008
+        0xff, 0xc0, // ASM: inc eax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("return a1 ^ a2;"), "{text}");
+    assert!(!text.contains("if ("), "{text}");
+}
