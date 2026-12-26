@@ -1969,3 +1969,74 @@ fn a_negation_of_a_negation_is_no_decrement() {
         "{text}"
     );
 }
+
+/// A word or high byte write in 32-bit code leaves a 32-bit value.
+///
+/// `add ax,0x42; bswap eax` and `add ah,0x42; bswap eax` swap the four
+/// bytes of `eax`, where the mask of the bits kept once read
+/// `0xffffffffffff0000`: that made the argument 64 bits wide, and the
+/// swap's low half was 0.
+#[test]
+fn a_partial_write_in_32_bit_code_keeps_the_width() {
+    for (add, kept) in [
+        (
+            &[0x66, 0x83, 0xc0, 0x42][..], // ASM: add ax,0x42
+            "return bswap((a3 & 0xffff0000) | ((a3 + 0x42) & 0xffff));",
+        ),
+        (
+            &[0x80, 0xc4, 0x42][..], // ASM: add ah,0x42
+            "(a3 & 0xffff00ff) | ",
+        ),
+    ] {
+        let mut code = vec![
+            0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+            0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+            0x8b, 0x44, 0x24, 0x0c, // ASM: mov eax,[esp+0xc]
+        ];
+        code.extend_from_slice(add);
+        code.extend_from_slice(&[0x0f, 0xc8]); // ASM: bswap eax
+        code.push(0xc3); // ASM: ret
+        let text = runs_agree(&program32(&code), 0x40_1000);
+        assert!(text.contains(kept), "{text}");
+    }
+}
+
+/// What a partial write keeps in 32-bit code is unsigned, so a signed
+/// value under it still compares unsigned.
+///
+/// `movsx eax,word [ecx]; mov ax,[edx]; cmp eax,0x100; setb al` finds
+/// `0xffff0005` above `0x100` for -1 and 5, where an `int` mask made both
+/// sides signed and the text answered 1. `mov ah,[edx]` and `mov al,[edx]`
+/// keep other bits of the same value.
+#[test]
+fn a_partial_write_over_a_signed_value_compares_unsigned() {
+    for (load, kept) in [
+        (
+            &[0x66, 0x8b, 0x02][..], // ASM: mov ax,[edx]
+            "& 0xffff0000) | ",
+        ),
+        (
+            &[0x8a, 0x22][..], // ASM: mov ah,[edx]
+            "& 0xffff00ff) | ",
+        ),
+        (
+            &[0x8a, 0x02][..], // ASM: mov al,[edx]
+            "& 0xffffff00) | ",
+        ),
+    ] {
+        let mut code = vec![
+            0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+            0x8b, 0x54, 0x24, 0x08, // ASM: mov edx,[esp+8]
+            0x0f, 0xbf, 0x01, // ASM: movsx eax,word [ecx]
+        ];
+        code.extend_from_slice(load);
+        code.extend_from_slice(&[
+            0x3d, 0x00, 0x01, 0x00, 0x00, // ASM: cmp eax,0x100
+            0x0f, 0x92, 0xc0, // ASM: setb al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0xc3, // ASM: ret
+        ]);
+        let text = runs_agree(&program32(&code), 0x40_1000);
+        assert!(text.contains(kept), "{text}");
+    }
+}

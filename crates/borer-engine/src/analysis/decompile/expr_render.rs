@@ -19,10 +19,13 @@ use crate::num::lo32;
 use crate::program::{BinaryFormat, Program, SymbolKind};
 
 mod cast;
+mod cleared;
 mod compare;
 
 use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
+pub(super) use cleared::kept_mask;
+use cleared::low_clear;
 mod reg_shift;
 use compare::{compare, int_difference};
 
@@ -801,21 +804,6 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
     Some(format!("{sign}0x{lead}{dot}{fraction}p{power}"))
 }
 
-/// The low bits an `and` mask clears, when it clears only those.
-///
-/// A mask with its top bit set and fewer than twelve low bits off is a
-/// clearing mask: `x & 0xffffffffffffff00` reads better as `x & ~0xff`.
-///
-/// # Arguments
-///
-/// * `mask` - The right operand of the `and`.
-fn low_clear(mask: &Expr) -> Option<u64> {
-    match mask {
-        Expr::Const(c) if *c >= 1 << 63 && !*c < 0x1000 => Some(!*c),
-        _ => None,
-    }
-}
-
 /// Renders a constant: small values as decimal, small negatives as `-N`, the rest as hex.
 ///
 /// # Arguments
@@ -1236,9 +1224,8 @@ impl Expr {
                     Op::Div | Op::Rem if let Expr::Const(c) = *r => {
                         (format!("{ls} {} {c}", op.sym()), p)
                     }
-                    Op::And if low_clear(r).is_some() => {
-                        let cleared = low_clear(r).unwrap_or(0);
-                        (format!("{ls} & ~{}", render_const(cleared, true)), p)
+                    Op::And if let Some(kept) = low_clear(r, n.word) => {
+                        (format!("{ls} & {kept}"), p)
                     }
                     Op::Sar => {
                         let ls = if ls.starts_with("(int64_t)") {
