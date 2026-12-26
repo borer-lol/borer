@@ -103,3 +103,62 @@ fn a_null_test_keeps_the_non_ascii_text_around_it() {
         "{out}"
     );
 }
+
+/// A counted loop takes one step per round: the one its header names is not
+/// left in the body too.
+#[test]
+fn a_counted_loop_steps_once_per_round() {
+    let code = [
+        0x48, 0x31, 0xc9, // ASM: xor rcx,rcx
+        0x48, 0x39, 0xd1, // ASM: cmp rcx,rdx
+        0x73, 0x0a, // ASM: jae 0x140001012
+        0x41, 0xc6, 0x04, 0x08, 0x00, // ASM: mov byte [r8+rcx],0
+        0x48, 0xff, 0xc1, // ASM: inc rcx
+        0xeb, 0xf1, // ASM: jmp 0x140001003
+        0xc3, // ASM: ret
+    ];
+    let out = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(out.contains("for (i = 0; i < a2; i += 1) {"), "{out}");
+    assert_eq!(out.matches("i += 1").count(), 1, "{out}");
+}
+
+/// A round that goes back to the test before the step does not step, so the
+/// loop is no `for`, whose `continue` runs the header's step.
+#[test]
+fn a_round_that_skips_the_step_keeps_the_loop_a_while() {
+    let code = [
+        0x48, 0x31, 0xc9, // ASM: xor rcx,rcx
+        0x48, 0x39, 0xd1, // ASM: cmp rcx,rdx
+        0x73, 0x11, // ASM: jae 0x140001019
+        0x41, 0x80, 0x3c, 0x08, 0x00, // ASM: cmp byte [r8+rcx],0
+        0x74, 0xf4, // ASM: je 0x140001003
+        0x41, 0xc6, 0x04, 0x08, 0x00, // ASM: mov byte [r8+rcx],0
+        0x48, 0xff, 0xc1, // ASM: inc rcx
+        0xeb, 0xea, // ASM: jmp 0x140001003
+        0xc3, // ASM: ret
+    ];
+    let out = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(!out.contains("for ("), "{out}");
+    assert_eq!(out.matches(" += 1;").count(), 1, "{out}");
+    assert!(out.contains("while ("), "{out}");
+}
+
+/// A counter loaded before a store that may overwrite what it was loaded
+/// from is still loaded before it: the load is not moved into a `for`.
+#[test]
+fn a_counter_loaded_before_a_store_is_not_moved_below_it() {
+    let code = [
+        0x48, 0x8b, 0x0a, // ASM: mov rcx,[rdx]
+        0x49, 0x89, 0x09, // ASM: mov [r9],rcx
+        0x4c, 0x39, 0xc1, // ASM: cmp rcx,r8
+        0x73, 0x05, // ASM: jae 0x140001010
+        0x48, 0xff, 0xc1, // ASM: inc rcx
+        0xeb, 0xf6, // ASM: jmp 0x140001006
+        0xc3, // ASM: ret
+    ];
+    let out = decompiled(&program64(&code), 0x1_4000_1000);
+    let load = out.find("var1 = *(uint64_t*)a2;");
+    let store = out.find("*(uint64_t*)a4 = ");
+    assert!(load.is_some() && load < store, "{out}");
+    assert!(!out.contains("for ("), "{out}");
+}
