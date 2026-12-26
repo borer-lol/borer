@@ -1120,3 +1120,34 @@ fn a_narrow_complement_or_negation_stays_cut() {
         runs_agree(&program64(&code), 0x1_4000_1000);
     }
 }
+
+/// A dword complemented or negated in its own register goes on as 64 bits,
+/// where C's `~` and `-` of a `uint32_t` would keep the sum or the product
+/// after it at 32.
+#[test]
+fn a_complemented_dword_goes_on_in_64_bits() {
+    for code in [
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd1, // ASM: not ecx
+            0x0f, 0xbe, 0xc1, // ASM: movsx eax,cl
+            0x48, 0x0f, 0xaf, 0xc0, // ASM: imul rax,rax
+            0xc3, // ASM: ret
+        ][..],
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd0, // ASM: not eax
+            0x48, 0x83, 0xc0, 0xff, // ASM: add rax,-1
+            0x48, 0x8b, 0xc0, // ASM: mov rax,rax
+            0xc3, // ASM: ret
+        ],
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd8, // ASM: neg eax
+            0x48, 0x83, 0xc0, 0xff, // ASM: add rax,-1
+            0xc3, // ASM: ret
+        ],
+    ] {
+        runs_agree(&program64(code), 0x1_4000_1000);
+    }
+}

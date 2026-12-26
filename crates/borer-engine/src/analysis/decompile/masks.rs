@@ -901,28 +901,73 @@ fn depth0_mask(level: &str) -> bool {
     false
 }
 
-/// Tells whether the mask of `bits` bits right after a name masks the name
-/// itself rather than what the text before makes of it.
+/// Tells whether the mask of `bits` bits right after a name can go: it masks
+/// the name itself rather than what the text before makes of it
+/// ([`starts_operand`]).
 ///
 /// C computes `~v` and `-v` of a narrower `v` in `int`, so `~v & 0xff` of a
-/// `uint8_t` is not `~v`, which is negative. At 32 bits it is: a `uint32_t`
-/// computes in `unsigned int`. A cast, a `!`, a dereference or an address
-/// taken binds before the mask, and so does an arithmetic operator, a shift
-/// or a comparison in front of the name.
+/// `uint8_t` is not `~v`, which is negative. A `uint32_t` computes in
+/// `unsigned int`, so there the mask goes where `~v` is a whole value
+/// ([`whole_value`], or what a `return` hands back). In a longer expression
+/// it stands for the 64 bits the rest computes in.
 ///
 /// # Arguments
 ///
-/// * `before` - The text before the name and the cast that goes with it.
+/// * `line` - The line.
+/// * `named` - The name, with the cast that goes with it.
 /// * `bits` - The mask's width, the one the name is declared at.
-pub(super) fn masks_the_name(before: &str, bits: u8) -> bool {
+pub(super) fn masks_the_name(line: &str, named: &std::ops::Range<usize>, bits: u8) -> bool {
+    let before = line.get(..named.start).unwrap_or("");
+    let Some(head) = before.strip_suffix(['~', '-']) else {
+        return starts_operand(before);
+    };
+    let (value, rest) = (line.get(head.len()..))
+        .and_then(|t| t.split_at_checked(named.end - head.len() + mask_text(bits).len()))
+        .unwrap_or_default();
+    let returned = head.trim() == "return" && rest == ";";
+    bits == 32 && (returned || whole_value(line, head.len(), value))
+}
+
+/// Tells whether the 32-bit mask that stays on a complement or a negation of
+/// a `uint32_t` needs the 64-bit word under it.
+///
+/// C keeps `~v & 0xffffffff` at `unsigned int`, so a sum, a difference, a
+/// product or a left shift the line goes on to would wrap at 32 bits. A cast
+/// in front of the operand has set its width already.
+///
+/// # Arguments
+///
+/// * `lead` - The text before the name, its `~` or `-` last.
+/// * `after` - The text after the name.
+pub(super) fn needs_the_word(lead: &str, after: &str) -> bool {
+    let Some(head) = lead.strip_suffix(['~', '-']) else {
+        return false;
+    };
+    let value = head.rsplit(" = ").next().unwrap_or(head);
+    let unary = (head.strip_suffix('(')).is_some_and(|h| h.ends_with(['~', '-']));
+    let widens = [" + ", " - ", " * ", " << "]
+        .iter()
+        .any(|op| value.contains(op) || after.contains(op));
+    starts_operand(head) && (unary || widens)
+}
+
+/// Tells whether an operand after `before` is the whole left side of an `&`
+/// that follows it.
+///
+/// A cast, a `!`, a dereference, an address taken or a call binds before the
+/// mask, and so does an arithmetic operator, a shift or a comparison in
+/// front of the operand.
+///
+/// # Arguments
+///
+/// * `before` - The text before the operand.
+pub(super) fn starts_operand(before: &str) -> bool {
     const TIGHTER: [&str; 13] = [
         " + ", " - ", " * ", " / ", " % ", " << ", " >> ", " < ", " <= ", " > ", " >= ", " == ",
         " != ",
     ];
-    if before.ends_with(['~', '-']) {
-        return bits == 32;
-    }
-    !before.ends_with([')', '*', '&', '!']) && !TIGHTER.iter().any(|op| before.ends_with(op))
+    !before.ends_with(|c: char| is_ident_char(c) || matches!(c, ')' | ']' | '>' | '*' | '&' | '!'))
+        && !TIGHTER.iter().any(|op| before.ends_with(op))
 }
 
 /// The right-hand side of `name = rhs & 0xffffffff`, when the mask covers it.

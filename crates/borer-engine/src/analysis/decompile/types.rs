@@ -2126,7 +2126,9 @@ pub(super) fn strip_width(line: &str, name: &str, casts: &[&str], mask: Option<u
 /// `(float)a1`. `foo(a1 & 0xffffffff)`, `(*var1)(a1 & 0xffffffff)` and
 /// `switch (a1 & 0xffff)` keep their parentheses.
 /// Any other parentheses stay for [`unwrap_parens`]. A mask of something
-/// the line makes of the name stays ([`masks_the_name`]).
+/// the line makes of the name stays ([`masks_the_name`]), and a `uint32_t`
+/// complemented or negated under one is cast to the word where the line
+/// computes on the masked value ([`needs_the_word`]).
 ///
 /// A narrow type computes in `int` or `unsigned int` where the masked or
 /// extended value computed in the machine's 64 bits: `(a2 & 0xffffffff) <<
@@ -2166,22 +2168,19 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
         let start = found.map_or(at, |cast| at - cast.len() - usize::from(wrapped.is_some()));
         let named = at + name.len() + usize::from(wrapped.is_some());
         let lead = line.get(..start).unwrap_or("");
-        let dropped = mask_width(line.get(named..).unwrap_or(""))
-            .filter(|&bits| mask == Some(bits) && masks_the_name(lead, bits));
+        let own = mask_width(line.get(named..).unwrap_or("")).filter(|&bits| mask == Some(bits));
+        let dropped = own.filter(|&bits| masks_the_name(line, &(start..named), bits));
         let masked = dropped.is_some();
         let end = named + dropped.map_or(0, |bits| mask_text(bits).len());
-        let wrapped_mask = masked
-            && line.get(..start).is_some_and(|h| h.ends_with('('))
-            && line.get(end..).is_some_and(|t| t.starts_with(')'));
+        let after = line.get(end..).unwrap_or("");
+        let wrapped_mask = masked && lead.ends_with('(') && after.starts_with(')');
         let before = line.get(..start - usize::from(wrapped_mask)).unwrap_or("");
         let (lo, hi) = if wrapped_mask && !needs_parens(before) {
             (start - 1, end + 1)
         } else {
             (start, end)
         };
-        let compared = line
-            .get(end..)
-            .and_then(|t| t.strip_prefix(" == ").or_else(|| t.strip_prefix(" != ")));
+        let compared = (after.strip_prefix(" == ")).or_else(|| after.strip_prefix(" != "));
         let keep_eq = !masked
             && found.is_some()
             && compared.is_some_and(|rest| {
@@ -2203,11 +2202,11 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
         };
         let stripped = masked || found.is_some_and(|c| c.starts_with("(int64_t)"));
         let (left, right) = (line.get(..lo).unwrap_or(""), line.get(hi..).unwrap_or(""));
+        let cut_after = own == Some(32) && !masked && needs_the_word(lead, after);
         let negated = found == Some(&"(int64_t)(int32_t)") && left.ends_with('-');
         if wide
-            && stripped
             && !left.ends_with(cast)
-            && (negated || loses_bits(left, right, bits, limit))
+            && (cut_after || negated || stripped && loses_bits(left, right, bits, limit))
         {
             out.push_str(line.get(from..lo).unwrap_or(""));
             out.push_str(cast);
