@@ -380,7 +380,11 @@ PATTERNS = [
     ("asm", "/* asm */ lines"),
     ("api_magic", "integer literals (not -1..1) passed to CamelCase APIs"),
     ("mask", "& 0xff / 0xffff / 0xffffffff masks"),
-    ("partial_reg", "(v & ~0xff) | ... partial register merges"),
+    (
+        "partial_reg",
+        "(v & ~0xff) | ... or (v & 0xffffff00) | ... merges: partial register writes"
+        " and the source's own masks spelled the same",
+    ),
     ("slot_names", "distinct local_N / home_N slot names"),
     ("slot_uses", "local_N / home_N occurrences"),
     ("sub_call", "calls to unnamed sub_<hex>"),
