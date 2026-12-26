@@ -1851,23 +1851,20 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         });
                     }
                     for (at, arg) in &c.args {
-                        let (m, stored) = match at {
-                            ArgAt::Stack(off, bits) => (
-                                machine.word(
-                                    &Term::Const(machine.sp.wrapping_add_signed(*off)),
-                                    u64::from(width / 8),
-                                    width,
-                                )?,
-                                *bits,
-                            ),
-                            ArgAt::Reg(r) if r.is_gpr() => (machine.reg(*r, width)?, 64),
+                        let m = match at {
+                            ArgAt::Stack(off, _) => machine.word(
+                                &Term::Const(machine.sp.wrapping_add_signed(*off)),
+                                u64::from(width / 8),
+                                width,
+                            )?,
+                            ArgAt::Reg(r) if r.is_gpr() => machine.reg(*r, width)?,
                             ArgAt::Room(_) | ArgAt::Reg(_) | ArgAt::Operand => continue,
                             ArgAt::A64(_) | ArgAt::A32(_) | ArgAt::Rv(_) => continue,
                         };
                         claims.push(Claimed {
                             text: text.eval(arg, EVAL_DEPTH)?,
                             machine: m,
-                            bits: value_lane(arg, width).min(stored.max(8)),
+                            bits: at.claimed(value_lane(arg, width), width),
                         });
                     }
                     self.memory_claims(&text, &machine, None, &pending, &mut claims);

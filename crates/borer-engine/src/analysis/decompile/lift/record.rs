@@ -139,6 +139,32 @@ pub(in crate::analysis::decompile) enum ArgAt {
     Rv(crate::isa::rv::Reg),
 }
 
+impl ArgAt {
+    /// Returns how many bits of the place an argument's value claims.
+    ///
+    /// A stack word is no wider than what the caller stored. In an x86
+    /// register a value that fits 32 bits claims the whole register, whose
+    /// upper half every 32-bit write clears. A byte or word write keeps the
+    /// bits above it, so those claim their lane alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `lane` - The bits the value fits: 8, 16, 32 or `width`.
+    /// * `width` - The register width, 32 or 64.
+    pub(in crate::analysis::decompile) fn claimed(self, lane: u8, width: u8) -> u8 {
+        match self {
+            Self::Stack(_, stored) => lane.min(stored.max(8)),
+            Self::Reg(_) if lane == 32 => width,
+            Self::Reg(_)
+            | Self::Room(_)
+            | Self::Operand
+            | Self::A64(_)
+            | Self::A32(_)
+            | Self::Rv(_) => lane,
+        }
+    }
+}
+
 /// How the text shows a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) enum Shown {

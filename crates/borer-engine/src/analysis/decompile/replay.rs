@@ -3286,11 +3286,11 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 let rsp_now = t.emu.register(<L::Rig<'p> as Bench>::SP).unwrap_or(t.rsp);
                 *out.unreadable.entry(Claim::Argument).or_default() += c.rooms();
                 for (at, arg) in &c.args {
-                    let (machine, stored) = if let ArgAt::Stack(off, bits) = at {
+                    let machine = if let ArgAt::Stack(off, _) = at {
                         let (at, word) = (rsp_now.wrapping_add_signed(*off), self.width / 8);
-                        (machine_word(&t.emu, at, u64::from(word), self.width), *bits)
+                        machine_word(&t.emu, at, u64::from(word), self.width)
                     } else {
-                        (L::register_value(&t.emu, *at, self.width), 64)
+                        L::register_value(&t.emu, *at, self.width)
                     };
                     let Some(m) = machine else { continue };
                     let text = t.text.eval(arg);
@@ -3303,7 +3303,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                         || format!("{at:?}"),
                         text,
                         m,
-                        value_lane(arg, self.width).min(stored.max(8)),
+                        at.claimed(value_lane(arg, self.width), self.width),
                         false,
                         || format!("{arg:?}"),
                     );

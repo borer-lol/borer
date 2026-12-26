@@ -18,6 +18,18 @@ pub(super) fn claims(r: &Replayed) -> Vec<Claim> {
     r.wrong().iter().map(|d| d.claim).collect()
 }
 
+/// A value that fits 32 bits claims a register's upper half clear; a byte
+/// claims its lane, and a stack word what was stored.
+#[test]
+fn a_32_bit_argument_claims_its_whole_register() {
+    let reg = ArgAt::Reg(Register::RCX);
+    assert_eq!(reg.claimed(32, 64), 64);
+    assert_eq!(reg.claimed(32, 32), 32);
+    assert_eq!(reg.claimed(8, 64), 8);
+    assert_eq!(ArgAt::Stack(0x20, 64).claimed(32, 64), 32);
+    assert_eq!(ArgAt::Stack(0x20, 16).claimed(32, 64), 16);
+}
+
 /// Records of `proved` blocks proved, `tested` tested, then one not
 /// checked for each reason, at consecutive starts.
 ///
