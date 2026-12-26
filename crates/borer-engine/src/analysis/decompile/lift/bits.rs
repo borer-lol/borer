@@ -11,12 +11,13 @@
 
 use super::step::widen64;
 use super::*;
+use crate::analysis::decompile::conversions::UINT;
 use crate::analysis::decompile::expr::{CastKind, ternary};
-use crate::analysis::decompile::expr_render::{Narrow, c_narrow};
+use crate::analysis::decompile::expr_render::typed;
 
 /// Returns the operand of a `~` or a `-` at the operation's width: a value
 /// of at most 32 bits a 64-bit one reads is widened, and so is one C
-/// computes in `unsigned int` ([`c_narrow`]).
+/// computes in `unsigned int`.
 ///
 /// The machine complements and negates the whole register, where C leaves
 /// the upper half of an `unsigned int` clear. A 32-bit operation's operand
@@ -43,7 +44,7 @@ pub(in crate::analysis::decompile) fn whole(e: Expr, bits: u8) -> Expr {
         | Expr::Var(_)
         | Expr::Sp(_)
         | Expr::Str(_)
-        | Expr::FConst(..) => known_bits(&e) <= 0xffff_ffff || c_narrow(&e) == Some(Narrow::UInt),
+        | Expr::FConst(..) => known_bits(&e) <= 0xffff_ffff || typed(&e, true, None).ty == UINT,
     };
     if bits == 64 && narrow && !e.is_float() {
         IntCast::Zext.cast(e, Ty::U64)
@@ -71,17 +72,15 @@ pub(in crate::analysis::decompile) fn subtrahend(op: Op, l: &Expr, r: Expr, bits
 
 impl Exec<'_, '_> {
     /// The width a variable's written-out value renders at: 32 for the
-    /// 32-bit write being recorded ([`Exec::low32_write`]) when C computes
-    /// the value in `unsigned int`, which wraps there as the write does,
-    /// and the variable's own width otherwise.
+    /// 32-bit write being recorded ([`Exec::low32_write`]), whose upper half
+    /// each reader cuts, and the variable's own width otherwise.
     ///
     /// # Arguments
     ///
     /// * `key` - The variable.
-    /// * `val` - Its value.
     /// * `bits` - Its width.
-    pub(super) fn written_bits(&self, key: Key, val: &Expr, bits: u8) -> u8 {
-        if self.low32_write == Some(key) && val.computes_uint32() {
+    pub(super) fn written_bits(&self, key: Key, bits: u8) -> u8 {
+        if self.low32_write == Some(key) {
             32
         } else {
             bits

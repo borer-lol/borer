@@ -22,12 +22,12 @@ crates/borer-engine/src/analysis/decompile/expr.rs::fold#1	156
 crates/borer-engine/src/analysis/decompile/expr.rs::mba_linear#1	237
 crates/borer-engine/src/analysis/decompile/expr/fold_tests/builders.rs::builders#1	623
 crates/borer-engine/src/analysis/decompile/expr/fold_tests/mod.rs::local#1	288
-crates/borer-engine/src/analysis/decompile/expr_render.rs::render_in#1	247
-crates/borer-engine/src/analysis/decompile/expr_render.rs::render_plain#1	205
+crates/borer-engine/src/analysis/decompile/expr_render.rs::render_in#1	237
+crates/borer-engine/src/analysis/decompile/expr_render.rs::render_plain#1	171
 crates/borer-engine/src/analysis/decompile/format.rs::arguments#1	115
 crates/borer-engine/src/analysis/decompile/guarded.rs::plan#1	128
 crates/borer-engine/src/analysis/decompile/helper.rs::define#1	141
-crates/borer-engine/src/analysis/decompile/interp.rs	2372
+crates/borer-engine/src/analysis/decompile/interp.rs	2335
 crates/borer-engine/src/analysis/decompile/interp.rs::binary#1	111
 crates/borer-engine/src/analysis/decompile/interp.rs::read_as#1	177
 crates/borer-engine/src/analysis/decompile/interp.rs::solve_for#1	177

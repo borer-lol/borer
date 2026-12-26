@@ -1,7 +1,7 @@
 //! The masks of the bitwise operators, as C spells them at the width of the
 //! value they are applied to.
 
-use super::{Expr, Key, Names, lo32, render_const, render_const_in};
+use super::{Expr, Key, Names, lo32, render_const};
 use crate::analysis::decompile::vector::packs;
 
 /// The text of an `and` mask that clears only low bits.
@@ -60,18 +60,19 @@ pub(in crate::analysis::decompile) fn register_mask(mask: u64, word: i64) -> u64
     }
 }
 
-/// Spells a bitwise operator's constant in hex, cut to the register it is
-/// applied to ([`register_mask`]) unless an operand is a 64-bit lane.
+/// Returns a bitwise operator's constant as its text spells it: cut to the
+/// register it is applied to ([`register_mask`]) unless an operand is a
+/// 64-bit lane.
 ///
 /// # Arguments
 ///
 /// * `mask` - The constant.
 /// * `operands` - Both operands of the operator.
 /// * `n` - Name resolution, which knows the variables' types.
-pub(super) fn operand_mask(mask: u64, operands: [&Expr; 2], n: &Names<'_>) -> String {
+pub(super) fn operand_mask(mask: u64, operands: [&Expr; 2], n: &Names<'_>) -> u64 {
     let cut = register_mask(mask, n.word);
     let wide = cut != mask && operands.iter().any(|e| wide_lane(e, n));
-    render_const_in(if wide { mask } else { cut }, true, n.word)
+    if wide { mask } else { cut }
 }
 
 /// Tells whether a value on a 32-bit target is a 64-bit lane: a vector

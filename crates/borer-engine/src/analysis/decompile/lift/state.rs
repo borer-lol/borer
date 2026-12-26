@@ -1472,7 +1472,7 @@ impl<'a> Exec<'_, 'a> {
         } else {
             val.clone()
         };
-        let at = self.written_bits(key, val, bits);
+        let at = self.written_bits(key, bits);
         let compound = match &shown {
             Expr::Bin(op, l, r) => match op.compound() {
                 Some(sym) if l.is_var(key) => Some((sym, (**r).clone())),
@@ -1489,7 +1489,7 @@ impl<'a> Exec<'_, 'a> {
                 let mask = Expr::Const(register_mask(c, n.word));
                 format!("{name} {sym} {};", mask.render(&n))
             }
-            Some((sym, rhs)) => format!("{name} {sym} {};", rhs.render(&n)),
+            Some((sym, rhs)) => format!("{name} {sym} {};", rhs.render_at(&n, at)),
             None => format!("{name} = {};", shown.render_at(&n, at)),
         };
         self.lines.push(line);

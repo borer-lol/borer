@@ -1900,58 +1900,6 @@ impl Running<'_, '_> {
         Ok(Some(Val { bits, ty: *to }))
     }
 
-    /// The type C promotes an operand to: a narrower integer to `int`.
-    ///
-    /// # Arguments
-    ///
-    /// * `ty` - The operand's type.
-    fn promote(&self, ty: CTy) -> CTy {
-        if ty.ptr > 0 {
-            return ty;
-        }
-        match ty.base {
-            Base::Int(bits, _) if bits < 32 => CTy::int(32, true),
-            Base::Opaque => CTy::int(self.word(), false),
-            _ => ty,
-        }
-    }
-
-    /// The type two arithmetic operands convert to: a float if either is,
-    /// else C's usual arithmetic conversions on the promoted integers, a
-    /// pointer counting as the unsigned word.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - One operand's type.
-    /// * `b` - The other's.
-    fn common(&self, a: CTy, b: CTy) -> CTy {
-        let word = CTy::int(self.word(), false);
-        let a = if a.is_ptr() { word } else { self.promote(a) };
-        let b = if b.is_ptr() { word } else { self.promote(b) };
-        match (a.float(), b.float()) {
-            (Some(x), Some(y)) => return CTy::of(Base::Float(x.max(y))),
-            (Some(_), None) => return a,
-            (None, Some(_)) => return b,
-            (None, None) => {}
-        }
-        let (Base::Int(ab, asg), Base::Int(bb, bsg)) = (a.base, b.base) else {
-            return word;
-        };
-        if asg == bsg {
-            return CTy::int(ab.max(bb), asg);
-        }
-        let ((ub, _), (sb, _)) = if asg {
-            ((bb, bsg), (ab, asg))
-        } else {
-            ((ab, asg), (bb, bsg))
-        };
-        if ub >= sb {
-            CTy::int(ub, false)
-        } else {
-            CTy::int(sb, true)
-        }
-    }
-
     /// The type C gives an expression, read off the text without running
     /// it: what a conditional's arms convert to before one is picked.
     ///
@@ -1981,18 +1929,18 @@ impl Running<'_, '_> {
                 if ty.float().is_some() {
                     ty
                 } else {
-                    self.promote(ty)
+                    ty.promote(self.word())
                 }
             }
             Ast::Bin(op, _, _) if op.compares() => CTy::int(32, true),
-            Ast::Bin(Bin::Shl | Bin::Shr, a, _) => self.promote(self.type_of(a)?),
+            Ast::Bin(Bin::Shl | Bin::Shr, a, _) => self.type_of(a)?.promote(self.word()),
             Ast::Bin(op, a, b) => {
                 let (x, y) = (self.type_of(a)?, self.type_of(b)?);
                 match (x.is_ptr(), y.is_ptr(), op) {
                     (true, true, Bin::Sub) => CTy::int(self.word(), true),
                     (true, false, Bin::Add | Bin::Sub) => x,
                     (false, true, Bin::Add) => y,
-                    _ => self.common(x, y),
+                    _ => x.common(y, self.word()),
                 }
             }
             Ast::Pick(c, m, o) => {
@@ -2003,7 +1951,7 @@ impl Running<'_, '_> {
                 } else if y.is_ptr() {
                     y
                 } else {
-                    self.common(x, y)
+                    x.common(y, self.word())
                 }
             }
             Ast::Call(..) => word,
@@ -2616,7 +2564,7 @@ impl Running<'_, '_> {
                         _ => unchecked("`~` of a float"),
                     };
                 }
-                let ty = self.promote(v.ty);
+                let ty = v.ty.promote(self.word());
                 let v = self.convert(v, ty)?;
                 let bits = ty.bits(self.word()).unwrap_or(64);
                 let r = match op {
@@ -2672,7 +2620,7 @@ impl Running<'_, '_> {
             let ty = if x.ty.is_ptr() {
                 CTy::int(word, false)
             } else {
-                self.promote(x.ty)
+                x.ty.promote(self.word())
             };
             let a = self.convert(x, ty)?;
             let count = self.convert(y, CTy::int(64, false))?.bits;
@@ -2687,7 +2635,7 @@ impl Running<'_, '_> {
                 _ => unchecked("a shift the lifter does not fold"),
             };
         }
-        let ty = self.common(x.ty, y.ty);
+        let ty = x.ty.common(y.ty, self.word());
         let (a, b) = (self.convert(x, ty)?, self.convert(y, ty)?);
         if let Some(fb) = ty.float() {
             let (l, r) = (float_of(a.bits, fb), float_of(b.bits, fb));

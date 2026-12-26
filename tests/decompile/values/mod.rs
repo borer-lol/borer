@@ -15,6 +15,7 @@ mod rdtsc;
 mod riprel;
 mod solve;
 mod tables;
+mod widths;
 
 /// Independent assignments group by first use of the value. A read of
 /// an earlier target and a call each end the run.

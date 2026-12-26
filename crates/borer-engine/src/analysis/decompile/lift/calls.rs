@@ -127,7 +127,7 @@ impl Exec<'_, '_> {
                 }
                 match value {
                     Some(e) if passed => {
-                        out.push(self.argument_text(target, i, (&e, None), None));
+                        out.push(self.argument_text(target, i, &e, &Passed::Whole, None));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
@@ -176,10 +176,10 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    let cut = self.cut_argument(target, out.len(), &e, k);
-                    out.push(self.argument_text(target, out.len(), (&e, cut.as_ref()), Some(k)));
+                    let passed = self.cut_argument(target, out.len(), &e, k);
+                    out.push(self.argument_text(target, out.len(), &e, &passed, Some(k)));
                     if emit {
-                        values.push((ArgAt::Reg(r), cut.unwrap_or(e)));
+                        values.push((ArgAt::Reg(r), passed.value(e)));
                     }
                 }
                 None if takes == Some(true) && self.later_argument_binds(i, floats) => {
@@ -208,11 +208,11 @@ impl Exec<'_, '_> {
         self.args_short =
             passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
-            for e in &stack {
-                out.push(self.argument_text(target, out.len(), (e, None), None));
+            let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
+            for (i, e) in (0i64..).zip(&stack) {
+                out.push(self.argument_text(target, out.len(), e, &self.on_stack(first, i), None));
             }
             if emit && let Some(sp) = self.env.sp {
-                let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
                 let full = u8::try_from(word * 8).unwrap_or(64);
                 values.extend((0i64..).zip(stack).map(|(i, e)| {
                     let at = first + i * word;
