@@ -140,3 +140,47 @@ fn a_narrowed_parameter_keeps_its_call_parentheses() {
     assert!(typed.contains("sub_1(a1)"), "{typed}");
     assert!(!typed.contains("sub_1a1"), "{typed}");
 }
+
+/// A mask's parentheses go after a cast and stay after a callee, whatever
+/// the callee is written as.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_mask_keeps_the_parentheses_of_a_call_through_an_expression() {
+    for callee in [
+        "((uint64_t (*)(uint64_t))var1)",
+        "(*g64_1800e8020)",
+        "f(x)",
+        "table[i]",
+        "map<u8>",
+        "foo<fn(u32) -> u32>",
+        "get(delta_t)",
+        "(*get)(delta_t)",
+        "table[i](delta_t)",
+        "Ptr<Item>::operator ->",
+    ] {
+        let line = format!("var2 = {callee}(a1 & 0xffffffff);");
+        let kept = format!("var2 = {callee}(a1);");
+        assert_eq!(super::strip_width(&line, "a1", &[], Some(32)), kept);
+    }
+    for cast in [
+        "(float)",
+        "(uint64_t (*)(uint64_t))",
+        "*(uint8_t*)",
+        "(Node *)",
+        "(float)(uint32_t)",
+    ] {
+        let line = format!("var2 = {cast}(a1 & 0xffffffff);");
+        let bare = format!("var2 = {cast}a1;");
+        assert_eq!(super::strip_width(&line, "a1", &[], Some(32)), bare);
+    }
+    for (line, stripped) in [
+        ("var2 = f(a1 & 0xffffffff) * 3;", "var2 = f(a1) * 3;"),
+        ("return (float)(a1 & 0xffffffff);", "return (float)a1;"),
+        ("return(float)(a1 & 0xffffffff);", "return(float)a1;"),
+    ] {
+        assert_eq!(super::strip_width(line, "a1", &[], Some(32)), stripped);
+    }
+}
