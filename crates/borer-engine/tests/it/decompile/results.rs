@@ -648,6 +648,44 @@ fn byte_wide_call_results_read_without_a_mask() {
     );
 }
 
+/// A result passed beside a 32-bit argument keeps all its bits: the mask in
+/// `f(var1, var2 & 0xffffffff)` is on the second argument alone.
+///
+/// The result is a loaded qword, and the callee adds both registers whole.
+#[test]
+fn a_result_beside_a_masked_argument_keeps_its_upper_half() {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x56, // ASM: push rsi
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x89, 0xd6, // ASM: mov esi,edx
+        0xe8, 0x23, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x89, 0xc3, // ASM: mov rbx,rax
+        0x89, 0xf2, // ASM: mov edx,esi
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0xe8, 0x26, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x89, 0xf2, // ASM: mov edx,esi
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0xe8, 0x1c, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0x5e, // ASM: pop rsi
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
+        0xc3, // ASM: ret
+    ]);
+    let text = crate::decompiled::runs_agree(&crate::decompiled::program64(&code), 0x1_4000_1000);
+    assert!(text.contains("uint64_t var1;"), "{text}");
+}
+
 /// A copy of a byte-wide result keeps its width, so a byte test of the
 /// copy needs no mask either.
 ///
