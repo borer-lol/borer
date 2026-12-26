@@ -209,10 +209,11 @@ impl<L: Lifter> Start<'_, L> {
         if !cfg!(debug_assertions) {
             return;
         }
+        let memo = std::mem::take(&mut ctx.memo);
         let mut copy = ctx.clone();
-        std::mem::swap(&mut copy.memo, &mut ctx.memo);
+        copy.memo = memo;
         let fresh = crate::analysis::reads::unnoted(|| self.lift(&mut copy));
-        std::mem::swap(&mut copy.memo, &mut ctx.memo);
+        ctx.memo = std::mem::take(&mut copy.memo);
         if crate::cancel::Cancel::raised() {
             return;
         }
@@ -415,7 +416,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::super::{block_assumptions, dataflow, settle_slots};
+    use super::super::{block_assumptions, dataflow, flag_readers, settle_slots};
     use super::{Ctx, LIFTED, Lifter, Lifts, Live, PLAIN, Ran, Round, lift};
     use crate::analysis::decompile::arch::{A32, X86};
     use crate::analysis::decompile::expr::{Expr, Key, Ty};
@@ -527,7 +528,7 @@ mod tests {
         let shape = L::shape(&mut ctx, f, &code, &succs, entry);
         ctx.conv = shape.conv;
         ctx.params.clone_from(&shape.params);
-        ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
+        ctx.flag_readers = flag_readers::<L>(&code);
         let mut live = Live::of::<L>(&ctx, &code, &succs).expect("nothing cancels it");
         times(0);
         let (mut round, mut lifts) =

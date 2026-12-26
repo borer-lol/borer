@@ -184,7 +184,7 @@ pub(super) struct Witness {
     /// The blocks the text writes.
     pub(super) emitted: Vec<bool>,
     /// The blocks that read flags another block set.
-    pub(super) flag_readers: Vec<bool>,
+    pub(super) flag_readers: std::sync::Arc<Vec<bool>>,
     /// The calling convention.
     pub(super) conv: &'static Conv,
     /// The width in bits of the value a `return` hands back.
