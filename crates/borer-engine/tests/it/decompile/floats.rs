@@ -1465,19 +1465,23 @@ fn a_64_bit_read_of_a_32_bit_parameter_goes_through_its_address() {
 }
 
 /// The low word of a `double` kept on the stack is its bits, not the number
-/// converted.
+/// converted, where a 16-bit local takes it.
 #[test]
 fn the_low_word_of_a_double_slot_is_its_bits() {
     let code = [
         0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x0f, 0xb7, 0x41, 0x08, // ASM: movzx eax,word [rcx+8]
+        0x85, 0xd2, // ASM: test edx,edx
+        0x74, 0x13, // ASM: je 0x14000101f
         0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
         0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
         0xf2, 0x0f, 0x11, 0x44, 0x24, 0x08, // ASM: movsd [rsp+8],xmm0
-        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
-        0x0f, 0xb7, 0xc0, // ASM: movzx eax,ax
-        0x66, 0x89, 0x02, // ASM: mov [rdx],ax
+        0x0f, 0xb7, 0x44, 0x24, 0x08, // ASM: movzx eax,word [rsp+8]
+        0x48, 0x0f, 0xbf, 0xc0, // ASM: movsx rax,ax
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
         0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
         0xc3, // ASM: ret
     ];
-    runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains(" = *(uint16_t*)&local_"), "{text}");
 }
