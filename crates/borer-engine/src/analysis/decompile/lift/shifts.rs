@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// The bits of its count a shift, a rotate or a double shift takes.
+///
+/// SPEC: Intel SDM Vol. 2, SAL/SAR/SHL/SHR: the count is masked to five
+/// bits, six for a 64-bit operand. C leaves a count at the width or past it
+/// undefined, so the text spells the mask wherever the count may not fit.
+///
+/// # Arguments
+///
+/// * `bits` - Operand width.
+pub(super) fn count_mask(bits: u8) -> u64 {
+    if bits == 64 { 0x3f } else { 0x1f }
+}
+
 /// Returns the flags a shift leaves.
 ///
 /// SPEC: Intel SDM Vol. 2, SAL/SAR/SHL/SHR and SHLD/SHRD: the count is
@@ -41,11 +54,10 @@ pub(super) fn shift_flags(
     before: &Flags,
     needed: u32,
 ) -> Flags {
-    let count_mask = if bits == 64 { 0x3f } else { 0x1f };
     let Expr::Const(n) = count else {
         return Flags::Unknown;
     };
-    match n & count_mask {
+    match n & count_mask(bits) {
         0 => before.clone(),
         1 if needed & RflagsBits::OF != 0 && mn != Mnemonic::Sar => Flags::Unknown,
         n if n < u64::from(bits)
