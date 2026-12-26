@@ -223,7 +223,7 @@ struct Ctx<'a> {
     /// Blocks only the exception runtime enters (a landing pad, an
     /// `__except` body, a catch's continuation), each with the frame it
     /// starts from ([`guarded::Plan::roots`]).
-    eh_roots: Vec<guarded::Root>,
+    eh_roots: std::sync::Arc<[guarded::Root]>,
     /// The slots a handler may read, in the function or a funclet of it
     /// ([`settle_slots`]): any instruction before it may be the one that
     /// throws, so a store to one is written where it happens
@@ -341,10 +341,11 @@ struct Ctx<'a> {
     /// past the list are not in the text (emission pass, [`ladder`]).
     short_tables: BTreeMap<u64, String>,
     /// Per block: reads flags it did not set itself (a `jcc` at its start).
-    flag_readers: Vec<bool>,
+    /// Shared, as is the next: a kept lift is checked on a copy of this state.
+    flag_readers: std::sync::Arc<Vec<bool>>,
     /// Per block, how its out flags are re-expressed because a successor
     /// join's other predecessors compare the same value.
-    rebase_flags: Vec<Option<Rebase>>,
+    rebase_flags: std::sync::Arc<Vec<Option<Rebase>>>,
     /// Temporaries created in the emission pass (`tmp_N` numbering).
     tmp_count: u32,
     /// What each block's statements do, as its first emission recorded
@@ -734,7 +735,7 @@ fn new_ctx<'a>(
         symbolic_only: false,
         probe: None,
         seh_frame: false,
-        eh_roots: Vec::new(),
+        eh_roots: std::sync::Arc::default(),
         handler_slots: BTreeSet::new(),
         go_check: None,
         params: Vec::new(),
@@ -774,8 +775,8 @@ fn new_ctx<'a>(
         dispatches: BTreeMap::new(),
         pointer_dispatches: BTreeMap::new(),
         short_tables: BTreeMap::new(),
-        flag_readers: Vec::new(),
-        rebase_flags: Vec::new(),
+        flag_readers: std::sync::Arc::default(),
+        rebase_flags: std::sync::Arc::default(),
         tmp_count: 0,
         effects: BTreeMap::new(),
         reg_ty: BTreeMap::new(),
@@ -1458,9 +1459,9 @@ fn decompile_in<L: Lifter>(
         ctx.param_class.entry(*i).or_insert_with(|| c.clone());
     }
     let plan = guarded::plan(program, analysis, overlay, f, &succs, ctx.entry_block);
-    ctx.eh_roots.clone_from(&plan.roots);
-    ctx.flag_readers = code.iter().map(|b| L::reads_inherited_flags(b)).collect();
-    ctx.rebase_flags = vec![None; code.len()];
+    ctx.eh_roots = plan.roots.as_slice().into();
+    ctx.flag_readers = flag_readers::<L>(&code);
+    ctx.rebase_flags = std::sync::Arc::new(vec![None; code.len()]);
     let mut live = Live::of::<L>(&ctx, &code, &succs)?;
     lap.end(crate::timing::Step::Decode);
     let (mut first, lifts) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[], None);
