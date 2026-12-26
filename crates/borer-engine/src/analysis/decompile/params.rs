@@ -668,6 +668,9 @@ pub(super) struct Shape {
     /// the arguments a call following the prototype leaves out, which the
     /// callee reads all the same.
     pub(super) stated_short: Option<usize>,
+    /// A bit per integer argument register whose upper half its body never
+    /// reads ([`low_reads::low_only`]); none where nothing proves it.
+    pub(super) low_only: u8,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -679,6 +682,17 @@ impl Shape {
     /// Counts the argument registers a call to the function fills.
     pub(super) fn regs(&self) -> usize {
         self.count.min(self.conv.reg_args())
+    }
+
+    /// Tells whether the body never reads the upper half of what a caller
+    /// leaves in an argument register.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register.
+    pub(super) fn reads_low_only(&self, r: Register) -> bool {
+        let at = self.conv.args.iter().take(8).position(|a| *a == r);
+        at.is_some_and(|i| (self.low_only >> i) & 1 != 0)
     }
 
     /// The first eight floating-point positions for the compact call mask.
@@ -877,10 +891,7 @@ pub(super) fn shape_of(
                     params.retain(|r| ctx.conv.slot(*r).is_some_and(|s| s < count));
                     count
                 }
-                Declaration::Attributed => count
-                    .max(used)
-                    .max(positions_of(ctx.conv, stack))
-                    .max(ctx.vars.params.len()),
+                Declaration::Attributed => count.max(read).max(ctx.vars.params.len()),
             };
             params.extend(
                 (0..count.min(ctx.conv.reg_args())).filter_map(|i| ctx.conv.arg_reg(i, floats)),
@@ -924,6 +935,7 @@ pub(super) fn shape_of(
         stack,
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
+        low_only: 0,
         float_mask,
     }
 }
@@ -1494,7 +1506,9 @@ pub(super) fn shape_built(
     );
     let code = decode_blocks(&ctx, f);
     let entry = idx.get(&f.entry).copied().unwrap_or(0);
-    shape_of(&mut ctx, f, &code, &succs, entry)
+    let shape = shape_of(&mut ctx, f, &code, &succs, entry);
+    let low_only = low_reads::low_only(&ctx, f, &code, &succs);
+    Shape { low_only, ..shape }
 }
 
 /// Decodes every block of a function, in block order.

@@ -988,6 +988,7 @@ pub(in crate::analysis::decompile) fn shape(
         passed: Some(u32::from(stack)),
         placement: abi::plain_placement(ctx, f, regs.len()),
         stated_short: None,
+        low_only: 0,
         float_mask: Some(float_mask(&regs)),
     }
 }

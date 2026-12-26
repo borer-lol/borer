@@ -43,6 +43,15 @@ use crate::analysis::typelib::{self, Decl, Pass};
 use crate::analysis::utypes::UserType;
 use crate::program::Arch;
 
+/// What a declared parameter makes of the value it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// It keeps this many low bits.
+    Bits(u8),
+    /// It is a `bool`, which any bit set makes true.
+    Truth,
+}
+
 /// What a declaration states a callee hands back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) enum Returns {
@@ -1015,43 +1024,214 @@ impl Exec<'_, '_> {
     /// Renders one argument of a call; empty in the dataflow, which prints
     /// none.
     ///
-    /// A fixed parameter converts what it is given to its own type, so a
-    /// 32-bit register's value is written as C computes it. A variable
-    /// argument keeps the type it is written in while `%llu` or `va_arg` may
-    /// read 64 bits, so there a value that may not fit the 32 the register
-    /// holds is cut to them and widened: `(uint64_t)(x - y)`, or
-    /// `(x - y) & 0xffffffff` where C computes it in 64 bits
-    /// ([`Exec::full_value`]).
+    /// The text is the value the callee may read ([`Exec::cut_argument`]),
+    /// `(x - y) & 0xffffffff` where a 32-bit write left what C computes in
+    /// 64 bits. What C computes in `unsigned int` wraps as the write does
+    /// and needs no cut. A fixed parameter converts it to its own type,
+    /// which zero-extends. A variable argument keeps the type it is written
+    /// in while `%llu` or `va_arg` may read 64 bits, so there it is widened:
+    /// `(uint64_t)(x - y)`.
     ///
     /// # Arguments
     ///
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
     /// * `at` - The argument's position from zero.
-    /// * `e` - Its value.
+    /// * `(e, cut)` - Its value, and that value cut to 32 bits where the
+    ///   callee may read more.
     /// * `held` - The register it is passed in, `None` for a stack word or a
     ///   32-bit register.
     pub(super) fn argument_text(
         &self,
         target: Option<u64>,
         at: usize,
-        e: &Expr,
+        (e, cut): (&Expr, Option<&Expr>),
         held: Option<Key>,
     ) -> String {
         printed(self.emit, || {
             let names = self.names();
             let narrow = held.and_then(|k| self.env.narrow.get(&k));
+            let wraps = narrow == Some(&32) && e.computes_uint32();
+            if let Some(cut) = cut.filter(|_| !wraps) {
+                return cut.render_argument(&names, narrow);
+            }
             let text = e.render_argument(&names, narrow);
-            if narrow != Some(&32) || at < self.fixed_args(target) {
-                text
-            } else if !e.computes_uint32() {
-                mask(e.clone(), 0xffff_ffff).render_argument(&names, None)
-            } else if text == e.render_argument(&names, None) {
+            if !wraps || at < self.fixed_args(target) || text == e.render_argument(&names, None) {
                 text
             } else {
                 format!("(uint64_t)({text})")
             }
         })
+    }
+
+    /// Returns the value a call hands over in a register cut to the 32 bits
+    /// a write of that width left there.
+    ///
+    /// The register's upper half is clear while the value may borrow or
+    /// carry into it.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry when the call is direct, or the
+    ///   import slot it calls through.
+    /// * `at` - The argument's position from zero.
+    /// * `e` - The value held.
+    /// * `held` - The register.
+    ///
+    /// # Returns
+    ///
+    /// The cut value, or `None` where the value stands as it is: it fits 32
+    /// bits, the callee's declaration cuts it ([`Exec::declared_take`]), its
+    /// body never reads more
+    /// ([`Shape::reads_low_only`](crate::analysis::decompile::params::Shape::reads_low_only)),
+    /// it is a fixed argument read from a slot of 32 bits or fewer, or this is
+    /// the dataflow, which prints nothing. A virtual call may run an override
+    /// of the function it resolves to, so there no body proves anything.
+    pub(super) fn cut_argument(
+        &self,
+        target: Option<u64>,
+        at: usize,
+        e: &Expr,
+        held: Key,
+    ) -> Option<Expr> {
+        let Key::Reg(register) = held else {
+            return None;
+        };
+        let low = self.emit
+            && register.is_gpr()
+            && self.env.narrow.get(&held) == Some(&32)
+            && known_bits(e) > 0xffff_ffff;
+        if !low {
+            return None;
+        }
+        let slot = matches!(e, Expr::Var(Key::Slot(o))
+            if self.env.slot_bits.get(o).is_some_and(|b| *b <= 32));
+        if slot && at < self.fixed_args(target) {
+            return None;
+        }
+        let body_reads_low = || {
+            let direct = target.filter(|_| !self.indirect);
+            let shape = direct.and_then(|t| callee_shape(self.ctx, t));
+            shape.is_some_and(|s| s.reads_low_only(register))
+        };
+        let fits = match self.declared_take(target, register) {
+            Some(Take::Truth) => false,
+            Some(Take::Bits(..=32)) => true,
+            Some(Take::Bits(_)) | None => body_reads_low(),
+        };
+        (!fits).then(|| mask(e.clone(), 0xffff_ffff))
+    }
+
+    /// Returns what a callee's declaration makes of the argument in a
+    /// register.
+    ///
+    /// The declaration is an import's ([`callee_declared`]) or the prototype
+    /// stated for a function of the program's own.
+    ///
+    /// # Arguments
+    ///
+    /// * `reached` - The callee's entry or the import slot the call goes
+    ///   through.
+    /// * `held` - The argument register.
+    ///
+    /// # Returns
+    ///
+    /// What the parameter takes, or `None` where nothing declares it or
+    /// which one the register holds is not certain. A declaration that is
+    /// not certain but lists a `bool`, or the signature the program's
+    /// strings carry when it does, may mean this one.
+    fn declared_take(&self, reached: Option<u64>, held: Register) -> Option<Take> {
+        let t = reached?;
+        let truth = |ty: &str| {
+            let (base, stars) = typelib::base_of(ty);
+            stars == 0 && matches!(base.as_str(), "bool" | "_Bool")
+        };
+        let stated = || self.ctx.overlay.prototypes.get(&t).map(Declared::Stated);
+        let Some(decl) = callee_declared(self.ctx, reached).or_else(stated) else {
+            let sig = self.ctx.analysis.function(t)?.signature.as_ref()?;
+            return sig.params.iter().any(|ty| truth(ty)).then_some(Take::Truth);
+        };
+        let word = u8::try_from(self.ctx.bitness).ok()?;
+        let types = decl.param_types();
+        let passes = decl.passes(self.ctx.overlay, word, self.ctx.program.format);
+        let Some(i) = self.declared_parameter(t, &decl, &passes, held) else {
+            return types.iter().any(|ty| truth(ty)).then_some(Take::Truth);
+        };
+        if truth(types.get(i)?) {
+            return Some(Take::Truth);
+        }
+        let pass = passes.get(i).copied().flatten()?;
+        Some(Take::Bits(pass.bits(word)))
+    }
+
+    /// Returns the index of the declared parameter a register holds.
+    ///
+    /// The convention says which one it is ([`Conv::arg_reg`]): on System V
+    /// a float before one leaves it the next integer register.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The callee's entry or the import slot.
+    /// * `decl` - What declares it.
+    /// * `passes` - How each of its parameters passes.
+    /// * `held` - The argument register.
+    ///
+    /// # Returns
+    ///
+    /// The index, or `None` where it is not certain: the declaration may
+    /// leave out `this` or the address of the result, or the parameter is
+    /// past those a float mask covers.
+    fn declared_parameter(
+        &self,
+        t: u64,
+        decl: &Declared<'_>,
+        passes: &[Option<Pass>],
+        held: Register,
+    ) -> Option<usize> {
+        let program = self.ctx.program;
+        let word = u8::try_from(self.ctx.bitness).ok()?;
+        decl.ret_pass(self.ctx.overlay, word, program.format)?;
+        if self.may_omit_position(t, decl) {
+            return None;
+        }
+        let masked = passes.iter().zip(0..u8::BITS);
+        let floats = masked
+            .filter(|(pass, _)| matches!(pass, Some(Pass::Float(_))))
+            .fold(0u8, |mask, (_, i)| mask | (1 << i));
+        param_positions(passes, program.arch, program.format)
+            .into_iter()
+            .zip(0..u8::BITS)
+            .map(|(placed, _)| placed)
+            .find(|&(at, _)| self.ctx.conv.arg_reg(at, floats) == Some(held))
+            .map(|(_, i)| i)
+    }
+
+    /// Tells whether a declaration may leave out a position the call fills.
+    ///
+    /// A prototype stated for what a qualified name says may be a method
+    /// does, unless it lists `this` first, and so does one whose function
+    /// reads more positions than it lists.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The callee's entry or the import slot.
+    /// * `decl` - What declares it.
+    fn may_omit_position(&self, t: u64, decl: &Declared<'_>) -> bool {
+        let Declared::Stated(proto) = decl else {
+            return false;
+        };
+        let analysis = self.ctx.analysis;
+        let known = import_raw(analysis, import_names(self.ctx), t)
+            .map(crate::analysis::bare_name)
+            .or_else(|| analysis.function(t)?.name.as_deref());
+        let given = self.ctx.overlay.names.get(&t).map(String::as_str);
+        let qualified = [known, given]
+            .into_iter()
+            .flatten()
+            .any(|n| n.starts_with('?') || n.starts_with("_ZN") || n.contains("::"));
+        let lists_this = proto.params.first().is_some_and(|p| p.name == "this");
+        qualified && !lists_this
+            || callee_shape(self.ctx, t).is_some_and(|s| s.stated_short.is_some())
     }
 
     /// Returns how many arguments a call passes before the variable ones,

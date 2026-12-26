@@ -1,8 +1,10 @@
 //! Slots read before a call: a value the callee may change is saved before
 //! it, and any other reads as its slot where it is used.
 
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
+use borer_engine::analysis::protos::Proto;
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::overlaps::{holds_lines, lifted, lifted_words, ordered};
@@ -1347,6 +1349,178 @@ fn a_dword_difference_handed_to_a_call_agrees_with_the_emulator() {
         text.contains("sub_140001080(local_18 - *(uint32_t*)&local_20)"),
         "{text}"
     );
+}
+
+/// Hands `ecx = (uint32_t)([rcx] - [rcx+8])` to the function at 0x140001040.
+const HANDS_DIFFERENCE: [u8; 22] = [
+    0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+    0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+    0x2b, 0x41, 0x08, // ASM: sub eax,[rcx+8]
+    0x89, 0xc1, // ASM: mov ecx,eax
+    0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+    0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+    0xc3, // ASM: ret
+];
+
+/// One a 64-bit load takes part in is cut to 32 bits where the callee may
+/// read more, since C computes it in 64 and a difference below zero borrows
+/// into the upper half.
+///
+/// A read of `ecx` before one of `rcx` does not say how wide the parameter
+/// is, and neither does a function it is handed on to.
+#[test]
+fn a_dword_difference_from_a_qword_agrees_with_the_emulator() {
+    let first_read = [
+        0x89, 0xca, // ASM: mov edx,ecx
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc3, // ASM: ret
+    ];
+    let one_path = [
+        0x89, 0xc8, // ASM: mov eax,ecx
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x79, 0x03, // ASM: jns 0x140001049
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc3, // ASM: ret
+    ];
+    let home = [
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+        0xc3, // ASM: ret
+    ];
+    let mut tail_call = vec![
+        0x89, 0xca, // ASM: mov edx,ecx
+        0xe9, 0x19, 0x00, 0x00, 0x00, // ASM: jmp 0x140001060
+    ];
+    tail_call.resize(0x20, 0xcc); // ASM: int3
+    tail_call.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
+    for callee in [&first_read[..], &one_path, &home, &tail_call] {
+        let text = agrees_beside(&HANDS_DIFFERENCE, callee);
+        assert!(
+            text.contains("sub_140001040((*(uint64_t*)a1 - *(uint32_t*)(a1 + 8)) & 0xffffffff)"),
+            "{callee:x?}\n{text}"
+        );
+    }
+}
+
+/// One handed to a function that reads the low half alone on every path
+/// needs no cut: neither the machine nor the text can tell.
+///
+/// `lea eax, [rcx+1]` keeps the low half of a sum, and the write of `ecx`
+/// before `mov rax, rcx` clears what the caller left above it.
+#[test]
+fn a_function_that_reads_a_low_half_takes_no_cut() {
+    let branches = [
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x04, // ASM: je 0x140001048
+        0x8d, 0x41, 0x01, // ASM: lea eax,[rcx+1]
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax,eax
+        0xc3, // ASM: ret
+    ];
+    let rewritten = [
+        0x83, 0xc1, 0x05, // ASM: add ecx,5
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0xc3, // ASM: ret
+    ];
+    for callee in [&branches[..], &rewritten] {
+        let text = agrees_beside(&HANDS_DIFFERENCE, callee);
+        assert!(
+            text.contains("sub_140001040(*(uint64_t*)a1 - *(uint32_t*)(a1 + 8))"),
+            "{callee:x?}\n{text}"
+        );
+    }
+}
+
+/// A function that hands `rdx` back as a second result hands back all of
+/// it, though its body never names more than `cl`.
+#[test]
+fn a_second_result_reads_its_argument_whole() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x2b, 0x41, 0x08, // ASM: sub eax,[rcx+8]
+        0x89, 0xc2, // ASM: mov edx,eax
+        0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x01, 0xd0, // ASM: add rax,rdx
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x84, 0xc9, // ASM: test cl,cl
+        0x75, 0x02, // ASM: jne 0x140001046
+        0x31, 0xd2, // ASM: xor edx,edx
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let mut o = Overlay::default();
+    let proto = Proto::parse("uint64_t Pick(uint64_t a, uint64_t b)").unwrap();
+    o.prototypes.insert(0x1_4000_1040, proto);
+    let text = decompile(&p, &Analysis::compute(&p), &o, 0x1_4000_1000).unwrap();
+    assert!(text.contains("& 0xffffffff)"), "{text}");
+}
+
+/// A virtual call may run an override that reads more than the method it
+/// resolves to, so that method's body proves nothing.
+///
+/// The shared image's `Wrap::Call` calls slot 1 of the `WBase` at `this+8`,
+/// here a method that stores `edx` alone. No other register holds the
+/// difference, so it stays in the call and no `uint32_t` local cuts it
+/// instead.
+#[test]
+fn a_virtual_calls_argument_is_cut_whatever_the_resolved_body_reads() {
+    let mut p = crate::common::fixture();
+    let call = [
+        0x49, 0x8b, 0x10, // ASM: mov rdx,[r8]
+        0x41, 0x2b, 0x50, 0x08, // ASM: sub edx,[r8+8]
+        0x48, 0x8b, 0x41, 0x08, // ASM: mov rax,[rcx+8]
+        0xff, 0x50, 0x08, // ASM: call qword ptr [rax+8]
+        0x48, 0x8d, 0x15, 0xeb, 0xdb, 0xff, 0xff, // ASM: lea rdx,[rip+..] -> 0x3430
+        0xc3, // ASM: ret
+    ];
+    let method = [0x89, 0x51, 0x10, 0xc3]; // ASM: mov [rcx+0x10],edx; ret
+    p.bytes[0x4830..0x4830 + call.len()].copy_from_slice(&call);
+    p.bytes[0x4876..0x4876 + method.len()].copy_from_slice(&method);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x5830).unwrap();
+    assert!(text.contains("WBase::vfunc_1(this, "), "{text}");
+    assert!(text.contains("& 0xffffffff)"), "{text}");
+}
+
+/// The cut stays when the arguments are read again after the vtable pointer
+/// was written out, which leaves the call no class to resolve through.
+///
+/// `rbx` holds the object and takes its next value before the call, so the
+/// registers that read it are written out first. Both objects come from the
+/// shared image's `Fac::Get`, and slot 1 of `Der` stores `edx` alone.
+#[test]
+fn a_virtual_calls_argument_read_again_is_still_cut() {
+    let mut p = crate::common::fixture();
+    let caller = [
+        0xe8, 0x9b, 0xba, 0xff, 0xff, // ASM: call 0x17a0
+        0x48, 0x89, 0xc3, // ASM: mov rbx,rax
+        0xe8, 0x93, 0xba, 0xff, 0xff, // ASM: call 0x17a0
+        0x48, 0x8b, 0x10, // ASM: mov rdx,[rax]
+        0x2b, 0x50, 0x08, // ASM: sub edx,[rax+8]
+        0x48, 0x89, 0xd9, // ASM: mov rcx,rbx
+        0x4c, 0x8b, 0x13, // ASM: mov r10,[rbx]
+        0x48, 0x8d, 0x58, 0x08, // ASM: lea rbx,[rax+8]
+        0x41, 0xff, 0x52, 0x08, // ASM: call qword ptr [r10+8]
+        0x48, 0x89, 0xd8, // ASM: mov rax,rbx
+        0xc3, // ASM: ret
+    ];
+    let method = [0x89, 0x51, 0x10, 0xc3]; // ASM: mov [rcx+0x10],edx; ret
+    p.bytes[0x4d00..0x4d00 + caller.len()].copy_from_slice(&caller);
+    p.bytes[0x200..0x200 + method.len()].copy_from_slice(&method);
+    p.symbols.push(Symbol {
+        name: "exported_again".to_owned(),
+        addr: 0x5d00,
+        kind: SymbolKind::Export,
+    });
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x5d00).unwrap();
+    assert!(text.contains("& 0xffffffff)"), "{text}");
 }
 
 /// One handed to a variable argument is zero-extended to the 64 bits the

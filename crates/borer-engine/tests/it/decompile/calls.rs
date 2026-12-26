@@ -1419,6 +1419,230 @@ fn a_stated_import_prototype_sets_the_calls_rows() {
     assert_eq!(rows, ["Sleep()"]);
 }
 
+/// A 32-bit difference C computes in 64 bits is cut to the 32 its register
+/// holds, in the text and in the `calls` row, unless the parameter is
+/// declared to take no more.
+///
+/// `sub rsp,0x28; mov rax,[rcx]; sub eax,[rcx+8]; mov ecx,eax; call thunk;
+/// add rsp,0x28; ret`: with 5 at `[rcx]` and 7 at `[rcx+8]` the callee gets
+/// 0xfffffffe, where the uncut difference is 0xfffffffffffffffe.
+#[test]
+fn a_fixed_argument_is_cut_unless_its_parameter_is_narrow() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x2b, 0x41, 0x08, // ASM: sub eax,[rcx+8]
+        0x89, 0xc1, // ASM: mov ecx,eax
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86_64, &caller, "Example.dll!Report");
+    let difference = "*(uint64_t*)a1 - *(uint32_t*)(a1 + 8)";
+    for (proto, cut) in [
+        (None, true),
+        (Some("void Report(uint64_t code)"), true),
+        (Some("void Report(int64_t code)"), true),
+        (Some("void Report(uint32_t code)"), false),
+        (Some("void Report(int code)"), false),
+        (Some("void Report(bool code)"), true),
+    ] {
+        let (text, rows) = stated_at_thunk(&p, proto);
+        let call = if cut {
+            format!("Report(({difference}) & 0xffffffff)")
+        } else {
+            format!("Report({difference})")
+        };
+        assert!(text.contains(&call), "{proto:?}\n{text}");
+        let masked = rows.iter().any(|r| r.contains("& 0xffffffff"));
+        assert_eq!(masked, cut, "{proto:?}\n{rows:?}");
+    }
+}
+
+/// A prototype that leaves out `this` states no position, so nothing of it
+/// says a parameter is narrow.
+///
+/// `edx = (uint32_t)([rdx] - [rdx+8])` is the first declared parameter, an
+/// `unsigned __int64`, of a method stated as `void Report(uint64_t a, int
+/// b)`, whose second position is `b`.
+#[test]
+fn a_prototype_without_this_cuts_a_wide_argument() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x02, // ASM: mov rax,[rdx]
+        0x2b, 0x42, 0x08, // ASM: sub eax,[rdx+8]
+        0x89, 0xc2, // ASM: mov edx,eax
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86_64, &caller, "Example.dll!?Report@Foo@@QEAAX_KH@Z");
+    let (text, rows) = stated_at_thunk(&p, Some("void Report(uint64_t a, int b)"));
+    assert!(text.contains("& 0xffffffff"), "{text}");
+    assert!(rows.iter().any(|r| r.contains("& 0xffffffff")), "{rows:?}");
+}
+
+/// Each argument is cut by the parameter at its own position.
+///
+/// `ecx` holds the low half of `[rcx+0x10] - [rcx+0x18]`, and `edx` that of
+/// `[rcx] - [rcx+8]`.
+#[test]
+fn each_argument_is_cut_by_its_own_parameter() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x11, // ASM: mov rdx,[rcx]
+        0x2b, 0x51, 0x08, // ASM: sub edx,[rcx+8]
+        0x48, 0x8b, 0x41, 0x10, // ASM: mov rax,[rcx+0x10]
+        0x2b, 0x41, 0x18, // ASM: sub eax,[rcx+0x18]
+        0x89, 0xc1, // ASM: mov ecx,eax
+        0xe8, 0x08, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86_64, &caller, "Example.dll!Report");
+    for (proto, cut) in [
+        ("void Report(uint64_t a, uint32_t b)", (true, false)),
+        ("void Report(uint32_t a, uint64_t b)", (false, true)),
+    ] {
+        let (text, _) = stated_at_thunk(&p, Some(proto));
+        let call = text
+            .lines()
+            .find(|l| l.contains("Report(") && !l.starts_with("extern"))
+            .unwrap();
+        let (first, second) = call.split_once(", ").unwrap();
+        let masked = |argument: &str| argument.contains("& 0xffffffff");
+        assert_eq!((masked(first), masked(second)), cut, "{proto}\n{text}");
+    }
+}
+
+/// A call through a pointer declares nothing, so its argument is cut.
+#[test]
+fn an_indirect_calls_argument_is_cut() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x2b, 0x41, 0x08, // ASM: sub eax,[rcx+8]
+        0x89, 0xc1, // ASM: mov ecx,eax
+        0xff, 0xd2, // ASM: call rdx
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    let argument = "(*(uint64_t*)a1 - *(uint32_t*)(a1 + 8)) & 0xffffffff";
+    assert!(text.contains(argument), "{text}");
+}
+
+/// Tells whether a caller cuts the low half of `[a1] - [a1+8]` that it hands
+/// to a function of the program's own at 0x401040.
+///
+/// # Arguments
+///
+/// * `format` - The image's format, which picks the convention.
+/// * `difference` - The code that puts the low half in the argument register.
+/// * `callee` - The called function's code.
+/// * `proto` - The prototype stated for it.
+/// * `name` - The name the user gave it.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: a refusal fails the test"
+)]
+fn cuts_for_own(
+    format: borer_engine::program::BinaryFormat,
+    difference: [u8; 8],
+    callee: &[u8],
+    proto: &str,
+    name: &str,
+) -> bool {
+    use borer_engine::analysis::protos::Proto;
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
+    code.extend(difference);
+    code.extend([
+        0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend(callee);
+    let mut p = crate::raw::image(borer_engine::program::Arch::X86_64, &code, &[0; 8]);
+    p.format = format;
+    let mut o = Overlay::default();
+    let proto = Proto::parse(proto).expect("a prototype");
+    o.prototypes.insert(0x40_1040, proto);
+    o.names.insert(0x40_1040, name.to_owned());
+    decompile(&p, &Analysis::compute(&p), &o, 0x40_1000)
+        .expect("decompiles")
+        .contains("& 0xffffffff")
+}
+
+/// `mov rax,[rcx]; sub eax,[rcx+8]; mov ecx,eax`.
+const DIFFERENCE_IN_ECX: [u8; 8] = [0x48, 0x8b, 0x01, 0x2b, 0x41, 0x08, 0x89, 0xc1];
+
+/// A prototype stated for a function of the program's own tells how wide its
+/// parameter is, as an import's does, on Microsoft x64 and on System V.
+#[test]
+fn a_stated_functions_narrow_parameter_takes_no_cut() {
+    use borer_engine::program::BinaryFormat;
+    let edi = [0x48, 0x8b, 0x07, 0x2b, 0x47, 0x08, 0x89, 0xc7]; // ASM: mov rax,[rdi]; sub eax,[rdi+8]; mov edi,eax
+    for (format, difference, returned) in [
+        (BinaryFormat::Pe, DIFFERENCE_IN_ECX, 0xc8), // ASM: mov rax,rcx
+        (BinaryFormat::Elf, edi, 0xf8),              // ASM: mov rax,rdi
+    ] {
+        let callee = [0x48, 0x89, returned, 0xc3]; // ASM: mov rax,<first>; ret
+        let cuts = |proto| cuts_for_own(format, difference, &callee, proto, "Take");
+        assert!(cuts("uint64_t Take(uint64_t n)"), "{format:?}");
+        assert!(!cuts("uint64_t Take(uint32_t n)"), "{format:?}");
+    }
+}
+
+/// On System V a float takes no integer register, so the parameter after it
+/// is the one `esi` holds.
+#[test]
+fn a_float_before_a_parameter_leaves_it_its_register() {
+    use borer_engine::program::BinaryFormat;
+    let esi = [0x48, 0x8b, 0x07, 0x2b, 0x47, 0x08, 0x89, 0xc6]; // ASM: mov rax,[rdi]; sub eax,[rdi+8]; mov esi,eax
+    let callee = [0x48, 0x8d, 0x04, 0x37, 0xc3]; // ASM: lea rax,[rdi+rsi]; ret
+    for (proto, cut) in [
+        ("uint64_t f(uint64_t a, float d, uint64_t c)", true),
+        ("uint64_t f(uint64_t a, double d, uint64_t c)", true),
+        ("uint64_t f(uint64_t a, float d, uint32_t c)", false),
+        ("uint64_t f(uint64_t a, double d, uint32_t c)", false),
+    ] {
+        let cuts = cuts_for_own(BinaryFormat::Elf, esi, &callee, proto, "Take");
+        assert_eq!(cuts, cut, "{proto}");
+    }
+}
+
+/// A function renamed to a qualified name may be a method, so a prototype
+/// that lists no `this` proves no parameter narrow.
+#[test]
+fn a_function_renamed_to_a_method_cuts_its_argument() {
+    use borer_engine::program::BinaryFormat;
+    let callee = [0x48, 0x89, 0xc8, 0xc3]; // ASM: mov rax,rcx; ret
+    for (name, cut) in [("Report", false), ("Foo::Report", true)] {
+        let proto = "uint64_t Report(uint32_t n)";
+        let cuts = cuts_for_own(BinaryFormat::Pe, DIFFERENCE_IN_ECX, &callee, proto, name);
+        assert_eq!(cuts, cut, "{name}");
+    }
+}
+
+/// A `bool` parameter is true for any bit set, so it needs the cut whatever
+/// the body reads of it.
+#[test]
+fn a_bool_parameter_is_cut_over_a_body_that_reads_its_low_byte() {
+    use borer_engine::program::BinaryFormat;
+    let callee = [0x84, 0xc9, 0x0f, 0x94, 0xc0, 0xc3]; // ASM: test cl,cl; sete al; ret
+    for (proto, cut) in [
+        ("void Take(bool on)", true),
+        ("void Take(uint64_t on)", false),
+    ] {
+        let cuts = cuts_for_own(BinaryFormat::Pe, DIFFERENCE_IN_ECX, &callee, proto, "Take");
+        assert_eq!(cuts, cut, "{proto}");
+    }
+}
+
 /// Two calls share one declaration of the stated import and keep both arguments.
 #[test]
 fn repeated_calls_share_one_stated_import_declaration() {
