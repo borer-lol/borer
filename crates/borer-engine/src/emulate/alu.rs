@@ -273,6 +273,10 @@ impl Emulator<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod tests {
     use super::super::tests::{image, returned};
     use super::{Emulator, Stop};
