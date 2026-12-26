@@ -1350,14 +1350,9 @@ pub(super) fn exec_block(
 /// * `v` - The value.
 /// * `n` - Name resolution.
 /// * `wide` - The function returns all 64 bits of the register.
-/// * `narrow` - The register's width when a 32-bit write left it
-///   ([`Env::narrow`]): a value C computes in `unsigned int` is then
-///   rendered at 32 bits, which the write zero-extends.
+/// * `narrow` - The register's width ([`Expr::render_held`]).
 pub(super) fn returned_text(v: &Expr, n: &Names<'_>, wide: bool, narrow: Option<&u8>) -> String {
-    if n.word == 8 && narrow == Some(&32) && v.computes_uint32() {
-        return v.render_at(n, 32);
-    }
-    let text = v.render(n);
+    let text = v.render_held(n, narrow);
     if wide && known_bits(v) >> 32 == 0 && names_code(v, &text) {
         format!("(uint32_t){text}")
     } else {

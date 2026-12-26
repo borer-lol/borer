@@ -947,8 +947,9 @@ impl Expr {
     /// # Arguments
     ///
     /// * `n` - Name resolution for variables and globals.
-    pub(super) fn render_argument(&self, n: &Names<'_>) -> String {
-        let text = self.render(n);
+    /// * `narrow` - The argument register's width ([`Expr::render_held`]).
+    pub(super) fn render_argument(&self, n: &Names<'_>, narrow: Option<&u8>) -> String {
+        let text = self.render_held(n, narrow);
         if let Expr::Const(value) = self
             && text.starts_with("STATUS_")
             && crate::winconst::name(*value) == Some(text.as_str())
@@ -967,6 +968,21 @@ impl Expr {
     /// * `bits` - The destination's width.
     pub(super) fn render_at(&self, n: &Names<'_>, bits: u8) -> String {
         self.render_in(n, false, false, bits > 32).0
+    }
+
+    /// Renders the expression as C text for a reader of the whole register
+    /// that holds it: at 32 bits where a 32-bit write left it and C computes
+    /// it in `unsigned int`, which wraps there as the write does and
+    /// zero-extends as the register is.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Name resolution for variables and globals.
+    /// * `narrow` - The register's width when a write narrower than it left
+    ///   it ([`super::lift::Env::narrow`]).
+    pub(super) fn render_held(&self, n: &Names<'_>, narrow: Option<&u8>) -> String {
+        let wraps = n.word == 8 && narrow == Some(&32) && self.computes_uint32();
+        self.render_at(n, if wraps { 32 } else { 64 })
     }
 
     /// Tells whether C computes the value in `unsigned int`, and so wraps it
