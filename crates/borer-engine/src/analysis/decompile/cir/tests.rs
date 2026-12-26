@@ -110,6 +110,30 @@ fn text_that_is_not_c_stays_as_written() {
     );
 }
 
+/// A unary operator before an operand that opens with the same character
+/// keeps a space, so two signs never print as a step of the operand.
+#[test]
+fn a_repeated_sign_prints_apart() {
+    for text in [
+        "x = - -y;\n",
+        "x = - -5;\n",
+        "x = - --y;\n",
+        "x = + +y;\n",
+        "x = & &y;\n",
+        "x = y - -5;\n",
+        "x = -(-y);\n",
+        "x = -~-y;\n",
+        "x = **y;\n",
+    ] {
+        let body = build(text);
+        assert_eq!(print(&body), text);
+        let StmtKind::Expr(e) = &body.stmts[0].kind else {
+            panic!("not an expression: {text}");
+        };
+        assert!(!matches!(e.kind, ExprKind::Raw(_)), "{text}");
+    }
+}
+
 /// The checks name undeclared reads, symbols that are not identifiers and dangling gotos.
 #[test]
 fn the_checks_name_what_is_not_c() {

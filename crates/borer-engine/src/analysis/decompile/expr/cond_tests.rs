@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::isa::x86::{ConditionCode, Register};
 
-use super::{Cc, Cond, Expr, Flags, FloatWidth, IntCast, Key, Names, Op, Ty};
+use super::{Cc, Cond, Expr, Flags, FloatWidth, IntCast, Key, Names, Op, Ty, UnOp};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -773,6 +773,39 @@ fn a_stack_index_includes_the_register_parameters_without_wrapping() {
     n.stack_params = u32::MAX;
     assert_eq!(n.stack_param(8), Some(4));
     assert_eq!(n.stack_param(8 * i64::from(u32::MAX)), None);
+}
+
+/// A minus before an operand whose own text opens with one keeps it in
+/// parentheses: `--a1` would be a decrement.
+///
+/// # Panics
+///
+/// When two minus signs join, or an operand that needs no parentheses
+/// takes them.
+#[test]
+fn a_negated_negative_keeps_its_minus_signs_apart() {
+    let p = empty_image();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let n = names(&p, &a, &o);
+    let un = |op: UnOp, e: Expr| Expr::Un(op, Box::new(e));
+    let x = Expr::Var(Key::Param(0));
+    let minus = un(UnOp::Neg, x.clone());
+    for (e, want) in [
+        (minus.clone(), "-a1"),
+        (un(UnOp::Neg, minus.clone()), "-(-a1)"),
+        (un(UnOp::Neg, Expr::Const(5u64.wrapping_neg())), "-(-5)"),
+        (un(UnOp::Neg, Expr::Const(300u64.wrapping_neg())), "-(-300)"),
+        (
+            un(UnOp::Neg, Expr::FConst((-1.5f64).to_bits(), Ty::F64)),
+            "-(-1.5)",
+        ),
+        (un(UnOp::Not, minus.clone()), "~-a1"),
+        (un(UnOp::Neg, un(UnOp::Not, x.clone())), "-~a1"),
+        (Expr::Bin(Op::Sub, Box::new(x), Box::new(minus)), "a1 - -a1"),
+    ] {
+        assert_eq!(e.render(&n), want);
+    }
 }
 
 /// Every condition renders as C that means what the flags mean, and

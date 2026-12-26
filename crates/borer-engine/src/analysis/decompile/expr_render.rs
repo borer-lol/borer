@@ -1260,12 +1260,7 @@ impl Expr {
                     };
                     (format!("{f}({es})"), ATOM)
                 }
-                None => {
-                    let (es, ep) = number(e, n, hex);
-                    let es = if ep < UNARY { format!("({es})") } else { es };
-                    let sym = if *op == UnOp::Neg { "-" } else { "~" };
-                    (format!("{sym}{es}"), UNARY)
-                }
+                None => (prefixed(*op, number(e, n, hex)), UNARY),
             },
             Expr::Deref(a, ty) => {
                 if let Expr::Sp(k) = **a {
@@ -1827,6 +1822,22 @@ fn number(e: &Expr, n: &Names<'_>, hex: bool) -> (String, u8) {
             ATOM,
         ),
         _ => e.render_prec(n, hex, false),
+    }
+}
+
+/// Puts `-` or `~` before an operand's text, in parentheses when it binds
+/// looser or opens with the same sign: `--x` is a decrement.
+///
+/// # Arguments
+///
+/// * `op` - [`UnOp::Neg`] for `-`; the only other sign is `~`.
+/// * `operand` - The operand's text and precedence.
+fn prefixed(op: UnOp, (text, prec): (String, u8)) -> String {
+    let sign = if op == UnOp::Neg { '-' } else { '~' };
+    if prec < UNARY || text.starts_with(sign) {
+        format!("{sign}({text})")
+    } else {
+        format!("{sign}{text}")
     }
 }
 

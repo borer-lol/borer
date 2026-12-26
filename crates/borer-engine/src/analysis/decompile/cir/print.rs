@@ -471,6 +471,9 @@ pub(super) const fn bin_op(op: BinOp) -> &'static str {
 /// Prints an expression: binary operators spaced, unary ones and casts
 /// joined to their operand, arguments separated by `, `.
 ///
+/// A space keeps a unary `-`, `+` or `&` from reading as `--`, `++` or
+/// `&&` with the operand's own first character.
+///
 /// # Arguments
 ///
 /// * `e` - The expression.
@@ -490,7 +493,13 @@ pub(super) fn expr(e: &Expr, out: &mut String) {
                 UnOp::PreInc => "++",
                 UnOp::PreDec => "--",
             });
+            let at = out.len();
             expr(a, out);
+            if let Some([last, first @ (b'-' | b'+' | b'&')]) = out.as_bytes().get(at - 1..=at)
+                && last == first
+            {
+                out.insert(at, ' ');
+            }
         }
         ExprKind::Postfix(op, a) => {
             expr(a, out);

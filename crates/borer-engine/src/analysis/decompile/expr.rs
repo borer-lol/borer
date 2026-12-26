@@ -3784,13 +3784,21 @@ pub(super) fn unary(op: UnOp, e: Expr, bits: u8) -> Expr {
         };
         return Expr::Const(v & m);
     }
-    if let Expr::Un(inner, x) = &e
-        && *inner == op
-        && matches!(op, UnOp::Neg | UnOp::Not)
-    {
-        return (**x).clone();
+    cancelled(op, e)
+}
+
+/// Applies a unary operator, two negations or two complements in a row
+/// being the value itself.
+///
+/// # Arguments
+///
+/// * `op` - The operator.
+/// * `e` - The operand.
+fn cancelled(op: UnOp, e: Expr) -> Expr {
+    match e {
+        Expr::Un(inner, x) if inner == op && matches!(op, UnOp::Neg | UnOp::Not) => *x,
+        e => Expr::Un(op, Box::new(e)),
     }
-    Expr::Un(op, Box::new(e))
 }
 
 /// Sign-extends the low `from_bits` bits of `e` to 64 bits.
@@ -3815,7 +3823,8 @@ pub(super) fn sign_extend(e: Expr, from_bits: u8) -> Expr {
 /// their operands, so a mask keeping all of them and a sign extension from
 /// at least as many change none of them: `(int32_t)((x & 0xffffffff) + y)`
 /// is `(int32_t)(x + y)`, the shape a whole read of a `w` register leaves
-/// inside a 32-bit operation. A zero extension to 64 bits changes none of
+/// inside a 32-bit operation. A negation of a negation is the value once
+/// the cut between them is gone. A zero extension to 64 bits changes none of
 /// the low 32. Any other cast stays: from a float it converts. A mask of a
 /// float stays too, because it is the encoding; without it the
 /// cast converts the number.
@@ -3837,7 +3846,7 @@ pub(super) fn low_bits_read(e: Expr, bits: u8) -> Expr {
             Expr::Bin(op, go(a), go(b))
         }
         Expr::Bin(Op::Shl, a, s) => Expr::Bin(Op::Shl, go(a), s),
-        Expr::Un(op @ (UnOp::Neg | UnOp::Not), a) => Expr::Un(op, go(a)),
+        Expr::Un(op @ (UnOp::Neg | UnOp::Not), a) => cancelled(op, *go(a)),
         Expr::Sext(x, b) if b >= bits => low_bits_read(*x, bits),
         other => other,
     }
