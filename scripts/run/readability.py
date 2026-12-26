@@ -179,7 +179,7 @@ ABS_DEREF = re.compile(
     r"\*\s*\(\s*\w+\s*\*\s*\)\s*\(?0x[0-9a-f]{5,}|\(\(\s*\w+\s*\*\s*\)\s*\(?0x[0-9a-f]{5,}"
 )
 MASK = re.compile(r"&\s*0x(?:ff|ffff|ffffffff)\b(?!\w)")
-PARTIAL = re.compile(r"&\s*~0x(?:ff|ffff|ff00)\)\s*\|")
+PARTIAL = re.compile(r"&\s*(?:~0x(?:ff|ffff|ff00)|0xffff(?:ff00|0000|00ff))\)\s*\|")
 GOTO = re.compile(r"\bgoto\s+L_[0-9a-f]+\s*;")
 LABEL = re.compile(r"^L_[0-9a-f]+:$")
 SLOT = re.compile(r"^(?:local|home|stack|arg|var)_[0-9a-f]+$")
