@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[cfg(test)]
+impl Script<'_> {
+    /// Returns the script of a text whose first step returns a value, with
+    /// another value returned instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The value, an expression of the parameters.
+    pub(in crate::analysis::decompile) fn returning(mut self, value: Ast) -> Self {
+        if let Some(first) = self.ops.first_mut() {
+            first.step = Step::Return(Some(value));
+        }
+        self
+    }
+}
+
 /// Turns a function's statements into steps and labels.
 pub(super) struct Compiler<'t> {
     /// Each body line's tokens, or why it does not tokenize, by its index

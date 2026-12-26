@@ -121,7 +121,7 @@ pub(in crate::analysis::decompile) fn header(lines: &[&str], word: u8) -> Result
 /// # Arguments
 ///
 /// * `name` - The name.
-pub(super) fn global_name(name: &str) -> Option<(u64, CTy)> {
+pub(in crate::analysis::decompile) fn global_name(name: &str) -> Option<(u64, CTy)> {
     let (bits, hex) = name.strip_prefix('g')?.split_once('_')?;
     let ty = match bits {
         "8" => CTy::int(8, false),

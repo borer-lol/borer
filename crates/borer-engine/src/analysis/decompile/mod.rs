@@ -77,6 +77,8 @@ mod passes;
 pub mod replay;
 mod replay_a32;
 mod replay_a64;
+#[cfg(test)]
+mod retyped;
 mod rewrite;
 mod round_to_int;
 mod scenario;

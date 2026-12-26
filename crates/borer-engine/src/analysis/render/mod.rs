@@ -32,7 +32,7 @@ mod oracle;
 mod packers;
 mod partial;
 mod protection;
-mod runs;
+pub(in crate::analysis) mod runs;
 mod signature;
 mod summary;
 mod symbols;
