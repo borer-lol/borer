@@ -1618,20 +1618,7 @@ mod tests {
         propose, taint_tsv, why_tsv,
     };
     use crate::analysis::{Analysis, Overlay};
-    use crate::program::{Arch, Program, Section};
-
-    /// A 32-bit program whose one page of code at `0x1000` starts with
-    /// `code`, padded with `int3`.
-    ///
-    /// # Arguments
-    ///
-    /// * `code` - The first bytes of the page.
-    fn raw_x86(code: &[u8]) -> Program {
-        let mut bytes = vec![0xcc; 0x1000];
-        bytes[..code.len()].copy_from_slice(code);
-        let text = Section::mapped(".text", 0x1000, 0, 0x1000, false, true);
-        Program::raw(bytes, Arch::X86, 0, Some(0x1000), vec![text])
-    }
+    use crate::program::{Arch, Program};
 
     /// A layout stops following a register an untracked move or `lea`
     /// overwrites, counts each access once over both passes, prints an
@@ -1766,14 +1753,17 @@ mod tests {
     /// When a direct call reads as indirect or `edx` as an argument.
     #[test]
     fn a_32_bit_call_is_direct_and_takes_only_ecx() {
-        let p = raw_x86(&[
-            0x8b, 0x41, 0x04, // ASM: mov eax,[ecx+4]
-            0x8d, 0x51, 0x08, // ASM: lea edx,[ecx+8]
-            0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x1010
-            0xc3, // ASM: ret
-            0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 padding
-            0xc3, // ASM: ret
-        ]);
+        let p = Program::raw_page(
+            Arch::X86,
+            &[
+                0x8b, 0x41, 0x04, // ASM: mov eax,[ecx+4]
+                0x8d, 0x51, 0x08, // ASM: lea edx,[ecx+8]
+                0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x1010
+                0xc3, // ASM: ret
+                0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 padding
+                0xc3, // ASM: ret
+            ],
+        );
         let a = Analysis::compute(&p);
         let o = Overlay::default();
         let layout = layout_tsv(&p, &a, &o, "0x1000").expect("a layout");
