@@ -1123,9 +1123,8 @@ pub(super) fn unmask_write(
 pub(super) fn float_names(lines: &[String]) -> BTreeSet<String> {
     let params = (lines.iter())
         .find(|l| l.starts_with("// signature: "))
-        .map_or_default(|l| signature_params(l))
+        .map_or_default(|l| float_params(l))
         .into_iter()
-        .filter(|(_, ty)| matches!(ty.as_str(), "float" | "double"))
         .map(|(name, _)| name);
     let locals = lines
         .iter()
