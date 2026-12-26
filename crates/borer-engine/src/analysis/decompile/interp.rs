@@ -57,6 +57,9 @@ use crate::program::{Program, SymbolKind};
 mod compile;
 pub(super) mod header;
 mod names;
+mod unset;
+
+pub(crate) use unset::Unset;
 
 use header::global_name;
 use names::resolve_names;
@@ -333,9 +336,8 @@ pub(crate) enum End {
     Callee(String, Stop),
     /// Something this reader does not run.
     Unchecked(String),
-    /// A read ISO C does not define, in [`Mode::Iso`]: a variable or a
-    /// local's byte no line set, or a name the text never declares.
-    Refused(String),
+    /// A read ISO C does not define, in [`Mode::Iso`].
+    Refused(Unset),
 }
 
 /// What running the text on one input did.
@@ -2196,10 +2198,10 @@ impl Running<'_, '_> {
                 ty: CTy::of(Base::Float(64)),
             }),
             _ if named_register(n).is_some() || n.starts_with("xmm") || n.starts_with("st") => {
-                let why = format!("`{n}` is read, and the text never declares or sets it");
+                let unset = Unset::Register(n.to_owned());
                 match self.s.mode {
-                    Mode::Machine => unchecked(why),
-                    Mode::Iso => Err(End::Refused(why)),
+                    Mode::Machine => unchecked(unset.to_string()),
+                    Mode::Iso => Err(End::Refused(unset)),
                 }
             }
             "NULL" | "nullptr" => Ok(self.int(0, CTy::int(self.word(), false))),
@@ -2226,10 +2228,7 @@ impl Running<'_, '_> {
     /// A fault when its stack slot is unbacked.
     fn parameter(&mut self, i: usize) -> Eval<Val> {
         if self.s.mode == Mode::Iso {
-            return Err(End::Refused(format!(
-                "`a{}` is read, and the signature does not list it",
-                i + 1
-            )));
+            return Err(End::Refused(Unset::Parameter(i + 1)));
         }
         let word = CTy::int(self.word(), false);
         if i < self.s.passing.conv.args.len() {
@@ -2270,9 +2269,7 @@ impl Running<'_, '_> {
                     && self.s.inputs.get(k) == Some(&false)
                 {
                     let name = self.s.cells.get(k).map_or("?", |c| c.0.as_str());
-                    return Err(End::Refused(format!(
-                        "`{name}` is read before any line sets it"
-                    )));
+                    return Err(End::Refused(Unset::Variable(name.to_owned())));
                 }
                 Ok(Val {
                     bits: self.vals.get(k).copied().unwrap_or(0),
@@ -2293,9 +2290,7 @@ impl Running<'_, '_> {
                                 return unchecked(format!("a read of {why}"));
                             }
                             if a >= self.s.objects.0 && a < self.s.objects.1 {
-                                return Err(End::Refused(format!(
-                                    "a byte of a local at {a:#x} is read before any line writes it"
-                                )));
+                                return Err(End::Refused(Unset::Local(a)));
                             }
                             if self.handed.is_some_and(|h| a >= h && a < self.s.entry_sp) {
                                 return unchecked(
