@@ -65,7 +65,7 @@ fn forbid_borrowed<L: Lifter>(st: &mut Emit<'_, L>, i: usize, then: &Region, els
 /// continues (`goto` to its successor, which the cleanup drops when the text
 /// continues there anyway); a condition folded to a constant (a plain
 /// `goto`); a branch whose two sides meet at once (the condition decides
-/// nothing); a `while`/`for` ([`try_while`]), where statements in the header
+/// nothing); a `while` ([`try_while`]), where statements in the header
 /// run before every test of the condition, so they are written again after
 /// the body, or the loop becomes `while (1) { header; if (!cond) break; ...}`
 /// when the body contains a `continue` that would skip that copy; a loop
@@ -81,9 +81,7 @@ fn forbid_borrowed<L: Lifter>(st: &mut Emit<'_, L>, i: usize, then: &Region, els
 /// inside the arms and neither arm's text still jumps to it); and
 /// finally the explicit branch, inverted when the jump target is the next
 /// block the text will emit so the text falls through into it. After a
-/// structure the text jumps to the join explicitly. `for` sugar applies when
-/// `v = init;` sits within the four lines before, the body ends with
-/// `v += 1;`, and the condition's left side is exactly `v`.
+/// structure the text jumps to the join explicitly.
 ///
 /// # Arguments
 ///
@@ -268,68 +266,9 @@ pub(super) fn emit_block<L: Lifter>(
             buf.push_str(l);
             buf.push('\n');
         }
-        let var = match &guard {
-            Guard::One(c, None) => match &c.flags {
-                Flags::Cmp(Expr::Var(v), _, _) => Some(names.key(*v)),
-                _ => None,
-            },
-            Guard::One(_, Some(_)) | Guard::Or(..) | Guard::And(..) => None,
-        };
-        let mut for_sugar = false;
-        if let Some(v) = var
-            && header_lines.is_empty()
-        {
-            let inc = format!("{v} += 1;");
-            let init_of = format!("{v} = ");
-            let body_wo_nl = buf.trim_end_matches('\n');
-            let body_last = body_wo_nl.rfind('\n').map_or(0, |at| at + 1);
-            let body_has_inc = body_wo_nl[body_last..] == inc;
-            let bytes = out.as_bytes();
-            let mut line_end = bytes.len();
-            if line_end > 0 && bytes[line_end - 1] == b'\n' {
-                line_end -= 1;
-            }
-            let mut splice: Option<(usize, usize, String)> = None;
-            for _ in 0..4 {
-                if line_end == 0 {
-                    break;
-                }
-                let start = bytes[..line_end]
-                    .iter()
-                    .rposition(|&b| b == b'\n')
-                    .map_or(0, |at| at + 1);
-                if let Some(val) = out[start..line_end]
-                    .strip_prefix(&init_of)
-                    .and_then(|r| r.strip_suffix(';'))
-                {
-                    splice = Some((start, line_end, val.to_owned()));
-                    break;
-                }
-                if start == 0 {
-                    break;
-                }
-                line_end = start - 1;
-            }
-            if body_has_inc && let Some((start, end, init)) = splice {
-                out.replace_range(start..end + 1, "");
-                let body_wo_inc = &buf[..body_wo_nl.len()];
-                let _ = writeln!(out, "for ({v} = {init}; {cond}; {v} += 1) {{");
-                for l in body_wo_inc.lines() {
-                    if !l.is_empty() {
-                        out.push_str("  ");
-                    }
-                    out.push_str(l);
-                    out.push('\n');
-                }
-                out.push_str("}\n");
-                for_sugar = true;
-            }
-        }
-        if !for_sugar {
-            let _ = writeln!(out, "while ({cond}) {{");
-            out.push_str(&indent(&buf));
-            out.push_str("}\n");
-        }
+        let _ = writeln!(out, "while ({cond}) {{");
+        out.push_str(&indent(&buf));
+        out.push_str("}\n");
         let _ = writeln!(out, "{}", goto(st.start(exit)));
         return exit;
     }
