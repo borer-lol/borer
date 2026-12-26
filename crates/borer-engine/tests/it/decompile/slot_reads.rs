@@ -7,7 +7,7 @@ use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
 
 use super::overlaps::{holds_lines, lifted, lifted_words, ordered};
 use super::program64_with_imports;
-use crate::decompiled::{program64, program64_with_data, replays_clean};
+use crate::decompiled::{program64, program64_with_data, replays_clean, runs_agree};
 use crate::raw;
 
 /// A callee handed what a slot holds knows nothing of the slot, so a value
@@ -1267,4 +1267,113 @@ fn a_stack_word_a_later_double_covers_is_not_stored() {
     ]);
     ordered(&text, "sub_401030(7, 9)", "sub_401040(1, ");
     assert!(!text.contains("local_0 = 9;"), "{text}");
+}
+
+/// A callee that sets the four dwords at `rcx` to 7, 1, 5 and 1.
+const FILL: [u8; 28] = [
+    0xc7, 0x01, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rcx],7
+    0xc7, 0x41, 0x04, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rcx+4],1
+    0xc7, 0x41, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [rcx+8],5
+    0xc7, 0x41, 0x0c, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rcx+0xc],1
+    0xc3, // ASM: ret
+];
+
+/// Returns the text of an x64 function beside a callee at `0x140001040`,
+/// after it ran as the binary does.
+///
+/// # Arguments
+///
+/// * `code` - The function's code, at most `0x40` bytes.
+/// * `callee` - The callee's code.
+fn agrees_beside(code: &[u8], callee: &[u8]) -> String {
+    let mut code = code.to_vec();
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend(callee);
+    runs_agree(&program64(&code), 0x1_4000_1000)
+}
+
+/// The low dword of a slot declared 16 bytes wide is read through its
+/// address.
+#[test]
+fn a_dword_of_a_16_byte_slot_agrees_with_the_emulator() {
+    let text = agrees_beside(
+        &[
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0xe8, 0x2a, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x83, 0x7c, 0x24, 0x20, 0x07, // ASM: cmp dword [rsp+0x20],7
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ],
+        &FILL,
+    );
+    assert!(text.contains("*(uint32_t*)&local_10 == 7"), "{text}");
+}
+
+/// A double stored over the low half of a 16-byte slot leaves the upper
+/// half as it was.
+#[test]
+fn a_double_over_a_16_byte_slot_agrees_with_the_emulator() {
+    let text = runs_agree(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x58, // ASM: sub rsp,0x58
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x28, // ASM: movups [rsp+0x28],xmm0
+            0xf2, 0x0f, 0x10, 0x09, // ASM: movsd xmm1,[rcx]
+            0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x28, // ASM: movsd [rsp+0x28],xmm1
+            0x48, 0x8d, 0x4c, 0x24, 0x28, // ASM: lea rcx,[rsp+0x28]
+            0xe8, 0x05, 0x00, 0x00, 0x00, // ASM: call 0x140001025
+            0x48, 0x83, 0xc4, 0x58, // ASM: add rsp,0x58
+            0xc3, // ASM: ret
+            0x48, 0xc7, 0x01, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],5
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("\n*(double*)&local_28 = "), "{text}");
+}
+
+/// Sixteen bytes stored over a slot declared 8 bytes wide reach the slot
+/// above it.
+#[test]
+fn a_16_byte_store_over_a_qword_slot_agrees_with_the_emulator() {
+    let text = agrees_beside(
+        &[
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x48, 0x89, 0x4c, 0x24, 0x20, // ASM: mov [rsp+0x20],rcx
+            0x48, 0x89, 0x4c, 0x24, 0x28, // ASM: mov [rsp+0x28],rcx
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0xe8, 0x28, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x0f, 0x57, 0xc0, // ASM: xorps xmm0,xmm0
+            0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0xe8, 0x16, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ],
+        &[
+            0x48, 0xff, 0x41, 0x08, // ASM: inc qword [rcx+8]
+            0xc3, // ASM: ret
+        ],
+    );
+    assert!(text.contains("*(uint128_t*)&local_10 = 0;"), "{text}");
+}
+
+/// Sixteen bytes read from the stack arguments are the fifth and the sixth.
+#[test]
+fn a_16_byte_read_of_a_stack_argument_takes_the_next_one_with_it() {
+    let text = lifted(
+        &program64(&[
+            0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movups xmm0,[rsp+0x28]
+            0x0f, 0x11, 0x01, // ASM: movups [rcx],xmm0
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("= *(uint128_t*)&a5;"), "{text}");
 }
