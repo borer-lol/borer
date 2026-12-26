@@ -156,11 +156,11 @@ pub(super) fn unsigned_left(
     word: i64,
     cast: impl FnOnce(&str) -> String,
 ) -> String {
-    let word = if word == 4 { Ty::U32 } else { Ty::U64 };
-    let from = signed_cast(l).unwrap_or(word);
+    let word_ty = if word == 4 { Ty::U32 } else { Ty::U64 };
+    let from = signed_cast(l).unwrap_or(word_ty);
     let ls = cast(from.name());
-    if op != Op::Shr && from != word && signed_text(r) {
-        format!("({}){ls}", word.name())
+    if op != Op::Shr && from != word_ty && signed_text(r, word) {
+        format!("({}){ls}", word_ty.name())
     } else {
         ls
     }

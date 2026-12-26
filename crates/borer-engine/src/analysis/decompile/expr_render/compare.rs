@@ -65,7 +65,9 @@ pub(super) fn compare(
             } else {
                 format!("({}){text}", signed_ty(bits))
             }
-        } else if (!signed && !matches!(rel, "==" | "!=") && (signed_text(e) || int_difference(e)))
+        } else if (!signed
+            && !matches!(rel, "==" | "!=")
+            && (signed_text(e, n.word) || int_difference(e)))
             || (i64::from(bits) < n.word * 8 && value_bits(e) > u64::from(bits))
         {
             format!("({}){}", Ty::from_bits(bits).name(), shown(e, UNARY))
