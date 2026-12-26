@@ -126,7 +126,7 @@ impl Exec<'_, '_> {
                 }
                 match value {
                     Some(e) if passed => {
-                        out.push(self.argument_text(target, i, &e, None));
+                        out.push(self.argument_text(target, i, (&e, None), None));
                         if emit {
                             values.push((ArgAt::Reg(*r), e));
                         }
@@ -158,17 +158,7 @@ impl Exec<'_, '_> {
                 continue;
             };
             let k = Key::Reg(r);
-            let value = match self.env.vals.get(&k) {
-                Some(Expr::Var(Key::Slot(o)))
-                    if self.env.slot_bits.get(o).is_some_and(|b| *b <= 32) =>
-                {
-                    Some(Expr::Var(Key::Slot(*o)))
-                }
-                Some(_) if r.is_gpr() && target.is_some_and(|t| reads_whole(self.ctx, t, r)) => {
-                    Some(self.full_value(k))
-                }
-                held => held.cloned(),
-            };
+            let value = self.env.vals.get(&k).cloned();
             self.note_escape(value.as_ref().unwrap_or(&Expr::Var(k)));
             if self.call_through == Some(r) {
                 open = false;
@@ -185,9 +175,10 @@ impl Exec<'_, '_> {
             match value {
                 Some(e) => {
                     let e = strip_own_merge(&e, r);
-                    out.push(self.argument_text(target, out.len(), &e, Some(k)));
+                    let cut = self.cut_argument(target, out.len(), &e, k);
+                    out.push(self.argument_text(target, out.len(), (&e, cut.as_ref()), Some(k)));
                     if emit {
-                        values.push((ArgAt::Reg(r), e));
+                        values.push((ArgAt::Reg(r), cut.unwrap_or(e)));
                     }
                 }
                 None if takes == Some(true) && self.later_argument_binds(i, floats) => {
@@ -217,7 +208,7 @@ impl Exec<'_, '_> {
             passed.is_some_and(|c| usize::try_from(c).is_ok_and(|c| rendered.shown < c));
         if open {
             for e in &stack {
-                out.push(self.argument_text(target, out.len(), e, None));
+                out.push(self.argument_text(target, out.len(), (e, None), None));
             }
             if emit && let Some(sp) = self.env.sp {
                 let first = if self.forwarding { word } else { 0 } + self.ctx.conv.shadow;
@@ -1942,15 +1933,10 @@ impl Exec<'_, '_> {
             .is_none()
             .then(|| self.through_register(instr))
             .flatten();
-        self.arity_floor = match &virt {
-            Some(v) => self.family_arity(&v.class, v.slot),
-            None => 0,
-        };
-        self.receiver = match &virt {
-            Some(v) => Some(v.receiver.clone()),
-            None if direct.is_none() => self.vtable_shape(instr).map(|(recv, _)| recv),
-            None => None,
-        };
+        self.arity_floor = virt
+            .as_ref()
+            .map_or(0, |v| self.family_arity(&v.class, v.slot));
+        self.note_receiver(instr, direct, virt.as_ref());
         let (mut args, mut rendered, mut values) = self.args_for(reached);
         let outputs = self.com_outputs(instr, reached);
         if let x87::Call::Helper(e) = x87 {
@@ -2002,11 +1988,7 @@ impl Exec<'_, '_> {
                 self.virtual_target(instr)
                     .filter(|now| now.entry == v.entry)
             });
-            self.receiver = match &virt {
-                Some(v) => Some(v.receiver.clone()),
-                None if direct.is_none() => self.vtable_shape(instr).map(|(recv, _)| recv),
-                None => None,
-            };
+            self.note_receiver(instr, direct, virt.as_ref());
             (args, _, values) = self.args_for(reached);
             virt
         } else {
@@ -2028,6 +2010,7 @@ impl Exec<'_, '_> {
         self.arity_floor = 0;
         self.call_through = None;
         self.receiver = None;
+        self.indirect = false;
         self.type_slot_arguments(target);
         let arg0_class = self.arg_class(0);
         let callee = match virt.as_ref().filter(|v| !v.pure) {
@@ -2665,6 +2648,23 @@ impl Exec<'_, '_> {
         })
     }
 
+    /// Notes whether the call whose arguments are read next is direct, and
+    /// the object it is made on.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The call.
+    /// * `direct` - The callee's entry when the call is direct.
+    /// * `virt` - The virtual method the call resolves to.
+    fn note_receiver(&mut self, instr: &Instruction, direct: Option<u64>, virt: Option<&Virtual>) {
+        self.indirect = direct.is_none();
+        self.receiver = match virt {
+            Some(v) => Some(v.receiver.clone()),
+            None if self.indirect => self.vtable_shape(instr).map(|(recv, _)| recv),
+            None => None,
+        };
+    }
+
     /// Decomposes a call through a vtable.
     ///
     /// `call [vptr + k]` (or through a register holding that load) with
@@ -2705,50 +2705,6 @@ impl Exec<'_, '_> {
         }
         Some((*recv, usize::try_from(k / word).ok()?))
     }
-}
-
-/// Most instructions [`reads_whole`] reads from a callee's entry.
-const WHOLE_SCAN: usize = 16;
-
-/// Tells whether a direct callee's first use of an argument register reads
-/// all of it, its upper half included.
-///
-/// The entry's straight-line instructions are read up to the first that
-/// touches the register, a branch, or [`WHOLE_SCAN`] of them: Rust's debug
-/// code spills a `usize` it was handed whole (`mov [rsp+38h], rcx`), where a
-/// 32-bit parameter is read or spilled as `ecx`.
-///
-/// # Arguments
-///
-/// * `ctx` - The program and the decoder.
-/// * `target` - The callee's entry.
-/// * `r` - The argument register.
-fn reads_whole(ctx: &Ctx<'_>, target: u64, r: Register) -> bool {
-    let full = r.full_register();
-    let mut factory = InstructionInfoFactory::new();
-    let mut va = target;
-    for _ in 0..WHOLE_SCAN {
-        let Some(i) = ctx.decode(va) else {
-            return false;
-        };
-        if let Some(u) = factory
-            .info(&i)
-            .used_registers()
-            .iter()
-            .find(|u| u.register().full_register() == full)
-        {
-            return u.register() == full
-                && matches!(
-                    u.access(),
-                    OpAccess::Read | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-                );
-        }
-        if i.flow_control() != FlowControl::Next {
-            return false;
-        }
-        va = i.next_ip();
-    }
-    false
 }
 
 /// Tells whether any rendered argument names a variable, as a whole word.

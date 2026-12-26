@@ -65,6 +65,7 @@ pub(crate) mod line;
 mod literal;
 mod liveness;
 mod loops;
+mod low_reads;
 mod masks;
 mod mir;
 mod opaque;

@@ -569,6 +569,7 @@ pub(in crate::analysis::decompile) fn shape(
         passed: Some(0),
         placement,
         stated_short: None,
+        low_only: 0,
         float_mask: Some(floats),
     }
 }

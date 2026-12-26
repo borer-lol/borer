@@ -973,6 +973,9 @@ pub(super) struct Exec<'c, 'a> {
     /// it carries the first argument whether or not the caller set it for
     /// this call (`mov rax, [rcx]; call [rax+8]` passes the `rcx` it read).
     receiver: Option<Expr>,
+    /// The call being lifted goes through a pointer: what it resolves to is
+    /// the static class's method, which an override may replace.
+    indirect: bool,
     /// The volatile registers the callee of the call being lifted leaves as
     /// it found them ([`preserved_volatiles`]): their values survive it.
     preserved: Vec<Key>,
@@ -1097,6 +1100,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             arity_floor: 0,
             call_through: None,
             receiver: None,
+            indirect: false,
             preserved: Vec::new(),
             written_here: RegSet::default(),
             flag_src: None,

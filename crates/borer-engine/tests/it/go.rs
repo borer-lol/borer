@@ -570,22 +570,33 @@ fn two_conventions_elf() -> Program {
         (0x10, &[0xe8, 0x0b, 0, 0, 0, 0xc3]),    // ASM: call 0x1020; ret
         (0x20, &[0xb8, 7, 0, 0, 0, 0xc3]),       // ASM: mov eax,7; ret
     ];
-    for (at, bytes) in code {
+    go_program(
+        &mut text,
+        &code,
+        UNLISTED,
+        pclntab(&[(0x00, "main.sum")], 0x26),
+    )
+}
+
+/// Loads a Go executable: code at 0x1000 and its function table at 0x2000.
+///
+/// # Arguments
+///
+/// * `text` - The text section, padding where no code is laid down.
+/// * `code` - The code, as `(offset from the text, bytes)`.
+/// * `entry` - The entry point.
+/// * `table` - The function table.
+fn go_program(text: &mut [u8], code: &[(usize, &[u8])], entry: u64, table: Vec<u8>) -> Program {
+    for &(at, bytes) in code {
         text[at..at + bytes.len()].copy_from_slice(bytes);
     }
     let bytes = elfgen::build(
         ET_EXEC,
         EM_X86_64,
-        UNLISTED,
+        entry,
         &[
-            Sec::new(".text", PROGBITS, AX, 0x1000, text),
-            Sec::new(
-                ".gopclntab",
-                PROGBITS,
-                A,
-                0x2000,
-                pclntab(&[(0x00, "main.sum")], 0x26),
-            ),
+            Sec::new(".text", PROGBITS, AX, 0x1000, text.to_vec()),
+            Sec::new(".gopclntab", PROGBITS, A, 0x2000, table),
         ],
     );
     Program::from_bytes(std::path::PathBuf::from("go.elf"), bytes).expect("the image loads")
@@ -614,6 +625,31 @@ fn a_callee_keeps_the_same_registers_whichever_caller_is_read_first() {
     assert!(go.contains(" + a1;") && !go.contains("rbx"), "{go}");
     assert_eq!(go_second, go);
     assert_eq!(unlisted_first, unlisted);
+}
+
+/// Go hands results back in its argument registers, so a function that only
+/// tests `ebx` still returns all of the `rax` it was given.
+///
+/// `main.main` hands on the low half of `[a2] - [a2+8]`, which C computes in
+/// 64 bits, so the text cuts it. No other register holds the difference, so
+/// it stays in the call and no `uint32_t` local cuts it instead.
+#[test]
+fn a_go_function_returns_its_argument_whole() {
+    let mut text = vec![0xccu8; 0x28];
+    let code: [(usize, &[u8]); 6] = [
+        (0x00, &[0x48, 0x8b, 0x03]),          // ASM: mov rax,[rbx]
+        (0x03, &[0x2b, 0x43, 0x08]),          // ASM: sub eax,[rbx+8]
+        (0x06, &[0xe8, 0x15, 0, 0, 0, 0xc3]), // ASM: call 0x1020; ret
+        (0x20, &[0x85, 0xdb]),                // ASM: test ebx,ebx
+        (0x22, &[0x75, 0x03]),                // ASM: jne 0x1027
+        (0x24, &[0x31, 0xc0, 0xc3, 0xc3]),    // ASM: xor eax,eax; ret; ret
+    ];
+    let funcs = [(0x00, "main.main"), (0x20, "main.pick")];
+    let p = go_program(&mut text, &code, MAIN, pclntab(&funcs, 0x28));
+    let shown = decompile(&p, &Analysis::compute(&p), &Overlay::default(), MAIN);
+    let shown = shown.expect("main.main decompiles");
+    assert!(shown.contains("main_pick("), "{shown}");
+    assert!(shown.contains("& 0xffffffff, a2)"), "{shown}");
 }
 
 /// Go's build information reads high only with a pclntab or Go symbols.
