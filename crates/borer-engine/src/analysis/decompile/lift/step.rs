@@ -751,10 +751,9 @@ impl Exec<'_, '_> {
                     _ => l,
                 };
                 let r = match (op, self.val(instr, 1)) {
-                    (Op::Shl | Op::Shr | Op::Sar, r) if bits < 64 => {
-                        fold(Op::And, r, Expr::Const(31), bits)
+                    (Op::Shl | Op::Shr | Op::Sar, r) => {
+                        fold(Op::And, r, Expr::Const(count_mask(bits)), bits)
                     }
-                    (Op::Shl | Op::Shr | Op::Sar, Expr::Const(n)) => Expr::Const(n & 0x3f),
                     (_, r) => bits::subtrahend(op, &l, r, bits),
                 };
                 let (l, r) = if bits == 64 && self.bitness() == 64 {
@@ -1518,10 +1517,9 @@ impl Exec<'_, '_> {
     /// * `v` - The rotated value.
     /// * `bits` - Operand width.
     fn rotate_flags(&self, mn: Mnemonic, count: &Expr, v: &Expr, bits: u8) -> Flags {
-        let count_mask = if bits == 64 { 0x3f } else { 0x1f };
         let needed = self.flags_needed;
         match count {
-            Expr::Const(n) if n & count_mask == 0 => self.flags.clone(),
+            Expr::Const(n) if n & count_mask(bits) == 0 => self.flags.clone(),
             Expr::Const(_) if needed & !RflagsBits::CF == 0 => {
                 let at = if mn == Mnemonic::Rol {
                     0
@@ -1778,8 +1776,8 @@ impl Exec<'_, '_> {
     /// * `mn` - `Shld` or `Shrd`.
     /// * `bits` - Operand width in bits.
     fn double_shift(&mut self, instr: &Instruction, mn: Mnemonic, bits: u8) {
-        let mask_cnt = if bits == 64 { 0x3f } else { 0x1f };
-        let cnt = fold(Op::And, self.val(instr, 2), Expr::Const(mask_cnt), bits);
+        let cnt = self.val(instr, 2);
+        let cnt = fold(Op::And, cnt, Expr::Const(count_mask(bits)), bits);
         if bits == 16 && matches!(cnt, Expr::Const(n) if n > 16) {
             self.unmodeled(instr);
             return;

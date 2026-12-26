@@ -69,7 +69,7 @@ pub(in crate::analysis::decompile) use regs::LiveRegs;
 use regs::{RegSet, Written, access_keeps};
 pub(in crate::analysis::decompile) use shared::*;
 pub(in crate::analysis::decompile) use shifts::flags_always_written;
-use shifts::{count_flags, double_shift_value, shift_flags};
+use shifts::{count_flags, count_mask, double_shift_value, shift_flags};
 pub(in crate::analysis::decompile) use state::is_register;
 pub(in crate::analysis::decompile) use stated::*;
 

@@ -1277,6 +1277,63 @@ fn a_logical_shift_of_all_ones_shifts_in_zeros() {
     assert!(text.contains("0xffffffffffffffff >> "), "{text}");
 }
 
+/// A 64-bit shift by a computed count takes its low six bits, which the
+/// text spells: C leaves a count of 64 or more undefined.
+#[test]
+fn a_64_bit_shift_by_a_computed_count_is_masked_to_six_bits() {
+    for code in [
+        &[
+            0xf7, 0xd1, // ASM: not ecx
+            0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // ASM: mov rax,-1
+            0x48, 0xd3, 0xe8, // ASM: shr rax,cl
+            0xc3, // ASM: ret
+        ][..],
+        &[
+            0xf7, 0xd9, // ASM: neg ecx
+            0x83, 0xc1, 0x41, // ASM: add ecx,0x41
+            0x48, 0x8b, 0xc2, // ASM: mov rax,rdx
+            0x48, 0xd3, 0xe0, // ASM: shl rax,cl
+            0xc3, // ASM: ret
+        ],
+        &[
+            0x83, 0xc1, 0x07, // ASM: add ecx,7
+            0x48, 0x8b, 0xc2, // ASM: mov rax,rdx
+            0x48, 0xd3, 0xf8, // ASM: sar rax,cl
+            0xc3, // ASM: ret
+        ],
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains("& 0x3f)"), "{text}");
+    }
+}
+
+/// A count known to be below 64 takes no mask of its own.
+#[test]
+fn a_64_bit_shift_by_a_count_in_range_takes_no_second_mask() {
+    for (code, expected) in [
+        (
+            &[
+                0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+                0x48, 0xc1, 0xe0, 0x05, // ASM: shl rax,5
+                0xc3, // ASM: ret
+            ][..],
+            "a1 << 5;",
+        ),
+        (
+            &[
+                0x83, 0xe1, 0x07, // ASM: and ecx,7
+                0x48, 0x8b, 0xc2, // ASM: mov rax,rdx
+                0x48, 0xd3, 0xe0, // ASM: shl rax,cl
+                0xc3, // ASM: ret
+            ],
+            "a2 << (a1 & 7);",
+        ),
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
 /// A byte loaded and compared after a subtraction compares unsigned, as
 /// the machine does.
 ///

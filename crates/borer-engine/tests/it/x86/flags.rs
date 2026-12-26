@@ -420,6 +420,20 @@ fn a_64_bit_shift_count_masks_to_six_bits_agrees_with_the_emulator() {
     }
 }
 
+/// A 64-bit shift by `cl` takes six bits of it: `shr rax, cl` with `cl` the
+/// complement of a small count shifts by what is left of it below 64.
+#[test]
+fn a_64_bit_shift_by_a_count_past_the_width_agrees_with_the_emulator() {
+    for shift in [0xe0, 0xe8, 0xf8] {
+        agrees_with_the_emulator_64(&[
+            0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx, 3
+            0x2b, 0xca, // ASM: sub ecx, edx
+            0x48, 0xd3, shift, // ASM: shl, shr or sar rax, cl
+            0xc3,  // ASM: ret
+        ]);
+    }
+}
+
 /// A block that opens with a shift by `cl` still reads inherited flags.
 ///
 /// `jl` after `sub edx, 1; jmp B; B: shl eax, cl` with `cl` cleared is the
