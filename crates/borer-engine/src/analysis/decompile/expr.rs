@@ -28,6 +28,7 @@ pub(super) use super::expr_render::{
     Names, TEB_FIELDS, a64_code, a64_reg, bare, compact_literal, negative_magnitude, render_const,
 };
 pub(super) use cast::{CastKind, FloatCast, FloatWidth, IntCast, Sign, signed_ty};
+pub(super) use flags::{Step, Stepped};
 
 /// A text variable: something the emitted pseudo-C can name and assign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -523,10 +524,13 @@ pub(super) enum Flags {
     /// carry out of `adc`/`sbb` (whose OF is not modeled).
     Carry(Expr),
     /// A result and a carry of its own: the value the ZF/SF conditions read,
-    /// as [`Flags::Result`], and CF, as [`Flags::Carry`]. A shift by a
-    /// constant leaves the bit shifted out last, `inc` and `dec` the carry
-    /// from before them.
+    /// as [`Flags::Result`], and CF, as [`Flags::Carry`]: the bit a shift by
+    /// a constant shifted out last, or the carry `inc` and `dec` kept.
     Shift(Expr, u8, Expr),
+    /// The count `inc` or `dec` left and the carry it kept. The lifter holds
+    /// these between instructions and blocks. No [`Cond`] does: it holds
+    /// what [`Flags::asked`] returns.
+    Step(Stepped),
     /// The condition code holds exactly when the value is nonzero: the
     /// truth a join's predecessors each computed into one shared temporary.
     Truth(Expr, Cc),
@@ -542,24 +546,6 @@ impl Flags {
     /// * `pred` - Predicate over the variables read.
     pub(super) fn any_var(&self, pred: &dyn Fn(Key) -> bool) -> bool {
         self.any_operand(&|e| e.any_var(pred))
-    }
-
-    /// Tells whether any operand satisfies `pred`, the left one asked first.
-    ///
-    /// # Arguments
-    ///
-    /// * `pred` - Predicate over the operands.
-    fn any_operand(&self, pred: &dyn Fn(&Expr) -> bool) -> bool {
-        match self {
-            Flags::Cmp(l, r, _)
-            | Flags::Float(l, r, _)
-            | Flags::FCmp(_, l, r, _)
-            | Flags::Test(l, r, _)
-            | Flags::Add(l, r, _) => pred(l) || pred(r),
-            Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => pred(e),
-            Flags::Shift(e, _, c) => pred(e) || pred(c),
-            Flags::Unknown => false,
-        }
     }
 
     /// Returns the float compare predicate a condition code asks of these
@@ -603,6 +589,7 @@ impl Flags {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
+            | Flags::Step(_)
             | Flags::Truth(..)
             | Flags::Unknown => None,
         }
@@ -1009,7 +996,7 @@ impl Cond {
             | Flags::Add(l, r, _) => min_opt(l.frame_read_base(held), r.frame_read_base(held)),
             Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.frame_read_base(held),
             Flags::Shift(e, _, c) => min_opt(e.frame_read_base(held), c.frame_read_base(held)),
-            Flags::Unknown => None,
+            Flags::Step(_) | Flags::Unknown => None,
         }
     }
 
@@ -1023,7 +1010,7 @@ impl Cond {
             | Flags::Add(l, r, _) => min_opt(l.min_sp(), r.min_sp()),
             Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.min_sp(),
             Flags::Shift(e, _, c) => min_opt(e.min_sp(), c.min_sp()),
-            Flags::Unknown => None,
+            Flags::Step(_) | Flags::Unknown => None,
         }
     }
 
@@ -1046,6 +1033,7 @@ impl Cond {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
+            | Flags::Step(_)
             | Flags::Truth(..)
             | Flags::Unknown => None,
         }
@@ -1140,6 +1128,7 @@ impl Cond {
             | Flags::Test(..)
             | Flags::Add(..)
             | Flags::Carry(_)
+            | Flags::Step(_)
             | Flags::Truth(..)
             | Flags::Unknown => None,
         }
@@ -1155,7 +1144,7 @@ impl Cond {
             | Flags::Add(l, r, _) => l.size() + r.size(),
             Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => e.size(),
             Flags::Shift(e, _, c) => e.size() + c.size(),
-            Flags::Unknown => 1,
+            Flags::Step(_) | Flags::Unknown => 1,
         }
     }
 
@@ -1260,13 +1249,8 @@ impl Cond {
                 };
             }
             Flags::Truth(Expr::Const(c), tcc) => {
-                return if self.cc == *tcc {
-                    Some(*c != 0)
-                } else if self.cc == tcc.invert() {
-                    Some(*c == 0)
-                } else {
-                    None
-                };
+                let own = self.cc == *tcc;
+                return (own || self.cc == tcc.invert()).then_some(own == (*c != 0));
             }
             Flags::Cmp(..)
             | Flags::Float(..)
@@ -1275,6 +1259,7 @@ impl Cond {
             | Flags::Result(..)
             | Flags::Add(..)
             | Flags::Carry(_)
+            | Flags::Step(_)
             | Flags::Truth(..)
             | Flags::Unknown => return None,
         };
@@ -2157,7 +2142,7 @@ fn invokes(e: &Expr) -> bool {
             | Flags::Add(l, r, _) => invokes(l) || invokes(r),
             Flags::Result(v, _) | Flags::Carry(v) | Flags::Truth(v, _) => invokes(v),
             Flags::Shift(v, _, bit) => invokes(v) || invokes(bit),
-            Flags::Unknown => false,
+            Flags::Step(_) | Flags::Unknown => false,
         },
         Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => false,
     }

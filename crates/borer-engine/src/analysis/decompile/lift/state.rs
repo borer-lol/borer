@@ -1795,7 +1795,7 @@ impl<'a> Exec<'_, 'a> {
         self.flags = match op {
             _ if self.zero_or_sign_only() => Flags::Result(new, bits),
             _ if self.carry_read && matches!(instr.mnemonic(), Mnemonic::Inc | Mnemonic::Dec) => {
-                self.keep_carry(new, bits)
+                self.keep_carry(instr.mnemonic(), new, bits)
             }
             Mnemonic::Add => Flags::Add(fold(Op::Sub, new, v.clone(), bits), v, bits),
             Mnemonic::Sub => Flags::Cmp(fold(Op::Add, new, v.clone(), bits), v, bits),
@@ -2262,6 +2262,7 @@ impl<'a> Exec<'_, 'a> {
             }
             Flags::Result(e, b) => Flags::Result(self.tmp_if(e, pred), b),
             Flags::Shift(e, b, c) => Flags::Shift(self.tmp_if(e, pred), b, self.tmp_if(c, pred)),
+            Flags::Step(s) => Flags::Step(s.map(|e| self.tmp_if(e, pred))),
             Flags::Add(l, r, b) => Flags::Add(self.tmp_if(l, pred), self.tmp_if(r, pred), b),
             Flags::Carry(e) => Flags::Carry(self.tmp_if(e, pred)),
             Flags::Truth(e, cc) => Flags::Truth(self.tmp_if(e, pred), cc),
@@ -2398,6 +2399,7 @@ impl<'a> Exec<'_, 'a> {
             Flags::Add(l, r, b) => {
                 Flags::Add(rewrite(self, l, Some(b)), rewrite(self, r, Some(b)), b)
             }
+            Flags::Step(s) => Flags::Step(s.map(|e| rewrite(self, e, None))),
             Flags::Carry(e) => Flags::Carry(rewrite(self, e, None)),
             Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None), cc),
             Flags::Unknown => Flags::Unknown,

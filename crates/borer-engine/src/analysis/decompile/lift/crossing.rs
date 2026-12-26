@@ -32,6 +32,7 @@ fn held_value(flags: &mut Flags) -> Option<&mut Expr> {
         | Flags::Test(..)
         | Flags::Result(..)
         | Flags::Shift(..)
+        | Flags::Step(_)
         | Flags::Add(..)
         | Flags::Unknown => None,
     }

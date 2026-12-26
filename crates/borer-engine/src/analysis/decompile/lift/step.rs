@@ -894,13 +894,11 @@ impl Exec<'_, '_> {
                 let needed = self.flags_needed;
                 let carry_only = needed & RflagsBits::CF != 0 && needed & others == 0;
                 self.flags = if carry_only && self.flags != Flags::Unknown {
-                    let before = std::mem::replace(&mut self.flags, Flags::Unknown);
-                    Flags::Carry(Expr::Cond(Box::new(Cond {
-                        cc: Cc(ConditionCode::b),
-                        flags: before,
-                    })))
+                    let cc = Cc(ConditionCode::b);
+                    let flags = std::mem::replace(&mut self.flags, Flags::Unknown).asked(cc);
+                    Flags::Carry(Expr::Cond(Box::new(Cond { cc, flags })))
                 } else if self.carry_read {
-                    self.keep_carry(v.clone(), bits)
+                    self.keep_carry(mn, v.clone(), bits)
                 } else if needed & RflagsBits::OF == 0 {
                     Flags::Result(v.clone(), bits)
                 } else if mn == Mnemonic::Inc {

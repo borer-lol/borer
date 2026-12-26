@@ -215,7 +215,7 @@ fn truth(c: &Cond, x: u64, y: u64) -> Option<bool> {
                 _ => None,
             };
         }
-        Flags::Shift(..) | Flags::Unknown => return None,
+        Flags::Shift(..) | Flags::Step(_) | Flags::Unknown => return None,
     };
     let lt = || Some(sf != of?);
     Some(match c.cc.0 {

@@ -1406,7 +1406,7 @@ impl Cond {
             }
         }
         match &self.flags {
-            Flags::Unknown => {
+            Flags::Step(_) | Flags::Unknown => {
                 if inverted {
                     "!FLAGS_UNKNOWN".to_owned()
                 } else {

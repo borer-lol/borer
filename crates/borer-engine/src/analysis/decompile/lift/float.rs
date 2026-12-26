@@ -769,10 +769,7 @@ impl Exec<'_, '_> {
                     M::Fcmovnbe => ConditionCode::a,
                     _ => ConditionCode::np,
                 };
-                let cond = Cond {
-                    cc: Cc(cc),
-                    flags: self.flags.clone(),
-                };
+                let cond = self.condition(Cc(cc));
                 let (taken, kept) = (self.st(i), self.st(0));
                 let v = crate::analysis::decompile::expr::ternary(cond, taken, kept);
                 self.set_st(0, v);

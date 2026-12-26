@@ -1758,20 +1758,15 @@ pub(in crate::analysis::decompile) fn static_target(instr: &Instruction) -> Opti
 impl Exec<'_, '_> {
     /// Notes which instruction the flags come from after `instr`: the
     /// compare itself only while its registers still hold what it compared,
-    /// since [`Rebase::Registers`] lifts it again at the block's end, and an
-    /// `inc` or `dec` that kept the carry, for [`Exec::condition`].
+    /// since [`Rebase::Registers`] lifts it again at the block's end.
     ///
     /// # Arguments
     ///
     /// * `instr` - The instruction just lifted.
     pub(super) fn note_flag_source(&mut self, instr: &Instruction) {
         if instr.rflags_modified() != 0 {
-            let noted = match instr.mnemonic() {
-                Mnemonic::Cmp | Mnemonic::Test => true,
-                Mnemonic::Inc | Mnemonic::Dec => matches!(self.flags, Flags::Shift(..)),
-                _ => false,
-            };
-            self.flag_src = noted.then_some(*instr);
+            self.flag_src =
+                matches!(instr.mnemonic(), Mnemonic::Cmp | Mnemonic::Test).then_some(*instr);
             self.float_flags = matches!(
                 instr.mnemonic(),
                 Mnemonic::Ucomiss
@@ -2171,6 +2166,7 @@ fn flags_hold_time(flags: &Flags) -> bool {
             contains_timestamp(inner)
         }
         Flags::Shift(inner, _, carried) => contains_timestamp(inner) || contains_timestamp(carried),
+        Flags::Step(s) => s.operands().any(contains_timestamp),
         Flags::Unknown => false,
     }
 }
@@ -2234,6 +2230,11 @@ fn timestamp_flags(flags: &Flags, out: &mut Vec<Expr>) {
         Flags::Shift(inner, _, carried) => {
             timestamp_calls(inner, out);
             timestamp_calls(carried, out);
+        }
+        Flags::Step(s) => {
+            for e in s.operands() {
+                timestamp_calls(e, out);
+            }
         }
         Flags::Unknown => {}
     }

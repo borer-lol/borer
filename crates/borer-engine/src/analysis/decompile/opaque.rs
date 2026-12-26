@@ -135,7 +135,7 @@ pub(super) fn constant_outcome(cond: &Cond) -> Option<(bool, Evidence)> {
             collect(e, &mut vars);
             collect(c, &mut vars);
         }
-        Flags::Unknown => return None,
+        Flags::Step(_) | Flags::Unknown => return None,
     }
     if vars.is_empty() || vars.len() > VARS_MAX {
         return None;
@@ -281,7 +281,9 @@ fn depends(cond: &Cond, need: &mut BTreeMap<Key, u8>) -> Option<()> {
             demand(&both, *w, need)
         }
         Flags::Result(e, w) => demand(e, *w, need),
-        Flags::Carry(_) | Flags::Truth(..) | Flags::Shift(..) | Flags::Unknown => None,
+        Flags::Carry(_) | Flags::Truth(..) | Flags::Shift(..) | Flags::Step(_) | Flags::Unknown => {
+            None
+        }
     }
 }
 
@@ -371,7 +373,7 @@ fn computes(cond: &Cond) -> bool {
         | Flags::Add(l, r, _) => operand(l) || operand(r),
         Flags::Result(e, _) | Flags::Carry(e) | Flags::Truth(e, _) => operand(e),
         Flags::Shift(e, _, c) => operand(e) || operand(c),
-        Flags::Unknown => false,
+        Flags::Step(_) | Flags::Unknown => false,
     }
 }
 
@@ -454,7 +456,7 @@ fn pool_for(cond: &Cond) -> Vec<u64> {
             constants(e, &mut consts);
             constants(c, &mut consts);
         }
-        Flags::Unknown => {}
+        Flags::Step(_) | Flags::Unknown => {}
     }
     let mut pool: Vec<u64> = VALUES.to_vec();
     let consts: Vec<u64> = consts.into_iter().collect();

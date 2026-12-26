@@ -227,6 +227,6 @@ fn names_its_flags(cond: &Cond) -> bool {
         Flags::Carry(_) => carry,
         Flags::Shift(..) => zero_sign || carry,
         Flags::Truth(_, tcc) => cond.cc == *tcc || cond.cc == tcc.invert(),
-        Flags::Unknown => false,
+        Flags::Step(_) | Flags::Unknown => false,
     }
 }

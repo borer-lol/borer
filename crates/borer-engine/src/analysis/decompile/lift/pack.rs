@@ -547,7 +547,7 @@ impl Writer<'_> {
                 self.num(crate::num::from_usize(cc.0 as usize));
                 self.expr(a);
             }
-            Flags::Unknown => self.byte(7),
+            Flags::Step(_) | Flags::Unknown => self.byte(7),
         }
     }
 

@@ -1073,7 +1073,7 @@ pub(super) fn eval_cond<M: Bench>(
         Flags::Carry(a) => Flags::Carry(k(a)?),
         Flags::Shift(a, w, b) => Flags::Shift(k(a)?, *w, k(b)?),
         Flags::Truth(a, cc) => Flags::Truth(k(a)?, *cc),
-        Flags::Unknown => return None,
+        Flags::Step(_) | Flags::Unknown => return None,
     };
     Cond { cc: c.cc, flags }.eval()
 }

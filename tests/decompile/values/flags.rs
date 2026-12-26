@@ -372,6 +372,51 @@ fn a_signed_branch_on_dec_beside_a_kept_carry_is_a_comparison() {
     assert!(text.contains("> 1"), "{text}");
 }
 
+/// The zero, signed and carry branches after `dec`, each in a block of its
+/// own, read the count, the count before it and the compare.
+#[test]
+fn later_blocks_read_each_source_of_the_flags_after_dec() {
+    let code = [
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xff, 0xc8, // ASM: dec r8d
+        0x74, 0x0a, // ASM: je 0x140001011
+        0x7f, 0x0b, // ASM: jg 0x140001014
+        0x72, 0x0c, // ASM: jb 0x140001017
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax, 1
+        0xc3, // ASM: ret
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+        0x8b, 0xc2, // ASM: mov eax, edx
+        0xc3, // ASM: ret
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+    assert!(text.contains("> 1"), "{text}");
+}
+
+/// A signed branch reads the count `dec` left after its register is written
+/// again.
+#[test]
+fn a_signed_branch_reads_the_count_of_a_register_written_since() {
+    let code = [
+        0x39, 0xd1, // ASM: cmp ecx, edx
+        0x41, 0xff, 0xc8, // ASM: dec r8d
+        0x44, 0x8b, 0xc2, // ASM: mov r8d, edx
+        0x7f, 0x05, // ASM: jg 0x14000100f
+        0x72, 0x07, // ASM: jb 0x140001013
+        0x8b, 0xc1, // ASM: mov eax, ecx
+        0xc3, // ASM: ret
+        0x41, 0x8b, 0xc0, // ASM: mov eax, r8d
+        0xc3, // ASM: ret
+        0x33, 0xc0, // ASM: xor eax, eax
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert_flags_known(&text);
+}
+
 /// A carry kept over an `inc` of a compared operand reads that operand as
 /// the compare saw it.
 #[test]

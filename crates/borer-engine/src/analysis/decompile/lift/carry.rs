@@ -2,6 +2,7 @@
 //! it, so the two can come from different instructions.
 
 use super::*;
+use crate::analysis::decompile::expr::{Step, Stepped};
 
 /// What a block does with the carry it starts with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,59 +80,49 @@ impl Exec<'_, '_> {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
+            | Flags::Step(Stepped { carry: Some(_), .. })
             | Flags::Truth(_, Cc(ConditionCode::b | ConditionCode::ae)) => {}
-            Flags::FCmp(..) | Flags::Result(..) | Flags::Truth(..) | Flags::Unknown => return None,
+            Flags::FCmp(..)
+            | Flags::Result(..)
+            | Flags::Step(_)
+            | Flags::Truth(..)
+            | Flags::Unknown => return None,
         }
-        let below = Cond {
-            cc: Cc(ConditionCode::b),
-            flags: self.flags.clone(),
-        };
+        let below = self.condition(Cc(ConditionCode::b));
         Some(below.simplify().unwrap_or(below).truth())
     }
 
-    /// Returns the condition a code asks of the current flags.
-    ///
-    /// Where `inc` or `dec` kept the carry, the code reads the one source it
-    /// needs: the count, or for the overflow the count's step by one.
+    /// Returns the condition a code asks of the current flags
+    /// ([`Flags::asked`]).
     ///
     /// # Arguments
     ///
     /// * `cc` - The code.
     pub(super) fn condition(&self, cc: Cc) -> Cond {
-        use ConditionCode as C;
-        let step = self.flag_src.map(|i| i.mnemonic());
-        let flags = match (&self.flags, step, cc.0) {
-            (_, _, C::None | C::b | C::ae | C::be | C::a) => self.flags.clone(),
-            (
-                Flags::Shift(v, bits, _),
-                Some(Mnemonic::Inc | Mnemonic::Dec),
-                C::e | C::ne | C::s | C::ns | C::p | C::np,
-            ) => Flags::Result(v.clone(), *bits),
-            (Flags::Shift(v, bits, _), Some(Mnemonic::Inc), _) => {
-                let one = Expr::Const(1);
-                Flags::Add(fold(Op::Sub, v.clone(), one.clone(), *bits), one, *bits)
-            }
-            (Flags::Shift(v, bits, _), Some(Mnemonic::Dec), _) => {
-                let one = Expr::Const(1);
-                Flags::Cmp(fold(Op::Add, v.clone(), one.clone(), *bits), one, *bits)
-            }
-            _ => self.flags.clone(),
-        };
-        Cond { cc, flags }
+        Cond {
+            cc,
+            flags: self.flags.clone().asked(cc),
+        }
     }
 
-    /// Returns the flags an instruction leaves that sets every flag but the
-    /// carry, which a later instruction reads.
+    /// Returns the flags `inc` or `dec` leaves where a later instruction
+    /// reads the carry it keeps.
     ///
     /// # Arguments
     ///
-    /// * `v` - The result, which the other flags are read from, the overflow
-    ///   by [`Exec::condition`].
+    /// * `mn` - `Inc` or `Dec`.
+    /// * `value` - The count after it.
     /// * `bits` - Operand width.
-    pub(super) fn keep_carry(&self, v: Expr, bits: u8) -> Flags {
-        match self.carry() {
-            Some(carry) => Flags::Shift(v, bits, carry),
-            None => Flags::Result(v, bits),
-        }
+    pub(super) fn keep_carry(&self, mn: Mnemonic, value: Expr, bits: u8) -> Flags {
+        Flags::Step(Stepped {
+            value,
+            bits,
+            by: if mn == Mnemonic::Inc {
+                Step::Up
+            } else {
+                Step::Down
+            },
+            carry: self.carry(),
+        })
     }
 }

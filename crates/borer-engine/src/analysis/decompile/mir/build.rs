@@ -862,6 +862,7 @@ impl<'a> Builder<'a> {
             | Flags::Add(..)
             | Flags::Carry(_)
             | Flags::Shift(..)
+            | Flags::Step(_)
             | Flags::Truth(..)
             | Flags::Unknown => {}
         }
@@ -927,8 +928,7 @@ impl<'a> Builder<'a> {
                 let (x, c) = (self.lower(e, d), self.lower(count, d));
                 let (x, c) = (self.int(x, w), self.int(c, 64));
                 match cc.0 {
-                    C::b => self.nonzero(c, 64, true),
-                    C::ae => self.nonzero(c, 64, false),
+                    C::b | C::ae => self.nonzero(c, 64, cc.0 == C::b),
                     C::be | C::a => {
                         let out = self.nonzero(c, 64, cc.0 == C::be);
                         let zero = self.nonzero(x, w, cc.0 == C::a);
@@ -949,8 +949,7 @@ impl<'a> Builder<'a> {
                 let x = self.lower(e, d);
                 let x = self.int(x, 64);
                 match cc.0 {
-                    C::b | C::o => self.nonzero(x, 64, true),
-                    C::ae | C::no => self.nonzero(x, 64, false),
+                    C::b | C::o | C::ae | C::no => self.nonzero(x, 64, matches!(cc.0, C::b | C::o)),
                     C::None
                     | C::e
                     | C::ne
@@ -977,15 +976,16 @@ impl<'a> Builder<'a> {
             Flags::Truth(e, tcc) => {
                 let x = self.lower(e, d);
                 let x = self.int(x, 64);
-                if cc == *tcc {
-                    self.nonzero(x, 64, true)
-                } else if cc == tcc.invert() {
-                    self.nonzero(x, 64, false)
+                let own = cc == *tcc;
+                if own || cc == tcc.invert() {
+                    self.nonzero(x, 64, own)
                 } else {
                     self.undef(Hole::Flags)
                 }
             }
-            Flags::Float(..) | Flags::FCmp(..) | Flags::Unknown => self.undef(Hole::Flags),
+            Flags::Float(..) | Flags::FCmp(..) | Flags::Step(_) | Flags::Unknown => {
+                self.undef(Hole::Flags)
+            }
         }
     }
 

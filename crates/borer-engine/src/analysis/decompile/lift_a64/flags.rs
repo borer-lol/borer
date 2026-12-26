@@ -291,7 +291,9 @@ pub(in crate::analysis::decompile) fn condition(flags: &Flags, c: a64::Cond) -> 
         },
         Flags::Truth(_, held) if *held == cc || held.invert() == cc => plain(cc),
         Flags::Carry(word) => nzcv_condition(word, c, cc),
-        Flags::Truth(..) | Flags::Shift(..) | Flags::FCmp(..) | Flags::Unknown => unknown,
+        Flags::Truth(..) | Flags::Shift(..) | Flags::Step(_) | Flags::FCmp(..) | Flags::Unknown => {
+            unknown
+        }
     }
 }
 
@@ -625,6 +627,7 @@ pub(in crate::analysis::decompile) fn nzcv_word(flags: &Flags) -> Expr {
         | Flags::Result(..)
         | Flags::Truth(..)
         | Flags::FCmp(..)
+        | Flags::Step(_)
         | Flags::Shift(..) => pack_nzcv(
             value(flags, a64::Cond::Mi),
             value(flags, a64::Cond::Eq),

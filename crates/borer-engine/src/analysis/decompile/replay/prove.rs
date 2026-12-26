@@ -31,7 +31,7 @@ use crate::isa::x86::{
     ConditionCode, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
 };
 
-use super::super::expr::{CastKind, FloatCast, IntCast};
+use super::super::expr::{CastKind, FloatCast, IntCast, Stepped};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
 use super::super::fcmp::FPred;
 use super::super::floats::operand_width;
@@ -201,13 +201,20 @@ fn hold_flags(f: &Flags, lifted: &Lifted<'_>) -> Result<Option<Held>, Why> {
         Flags::Result(x, w) => (Flags::Result(l, *w), ev(x)?, None),
         Flags::Carry(x) => (Flags::Carry(l), ev(x)?, None),
         Flags::Shift(x, w, y) => (Flags::Shift(l, *w, r), ev(x)?, Some(ev(y)?)),
+        Flags::Step(s) => {
+            let kept = s.carry.as_ref().map(ev).transpose()?;
+            let named = Stepped {
+                value: l,
+                carry: kept.is_some().then_some(r),
+                ..*s
+            };
+            (Flags::Step(named), ev(&s.value)?, kept)
+        }
         Flags::Truth(x, cc) => (Flags::Truth(l, *cc), ev(x)?, None),
     };
     let mut held = FxHashMap::default();
     held.insert(FLAG_LEFT, a);
-    if let Some(b) = b {
-        held.insert(FLAG_RIGHT, b);
-    }
+    held.extend(b.map(|b| (FLAG_RIGHT, b)));
     Ok(Some((shape, held)))
 }
 
@@ -557,6 +564,32 @@ fn flags_pred(cc: super::super::expr::Cc, f: Flagged) -> Result<Pred, Why> {
 
 /// A term, or why the replay has none.
 type Evaluated = Result<Term, Why>;
+
+/// The truth of a condition over the values of its operands.
+///
+/// # Arguments
+///
+/// * `c` - The condition, no float compare.
+/// * `k` - Evaluates an operand.
+///
+/// # Errors
+///
+/// An operand or a condition outside what the proof models.
+fn cond_pred(c: &Cond, k: impl Fn(&Expr) -> Evaluated) -> Result<Pred, Why> {
+    let flags = match &c.flags {
+        Flags::Cmp(a, b, w) => Flagged::Cmp(k(a)?, k(b)?, *w),
+        Flags::Float(..) | Flags::FCmp(..) | Flags::Step(_) | Flags::Unknown => {
+            return Ok(Pred::Undef);
+        }
+        Flags::Test(a, b, w) => Flagged::Test(k(a)?, k(b)?, *w),
+        Flags::Result(a, w) => Flagged::Result(k(a)?, *w),
+        Flags::Add(a, b, w) => Flagged::Add(k(a)?, k(b)?, *w),
+        Flags::Carry(a) => Flagged::Carry(k(a)?),
+        Flags::Shift(a, w, b) => Flagged::Shift(k(a)?, *w, k(b)?),
+        Flags::Truth(a, cc) => Flagged::Truth(k(a)?, *cc),
+    };
+    flags_pred(c.cc, flags)
+}
 
 /// Evaluates an integer cast of a value to `ty`, which `kind` makes.
 ///
@@ -983,24 +1016,13 @@ impl Sym<'_> {
         if let Flags::Float(..) | Flags::FCmp(..) = &c.flags {
             return fcmp_pred(c, |e| self.eval(e, d));
         }
-        let k = |e: &Expr| {
+        cond_pred(c, |e| {
             if floating(e) {
                 Ok(Term::Undef)
             } else {
                 self.eval(e, d)
             }
-        };
-        let flags = match &c.flags {
-            Flags::Cmp(a, b, w) => Flagged::Cmp(k(a)?, k(b)?, *w),
-            Flags::Float(..) | Flags::FCmp(..) | Flags::Unknown => return Ok(Pred::Undef),
-            Flags::Test(a, b, w) => Flagged::Test(k(a)?, k(b)?, *w),
-            Flags::Result(a, w) => Flagged::Result(k(a)?, *w),
-            Flags::Add(a, b, w) => Flagged::Add(k(a)?, k(b)?, *w),
-            Flags::Carry(a) => Flagged::Carry(k(a)?),
-            Flags::Shift(a, w, b) => Flagged::Shift(k(a)?, *w, k(b)?),
-            Flags::Truth(a, cc) => Flagged::Truth(k(a)?, *cc),
-        };
-        flags_pred(c.cc, flags)
+        })
     }
 
     /// Replays `name = value;` ([`super::Text::assign`]).
@@ -1366,18 +1388,7 @@ impl Lifted<'_> {
                 Some(false) => {}
             }
         }
-        let k = |e: &Expr| self.eval(e, d);
-        let flags = match &c.flags {
-            Flags::Cmp(a, b, w) => Flagged::Cmp(k(a)?, k(b)?, *w),
-            Flags::Float(..) | Flags::FCmp(..) | Flags::Unknown => return Ok(Pred::Undef),
-            Flags::Test(a, b, w) => Flagged::Test(k(a)?, k(b)?, *w),
-            Flags::Result(a, w) => Flagged::Result(k(a)?, *w),
-            Flags::Add(a, b, w) => Flagged::Add(k(a)?, k(b)?, *w),
-            Flags::Carry(a) => Flagged::Carry(k(a)?),
-            Flags::Shift(a, w, b) => Flagged::Shift(k(a)?, *w, k(b)?),
-            Flags::Truth(a, cc) => Flagged::Truth(k(a)?, *cc),
-        };
-        flags_pred(c.cc, flags)
+        cond_pred(c, |e| self.eval(e, d))
     }
 }
 

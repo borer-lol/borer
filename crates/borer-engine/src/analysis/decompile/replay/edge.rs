@@ -240,6 +240,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 | Flags::FCmp(..)
                 | Flags::Carry(_)
                 | Flags::Shift(..)
+                | Flags::Step(_)
                 | Flags::Truth(..)
                 | Flags::Unknown => self.width,
             },

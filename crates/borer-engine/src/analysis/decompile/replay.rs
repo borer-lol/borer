@@ -1208,7 +1208,7 @@ fn cond_exprs<'e>(c: &'e Cond, out: &mut Vec<&'e Expr>) {
             out.push(b);
         }
         Flags::Result(a, _) | Flags::Carry(a) | Flags::Truth(a, _) => out.push(a),
-        Flags::Unknown => {}
+        Flags::Step(_) | Flags::Unknown => {}
     }
 }
 
@@ -2380,7 +2380,7 @@ impl<M: Bench> Text<'_, M> {
             Flags::Carry(a) => Flags::Carry(k(a)?),
             Flags::Shift(a, w, b) => Flags::Shift(k(a)?, *w, k(b)?),
             Flags::Truth(a, cc) => Flags::Truth(k(a)?, *cc),
-            Flags::Unknown => return None,
+            Flags::Step(_) | Flags::Unknown => return None,
         };
         Cond { cc: c.cc, flags }.eval()
     }
