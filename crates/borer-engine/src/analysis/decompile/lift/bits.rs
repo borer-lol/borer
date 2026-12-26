@@ -11,7 +11,51 @@
 
 use super::step::widen64;
 use super::*;
-use crate::analysis::decompile::expr::ternary;
+use crate::analysis::decompile::expr::{CastKind, ternary};
+use crate::analysis::decompile::expr_render::{Narrow, c_narrow};
+
+/// Returns the operand of a `~` or a `-` at the operation's width: a value
+/// of at most 32 bits a 64-bit one reads is widened, and so is one C
+/// computes in `unsigned int` ([`c_narrow`]).
+///
+/// The machine complements and negates the whole register, where C leaves
+/// the upper half of an `unsigned int` clear. A 32-bit operation's operand
+/// stays as it is, and so do a constant, which folds, and a truth value,
+/// which C negates in `int`.
+///
+/// # Arguments
+///
+/// * `e` - The operand.
+/// * `bits` - The operation's width.
+pub(in crate::analysis::decompile) fn whole(e: Expr, bits: u8) -> Expr {
+    let narrow = match &e {
+        Expr::Const(_) | Expr::Cond(_) => false,
+        Expr::Cast(_, ty, CastKind::Int(_)) => ty.bits() < 64,
+        _ => known_bits(&e) <= 0xffff_ffff || c_narrow(&e) == Some(Narrow::UInt),
+    };
+    if bits == 64 && narrow && !e.is_float() {
+        IntCast::Zext.cast(e, Ty::U64)
+    } else {
+        e
+    }
+}
+
+/// Returns the right operand of `l op r`, widened ([`whole`]) where the
+/// operation is `0 - r`, which folds to `-r`.
+///
+/// # Arguments
+///
+/// * `op` - The operator.
+/// * `l` - The left operand.
+/// * `r` - The right operand.
+/// * `bits` - The operation's width.
+pub(in crate::analysis::decompile) fn subtrahend(op: Op, l: &Expr, r: Expr, bits: u8) -> Expr {
+    if op == Op::Sub && *l == Expr::Const(0) {
+        whole(r, bits)
+    } else {
+        r
+    }
+}
 
 impl Exec<'_, '_> {
     /// The width a variable's written-out value renders at: 32 for the
@@ -148,7 +192,7 @@ impl Exec<'_, '_> {
         let width = Expr::Const(u64::from(bits));
         let (v, carry, undefined) = match instr.mnemonic() {
             Mnemonic::Andn => (
-                fold(Op::And, unary(UnOp::Not, a, bits), b, bits),
+                fold(Op::And, unary(UnOp::Not, whole(a, bits), bits), b, bits),
                 Expr::Const(0),
                 RflagsBits::PF | RflagsBits::AF,
             ),
@@ -218,7 +262,12 @@ impl Exec<'_, '_> {
         let (v, carry_cc) = match instr.mnemonic() {
             Mnemonic::Blsr => (fold(Op::And, x.clone(), less(), bits), ConditionCode::e),
             Mnemonic::Blsi => (
-                fold(Op::And, x.clone(), unary(UnOp::Neg, x.clone(), bits), bits),
+                fold(
+                    Op::And,
+                    x.clone(),
+                    unary(UnOp::Neg, whole(x.clone(), bits), bits),
+                    bits,
+                ),
                 ConditionCode::ne,
             ),
             _ => (fold(Op::Xor, x.clone(), less(), bits), ConditionCode::e),

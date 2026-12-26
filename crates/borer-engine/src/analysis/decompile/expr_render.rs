@@ -1915,7 +1915,7 @@ pub(super) const TEB_FIELDS: [(&str, u64, u64); 9] = [
 /// The C type a text expression computes in where it is narrower than the
 /// machine's 64 bits ([`c_narrow`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Narrow {
+pub(super) enum Narrow {
     /// `int`: a promoted byte or word, a constant up to `INT_MAX`, a truth
     /// value.
     Int,
@@ -1951,7 +1951,7 @@ fn converted(a: Option<Narrow>, b: Option<Narrow>) -> Option<Narrow> {
 /// # Arguments
 ///
 /// * `e` - The expression.
-fn c_narrow(e: &Expr) -> Option<Narrow> {
+pub(super) fn c_narrow(e: &Expr) -> Option<Narrow> {
     let hexed = |e: &Expr| match e {
         Expr::Const(v) if *v > 0xffff_ffff => None,
         other => c_narrow(other),

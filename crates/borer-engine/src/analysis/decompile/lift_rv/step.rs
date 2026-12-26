@@ -10,6 +10,7 @@
 use super::super::expr::{
     Cc, Cond, Expr, Flags, Op, Ty, fold, mask, mask_bits, sign_extend, table_index, ternary,
 };
+use super::super::lift::bits::{subtrahend, whole};
 use super::{Lift, offset};
 use crate::isa::rv::{Alu, Insn, Op as ROp, Reg, Width, Xlen};
 use crate::isa::x86::ConditionCode;
@@ -64,7 +65,7 @@ fn divide(op: Op, x: Expr, y: Expr, bits: u8) -> Expr {
         x.clone()
     };
     let by_minus_one = if quotient {
-        fold(Op::Sub, Expr::Const(0), x.clone(), bits)
+        fold(Op::Sub, Expr::Const(0), whole(x.clone(), bits), bits)
     } else {
         Expr::Const(0)
     };
@@ -227,7 +228,10 @@ impl Lift<'_, '_> {
         let signed = |e: Expr| if w >= 64 { e } else { sign_extend(e, w) };
         let v = match op {
             Alu::Add => fold(Op::Add, a, b, w),
-            Alu::Sub => fold(Op::Sub, a, b, w),
+            Alu::Sub => {
+                let b = subtrahend(Op::Sub, &a, b, w);
+                fold(Op::Sub, a, b, w)
+            }
             Alu::Sll => fold(Op::Shl, a, shift(b), w),
             Alu::Srl if word => fold(Op::Shr, mask(a, 0xffff_ffff), shift(b), w),
             Alu::Srl => fold(Op::Shr, a, shift(b), w),

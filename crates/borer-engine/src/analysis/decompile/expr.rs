@@ -3815,8 +3815,9 @@ pub(super) fn sign_extend(e: Expr, from_bits: u8) -> Expr {
 /// their operands, so a mask keeping all of them and a sign extension from
 /// at least as many change none of them: `(int32_t)((x & 0xffffffff) + y)`
 /// is `(int32_t)(x + y)`, the shape a whole read of a `w` register leaves
-/// inside a 32-bit operation. A cast stays: from a float it converts. A
-/// mask of a float stays too, because it is the encoding; without it the
+/// inside a 32-bit operation. A zero extension to 64 bits changes none of
+/// the low 32. Any other cast stays: from a float it converts. A mask of a
+/// float stays too, because it is the encoding; without it the
 /// cast converts the number.
 ///
 /// # Arguments
@@ -3825,11 +3826,11 @@ pub(super) fn sign_extend(e: Expr, from_bits: u8) -> Expr {
 /// * `bits` - How many low bits are read, below 64.
 pub(super) fn low_bits_read(e: Expr, bits: u8) -> Expr {
     let keep = mask_bits(bits);
+    let kept = |m: &Expr| const_of(m).is_some_and(|c| c & keep == keep);
     let go = |x: Box<Expr>| Box::new(low_bits_read(*x, bits));
     match e {
-        Expr::Bin(Op::And, x, m)
-            if !x.is_float() && const_of(&m).is_some_and(|c| c & keep == keep) =>
-        {
+        Expr::Bin(Op::And, x, m) if !x.is_float() && kept(&m) => low_bits_read(*x, bits),
+        Expr::Cast(x, Ty::U64, CastKind::Int(IntCast::Zext)) if bits <= 32 && !x.is_float() => {
             low_bits_read(*x, bits)
         }
         Expr::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor), a, b) => {

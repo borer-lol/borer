@@ -20,7 +20,7 @@ macro_rules! emit_line {
 }
 
 mod again;
-mod bits;
+pub(super) mod bits;
 mod calls;
 mod classes;
 mod conv;

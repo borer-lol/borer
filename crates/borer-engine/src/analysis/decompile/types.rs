@@ -2179,7 +2179,8 @@ pub(super) fn strip_width(line: &str, name: &str, casts: &[&str], mask: Option<u
 /// extended value computed in the machine's 64 bits: `(a2 & 0xffffffff) <<
 /// 0xa` keeps the bits shifted past 32, `a2 << 0xa` of a `uint32_t` loses
 /// them. Where a shift or a product by a constant would lose bits
-/// ([`loses_bits`]), the variable is cast to the machine's word instead.
+/// ([`loses_bits`]), or a `-` negates the smallest `int32_t`, the variable
+/// is cast to the machine's word instead, unless the text casts it already.
 /// Equality with a constant other than zero keeps its width cast: that
 /// cast is the partial register the compare read, and a zero test is the
 /// comparison the declared width already is.
@@ -2250,14 +2251,12 @@ fn strip_casts(line: &str, name: &str, casts: &[&str], mask: Option<u8>, wide: b
             None => (32, 31, "(int64_t)"),
         };
         let stripped = masked || found.is_some_and(|c| c.starts_with("(int64_t)"));
+        let (left, right) = (line.get(..lo).unwrap_or(""), line.get(hi..).unwrap_or(""));
+        let negated = found == Some(&"(int64_t)(int32_t)") && left.ends_with('-');
         if wide
             && stripped
-            && loses_bits(
-                line.get(..lo).unwrap_or(""),
-                line.get(hi..).unwrap_or(""),
-                bits,
-                limit,
-            )
+            && !left.ends_with(cast)
+            && (negated || loses_bits(left, right, bits, limit))
         {
             out.push_str(line.get(from..lo).unwrap_or(""));
             out.push_str(cast);
