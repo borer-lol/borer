@@ -15,6 +15,8 @@ use crate::isa::Isa;
 mod blame;
 mod certify;
 mod diff;
+#[cfg(test)]
+mod random;
 mod repair;
 mod spec;
 mod vectors;
