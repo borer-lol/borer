@@ -1,6 +1,7 @@
-//! Comparisons as C reads them: which side takes a signed or unsigned
-//! cast, and which difference C computes in `int`.
+//! Comparisons as C reads them: which side takes a signed or unsigned cast.
 
+use super::super::conversions::Typed;
+use super::super::ctext::Bin;
 use super::*;
 
 /// Renders a comparison, casting both sides to the signed type when the
@@ -10,14 +11,20 @@ use super::*;
 /// are parenthesized; an operand already carrying the signed cast of the
 /// compared width takes no second one, and a negative constant an `int` holds is the
 /// signed literal it prints as (`a1 < -12345`). An unsigned ordering of a
-/// value whose text is signed ([`signed_text`]) casts it to the unsigned
+/// value whose text may be below zero ([`typed()`]) casts it to the unsigned
 /// type of the compared width: `ja` after `movsxd
 /// rbx, ecx; cmp ebx, 0x40f` finds `-1` above `0x40f`, which C's signed
-/// `(int64_t)(int32_t)a1 <= 0x40f` does not. So does an ordering of a
-/// difference C computes in `int` ([`int_difference`]), and a compare
-/// narrower than the machine's word of an operand that may be wider: `cmp
-/// edx, eax` compares the low halves of two 64-bit variables, and reads
-/// no bits of either above them ([`Expr::render_at`]).
+/// `(int64_t)(int32_t)a1 <= 0x40f` does not, and `*(uint8_t*)p - 12` goes
+/// below zero in `int` where the machine's difference wraps. So does a
+/// compare narrower than the machine's word of an operand that may be wider:
+/// `cmp edx, eax` compares the low halves of two 64-bit variables, and reads
+/// no bits of either above them ([`Expr::render_at`]). Where C would still
+/// compare a 64-bit pair in 32 bits, an `unsigned int` against an `int`
+/// below zero, the left side is cast to `uint64_t`.
+///
+/// The passes that drop the casts of a narrow variable keep the one before
+/// `== name`, so a right side that opens with a name keeps its own cast and
+/// the variable loses it: `a1 != (uint32_t)g32_140003000`.
 ///
 /// # Arguments
 ///
@@ -35,14 +42,29 @@ pub(super) fn compare(
     signed: bool,
     bits: u8,
 ) -> String {
+    let wide = bits > 32;
     let shown = |e: &Expr, prec: u8| match e {
         Expr::Const(_) => paren_compared(e, n, prec),
         _ => {
-            let (s, p) = e.render_in(n, false, false, bits > 32);
+            let (s, p) = e.render_in(n, false, false, wide);
             if p < prec { format!("({s})") } else { s }
         }
     };
-    let cast = |e: &Expr| -> String {
+    let equality = matches!(rel, "==" | "!=");
+    let (word, below) = (n.word_bits(), bits < n.word_bits());
+    let (left, right) = (typed(l, wide, Some(n)), typed(r, wide, Some(n)));
+    let cut = |e: &Expr, value: Typed| {
+        below && value.past(bits) || !equality && value.negative && !matches!(e, Expr::Const(_))
+    };
+    let (cut_left, cut_right) = (cut(l, left), cut(r, right));
+    let relation = if equality { Bin::Eq } else { Bin::Lt };
+    let widens = !signed
+        && wide
+        && !cut_left
+        && !cut_right
+        && !typed::compares_whole(relation, left, right, word);
+    let named = equality && below && opens_with_name(r);
+    let cast = |e: &Expr, unsigned: bool| -> String {
         if signed && matches!(e, Expr::Const(_)) {
             let text = shown(e, UNARY);
             if text
@@ -65,33 +87,35 @@ pub(super) fn compare(
             } else {
                 format!("({}){text}", signed_ty(bits))
             }
-        } else if (!signed
-            && !matches!(rel, "==" | "!=")
-            && (signed_text(e, n.word) || int_difference(e)))
-            || (i64::from(bits) < n.word * 8 && value_bits(e) > u64::from(bits))
-        {
+        } else if unsigned {
             format!("({}){}", Ty::from_bits(bits).name(), shown(e, UNARY))
         } else {
             shown(e, 7)
         }
     };
-    format!("{} {rel} {}", cast(l), cast(r))
+    format!(
+        "{} {rel} {}",
+        cast(l, cut_left || widens),
+        cast(r, cut_right || named)
+    )
 }
 
-/// Tells whether an expression is a difference C computes in `int`, which
-/// goes below zero where the machine's unsigned value wraps:
-/// `*(uint8_t*)p - 12` of a byte below 12.
+/// Tells whether the text of an expression opens with a variable, a global
+/// or a helper's name.
+///
+/// A bitwise operation takes parentheses in a compare. A logical shift is
+/// left to its range: what a constant count leaves may fit the width.
 ///
 /// # Arguments
 ///
 /// * `e` - The expression.
-pub(super) fn int_difference(e: &Expr) -> bool {
-    let differs = match e {
-        Expr::Bin(Op::Sub, ..) | Expr::Un(UnOp::Neg | UnOp::Not, _) => true,
-        Expr::Bin(Op::Add, _, r) => {
-            matches!(**r, Expr::Const(c) if negative_magnitude(c, 8).is_some() || negative_magnitude(c, 4).is_some())
+fn opens_with_name(e: &Expr) -> bool {
+    match e {
+        Expr::Var(_) | Expr::Helper(..) => true,
+        Expr::Un(op, _) => op.helper().is_some(),
+        Expr::Bin(op, l, _) => {
+            op.helper().is_some() || !op.hex_operands() && *op != Op::Shr && opens_with_name(l)
         }
         _ => false,
-    };
-    differs && c_narrow(e) == Some(Narrow::Int)
+    }
 }

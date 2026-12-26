@@ -470,7 +470,7 @@ fn an_operator_reads_a_float_conversion_unsigned() {
                 0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx, 7
                 0xf7, 0xf1, // ASM: div ecx
             ],
-            "(uint64_t)((int32_t)a1 & 0xffffffff) / 7",
+            "((int32_t)a1 & 0xffffffff) / 7",
         ),
     ];
     for (code, want) in cases {

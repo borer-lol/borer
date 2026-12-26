@@ -1349,14 +1349,20 @@ pub(super) fn exec_block(
 /// `0x80000000`, one a number spells, or a function returning 32 bits
 /// needs no cast.
 ///
+/// A 32-bit write's value prints at 32 bits where nothing above them is
+/// returned, and where C computes it in `unsigned int`, which wraps as the
+/// write does and zero-extends as the register is.
+///
 /// # Arguments
 ///
 /// * `v` - The value.
 /// * `n` - Name resolution.
 /// * `wide` - The function returns all 64 bits of the register.
-/// * `narrow` - The register's width ([`Expr::render_held`]).
+/// * `narrow` - The register's width when a write narrower than it left it
+///   ([`Env::narrow`]).
 pub(super) fn returned_text(v: &Expr, n: &Names<'_>, wide: bool, narrow: Option<&u8>) -> String {
-    let text = v.render_held(n, narrow);
+    let low = n.word == 8 && narrow == Some(&32) && (!wide || v.computes_uint32(n));
+    let text = v.render_at(n, if low { 32 } else { 64 });
     if wide && known_bits(v) >> 32 == 0 && names_code(v, &text) {
         format!("(uint32_t){text}")
     } else {

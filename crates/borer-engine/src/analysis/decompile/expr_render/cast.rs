@@ -134,8 +134,8 @@ pub(super) fn cast_name(ty: Ty, kind: CastKind) -> &'static str {
     }
 }
 
-/// Returns the left operand of a logical shift, quotient or remainder
-/// whose text is signed, cast to the unsigned type C computes it in.
+/// Returns the left operand of a logical shift, quotient or remainder cast
+/// to the unsigned type C computes it in.
 ///
 /// A float truncated to an integer narrower than the word zero-extends
 /// through that width's unsigned type. Under a quotient or a remainder by
@@ -145,24 +145,15 @@ pub(super) fn cast_name(ty: Ty, kind: CastKind) -> &'static str {
 /// # Arguments
 ///
 /// * `l` - The left operand.
-/// * `r` - The right operand.
-/// * `op` - The operator.
-/// * `word` - The machine word in bytes.
+/// * `to` - The type C computes the operation in ([`typed::left_cast`]).
 /// * `cast` - Casts the left operand's text to a type.
-pub(super) fn unsigned_left(
-    l: &Expr,
-    r: &Expr,
-    op: Op,
-    word: i64,
-    cast: impl FnOnce(&str) -> String,
-) -> String {
-    let word_ty = if word == 4 { Ty::U32 } else { Ty::U64 };
-    let from = signed_cast(l).unwrap_or(word_ty);
+pub(super) fn unsigned_left(l: &Expr, to: Ty, cast: impl FnOnce(&str) -> String) -> String {
+    let from = signed_cast(l).unwrap_or(to);
     let ls = cast(from.name());
-    if op != Op::Shr && from != word_ty && signed_text(r, word) {
-        format!("({}){ls}", word_ty.name())
-    } else {
+    if from == to {
         ls
+    } else {
+        format!("({}){ls}", to.name())
     }
 }
 
@@ -258,56 +249,4 @@ fn reads_as(e: &Expr, sign: Sign) -> bool {
         | Expr::Helper(..)
         | Expr::FConst(..) => false,
     }
-}
-
-/// Returns the type the left operand of `l op r` is cast to where C
-/// computes it narrower than the machine ([`computes_narrow`]).
-///
-/// That is `uint64_t` in a 64-bit context, and `unsigned int` in a
-/// 32-bit one for a computation in `int`, whose shift into bit 31 is
-/// undefined.
-///
-/// # Arguments
-///
-/// * `address` - The text is an address, which C computes in the word.
-/// * `op` - The operator.
-/// * `l` - The left operand.
-/// * `r` - The right operand.
-/// * `wide` - Whether the upper 32 bits are read.
-/// * `word` - The machine word in bytes.
-pub(super) fn widen_to(
-    address: bool,
-    op: Op,
-    l: &Expr,
-    r: &Expr,
-    wide: bool,
-    word: i64,
-) -> Option<&'static str> {
-    match (!address).then(|| computes_narrow(op, l, r)).flatten() {
-        Some(Narrow::Int | Narrow::UInt) if wide && word == 8 => Some("uint64_t"),
-        Some(Narrow::Int) if !wide => Some("uint32_t"),
-        Some(Narrow::Int | Narrow::UInt) | None => None,
-    }
-}
-
-/// Returns the narrow C type in which C computes a 64-bit left shift,
-/// product, sum or difference of the machine, when its text there loses
-/// bits the machine keeps.
-///
-/// In `int` a result loses bits past 31, in `unsigned int` past 32. A
-/// difference C computes in `unsigned int` wraps at 2^32 where the
-/// machine's borrows from the upper half, and so does a sum of a 32-bit
-/// operand, where the machine's carries into it; one in `int` goes below
-/// zero, which a 64-bit read sign-extends to the machine's wrapped value,
-/// so it is not narrow.
-///
-/// # Arguments
-///
-/// * `op` - The operator.
-/// * `l` - The left operand: the value shifted, for a shift.
-/// * `r` - The right operand.
-pub(super) fn computes_narrow(op: Op, l: &Expr, r: &Expr) -> Option<Narrow> {
-    matches!(op, Op::Shl | Op::Mul | Op::Add | Op::Sub)
-        .then(|| narrow_loss(op, l, r, c_narrow(l), c_narrow(r)))
-        .flatten()
 }

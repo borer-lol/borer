@@ -34,6 +34,7 @@ mod canary;
 mod checked;
 pub mod choice;
 mod cir;
+mod conversions;
 pub(crate) mod ctext;
 mod declared;
 mod defs;

@@ -467,8 +467,12 @@ impl Lift<'_, '_> {
             }
             Some(_) | None => value,
         };
+        let narrow = self.ex.env.narrow.get(&back);
         let line = match &value {
-            Some(v) => format!("return {};", returned_text(v, &self.ex.names(), wide, None)),
+            Some(v) => format!(
+                "return {};",
+                returned_text(v, &self.ex.names(), wide, narrow)
+            ),
             None => "return;".to_owned(),
         };
         self.ex.lines.push(line);

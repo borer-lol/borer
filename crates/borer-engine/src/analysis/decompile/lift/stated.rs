@@ -52,6 +52,32 @@ enum Take {
     Truth,
 }
 
+/// What of an argument's value the callee may read.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Passed {
+    /// All of it.
+    Whole,
+    /// The value cut to the 32 bits a write of that width left, which stands
+    /// for it.
+    Cut(Expr),
+    /// At most its low 32 bits.
+    Low,
+}
+
+impl Passed {
+    /// Returns the value the call records for the argument.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The value held.
+    pub(super) fn value(self, held: Expr) -> Expr {
+        match self {
+            Self::Cut(cut) => cut,
+            Self::Whole | Self::Low => held,
+        }
+    }
+}
+
 /// What a declaration states a callee hands back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::analysis::decompile) enum Returns {
@@ -1037,26 +1063,29 @@ impl Exec<'_, '_> {
     /// * `target` - The callee's entry when the call is direct, or the
     ///   import slot it calls through.
     /// * `at` - The argument's position from zero.
-    /// * `(e, cut)` - Its value, and that value cut to 32 bits where the
-    ///   callee may read more.
+    /// * `e` - Its value.
+    /// * `passed` - What of it the callee may read.
     /// * `held` - The register it is passed in, `None` for a stack word or a
     ///   32-bit register.
     pub(super) fn argument_text(
         &self,
         target: Option<u64>,
         at: usize,
-        (e, cut): (&Expr, Option<&Expr>),
+        e: &Expr,
+        passed: &Passed,
         held: Option<Key>,
     ) -> String {
         printed(self.emit, || {
             let names = self.names();
             let narrow = held.and_then(|k| self.env.narrow.get(&k));
-            let wraps = narrow == Some(&32) && e.computes_uint32();
-            if let Some(cut) = cut.filter(|_| !wraps) {
-                return cut.render_argument(&names, narrow);
-            }
-            let text = e.render_argument(&names, narrow);
-            if !wraps || at < self.fixed_args(target) || text == e.render_argument(&names, None) {
+            let wraps = narrow == Some(&32) && e.computes_uint32(&names);
+            let bits = match passed {
+                Passed::Cut(cut) if !wraps => return cut.render_argument(&names, 64),
+                Passed::Whole if !wraps => 64,
+                Passed::Whole | Passed::Cut(_) | Passed::Low => 32,
+            };
+            let text = e.render_argument(&names, bits);
+            if !wraps || at < self.fixed_args(target) || text == e.render_argument(&names, 64) {
                 text
             } else {
                 format!("(uint64_t)({text})")
@@ -1064,8 +1093,8 @@ impl Exec<'_, '_> {
         })
     }
 
-    /// Returns the value a call hands over in a register cut to the 32 bits
-    /// a write of that width left there.
+    /// Returns what a call hands over of the value a register holds, cut to
+    /// the 32 bits a write of that width left there.
     ///
     /// The register's upper half is clear while the value may borrow or
     /// carry into it.
@@ -1080,34 +1109,35 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// The cut value, or `None` where the value stands as it is: it fits 32
-    /// bits, the callee's declaration cuts it ([`Exec::declared_take`]), its
-    /// body never reads more
+    /// [`Passed::Whole`] where the value fits 32 bits or this is the
+    /// dataflow, which prints nothing. [`Passed::Low`] where the callee's
+    /// declaration cuts it ([`Exec::declared_take`]), its body never reads
+    /// more
     /// ([`Shape::reads_low_only`](crate::analysis::decompile::params::Shape::reads_low_only)),
-    /// it is a fixed argument read from a slot of 32 bits or fewer, or this is
-    /// the dataflow, which prints nothing. A virtual call may run an override
-    /// of the function it resolves to, so there no body proves anything.
+    /// or it is a fixed argument read from a slot of 32 bits or fewer. A
+    /// virtual call may run an override of the function it resolves to, so
+    /// there no body proves anything.
     pub(super) fn cut_argument(
         &self,
         target: Option<u64>,
         at: usize,
         e: &Expr,
         held: Key,
-    ) -> Option<Expr> {
+    ) -> Passed {
         let Key::Reg(register) = held else {
-            return None;
+            return Passed::Whole;
         };
         let low = self.emit
             && register.is_gpr()
             && self.env.narrow.get(&held) == Some(&32)
             && known_bits(e) > 0xffff_ffff;
         if !low {
-            return None;
+            return Passed::Whole;
         }
         let slot = matches!(e, Expr::Var(Key::Slot(o))
             if self.env.slot_bits.get(o).is_some_and(|b| *b <= 32));
         if slot && at < self.fixed_args(target) {
-            return None;
+            return Passed::Low;
         }
         let body_reads_low = || {
             let direct = target.filter(|_| !self.indirect);
@@ -1119,7 +1149,29 @@ impl Exec<'_, '_> {
             Some(Take::Bits(..=32)) => true,
             Some(Take::Bits(_)) | None => body_reads_low(),
         };
-        (!fits).then(|| mask(e.clone(), 0xffff_ffff))
+        if fits {
+            Passed::Low
+        } else {
+            Passed::Cut(mask(e.clone(), 0xffff_ffff))
+        }
+    }
+
+    /// Returns what a call hands over of a stack word: the low 32 bits where
+    /// a store of at most that width wrote it, for its upper half holds
+    /// nothing a callee may rely on.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The first argument's offset from the stack pointer.
+    /// * `i` - The word's position from the first.
+    pub(super) fn on_stack(&self, first: i64, i: i64) -> Passed {
+        let place = self.env.sp.map(|sp| sp + first + i * self.ctx.conv.word);
+        let stored = place.and_then(|at| self.env.slot_bits.get(&at));
+        if self.ctx.bitness == 64 && stored.is_some_and(|bits| *bits <= 32) {
+            Passed::Low
+        } else {
+            Passed::Whole
+        }
     }
 
     /// Returns what a callee's declaration makes of the argument in a

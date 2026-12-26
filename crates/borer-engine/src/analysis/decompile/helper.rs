@@ -562,6 +562,12 @@ impl Helper {
         }
     }
 
+    /// Tells whether the helper reads its arguments above their low 32 bits:
+    /// a sized one of at most that width cuts them to it.
+    pub(super) fn reads_upper(self) -> bool {
+        self.operands() != Operands::Wide || self.width().is_none_or(|bits| bits > 32)
+    }
+
     /// Returns the C type of the result, the one [`Helper::define`] gives it.
     pub(super) fn yields(self) -> Yields {
         match self {

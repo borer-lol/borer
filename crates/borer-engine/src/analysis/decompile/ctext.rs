@@ -10,6 +10,8 @@
 //! the caller can say which line it could not read instead of guessing
 //! what it meant.
 
+use std::cmp::Ordering;
+
 use crate::analysis::naming::ANONYMOUS;
 use crate::num::lo32;
 
@@ -95,6 +97,57 @@ impl CTy {
     /// Tells whether a value of the type is a signed integer.
     pub(super) fn signed(self) -> bool {
         self.ptr == 0 && matches!(self.base, Base::Int(_, true))
+    }
+
+    /// The type C promotes an operand to: a narrower integer to `int`.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The machine word in bits, the width of a type this reader
+    ///   does not know.
+    pub(super) fn promote(self, word: u8) -> Self {
+        if self.ptr > 0 {
+            return self;
+        }
+        match self.base {
+            Base::Int(bits, _) if bits < 32 => Self::int(32, true),
+            Base::Opaque => Self::int(word, false),
+            Base::Int(..) | Base::Float(_) | Base::Void | Base::Wide => self,
+        }
+    }
+
+    /// The type two arithmetic operands convert to: a float if either is,
+    /// else C's usual arithmetic conversions on the promoted integers, a
+    /// pointer counting as the unsigned word.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other operand's type.
+    /// * `word` - The machine word in bits.
+    pub(super) fn common(self, other: Self, word: u8) -> Self {
+        let pointer = Self::int(word, false);
+        let operand = |ty: Self| {
+            if ty.is_ptr() {
+                pointer
+            } else {
+                ty.promote(word)
+            }
+        };
+        let (a, b) = (operand(self), operand(other));
+        match (a.float(), b.float()) {
+            (Some(x), Some(y)) => return Self::of(Base::Float(x.max(y))),
+            (Some(_), None) => return a,
+            (None, Some(_)) => return b,
+            (None, None) => {}
+        }
+        let (Base::Int(x, x_signed), Base::Int(y, y_signed)) = (a.base, b.base) else {
+            return pointer;
+        };
+        match x.cmp(&y) {
+            Ordering::Greater => a,
+            Ordering::Less => b,
+            Ordering::Equal => Self::int(x, x_signed && y_signed),
+        }
     }
 
     /// The bits a value of the type holds.
@@ -215,7 +268,7 @@ const PUNCTS: [&str; 47] = [
 /// * `v` - The value.
 /// * `hex` - Whether it was written in hex or octal.
 /// * `suffix` - Its suffix letters, lowercased.
-fn literal_type(v: u64, hex: bool, suffix: &str) -> CTy {
+pub(super) fn literal_type(v: u64, hex: bool, suffix: &str) -> CTy {
     let unsigned = suffix.contains('u');
     let long_long = suffix.contains("ll") || suffix.contains("i64");
     let fits_i32 = v <= 0x7fff_ffff;
