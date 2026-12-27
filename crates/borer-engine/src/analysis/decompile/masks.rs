@@ -96,6 +96,8 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
     while i < lines.len() {
         if let Some(split) = split_const_chain(&lines[i], &lanes) {
             let n = split.len();
+            #[cfg(test)]
+            retyped::split(lines.len() - i, &split);
             lines.splice(i..=i, split);
             i += n;
         } else {
@@ -162,7 +164,7 @@ pub(super) fn strip_widths(
         ks.dedup();
         ks.into_iter()
     };
-    for line in lines {
+    for line in &mut *lines {
         let mut ahead = named(line.as_str(), 0);
         let mut kept = None;
         while let Some(k) = ahead.next() {
@@ -181,6 +183,8 @@ pub(super) fn strip_widths(
             }
         }
     }
+    #[cfg(test)]
+    retyped::note(typed, lines);
 }
 
 /// The names a `uint64_t` declaration lists.

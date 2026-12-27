@@ -475,6 +475,8 @@ impl Passes {
         if !self.runs(pass) {
             return text;
         }
+        #[cfg(test)]
+        super::retyped::enter(pass, &text);
         let needs = pass.needs();
         if needs.is_empty() || needs.iter().any(|phrase| text.contains(phrase)) {
             return text.map(rewrite);
@@ -490,7 +492,7 @@ impl Passes {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pass, Passes, Traced};
+    use super::{Pass, Passes};
 
     /// Every pass is listed once in [`Pass::ALL`] and fits a set's bits.
     ///
@@ -520,7 +522,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "normalize_temps changed a text")]
     fn a_pass_that_acts_without_its_phrase_is_caught() {
-        let text = Traced::new("x = 1;\n".to_owned(), None);
+        let text = super::Traced::new("x = 1;\n".to_owned(), None);
         let out = Passes::NONE.apply(Pass::NormalizeTemps, text, |_| "x = 2;\n".to_owned());
         assert_eq!(out.into_text(), "x = 1;\n");
     }

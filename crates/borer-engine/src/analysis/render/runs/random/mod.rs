@@ -22,6 +22,7 @@ use report::{Case, causes, list, shown, shrink, sweep, work};
 
 use crate::analysis::striped;
 use crate::isa::x86::{Code, Instruction, Register};
+use crate::program::Program;
 
 /// The seeds of the fixed run, each a function for both targets.
 const SEEDS: RangeInclusive<u64> = 1..=10_000;
@@ -46,7 +47,7 @@ const COUNT: &str = "BORER_RANDOM_COUNT";
 ///
 /// `None` when they are equal, else the lines to remove from the list and to
 /// add to it, one it has twice among the first.
-fn unlike(recorded: &str, found: &str) -> Option<String> {
+pub(in crate::analysis) fn unlike(recorded: &str, found: &str) -> Option<String> {
     if recorded == found {
         return None;
     }
@@ -70,6 +71,35 @@ fn unlike(recorded: &str, found: &str) -> Option<String> {
     ))
 }
 
+/// Says which run prints a new list.
+///
+/// # Arguments
+///
+/// * `variables` - What the run's environment sets, a space after each.
+/// * `test` - The ignored test that prints it.
+/// * `list` - The list's file name.
+pub(in crate::analysis) fn printed_by(variables: &str, test: &str, list: &str) -> String {
+    format!(
+        "{variables}cargo test --release -p borer-engine --lib {test} -- --ignored --nocapture\nprints the new {list} last, from its `#` line to the first empty one\n"
+    )
+}
+
+/// The images of the functions a seed draws, one for each target, by name.
+///
+/// # Arguments
+///
+/// * `seed` - The seed, not zero.
+///
+/// # Panics
+///
+/// When a drawn function reads something nothing set.
+pub(in crate::analysis) fn images(seed: u64) -> [(String, Program); 2] {
+    Target::ALL.map(|target| {
+        let (code, _) = (draw(target, seed).assemble()).expect("a drawn function is sound");
+        (target.to_string(), Program::raw_page(target.arch(), &code))
+    })
+}
+
 /// The functions that differ or go unchecked, how they do and how much went
 /// unchecked are what `random.tsv` lists. One that agrees now fails too: its
 /// line goes, so it cannot come back unseen.
@@ -84,12 +114,9 @@ fn random_functions_differ_only_as_recorded() {
     if let Some(told) = unlike(RECORDED, &list(&cases)) {
         let known: BTreeSet<&str> = RECORDED.lines().collect();
         let new = |case: &&Case| case.line().is_some_and(|l| !known.contains(l.as_str()));
-        panic!(
-            "{told}{FIRST}={} {COUNT}={} cargo test --release -p borer-engine --lib random_functions_over_other_seeds -- --ignored --nocapture\nprints the new random.tsv last, from its `#` line to the first empty one\n{}",
-            SEEDS.start(),
-            SEEDS.count(),
-            shown(cases.iter().filter(new).collect())
-        );
+        let seeds = format!("{FIRST}={} {COUNT}={} ", SEEDS.start(), SEEDS.count());
+        let run = printed_by(&seeds, "random_functions_over_other_seeds", "random.tsv");
+        panic!("{told}{run}{}", shown(cases.iter().filter(new).collect()));
     }
 }
 

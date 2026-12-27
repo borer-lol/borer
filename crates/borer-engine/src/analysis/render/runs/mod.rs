@@ -16,10 +16,10 @@ mod blame;
 mod certify;
 mod diff;
 #[cfg(test)]
-mod random;
+pub(in crate::analysis) mod random;
 mod repair;
 mod spec;
-mod vectors;
+pub(in crate::analysis) mod vectors;
 
 pub use blame::blame_tsv;
 pub use certify::certify_tsv;
