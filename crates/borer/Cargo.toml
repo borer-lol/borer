@@ -28,6 +28,10 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 terminal_size = "0.4"
 tokio = { version = "1.53.1", features = ["full"] }
 
+[[test]]
+name = "server"
+path = "../../tests/server/main.rs"
+
 # the scenarios `scripts/run/perf.py` times: an example, so that building it
 # builds no server binary, and its tests run with the others
 [[example]]

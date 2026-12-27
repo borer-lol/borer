@@ -77,4 +77,17 @@ workspace = { workspace = true, features = ["test-support"] }
 # The real platform's shaper, which macOS builds only on the main thread: run from `main`.
 [[test]]
 name = "ligature"
+path = "../../tests/app/ligature.rs"
 harness = false
+
+[[test]]
+name = "console"
+path = "../../tests/app/console.rs"
+
+[[test]]
+name = "settings_home"
+path = "../../tests/app/settings_home.rs"
+
+[[test]]
+name = "theme"
+path = "../../tests/app/theme.rs"

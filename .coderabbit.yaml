@@ -82,17 +82,17 @@ reviews:
         - No `let _ =` or `.ok()` on a Result that matters.
         - Addresses are u64 virtual addresses; a file offset or size says so (`off`, `len`, `size`) and converts only through Program::offset_to_va and va_to_offset.
         - No abstraction without a second user, no dead or commented-out code, no compatibility shims; functions within 100 lines, files within 1500.
-        - A test or benchmark changed only to make it pass is a defect. Every fix comes with a test (decompiler fixes under tests/it/decompile/, lifter fixes as an *_agrees_with_the_emulator test); a parser crash input becomes a test in tests/hostile.rs.
+        - A test or benchmark changed only to make it pass is a defect. Every fix comes with a test (decompiler fixes under tests/decompile/, lifter fixes as an *_agrees_with_the_emulator test); a parser crash input becomes a test in tests/hostile/.
     - path: "crates/borer-engine/**"
       instructions: |
         borer-engine is pure: sync functions of explicit inputs. Flag any async, tokio, MCP types, filesystem writes, global state, or a second Mutex memo map (results are memoized in Analysis::derived via get_or_build). Program is immutable; user names, comments and types live in an Overlay. Per-function parallel work uses std::thread::scope over stripes with results in address order, never rayon. Decoders stay behind the isa module. Target knowledge lives in packs/*.borer, never as names in engine code.
-    - path: "crates/borer/**"
+    - path: "{crates/borer,tests/server}/**"
       instructions: |
         The server is a thin adapter: logic belongs in the engine behind a test. stdout is the MCP protocol, so no print!/println! to stdout; diagnostics go to stderr or into tool results. A failing handler returns ErrorData, never error text inside a success. Every list is a plain table with a `#` header line, takes filter, offset, limit and count, and is hard-capped with `showing N of M`. A tool that changes state is a dry run by default. A parameter taking one of a few words is a schema enum, never a string match. Tool descriptions state what is returned, the caps and the defaults.
-    - path: "app/**"
+    - path: "{app,tests/app}/**"
       instructions: |
         borer-app is an adapter like the server: it formats the engine's tokens and never derives a fact of its own. No engine call on the UI thread; engine work runs as a cancellable background task. Every edit goes through the edit path agents use. Every action is reachable from the command palette. The main workspace (crates/) must never gain a dependency on a GPL crate.
-    - path: "scripts/**"
+    - path: "{scripts,tests/scripts}/**"
       instructions: |
         Python checks and the gate. A check must fail with a nonzero exit status, never only print. Ratchet files (sizes.tsv, dupes.tsv, paths.tsv) may shrink, never grow. Paths go through pathlib, never string joins with a separator.
     - path: ".github/workflows/**"

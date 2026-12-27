@@ -28,6 +28,38 @@ smallvec = { version = "1.15.2", features = ["union"] }
 yaxpeax-arch = { version = "0.3.2", default-features = false }
 yaxpeax-arm = { version = "0.5.0", default-features = false }
 
+[[test]]
+name = "analysis"
+path = "../../tests/analysis/main.rs"
+
+[[test]]
+name = "decompile"
+path = "../../tests/decompile/main.rs"
+
+[[test]]
+name = "hostile"
+path = "../../tests/hostile/main.rs"
+
+[[test]]
+name = "lift"
+path = "../../tests/lift/main.rs"
+
+[[test]]
+name = "loader"
+path = "../../tests/loader/main.rs"
+
+[[test]]
+name = "output"
+path = "../../tests/output/main.rs"
+
+[[test]]
+name = "perf"
+path = "../../tests/perf/main.rs"
+
+[[test]]
+name = "sweep"
+path = "../../tests/sweep/main.rs"
+
 # the processor time the bench compares (`borer_live::process_cpu_ticks`)
 [dev-dependencies]
 borer-live = { path = "../borer-live" }

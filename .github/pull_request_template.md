@@ -7,7 +7,7 @@
 ## How to verify
 
 <!-- Give the smallest reproducible steps, expected result and actual result. List commands run, results and any checks skipped. -->
-<!-- For a fix, name the regression test that fails before the change. For performance work, include bench.rs results on the same input and host before and after. -->
+<!-- For a fix, name the regression test that fails before the change. For performance work, include tests/perf results on the same input and host before and after. -->
 
 ## Review notes
 

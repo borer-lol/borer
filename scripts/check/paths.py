@@ -7,7 +7,8 @@
 Each rule in `RULES` is a pattern and the one path under the engine's source
 that may match it: the decoder crates stay behind `isa`, and the standard
 hash map and set, whose default hasher is seeded per process, stay in
-`fxmap.rs`, which gives them a fixed one (`app/` may not name them anywhere).
+`fxmap.rs`, which gives them a fixed one (`app/` and its tests in `tests/app`
+may not name them anywhere).
 A map or set counts where it is named through `collections` or its `hash_map`
 and `hash_set`, and so do a glob import and an alias of `collections`, which
 would bring one in unnamed: a scan of the text, not the compiler's view.
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import re
 import sys
+from itertools import chain
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -65,7 +67,7 @@ def uses() -> dict[str, int]:
             if not rel.startswith(ENGINE + home) and (n := len(pattern.findall(text))):
                 found[f"{rule}: {rel}"] = n
     rule, pattern, _ = HASH_MAP_RULE
-    for path in sorted(app_sources()):
+    for path in sorted(chain(app_sources(), (ROOT / "tests" / "app").rglob("*.rs"))):
         rel = path.relative_to(ROOT).as_posix()
         text = blank(path.read_text(encoding="utf-8"))
         if n := len(pattern.findall(text)):
