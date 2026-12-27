@@ -183,6 +183,30 @@ fn a_rename_in_a_stopped_request_is_not_called_taken() {
     assert!(plan(&p, &a, &o, &edits, Force::Refuse).is_ok());
 }
 
+/// A rename to a taken name is refused as taken in a stopped request too,
+/// when the names were indexed before it.
+#[test]
+fn a_taken_name_is_called_taken_in_a_stopped_request() {
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let [first, second, ..] = a.functions.as_slice() else {
+        panic!("two functions");
+    };
+    let mut o = Overlay::default();
+    o.names.insert(first.entry, "shared".to_owned());
+    let edits = [Edit::Name {
+        at: second.entry,
+        name: "shared".to_owned(),
+    }];
+    let cancel = Cancel::new();
+    let refused = |error: anyhow::Error| error.downcast::<Refused>().expect("an edit refused");
+    let whole = refused(plan(&p, &a, &o, &edits, Force::Refuse).expect_err("taken"));
+    cancel.raise();
+    let stopped = cancel.within(|| plan(&p, &a, &o, &edits, Force::Refuse));
+    assert!(whole.taken, "{whole}");
+    assert_eq!(refused(stopped.expect_err("taken")), whole);
+}
+
 /// A plan that would take the overlay past a project's cap is refused by
 /// the commit, which leaves the overlay as it was.
 ///

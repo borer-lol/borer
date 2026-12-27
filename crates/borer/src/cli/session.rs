@@ -7,7 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use borer_engine::analysis::project::skipped_classes;
 use borer_engine::analysis::{
-    Analysis, Analyzed, Overlay, decompile, parse_addr, render, resolve_suggesting, stated,
+    Analysis, Analyzed, Overlay, ResolveError, decompile, parse_addr, render, resolve_suggesting,
+    stated,
 };
 use borer_engine::clr::managed;
 use borer_engine::layout::Layout;
@@ -421,11 +422,13 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// When the text is neither, naming the nearest names and the commands
-    /// that list them ([`cli_hint`]).
-    pub(super) fn resolve(&self, a: &Analysis, text: &str) -> anyhow::Result<u64> {
-        resolve_suggesting(&self.program, a, &self.overlay, text)
-            .map_err(|e| anyhow::Error::msg(cli_hint(&e)))
+    /// As [`resolve_suggesting`], a miss naming the commands that list the
+    /// names ([`cli_hint`]).
+    pub(super) fn resolve(&self, a: &Analysis, text: &str) -> Result<u64, ResolveError> {
+        resolve_suggesting(&self.program, a, &self.overlay, text).map_err(|error| match error {
+            ResolveError::Unknown(why) => ResolveError::Unknown(cli_hint(&why)),
+            ResolveError::Stopped(_) | ResolveError::Ambiguous(_) => error,
+        })
     }
 
     /// Answers `function <binary> <address|name>`: a function's facts and
@@ -574,7 +577,7 @@ impl Session {
         {
             return Ok(va);
         }
-        self.resolve(&self.analysis_or_empty(), text)
+        Ok(self.resolve(&self.analysis_or_empty(), text)?)
     }
 
     /// Computes the analysis and finds the function a positional argument

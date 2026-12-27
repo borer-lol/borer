@@ -17,9 +17,9 @@ use std::borrow::Borrow;
 use std::num::NonZeroUsize;
 
 use crate::analysis::{
-    Analysis, EnumSource, Overlay, about, attributes, classes, decompile, encode, fieldrefs,
-    function_entry, hex_prefixed, map, messages, name_of, objc, opcodes, parse_addr, ports,
-    protocol, render, resolve_suggesting, schema, senders, sigs, stats, vtables,
+    Analysis, EnumSource, Overlay, ResolveError, about, attributes, classes, decompile, encode,
+    fieldrefs, function_entry, hex_prefixed, map, messages, name_of, objc, opcodes, parse_addr,
+    ports, protocol, render, resolve_suggesting, schema, senders, sigs, stats, vtables,
 };
 use crate::program::{Feature, Program};
 use crate::table::Window;
@@ -1198,13 +1198,12 @@ fn entry(q: &Ask<'_>, text: &str) -> Result<u64, String> {
 ///
 /// # Errors
 ///
-/// When the text is neither an address nor a known name, naming the names
-/// nearest it.
+/// As [`resolve_suggesting`].
 pub fn address<A: Borrow<Analysis>, O: Borrow<Overlay>>(
     program: &Program,
     text: &str,
     names: impl FnOnce() -> (A, O),
-) -> Result<u64, String> {
+) -> Result<u64, ResolveError> {
     if let Some(va) = parse_addr(text).filter(|_| hex_prefixed(text)) {
         return Ok(va);
     }
@@ -1431,7 +1430,7 @@ fn yara_text(q: &Ask<'_>) -> Result<String, String> {
         .map(str::trim)
         .filter(|f| !f.is_empty())
         .map(|f| resolve_suggesting(q.p, q.a, q.o, f))
-        .collect::<Result<Vec<u64>, String>>()?;
+        .collect::<Result<Vec<u64>, _>>()?;
     render::yara_rule(q.p, q.a, q.o, &entries)
 }
 

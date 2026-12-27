@@ -582,6 +582,7 @@ impl BorerServer {
     /// names nearest it.
     pub(crate) fn addr(&self, p: &Program, text: &str) -> Result<u64, String> {
         borer_engine::answer::address(p, text, || (self.analysis_or_empty(), self.overlay()))
+            .map_err(String::from)
     }
 
     /// A server with nothing loaded, the packs `BORER_PACKS` names, live
