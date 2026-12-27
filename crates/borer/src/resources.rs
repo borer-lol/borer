@@ -604,7 +604,7 @@ impl BorerServer {
             )));
         }
         self.with_analysis(Feature::Decompile, |p, a, o| {
-            let (table, _) = borer_engine::analysis::anchors::verify_tsv(p, a, o, &anchors, PAGE);
+            let (table, _) = borer_engine::analysis::anchors::verify_tsv(p, a, o, &anchors, PAGE)?;
             Ok(table)
         })
     }
