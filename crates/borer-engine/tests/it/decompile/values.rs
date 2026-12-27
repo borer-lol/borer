@@ -1307,6 +1307,20 @@ fn a_64_bit_shift_by_a_computed_count_is_masked_to_six_bits() {
     }
 }
 
+/// A dword shifted right by a six-bit count is shifted in 64 bits, where C
+/// would leave a count of 32 or more undefined for a `uint32_t`.
+#[test]
+fn a_dword_shifted_right_by_six_bits_is_shifted_in_64_bits() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0x8b, 0xca, // ASM: mov ecx,edx
+        0x48, 0xd3, 0xe8, // ASM: shr rax,cl
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)a1 >> (a2 & 0x3f)"), "{text}");
+}
+
 /// A count known to be below 64 takes no mask of its own.
 #[test]
 fn a_64_bit_shift_by_a_count_in_range_takes_no_second_mask() {

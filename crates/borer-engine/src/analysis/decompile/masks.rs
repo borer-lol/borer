@@ -799,6 +799,24 @@ fn level_close(line: &str, at: usize) -> Option<usize> {
     None
 }
 
+/// Tells whether a shift's computed count stays below 32, the width C may
+/// shift an `int` or an `unsigned int` by: a mask in parentheses that keeps
+/// it there (`(a2 & 0x1f)`).
+///
+/// # Arguments
+///
+/// * `count` - The line's text from the count on.
+pub(super) fn counts_below_32(count: &str) -> bool {
+    count
+        .strip_prefix('(')
+        .and_then(|t| t.get(..level_close(t, 0)?))
+        .and_then(|group| group.rsplit_once(" & "))
+        .is_some_and(|(value, bits)| {
+            parse_const(bits).is_some_and(|k| k < 32)
+                && ![" | ", " ^ ", " ? "].iter().any(|op| value.contains(op))
+        })
+}
+
 /// The part of a level between the commas around an operand: in
 /// `f(v + 1, w & 0xffffffff)` the mask is on `w` alone, and all of `v + 1`
 /// reaches the callee.
