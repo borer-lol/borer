@@ -197,7 +197,7 @@ fn order_bounds(eval: &mut Eval<'_>, g: &Ast) -> Option<Bounds> {
         _ => return None,
     };
     let (a, b) = (eval.value(a)?, eval.value(b)?);
-    let ty = eval.common(a.ty, b.ty);
+    let ty = a.ty.common(b.ty, eval.word);
     Some(Bounds {
         low: eval.convert(a, ty)?.lin,
         high: eval.convert(b, ty)?.lin,
@@ -243,7 +243,7 @@ fn exit_bound(
     let bytes = tv.pointee().map_or(Some(1), |p| p.size(64)) == Some(1);
     let first = eval.value(&Ast::Name(v.to_owned()))?;
     let end = eval.value(bound)?;
-    let latch = eval.common(tv, end.ty);
+    let latch = tv.common(end.ty, eval.word);
     let typed = bytes
         && eval.bits(tv) == Some(w)
         && tv.signed() == bounds.ty.signed()
