@@ -43,8 +43,9 @@ fn judged(types: [&str; 3], texts: (&str, &str)) -> (&'static str, String) {
     (outcome, example)
 }
 
-/// A value cut to fit its name is a difference for a line that needs the bits
-/// lost, a copy of the name included, and for no other.
+/// A value cut to fit its name is told apart for a line that needs the bits
+/// lost, a copy of the name included and a later write not seen, and for no
+/// other.
 ///
 /// # Panics
 ///
@@ -53,7 +54,7 @@ fn judged(types: [&str; 3], texts: (&str, &str)) -> (&'static str, String) {
 fn a_cut_value_differs_where_its_high_bits_are_read() {
     let was = "uint64_t a1, uint64_t a2, uint64_t a3";
     let now = "uint32_t a1, uint64_t a2, uint32_t a3";
-    let (cut, read) = ("cut value", "differs, reads cut bits");
+    let (cut, read) = ("cut value", "may read cut bits");
     for (lines, found) in [
         (
             ["return a1 + a2;", "a1 = a2 * a2;", ""],
@@ -66,6 +67,10 @@ fn a_cut_value_differs_where_its_high_bits_are_read() {
         (
             ["a1 = a2 * a2;", "a3 = a1;", "return a3 + a2;"],
             [cut, cut, read],
+        ),
+        (
+            ["a1 = a2 * a2;", "a1 = 0;", "return a1 + a2;"],
+            [cut, "agrees", read],
         ),
     ] {
         let lines = lines.map(|line| retyped([was, now, now], (line, line)));
@@ -105,6 +110,11 @@ fn a_line_is_judged_by_what_it_computes() {
         (load, "return *(uint8_t*)(g1 + a1);", "agrees"),
         (long, short, escapes),
         (short, long, escapes),
+        (
+            "return *(uint32_t*)&a1;",
+            "return *(uint32_t*)&a2;",
+            unknown,
+        ),
         ("return f(a1);", "return a1;", unknown),
         ("7 / ((a1 & 0xffffffff) + 1);", "7 / (a1 + 1);", rewritten),
     ] {
@@ -155,7 +165,7 @@ fn a_line_is_judged_by_what_it_computes() {
         ),
         ([was, now, now], product, product, "cut value"),
         ([was, now, now], extended, extended, "cut value"),
-        ([was, now, now], shifted, shifted, "differs, reads cut bits"),
+        ([was, now, now], shifted, shifted, "may read cut bits"),
         ([was, now, now], low, low, "agrees"),
     ] {
         assert_eq!(judged(types, (old, new)).0, found, "{types:?} {old}");

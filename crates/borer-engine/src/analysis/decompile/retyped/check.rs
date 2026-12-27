@@ -77,14 +77,15 @@ pub(super) enum Verdict {
     Unknown,
     /// The body has another length, so its lines have no line before them.
     Regrown,
+    /// The line needs bits a name lost when a value was cut to fit it, unless
+    /// another write of the name comes between, which the check does not see.
+    CutRead,
     /// An address or a callee loses what the old word holds above the new
     /// type.
     Cut,
     /// A store writes another number of bytes, or the address of a name that
     /// got narrower is taken, and not to load the name.
     Escapes,
-    /// The line needs the bits a name lost when a value was cut to fit it.
-    CutRead,
     /// They differ: the first values they differ on, and what each computes.
     Differs(String),
 }
@@ -234,12 +235,17 @@ impl<'t> Side<'t> {
                 let size = |ty: CTy| ty.size(self.line.word);
                 let named =
                     matches!(through, Ast::Un(Un::Addr, name) if matches!(**name, Ast::Name(_)));
-                if named && matches!(e, Ast::Un(..)) {
-                    operands.clear();
-                }
                 let past = matches!(through, Ast::Un(Un::Addr, name)
                     if named && self.typed(name).and_then(size).is_some_and(|n| Some(n) < size(ty)));
-                (if past { PAST } else { "*" }.to_owned(), ty, operands)
+                let mut what = if past { PAST } else { "*" }.to_owned();
+                if let Ast::Un(Un::Addr, name) = through
+                    && let Ast::Name(name) = &**name
+                    && matches!(e, Ast::Un(..))
+                {
+                    operands.clear();
+                    what = format!("{what} &{name}");
+                }
+                (what, ty, operands)
             }
             Ast::Arrow(base, field) => (format!("->{field}"), self.typed(e)?, vec![address(base)]),
             Ast::Call(f, args) => {
@@ -434,12 +440,13 @@ impl Bench {
         let mut slots: Vec<(String, [CTy; 2])> = Vec::new();
         for ((what, was, old), (other, now, new)) in paired(before.taken, after.taken)? {
             if what != other {
-                return other.ends_with(PAST).then_some(Verdict::Differs(other));
+                return other.contains(PAST).then_some(Verdict::Differs(other));
             }
             todo.extend(paired(old, new)?);
             let size = |ty: CTy| ty.pointee().and_then(|ty| ty.size(line.word));
             let narrowed = size(now).is_some_and(|now| size(was) > Some(now));
-            if what.starts_with('&') && narrowed || what == "&*" && size(was) != size(now) {
+            if what.starts_with('&') && narrowed || what.starts_with("&*") && size(was) != size(now)
+            {
                 return Some(Verdict::Escapes);
             }
             let bytes = what.starts_with('&') || is_param_name(&what);

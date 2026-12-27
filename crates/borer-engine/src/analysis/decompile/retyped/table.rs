@@ -30,6 +30,9 @@ const EXAMPLES_MAX: usize = 20;
 /// The outcome of a line that computes what it did.
 const AGREES: &str = "agrees";
 
+/// The outcome of a line that needs bits a name may have lost.
+const MAY_READ_CUT: &str = "may read cut bits";
+
 /// Functions with a rewrite no random one reaches, each its declarations, an
 /// empty line and its body.
 ///
@@ -81,7 +84,7 @@ pub(super) fn judge(bench: &Bench, place: &str, lines: &[Retyped]) -> Vec<Judged
             Verdict::CutValue => "cut value",
             Verdict::Cut => "differs, cut address",
             Verdict::Escapes => "differs, size behind an address",
-            Verdict::CutRead => "differs, reads cut bits",
+            Verdict::CutRead => MAY_READ_CUT,
             Verdict::Differs(_) if line.new.as_ref() == Some(&line.old) => "differs, same text",
             Verdict::Differs(_) => "differs, other text",
         };
@@ -90,8 +93,8 @@ pub(super) fn judge(bench: &Bench, place: &str, lines: &[Retyped]) -> Vec<Judged
     judged.collect()
 }
 
-/// Spells the table of some lines, which lists those that differ and counts
-/// the others, and examples of each outcome but agreement.
+/// Spells the table of some lines, which lists those that differ or may and
+/// counts the others, and examples of each outcome but agreement.
 ///
 /// # Arguments
 ///
@@ -100,16 +103,17 @@ fn report(judged: &[Judged]) -> (String, String) {
     let mut table = RECORDED.lines().next().unwrap_or_default().to_owned() + "\n";
     let (mut listed, mut examples) = (String::new(), String::new());
     let mut groups: BTreeMap<_, Vec<(&str, &str)>> = BTreeMap::new();
+    let apart = |outcome: &str| outcome.starts_with("differs") || outcome == MAY_READ_CUT;
     for (place, pass, outcome, example) in judged {
         let group = groups.entry((pass, outcome)).or_default();
         group.push((place, example));
-        if outcome.starts_with("differs") {
+        if apart(outcome) {
             let _ = writeln!(listed, "{place}\t{pass}\t{outcome}");
         }
     }
     for ((pass, outcome), mut lines) in groups {
         let count = format!("{pass}\t{outcome}\t{}\n", lines.len());
-        if !outcome.starts_with("differs") {
+        if !apart(outcome) {
             table += &count;
         }
         if *outcome != AGREES {
