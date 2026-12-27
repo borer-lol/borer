@@ -68,7 +68,7 @@ jobs:
         run: typos
 
       - name: ruff
-        run: pipx run ruff==0.16.10 check scripts && pipx run ruff==0.16.10 format --check scripts
+        run: pipx run ruff==0.16.10 check scripts tests/scripts && pipx run ruff==0.16.10 format --check scripts tests/scripts
 
       - name: sizes
         run: python3 scripts/check/sizes.py

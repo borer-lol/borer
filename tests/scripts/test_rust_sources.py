@@ -22,6 +22,7 @@ class RustSources(unittest.TestCase):
                 root / "crates/target/lib.rs",
                 root / "app/ui/src/target/main.rs",
                 root / "app/build.rs",
+                root / "tests/loader/main.rs",
             ]
             builds = [root / "app/target", root / "app/target-live"]
             for path in [*kept, root / "app/info.txt", *(d / "out/generated.rs" for d in builds)]:

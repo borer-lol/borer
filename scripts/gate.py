@@ -12,7 +12,7 @@
 Helpers are grouped under this directory. `check` fails when a generated
 table, the commit messages, or a comment drifts. `run` drives a built server.
 `dev` installs the server a local client launches. `harness` is the shared
-root path and MCP client. `tests` holds the scripts' own unit tests. This
+root path and MCP client. Their own unit tests are in `tests/scripts`. This
 file is the only command CI runs.
 
 The run is ordered for the fastest answer. The unpushed commits' messages
@@ -20,7 +20,7 @@ The run is ordered for the fastest answer. The unpushed commits' messages
 what the rest reads. Every other step then starts as soon as the steps it
 needs have passed, side by side with the rest: the checks that take
 seconds (typos, the comment check, ruff check and format, the scripts' unit
-tests (scripts/tests), the type library
+tests (tests/scripts), the type library
 (scripts/check/typelib.py --check), the size budgets (scripts/check/sizes.py),
 the modules that may name a decoder crate or a seeded map (scripts/check/paths.py),
 the duplicate scan (scripts/check/dupes.py) and cargo deny (offline subset)); cargo clippy -D
@@ -29,7 +29,7 @@ included); cargo check of the fuzz targets, a workspace of their own that
 clippy never builds; the debug build, cargo test and the doctests; the corpus and
 sweep builds, then the dogfood sweeps over real binaries, the GPUI desktop
 app check (`scripts/run/app.py`), and, after every heavy step, the decompile
-time bars (`timings` in tests/bench.rs); and, once the builds they drive are
+time bars (`timings` in tests/perf); and, once the builds they drive are
 done, the readability benchmark against its baseline
 (scripts/run/readability.py), the golden diff of the `index` output
 (scripts/run/golden.py), scripts/run/smoke.py and scripts/run/agent_eval.py.
@@ -108,8 +108,16 @@ from harness.process import OWN_GROUP, end  # noqa: E402
 from harness.root import ROOT  # noqa: E402
 from run import golden  # noqa: E402
 
+NOT_RUST_TESTS = {"app", "scripts"}
+"""The folders of `tests/` no root Rust build reads: `APP` and `SCRIPTS` name them."""
+
 RUST = (
     "crates/",
+    *(
+        f"tests/{folder.name}/"
+        for folder in sorted((ROOT / "tests").iterdir())
+        if folder.is_dir() and folder.name not in NOT_RUST_TESTS
+    ),
     "Cargo.toml",
     "Cargo.lock",
     ".cargo/",
@@ -118,12 +126,13 @@ RUST = (
     "deny.toml",
     "rustfmt.toml",
 )
-"""What a root Rust build reads: the crates and every file that configures them."""
+"""What a root Rust build reads: the crates, their tests and every file that
+configures them."""
 
-APP = ("app/",)
+APP = ("app/", "tests/app/")
 """The GPUI desktop workspace under `app/`."""
 
-SCRIPTS = ("scripts/", "ruff.toml")
+SCRIPTS = ("scripts/", "tests/scripts/", "ruff.toml")
 """What the Python checks read."""
 
 STAGE = (
@@ -594,11 +603,18 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             [py, os.path.join("scripts", "check", "strip_comments.py"), "--check"],
             inputs=RUST + APP + SCRIPTS,
         ),
-        Step("ruff check", ["ruff", "check", "scripts"], tool="ruff", inputs=SCRIPTS),
-        Step("ruff format", ["ruff", "format", "--check", "scripts"], tool="ruff", inputs=SCRIPTS),
+        Step(
+            "ruff check", ["ruff", "check", "scripts", "tests/scripts"], tool="ruff", inputs=SCRIPTS
+        ),
+        Step(
+            "ruff format",
+            ["ruff", "format", "--check", "scripts", "tests/scripts"],
+            tool="ruff",
+            inputs=SCRIPTS,
+        ),
         Step(
             "script tests",
-            [py, "-m", "unittest", "discover", "-s", os.path.join("scripts", "tests")],
+            [py, "-m", "unittest", "discover", "-s", os.path.join("tests", "scripts")],
             inputs=SCRIPTS,
         ),
         Step(
@@ -623,6 +639,7 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             inputs=(
                 "crates/",
                 "app/",
+                "tests/",
                 ".jscpd.json",
                 "scripts/check/dupes",
                 "scripts/check/ratchet.py",
@@ -669,7 +686,7 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
     built = os.path.join(target, "debug", exe)
     server = os.path.join(target, "gate", exe)
     dogfood = os.path.join(target, "corpus", exe)
-    sweep = ["cargo", "test", "-p", "borer-engine", "--profile", "sweep", "--test", "dogfood"]
+    sweep = ["cargo", "test", "-p", "borer-engine", "--profile", "sweep", "--test", "sweep"]
     rest += [
         # The steps that drive the server run a copy of it: `cargo test
         # --workspace` may link debug/borer.exe again under the workspace's
@@ -683,10 +700,10 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "link.exe"},
             parts=("checks", "sweeps"),
         ),
-        Step("build sweep", [*sweep, "--test", "bench", "--no-run"], parts=("sweeps",)),
+        Step("build sweep", [*sweep, "--test", "perf", "--no-run"], parts=("sweeps",)),
         Step(
             "dogfood",
-            [*sweep, "--", "--ignored"]
+            [*sweep, "dogfood::", "--", "--ignored"]
             + dogfood_skips(
                 # The text check runs in a step of its own below.
                 "the_text_agrees_with_the_emulator_on_every_block",
@@ -725,7 +742,7 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
                 "--",
                 "--ignored",
                 "--exact",
-                "the_text_agrees_with_the_emulator_on_every_block",
+                "dogfood::the_text_agrees_with_the_emulator_on_every_block",
             ],
             {"BORER_DOGFOOD": dogfood},
             inputs=RUST,
@@ -743,7 +760,7 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
         rest.append(
             Step(
                 "dogfood x86",
-                [*sweep, "--", "--ignored"]
+                [*sweep, "dogfood::", "--", "--ignored"]
                 + dogfood_skips(
                     "the_final_text_agrees_with_the_emulator_on_small_functions",
                     "every_value_the_text_reads_is_set_or_an_input",
@@ -827,8 +844,8 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             [py, os.path.join("scripts", "run", "app.py")] + (["--check"] if check_only else []),
             # The engine's library only: the app builds no test, bench or
             # example of a crate outside its workspace.
-            inputs=(
-                "app/",
+            inputs=APP
+            + (
                 "crates/borer-engine/src/",
                 "crates/borer-engine/Cargo.toml",
                 "Cargo.toml",
@@ -843,13 +860,13 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             parts=("app",),
         ),
     ]
-    # The decompile time bars (`timings` in tests/bench.rs: the p95 and the
+    # The decompile time bars (`timings` in tests/perf: the p95 and the
     # slowest function) on the notepad every Windows carries, in the sweep's
     # optimized build. It waits for every heavy step: beside one, the time
     # it reads is the machine's load, not the engine's speed.
     notepad = os.path.join(system, "System32", "notepad.exe")
     if os.path.isfile(notepad):
-        bench = ["cargo", "test", "-p", "borer-engine", "--profile", "sweep", "--test", "bench"]
+        bench = ["cargo", "test", "-p", "borer-engine", "--profile", "sweep", "--test", "perf"]
         rest.append(
             Step(
                 "bench",

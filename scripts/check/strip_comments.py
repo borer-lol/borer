@@ -37,8 +37,9 @@ def app_sources() -> Iterator[Path]:
 
 
 def rust_sources() -> list[Path]:
-    """Every maintained Rust source file under `crates/` and `app/`, sorted by path."""
-    return sorted(chain((ROOT / "crates").rglob("*.rs"), app_sources()))
+    """Every maintained Rust source file under `crates/`, `app/` and `tests/`, sorted by path."""
+    own = (path for top in ("crates", "tests") for path in (ROOT / top).rglob("*.rs"))
+    return sorted(chain(own, app_sources()))
 
 
 def strip(src: str) -> str:
