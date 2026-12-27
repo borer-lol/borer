@@ -411,8 +411,9 @@ fn unsigned_type(op: Op, l: &Expr, left: Typed, right: Typed, word: u8) -> Optio
 ///
 /// That is `uint64_t` where fewer bits are right than are read: all 64, or
 /// the low 32 of a shift whose count may pass the narrower type. Where 32
-/// are read it is `unsigned int` for a computation in `int` whose result
-/// may not fit it: C leaves signed overflow undefined.
+/// are read, as always on a 32-bit machine, it is `unsigned int` for a
+/// computation in `int` whose result may not fit it: C leaves signed
+/// overflow undefined.
 ///
 /// # Arguments
 ///
@@ -428,7 +429,7 @@ fn widen_to(op: Op, l: Typed, r: Typed, wide: bool, word: u8) -> Option<Ty> {
         return Some(Ty::U64);
     }
     let overflows = computed_in(bin, l, r, word) == INT && !fits(bin, INT, l, r);
-    (!wide && overflows).then_some(Ty::U32)
+    ((!wide || word == 32) && overflows).then_some(Ty::U32)
 }
 
 /// Returns the type the text of `l op r` casts its left operand to: the one

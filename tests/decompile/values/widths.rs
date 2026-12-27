@@ -331,6 +331,33 @@ fn a_narrow_load_against_a_negative_constant_compares_unsigned_in_32_bits() {
     }
 }
 
+/// 32-bit code computes in `unsigned int` what may overflow an `int`, a
+/// returned value and the operand of a `>>` included, and nothing else.
+#[test]
+fn an_int_that_may_overflow_is_unsigned_in_32_bits() {
+    let cases: [(&[u8], bool); 4] = [
+        (&[0x0f, 0xb7, 0x01, 0xc1, 0xe0, 0x10], true), // ASM: movzx eax,word [ecx]; shl eax,16
+        (
+            &[
+                0x0f, 0xb7, 0x01, // ASM: movzx eax,word [ecx]
+                0x0f, 0xb7, 0x51, 0x02, // ASM: movzx edx,word [ecx+2]
+                0x0f, 0xaf, 0xc2, 0xc1, 0xe8, 0x04, // ASM: imul eax,edx; shr eax,4
+            ],
+            true,
+        ),
+        (&[0x0f, 0xb6, 0x01, 0xc1, 0xe0, 0x02], false), // ASM: movzx eax,byte [ecx]; shl eax,2
+        (&[0x0f, 0xb7, 0x01, 0x83, 0xc0, 0x05], false), // ASM: movzx eax,word [ecx]; add eax,5
+    ];
+    for (body, cast) in cases {
+        let mut code = vec![0x8b, 0x4c, 0x24, 0x04]; // ASM: mov ecx,[esp+4]
+        code.extend_from_slice(body);
+        code.push(0xc3); // ASM: ret
+        let text = runs_agree(&program32(&code), 0x40_1000);
+        assert_eq!(text.contains("(uint32_t)*(uint16_t*)"), cast, "{text}");
+        assert!(cast || !text.contains("(uint32_t)"), "{text}");
+    }
+}
+
 /// Compares of 32-bit code cast the side C reads wider than the machine: a
 /// shifted sign and a wrapped sum, never the 32-bit word beside them.
 #[test]
