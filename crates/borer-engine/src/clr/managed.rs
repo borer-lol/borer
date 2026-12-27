@@ -355,8 +355,7 @@ pub fn il_method(p: &Program, va: u64) -> Option<u32> {
 pub fn targets(p: &Program, text: &str) -> Option<BTreeSet<u32>> {
     let meta = Meta::open(p).ok()?;
     let text = text.trim();
-    if let Some(token) = crate::analysis::parse_addr(text)
-        .filter(|_| crate::analysis::hex_prefixed(text))
+    if let Some(token) = crate::analysis::hex_address(text)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|t| !meta.token(*t).ends_with('?'))
     {

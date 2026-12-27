@@ -118,6 +118,21 @@ pub fn rva_va(program: &Program, rva: u64) -> Result<u64, String> {
         })
 }
 
+/// Reads text that is an address whatever names exist.
+///
+/// # Arguments
+///
+/// * `s` - The text as typed; surrounding whitespace is ignored.
+///
+/// # Returns
+///
+/// The address, or `None` for text without `0x` ([`hex_prefixed`]) or with
+/// more than a number behind it.
+#[must_use]
+pub fn hex_address(s: &str) -> Option<u64> {
+    parse_addr(s).filter(|_| hex_prefixed(s))
+}
+
 /// Returns the virtual address of a place written relative to the image
 /// or the file: `rva:<n>`, `off:<n>`, or `<module>+<n>` where the module
 /// is the loaded file's name.
@@ -804,9 +819,7 @@ fn resolve_noting(
     text: &str,
     miss: impl FnOnce() -> String,
 ) -> Result<u64, ResolveError> {
-    if hex_prefixed(text)
-        && let Some(va) = parse_addr(text)
-    {
+    if let Some(va) = hex_address(text) {
         return Ok(va);
     }
     if let Some(va) = resolve_name(program, analysis, overlay, text)? {

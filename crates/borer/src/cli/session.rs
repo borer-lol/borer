@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use borer_engine::analysis::project::skipped_classes;
 use borer_engine::analysis::{
-    Analysis, Analyzed, Overlay, ResolveError, decompile, parse_addr, render, resolve_suggesting,
+    Analysis, Analyzed, Overlay, ResolveError, decompile, hex_address, render, resolve_suggesting,
     stated,
 };
 use borer_engine::clr::managed;
@@ -572,9 +572,7 @@ impl Session {
     ///
     /// When the text is neither an address nor a known name.
     pub(super) fn address(&self, text: &str) -> anyhow::Result<u64> {
-        if borer_engine::analysis::hex_prefixed(text)
-            && let Some(va) = parse_addr(text)
-        {
+        if let Some(va) = hex_address(text) {
             return Ok(va);
         }
         Ok(self.resolve(&self.analysis_or_empty(), text)?)

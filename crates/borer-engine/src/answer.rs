@@ -18,8 +18,8 @@ use std::num::NonZeroUsize;
 
 use crate::analysis::{
     Analysis, EnumSource, Overlay, ResolveError, about, attributes, classes, decompile, encode,
-    fieldrefs, function_entry, hex_prefixed, map, messages, name_of, objc, opcodes, parse_addr,
-    ports, protocol, render, resolve_suggesting, schema, senders, sigs, stats, vtables,
+    fieldrefs, function_entry, hex_address, map, messages, name_of, objc, opcodes, ports, protocol,
+    render, resolve_suggesting, schema, senders, sigs, stats, vtables,
 };
 use crate::program::{Feature, Program};
 use crate::table::Window;
@@ -1204,7 +1204,7 @@ pub fn address<A: Borrow<Analysis>, O: Borrow<Overlay>>(
     text: &str,
     names: impl FnOnce() -> (A, O),
 ) -> Result<u64, ResolveError> {
-    if let Some(va) = parse_addr(text).filter(|_| hex_prefixed(text)) {
+    if let Some(va) = hex_address(text) {
         return Ok(va);
     }
     let (a, o) = names();

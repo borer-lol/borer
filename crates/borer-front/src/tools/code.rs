@@ -2,7 +2,7 @@
 //! cross-references, the call graph, the CFG, disassembly and decompilation.
 
 use borer_engine::analysis::{
-    Analysis, Overlay, decompile, parse_addr, render, resolve, resolve_name,
+    Analysis, Overlay, decompile, hex_address, parse_addr, render, resolve, resolve_name,
 };
 use borer_engine::answer::Need;
 use borer_engine::program::{Feature, Program};
@@ -109,7 +109,8 @@ pub fn function(h: &dyn Held, p: &FunctionDetailParams) -> Result<String, Failur
 /// Lists cross-references to an address or name, or the functions using a
 /// class's field.
 ///
-/// A name ([`resolve_name`]) is read first; then `Class+offset` naming a
+/// A `0x` address ([`hex_address`]) is read without looking up a name, then
+/// a name ([`resolve_name`]); then `Class+offset` naming a
 /// class is that class's field ([`class_field`]), before any other
 /// address form (`Game+0x10` is not an offset into a file named
 /// `Game.exe` when a class is `Game`): the readers and writers of that
@@ -149,7 +150,11 @@ pub fn xrefs(h: &dyn Held, p: &XrefsParams) -> Result<String, Failure> {
             );
         }
         let a = s.code(Feature::Discover)?;
-        let field = match resolve_name(prog, a, o, address)? {
+        let named = match hex_address(address) {
+            Some(va) => Some(va),
+            None => resolve_name(prog, a, o, address)?,
+        };
+        let field = match named {
             Some(_) => None,
             None => class_field(prog, a, o, address),
         };
