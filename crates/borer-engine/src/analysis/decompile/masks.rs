@@ -89,20 +89,18 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
             *line = next;
         }
     }
-    #[cfg(test)]
-    retyped::note(&typed, &lines);
     let mut i = 0;
     while i < lines.len() {
         if let Some(split) = split_const_chain(&lines[i], &lanes) {
             let n = split.len();
+            #[cfg(test)]
+            retyped::split(lines.len() - i, &split);
             lines.splice(i..=i, split);
             i += n;
         } else {
             i += 1;
         }
     }
-    #[cfg(test)]
-    retyped::note(&typed, &lines);
     redeclare(&mut lines, &typed);
     strip_widths(&mut lines, &typed, |l| {
         !l.starts_with("//") && !is_declaration(l)

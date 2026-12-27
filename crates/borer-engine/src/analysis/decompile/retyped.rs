@@ -173,6 +173,23 @@ pub(super) fn note(typed: &[(String, &'static str)], lines: &[String]) {
     });
 }
 
+/// Splits a line of the text before the pass as the pass splits it, so the
+/// lines after it still pair up.
+///
+/// # Arguments
+///
+/// * `left` - The number of lines from it to the end.
+/// * `lines` - What it becomes.
+pub(super) fn split(left: usize, lines: &[String]) {
+    RECORDER.with_borrow_mut(|r| {
+        if let Some(r) = r
+            && let Some(at) = r.body.len().checked_sub(left)
+        {
+            r.body.splice(at..=at, lines.iter().cloned());
+        }
+    });
+}
+
 /// Reads the types a text's header gives.
 ///
 /// # Arguments
