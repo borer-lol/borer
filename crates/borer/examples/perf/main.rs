@@ -37,24 +37,24 @@
 
 use std::process::ExitCode;
 
-#[path = "../../../borer-engine/tests/common/clock.rs"]
+#[path = "../../../../tests/support/clock.rs"]
 mod clock;
-#[path = "../../../borer-engine/tests/common/counting.rs"]
+#[path = "../../../../tests/support/counting.rs"]
 mod counting;
-#[path = "../../../borer-engine/tests/common/dwarf_unit.rs"]
+#[path = "../../../../tests/support/dwarf_unit.rs"]
 mod dwarf_unit;
-#[path = "../../../borer-engine/tests/common/elfgen.rs"]
+#[path = "../../../../tests/support/elfgen.rs"]
 #[expect(dead_code, reason = "the scenarios need two kinds of section")]
 mod elfgen;
-#[path = "../../../borer-engine/tests/common/machogen.rs"]
+#[path = "../../../../tests/support/machogen.rs"]
 #[expect(dead_code, reason = "the scenarios bind no import")]
 mod machogen;
-#[path = "../../../borer-engine/tests/common/pegen.rs"]
+#[path = "../../../../tests/support/pegen.rs"]
 mod pegen;
-#[path = "../../../borer-engine/tests/common/rtti.rs"]
+#[path = "../../../../tests/support/rtti.rs"]
 #[expect(dead_code, reason = "the scenarios use one spread of bases")]
 mod rtti;
-#[path = "../../../borer-engine/tests/common/shapes.rs"]
+#[path = "../../../../tests/support/shapes.rs"]
 mod shapes;
 
 mod measure;

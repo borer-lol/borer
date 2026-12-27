@@ -13,6 +13,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "cpu"
+path = "../../tests/live/cpu.rs"
+
 [dependencies]
 borer-engine = { version = "0.3.6", path = "../borer-engine" }
 # the allocator borer links (through mimalloc): its `mi_collect` hands free
