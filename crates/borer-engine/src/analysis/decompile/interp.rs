@@ -39,6 +39,7 @@ use std::collections::BTreeMap;
 use crate::analysis::protos::{frame_base, local_offset};
 use crate::isa::x86::Register;
 
+use super::conversions::type_of;
 use super::ctext::{
     Ast, Base, Bin, CTy, Tok, Un, closing, expression, float_bits, float_of, split_top, tokens,
 };
@@ -1912,57 +1913,16 @@ impl Running<'_, '_> {
     /// The type, or `None` when the text does not say (a field no layout
     /// line sizes, a dereference of no pointer).
     fn type_of(&self, e: &Ast) -> Option<CTy> {
-        let word = CTy::int(self.word(), false);
-        Some(match e {
-            Ast::Int(_, ty) | Ast::Float(_, ty) | Ast::Cast(ty, _) => *ty,
-            Ast::Str(_) => CTy::int(8, true).to(),
-            Ast::Name(n) => match self.s.vars.get(n) {
+        type_of(e, self.word(), &|name, field| match field {
+            None => Some(match self.s.vars.get(name) {
                 Some(v) => v.ty,
-                None => global_name(n).map_or(word, |(_, ty)| ty),
-            },
-            Ast::Un(Un::Deref, a) | Ast::Index(a, _) => self.type_of(a)?.pointee()?,
-            Ast::Un(Un::Bitcast(ty), _) => *ty,
-            Ast::Un(Un::Addr, a) => self.type_of(a)?.to(),
-            Ast::Un(Un::LogNot, _) | Ast::Logic(..) => CTy::int(32, true),
-            Ast::Un(Un::Neg | Un::Not | Un::Plus, a) => {
-                let ty = self.type_of(a)?;
-                if ty.float().is_some() {
-                    ty
-                } else {
-                    ty.promote(self.word())
-                }
+                None => global_name(name).map_or(CTy::int(self.word(), false), |(_, ty)| ty),
+            }),
+            Some(field) => {
+                let off = field.strip_prefix("field_0x")?;
+                let off = u64::from_str_radix(off, 16).ok()?;
+                self.s.layouts.get(name)?.get(&off).copied()
             }
-            Ast::Bin(op, _, _) if op.compares() => CTy::int(32, true),
-            Ast::Bin(Bin::Shl | Bin::Shr, a, _) => self.type_of(a)?.promote(self.word()),
-            Ast::Bin(op, a, b) => {
-                let (x, y) = (self.type_of(a)?, self.type_of(b)?);
-                match (x.is_ptr(), y.is_ptr(), op) {
-                    (true, true, Bin::Sub) => CTy::int(self.word(), true),
-                    (true, false, Bin::Add | Bin::Sub) => x,
-                    (false, true, Bin::Add) => y,
-                    _ => x.common(y, self.word()),
-                }
-            }
-            Ast::Pick(c, m, o) => {
-                let x = self.type_of(m.as_deref().unwrap_or(c))?;
-                let y = self.type_of(o)?;
-                if x.is_ptr() {
-                    x
-                } else if y.is_ptr() {
-                    y
-                } else {
-                    x.common(y, self.word())
-                }
-            }
-            Ast::Call(..) => word,
-            Ast::Arrow(a, field) => {
-                let off = field
-                    .strip_prefix("field_0x")
-                    .and_then(|h| u64::from_str_radix(h, 16).ok())?;
-                let Ast::Name(base) = &**a else { return None };
-                *self.s.layouts.get(base)?.get(&off)?
-            }
-            Ast::Assign(_, t, _) | Ast::Step(_, _, t) => self.type_of(t)?,
         })
     }
 
