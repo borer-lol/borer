@@ -1,4 +1,4 @@
-//! Why a run of the text ends, by type.
+//! Why a run of the text ends, by type and in words.
 
 use crate::emulate::Stop;
 
@@ -21,6 +21,22 @@ pub(crate) enum End {
     /// What ISO C does not define, read in [`Mode::Iso`](super::Mode::Iso):
     /// a read of what nothing set.
     Refused(Undefined),
+}
+
+impl std::fmt::Display for End {
+    /// Writes what the run did, as `returns 0x1`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Returned(Some(value)) => write!(f, "returns {value:#x}"),
+            Self::Returned(None) => f.write_str("returns void"),
+            Self::Trap => f.write_str("stops at a trap or a jump through a pointer"),
+            Self::Fault(at) => write!(f, "stops at {at:#x}, which nothing maps"),
+            Self::Budget => f.write_str("runs out of steps"),
+            Self::Callee(name, stop) => write!(f, "stops in a call to {name} ({stop})"),
+            Self::Unchecked(why) => write!(f, "stops unchecked ({why})"),
+            Self::Refused(why) => write!(f, "stops as ISO C ({why})"),
+        }
+    }
 }
 
 /// A read of something nothing set, which ISO C does not define.
