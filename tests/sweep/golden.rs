@@ -19,7 +19,7 @@
 //! the gate sweeps is rebuilt by every change, so copy it once and sweep
 //! the copy.
 //!
-//! `BORER_CALLGRAPH=notepad.exe cargo test --test sweep golden callgraphs -- --ignored --nocapture`
+//! `BORER_CALLGRAPH=notepad.exe cargo test --test sweep golden::callgraphs -- --ignored --nocapture`
 //! holds the call graphs of the largest functions to a recorded hash
 //! ([`callgraphs_draw_the_recorded_bytes`]).
 
