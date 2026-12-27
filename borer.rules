@@ -18,12 +18,12 @@ critical:
   - 'Determinism is a contract: same binary, same query, same bytes, at any thread count. No clock (clippy.toml disallowed-methods), seed (scripts/check/paths.py keeps the std hash map and set in fxmap.rs), hash order (iter_over_hash_type) or environment in an answer.'
   - Never guess a crate API; read docs.rs or ~/.cargo/registry first.
   - Done means a command says done. Check the command's own exit status, never a pipe's (`gate.py > log 2>&1 && git commit`).
-  - 'Never edit a test or a benchmark to pass; report the wrong one. Every fix comes with a test: a decompiler fix under tests/it/decompile/, a lifter fix as an *_agrees_with_the_emulator test.'
+  - 'Never edit a test or a benchmark to pass; report the wrong one. Every fix comes with a test: a decompiler fix under tests/decompile/, a lifter fix as an *_agrees_with_the_emulator test.'
   - 'Push back on a wrong idea, whoever it comes from: say why, then do the right thing or ask.'
   untrusted_input:
   - Bytes may be malformed, packed or hostile. Every read is bounds-checked, every scan capped, every walk fuel-limited. Fed garbage, borer answers or errors; it never panics, hangs or balloons.
   - No unwrap, expect, panic!, unreachable! or todo! outside tests (clippy, deny). Arithmetic on values from the file is checked, saturating or wrapping (fuzz builds trap overflow).
-  - Every parser is reachable from a fuzz target (fuzz/, CI). A crashing input becomes a test in tests/hostile.rs.
+  - Every parser is reachable from a fuzz target (fuzz/, CI). A crashing input becomes a test in tests/hostile/.
   - unsafe lives only in borer-live and tests, each block under a `// SAFETY:` line (unsafe_code, undocumented_unsafe_blocks).
   workflow:
   - 'Every Borer change goes through a pull request into `dev` for Greptile review. Work on a `type/topic` branch in its own worktree, one concern per commit. Before pushing, run the review pipeline (logic, security, cost and design reviewers, then a verifier) and fix or answer every P0 and P1 finding. Never push directly to `dev`. Review Greptile feedback before merging. Release `main` by fast-forwarding it to `dev` and pushing. That push runs the full gate and CI. If `main` fails, fix it through a pull request into `dev` and fast-forward `main` again.'
@@ -71,7 +71,7 @@ important:
   performance:
   - Borrow; never clone to calm the borrow checker. Iterators over index loops, no needless collect, with_capacity when the size is known.
   - 'Cap scans by design: sample, window, page.'
-  - 'Bars: a load takes at most 8 bytes of heap per file byte (tests/hostile.rs, gate); a cold decompile is at most 25 ms at p95 and 5 s at worst per function on notepad.exe (tests/bench.rs timings, gate); cleanup never spends its pass budget (dogfood sweep); a request stops at its deadline (BORER_DEADLINE_SECS, 300 s). A perf change shows bench.rs before and after.'
+  - 'Bars: a load takes at most 8 bytes of heap per file byte (tests/hostile/, gate); a cold decompile is at most 25 ms at p95 and 5 s at worst per function on notepad.exe (tests/perf timings, gate); cleanup never spends its pass budget (dogfood sweep); a request stops at its deadline (BORER_DEADLINE_SECS, 300 s). A perf change shows tests/perf before and after.'
   portability:
   - Windows, Linux and macOS on x64 and arm64 hosts build and pass CI. No host-endian byte conversions (host_endian_bytes); paths go through Path.
   testing:
@@ -93,6 +93,7 @@ details:
     crates/borer-front: 'what the server and the app share outside the engine: the default places, read from the environment, writing a project file, the byte budget, and the tool catalog both list and run.'
     crates/borer-live: read-only access to a running process; the only crate calling the OS process API.
     crates/borer-fixtures: small programs the tests compile, decompile and check against their source.
+    tests: 'every integration test, one folder per category, and tests/support for what they share; CONTRIBUTING.md lists them.'
     fuzz: cargo-fuzz targets, outside the workspace.
     scripts: 'the gate (gate.py) and its helpers: check/, run/, dev/, harness/.'
   prefer:
