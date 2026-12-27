@@ -4,22 +4,17 @@ use super::check::Bench;
 use super::table::judge;
 use super::*;
 
-/// Returns the outcome of the check of a line written before and after its
-/// names changed type, and the line as a report shows it.
+/// Returns a line written before and after its names changed type.
 ///
 /// # Arguments
 ///
 /// * `[was, now, last]` - The parameters before, after and after the last
 ///   pass.
 /// * `(old, new)` - The line before and after.
-///
-/// # Panics
-///
-/// When the line is not judged once.
-fn judged([was, now, last]: [&str; 3], (old, new): (&str, &str)) -> (&'static str, String) {
+fn retyped([was, now, last]: [&str; 3], (old, new): (&str, &str)) -> Retyped {
     let text = |params: &str| format!("// signature: uint64_t f({params})\n\n");
     let types = |params: &str| Rc::new(types(&text(params), 64));
-    let line = Retyped {
+    Retyped {
         word: 64,
         format: BinaryFormat::Pe,
         pass: Pass::TypeParameters,
@@ -28,10 +23,56 @@ fn judged([was, now, last]: [&str; 3], (old, new): (&str, &str)) -> (&'static st
         last: types(last),
         old: old.to_owned(),
         new: Some(new.to_owned()),
-    };
-    let judged = judge(&Bench::new(), "", &[line]);
+    }
+}
+
+/// Returns the outcome of the check of a line of [`retyped`], and the line as
+/// a report shows it.
+///
+/// # Arguments
+///
+/// * `types` - The parameters.
+/// * `texts` - The line before and after.
+///
+/// # Panics
+///
+/// When the line is not judged once.
+fn judged(types: [&str; 3], texts: (&str, &str)) -> (&'static str, String) {
+    let judged = judge(&Bench::new(), "", &[retyped(types, texts)]);
     let (_, _, outcome, example) = judged.into_iter().next().expect("a line is judged");
     (outcome, example)
+}
+
+/// A value cut to fit its name is a difference for a line that needs the bits
+/// lost, a copy of the name included, and for no other.
+///
+/// # Panics
+///
+/// When a line is judged otherwise.
+#[test]
+fn a_cut_value_differs_where_its_high_bits_are_read() {
+    let was = "uint64_t a1, uint64_t a2, uint64_t a3";
+    let now = "uint32_t a1, uint64_t a2, uint32_t a3";
+    let (cut, read) = ("cut value", "differs, reads cut bits");
+    for (lines, found) in [
+        (
+            ["return a1 + a2;", "a1 = a2 * a2;", ""],
+            [read, cut, "not comparable"],
+        ),
+        (
+            ["a1 = a2 * a2;", "return (uint32_t)a1;", "return a3 + a2;"],
+            [cut, "agrees", "reads above its type"],
+        ),
+        (
+            ["a1 = a2 * a2;", "a3 = a1;", "return a3 + a2;"],
+            [cut, cut, read],
+        ),
+    ] {
+        let lines = lines.map(|line| retyped([was, now, now], (line, line)));
+        let judged = judge(&Bench::new(), "", &lines);
+        let outcomes: Vec<&str> = judged.iter().map(|(_, _, outcome, _)| *outcome).collect();
+        assert_eq!(outcomes, found);
+    }
 }
 
 /// A line whose names narrow is judged by what it computes, each of its
@@ -50,6 +91,7 @@ fn a_line_is_judged_by_what_it_computes() {
     let (rewritten, same) = ("differs, other text", "differs, same text");
     let (cut, unknown) = ("differs, cut address", "not comparable");
     let above = "reads above its type";
+    let escapes = "differs, address of a narrowed name";
     let now = "uint32_t a1, int32_t a2";
     let types = ["uint64_t a1, uint64_t a2", now, now];
     let sum = "return (a1 & 0xffffffff) + (int64_t)(int32_t)a2;";
@@ -77,6 +119,8 @@ fn a_line_is_judged_by_what_it_computes() {
         ("return *(uint64_t*)&a1;", same),
         ("*(uint64_t*)&a1 = 7;", same),
         ("return *(uint32_t*)&a1;", "agrees"),
+        ("return *(uint32_t*)((uint8_t*)&a1 + 4);", escapes),
+        ("f(&a1);", escapes),
         ("return *(uint8_t*)a1;", cut),
         ("*(uint8_t*)a1 = 0;", cut),
         ("(*a1)(1);", cut),
@@ -93,13 +137,22 @@ fn a_line_is_judged_by_what_it_computes() {
     let (step, carry) = ("return a1 + 4;", "a2 = a1 + 0xffff;");
     let (half, whole) = ("if ((uint32_t)a2 != 0) {", "if (a2 != 0) {");
     let (product, low) = ("a1 = a2 * a2;", "a1 = (uint32_t)a2;");
+    let (extended, shifted) = ("a1 = (int64_t)(int32_t)a2;", "a1 = (a1 >> 8) * a2;");
     let (pointer, later) = ("uint32_t *a1", "uint32_t a1, uint16_t a2");
     for (types, old, new, found) in [
         (["uint64_t a1", pointer, pointer], step, step, "agrees"),
         ([was, now, now], carry, carry, same),
         ([was, now, later], carry, carry, "agrees"),
         ([was, now, now], half, whole, rewritten),
+        (
+            [was, now, now],
+            "if ((uint32_t)a2 == 5) {",
+            "if (a2 == 5) {",
+            rewritten,
+        ),
         ([was, now, now], product, product, "cut value"),
+        ([was, now, now], extended, extended, "cut value"),
+        ([was, now, now], shifted, shifted, "differs, reads cut bits"),
         ([was, now, now], low, low, "agrees"),
     ] {
         assert_eq!(judged(types, (old, new)).0, found, "{types:?} {old}");

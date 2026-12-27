@@ -4,7 +4,8 @@
 //! The passes are [`Pass::LaneLocals`], [`Pass::TypeLocals`] and
 //! [`Pass::TypeParameters`]. Not checked are what [`Pass::SignedWords`]
 //! retypes, a `for` line, a line with a remark inside, and a body the pass
-//! gave another length: the last three are counted.
+//! gave another length: the last three are counted. A value cut by its target
+//! is followed through names only, not through a field or the result.
 //!
 //! While a test records ([`recorded`]), each line that reads a name whose type
 //! changed is kept with the types before and after ([`note`]), rewritten or

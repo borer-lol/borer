@@ -14,6 +14,8 @@
 //! The image the parts run on is 64-bit whatever the file is: a 32-bit
 //! file's pointers and words are compared at 32 bits.
 
+use std::collections::BTreeSet;
+
 use super::super::ctext::{Ast, Base, Bin, CTy, Tok, Un, closing, expression, float_bits, tokens};
 use super::super::expr::{Ty, signed_ty};
 use super::super::helper::Helper;
@@ -30,6 +32,9 @@ const JUNK: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 /// Values a 64-bit name may hold beside [`EDGES`]: a small low half under a
 /// high half that is not zero, which a cast to 32 bits drops.
 const HIGH: [u64; 2] = [0x1_0000_0000, 0x5a5a_5a5a_0000_0001];
+
+/// How many constants of an expression its names take as a low half.
+const CONSTANTS_MAX: usize = 4;
 
 /// What a load through a name's address is called when the name is narrower.
 const PAST: &str = "a load past its object";
@@ -62,6 +67,9 @@ type Taken = (String, CTy, Vec<Read>);
 pub(super) enum Verdict {
     /// Both lines compute the same.
     Agrees,
+    /// The place or the result that keeps a value got too narrow for it, which
+    /// is right when nothing reads the bits lost.
+    CutValue,
     /// They differ only when the old word holds more than the new type, which
     /// a value may never do.
     Above,
@@ -69,12 +77,14 @@ pub(super) enum Verdict {
     Unknown,
     /// The body has another length, so its lines have no line before them.
     Regrown,
-    /// The place or the result that keeps a value got too narrow for it, which
-    /// is right when nothing reads the bits lost.
-    CutValue,
     /// An address or a callee loses what the old word holds above the new
     /// type.
     Cut,
+    /// The address of a name that got narrower is taken, and not to load the
+    /// name.
+    Escapes,
+    /// The line needs the bits a name lost when a value was cut to fit it.
+    CutRead,
     /// They differ: the first values they differ on, and what each computes.
     Differs(String),
 }
@@ -106,6 +116,10 @@ struct Side<'t> {
     types: &'t Types,
     /// The values taken so far, in the order the text has them.
     taken: Vec<Taken>,
+    /// The constants read so far.
+    constants: Vec<u64>,
+    /// The name the line sets.
+    target: Option<String>,
 }
 
 impl<'t> Side<'t> {
@@ -116,8 +130,13 @@ impl<'t> Side<'t> {
     /// * `line` - The line.
     /// * `types` - Its types before, after or after the last pass.
     fn of(line: &'t Retyped, types: &'t Types) -> Self {
-        let taken = Vec::new();
-        Self { line, types, taken }
+        Self {
+            line,
+            types,
+            taken: Vec::new(),
+            constants: Vec::new(),
+            target: None,
+        }
     }
 
     /// Returns the type of a name, a place, a cast or a pointer sum, `None`
@@ -171,7 +190,11 @@ impl<'t> Side<'t> {
         let address = |x: &Ast| Read(word, Role::Address, x.clone());
         let mut lift = |x: &Ast| self.lifted(x).map(Box::new);
         let (what, ty, operands) = match e {
-            Ast::Int(..) | Ast::Float(..) => return Some(e.clone()),
+            Ast::Int(v, _) => {
+                self.constants.push(*v);
+                return Some(e.clone());
+            }
+            Ast::Float(..) => return Some(e.clone()),
             Ast::Un(op @ (Un::Neg | Un::Plus | Un::Not | Un::LogNot | Un::Bitcast(_)), x) => {
                 return Some(Ast::Un(*op, lift(x)?));
             }
@@ -209,9 +232,13 @@ impl<'t> Side<'t> {
                     through = x;
                 }
                 let size = |ty: CTy| ty.size(self.line.word);
+                let named =
+                    matches!(through, Ast::Un(Un::Addr, name) if matches!(**name, Ast::Name(_)));
+                if named && matches!(e, Ast::Un(..)) {
+                    operands.clear();
+                }
                 let past = matches!(through, Ast::Un(Un::Addr, name)
-                    if matches!(**name, Ast::Name(_))
-                        && self.typed(name).and_then(size).is_some_and(|n| Some(n) < size(ty)));
+                    if named && self.typed(name).and_then(size).is_some_and(|n| Some(n) < size(ty)));
                 (if past { PAST } else { "*" }.to_owned(), ty, operands)
             }
             Ast::Arrow(base, field) => (format!("->{field}"), self.typed(e)?, vec![address(base)]),
@@ -283,7 +310,7 @@ impl<'t> Side<'t> {
     /// # Arguments
     ///
     /// * `line` - The line.
-    fn reads(&self, line: &str) -> Option<Vec<Read>> {
+    fn reads(&mut self, line: &str) -> Option<Vec<Read>> {
         let word = CTy::int(self.line.word, false);
         let is_value = |n: &str| self.types.contains_key(n) || is_param_name(n);
         let read = |toks: &[Tok]| expression(toks, &is_value, self.line.word).ok();
@@ -333,7 +360,9 @@ impl<'t> Side<'t> {
                     None => *value,
                 };
                 all.push(Read(ty, Role::Value, value));
-                if !matches!(*place, Ast::Name(_)) {
+                if let Ast::Name(name) = *place {
+                    self.target = Some(name);
+                } else {
                     all.push(Read(word, Role::Address, Ast::Un(Un::Addr, place)));
                 }
             }
@@ -349,13 +378,12 @@ impl<'t> Side<'t> {
 /// # Arguments
 ///
 /// * `types` - The types before and after.
-/// * `k` - The value's place in [`EDGES`] and [`HIGH`], or for a float in
-///   [`FLOAT_EDGES`].
-fn words(types: [CTy; 2], k: usize) -> (u64, u64) {
+/// * `edge` - The value of an integer.
+/// * `k` - The place of a float's value in [`FLOAT_EDGES`].
+fn words(types: [CTy; 2], edge: u64, k: usize) -> (u64, u64) {
     let [was, now] = types.map(|ty| ty.bits(64).unwrap_or(64));
     let narrow = types[usize::from(now <= was)];
     let bits = was.min(now);
-    let edge = EDGES.iter().chain(&HIGH).copied().nth(k).unwrap_or(0);
     let v = narrow.float().map_or(edge, |bits| {
         float_bits(FLOAT_EDGES[k % FLOAT_EDGES.len()], bits)
     });
@@ -388,9 +416,17 @@ impl Bench {
     ///
     /// * `(was, now)` - The expression before and after, whose reading is the
     ///   one that counts.
-    /// * `line` - The line it is of.
+    /// * `(line, target)` - The line it is of and the name it sets.
+    /// * `lossy` - The names a value was cut to fit, which receives the target
+    ///   when its value is.
     /// * `todo` - Receives the operands of what the expression takes.
-    fn compare(&self, (was, now): &Part, line: &Retyped, todo: &mut Vec<Part>) -> Option<Verdict> {
+    fn compare(
+        &self,
+        (was, now): &Part,
+        (line, target): (&Retyped, Option<&str>),
+        lossy: &mut BTreeSet<String>,
+        todo: &mut Vec<Part>,
+    ) -> Option<Verdict> {
         let (mut before, mut after) = (Side::of(line, &line.was), Side::of(line, &line.now));
         let (old, new) = (before.lifted(&was.2)?, after.lifted(&now.2)?);
         let word = CTy::int(line.word, false);
@@ -401,6 +437,10 @@ impl Bench {
                 return other.ends_with(PAST).then_some(Verdict::Differs(other));
             }
             todo.extend(paired(old, new)?);
+            let size = |ty: CTy| ty.pointee().and_then(|ty| ty.size(line.word));
+            if what.starts_with('&') && size(now).is_some_and(|now| size(was) > Some(now)) {
+                return Some(Verdict::Escapes);
+            }
             let bytes = what.starts_with('&') || is_param_name(&what);
             let kept = |ty: CTy| if bytes { scalar(ty) } else { ty };
             slots.push((what, [was, now].map(kept)));
@@ -434,7 +474,11 @@ impl Bench {
             Err(format!("{end:?}"))
         };
         let [bits, all] = [kept, wide].map(|ty| ty.bits(64).unwrap_or(64));
-        let n = EDGES.len() + HIGH.len();
+        let mut constants = after.constants;
+        constants.truncate(CONSTANTS_MAX);
+        let constants = constants.iter().map(|k| (JUNK << 32) | cut(*k, 32, false));
+        let edges: Vec<u64> = EDGES.into_iter().chain(HIGH).chain(constants).collect();
+        let n = edges.len();
         let mut found = None;
         for k in 0..n.pow(u32::try_from(slots.len().min(2)).unwrap_or(2)) {
             let at = |i: usize| match i {
@@ -442,13 +486,13 @@ impl Bench {
                 _ => (k / n + (i - 1) * (k % n)) % n,
             };
             let drawn = slots.iter().enumerate();
-            let (clean, dirty): (Vec<u64>, Vec<u64>) =
-                drawn.map(|(i, (_, types))| words(*types, at(i))).unzip();
+            let (clean, dirty): (Vec<u64>, Vec<u64>) = drawn
+                .map(|(i, (_, types))| words(*types, edges[at(i)], at(i)))
+                .unzip();
             let Ok(whole) = run(&old, &clean, all) else {
                 continue;
             };
             let was = cut(whole, bits, false);
-            let fits = |signed| cut(cut(whole, bits, signed), all, false) == whole;
             let value = run(&new, &clean, bits);
             if value != Ok(was) {
                 let became = value.map_or_else(|end| end, |v| format!("{v:#x}"));
@@ -459,10 +503,21 @@ impl Bench {
                 return Some(Verdict::Differs(values.join(", ")));
             }
             let lost = dirty != clean && run(&old, &dirty, bits) != Ok(was);
+            let held = slots.iter().zip(clean.iter().zip(&dirty));
+            let held =
+                held.map(|((what, _), (v, high))| if lossy.contains(what) { *high } else { *v });
+            let held = run(&old, &held.collect::<Vec<_>>(), all);
+            let fits = |v: u64| cut(cut(v, bits, kept.signed()), all, false) == v;
+            let cuts = !fits(whole) || held.as_ref().is_ok_and(|v| !fits(*v));
+            if cuts && let Some(name) = target {
+                lossy.insert(name.to_owned());
+            }
+            let misread = held.map(|v| cut(v, bits, false)) != Ok(was);
             let verdict = match now.1 {
                 Role::Address if lost => Verdict::Cut,
-                Role::Value if !fits(false) && !fits(true) => Verdict::CutValue,
+                Role::Value if misread => Verdict::CutRead,
                 Role::Value if lost => Verdict::Above,
+                Role::Value if cuts => Verdict::CutValue,
                 Role::Value | Role::Address => Verdict::Agrees,
             };
             found = found.max(Some(verdict));
@@ -476,18 +531,22 @@ impl Bench {
     /// # Arguments
     ///
     /// * `line` - The line.
-    pub(super) fn check(&self, line: &Retyped) -> Verdict {
+    /// * `lossy` - The names a value was cut to fit in the function's lines so
+    ///   far, which receives the one this line sets.
+    pub(super) fn check(&self, line: &Retyped, lossy: &mut BTreeSet<String>) -> Verdict {
         let Some(new) = &line.new else {
             return Verdict::Regrown;
         };
         let old = Side::of(line, &line.was).reads(&line.old);
-        let new = Side::of(line, &line.now).reads(new);
+        let mut after = Side::of(line, &line.now);
+        let new = after.reads(new);
+        let of = (line, after.target.as_deref());
         let Some(mut todo) = old.zip(new).and_then(|(old, new)| paired(old, new)) else {
             return Verdict::Unknown;
         };
         let mut worst = Verdict::Agrees;
         while let Some(part) = todo.pop() {
-            let found = self.compare(&part, line, &mut todo);
+            let found = self.compare(&part, of, lossy, &mut todo);
             worst = worst.max(found.unwrap_or(Verdict::Unknown));
         }
         worst

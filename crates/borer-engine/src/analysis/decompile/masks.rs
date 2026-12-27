@@ -90,7 +90,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
         }
     }
     #[cfg(test)]
-    retyped::note(&[], &lines);
+    retyped::note(&typed, &lines);
     let mut i = 0;
     while i < lines.len() {
         if let Some(split) = split_const_chain(&lines[i], &lanes) {
@@ -102,7 +102,7 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
         }
     }
     #[cfg(test)]
-    retyped::note(&[], &lines);
+    retyped::note(&typed, &lines);
     redeclare(&mut lines, &typed);
     strip_widths(&mut lines, &typed, |l| {
         !l.starts_with("//") && !is_declaration(l)
