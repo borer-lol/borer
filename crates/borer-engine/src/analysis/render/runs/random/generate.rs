@@ -507,7 +507,7 @@ impl Function {
     ///
     /// # Returns
     ///
-    /// The instructions and the width of the result ([`State::widths`]);
+    /// The instructions and the width of the result ([`Held::width`]);
     /// `None` when one reads a register, a flag or a slot nothing set,
     /// which no compiler writes and no text can state.
     fn emit(&self) -> Option<(Vec<Instruction>, u8)> {
@@ -573,6 +573,61 @@ fn bit(r: Register) -> u32 {
     1 << r.full_register().number()
 }
 
+/// How many low bits a result read from a register needs.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    /// Those its value takes, on the path where it takes most.
+    ///
+    /// An argument takes all, an immediate as many as its value does, a copy
+    /// as many as what it copies, and a load of a slot none: a compiler
+    /// moves a byte or a word in a whole register, so a wide copy says
+    /// nothing of its value's width.
+    value: u8,
+    /// Those the last write covers, on the path where it covers fewest: a
+    /// result set by `sete al` is a byte, whatever is left above it.
+    written: u8,
+}
+
+impl Held {
+    /// A value a write of the whole register gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - How many low bits it takes.
+    fn whole(value: u8) -> Self {
+        Self { value, written: 64 }
+    }
+
+    /// What the register holds where two paths meet.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - What it holds at the end of the other path.
+    fn met(self, other: Self) -> Self {
+        Self {
+            value: self.value.max(other.value),
+            written: self.written.min(other.written),
+        }
+    }
+
+    /// How many low bits a result read from the register needs.
+    fn width(self) -> u8 {
+        self.value.min(self.written)
+    }
+
+    /// What the register holds after a write of its low bits alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - How many of them the value written takes.
+    fn part(bits: u8) -> Self {
+        Self {
+            value: bits,
+            written: bits,
+        }
+    }
+}
+
 /// What holds a value the code so far set.
 #[derive(Debug, Clone, Copy)]
 struct State {
@@ -580,12 +635,8 @@ struct State {
     regs: u32,
     /// The flags, as `rflags_read` numbers them.
     flags: u32,
-    /// How many low bits of each register the last write of it computed, by
-    /// number. An argument has all, an immediate as many as its value takes,
-    /// a copy as many as what it copies, and a load of a slot none: a
-    /// compiler moves a byte or a word in a whole register, so a wide copy
-    /// says nothing of its value's width.
-    widths: [u8; 16],
+    /// What each register holds, by number.
+    held: [Held; 16],
 }
 
 impl State {
@@ -595,39 +646,39 @@ impl State {
     ///
     /// * `other` - What is set at the end of the other path.
     fn met(self, other: Self) -> Self {
-        let mut widths = self.widths;
-        for (width, other) in widths.iter_mut().zip(other.widths) {
-            *width = other.min(*width);
+        let mut held = self.held;
+        for (held, other) in held.iter_mut().zip(other.held) {
+            *held = held.met(other);
         }
         Self {
             regs: self.regs & other.regs,
             flags: self.flags & other.flags,
-            widths,
+            held,
         }
     }
 
-    /// How many low bits of a register an instruction computes.
+    /// What a register holds after an instruction writes it.
     ///
     /// # Arguments
     ///
     /// * `i` - The instruction, about to run in this state.
-    /// * `n` - Its operand that writes the register.
-    fn computed(&self, i: &Instruction, n: u32) -> u8 {
+    /// * `n` - Its operand that names the register.
+    fn written(&self, i: &Instruction, n: u32) -> Held {
         let to = i.op_register(n);
         let bits = match (to, to.size()) {
-            (Register::AH | Register::CH | Register::DH, _) => return 16,
+            (Register::AH | Register::CH | Register::DH, _) => return Held::part(16),
             (_, 1) => 8,
             (_, 2) => 16,
             (_, 4) => 32,
             _ => 64,
         };
         let copied = |from: u32| match i.op_kind(from) {
-            OpKind::Register => self.widths[i.op_register(from).full_register().number()],
-            OpKind::Memory if i.memory_base().full_register() != Register::RSP => 64,
-            OpKind::Memory => 0,
-            _ => least_width(cut(i.immediate(from), bits, false), bits),
+            OpKind::Register => self.held[i.op_register(from).full_register().number()],
+            OpKind::Memory if i.memory_base().full_register() != Register::RSP => Held::whole(64),
+            OpKind::Memory => Held::whole(0),
+            _ => Held::whole(least_width(cut(i.immediate(from), bits, false), bits)),
         };
-        let value = match i.mnemonic() {
+        let from = match i.mnemonic() {
             Mnemonic::Mov => copied(1),
             Mnemonic::Xchg => copied(1 - n),
             Mnemonic::Cmovne
@@ -635,10 +686,15 @@ impl State {
             | Mnemonic::Cmovb
             | Mnemonic::Cmovae
             | Mnemonic::Cmovg
-            | Mnemonic::Cmovl => copied(0).min(copied(1)),
-            _ => 64,
+            | Mnemonic::Cmovl => copied(0).met(copied(1)),
+            _ => Held::whole(64),
         };
-        value.min(bits)
+        let value = from.width().min(bits);
+        if bits < 32 {
+            Held::part(value)
+        } else {
+            Held { value, ..from }
+        }
     }
 }
 
@@ -677,8 +733,8 @@ struct Emitter {
     calls: Vec<usize>,
     /// What is set here.
     state: State,
-    /// The fewest bits of `rax` computed at a return so far.
-    returned: u8,
+    /// What `rax` holds at the returns so far.
+    returned: Held,
     /// Whether every read so far was of something set, and every return
     /// outside a push and a loop.
     sound: bool,
@@ -710,9 +766,9 @@ impl Emitter {
             state: State {
                 regs,
                 flags: 0,
-                widths: [f.target.bits(); 16],
+                held: [Held::whole(f.target.bits()); 16],
             },
-            returned: 64,
+            returned: Held::whole(0),
             sound: true,
             uses: InstructionInfoFactory::new(),
         }
@@ -757,7 +813,7 @@ impl Emitter {
             i.set_memory_displacement64(i.memory_displacement64() + self.depth);
         }
         let (mut reads, mut sets) = (0, 0);
-        let mut widths = self.state.widths;
+        let mut held = self.state.held;
         let info = self.uses.info(&i);
         for n in 0..i.op_count() {
             let written = !matches!(
@@ -765,13 +821,13 @@ impl Emitter {
                 OpAccess::None | OpAccess::NoMemAccess | OpAccess::Read | OpAccess::CondRead
             );
             if written && i.op_kind(n) == OpKind::Register {
-                widths[i.op_register(n).full_register().number()] = self.state.computed(&i, n);
+                held[i.op_register(n).full_register().number()] = self.state.written(&i, n);
             }
         }
         if matches!(i.mnemonic(), Mnemonic::Mul | Mnemonic::Div) {
             let bits = general(i.code().op_code().op_kind(0)).map_or(0, |(bits, _)| bits);
             for r in [Register::RAX, Register::RDX] {
-                widths[r.number()] = bits;
+                held[r.number()] = Held::whole(bits);
             }
         }
         for used in info.used_registers() {
@@ -788,7 +844,7 @@ impl Emitter {
         }
         self.sound &= reads & !self.state.regs == 0 && i.rflags_read() & !self.state.flags == 0;
         self.state.regs |= sets;
-        self.state.widths = widths;
+        self.state.held = held;
         self.state.flags = if is_shift(i.code()) && i.op1_register() == Register::CL {
             0
         } else {
@@ -809,13 +865,13 @@ impl Emitter {
                 Piece::Op(i) => self.op(*i),
                 Piece::Call(first, second) => self.call(*first, *second),
                 Piece::Push(from, to, [inner]) => {
-                    let pushed = self.state.widths[from.number()];
+                    let pushed = self.state.held[from.number()];
                     self.op(t.push(*from));
                     self.depth += t.word();
                     self.body(inner);
                     self.depth -= t.word();
                     self.op(t.pop(*to));
-                    self.state.widths[to.number()] = pushed;
+                    self.state.held[to.number()] = pushed;
                 }
                 Piece::Divide(bits) => self.divide(*bits),
                 Piece::Loop(turns, [inner]) => self.turns(*turns, inner),
@@ -853,8 +909,8 @@ impl Emitter {
             self.raw(t.pop(Register::RSI));
         }
         self.raw(ret(t));
-        let width = self.state.widths[Register::RAX.number()];
-        self.returned = self.returned.min(width);
+        let result = self.state.held[Register::RAX.number()];
+        self.returned = self.returned.met(result);
     }
 
     /// Adds a return some paths jump over.
@@ -902,8 +958,8 @@ impl Emitter {
         self.state.regs &= !POOL.iter().fold(0, |m, r| m | bit(*r));
         self.state.regs |= bit(Register::RAX);
         self.state.flags = 0;
-        self.state.widths = [0; 16];
-        self.state.widths[Register::RAX.number()] = 32;
+        self.state.held = [Held::whole(0); 16];
+        self.state.held[Register::RAX.number()] = Held::whole(32);
     }
 
     /// Adds a loop that counts `ebx` down to zero.
@@ -1008,7 +1064,7 @@ impl Emitter {
             self.raw(build(Code::Sub_r32_rm32, &[eax, second]));
             self.raw(ret(t));
         }
-        self.sound.then_some((self.code, self.returned))
+        self.sound.then_some((self.code, self.returned.width()))
     }
 }
 

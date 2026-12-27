@@ -390,6 +390,49 @@ fn a_copy_keeps_the_width_of_what_it_copies() {
     }
 }
 
+/// The arm whose value takes most bits decides the result's width, first or
+/// second.
+///
+/// An arm that ends on a write of `al` alone makes the result a byte: a
+/// compiler leaves what it had in `eax` above a `sete al`.
+///
+/// # Panics
+///
+/// When a width is another.
+#[test]
+fn the_widest_arm_decides_unless_one_sets_a_byte_alone() {
+    let (al, dl) = (Operand::Reg(Register::AL), Operand::Reg(Register::DL));
+    let load = |value| {
+        let to = Operand::Reg(Register::EAX);
+        Piece::Op(build(Code::Mov_r32_imm32, &[to, Operand::Imm(value)]))
+    };
+    let (zero, wide) = (load(0), load(0x1234_5678));
+    let byte = Piece::Op(build(Code::Add_r8_rm8, &[al, dl]));
+    let whole = sum().body[0].clone();
+    let compared = [Operand::Reg(Register::RCX), Operand::Reg(Register::RDX)];
+    let flags = Piece::Op(build(Code::Cmp_r64_rm64, &compared));
+    let width = |body: Vec<Piece>| {
+        let f = Function { body, ..sum() };
+        f.assemble().expect("the function is sound").1
+    };
+    for (one, two, bits) in [
+        (&zero, &whole, 64),
+        (&zero, &wide, 32),
+        (&zero, &zero, 8),
+        (&byte, &whole, 8),
+        (&byte, &wide, 8),
+    ] {
+        for (then, other) in [(one, two), (two, one)] {
+            let arms = [vec![then.clone()], vec![other.clone()]];
+            let either = width(vec![flags.clone(), Piece::If(Code::Je_rel8_64, arms)]);
+            let early = Piece::Return(Code::Je_rel8_64, [vec![then.clone()]]);
+            let early = width(vec![flags.clone(), early, other.clone()]);
+            assert_eq!([either, early], [bits; 2], "{then:?} and {other:?}");
+        }
+    }
+    assert_eq!(width(vec![wide, byte]), 8);
+}
+
 /// Shrinking leaves the one instruction that matters, out of the
 /// structures around it.
 ///
