@@ -1,14 +1,43 @@
-//! Shifts as C defines them, and how a run ends at what C leaves undefined.
+//! Shifts as C defines them, and what a run notes of one C does not define.
+//!
+//! C leaves a signed left shift undefined too where the result does not fit
+//! (`1 << 31`) or the value is negative (`-1 << 2`). The usual compilers wrap
+//! both, so they wrap here and are not noted.
 
 use super::*;
+
+/// What a shift C does not define is called wherever one is told.
+pub(crate) const UNDEFINED_SHIFT: &str = "an undefined shift";
+
+/// A shift by a negative count, or by the width of its type or more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UndefinedShift {
+    /// The count, as its own type reads it.
+    pub(crate) by: i128,
+    /// The width of the shifted value's promoted type, in bits.
+    pub(crate) bits: u8,
+    /// The 1-based line that shifts.
+    pub(crate) line: usize,
+}
+
+impl std::fmt::Display for UndefinedShift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { by, bits, line } = self;
+        write!(
+            f,
+            "{UNDEFINED_SHIFT} by {by} of a {bits} bit value at line {line}"
+        )
+    }
+}
 
 impl Running<'_, '_> {
     /// Shifts one value by another in the left operand's promoted type.
     ///
-    /// C defines a count from 0 to one below that type's width. The machine
-    /// takes a few low bits of any count, and so does [`fold`], which stands
-    /// for the machine in the lifted IR: a count past the width is caught
-    /// here before it gets there.
+    /// C defines a count from 0 to one below that type's width. The first
+    /// other one is noted, since the text is wrong however it is read, and the
+    /// run goes on with the count's low bits, five for a 32 bit value and six
+    /// for a 64 bit one, as compiled C does on x86 and arm64. So a later
+    /// difference shows too.
     ///
     /// # Arguments
     ///
@@ -18,8 +47,7 @@ impl Running<'_, '_> {
     ///
     /// # Errors
     ///
-    /// [`End::Refused`] in either mode for a count C does not define, since
-    /// the text is wrong however it is read, and unchecked for a float.
+    /// Unchecked for a float.
     pub(super) fn shift(&mut self, op: Bin, x: Val, y: Val) -> Eval<Val> {
         if x.ty.float().is_some() || y.ty.float().is_some() {
             return unchecked("a shift of a float");
@@ -39,14 +67,21 @@ impl Running<'_, '_> {
             } else {
                 i128::from(count)
             };
-            return Err(End::Refused(Undefined::Shift { by, bits }));
+            let line = self.line;
+            self.undefined
+                .get_or_insert(UndefinedShift { by, bits, line });
         }
         let lop = match (op, ty.signed()) {
             (Bin::Shl, _) => Op::Shl,
             (_, true) => Op::Sar,
             (_, false) => Op::Shr,
         };
-        match fold(lop, Expr::Const(a.bits), Expr::Const(count), bits) {
+        match fold(
+            lop,
+            Expr::Const(a.bits),
+            Expr::Const(count & u64::from(bits - 1)),
+            bits,
+        ) {
             Expr::Const(c) => Ok(self.int(c, ty)),
             _ => unchecked("a shift the lifter does not fold"),
         }

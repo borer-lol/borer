@@ -381,6 +381,29 @@ fn words(types: [CTy; 2], edge: u64, k: usize) -> (u64, u64) {
 /// and no names.
 pub(super) struct Bench(pub(super) Program, pub(super) Analysis, Overlay);
 
+/// Returns the low bits of what a script returns, or in words why it gives
+/// no value C defines.
+///
+/// # Arguments
+///
+/// * `script` - The script.
+/// * `args` - Its arguments.
+/// * `bits` - How many bits.
+///
+/// # Errors
+///
+/// How the run ended without a value, or the shift C does not define.
+fn run(script: &Script<'_>, args: &[u64], bits: u8) -> Result<u64, String> {
+    let ran = script.run(args, &[], BUDGET);
+    if let Some(shift) = ran.as_ref().and_then(|r| r.undefined) {
+        return Err(shift.to_string());
+    }
+    match ran.map(|r| r.end) {
+        Some(End::Returned(Some(value))) => Ok(cut(value, bits, false)),
+        end => Err(format!("{end:?}")),
+    }
+}
+
 impl Bench {
     /// Builds the image.
     pub(super) fn new() -> Self {
@@ -452,13 +475,6 @@ impl Bench {
             Some(read.ok()?.returning(value))
         };
         let (old, new) = (script(0, wide, old)?, script(1, kept, new)?);
-        let run = |script: &Script<'_>, args: &[u64], bits| {
-            let end = script.run(args, &[], BUDGET).map(|r| r.end);
-            if let Some(End::Returned(Some(value))) = end {
-                return Ok(cut(value, bits, false));
-            }
-            Err(format!("{end:?}"))
-        };
         let [bits, all] = [kept, wide].map(|ty| ty.bits(64).unwrap_or(64));
         let mut constants = after.constants;
         constants.truncate(CONSTANTS_MAX);

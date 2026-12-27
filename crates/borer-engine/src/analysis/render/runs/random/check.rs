@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use super::super::blame::BLAME_STEPS;
 use super::super::vectors::{Drawn, cut};
 use super::super::{
-    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
-    run_machine,
+    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, judge_shifts,
+    lay_out, run_machine,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Undefined};
@@ -108,13 +108,15 @@ impl Runs {
         for input in inputs {
             let (verdict, mut families) = judged(p, a, &iso, input);
             if families.contains(&Family::Overlap) {
-                let (verdict, behind) = judged(p, a, &framed, input);
-                if verdict != Verdict::Agrees {
+                let (verdict, mut behind) = judged(p, a, &framed, input);
+                let shift = behind.take(&Family::Shift);
+                if verdict != Verdict::Agrees && (shift.is_none() || !behind.is_empty()) {
                     families = behind;
                     if families.is_empty() {
                         families.insert(Family::Unset);
                     }
                 }
+                families.extend(shift);
             }
             out.families.append(&mut families);
             match verdict {
@@ -288,10 +290,10 @@ fn judged(
         return silent("nothing ran");
     };
     let judge = |ret| judge(&machine, &run, &layout.at, ret);
-    let verdict = judge(ret);
-    let differs = matches!(verdict, Verdict::Differs(..));
+    let verdict = judge_shifts(&machine, &run, &layout.at, ret);
+    let differs = matches!(judge(ret), Verdict::Differs(..));
     let found = |family| -> BTreeSet<Family> { differs.then_some(family).into_iter().collect() };
-    let families = match &run.end {
+    let mut families: BTreeSet<Family> = match &run.end {
         End::Returned(text) => {
             let pair = text.zip(machine.value).filter(|(t, m)| differs && t != m);
             let result = pair.map(|(text, value)| {
@@ -305,7 +307,6 @@ fn judged(
             result.into_iter().chain(memory).collect()
         }
         End::Refused(Undefined::Local(_)) => found(Family::Overlap),
-        End::Refused(Undefined::Shift { .. }) => found(Family::Shift),
         End::Refused(Undefined::Register(_) | Undefined::Parameter(_) | Undefined::Variable(_)) => {
             found(Family::Unset)
         }
@@ -313,6 +314,9 @@ fn judged(
             found(Family::Stop)
         }
     };
+    if run.undefined.is_some() && matches!(verdict, Verdict::Differs(..)) {
+        families.insert(Family::Shift);
+    }
     (verdict, families)
 }
 

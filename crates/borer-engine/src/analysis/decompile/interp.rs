@@ -34,7 +34,7 @@
 //! A callee gets the arguments the text passes and nothing of the text's
 //! registers. The operators, conversions and builtins are the same, and in
 //! both modes a shift by the width of its type or more, which C does not
-//! define, ends the run as [`End::Refused`].
+//! define, is noted ([`UndefinedShift`]) and the run goes on.
 
 use std::collections::BTreeMap;
 
@@ -58,12 +58,13 @@ use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
 mod compile;
+mod end;
 pub(super) mod header;
 mod names;
 mod shift;
-mod undefined;
 
-pub(crate) use undefined::Undefined;
+pub(crate) use end::{End, Undefined};
+pub(crate) use shift::{UNDEFINED_SHIFT, UndefinedShift};
 
 use header::global_name;
 use names::resolve_names;
@@ -324,27 +325,6 @@ struct Val {
     ty: CTy,
 }
 
-/// Why a run of the text ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum End {
-    /// A `return`, with its value at the return type's width, `None` for a
-    /// function that returns nothing.
-    Returned(Option<u64>),
-    /// The text ends the path: a trap, or a jump through a pointer.
-    Trap,
-    /// A read or a write of memory nothing backs.
-    Fault(u64),
-    /// The step budget ran out.
-    Budget,
-    /// A callee did not return: its name and how it stopped.
-    Callee(String, Stop),
-    /// Something this reader does not run.
-    Unchecked(String),
-    /// What ISO C does not define: a shift by its type's width or more in
-    /// either mode, and a read of what nothing set in [`Mode::Iso`].
-    Refused(Undefined),
-}
-
 /// What running the text on one input did.
 #[derive(Debug)]
 pub(crate) struct TextRun<'p> {
@@ -370,6 +350,8 @@ pub(crate) struct TextRun<'p> {
     /// The width the returned value was held at before its conversion to
     /// the declared return type, when that is a byte or a word.
     pub(crate) ret_lane: Option<u8>,
+    /// The first shift C does not define.
+    pub(crate) undefined: Option<UndefinedShift>,
 }
 
 /// A function's text, read once and run on any number of inputs.
@@ -1075,6 +1057,7 @@ impl<'p> Script<'p> {
             fuel: budget,
             second_result: false,
             ret_lane: None,
+            undefined: None,
             called: false,
             call_memo: None,
             steps: 0,
@@ -1099,6 +1082,7 @@ impl<'p> Script<'p> {
             entry_sp: self.entry_sp,
             literals: self.literals.values().flatten().copied().collect(),
             ret_lane: run.ret_lane,
+            undefined: run.undefined,
         })
     }
 
@@ -1635,6 +1619,8 @@ struct Running<'s, 'p> {
     /// The width the returned value was held at before its conversion to
     /// the declared return type, when that is a byte or a word.
     ret_lane: Option<u8>,
+    /// The first shift C does not define.
+    undefined: Option<UndefinedShift>,
     /// Whether any callee has run on the machine, so the emulator's rax and
     /// rdx hold a call's leftovers rather than the entry's own state.
     called: bool,

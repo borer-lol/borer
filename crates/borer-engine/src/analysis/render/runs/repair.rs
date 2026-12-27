@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use super::Grade;
 use super::vectors::{Checked, Counterexample, Placed, draw, first_breaking, first_difference};
+use crate::analysis::decompile::interp::UNDEFINED_SHIFT;
 use crate::analysis::decompile::{Pass, Passes, Site, choice_points, text_check};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::Program;
@@ -133,7 +134,8 @@ impl Repair {
     /// disagrees with the binary after the search.
     ///
     /// Only a difference in what the run leaves behind is noted: a value
-    /// returned, a byte of a buffer, an import called. A text the ISO
+    /// returned, a byte of a buffer, an import called. A shift C does not
+    /// define is noted too: a compiler may give it any value. A text the ISO
     /// reading refuses (a register read before any line sets it) or one
     /// whose run stops short is often right where it matters, so it is not.
     ///
@@ -149,7 +151,8 @@ impl Repair {
         let value = at.why.starts_with("the text returns ")
             && !at.why.contains("(the low 32 bits agree)")
             || at.why.contains(" after the text, ")
-            || at.why.starts_with("call ");
+            || at.why.starts_with("call ")
+            || at.why.contains(UNDEFINED_SHIFT);
         if !value {
             return None;
         }
@@ -484,6 +487,7 @@ pub fn answered_flagged<'o>(
 mod tests {
     use super::{Checked, Counterexample, Evidence, Repair, Site, evidence, implicated, searched};
     use crate::analysis::Overlay;
+    use crate::analysis::decompile::interp::UndefinedShift;
 
     /// The last rendering combines sites even if single moves could use the whole budget.
     ///
@@ -556,9 +560,9 @@ mod tests {
         assert!(!implicated(Site::Slot(-0xc), "x = home_local_c;", 0));
     }
 
-    /// Only a text that still differs in what its run leaves behind gets a
-    /// note; a refused reading, a low-bits-only result and an agreeing text
-    /// get none.
+    /// Only a text that still differs in what its run leaves behind, or
+    /// shifts as C does not define, gets a note; a refused reading, a
+    /// low-bits-only result and an agreeing text get none.
     ///
     /// # Panics
     ///
@@ -592,6 +596,17 @@ mod tests {
             )
             .note()
             .is_none()
+        );
+        let shift = UndefinedShift {
+            by: 64,
+            bits: 64,
+            line: 3,
+        };
+        assert_eq!(
+            left(&format!("as ISO C, {shift}")).note().as_deref(),
+            Some(
+                "differs on 0x10 at `return x`: as ISO C, an undefined shift by 64 of a 64 bit value at line 3 (0 other renderings tried)"
+            )
         );
         assert!(Repair::Agrees.note().is_none());
     }
