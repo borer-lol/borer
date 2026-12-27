@@ -2579,19 +2579,29 @@ impl Program {
 
 #[cfg(test)]
 impl Program {
-    /// Builds a raw x86-64 image for a unit test: one executable section at
-    /// `0x1000` holding `code`, entered at its first byte, padded with `int3`.
+    /// Builds a raw x86-64 image for a unit test ([`Program::raw_page`]).
     ///
     /// # Arguments
     ///
     /// * `code` - The bytes placed at `0x1000`; at most one page.
     pub(crate) fn raw_x64(code: &[u8]) -> Program {
+        Program::raw_page(Arch::X86_64, code)
+    }
+
+    /// Builds a raw image for a unit test: one executable section at
+    /// `0x1000` holding `code`, entered at its first byte, padded with `int3`.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - What the code runs on.
+    /// * `code` - The bytes placed at `0x1000`; at most one page.
+    pub(crate) fn raw_page(arch: Arch, code: &[u8]) -> Program {
         /// Bytes in the one section.
         const PAGE: usize = 0x1000;
         let mut bytes = vec![0xcc; PAGE];
         bytes[..code.len().min(PAGE)].copy_from_slice(&code[..code.len().min(PAGE)]);
         let text = Section::mapped(".text", 0x1000, 0, from_usize(PAGE), false, true);
-        Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), vec![text])
+        Program::raw(bytes, arch, 0, Some(0x1000), vec![text])
     }
 }
 

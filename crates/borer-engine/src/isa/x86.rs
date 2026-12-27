@@ -64,6 +64,8 @@
 
 mod regbank;
 
+#[cfg(test)]
+pub(crate) use iced_x86::OpCodeOperandKind;
 pub use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, ConditionCode, ConstantOffsets, Decoder,
     DecoderOptions, EncodingKind, FlowControl, Formatter, FormatterOutput, FormatterTextKind,

@@ -1,4 +1,4 @@
-use super::{End, Script, Slot, literals};
+use super::{End, Script, Slot, Unset, literals};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -508,7 +508,7 @@ uint64_t rax;
 
 return rax + a1;
 ";
-    assert!(matches!(run_iso(unset, &[1]), End::Refused(why) if why.contains("`rax`")));
+    assert!(matches!(run_iso(unset, &[1]), End::Refused(Unset::Variable(n)) if n == "rax"));
     assert_eq!(run(unset, &[1]).0, End::Returned(Some(1)));
     let past = "// signature: uint64_t f(void)
 uint8_t local_30;
@@ -516,17 +516,20 @@ uint8_t local_30;
 local_30 = 11;
 return *(uint64_t*)&local_30;
 ";
-    assert!(matches!(run_iso(past, &[]), End::Refused(why) if why.contains("local")));
+    assert!(matches!(run_iso(past, &[]), End::Refused(Unset::Local(_))));
     let register = "// signature: uint64_t f(uint64_t a1)
 
 return rdx;
 ";
-    assert!(matches!(run_iso(register, &[1]), End::Refused(why) if why.contains("`rdx`")));
+    assert!(matches!(run_iso(register, &[1]), End::Refused(Unset::Register(n)) if n == "rdx"));
     let unlisted = "// signature: uint64_t f(uint64_t a1)
 
 return a2;
 ";
-    assert!(matches!(run_iso(unlisted, &[1]), End::Refused(why) if why.contains("`a2`")));
+    assert!(matches!(
+        run_iso(unlisted, &[1]),
+        End::Refused(Unset::Parameter(2))
+    ));
 }
 
 /// A callee finds the text's register variables in the registers no

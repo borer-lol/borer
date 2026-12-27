@@ -21,7 +21,7 @@ pub(super) const VERIFY_SEED: u64 = 1;
 
 /// The values a generated integer argument is drawn from besides random
 /// ones: the edges a check compares against.
-const EDGES: [u64; 12] = [
+pub(super) const EDGES: [u64; 12] = [
     0,
     1,
     2,
@@ -307,17 +307,10 @@ pub(super) fn generated_in(
     let kinds = sig.drawn_kinds()?;
     pass.carries(&kinds)?;
     let inputs = generated(&kinds, count, seed, entry)?;
-    let script = match mode {
-        Mode::Machine => Script::read(p, a, o, entry, &text),
-        Mode::Iso => Script::read_iso(p, a, o, entry, &text),
-    };
-    let shared = Shared {
-        script,
-        sig: Ok(sig),
-        pass: Some(pass),
-        ret_sse: super::sse_result(p, a, o, entry),
-    };
-    Ok(inputs
+    let drawn = Drawn { sig, inputs, pass };
+    let shared = drawn.shared(p, a, o, entry, &text, mode);
+    Ok(drawn
+        .inputs
         .iter()
         .map(|input| {
             let shown: Vec<String> = input.iter().map(Arg::shown).collect();
@@ -575,11 +568,43 @@ pub(super) fn first_breaking(check: &impl Fn(Passes) -> Checked) -> Placed {
 #[derive(Debug, Clone)]
 pub(super) struct Drawn {
     /// The signature the inputs were drawn from.
-    sig: Signature,
+    pub(super) sig: Signature,
     /// The inputs.
-    inputs: Vec<Vec<Arg>>,
+    pub(super) inputs: Vec<Vec<Arg>>,
     /// How the binary takes its arguments.
-    pass: Passing,
+    pub(super) pass: Passing,
+}
+
+impl Drawn {
+    /// What every run of a text on the inputs shares.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The loaded image.
+    /// * `a` - The analysis.
+    /// * `o` - The overlay the text was built under.
+    /// * `entry` - The function's entry.
+    /// * `text` - The text, header first.
+    /// * `mode` - How the text is read.
+    pub(super) fn shared<'s>(
+        &self,
+        p: &'s Program,
+        a: &'s Analysis,
+        o: &Overlay,
+        entry: u64,
+        text: &str,
+        mode: Mode,
+    ) -> Shared<'s> {
+        Shared {
+            script: match mode {
+                Mode::Machine => Script::read(p, a, o, entry, text),
+                Mode::Iso => Script::read_iso(p, a, o, entry, text),
+            },
+            sig: Ok(self.sig.clone()),
+            pass: Some(self.pass.clone()),
+            ret_sse: super::sse_result(p, a, o, entry),
+        }
+    }
 }
 
 /// Draws the inputs a function's texts are checked on, as
@@ -695,12 +720,7 @@ pub(super) fn first_difference(
         out.skipped = (0..drawn.inputs.len()).collect();
         return out;
     };
-    let shared = Shared {
-        script: Script::read_iso(p, a, u, entry, &text),
-        sig: Ok(drawn.sig.clone()),
-        pass: Some(drawn.pass.clone()),
-        ret_sse: super::sse_result(p, a, u, entry),
-    };
+    let shared = drawn.shared(p, a, u, entry, &text, Mode::Iso);
     for (n, input) in drawn.inputs.iter().enumerate() {
         match run_one(p, a, &shared, entry, input, budget).verdict {
             Verdict::Differs(line, why) => {
