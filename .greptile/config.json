@@ -14,19 +14,19 @@
     {
       "id": "evidence",
       "rule": "Never claim more than the engine shows: a heuristic answer names its evidence and says when it is unsure; a missed finding beats a false one.",
-      "scope": ["crates/**", "app/**"],
+      "scope": ["crates/**", "app/**", "tests/**"],
       "severity": "high"
     },
     {
       "id": "determinism",
       "rule": "No clock, random seed, hash-map or hash-set iteration order, or environment variable may reach an answer: the same binary and query give the same bytes at any thread count.",
-      "scope": ["crates/**"],
+      "scope": ["crates/**", "tests/**"],
       "severity": "high"
     },
     {
       "id": "untrusted-input",
       "rule": "File bytes are hostile: every read is bounds-checked, every scan capped, every walk fuel-limited, and arithmetic on values from the file is checked, saturating or wrapping. No input may cause a panic, hang or unbounded allocation.",
-      "scope": ["crates/**", "fuzz/**"],
+      "scope": ["crates/**", "tests/**", "fuzz/**"],
       "severity": "high"
     },
     {
@@ -37,7 +37,7 @@
     },
     {
       "id": "tests",
-      "rule": "A test or benchmark changed only to make it pass is a defect. Every fix comes with a test: decompiler fixes under tests/it/decompile/, lifter fixes as an *_agrees_with_the_emulator test, a parser crash input in tests/hostile.rs.",
+      "rule": "A test or benchmark changed only to make it pass is a defect. Every fix comes with a test: decompiler fixes under tests/decompile/, lifter fixes as an *_agrees_with_the_emulator test, a parser crash input in tests/hostile/.",
       "severity": "high"
     },
     {
@@ -73,13 +73,13 @@
     {
       "id": "server-lists",
       "rule": "The server is a thin adapter: logic belongs in the engine. stdout is the MCP protocol, so nothing else prints to it. Every list is a plain table with a `#` header line, takes filter, offset, limit and count, and is hard-capped with `showing N of M`. A failing handler returns ErrorData, never error text inside a success. A state-changing tool is a dry run by default.",
-      "scope": ["crates/borer/**"],
+      "scope": ["crates/borer/**", "tests/server/**"],
       "severity": "medium"
     },
     {
       "id": "app-adapter",
       "rule": "borer-app formats the engine's tokens and never derives a fact of its own; no engine call on the UI thread; every edit goes through the agents' edit path. The main workspace under crates/ never depends on a GPL crate.",
-      "scope": ["app/**", "**/Cargo.toml"],
+      "scope": ["app/**", "tests/app/**", "**/Cargo.toml"],
       "severity": "medium"
     },
     {
