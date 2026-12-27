@@ -807,7 +807,6 @@ x86	2189	overlapping slots read unset
 x86	2207	wrong result
 x86	2212	text unchecked
 x86	2260	wrong result
-x86	2271	wrong result
 x86	2274	wrong result
 x86	2287	return type too narrow
 x86	2301	return type too narrow
@@ -822,7 +821,6 @@ x86	2530	text unchecked
 x86	2545	other unset read
 x86	2549	lift unchecked, text unchecked
 x86	2570	lift unchecked, text unchecked
-x86	2572	wrong memory
 x86	2577	lift unchecked, text unchecked
 x86	2585	text unchecked
 x86	2589	lift unchecked, text unchecked
@@ -882,7 +880,6 @@ x86	3251	text unchecked
 x86	3260	return type too narrow
 x86	3284	wrong result
 x86	3303	return type too narrow
-x86	3328	wrong result
 x86	3333	overlapping slots read unset
 x86	3348	wrong result
 x86	3352	text unchecked
@@ -907,7 +904,6 @@ x86	3604	overlapping slots read unset
 x86	3644	lift unchecked, text unchecked
 x86	3654	return type too narrow
 x86	3700	wrong result
-x86	3702	wrong result
 x86	3750	text unchecked
 x86	3806	wrong result
 x86	3807	wrong result
@@ -979,7 +975,6 @@ x86	4831	lift unchecked, text unchecked
 x86	4857	return type too narrow
 x86	4871	text unchecked
 x86	4883	text unchecked
-x86	4917	wrong result
 x86	4935	lift unchecked, text unchecked
 x86	4957	overlapping slots read unset
 x86	4981	lift unchecked, text unchecked
@@ -1058,7 +1053,6 @@ x86	5986	lift unchecked, text unchecked
 x86	6004	lift unchecked, text unchecked
 x86	6012	lift unchecked, text unchecked
 x86	6018	overlapping slots read unset
-x86	6024	wrong result
 x86	6032	return type too narrow
 x86	6039	overlapping slots read unset
 x86	6041	wrong result
@@ -1073,7 +1067,6 @@ x86	6161	text unchecked
 x86	6174	overlapping slots read unset
 x86	6177	overlapping slots read unset
 x86	6200	lift unchecked, text unchecked
-x86	6225	wrong result
 x86	6261	text unchecked
 x86	6267	text unchecked
 x86	6297	overlapping slots read unset
@@ -1132,7 +1125,6 @@ x86	7312	overlapping slots read unset
 x86	7313	text unchecked
 x86	7319	overlapping slots read unset
 x86	7343	lift unchecked, text unchecked
-x86	7346	wrong result
 x86	7366	text unchecked
 x86	7367	overlapping slots read unset
 x86	7376	overlapping slots read unset
@@ -1265,13 +1257,11 @@ x86	9224	lift unchecked, text unchecked
 x86	9229	wrong result
 x86	9247	lift unchecked, text unchecked
 x86	9258	wrong result
-x86	9277	wrong result
 x86	9281	text unchecked
 x86	9286	wrong result
 x86	9290	lift unchecked, text unchecked
 x86	9302	text unchecked
 x86	9310	overlapping slots read unset
-x86	9311	wrong result
 x86	9317	lift unchecked, text unchecked
 x86	9334	text unchecked
 x86	9345	text unchecked
