@@ -1321,6 +1321,19 @@ fn a_dword_shifted_right_by_six_bits_is_shifted_in_64_bits() {
     assert!(text.contains("(uint64_t)a1 >> (a2 & 0x3f)"), "{text}");
 }
 
+/// The upper half of a zero-extended dword is zero, where C leaves a
+/// `uint32_t` shifted right by 32 undefined.
+#[test]
+fn a_dword_shifted_right_by_its_width_is_shifted_in_64_bits() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("return (uint64_t)a1 >> "), "{text}");
+}
+
 /// A count known to be below 64 takes no mask of its own.
 #[test]
 fn a_64_bit_shift_by_a_count_in_range_takes_no_second_mask() {
