@@ -7,7 +7,7 @@
 //! The type rules themselves are [`CTy::promote`] and [`CTy::common`],
 //! which the checker reads a text by too.
 
-use super::ctext::{Base, Bin, CTy};
+use super::ctext::{Ast, Base, Bin, CTy, Un};
 use super::expr::mask_bits;
 
 /// C's `int`.
@@ -294,9 +294,67 @@ pub(super) fn agreeing(op: Bin, was: CTy, l: Typed, r: Typed, word: u8) -> u8 {
     if agrees { ALL_BITS } else { 0 }
 }
 
+/// Returns the type C gives an expression, read off the text without running
+/// it.
+///
+/// Beside a pointer an operand of no known type counts as an integer. A
+/// call gives the unsigned word, whatever its callee.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+/// * `word` - The machine word in bits.
+/// * `declared` - Returns the type of a name, or of the field given beside
+///   it that is read through the name.
+///
+/// # Returns
+///
+/// The type, or `None` when the text does not say: a name or a field
+/// `declared` does not know, a dereference of no pointer.
+pub(super) fn type_of(
+    e: &Ast,
+    word: u8,
+    declared: &impl Fn(&str, Option<&str>) -> Option<CTy>,
+) -> Option<CTy> {
+    let of = |e: &Ast| type_of(e, word, declared);
+    Some(match e {
+        Ast::Int(_, ty) | Ast::Float(_, ty) | Ast::Cast(ty, _) | Ast::Un(Un::Bitcast(ty), _) => *ty,
+        Ast::Str(_) => CTy::int(8, true).to(),
+        Ast::Name(name) => declared(name, None)?,
+        Ast::Arrow(_, field) if field == "vtable" => CTy::of(Base::Void).to().to(),
+        Ast::Arrow(base, field) => match &**base {
+            Ast::Name(base) => declared(base, Some(field))?,
+            _ => return None,
+        },
+        Ast::Un(Un::Deref, x) | Ast::Index(x, _) => of(x)?.pointee()?,
+        Ast::Un(Un::Addr, x) => of(x)?.to(),
+        Ast::Un(Un::LogNot, _) | Ast::Logic(..) => INT,
+        Ast::Un(Un::Neg | Un::Not | Un::Plus, x) => of(x)?.promote(word),
+        Ast::Bin(op, ..) if op.compares() => INT,
+        Ast::Bin(Bin::Shl | Bin::Shr, x, _) => of(x)?.promote(word),
+        Ast::Bin(op, l, r) => {
+            let (l, r) = (of(l), of(r));
+            let pointer = |ty: Option<CTy>| ty.filter(|ty| ty.is_ptr());
+            match (op, pointer(l), pointer(r)) {
+                (Bin::Sub, Some(_), Some(_)) => CTy::int(word, true),
+                (Bin::Add | Bin::Sub, Some(ty), None) | (Bin::Add, None, Some(ty)) => ty,
+                _ => l?.common(r?, word),
+            }
+        }
+        Ast::Pick(c, middle, other) => {
+            let (l, r) = (of(middle.as_deref().unwrap_or(c))?, of(other)?);
+            let pointer = [l, r].into_iter().find(|ty| ty.is_ptr());
+            pointer.unwrap_or_else(|| l.common(r, word))
+        }
+        Ast::Call(..) => CTy::int(word, false),
+        Ast::Assign(_, place, _) | Ast::Step(_, _, place) => of(place)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Bin, CTy, INT, Typed, UINT, agreeing, result};
+    use super::super::ctext::{expression, tokens};
+    use super::{Base, Bin, CTy, INT, Typed, UINT, agreeing, result, type_of};
 
     /// The eight integer types, the signed one of each width first.
     const TYPES: [CTy; 8] = [
@@ -477,5 +535,44 @@ mod tests {
         }
         let difference = result(Bin::Sub, byte, byte, 64).convert(U64);
         assert_eq!((difference.bits, difference.negative), (64, false));
+    }
+
+    /// A parsed expression has the type C gives it, and none where a name or
+    /// a field it needs is unknown.
+    ///
+    /// # Panics
+    ///
+    /// When a type is wrong.
+    #[test]
+    fn a_parsed_expression_has_its_c_type() {
+        let bytes = CTy::int(8, false).to();
+        let declared = |name: &str, field: Option<&str>| match (name, field) {
+            ("p", None) => Some(bytes),
+            ("d", None) => Some(CTy::of(Base::Float(64))),
+            ("u", None) => Some(UINT),
+            ("p", Some("field_0x8")) => Some(I64),
+            _ => None,
+        };
+        for (text, ty) in [
+            ("p[1]", Some(CTy::int(8, false))),
+            ("-p[1]", Some(INT)),
+            ("p + u", Some(bytes)),
+            ("p + other", Some(bytes)),
+            ("p - p", Some(I64)),
+            ("u + 1", Some(UINT)),
+            ("u * d", Some(CTy::of(Base::Float(64)))),
+            ("p[0] << u", Some(INT)),
+            ("u < d", Some(INT)),
+            ("u ? p : 0", Some(bytes)),
+            ("p->field_0x8", Some(I64)),
+            ("f(u)", Some(U64)),
+            ("p->field_0x10", None),
+            ("other * u", None),
+            ("*u", None),
+        ] {
+            let toks = tokens(text).unwrap();
+            let e = expression(&toks, &|_| true, 64).unwrap();
+            assert_eq!(type_of(&e, 64, &declared), ty, "{text}");
+        }
     }
 }

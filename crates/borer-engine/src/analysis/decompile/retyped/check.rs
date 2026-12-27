@@ -16,7 +16,8 @@
 
 use std::collections::BTreeSet;
 
-use super::super::ctext::{Ast, Base, Bin, CTy, Tok, Un, closing, expression, float_bits, tokens};
+use super::super::conversions::type_of;
+use super::super::ctext::{Ast, Base, CTy, Tok, Un, closing, expression, float_bits, tokens};
 use super::super::expr::{Ty, signed_ty};
 use super::super::helper::Helper;
 use super::super::interp::{End, Script, header};
@@ -140,43 +141,20 @@ impl<'t> Side<'t> {
         }
     }
 
-    /// Returns the type of a name, a place, a cast or a pointer sum, `None`
-    /// when neither the header nor a global's name gives it.
+    /// Returns the type of an expression, `None` when neither the header nor a
+    /// global's name gives it.
     ///
     /// # Arguments
     ///
     /// * `e` - The expression.
     fn typed(&self, e: &Ast) -> Option<CTy> {
-        match e {
-            Ast::Cast(ty, _) => Some(*ty),
-            Ast::Name(n) => {
-                let spelled = || header::global_name(n).map(|(_, ty)| ty);
-                self.types.get(n).copied().or_else(spelled)
+        type_of(e, self.line.word, &|name, field| match field {
+            None => {
+                let spelled = || header::global_name(name).map(|(_, ty)| ty);
+                self.types.get(name).copied().or_else(spelled)
             }
-            Ast::Arrow(_, field) if field == "vtable" => Some(CTy::of(Base::Void).to().to()),
-            Ast::Arrow(base, field) => {
-                let Ast::Name(base) = &**base else {
-                    return None;
-                };
-                self.types.get(&format!("{base}->{field}")).copied()
-            }
-            Ast::Un(Un::Addr, x) => self.typed(x).map(CTy::to),
-            Ast::Un(Un::Deref, x) | Ast::Index(x, _) => self.typed(x)?.pointee(),
-            Ast::Bin(Bin::Add | Bin::Sub, l, r) => {
-                let mut types = [l, r].into_iter().filter_map(|x| self.typed(x));
-                types.find(|ty| ty.is_ptr())
-            }
-            Ast::Int(..)
-            | Ast::Float(..)
-            | Ast::Str(_)
-            | Ast::Un(..)
-            | Ast::Bin(..)
-            | Ast::Logic(..)
-            | Ast::Pick(..)
-            | Ast::Call(..)
-            | Ast::Assign(..)
-            | Ast::Step(..) => None,
-        }
+            Some(field) => self.types.get(&format!("{name}->{field}")).copied(),
+        })
     }
 
     /// Returns an expression with every name and every value it takes as a
