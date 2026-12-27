@@ -1,31 +1,16 @@
 # lines the typing passes retype: counts by pass and outcome, then each that differs by target and seed or by text
-lane_locals	agrees	532
+lane_locals	agrees	534
 lane_locals	cut value	149
 lane_locals	not comparable	93
 lane_locals	reads above its type	3
-type_locals	agrees	137
+type_locals	agrees	145
 type_locals	cut value	51
 type_locals	not comparable	3
-type_parameters	agrees	650
+type_parameters	agrees	652
 type_parameters	not comparable	3
 type_parameters	reads above its type	2
-text	0	type_locals	differs, other text
-text	1	type_locals	differs, other text
-text	2	type_locals	differs, other text
-text	3	type_locals	differs, other text
 text	4	type_locals	differs, other text
-x86	11	type_locals	differs, other text
-x86	35	type_locals	differs, other text
-x64	184	lane_locals	differs, other text
-x64	475	type_parameters	differs, other text
 x64	550	lane_locals	differs, cut address
-x64	574	type_parameters	differs, other text
-x86	647	type_parameters	differs, other text
-x86	727	type_parameters	differs, other text
-x86	816	type_locals	differs, other text
-x64	895	lane_locals	differs, other text
 x64	1033	lane_locals	differs, cut address
-x64	1341	type_locals	differs, other text
 x64	1663	lane_locals	differs, cut address
-x86	1862	type_locals	differs, other text
 x86	1888	type_parameters	differs, other text
