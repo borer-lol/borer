@@ -990,6 +990,18 @@ fn float_bits_type(ty: &str) -> Option<(&'static str, u8)> {
     }
 }
 
+/// Returns the parameters the signature declares `float` or `double`, each
+/// with its bits type and width ([`float_bits_type`]).
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function, header lines included.
+pub(super) fn float_params(text: &str) -> Vec<(String, (&'static str, u8))> {
+    (signature_params(text).into_iter())
+        .filter_map(|(name, ty)| Some((name, float_bits_type(&ty)?)))
+        .collect()
+}
+
 /// Writes the copies between a float the signature declares and a local
 /// the text declares as an integer as the bits the machine copies.
 ///
@@ -1014,19 +1026,11 @@ pub(super) fn float_bit_copies(text: &str) -> String {
     let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: ")) else {
         return text.to_owned();
     };
-    let Some((_, params)) = signature_split(sig) else {
-        return text.to_owned();
-    };
     let result = result_type(sig)
         .and_then(float_bits_type)
         .map(|(_, bits)| (if bits == 32 { "float" } else { "double" }, bits));
-    let floats: BTreeMap<&str, (&str, u8)> = params
-        .split(',')
-        .filter_map(|p| {
-            let (ty, name) = p.trim().rsplit_once(' ')?;
-            let bits = float_bits_type(ty)?;
-            is_param_name(name).then_some((name, bits))
-        })
+    let floats: BTreeMap<String, (&str, u8)> = (float_params(text).into_iter())
+        .filter(|(name, _)| is_param_name(name))
         .collect();
     if floats.is_empty() && result.is_none() {
         return text.to_owned();

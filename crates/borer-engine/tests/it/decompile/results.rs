@@ -1089,3 +1089,82 @@ fn a_dword_negated_in_32_bits_takes_no_cast() {
         );
     }
 }
+
+/// A byte or a word complemented or negated in its own register is added
+/// as that many bits, where C's `~` and `-` of it are a negative `int`.
+#[test]
+fn a_narrow_complement_or_negation_stays_cut() {
+    for code in [
+        [
+            0x0f, 0xb6, 0xc1, // ASM: movzx eax,cl
+            0x40, 0xf6, 0xd0, // ASM: not al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+        [
+            0x0f, 0xb6, 0xc1, // ASM: movzx eax,cl
+            0x40, 0xf6, 0xd8, // ASM: neg al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+        [
+            0x0f, 0xb7, 0xc1, // ASM: movzx eax,cx
+            0x66, 0xf7, 0xd0, // ASM: not ax
+            0x0f, 0xb7, 0xc0, // ASM: movzx eax,ax
+            0x48, 0x01, 0xd0, // ASM: add rax,rdx
+            0xc3, // ASM: ret
+        ],
+    ] {
+        runs_agree(&program64(&code), 0x1_4000_1000);
+    }
+}
+
+/// A dword complemented or negated in its own register goes on as 64 bits,
+/// where C's `~` and `-` of a `uint32_t` would keep the sum or the product
+/// after it at 32.
+#[test]
+fn a_complemented_dword_goes_on_in_64_bits() {
+    for code in [
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd1, // ASM: not ecx
+            0x0f, 0xbe, 0xc1, // ASM: movsx eax,cl
+            0x48, 0x0f, 0xaf, 0xc0, // ASM: imul rax,rax
+            0xc3, // ASM: ret
+        ][..],
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd0, // ASM: not eax
+            0x48, 0x83, 0xc0, 0xff, // ASM: add rax,-1
+            0x48, 0x8b, 0xc0, // ASM: mov rax,rax
+            0xc3, // ASM: ret
+        ],
+        &[
+            0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+            0xf7, 0xd8, // ASM: neg eax
+            0x48, 0x83, 0xc0, 0xff, // ASM: add rax,-1
+            0xc3, // ASM: ret
+        ],
+    ] {
+        runs_agree(&program64(code), 0x1_4000_1000);
+    }
+}
+
+/// The 32-bit cut of a word loaded through a `uint32_t` sum stays on the
+/// load.
+#[test]
+fn a_cut_load_through_a_dword_sum_keeps_its_mask() {
+    let p = program64(&[
+        0x8d, 0x41, 0x01, // ASM: lea eax,[rcx+1]
+        0x89, 0x02, // ASM: mov [rdx],eax
+        0x0f, 0xbf, 0x48, 0x04, // ASM: movsx ecx,word [rax+4]
+        0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    let (_, load) = text.split_once("*(int16_t*)(").unwrap_or_default();
+    let (_, after) = load.split_once(')').unwrap_or_default();
+    assert!(after.starts_with(" & 0xffffffff"), "{text}");
+}
