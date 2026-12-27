@@ -32,6 +32,7 @@ use super::settable::{self, Annotation};
 use super::stated::{self, Field, Mode, Statement};
 use super::utypes::{self, TypeExpr, UserType};
 use super::{Analysis, Overlay, apply, cdecl, name_of, parse_addr, project, resolve};
+use crate::cancel::Cancel;
 use crate::program::Program;
 use crate::view::Said;
 
@@ -662,7 +663,8 @@ struct Draft {
 
 impl Draft {
     /// Refuses a name `target` takes when another address answers to it
-    /// ([`taken`]), noting the refusal as one a forced edit would take.
+    /// ([`taken`]), noting the refusal as one a forced edit would take,
+    /// unless the request was stopped.
     ///
     /// # Arguments
     ///
@@ -680,7 +682,7 @@ impl Draft {
         name: &str,
     ) -> Result<(), String> {
         let refused = taken(p, a, &self.overlay, target, name);
-        self.taken = refused.is_err();
+        self.taken = refused.is_err() && !Cancel::raised();
         refused
     }
 
@@ -1190,13 +1192,15 @@ pub const TAKE_IT: &str = ", or force=true to take it";
 ///
 /// # Errors
 ///
-/// When the name resolves anywhere else; the message names where.
+/// When the name resolves anywhere else; the message names where. When the
+/// request was stopped, so whether it is taken is not known.
 fn taken(p: &Program, a: &Analysis, o: &Overlay, target: u64, name: &str) -> Result<(), String> {
     match resolve(p, a, o, name) {
         Ok(found) if found == target => Ok(()),
         Ok(found) => Err(format!(
             "'{name}' already names {found:#x}; pick another name"
         )),
+        Err(why) if Cancel::raised() => Err(why),
         Err(why) => Err(format!("'{name}' is taken ({why}); pick another name")),
     }
 }
