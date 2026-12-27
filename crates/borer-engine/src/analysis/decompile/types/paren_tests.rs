@@ -178,6 +178,12 @@ fn a_name_shifted_right_by_a_computed_count_is_cast_to_the_word() {
             "return a1 >> 3;",
         ),
         (
+            "return (a1 & 0xffffffff) >> 0x20;",
+            unsigned,
+            Some(32),
+            "return (uint64_t)a1 >> 0x20;",
+        ),
+        (
             "return (int64_t)(int32_t)a1 >> (a2 & 0x3f);",
             signed,
             None,
