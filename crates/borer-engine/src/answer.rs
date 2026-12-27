@@ -697,7 +697,7 @@ const ANSWERS: &[Answer] = &[
         Ok(map::map_tsv(q.a, q.o, q.arg.trim(), MAP_PAGE))
     }),
     rows("about", Argument, Code(Decompile), &[], |q| {
-        Ok(about::about_tsv(q.p, q.a, q.o, q.arg))
+        about::about_tsv(q.p, q.a, q.o, q.arg)
     })
     .checked(|a| a.trim().is_empty().then(|| ABOUT_NEEDS_A_NAME.to_owned())),
     rows("function", Argument, Code(Discover), &[], |q| {
