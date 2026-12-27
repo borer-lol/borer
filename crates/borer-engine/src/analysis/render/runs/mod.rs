@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::floats::agree;
-use crate::analysis::decompile::interp::{End, Script, TextRun};
+use crate::analysis::decompile::interp::{End, Script, TextRun, UndefinedShift};
 use crate::analysis::decompile::signature::{
     Kind, Passing, Signature, float_mask, passing, printed,
 };
@@ -713,25 +713,17 @@ impl Outcome {
     }
 }
 
-/// Judges the text's run on one input as [`judge`] does, and holds a shift C
-/// does not define against it, whatever else it does.
+/// Holds a shift C does not define against a text, whatever else it does and
+/// however the binary's run ended.
 ///
 /// Any other difference is told first, the shift after it.
 ///
 /// # Arguments
 ///
-/// * `m` - The binary's run.
-/// * `t` - The text's run.
-/// * `at` - Each buffer argument's address.
-/// * `ret` - The declared return kind and width, `None` for `void`.
-fn judge_shifts(
-    m: &Machine,
-    t: &TextRun<'_>,
-    at: &[Option<u64>],
-    ret: Option<(Kind, u8)>,
-) -> Verdict {
-    let verdict = judge(m, t, at, ret);
-    let Some(shift) = t.undefined.filter(|_| m.value.is_some()) else {
+/// * `verdict` - What [`judge`] says of the text's run.
+/// * `shift` - The shift the run noted, if any.
+fn with_shift(verdict: Verdict, shift: Option<UndefinedShift>) -> Verdict {
+    let Some(shift) = shift else {
         return verdict;
     };
     match verdict {
@@ -1118,7 +1110,10 @@ fn run_one(
         Err(why) => (Verdict::Unchecked(None, why.clone()), 0),
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
             None => (Verdict::Unchecked(None, "nothing ran".to_owned()), 0),
-            Some(t) => (judge_shifts(&m, &t, &layout.at, ret), t.steps),
+            Some(t) => {
+                let verdict = judge(&m, &t, &layout.at, ret);
+                (with_shift(verdict, t.undefined), t.steps)
+            }
         },
     };
     Outcome {

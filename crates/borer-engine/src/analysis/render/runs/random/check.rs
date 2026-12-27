@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use super::super::blame::BLAME_STEPS;
 use super::super::vectors::{Drawn, cut};
 use super::super::{
-    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, judge_shifts,
-    lay_out, run_machine,
+    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
+    run_machine, with_shift,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Undefined};
@@ -290,8 +290,8 @@ fn judged(
         return silent("nothing ran");
     };
     let judge = |ret| judge(&machine, &run, &layout.at, ret);
-    let verdict = judge_shifts(&machine, &run, &layout.at, ret);
-    let differs = matches!(judge(ret), Verdict::Differs(..));
+    let verdict = judge(ret);
+    let differs = matches!(verdict, Verdict::Differs(..));
     let found = |family| -> BTreeSet<Family> { differs.then_some(family).into_iter().collect() };
     let mut families: BTreeSet<Family> = match &run.end {
         End::Returned(text) => {
@@ -314,10 +314,10 @@ fn judged(
             found(Family::Stop)
         }
     };
-    if run.undefined.is_some() && matches!(verdict, Verdict::Differs(..)) {
+    if run.undefined.is_some() {
         families.insert(Family::Shift);
     }
-    (verdict, families)
+    (with_shift(verdict, run.undefined), families)
 }
 
 /// Tells whether the width a text declares its result at loses bits the
