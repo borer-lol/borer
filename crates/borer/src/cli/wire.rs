@@ -3,7 +3,9 @@
 //! switches on, and who sends each.
 
 use anyhow::Context as _;
-use borer_engine::analysis::{Analysis, Overlay, encode, opcodes, protocol, schema, senders};
+use borer_engine::analysis::{
+    Analysis, Overlay, encode, opcodes, protocol, schema, senders, unless_stopped,
+};
 use borer_engine::program::{Feature, Program};
 use borer_engine::text::{one_line, quoted};
 
@@ -128,10 +130,10 @@ pub(super) fn run(cmd: Wire, args: &[String], s: &Session) -> anyhow::Result<()>
                 2,
                 "schema needs a function (address or name) or a class name",
             )?;
-            match s.resolve(&a, what) {
-                Ok(va) => schema::schema_tsv(p, &a, o, entry_at(p, &a, va)?)
+            match unless_stopped(s.resolve(&a, what))? {
+                Some(va) => schema::schema_tsv(p, &a, o, entry_at(p, &a, va)?)
                     .with_context(|| format!("{} hands no stream to its calls", one_line(what)))?,
-                Err(_) => schema::class_schema_tsv(p, &a, o, what).with_context(|| {
+                None => schema::class_schema_tsv(p, &a, o, what).with_context(|| {
                     format!(
                         "{} is neither a function nor a class whose virtuals read a stream",
                         quoted(what)
@@ -145,10 +147,10 @@ pub(super) fn run(cmd: Wire, args: &[String], s: &Session) -> anyhow::Result<()>
                 2,
                 "encode needs a function (address or name) or a class name",
             )?;
-            match s.resolve(&a, what) {
-                Ok(va) => encode::encoding_tsv(p, &a, o, entry_at(p, &a, va)?)
+            match unless_stopped(s.resolve(&a, what))? {
+                Some(va) => encode::encoding_tsv(p, &a, o, entry_at(p, &a, va)?)
                     .with_context(|| format!("{} hands its stream nothing", one_line(what)))?,
-                Err(_) => encode::class_encoding_tsv(p, &a, o, what).with_context(|| {
+                None => encode::class_encoding_tsv(p, &a, o, what).with_context(|| {
                     format!(
                         "{} is neither a function nor a class whose virtuals write a stream",
                         quoted(what)

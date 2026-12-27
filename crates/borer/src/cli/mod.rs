@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
 use borer_engine::analysis::{
-    Overlay, about, anchors, attributes, classes, decompile, fieldrefs, map, messages, name_of,
-    parse_off, ports, render, sigs, snapshot, stated, utypes, vtables,
+    Analysis, Overlay, about, anchors, attributes, classes, decompile, fieldrefs, map, messages,
+    name_of, parse_off, ports, render, sigs, snapshot, stated, unless_stopped, utypes, vtables,
 };
 use borer_engine::answer::ABOUT_NEEDS_A_NAME;
 use borer_engine::isa::Isa;
@@ -471,15 +471,7 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
         Query::Class => {
             let a = s.analysis(Feature::Decompile)?;
             let what = arg(args, 2, "class needs a class name or a method address")?;
-            let class = match s.resolve(&a, what) {
-                Ok(va) => {
-                    let name = name_of(&a, &s.overlay, entry_at(&s.program, &a, va)?);
-                    classes::class_of(&name)
-                        .with_context(|| format!("{} is not a class method", quoted(&name)))?
-                        .to_owned()
-                }
-                Err(_) => what.to_owned(),
-            };
+            let class = class_asked(s, &a, what)?;
             let layout = classes::class_layout(&s.program, &a, &s.overlay, &class)
                 .with_context(|| format!("no function belongs to class {}", quoted(&class)))?;
             print!("{}", classes::render_layout(&layout, &a, &s.overlay));
@@ -1042,6 +1034,29 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Returns the class `class` is asked for: the one a method belongs to when
+/// the text names a function, else the text itself.
+///
+/// # Arguments
+///
+/// * `s` - The open session.
+/// * `a` - Its analysis.
+/// * `what` - A class name, or a method by address or name.
+///
+/// # Errors
+///
+/// When the text names an address in no class's method, or the lookup was
+/// stopped.
+fn class_asked(s: &Session, a: &Analysis, what: &str) -> anyhow::Result<String> {
+    let Some(va) = unless_stopped(s.resolve(a, what))? else {
+        return Ok(what.to_owned());
+    };
+    let name = name_of(a, &s.overlay, entry_at(&s.program, a, va)?);
+    let class = classes::class_of(&name)
+        .with_context(|| format!("{} is not a class method", quoted(&name)))?;
+    Ok(class.to_owned())
+}
+
 /// Runs `set-type`: defines a struct, an enum or a typedef in a project
 /// file, states fields of a struct or a class there, or applies a type at
 /// a data global, and writes the project.
@@ -1191,7 +1206,7 @@ fn defined(
     let fields_stated_with_it = if overlay.types.contains_key(name) {
         s.analysis_or_empty()
     } else {
-        borer_engine::analysis::Analysis::default()
+        Analysis::default()
     };
     stated::retyped(
         &s.program,
@@ -1263,7 +1278,8 @@ mod tests {
     use borer_engine::analysis::Overlay;
     use borer_engine::program::{Arch, Program, Section};
 
-    use super::{Query, Session, USAGE, command_usage, decompiled};
+    use super::wire::Wire;
+    use super::{Query, Session, USAGE, command_usage, decompiled, query};
 
     /// A command line: the command, a binary, then `rest`.
     ///
@@ -1307,6 +1323,31 @@ mod tests {
             Overlay::default(),
             super::session::Loading::default(),
         )
+    }
+
+    /// `schema`, `encode` and `class` pass a stopped lookup on, and call
+    /// the name unknown only once it was looked up.
+    ///
+    /// # Panics
+    ///
+    /// When a command answers, or refuses the name otherwise.
+    #[test]
+    fn a_stopped_lookup_is_not_read_as_a_class() {
+        let s = session(1);
+        let cancel = borer_engine::cancel::Cancel::new();
+        cancel.raise();
+        for (command, word) in [
+            (Query::Wire(Wire::Schema), "schema"),
+            (Query::Wire(Wire::Encode), "encode"),
+            (Query::Class, "class"),
+        ] {
+            let args = line(word, &["Nothing"]);
+            let refused = |answer: anyhow::Result<()>| answer.expect_err("no class").to_string();
+            let stopped = refused(cancel.within(|| query(command, &args, &s)));
+            assert!(stopped.starts_with("the request was stopped "), "{stopped}");
+            let unknown = refused(query(command, &args, &s));
+            assert!(unknown.contains("'Nothing'"), "{unknown}");
+        }
     }
 
     /// A name nothing matches is answered with the CLI commands that list
