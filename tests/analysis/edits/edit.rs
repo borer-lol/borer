@@ -16,6 +16,7 @@ use borer_engine::analysis::protos::{Proto, Var, VarKey};
 use borer_engine::analysis::stated::{Field, Mode};
 use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::cancel::Cancel;
 use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, Program};
 
@@ -157,6 +158,29 @@ fn a_plan_made_before_another_commit_is_stale() {
             && said.ends_with("pick another name, or force=true to take it"),
         "{said}"
     );
+}
+
+/// A rename in a stopped request is refused as stopped, not as taken, and
+/// offers no way to force it.
+#[test]
+fn a_rename_in_a_stopped_request_is_not_called_taken() {
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let edits = [Edit::Name {
+        at: a.functions.first().expect("a function").entry,
+        name: "unheard_of".to_owned(),
+    }];
+    let cancel = Cancel::new();
+    cancel.raise();
+    let error = cancel
+        .within(|| plan(&p, &a, &o, &edits, Force::Refuse))
+        .expect_err("stopped");
+    let refused = error.downcast_ref::<Refused>().expect("an edit refused");
+    let said = refused.to_string();
+    assert!(!refused.taken, "{said}");
+    assert!(said.starts_with("the request was stopped "), "{said}");
+    assert!(plan(&p, &a, &o, &edits, Force::Refuse).is_ok());
 }
 
 /// A plan that would take the overlay past a project's cap is refused by
