@@ -1,0 +1,17 @@
+//! Calls in the text: what they pass, what they hand back and the names
+//! their prototypes give.
+
+mod abi;
+mod arguments;
+mod com;
+mod escapes;
+mod guids;
+mod library;
+mod noise;
+mod parameters;
+mod protos;
+mod results;
+mod slot_reads;
+mod typelib;
+mod variadic;
+mod void_results;
