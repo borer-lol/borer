@@ -1575,7 +1575,7 @@ impl Cond {
 /// * `rel` - `==` or `!=`.
 fn zero_compare(n: &Names<'_>, e: &Expr, bits: u8, rel: &str) -> String {
     let wide = bits > 32;
-    let body = if bits < n.word_bits() && typed(e, wide, Some(n)).past(bits) {
+    let body = if typed::zero_cut(e, bits, n) {
         let text = paren_read(e, n, UNARY, wide);
         format!("({}){text}", Ty::from_bits(bits).name())
     } else {

@@ -125,6 +125,10 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
                     Some(Yields::Unsigned(bits)) => unsigned(bits),
                     Some(Yields::Word { .. } | Yields::Arg) => unsigned(word),
                     None if op.is_float() => stored(Ty::F64),
+                    None if let (Op::Sar, Expr::Sext(_, bits)) = (op, &**l) => {
+                        let extended = Typed::ranged(INT64, (*bits).clamp(1, 64) - 1, true);
+                        result(Bin::Shr, extended, typed(r, true, n), word)
+                    }
                     None if *op == Op::SDiv => signed_quotient(Bin::Div, l, r, word),
                     None if *op == Op::SRem => signed_quotient(Bin::Rem, l, r, word),
                     None => Typed::whole(INT64),
@@ -498,15 +502,58 @@ pub(super) fn operand_cast(op: UnOp, x: &Expr, wide: bool, n: &Names<'_>) -> Opt
     negated_as(op, typed(x, true, Some(n)), wide, n.word_bits())
 }
 
-/// Tells whether C compares two values as the machine compares them in 64
-/// bits ([`agreeing`]).
+/// Returns which sides of a compare of two words the text casts to the
+/// unsigned word for C to compare them as the machine does ([`agreeing`]).
+///
+/// C does not where a side holds more than the word, where an `unsigned int`
+/// takes an `int` below zero into 32 of 64 bits, or where both sides are an
+/// `int` and a constant is below zero.
 ///
 /// # Arguments
 ///
 /// * `rel` - The relation.
 /// * `l` - The left value.
 /// * `r` - The right value.
+/// * `cuts` - The sides the text casts in any case.
 /// * `word` - The machine word in bits.
-pub(super) fn compares_whole(rel: Bin, l: Typed, r: Typed, word: u8) -> bool {
-    word != 64 || agreeing(rel, CTy::int(word, false), l, r, word) == ALL_BITS
+///
+/// # Returns
+///
+/// `cuts` and the fewest sides beside them, the left one before the right.
+pub(super) fn word_casts(
+    rel: Bin,
+    l: Typed,
+    r: Typed,
+    cuts: (bool, bool),
+    word: u8,
+) -> (bool, bool) {
+    let unsigned = CTy::int(word, false);
+    let side = |value: Typed, cut: bool| if cut { value.convert(unsigned) } else { value };
+    [(false, false), (true, false), (false, true)]
+        .map(|(left, right)| (left || cuts.0, right || cuts.1))
+        .into_iter()
+        .find(|&(left, right)| {
+            agreeing(rel, unsigned, side(l, left), side(r, right), word) == ALL_BITS
+        })
+        .unwrap_or((true, true))
+}
+
+/// Tells whether a value compared with zero is cast to the width its flags
+/// were set at: C may find bits above it that the machine does not read.
+///
+/// # Arguments
+///
+/// * `e` - The value.
+/// * `bits` - The width.
+/// * `n` - Name resolution.
+pub(super) fn zero_cut(e: &Expr, bits: u8, n: &Names<'_>) -> bool {
+    if bits >= ALL_BITS {
+        return false;
+    }
+    let (value, word) = (typed(e, false, Some(n)), n.word_bits());
+    if bits < word {
+        return value.past(bits);
+    }
+    let zero = Typed::literal(0, INT);
+    word_casts(Bin::Eq, value, zero, (false, false), word).0
 }

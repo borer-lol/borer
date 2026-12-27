@@ -19,8 +19,9 @@ use super::*;
 /// compare narrower than the machine's word of an operand that may be wider:
 /// `cmp edx, eax` compares the low halves of two 64-bit variables, and reads
 /// no bits of either above them ([`Expr::render_at`]). Where C would still
-/// compare a 64-bit pair in 32 bits, an `unsigned int` against an `int`
-/// below zero, the left side is cast to `uint64_t`.
+/// compare two whole words another way, the side that decides it is cast to
+/// the unsigned word ([`typed::word_casts`]): `(uint32_t)*(uint8_t*)a1 < -5`,
+/// `a2 == (uint32_t)((int64_t)(int32_t)a1 >> 31)`.
 ///
 /// The passes that drop the casts of a narrow variable keep the one before
 /// `== name`, so a right side that opens with a name keeps its own cast and
@@ -56,13 +57,13 @@ pub(super) fn compare(
     let cut = |e: &Expr, value: Typed| {
         below && value.past(bits) || !equality && value.negative && !matches!(e, Expr::Const(_))
     };
-    let (cut_left, cut_right) = (cut(l, left), cut(r, right));
+    let cuts = (cut(l, left), cut(r, right));
     let relation = if equality { Bin::Eq } else { Bin::Lt };
-    let widens = !signed
-        && wide
-        && !cut_left
-        && !cut_right
-        && !typed::compares_whole(relation, left, right, word);
+    let (cut_left, cut_right) = if !signed && bits == word {
+        typed::word_casts(relation, left, right, cuts, word)
+    } else {
+        cuts
+    };
     let named = equality && below && opens_with_name(r);
     let cast = |e: &Expr, unsigned: bool| -> String {
         if signed && matches!(e, Expr::Const(_)) {
@@ -95,7 +96,7 @@ pub(super) fn compare(
     };
     format!(
         "{} {rel} {}",
-        cast(l, cut_left || widens),
+        cast(l, cut_left),
         cast(r, cut_right || named)
     )
 }
