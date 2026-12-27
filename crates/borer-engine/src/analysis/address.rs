@@ -4,6 +4,7 @@
 
 use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::*;
+use crate::cancel::Cancel;
 use crate::search::demangled_or_raw;
 
 /// Parses an address as typed by an agent.
@@ -381,7 +382,9 @@ pub fn no_function_at(program: &Program, analysis: &Analysis, va: u64) -> String
 /// Returns a message when nothing matches (with the tools to try next),
 /// when several addresses match (listing up to six candidates), or when
 /// a relative place lies past the image or in no section. A miss written as an
-/// `rva:` or as another module's offset says so ([`image_miss`]).
+/// `rva:` or as another module's offset says so ([`image_miss`]). A name
+/// looked up in a request that was stopped before the names were indexed is
+/// no miss, and the message says that ([`resolve_name`]).
 pub fn resolve(
     program: &Program,
     analysis: &Analysis,
@@ -638,7 +641,8 @@ fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&
     }));
 }
 
-/// Files the mapped symbols of a run of the symbol table ([`file_names`]).
+/// Files the mapped symbols of a run of the symbol table ([`file_names`]),
+/// up to the first one a raised [`Cancel`] in force is seen at.
 ///
 /// # Arguments
 ///
@@ -647,6 +651,9 @@ fn file_names(rows: &mut Vec<NameRow>, named: Named, name: &str, shown: Option<&
 /// * `symbols` - The run.
 fn file_symbols(rows: &mut Vec<NameRow>, first: usize, symbols: &[Symbol]) {
     for (at, s) in (first..).zip(symbols).filter(|(_, s)| s.addr != 0) {
+        if Cancel::raised() {
+            return;
+        }
         let shown = demangled_or_raw(&s.name);
         file_names(rows, Named::Symbol(at), &s.name, Some(&shown));
     }
@@ -663,10 +670,18 @@ fn file_symbols(rows: &mut Vec<NameRow>, first: usize, symbols: &[Symbol]) {
 ///
 /// * `program` - Supplies the symbol table.
 /// * `analysis` - Supplies function names and entries, and holds the index.
-fn name_index(program: &Program, analysis: &Analysis) -> Arc<NameIndex> {
+///
+/// # Returns
+///
+/// The index, `None` when a raised [`Cancel`] in force stopped it before it
+/// was whole; the next lookup builds it afresh.
+fn name_index(program: &Program, analysis: &Analysis) -> Arc<Option<NameIndex>> {
     analysis.derived.get_or_build("name_index", (), || {
         let mut rows = Vec::new();
         for f in &analysis.functions {
+            if Cancel::raised() {
+                return None;
+            }
             if let Some(name) = &f.name {
                 file_names(&mut rows, Named::Function(f.entry), name, None);
             }
@@ -686,11 +701,14 @@ fn name_index(program: &Program, analysis: &Analysis) -> Arc<NameIndex> {
                 rows
             },
         );
+        if Cancel::raised() {
+            return None;
+        }
         rows.reserve_exact(filed.iter().map(Vec::len).sum());
         for block in filed {
             rows.extend(block);
         }
-        NameIndex::of(rows)
+        Some(NameIndex::of(rows))
     })
 }
 
@@ -771,7 +789,9 @@ fn resolve_noting(
 ///
 /// # Errors
 ///
-/// When several addresses match, listing up to six.
+/// When several addresses match, listing up to six, or when the request was
+/// stopped before the names were indexed, so whether one matches is not
+/// known.
 pub fn resolve_name(
     program: &Program,
     analysis: &Analysis,
@@ -791,6 +811,12 @@ pub fn resolve_name(
         }
     }
     let index = name_index(program, analysis);
+    let Some(index) = &*index else {
+        return Err(format!(
+            "the request was stopped before the names were indexed, so {} was not looked up",
+            crate::text::quoted(text)
+        ));
+    };
     let named = index.named(&want);
     let symbols: Vec<&Symbol> = named
         .iter()
@@ -893,6 +919,42 @@ mod tests {
         }
     }
 
+    /// A lookup in a stopped request says so instead of calling the name
+    /// unknown, whether the calling thread or the workers index the names,
+    /// and the next one finds it.
+    ///
+    /// An index built before answers a stopped request too.
+    ///
+    /// # Panics
+    ///
+    /// When a stopped lookup answers, its cut index is kept, or a whole one
+    /// is refused.
+    #[test]
+    fn a_lookup_in_a_stopped_request_says_so() {
+        for count in [1, 0x2000] {
+            let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+            p.symbols = (0x1000..0x1000 + count)
+                .map(|addr| Symbol {
+                    name: format!("_ZN3app7c{addr:06}3getEv"),
+                    addr,
+                    kind: SymbolKind::Data,
+                })
+                .collect();
+            let (a, o) = (Analysis::default(), Overlay::default());
+            let cancel = Cancel::new();
+            cancel.raise();
+            let name = "app::c004096::get()";
+            let stopped = "the request was stopped before the names were indexed";
+            for text in [name, "nothing"] {
+                let refused = cancel.within(|| resolve_suggesting(&p, &a, &o, text));
+                assert!(refused.is_err_and(|e| e.starts_with(stopped)), "{text}");
+            }
+            assert_eq!(cancel.within(|| resolve(&p, &a, &o, "0x1000")), Ok(0x1000));
+            assert_eq!(resolve(&p, &a, &o, name), Ok(0x1000));
+            assert_eq!(cancel.within(|| resolve(&p, &a, &o, name)), Ok(0x1000));
+        }
+    }
+
     /// A name three thousand symbols share is held once and names each of
     /// them in the table's order.
     ///
@@ -915,6 +977,7 @@ mod tests {
         let (few, many) = split_decorated(&p.symbols);
         assert!(!few.is_empty() && many.len() > NAME_BLOCK * NAME_BLOCKS_MIN);
         let index = name_index(&p, &Analysis::default());
+        let index = (*index).as_ref().expect("nothing stops it");
         assert_eq!((index.names.len(), index.named.len()), (4, 2 * 0x1770));
         let every_other = |first: usize| (first..0x1770).step_by(2).map(Named::Symbol);
         let get: Vec<Named> = every_other(0).collect();

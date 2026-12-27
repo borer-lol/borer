@@ -17,6 +17,7 @@ use super::{
     Analysis, Function, Overlay, bare_name, edit::open_question, name_of, resolve, rva_va,
     striped_with,
 };
+use crate::cancel::Cancel;
 use crate::fileinfo::Place;
 use crate::program::{Program, Symbol, SymbolKind};
 use crate::search::demangled_or_raw;
@@ -594,7 +595,9 @@ impl SymbolText {
 /// Returns the texts of every symbol, in the table's order.
 ///
 /// The workers write into the one list handed back, so a large table's texts
-/// are never held twice.
+/// are never held twice. A raised [`Cancel`] in force stops them at the
+/// next symbol and leaves the texts not read yet empty, without a name
+/// shown.
 ///
 /// # Arguments
 ///
@@ -602,7 +605,8 @@ impl SymbolText {
 fn symbol_texts(symbols: &[Symbol]) -> Vec<SymbolText> {
     let (few, many) = split_decorated(symbols);
     let mut texts = Vec::with_capacity(symbols.len());
-    texts.extend(few.iter().map(SymbolText::of));
+    let unstopped = few.iter().take_while(|_| !Cancel::raised());
+    texts.extend(unstopped.map(SymbolText::of));
     texts.resize_with(symbols.len(), SymbolText::default);
     let (_, unread) = texts.split_at_mut(few.len());
     let blocks: Vec<_> = many
@@ -618,6 +622,9 @@ fn symbol_texts(symbols: &[Symbol]) -> Vec<SymbolText> {
             let mut block = block.lock().unwrap_or_else(PoisonError::into_inner);
             let (symbols, texts) = &mut *block;
             for (s, text) in symbols.iter().zip(texts.iter_mut()) {
+                if Cancel::raised() {
+                    return;
+                }
                 *text = SymbolText::of(s);
             }
         },
@@ -654,8 +661,8 @@ impl Shown {
 /// holds the needle, as imports, exports and the rest, each ranked by the
 /// better of the two.
 ///
-/// A raised [`crate::cancel::Cancel`] in force stops it at the next name it
-/// has to demangle again, for a caller that drops the answer.
+/// A raised [`Cancel`] in force stops it at the next name it has to
+/// demangle, for a caller that drops the answer.
 ///
 /// # Arguments
 ///
@@ -670,7 +677,7 @@ fn symbols(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
     let mut best = [HitKind::Import, HitKind::Export, HitKind::Symbol].map(Best::new);
     let needle = m.text();
     for (s, t) in p.symbols.iter().zip(texts.iter()) {
-        if t.shown.is_none() && crate::cancel::Cancel::raised() {
+        if t.shown.is_none() && Cancel::raised() {
             break;
         }
         let shown = match &t.shown {
@@ -1145,6 +1152,38 @@ mod tests {
         }
         let shown = texts[5_000].shown.as_ref().map(|s| s.text.as_str());
         assert_eq!(shown, Some("App::C005000::Get(int)"));
+    }
+
+    /// A find under a raised cancel lowers no symbol's name, and the next one
+    /// lists what a first find does.
+    ///
+    /// # Panics
+    ///
+    /// When the stopped find reads a name, or the next takes its texts.
+    #[test]
+    fn a_find_stopped_over_the_symbols_keeps_nothing() {
+        let mut p = Program::raw_x64(&[0xc3]); // ASM: ret
+        p.symbols = (0x1000..0x3000)
+            .map(|addr| Symbol {
+                name: format!("_ZN3app7c{addr:06}3getEv"),
+                addr,
+                kind: SymbolKind::Data,
+            })
+            .collect();
+        let cancel = Cancel::new();
+        cancel.raise();
+        let texts = cancel.within(|| symbol_texts(&p.symbols));
+        assert_eq!(texts.len(), p.symbols.len());
+        assert!(texts.iter().all(|text| *text == SymbolText::default()));
+        let (a, q) = (Analysis::default(), Query::parse("::get("));
+        let m = Matcher::new(&q);
+        let counted = || {
+            let mut found = Found::default();
+            symbols(&p, &a, &m, &mut found);
+            found.counted
+        };
+        assert_eq!(cancel.within(counted), []);
+        assert_eq!(counted(), [(HitKind::Symbol, 0x2000)]);
     }
 
     /// The texts of ordinary names, of each compiler and with and without a
