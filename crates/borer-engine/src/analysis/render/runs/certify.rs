@@ -427,7 +427,10 @@ fn differs_note(input: &str, line: usize, what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::vectors::Drawn;
+    use super::super::{Arg, run_one};
     use super::*;
+    use crate::analysis::decompile::signature::{passing, printed};
 
     /// A row's note says where and what differs before the input, so a
     /// long input is what the cut drops.
@@ -447,5 +450,49 @@ mod tests {
             "{note}"
         );
         assert_eq!(differs_note("", 3, "x"), "line 3: x");
+    }
+
+    /// A shift C does not define is told where the binary and the text both
+    /// stop at one address after it, and a defined one agrees there.
+    ///
+    /// `shl eax,cl` takes the count from `a2`, and the load through `a3`
+    /// faults.
+    ///
+    /// # Panics
+    ///
+    /// When a verdict is another.
+    #[test]
+    fn an_undefined_shift_before_a_fault_is_told() {
+        let code = [
+            0x8b, 0xc1, // ASM: mov eax,ecx
+            0x8b, 0xca, // ASM: mov ecx,edx
+            0xd3, 0xe0, // ASM: shl eax,cl
+            0x41, 0x8b, 0x00, 0xc3, // ASM: mov eax,[r8]; ret
+        ];
+        let text = "// signature: uint32_t f(uint32_t a1, uint32_t a2, uint64_t a3)\nuint32_t x;\n\nx = a1 << a2;\nreturn *(uint32_t*)a3;\n";
+        let entry = 0x1000;
+        let p = Program::raw_x64(&code);
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        let drawn = Drawn {
+            sig: printed(text, 64).unwrap(),
+            inputs: Vec::new(),
+            pass: passing(&p, &a, &o, entry),
+        };
+        let shared = drawn.shared(&p, &a, &o, entry, text, Mode::Iso);
+        for (count, expected) in [
+            (31, Verdict::Agrees),
+            (
+                32,
+                Verdict::Differs(
+                    4,
+                    "as ISO C, an undefined shift by 32 of a 32 bit value at line 4".to_owned(),
+                ),
+            ),
+        ] {
+            let input = [Arg::Int(1), Arg::Int(count), Arg::Int(0x10)];
+            let run = run_one(&p, &a, &shared, entry, &input, 1000);
+            assert_eq!(run.value, None, "{}", run.stop);
+            assert_eq!(run.verdict, expected);
+        }
     }
 }
