@@ -425,6 +425,7 @@ impl Snapshot<'_> {
     /// names nearest it.
     pub fn addr(&self, text: &str) -> Result<u64, String> {
         answer::address(&self.program, text, || (self.names(), &*self.overlay))
+            .map_err(String::from)
     }
 
     /// Resolves an argument to the entry of the discovered function

@@ -31,8 +31,7 @@ use super::reads::{Tag, Tracked};
 use super::settable::{self, Annotation};
 use super::stated::{self, Field, Mode, Statement};
 use super::utypes::{self, TypeExpr, UserType};
-use super::{Analysis, Overlay, apply, cdecl, name_of, parse_addr, project, resolve};
-use crate::cancel::Cancel;
+use super::{Analysis, Overlay, ResolveError, apply, cdecl, name_of, parse_addr, project, resolve};
 use crate::program::Program;
 use crate::view::Said;
 
@@ -662,9 +661,9 @@ struct Draft {
 }
 
 impl Draft {
-    /// Refuses a name `target` takes when another address answers to it
-    /// ([`taken`]), noting the refusal as one a forced edit would take,
-    /// unless the request was stopped.
+    /// Refuses a name `target` takes when another address answers to it, or
+    /// the name reads as something else that is taken ([`resolve`]), noting
+    /// the refusal as one a forced edit would take.
     ///
     /// # Arguments
     ///
@@ -674,16 +673,25 @@ impl Draft {
     ///
     /// # Errors
     ///
-    /// [`taken`]'s refusal.
+    /// When the name resolves anywhere else; the message names where. When
+    /// the request was stopped, so whether the name is taken is not known,
+    /// which is not noted.
     fn refuse_taken(
         &mut self,
         (p, a): (&Program, &Analysis),
         target: u64,
         name: &str,
     ) -> Result<(), String> {
-        let refused = taken(p, a, &self.overlay, target, name);
-        self.taken = refused.is_err() && !Cancel::raised();
-        refused
+        let why = match resolve(p, a, &self.overlay, name) {
+            Ok(found) if found == target => return Ok(()),
+            Ok(found) => format!("'{name}' already names {found:#x}; pick another name"),
+            Err(ResolveError::Unknown(why) | ResolveError::Ambiguous(why)) => {
+                format!("'{name}' is taken ({why}); pick another name")
+            }
+            Err(ResolveError::Stopped(why)) => return Err(why),
+        };
+        self.taken = true;
+        Err(why)
     }
 
     /// Writes a change's new side to the draft's overlay and keeps the
@@ -1179,31 +1187,6 @@ fn changed(change: &Change) -> String {
 /// way its call takes the name anyway, which a face with no `force` leaves
 /// off.
 pub const TAKE_IT: &str = ", or force=true to take it";
-
-/// Refuses a name `target` takes when another address answers to it, or
-/// the name reads as something else that is taken ([`resolve`]).
-///
-/// # Arguments
-///
-/// * `(p, a, o)` - The program, its analysis and the overlay that names
-///   `target` so.
-/// * `target` - The function's entry, or the data address.
-/// * `name` - The name.
-///
-/// # Errors
-///
-/// When the name resolves anywhere else; the message names where. When the
-/// request was stopped, so whether it is taken is not known.
-fn taken(p: &Program, a: &Analysis, o: &Overlay, target: u64, name: &str) -> Result<(), String> {
-    match resolve(p, a, o, name) {
-        Ok(found) if found == target => Ok(()),
-        Ok(found) => Err(format!(
-            "'{name}' already names {found:#x}; pick another name"
-        )),
-        Err(why) if Cancel::raised() => Err(why),
-        Err(why) => Err(format!("'{name}' is taken ({why}); pick another name")),
-    }
-}
 
 /// Refuses a name for a function's variable that another of its variables
 /// already has.

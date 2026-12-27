@@ -2,6 +2,8 @@
 //! a virtual address or a function entry, with the nearest names offered
 //! when nothing matches.
 
+use std::fmt;
+
 use super::decorated::{NAME_BLOCK, NAME_BLOCKS_MIN, split_decorated};
 use super::*;
 use crate::cancel::Cancel;
@@ -348,6 +350,57 @@ pub fn no_function_at(program: &Program, analysis: &Analysis, va: u64) -> String
     }
 }
 
+/// Why a text denotes no address, each cause with its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The request was stopped before the names were indexed, so whether the
+    /// text names something is not known.
+    Stopped(String),
+    /// The text names nothing, or a place the image does not have.
+    Unknown(String),
+    /// The text names several addresses.
+    Ambiguous(String),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stopped(why) | Self::Unknown(why) | Self::Ambiguous(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+impl From<ResolveError> for String {
+    /// Returns the message.
+    fn from(error: ResolveError) -> Self {
+        match error {
+            ResolveError::Stopped(why)
+            | ResolveError::Unknown(why)
+            | ResolveError::Ambiguous(why) => why,
+        }
+    }
+}
+
+/// Reads a text that denotes no one address as none, for a caller that then
+/// tries it as something else.
+///
+/// # Arguments
+///
+/// * `found` - What the text resolved to.
+///
+/// # Errors
+///
+/// [`ResolveError::Stopped`], since the text may still denote one.
+pub fn unless_stopped(found: Result<u64, ResolveError>) -> Result<Option<u64>, ResolveError> {
+    match found {
+        Ok(va) => Ok(Some(va)),
+        Err(ResolveError::Unknown(_) | ResolveError::Ambiguous(_)) => Ok(None),
+        Err(stopped @ ResolveError::Stopped(_)) => Err(stopped),
+    }
+}
+
 /// Resolves an address or a name to a virtual address.
 ///
 /// Names match case-insensitively against overlay names, discovered function
@@ -379,18 +432,17 @@ pub fn no_function_at(program: &Program, analysis: &Analysis, va: u64) -> String
 ///
 /// # Errors
 ///
-/// Returns a message when nothing matches (with the tools to try next),
-/// when several addresses match (listing up to six candidates), or when
-/// a relative place lies past the image or in no section. A miss written as an
-/// `rva:` or as another module's offset says so ([`image_miss`]). A name
-/// looked up in a request that was stopped before the names were indexed is
-/// no miss, and the message says that ([`resolve_name`]).
+/// [`ResolveError::Unknown`] when nothing matches (with the tools to try
+/// next), or when a relative place lies past the image or in no section; a
+/// miss written as an `rva:` or as another module's offset says so
+/// ([`image_miss`]). As [`resolve_name`] when several addresses match or the
+/// request was stopped.
 pub fn resolve(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     text: &str,
-) -> Result<u64, String> {
+) -> Result<u64, ResolveError> {
     resolve_noting(program, analysis, overlay, text, String::new)
 }
 
@@ -420,7 +472,7 @@ pub fn resolve_suggesting(
     analysis: &Analysis,
     overlay: &Overlay,
     text: &str,
-) -> Result<u64, String> {
+) -> Result<u64, ResolveError> {
     resolve_noting(program, analysis, overlay, text, || {
         let near = nearest_names(program, analysis, overlay, text);
         if near.is_empty() {
@@ -751,7 +803,7 @@ fn resolve_noting(
     overlay: &Overlay,
     text: &str,
     miss: impl FnOnce() -> String,
-) -> Result<u64, String> {
+) -> Result<u64, ResolveError> {
     if hex_prefixed(text)
         && let Some(va) = parse_addr(text)
     {
@@ -760,16 +812,18 @@ fn resolve_noting(
     if let Some(va) = resolve_name(program, analysis, overlay, text)? {
         return Ok(va);
     }
-    relative_va(program, text).unwrap_or_else(|| {
-        parse_addr(text).ok_or_else(|| {
-            format!(
-                "{} is neither an address nor a known name{}{}{LIST_HINT}",
-                crate::text::quoted(text),
-                image_miss(program, text),
-                miss()
-            )
+    relative_va(program, text)
+        .unwrap_or_else(|| {
+            parse_addr(text).ok_or_else(|| {
+                format!(
+                    "{} is neither an address nor a known name{}{}{LIST_HINT}",
+                    crate::text::quoted(text),
+                    image_miss(program, text),
+                    miss()
+                )
+            })
         })
-    })
+        .map_err(ResolveError::Unknown)
 }
 
 /// Returns the address a name denotes, the text read as nothing but a
@@ -789,15 +843,15 @@ fn resolve_noting(
 ///
 /// # Errors
 ///
-/// When several addresses match, listing up to six, or when the request was
-/// stopped before the names were indexed, so whether one matches is not
-/// known.
+/// [`ResolveError::Ambiguous`] when several addresses match, listing up to
+/// six, and [`ResolveError::Stopped`] when the request was stopped before
+/// the names were indexed.
 pub fn resolve_name(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     text: &str,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<u64>, ResolveError> {
     let want = text.trim().to_lowercase();
     if let Some(hex) = want.strip_prefix("sub_")
         && let Ok(va) = u64::from_str_radix(hex, 16)
@@ -812,10 +866,10 @@ pub fn resolve_name(
     }
     let index = name_index(program, analysis);
     let Some(index) = &*index else {
-        return Err(format!(
+        return Err(ResolveError::Stopped(format!(
             "the request was stopped before the names were indexed, so {} was not looked up",
             crate::text::quoted(text)
-        ));
+        )));
     };
     let named = index.named(&want);
     let symbols: Vec<&Symbol> = named
@@ -865,7 +919,7 @@ pub fn resolve_name(
     match hits.len() {
         0 => Ok(None),
         1 => Ok(Some(hits[0].0)),
-        _ => Err(format!(
+        _ => Err(ResolveError::Ambiguous(format!(
             "{} is ambiguous: {}",
             crate::text::quoted(text),
             hits.iter()
@@ -873,7 +927,7 @@ pub fn resolve_name(
                 .map(|(va, n)| format!("{va:#x} ({n})"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        )),
+        ))),
     }
 }
 
@@ -944,10 +998,9 @@ mod tests {
             let cancel = Cancel::new();
             cancel.raise();
             let name = "app::c004096::get()";
-            let stopped = "the request was stopped before the names were indexed";
             for text in [name, "nothing"] {
                 let refused = cancel.within(|| resolve_suggesting(&p, &a, &o, text));
-                assert!(refused.is_err_and(|e| e.starts_with(stopped)), "{text}");
+                assert!(matches!(refused, Err(ResolveError::Stopped(_))), "{text}");
             }
             assert_eq!(cancel.within(|| resolve(&p, &a, &o, "0x1000")), Ok(0x1000));
             assert_eq!(resolve(&p, &a, &o, name), Ok(0x1000));

@@ -1479,7 +1479,7 @@ fn find_answer(loaded: &LoadedBinary, query: &str) -> FindAnswer {
         .collect();
     let miss = (found.hits.is_empty() && !query.is_empty())
         .then(|| match resolve_suggesting(p, a, o, query) {
-            Err(words) => Some(words),
+            Err(why) => Some(why.into()),
             Ok(va) => a
                 .function_at(va)
                 .is_none()
