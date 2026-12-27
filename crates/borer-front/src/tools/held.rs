@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use borer_engine::analysis::edit::{self, Edit, Force, Plan};
-use borer_engine::analysis::{Analysis, Analyzed, EnumSource, NOT_YET, Overlay};
+use borer_engine::analysis::{
+    Analysis, Analyzed, EnumSource, NOT_YET, Overlay, ResolveError, unless_stopped,
+};
 use borer_engine::answer::{self, Need};
 use borer_engine::clr::managed;
 use borer_engine::program::{Feature, Program};
@@ -424,8 +426,21 @@ impl Snapshot<'_> {
     /// When the text is neither an address nor a known name, naming the
     /// names nearest it.
     pub fn addr(&self, text: &str) -> Result<u64, String> {
+        self.resolved(text).map_err(String::from)
+    }
+
+    /// Resolves an address argument as [`Snapshot::addr`] does, keeping why
+    /// it did not.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The argument as the caller passed it.
+    ///
+    /// # Errors
+    ///
+    /// As [`answer::address`].
+    fn resolved(&self, text: &str) -> Result<u64, ResolveError> {
         answer::address(&self.program, text, || (self.names(), &*self.overlay))
-            .map_err(String::from)
     }
 
     /// Resolves an argument to the entry of the discovered function
@@ -448,10 +463,16 @@ impl Snapshot<'_> {
     /// # Arguments
     ///
     /// * `text` - The argument as the caller passed it.
-    #[must_use]
-    pub fn managed(&self, text: &str) -> Option<BTreeSet<u32>> {
-        self.program.clr()?;
-        managed::named(&self.program, text, self.addr(text).ok())
+    ///
+    /// # Errors
+    ///
+    /// When the request was stopped before the text was looked up.
+    pub fn managed(&self, text: &str) -> Result<Option<BTreeSet<u32>>, String> {
+        if self.program.clr().is_none() {
+            return Ok(None);
+        }
+        let va = unless_stopped(self.resolved(text))?;
+        Ok(managed::named(&self.program, text, va))
     }
 
     /// Returns the IL method an argument names ([`managed::il_method_named`]).
@@ -459,10 +480,16 @@ impl Snapshot<'_> {
     /// # Arguments
     ///
     /// * `text` - The argument as the caller passed it.
-    #[must_use]
-    pub fn il_method(&self, text: &str) -> Option<u32> {
-        self.program.clr()?;
-        managed::il_method_named(&self.program, text, self.addr(text).ok())
+    ///
+    /// # Errors
+    ///
+    /// When the request was stopped before the text was looked up.
+    pub fn il_method(&self, text: &str) -> Result<Option<u32>, String> {
+        if self.program.clr().is_none() {
+            return Ok(None);
+        }
+        let va = unless_stopped(self.resolved(text))?;
+        Ok(managed::il_method_named(&self.program, text, va))
     }
 
     /// Resolves the function to decompile at an argument, starting one at an
