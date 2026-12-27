@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::abi;
-use crate::analysis::given_name;
+use crate::analysis::{given_name, unless_stopped};
 use crate::dwarf::{Extent, Subprogram};
 
 /// Where a value pass starts and what it follows: `<address>[,<register>]`.
@@ -848,6 +848,27 @@ fn debug_signature(d: &Subprogram) -> String {
     format!("{returns} {}({params})", d.name)
 }
 
+/// Resolves what [`why_tsv`] is asked about: a function by name or address
+/// first, then anything the program names.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - User names.
+/// * `target` - An address or a name.
+///
+/// # Errors
+///
+/// When the target names nothing, or the request was stopped before it was
+/// looked up.
+fn why_target(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Result<u64, String> {
+    if let Some(va) = locate(a, o, target) {
+        return Ok(va);
+    }
+    unless_stopped(crate::analysis::resolve(p, a, o, target))?.ok_or_else(|| unresolved(target))
+}
+
 /// Says what is at an address, and how borer knows.
 ///
 /// Every other tool answers with a fact and leaves its origin implicit, so a
@@ -881,13 +902,11 @@ fn debug_signature(d: &Subprogram) -> String {
 ///
 /// # Errors
 ///
-/// When the target names nothing.
+/// As [`why_target`].
 pub fn why_tsv(p: &Program, a: &Analysis, o: &Overlay, target: &str) -> Result<String, String> {
     /// Referring sites listed before the rest are counted.
     const SITES_MAX: usize = 8;
-    let va = locate(a, o, target)
-        .or_else(|| crate::analysis::resolve(p, a, o, target).ok())
-        .ok_or_else(|| unresolved(target))?;
+    let va = why_target(p, a, o, target)?;
     let mut out = String::new();
     let section = p.section_at(va);
     let debug = p.debug_function(va);
@@ -1823,6 +1842,23 @@ mod tests {
             ExperimentSpec::parse(&a, &o, "nowhere").unwrap_err(),
             "cannot resolve nowhere"
         );
+    }
+
+    /// `why` in a stopped request says so of a target it did not look up.
+    ///
+    /// # Panics
+    ///
+    /// When it calls the target unresolvable.
+    #[test]
+    fn why_in_a_stopped_request_says_so() {
+        let p = Program::raw_x64(&[0xc3]); // ASM: ret
+        let a = Analysis::compute(&p);
+        let cancel = crate::cancel::Cancel::new();
+        cancel.raise();
+        let why = cancel
+            .within(|| why_tsv(&p, &a, &Overlay::default(), "nowhere"))
+            .expect_err("nothing was looked up");
+        assert!(why.starts_with("the request was stopped "), "{why}");
     }
 
     /// A value pass and `why` refuse an empty or unresolvable target with
