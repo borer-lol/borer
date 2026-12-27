@@ -496,6 +496,36 @@ fn a_layout_applies_as_a_struct_on_request() {
     );
 }
 
+/// `class_layout` in a stopped request does not read a method it did not
+/// look up as a class, shown or applied.
+///
+/// # Panics
+///
+/// When the refusal is not the stop's.
+#[test]
+fn a_stopped_class_layout_does_not_read_a_method_as_a_class() {
+    use crate::params::ClassLayoutParams;
+    let server = raw_server();
+    server.ensure_analysis().expect("the analysis is held");
+    let cancel = borer_engine::cancel::Cancel::new();
+    cancel.raise();
+    for apply in [None, Some("Rec".to_owned())] {
+        let params = ClassLayoutParams {
+            class: "App::Foo::Get".to_owned(),
+            apply,
+            dry_run: None,
+        };
+        let refused = cancel
+            .within(|| call(class_layout, &server, &params))
+            .expect_err("not looked up");
+        assert!(
+            refused.message.starts_with("the request was stopped "),
+            "{}",
+            refused.message
+        );
+    }
+}
+
 /// `set_type` with `type` alone reads C declarations by the binary's ABI.
 ///
 /// The dry run shows the offsets and writes nothing, the applied struct

@@ -16,7 +16,7 @@ use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::settable::{Annotation, must_be_in_a_section};
 use borer_engine::analysis::utypes::parse_type;
 use borer_engine::analysis::{Analysis, Overlay, apply, classes, name_of, stated};
-use borer_engine::answer::{Need, percent_decode};
+use borer_engine::answer::{Need, entry_named, percent_decode};
 use borer_engine::program::Feature;
 use borer_engine::script::Query;
 
@@ -54,18 +54,19 @@ fn asked(dry_run: Option<bool>) -> Apply {
 /// # Errors
 ///
 /// When no binary is loaded, the address is not a class method, nothing
-/// belongs to the class, or the struct to apply is refused.
+/// belongs to the class, the struct to apply is refused, or the request was
+/// stopped before the text was looked up.
 pub fn class_layout(h: &dyn Held, p: &ClassLayoutParams) -> Result<String, Failure> {
     run(h, Need::Code(Feature::Decompile), |s| {
         let (a, o) = (s.analysis(), s.overlay());
-        let name = match s.entry(&p.class) {
-            Ok(entry) => {
+        let name = match entry_named(s.program(), a, o, &p.class)? {
+            Some(entry) => {
                 let n = name_of(a, o, entry);
                 classes::class_of(&n)
                     .ok_or_else(|| format!("{n} is not a class method"))?
                     .to_owned()
             }
-            Err(_) => p.class.clone(),
+            None => p.class.clone(),
         };
         let Some(struct_name) = &p.apply else {
             let layout = apply::class_named(s.program(), a, o, &name)?;
