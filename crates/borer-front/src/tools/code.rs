@@ -43,7 +43,7 @@ pub fn function_summary(h: &dyn Held, p: &FunctionParams) -> Result<String, Fail
 /// When no binary is loaded or the address is not inside a discovered function.
 pub fn function_strings(h: &dyn Held, p: &FunctionParams) -> Result<String, Failure> {
     run(h, Need::Best(Feature::Discover), |s| {
-        if let Some(token) = s.il_method(&p.address) {
+        if let Some(token) = s.il_method(&p.address)? {
             return borer_engine::clr::managed::strings_tsv(s.program(), s.analysis(), token);
         }
         let a = s.code(Feature::Discover)?;
@@ -96,7 +96,7 @@ pub fn functions(h: &dyn Held, p: &FunctionsParams) -> Result<String, Failure> {
 pub fn function(h: &dyn Held, p: &FunctionDetailParams) -> Result<String, Failure> {
     let offset = to_usize(p.offset.unwrap_or(0));
     run(h, Need::Best(Feature::Discover), |s| {
-        if let Some(token) = s.il_method(&p.address) {
+        if let Some(token) = s.il_method(&p.address)? {
             return borer_engine::clr::managed::detail(s.program(), s.analysis(), token, offset);
         }
         let a = s.code(Feature::Discover)?;
@@ -139,7 +139,7 @@ pub fn xrefs(h: &dyn Held, p: &XrefsParams) -> Result<String, Failure> {
     let address = &p.address;
     run(h, Need::Best(Feature::Discover), |s| {
         let (prog, o) = (s.program(), s.overlay());
-        if let Some(targets) = s.managed(address) {
+        if let Some(targets) = s.managed(address)? {
             return borer_engine::clr::managed::xrefs_tsv(
                 prog,
                 s.analysis(),

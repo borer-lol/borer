@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::pe_image::{PE_AT, pe, sec};
-use borer_engine::analysis::Analysis;
+use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::answer::disasm_function;
+use borer_engine::cancel::Cancel;
 use borer_engine::clr::il;
 use borer_engine::clr::managed::{self, Managed};
 use borer_engine::clr::markers::markers_tsv;
@@ -516,6 +518,21 @@ fn a_self_referring_type_renders_bounded() {
         "{again}"
     );
     assert!(again.len() < 8192, "{} bytes", again.len());
+}
+
+/// A stopped listing says so instead of reading the name without the
+/// address it may have.
+#[test]
+fn a_stopped_listing_of_a_method_says_so() {
+    let p = load(None);
+    let (a, o) = (Analysis::compute(&p), Overlay::default());
+    let list = || disasm_function(&p, &a, &o, "Ns.Program::Main", 100, false);
+    let cancel = Cancel::new();
+    cancel.raise();
+    let why = cancel.within(list).expect_err("not looked up");
+    assert!(why.starts_with("the request was stopped "), "{why}");
+    let whole = list().expect("Main lists");
+    assert!(whole.contains("# .NET method 0x06000001"), "{whole}");
 }
 
 /// An IA64 assembly answers every managed view with an empty analysis.

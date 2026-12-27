@@ -772,7 +772,8 @@ pub fn annotations(overlay: &Overlay) -> String {
 /// # Errors
 ///
 /// When the program does no discovery and the text names no IL method,
-/// the text names nothing, or no function holds the address.
+/// the text names nothing, no function holds the address, or the request
+/// was stopped before the text was looked up.
 pub fn disasm_function(
     p: &Program,
     a: &Analysis,
@@ -781,11 +782,11 @@ pub fn disasm_function(
     max: usize,
     bytes: bool,
 ) -> Result<String, String> {
-    let token = p.clr().and_then(|_| {
-        crate::clr::managed::il_method_named(p, text, address(p, text, || (a, o)).ok())
-    });
-    if let Some(token) = token {
-        return crate::clr::managed::listing(p, token, max);
+    if p.clr().is_some() {
+        let va = unless_stopped(address(p, text, || (a, o)))?;
+        if let Some(token) = crate::clr::managed::il_method_named(p, text, va) {
+            return crate::clr::managed::listing(p, token, max);
+        }
     }
     if let Some(why) = p.refuses(Discover) {
         return Err(why);
