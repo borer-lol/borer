@@ -286,6 +286,7 @@ fn judged(
     let judge = |ret| judge(&machine, &run, &layout.at, ret);
     let verdict = judge(ret);
     let differs = matches!(verdict, Verdict::Differs(..));
+    let found = |family| -> BTreeSet<Family> { differs.then_some(family).into_iter().collect() };
     let families = match &run.end {
         End::Returned(text) => {
             let pair = text.zip(machine.value).filter(|(t, m)| differs && t != m);
@@ -299,13 +300,12 @@ fn judged(
             let memory = matches!(judge(None), Verdict::Differs(..)).then_some(Family::Memory);
             result.into_iter().chain(memory).collect()
         }
-        _ if !differs => BTreeSet::new(),
-        End::Refused(Unset::Local(_)) => BTreeSet::from([Family::Overlap]),
+        End::Refused(Unset::Local(_)) => found(Family::Overlap),
         End::Refused(Unset::Register(_) | Unset::Parameter(_) | Unset::Variable(_)) => {
-            BTreeSet::from([Family::Unset])
+            found(Family::Unset)
         }
         End::Trap | End::Fault(_) | End::Budget | End::Callee(..) | End::Unchecked(_) => {
-            BTreeSet::from([Family::Stop])
+            found(Family::Stop)
         }
     };
     (verdict, families)
