@@ -19,8 +19,9 @@ use std::num::NonZeroUsize;
 use crate::analysis::{
     Analysis, EnumSource, Overlay, ResolveError, about, attributes, classes, decompile, encode,
     fieldrefs, function_entry, hex_address, map, messages, name_of, objc, opcodes, ports, protocol,
-    render, resolve_suggesting, schema, senders, sigs, stats, vtables,
+    render, resolve_suggesting, schema, senders, sigs, stats, unless_stopped, vtables,
 };
+use crate::cancel::Cancel;
 use crate::program::{Feature, Program};
 use crate::table::Window;
 use Feature::{Decompile, Disasm, Discover, Emulate};
@@ -1245,6 +1246,33 @@ pub fn entry_of(
     })
 }
 
+/// Returns the entry of the function a text names, for a caller that reads
+/// other text as a class.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the symbol table.
+/// * `analysis` - Supplies the functions.
+/// * `overlay` - Supplies user names.
+/// * `text` - The address or name as the agent wrote it.
+///
+/// # Returns
+///
+/// The entry, or `None` when no one function answers to the text.
+///
+/// # Errors
+///
+/// [`ResolveError::Stopped`] when the text was not looked up.
+pub fn entry_named(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    text: &str,
+) -> Result<Option<u64>, ResolveError> {
+    let va = unless_stopped(address(program, text, || (analysis, overlay)))?;
+    Ok(va.and_then(|va| entry_of(program, analysis, va, text).ok()))
+}
+
 /// A listing keyed by a vtable slot: `<slot>[,<class-filter>]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SlotSpec<'a> {
@@ -1649,6 +1677,30 @@ fn scenarios_text(q: &Ask<'_>) -> Result<String, String> {
     Ok(decompile::explode_tsv(&cases, slot, values.len()))
 }
 
+/// Answers a read of a class's stream with its table, or says why there is
+/// none.
+///
+/// # Arguments
+///
+/// * `q` - The read, whose argument names no function.
+/// * `table` - The class's table, when it has one.
+/// * `does` - What the class's virtual would do to the stream, as a verb.
+///
+/// # Errors
+///
+/// When there is no table: the argument names no such class, or the request
+/// was stopped before that was known.
+fn class_stream(q: &Ask<'_>, table: Option<String>, does: &str) -> Result<String, String> {
+    if let Some(table) = table {
+        return Ok(table);
+    }
+    Cancel::whole(())?;
+    Err(format!(
+        "{} is neither a function nor a class whose virtuals {does} a stream",
+        crate::text::quoted(q.arg)
+    ))
+}
+
 /// Renders the record a deserializer reads off its stream; a function that
 /// reads no stream is an answer, not a fault.
 ///
@@ -1660,15 +1712,10 @@ fn scenarios_text(q: &Ask<'_>) -> Result<String, String> {
 /// # Errors
 ///
 /// When the name is neither a function nor a class whose virtuals read a
-/// stream.
+/// stream, or the request was stopped before that was known.
 fn schema_text(q: &Ask<'_>) -> Result<String, String> {
-    let Ok(entry) = entry(q, q.arg) else {
-        return schema::class_schema_tsv(q.p, q.a, q.o, q.arg).ok_or_else(|| {
-            format!(
-                "{} is neither a function nor a class whose virtuals read a stream",
-                crate::text::quoted(q.arg)
-            )
-        });
+    let Some(entry) = entry_named(q.p, q.a, q.o, q.arg)? else {
+        return class_stream(q, schema::class_schema_tsv(q.p, q.a, q.o, q.arg), "read");
     };
     Ok(schema::schema_tsv(q.p, q.a, q.o, entry).unwrap_or_else(|| {
         format!(
@@ -1689,15 +1736,10 @@ fn schema_text(q: &Ask<'_>) -> Result<String, String> {
 /// # Errors
 ///
 /// When the name is neither a function nor a class whose virtuals write a
-/// stream.
+/// stream, or the request was stopped before that was known.
 fn encode_text(q: &Ask<'_>) -> Result<String, String> {
-    let Ok(entry) = entry(q, q.arg) else {
-        return encode::class_encoding_tsv(q.p, q.a, q.o, q.arg).ok_or_else(|| {
-            format!(
-                "{} is neither a function nor a class whose virtuals write a stream",
-                crate::text::quoted(q.arg)
-            )
-        });
+    let Some(entry) = entry_named(q.p, q.a, q.o, q.arg)? else {
+        return class_stream(q, encode::class_encoding_tsv(q.p, q.a, q.o, q.arg), "write");
     };
     Ok(
         encode::encoding_tsv(q.p, q.a, q.o, entry).unwrap_or_else(|| {
@@ -1865,6 +1907,27 @@ mod tests {
             enum_row("f", 0x10, &table("")),
             "f @ 0x10: enum: S = 0, X = 1\n"
         );
+    }
+
+    /// `schema`, `encode` and `about` in a stopped request say so of a name
+    /// they did not look up, where it was called neither a function nor a
+    /// class.
+    ///
+    /// # Panics
+    ///
+    /// When one of them answers, or refuses the name as unknown.
+    #[test]
+    fn a_stopped_read_does_not_call_its_name_unknown() {
+        let p = Program::raw_x64(&[0xc3]); // ASM: ret
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        let cancel = crate::cancel::Cancel::new();
+        cancel.raise();
+        for name in ["schema", "encode", "about"] {
+            let uri = format!("borer://{name}/nothing");
+            let stopped = cancel.within(|| read(&p, Some(&a), &o, &uri, Page::whole(&uri)));
+            let why = stopped.expect("is answered").expect_err("is stopped");
+            assert!(why.starts_with("the request was stopped "), "{why}");
+        }
     }
 
     /// An argument that does not read is refused before any program is
