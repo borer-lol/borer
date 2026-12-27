@@ -122,5 +122,26 @@ class GoldenOutcome(Fixture):
         self.assertEqual((failed, cache.passed, runner.notes), ("golden", {}, {}))
 
 
+class TestFolders(unittest.TestCase):
+    """Every folder of `tests/` is an input of the steps that read it."""
+
+    def test_each_folder_belongs_to_one_group(self) -> None:
+        for folder in (gate.ROOT / "tests").iterdir():
+            if not folder.is_dir():
+                continue
+            path = f"tests/{folder.name}/x"
+            groups = [
+                name
+                for name, inputs in (
+                    ("RUST", gate.RUST),
+                    ("APP", gate.APP),
+                    ("SCRIPTS", gate.SCRIPTS),
+                )
+                if path.startswith(inputs)
+            ]
+            expected = {"app": ["APP"], "scripts": ["SCRIPTS"]}.get(folder.name, ["RUST"])
+            self.assertEqual(groups, expected, folder.name)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-# ruff: lint + format for the Python helper scripts (scripts/).
+# ruff: lint + format for the Python helper scripts (scripts/) and their tests (tests/scripts).
 line-length = 100
 target-version = "py311"
 extend-exclude = ["target"]
