@@ -44,7 +44,8 @@ const NOTE_MAX: usize = 100;
 /// beside the binary on inputs drawn from its signature, each input
 /// agreeing, differing, or unchecked with a reason, counted apart so an
 /// unchecked input never reads as agreement. The grade is `differs` when
-/// either check is contradicted, `agrees` when at least one input was
+/// either check is contradicted or the text shifts further than C defines,
+/// `agrees` when at least one input was
 /// checked and nothing was contradicted, else `unchecked`. An agreement is
 /// only as wide as the inputs went, so the answer says how many of the
 /// function's blocks they reached and which they never did, and names the
@@ -145,6 +146,8 @@ struct Tally<'r> {
     unchecked: usize,
     /// Inputs that differ.
     differ: usize,
+    /// Those of them that differ in nothing but a shift C does not define.
+    shifts: usize,
     /// Why inputs went unchecked, with how many, most first.
     reasons: Vec<(&'r str, usize)>,
     /// The first input that differs: its arguments, the line and what
@@ -178,6 +181,7 @@ impl<'r> Tally<'r> {
                 }
                 Verdict::Differs(line, what) => {
                     t.differ += 1;
+                    t.shifts += usize::from(x.shift_alone);
                     t.first
                         .get_or_insert((input.as_str(), *line, what.as_str()));
                 }
@@ -221,11 +225,18 @@ impl<'r> Tally<'r> {
     /// An agreement over inputs that left blocks unreached says how many
     /// they reached.
     ///
+    /// Where every difference is a shift C does not define, the binary
+    /// contradicts nothing, and the meaning says so.
+    ///
     /// # Arguments
     ///
     /// * `lift_wrong` - Whether the binary contradicts a lifted block.
     fn grade(&self, lift_wrong: bool) -> (&'static str, String) {
         match Grade::of(self.agree, self.differ + usize::from(lift_wrong)) {
+            Grade::Differs if !lift_wrong && self.shifts == self.differ => (
+                "differs",
+                "the text shifts further than C defines where the lines above say; the binary contradicts nothing that was checked".to_owned(),
+            ),
             Grade::Differs => (
                 "differs",
                 "the binary contradicts the decompilation where the lines above say".to_owned(),
@@ -431,6 +442,43 @@ mod tests {
     use super::super::{Arg, run_one};
     use super::*;
     use crate::analysis::decompile::signature::{passing, printed};
+
+    /// A text whose one fault is a shift C does not define is not called
+    /// contradicted by the binary, and one that differs otherwise, or whose
+    /// lift is wrong, is.
+    ///
+    /// # Panics
+    ///
+    /// When a grade or its meaning is another.
+    #[test]
+    fn a_shift_alone_is_not_a_contradiction() {
+        let run = |shift_alone: bool| {
+            let outcome = Outcome {
+                stop: "returned".to_owned(),
+                steps: 1,
+                value: Some(1),
+                writes: Vec::new(),
+                verdict: Verdict::Differs(4, "a difference".to_owned()),
+                shift_alone,
+                text_steps: 1,
+                call_lines: Vec::new(),
+                defaulted: Vec::new(),
+                reached: Vec::new(),
+            };
+            (String::new(), outcome)
+        };
+        let shift = "the text shifts further than C defines where the lines above say; the binary contradicts nothing that was checked";
+        let wrong = "the binary contradicts the decompilation where the lines above say";
+        for (runs, lift_wrong, meaning) in [
+            (vec![run(true), run(true)], false, shift),
+            (vec![run(true), run(false)], false, wrong),
+            (vec![run(true)], true, wrong),
+            (Vec::new(), true, wrong),
+        ] {
+            let grade = Tally::of(&runs, &[]).grade(lift_wrong);
+            assert_eq!(grade, ("differs", meaning.to_owned()));
+        }
+    }
 
     /// A row's note says where and what differs before the input, so a
     /// long input is what the cut drops.

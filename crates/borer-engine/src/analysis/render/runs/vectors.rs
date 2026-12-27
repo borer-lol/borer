@@ -1153,6 +1153,7 @@ mod tests {
             value: Some(0x8000_0000),
             writes: Vec::new(),
             verdict: super::Verdict::Agrees,
+            shift_alone: false,
             text_steps: 1,
             call_lines: Vec::new(),
             defaulted: Vec::new(),

@@ -675,6 +675,8 @@ struct Outcome {
     writes: Vec<(usize, Vec<u8>, usize)>,
     /// The text against the binary.
     verdict: Verdict,
+    /// The text differs in nothing but a shift C does not define.
+    shift_alone: bool,
     /// Statements the text ran, its callees' steps included.
     text_steps: usize,
     /// The imports and syscalls the binary's run serviced, each rendered
@@ -1099,6 +1101,7 @@ fn run_one(
             value: None,
             writes: Vec::new(),
             verdict: Verdict::Unchecked(None, "nothing ran".to_owned()),
+            shift_alone: false,
             text_steps: 0,
             call_lines: Vec::new(),
             defaulted: Vec::new(),
@@ -1106,13 +1109,14 @@ fn run_one(
         };
     };
     let writes = buffer_writes(input, &m.buffers);
-    let (verdict, text_steps) = match &shared.script {
-        Err(why) => (Verdict::Unchecked(None, why.clone()), 0),
+    let (verdict, shift_alone, text_steps) = match &shared.script {
+        Err(why) => (Verdict::Unchecked(None, why.clone()), false, 0),
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
-            None => (Verdict::Unchecked(None, "nothing ran".to_owned()), 0),
+            None => (Verdict::Unchecked(None, "nothing ran".to_owned()), false, 0),
             Some(t) => {
                 let verdict = judge(&m, &t, &layout.at, ret);
-                (with_shift(verdict, t.undefined), t.steps)
+                let alone = t.undefined.is_some() && !matches!(verdict, Verdict::Differs(..));
+                (with_shift(verdict, t.undefined), alone, t.steps)
             }
         },
     };
@@ -1122,6 +1126,7 @@ fn run_one(
         value: m.value,
         writes,
         verdict,
+        shift_alone,
         text_steps,
         call_lines: m.call_lines,
         defaulted: m.defaulted,
