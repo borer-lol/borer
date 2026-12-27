@@ -1,4 +1,4 @@
-use super::{End, Script, Slot, Undefined, literals};
+use super::{End, Script, Slot, Undefined, UndefinedShift, literals};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -535,46 +535,94 @@ return a2;
     ));
 }
 
-/// A shift by the width of its type or more, after C's promotion, ends the
-/// run with its count and that width, a difference in either mode.
+/// A body, the count it shifts 1 by, what it returns, and the count and the
+/// width of the shift the run notes.
+type Shifted = (&'static str, u64, u64, Option<(i128, u8)>);
+
+/// Runs bodies whose first line shifts, in both modes, and holds what each
+/// returns and notes to its row.
+///
+/// # Arguments
+///
+/// * `arch` - The target.
+/// * `word` - Its machine word as C spells it.
+/// * `rows` - The bodies.
 ///
 /// # Panics
 ///
-/// When an undefined shift runs on, or a defined one ends the run.
-#[test]
-fn a_shift_past_the_width_of_its_type_is_undefined() {
-    let shifted = |value: &str| {
-        format!("// signature: uint64_t f(uint64_t a1, uint64_t a2)\n\nreturn {value};\n")
-    };
-    for (value, count, end) in [
-        ("a1 << a2", 63, Ok(1 << 63)),
-        ("(uint32_t)a1 << a2", 31, Ok(1 << 31)),
-        ("(uint8_t)a1 << a2", 8, Ok(1 << 8)),
-        ("a1 << (a2 & 0x3f)", 64, Ok(1)),
-        ("a2 < 32 ? (uint32_t)a1 << a2 : 0", 32, Ok(0)),
-        ("a1 << a2", 64, Err((64, 64))),
-        ("a1 >> a2", 200, Err((200, 64))),
-        ("(uint32_t)a1 >> a2", 32, Err((32, 32))),
-        ("(int64_t)a1 >> a2", 64, Err((64, 64))),
-        ("(uint16_t)a1 >> a2", 32, Err((32, 32))),
-        ("1 << a2", 32, Err((32, 32))),
-        ("a1 << ~a2", 0, Err((18_446_744_073_709_551_615, 64))),
-        ("a1 << (int32_t)a2", 0xffff_ffff, Err((-1, 64))),
-    ] {
-        let text = shifted(value);
-        let args = [1, count];
-        match end {
-            Ok(want) => {
-                assert_eq!(run_iso(&text, &args), End::Returned(Some(want)), "{value}");
-                assert_eq!(run(&text, &args).0, End::Returned(Some(want)), "{value}");
-            }
-            Err((by, bits)) => {
-                let refused = End::Refused(Undefined::Shift { by, bits });
-                assert_eq!(run_iso(&text, &args), refused, "{value}");
-                assert_eq!(run(&text, &args).0, refused, "{value}");
-            }
+/// When a run returns or notes anything else.
+fn shifts(arch: Arch, word: &str, rows: &[Shifted]) {
+    let p = Program::raw_page(arch, &[0xc3]); // ASM: ret
+    let (a, o) = (Analysis::compute(&p), Overlay::default());
+    for &(body, count, want, undefined) in rows {
+        let text = format!("// signature: {word} f({word} a1, {word} a2)\n\n{body}\n");
+        let undefined = undefined.map(|(by, bits)| UndefinedShift { by, bits, line: 3 });
+        for script in [
+            Script::read(&p, &a, &o, 0x1000, &text).unwrap(),
+            Script::read_iso(&p, &a, &o, 0x1000, &text).unwrap(),
+        ] {
+            let r = script.run(&[1, count], &[], 100).unwrap();
+            assert_eq!(r.end, End::Returned(Some(want)), "{body}");
+            assert_eq!(r.undefined, undefined, "{body}");
         }
     }
+}
+
+/// A shift below the width of its type, one that is not evaluated and a
+/// signed one that wraps are not noted.
+#[test]
+fn a_shift_the_compilers_define_is_not_noted() {
+    let rows: [Shifted; 8] = [
+        ("return a1 << a2;", 63, 1 << 63, None),
+        ("return (uint32_t)a1 << a2;", 31, 1 << 31, None),
+        ("return (uint8_t)a1 << a2;", 8, 1 << 8, None),
+        ("return a1 << (a2 & 0x3f);", 64, 1, None),
+        ("return a2 < 32 ? (uint32_t)a1 << a2 : 0;", 32, 0, None),
+        ("return a2 < 32 && (uint32_t)a1 << a2;", 32, 0, None),
+        ("return 1 << a2;", 31, 0xffff_ffff_8000_0000, None),
+        ("return -1 << a2;", 2, 0xffff_ffff_ffff_fffc, None),
+    ];
+    shifts(Arch::X86_64, "uint64_t", &rows);
+}
+
+/// A shift by the width of its type or more, after C's promotion, is noted
+/// with its count and that width, the first of a run alone, and the run goes
+/// on with the bits of the count that width takes.
+#[test]
+fn a_shift_past_the_width_of_its_type_is_noted_and_runs_on() {
+    let all = i128::from(u64::MAX);
+    let sum = "return (a1 << a2) + ((uint32_t)a1 << a2);";
+    let rows: [Shifted; 12] = [
+        ("return a1 << a2;", 64, 1, Some((64, 64))),
+        ("return a1 >> a2;", 200, 0, Some((200, 64))),
+        ("return (uint32_t)a1 >> a2;", 32, 1, Some((32, 32))),
+        ("return (int64_t)a1 >> a2;", 64, 1, Some((64, 64))),
+        ("return (uint16_t)a1 >> a2;", 32, 1, Some((32, 32))),
+        ("return 1 << a2;", 32, 1, Some((32, 32))),
+        ("return a1 << ~a2;", 0, 1 << 63, Some((all, 64))),
+        (
+            "return a1 << (int32_t)a2;",
+            0xffff_ffff,
+            1 << 63,
+            Some((-1, 64)),
+        ),
+        ("return a2 && a1 << a2;", 64, 1, Some((64, 64))),
+        ("a1 <<= a2;\nreturn a1 + 4;", 65, 6, Some((65, 64))),
+        ("a1 >>= a2;\nreturn a1 + 4;", 64, 5, Some((64, 64))),
+        (sum, 64, 2, Some((64, 64))),
+    ];
+    shifts(Arch::X86_64, "uint64_t", &rows);
+}
+
+/// A 32-bit target's word has 32 bits to shift by.
+#[test]
+fn a_shift_of_a_32_bit_word_is_noted_from_32_on() {
+    let rows: [Shifted; 3] = [
+        ("return a1 << a2;", 31, 1 << 31, None),
+        ("return a1 << a2;", 32, 1, Some((32, 32))),
+        ("a1 >>= a2;\nreturn a1 + 4;", 32, 5, Some((32, 32))),
+    ];
+    shifts(Arch::X86, "uint32_t", &rows);
 }
 
 /// A callee finds the text's register variables in the registers no

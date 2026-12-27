@@ -713,6 +713,37 @@ impl Outcome {
     }
 }
 
+/// Judges the text's run on one input as [`judge`] does, and holds a shift C
+/// does not define against it, whatever else it does.
+///
+/// Any other difference is told first, the shift after it.
+///
+/// # Arguments
+///
+/// * `m` - The binary's run.
+/// * `t` - The text's run.
+/// * `at` - Each buffer argument's address.
+/// * `ret` - The declared return kind and width, `None` for `void`.
+fn judge_shifts(
+    m: &Machine,
+    t: &TextRun<'_>,
+    at: &[Option<u64>],
+    ret: Option<(Kind, u8)>,
+) -> Verdict {
+    let verdict = judge(m, t, at, ret);
+    let Some(shift) = t.undefined.filter(|_| m.value.is_some()) else {
+        return verdict;
+    };
+    match verdict {
+        Verdict::Agrees => Verdict::Differs(shift.line, format!("as ISO C, {shift}")),
+        Verdict::Unchecked(_, why) => Verdict::Differs(
+            shift.line,
+            format!("as ISO C, {shift}; the rest is unchecked: {why}"),
+        ),
+        Verdict::Differs(line, why) => Verdict::Differs(line, format!("{why}; as ISO C, {shift}")),
+    }
+}
+
 /// Compares the text's run with the binary's on one input.
 ///
 /// # Arguments
@@ -1087,7 +1118,7 @@ fn run_one(
         Err(why) => (Verdict::Unchecked(None, why.clone()), 0),
         Ok(script) => match script.run(&layout.values, &layout.pokes, budget) {
             None => (Verdict::Unchecked(None, "nothing ran".to_owned()), 0),
-            Some(t) => (judge(&m, &t, &layout.at, ret), t.steps),
+            Some(t) => (judge_shifts(&m, &t, &layout.at, ret), t.steps),
         },
     };
     Outcome {

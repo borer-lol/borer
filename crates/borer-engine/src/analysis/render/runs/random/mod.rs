@@ -319,6 +319,18 @@ fn every_input_is_judged() {
     assert_eq!(wrong.runs.families, both, "{}", wrong.report());
 }
 
+/// A wrong result past an undefined shift is told beside the shift.
+///
+/// # Panics
+///
+/// When the check names only one.
+#[test]
+fn a_difference_past_an_undefined_shift_is_told() {
+    let wrong = returning(&sum(), "", |v| format!("return (({v}) << 64) + 1;"));
+    let both = BTreeSet::from([Family::Shift, Family::Result]);
+    assert_eq!(wrong.runs.families, both, "{}", wrong.report());
+}
+
 /// A text that leaves out a store differs in memory, and a wrong result
 /// beside it does not hide that.
 ///
