@@ -593,7 +593,10 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
             if name.trim().is_empty() {
                 bail!(ABOUT_NEEDS_A_NAME);
             }
-            print!("{}", about::about_tsv(&s.program, &a, &s.overlay, name));
+            print!(
+                "{}",
+                about::about_tsv(&s.program, &a, &s.overlay, name).map_err(anyhow::Error::msg)?
+            );
         }
         Query::Snapshot => {
             let out = path_arg(args, 2, "snapshot needs a file to write")?;

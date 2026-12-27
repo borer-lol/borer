@@ -14,7 +14,8 @@ use super::encode::{compact_writes, encoding_for_class};
 use super::map::classes as map_classes;
 use super::ports::{Route, routes};
 use super::schema::{compact_fields, schema_for_class};
-use super::{Analysis, Overlay, name_of, resolve, slot_name_of};
+use super::{Analysis, Overlay, name_of, resolve, slot_name_of, unless_stopped};
+use crate::cancel::Cancel;
 use crate::program::Program;
 
 /// Most virtuals, routes or candidates listed in one section.
@@ -178,9 +179,20 @@ fn class_section(
 /// * `overlay` - Names in force.
 /// * `name` - An attribute (name or code), a class (qualified or its last
 ///   segment), or a function (name or address).
-#[must_use]
-pub fn about_tsv(program: &Program, analysis: &Analysis, overlay: &Overlay, name: &str) -> String {
+///
+/// # Errors
+///
+/// When the request was stopped before the name was looked up among the
+/// functions, or before a catalog that may know it was whole and no other
+/// does. A name of several addresses names no one function and is no error.
+pub fn about_tsv(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    name: &str,
+) -> Result<String, String> {
     let name = name.trim();
+    let named = unless_stopped(resolve(program, analysis, overlay, name))?;
     let key = overlay.fingerprint();
     let mut out = String::new();
     let mut found = Vec::new();
@@ -217,7 +229,7 @@ pub fn about_tsv(program: &Program, analysis: &Analysis, overlay: &Overlay, name
             }
         }
     }
-    if let Ok(entry) = resolve(program, analysis, overlay, name)
+    if let Some(entry) = named
         && let Some(f) = analysis.function_at(entry)
         && let Some(summary) = super::render::function_summary(program, analysis, overlay, f.entry)
     {
@@ -229,6 +241,7 @@ pub fn about_tsv(program: &Program, analysis: &Analysis, overlay: &Overlay, name
         }
     }
     let head = if found.is_empty() {
+        Cancel::whole(())?;
         format!(
             "# nothing is named {}; borer://map, borer://attrs/<filter>, borer://ports/<filter> and borer://grep/<text> search wider\n",
             crate::text::quoted(name)
@@ -240,7 +253,7 @@ pub fn about_tsv(program: &Program, analysis: &Analysis, overlay: &Overlay, name
             found.join(", ")
         )
     };
-    head + out.as_str()
+    Ok(head + out.as_str())
 }
 
 #[cfg(test)]
@@ -258,13 +271,39 @@ mod tests {
         let p = Program::raw_x64(&[0xc3]);
         let a = Analysis::compute(&p);
         let o = Overlay::default();
-        let none = about_tsv(&p, &a, &o, "NoSuchThing");
+        let none = about_tsv(&p, &a, &o, "NoSuchThing").expect("answers");
         assert!(
             none.starts_with("# nothing is named 'NoSuchThing'"),
             "{none}"
         );
-        let f = about_tsv(&p, &a, &o, "sub_1000");
+        let f = about_tsv(&p, &a, &o, "sub_1000").expect("answers");
         assert!(f.starts_with("# 'sub_1000' is known as: function\n"), "{f}");
         assert!(f.contains("## function sub_1000\n"), "{f}");
+    }
+
+    /// A stopped request never says nothing has the name, whether it is
+    /// stopped before the names are indexed or after, and a name of two
+    /// addresses is nothing's.
+    ///
+    /// # Panics
+    ///
+    /// When a stopped request answers, or the ambiguous name fails.
+    #[test]
+    fn about_in_a_stopped_request_does_not_call_a_name_unknown() {
+        let p = Program::raw_x64(&[0xc3]); // ASM: ret
+        let mut o = Overlay::default();
+        o.names.insert(0x2000, "twice".to_owned());
+        o.names.insert(0x3000, "twice".to_owned());
+        let cancel = Cancel::new();
+        cancel.raise();
+        let a = Analysis::compute(&p);
+        let stopped = cancel.within(|| about_tsv(&p, &a, &o, "NoSuchThing"));
+        let why = stopped.expect_err("the names are not indexed");
+        assert!(why.starts_with("the request was stopped "), "{why}");
+        let twice = about_tsv(&p, &a, &o, "twice").expect("answers");
+        assert!(twice.starts_with("# nothing is named 'twice'"), "{twice}");
+        let stopped = cancel.within(|| about_tsv(&p, &a, &o, "NoSuchThing"));
+        let why = stopped.expect_err("the catalogs may be cut");
+        assert!(why.contains("deadline passed"), "{why}");
     }
 }
