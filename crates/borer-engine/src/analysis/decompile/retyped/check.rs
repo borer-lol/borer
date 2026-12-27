@@ -80,8 +80,8 @@ pub(super) enum Verdict {
     /// An address or a callee loses what the old word holds above the new
     /// type.
     Cut,
-    /// The address of a name that got narrower is taken, and not to load the
-    /// name.
+    /// A store writes another number of bytes, or the address of a name that
+    /// got narrower is taken, and not to load the name.
     Escapes,
     /// The line needs the bits a name lost when a value was cut to fit it.
     CutRead,
@@ -438,7 +438,8 @@ impl Bench {
             }
             todo.extend(paired(old, new)?);
             let size = |ty: CTy| ty.pointee().and_then(|ty| ty.size(line.word));
-            if what.starts_with('&') && size(now).is_some_and(|now| size(was) > Some(now)) {
+            let narrowed = size(now).is_some_and(|now| size(was) > Some(now));
+            if what.starts_with('&') && narrowed || what == "&*" && size(was) != size(now) {
                 return Some(Verdict::Escapes);
             }
             let bytes = what.starts_with('&') || is_param_name(&what);

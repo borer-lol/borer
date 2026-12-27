@@ -91,17 +91,20 @@ fn a_line_is_judged_by_what_it_computes() {
     let (rewritten, same) = ("differs, other text", "differs, same text");
     let (cut, unknown) = ("differs, cut address", "not comparable");
     let above = "reads above its type";
-    let escapes = "differs, address of a narrowed name";
+    let escapes = "differs, size behind an address";
     let now = "uint32_t a1, int32_t a2";
     let types = ["uint64_t a1, uint64_t a2", now, now];
     let sum = "return (a1 & 0xffffffff) + (int64_t)(int32_t)a2;";
     let load = "return *(uint8_t*)(g1 + (a1 & 0xffffffff));";
+    let (long, short) = ("*(uint64_t*)g1 = 0;", "*(uint32_t*)g1 = 0;");
     let test = "if ((a1 & 0xffffffff) + 1 != 0) break;";
     for (old, new, found) in [
         (sum, "return a1 + a2;", rewritten),
         (sum, "return a1 + (int64_t)a2;", "agrees"),
         ("f((a1 & 0xffffffff) * 3);", "f(a1 * 3);", rewritten),
         (load, "return *(uint8_t*)(g1 + a1);", "agrees"),
+        (long, short, escapes),
+        (short, long, escapes),
         ("return f(a1);", "return a1;", unknown),
         ("7 / ((a1 & 0xffffffff) + 1);", "7 / (a1 + 1);", rewritten),
     ] {

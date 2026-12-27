@@ -80,7 +80,7 @@ pub(super) fn judge(bench: &Bench, place: &str, lines: &[Retyped]) -> Vec<Judged
             Verdict::Regrown => "body of another length",
             Verdict::CutValue => "cut value",
             Verdict::Cut => "differs, cut address",
-            Verdict::Escapes => "differs, address of a narrowed name",
+            Verdict::Escapes => "differs, size behind an address",
             Verdict::CutRead => "differs, reads cut bits",
             Verdict::Differs(_) if line.new.as_ref() == Some(&line.old) => "differs, same text",
             Verdict::Differs(_) => "differs, other text",
