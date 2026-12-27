@@ -256,7 +256,8 @@ pub(super) fn fits(op: Bin, ty: CTy, l: Typed, r: Typed) -> bool {
 /// That is [`ALL_BITS`] when both are the same value, and 0 when nothing is
 /// known of the result. An operation that reads its operands whole (`>>`, a
 /// compare, `/`, `%`) agrees with one in a narrower type only where that
-/// type held them.
+/// type held them. Two values in the signed range of both types are equal in
+/// one exactly where they are in the other.
 ///
 /// Results wrap: that signed overflow is undefined in C is the caller's to
 /// care for. An operation on floats is not judged.
@@ -281,13 +282,15 @@ pub(super) fn agreeing(op: Bin, was: CTy, l: Typed, r: Typed, word: u8) -> u8 {
     let negative = l.negative || r.negative;
     let ordered = !negative || (was_signed && signed);
     let held = |side: Typed| from >= to || holds(was, (side.bits, side.negative));
+    let narrower = from.min(to);
+    let both_signed = l.bits < narrower && r.bits < narrower;
     let agrees = match op {
         Bin::Shl | Bin::Shr if shifted_out => false,
         Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor | Bin::Shl => {
-            return if both_fit(op) { ALL_BITS } else { from.min(to) };
+            return if both_fit(op) { ALL_BITS } else { narrower };
         }
         Bin::Shr => held(l) && (!l.negative || was_signed == signed),
-        Bin::Eq | Bin::Ne => held(l) && held(r) && (!negative || now != UINT),
+        Bin::Eq | Bin::Ne => both_signed || held(l) && held(r) && (!negative || now != UINT),
         Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge => held(l) && held(r) && ordered,
         Bin::Div | Bin::Rem => held(l) && held(r) && ordered && both_fit(Bin::Div),
     };
@@ -451,6 +454,7 @@ mod tests {
         let four = Typed::literal(4, INT);
         let past = Typed::literal(32, INT);
         let short = Typed::ranged(U64, 32, false);
+        let extended = Typed::ranged(I64, 7, true);
         for (op, was, l, r, bits) in [
             (Bin::Add, U64, qword, dword, 64),
             (Bin::Add, U64, word, word, 64),
@@ -487,6 +491,9 @@ mod tests {
             (Bin::Shr, UINT, short, four, 64),
             (Bin::Eq, UINT, qword, dword, 0),
             (Bin::Ne, UINT, short, dword, 64),
+            (Bin::Eq, UINT, extended, four, 64),
+            (Bin::Eq, UINT, extended, dword, 0),
+            (Bin::Lt, UINT, extended, four, 0),
             (Bin::Lt, INT, any(64, true), int, 0),
             (Bin::Ge, UINT, qword, dword, 0),
             (Bin::Div, UINT, qword, four, 0),

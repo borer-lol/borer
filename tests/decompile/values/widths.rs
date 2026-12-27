@@ -310,3 +310,87 @@ fn a_shifted_byte_is_tested_for_zero_at_its_own_width() {
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains(" << 2) != 0"), "{text}");
 }
+
+/// A byte or a word is below a negative constant to an unsigned compare of
+/// 32-bit code, where two `int`s would compare signed.
+#[test]
+fn a_narrow_load_against_a_negative_constant_compares_unsigned_in_32_bits() {
+    for (load, expected) in [
+        (0xb6, "(uint32_t)*(uint8_t*)a1 < -5"),
+        (0xb7, "(uint32_t)*(uint16_t*)a1 < -5"),
+    ] {
+        let code = [
+            0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+            0x0f, load, 0x00, // ASM: movzx eax,byte or word [eax]
+            0x83, 0xf8, 0xfb, // ASM: cmp eax,-5
+            0x0f, 0x92, 0xc0, // ASM: setb al
+            0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax,al; ret
+        ];
+        let text = runs_agree(&program32(&code), 0x40_1000);
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// Compares of 32-bit code cast the side C reads wider than the machine: a
+/// shifted sign and a wrapped sum, never the 32-bit word beside them.
+#[test]
+fn a_32_bit_compare_casts_the_wider_side() {
+    for (code, expected) in [
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, 0x99, // ASM: mov eax,[esp+4]; cdq
+                0x39, 0x54, 0x24, 0x08, // ASM: cmp [esp+8],edx
+                0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
+            ][..],
+            "(uint32_t)((int64_t)(int32_t)a1 >> 31)",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, 0x99, // ASM: mov eax,[esp+4]; cdq
+                0x3b, 0x54, 0x24, 0x08, // ASM: cmp edx,[esp+8]
+                0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
+            ][..],
+            "(uint32_t)((int64_t)(int32_t)a1 >> 31)",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+                0x2d, 0x00, 0xae, 0x00, 0x10, // ASM: sub eax,0x1000ae00
+                0x39, 0x44, 0x24, 0x08, // ASM: cmp [esp+8],eax
+                0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: setb al; movzx eax,al; ret
+            ][..],
+            "(uint32_t)(a1 + 0xffffffffefff5200)",
+        ),
+    ] {
+        let text = runs_agree(&program32(code), 0x40_1000);
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(text.matches("(uint32_t)").count(), 1, "{text}");
+    }
+}
+
+/// A sign-extended byte equals a small constant at 32 bits exactly where it
+/// does at 64, so the text casts neither.
+#[test]
+fn a_signed_byte_against_a_small_constant_takes_no_cast() {
+    let code = [
+        0x0f, 0xbe, 0x44, 0x24, 0x04, // ASM: movsx eax,byte [esp+4]
+        0x83, 0xf8, 0x30, // ASM: cmp eax,48
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
+    ];
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(text.contains("(int8_t)a1 == 48"), "{text}");
+    assert!(!text.contains("(uint32_t)"), "{text}");
+}
+
+/// A 32-bit sum of a sign-extended byte is tested for zero without the carry
+/// C keeps in 64 bits.
+#[test]
+fn a_32_bit_sum_of_a_signed_byte_is_tested_for_zero_at_32_bits() {
+    let code = [
+        0x0f, 0xbe, 0x44, 0x24, 0x04, // ASM: movsx eax,byte [esp+4]
+        0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
+    ];
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(text.contains("(uint32_t)("), "{text}");
+}
