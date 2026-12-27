@@ -287,7 +287,7 @@ pub(super) struct Eval<'l> {
     /// The function's lines, for the declarations.
     lines: &'l [String],
     /// The machine word in bits.
-    word: u8,
+    pub(super) word: u8,
     /// The declarations looked up so far.
     declared: &'l mut Declared,
     /// Whether a read of memory is an atom, the same at every read: a
@@ -529,29 +529,6 @@ impl<'l> Eval<'l> {
         Some(Num { lin, ty: to })
     }
 
-    /// Returns the type two integer operands meet at, as C's usual
-    /// conversions say; a pointer meets as an unsigned word.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - One operand's type.
-    /// * `b` - The other's.
-    pub(super) fn common(&self, a: CTy, b: CTy) -> CTy {
-        let int = |t: CTy| match (t.is_ptr(), t.base) {
-            (false, Base::Int(bits, _)) if bits < 32 => (32, true),
-            (false, Base::Int(bits, signed)) => (bits, signed),
-            _ => (self.word, false),
-        };
-        let ((wa, sa), (wb, sb)) = (int(a), int(b));
-        let (w, s) = match (sa, sb) {
-            _ if sa == sb => (wa.max(wb), sa),
-            (true, _) if wa > wb => (wa, true),
-            (false, _) if wb > wa => (wb, true),
-            _ => (wa.max(wb), false),
-        };
-        CTy::int(w, s)
-    }
-
     /// Returns the value of an expression.
     ///
     /// A part the form cannot open, a product, a mask or (when
@@ -601,7 +578,7 @@ impl<'l> Eval<'l> {
             }
             Ast::Un(op @ (Un::Neg | Un::Not), x) => {
                 let n = self.value(x)?;
-                let ty = (!n.ty.is_ptr()).then(|| self.common(n.ty, n.ty))?;
+                let ty = (!n.ty.is_ptr()).then(|| n.ty.common(n.ty, self.word))?;
                 let n = self.convert(n, ty)?;
                 match (op, n.lin.constant()) {
                     (Un::Neg, _) => Some(Num {
@@ -654,8 +631,8 @@ impl<'l> Eval<'l> {
             return None;
         }
         let ty = match op {
-            Bin::Shl | Bin::Shr => self.common(a.ty, a.ty),
-            _ => self.common(a.ty, b.ty),
+            Bin::Shl | Bin::Shr => a.ty.common(a.ty, self.word),
+            _ => a.ty.common(b.ty, self.word),
         };
         let w = self.bits(ty)?;
         let shift = b.lin.constant().filter(|n| *n < u64::from(w));
@@ -738,7 +715,7 @@ impl<'l> Eval<'l> {
             let b = self.convert(b, CTy::int(self.word, true))?;
             (a.lin, b.lin.scale(size), a.ty)
         } else {
-            let ty = self.common(a.ty, b.ty);
+            let ty = a.ty.common(b.ty, self.word);
             (self.convert(a, ty)?.lin, self.convert(b, ty)?.lin, ty)
         };
         let step = if sub { step.scale(u64::MAX) } else { step };
@@ -763,7 +740,7 @@ impl<'l> Eval<'l> {
         match e {
             Ast::Bin(op, l, r) if op.compares() => {
                 let (a, b) = (self.value(l)?, self.value(r)?);
-                let ty = self.common(a.ty, b.ty);
+                let ty = a.ty.common(b.ty, self.word);
                 let (a, b) = (self.convert(a, ty)?.lin, self.convert(b, ty)?.lin);
                 let (op, a, b) = match op {
                     Bin::Gt => (Bin::Lt, b, a),
@@ -791,7 +768,7 @@ impl<'l> Eval<'l> {
             },
             _ => {
                 let n = self.value(e)?;
-                let ty = self.common(n.ty, n.ty);
+                let ty = n.ty.common(n.ty, self.word);
                 Some(Pred::NonZero(self.convert(n, ty)?.lin))
             }
         }
