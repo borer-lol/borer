@@ -6,7 +6,7 @@ lane_locals	reads above its type	3
 type_locals	agrees	145
 type_locals	cut value	51
 type_locals	not comparable	3
-type_parameters	agrees	652
+type_parameters	agrees	645
 type_parameters	not comparable	3
 type_parameters	reads above its type	2
 text	4	type_locals	differs, other text
