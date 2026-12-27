@@ -631,6 +631,10 @@ struct NameEntry {
     from: usize,
 }
 
+/// Parts [`sort_rows`] sorts the rows in, one for each value of the first byte
+/// of a hash.
+const NAME_PARTS: usize = 1 << u8::BITS;
+
 /// What goes by each lowercased name, a name many symbols share held once.
 #[derive(Debug)]
 struct NameIndex {
@@ -650,8 +654,14 @@ impl NameIndex {
     /// # Arguments
     ///
     /// * `rows` - A row for each name of each function and symbol.
-    fn of(mut rows: Vec<NameRow>) -> Self {
-        rows.sort_unstable();
+    ///
+    /// # Returns
+    ///
+    /// The index, `None` when a raised [`Cancel`] in force stopped the sort.
+    fn of(mut rows: Vec<NameRow>) -> Option<Self> {
+        if !sort_rows(&mut rows) {
+            return None;
+        }
         let named = rows.iter().map(|row| row.named).collect();
         let mut names: Vec<NameEntry> = rows
             .into_iter()
@@ -660,7 +670,7 @@ impl NameIndex {
             .collect();
         names.dedup_by(|next, kept| next.hash == kept.hash && next.key == kept.key);
         names.shrink_to_fit();
-        Self { names, named }
+        Some(Self { names, named })
     }
 
     /// Returns what goes by a name, functions first.
@@ -682,6 +692,51 @@ impl NameIndex {
         let to = starts.next().unwrap_or(self.named.len());
         self.named.get(from..to).unwrap_or_default()
     }
+}
+
+/// Sorts rows in place, looking for a raised [`Cancel`] in force between two
+/// short sorts.
+///
+/// The rows are swapped into the part their hash starts with first, and each
+/// part is sorted on its own.
+///
+/// # Arguments
+///
+/// * `rows` - The rows, in any order.
+///
+/// # Returns
+///
+/// Whether the rows are sorted, `false` when the flag stopped it.
+#[must_use]
+fn sort_rows(rows: &mut [NameRow]) -> bool {
+    let part = |row: &NameRow| usize::from(row.hash.to_be_bytes()[0]);
+    let mut ends = [0; NAME_PARTS];
+    for row in &*rows {
+        ends[part(row)] += 1;
+    }
+    let mut next = [0; NAME_PARTS];
+    let mut start = 0;
+    for (next, end) in next.iter_mut().zip(&mut ends) {
+        *next = start;
+        start += *end;
+        *end = start;
+    }
+    let mut start = 0;
+    for (at, &end) in ends.iter().enumerate() {
+        if Cancel::raised() {
+            return false;
+        }
+        while next[at] < end {
+            let to = part(&rows[next[at]]);
+            if to != at {
+                rows.swap(next[at], next[to]);
+            }
+            next[to] += 1;
+        }
+        rows[start..end].sort_unstable();
+        start = end;
+    }
+    true
 }
 
 /// Files a function or a symbol under each lowercased name it is matched by:
@@ -775,7 +830,7 @@ fn name_index(program: &Program, analysis: &Analysis) -> Arc<Option<NameIndex>> 
         for block in filed {
             rows.extend(block);
         }
-        Some(NameIndex::of(rows))
+        NameIndex::of(rows)
     })
 }
 
@@ -1019,6 +1074,41 @@ mod tests {
             assert_eq!(resolve(&p, &a, &o, name), Ok(0x1000));
             assert_eq!(cancel.within(|| resolve(&p, &a, &o, name)), Ok(0x1000));
         }
+    }
+
+    /// An index is put together from rows in any order, and not at all once
+    /// the request was stopped after the rows were filed.
+    ///
+    /// # Panics
+    ///
+    /// When a stopped build hands back an index, or a whole one is out of
+    /// order.
+    #[test]
+    fn a_stop_after_the_names_are_filed_leaves_no_index() {
+        let filed = || {
+            let mut rows = Vec::new();
+            for at in (0..1000).rev() {
+                let name = format!("n{}", at % 700);
+                file_names(&mut rows, Named::Symbol(at), &name, None);
+            }
+            rows
+        };
+        let cancel = Cancel::new();
+        cancel.raise();
+        assert!(cancel.within(|| NameIndex::of(filed())).is_none());
+        let index = NameIndex::of(filed()).unwrap();
+        assert_eq!((index.names.len(), index.named.len()), (700, 1000));
+        assert!(
+            index
+                .names
+                .is_sorted_by(|a, b| (a.hash, &a.key) < (b.hash, &b.key))
+        );
+        assert_eq!(
+            index.named("n299"),
+            [Named::Symbol(299), Named::Symbol(999)]
+        );
+        assert_eq!(index.named("n300"), [Named::Symbol(300)]);
+        assert_eq!(index.named("n700"), []);
     }
 
     /// A name three thousand symbols share is held once and names each of
