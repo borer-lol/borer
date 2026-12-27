@@ -75,7 +75,7 @@ use std::sync::Arc;
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, INT, Map, Scope};
 
 use crate::analysis::{
-    Analysis, Function, NameSource, Overlay, decompile, name_of, render, resolve,
+    Analysis, Function, NameSource, Overlay, decompile, name_of, render, resolve, unless_stopped,
 };
 use crate::cancel::Cancel;
 use crate::isa::Isa;
@@ -367,12 +367,40 @@ impl Host {
     /// # Arguments
     ///
     /// * `target` - The argument.
-    fn entry_of(&self, target: &Dynamic) -> Option<u64> {
+    ///
+    /// # Returns
+    ///
+    /// The entry, or `None` for an argument that names none.
+    ///
+    /// # Errors
+    ///
+    /// When the request was cancelled before the name was looked up.
+    fn entry_of(&self, target: &Dynamic) -> Result<Option<u64>, Box<EvalAltResult>> {
         if let Ok(v) = target.as_int() {
-            return Some(addr(v));
+            return Ok(Some(addr(v)));
         }
-        let text = target.clone().into_immutable_string().ok()?;
-        resolve(&self.program, &self.analysis, &self.overlay, &text).ok()
+        let Ok(text) = target.clone().into_immutable_string() else {
+            return Ok(None);
+        };
+        let found = resolve(&self.program, &self.analysis, &self.overlay, &text);
+        unless_stopped(found).map_err(|_| list::cancelled().into())
+    }
+
+    /// The function a script's argument names, as [`Host::function_map`]
+    /// with its edges, or unit when none starts there.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The function: an entry or a name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Host::entry_of`].
+    fn function(&self, target: &Dynamic) -> Result<Dynamic, Box<EvalAltResult>> {
+        Ok(self
+            .entry_of(target)?
+            .and_then(|e| self.analysis.function(e))
+            .map_or(Dynamic::UNIT, |f| self.function_map(f, Edges::Included)))
     }
 
     /// Records what one `print` printed, a line at a time: each kept, cut
@@ -498,8 +526,8 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// When the budget is spent, the target names no function, or the
-    /// layout is refused ([`render::layout_fields`]).
+    /// When the budget is spent, the target names no function, the request
+    /// was cancelled, or the layout is refused ([`render::layout_fields`]).
     fn layout(
         &self,
         target: &Dynamic,
@@ -507,7 +535,7 @@ impl Host {
     ) -> Result<Array, Box<EvalAltResult>> {
         Host::spend(&self.queries, QUERIES_MAX, "query")?;
         let entry = self
-            .entry_of(target)
+            .entry_of(target)?
             .ok_or_else(|| format!("layout: {target} names no function"))?;
         let spec = match register {
             Some(r) => format!("{entry:#x},{r}"),
@@ -712,11 +740,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
     });
     list::register(engine, host);
     let h = Rc::clone(host);
-    engine.register_fn("function", move |target: Dynamic| {
-        h.entry_of(&target)
-            .and_then(|e| h.analysis.function(e))
-            .map_or(Dynamic::UNIT, |f| h.function_map(f, Edges::Included))
-    });
+    engine.register_fn("function", move |target: Dynamic| h.function(&target));
     let h = Rc::clone(host);
     engine.register_fn("callers", move |entry: INT| -> Array {
         h.analysis
@@ -802,7 +826,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
         "decompile",
         move |target: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
             Host::spend(&h.decompiles, DECOMPILES_MAX, "decompile")?;
-            Ok(h.entry_of(&target)
+            Ok(h.entry_of(&target)?
                 .and_then(|e| decompile::decompile(&h.program, &h.analysis, &h.overlay, e))
                 .map_or(Dynamic::UNIT, Dynamic::from))
         },
@@ -815,7 +839,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
             let Ok(assume) = decompile::parse_scenario(spec) else {
                 return Ok(Dynamic::UNIT);
             };
-            Ok(h.entry_of(&target)
+            Ok(h.entry_of(&target)?
                 .and_then(|e| {
                     decompile::decompile_scenario(&h.program, &h.analysis, &h.overlay, e, &assume)
                 })

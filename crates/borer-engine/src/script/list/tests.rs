@@ -67,6 +67,28 @@ fn host(functions: u64) -> Rc<Host> {
     })
 }
 
+/// A function a script names in a cancelled request ends the script as
+/// cancelled, not as a name of no function.
+///
+/// # Panics
+///
+/// When the lookup answers or fails otherwise.
+#[test]
+fn a_cancelled_lookup_ends_the_script() {
+    let host = host(1);
+    let named = Dynamic::from("nothing");
+    let flag = Cancel::new();
+    flag.raise();
+    let ended = |e: Box<EvalAltResult>| matches!(*e, EvalAltResult::ErrorTerminated(..));
+    assert!(flag.within(|| host.entry_of(&named)).is_err_and(ended));
+    assert!(flag.within(|| host.layout(&named, None)).is_err_and(ended));
+    let unknown = host.layout(&named, None).expect_err("names nothing");
+    assert!(
+        unknown.to_string().contains("names no function"),
+        "{unknown}"
+    );
+}
+
 /// Returns `levels` lists, each holding the next, built past every
 /// check a script's list goes through.
 ///
