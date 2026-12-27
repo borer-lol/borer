@@ -6,7 +6,8 @@
 //! the test's own, whole registers with junk above every narrow value, so a
 //! parameter the text types too narrow shows. The functions that differ or go
 //! unchecked are exactly those `random.tsv` lists by target and seed, and a
-//! new one is printed shrunk.
+//! new one is printed shrunk. The test never writes the list: when it fails
+//! it says which run prints the new one.
 
 mod check;
 mod generate;
@@ -14,7 +15,6 @@ mod report;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
 
 use check::{Family, Seen, check};
 use generate::{Function, INPUTS, Operand, Piece, SHAPES, Target, Turns, build, draw, runs};
@@ -22,7 +22,6 @@ use report::{Case, causes, list, shown, shrink, sweep, work};
 
 use crate::analysis::striped;
 use crate::isa::x86::{Code, Instruction, Register};
-use crate::program::unusable_path;
 
 /// The seeds of the fixed run, each a function for both targets.
 const SEEDS: RangeInclusive<u64> = 1..=10_000;
@@ -30,9 +29,11 @@ const SEEDS: RangeInclusive<u64> = 1..=10_000;
 /// The recorded list.
 const RECORDED: &str = include_str!("random.tsv");
 
-/// The variable that names a file the new list is written to when the fixed
-/// run fails.
-const RECORD_TO: &str = "BORER_RANDOM_RECORD";
+/// The variable that names the first seed of a run over other seeds.
+const FIRST: &str = "BORER_RANDOM_SEED";
+
+/// The variable that says how many seeds such a run has.
+const COUNT: &str = "BORER_RANDOM_COUNT";
 
 /// Holds what a run found to its recorded list, line for line.
 ///
@@ -40,18 +41,12 @@ const RECORD_TO: &str = "BORER_RANDOM_RECORD";
 ///
 /// * `recorded` - The list.
 /// * `found` - The list the run makes.
-/// * `variable` - The environment variable that names a file `found` is
-///   written to.
 ///
 /// # Returns
 ///
 /// `None` when they are equal, else the lines to remove from the list and to
-/// add to it, one it has twice among the first, and where `found` is.
-///
-/// # Panics
-///
-/// When the file cannot be written.
-fn unlike(recorded: &str, found: &str, variable: &str) -> Option<String> {
+/// add to it, one it has twice among the first.
+fn unlike(recorded: &str, found: &str) -> Option<String> {
     if recorded == found {
         return None;
     }
@@ -70,16 +65,8 @@ fn unlike(recorded: &str, found: &str, variable: &str) -> Option<String> {
         missing.map(|line| format!("{line}\n")).collect()
     };
     let (remove, add) = (only(recorded, found), only(found, recorded));
-    let written = match std::env::var_os(variable).map(PathBuf::from) {
-        Some(path) => {
-            assert_eq!(unusable_path(&path), None, "{variable}");
-            std::fs::write(&path, found).expect("the list is written");
-            format!("the new list is at {}", path.display())
-        }
-        None => format!("{variable}=<path> writes the new list there"),
-    };
     Some(format!(
-        "remove from the list:\n{remove}add to the list, each with a reason:\n{add}{written}"
+        "remove from the list:\n{remove}add to the list, each with a reason:\n{add}"
     ))
 }
 
@@ -89,22 +76,28 @@ fn unlike(recorded: &str, found: &str, variable: &str) -> Option<String> {
 ///
 /// # Panics
 ///
-/// When the list is another, with the lines and the new functions shrunk.
+/// When the list is another, with the lines, the run that prints the new list
+/// and the new functions shrunk.
 #[test]
 fn random_functions_differ_only_as_recorded() {
     let cases = sweep(SEEDS);
-    if let Some(told) = unlike(RECORDED, &list(&cases), RECORD_TO) {
+    if let Some(told) = unlike(RECORDED, &list(&cases)) {
         let known: BTreeSet<&str> = RECORDED.lines().collect();
         let new = |case: &&Case| case.line().is_some_and(|l| !known.contains(l.as_str()));
-        panic!("{told}\n{}", shown(cases.iter().filter(new).collect()));
+        panic!(
+            "{told}{FIRST}={} {COUNT}={} cargo test --release -p borer-engine --lib random_functions_over_other_seeds -- --ignored --nocapture\nprints the new random.tsv last, from its `#` line to the first empty one\n{}",
+            SEEDS.start(),
+            SEEDS.count(),
+            shown(cases.iter().filter(new).collect())
+        );
     }
 }
 
-/// A long run over other seeds: `BORER_RANDOM_SEED` is the first,
-/// `BORER_RANDOM_COUNT` how many.
+/// A long run over other seeds: [`FIRST`] names the first, [`COUNT`] how
+/// many.
 ///
 /// It prints the smallest functions that differ, why inputs went unchecked
-/// and the list, and holds them to nothing.
+/// and last the list, an empty line after it, and holds them to nothing.
 ///
 /// # Panics
 ///
@@ -118,8 +111,8 @@ fn random_functions_over_other_seeds() {
             .parse()
             .unwrap_or_else(|_| panic!("{name} is no number"))
     };
-    let first = number("BORER_RANDOM_SEED").max(1);
-    let last = first.saturating_add(number("BORER_RANDOM_COUNT"));
+    let first = number(FIRST).max(1);
+    let last = first.saturating_add(number(COUNT));
     let cases = sweep(first..=last - 1);
     let wrong = |case: &&Case| case.line().is_some();
     println!("{}", shown(cases.iter().filter(wrong).collect()));
@@ -137,18 +130,16 @@ fn random_functions_over_other_seeds() {
 /// When a difference is not told, or an equal list is.
 #[test]
 fn a_list_is_held_line_for_line() {
-    let told = |recorded| unlike(recorded, "head\nx64\t1\ta\nx64\t2\tb\n", "BORER_UNSET");
+    let told = |recorded| unlike(recorded, "head\nx64\t1\ta\nx64\t2\tb\n");
     assert_eq!(told("head\nx64\t1\ta\nx64\t2\tb\n"), None);
     for (recorded, remove, add) in [
         ("head\nx64\t1\ta\n", "", "x64\t2\tb\n"),
         ("head\nx64\t1\ta\nx64\t2\tc\n", "x64\t2\tc\n", "x64\t2\tb\n"),
         ("head\nx64\t1\ta\nx64\t1\ta\nx64\t2\tb\n", "x64\t1\ta\n", ""),
     ] {
-        let lines = format!(
-            "remove from the list:\n{remove}add to the list, each with a reason:\n{add}BORER"
-        );
-        let told = told(recorded).unwrap_or_default();
-        assert!(told.starts_with(&lines), "{told}");
+        let lines =
+            format!("remove from the list:\n{remove}add to the list, each with a reason:\n{add}");
+        assert_eq!(told(recorded), Some(lines));
     }
 }
 
