@@ -5,7 +5,7 @@
 //! BORER_RETYPE="a.exe;b.dll" cargo test --release -p borer-engine --lib the_table_of_retyped_lines_prints -- --ignored --nocapture
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 
@@ -48,7 +48,8 @@ const TEXTS: [&str; 5] = [
 /// its pass, what the check found, and the line as a report shows it.
 pub(super) type Judged = (String, &'static str, &'static str, String);
 
-/// Judges some lines of one function.
+/// Judges some lines of one function, again while they show another name a
+/// value was cut to fit, since a line may read one before that is known.
 ///
 /// # Arguments
 ///
@@ -56,8 +57,16 @@ pub(super) type Judged = (String, &'static str, &'static str, String);
 /// * `place` - Names the function.
 /// * `lines` - The lines.
 pub(super) fn judge(bench: &Bench, place: &str, lines: &[Retyped]) -> Vec<Judged> {
-    let judged = lines.iter().map(|line| {
-        let verdict = bench.check(line);
+    let mut lossy = BTreeSet::new();
+    let verdicts = loop {
+        let known = lossy.len();
+        let found = lines.iter().map(|line| bench.check(line, &mut lossy));
+        let found: Vec<Verdict> = found.collect();
+        if lossy.len() == known {
+            break found;
+        }
+    };
+    let judged = lines.iter().zip(verdicts).map(|(line, verdict)| {
         let new = line.new.as_deref().map_or("", str::trim);
         let old = line.old.trim();
         let mut example = format!("{old}\n   => {new}");
@@ -71,6 +80,8 @@ pub(super) fn judge(bench: &Bench, place: &str, lines: &[Retyped]) -> Vec<Judged
             Verdict::Regrown => "body of another length",
             Verdict::CutValue => "cut value",
             Verdict::Cut => "differs, cut address",
+            Verdict::Escapes => "differs, address of a narrowed name",
+            Verdict::CutRead => "differs, reads cut bits",
             Verdict::Differs(_) if line.new.as_ref() == Some(&line.old) => "differs, same text",
             Verdict::Differs(_) => "differs, other text",
         };
