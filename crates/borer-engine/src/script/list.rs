@@ -249,7 +249,7 @@ fn too_large(what: String) -> EvalAltResult {
 }
 
 /// Returns the error for a request cancelled or past its deadline.
-fn cancelled() -> EvalAltResult {
+pub(super) fn cancelled() -> EvalAltResult {
     EvalAltResult::ErrorTerminated(CANCELLED.into(), Position::NONE)
 }
 
