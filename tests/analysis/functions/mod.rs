@@ -467,14 +467,14 @@ fn a_module_name_matches_the_file_with_its_extensions_stripped() {
 /// When a refusal reads otherwise.
 #[test]
 fn a_relative_address_past_the_image_is_refused_with_its_range() {
-    use borer_engine::analysis::resolve;
+    use borer_engine::analysis::{ResolveError, resolve};
     let p = relative_fixture();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let past = |rva: &str| {
-        Err(format!(
+        Err(ResolveError::Unknown(format!(
             "rva {rva} is past the image, which spans rva 0x0..0x2000 (0x400000..0x402000)"
-        ))
+        )))
     };
     assert_eq!(resolve(&p, &a, &o, "rva:0x2000"), past("0x2000"));
     assert_eq!(resolve(&p, &a, &o, "game.dll+0x2000"), past("0x2000"));
@@ -492,12 +492,14 @@ fn a_relative_address_past_the_image_is_refused_with_its_range() {
 /// When the refusal reads otherwise.
 #[test]
 fn an_unmapped_file_offset_is_refused() {
-    use borer_engine::analysis::resolve;
+    use borer_engine::analysis::{ResolveError, resolve};
     let p = relative_fixture();
     let a = Analysis::compute(&p);
     assert_eq!(
         resolve(&p, &a, &Overlay::default(), "off:0x10"),
-        Err("file offset 0x10 is in no mapped section".to_owned())
+        Err(ResolveError::Unknown(
+            "file offset 0x10 is in no mapped section".to_owned()
+        ))
     );
 }
 
@@ -515,7 +517,7 @@ fn another_modules_offset_is_a_miss_naming_the_loaded_file() {
     let o = Overlay::default();
     for head in ["kernel32.dll", "kernel32"] {
         let text = format!("{head}+0x10");
-        let miss = resolve(&p, &a, &o, &text).unwrap_err();
+        let miss = resolve(&p, &a, &o, &text).unwrap_err().to_string();
         assert!(
             miss.starts_with(&format!(
                 "'{text}' is neither an address nor a known name; if {head} names a module, it is not the loaded file (Game.DLL): load it to read its addresses;"
@@ -536,7 +538,9 @@ fn an_offset_past_64_bits_is_a_miss_that_says_so() {
     use borer_engine::analysis::resolve;
     let p = relative_fixture();
     let a = Analysis::compute(&p);
-    let miss = resolve(&p, &a, &Overlay::default(), "Game.DLL+0x10000000000000000").unwrap_err();
+    let miss = resolve(&p, &a, &Overlay::default(), "Game.DLL+0x10000000000000000")
+        .unwrap_err()
+        .to_string();
     assert!(
         miss.starts_with(
             "'Game.DLL+0x10000000000000000' is neither an address nor a known name; the offset 0x10000000000000000 does not fit 64 bits;"
@@ -586,16 +590,22 @@ fn a_missed_name_suggests_the_nearest_names() {
     let a = Analysis::compute(&p);
     let mut o = Overlay::default();
     o.names.insert(0x1000, "check_serial".to_owned());
-    let miss = resolve_suggesting(&p, &a, &o, "chk_serial").unwrap_err();
+    let miss = resolve_suggesting(&p, &a, &o, "chk_serial")
+        .unwrap_err()
+        .to_string();
     assert!(
         miss.starts_with("'chk_serial' is neither an address nor a known name; nearest: check_serial; try functions(filter=...)"),
         "{miss}"
     );
-    let part = resolve_suggesting(&p, &a, &o, "ReportAssert").unwrap_err();
+    let part = resolve_suggesting(&p, &a, &o, "ReportAssert")
+        .unwrap_err()
+        .to_string();
     assert!(part.contains("; nearest: ReportAssertFailure; "), "{part}");
-    let plain = resolve(&p, &a, &o, "chk_serial").unwrap_err();
+    let plain = resolve(&p, &a, &o, "chk_serial").unwrap_err().to_string();
     assert!(!plain.contains("nearest"), "{plain}");
-    let far = resolve_suggesting(&p, &a, &o, "zzzzqqqq").unwrap_err();
+    let far = resolve_suggesting(&p, &a, &o, "zzzzqqqq")
+        .unwrap_err()
+        .to_string();
     assert!(!far.contains("nearest"), "{far}");
     assert_eq!(resolve_suggesting(&p, &a, &o, "check_serial"), Ok(0x1000));
 }

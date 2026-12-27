@@ -679,7 +679,7 @@ mod tests {
             &loaded.overlay,
             "calee_fn",
         );
-        let miss = said.unwrap_err();
+        let miss = said.unwrap_err().to_string();
         assert!(miss.contains("callee_fn"), "{miss}");
         let lines = shown(&picker, cx);
         assert_eq!(lines.first().cloned(), Some(Match::Miss(miss)));
