@@ -17,6 +17,7 @@ use super::naming::{in_data, parse_signature};
 use super::schema::{compact_fields, named_field_offset, schema_for_class};
 use super::vtables::slot_constants;
 use super::{Analysis, Overlay, data_referrers, dedup_sorted, resolve};
+use crate::cancel::Cancel;
 use crate::num::from_usize;
 use crate::program::Program;
 use crate::strings::cstr_at;
@@ -318,13 +319,17 @@ fn derive_layout(
 /// * `analysis` - Discovery results.
 /// * `overlay` - Names in force.
 /// * `anchors` - The manifest's anchors.
-#[must_use]
+///
+/// # Errors
+///
+/// When the request was stopped ([`Cancel::whole`]): a name not looked up
+/// and a layout read from part of the code would be judged gone or changed.
 pub fn verify(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     anchors: &[Anchor],
-) -> Vec<(Anchor, Verdict)> {
+) -> Result<Vec<(Anchor, Verdict)>, String> {
     let wanted: BTreeSet<&str> = anchors
         .iter()
         .filter(|a| a.kind == AnchorKind::Function)
@@ -332,7 +337,7 @@ pub fn verify(
         .map(|a| a.subject.as_str())
         .collect();
     let signatures = signature_referrers(program, analysis, &wanted);
-    anchors
+    let judged = anchors
         .iter()
         .map(|a| {
             let verdict = if a.kind.is_text() {
@@ -358,7 +363,8 @@ pub fn verify(
             };
             (a.clone(), verdict)
         })
-        .collect()
+        .collect();
+    Cancel::whole(judged)
 }
 
 /// Renders the verdicts as a `#`-headed table, and says whether every
@@ -379,15 +385,18 @@ pub fn verify(
 /// # Returns
 ///
 /// The table, and `true` when every anchor held.
-#[must_use]
+///
+/// # Errors
+///
+/// When the request was stopped ([`verify`]).
 pub fn verify_tsv(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     anchors: &[Anchor],
     limit: usize,
-) -> (String, bool) {
-    let judged = verify(program, analysis, overlay, anchors);
+) -> Result<(String, bool), String> {
+    let judged = verify(program, analysis, overlay, anchors)?;
     let held = judged.iter().filter(|(_, v)| *v == Verdict::Held).count();
     let moved = judged
         .iter()
@@ -446,7 +455,7 @@ pub fn verify_tsv(
             v.word()
         );
     }
-    (out, held == judged.len())
+    Ok((out, held == judged.len()))
 }
 
 #[cfg(test)]
@@ -495,7 +504,8 @@ mod tests {
             "function sub_1000 0x1000\nfunction sub_1000 0x1010\nfunction nosuch 0x1\nencode No::Class u32@+0x20\n",
         )
         .expect("parses");
-        let (text, all_held) = verify_tsv(&p, &a, &Overlay::default(), &anchors, 100);
+        let (text, all_held) =
+            verify_tsv(&p, &a, &Overlay::default(), &anchors, 100).expect("is whole");
         assert!(!all_held);
         assert!(
             text.starts_with("# 4 anchors: 1 held, 1 moved, 0 changed, 2 gone\n"),
@@ -515,6 +525,27 @@ mod tests {
         );
     }
 
+    /// A stopped request judges no anchor, where it called a function it did
+    /// not look up gone.
+    ///
+    /// # Panics
+    ///
+    /// When it answers a table.
+    #[test]
+    fn a_stopped_request_judges_no_anchor() {
+        let p = Program::raw_x64(&[0xc3]); // ASM: ret
+        let mut o = Overlay::default();
+        o.names.insert(0x1000, "start".to_owned());
+        let a = Analysis::compute(&p);
+        let anchors = parse_manifest("function start 0x1000\n").expect("parses");
+        let cancel = Cancel::new();
+        cancel.raise();
+        let stopped = cancel.within(|| verify_tsv(&p, &a, &o, &anchors, 100));
+        assert!(stopped.is_err_and(|why| why.contains("deadline passed")));
+        let whole = verify_tsv(&p, &a, &o, &anchors, 100);
+        assert!(whole.is_ok_and(|(_, all_held)| all_held));
+    }
+
     /// Past the row limit the table says how many rows it shows and leaves
     /// the held anchors out first, while the counts still cover every
     /// anchor; it listed every row of any manifest.
@@ -531,7 +562,7 @@ mod tests {
             "function sub_1000 0x1000\nfunction sub_1000 0x1010\nfunction nosuch 0x1\nfunction gone2 0x2\n",
         )
         .expect("parses");
-        let (text, _) = verify_tsv(&p, &a, &Overlay::default(), &anchors, 2);
+        let (text, _) = verify_tsv(&p, &a, &Overlay::default(), &anchors, 2).expect("is whole");
         assert!(
             text.starts_with(
                 "# 4 anchors: 1 held, 1 moved, 0 changed, 2 gone, showing 2 of 4, held ones left out first\n"

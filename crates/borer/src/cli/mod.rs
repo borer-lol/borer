@@ -644,7 +644,8 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
             let a = s.analysis(Feature::Decompile)?;
             let pinned = anchors::parse_manifest(&text).map_err(anyhow::Error::msg)?;
             let (table, all_held) =
-                anchors::verify_tsv(&s.program, &a, &s.overlay, &pinned, pinned.len());
+                anchors::verify_tsv(&s.program, &a, &s.overlay, &pinned, pinned.len())
+                    .map_err(anyhow::Error::msg)?;
             print!("{table}");
             if !all_held {
                 bail!("anchors moved, changed or gone; see the table above");
