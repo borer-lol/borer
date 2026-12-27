@@ -37,6 +37,8 @@ pub(super) enum Family {
     /// The text shifts by the width of a type or more, which C leaves
     /// undefined.
     Shift,
+    /// The text shifts so, and nothing else of its run was checked.
+    ShiftUnchecked,
     /// The text declares a result narrower than the binary's, and loses
     /// bits of it.
     Narrow,
@@ -59,6 +61,7 @@ impl std::fmt::Display for Family {
             Self::Overlap => "overlapping slots read unset",
             Self::Unset => "other unset read",
             Self::Shift => "undefined shift",
+            Self::ShiftUnchecked => "undefined shift and unchecked",
             Self::Narrow => "return type too narrow",
             Self::Upper => "wrong upper half",
             Self::Result => "wrong result",
@@ -315,7 +318,10 @@ fn judged(
         }
     };
     if run.undefined.is_some() {
-        families.insert(Family::Shift);
+        families.insert(match verdict {
+            Verdict::Unchecked(..) => Family::ShiftUnchecked,
+            Verdict::Agrees | Verdict::Differs(..) => Family::Shift,
+        });
     }
     (with_shift(verdict, run.undefined), families)
 }
