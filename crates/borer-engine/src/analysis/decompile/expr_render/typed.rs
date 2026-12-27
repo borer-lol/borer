@@ -74,7 +74,10 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
     let word = n.map_or(64, Names::word_bits);
     match e {
         Expr::Const(v) => literal(*v, word),
-        Expr::Var(Key::Global(addr, bits)) if n.is_none_or(|n| n.types_global(*addr, *bits)) => {
+        Expr::Var(Key::Global(addr, bits))
+            if Ty::from_bits(*bits).bits() == word
+                || n.is_none_or(|n| n.types_global(*addr, *bits)) =>
+        {
             stored(Ty::from_bits(*bits))
         }
         Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Call(..) => unsigned(word),
@@ -432,6 +435,25 @@ fn widen_to(op: Op, l: Typed, r: Typed, wide: bool, word: u8) -> Option<Ty> {
     ((!wide || word == 32) && overflows).then_some(Ty::U32)
 }
 
+/// Tells whether an operand that is a whole unsigned word by its kind alone
+/// has C compute `l op r` in that word, so that no cast is due.
+///
+/// A shift computes in its left operand's type. A quotient or a remainder
+/// may still have to convert a divisor below zero.
+///
+/// # Arguments
+///
+/// * `op` - The operator, one [`spelled`] names.
+/// * `l` - The left operand.
+/// * `r` - The right operand.
+fn meets_in_word(op: Op, l: &Expr, r: &Expr) -> bool {
+    let whole = |e: &Expr| match e {
+        Expr::Var(key) => !matches!(key, Key::Global(..)),
+        _ => matches!(e, Expr::Call(..) | Expr::Str(_) | Expr::Sp(_)),
+    };
+    !matches!(op, Op::Div | Op::Rem) && (whole(l) || !matches!(op, Op::Shl | Op::Shr) && whole(r))
+}
+
 /// Returns the type the text of `l op r` casts its left operand to: the one
 /// [`widen_to`] or else the one [`unsigned_type`] gives.
 ///
@@ -452,6 +474,9 @@ pub(super) fn left_cast(
     n: &Names<'_>,
 ) -> Option<Ty> {
     spelled(op)?;
+    if meets_in_word(op, l, r) {
+        return None;
+    }
     let (left, right) = sides(op, l, r, wide, hex, Some(n));
     let word = n.word_bits();
     let unsigned = unsigned_type(op, l, left, right, word);
@@ -469,6 +494,9 @@ pub(super) fn left_cast(
 /// * `wide` - The bits above the low 32 of the value are read.
 /// * `n` - Name resolution.
 pub(super) fn arm_cast(a: &Expr, b: &Expr, wide: bool, n: &Names<'_>) -> Option<Ty> {
+    if meets_in_word(Op::Or, a, b) {
+        return None;
+    }
     let (a, b) = (typed(a, wide, Some(n)), typed(b, wide, Some(n)));
     widen_to(Op::Or, a, b, wide, n.word_bits())
 }
@@ -500,6 +528,9 @@ fn negated_as(op: UnOp, x: Typed, wide: bool, word: u8) -> Option<Ty> {
 /// * `wide` - The bits above the low 32 of the result are read.
 /// * `n` - Name resolution.
 pub(super) fn operand_cast(op: UnOp, x: &Expr, wide: bool, n: &Names<'_>) -> Option<Ty> {
+    if op != UnOp::Neg || !wide {
+        return None;
+    }
     negated_as(op, typed(x, true, Some(n)), wide, n.word_bits())
 }
 
