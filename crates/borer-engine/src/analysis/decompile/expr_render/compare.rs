@@ -53,16 +53,22 @@ pub(super) fn compare(
     };
     let equality = matches!(rel, "==" | "!=");
     let (word, below) = (n.word_bits(), bits < n.word_bits());
-    let (left, right) = (typed(l, wide, Some(n)), typed(r, wide, Some(n)));
+    let constant = |e: &Expr| matches!(e, Expr::Const(_));
     let cut = |e: &Expr, value: Typed| {
-        below && value.past(bits) || !equality && value.negative && !matches!(e, Expr::Const(_))
+        below && value.past(bits) || !equality && value.negative && !constant(e)
     };
-    let cuts = (cut(l, left), cut(r, right));
-    let relation = if equality { Bin::Eq } else { Bin::Lt };
-    let (cut_left, cut_right) = if !signed && bits == word {
-        typed::word_casts(relation, left, right, cuts, word)
+    let (cut_left, cut_right) = if signed {
+        let past = |e: &Expr| constant(e) && cut(e, typed(e, wide, Some(n)));
+        (past(l), past(r))
     } else {
-        cuts
+        let (left, right) = (typed(l, wide, Some(n)), typed(r, wide, Some(n)));
+        let cuts = (cut(l, left), cut(r, right));
+        let relation = if equality { Bin::Eq } else { Bin::Lt };
+        if bits == word {
+            typed::word_casts(relation, left, right, cuts, word)
+        } else {
+            cuts
+        }
     };
     let named = equality && below && opens_with_name(r);
     let cast = |e: &Expr, unsigned: bool| -> String {
