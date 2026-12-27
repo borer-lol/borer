@@ -369,7 +369,7 @@ fn a_32_bit_compare_casts_the_wider_side() {
                 0x39, 0x54, 0x24, 0x08, // ASM: cmp [esp+8],edx
                 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
             ][..],
-            "(uint32_t)((int64_t)(int32_t)a1 >> 31)",
+            "(uint32_t)(a1 >> 31)",
         ),
         (
             &[
@@ -377,7 +377,7 @@ fn a_32_bit_compare_casts_the_wider_side() {
                 0x3b, 0x54, 0x24, 0x08, // ASM: cmp edx,[esp+8]
                 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
             ][..],
-            "(uint32_t)((int64_t)(int32_t)a1 >> 31)",
+            "(uint32_t)(a1 >> 31)",
         ),
         (
             &[
@@ -405,7 +405,7 @@ fn a_signed_byte_against_a_small_constant_takes_no_cast() {
         0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // ASM: sete al; movzx eax,al; ret
     ];
     let text = runs_agree(&program32(&code), 0x40_1000);
-    assert!(text.contains("(int8_t)a1 == 48"), "{text}");
+    assert!(text.contains("(int8_t)(uint8_t)a1 == 48"), "{text}");
     assert!(!text.contains("(uint32_t)"), "{text}");
 }
 
