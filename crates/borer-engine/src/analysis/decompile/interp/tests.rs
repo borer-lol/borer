@@ -625,6 +625,22 @@ fn a_shift_of_a_32_bit_word_is_noted_from_32_on() {
     shifts(Arch::X86, "uint32_t", &rows);
 }
 
+/// A solve says in words how a run that did not return ended.
+///
+/// # Panics
+///
+/// When it prints anything else.
+#[test]
+fn a_solve_says_in_words_how_a_run_ended() {
+    let p = Program::raw_x64(&[0xc3]); // ASM: ret
+    let a = Analysis::compute(&p);
+    let text = "// signature: uint64_t f(uint64_t a1)\n\nif (a1 == 7) {\n  return *(uint64_t*)a1;\n}\nreturn 0;\n";
+    let s = Script::read(&p, &a, &Overlay::default(), 0x1000, text).unwrap();
+    let (value, line, zero, with) = s.solve_for(0).unwrap();
+    assert_eq!((value, line, zero.as_str()), (7, 3, "returns 0x0"));
+    assert_eq!(with, "stops at 0x7, which nothing maps");
+}
+
 /// A callee finds the text's register variables in the registers no
 /// argument travels in, and hands back the width it returns.
 ///

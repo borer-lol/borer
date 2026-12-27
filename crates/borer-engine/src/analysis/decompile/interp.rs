@@ -1286,12 +1286,9 @@ impl<'p> Script<'p> {
         };
         let zero = self.run(&args_of(0), &[], SOLVE_BUDGET)?;
         let solved = self.run(&args_of(candidate), &[], SOLVE_BUDGET)?;
-        let say = |r: &TextRun<'_>| match r.end {
-            End::Returned(v) => format!(
-                "returns {}",
-                v.map_or_else(|| "void".to_owned(), |v| format!("{v:#x}"))
-            ),
-            ref other => format!("{other:?}"),
+        let say = |r: &TextRun<'_>| match r.undefined {
+            Some(shift) => format!("{} after {shift}", r.end),
+            None => r.end.to_string(),
         };
         (solved.end != zero.end).then(|| (candidate, line, say(&zero), say(&solved)))
     }
