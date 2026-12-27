@@ -133,6 +133,29 @@ mod tests {
         );
     }
 
+    /// A stopped request still reads the references to an address, which
+    /// needs no name, and refuses a name it did not look up.
+    ///
+    /// # Panics
+    ///
+    /// When the address is refused, or the name reads as unknown.
+    #[test]
+    fn xrefs_of_an_address_needs_no_name_in_a_stopped_request() {
+        let server = field_server("", &[]);
+        borer_front::tools::functions(&server, &crate::params::FunctionsParams::default())
+            .expect("the analysis is held");
+        let cancel = borer_engine::cancel::Cancel::new();
+        cancel.raise();
+        let stopped = |address: &str| cancel.within(|| xrefs(&server, address));
+        assert!(stopped("0x1000").is_ok());
+        let refused = stopped("Foo::Set").expect_err("not looked up");
+        assert!(
+            refused.message.starts_with("the request was stopped "),
+            "{}",
+            refused.message
+        );
+    }
+
     /// Returns a server holding one method of class `Foo` writing its
     /// field at 0x24, loaded from a file of this name.
     ///
