@@ -331,6 +331,27 @@ fn a_difference_past_an_undefined_shift_is_told() {
     assert_eq!(wrong.runs.families, both, "{}", wrong.report());
 }
 
+/// A text that shifts further than C defines and then calls what nothing
+/// models is told as both, also where only the shared frame gets that far.
+///
+/// # Panics
+///
+/// When the check names it otherwise.
+#[test]
+fn an_undefined_shift_in_an_unchecked_run_has_its_own_name() {
+    let unchecked = BTreeSet::from([Family::ShiftUnchecked]);
+    let shift = |v: &str| format!("other = ({v}) << 64;\nreturn frobnicate(other);");
+    let wrong = returning(&sum(), "uint64_t other;\n", shift);
+    assert_eq!(wrong.runs.families, unchecked, "{}", wrong.report());
+    let slots = "uint64_t local_10;\nuint32_t local_c;\nuint64_t other;\n";
+    let wrong = returning(&sum(), slots, |v| {
+        format!(
+            "local_10 = {v};\nother = local_10 << 64;\nother += local_c;\nreturn frobnicate(other);"
+        )
+    });
+    assert_eq!(wrong.runs.families, unchecked, "{}", wrong.report());
+}
+
 /// A text that leaves out a store differs in memory, and a wrong result
 /// beside it does not hide that.
 ///
