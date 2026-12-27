@@ -141,6 +141,53 @@ fn a_narrowed_parameter_keeps_its_call_parentheses() {
     assert!(!typed.contains("sub_1a1"), "{typed}");
 }
 
+/// A narrow value shifted right by a computed count is cast to the word: C
+/// leaves a count of 32 or more undefined for it, unless a mask keeps the
+/// count below that.
+#[test]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+fn a_name_shifted_right_by_a_computed_count_is_cast_to_the_word() {
+    let unsigned: &[&str] = &["(uint32_t)"];
+    let signed: &[&str] = &["(int64_t)(int32_t)", "(int32_t)"];
+    for (line, casts, mask, stripped) in [
+        (
+            "return (a1 & 0xffffffff) >> (a2 & 0x3f);",
+            unsigned,
+            Some(32),
+            "return (uint64_t)a1 >> (a2 & 0x3f);",
+        ),
+        (
+            "return (a1 & 0xffffffff) >> (a2 & 0x1f);",
+            unsigned,
+            Some(32),
+            "return a1 >> (a2 & 0x1f);",
+        ),
+        (
+            "return (a1 & 0xffffffff) >> (a2 | a3 & 7);",
+            unsigned,
+            Some(32),
+            "return (uint64_t)a1 >> (a2 | a3 & 7);",
+        ),
+        (
+            "return (a1 & 0xffffffff) >> 3;",
+            unsigned,
+            Some(32),
+            "return a1 >> 3;",
+        ),
+        (
+            "return (int64_t)(int32_t)a1 >> (a2 & 0x3f);",
+            signed,
+            None,
+            "return (int64_t)a1 >> (a2 & 0x3f);",
+        ),
+    ] {
+        assert_eq!(super::strip_width(line, "a1", casts, mask), stripped);
+    }
+}
+
 /// A mask's parentheses go after a cast and stay after a callee, whatever
 /// the callee is written as.
 #[test]

@@ -2258,7 +2258,9 @@ fn needs_parens(head: &str) -> bool {
 /// bits wide, where the text adds to it or subtracts from it.
 ///
 /// The count of a shift is read when it is a constant (`<< 0x20` of a word
-/// does, `<< 8` of a byte does not); any other count may. A product by a
+/// does, `<< 8` of a byte does not); any other count may. To the right only
+/// a computed count does, unless a mask keeps it below the type's 32 bits
+/// ([`counts_below_32`]). A product by a
 /// constant loses bits when the two lengths add up past the limit. One by
 /// anything else may: it computes in the wider of the two types, and the
 /// other factor may be narrowed too (`(a2 & 0xffffffff) *
@@ -2313,7 +2315,7 @@ fn loses_bits(before: &str, after: &str, bits: u32, limit: u32) -> bool {
             (None, None) => break,
         };
         let Some(k) = constant(count) else {
-            return left;
+            return left || !counts_below_32(count);
         };
         shifted = if left {
             shifted.saturating_add(k)
