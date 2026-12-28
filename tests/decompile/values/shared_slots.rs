@@ -323,3 +323,23 @@ fn a_reused_slot_stays_out_of_the_two_that_mix() {
     holds_lines(&text, &["uint8_t local_8[12];"]);
     assert!(!text.contains("local_8[8]"), "{text}");
 }
+
+/// An index added to the address of part of a slot steps by bytes, and the
+/// read sees both stores.
+#[test]
+fn an_index_added_to_the_address_of_a_part_counts_bytes() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x89, 0x54, 0x24, 0x08, // ASM: mov [rsp+8],rdx
+        0x44, 0x89, 0x44, 0x24, 0x0c, // ASM: mov [rsp+0xc],r8d
+        0x83, 0xe1, 0x03, // ASM: and ecx,3
+        0x48, 0x8d, 0x44, 0x24, 0x0c, // ASM: lea rax,[rsp+0xc]
+        0x48, 0x01, 0xc1, // ASM: add rcx,rax
+        0x0f, 0xb6, 0x01, // ASM: movzx eax,byte [rcx]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let text = agrees_as_iso_c(&program64(&code), 0x1_4000_1000);
+    let address = "(uintptr_t)((uint8_t*)&local_8 + 4)";
+    assert!(text.contains(address), "{text}");
+}

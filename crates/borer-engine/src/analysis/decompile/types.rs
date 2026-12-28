@@ -440,6 +440,9 @@ fn summed(head: &str, tail: &str) -> bool {
         || [" + ", " - "].iter().any(|op| tail.starts_with(op))
 }
 
+/// The cast that reads an address as a number.
+const ADDRESS_CAST: &str = "(uintptr_t)";
+
 /// Casts each `&name` a line sums to its address, unless `name` is a byte
 /// ([`byte_arithmetic`]).
 ///
@@ -448,8 +451,6 @@ fn summed(head: &str, tail: &str) -> bool {
 /// * `line` - One emitted line, not a comment.
 /// * `bytes` - The variables declared as bytes.
 fn addresses_in(line: &str, bytes: &BTreeSet<&str>) -> String {
-    /// The cast that reads an address as a number.
-    const CAST: &str = "(uintptr_t)";
     let mut s = line.to_owned();
     let mut from = 0;
     while let Some(at) = s.get(from..).and_then(|t| t.find('&')).map(|i| from + i) {
@@ -466,8 +467,8 @@ fn addresses_in(line: &str, bytes: &BTreeSet<&str>) -> String {
         {
             continue;
         }
-        from = at + CAST.len() + 1 + name.len();
-        s.insert_str(at, CAST);
+        from = at + ADDRESS_CAST.len() + 1 + name.len();
+        s.insert_str(at, ADDRESS_CAST);
     }
     s
 }

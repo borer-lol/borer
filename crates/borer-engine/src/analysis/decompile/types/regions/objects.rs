@@ -85,7 +85,8 @@ impl Objects {
     /// Spells each use of a slot in one line as its place.
     ///
     /// An address keeps the slot's type, except under a cast and where the
-    /// text counts bytes from it.
+    /// text counts bytes from it. The one a sum or a difference adds or takes
+    /// away is a number, which C adds to any other and takes from one.
     ///
     /// # Arguments
     ///
@@ -103,27 +104,22 @@ impl Objects {
         let mut out = line.to_owned();
         for (at, name, place) in found {
             let end = at + name.len();
-            let (head, tail) = (&line[..at], line[end..].trim_start());
-            let ty = place.ty.name();
-            if head.ends_with('&') && !head.ends_with("&&") {
-                let bytes = head.ends_with(")&") || tail.starts_with(['+', '-']);
-                let address = if bytes || place.ty == Ty::U8 {
-                    place.at.clone()
-                } else {
-                    format!("({ty}*){}", place.at)
-                };
-                out.replace_range(at - 1..end, &address);
+            let (head, tail) = (&line[..at], &line[end..]);
+            let pointer = format!("{}*", place.ty.name());
+            if !takes_address(head) {
+                let value = typed_value(&pointer, &place.at, tail.trim_start());
+                out.replace_range(at..end, &value);
                 continue;
             }
-            let tight = ["[", ".", "->", "++", "--", "("];
-            let value = match place.at.strip_prefix('&') {
-                Some(element) if place.ty == Ty::U8 => element.to_owned(),
-                _ if tight.iter().any(|op| tail.starts_with(op)) => {
-                    format!("(*({ty}*){})", place.at)
-                }
-                _ => format!("*({ty}*){}", place.at),
+            let before = &line[..at - 1];
+            let address = if summed(before, "") {
+                format!("{ADDRESS_CAST}{}", place.at)
+            } else if before.ends_with(')') || summed("", tail) {
+                place.at.clone()
+            } else {
+                typed_address(&pointer, &place.at)
             };
-            out.replace_range(at..end, &value);
+            out.replace_range(at - 1..end, &address);
         }
         out
     }
@@ -427,6 +423,14 @@ mod tests {
                 "*(uint16_t*)((uint8_t*)&local_8 + 4) = 1;",
             ),
             ("rax = &count + 8;", "rax = ((uint8_t*)&local_8 + 4) + 8;"),
+            (
+                "rax = rcx + &count;",
+                "rax = rcx + (uintptr_t)((uint8_t*)&local_8 + 4);",
+            ),
+            (
+                "rax = rcx - &count;",
+                "rax = rcx - (uintptr_t)((uint8_t*)&local_8 + 4);",
+            ),
             ("a1->count = local_8;", "a1->count = local_8;"),
             ("std::string::count(a1);", "std::string::count(a1);"),
             ("count::of(a1);", "count::of(a1);"),

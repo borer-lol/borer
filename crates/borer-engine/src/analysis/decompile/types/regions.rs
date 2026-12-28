@@ -315,6 +315,57 @@ fn regions(lines: &[String]) -> Vec<(i64, i64)> {
     out
 }
 
+/// The type of a pointer to a byte, which the address of a byte in an
+/// object has without a cast.
+const BYTE_POINTER: &str = "uint8_t*";
+
+/// Tells whether a name after `head` is there for its address.
+///
+/// # Arguments
+///
+/// * `head` - The line up to the name.
+fn takes_address(head: &str) -> bool {
+    head.ends_with('&') && !head.ends_with("&&")
+}
+
+/// Spells the address of a part of an object as a pointer to its type.
+///
+/// # Arguments
+///
+/// * `pointer` - The type a pointer to the part has.
+/// * `at` - The part's address, which steps by bytes.
+fn typed_address(pointer: &str, at: &str) -> String {
+    if pointer == BYTE_POINTER {
+        at.to_owned()
+    } else {
+        format!("({pointer}){at}")
+    }
+}
+
+/// Spells the value of a part of an object: the element for a byte of an
+/// array, else a load or a store through the part's address, in parentheses
+/// before an operator that binds tighter.
+///
+/// # Arguments
+///
+/// * `pointer` - The type a pointer to the part has.
+/// * `at` - The part's address, which steps by bytes.
+/// * `tail` - The line after the part, without the blanks before it.
+fn typed_value(pointer: &str, at: &str, tail: &str) -> String {
+    if pointer == BYTE_POINTER
+        && let Some(element) = at.strip_prefix('&')
+    {
+        element.to_owned()
+    } else if ["[", ".", "->", "++", "--", "("]
+        .iter()
+        .any(|op| tail.starts_with(op))
+    {
+        format!("(*({pointer}){at})")
+    } else {
+        format!("*({pointer}){at}")
+    }
+}
+
 /// Spells each use of a slot in one line as the place it is in its region.
 ///
 /// The address of the region's own slot is the region's name; another
@@ -335,11 +386,8 @@ fn regions(lines: &[String]) -> Vec<(i64, i64)> {
 /// * `off` - The slot's offset in the region, in bytes.
 fn respell(line: &str, slot: &Slot, region: &str, off: u64) -> String {
     let mut out = line.to_owned();
-    let at = if off == 0 {
-        region.to_owned()
-    } else {
-        format!("&{region}[{}]", offset_text(off))
-    };
+    let element = format!("&{region}[{}]", offset_text(off));
+    let at: &str = if off == 0 { region } else { &element };
     let code = line
         .match_indices("//")
         .map(|(at, _)| at)
@@ -353,25 +401,21 @@ fn respell(line: &str, slot: &Slot, region: &str, off: u64) -> String {
         }
         let tail = line.get(end..).unwrap_or("").trim_start();
         let arithmetic = tail.starts_with(['+', '-']) && !tail.starts_with("->");
-        if head.ends_with('&') && !head.ends_with("&&") {
-            let place = if slot.pointer != "uint8_t*" && (arithmetic || off > 0) {
-                format!("({}){at}", slot.pointer)
+        if takes_address(head) {
+            let place = if arithmetic || off > 0 {
+                typed_address(&slot.pointer, at)
             } else {
-                at.clone()
+                at.to_owned()
             };
             out.replace_range(pos - 1..end, &place);
             continue;
         }
-        let tight = ["[", ".", "->", "++", "--", "("]
-            .iter()
-            .any(|op| tail.starts_with(op));
-        let value = if slot.pointer == "uint8_t*" {
-            format!("{region}[{}]", offset_text(off))
-        } else if tight {
-            format!("(*({}){at})", slot.pointer)
+        let at: &str = if slot.pointer == BYTE_POINTER {
+            &element
         } else {
-            format!("*({}){at}", slot.pointer)
+            at
         };
+        let value = typed_value(&slot.pointer, at, tail);
         out.replace_range(pos..end, &value);
     }
     out
