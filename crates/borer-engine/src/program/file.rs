@@ -148,7 +148,7 @@ pub(super) fn parse_object<'b>(
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
         Ok(mut obj) => {
             if let goblin::Object::Elf(elf) = &mut obj {
-                super::elf::drop_unmapped_symbols(elf);
+                super::elf::drop_unmapped_symbols(elf, bytes);
             }
             return Ok((obj, None));
         }
@@ -162,7 +162,7 @@ pub(super) fn parse_object<'b>(
             goblin::elf::Elf::parse_with_opts(bytes, &goblin::options::ParseOptions::permissive())
         })?
         .map(|mut elf| {
-            super::elf::drop_unmapped_symbols(&mut elf);
+            super::elf::drop_unmapped_symbols(&mut elf, bytes);
             goblin::Object::Elf(elf)
         }),
         Some(0xfeed_face | 0xfeed_facf | 0xcefa_edfe | 0xcffa_edfe | 0xcafe_babe) => {
@@ -187,6 +187,15 @@ const PERMISSIVE_STRTAB_BYTES_PER_ENTRY: usize = 8;
 /// Entries the permissive preparse may hold however small the file, so a
 /// tiny damaged file with a few short names still reads.
 const PERMISSIVE_STRTAB_ENTRIES_MIN: usize = 4096;
+
+/// Returns the most entries the string tables of a file may take in goblin's preparse.
+///
+/// # Arguments
+///
+/// * `file_len` - Bytes in the whole file.
+pub(super) fn strtab_entries_max(file_len: usize) -> usize {
+    (file_len / PERMISSIVE_STRTAB_BYTES_PER_ENTRY).max(PERMISSIVE_STRTAB_ENTRIES_MIN)
+}
 
 /// Counts the byte-scan steps and entries goblin's permissive `Strtab` loop
 /// takes on `bytes[offset..offset + len]`, stopping past the permissive caps.
@@ -290,10 +299,7 @@ fn permissive_elf_affordable(bytes: &[u8]) -> anyhow::Result<bool> {
             .ok()
             .flatten()
             .map(|d| (d.info.strtab, d.info.strsz));
-        let entries_max = u128::try_from(
-            (bytes.len() / PERMISSIVE_STRTAB_BYTES_PER_ENTRY).max(PERMISSIVE_STRTAB_ENTRIES_MIN),
-        )
-        .unwrap_or(u128::MAX);
+        let entries_max = u128::try_from(strtab_entries_max(bytes.len())).unwrap_or(u128::MAX);
         let mut steps: u128 = 0;
         let mut entries: u128 = 0;
         for (off, len) in [sec_range(usize::from(header.e_shstrndx)), sym_str, dyn_str]
