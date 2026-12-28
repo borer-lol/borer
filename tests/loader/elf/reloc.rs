@@ -14,7 +14,8 @@
 )]
 
 use crate::elfgen::{
-    self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, ET_EXEC, PROGBITS, RELA, RELR, STRTAB, Sec, WA,
+    self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, ET_EXEC, PROGBITS, RELA, RELR, STRTAB, SYMTAB,
+    Sec, WA,
 };
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::xrefs_tsv;
@@ -767,4 +768,38 @@ fn a_resolver_of_a_static_image_is_found() {
     };
     assert!(image(A));
     assert!(!image(0), "a section that is not loaded is not applied");
+}
+
+/// A file of debug information alone states its code without the bytes (`NOBITS`), and
+/// the symbol of a Thumb function there still loses the bit that says so.
+///
+/// `helper` is a global function of the first section, stated at `0x1011`.
+#[test]
+fn a_thumb_symbol_of_code_the_file_leaves_out_is_even() {
+    const NOBITS: u32 = 8;
+    let mut symbols = vec![0u8; 16];
+    for field in [1u32, 0x1011, 0] {
+        symbols.extend(field.to_le_bytes());
+    }
+    symbols.extend([0x12, 0, 1, 0]);
+    let secs = [
+        Sec {
+            sh_type: NOBITS,
+            ..Sec::new(".text", PROGBITS, AX, ENTRY, vec![0; 0x40])
+        },
+        Sec {
+            link: 3,
+            entsize: 16,
+            ..Sec::new(".symtab", SYMTAB, 0, 0x2000, symbols)
+        },
+        Sec::new(".strtab", STRTAB, 0, 0x2100, b"\0helper\0".to_vec()),
+    ];
+    let p = Program::from_bytes(
+        std::path::PathBuf::from("code.debug"),
+        elfgen::build_sized(4, ET_EXEC, 40, 0, &secs),
+    )
+    .expect("the file loads");
+    let named = p.symbols.iter().map(|s| (s.name.as_str(), s.addr));
+    let named: Vec<_> = named.collect();
+    assert_eq!(named, [("helper", 0x1010)]);
 }

@@ -9,7 +9,7 @@
 //! instruction's own, and records the instruction set instead
 //! ([`crate::isa::a32::Modes`]).
 
-use super::{Section, Symbol, SymbolKind};
+use super::{Program, Section, Symbol, SymbolKind, declared_in};
 use crate::isa::a32::{Mode, Modes};
 
 /// What [`settle`] reads and clears the interworking bit on.
@@ -185,11 +185,8 @@ pub(super) fn settle(
     default: Mode,
     bytes: &[u8],
 ) -> Modes {
-    let executable = |va: u64| {
-        code.sections
-            .iter()
-            .any(|s| s.executable && va >= s.va.0 && va - s.va.0 < s.vsize)
-    };
+    let index = Program::index_sections(code.sections);
+    let executable = |va: u64| declared_in(code.sections, &index, va).is_some_and(|s| s.executable);
     let mut marks = mapping.to_vec();
     marks.push((0, default));
     let settle_one = |va: &mut u64, marks: &mut Vec<(u64, Mode)>| {
