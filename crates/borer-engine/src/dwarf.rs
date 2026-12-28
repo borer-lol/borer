@@ -2470,8 +2470,8 @@ struct Definition {
 /// `z_stream *`) while every definition of it gives that type, as two scopes
 /// may define `value_type` twice. Two types that end in one base type are the
 /// same: `off_t` is `__off_t` in one unit and `__off64_t` in the next, and both
-/// have 64 bits. The first one's spelling stands then. A typedef of an unnamed structure stands for
-/// `struct` under its own name.
+/// have 64 bits. The first one's spelling stands then. A typedef of an unnamed
+/// structure stands for `struct` under its own name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Typedefs {
     /// Each typedef's name with its type, `None` where it has no certain one.
