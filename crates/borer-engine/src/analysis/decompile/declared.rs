@@ -26,6 +26,13 @@ pub(crate) struct Shown {
     pub(crate) fields: FieldReads,
 }
 
+impl Shown {
+    /// Returns the heap bytes it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.wide.len() * size_of::<usize>() + name_bytes(&self.seen) + self.fields.bytes()
+    }
+}
+
 /// Returns what a reader outside the function sees of its registers and
 /// globals.
 ///

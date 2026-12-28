@@ -1196,6 +1196,7 @@ impl Decompiled {
             + self.virtual_calls.capacity() * size_of::<VirtualCall>()
             + self.live.bytes()
             + self.effects.bytes()
+            + self.shown.bytes()
     }
 
     /// Returns the text, and the origins of its lines.

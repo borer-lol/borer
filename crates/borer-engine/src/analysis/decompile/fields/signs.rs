@@ -75,6 +75,28 @@ pub(crate) struct FieldReads {
     pub(crate) own: BTreeMap<String, &'static str>,
 }
 
+impl FieldReads {
+    /// Returns the heap bytes it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        name_bytes(&self.casts)
+            + name_bytes(self.own.keys())
+            + self.own.len() * size_of::<&'static str>()
+    }
+}
+
+/// Returns the heap bytes a sorted collection of names holds, its nodes' spare
+/// room left out.
+///
+/// # Arguments
+///
+/// * `names` - The names.
+pub(in crate::analysis::decompile) fn name_bytes<'n>(
+    names: impl IntoIterator<Item = &'n String>,
+) -> usize {
+    let held = |name: &String| size_of::<String>() + name.capacity();
+    names.into_iter().map(held).sum()
+}
+
 /// Returns how a body reads the fields of some typed pointers.
 ///
 /// # Arguments

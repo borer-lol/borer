@@ -630,7 +630,7 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
                     holders: AtomicUsize::new(0),
                 }
             };
-            let weigh = |filed: &Filed| filed.text.capacity();
+            let weigh = |filed: &Filed| filed.text.capacity() + filed.shown.bytes();
             let filing =
                 FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
             turn.file(&filing);
