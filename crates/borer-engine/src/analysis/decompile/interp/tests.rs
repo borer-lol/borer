@@ -600,3 +600,17 @@ fn copying_a_literal_spends_the_same_fuel_as_a_block_copy() {
     assert_eq!(copy(r#"strcpy(a1, "1234567")"#), full);
     assert_eq!(copy(r#"strcpy(a1, "1\0rest")"#), End::Returned(Some(1)));
 }
+
+/// A load through a pointer nothing maps stops at that pointer, as the
+/// machine's does, not at the last byte it would read.
+///
+/// # Panics
+///
+/// When it stops elsewhere.
+#[test]
+fn a_load_nothing_maps_stops_at_its_address() {
+    for ty in ["uint8_t", "uint16_t", "uint32_t", "uint64_t"] {
+        let text = format!("// signature: uint64_t f(uint64_t a1)\n\nreturn *({ty}*)a1;\n");
+        assert_eq!(run(&text, &[0x10]).0, End::Fault(0x10), "{ty}");
+    }
+}
