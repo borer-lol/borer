@@ -316,8 +316,7 @@ fn reads_signed(reads: &Reads<'_>, name: &str, int: &str, float_result: bool) ->
             let tail = rest.get(at + name.len()..).unwrap_or("");
             if head.ends_with('&') && !head.ends_with("&&")
                 || dereferences(head)
-                || tail.starts_with(['[', '.'])
-                || tail.starts_with("->")
+                || reads_through(tail)
             {
                 return false;
             }

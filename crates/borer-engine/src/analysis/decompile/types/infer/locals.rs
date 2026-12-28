@@ -1809,8 +1809,7 @@ fn is_bool_local(lines: &[String], chains: &ChainWrites<'_>, at: &[usize], name:
                 continue;
             }
             if head.ends_with(['&', '*'])
-                || tail.starts_with(['[', '.'])
-                || tail.starts_with("->")
+                || reads_through(tail)
                 || [
                     " = ", " += ", " -= ", " |= ", " &= ", " ^= ", " *= ", " /= ", " %= ", " <<= ",
                     " >>= ", "++", "--",

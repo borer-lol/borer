@@ -729,7 +729,7 @@ fn element_of(
         let name = text.get(..span)?;
         let read = chars.get(name)?;
         let next = text.get(span..)?;
-        return (!next.starts_with(['[', '(', '.']) && !next.starts_with("->"))
+        return (!next.starts_with('(') && !reads_through(next))
             .then(|| (format!("*{name}"), *read, span));
     }
     let inner = text.strip_prefix('(')?;

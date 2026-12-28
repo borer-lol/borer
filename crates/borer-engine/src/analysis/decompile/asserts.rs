@@ -543,7 +543,7 @@ pub(crate) fn subjects(
         {
             continue;
         }
-        let how = if after.starts_with(['.', '[']) || after.starts_with("->") {
+        let how = if reads_through(after) {
             Spelled::Sub
         } else {
             Spelled::Member
