@@ -713,6 +713,28 @@ fn functions_sharing_a_run_of_blocks_cost_the_heap_of_a_few() {
     assert!(heap < 100_000_000, "{heap} bytes for {size} of code");
 }
 
+/// One function that runs through many sections mapping the same bytes is cut
+/// at the length of a walk.
+///
+/// Thirty-two adjacent sections map 200 KB of `je` to the next instruction,
+/// 3.2 million instructions in one walk, which held a gigabyte.
+#[test]
+fn one_walk_through_many_sections_is_cut() {
+    const SIZE: usize = 200_000;
+    let _held = serial();
+    let code = [0x74, 0x00].repeat(SIZE / 2); // ASM: je next
+    let size = u64::try_from(SIZE).expect("fits");
+    let sections = (0..32)
+        .map(|k| Section::mapped(".text", 0x1000 + size * k, 0, size, false, true))
+        .collect();
+    let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), sections);
+    let (a, heap) = measured(|| Analysis::compute(&p));
+    assert!(a.incomplete, "the cut is told");
+    let entry = a.function(0x1000).expect("the entry is kept");
+    assert_eq!(entry.instr_count, 1 << 18);
+    assert!(heap < 200_000_000, "{heap} bytes");
+}
+
 /// Thousands of arm64 functions that jump into one long run of branches hold
 /// the heap of a few walks at a time.
 ///

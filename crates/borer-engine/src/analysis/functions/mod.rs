@@ -106,6 +106,10 @@ const FINALLY_REACH: u64 = 0x80;
 /// whole budget, and 1,795 real functions were never reached. No function
 /// a compiler emits comes near this many.
 pub(super) const GUESS_WALK_MAX: u64 = 1 << 16;
+/// Most instructions and jump table cases one walk from a fact takes: a
+/// quarter of a million, past any function a compiler emits, so a walk
+/// through a sled of hostile bytes ends.
+pub(in crate::analysis) const WALK_MAX: u64 = 1 << 18;
 /// Cap on recorded reference sites per target.
 ///
 /// A hub such as the security cookie check is called from nearly every
@@ -720,7 +724,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     analysis.throw_sites = throw_sites;
     analysis.classes.ids = st.class_ids;
     (analysis.param_values, analysis.wide_args) = agreed_values(program, &analysis.xrefs, st.calls);
-    analysis.incomplete = incomplete || !st.split.unread.is_empty();
+    analysis.incomplete = incomplete || st.room.cut || !st.split.unread.is_empty();
     analysis.unread_tables = st.split.unread;
     phases.mark("discover collect");
 
@@ -1085,7 +1089,7 @@ impl<'scope> Lanes<'scope> {
                         let left = worker.fuel;
                         let walked = (left > 0).then(|| walk_capped(&mut worker, entry, known))?;
                         let spent = left - worker.fuel;
-                        if walked.overlong {
+                        if walked.overlong && known.guessed.contains(&entry) {
                             worker.fuel = left;
                         }
                         (worker.fuel > 0).then_some((walked, spent))

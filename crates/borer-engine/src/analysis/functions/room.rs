@@ -44,6 +44,8 @@ pub(in crate::analysis) struct Room {
     left: u64,
     /// Records each function's last kept walk holds, by entry.
     kept: BTreeMap<u64, u64>,
+    /// Whether a function was kept that its walk's own cap cut short.
+    pub(super) cut: bool,
 }
 
 impl Room {
@@ -57,6 +59,7 @@ impl Room {
         Self {
             left: left.max(KEPT_MIN),
             kept: BTreeMap::new(),
+            cut: false,
         }
     }
 

@@ -22,10 +22,10 @@ use super::tables::{ResolvedTable, TableRead, resolve_jump_table};
 use super::{
     ArgConst, ArgExt, Cursors, FINALLY_CALL_REACH, FINALLY_REACH, GAP_INSTRS_MIN, GUESS_WALK_MAX,
     HANDLER_REACH, InstrRec, Lanes, PARAM_VALUES_MAX, Recorded, Registration, SEEDS_MAX,
-    SPLIT_ROUNDS_MAX, Seed, Shared, WAVE_BATCH, WAVE_MIN, XREF_SITES_PER_TARGET, add_site,
-    build_blocks, call_arg_consts, class_registration, decode_at, fingerprint, handler_lands_near,
-    mix, near_target, padding_end, section_leaders, seh_scope_roots, tears_frame_down, trace_seeds,
-    unwind_nop, widened_args,
+    SPLIT_ROUNDS_MAX, Seed, Shared, WALK_MAX, WAVE_BATCH, WAVE_MIN, XREF_SITES_PER_TARGET,
+    add_site, build_blocks, call_arg_consts, class_registration, decode_at, fingerprint,
+    handler_lands_near, mix, near_target, padding_end, section_leaders, seh_scope_roots,
+    tears_frame_down, trace_seeds, unwind_nop, widened_args,
 };
 use crate::analysis::reads::Handle;
 use crate::analysis::{BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, is_imm};
@@ -84,8 +84,9 @@ pub(super) struct Walked {
     /// a function that began earlier - the unreached rest of the one
     /// before, entered through a padding seed.
     pub(super) unbalanced: bool,
-    /// A guessed walk ran past [`GUESS_WALK_MAX`] instructions: longer than
-    /// any function, so the guess decoded its way out of one.
+    /// The walk reached its own cap ([`walk_capped`]), past the length of any
+    /// function: a guess decoded its way out of one, and any other is cut
+    /// there.
     pub(super) overlong: bool,
     /// The first instruction is one a function opens with: a callee-saved
     /// push, an argument homed to the stack, the frame taken, a hotpatch
@@ -1251,6 +1252,7 @@ impl WalkState<'_> {
             self.worker.fuel = 0;
             return;
         }
+        self.room.cut |= walked.overlong;
         if self.guessed.contains(&entry) {
             self.accepted_guesses.insert(entry);
         }
@@ -1338,9 +1340,8 @@ impl WalkState<'_> {
         for r in data_refs {
             self.record_site(r.target, r.va, r.kind, from);
         }
-        for t in tables {
-            self.jump_tables.insert(t.site, t.targets);
-        }
+        let cases = tables.into_iter().map(|t| (t.site, t.targets));
+        self.jump_tables.extend(cases);
         self.indexed_tables.extend(indexed);
         let registrations = std::mem::take(&mut calls.registrations);
         self.class_ids
@@ -1464,10 +1465,12 @@ pub(super) struct Known<'a> {
     pub(super) guessed: &'a FxHashSet<u64>,
 }
 
-/// [`walk_function`] with a guessed entry held to [`GUESS_WALK_MAX`]
-/// instructions: a walk that reaches it is marked [`Walked::overlong`], and
-/// only what it decoded is charged to the worker's budget. Such a guess is
-/// always rejected ([`WalkState::commit`]), so what it found is dropped here.
+/// [`walk_function`] held to a cap: a guessed entry to [`GUESS_WALK_MAX`]
+/// instructions, any other to [`WALK_MAX`].
+///
+/// A walk that reaches it is marked [`Walked::overlong`], and only what it
+/// took is charged to the worker's budget. A guess that does is always
+/// rejected ([`WalkState::commit`]), so what it found is dropped here.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1476,22 +1479,21 @@ pub(super) struct Known<'a> {
 ///
 /// * `worker` - The walker's decoders, scratch set and budget.
 /// * `entry` - The entry to walk.
-/// * `known` - What every walk reads; an entry among its guesses is held
-///   to the cap.
+/// * `known` - What every walk reads, the guesses among it.
 pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>) -> Walked {
     let extra = known.extra_roots.get(&entry).map_or(&[][..], Vec::as_slice);
-    let walked = if known.guessed.contains(&entry) {
-        let budget = worker.fuel;
-        let allowed = budget.min(GUESS_WALK_MAX);
-        worker.fuel = allowed;
-        let mut w = walk_function(worker, entry, known, extra);
-        let left = worker.fuel;
-        worker.fuel = budget - (allowed - left);
-        w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
-        if w.overlong { w.emptied() } else { w }
-    } else {
-        walk_function(worker, entry, known, extra)
-    };
+    let guessed = known.guessed.contains(&entry);
+    let most = if guessed { GUESS_WALK_MAX } else { WALK_MAX };
+    let budget = worker.fuel;
+    let allowed = budget.min(most);
+    worker.fuel = allowed;
+    let mut walked = walk_function(worker, entry, known, extra);
+    let left = worker.fuel;
+    worker.fuel = budget - (allowed - left);
+    walked.overlong = left == 0 && allowed == most;
+    if guessed && walked.overlong {
+        walked = walked.emptied();
+    }
     worker.visited.shrink_to(VISITED_KEPT);
     walked
 }

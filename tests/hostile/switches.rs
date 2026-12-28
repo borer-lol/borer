@@ -119,9 +119,7 @@ fn x86_switches_on_one_table_stay_bounded() {
     let mut code = unit.repeat(SWITCHES);
     code.extend([0xc3; 4]); // ASM: ret
     let p = image(Arch::X86, code, |ret| ret.to_le_bytes().repeat(4_096));
-    let (a, heap) = measured(|| Analysis::compute(&p));
-    assert!(a.incomplete, "the cut is told");
-    assert!(heap < 200_000_000, "{heap} bytes");
+    bounded(&p, 4_096, 100_000_000);
 }
 
 /// Thousands of RISC-V switches on one table of 2,048 cases.
