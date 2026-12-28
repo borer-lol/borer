@@ -18,6 +18,8 @@
 //! gone, so the sections are found by the shape of their bytes
 //! ([`crate::headers::sniff_section`]) rather than by name.
 
+mod budget;
+
 use crate::analysis::utypes::{
     ARRAY_LEN_MAX, CONTROL_WORDS, ENUM_VALUES_MAX, FIELDS_MAX, TypeExpr, UserField, UserStruct,
     UserType, build_enum, check_type_name, is_ident,
@@ -26,6 +28,11 @@ use crate::isa::Isa;
 use crate::num::from_usize;
 use crate::program::{Arch, Section};
 use crate::text::OUTSIDE_MAX;
+use budget::{
+    ABBREVIATION_HEAP, COUNT_HEAP, GLOBAL_HEAP, MEMBER_HEAP, NODE_HEAP, PARAMETER_HEAP,
+    STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
+    UNIT_GLOBAL_HEAP, boxes_heap, keep, type_heap,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -55,105 +62,6 @@ const ABBREV_SLACK: usize = 1 << 16;
 /// file whose entries all name one long string costs this much, not
 /// entries times length.
 const TEXT_MAX: usize = 1 << 28;
-
-/// Heap bytes the walk may hold per byte of the file, in the functions, types
-/// and variables it keeps and the current unit's maps together.
-///
-/// A load takes at most 8. The rest is left for the names, which have a
-/// budget of their own, and for the list of [`Subprogram`]s made while the
-/// walk's own still stands: at one function in 32 bytes of file the two take
-/// 6.3 together, when the maps are gone.
-const HEAP_PER_FILE_BYTE: usize = 6;
-
-/// Bytes the walk may read again per byte of the file, in abbreviations,
-/// names, strings and the types it spells.
-///
-/// An entry repeats its abbreviation, whose attributes may take no byte of the
-/// entry, and the name it refers to. Compilers' files repeat less than 2: a
-/// Clang unit reads 1.1 bytes of abbreviation and up to 1.2 of names for each
-/// of its own, and a unit is a part of its file.
-const WORK_PER_FILE_BYTE: usize = 8;
-
-/// Bytes the walk may read again however small the file.
-const WORK_MIN: usize = 1 << 16;
-
-/// Heap bytes one function costs the walk at its highest: 72 for the
-/// [`Walked`], 162 while the list grows by a quarter, and the shared copy of
-/// a name the entry holds itself.
-const SUBPROGRAM_HEAP: usize = 192;
-
-/// Heap bytes one type costs a unit's map: 137 for a map filled in order.
-const NODE_HEAP: usize = 144;
-
-/// Heap bytes one array's length costs a unit's map, 34 for a map filled in
-/// order.
-const COUNT_HEAP: usize = 48;
-
-/// Heap bytes one parameter costs the walk at its highest: 48 for the
-/// [`Parameter`], three times over while the list doubles, and 32 for the
-/// type it waits on, in a list up to half empty.
-const PARAMETER_HEAP: usize = 208;
-
-/// Heap bytes one struct or enum costs its unit while its members are read.
-///
-/// 88 for the [`Stated`], three times over while the list doubles, and the
-/// first allocation of its members past their own [`MEMBER_HEAP`].
-const STATED_HEAP: usize = 320;
-
-/// Heap bytes one member or enumerator costs its unit: 48 for the most either
-/// takes, three times over while the list doubles.
-const MEMBER_HEAP: usize = 144;
-
-/// Heap bytes one type costs the answer beside its fields or values.
-const TYPE_HEAP: usize = 144;
-
-/// Heap bytes the fields of a struct cost beside [`FIELD_HEAP`] each: the first
-/// node of their map, which has room for eleven.
-const FIELDS_HEAP: usize = 640;
-
-/// Heap bytes one field costs its struct's map: its 56, in nodes half full.
-const FIELD_HEAP: usize = 128;
-
-/// Heap bytes one value costs its enum.
-const VALUE_HEAP: usize = 32;
-
-/// Heap bytes one typedef costs the answer: its two strings, in map nodes half
-/// full.
-const TYPEDEF_HEAP: usize = 112;
-
-/// Heap bytes one variable of static storage costs its unit: 56, three times
-/// over while the list doubles.
-const UNIT_GLOBAL_HEAP: usize = 168;
-
-/// Heap bytes one [`Global`] costs the answer: 88, and as much again and a
-/// quarter while the list grows ([`keep`]).
-const GLOBAL_HEAP: usize = 200;
-
-/// Heap bytes one local costs its function's map.
-const LOCAL_HEAP: usize = 72;
-
-/// Heap bytes the first local of a function costs beside [`LOCAL_HEAP`]: the
-/// [`Children`], and the map's first node.
-const LOCALS_HEAP: usize = 432;
-
-/// Heap bytes one interned string costs beside its text: 61 for a map filled
-/// in order, and the shared string's two counts.
-const STRING_HEAP: usize = 80;
-
-/// Heap bytes one abbreviation costs its table: its 40 twice over, in map
-/// nodes half full, and the links between them.
-const ABBREVIATION_HEAP: usize = 88;
-
-/// Heap bytes one abbreviation table costs beside its abbreviations: a map's
-/// first node, and the table's own place among the tables.
-const TABLE_HEAP: usize = 640;
-
-/// Heap bytes of abbreviation tables the walk may hold beside
-/// [`HEAP_PER_FILE_BYTE`], however small the file.
-const TABLES_HEAP_MIN: usize = 4096;
-
-/// Heap bytes the walk may hold however small the file.
-const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 
 /// `DW_TAG_subprogram`: a function.
 const TAG_SUBPROGRAM: u64 = 0x2e;
@@ -469,22 +377,6 @@ impl Walked {
             locals: children.locals,
         }
     }
-}
-
-/// Adds an entry to one of the walk's lists, growing it by a quarter: doubling
-/// would hold three times the list at once.
-///
-/// # Arguments
-///
-/// * `list` - The file's entries so far.
-/// * `entry` - The next one.
-fn keep<T>(list: &mut Vec<T>, entry: T) {
-    /// Entries added to a list too short for a quarter to matter.
-    const STEP: usize = 32;
-    if list.len() == list.capacity() {
-        list.reserve_exact(list.len() / 4 + STEP);
-    }
-    list.push(entry);
 }
 
 /// Adds a parameter to a function, or drops all of them when the walk's heap
@@ -896,251 +788,6 @@ fn string_at(section: &[u8], at: usize) -> Option<Cow<'_, str>> {
     let rest = rest.get(..=STRING_MAX).unwrap_or(rest);
     let len = rest.iter().position(|b| *b == 0)?;
     Some(String::from_utf8_lossy(rest.get(..len)?))
-}
-
-/// The text one file's walk reads and copies, within its budgets.
-///
-/// A string-section string is read once per offset and shared by every
-/// entry that names it; the distinct strings read cost at most twice the
-/// string sections' size (an offset into the middle of a string reads
-/// its tail, so offsets alone could read the section over and over), and
-/// what the walk copies into its answer at most [`TEXT_MAX`].
-struct Text {
-    /// The strings read, by section (`true` for `.debug_line_str`) and
-    /// offset.
-    interned: BTreeMap<(bool, usize), Arc<str>>,
-    /// Bytes the interned strings may still take.
-    intern_left: usize,
-    /// Bytes the answer may still copy.
-    copy_left: usize,
-    /// Bytes the walk may still read again ([`WORK_PER_FILE_BYTE`]).
-    work_left: usize,
-    /// Whether the DIE walk has stopped taking further names.
-    stopped: bool,
-    /// Heap bytes the kept functions and the unit's maps may still take, from
-    /// the file's length ([`HEAP_PER_FILE_BYTE`]).
-    heap_left: usize,
-    /// Heap bytes the current unit's maps took, given back at its end.
-    unit_heap: usize,
-    /// Entries left out because that heap was spent.
-    skipped: usize,
-}
-
-impl Text {
-    /// Starts the budgets for one file.
-    ///
-    /// # Arguments
-    ///
-    /// * `strings` - The file's string sections.
-    /// * `file_len` - Bytes in the whole file, which bound the heap the
-    ///   walk may hold.
-    fn new(strings: &Strings<'_>, file_len: usize) -> Self {
-        Text {
-            interned: BTreeMap::new(),
-            intern_left: strings
-                .text
-                .len()
-                .saturating_add(strings.lines.len())
-                .saturating_mul(2),
-            copy_left: TEXT_MAX,
-            work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
-            stopped: false,
-            heap_left: file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN),
-            unit_heap: 0,
-            skipped: 0,
-        }
-    }
-
-    /// Takes the heap of an entry the walk is about to keep, counting the
-    /// entry left out when it does not fit.
-    ///
-    /// # Arguments
-    ///
-    /// * `heap` - Bytes the entry costs.
-    ///
-    /// # Returns
-    ///
-    /// Whether it fits.
-    fn holds(&mut self, heap: usize) -> bool {
-        let left = self.heap_left.checked_sub(heap);
-        self.skipped = self.skipped.saturating_add(usize::from(left.is_none()));
-        self.heap_left = left.unwrap_or(self.heap_left);
-        left.is_some()
-    }
-
-    /// Takes the heap of an entry of the current unit's maps
-    /// ([`Text::holds`]), to be given back when the unit ends.
-    ///
-    /// # Arguments
-    ///
-    /// * `heap` - Bytes the entry costs.
-    ///
-    /// # Returns
-    ///
-    /// Whether it fits.
-    fn maps(&mut self, heap: usize) -> bool {
-        let fits = self.holds(heap);
-        self.unit_heap += if fits { heap } else { 0 };
-        fits
-    }
-
-    /// Gives back part of what [`Text::maps`] took, before the unit ends.
-    ///
-    /// # Arguments
-    ///
-    /// * `heap` - Bytes the entries no longer held cost.
-    fn unmaps(&mut self, heap: usize) {
-        self.unit_heap = self.unit_heap.saturating_sub(heap);
-        self.heap_left = self.heap_left.saturating_add(heap);
-    }
-
-    /// Takes the heap of a function's next local ([`Text::holds`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - The function.
-    ///
-    /// # Returns
-    ///
-    /// Whether it fits.
-    fn holds_local(&mut self, f: &Walked) -> bool {
-        let first = f.children.as_ref().is_none_or(|c| c.locals.is_empty());
-        self.holds(LOCAL_HEAP + if first { LOCALS_HEAP } else { 0 })
-    }
-
-    /// Gives back the heap of a unit's maps and of the entries dropped with
-    /// them.
-    ///
-    /// # Arguments
-    ///
-    /// * `dropped` - Heap bytes of the subprogram entries the unit no longer
-    ///   needs.
-    fn end_unit(&mut self, dropped: usize) {
-        let freed = std::mem::take(&mut self.unit_heap) + dropped;
-        self.heap_left = self.heap_left.saturating_add(freed);
-    }
-
-    /// Reads the string at an offset of a string section, once.
-    ///
-    /// # Arguments
-    ///
-    /// * `strings` - The string sections.
-    /// * `lines` - Whether the offset is into `.debug_line_str`.
-    /// * `at` - The offset.
-    ///
-    /// # Returns
-    ///
-    /// The string, or `None` when [`string_at`] reads none or a budget is
-    /// spent. The search for its end is work each time it is not shared.
-    fn at(&mut self, strings: &Strings<'_>, lines: bool, at: usize) -> Option<Arc<str>> {
-        if let Some(s) = self.interned.get(&(lines, at)) {
-            return Some(Arc::clone(s));
-        }
-        let section = if lines { strings.lines } else { strings.text };
-        let found = string_at(section, at);
-        let unended = section.len().saturating_sub(at).min(STRING_MAX);
-        if !self.works(found.as_deref().map_or(unended, str::len)) {
-            return None;
-        }
-        let found = found?;
-        self.intern_left = self.intern_left.checked_sub(found.len())?;
-        if !self.holds(STRING_HEAP.saturating_add(found.len())) {
-            return None;
-        }
-        let s: Arc<str> = Arc::from(found);
-        self.interned.insert((lines, at), Arc::clone(&s));
-        Some(s)
-    }
-
-    /// Takes `n` bytes of the copy budget.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Bytes about to be copied into the answer.
-    ///
-    /// # Returns
-    ///
-    /// Whether they fit; once one does not, none does again.
-    fn copy(&mut self, n: usize) -> bool {
-        match self.copy_left.checked_sub(n) {
-            Some(left) => {
-                self.copy_left = left;
-                true
-            }
-            None => {
-                self.copy_left = 0;
-                self.stopped = true;
-                false
-            }
-        }
-    }
-
-    /// Takes `n` bytes of the work budget.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Bytes about to be read again.
-    ///
-    /// # Returns
-    ///
-    /// Whether they fit; the walk stops at the first that do not.
-    fn works(&mut self, n: usize) -> bool {
-        let left = self.work_left.checked_sub(n);
-        self.work_left = left.unwrap_or(0);
-        self.stopped |= left.is_none();
-        left.is_some()
-    }
-
-    /// Takes `n` bytes when they fit above `floor`, and none otherwise.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Bytes about to be copied during the DIE walk.
-    /// * `floor` - Bytes reserved so gathered entries still resolve their types.
-    ///
-    /// # Returns
-    ///
-    /// Whether they fit; the walk goes on either way.
-    fn takes(&mut self, n: usize, floor: usize) -> bool {
-        let left = self.copy_left.checked_sub(n).filter(|&left| left >= floor);
-        self.copy_left = left.unwrap_or(self.copy_left);
-        left.is_some()
-    }
-
-    /// Takes `n` bytes while keeping at least `floor` bytes for type resolution.
-    ///
-    /// # Arguments
-    ///
-    /// * `n` - Bytes about to be copied during the DIE walk.
-    /// * `floor` - Bytes reserved so gathered entries still resolve their types.
-    ///
-    /// # Returns
-    ///
-    /// `true` when `n` fits above `floor`; otherwise marks the walk stopped.
-    fn copy_above(&mut self, n: usize, floor: usize) -> bool {
-        let fits = self.takes(n, floor);
-        self.stopped |= !fits;
-        fits
-    }
-
-    /// Whether the DIE walk budget is spent.
-    ///
-    /// # Returns
-    ///
-    /// `true` once [`Text::copy`], [`Text::copy_above`] or [`Text::works`]
-    /// refused.
-    fn spent(&self) -> bool {
-        self.stopped || self.copy_left == 0
-    }
-
-    /// Whether post-walk type resolution still has copy budget left.
-    ///
-    /// # Returns
-    ///
-    /// `true` while [`Text::copy_left`] is non-zero.
-    fn has_copy(&self) -> bool {
-        self.copy_left > 0
-    }
 }
 
 /// One attribute of an abbreviation: what it is and how it is encoded.
@@ -1863,42 +1510,6 @@ fn type_expr(
     }
 }
 
-/// Returns the heap bytes a type of the language takes beside itself: a box
-/// for each pointer and array.
-///
-/// # Arguments
-///
-/// * `ty` - The type.
-fn boxes_heap(mut ty: &TypeExpr) -> usize {
-    let mut heap = 0;
-    while let TypeExpr::Ptr(inner) | TypeExpr::Array(inner, _) = ty {
-        heap += size_of::<TypeExpr>();
-        ty = inner;
-    }
-    heap
-}
-
-/// Returns the heap bytes a type costs the answer beside its names, which the
-/// copy budget has.
-///
-/// # Arguments
-///
-/// * `ty` - The type.
-fn type_heap(ty: &UserType) -> usize {
-    TYPE_HEAP
-        + match ty {
-            UserType::Struct(s) => {
-                let fields = s.fields.values();
-                FIELDS_HEAP
-                    + fields
-                        .map(|f| FIELD_HEAP + boxes_heap(&f.ty))
-                        .sum::<usize>()
-            }
-            UserType::Enum(e) => e.values.len() * VALUE_HEAP,
-            UserType::Alias(to) => boxes_heap(to),
-        }
-}
-
 /// Adds a type to the answer when the walk's heap has room for it, in place of
 /// one of the same name an earlier unit stated.
 ///
@@ -2445,10 +2056,10 @@ pub struct Debug {
     /// elsewhere first, by name, then the defined ones by address.
     pub globals: Vec<Global>,
     /// Entries left out because the file stated more than its size allows the
-    /// walk to hold ([`HEAP_PER_FILE_BYTE`]).
+    /// walk to hold ([`budget::HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
     /// Whether the walk stopped before the end, as reading the rest costs more
-    /// than the file's size allows ([`WORK_PER_FILE_BYTE`]).
+    /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]).
     pub unread: bool,
 }
 
