@@ -85,10 +85,10 @@ use super::abi::{self, Conv, FASTCALL_X86, conv};
 use super::expr::reach::FramePointers;
 use super::expr::{
     Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty, UnOp, bare,
-    bitcast, either_width, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary,
-    without_addend,
+    bitcast, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary, without_addend,
 };
 use super::fcmp::FPred;
+use super::floats::float_lane;
 use super::helper::Helper;
 use super::liveness::{Fact, PastCalls, WHOLE};
 use super::{Ctx, callee_shape, literal_at};
@@ -1580,8 +1580,8 @@ fn float_bits(v: Expr, ty: Ty) -> Expr {
 /// Tells whether a value is integer bits by its own shape: a constant, an
 /// integer operation or load, or a general register.
 ///
-/// A variable whose type the text decides later, a parameter, a temporary,
-/// a slot's or a global's, may hold a float, so it is none.
+/// A variable whose type the text decides later, a parameter, a temporary or
+/// a slot's, may hold a float, so it is none.
 ///
 /// # Arguments
 ///
@@ -1591,53 +1591,21 @@ fn integer_bits(v: &Expr) -> bool {
         Expr::Const(_) | Expr::Sext(..) | Expr::Cond(_) => true,
         Expr::Bin(op, ..) => !op.is_float(),
         Expr::Helper(..) => !v.is_float(),
-        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => {
-            !matches!(ty, Ty::F32 | Ty::F64 | Ty::U128)
-        }
+        Expr::Deref(_, ty)
+        | Expr::Cast(_, ty, _)
+        | Expr::Bitcast(_, ty)
+        | Expr::Var(Key::Global(_, ty)) => !matches!(ty, Ty::F32 | Ty::F64 | Ty::U128),
         Expr::Var(Key::Reg(r)) => r.is_gpr(),
         Expr::Var(Key::A64(r)) => matches!(r, crate::isa::a64::Reg::X(_)),
         Expr::Var(Key::A32(r)) => matches!(r, crate::isa::a32::Reg::R(_)),
         Expr::Var(Key::Rv(r)) => matches!(r, crate::isa::rv::Reg::X(_)),
-        Expr::Var(Key::Param(_) | Key::Slot(_) | Key::Global(..) | Key::Tmp(_))
+        Expr::Var(Key::Param(_) | Key::Slot(_) | Key::Tmp(_))
         | Expr::Str(_)
         | Expr::Sp(_)
         | Expr::Un(..)
         | Expr::Ternary(..)
         | Expr::Call(..)
         | Expr::FConst(..) => false,
-    }
-}
-
-/// The width a scalar float expression already carries.
-///
-/// A bare register carries none: nothing in this function cleared the
-/// bits above an incoming value. A select carries a width when either
-/// arm does.
-///
-/// # Arguments
-///
-/// * `v` - The value a scalar float instruction reads.
-fn float_lane(v: &Expr) -> Option<u8> {
-    match v {
-        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
-            matches!(ty, Ty::F32 | Ty::F64).then_some(ty.bits())
-        }
-        Expr::Bin(op, l, r) if op.is_float() => Some(float_lane(l)?.max(float_lane(r)?)),
-        Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_lane(inner),
-        Expr::Ternary(_, a, b) => either_width(float_lane(a), float_lane(b)),
-        Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_lane),
-        Expr::Call(name, _) if name == "__lane_f32" => Some(32),
-        Expr::Call(name, _) if name == "__lane_f64" => Some(64),
-        Expr::Const(_)
-        | Expr::Var(_)
-        | Expr::Str(_)
-        | Expr::Sp(_)
-        | Expr::Bin(..)
-        | Expr::Un(..)
-        | Expr::Cond(_)
-        | Expr::Sext(..)
-        | Expr::Call(..)
-        | Expr::Helper(..) => None,
     }
 }
 
@@ -1653,7 +1621,9 @@ fn float_lane(v: &Expr) -> Option<u8> {
 /// * `v` - The value held before a wider read.
 fn lane_zeros_above(v: &Expr) -> bool {
     match v {
-        Expr::FConst(_, Ty::F32) | Expr::Deref(_, Ty::F32) => true,
+        Expr::FConst(_, Ty::F32) | Expr::Deref(_, Ty::F32) | Expr::Var(Key::Global(_, Ty::F32)) => {
+            true
+        }
         Expr::Un(UnOp::Neg | UnOp::Fabs, inner) => lane_zeros_above(inner),
         Expr::Bin(op, l, r) if op.is_float() => {
             float_lane(l) == Some(32) && float_lane(r) == Some(32) && lane_zeros_above(l)

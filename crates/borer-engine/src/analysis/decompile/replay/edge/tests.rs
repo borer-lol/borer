@@ -379,7 +379,7 @@ fn an_equality_of_a_global_is_tried_from_memory() {
     ];
     let p = with_data(&code);
     agrees(&p, 0x1000);
-    let g = Key::Global(0x2000, 32);
+    let g = Key::Global(0x2000, Ty::U32);
     let mut given = Vec::new();
     replayed_under(&p, 0x1000, 1, |_| {}, |w| given.clone_from(&w.assumes));
     assert_eq!(given, [None, Some((g, 5, WHOLE)), None]);
@@ -420,10 +420,14 @@ fn an_equality_holds_its_constant_at_the_variables_width() {
     let cases = [
         (
             image(Arch::X86_64, &dword),
-            Key::Global(0x2000, 32),
+            Key::Global(0x2000, Ty::U32),
             0xffff_ffff,
         ),
-        (image(Arch::X86, &word), Key::Global(0x2000, 16), 0xffff),
+        (
+            image(Arch::X86, &word),
+            Key::Global(0x2000, Ty::U16),
+            0xffff,
+        ),
     ];
     for (p, g, ones) in cases {
         agrees(&p, 0x1000);
@@ -431,7 +435,7 @@ fn an_equality_holds_its_constant_at_the_variables_width() {
         replayed_under(&p, 0x1000, 1, |_| {}, |w| given.clone_from(&w.assumes));
         assert_eq!(given, [None, Some((g, ones, WHOLE)), None]);
     }
-    let g = Key::Global(0x2000, 32);
+    let g = Key::Global(0x2000, Ty::U32);
     let wide = |w: &mut Witness| w.assumes[1] = Some((g, u64::MAX, WHOLE));
     let r = replayed_under(&image(Arch::X86_64, &dword), 0x1000, 1, |_| {}, wide);
     let places: Vec<_> = r.wrong().iter().map(|d| d.place.clone()).collect();

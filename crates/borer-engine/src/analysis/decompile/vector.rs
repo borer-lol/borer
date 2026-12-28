@@ -1384,15 +1384,14 @@ fn operand(e: &Expr, want: Vt, n: &Names<'_>) -> String {
             };
             return format!("*({name}*){at}");
         }
-        Expr::Deref(a, Ty::F32 | Ty::F64) => {
-            let bits = if matches!(e, Expr::Deref(_, Ty::F32)) {
-                Ty::U32
-            } else {
-                Ty::U64
-            };
-            format!("({word}){}", Expr::Deref(a.clone(), bits).render(n))
+        Expr::Deref(_, ty @ (Ty::F32 | Ty::F64))
+        | Expr::Var(Key::Global(_, ty @ (Ty::F32 | Ty::F64))) => {
+            let bits = e.clone().load_as(Ty::from_bits(ty.bits()));
+            format!("({word}){}", bits.render(n))
         }
-        Expr::Var(Key::Global(_, 128) | Key::Tmp(_) | Key::A64(a64::Reg::V(_))) if want.whole => {
+        Expr::Var(Key::Global(_, Ty::U128) | Key::Tmp(_) | Key::A64(a64::Reg::V(_)))
+            if want.whole =>
+        {
             e.render(n)
         }
         Expr::Var(Key::Reg(r)) if want.whole && r.is_xmm() => e.render(n),
@@ -1433,30 +1432,27 @@ fn operand(e: &Expr, want: Vt, n: &Names<'_>) -> String {
 /// * `e` - The expression.
 fn float_elem(e: &Expr) -> Option<Elem> {
     match e {
-        Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32, _)
-        | Expr::Bitcast(_, Ty::F32)
-        | Expr::FConst(_, Ty::F32) => Some(Elem::F32),
-        Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64, _)
-        | Expr::Bitcast(_, Ty::F64)
-        | Expr::FConst(_, Ty::F64) => Some(Elem::F64),
+        Expr::Deref(_, ty)
+        | Expr::Cast(_, ty, _)
+        | Expr::Bitcast(_, ty)
+        | Expr::FConst(_, ty)
+        | Expr::Var(Key::Global(_, ty)) => match ty {
+            Ty::F32 => Some(Elem::F32),
+            Ty::F64 => Some(Elem::F64),
+            Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => None,
+        },
         Expr::Bin(op, l, r) if op.is_float() => float_elem(l).or_else(|| float_elem(r)),
         Expr::Un(_, inner) => float_elem(inner),
         Expr::Ternary(_, a, b) => float_elem(a).or_else(|| float_elem(b)),
         Expr::Const(_)
-        | Expr::FConst(..)
         | Expr::Var(_)
         | Expr::Str(_)
         | Expr::Sp(_)
         | Expr::Call(..)
         | Expr::Helper(..)
-        | Expr::Cast(..)
-        | Expr::Bitcast(..)
         | Expr::Sext(..)
         | Expr::Bin(..)
-        | Expr::Cond(_)
-        | Expr::Deref(..) => None,
+        | Expr::Cond(_) => None,
     }
 }
 

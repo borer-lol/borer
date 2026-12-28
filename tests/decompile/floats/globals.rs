@@ -1,0 +1,120 @@
+//! A global a function reads and writes both as a float and as an integer.
+//!
+//! The text declares it once, at its first access. An access of the other type
+//! goes through its address, since C would convert the number the name holds.
+
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+
+use crate::decompiled::{decompiled, program64_with_data};
+
+/// Decompiles the function at `0x140001000` of a program with 16 writable bytes
+/// at `0x140002000`.
+///
+/// # Arguments
+///
+/// * `code` - The function's code.
+fn text_of(code: &[u8]) -> String {
+    let mut p = program64_with_data(code, &[0; 16]);
+    p.sections[1].writable = true;
+    decompiled(&p, 0x1_4000_1000)
+}
+
+/// The bits of a `double` global and of a `float` one are read through the
+/// address, never as the number.
+#[test]
+fn an_integer_read_of_a_float_global_is_its_bits() {
+    let double = text_of(&[
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0x48, 0x8b, 0x05, 0xe9, 0x0f, 0x00, 0x00, // ASM: mov rax,[0x140002000]
+        0x48, 0x89, 0x41, 0x08, // ASM: mov [rcx+8],rax
+        0xc3, // ASM: ret
+    ]);
+    assert!(double.contains("double g64_140002000;"), "{double}");
+    assert!(
+        double.contains(" = *(uint64_t*)&g64_140002000;"),
+        "{double}"
+    );
+    let single = text_of(&[
+        0xf3, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movss xmm0,[0x140002000]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0xf3, 0x0f, 0x11, 0x01, // ASM: movss [rcx],xmm0
+        0x8b, 0x05, 0xea, 0x0f, 0x00, 0x00, // ASM: mov eax,[0x140002000]
+        0x89, 0x41, 0x04, // ASM: mov [rcx+4],eax
+        0xc3, // ASM: ret
+    ]);
+    assert!(single.contains("float g32_140002000;"), "{single}");
+    assert!(
+        single.contains(" = *(uint32_t*)&g32_140002000;"),
+        "{single}"
+    );
+}
+
+/// An integer stored to a global the function first reads as a `double` or a
+/// `float` is stored as its bits.
+#[test]
+fn an_integer_stored_to_a_float_global_is_its_bits() {
+    let double = text_of(&[
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0x48, 0x89, 0x15, 0xe9, 0x0f, 0x00, 0x00, // ASM: mov [0x140002000],rdx
+        0xc3, // ASM: ret
+    ]);
+    assert!(double.contains("double g64_140002000;"), "{double}");
+    assert!(
+        double.contains("*(uint64_t*)&g64_140002000 = a2;"),
+        "{double}"
+    );
+    let single = text_of(&[
+        0xf3, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movss xmm0,[0x140002000]
+        0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+        0xf3, 0x0f, 0x11, 0x01, // ASM: movss [rcx],xmm0
+        0x89, 0x15, 0xea, 0x0f, 0x00, 0x00, // ASM: mov [0x140002000],edx
+        0xc3, // ASM: ret
+    ]);
+    assert!(single.contains("float g32_140002000;"), "{single}");
+    assert!(single.contains("*(uint32_t*)&g32_140002000 = "), "{single}");
+}
+
+/// A global first read as an integer stays declared one, and a float read of it
+/// takes the `double` its bits are.
+#[test]
+fn a_float_read_of_an_integer_global_is_the_double_there() {
+    let text = text_of(&[
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // ASM: mov rax,[0x140002000]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xf2, 0x0f, 0x10, 0x05, 0xee, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x41, 0x08, // ASM: movsd [rcx+8],xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("uint64_t g64_140002000;"), "{text}");
+    assert!(text.contains("*(double*)&g64_140002000"), "{text}");
+}
+
+/// Two functions that each use a global at one type name it bare, each under its
+/// own declaration.
+#[test]
+fn a_global_read_at_one_type_keeps_its_name_and_declaration() {
+    let double = text_of(&[
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[0x140002000]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x05, 0xec, 0x0f, 0x00, 0x00, // ASM: movsd [0x140002000],xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(double.contains("double g64_140002000;"), "{double}");
+    assert!(!double.contains("&g64_140002000"), "{double}");
+    let integer = text_of(&[
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0x00, 0x00, // ASM: mov rax,[0x140002000]
+        0x48, 0x01, 0xc0, // ASM: add rax,rax
+        0x48, 0x89, 0x05, 0xef, 0x0f, 0x00, 0x00, // ASM: mov [0x140002000],rax
+        0xc3, // ASM: ret
+    ]);
+    assert!(integer.contains("uint64_t g64_140002000;"), "{integer}");
+    assert!(!integer.contains("&g64_140002000"), "{integer}");
+}

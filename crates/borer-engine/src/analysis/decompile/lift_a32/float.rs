@@ -9,8 +9,9 @@
 //! moves into the flags the conditions read.
 
 use super::super::expr::{Expr, Flags, FloatCast, Key, Op, Sign, Ty, UnOp, fold, mask, unary};
+use super::super::floats::float_lane;
 use super::super::helper::Helper;
-use super::super::lift_a64::mem::{as_integer_bits, bear_width, float_width, put_at};
+use super::super::lift_a64::mem::{as_integer_bits, bear_width, put_at};
 use super::super::round_to_int::RoundToInt;
 use super::{Lift, offset};
 use crate::isa::a32::{Block, Cvt, FpOp, FpUn, Insn, Op as AOp, PC, Reg, run};
@@ -48,7 +49,7 @@ pub(super) fn bits(r: Reg) -> u16 {
 /// * `x` - The value.
 /// * `t` - The float type, [`Ty::F32`] or [`Ty::F64`].
 fn as_float(x: Expr, t: Ty) -> Expr {
-    if x.is_float() || float_width(&x).is_some() || matches!(x, Expr::Var(_)) {
+    if x.is_float() || float_lane(&x).is_some() || matches!(x, Expr::Var(_)) {
         x
     } else {
         Expr::Bitcast(Box::new(x), t)
@@ -62,10 +63,10 @@ fn as_float(x: Expr, t: Ty) -> Expr {
 ///
 /// * `x` - The value.
 fn integer(x: Expr) -> Expr {
-    if let Expr::Deref(at, Ty::F32) = x {
-        return Expr::Deref(at, Ty::U32);
+    if x.load_ty() == Some(Ty::F32) {
+        return x.load_as(Ty::U32);
     }
-    if x.is_float() || float_width(&x).is_some() {
+    if x.is_float() || float_lane(&x).is_some() {
         as_integer_bits(x, 32)
     } else {
         x
@@ -247,7 +248,7 @@ impl Lift<'_, '_> {
             AOp::VmovCore { to_core, rt, sn } => {
                 if to_core {
                     let v = self.get(i, sn);
-                    let v = if v.is_float() || float_width(&v).is_some() {
+                    let v = if v.is_float() || float_lane(&v).is_some() {
                         as_integer_bits(v, 32)
                     } else {
                         v

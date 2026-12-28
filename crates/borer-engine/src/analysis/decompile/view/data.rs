@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::expr::{Key, tls_slot};
+use super::super::expr::{Key, Ty, tls_slot};
 use super::super::line::is_global_name;
 use crate::analysis::{Analysis, Overlay, reads};
 use crate::program::{BinaryFormat, Program};
@@ -114,7 +114,7 @@ pub(super) fn candidate_data(
 ) -> BTreeMap<String, Option<u64>> {
     let (by, noted) = reads::unnoted(|| {
         let names = super::super::sites::standalone_names(program, analysis, overlay, entry);
-        let word_bits = u8::try_from(names.word.saturating_mul(8)).unwrap_or(64);
+        let word = Ty::from_bits(u8::try_from(names.word.saturating_mul(8)).unwrap_or(64));
         let mut by: BTreeMap<String, Option<u64>> = BTreeMap::new();
         let mut noted = Vec::new();
         for &v in refs {
@@ -130,7 +130,7 @@ pub(super) fn candidate_data(
                 record_data(&mut by, spelled, v);
             }
             if tls_slot(v).is_none() {
-                let key_name = names.key(Key::Global(v, word_bits));
+                let key_name = names.key(Key::Global(v, word));
                 record_data(&mut by, &key_name, v);
             }
         }

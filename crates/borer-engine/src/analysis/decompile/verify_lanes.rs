@@ -79,7 +79,7 @@ pub(super) fn wide<M: Bench>(
             let at = eval(addr, st, reads, d)? & low(st.width);
             at_rest(at, reads)
         }
-        Expr::Var(Key::Global(at, 128)) => at_rest(*at, reads),
+        Expr::Var(Key::Global(at, Ty::U128)) => at_rest(*at, reads),
         Expr::Var(Key::Tmp(id)) => wide(st.temps.get(id)?, st, reads, d),
         Expr::Call(name, args) => {
             packed(name, args, st, reads, d).or_else(|| eval(e, st, reads, d).map(u128::from))

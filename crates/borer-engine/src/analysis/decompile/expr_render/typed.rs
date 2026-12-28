@@ -32,11 +32,11 @@ impl Names<'_> {
     /// # Arguments
     ///
     /// * `addr` - The global's address.
-    /// * `bits` - The access width in bits.
-    fn types_global(&self, addr: u64, bits: u8) -> bool {
-        let (name, prec) = self.global(addr, bits);
+    /// * `ty` - The access type.
+    fn types_global(&self, addr: u64, ty: Ty) -> bool {
+        let (name, prec) = self.global(addr, ty);
         prec < ATOM
-            || globals::table_at(self.program, addr, u64::from(bits) / 8).is_some()
+            || globals::table_at(self.program, addr, ty).is_some()
             || is_ident(&name) && self.import_at(addr).is_none_or(|import| import != name)
     }
 }
@@ -122,11 +122,10 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
     let word = n.map_or(64, Names::word_bits);
     match e {
         Expr::Const(v) => literal(*v, word),
-        Expr::Var(Key::Global(addr, bits))
-            if Ty::from_bits(*bits).bits() == word
-                || n.is_none_or(|n| n.types_global(*addr, *bits)) =>
+        Expr::Var(Key::Global(addr, ty))
+            if ty.bits() == word || n.is_none_or(|n| n.types_global(*addr, *ty)) =>
         {
-            stored(Ty::from_bits(*bits))
+            stored(*ty)
         }
         Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Call(..) => unsigned(word),
         Expr::FConst(_, ty) | Expr::Deref(_, ty) | Expr::Bitcast(_, ty) => stored(*ty),
