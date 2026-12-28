@@ -11,7 +11,7 @@ use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Program;
 
-use crate::decompiled::{decompiled, program64, replays_clean, runs_agree};
+use crate::decompiled::{decompiled, program64, program64_with_data, replays_clean, runs_agree};
 
 /// Decompiles the function at the start of `p` and requires its text to
 /// agree with the machine on every block.
@@ -167,6 +167,80 @@ fn a_whole_read_outlives_the_register_that_keeps_its_low_dword() {
         replayed(&p);
         runs_agree(&p, 0x1_4000_1000);
     }
+}
+
+/// A compare of a load through a computed frame address is taken before the
+/// slot it may read is written for a join.
+///
+/// `movsxd rax,[rsp+rcx*4+0x10]` with `ecx` of 1 reads `[rsp+0x14]`, which
+/// `mov [rsp+0x14],r8d` replaces before `cmp rax,r9; jl`. For `edx` of 6,
+/// `r8d` of 100 and `r9` of 10 the binary returns 103, and the text that
+/// read the frame in the condition returned 12.
+///
+/// # Panics
+///
+/// When the text disagrees with its binary.
+#[test]
+fn a_compare_of_a_frame_load_is_taken_before_the_slot_it_reads_is_written() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xd1, 0xea, // ASM: shr edx,1
+        0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+0x10],edx
+        0x89, 0x54, 0x24, 0x14, // ASM: mov [rsp+0x14],edx
+        0x83, 0xe1, 0x01, // ASM: and ecx,1
+        0x48, 0x63, 0x44, 0x8c, 0x10, // ASM: movsxd rax,[rsp+rcx*4+0x10]
+        0x41, 0x89, 0xc2, // ASM: mov r10d,eax
+        0x44, 0x89, 0x44, 0x24, 0x14, // ASM: mov [rsp+0x14],r8d
+        0x4c, 0x39, 0xc8, // ASM: cmp rax,r9
+        0x7c, 0x0e, // ASM: jl +0xe
+        0x41, 0xba, 0x05, 0x00, 0x00, 0x00, // ASM: mov r10d,5
+        0xc7, 0x44, 0x24, 0x14, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x14],7
+        0x44, 0x89, 0xd0, // ASM: mov eax,r10d
+        0x03, 0x44, 0x24, 0x14, // ASM: add eax,[rsp+0x14]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    replayed(&p);
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// A switch on a register compared at 32 bits reads the name of the
+/// register that keeps its low dword.
+///
+/// `mov [r8],ecx` between the table's load and `jmp r9` writes the load
+/// out, so the index is the `eax` the check compared, and `r11d` holds it
+/// for the arm two cases share.
+///
+/// # Panics
+///
+/// When the text disagrees with its binary, or the switch computes the sum
+/// again.
+#[test]
+fn a_switch_on_a_dword_reads_the_register_that_keeps_it() {
+    let code = [
+        0x8d, 0x04, 0x11, // ASM: lea eax,[rcx+rdx]
+        0x41, 0x89, 0xc3, // ASM: mov r11d,eax
+        0x83, 0xf8, 0x02, // ASM: cmp eax,2
+        0x77, 0x24, // ASM: ja 0x14000102f
+        0x4c, 0x8d, 0x15, 0xee, 0x0f, 0x00, 0x00, // ASM: lea r10,[0x140002000]
+        0x4d, 0x63, 0x0c, 0x82, // ASM: movsxd r9,[r10+rax*4]
+        0x4d, 0x01, 0xd1, // ASM: add r9,r10
+        0x41, 0x89, 0x08, // ASM: mov [r8],ecx
+        0x41, 0xff, 0xe1, // ASM: jmp r9
+        0x41, 0xbb, 0x05, 0x00, 0x00, 0x00, // ASM: mov r11d,5  (0x14000101f)
+        0x44, 0x89, 0xd8, // ASM: mov eax,r11d  (0x140001025)
+        0xc3, // ASM: ret
+        0xb8, 0x09, 0x00, 0x00, 0x00, // ASM: mov eax,9  (0x140001029)
+        0xc3, // ASM: ret
+        0x31, 0xc0, // ASM: xor eax,eax  (0x14000102f)
+        0xc3, // ASM: ret
+    ];
+    let arms = [0x1_4000_101f, 0x1_4000_1025, 0x1_4000_1029];
+    let p = program64_with_data(&code, &crate::rel32_entries(0x1_4000_2000, &arms));
+    replayed(&p);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    let named = |l: &str| l.contains("switch (") && l.contains("r11");
+    assert!(text.lines().any(named), "{text}");
 }
 
 /// A frame read through an index that may wrap the address space reads
