@@ -42,6 +42,7 @@ use crate::program::{BinaryFormat, Program};
 mod frame;
 mod guess;
 pub(super) mod helpers;
+pub(super) mod room;
 pub(super) mod seeds;
 mod sets;
 mod sites;
@@ -55,6 +56,7 @@ use helpers::{
     epilog_helper_name, exits_on_status_name, frame_helper_name, gap_jump, is_noreturn_name,
     note_call, panic_helper_name, prints_assert_banner, refcount_helper_name,
 };
+use room::{Room, ahead, code_bytes};
 use seeds::{got_base, mapped_range, pointer_seeds, record_table_refs, reloc_seeds};
 use sets::{AddrSet, Covered, RelocSites, RelocWords};
 use sites::{ArgExt, call_arg_consts, class_registration, straight_line_before, widened_args};
@@ -121,7 +123,8 @@ const WAVE_MIN: usize = 64;
 /// committed occupy. The gap round of a borer.exe whose headers named no
 /// function walked 113,501 padding seeds in one wave, 86 million decoded
 /// instructions held at once, nine gigabytes; a walk through code with no
-/// declared starts runs to its cap, so a batch is a few walks per core.
+/// declared starts runs to its cap, so a batch is a few walks per core, and
+/// the lanes hold no more of it than [`ahead`] says.
 const WAVE_BATCH: usize = 64;
 
 /// Cap on the guessed seeds of one round: pointers, padding and gaps.
@@ -438,16 +441,11 @@ struct Registration {
 ///
 /// # Returns
 ///
-/// [`FUEL_PER_CODE_BYTE`] per executable file byte, clamped to
-/// [`FUEL_MIN`]..=[`FUEL_MAX`].
+/// [`FUEL_PER_CODE_BYTE`] per byte of code in the file ([`code_bytes`]),
+/// clamped to [`FUEL_MIN`]..=[`FUEL_MAX`].
 pub(super) fn fuel_for(program: &Program) -> u64 {
-    let code: u64 = program
-        .sections
-        .iter()
-        .filter(|s| s.executable)
-        .map(|s| s.file_size)
-        .sum();
-    code.saturating_mul(FUEL_PER_CODE_BYTE)
+    code_bytes(program)
+        .saturating_mul(FUEL_PER_CODE_BYTE)
         .clamp(FUEL_MIN, FUEL_MAX)
 }
 
@@ -560,6 +558,8 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     }
     let mut st = WalkState {
         worker: Worker::new(program, bitness, fuel_for(program)),
+        room: Room::of(program),
+        ahead: ahead(program),
         lanes: lanes.min(WAVE_BATCH),
         starts,
         declared: seeds.clone(),
@@ -628,12 +628,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         .function_ranges
         .iter()
         .fold(0u64, |n, r| n.saturating_add(r.1.saturating_sub(r.0)));
-    let code = program
-        .sections
-        .iter()
-        .filter(|s| s.executable)
-        .fold(0u64, |n, s| n.saturating_add(s.file_size));
-    let guess_gaps = declared.saturating_mul(4) < code;
+    let guess_gaps = declared.saturating_mul(4) < code_bytes(program);
     for round in 0..GAP_ROUNDS_MAX {
         let (pad_seeds, gap_seeds) = st.gap_seeds(guess_gaps);
         if pad_seeds.is_empty() && gap_seeds.is_empty() {
@@ -1020,8 +1015,11 @@ struct Lanes<'scope> {
 struct Lane {
     /// The entries of its stripe of a batch and the budget to walk them on.
     stripe: Sender<(Vec<u64>, u64)>,
-    /// Its walks of that stripe, in order, each with the budget it spent.
-    walked: Receiver<Vec<(Walked, u64)>>,
+    /// Its walks of that stripe, in order, each with the budget it spent;
+    /// `None` from the one that spent the last of it on. A guess that ran
+    /// too long holds nothing ([`Walked::overlong`]) and leaves the budget
+    /// as it was.
+    walked: Receiver<Vec<Option<(Walked, u64)>>>,
 }
 
 impl<'scope> Lanes<'scope> {
@@ -1061,10 +1059,14 @@ impl<'scope> Lanes<'scope> {
                     worker.fuel = budget;
                     let walk = |&entry: &u64| {
                         let left = worker.fuel;
-                        let walked = walk_capped(&mut worker, entry, known);
-                        (walked, left - worker.fuel)
+                        let walked = (left > 0).then(|| walk_capped(&mut worker, entry, known))?;
+                        let spent = left - worker.fuel;
+                        if walked.overlong {
+                            worker.fuel = left;
+                        }
+                        (worker.fuel > 0).then_some((walked, spent))
                     };
-                    let out: Vec<(Walked, u64)> = entries.iter().map(walk).collect();
+                    let out: Vec<Option<(Walked, u64)>> = entries.iter().map(walk).collect();
                     if done.send(out).is_err() {
                         break;
                     }
@@ -1084,8 +1086,8 @@ impl<'scope> Lanes<'scope> {
     ///
     /// * `batch` - The entries.
     /// * `threads` - How many lanes walk it; at most the lanes there are.
-    /// * `budget` - What each lane may spend on its stripe: what the pass
-    ///   has left now, of which [`WalkState::land`] charges each walk.
+    /// * `budget` - What each lane may spend on its stripe: at most what the
+    ///   pass has left now, of which [`WalkState::land`] charges each walk.
     ///
     /// # Returns
     ///
@@ -1114,7 +1116,7 @@ impl<'scope> Lanes<'scope> {
     /// # Returns
     ///
     /// Per entry, its walk and the budget the walk spent on its lane, or
-    /// `None` where a lane failed.
+    /// `None` where a lane failed or its budget did not cover the walk.
     fn recv(&self, len: usize, threads: usize, sent: &[bool]) -> Vec<Option<(Walked, u64)>> {
         let mut slots: Vec<Option<(Walked, u64)>> = (0..len).map(|_| None).collect();
         for ((t, lane), &sent) in self.lanes.iter().enumerate().zip(sent) {
@@ -1122,7 +1124,7 @@ impl<'scope> Lanes<'scope> {
                 continue;
             };
             for (slot, w) in slots.iter_mut().skip(t).step_by(threads).zip(walked) {
-                *slot = Some(w);
+                *slot = w;
             }
         }
         slots

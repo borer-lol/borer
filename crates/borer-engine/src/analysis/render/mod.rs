@@ -412,12 +412,13 @@ pub(super) fn each_instruction(
     }
 }
 
-/// Warns that the function walk ran out of its instruction budget.
+/// Warns that the function walk ran out of its budget: the instructions it
+/// may decode, or what it may keep.
 ///
 /// An answer built on the walk carries it when [`Analysis::incomplete`]
 /// is set: functions past it were never found, so a list, a caller count
 /// or an xref may be short.
-pub const INCOMPLETE_NOTE: &str = "# warning: analysis incomplete, instruction budget exhausted: functions past it were not discovered, so lists, callers and xrefs may be short";
+pub const INCOMPLETE_NOTE: &str = "# warning: analysis incomplete, discovery budget exhausted: functions past it were not discovered, so lists, callers and xrefs may be short";
 
 /// Returns [`INCOMPLETE_NOTE`] followed by a newline when `incomplete` is set,
 /// or an empty string when the walk finished within its budget.

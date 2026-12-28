@@ -131,6 +131,7 @@ fn a_noreturn_mark_without_evidence_goes() {
         covered: std::collections::BTreeMap::new(),
         data: std::collections::BTreeMap::new(),
         fuel: 1 << 20,
+        room: crate::analysis::functions::room::Room::of(&p),
         incomplete: false,
         imports: &imports,
     };

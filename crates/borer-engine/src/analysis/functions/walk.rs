@@ -15,6 +15,7 @@ use super::guess::{
 use super::helpers::{
     CHKSTK_X86, call_lands, call_slot, epilog_helper_name, exits_with_status, frame_helper_name,
 };
+use super::room::{Room, block_records};
 use super::seeds::{DataRef, record_data_refs};
 use super::sets::{AddrSet, Covered, RelocSites};
 use super::tables::{ResolvedTable, resolve_jump_table};
@@ -32,6 +33,7 @@ use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, FlowControl, Instruction, Mnemonic, OpKind, Register, immediate_dword,
 };
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 use smallvec::SmallVec;
 
@@ -132,6 +134,30 @@ pub(super) struct Walked {
     pub(super) slot_thunk: bool,
 }
 
+impl Walked {
+    /// Returns the walk without what it found, for one that is rejected
+    /// whatever that is.
+    fn emptied(self) -> Self {
+        Walked {
+            func: Function {
+                blocks: Vec::new(),
+                callees: Vec::new(),
+                ..self.func
+            },
+            recs: Vec::new(),
+            data_refs: Vec::new(),
+            tables: Vec::new(),
+            indexed: BTreeSet::new(),
+            calls: Called::default(),
+            followed: BTreeSet::new(),
+            followed_calls: BTreeSet::new(),
+            found_noreturn: BTreeSet::new(),
+            found_noreturn_weak: BTreeSet::new(),
+            ..self
+        }
+    }
+}
+
 /// What one walk read off the direct calls and tail jumps it decoded.
 #[derive(Default)]
 pub(super) struct Called {
@@ -199,6 +225,11 @@ pub(super) struct WalkState<'a> {
     /// The pass's own walker, whose budget is the budget across all
     /// functions.
     pub(super) worker: Worker<'a>,
+    /// What the functions kept may still hold.
+    pub(super) room: Room,
+    /// Most instructions the lanes walk of one batch before it is committed
+    /// ([`super::room::ahead`]).
+    pub(super) ahead: u64,
     /// Most threads a wave's batches are walked on. What the pass finds
     /// does not depend on it ([`WalkState::land`]).
     pub(super) lanes: usize,
@@ -1104,10 +1135,13 @@ impl WalkState<'_> {
                 self.worker.fuel = 0;
             }
             let threads = lanes.lanes.len().min(batch.len());
-            let sent = (batch.len() >= WAVE_MIN && threads > 1).then(|| Ahead {
-                batch,
-                threads,
-                sent: lanes.send(batch, threads, self.worker.fuel),
+            let sent = (batch.len() >= WAVE_MIN && threads > 1).then(|| {
+                let budget = self.worker.fuel.min(self.ahead / from_usize(threads));
+                Ahead {
+                    batch,
+                    threads,
+                    sent: lanes.send(batch, threads, budget),
+                }
             });
             if let Some(prev) = ahead.take() {
                 self.land(&prev, known, lanes);
@@ -1130,16 +1164,14 @@ impl WalkState<'_> {
     /// each charged to the pass's one budget as a single walker would have
     /// spent it.
     ///
-    /// A lane walks its share of a batch from the budget left when the
-    /// batch was handed out, which is never less than what is left when a
-    /// walk's turn comes here: the batches before it, and the walks before
-    /// it in its own batch, are charged first. A walk sees its budget only
-    /// when it runs out, so one that spent less than what is left is the
-    /// walk this walker would have made, and is kept and charged. Any other
-    /// (it reached what is left, or its lane did not return it) is walked
-    /// again here from what is left: the walk the budget cuts short, and
-    /// after it the walks that never start, are a single walker's own. So
-    /// what the pass finds does not depend on how many lanes walked.
+    /// A walk sees its budget only when it runs out, and a lane returns no
+    /// walk that spent the last of the lane's own, so one that spent less
+    /// than what is left here is the walk this walker would have made, and
+    /// is kept and charged. Any other (it reached what is left, or its lane
+    /// did not return it) is walked again here from what is left: the walk
+    /// the budget cuts short, and after it the walks that never start, are a
+    /// single walker's own. So what the pass finds does not depend on how
+    /// many lanes walked.
     ///
     /// # Arguments
     ///
@@ -1174,7 +1206,8 @@ impl WalkState<'_> {
     /// call, and the function it enters listed no reference from it.
     ///
     /// A walk the spent fuel never let start decoded nothing and records
-    /// nothing: its entry is not done, so a first walk held for it stays.
+    /// nothing: its entry is not done, so a first walk held for it stays. So
+    /// it is with one there is no room for, which spends the fuel left.
     ///
     /// # Arguments
     ///
@@ -1189,6 +1222,12 @@ impl WalkState<'_> {
                 eprintln!("seed {entry:#x} rejected: {why}");
             }
             self.rejected.insert(entry);
+            return;
+        }
+        let records =
+            block_records(&walked.func) + walked.calls.sites.len() + walked.data_refs.len();
+        if !self.room.keep(entry, records) {
+            self.worker.fuel = 0;
             return;
         }
         if self.guessed.contains(&entry) {
@@ -1234,23 +1273,7 @@ impl WalkState<'_> {
             slot_thunk: _,
         } = walked;
         self.handlers.extend(far_handlers);
-        let evict: Vec<u64> = near_handlers
-            .iter()
-            .copied()
-            .filter(|r| *r != entry && self.accepted_guesses.contains(r) && self.done.contains(*r))
-            .collect();
-        if !evict.is_empty() {
-            if trace_seeds() {
-                for r in &evict {
-                    eprintln!("seed {r:#x} evicted: a handler of {entry:#x}");
-                }
-            }
-            self.forget(&evict);
-            for r in &evict {
-                self.rejected.insert(*r);
-                self.starts.remove(*r);
-            }
-        }
+        self.evict_handlers(entry, &near_handlers);
         self.handlers.extend(near_handlers);
         self.done.insert(entry);
         self.track(entry, &func, &followed, &followed_calls);
@@ -1305,6 +1328,33 @@ impl WalkState<'_> {
 
         self.queue.extend(func.callees.iter().copied());
         self.functions.push(func);
+    }
+
+    /// Takes back each guess kept at one of a function's own handlers, made
+    /// before the function was found.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    /// * `near_handlers` - Its handlers.
+    fn evict_handlers(&mut self, entry: u64, near_handlers: &BTreeSet<u64>) {
+        let evict: Vec<u64> = near_handlers
+            .iter()
+            .copied()
+            .filter(|r| *r != entry && self.accepted_guesses.contains(r) && self.done.contains(*r))
+            .collect();
+        if !evict.is_empty() {
+            if trace_seeds() {
+                for r in &evict {
+                    eprintln!("seed {r:#x} evicted: a handler of {entry:#x}");
+                }
+            }
+            self.forget(&evict);
+            for r in &evict {
+                self.rejected.insert(*r);
+                self.starts.remove(*r);
+            }
+        }
     }
 
     /// Appends one reference site to [`Self::xrefs`] ([`add_site`]).
@@ -1395,7 +1445,8 @@ pub(super) struct Known<'a> {
 
 /// [`walk_function`] with a guessed entry held to [`GUESS_WALK_MAX`]
 /// instructions: a walk that reaches it is marked [`Walked::overlong`], and
-/// only what it decoded is charged to the worker's budget.
+/// only what it decoded is charged to the worker's budget. Such a guess is
+/// always rejected ([`WalkState::commit`]), so what it found is dropped here.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1416,7 +1467,7 @@ pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>
         let left = worker.fuel;
         worker.fuel = budget - (allowed - left);
         w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
-        w
+        if w.overlong { w.emptied() } else { w }
     } else {
         walk_function(worker, entry, known, extra)
     };

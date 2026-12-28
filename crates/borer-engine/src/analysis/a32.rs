@@ -38,6 +38,7 @@ mod returns;
 mod tests;
 
 use super::functions::helpers::{exits_on_status_name, is_noreturn_name};
+use super::functions::room::Room;
 use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
 use super::{Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, seeds};
 use crate::isa::a32::{
@@ -1521,7 +1522,10 @@ struct Walks<'a> {
     data: BTreeMap<u64, (u64, bool)>,
     /// Instructions left to decode.
     fuel: u64,
-    /// Whether the fuel ran out, or the cancel flag in force was raised.
+    /// What the walks may still keep.
+    room: Room,
+    /// Whether the fuel or the room ran out, or the cancel flag in force was
+    /// raised.
     incomplete: bool,
     /// The imports by slot address.
     imports: &'a BTreeMap<u64, &'a str>,
@@ -1574,7 +1578,8 @@ impl Walks<'_> {
     }
 
     /// Records a walk: spends its fuel, marks its bytes covered and queues
-    /// the functions it calls.
+    /// the functions it calls. One there is no room for ends the walks as
+    /// spent fuel does.
     ///
     /// # Arguments
     ///
@@ -1583,6 +1588,11 @@ impl Walks<'_> {
     /// * `queue` - Takes the callees not yet walked.
     fn keep(&mut self, e: u64, w: Walked, queue: &mut Vec<u64>) {
         self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
+        if !self.room.keep(e, w.seen.len()) {
+            self.fuel = 0;
+            self.incomplete = true;
+            return;
+        }
         for &c in &w.callees {
             if self.starts.insert(c) || !self.walked.contains_key(&c) {
                 queue.push(c);
@@ -1795,6 +1805,7 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         covered: BTreeMap::new(),
         data: BTreeMap::new(),
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
         imports: &imports,
     };

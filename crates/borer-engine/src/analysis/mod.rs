@@ -1547,8 +1547,8 @@ pub struct Analysis {
     pub library_names: libnames::LibraryNames,
     /// What each pack script ran to and named ([`crate::script`]).
     pub pack_scripts: Vec<crate::script::PackScript>,
-    /// The instruction fuel ran out before the walk finished, or the cancel
-    /// flag in force stopped it ([`Analysis::try_compute_with`] then hands
+    /// The instruction fuel or the room for what the walks keep ran out before
+    /// they finished, or the cancel flag in force stopped them ([`Analysis::try_compute_with`] then hands
     /// out no analysis).
     pub incomplete: bool,
     /// Entries of the functions discovery found never return: by name, by

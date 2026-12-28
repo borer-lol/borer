@@ -6,10 +6,12 @@
 //! [`VISITED_KEPT`] entries between walks, few decoders open, and
 //! reads overlapping sections as every other lane does.
 
+use super::room::{block_records, code_bytes};
 use super::sets::AddrSet;
 use super::walk::{CANCEL_STEPS, Known, VISITED_KEPT, Worker, walk_capped};
 use super::{
-    Analysis, BlockTerm, Cursors, Lanes, OPEN_CURSORS_MAX, decode_at, decode_block, discover,
+    Analysis, BlockTerm, Cursors, GUESS_WALK_MAX, Lanes, OPEN_CURSORS_MAX, decode_at, decode_block,
+    discover,
 };
 use crate::analysis::reads::Handle;
 use crate::cancel::Cancel;
@@ -47,6 +49,128 @@ fn sled(leaves: u32, nops: usize) -> Program {
     let size = u64::try_from(bytes.len() - 0x1000).expect("a small image");
     let text = Section::mapped(".text", 0x1000, 0x1000, size, false, true);
     Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), vec![text])
+}
+
+/// Functions that share one long run stop being kept once they hold more
+/// than the code can say unshared, and the analysis says it is incomplete.
+///
+/// Each of 200 functions jumps into one run of 20,000 conditional branches,
+/// every one to the instruction after it. 84 KB of code allow 1,048,576
+/// records. On arm and RISC-V one is an instruction, here a block with two
+/// successors at most, and the walks start at the last function.
+///
+/// # Panics
+///
+/// When more is kept, or the cut is not told.
+#[test]
+fn functions_sharing_a_run_stop_at_the_room_there_is() {
+    const LEAVES: u32 = 200;
+    const LAST: u64 = 0x1000 + 4 * 199;
+    let arm64: fn(u32) -> u32 = |off| 0x1400_0000 | (off / 4); // ASM: b run
+    let arm: fn(u32) -> u32 = |off| 0xea00_0000 | ((off / 4).wrapping_sub(2) & 0xff_ffff); // ASM: b run
+    let riscv: fn(u32) -> u32 = |off| (off << 20) | 0x6f; // ASM: j run
+    for (arch, jump, next, ret, first) in [
+        (Arch::Arm64, arm64, 0x5400_0020, 0xd65f_03c0, 0x1000), // ASM: b.eq next; ret
+        (Arch::Arm, arm, 0x0aff_ffff, 0xe12f_ff1e, LAST),       // ASM: beq next; bx lr
+        (Arch::RiscV64, riscv, 0x0005_0263, 0x0000_8067, LAST), // ASM: beqz a0, next; ret
+    ] {
+        let bytes: Vec<u8> = (0..LEAVES)
+            .map(|k| jump(4 * (LEAVES - k)))
+            .chain(std::iter::repeat_n(next, 20_000))
+            .chain([ret])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let size = u64::try_from(bytes.len()).expect("a small image");
+        let text = Section::mapped(".text", 0x1000, 0, size, false, true);
+        let mut p = Program::raw(bytes, arch, 0, Some(0x1000), vec![text]);
+        p.symbols = (0..u64::from(LEAVES))
+            .map(|k| Symbol {
+                name: format!("leaf_{k}"),
+                addr: 0x1000 + 4 * k,
+                kind: SymbolKind::Export,
+            })
+            .collect();
+        let a = Analysis::compute(&p);
+        let kept: usize = a.functions.iter().map(block_records).sum();
+        assert!(a.incomplete, "{arch:?}");
+        assert!(a.function(first).is_some(), "{arch:?}");
+        assert!(kept <= 3 << 20, "{arch:?}: {kept}");
+    }
+}
+
+/// Functions of one instruction stop being kept too: each holds more than
+/// its one block.
+///
+/// Two sections map 60,000 `ret`s, each declared a function. The code allows
+/// 1,048,576 records, and a function counts for nine.
+///
+/// # Panics
+///
+/// When more functions are kept, or the cut is not told.
+#[test]
+fn tiny_functions_stop_at_the_room_there_is() {
+    let sections = vec![
+        Section::mapped(".a", 0x1_0000, 0, 60_000, false, true),
+        Section::mapped(".b", 0x2_0000, 0, 60_000, false, true),
+    ];
+    let mut p = Program::raw(vec![0xc3; 60_000], Arch::X86_64, 0, None, sections); // ASM: ret
+    p.function_ranges = [0x1_0000, 0x2_0000]
+        .into_iter()
+        .flat_map(|at| (at..at + 60_000).map(|va| (va, va + 1)))
+        .collect();
+    let a = Analysis::compute(&p);
+    assert!(a.incomplete);
+    assert_eq!(a.functions.len(), 116_508);
+}
+
+/// A lane hands back a guess that ran too long, holding nothing, and walks
+/// the next one of its stripe on the budget it had.
+///
+/// # Panics
+///
+/// When a guess is missing, or holds what its walk found.
+#[test]
+fn a_lane_hands_back_an_overlong_guess_empty() {
+    let p = sled(3, 100_000);
+    let batch = [0x1010, 0x1015, 0x101a];
+    let guessed = batch.into_iter().collect();
+    with_known(&p, |known| {
+        let known = Known {
+            guessed: &guessed,
+            ..*known
+        };
+        Handle::scope(|here| {
+            std::thread::scope(|scope| {
+                let lanes = Lanes::start(scope, 2, here, &p, 64, &known);
+                let sent = lanes.send(&batch, 2, GUESS_WALK_MAX);
+                let walks = lanes.recv(batch.len(), 2, &sent);
+                assert_eq!(walks.iter().flatten().count(), 3);
+                for (walked, spent) in walks.iter().flatten() {
+                    assert!(walked.overlong && *spent == GUESS_WALK_MAX);
+                    assert!(walked.recs.is_empty() && walked.func.blocks.is_empty());
+                }
+                lanes.stop();
+            });
+        });
+    });
+}
+
+/// Sections that map one stretch of the file count its bytes once.
+///
+/// # Panics
+///
+/// When a byte is counted twice, or one outside code is.
+#[test]
+fn code_mapped_twice_is_counted_once() {
+    let sections = vec![
+        Section::mapped(".a", 0x1000, 0, 0x100, false, true),
+        Section::mapped(".b", 0x2000, 0, 0x100, false, true),
+        Section::mapped(".c", 0x3000, 0x80, 0x100, false, true),
+        Section::mapped(".d", 0x4000, 0x200, 0x1000, false, true),
+        Section::mapped(".data", 0x6000, 0x180, 0x40, true, false),
+    ];
+    let p = Program::raw(vec![0xc3; 0x300], Arch::X86_64, 0, None, sections); // ASM: ret
+    assert_eq!(code_bytes(&p), 0x180 + 0x100);
 }
 
 /// Discovery finds the same functions, cut at the same instruction, on one

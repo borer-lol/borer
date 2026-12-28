@@ -31,7 +31,8 @@
 //! across the cores and their results are the same whatever the order;
 //! they are committed in address order. A walk is held to [`WALK_MAX`]
 //! instructions, a guess to [`GUESS_WALK_MAX`], and all of them together
-//! to the fuel [`fuel_for`] gives the program.
+//! to the fuel [`fuel_for`] gives the program and to what they may keep
+//! ([`Room`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +40,7 @@ use super::refs::{self, Tracker};
 use super::switch::{self, Shape, Table};
 use super::{prologue, stubs};
 use crate::analysis::functions::helpers::is_noreturn_name;
+use crate::analysis::functions::room::{Room, block_records, merged};
 use crate::analysis::functions::{
     GAP_ROUNDS_MAX, GUESS_WALK_MAX, SEEDS_MAX, SPLIT_ROUNDS_MAX, build_callers_and_names, fuel_for,
     mix, push_site,
@@ -724,23 +726,6 @@ fn inside(extents: &[(u64, u64)], va: u64) -> bool {
         .is_some_and(|&(_, end)| va < end)
 }
 
-/// Merges extents into sorted, disjoint ones.
-///
-/// # Arguments
-///
-/// * `extents` - `(start, end)` pairs in any order, `end` exclusive.
-fn merged(mut extents: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    extents.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
-    for (lo, hi) in extents {
-        match out.last_mut() {
-            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
-            Some(_) | None => out.push((lo, hi)),
-        }
-    }
-    out
-}
-
 /// Builds the function record and its references from the words a walk
 /// decoded.
 ///
@@ -1030,8 +1015,10 @@ struct Discovery<'a> {
     pads: &'a BTreeMap<u64, Vec<u64>>,
     /// Instructions left to decode across every walk.
     fuel: u64,
-    /// The fuel ran out, or a walk reached its cap, before discovery
-    /// finished.
+    /// What the walks may still keep.
+    room: Room,
+    /// The fuel or the room ran out, or a walk reached its cap, before
+    /// discovery finished.
     incomplete: bool,
     /// Function starts: the seeds and every callee found so far. A `b`
     /// into one is a tail call.
@@ -1189,7 +1176,7 @@ impl Discovery<'_> {
     /// the next wave. A guess is rejected too when it lies inside a guess
     /// kept before it in the round ([`Discovery::guessed_blocks`]); the
     /// guesses commit in address order, so a function's own start comes
-    /// first.
+    /// first. One there is no room for ends discovery as spent fuel does.
     ///
     /// # Arguments
     ///
@@ -1205,6 +1192,11 @@ impl Discovery<'_> {
                 .is_some_and(|(_, &end)| entry < end);
         if rejected(&w, guess, self.pointed.contains(&entry)) || inside_guess {
             self.rejected.insert(entry);
+            return;
+        }
+        let records = block_records(&w.func) + w.sites.len();
+        if !self.room.keep(entry, records) {
+            self.fuel = 0;
             return;
         }
         if guess {
@@ -1432,6 +1424,7 @@ pub(crate) fn discover(program: &Program) -> Analysis {
         program,
         pads: &pads,
         fuel: fuel_for(program),
+        room: Room::of(program),
         incomplete: false,
         starts: seeds.iter().copied().collect(),
         noreturn,
