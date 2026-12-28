@@ -1210,9 +1210,6 @@ fn a_stack_word_follows_an_edit_of_the_word_its_callee_prints() {
 
 /// A word stored zero-extended and read back as a `double` is no `float` load:
 /// the `double` has the word in its low half.
-///
-/// The text still converts the integer there, where the machine reads the bits as
-/// they are.
 #[test]
 fn a_word_read_back_as_a_double_is_no_single() {
     let text = decompiled(
@@ -1225,4 +1222,50 @@ fn a_word_read_back_as_a_double_is_no_single() {
         0x1_4000_1000,
     );
     assert!(!text.contains("*(float*)"), "{text}");
+}
+
+/// A 32-bit load zero-extended and read as a `double` is the `double` those 64
+/// bits encode, not the integer converted and not eight bytes loaded.
+///
+/// It is reloaded from the stack and returned or passed, and moved from a
+/// general register and added.
+#[test]
+fn a_zero_extended_load_read_as_a_double_is_its_bits() {
+    const BITS: &str = "((union { uint64_t from; double to; }){ .from = *(uint32_t*)a1 }).to";
+    let spilled = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],rax
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&spilled), 0x1_4000_1000);
+    assert!(text.contains(&format!("return {BITS};")), "{text}");
+    let added = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&added), 0x1_4000_1000);
+    assert!(text.contains(&format!("{BITS} + {BITS}")), "{text}");
+    let mut passed = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0xf2, 0x0f, 0x10, 0x4c, 0x24, 0x20, // ASM: movsd xmm1,[rsp+0x20]
+        0xe8, 0x0a, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    passed.resize(0x20, 0xcc);
+    passed.extend([
+        0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1,xmm1
+        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&program64(&passed), 0x1_4000_1000);
+    assert!(
+        text.contains(&format!("sub_140001020(a1, {BITS})")),
+        "{text}"
+    );
 }

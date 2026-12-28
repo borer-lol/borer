@@ -1278,7 +1278,8 @@ impl Expr {
     }
 }
 
-/// Renders the bits of a value read as another type of the same width.
+/// Renders the bits of a value read as another type of the same width, a
+/// narrower load zero-extended to it.
 ///
 /// A name reads through a pointer to it (`*(uint32_t*)&a1`), a load is
 /// the load at the other type, and any other value goes through a union
@@ -1301,11 +1302,12 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         Ty::F64 => Ty::U64,
         Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, false),
     };
-    if e.load_ty().is_some() {
+    let load = e.load_ty();
+    if load.is_some_and(|from| from.bits() >= ty.bits()) {
         return e.clone().load_as(ty).render_prec(n, false, false);
     }
     let (s, p) = e.render_prec(n, false, false);
-    if p == ATOM && s.chars().all(super::line::is_ident_char) {
+    if load.is_none() && p == ATOM && s.chars().all(super::line::is_ident_char) {
         return (format!("*({}*)&{s}", ty.name()), UNARY);
     }
     (
