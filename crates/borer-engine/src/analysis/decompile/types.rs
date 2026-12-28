@@ -1707,7 +1707,7 @@ const MASK32: &str = " & 0xffffffff";
 /// The text with the locals typed.
 pub(super) fn type_locals(text: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let narrowed = narrowed_words(&lines);
+    let narrowed = infer::narrowed_words(&mut lines);
     let signed = sign_signed_reads(&mut lines);
     let declared_narrow = narrow_declarations(&lines);
     if narrowed.is_empty() && declared_narrow.is_empty() && !signed {
@@ -1751,37 +1751,6 @@ pub(super) fn type_locals(text: &str) -> String {
     }
     infer::refine_locals(&mut lines);
     lines.join("\n") + "\n"
-}
-
-/// Returns the `uint64_t` registers and variables whose uses agree on a
-/// narrower type ([`inferred_type_on`]), with that type.
-///
-/// # Arguments
-///
-/// * `lines` - A decompiled function, headers and declarations included.
-///
-/// # Returns
-///
-/// Each such name in the order the declarations list it.
-fn narrowed_words(lines: &[String]) -> Vec<(String, &'static str)> {
-    let names = uint64_names(lines);
-    if names.is_empty() {
-        return Vec::new();
-    }
-    let body: Vec<String> = lines
-        .iter()
-        .filter(|l| !is_declaration(l))
-        .cloned()
-        .collect();
-    let uses = WordLines::of_words(&body, &names);
-    let casts = Casts::of(&body);
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let on = uses.on(&name).iter().filter_map(|k| body.get(*k));
-            inferred_type_on(&casts, on, &name).map(|ty| (name, ty))
-        })
-        .collect()
 }
 
 /// Declares a `uint32_t` local or global `int32_t` when the text reads it
