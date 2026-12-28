@@ -64,16 +64,13 @@ pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> Stri
             let at: Vec<usize> = (uses.on(&name).iter().copied())
                 .filter(|&k| !uses.declares(k))
                 .collect();
+            let ty = lane_type(&lines, &at, &name, &sinks, &held)
+                .or_else(|| low.contains(&name).then_some("uint32_t"))?;
             let reads = at.iter().filter_map(|&k| lines.get(k));
-            if inferred_type_on(&casts, reads, &name)
+            let narrower = inferred_type_on(&casts, reads, &name)
                 .and_then(integer_bits)
-                .is_some_and(|bits| bits < 32)
-            {
-                return None;
-            }
-            lane_type(&lines, &at, &name, &sinks, &held)
-                .or_else(|| low.contains(&name).then_some("uint32_t"))
-                .map(|ty| (name, ty))
+                .is_some_and(|bits| bits < 32);
+            (!narrower).then_some((name, ty))
         })
         .collect();
     drop(casts);
