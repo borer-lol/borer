@@ -229,7 +229,7 @@ struct Walked {
     tables: BTreeMap<u64, switch::Table>,
     /// Its branches and jumps targeting each address.
     sources: BTreeMap<u64, Vec<u64>>,
-    /// The cases of the jump tables it reached.
+    /// The entries read of the jump tables it reached, one refused included.
     cases: usize,
     /// The instructions and cases taken by every pass of the walk ([`walk`]).
     spent: usize,
@@ -238,8 +238,8 @@ struct Walked {
 }
 
 impl Walked {
-    /// Counts the instructions the walk holds and the cases of its jump
-    /// tables, which its cap and what it keeps are counted in.
+    /// Counts the instructions the walk holds and the jump table entries it
+    /// read, which its cap is counted in.
     fn cost(&self) -> usize {
         self.seen.len().saturating_add(self.cases)
     }
@@ -294,19 +294,21 @@ fn walk(cx: &Ctx<'_>, entry: u64) -> Walked {
     loop {
         let mut w = walk_refusing(cx, entry, &refused);
         spent += w.cost();
-        w.spent = spent;
         let stale: Vec<u64> = w
             .tables
             .iter()
             .filter(|(site, t)| {
                 w.seen
                     .get(site)
-                    .and_then(|jr| switch::resolve(cx.program, &w.seen, &w.sources, jr, cx.xlen))
+                    .and_then(|jr| {
+                        switch::resolve(cx.program, &w.seen, &w.sources, jr, cx.xlen, &mut spent)
+                    })
                     .as_ref()
                     != Some(*t)
             })
             .map(|(site, _)| *site)
             .collect();
+        w.spent = spent;
         if stale.is_empty() {
             return w;
         }
@@ -385,18 +387,17 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
                 }
             }
             (Flow::Jump, None) if !refused.contains(&va) => {
-                if let Some(t) = switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen)
-                    .filter(|t| {
-                        !t.targets
-                            .iter()
-                            .any(|c| *c != entry && cx.starts.contains(c))
-                    })
-                {
-                    w.cases = w.cases.saturating_add(t.targets.len());
-                    if w.cost() >= WALK_MAX {
-                        w.capped = true;
-                        break;
-                    }
+                let table =
+                    switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen, &mut w.cases);
+                if w.cost() >= WALK_MAX {
+                    w.capped = true;
+                    break;
+                }
+                if let Some(t) = table.filter(|t| {
+                    !t.targets
+                        .iter()
+                        .any(|c| *c != entry && cx.starts.contains(c))
+                }) {
                     w.followed.extend(&t.targets);
                     pending.extend(t.targets.iter().map(|&case| (case, None)));
                     w.tables.insert(va, t);
@@ -720,7 +721,8 @@ impl Walks {
             let w = walk(cx, e);
             self.incomplete |= w.capped;
             self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
-            if !self.room.keep(e, w.cost()) {
+            let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
+            if !self.room.keep(e, w.seen.len() + cases) {
                 self.fuel = 0;
                 self.incomplete = true;
                 break;

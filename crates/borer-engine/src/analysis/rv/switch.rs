@@ -370,6 +370,7 @@ fn before<'a>(
 /// * `sources` - The branches and jumps of the walk targeting each address.
 /// * `jr` - The indirect jump.
 /// * `xlen` - The register width.
+/// * `cases` - Takes the entries to be read, those of a table refused too.
 ///
 /// # Returns
 ///
@@ -380,6 +381,7 @@ pub(super) fn resolve(
     sources: &BTreeMap<u64, Vec<u64>>,
     jr: &Insn,
     xlen: Xlen,
+    cases: &mut usize,
 ) -> Option<Table> {
     let Op::Jalr {
         rd: ZERO,
@@ -426,6 +428,7 @@ pub(super) fn resolve(
     if bounded != value || !fits || 1u64 << shift.clamp(0, 63) != u64::from(size) {
         return None;
     }
+    *cases = cases.saturating_add(usize::try_from(entries).ok()?);
     let targets = (0..entries)
         .map(|k| {
             let slot = table.checked_add(k.checked_mul(u64::from(size))?)?;
