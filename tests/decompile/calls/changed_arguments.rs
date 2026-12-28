@@ -210,6 +210,45 @@ fn an_argument_changed_past_a_tail_jump_is_not_read_as_stored() {
     }
 }
 
+/// A jump taken on a condition hands the words over as well, so the function
+/// takes the one its target reads and changes.
+#[test]
+fn an_argument_changed_past_a_conditional_jump_is_not_read_as_stored() {
+    let p = hands_its_arguments_on(&[
+        &[
+            0x85, 0xd2, // ASM: test edx,edx
+            0x74, 0x0c, // ASM: jz 0x140001050
+            0x31, 0xc0, // ASM: xor eax,eax
+            0xc3, // ASM: ret
+        ],
+        &ADDS,
+    ]);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+    let text = decompiled(&p, 0x1_4000_1040);
+    assert!(text.contains("a5"), "{text}");
+}
+
+/// Sixteen jumps on a condition do not push out the one every path ends in.
+#[test]
+fn a_tail_jump_past_sixteen_conditional_ones_is_followed() {
+    let mut jumps = vec![
+        0x85, 0xd2, // ASM: test edx,edx
+    ];
+    for nth in 0..16_u8 {
+        // ASM: jz 0x1400010b0 and every sixteen bytes after it
+        jumps.extend([0x0f, 0x84, 0x68 + nth * 10, 0x00, 0x00, 0x00]);
+    }
+    jumps.extend([
+        0xe9, 0x09, 0x01, 0x00, 0x00, // ASM: jmp 0x1400011b0
+    ]);
+    let mut chain: Vec<&[u8]> = vec![&jumps];
+    chain.extend([[0xc3].as_slice(); 16]); // ASM: ret
+    chain.push(&ADDS);
+    let text = runs_agree(&hands_its_arguments_on(&chain), 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
+}
+
 /// Every function on the way takes the word the last one reads, so the call
 /// passes it and the caller does not return the 1 it stored.
 #[test]

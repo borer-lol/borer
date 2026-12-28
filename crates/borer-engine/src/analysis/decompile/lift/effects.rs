@@ -477,7 +477,7 @@ fn tail_pop(
         return None;
     }
     let mut pops = f
-        .tail_jumps()
+        .leaves_for(&[BlockTerm::Jmp])
         .into_iter()
         .map(|t| pop_within(analysis, analysis.function(t)?, fewer));
     let pop = pops.next()??;

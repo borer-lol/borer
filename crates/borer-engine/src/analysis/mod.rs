@@ -475,14 +475,18 @@ impl Function {
             .any(|b| b.successors.iter().any(|&s| s <= b.start))
     }
 
-    /// Returns where the function's direct jumps leave it for, in address
-    /// order, each once.
+    /// Returns where the function's blocks that end in a given way leave it
+    /// for, in address order, each once.
+    ///
+    /// # Arguments
+    ///
+    /// * `ends` - How the blocks end: [`BlockTerm::Jmp`] for its tail jumps.
     #[must_use]
-    pub(crate) fn tail_jumps(&self) -> Vec<u64> {
+    pub(crate) fn leaves_for(&self, ends: &[BlockTerm]) -> Vec<u64> {
         let mut tails: Vec<u64> = self
             .blocks
             .iter()
-            .filter(|b| b.term == BlockTerm::Jmp)
+            .filter(|b| ends.contains(&b.term))
             .flat_map(|b| &b.successors)
             .copied()
             .filter(|s| self.blocks.binary_search_by_key(s, |b| b.start).is_err())
