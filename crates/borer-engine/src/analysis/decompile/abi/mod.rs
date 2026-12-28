@@ -38,6 +38,7 @@ pub(crate) mod rv;
 mod stubs;
 
 pub(crate) use conv::*;
+pub(in crate::analysis) use function::lists_result;
 pub(crate) use function::{ResultAt, indirect_result_position, of, result_at};
 pub(in crate::analysis::decompile) use function::{callee, own_shape, saved, shape};
 pub(in crate::analysis) use object::{

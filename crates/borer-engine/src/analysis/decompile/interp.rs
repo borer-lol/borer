@@ -40,7 +40,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::analysis::protos::{frame_base, local_offset};
+use crate::analysis::edit::VarNames;
+use crate::analysis::protos::{VarKey, frame_base, local_offset};
 use crate::isa::x86::Register;
 
 use super::callees::{Callees, first_result};
@@ -55,7 +56,7 @@ use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
 use super::signature::{Passing, Signature, float_mask, passing, poke_word, printed_in};
 use super::traces::{INTRINSICS, Stmt, blank, statements};
-use crate::analysis::{Analysis, BlockTerm, Overlay, bare_name, name_of};
+use crate::analysis::{Analysis, BlockTerm, Overlay, name_of};
 use crate::emulate::{Emulator, Stop};
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::num::from_usize;
@@ -500,53 +501,24 @@ fn slot_offset(name: &str, word: u64, frame: i64) -> Option<i64> {
         .or_else(|| local_offset(name, frame))
 }
 
-/// The frame offset a debug-named local stands for, read back from the
-/// function's own record: the name carries no offset the way a synthesized
-/// one does, so the record states where it sits.
+/// The frame offset of a stack local by the name the text gives it: its own
+/// ([`slot_offset`]), or the user's or the debug information's.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
-/// * `entry` - The function the text decompiled.
+/// * `word` - The machine word in bytes.
+/// * `names` - The names of the function's variables.
 /// * `name` - The declared name.
 ///
 /// # Returns
 ///
-/// The slot offset the debug information states for the name, or `None`
-/// when the function's record names no local so.
-pub(crate) fn debug_local(program: &Program, entry: u64, name: &str) -> Option<i64> {
-    program.debug_function(entry).and_then(|d| {
-        d.locals
-            .iter()
-            .find(|(_, n)| n.as_str() == name)
-            .map(|(off, _)| *off)
+/// The slot offset, or `None` for a name no stack local goes by.
+fn local_slot(program: &Program, word: u64, names: &VarNames<'_>, name: &str) -> Option<i64> {
+    slot_offset(name, word, frame_base(program)).or_else(|| match names.named(name)? {
+        VarKey::Slot(off) => Some(off),
+        VarKey::Param(_) => None,
     })
-}
-
-/// The frame offset a local an agent named stands for
-/// ([`Overlay::vars`]), read back from the overlay the text was written
-/// under, as [`debug_local`] reads a debug-named one.
-///
-/// # Arguments
-///
-/// * `overlay` - The overlay the text was written under.
-/// * `entry` - The function the text decompiled.
-/// * `name` - The declared name.
-///
-/// # Returns
-///
-/// The slot offset, or `None` when no stated variable of the function is
-/// a stack slot so named.
-fn stated_local(overlay: &Overlay, entry: u64, name: &str) -> Option<i64> {
-    overlay
-        .vars
-        .get(&entry)?
-        .iter()
-        .find_map(|(key, var)| match key {
-            crate::analysis::protos::VarKey::Slot(off) if var.name == name => Some(*off),
-            crate::analysis::protos::VarKey::Param(_)
-            | crate::analysis::protos::VarKey::Slot(_) => None,
-        })
 }
 
 /// The bytes a 128-bit value takes.
@@ -826,14 +798,14 @@ impl<'p> Script<'p> {
         };
         let mut wide: Vec<u64> = Vec::new();
         let mut objects = (iso_base, iso_base);
+        let named = VarNames::of(program, analysis, overlay, entry);
         for (name, ty, at) in &head.declared {
-            let at = at.or_else(|| header::placed(program, analysis, overlay, entry, &head, name));
+            let at = at.or_else(|| {
+                header::placed((program, analysis, overlay), entry, (&head, &named), name)
+            });
             let slot = if let Some(addr) = at {
                 Slot::Mem(addr)
-            } else if let Some(off) = slot_offset(name, wbytes, frame_base(program))
-                .or_else(|| stated_local(overlay, entry, name))
-                .or_else(|| debug_local(program, entry, name))
-            {
+            } else if let Some(off) = local_slot(program, wbytes, &named, name) {
                 if mode == Mode::Iso && off < 0 {
                     let addr = objects.1;
                     objects.1 = objects.1.wrapping_add(ISO_STRIDE);

@@ -13,11 +13,12 @@ use super::expr::{
 use super::fcmp::FPred;
 use super::floats::float_lane;
 use super::helper::Helper;
+use super::line::apart;
 use crate::analysis::Overlay;
 use crate::isa::a64;
 use crate::isa::x86::{ConditionCode, Register};
 use crate::num::lo32;
-use crate::program::{BinaryFormat, Program, SymbolKind};
+use crate::program::{Arch, BinaryFormat, Program, SymbolKind};
 
 mod cast;
 mod cleared;
@@ -86,9 +87,10 @@ pub(super) struct Names<'a> {
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `raw` - The symbol's name.
-pub(super) fn data_name(raw: &str) -> String {
-    c_spelling(&crate::search::demangled_name(raw)).into_owned()
+pub(super) fn data_name(arch: Arch, raw: &str) -> String {
+    c_spelling(arch, &crate::search::demangled_name(raw)).into_owned()
 }
 
 /// Returns a symbol's name as the text spells it.
@@ -97,22 +99,25 @@ pub(super) fn data_name(raw: &str) -> String {
 /// name (`ns::Class::member`) or holds a parenthesis, which keep their
 /// spelling. Either way a name that opens with a control word takes `_`
 /// after it ([`super::unreserved`]), so no name reads as a line the lifter
-/// writes.
+/// writes, and one of the form of the lifter's own variables takes one too
+/// ([`apart`]).
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `name` - The name, demangled and without its module.
 ///
 /// # Returns
 ///
 /// The name, borrowed where nothing in it changes.
-fn c_spelling(name: &str) -> std::borrow::Cow<'_, str> {
+fn c_spelling(arch: Arch, name: &str) -> std::borrow::Cow<'_, str> {
     let kept = name.contains("::") || name.contains('(') || !name.contains(['.', '$', '@']);
-    super::unreserved(if kept {
+    let clear = super::unreserved(if kept {
         std::borrow::Cow::Borrowed(name)
     } else {
         std::borrow::Cow::Owned(name.replace(['.', '$', '@'], "_"))
-    })
+    });
+    apart(arch, clear)
 }
 
 impl Names<'_> {
@@ -149,11 +154,10 @@ impl Names<'_> {
     pub(super) fn const_name(&self, v: u64, literal: bool) -> Option<String> {
         if let Some(f) = self.analysis.function(v) {
             return Some(
-                bare(&crate::analysis::name_of(
-                    self.analysis,
-                    self.overlay,
-                    f.entry,
-                ))
+                bare(
+                    self.program.arch,
+                    &crate::analysis::name_of(self.analysis, self.overlay, f.entry),
+                )
                 .into_owned(),
             );
         }
@@ -162,7 +166,7 @@ impl Names<'_> {
             .symbol_at(self.program, v)
             .filter(|s| s.kind != SymbolKind::Import)
         {
-            return Some(format!("&{}", data_name(&s.name)));
+            return Some(format!("&{}", data_name(self.program.arch, &s.name)));
         }
         if let Some(class) = self.analysis.classes.vtables.get(&v) {
             return Some(format!("&{class}::vftable"));
@@ -181,7 +185,7 @@ impl Names<'_> {
         }
         let mapped = self.program.declared_at(v).is_some();
         if mapped && let Some(n) = self.overlay.names.get(&v) {
-            return Some(format!("&{n}"));
+            return Some(format!("&{}", apart(self.program.arch, n.into())));
         }
         if let Some(class) = self.analysis.classes.descriptors.get(&v) {
             return Some(format!(
@@ -269,7 +273,10 @@ impl Names<'_> {
     ///
     /// * `addr` - A candidate IAT slot address.
     pub(super) fn import_at(&self, addr: u64) -> Option<String> {
-        let name = import_spelling(&self.analysis.import_at(self.program, addr)?.name);
+        let name = import_spelling(
+            self.program.arch,
+            &self.analysis.import_at(self.program, addr)?.name,
+        );
         Some(if name == *self.own_name {
             format!("__imp_{name}")
         } else {
@@ -289,7 +296,10 @@ impl Names<'_> {
         objc.selrefs
             .get(&addr)
             .map(|sel| format!("@selector({sel})"))
-            .or_else(|| objc.classrefs.get(&addr).cloned())
+            .or_else(|| {
+                let class = objc.classrefs.get(&addr)?;
+                Some(apart(self.program.arch, class.into()).into_owned())
+            })
     }
 
     /// Renders the text name of a variable.
@@ -342,7 +352,7 @@ impl Names<'_> {
             };
         }
         if let Some(n) = self.overlay.names.get(&addr) {
-            return n.clone();
+            return apart(self.program.arch, n.into()).into_owned();
         }
         if let Some(n) = self.objc_ref(addr) {
             return n;
@@ -351,7 +361,7 @@ impl Names<'_> {
             return n;
         }
         if let Some(s) = self.analysis.symbol_at(self.program, addr) {
-            return data_name(&s.name);
+            return data_name(self.program.arch, &s.name);
         }
         let homes = self.analysis.derived.get_or_build("id_homes", (), || {
             crate::analysis::messages::id_homes(self.program, self.analysis)
@@ -366,11 +376,10 @@ impl Names<'_> {
     }
 
     /// Renders the name of the parameter at a position: its debug name,
-    /// else a placeholder ([`super::declared::Variables::placeholder`]).
+    /// else a placeholder ([`crate::analysis::protos::unnamed_param`]).
     ///
-    /// A debug name that opens with a control word takes `_` after it
-    /// ([`super::unreserved`]). `this` and the result are not told apart
-    /// here ([`Names::key`] does).
+    /// A debug name is spelled as [`super::line::variable_name`] says. `this`
+    /// and the result are not told apart here ([`Names::key`] does).
     ///
     /// # Arguments
     ///
@@ -379,9 +388,9 @@ impl Names<'_> {
         self.vars
             .params
             .get(i)
-            .map(|p| super::unreserved(p.name.as_str().into()).into_owned())
+            .map(|p| p.name.clone())
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| self.vars.placeholder(i))
+            .unwrap_or_else(|| crate::analysis::protos::unnamed_param(i))
     }
 }
 
@@ -489,9 +498,10 @@ pub(super) fn a64_name(r: a64::Reg) -> String {
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `raw` - The import symbol's name, possibly `DLL!name`.
-pub(super) fn import_spelling(raw: &str) -> String {
-    bare(&crate::search::demangled_name(raw)).into_owned()
+pub(super) fn import_spelling(arch: Arch, raw: &str) -> String {
+    bare(arch, &crate::search::demangled_name(raw)).into_owned()
 }
 
 /// Returns a function's name as the text spells it.
@@ -502,13 +512,14 @@ pub(super) fn import_spelling(raw: &str) -> String {
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `name` - A symbol name, possibly `DLL!name`.
 ///
 /// # Returns
 ///
 /// The name, borrowed where nothing in it changes.
-pub(crate) fn bare(name: &str) -> std::borrow::Cow<'_, str> {
-    c_spelling(crate::analysis::bare_name(name))
+pub(crate) fn bare(arch: Arch, name: &str) -> std::borrow::Cow<'_, str> {
+    c_spelling(arch, crate::analysis::bare_name(name))
 }
 
 /// Renders the text name of a stack slot.
@@ -552,9 +563,7 @@ impl Names<'_> {
     /// information states for the slot is the compiler's own name for it,
     /// so it beats the synthesis the way any debug name does; it names the
     /// slot alone, never its width, which the lifting's own declaration
-    /// keeps stating. Callers reach it outside [`Names::key`], so it renames
-    /// a debug name that opens with a control word itself
-    /// ([`super::unreserved`]).
+    /// keeps stating.
     ///
     /// # Arguments
     ///
@@ -564,7 +573,7 @@ impl Names<'_> {
             return self.key(Key::Param(i));
         }
         if let Some(name) = self.vars.locals.get(&off) {
-            return super::unreserved(name.as_str().into()).into_owned();
+            return name.clone();
         }
         if self.first_stack == 0 && off >= 0 {
             return format!("arg_{off:x}");
@@ -1955,7 +1964,7 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
                     .symbol_at(n.program, at)
                     .filter(|s| s.kind == SymbolKind::Data)
             {
-                let table = data_name(&s.name);
+                let table = data_name(n.program.arch, &s.name);
                 let entry = format!("{table}[{}]", index.render(n));
                 return match name {
                     "int8_t" => (format!("(int8_t){entry}"), UNARY),
@@ -2332,7 +2341,8 @@ pub(super) fn compact_literal(quoted: &str, own_name: &str) -> String {
 
 #[cfg(test)]
 mod data_name_tests {
-    use super::data_name;
+    use super::{bare, data_name};
+    use crate::program::Arch;
 
     /// A static local's compiler name is a C identifier in the text, and a
     /// qualified C++ name keeps its spelling.
@@ -2342,11 +2352,67 @@ mod data_name_tests {
         reason = "assertions are the point of a test"
     )]
     fn static_local_names_are_identifiers() {
-        assert_eq!(data_name("h_dispatch.ops"), "h_dispatch_ops");
-        assert_eq!(data_name("counter.0"), "counter_0");
-        assert_eq!(data_name("plain"), "plain");
-        assert_eq!(data_name("ns::Thing::table"), "ns::Thing::table");
-        assert_eq!(data_name("__fastfail(0)"), "__fastfail_(0)");
-        assert_eq!(data_name("return::x"), "return_::x");
+        assert_eq!(data_name(Arch::X86_64, "h_dispatch.ops"), "h_dispatch_ops");
+        assert_eq!(data_name(Arch::X86_64, "counter.0"), "counter_0");
+        assert_eq!(data_name(Arch::X86_64, "plain"), "plain");
+        assert_eq!(
+            data_name(Arch::X86_64, "ns::Thing::table"),
+            "ns::Thing::table"
+        );
+        assert_eq!(data_name(Arch::X86_64, "__fastfail(0)"), "__fastfail_(0)");
+        assert_eq!(data_name(Arch::X86_64, "return::x"), "return_::x");
+    }
+
+    /// A symbol with the form of one of the lifter's variables takes a `_`,
+    /// and one spelled so already takes another; one with a register's name
+    /// of another machine, or past the last of its own, stays.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_symbol_named_like_a_variable_is_told_apart() {
+        use Arch::{Arm, Arm64, RiscV64, X86_64};
+        let every = [
+            "a1", "var1", "tmp_3", "rax", "x0", "local_8", "arg_4", "home_8", "this", "result",
+        ];
+        let own = [X86_64, Arm64, Arm, RiscV64]
+            .into_iter()
+            .flat_map(|arch| every.map(|name| (arch, name)))
+            .chain(["es", "cs", "ss", "ds", "fs", "gs", "st7", "mm0", "k1"].map(|n| (X86_64, n)))
+            .chain(["sp", "xzr"].map(|n| (Arm64, n)))
+            .chain(["r3", "sp", "pc", "s0", "d31"].map(|n| (Arm, n)))
+            .chain(["zero", "gp", "tp", "t6", "ft11"].map(|n| (RiscV64, n)));
+        for (arch, own) in own {
+            assert_eq!(data_name(arch, own), format!("{own}_"), "{arch:?}");
+            assert_eq!(data_name(arch, &format!("{own}_")), format!("{own}__"));
+            assert_eq!(bare(arch, own), format!("{own}_"), "{arch:?}");
+        }
+        for (arch, other) in [
+            (X86_64, "a"),
+            (X86_64, "var"),
+            (X86_64, "a1b"),
+            (X86_64, "_a1"),
+            (X86_64, "ns::a1"),
+            (X86_64, "results"),
+            (X86_64, "local_time"),
+            (X86_64, "arg_max"),
+            (X86_64, "t1"),
+            (X86_64, "d1"),
+            (X86_64, "gp"),
+            (X86_64, "pc"),
+            (X86_64, "zero"),
+            (X86_64, "r3"),
+            (X86_64, "x1024"),
+            (X86_64, "st8"),
+            (Arm64, "cs"),
+            (Arm64, "pc"),
+            (Arm, "d32"),
+            (Arm, "zero"),
+            (RiscV64, "t7"),
+            (RiscV64, "ds"),
+        ] {
+            assert_eq!(data_name(arch, other), other, "{arch:?}");
+        }
     }
 }

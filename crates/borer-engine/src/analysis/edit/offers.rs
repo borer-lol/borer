@@ -5,10 +5,11 @@
 use super::{Proto, VarNames};
 use crate::analysis::apply::line_proto;
 use crate::analysis::decompile::decompile_named;
+use crate::analysis::decompile::expr_render::bare;
 use crate::analysis::protos::VarKey;
 use crate::analysis::schema::signature_line;
 use crate::analysis::utypes::{TypeExpr, UserType};
-use crate::analysis::{Analysis, Overlay, bare_name, name_of};
+use crate::analysis::{Analysis, Overlay, name_of};
 use crate::program::Program;
 use crate::view::{Ref, Said};
 
@@ -171,7 +172,7 @@ pub fn offer(p: &Program, a: &Analysis, o: &Overlay, r: &Ref, kind: Kind) -> Res
             function,
             name,
             key,
-        } => variable(p, o, (*function, name, *key), kind),
+        } => variable((p, a), o, (*function, name, *key), kind),
         Ref::Type(name) => Err(match kind {
             Kind::Rename => format!(
                 "borer has no edit that renames a type; declare {name} again under the new name"
@@ -239,7 +240,8 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
             let proto = o.prototypes.get(&entry).map(Proto::spell).or_else(|| {
                 let text = decompile_named(p, a, o, entry)?;
                 let name = name_of(a, o, entry);
-                signature_line(&text).map(|sig| stated(sig, bare_name(&name)))
+                let names = VarNames::of(p, a, o, entry);
+                signature_line(&text).map(|sig| stated(sig, &bare(p.arch, &name), &names))
             });
             Offer {
                 form: Form::Proto { entry },
@@ -252,20 +254,26 @@ fn at_function(p: &Program, a: &Analysis, o: &Overlay, entry: u64, kind: Kind) -
 
 /// Returns a signature line as a prototype a person can state as it is.
 ///
-/// That is the line itself when it parses, else the prototype a layout
-/// applied to the function would state ([`line_proto`]): made-up parameter
-/// names left out, a pointer no prototype spells as `void *`.
+/// That is the line itself when it parses and prints each parameter by the
+/// name it was given, else the prototype a layout applied to the function
+/// would state ([`line_proto`]): made-up parameter names left out, a pointer
+/// no prototype spells as `void *`.
 ///
 /// # Arguments
 ///
 /// * `sig` - The signature as the text's line spells it.
 /// * `name` - The function's name as the line prints it.
-fn stated(sig: &str, name: &str) -> String {
-    let read = || line_proto(sig, name).map(|proto| proto.spell());
-    match Proto::parse(sig) {
-        Ok(_) => sig.to_owned(),
-        Err(_) => read().unwrap_or_else(|_| sig.to_owned()),
+/// * `names` - The names of the function's variables.
+fn stated(sig: &str, name: &str, names: &VarNames<'_>) -> String {
+    let given = |proto: Proto| {
+        let mut params = proto.params.clone();
+        names.restate(&mut params);
+        params == proto.params
+    };
+    if Proto::parse(sig).is_ok_and(given) {
+        return sig.to_owned();
     }
+    line_proto(sig, name, names).map_or_else(|_| sig.to_owned(), |proto| proto.spell())
 }
 
 /// Returns what a data address takes: a name, an applied type or a
@@ -371,7 +379,7 @@ fn field(p: &Program, o: &Overlay, ty: &str, offset: u64, kind: Kind) -> Result<
 ///
 /// # Arguments
 ///
-/// * `p` - The image.
+/// * `(p, a)` - The image and its analysis.
 /// * `o` - The overlay.
 /// * `(entry, name, seen)` - The function's entry, the variable as the
 ///   view's text spells it, and the variable the view read it as.
@@ -382,7 +390,7 @@ fn field(p: &Program, o: &Overlay, ty: &str, offset: u64, kind: Kind) -> Result<
 /// The plan's refusal of the name, that the name names another variable
 /// now, or for a comment that a variable has no address of its own.
 fn variable(
-    p: &Program,
+    (p, a): (&Program, &Analysis),
     o: &Overlay,
     (entry, name, seen): (u64, &str, Option<VarKey>),
     kind: Kind,
@@ -390,7 +398,7 @@ fn variable(
     if kind == Kind::Comment {
         return Err(format!("a variable: {NO_ADDRESS}"));
     }
-    let names = VarNames::of(p, o, entry);
+    let names = VarNames::of(p, a, o, entry);
     let key = names.resolve(name)?;
     if seen.is_some_and(|seen| seen != key) {
         return Err(format!(
@@ -403,6 +411,7 @@ fn variable(
         .and_then(|vs| vs.get(&key))
         .and_then(|v| v.ty.as_ref())
         .map(|t| t.spell());
+    let given = names.given(key).unwrap_or(name).to_owned();
     let form = |value| Form::Var {
         entry,
         var: name.to_owned(),
@@ -415,14 +424,12 @@ fn variable(
             now: name.to_owned(),
         },
         Kind::Retype => Offer {
-            form: form(VarValue::Type {
-                kept_name: name.to_owned(),
-            }),
+            form: form(VarValue::Type { kept_name: given }),
             now: typed.unwrap_or_default(),
         },
         Kind::Rename | Kind::Comment => Offer {
             form: form(declared(typed)),
-            now: name.to_owned(),
+            now: given,
         },
     })
 }
@@ -433,7 +440,7 @@ fn variable(
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::stated;
+    use super::{VarNames, stated};
 
     /// A signature the prototype grammar does not read is offered as a
     /// layout applied to the function states it.
@@ -459,7 +466,7 @@ mod tests {
                 "void ns::Grid::Set(ns::Grid *this, int n)",
             ),
         ] {
-            assert_eq!(stated(sig, name), offered);
+            assert_eq!(stated(sig, name, &VarNames::default()), offered);
         }
     }
 }

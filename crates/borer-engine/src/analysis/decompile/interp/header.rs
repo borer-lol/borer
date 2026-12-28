@@ -237,6 +237,7 @@ pub(in crate::analysis::decompile) fn global_name(name: &str) -> Option<(u64, CT
 /// * `overlay` - User names.
 /// * `entry` - The function, for the names its code refers to.
 /// * `head` - The header read.
+/// * `named` - The names of the function's variables.
 /// * `name` - A declared name.
 ///
 /// # Returns
@@ -244,17 +245,13 @@ pub(in crate::analysis::decompile) fn global_name(name: &str) -> Option<(u64, CT
 /// The symbol's address, `None` for a name that is no array or no data
 /// symbol.
 pub(super) fn placed(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
+    (program, analysis, overlay): (&Program, &Analysis, &Overlay),
     entry: u64,
-    head: &Header,
+    (head, named): (&Header, &VarNames<'_>),
     name: &str,
 ) -> Option<u64> {
     let wbytes = u64::from(program.arch.bitness().unwrap_or(64) / 8);
-    let local = slot_offset(name, wbytes, frame_base(program))
-        .or_else(|| stated_local(overlay, entry, name))
-        .or_else(|| debug_local(program, entry, name));
+    let local = local_slot(program, wbytes, named, name);
     if !head.arrays.contains(name) || local.is_some() {
         return None;
     }
@@ -301,7 +298,9 @@ mod tests {
         head.arrays.insert("local_8".to_owned());
         head.arrays.insert("ops".to_owned());
         let o = Overlay::default();
-        assert_eq!(placed(&p, &a, &o, 0x1000, &head, "local_8"), None);
-        assert_eq!(placed(&p, &a, &o, 0x1000, &head, "ops"), Some(0x2008));
+        let named = VarNames::of(&p, &a, &o, 0x1000);
+        let at = |name| placed((&p, &a, &o), 0x1000, (&head, &named), name);
+        assert_eq!(at("local_8"), None);
+        assert_eq!(at("ops"), Some(0x2008));
     }
 }

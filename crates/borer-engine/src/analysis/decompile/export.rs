@@ -41,6 +41,7 @@ use super::Origins;
 use super::{Analysis, BTreeMap, BTreeSet, Function, Overlay, Program, name_of};
 use crate::analysis::NameSource;
 use crate::cancel::Cancel;
+use crate::program::Arch;
 use crate::progress::cores;
 use records::{Record, SinkLine};
 use std::fmt::Write as _;
@@ -540,7 +541,7 @@ impl<'t> Split<'t> {
         let lines: Vec<&str> = text.lines().collect();
         let comments = lines.iter().take_while(|l| l.starts_with("//")).count();
         let decls_end = super::declarations_end(text).unwrap_or(comments);
-        let bare = super::expr_render::bare(name);
+        let bare = super::expr_render::bare(Arch::Unknown, name);
         let head = lines
             .iter()
             .take(comments)
@@ -852,7 +853,7 @@ fn recorded(
         .map_or_else(Origins::default, |o| o.carried(&rendered.text, &definition));
     let split = Split::of(name, &rendered.text);
     let locals = split.locals(functions);
-    let bare = super::expr_render::bare(name);
+    let bare = super::expr_render::bare(program.arch, name);
     let w = records::Written {
         entry,
         name: &bare,
@@ -983,7 +984,10 @@ fn export_with(
         analysis
             .functions
             .iter()
-            .map(|f| super::expr_render::bare(&name_of(analysis, overlay, f.entry)).into_owned())
+            .map(|f| {
+                super::expr_render::bare(program.arch, &name_of(analysis, overlay, f.entry))
+                    .into_owned()
+            })
             .collect(),
     );
     hoisted.left_out = left_out;

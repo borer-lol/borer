@@ -975,7 +975,7 @@ fn no_name_of_the_text_itself_opens_with_a_control_word() {
             rv::var_name(rv::Reg::X(n)),
             rv::var_name(rv::Reg::F(n)),
             tmp_name(n.into()),
-            crate::analysis::protos::unnamed_param(n.into(), |_| false),
+            crate::analysis::protos::unnamed_param(n.into()),
         ]
     });
     let slots = (-0x200..0x200).map(|off| slot_name(off, 8, 32, 8));

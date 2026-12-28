@@ -24,16 +24,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::super::expr_render::data_name;
-use super::super::line::label_address;
+use super::super::expr_render::{bare, data_name};
+use super::super::line::{apart, label_address};
 use super::fields::field_hex_offset;
 use crate::analysis::attributes::global_addr;
 use crate::analysis::edit::{VarNames, open_question};
 use crate::analysis::render::{RowSource, block_instructions};
 use crate::analysis::utypes::UserType;
-use crate::analysis::{Analysis, Function, NameSource, Overlay, bare_name};
+use crate::analysis::{Analysis, Function, NameSource, Overlay};
 use crate::headers::OrdinalName;
-use crate::program::{Program, SymbolKind};
+use crate::program::{Arch, Program, SymbolKind};
 use crate::view::{Kind, Ref, Said};
 
 impl From<RowSource> for Said {
@@ -88,12 +88,12 @@ pub(crate) fn of(
         }
         Ref::Import(id) => import(program, analysis, *id, spelled),
         Ref::Global(va) => global(program, analysis, overlay, *va, spelled),
-        Ref::Address(va) => label(overlay, *va, spelled),
+        Ref::Address(va) => label(program.arch, overlay, *va, spelled),
         Ref::Variable {
             function,
             name,
             key,
-        } => VarNames::of(program, overlay, *function).said(name, (*key)?),
+        } => VarNames::of(program, analysis, overlay, *function).said(name, (*key)?),
         Ref::Field { ty, offset } => field(program, overlay, ty, *offset, spelled),
         Ref::Type(name) => type_said(program, Some(overlay), name),
         Ref::String(_) | Ref::Comment(_) => None,
@@ -202,8 +202,10 @@ fn global(
     spelled: &str,
 ) -> Option<Said> {
     let user = overlay.names.get(&va);
-    let symbol = analysis.symbol_at(program, va).map(|s| data_name(&s.name));
-    if user.is_some_and(|n| n == spelled) {
+    let symbol = analysis
+        .symbol_at(program, va)
+        .map(|s| data_name(program.arch, &s.name));
+    if user.is_some_and(|n| apart(program.arch, n.into()) == spelled) {
         Some(Said::User)
     } else if symbol.as_deref() == Some(spelled) {
         Some(Said::Stated)
@@ -219,12 +221,15 @@ fn global(
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `overlay` - Names in force.
 /// * `va` - The address.
 /// * `spelled` - The token's text.
-fn label(overlay: &Overlay, va: u64, spelled: &str) -> Option<Said> {
+fn label(arch: Arch, overlay: &Overlay, va: u64, spelled: &str) -> Option<Said> {
     match overlay.names.get(&va) {
-        Some(n) => (n == spelled || bare_name(n) == spelled).then_some(Said::User),
+        Some(n) => {
+            (apart(arch, n.into()) == spelled || bare(arch, n) == spelled).then_some(Said::User)
+        }
         None => (label_address(spelled) == Some(va)).then_some(Said::Placeholder),
     }
 }

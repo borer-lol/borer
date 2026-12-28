@@ -596,7 +596,7 @@ fn x86_block(
 fn import_at(program: &Program, analysis: &Analysis, slot: u64) -> Option<String> {
     analysis
         .import_at(program, slot)
-        .map(|s| bare(&crate::search::demangled_name(&s.name)).into_owned())
+        .map(|s| bare(program.arch, &crate::search::demangled_name(&s.name)).into_owned())
 }
 
 /// What a call or jump out of the function reaches, as a callee.
@@ -644,12 +644,12 @@ fn callee(
     } else {
         let full = name_of(analysis, overlay, key.1);
         match quiet(notes, &full) {
-            Quiet::Shown if Runtime::named(&bare(&full)).is_some() => {
-                Some(Callee::Maybe(Some(names.intern(&bare(&full)))))
-            }
-            Quiet::Shown => Some(Callee::Named(names.intern(&bare(&full)))),
+            Quiet::Shown if Runtime::named(&bare(program.arch, &full)).is_some() => Some(
+                Callee::Maybe(Some(names.intern(&bare(program.arch, &full)))),
+            ),
+            Quiet::Shown => Some(Callee::Named(names.intern(&bare(program.arch, &full)))),
             Quiet::Dropped => {
-                let k = names.intern(&bare(&full));
+                let k = names.intern(&bare(program.arch, &full));
                 names.dropped.insert(k);
                 Some(Callee::Maybe(Some(k)))
             }

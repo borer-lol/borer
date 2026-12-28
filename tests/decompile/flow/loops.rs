@@ -2071,6 +2071,6 @@ fn a_global_named_like_a_register_keeps_its_store_under_its_guard() {
     let p = program64_with_globals(&code, false, &[("r8", 0x1_4000_3000)]);
     assert_eq!(
         decompiled(&p, 0x1_4000_1000),
-        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint32_t a1)\nuint32_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while (r8 != a1);\n}\n"
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint32_t a1)\nuint32_t r8_; // @ 0x140003000\n\nif (a1 != 0) {\n  r8_ = 0;\n  do {\n    r8_ += 1;\n  } while (r8_ != a1);\n}\n"
     );
 }

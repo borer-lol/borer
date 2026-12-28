@@ -2,6 +2,7 @@
 //! names in force.
 
 use super::*;
+use crate::analysis::decompile::expr_render::{bare, data_name, import_spelling};
 use crate::analysis::decompile::literal::{iid_homes, iid_identifier};
 
 /// Every name a text may give something of the binary, with everything it
@@ -11,10 +12,9 @@ use crate::analysis::decompile::literal::{iid_homes, iid_identifier};
 /// name), the vtables, the known tables, the symbols and the SDK IIDs the
 /// text names by identifier (`IID_ID3D11Device` at its sole home,
 /// [`IidHomes::sole`](crate::analysis::decompile::literal::IidHomes::sole)), in that
-/// order of precedence; a data symbol under the name the text spells it
-/// ([`data_name`](crate::analysis::decompile::expr_render::data_name): `f.tab` is `f_tab`), and
-/// an import's slot also under its linker name `__imp_name`, which a
-/// wrapper of the same name calls it by.
+/// order of precedence; each under the name the text spells it
+/// ([`data_name`]: `f.tab` is `f_tab`), and an import's slot also under its
+/// linker name `__imp_name`, which a wrapper of the same name calls it by.
 ///
 /// # Arguments
 ///
@@ -33,7 +33,7 @@ fn names(
     );
     for f in &analysis.functions {
         let full = name_of(analysis, overlay, f.entry);
-        out.entry(bare_name(&full).to_owned())
+        out.entry(bare(program.arch, &full).into_owned())
             .or_default()
             .push(Known::Code(f.entry));
     }
@@ -48,14 +48,15 @@ fn names(
             .push(Known::Address(*at));
     }
     for s in program.symbols.iter().filter(|s| s.addr != 0) {
-        let n = crate::search::demangled_name(&s.name);
         if s.kind == SymbolKind::Import {
-            for name in [bare_name(&n).to_owned(), format!("__imp_{}", bare_name(&n))] {
-                out.entry(name).or_default().push(Known::Slot(s.addr));
-            }
+            let n = import_spelling(program.arch, &s.name);
+            out.entry(format!("__imp_{n}"))
+                .or_default()
+                .push(Known::Slot(s.addr));
+            out.entry(n).or_default().push(Known::Slot(s.addr));
         } else {
             let code = program.section_at(s.addr).is_some_and(|sec| sec.executable);
-            out.entry(crate::analysis::decompile::expr_render::data_name(&s.name))
+            out.entry(data_name(program.arch, &s.name))
                 .or_default()
                 .push(if code {
                     Known::Address(s.addr)

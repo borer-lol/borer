@@ -197,7 +197,8 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
             .get_or_build_named("unit_index", overlay.names_key(), (), || {
                 let mut ix = Index::default();
                 for f in &analysis.functions {
-                    let name = expr::bare(&name_of(analysis, overlay, f.entry)).into_owned();
+                    let name =
+                        expr::bare(program.arch, &name_of(analysis, overlay, f.entry)).into_owned();
                     match ix.functions.entry(name) {
                         std::collections::btree_map::Entry::Occupied(e) => {
                             ix.shared.insert(e.key().clone());
@@ -211,7 +212,7 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
                     match s.kind {
                         SymbolKind::Import => {
                             ix.imports
-                                .entry(expr::bare(&s.name).into_owned())
+                                .entry(expr::bare(program.arch, &s.name).into_owned())
                                 .and_modify(|slot| *slot = None)
                                 .or_insert(Some(s.addr));
                         }
@@ -221,7 +222,7 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
                             }
                             if s.addr != 0 && analysis.function(s.addr).is_none() {
                                 ix.data
-                                    .entry(expr_render::data_name(&s.name))
+                                    .entry(expr_render::data_name(program.arch, &s.name))
                                     .or_insert(s.addr);
                             }
                         }
@@ -352,7 +353,7 @@ fn callee_declarations(
 pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -> bool) -> Callees {
     let (program, analysis, overlay, entry) = scope;
     let ix = index(program, analysis, overlay);
-    let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
+    let own = expr::bare(program.arch, &name_of(analysis, overlay, entry)).into_owned();
     let imports = lift::LiftImports::default();
     let known = |name: &str| ix.functions.contains_key(name) || ix.imports.contains_key(name);
     let mut made: BTreeMap<&str, (Vec<usize>, BTreeSet<&str>)> = BTreeMap::new();
@@ -445,7 +446,7 @@ pub(super) fn close(
     entry: u64,
 ) -> String {
     let ix = index(program, analysis, overlay);
-    let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
+    let own = expr::bare(program.arch, &name_of(analysis, overlay, entry)).into_owned();
     let mut tables = designators(text, program, analysis, overlay, &ix);
     let used = words(text);
     let scope = (program, analysis, overlay, entry);
@@ -1419,7 +1420,7 @@ fn noreturn_names(program: &Program, analysis: &Analysis, overlay: &Overlay) -> 
         .iter()
         .partition(|s| s.kind == SymbolKind::Import);
     for s in imports {
-        let name = c(&expr_render::import_spelling(&s.name));
+        let name = c(&expr_render::import_spelling(program.arch, &s.name));
         let module = s.name.split_once('!').map(|(m, _)| m);
         let safe = module.is_none_or(crate::analysis::prototypes::is_c_runtime)
             && name.is_some()
@@ -1434,12 +1435,15 @@ fn noreturn_names(program: &Program, analysis: &Analysis, overlay: &Overlay) -> 
         slot.and_then(|t| slots.get(&t)) == name.as_ref() && name.is_some()
     };
     for s in others {
-        let name = c(&expr_render::data_name(&s.name));
+        let name = c(&expr_render::data_name(program.arch, &s.name));
         let ok = thunk_onto(s.addr, &name);
         bear(name, ok);
     }
     for f in &analysis.functions {
-        let name = c(&expr::bare(&name_of(analysis, overlay, f.entry)));
+        let name = c(&expr::bare(
+            program.arch,
+            &name_of(analysis, overlay, f.entry),
+        ));
         let ok = thunk_onto(f.entry, &name);
         bear(name, ok);
     }
@@ -1656,7 +1660,7 @@ fn designators(
                 .remove(&addr)
                 .unwrap_or_else(|| function_words(program, analysis, addr))?
                 .into_iter()
-                .map(|e| expr::bare(&name_of(analysis, overlay, e)).into_owned())
+                .map(|e| expr::bare(program.arch, &name_of(analysis, overlay, e)).into_owned())
                 .collect();
             Some(Table {
                 spelled,

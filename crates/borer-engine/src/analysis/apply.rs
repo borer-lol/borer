@@ -28,12 +28,13 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use super::classes::{ClassLayout, FieldLabel};
 use super::decompile::abi::{self, ResultAt};
-use super::edit::{Change, to};
+use super::decompile::expr_render;
+use super::edit::{Change, VarNames, to};
 use super::naming::split_params;
 use super::protos::{CType, PROTOTYPES_MAX, Param, Proto, is_type_word};
 use super::schema::{signature_line, signature_params};
 use super::utypes::{self, TypeExpr, UserType, build_struct};
-use super::{Analysis, Overlay, bare_name, name_of};
+use super::{Analysis, Overlay, name_of};
 use crate::program::Program;
 
 /// A struct to define and the prototypes that type a pointer with it.
@@ -509,7 +510,8 @@ fn typed(
             let own = name_of(a, o, entry);
             let printed = signature_line(&text).and_then(signature_params);
             let first = printed.and_then(|params| params.into_iter().next());
-            let mut proto = signature_proto(&text, bare_name(&own))?;
+            let own = expr_render::bare(p.arch, &own);
+            let mut proto = signature_proto(&text, &own, &VarNames::of(p, a, o, entry))?;
             drop_own_result(p, a, o, entry, &mut proto);
             (proto, first)
         }
@@ -630,31 +632,34 @@ fn not_the_object(first: &str, declared: bool, class: &str, name: &str) -> bool 
 ///
 /// * `text` - The decompiled text, whose `// signature:` line is read.
 /// * `name` - The function's name as the signature prints it.
+/// * `names` - The names of the function's variables.
 ///
 /// # Errors
 ///
 /// When the text has no signature line, or the line does not read.
-fn signature_proto(text: &str, name: &str) -> Result<Proto, String> {
+fn signature_proto(text: &str, name: &str, names: &VarNames<'_>) -> Result<Proto, String> {
     let line = signature_line(text).ok_or_else(|| "its text states no signature".to_owned())?;
-    line_proto(line, name)
+    line_proto(line, name, names)
 }
 
 /// Reads a signature line as a prototype.
 ///
 /// The names it makes up for parameters (`a1`) are dropped so the prototype
-/// keeps rendering them so, and a pointer to a type no prototype spells is
-/// read as `void *` ([`unspelled_pointer`]).
+/// keeps rendering them so, one it told apart from its own is stated as it
+/// was given ([`VarNames::restate`]), and a pointer to a type no prototype
+/// spells is read as `void *` ([`unspelled_pointer`]).
 ///
 /// # Arguments
 ///
 /// * `line` - The signature as the text's line spells it.
 /// * `name` - The function's name as the line prints it.
+/// * `names` - The names of the function's variables.
 ///
 /// # Errors
 ///
 /// When the line does not hold the name, or what it states does not parse
 /// as a prototype.
-pub(super) fn line_proto(line: &str, name: &str) -> Result<Proto, String> {
+pub(super) fn line_proto(line: &str, name: &str, names: &VarNames<'_>) -> Result<Proto, String> {
     let open = format!("{name}(");
     let at = line.find(&open).ok_or_else(|| {
         format!(
@@ -676,8 +681,12 @@ pub(super) fn line_proto(line: &str, name: &str) -> Result<Proto, String> {
     } else {
         ret
     };
-    let params: Vec<String> = split_params(inner).into_iter().map(stated_param).collect();
-    Proto::parse(&format!("{ret} ({})", params.join(", "))).map_err(|e| e.to_string())
+    let pieces = split_params(inner).into_iter();
+    let params: Vec<String> = pieces.map(stated_param).collect();
+    let mut proto =
+        Proto::parse(&format!("{ret} ({})", params.join(", "))).map_err(|e| e.to_string())?;
+    names.restate(&mut proto.params);
+    Ok(proto)
 }
 
 /// A parameter as a prototype states it: without a made-up name, and
@@ -772,7 +781,7 @@ mod tests {
     use crate::num::from_usize;
     use crate::program::{Arch, Program, Section};
 
-    use super::{TypeExpr, from_class, signature_proto, unnamed, widest_field};
+    use super::{TypeExpr, VarNames, from_class, signature_proto, unnamed, widest_field};
 
     /// Spells the prototypes a class layout with one field, at offset 8,
     /// states for a method of `ns::Grid`.
@@ -901,12 +910,12 @@ mod tests {
         assert_eq!(unnamed("Foo *this"), "Foo *this");
         assert_eq!(unnamed("..."), "...");
         let text = "// sub_1 @ 0x1000: 3 instructions, 1 blocks\n// signature: uint32_t sub_1(uint64_t a1, char *name, ...)\n";
-        let proto = signature_proto(text, "sub_1").unwrap_or_else(|e| panic!("{e}"));
+        let read = |text: &str, name: &str| signature_proto(text, name, &VarNames::default());
+        let proto = read(text, "sub_1").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(proto.spell(), "uint32_t (uint64_t, char *name, ...)");
-        let none =
-            signature_proto("// signature: void f()\n", "f").unwrap_or_else(|e| panic!("{e}"));
+        let none = read("// signature: void f()\n", "f").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(none.spell(), "void (void)");
-        assert!(signature_proto("no header\n", "f").is_err());
+        assert!(read("no header\n", "f").is_err());
     }
 
     /// A pointer to a type no prototype spells reads as `void *`, in a
@@ -914,7 +923,10 @@ mod tests {
     /// pointer to a member, whose passing is not known, are refused.
     #[test]
     fn a_pointer_no_prototype_spells_reads_as_void() {
-        let read = |sig: &str, name: &str| signature_proto(&format!("// signature: {sig}\n"), name);
+        let read = |sig: &str, name: &str| {
+            let text = format!("// signature: {sig}\n");
+            signature_proto(&text, name, &VarNames::default())
+        };
         for (sig, name, spelled) in [
             (
                 "void ns::A::Each(ns::A *this, void (*)(int, int) a2, const char (&)[16] a3, int a4)",

@@ -1922,7 +1922,7 @@ fn a_qword_global_named_like_a_register_keeps_its_init_under_its_guard() {
     let p = program64_with_globals(&COUNT_GLOBAL, false, &[("r8", 0x1_4000_3000)]);
     assert_eq!(
         decompiled(&p, 0x1_4000_1000),
-        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while (r8 != a1);\n}\n"
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t r8_; // @ 0x140003000\n\nif (a1 != 0) {\n  r8_ = 0;\n  do {\n    r8_ += 1;\n  } while (r8_ != a1);\n}\n"
     );
 }
 
@@ -1974,7 +1974,7 @@ fn a_global_the_overlay_names_like_a_register_keeps_its_init_under_its_guard() {
     o.names.insert(0x1_4000_3000, "rax".to_owned());
     assert_eq!(
         decompile(&p, &a, &o, 0x1_4000_1000).unwrap_or_default(),
-        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t rax; // @ 0x140003000\n\nif (a1 != 0) {\n  rax = 0;\n  do {\n    rax += 1;\n  } while (rax != a1);\n}\n"
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t rax_; // @ 0x140003000\n\nif (a1 != 0) {\n  rax_ = 0;\n  do {\n    rax_ += 1;\n  } while (rax_ != a1);\n}\n"
     );
 }
 

@@ -688,8 +688,12 @@ pub(super) fn declared_objects(
         let class = pointee_class(ty)?;
         Some((format!("a{}", lead + j + 1), class.to_owned()))
     });
-    let result = abi::returns_address(program, analysis, overlay, overlay.fingerprint(), f)
-        .then(|| ("result".to_owned(), sig.ret.clone()));
+    let stated = overlay.prototypes.get(&f.entry);
+    let named = shape.result_param.is_some()
+        || stated.is_some_and(|proto| proto.params.iter().any(|q| q.name == "result"));
+    let result = (named
+        && abi::returns_address(program, analysis, overlay, overlay.fingerprint(), f))
+    .then(|| ("result".to_owned(), sig.ret.clone()));
     result.into_iter().chain(params).collect()
 }
 

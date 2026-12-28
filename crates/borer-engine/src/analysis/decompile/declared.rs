@@ -8,8 +8,9 @@
 //! where it does the header says how ([`contradictions`]).
 
 use super::*;
-use crate::analysis::protos::{CType, Proto, Var, VarKey, unnamed_param};
+use crate::analysis::protos::{CType, Proto, Var, VarKey, slot_words, unnamed_param};
 use crate::dwarf::Parameter;
+use crate::program::Arch;
 
 /// What a function's code shows that its text alone does not say, which
 /// the finishing passes read.
@@ -68,61 +69,63 @@ pub(super) fn outside<'s>(
 }
 
 /// What a function's text names its parameters and stack locals by.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Variables {
-    /// The parameters, in order ([`params()`]).
+    /// The parameters, in order ([`params()`]), each name as the text prints
+    /// it.
     pub(super) params: Vec<Parameter>,
-    /// The stack locals, as slot offset to name ([`locals`]).
+    /// The stack locals, as slot offset to the name the text prints
+    /// ([`locals`]).
     pub(super) locals: BTreeMap<i64, String>,
-    /// The placeholder of each position whose plain `aN` names another
-    /// variable, worked out once: a file may leave every parameter unnamed.
-    placeholders: BTreeMap<usize, String>,
 }
 
 impl Variables {
-    /// Reads the names stated and recorded for a function's variables.
+    /// Reads the names stated and recorded for a function's variables, as the
+    /// text prints them ([`variable_name`](super::line::variable_name)) where
+    /// it calls no parameter `result` ([`Self::beside_result`]).
     ///
     /// # Arguments
     ///
+    /// * `program` - The loaded image.
+    /// * `entry` - The function.
     /// * `proto` - The prototype stated for the function, if any.
     /// * `debug` - What the debug information records for it, if anything.
     /// * `vars` - The variables stated in it, if any.
     pub(super) fn of(
+        program: &Program,
+        entry: u64,
         proto: Option<&Proto>,
         debug: Option<&crate::dwarf::Subprogram>,
         vars: Option<&BTreeMap<VarKey, Var>>,
     ) -> Self {
-        let params = params(proto, debug, vars);
-        let locals = locals(debug, vars);
-        let stated: BTreeSet<&str> = params
-            .iter()
-            .map(|p| p.name.as_str())
-            .chain(locals.values().map(String::as_str))
-            .filter(|n| n.starts_with('a'))
-            .collect();
-        let placeholders = stated
-            .iter()
-            .filter_map(|n| {
-                let i = n.strip_prefix('a')?.parse::<usize>().ok()?.checked_sub(1)?;
-                Some((i, unnamed_param(i, |n| stated.contains(n))))
-            })
-            .collect();
-        Self {
-            params,
-            locals,
-            placeholders,
+        let mut params = params(proto, debug, vars);
+        let mut locals = locals(debug, vars);
+        let print = |name: &mut String, own: &str| {
+            *name = super::line::variable_name(program.arch, name, own, || false).into_owned();
+        };
+        for (i, p) in params.iter_mut().enumerate() {
+            print(&mut p.name, &unnamed_param(i));
         }
+        let (word, shadow, frame) = slot_words(program, entry);
+        for (off, name) in &mut locals {
+            print(name, &VarKey::Slot(*off).spell(word, shadow, frame));
+        }
+        Self { params, locals }
     }
 
-    /// Returns the name of the parameter at a position when nothing names
-    /// it ([`unnamed_param`]).
+    /// Tells a variable called `result` apart from the address of the
+    /// function's result, which the text calls so.
     ///
     /// # Arguments
     ///
-    /// * `i` - The position, from 0.
-    pub(super) fn placeholder(&self, i: usize) -> String {
-        let taken = self.placeholders.get(&i).cloned();
-        taken.unwrap_or_else(|| unnamed_param(i, |_| false))
+    /// * `arch` - What the code runs on.
+    pub(super) fn beside_result(&mut self, arch: Arch) {
+        let params = self.params.iter_mut().map(|p| &mut p.name);
+        for name in params.chain(self.locals.values_mut()) {
+            if name == "result" {
+                *name = super::line::apart(arch, "result".into()).into_owned();
+            }
+        }
     }
 }
 

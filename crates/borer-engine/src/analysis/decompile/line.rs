@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::lexer;
 use super::types::is_declaration;
+use super::vars::is_var_name;
 use crate::analysis::naming::ANONYMOUS;
 use crate::analysis::utypes::{CONTROL_WORDS, FAST_FAIL, TRAP};
+use crate::isa::{Isa, rv};
+use crate::program::Arch;
 
 /// Tells whether a character can be part of an identifier.
 ///
@@ -344,10 +347,10 @@ pub(super) fn is_register_name(name: &str) -> bool {
             | "ebp"
             | "esp"
             | "lr"
-    ) || register_number(name, 'r').is_some_and(|n| (8..=15).contains(&n))
-        || register_number(name, 's').is_some_and(|n| (1..=31).contains(&n))
-        || register_number(name, 'x').is_some_and(|n| n <= 30)
-        || register_number(name, 'v').is_some_and(|n| n <= 31)
+    ) || register_number(name, "r").is_some_and(|n| (8..=15).contains(&n))
+        || register_number(name, "s").is_some_and(|n| (1..=31).contains(&n))
+        || register_number(name, "x").is_some_and(|n| n <= 30)
+        || register_number(name, "v").is_some_and(|n| n <= 31)
 }
 
 /// Reads the number of a register name `<prefix><n>`, written as the
@@ -356,8 +359,8 @@ pub(super) fn is_register_name(name: &str) -> bool {
 /// # Arguments
 ///
 /// * `name` - The word.
-/// * `prefix` - The register bank's letter.
-fn register_number(name: &str, prefix: char) -> Option<u8> {
+/// * `prefix` - The register bank's letters.
+fn register_number(name: &str, prefix: &str) -> Option<u8> {
     let digits = name.strip_prefix(prefix)?;
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
@@ -799,6 +802,89 @@ pub(super) fn unreserved(name: Cow<'_, str>) -> Cow<'_, str> {
         }
         None => name,
     }
+}
+
+/// Tells whether a word has the form of a name the lifter gives a variable
+/// of its own: a parameter, a temporary, a register or a stack slot.
+///
+/// The words the passes take for one ([`is_register_name`]) are so on every
+/// machine, the other registers only on their own.
+///
+/// # Arguments
+///
+/// * `w` - The word.
+/// * `arch` - What the code runs on.
+fn is_own_name(w: &str, arch: Arch) -> bool {
+    let bank = |prefix, size| register_number(w, prefix).is_some_and(|n| n < size);
+    is_param_name(w)
+        || is_var_name(w)
+        || is_register_name(w)
+        || is_scratch_slot(w)
+        || matches!(w, "this" | "result" | "retaddr")
+        || match arch.isa() {
+            Some(Isa::X86 { .. }) => {
+                matches!(w, "es" | "cs" | "ss" | "ds" | "fs" | "gs")
+                    || bank("st", 8)
+                    || bank("mm", 8)
+                    || bank("k", 8)
+            }
+            Some(Isa::A64) => matches!(w, "sp" | "xzr"),
+            Some(Isa::A32) => {
+                matches!(w, "sp" | "pc") || bank("r", 16) || bank("s", 32) || bank("d", 32)
+            }
+            Some(Isa::Rv(_)) => (0..32).any(|n| {
+                [rv::Reg::X(n), rv::Reg::F(n)]
+                    .iter()
+                    .any(|&r| rv::name(r) == w)
+            }),
+            None => false,
+        }
+}
+
+/// Returns a name of the file or the user as the text prints it, apart from
+/// the lifter's own variables.
+///
+/// One of their form ([`is_own_name`]) takes a `_` after it, and so does one
+/// of that form with `_` already after it: `a1` is `a1_` and `a1_` is `a1__`,
+/// so two names stay two without a look at the others.
+///
+/// # Arguments
+///
+/// * `arch` - What the code runs on.
+/// * `name` - The name.
+pub(super) fn apart(arch: Arch, name: Cow<'_, str>) -> Cow<'_, str> {
+    if is_own_name(name.trim_end_matches('_'), arch) {
+        Cow::Owned(format!("{name}_"))
+    } else {
+        name
+    }
+}
+
+/// Returns the name the debug information or the user gives a parameter or a
+/// stack local, as the text prints it.
+///
+/// It is clear of control words ([`unreserved`]) and of every other
+/// variable's name ([`apart`]). The one the lifter gives this very variable
+/// stays as it is, and so does `this` for the first parameter, and `result`
+/// where the text calls no parameter so.
+///
+/// # Arguments
+///
+/// * `arch` - What the code runs on.
+/// * `name` - The name.
+/// * `own` - What the text calls the variable when nothing names it.
+/// * `lists_result` - Whether the function takes the address of its result,
+///   which its text calls `result`; asked only of a name spelled so.
+pub(crate) fn variable_name<'n>(
+    arch: Arch,
+    name: &'n str,
+    own: &str,
+    lists_result: impl FnOnce() -> bool,
+) -> Cow<'n, str> {
+    if name == own || (name == "this" && own == "a1") || (name == "result" && !lists_result()) {
+        return name.into();
+    }
+    apart(arch, unreserved(name.into()))
 }
 
 /// Tells whether a trimmed line ends the program where it stands.

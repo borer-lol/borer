@@ -10,13 +10,15 @@
 )]
 
 use crate::view::{TEXT, exported_four, filling, tokens};
+use borer_engine::analysis::apply::from_pointer;
 use borer_engine::analysis::decompile::decompile_named;
 use borer_engine::analysis::decompile::replay::{BlockCheck, Claim, Disagreement, TextCheck};
 use borer_engine::analysis::decompile::view::{view, view_of};
-use borer_engine::analysis::edit::{Edit, Force, commit, plan};
+use borer_engine::analysis::edit::{self, Edit, Force, Line, commit, offer, plan};
 use borer_engine::analysis::protos::{Proto, VarKey, slot_words};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
+use borer_engine::program::{Arch, Program, Section};
 use borer_engine::view::{Kind, Ref, USES_MAX};
 use std::collections::BTreeMap;
 
@@ -245,6 +247,38 @@ fn filling_local() -> (String, i64) {
     }
 }
 
+/// Returns a hand-built debug record of the function at [`TEXT`].
+///
+/// # Arguments
+///
+/// * `parameters` - The parameters it names, in order.
+/// * `locals` - The locals it names, by slot offset.
+fn recorded(
+    parameters: Vec<borer_engine::dwarf::Parameter>,
+    locals: BTreeMap<i64, String>,
+) -> Subprogram {
+    Subprogram {
+        low_pc: TEXT,
+        name: "filler".to_owned(),
+        extent: Extent::Whole,
+        parameters,
+        return_type: None,
+        locals,
+    }
+}
+
+/// Returns a debug parameter of an untyped pointer.
+///
+/// # Arguments
+///
+/// * `name` - Its name.
+fn parameter(name: &str) -> borer_engine::dwarf::Parameter {
+    borer_engine::dwarf::Parameter {
+        name: name.to_owned(),
+        type_name: Some("void *".to_owned()),
+    }
+}
+
 /// Returns [`filling`]'s image with a hand-built debug record of its
 /// function, and its analysis.
 ///
@@ -255,16 +289,9 @@ fn filling_local() -> (String, i64) {
 fn debugged(
     parameters: Vec<borer_engine::dwarf::Parameter>,
     locals: BTreeMap<i64, String>,
-) -> (borer_engine::program::Program, Analysis) {
+) -> (Program, Analysis) {
     let mut p = filling(false);
-    p.debug_functions.push(Subprogram {
-        low_pc: TEXT,
-        name: "filler".to_owned(),
-        extent: Extent::Whole,
-        parameters,
-        return_type: None,
-        locals,
-    });
+    p.debug_functions.push(recorded(parameters, locals));
     let a = Analysis::compute(&p);
     (p, a)
 }
@@ -297,7 +324,7 @@ fn rename(var: &str, field: Option<u64>, name: &str) -> [Edit; 1] {
 /// * `key` - The variable read back.
 #[expect(clippy::expect_used, reason = "a refused edit fails the test")]
 fn committed(
-    (p, a): (&borer_engine::program::Program, &Analysis),
+    (p, a): (&Program, &Analysis),
     edits: &[Edit],
     key: VarKey,
 ) -> (Option<String>, Overlay) {
@@ -347,40 +374,42 @@ fn a_debug_named_local_renames_through_the_edit_path() {
     }
 }
 
-/// A debug name that spells another slot's own `local_N` names two
-/// variables: the edit path refuses it, naming both, the view keys it to
-/// neither, and the debug slot's own spelling still renames it.
+/// A debug name that spells another slot's own `local_N` is printed with a `_`.
+///
+/// It names its slot so in the view and by the edit path. The bare spelling is
+/// the other slot's, which the text does not name.
 #[test]
-fn a_debug_name_spelling_another_slot_is_refused() {
+fn a_debug_name_spelling_another_slot_is_told_apart() {
     let o = Overlay::default();
     let (local, off) = filling_local();
     let plain = filling(false);
     let (stack, shadow, frame) = slot_words(&plain, TEXT);
     let other = VarKey::Slot(off - 8).spell(stack, shadow, frame);
+    let printed = format!("{other}_");
     let (p, a) = debugged(Vec::new(), BTreeMap::from([(off, other.clone())]));
+    let v = view(&p, &a, &o, TEXT).expect("a view");
+    let words: Vec<(String, Option<Ref>)> = tokens(&v)
+        .into_iter()
+        .map(|(_, w, .., link)| (w.to_string(), link))
+        .collect();
+    let named = Ref::Variable {
+        function: TEXT,
+        name: printed.as_str().into(),
+        key: Some(VarKey::Slot(off)),
+    };
+    assert!(words.iter().all(|(w, _)| *w != other), "{words:?}");
+    let mut links = words.iter().filter(|(w, _)| *w == printed);
+    let first = links.next().map(|(_, link)| link.clone());
+    assert_eq!(first, Some(Some(named)), "{words:?}");
     let why = plan(&p, &a, &o, &rename(&other, None, "filled"), Force::Refuse)
         .err()
         .map(|e| format!("{e:#}"))
         .expect("refused");
-    assert!(why.contains(&other) && why.contains(&local), "{why}");
-    let v = view(&p, &a, &o, TEXT).expect("a view");
-    let keys: Vec<Option<Ref>> = tokens(&v)
-        .into_iter()
-        .filter(|(_, w, ..)| *w == other)
-        .map(|(.., link)| link)
-        .collect();
-    let unkeyed = Ref::Variable {
-        function: TEXT,
-        name: other.as_str().into(),
-        key: None,
-    };
-    assert!(
-        !keys.is_empty() && keys.iter().all(|k| *k == Some(unkeyed.clone())),
-        "{keys:?}"
-    );
-    let edits = rename(&local, None, "filled");
-    let (named, _) = committed((&p, &a), &edits, VarKey::Slot(off));
-    assert_eq!(named.as_deref(), Some("filled"));
+    assert!(why.contains(&format!("no variable {other}")), "{why}");
+    for var in [&printed, &local] {
+        let (named, _) = committed((&p, &a), &rename(var, None, "filled"), VarKey::Slot(off));
+        assert_eq!(named.as_deref(), Some("filled"), "{var}");
+    }
 }
 
 /// A parameter without a name is told apart from one called `a1`, in the text
@@ -389,45 +418,184 @@ fn a_debug_name_spelling_another_slot_is_refused() {
 /// The image is [`filling`]'s, whose code reads one parameter.
 #[test]
 fn an_unnamed_parameter_shares_no_name_with_a_stated_one() {
-    let parameter = |name: &str| borer_engine::dwarf::Parameter {
-        name: name.to_owned(),
-        type_name: Some("void *".to_owned()),
-    };
     let (p, a) = debugged(vec![parameter(""), parameter("a1")], BTreeMap::new());
     let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
-    assert!(text.contains("(void *a1_, void *a1)\n"), "{text}");
-    for (var, at) in [("a1_", 0), ("a1", 1)] {
+    assert!(text.contains("(void *a1, void *a1_)\n"), "{text}");
+    for (var, at) in [("a1", 0), ("a1_", 1)] {
         let edits = rename(var, None, "renamed");
         let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
         assert_eq!(named.as_deref(), Some("renamed"), "{var}");
     }
 }
 
-/// A parameter without a name is spelled `aN` with a `_` for each stated
-/// name in its way, a parameter's or a local's, and so in the edit path.
+/// A parameter called `result` keeps its name where the text calls nothing
+/// else so, and takes a `_` beside the address of the function's result, in
+/// the text and by the edit path.
+///
+/// Both functions store `w0`, one through `x1`, the other through `x8`.
+#[test]
+fn a_variable_called_result_makes_way_for_the_hidden_one() {
+    for (store, printed, hidden) in [
+        (0xb900_0020, "result", false), // ASM: str w0, [x1]
+        (0xb900_0100, "result_", true), // ASM: str w0, [x8]
+    ] {
+        let words: [u32; 2] = [store, 0xd65f_03c0]; // ASM: ret
+        let mut p = Program::raw(
+            words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            Arch::Arm64,
+            0,
+            Some(TEXT),
+            vec![Section::mapped(".text", TEXT, 0, 8, false, true)],
+        );
+        p.debug_functions = vec![recorded(vec![parameter("result")], BTreeMap::new())];
+        let a = Analysis::compute(&p);
+        let v = view(&p, &a, &Overlay::default(), TEXT).expect("a view");
+        let named = |word: &str| {
+            let mut links = tokens(&v).into_iter().filter(|(_, w, ..)| w == word);
+            links.find_map(|(.., link)| link)
+        };
+        let want = |name: &str, key| Ref::Variable {
+            function: TEXT,
+            name: name.into(),
+            key,
+        };
+        let own = Some(VarKey::Param(0));
+        assert_eq!(named(printed), Some(want(printed, own)));
+        let result = if hidden { None } else { own };
+        assert_eq!(named("result"), Some(want("result", result)));
+        let bare = rename("result", None, "stored");
+        let made = plan(&p, &a, &Overlay::default(), &bare, Force::Refuse);
+        assert_eq!(made.is_err(), hidden, "{printed}");
+        let (named, _) = committed((&p, &a), &rename(printed, None, "stored"), VarKey::Param(0));
+        assert_eq!(named.as_deref(), Some("stored"));
+    }
+}
+
+/// A parameter without a name is spelled `aN`, and a stated name of that
+/// form, a parameter's or a local's, takes a `_` more, so in the edit path.
 ///
 /// The image is [`filling`]'s, whose code reads one parameter; a function
 /// whose debug record lists none has its `aN` kept from a local's too.
 #[test]
-fn an_unnamed_parameter_passes_every_stated_name_in_its_way() {
+fn every_stated_name_makes_way_for_an_unnamed_parameter() {
     let off = filling_local().1;
     let locals = |name: &str| BTreeMap::from([(off, name.to_owned())]);
-    let parameters = ["", "", "a1", "a1_", ""].map(|name| borer_engine::dwarf::Parameter {
-        name: name.to_owned(),
-        type_name: Some("void *".to_owned()),
-    });
+    let parameters = ["", "", "a1", "a1_", ""].map(parameter);
     let (p, a) = debugged(parameters.to_vec(), locals("a2"));
     let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
-    let list = "(void *a1__, void *a2_, void *a1, void *a1_, void *a5)\n";
+    let list = "(void *a1, void *a2, void *a1_, void *a1__, void *a5)\n";
     assert!(text.contains(list), "{text}");
-    for (var, at) in [("a1__", 0), ("a2_", 1), ("a1", 2), ("a1_", 3), ("a5", 4)] {
+    for (var, at) in [("a1", 0), ("a2", 1), ("a1_", 2), ("a1__", 3), ("a5", 4)] {
         let edits = rename(var, None, "renamed");
         let (named, _) = committed((&p, &a), &edits, VarKey::Param(at));
         assert_eq!(named.as_deref(), Some("renamed"), "{var}");
     }
     let (p, a) = debugged(Vec::new(), locals("a1"));
     let text = decompile_named(&p, &a, &Overlay::default(), TEXT).expect("a text");
-    assert!(text.contains(" a1_)\n"), "{text}");
+    assert!(text.contains(" a1)\n") && text.contains("a1_"), "{text}");
+}
+
+/// A layout applied to a function, and the prototype offered of it, state a
+/// parameter by the name it was given, so the text prints it as before.
+///
+/// `f(void *, void *x1, void *a2)` stores `edx` at `[rcx+8]`. A prototype
+/// cannot state `a2`, so it leaves that parameter without a name.
+#[test]
+fn a_prototype_read_off_a_text_states_the_names_given() {
+    let code = vec![0x89, 0x51, 0x08, 0xc3]; // ASM: mov [rcx+8], edx; ret
+    let text = Section::mapped(".text", TEXT, 0, 4, false, true);
+    let mut p = Program::raw(code, Arch::X86_64, 0, Some(TEXT), vec![text]);
+    let parameters = ["", "x1", "a2"].map(parameter).to_vec();
+    p.debug_functions = vec![recorded(parameters, BTreeMap::new())];
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let before = decompile_named(&p, &a, &o, TEXT).expect("a text");
+    assert!(before.contains("x1_, void *a2_)\n"), "{before}");
+    let names = |proto: &Proto| -> Vec<String> {
+        let params = proto.params.iter();
+        params.map(|q| q.name.clone()).collect()
+    };
+    let made = offer(&p, &a, &o, &Ref::Function(TEXT), edit::Kind::Retype).expect("offered");
+    let offered = Proto::parse(&made.now).expect("a prototype");
+    assert_eq!(names(&offered), ["", "x1", ""], "{}", made.now);
+    let made = from_pointer(&p, &a, &o, &format!("{TEXT:#x},rcx"), "Seen").expect("a plan");
+    let [(TEXT, proto)] = made.prototypes.as_slice() else {
+        panic!("{:?}", made.prototypes);
+    };
+    assert_eq!(names(proto), ["", "x1", ""], "{}", proto.spell());
+    o.prototypes.insert(TEXT, proto.clone());
+    let after = decompile_named(&p, &a, &o, TEXT).expect("a text");
+    assert!(
+        after.contains("(Seen *a1, void *x1_, void *a3)\n"),
+        "{after}"
+    );
+}
+
+/// A prototype's `x1` renames by that name and by the `x1_` the text prints,
+/// a type stated under the printed name keeps the given one, and the plan
+/// says how a new name prints. Renamed and named back, it has its first name.
+///
+/// The image is [`filling`]'s, whose code reads one parameter.
+#[test]
+fn a_prototypes_parameter_named_like_a_register_renames() {
+    let p = filling(false);
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let proto = Proto::parse("void filler(void *x1)").expect("a prototype");
+    o.prototypes.insert(TEXT, proto);
+    let key = VarKey::Param(0);
+    for (var, name, held, shown) in [
+        ("x1", "inbound", "inbound", "renders it so"),
+        ("x1_", "inbound", "inbound", "renders it so"),
+        ("x1_", "x1_", "x1", "renders it as x1_"),
+        ("x1", "x2", "x2", "renders it as x2_"),
+    ] {
+        let made = plan(&p, &a, &o, &rename(var, None, name), Force::Refuse)
+            .unwrap_or_else(|e| panic!("{var}: {e:#}"));
+        let [Line::Stated { would, .. }] = made.lines() else {
+            panic!("{var}: {:?}", made.lines());
+        };
+        assert!(would.ends_with(shown), "{would}");
+        let mut after = o.clone();
+        commit(&p, &a, &mut after, &made).expect("committed");
+        let named = after.vars.get(&TEXT).and_then(|vs| vs.get(&key));
+        assert_eq!(named.map(|v| v.name.as_str()), Some(held), "{var} {name}");
+    }
+    for (var, name) in [("x1", "inbound"), ("inbound", "x1_")] {
+        let made = plan(&p, &a, &o, &rename(var, None, name), Force::Refuse).expect("planned");
+        commit(&p, &a, &mut o, &made).expect("committed");
+    }
+    let named = o.vars.get(&TEXT).and_then(|vs| vs.get(&key));
+    assert_eq!(named.map(|v| v.name.as_str()), Some("x1"));
+}
+
+/// The signature line a text prints, stated as the function's prototype, is
+/// what the text prints of it, however often it is stated.
+///
+/// The image is [`filling`]'s, its one parameter named `x1` by a hand-built
+/// debug record.
+#[test]
+fn a_printed_signature_stated_again_prints_the_same() {
+    let (p, a) = debugged(vec![parameter("x1")], BTreeMap::new());
+    let mut o = Overlay::default();
+    let line = |o: &Overlay| {
+        let text = decompile_named(&p, &a, o, TEXT).expect("a text");
+        let line = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("// signature: "));
+        line.expect("a signature").to_owned()
+    };
+    let first = line(&o);
+    assert!(first.ends_with("(void *x1_)"), "{first}");
+    for _ in 0..2 {
+        let edits = [Edit::Proto {
+            entry: TEXT,
+            proto: Proto::parse(&line(&o)).expect("a prototype"),
+        }];
+        let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+        commit(&p, &a, &mut o, &made).expect("committed");
+        assert_eq!(line(&o), first);
+    }
 }
 
 /// A debug name several variables share is the lowest slot's, else the first

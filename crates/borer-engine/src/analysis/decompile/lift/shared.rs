@@ -411,7 +411,11 @@ impl Exec<'_, '_> {
     ///
     /// * `entry` - The function's entry.
     pub(in crate::analysis::decompile) fn callee_name(&self, entry: u64) -> String {
-        bare(&name_of(self.ctx.analysis, self.ctx.overlay, entry)).into_owned()
+        bare(
+            self.ctx.program.arch,
+            &name_of(self.ctx.analysis, self.ctx.overlay, entry),
+        )
+        .into_owned()
     }
 
     /// Returns the bare name the text calls a function by ([`printed`]).

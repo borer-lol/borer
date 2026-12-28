@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use crate::analysis::utypes::{TypeExpr, UserType, width_of};
 use crate::program::Program;
 
-use super::line::{WordLines, is_ident, is_ident_char};
+use super::line::{WordLines, apart, is_ident, is_ident_char};
 
 /// Most structs one text defines.
 const STRUCTS_MAX: usize = 16;
@@ -76,8 +76,9 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
         lines: Vec::new(),
     };
     for g in &program.debug_globals {
-        let plain = is_ident(&g.name) && !g.name.starts_with(|c: char| c.is_ascii_digit());
-        if plain && !words.contains(g.name.as_str()) {
+        let name = apart(program.arch, g.name.as_str().into());
+        let plain = is_ident(&name) && !name.starts_with(|c: char| c.is_ascii_digit());
+        if plain && !words.contains(&*name) {
             continue;
         }
         let Some(t) = g
@@ -88,15 +89,15 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
             continue;
         };
         let (hits, other): (&[usize], &[&str]) = if plain {
-            (index.on(&g.name), &[])
+            (index.on(&name), &[])
         } else {
             (&[], &code)
         };
         let mut candidates = hits.iter().filter_map(|&i| code.get(i)).chain(other);
-        if !candidates.clone().any(|l| indexes(l, &g.name)) {
+        if !candidates.clone().any(|l| indexes(l, &name)) {
             continue;
         }
-        let declaration = candidates.find(|l| declares(l, &g.name));
+        let declaration = candidates.find(|l| declares(l, &name));
         if declaration.is_none() && tables.len() >= TABLES_MAX {
             continue;
         }
@@ -106,7 +107,7 @@ pub(super) fn declare(text: &str, program: &Program) -> String {
             out.define(tag, true, 0);
         }
         if declaration.is_none() {
-            tables.push(format!("extern {} {}[{}];", t.declared, g.name, t.len));
+            tables.push(format!("extern {} {name}[{}];", t.declared, t.len));
         }
     }
     for w in &words {

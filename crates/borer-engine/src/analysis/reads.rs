@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::fxmap::FxHashSet;
+use crate::program::Arch;
 
 use super::{Analysis, Overlay};
 
@@ -1060,7 +1061,8 @@ impl Edit {
 
     /// Adds the class `at` goes by under `overlay`, and the call a body
     /// makes to it by its display name ([`super::name_of`]) and by that
-    /// name as a text spells it ([`super::decompile::expr_render::bare`]).
+    /// name as a text spells it ([`super::decompile::expr_render::bare`]),
+    /// with the `_` some machine's text gives it and without.
     ///
     /// # Arguments
     ///
@@ -1082,7 +1084,8 @@ impl Edit {
             self.call(format!("sub_{at:x}"));
             return;
         };
-        let spelled = super::decompile::expr_render::bare(n);
+        let spelled = super::decompile::expr_render::bare(Arch::Unknown, n);
+        self.call(format!("{spelled}_"));
         if spelled != n.as_str() {
             self.call(spelled.into_owned());
         }

@@ -97,9 +97,10 @@ pub(super) fn standalone_names<'a>(
         overlay,
         this_param: false,
         result_param: None,
-        own_name: Arc::from(super::expr_render::bare(&name_of(
-            analysis, overlay, caller,
-        ))),
+        own_name: Arc::from(super::expr_render::bare(
+            program.arch,
+            &name_of(analysis, overlay, caller),
+        )),
         vars: Arc::default(),
         first_stack,
         stack_params: 0,

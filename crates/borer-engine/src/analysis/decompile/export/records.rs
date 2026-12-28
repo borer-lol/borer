@@ -22,14 +22,15 @@
 //! record with its instruction starts, so a line came from some of them,
 //! not necessarily all.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::abi::{self, function::Loc};
 use super::super::lexer::{Lex, lex};
-use super::super::line::{is_ident, is_register_name, is_temp_name};
+use super::super::line::{is_ident, is_register_name, is_temp_name, variable_name};
 use super::super::{Analysis, Origins, Program};
 use crate::analysis::Overlay;
-use crate::analysis::protos::{VarKey, frame_base, slot_words};
+use crate::analysis::protos::{Var, VarKey, frame_base, slot_words};
 use crate::analysis::render::isa_is_register;
 use crate::isa::{Isa, a64};
 
@@ -259,7 +260,7 @@ fn variables(
             role: Role::Param(i),
         });
     }
-    let home = local_homes(program, overlay, w.entry, w.realigned);
+    let home = local_homes(program, analysis, overlay, w.entry, w.realigned);
     for (name, ty) in w.locals.iter().flat_map(|l| declared(l.trim())) {
         out.push(Variable {
             lines: lines(&name),
@@ -344,21 +345,32 @@ fn loc_home(loc: Loc, word: i64) -> Home {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - Its analysis.
 /// * `overlay` - Names in force.
 /// * `entry` - The function's entry.
 /// * `realigned` - The stack offsets the lift addressed through a realigned
 ///   stack pointer: a slot at one has no home the engine states.
 fn local_homes<'o>(
     program: &Program,
+    analysis: &Analysis,
     overlay: &'o Overlay,
     entry: u64,
     realigned: &'o BTreeSet<i64>,
 ) -> impl Fn(&str) -> Home + 'o {
-    let (word, _, frame) = slot_words(program, entry);
-    let stated: BTreeMap<&'o str, VarKey> = overlay
+    let (word, shadow, frame) = slot_words(program, entry);
+    let printed = |(k, v): (&VarKey, &'o Var)| {
+        let own = k.spell(word, shadow, frame);
+        (
+            variable_name(program.arch, &v.name, &own, || {
+                abi::lists_result(program, analysis, overlay, entry)
+            }),
+            *k,
+        )
+    };
+    let stated: BTreeMap<Cow<'o, str>, VarKey> = overlay
         .vars
         .get(&entry)
-        .map_or_default(|vars| vars.iter().map(|(k, v)| (v.name.as_str(), *k)).collect());
+        .map_or_default(|vars| vars.iter().map(printed).collect());
     let isa = program.arch.isa();
     move |name: &str| {
         let renamed = |k: &VarKey| stated.values().any(|s| s == k);
@@ -732,8 +744,8 @@ mod tests {
 
     /// A local's home comes from its key, never from its name.
     ///
-    /// A slot an agent renamed `count` or `rbx` is still that slot, the old
-    /// name stands for nothing, and an `arg_N` or `home_N` slot is its
+    /// A slot an agent renamed `count` or `rbx`, which the text prints `rbx_`,
+    /// is still that slot, the old name stands for nothing, and an `arg_N` or `home_N` slot is its
     /// offset; every offset is from the canonical frame address (x64:
     /// `local_10` under `push rbp` is 32 bytes below it; arm64: `local_8`
     /// is 8).
@@ -744,6 +756,7 @@ mod tests {
     #[test]
     fn a_local_lives_where_its_key_says() {
         let p = image(vec![0xc3], Arch::X86_64);
+        let a = Analysis::compute(&p);
         let none = BTreeSet::new();
         let named = |name: &str| {
             let mut o = Overlay::default();
@@ -756,23 +769,23 @@ mod tests {
             o
         };
         let count = named("count");
-        let home = local_homes(&p, &count, 0x1000, &none);
+        let home = local_homes(&p, &a, &count, 0x1000, &none);
         assert_eq!(home("count"), Home::Cfa(-0x20));
         assert_eq!(home("local_10"), Home::Unknown);
         assert_eq!(home("local_20"), Home::Cfa(-0x30));
         let rbx = named("rbx");
         assert_eq!(
-            local_homes(&p, &rbx, 0x1000, &none)("rbx"),
+            local_homes(&p, &a, &rbx, 0x1000, &none)("rbx_"),
             Home::Cfa(-0x20)
         );
         let plain = Overlay::default();
-        let home = local_homes(&p, &plain, 0x1000, &none);
+        let home = local_homes(&p, &a, &plain, 0x1000, &none);
         assert_eq!(home("local_10"), Home::Cfa(-0x20));
         assert_eq!(home("home_8"), Home::Cfa(0x8));
         assert_eq!(home("arg_28"), Home::Cfa(0x28));
         let a64 = image(vec![0xc0, 0x03, 0x5f, 0xd6], Arch::Arm64); // ASM: ret
         assert_eq!(
-            local_homes(&a64, &plain, 0x1000, &none)("local_8"),
+            local_homes(&a64, &a, &plain, 0x1000, &none)("local_8"),
             Home::Cfa(-0x8)
         );
         assert_eq!(home("rax"), Home::Register("rax".to_owned()));

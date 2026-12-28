@@ -330,6 +330,28 @@ pub(in crate::analysis::decompile) fn own_shape(
     shape(program, analysis, overlay, key, f, bitness)
 }
 
+/// Tells whether the text of the function at `entry` calls a parameter
+/// `result`: the address its caller wants the result at.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its functions.
+/// * `overlay` - User names and prototypes.
+/// * `entry` - The function's entry.
+pub(in crate::analysis) fn lists_result(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    entry: u64,
+) -> bool {
+    analysis.function(entry).is_some_and(|f| {
+        own_shape(program, analysis, overlay, f)
+            .result_param
+            .is_some()
+    })
+}
+
 /// Returns the ABI facts of the function at `entry`: its parameters, its
 /// result and its indirect result, each placed by its convention.
 ///
@@ -597,9 +619,10 @@ pub(crate) fn prototype(
         (Some(v), None) => ty(v),
     };
     Some(Prototype {
-        name: crate::analysis::decompile::expr::bare(&crate::analysis::name_of(
-            analysis, overlay, entry,
-        ))
+        name: crate::analysis::decompile::expr::bare(
+            program.arch,
+            &crate::analysis::name_of(analysis, overlay, entry),
+        )
         .into_owned(),
         ret,
         params,

@@ -59,7 +59,7 @@ pub mod peek;
 pub(crate) mod said;
 
 use super::lexer::{Lex, Piece, Spanned, code_before, directive, scan, spelled, tagged, word};
-use super::line::{header_len, is_global_name, label_address};
+use super::line::{apart, header_len, is_global_name, label_address};
 use super::{
     answer_with_origins, ctext, declarations_end, defs, expr_render, helper, unit, virtual_callees,
 };
@@ -70,7 +70,7 @@ use crate::analysis::protos::VarKey;
 use crate::analysis::render::block_instructions;
 use crate::analysis::{Analysis, Function, Overlay, name_of, reads};
 use crate::cancel::Cancel;
-use crate::program::{Program, SymbolKind};
+use crate::program::{Arch, Program, SymbolKind};
 use crate::view::{Builder, Kind, Ref, Unlinked, View};
 
 /// The prefix of the signature line, a comment before the C it holds.
@@ -156,6 +156,7 @@ impl<'a> Facts<'a> {
     ///
     /// # Arguments
     ///
+    /// * `arch` - What the image runs on, for how its text spells the name.
     /// * `analysis` - The analysis it is in.
     /// * `overlay` - Names in force, read unnoted for the function's bare name.
     /// * `entry` - The function's entry.
@@ -163,10 +164,11 @@ impl<'a> Facts<'a> {
     /// # Returns
     ///
     /// The facts, `None` when no function starts at `entry`.
-    fn of(analysis: &'a Analysis, overlay: &Overlay, entry: u64) -> Option<Self> {
+    fn of(arch: Arch, analysis: &'a Analysis, overlay: &Overlay, entry: u64) -> Option<Self> {
         let function = analysis.function(entry)?;
-        let own =
-            reads::unnoted(|| expr_render::bare(&name_of(analysis, overlay, entry)).into_owned());
+        let own = reads::unnoted(|| {
+            expr_render::bare(arch, &name_of(analysis, overlay, entry)).into_owned()
+        });
         let callees = function
             .callees
             .iter()
@@ -340,13 +342,13 @@ impl<'a> Tally<'a> {
     ///
     /// # Arguments
     ///
-    /// * `program` - The loaded image.
+    /// * `(program, analysis)` - The loaded image and its analysis.
     /// * `overlay` - Names in force.
     /// * `function` - The function's entry.
     /// * `name` - The name.
     fn key(
         &mut self,
-        program: &'a Program,
+        (program, analysis): (&'a Program, &Analysis),
         overlay: &'a Overlay,
         function: u64,
         name: &str,
@@ -356,7 +358,8 @@ impl<'a> Tally<'a> {
             return key;
         }
         let variables = self.variables.entry(function);
-        let variables = variables.or_insert_with(|| VarNames::of(program, overlay, function));
+        let variables =
+            variables.or_insert_with(|| VarNames::of(program, analysis, overlay, function));
         let key = variables.resolve(name).ok();
         names.insert(name.to_owned(), key);
         key
@@ -576,7 +579,7 @@ fn imports(program: &Program, analysis: &Analysis) -> Arc<BTreeMap<String, Vec<V
         for ((_, name), mut at) in slots {
             at.sort_unstable();
             at.dedup();
-            by.entry(expr_render::import_spelling(name))
+            by.entry(expr_render::import_spelling(program.arch, name))
                 .or_default()
                 .push(at);
         }
@@ -637,7 +640,7 @@ fn in_import<T>(
 ) -> Option<T> {
     let symbol = analysis.import_at(program, slot)?;
     imports(program, analysis)
-        .get(&expr_render::import_spelling(&symbol.name))?
+        .get(&expr_render::import_spelling(program.arch, &symbol.name))?
         .iter()
         .find(|at| at.binary_search(&slot).is_ok())
         .map(|at| read(at.as_slice()))
@@ -653,16 +656,19 @@ fn in_import<T>(
 ///
 /// # Arguments
 ///
+/// * `arch` - What the code runs on.
 /// * `analysis` - The analysis, holding the memo.
 /// * `overlay` - Names in force.
-fn renamed(analysis: &Analysis, overlay: &Overlay) -> Arc<BTreeMap<String, Vec<u64>>> {
+fn renamed(arch: Arch, analysis: &Analysis, overlay: &Overlay) -> Arc<BTreeMap<String, Vec<u64>>> {
     analysis
         .derived
         .get_or_build_named("view_renamed", overlay.names_key(), (), || {
             let mut by: BTreeMap<String, Vec<u64>> = BTreeMap::new();
             for (&at, name) in &overlay.names {
                 if analysis.function(at).is_none() {
-                    by.entry(name.clone()).or_default().push(at);
+                    by.entry(apart(arch, name.into()).into_owned())
+                        .or_default()
+                        .push(at);
                 }
             }
             by
@@ -1243,10 +1249,10 @@ impl<'a> Reader<'a> {
             (
                 unit::index(program, analysis, overlay),
                 imports(program, analysis),
-                renamed(analysis, overlay),
+                renamed(program.arch, analysis, overlay),
             )
         });
-        let own = expr_render::bare(&name_of(analysis, overlay, entry)).into_owned();
+        let own = expr_render::bare(program.arch, &name_of(analysis, overlay, entry)).into_owned();
         let head = header_len(lines);
         let decls = declarations_end(text).map_or(head, |end| end.max(head));
         let mut declared = Declared::default();
@@ -1280,7 +1286,7 @@ impl<'a> Reader<'a> {
             index,
             imports,
             renamed,
-            facts: Facts::of(analysis, overlay, entry),
+            facts: Facts::of(program.arch, analysis, overlay, entry),
             declared,
             types,
             head,
@@ -1366,7 +1372,7 @@ impl<'a> Reader<'a> {
         };
         let inline = owner
             .filter(|_| role == Role::Inline)
-            .and_then(|g| Facts::of(self.analysis, self.overlay, g));
+            .and_then(|g| Facts::of(self.program.arch, self.analysis, self.overlay, g));
         let cut = cut_pieces(role, line, pieces);
         let scope = Scope {
             owner,
@@ -1554,7 +1560,7 @@ impl<'a> Reader<'a> {
             let link = at.scope.owner.map(|function| Ref::Variable {
                 function,
                 name: w.into(),
-                key: tally.key(self.program, self.overlay, function, w),
+                key: tally.key((self.program, self.analysis), self.overlay, function, w),
             });
             let declares = matches!(at.role, Role::Signature | Role::Inline | Role::Declaration);
             return (Kind::Variable, link, declares);

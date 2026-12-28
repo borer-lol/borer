@@ -479,20 +479,16 @@ pub fn declarator(ty: &CType, name: &str) -> String {
 }
 
 /// Returns the name the text gives a parameter nothing names: `aN`, counted
-/// from 1, with as many `_` after it as set it apart from every stated name.
+/// from 1.
 ///
-/// In `int f(int, int a1)` the first parameter is `a1_`.
+/// No stated name is printed so but this parameter's own
+/// ([`super::decompile::line::variable_name`]).
 ///
 /// # Arguments
 ///
 /// * `i` - The parameter's position, from 0.
-/// * `stated` - Tells whether a variable of the function is named so.
-pub(crate) fn unnamed_param(i: usize, stated: impl Fn(&str) -> bool) -> String {
-    let mut name = format!("a{}", i.saturating_add(1));
-    while stated(&name) {
-        name.push('_');
-    }
-    name
+pub(crate) fn unnamed_param(i: usize) -> String {
+    format!("a{}", i.saturating_add(1))
 }
 
 /// Which variable of a function a stated name and type are for.
@@ -561,7 +557,7 @@ impl VarKey {
     #[must_use]
     pub fn spell_saved(self) -> String {
         match self {
-            Self::Param(i) => format!("a{}", u32::from(i) + 1),
+            Self::Param(i) => unnamed_param(i.into()),
             Self::Slot(off) if off < 0 => local_at(off, 0),
             Self::Slot(off) => format!("sp+{off:#x}"),
         }
@@ -620,7 +616,7 @@ impl VarKey {
     #[must_use]
     pub fn spell(self, word: i64, shadow: i64, frame: i64) -> String {
         match self {
-            Self::Param(i) => format!("a{}", u32::from(i) + 1),
+            Self::Param(i) => unnamed_param(i.into()),
             Self::Slot(off) if off < 0 => local_at(off, frame),
             Self::Slot(off) if off < word + shadow => format!("home_{:x}", off - word),
             Self::Slot(off) => format!("arg_{:x}", off - word),

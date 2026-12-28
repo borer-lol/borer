@@ -1473,7 +1473,11 @@ fn a_declared_table_of_function_pointers_is_read_where_it_lies() {
         .iter()
         .flat_map(|t| t.to_le_bytes())
         .collect();
-    for (table_name, spelled) in [(None, "g64_2000"), (Some("ops"), "ops")] {
+    for (table_name, spelled) in [
+        (None, "g64_2000"),
+        (Some("ops"), "ops"),
+        (Some("a1"), "a1_"),
+    ] {
         let mut p = program(&code, &table);
         let mut symbols = vec![("op_one", TEXT + 0x20), ("op_two", TEXT + 0x30)];
         symbols.extend(table_name.map(|n| (n, TEXT + 0x1000)));

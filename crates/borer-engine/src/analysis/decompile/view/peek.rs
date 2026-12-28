@@ -221,7 +221,7 @@ fn import(program: &Program, analysis: &Analysis, slot: u64) -> Peek {
             decl: None,
         };
     };
-    let name = import_spelling(raw);
+    let name = import_spelling(program.arch, raw);
     let certainty = match said::import(program, analysis, slot, &name) {
         Some(Said::Stated) => Certainty::Resolved,
         Some(Said::Inferred) => Certainty::Inferred,

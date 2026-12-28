@@ -412,11 +412,15 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    /// Takes the convention and the parameters a function's shape states.
+    /// Takes what the function's shape says of its parameters.
+    ///
+    /// Whether one is the address of its result settles what a variable
+    /// called `result` prints as ([`declared::Variables::beside_result`]),
+    /// before any name is read.
     ///
     /// # Arguments
     ///
-    /// * `shape` - The function's own shape.
+    /// * `shape` - The function's shape.
     fn take_shape(&mut self, shape: &Shape) {
         self.conv = shape.conv;
         self.params.clone_from(&shape.params);
@@ -426,6 +430,9 @@ impl<'a> Ctx<'a> {
         self.stack_params = shape.stack;
         self.arg_count = shape.count;
         self.arg_floats = shape.floats();
+        if shape.result_param.is_some() {
+            std::sync::Arc::make_mut(&mut self.vars).beside_result(self.program.arch);
+        }
     }
 
     /// Decodes the instruction at `va`.
@@ -786,13 +793,18 @@ fn new_ctx<'a>(
         x87_ret: 0,
         ret_rdx: false,
         param_class: BTreeMap::new(),
-        own_name: std::sync::Arc::from(expr::bare(&name_of(analysis, overlay, f.entry))),
+        own_name: std::sync::Arc::from(expr::bare(
+            program.arch,
+            &name_of(analysis, overlay, f.entry),
+        )),
         stated,
         debug_ret: match stated {
             Some(p) => p.ret.as_ref().map(crate::analysis::protos::CType::spell),
             None => debug.and_then(|d| d.return_type.clone()),
         },
-        vars: std::sync::Arc::new(declared::Variables::of(stated, debug, vars)),
+        vars: std::sync::Arc::new(declared::Variables::of(
+            program, f.entry, stated, debug, vars,
+        )),
         debug_source: pdb_sources(program, analysis)
             .get(&f.entry)
             .cloned()
@@ -1721,7 +1733,7 @@ fn decompile_in<L: Lifter>(
     let _ = writeln!(
         out,
         "// signature: {ret_ty}{sep}{}({}){suffix}",
-        expr::bare(&name),
+        expr::bare(program.arch, &name),
         params.join(", ")
     );
     if let Some((file, line)) = &ctx.debug_source {

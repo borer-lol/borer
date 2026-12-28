@@ -162,3 +162,108 @@ fn a_counter_loaded_before_a_store_is_not_moved_below_it() {
     assert!(load.is_some() && load < store, "{out}");
     assert!(!out.contains("for ("), "{out}");
 }
+
+/// A global named like a parameter or a register's variable is not taken
+/// for one: a call that may set it stands between two tests of it.
+///
+/// `first` clears the global, so the machine skips `run` where the first
+/// test held and `bl` is odd. The text once asked `a1 != 1` again after the
+/// call and ran it.
+#[test]
+fn a_global_named_like_a_variable_is_not_tested_again_after_a_call() {
+    const GLOBAL: u64 = 0x1_4000_3000;
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x89, 0xf3, // ASM: mov ebx,esi
+        0x83, 0x3d, 0xf6, 0x1f, 0x00, 0x00, 0x01, // ASM: cmp dword [rip+0x1ff6],1
+        0x75, 0x0a, // ASM: jne B
+        0xe8, 0x2f, 0x00, 0x00, 0x00, // ASM: call first
+        0xf6, 0xc3, 0x01, // ASM: test bl,1
+        0x75, 0x05, // ASM: jne L
+        0xe8, 0x35, 0x00, 0x00, 0x00, // ASM: B: call run
+        0x5b, // ASM: L: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0xc7, 0x05, 0xb6, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // ASM: first: mov dword [rip+0x1fb6],0
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x50, 0xcc);
+    code.extend_from_slice(&[
+        0xc7, 0x05, 0xae, 0x1f, 0x00, 0x00, 0x07, 0x00, 0x00,
+        0x00, // ASM: run: mov dword [rip+0x1fae],7
+        0xc3, // ASM: ret
+    ]);
+    let told_apart = |p: &Program, o: &Overlay, spelled: &str| {
+        let text = decompile(p, &Analysis::compute(p), o, 0x1_4000_1000).unwrap_or_default();
+        let declared = format!("uint32_t {spelled}; // @ 0x140003000");
+        assert!(text.contains(&declared), "{text}");
+        let tests = text
+            .lines()
+            .filter(|l| !l.contains("//") && l.contains(spelled));
+        assert_eq!(tests.count(), 1, "{text}");
+    };
+    for (name, spelled) in [("a1", "a1_"), ("var1", "var1_"), ("a1_", "a1__")] {
+        let p = program64_with_globals(&code, false, &[(name, GLOBAL)]);
+        told_apart(&p, &Overlay::default(), spelled);
+        let p = program64_with_globals(&code, false, &[]);
+        let mut o = Overlay::default();
+        o.names.insert(GLOBAL, name.to_owned());
+        told_apart(&p, &o, spelled);
+    }
+}
+
+/// A parameter the debug information or the user names like a global's
+/// printed form is told apart from it, and so is one nothing names from a
+/// global called `a1`.
+///
+/// `int x1; void set(int x1_) { x1 = x1_; }` once read `x1_ = x1_;`.
+#[test]
+fn a_parameter_named_like_a_printed_global_is_told_apart() {
+    use borer_engine::analysis::protos::{Var, VarKey};
+    use borer_engine::dwarf::{Extent, Parameter, Subprogram};
+    const TEXT: u64 = 0x1_4000_1000;
+    let code = [
+        0x89, 0x3d, 0xfa, 0x1f, 0x00, 0x00, // ASM: mov [rip+0x1ffa],edi
+        0xc3, // ASM: ret
+    ];
+    let mut o = Overlay::default();
+    let global = |name: &str| program64_with_globals(&code, false, &[(name, 0x1_4000_3000)]);
+    let told_apart = |p: &Program, o: &Overlay, store: &str| {
+        let text = decompile(p, &Analysis::compute(p), o, TEXT).unwrap_or_default();
+        assert!(text.contains(store), "{text}");
+    };
+    told_apart(&global("a1"), &o, "\na1_ = a1;\n");
+    let mut p = global("x1");
+    p.debug_functions.push(Subprogram {
+        low_pc: TEXT,
+        name: "set".to_owned(),
+        extent: Extent::Whole,
+        parameters: vec![Parameter {
+            name: "x1_".to_owned(),
+            type_name: Some("int".to_owned()),
+        }],
+        return_type: None,
+        locals: std::collections::BTreeMap::new(),
+    });
+    told_apart(&p, &o, "\nx1_ = x1__;\n");
+    let named = Var {
+        name: "x1_".to_owned(),
+        ty: None,
+    };
+    o.vars.insert(TEXT, [(VarKey::Param(0), named)].into());
+    told_apart(&global("x1"), &o, "\nx1_ = x1__;\n");
+}
+
+/// An Objective-C class named like a register's variable is told apart from
+/// it.
+#[test]
+fn a_class_named_like_a_variable_is_told_apart() {
+    let p = program64_with_globals(&READ_GLOBAL, false, &[]);
+    let mut a = Analysis::compute(&p);
+    a.objc.classrefs.insert(0x1_4000_3000, "v1".to_owned());
+    let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).unwrap_or_default();
+    assert!(text.contains("return v1_;"), "{text}");
+}
