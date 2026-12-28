@@ -824,7 +824,7 @@ fn a_loaded_word_on_the_stack_of_an_unknown_callee_is_an_integer() {
 /// The hidden pointer to a structure an import returns takes the first
 /// position, so the `double` it declares fifth is passed sixth.
 #[test]
-fn a_hidden_result_pointer_moves_a_double_on_the_stack_by_one() {
+fn a_double_beside_a_hidden_result_pointer_is_passed_as_stored() {
     let mut p = double_on_the_stack(
         0x28,
         &[
