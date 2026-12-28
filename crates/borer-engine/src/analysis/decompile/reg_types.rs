@@ -66,6 +66,10 @@ impl RegTypes {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod tests {
     use super::super::expr::{Key, Ty};
     use super::RegTypes;
