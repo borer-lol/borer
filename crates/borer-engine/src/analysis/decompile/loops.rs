@@ -941,12 +941,13 @@ pub(super) fn closing(lines: &[String], k: usize, pad: usize) -> Option<usize> {
         .find(|&j| {
             lines
                 .get(j)
-                .is_some_and(|l| !l.trim().is_empty() && indent_of(l) <= pad)
+                .map(|l| (indent_of(l), l.len()))
+                .is_some_and(|(at, len)| at < len && at <= pad)
         })
         .filter(|&j| {
             lines
                 .get(j)
-                .is_some_and(|l| indent_of(l) == pad && l.trim().starts_with('}'))
+                .is_some_and(|l| indent_of(l) == pad && l.trim_start().starts_with('}'))
         })
 }
 
