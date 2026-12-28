@@ -257,6 +257,28 @@ impl<'t> Line<'t> {
 }
 
 impl Line<'_> {
+    /// Writes the line out with some of its tokens under new names.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Receives the text, without a newline.
+    /// * `name` - Returns a token's new name, `None` for one that stays.
+    pub(super) fn write_renamed<'n>(
+        &self,
+        out: &mut String,
+        name: impl Fn(&str) -> Option<&'n str>,
+    ) {
+        let mut from = 0;
+        for t in &self.toks {
+            if let Some(new) = self.text.get(t.at..t.end).and_then(&name) {
+                out.push_str(self.text.get(from..t.at).unwrap_or(""));
+                out.push_str(new);
+                from = t.end;
+            }
+        }
+        out.push_str(self.text.get(from..).unwrap_or(""));
+    }
+
     /// The text of token `k`, empty past the end.
     ///
     /// # Arguments

@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::lexer::Line;
 use super::super::line::header_len;
 use super::super::traces::blank;
-use super::{Parts, declaration, parts};
+use super::{Parts, declaration, is_var_name, parts, return_type};
 
-/// Per split variable, its webs' numbers and names.
+/// Per variable, the numbers and names it takes: a split register's one per
+/// web, a renumbered variable's one.
 pub(super) type FreshNames = BTreeMap<String, Vec<(usize, String)>>;
 
 /// Per body line, byte spans and what replaces each.
@@ -45,6 +46,8 @@ pub(super) struct Source<'t> {
     pub(super) head: Vec<&'t str>,
     /// Where the declarations start in `head`.
     decls: usize,
+    /// The function's return type, if the signature says.
+    pub(super) ret: Option<String>,
     /// Every declared name's type.
     pub(super) types: BTreeMap<String, String>,
     /// The declared names to analyse, ascending. One the body lost stays,
@@ -128,6 +131,7 @@ impl<'t> Source<'t> {
             return None;
         }
         let mut source = Self {
+            ret: return_type(&head),
             head,
             decls,
             types,
@@ -239,12 +243,14 @@ impl<'t> Source<'t> {
     }
 
     /// Spells the header lines, the declarations rewritten to match the
-    /// body: a variable split into webs declares their names at its type,
-    /// and a name the body no longer mentions is no longer declared.
+    /// body: a variable split into webs declares their names at its type, a
+    /// renumbered one its new name alone, and a name the body no longer
+    /// mentions is no longer declared.
     ///
     /// # Arguments
     ///
-    /// * `fresh_of` - The webs' names.
+    /// * `fresh_of` - The names of the webs, which the body holds, or of the
+    ///   renumbered variables, which it is yet to be written with.
     pub(super) fn declaring(&self, fresh_of: &FreshNames) -> Vec<String> {
         let after: BTreeSet<&str> = self.lines.iter().flat_map(Line::names).collect();
         let gone_name = |n: &str| self.left.contains(n) && !after.contains(n);
@@ -269,12 +275,14 @@ impl<'t> Source<'t> {
             let mut fresh: Vec<(usize, String)> = Vec::new();
             let mut kept: Vec<String> = Vec::new();
             for (stars, name) in items {
-                for (number, n) in fresh_of.get(name).map_or(&[][..], Vec::as_slice) {
-                    if after.contains(n.as_str()) {
+                let names = fresh_of.get(name).map_or(&[][..], Vec::as_slice);
+                let renumbered = is_var_name(name) && !names.is_empty();
+                for (number, n) in names {
+                    if renumbered || after.contains(n.as_str()) {
                         fresh.push((*number, format!("{stars}{n}")));
                     }
                 }
-                if !gone_name(name) {
+                if !renumbered && !gone_name(name) {
                     kept.push(format!("{stars}{name}"));
                 }
             }
@@ -289,16 +297,24 @@ impl<'t> Source<'t> {
 
     /// Writes the text out under the declarations its body still needs
     /// ([`Source::declaring`]).
-    pub(super) fn written(&self) -> String {
-        let head = self.declaring(&FreshNames::new());
-        let mut out: Vec<&str> = head.iter().map(String::as_str).collect();
-        out.push("");
-        out.extend(self.lines.iter().map(|l| l.text));
-        let mut joined = out.join("\n");
-        if self.newline {
-            joined.push('\n');
+    ///
+    /// # Arguments
+    ///
+    /// * `numbers` - The variables that take a new number, each with it.
+    pub(super) fn written(&self, numbers: &FreshNames) -> String {
+        let mut out = String::new();
+        for line in self.declaring(numbers) {
+            out.push_str(&line);
+            out.push('\n');
         }
-        joined
+        for line in &self.lines {
+            out.push('\n');
+            line.write_renamed(&mut out, |w| Some(numbers.get(w)?.first()?.1.as_str()));
+        }
+        if self.newline {
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -310,8 +326,8 @@ impl<'t> Source<'t> {
 mod tests {
     //! The folding rounds on one reading against a reading per round.
 
-    use super::super::{FOLDS, after_split, fold, foldable, split_webs};
-    use super::Source;
+    use super::super::{FOLDS, after_split, fold, foldable, renumber, settle, split_webs};
+    use super::{FreshNames, Source};
     use crate::analysis::decompile::verify::Rng;
 
     /// Draws a run of statements over a few variables: constants, copies,
@@ -409,7 +425,7 @@ mod tests {
         for k in 0..4000 {
             let text = drawn_text(&mut draw, k);
             let checked = after_split(&text, |handed| {
-                let written = handed.written();
+                let written = handed.written(&FreshNames::new());
                 let fresh = Source::read(&written, foldable).expect("the text declares names");
                 assert_eq!(handed.head, fresh.head, "{text}");
                 assert_eq!(handed.decls, fresh.decls, "{text}");
@@ -435,6 +451,60 @@ mod tests {
         let header = "// f @ 0x1000: 1 instructions, 1 blocks\n// signature: void f(void)\n";
         let text = format!("{header}uint64_t rax;\n\nrax = 1;");
         assert_eq!(split_webs(&text), header);
+    }
+
+    /// A declaration names the variables the pass made in the order of their
+    /// numbers and then the text's own, the one that folded away left out.
+    #[test]
+    fn a_declaration_lists_the_numbered_variables_and_then_the_texts_own() {
+        let header = "// f @ 0x1000: 9 instructions, 1 blocks\n// signature: uint64_t f(uint64_t a1, uint64_t a2)\n";
+        let text = format!(
+            "{header}uint64_t rax, var9, rcx;\n\nrax = 5;\nsub_2(rax, a1);\nrcx = sub_1(a2);\nsub_2(rcx, rcx);\nvar9 = sub_1(a1);\nsub_2(var9, var9);\nrax = sub_3(a2);\nsub_2(rax, rax);\nreturn 0;\n"
+        );
+        let want = format!(
+            "{header}uint64_t var1, var2, var9;\n\nsub_2(5, a1);\nvar1 = sub_1(a2);\nsub_2(var1, var1);\nvar9 = sub_1(a1);\nsub_2(var9, var9);\nvar2 = sub_3(a2);\nsub_2(var2, var2);\nreturn 0;\n"
+        );
+        assert_eq!(split_webs(&text), want);
+    }
+
+    /// The lines the numbering reads after the folds are those of the text
+    /// the folds leave, tokens included, and the numbered text says what
+    /// that one does, each variable under its number.
+    #[test]
+    fn the_folds_hand_on_the_lines_of_the_text_they_leave() {
+        let mut draw = Rng(0x6e75_6d62);
+        let mut renumbered = 0;
+        for k in 0..4000 {
+            let text = drawn_text(&mut draw, k);
+            let checked = after_split(&text, |split| {
+                settle(split, FOLDS, |folded| {
+                    let left = folded.written(&FreshNames::new());
+                    let fresh = Source::read(&left, foldable).expect("the text declares names");
+                    assert_eq!(folded.lines, fresh.lines, "{text}");
+                    assert_eq!(folded.blanked, fresh.blanked, "{text}");
+                    let numbers = renumber(&folded, &text);
+                    let numbered = folded.written(&numbers);
+                    let again = Source::read(&numbered, foldable).expect("it still does");
+                    for (old, new) in fresh.lines.iter().zip(&again.lines) {
+                        let expected: Vec<&str> = (old.names())
+                            .map(|w| numbers.get(w).map_or(w, |n| n[0].1.as_str()))
+                            .collect();
+                        assert_eq!(new.names().collect::<Vec<_>>(), expected, "{text}");
+                    }
+                    assert_eq!(again.lines.len(), fresh.lines.len(), "{text}");
+                    let ty = |name: &str| fresh.types.get(name).cloned();
+                    for (name, new) in &numbers {
+                        assert_eq!(again.types.get(&new[0].1).cloned(), ty(name), "{text}");
+                    }
+                    assert_eq!(again.types.len(), fresh.types.len(), "{text}");
+                    let steady = renumber(&again, &text);
+                    assert!(steady.iter().all(|(name, new)| *name == new[0].1), "{text}");
+                    renumbered += usize::from(numbered != left);
+                });
+            });
+            assert!(checked.is_some(), "{text}");
+        }
+        assert!(renumbered > 0, "no text renumbered");
     }
 
     /// Folding on one reading gives what reading the text again for every
