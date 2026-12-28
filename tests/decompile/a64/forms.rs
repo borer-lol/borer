@@ -1,0 +1,236 @@
+//! What the plain arm64 forms print: loads and stores of each width, index
+//! forms, pairs, bitfield moves and conditional selects.
+//!
+//! [`states`] holds each text to its lines and to the machine.
+
+use super::*;
+
+/// `ret`, the last word of every routine here.
+const RET: u32 = 0xd65f_03c0;
+
+/// Asserts that a routine's text holds every line and that its values and
+/// statements agree with the machine.
+///
+/// # Arguments
+///
+/// * `cases` - The words before the `ret`, and what the text holds.
+fn states(cases: &[(&[u32], &[&str])]) {
+    for (body, lines) in cases {
+        let words = [*body, &[RET]].concat();
+        let (p, a, text) = decompiled_words(&words);
+        for line in *lines {
+            assert!(text.contains(line), "no {line} in {text}");
+        }
+        agrees(&words);
+        crate::replays_clean(&p, &a, &[0x40_1000]);
+    }
+}
+
+/// A load prints the width it reads, signed when it extends the sign.
+#[test]
+fn a_load_states_its_width_and_sign() {
+    const WORD: u32 = 0xb900_0028; // ASM: str w8, [x1]
+    const WHOLE: u32 = 0xf900_0028; // ASM: str x8, [x1]
+    states(&[
+        (
+            // ASM: ldrb w8, [x0]
+            &[0x3940_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(uint8_t*)a1;"],
+        ),
+        (
+            // ASM: ldrh w8, [x0]
+            &[0x7940_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(uint16_t*)a1;"],
+        ),
+        (
+            // ASM: ldr w8, [x0]
+            &[0xb940_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(uint32_t*)a1;"],
+        ),
+        (
+            // ASM: ldr x8, [x0]
+            &[0xf940_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(uint64_t*)a1;"],
+        ),
+        (
+            // ASM: ldrsb x8, [x0]
+            &[0x3980_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(int8_t*)a1;"],
+        ),
+        (
+            // ASM: ldrsh x8, [x0]
+            &[0x7980_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(int16_t*)a1;"],
+        ),
+        (
+            // ASM: ldrsw x8, [x0]
+            &[0xb980_0008, WHOLE],
+            &["*(uint64_t*)a2 = *(int32_t*)a1;"],
+        ),
+        (
+            // ASM: ldrsb w8, [x0]
+            &[0x39c0_0008, WORD],
+            &["*(uint32_t*)a2 = *(int8_t*)a1;"],
+        ),
+        (
+            // ASM: ldrsh w8, [x0]
+            &[0x79c0_0008, WORD],
+            &["*(uint32_t*)a2 = *(int16_t*)a1;"],
+        ),
+    ]);
+}
+
+/// A sign extended to a `w` register leaves the upper half zero, so a
+/// whole store of it is not the plain signed load.
+#[test]
+fn a_sign_extended_to_a_word_stops_there() {
+    for (load, signed) in [
+        (0x39c0_0008, "int8_t"),  // ASM: ldrsb w8, [x0]
+        (0x79c0_0008, "int16_t"), // ASM: ldrsh w8, [x0]
+    ] {
+        let words = [load, 0xf900_0028, RET]; // ASM: str x8, [x1]
+        let (_, _, text) = decompiled_words(&words);
+        assert!(text.contains(&format!("*({signed}*)a1")), "{text}");
+        assert!(
+            !text.contains(&format!("*(uint64_t*)a2 = *({signed}*)a1;")),
+            "{text}"
+        );
+        agrees(&words);
+    }
+}
+
+/// A store prints the width it writes and no mask of the register.
+#[test]
+fn a_store_states_its_width() {
+    states(&[
+        // ASM: strb w1, [x0]
+        (&[0x3900_0001], &["*(uint8_t*)a1 = a2;"]),
+        // ASM: strh w1, [x0]
+        (&[0x7900_0001], &["*(uint16_t*)a1 = a2;"]),
+        // ASM: str w1, [x0]
+        (&[0xb900_0001], &["*(uint32_t*)a1 = a2;"]),
+        // ASM: str x1, [x0]
+        (&[0xf900_0001], &["*(uint64_t*)a1 = a2;"]),
+    ]);
+}
+
+/// A pre-index moves the base before the access, a post-index after it.
+#[test]
+fn an_index_form_moves_the_base_on_its_side_of_the_access() {
+    states(&[
+        (
+            &[
+                0xf800_8c40, // ASM: str x0, [x2, #0x8]!
+                0xf900_0441, // ASM: str x1, [x2, #0x8]
+            ],
+            &[
+                "*(uint64_t*)(a3 + 8) = a1;",
+                "*(uint64_t*)(a3 + 0x10) = a2;",
+            ],
+        ),
+        (
+            &[
+                0xf800_8440, // ASM: str x0, [x2], #0x8
+                0xf900_0441, // ASM: str x1, [x2, #0x8]
+            ],
+            &["uint64_t *a3)\n", "*(uint64_t*)a3 = a1;", "a3[2] = a2;"],
+        ),
+        (
+            &[
+                0xf840_8c48, // ASM: ldr x8, [x2, #0x8]!
+                0xf940_0449, // ASM: ldr x9, [x2, #0x8]
+                0x8b09_0100, // ASM: add x0, x8, x9
+            ],
+            &["return *(uint64_t*)(a3 + 8) + *(uint64_t*)(a3 + 0x10);"],
+        ),
+        (
+            &[
+                0xf840_8448, // ASM: ldr x8, [x2], #0x8
+                0xf940_0449, // ASM: ldr x9, [x2, #0x8]
+                0x8b09_0100, // ASM: add x0, x8, x9
+            ],
+            &["uint64_t *a3)\n", "return *(uint64_t*)a3 + a3[2];"],
+        ),
+    ]);
+}
+
+/// A pair reads or writes its second register one element above the first.
+///
+/// A signed load through the unsigned pointer the header declares is no
+/// element of it, so its offset stays in bytes.
+#[test]
+fn a_pair_is_two_accesses_side_by_side() {
+    states(&[
+        (
+            &[
+                0xa940_2408, // ASM: ldp x8, x9, [x0]
+                0x8b09_0100, // ASM: add x0, x8, x9
+            ],
+            &["(uint64_t *a1)\n", "return *(uint64_t*)a1 + a1[1];"],
+        ),
+        (
+            &[
+                0x6940_2408, // ASM: ldpsw x8, x9, [x0]
+                0x8b09_0100, // ASM: add x0, x8, x9
+            ],
+            &[
+                "(uint32_t *a1)\n",
+                "*(int32_t*)a1",
+                "*(int32_t*)((uintptr_t)a1 + 4)",
+            ],
+        ),
+        (
+            &[0xa900_0801], // ASM: stp x1, x2, [x0]
+            &["(uint64_t *a1, ", "*(uint64_t*)a1 = a2;", "a1[1] = a3;"],
+        ),
+        (
+            &[0x2900_0801], // ASM: stp w1, w2, [x0]
+            &["(uint32_t *a1, ", "*(uint32_t*)a1 = a2;", "a1[1] = a3;"],
+        ),
+    ]);
+}
+
+/// A pair that writes its base back moves it by the whole pair.
+///
+/// Three offsets of one base are a layout, so each access names its field.
+#[test]
+fn a_pair_index_form_moves_the_base_past_both() {
+    states(&[
+        (
+            &[
+                0xa981_0440, // ASM: stp x0, x1, [x2, #0x10]!
+                0xf900_0840, // ASM: str x0, [x2, #0x10]
+            ],
+            &[
+                "// layout a3: 0x10 u64, 0x18 u64, 0x20 u64\n",
+                "a3->field_0x10 = a1;",
+                "a3->field_0x18 = a2;",
+                "a3->field_0x20 = a1;",
+            ],
+        ),
+        (
+            &[
+                0xa881_0440, // ASM: stp x0, x1, [x2], #0x10
+                0xf900_0040, // ASM: str x0, [x2]
+            ],
+            &[
+                "// layout a3: 0x0 u64, 0x8 u64, 0x10 u64\n",
+                "a3->field_0x0 = a1;",
+                "a3->field_0x8 = a2;",
+                "a3->field_0x10 = a1;",
+            ],
+        ),
+        (
+            &[
+                0xa8c1_2448, // ASM: ldp x8, x9, [x2], #0x10
+                0xf940_004a, // ASM: ldr x10, [x2]
+                0x8b09_0100, // ASM: add x0, x8, x9
+                0x8b0a_0000, // ASM: add x0, x0, x10
+            ],
+            &[
+                "// layout a3: 0x0 u64, 0x8 u64, 0x10 u64\n",
+                "return a3->field_0x0 + a3->field_0x8 + a3->field_0x10;",
+            ],
+        ),
+    ]);
+}

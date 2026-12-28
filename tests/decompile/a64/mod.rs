@@ -18,6 +18,7 @@ use borer_engine::program::{Arch, BinaryFormat, Feature, Program, Section, Symbo
 
 mod conversions;
 mod floats;
+mod forms;
 mod integers;
 mod joins;
 
