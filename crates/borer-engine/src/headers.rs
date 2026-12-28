@@ -662,14 +662,15 @@ pub fn sniff_section(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// The section's name, or `None` when it may be either, as the string is empty or
 /// the section ends before its size, or is neither: string offsets have a length
-/// of four bytes for the version and four for each.
+/// of four bytes for the version and four for each, of which there is one at
+/// least.
 fn offsets_or_names(bytes: &[u8]) -> Option<&'static str> {
     /// Bytes of a names header before its augmentation string.
     const NAMES_HEADER: u32 = 36;
     /// Longest augmentation string taken for one.
     const AUGMENTATION_MAX: u32 = 255;
     let length = u32_le(bytes, 0)?;
-    let offsets = (length >= 4 && length.is_multiple_of(4)).then_some(".debug_str_offsets");
+    let offsets = (length >= 8 && length.is_multiple_of(4)).then_some(".debug_str_offsets");
     if length < NAMES_HEADER - 4 {
         return offsets;
     }
@@ -1976,7 +1977,7 @@ mod tests {
     /// The string offsets and the LLVM names header are Clang 23.1.5's for one
     /// file built for MinGW. The names header with type units is that one with
     /// the counts a file built with `-fdebug-types-section` states. A location
-    /// list of a 32-bit file may begin at 0 and end at 5, which is neither.
+    /// list of a 32-bit file may go from 0 or 4 to 5, which is neither.
     #[test]
     fn string_offsets_are_told_from_a_names_index() {
         let section = |words: &[u32], text: &[u8]| {
@@ -2000,6 +2001,7 @@ mod tests {
             (section(&[0xb4, 5, 1, 0, 0, 5, 5, 0x21, 0], &[0; 8]), None),
             (section(&offsets[..5], &[]), None),
             (section(&[0, 5, 0x9c51_0001, 0], &[]), None),
+            (section(&[4, 5, 0x9c51_0001, 0], &[]), None),
             (section(&[0x0e, 5, 0, 0x65], &[]), None),
         ] {
             assert_eq!(sniff_section(&bytes), name, "{bytes:x?}");
