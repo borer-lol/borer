@@ -1756,8 +1756,8 @@ fn an_edit_of_an_import_prototype_reaches_its_callers() {
     );
 }
 
-/// Returns the text of an x64 function that calls the import `Foo`
-/// through its thunk with two arguments, `proto` stated at the thunk.
+/// Returns an x64 function that calls the import `Foo` through its thunk with
+/// two arguments.
 ///
 /// `sub rsp,0x28; mov ecx,1; mov edx,2; call thunk; add rsp,0x28; ret`.
 ///
@@ -1765,8 +1765,7 @@ fn an_edit_of_an_import_prototype_reaches_its_callers() {
 ///
 /// * `format` - The binary's format; a PE names the import
 ///   `fake.dll!Foo`, any other plain `Foo`.
-/// * `proto` - The prototype stated at [`STATED_THUNK`].
-fn unit_of_foo(format: borer_engine::program::BinaryFormat, proto: &str) -> String {
+fn caller_of_foo(format: borer_engine::program::BinaryFormat) -> borer_engine::program::Program {
     use borer_engine::program::{Arch, BinaryFormat};
     let caller = [
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
@@ -1783,7 +1782,17 @@ fn unit_of_foo(format: borer_engine::program::BinaryFormat, proto: &str) -> Stri
         if pe { "fake.dll!Foo" } else { "Foo" },
     );
     p.format = format;
-    stated_at_thunk(&p, Some(proto)).0
+    p
+}
+
+/// Returns the text of [`caller_of_foo`], `proto` stated at the thunk.
+///
+/// # Arguments
+///
+/// * `format` - The binary's format.
+/// * `proto` - The prototype stated at [`STATED_THUNK`].
+fn unit_of_foo(format: borer_engine::program::BinaryFormat, proto: &str) -> String {
+    stated_at_thunk(&caller_of_foo(format), Some(proto)).0
 }
 
 /// Returns the line of `text` that is `line`, by its position.
@@ -1836,6 +1845,25 @@ fn a_stated_import_defines_a_library_type_first() {
         alias.is_some() && extern_.is_some() && alias < extern_,
         "{text}"
     );
+}
+
+/// A library's type name passed by value is declared while the debug
+/// information gives it one meaning, and not once it gives it two.
+#[test]
+fn a_stated_import_passing_a_name_of_two_meanings_is_not_declared() {
+    use borer_engine::program::BinaryFormat;
+    let mut p = caller_of_foo(BinaryFormat::Elf);
+    p.debug_typedefs
+        .state("u_long", Some("unsigned long".to_owned()));
+    let (text, _) = stated_at_thunk(&p, Some("int Foo(u_long n)"));
+    assert!(text.contains("#define u_long unsigned long\n"), "{text}");
+    assert!(text.contains("extern int Foo(u_long n);\n"), "{text}");
+    p.debug_typedefs
+        .state("u_long", Some("unsigned int".to_owned()));
+    let (text, _) = stated_at_thunk(&p, Some("int Foo(u_long n)"));
+    assert!(text.contains("Foo("), "{text}");
+    assert!(!text.contains("extern "), "{text}");
+    assert!(!text.contains("#define u_long"), "{text}");
 }
 
 /// A flag word passed through an unknown slot has no status type.

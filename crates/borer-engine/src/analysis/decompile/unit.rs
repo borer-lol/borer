@@ -772,7 +772,7 @@ fn declaration<'a>(
             },
         );
     if let Some(p) = stated_at {
-        return stated(p, name, program);
+        return stated(p, name, DataModel::of(program, overlay));
     }
     if let Some(p) = library(name, program.format) {
         return Some(outside(p));
@@ -798,17 +798,20 @@ fn declaration<'a>(
 ///
 /// * `p` - The stated prototype.
 /// * `name` - The import's name as the text spells it.
-/// * `program` - The loaded image, whose type library and debug
-///   information define type names.
+/// * `model` - What the file's type names mean.
 ///
 /// # Returns
 ///
 /// The declaration with the type names the unit must define, or `None`
 /// when a stated type is one no call can pass ([`stated_words`]).
-fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> Option<Declared> {
+fn stated(
+    p: &crate::analysis::protos::Proto,
+    name: &str,
+    model: DataModel<'_>,
+) -> Option<Declared> {
     let mut words = Vec::new();
     for t in p.ret.iter().chain(p.params.iter().map(|q| &q.ty)) {
-        words.extend(stated_words(t, program)?);
+        words.extend(stated_words(t, model)?);
     }
     let cty = |t: &crate::analysis::protos::CType| CTy::parse(&t.spell());
     Some(Declared {
@@ -830,8 +833,8 @@ fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> 
 /// Returns the type names a stated type spells that the unit must define
 /// before declaring it: each word that is not one of C's own types.
 ///
-/// One the type library or the debug information defines is defined as
-/// they state it; any other is declared incomplete, `#define BAR struct
+/// One the user, the type library or the debug information defines is defined
+/// as they state it; any other, one of no certain meaning included, is declared incomplete, `#define BAR struct
 /// BAR`, which serves behind a pointer ([`library_items`]). An incomplete
 /// type passed or returned by value is legal in a declaration (C11
 /// 6.7.6.3p12), but no call can pass one, so it refuses the declaration,
@@ -840,16 +843,16 @@ fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> 
 /// # Arguments
 ///
 /// * `t` - The stated type.
-/// * `program` - The loaded image, whose type library and debug
-///   information define type names.
+/// * `model` - What the file's type names mean.
 ///
 /// # Returns
 ///
 /// The words, or `None` when the type refuses the declaration.
-fn stated_words(t: &crate::analysis::protos::CType, program: &Program) -> Option<Vec<String>> {
+fn stated_words(t: &crate::analysis::protos::CType, model: DataModel<'_>) -> Option<Vec<String>> {
     let known = |w: &str| {
-        crate::analysis::typelib::type_definition(w, program.format).is_some()
-            || program.debug_typedefs.get(w).is_some()
+        model.user_integer(w).is_some()
+            || model.library_definition(w).is_some()
+            || model.typedefs.is_some_and(|t| t.get(w).is_some())
     };
     let tagged = t
         .base
