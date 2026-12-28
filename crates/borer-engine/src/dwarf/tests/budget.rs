@@ -309,12 +309,13 @@ fn a_walk_that_stops_early_says_so() {
 #[test]
 fn the_charged_sizes_cover_the_real_ones() {
     use crate::analysis::utypes::{TypeExpr, UserField};
-    use dwarf::budget::{CHILDREN_SIZE, FIELD_SIZE, LOCAL_SIZE, TYPE_EXPR_SIZE};
+    use dwarf::budget::{CHILDREN_SIZE, FIELD_SIZE, LOCAL_SIZE, SYMBOL_SIZE, TYPE_EXPR_SIZE};
     let sizes = [
         (TYPE_EXPR_SIZE, size_of::<TypeExpr>()),
         (FIELD_SIZE, size_of::<(u64, UserField)>()),
         (LOCAL_SIZE, size_of::<(i64, String)>()),
         (CHILDREN_SIZE, size_of::<dwarf::Children>()),
+        (SYMBOL_SIZE, size_of::<crate::program::Symbol>()),
     ];
     for (charged, real) in sizes {
         assert!(charged >= real, "{sizes:?}");

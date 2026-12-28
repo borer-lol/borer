@@ -103,6 +103,35 @@ pub(crate) fn linkedit(cmd: u32, off: u64, size: usize) -> Vec<u8> {
     out
 }
 
+/// An `LC_SYMTAB` naming the entries of a symbol table and the strings right
+/// after them.
+///
+/// # Arguments
+///
+/// * `off` - The first entry's file offset.
+/// * `count` - How many `nlist_64` entries there are.
+/// * `strings` - Bytes of the string table.
+pub(crate) fn symtab(off: usize, count: usize, strings: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let fields = [0x2, 24, off, count, off + 16 * count, strings];
+    for (k, v) in fields.into_iter().enumerate() {
+        put(&mut out, 4 * k, u64::try_from(v).expect("fits"), 4);
+    }
+    out
+}
+
+/// Encodes `nlist_64` entries of local code symbols that share the name at
+/// offset 1 of the string table, each one byte after the last.
+///
+/// # Arguments
+///
+/// * `addr` - The first one's address, in section 1.
+/// * `count` - How many.
+pub(crate) fn nlists(addr: u64, count: usize) -> Vec<u8> {
+    let entry = |at: u64| [&[1, 0, 0, 0, 0x0e, 1, 0, 0][..], &at.to_le_bytes()].concat();
+    (addr..).take(count).flat_map(entry).collect()
+}
+
 /// An `LC_MAIN` entering at `entryoff` from `__TEXT`.
 ///
 /// # Arguments

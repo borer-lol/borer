@@ -101,6 +101,12 @@ pub(super) const FIELD_SIZE: usize = 56;
 /// Bytes of a local's name and its slot.
 pub(super) const LOCAL_SIZE: usize = 32;
 
+/// Bytes of a [`Symbol`](crate::program::Symbol).
+pub(super) const SYMBOL_SIZE: usize = 40;
+
+/// Bytes of a function's range: its two addresses.
+const RANGE_SIZE: usize = 16;
+
 /// Bytes of a function's [`Children`](super::Children).
 pub(super) const CHILDREN_SIZE: usize = 56;
 
@@ -212,6 +218,22 @@ impl Text {
             fresh: 0,
             closed: Vec::new(),
         }
+    }
+
+    /// Leaves heap to the lists the load already holds, down to [`HEAP_MIN`].
+    ///
+    /// Each counts twice, as it has room for up to as many again and is moved to
+    /// grow by the functions the walk names.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - How many symbols and how many function ranges.
+    pub(super) fn leaves(&mut self, (symbols, ranges): (usize, usize)) {
+        let held = symbols
+            .saturating_mul(2 * SYMBOL_SIZE)
+            .saturating_add(ranges.saturating_mul(2 * RANGE_SIZE));
+        self.heap = self.heap.saturating_sub(held).max(HEAP_MIN);
+        self.heap_left = self.heap;
     }
 
     /// Takes heap when it leaves `floor`, counting the entry left out when it

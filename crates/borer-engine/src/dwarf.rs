@@ -30,7 +30,7 @@ use crate::analysis::utypes::{
 use crate::isa::Isa;
 use crate::num::from_usize;
 use crate::program::{Arch, Section};
-use crate::text::OUTSIDE_MAX;
+use crate::text::{Names, OUTSIDE_MAX};
 use budget::{
     ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, MEMBER_HEAP, Missed, NODE_HEAP,
     PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
@@ -2484,13 +2484,8 @@ impl Debug {
 /// carries no debug information.
 #[must_use]
 pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8], arch: Arch) -> Debug {
-    read_budgeted(
-        sections,
-        unmapped,
-        bytes,
-        arch,
-        &mut crate::text::Names::with_budget(TEXT_MAX),
-    )
+    let mut names = Names::with_budget(TEXT_MAX);
+    read_budgeted(sections, unmapped, bytes, arch, (0, 0), &mut names)
 }
 
 /// Reads what a program's debug information states within `names`'s budget.
@@ -2501,6 +2496,8 @@ pub fn read(sections: &[Section], unmapped: &[Section], bytes: &[u8], arch: Arch
 /// * `unmapped` - Sections the file holds that no segment maps.
 /// * `bytes` - The whole file.
 /// * `arch` - The architecture its functions are for.
+/// * `held` - How many symbols and how many function ranges the load holds, whose
+///   heap the walk leaves to them.
 /// * `names` - The load's remaining name budget, charged with what DWARF copies.
 ///
 /// # Returns
@@ -2511,7 +2508,8 @@ pub(crate) fn read_budgeted(
     unmapped: &[Section],
     bytes: &[u8],
     arch: Arch,
-    names: &mut crate::text::Names,
+    held: (usize, usize),
+    names: &mut Names,
 ) -> Debug {
     let all: Vec<&Section> = sections.iter().chain(unmapped).collect();
     let info = debug_section(&all, bytes, ".debug_info");
@@ -2528,6 +2526,7 @@ pub(crate) fn read_budgeted(
         addresses: debug_section(&all, bytes, ".debug_addr"),
     };
     let mut text = Text::new(&strings, bytes.len());
+    text.leaves(held);
     let cap = names.left().min(TEXT_MAX);
     text.copy_left = cap;
     text.stopped = cap == 0;

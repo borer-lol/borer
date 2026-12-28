@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::anyhow;
 
+use crate::dwarf::{self, Extent};
 use crate::entropy::shannon;
 use crate::headers::{ElfSystem, Headers, from_pe};
 use crate::isa::Isa;
@@ -364,7 +365,7 @@ pub struct Program {
     /// Facts the compiler recorded: the name, and often the parameter names,
     /// of every function it saw. Empty when the program carries no readable
     /// debug information, which is the common case for a shipped binary.
-    pub debug_functions: Vec<crate::dwarf::Subprogram>,
+    pub debug_functions: Vec<dwarf::Subprogram>,
     /// The struct layouts and enum constants the debug information states,
     /// by type name, in the shape [`crate::analysis::utypes::UserType`]
     /// spells: a fact the file states, not an annotation, so it lives here
@@ -377,7 +378,7 @@ pub struct Program {
     /// The variables of static storage the debug information states, as
     /// [`crate::dwarf::Debug::globals`] orders them: a fact the file
     /// states, which types the globals a decompiled text reads.
-    pub debug_globals: Vec<crate::dwarf::Global>,
+    pub debug_globals: Vec<dwarf::Global>,
     /// What applying the PDB the debug record named did: how many of its
     /// function symbols joined [`Program::symbols`], or why a found PDB was
     /// skipped. `None` when the image names no PDB or none was on disk to
@@ -478,6 +479,28 @@ pub(crate) fn named_code(symbols: &[Symbol]) -> BTreeSet<u64> {
         .filter(|s| s.kind != SymbolKind::Data)
         .map(|s| s.addr)
         .collect()
+}
+
+/// Adds a symbol for each function debug information names where the file has
+/// no other.
+///
+/// # Arguments
+///
+/// * `symbols` - The symbols read so far, which grow by no more than those.
+/// * `functions` - The functions.
+/// * `names` - The load's name budget, charged with the names copied.
+fn name_functions(symbols: &mut Vec<Symbol>, functions: &[dwarf::Subprogram], names: &mut Names) {
+    let already = named_code(symbols);
+    let unnamed: Vec<&dwarf::Subprogram> = functions
+        .iter()
+        .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
+        .collect();
+    symbols.reserve_exact(unnamed.len());
+    symbols.extend(unnamed.into_iter().map(|sub| Symbol {
+        name: names.take(&sub.name),
+        addr: sub.low_pc,
+        kind: SymbolKind::Local,
+    }));
 }
 
 /// Matches an ELF's static symbols to its dynamic entries before shortening
@@ -898,7 +921,7 @@ impl Program {
     ///
     /// The record, `None` when the debug information has none there.
     #[must_use]
-    pub fn debug_function(&self, entry: u64) -> Option<&crate::dwarf::Subprogram> {
+    pub fn debug_function(&self, entry: u64) -> Option<&dwarf::Subprogram> {
         self.debug_functions.iter().find(|d| d.low_pc == entry)
     }
 
@@ -910,7 +933,6 @@ impl Program {
     ///
     /// * `entry` - The function's entry, as linked.
     pub(crate) fn debug_describes(&self, entry: u64) -> bool {
-        use crate::dwarf::Extent;
         self.debug_function(entry).is_some_and(|d| match d.extent {
             Extent::Whole | Extent::ReturnUnread => true,
             Extent::NameOnly => false,
@@ -1572,7 +1594,8 @@ impl Program {
         };
         phases.mark("load headers+symbols");
         loosened.restore(&mut bytes, &mut headers.checksum);
-        let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, arch, &mut names);
+        let held = (symbols.len(), function_ranges.len());
+        let debug = dwarf::read_budgeted(&sections, &unmapped, &bytes, arch, held, &mut names);
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
         let pdb_record = late.and_then(|l| l.read(&bytes, &mut headers));
         headers.dropped_sections = fit.dropped;
@@ -1603,16 +1626,7 @@ impl Program {
             }
             _ => None,
         };
-        let already = named_code(&symbols);
-        let unnamed: Vec<&crate::dwarf::Subprogram> = named
-            .iter()
-            .filter(|sub| sub.low_pc != 0 && !already.contains(&sub.low_pc))
-            .collect();
-        symbols.extend(unnamed.into_iter().map(|sub| Symbol {
-            name: names.take(&sub.name),
-            addr: sub.low_pc,
-            kind: SymbolKind::Local,
-        }));
+        name_functions(&mut symbols, &named, &mut names);
         function_ranges.sort_unstable();
         function_ranges.dedup();
         phases.mark("load finish");
