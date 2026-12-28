@@ -1273,6 +1273,20 @@ fn a_scalar_move_into_a_saved_register_stays_a_double() {
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 
+/// A System V parameter in a vector register may be a whole vector, so a VEX
+/// scalar move keeps its high lane.
+#[test]
+fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
+    let mut p = program64(&[
+        0xc5, 0xfb, 0x10, 0xc1, // ASM: vmovsd xmm0,xmm0,xmm1
+        0xc5, 0xf8, 0x29, 0x07, // ASM: vmovaps [rdi],xmm0
+        0xc3, // ASM: ret
+    ]);
+    p.format = borer_engine::program::BinaryFormat::Elf;
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("*(uint128_t*)a1 = vmovsd(a2, a3);"), "{text}");
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///

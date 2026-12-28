@@ -1290,7 +1290,8 @@ impl Exec<'_, '_> {
     ///
     /// It may when it is a value [`keeps_vector`] finds, a constant wider than
     /// that, or the result of any vector instruction the text names, which wrote
-    /// the register whole.
+    /// the register whole. A parameter is a scalar only under a convention that
+    /// passes no vector in a register ([`Conv::lone_params`]).
     ///
     /// # Arguments
     ///
@@ -1302,7 +1303,9 @@ impl Exec<'_, '_> {
             Expr::Var(Key::Global(_, ty)) => ty.bits() > 64,
             _ => keeps_vector(v),
         };
-        whole && !self.holds_float(r, v)
+        let scalar = self.holds_float(r, v)
+            && (self.ctx.conv.lone_params || !matches!(v, Expr::Var(Key::Param(_))));
+        whole && !scalar
     }
 
     /// Tells whether a value is a register the function preserves for its
