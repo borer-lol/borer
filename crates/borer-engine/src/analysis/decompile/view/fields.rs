@@ -778,7 +778,7 @@ impl FieldCtx<'_, '_> {
             } else if let Some(UserType::Alias(expr)) = self.overlay.types.get(&spec.base) {
                 Some(spec_from_expr(expr))
             } else if let Some(spelled) = self.program.debug_typedefs.get(&spec.base) {
-                spec_from_str(spelled)
+                spelled.as_deref().and_then(spec_from_str)
             } else if let Some(spelled) = typelib::type_definition(&spec.base, self.program.format)
             {
                 spec_from_str(spelled)

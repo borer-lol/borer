@@ -265,12 +265,114 @@ fn a_typedef_reads_as_what_it_stands_for() {
     let typedefs = read_in(&info, &abbrev, &strings).typedefs;
     let got: Vec<(&str, &str)> = typedefs
         .iter()
-        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .map(|(n, t)| (n.as_str(), t.as_deref()))
         .collect();
     assert_eq!(
         got,
-        vec![("Bits", "struct Bits"), ("uLong", "long unsigned int")]
+        [
+            ("Bits", Some("struct Bits")),
+            ("uLong", Some("long unsigned int"))
+        ]
     );
+}
+
+/// Reads the typedefs of some units, each a list of names with the base type
+/// each stands for.
+fn typedefs_of(units: &[&[(&str, &str)]]) -> super::Typedefs {
+    let abbrev = [
+        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x00,
+    ];
+    let mut info = Vec::new();
+    for entries in units {
+        let mut dies = Vec::new();
+        for (name, base) in *entries {
+            let base_at = u32::try_from(12 + dies.len()).expect("fits");
+            dies.push(0x02);
+            named(&mut dies, base);
+            dies.push(0x01);
+            named(&mut dies, name);
+            dies.extend_from_slice(&base_at.to_le_bytes());
+        }
+        info.extend(unit(&dies));
+    }
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    read_in(&info, &abbrev, &strings).typedefs
+}
+
+/// A typedef two scopes or two units define with two types stands for neither,
+/// whichever comes first, and a third definition does not bring one back.
+#[test]
+fn a_typedef_of_two_types_stands_for_none() {
+    const NARROW: (&str, &str) = ("value_type", "unsigned int");
+    const WIDE: (&str, &str) = ("value_type", "unsigned long");
+    const OTHER: (&str, &str) = ("uInt", "unsigned int");
+    let cases: [&[&[(&str, &str)]]; 5] = [
+        &[&[NARROW, OTHER, WIDE]],
+        &[&[WIDE, OTHER, NARROW]],
+        &[&[NARROW, OTHER], &[WIDE]],
+        &[&[WIDE, OTHER], &[NARROW]],
+        &[&[NARROW, OTHER], &[WIDE], &[NARROW]],
+    ];
+    for units in cases {
+        let typedefs = typedefs_of(units);
+        assert_eq!(typedefs.get("value_type"), Some(&None), "{units:?}");
+        let other = Some("unsigned int".to_owned());
+        assert_eq!(typedefs.get("uInt"), Some(&other), "{units:?}");
+    }
+}
+
+/// A typedef two units define with one type keeps it, also where their
+/// compilers order its words differently.
+#[test]
+fn a_typedef_of_one_type_twice_keeps_it() {
+    for (first, second) in [
+        ("unsigned int", "unsigned int"),
+        ("long unsigned int", "unsigned long"),
+        ("short int", "short"),
+        ("long long int", "long long"),
+    ] {
+        let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
+        assert_eq!(typedefs.get("size"), Some(&Some(first.to_owned())));
+    }
+    for (first, second) in [
+        ("long int", "long long int"),
+        ("long int", "long unsigned int"),
+        ("char", "signed char"),
+        ("int", "void"),
+    ] {
+        let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
+        assert_eq!(typedefs.get("size"), Some(&None), "{first}, {second}");
+    }
+}
+
+/// Entries that repeat a typedef of a long name are compared up to a budget of
+/// the file's size, and past it the name stands for nothing.
+#[test]
+fn a_typedef_repeated_past_the_budget_stands_for_none() {
+    let abbrev = [
+        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
+        0x00, 0x00,
+    ];
+    let long = "n".repeat(4000);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (repeats, known) in [(2, Some(long.clone())), (100, None)] {
+        let mut dies = vec![0x02];
+        named(&mut dies, &long);
+        for _ in 0..repeats {
+            dies.push(0x01);
+            named(&mut dies, "T");
+            dies.extend_from_slice(&12u32.to_le_bytes());
+        }
+        let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
+        assert_eq!(typedefs.get("T"), Some(&known), "{repeats}");
+    }
 }
 
 /// A name held in `.debug_str` is resolved through the offset.

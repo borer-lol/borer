@@ -2,11 +2,10 @@
 //! states, the width its system gives a `long`, and the names the type library
 //! knows.
 
-use std::collections::BTreeMap;
-
 use super::ctext::{Base, CTy};
 use super::expr::{Ty, signed_ty};
 use crate::analysis::typelib::{Pass, base_of, pass_of};
+use crate::dwarf::Typedefs;
 use crate::program::{BinaryFormat, Program};
 
 /// The most typedefs followed from one name to the type it stands for.
@@ -18,9 +17,9 @@ pub(super) struct DataModel<'p> {
     /// The machine word in bits.
     pub(super) word: u8,
     /// The file's format, which gives its system.
-    format: BinaryFormat,
+    pub(super) format: BinaryFormat,
     /// The typedefs its debug information states.
-    typedefs: Option<&'p BTreeMap<String, String>>,
+    pub(super) typedefs: Option<&'p Typedefs>,
 }
 
 impl<'p> DataModel<'p> {
@@ -71,7 +70,7 @@ impl<'p> DataModel<'p> {
             }
             let typedefs = self.typedefs.filter(|_| !is_fixed(&base));
             match typedefs.and_then(|typedefs| typedefs.get(&base)) {
-                Some(to) => spelled = to,
+                Some(to) => spelled = to.as_deref()?,
                 None => return self.library(&base),
             }
         }
@@ -133,9 +132,7 @@ fn is_fixed(base: &str) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use super::DataModel;
+    use super::{DataModel, Typedefs};
     use crate::program::BinaryFormat;
 
     /// A type is read by the typedefs and the system of its file.
@@ -145,7 +142,7 @@ mod tests {
     /// a circle of typedefs and a `long` of no known system are none.
     #[test]
     fn a_type_is_read_by_the_typedefs_and_the_system_of_its_file() {
-        let typedefs: BTreeMap<String, String> = [
+        let mut typedefs: Typedefs = [
             ("uInt", "unsigned int"),
             ("count_t", "const uInt"),
             ("uLong", "unsigned long"),
@@ -156,8 +153,9 @@ mod tests {
             ("left", "right"),
             ("right", "left"),
         ]
-        .map(|(name, to)| (name.to_owned(), to.to_owned()))
+        .map(|(name, to)| (name.to_owned(), Some(to.to_owned())))
         .into();
+        typedefs.extend(["INT", "value_type"].map(|clash| (clash.to_owned(), None)));
         let model = |format| DataModel {
             word: 64,
             format,
@@ -195,6 +193,8 @@ mod tests {
             ("wchar_t", Some("uint16_t"), None, None),
             ("uint64_t", None, None, None),
             ("BYTE", None, None, None),
+            ("INT", None, None, None),
+            ("value_type", None, None, None),
             ("text_t", None, None, None),
             ("unsigned int *", None, None, None),
             ("color_t", None, None, None),

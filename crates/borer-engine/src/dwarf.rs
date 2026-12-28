@@ -1818,7 +1818,7 @@ fn read_in(
     text: &mut Text,
 ) -> Debug {
     let mut out: Vec<Walked> = Vec::new();
-    let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
+    let mut typedefs = Typedefs::new();
     let mut globals: Vec<Global> = Vec::new();
     let mut tables = Abbrevs::new(abbrev);
     let mut at = 0usize;
@@ -1998,7 +1998,7 @@ fn read_in(
     }
     for (name, to) in &typedefs {
         if text.has_copy()
-            && let Some(tag) = to.strip_prefix("struct ")
+            && let Some(tag) = to.as_deref().and_then(|to| to.strip_prefix("struct "))
             && tag != name
             && matches!(text.types.get(tag), Some(UserType::Struct(_)))
             && !text.types.contains_key(name)
@@ -2099,46 +2099,97 @@ fn resolve_globals(
 
 /// Resolves one compilation unit's `DW_TAG_typedef` entries into `typedefs`.
 ///
+/// A name keeps its type only while every definition of it, in this scope, in
+/// another or in an earlier unit, stands for that type ([`same_type`]).
+///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - Copy budget charged for accepted typedef spellings.
+/// * `text` - Budgets charged for the spellings kept and repeated.
 /// * `typedefs` - Output map receiving resolved typedefs.
-fn collect_typedefs(
-    nodes: &BTreeMap<u64, TypeNode>,
-    text: &mut Text,
-    typedefs: &mut BTreeMap<String, String>,
-) {
+fn collect_typedefs(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text, typedefs: &mut Typedefs) {
     for node in nodes.values().filter(|n| n.tag == TAG_TYPEDEF) {
         let Some(name) = node.name.as_deref().filter(|n| is_ident(n)) else {
             continue;
         };
-        if typedefs.contains_key(name) || !text.has_copy() || !text.lists(typedefs.len(), TYPES_MAX)
-        {
+        let known = typedefs.get(name);
+        if matches!(known, Some(None)) {
             continue;
         }
-        let Some(to) = spell(nodes, node.inner, text) else {
+        let repeats = known.is_some();
+        if !repeats && !(text.has_copy() && text.lists(typedefs.len(), TYPES_MAX)) {
             continue;
-        };
-        let to = match to.as_str() {
-            "struct" | "union" | "enum" => format!("{to} {name}"),
-            _ => to,
-        };
-        let words: Vec<&str> = to.split_whitespace().collect();
-        let tagged = words
-            .iter()
-            .zip(words.iter().skip(1))
-            .all(|(kw, next)| !matches!(*kw, "struct" | "union" | "enum") || is_ident(next))
-            && !matches!(words.last(), Some(&("struct" | "union" | "enum")));
-        if tagged
-            && !to.contains(['(', '[', '&'])
-            && to != name
-            && text.copy(name.len().saturating_add(to.len()))
-            && text.spares(TYPEDEF_HEAP)
+        }
+        let to = typedef_target(nodes, node.inner, name, text);
+        if let Some(known) = typedefs.get_mut(name) {
+            let same = known.as_deref().zip(to.as_deref());
+            if !same.is_some_and(|(known, to)| same_type(known, to)) {
+                *known = None;
+            }
+        } else if text.copy(
+            name.len()
+                .saturating_add(to.as_ref().map_or(0, String::len)),
+        ) && text.spares(TYPEDEF_HEAP)
         {
             typedefs.insert(name.to_owned(), to);
         }
     }
+}
+
+/// Spells the C type one typedef stands for.
+///
+/// # Arguments
+///
+/// * `nodes` - Unit type graph keyed by DIE offset.
+/// * `at` - The type the typedef refers to, or `None` for `void`.
+/// * `name` - The typedef's name, which an unnamed structure takes.
+/// * `text` - The walk's budgets, charged for the spelling ([`spell`]).
+///
+/// # Returns
+///
+/// The type, or `None` when the chain does not resolve, or ends in a function,
+/// an array, a reference or the name itself, or when the budget is spent.
+fn typedef_target(
+    nodes: &BTreeMap<u64, TypeNode>,
+    at: Option<u64>,
+    name: &str,
+    text: &mut Text,
+) -> Option<String> {
+    let to = spell(nodes, at, text)?;
+    let to = match to.as_str() {
+        "struct" | "union" | "enum" => format!("{to} {name}"),
+        _ => to,
+    };
+    let words: Vec<&str> = to.split_whitespace().collect();
+    let tagged = words
+        .iter()
+        .zip(words.iter().skip(1))
+        .all(|(kw, next)| !matches!(*kw, "struct" | "union" | "enum") || is_ident(next))
+        && !matches!(words.last(), Some(&("struct" | "union" | "enum")));
+    (tagged && !to.contains(['(', '[', '&']) && to != name).then_some(to)
+}
+
+/// Tells whether two spellings are one C type.
+///
+/// Compilers order the words of an integer type differently (`long unsigned
+/// int`, `unsigned long`), and one file may hold units of several.
+///
+/// # Arguments
+///
+/// * `a` - One type, as [`type_name`] spells it.
+/// * `b` - The other.
+fn same_type(a: &str, b: &str) -> bool {
+    let read = |spelled| {
+        let words = str::split_whitespace(spelled);
+        let (mut integer, rest): (Vec<&str>, Vec<&str>) =
+            words.partition(|w| matches!(*w, "unsigned" | "signed" | "short" | "long" | "int"));
+        if integer.len() > 1 {
+            integer.retain(|w| *w != "int");
+        }
+        integer.sort_unstable();
+        (integer, rest)
+    };
+    a == b || read(a) == read(b)
 }
 
 /// Adds a struct or an enum to the types the unit states, when it is one that has
@@ -2318,6 +2369,16 @@ fn debug_section<'a>(sections: &[&Section], bytes: &'a [u8], want: &str) -> &'a 
     fallback.map_or(&[], body)
 }
 
+/// The typedefs of a program's debug information: each name with the C type it
+/// stands for (`uLong` to `unsigned long`, `z_streamp` to `z_stream *`).
+///
+/// A typedef of an unnamed structure stands for `struct` under its own name.
+/// A name is `None` when its definitions disagree, as two scopes may give
+/// `value_type` two types, or when one is a type C spells around the name (a
+/// function, an array) or does not resolve. Such a name has no meaning any
+/// reader may rely on, the type library's included.
+pub type Typedefs = BTreeMap<String, Option<String>>;
+
 /// What a program's debug information states.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Debug {
@@ -2328,11 +2389,8 @@ pub struct Debug {
     /// proposals: nothing applies them, because the overlay is the agent's
     /// own record and a file's fact is not the agent's choice.
     pub types: BTreeMap<String, UserType>,
-    /// Each typedef's name with the C type it stands for (`uLong` to
-    /// `unsigned long`, `z_streamp` to `z_stream *`); a typedef of an
-    /// unnamed structure stands for `struct` under its own name, and one
-    /// of a function or an array type is left out.
-    pub typedefs: BTreeMap<String, String>,
+    /// Each typedef's name with the C type it stands for.
+    pub typedefs: Typedefs,
     /// The variables of static storage: the declarations of ones defined
     /// elsewhere first, by name, then the defined ones by address.
     pub globals: Vec<Global>,

@@ -202,19 +202,15 @@ impl Given {
     /// * `head` - The header, a blank line last.
     /// * `model` - What the names of the types mean.
     fn read(head: &str, model: DataModel<'_>) -> Self {
-        let word = model.word;
-        let mut types = header::types(head, word).ok();
+        let types = header::types(head, model).ok();
         let long = types.as_ref().and_then(|types| {
-            let mut long = header::types(&with_wide_long(head, word)?, word).ok()?;
+            let mut long = header::types(&with_wide_long(head, model.word)?, model).ok()?;
             long.retain(|name, ty| types.get(name) != Some(&*ty));
             Some(long)
         });
         let mut long = long.unwrap_or_default();
-        if let Some(types) = &mut types {
-            for (name, ty) in integer_params(head, model) {
-                long.remove(&name);
-                types.insert(name, ty);
-            }
+        for (name, _) in integer_params(head, model) {
+            long.remove(&name);
         }
         Self { types, long }
     }
