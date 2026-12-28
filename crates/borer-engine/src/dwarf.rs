@@ -343,7 +343,7 @@ impl Walked {
     /// * `name` - Its name, or where it is.
     /// * `entry` - Its attributes.
     /// * `address_size` - The unit's address size in bytes.
-    fn read(at: u64, name: Naming, entry: &Entry, address_size: usize) -> Self {
+    fn read(at: u64, name: Naming, entry: &Entry<'_>, address_size: usize) -> Self {
         Self {
             at,
             low_pc: entry.low_pc.unwrap_or(0),
@@ -356,7 +356,6 @@ impl Walked {
             children: None,
             frame_base: entry
                 .frame_base
-                .as_deref()
                 .and_then(|expr| frame_base(expr, i64::try_from(address_size).ok()?)),
             defined: entry.low_pc.is_some(),
         }
@@ -1123,7 +1122,7 @@ fn abbreviations(c: &mut Cursor<'_>) -> Option<BTreeMap<u64, Abbreviation>> {
 
 /// A value read from an attribute, kept only when it could name or place a
 /// function.
-enum Value {
+enum Value<'a> {
     /// An integer: an address, a constant or a reference.
     Int(u64),
     /// A string, resolved out of its section, shared with every entry
@@ -1131,7 +1130,7 @@ enum Value {
     Text(Arc<str>),
     /// The bytes of an expression, for the attributes whose opcodes place
     /// a variable.
-    Expr(Vec<u8>),
+    Expr(&'a [u8]),
     /// A value whose form was understood well enough to pass over.
     Skipped,
 }
@@ -1174,20 +1173,20 @@ struct Sizes {
 /// # Returns
 ///
 /// The value, or `None` when the form is unknown or the bytes run out.
-fn value(
-    c: &mut Cursor<'_>,
+fn value<'a>(
+    c: &mut Cursor<'a>,
     form: u64,
     implicit: i64,
     sizes: Sizes,
     strings: &Strings<'_>,
     text: &mut Text,
-) -> Option<Value> {
+) -> Option<Value<'a>> {
     Some(match form {
         0x01 => Value::Int(c.uint(sizes.address)?),
         0x09 | 0x18 => {
             let n = usize::try_from(c.uleb()?).ok()?;
             let end = c.at.checked_add(n)?;
-            let bytes = c.bytes.get(c.at..end)?.to_vec();
+            let bytes = c.bytes.get(c.at..end)?;
             c.at = end;
             Value::Expr(bytes)
         }
@@ -1233,7 +1232,7 @@ fn value(
 
 /// One entry's attributes, as far as naming a function needs them.
 #[derive(Default)]
-struct Entry {
+struct Entry<'a> {
     /// `DW_AT_name`.
     name: Option<Arc<str>>,
     /// `DW_AT_low_pc`.
@@ -1245,9 +1244,9 @@ struct Entry {
     /// section.
     type_ref: Option<u64>,
     /// `DW_AT_frame_base`: where a subprogram's locals count from.
-    frame_base: Option<Vec<u8>>,
+    frame_base: Option<&'a [u8]>,
     /// `DW_AT_location`: where a variable lives.
-    location: Option<Vec<u8>>,
+    location: Option<&'a [u8]>,
     /// `DW_AT_byte_size`: a type's width in bytes.
     byte_size: Option<u64>,
     /// `DW_AT_encoding`: how a base type's bits are read.
@@ -1262,7 +1261,7 @@ struct Entry {
     prototyped: bool,
 }
 
-impl Entry {
+impl<'a> Entry<'a> {
     /// Takes one attribute's value, when it is one an entry keeps.
     ///
     /// # Arguments
@@ -1270,7 +1269,7 @@ impl Entry {
     /// * `a` - The attribute.
     /// * `v` - Its value.
     /// * `unit_base` - The section offset of the unit's header.
-    fn take(&mut self, a: &Attribute, v: Value, unit_base: u64) {
+    fn take(&mut self, a: &Attribute, v: Value<'a>, unit_base: u64) {
         match (a.at, v) {
             (AT_NAME, Value::Text(t)) => self.name = Some(t),
             (AT_LOW_PC, Value::Int(v)) => self.low_pc = Some(v),
@@ -1341,7 +1340,7 @@ fn record_type_node(
     text: &mut Text,
     here: u64,
     tag: u64,
-    entry: &Entry,
+    entry: &Entry<'_>,
 ) {
     if !matches!(
         tag,
@@ -1672,6 +1671,7 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 ///
 /// A unit that does not parse is skipped and the rest of the file still
 /// reads, which matters on a rebuilt image where one section may be damaged.
+/// Nothing in a unit is read past its end, whatever length it states.
 /// The names and type text copied out are held to `text`'s copy budget: the
 /// walk stops at the unit that spends it.
 ///
@@ -1702,6 +1702,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         };
         at = body_end;
         let end = body_end.min(info.len());
+        c.bytes = info.get(..end).unwrap_or_default();
         let Some(table) = usize::try_from(abbrev_offset)
             .ok()
             .and_then(|o| tables.at(o))
@@ -1756,15 +1757,10 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && text.copy_above(name.len(), reserve)
             {
                 let word = sizes.address;
-                let addr = entry
-                    .location
-                    .as_deref()
-                    .and_then(|e| match e.split_first() {
-                        Some((&OP_ADDR, rest)) if rest.len() == word => {
-                            Cursor::new(rest, 0).uint(word)
-                        }
-                        Some(_) | None => None,
-                    });
+                let addr = entry.location.and_then(|e| match e.split_first() {
+                    Some((&OP_ADDR, rest)) if rest.len() == word => Cursor::new(rest, 0).uint(word),
+                    Some(_) | None => None,
+                });
                 if addr.is_some() || (open.is_empty() && entry.location.is_none()) {
                     unit_globals.push((name.to_string(), addr, entry.type_ref));
                 }
@@ -1813,7 +1809,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     unresolved_params.push((owner, slot, entry.type_ref));
                 }
             } else if abbreviation.tag == TAG_VARIABLE
-                && let (Some(name), Some(expr)) = (&entry.name, &entry.location)
+                && let (Some(name), Some(expr)) = (&entry.name, entry.location)
                 && let Some(owner) = open.last().copied()
             {
                 let word = i64::try_from(sizes.address).unwrap_or(8);

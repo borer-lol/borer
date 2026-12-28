@@ -1018,6 +1018,25 @@ fn a_shared_abbreviation_table_is_parsed_once() {
     assert_eq!(found.len(), 1, "every unit names f at one address");
 }
 
+/// An entry its unit ends inside is not finished with the next unit's bytes.
+///
+/// The first unit ends after two letters of a function's name, and the bytes
+/// after it would end the name and state an address.
+#[test]
+fn an_entry_cut_by_its_unit_s_end_names_nothing() {
+    let mut whole = b"\x01kept\0".to_vec();
+    whole.extend_from_slice(&0x2000u64.to_le_bytes());
+    whole.push(0x00);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let info = [unit(b"\x01ab"), unit(&whole)].concat();
+    let found = read_in(&info, &abbrev(), &strings).subprograms;
+    let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["kept"]);
+}
+
 /// A unit whose stated length runs to the top of the offset space
 /// names nothing and ends the walk, rather than adding its offset to
 /// the minimum-unit bound and overflowing.
