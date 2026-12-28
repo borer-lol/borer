@@ -1447,6 +1447,22 @@ pub(super) fn pick_path<'a>(
     Some(only.0)
 }
 
+/// Tells whether a text holds `==` or `!=` with a zero beside it, as every
+/// line [`spell_nullptr`] rewrites does.
+///
+/// # Arguments
+///
+/// * `text` - A decompilation or one line of it.
+pub(super) fn compares_zero(text: &str) -> bool {
+    ["==", "!="].iter().any(|sign| {
+        text.match_indices(*sign).any(|(at, _)| {
+            let (before, after) = (text.get(..at), text.get(at + sign.len()..));
+            before.is_some_and(|b| b.trim_end().ends_with('0'))
+                || after.is_some_and(|a| a.trim_start().starts_with('0'))
+        })
+    })
+}
+
 /// Writes a pointer compared with zero as `nullptr`.
 ///
 /// An integer compared with zero stays `0`, and so does `return 0`, a
@@ -1463,7 +1479,7 @@ pub(super) fn spell_nullptr(text: &str) -> String {
     let names = pointer_names(text);
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if line.trim_start().starts_with("//") {
+        if line.trim_start().starts_with("//") || !compares_zero(line) {
             out.push_str(line);
         } else {
             rewrite_nullptr(&mut out, line, &names);

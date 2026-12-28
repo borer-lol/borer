@@ -235,6 +235,8 @@ fn a_pointer_compared_with_zero_is_nullptr() {
         "f(\"a1 == 0\");\n",
         "return *(uint32_t*)a1;\n",
     );
+    assert!(super::finish::compares_zero(text), "{text}");
+    assert!(!super::finish::compares_zero("a1 = 0;\nif (a1 == a2) {\n"));
     let out = super::finish::spell_nullptr(text);
     assert!(
         out.contains("if (a1 == nullptr || *(uint8_t**)a1 != nullptr)"),

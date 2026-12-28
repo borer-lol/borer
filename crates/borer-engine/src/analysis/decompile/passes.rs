@@ -11,7 +11,7 @@
 //! find the first pass whose text the ISO check rejects.
 
 use super::origin::Traced;
-use super::{stores, types};
+use super::{finish, stores, types};
 
 /// One text pass of the decompile pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -326,6 +326,7 @@ impl Pass {
             Self::QuietZeroTests => {
                 holds(&["== 0", "!= 0"]) && holds(&["int32_t)", "int16_t)", "int8_t)"])
             }
+            Self::SpellNullptr => finish::compares_zero(text),
             Self::StoreStrings => stores::may_spell(text),
             Self::CopyRuns => stores::may_copy(text),
             Self::StackArrays => holds(&["&local_"]),
@@ -374,7 +375,6 @@ impl Pass {
             | Self::CompoundAssign
             | Self::Elvis
             | Self::SpellOwnEnum
-            | Self::SpellNullptr
             | Self::CallablePointers
             | Self::FloatBitCopies
             | Self::RefoldJumps
