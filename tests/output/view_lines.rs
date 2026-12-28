@@ -580,18 +580,8 @@ fn a_prototypes_parameter_named_like_a_register_renames() {
 /// that gives it says how it prints.
 #[test]
 fn a_parameter_named_like_a_global_renames_by_its_printed_name() {
-    let mut code = vec![0x89, 0x0d, 0xfa, 0x0f, 0x00, 0x00, 0xc3]; // ASM: mov [rip+0xffa], ecx; ret
-    code.resize(0x2000, 0);
-    let sections = vec![
-        Section::mapped(".text", TEXT, 0, 0x1000, false, true),
-        Section::mapped(".data", TEXT + 0x1000, 0x1000, 0x1000, true, false),
-    ];
-    let mut p = Program::raw(code, Arch::X86_64, 0, Some(TEXT), sections);
-    p.symbols = vec![Symbol {
-        name: "count".to_owned(),
-        addr: TEXT + 0x1000,
-        kind: SymbolKind::Data,
-    }];
+    let code = vec![0x89, 0x0d, 0xfa, 0x0f, 0x00, 0x00, 0xc3]; // ASM: mov [rip+0xffa], ecx; ret
+    let mut p = beside_global(code, Arch::X86_64, "count");
     let o = Overlay::default();
     let a = Analysis::compute(&p);
     let made = plan(&p, &a, &o, &rename("a1", None, "count"), Force::Refuse).expect("planned");
@@ -631,6 +621,29 @@ fn a_parameter_named_like_a_global_renames_by_its_printed_name() {
     assert_eq!(named.as_deref(), Some("stored"));
 }
 
+/// Returns an image of one function at [`TEXT`] and a global a page after it,
+/// which a symbol names.
+///
+/// # Arguments
+///
+/// * `code` - The function's code.
+/// * `arch` - What it runs on.
+/// * `name` - The global's name.
+fn beside_global(mut code: Vec<u8>, arch: Arch, name: &str) -> Program {
+    code.resize(0x2000, 0);
+    let sections = vec![
+        Section::mapped(".text", TEXT, 0, 0x1000, false, true),
+        Section::mapped(".data", TEXT + 0x1000, 0x1000, 0x1000, true, false),
+    ];
+    let mut p = Program::raw(code, arch, 0, Some(TEXT), sections);
+    p.symbols = vec![Symbol {
+        name: name.to_owned(),
+        addr: TEXT + 0x1000,
+        kind: SymbolKind::Data,
+    }];
+    p
+}
+
 /// The signature line a text prints, stated as the function's prototype, is
 /// what the text prints of it, however often it is stated.
 ///
@@ -646,6 +659,23 @@ fn a_printed_signature_stated_again_prints_the_same() {
     stated_again(&count, "(void *result, void *count)");
     let own = through_x8(vec![parameter("result")]);
     stated_again(&own, "(void *result, void *result_)");
+}
+
+/// A parameter called `result` beside a global of that name prints with more
+/// than one `_`, and stated again the hidden address is still told from it.
+#[test]
+fn a_parameter_called_result_beside_a_global_stated_again_prints_the_same() {
+    let words: [u32; 4] = [
+        0xb900_0100, // ASM: str w0, [x8]
+        0xb000_0009, // ASM: adrp x9, #0x1000
+        0xb900_0120, // ASM: str w0, [x9]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut p = beside_global(code, Arch::Arm64, "result");
+    p.debug_functions = vec![recorded(vec![parameter("result")], BTreeMap::new())];
+    let a = Analysis::compute(&p);
+    stated_again(&(p, a), "(void *result, void *result___)");
 }
 
 /// Returns arm64 code that stores its argument through the address of its
