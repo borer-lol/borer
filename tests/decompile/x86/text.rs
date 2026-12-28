@@ -77,6 +77,69 @@ fn an_unmodeled_instruction_carries_the_asm_marker() {
     assert!(text.contains("/* asm: in al"), "{text}");
 }
 
+/// An instruction that changes how the machine runs stays in the text, whether
+/// its result goes to a register, a table the processor reads or nowhere.
+#[test]
+fn an_instruction_that_changes_the_machine_stays_as_asm() {
+    let cases: [(&[u8], &str); 13] = [
+        (&[0x0f, 0x22, 0xc1], "mov cr0,"), // ASM: mov cr0, rcx
+        (&[0x0f, 0x22, 0xd9], "mov cr3,"), // ASM: mov cr3, rcx
+        (&[0x0f, 0x22, 0xe1], "mov cr4,"), // ASM: mov cr4, rcx
+        (&[0x0f, 0x23, 0xf9], "mov dr7,"), // ASM: mov dr7, rcx
+        (&[0x8e, 0xd9], "mov ds,"),        // ASM: mov ds, ecx
+        (&[0x51, 0x0f, 0xa1], "pop fs"),   // ASM: push rcx; pop fs
+        (&[0x0f, 0x01, 0x11], "lgdt "),    // ASM: lgdt [rcx]
+        (&[0x0f, 0x01, 0x19], "lidt "),    // ASM: lidt [rcx]
+        (&[0x0f, 0x00, 0xd9], "ltr "),     // ASM: ltr cx
+        (&[0x0f, 0x30], "wrmsr"),          // ASM: wrmsr
+        (&[0x0f, 0x01, 0xd1], "xsetbv"),   // ASM: xsetbv
+        (&[0x0f, 0x01, 0x39], "invlpg "),  // ASM: invlpg [rcx]
+        (&[0x0f, 0x09], "wbinvd"),         // ASM: wbinvd
+    ];
+    for (instruction, shown) in cases {
+        let mut code = vec![0x48, 0x89, 0xd0]; // ASM: mov rax, rdx
+        code.extend(instruction);
+        code.push(0xc3); // ASM: ret
+        let text = dc64(&code);
+        assert_eq!(text.matches("/* asm: ").count(), 1, "{text}");
+        assert!(text.contains(&format!("/* asm: {shown}")), "{text}");
+    }
+}
+
+/// The value a control register takes is in the text before its write, and a
+/// read of the register after it is no copy of that value: the processor may
+/// keep other bits.
+#[test]
+fn a_control_register_takes_a_value_and_hands_back_its_own() {
+    let text = dc64(&[
+        0xb9, 0x05, 0x00, 0x00, 0x00, // ASM: mov ecx, 5
+        0x0f, 0x22, 0xc1, // ASM: mov cr0, rcx
+        0x0f, 0x20, 0xc0, // ASM: mov rax, cr0
+        0xc3, // ASM: ret
+    ]);
+    let (before, after) = text.split_once("/* asm: mov cr0,").unwrap_or_default();
+    assert!(before.contains("rcx = 5;"), "{text}");
+    assert!(after.contains("return ") && !after.contains('5'), "{text}");
+}
+
+/// A load before a write of `cr3` or `gs` stays before it, since the write may
+/// change what its address means.
+#[test]
+fn a_load_stays_before_a_write_that_changes_addresses() {
+    let cases: [(&[u8], &str); 2] = [
+        (&[0x0f, 0x22, 0xda], "/* asm: mov cr3,"), // ASM: mov cr3, rdx
+        (&[0x8e, 0xea], "/* asm: mov gs,"),        // ASM: mov gs, edx
+    ];
+    for (instruction, line) in cases {
+        let mut code = vec![0x48, 0x8b, 0x01]; // ASM: mov rax, [rcx]
+        code.extend(instruction);
+        code.push(0xc3); // ASM: ret
+        let text = dc64(&code);
+        let (before, _) = text.split_once(line).unwrap_or_default();
+        assert!(before.contains("*(uint64_t*)a1;"), "{text}");
+    }
+}
+
 /// An instruction left as asm that reads memory through a stack pointer
 /// `alloca` moved leaves later moves of it tracked.
 #[test]

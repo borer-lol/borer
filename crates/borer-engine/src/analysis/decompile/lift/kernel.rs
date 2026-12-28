@@ -1,6 +1,7 @@
 //! Calls into the kernel: `syscall` and `int 0x80`, named by the number
 //! the block sets and read with the arguments the entry passes, and the
-//! other software interrupts, Windows' fast fail among them.
+//! other software interrupts, Windows' fast fail among them, and the writes
+//! of registers that change how the machine runs.
 
 use super::*;
 use crate::analysis::Function;
@@ -35,7 +36,69 @@ pub(in crate::analysis::decompile) fn is_fast_fail(ctx: &Ctx<'_>, instr: &Instru
         && instr.immediate8() == FAST_FAIL_VECTOR
 }
 
+/// Returns an instruction's assembly.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+pub(super) fn assembly(instr: &Instruction) -> String {
+    let mut text = String::new();
+    NasmFormatter::new().format(instr, &mut text);
+    text
+}
+
+/// Tells whether a register only holds a value: a general, vector, mask or
+/// x87 one.
+///
+/// A write of any other (`cr3`, `dr7`, `gs`) does something to the machine,
+/// read back or not.
+///
+/// # Arguments
+///
+/// * `r` - The register.
+fn holds_data(r: Register) -> bool {
+    r.is_gpr() || r.is_vector_register() || r.is_k() || r.is_st() || r.is_mm()
+}
+
 impl Exec<'_, '_> {
+    /// Writes an instruction whose first operand is a system register it writes
+    /// as its assembly: the text has no words for what the write does, and no
+    /// later read of the register says it was made.
+    ///
+    /// The write may change what an address means (`mov cr3, rax`), so every
+    /// value read from memory is written out before it. A segment register has a
+    /// model besides, its selector, which the caller lifts.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// Whether the instruction is lifted.
+    pub(super) fn system_write(&mut self, instr: &Instruction) -> bool {
+        let r = instr.op0_register();
+        if instr.op0_kind() != OpKind::Register
+            || r == Register::None
+            || holds_data(r)
+            || !access_writes(self.info.info(instr).op0_access())
+        {
+            return false;
+        }
+        let reads = self.kept_registers(instr);
+        let kept = self.keep_reads(reads.iter().copied());
+        self.protect_memory();
+        if r.is_segment_register() {
+            self.settle_reads(instr);
+            self.show_reads(&reads, &kept);
+            self.asm_line(|| assembly(instr), reads);
+            return false;
+        }
+        self.unmodeled(instr);
+        self.release_reads(&kept);
+        true
+    }
+
     /// Lifts `int n`.
     ///
     /// `int 0x80` is a call into the kernel ([`Exec::kernel_call`]).
