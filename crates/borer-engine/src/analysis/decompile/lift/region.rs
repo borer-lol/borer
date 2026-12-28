@@ -2075,10 +2075,12 @@ impl Exec<'_, '_> {
     /// of those slots.
     ///
     /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
-    /// what `x` held before the store, and `x` what it left there. A store
-    /// written out changes what an earlier load through such an address reads
-    /// too, so that load goes first ([`Exec::loads_first`]). A register's save and the guard slot's
-    /// cookie stay pending: only the return reads them.
+    /// what `x` held before the store, and `x` what it left there. A register's
+    /// save and the guard slot's cookie stay pending: only the return reads them.
+    ///
+    /// A store written out changes what an earlier load through such an address
+    /// reads too. So all that still reads memory as it was goes first, the flags
+    /// and then the loads ([`Exec::loads_first`]), and the stores after it.
     ///
     /// PERF: an access costs the pending stores and reads of the frame, as one
     /// to a slot does ([`Exec::frame_readers`]), and leaves none of the stores.
@@ -2131,85 +2133,121 @@ impl Exec<'_, '_> {
                 if a.frame_base(&held).is_none() && reach.escapes.may_reach(a, reach.word))
         };
         let loads = |e: &Expr| !stores.is_empty() && e.any_read(&handed_back);
-        let loaded: Vec<Key> = self
-            .env
-            .vals
-            .iter()
-            .filter(|(_, v)| loads(v))
-            .map(|(k, _)| *k)
+        self.protect_flags(&|e: &Expr| reads(e) || loads(e));
+        let word = self.word_ty();
+        let mut operands: Vec<(&mut Expr, Ty)> = flight
+            .iter_mut()
+            .map(|(e, ty)| (&mut **e, *ty))
+            .chain(addr.as_deref_mut().map(|a| (a, word)))
             .collect();
-        let loaded = self.loads_first(&stores, loaded);
+        let first = self.loads_first(&stores, &loads, &mut operands);
         let readers = self.frame_readers(&|_, v| reads(v));
-        if !(loaded.is_empty() && readers.is_empty() && stores.is_empty()) {
+        if !(readers.is_empty() && stores.is_empty()) {
             let written = self.written_with(&|k, _| {
-                loaded.binary_search(&k).is_ok()
-                    || readers.binary_search(&k).is_ok()
+                readers.binary_search(&k).is_ok()
                     || matches!(k, Key::Slot(o) if stores.contains(&o))
             });
-            self.hold_operands(&written, addr.as_deref_mut(), flight);
-            let word = self.word_ty();
-            let operands = flight.iter_mut().map(|(e, ty)| (&mut **e, *ty));
-            for (e, ty) in operands.chain(addr.map(|a| (a, word))) {
-                if loads(e) {
-                    *e = self.kept_load(&loaded, e, ty);
-                }
-            }
+            self.hold_operands(&written, addr, flight);
         }
-        self.write_out_readers(loaded);
-        for &o in &stores {
-            self.materialize(Key::Slot(o), &mut Vec::new(), None);
+        for k in first
+            .into_iter()
+            .chain(stores.iter().map(|&o| Key::Slot(o)))
+        {
+            self.materialize(k, &mut Vec::new(), None);
         }
         self.write_out_readers(readers);
-        self.protect_flags(&|e: &Expr| reads(e) || loads(e));
         self.env.wide_reads = wide;
     }
 
-    /// Returns the variables to write out before the stores of slots their
-    /// loads may read, in the order written: registers and other slots, then one
-    /// of those slots.
+    /// Reads every pending load the stores of some slots may change, before any
+    /// of them is written.
     ///
-    /// A second such slot would be loaded after the first is stored, and a
-    /// variable whose old value a store reads must wait for that store. Such a
-    /// load is copied into a temporary here instead.
+    /// A temporary changes nothing another value reads, so the loads may go in
+    /// any order. A variable no other value reads is written itself instead, and
+    /// one such slot of `stores` keeps its load, as long as it is stored first.
     ///
-    /// PERF: visits the pending values once more, only where both a load and a
-    /// store are pending.
+    /// PERF: visits the pending values once, and once more for each load, which
+    /// is no load after it.
     ///
     /// # Arguments
     ///
-    /// * `stores` - The slots, lowest first.
-    /// * `loaded` - The variables whose pending values load, slots among them.
-    fn loads_first(&mut self, stores: &BTreeSet<i64>, loaded: Vec<Key>) -> Vec<Key> {
-        if loaded.is_empty() {
-            return loaded;
+    /// * `stores` - The slots.
+    /// * `loads` - Tells whether a value loads what a store there may change.
+    /// * `operands` - The instruction's operands, each with the type of a
+    ///   temporary that holds it.
+    ///
+    /// # Returns
+    ///
+    /// The slot to store first, when one keeps its load.
+    fn loads_first(
+        &mut self,
+        stores: &BTreeSet<i64>,
+        loads: &dyn Fn(&Expr) -> bool,
+        operands: &mut [(&mut Expr, Ty)],
+    ) -> Option<Key> {
+        let vals = self.env.vals.iter();
+        let loaded: Vec<(Key, Expr)> = vals
+            .filter(|(_, v)| loads(v))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let mut first = None;
+        let mut read: Vec<(Expr, Expr)> = Vec::new();
+        for (k, v) in loaded {
+            if self.dead_reg(k) {
+                self.forget_dead(k);
+                continue;
+            }
+            let alone = !self.read_elsewhere(k, operands);
+            let stored = matches!(k, Key::Slot(o) if stores.contains(&o));
+            if alone && stored && first.is_none() {
+                first = Some(k);
+                continue;
+            }
+            let name = if alone && !stored {
+                self.materialize(k, &mut Vec::new(), None);
+                Expr::Var(k)
+            } else {
+                self.hold_load(k, &v)
+            };
+            if is_register(k) {
+                read.push((v, name));
+            }
         }
-        let is_store = |k: &Key| matches!(k, Key::Slot(o) if stores.contains(o));
-        let (mut slots, mut first): (Vec<Key>, Vec<Key>) = loaded.into_iter().partition(is_store);
-        let last = (!slots.is_empty()).then(|| slots.remove(0));
-        first.extend(last);
-        let moved = self.written_with(&|k, _| first.contains(&k));
-        if moved.iter().any(|k| is_store(k) && Some(*k) != last) {
-            slots.append(&mut first);
-        }
-        for k in slots {
-            self.hold_load(k);
+        for (e, ty) in operands.iter_mut().filter(|(e, _)| loads(e)) {
+            let name = read.iter().find(|(v, _)| *v == **e);
+            **e = match name {
+                Some((_, name)) => name.clone(),
+                None => self.tmp_of(e, *ty),
+            };
         }
         first
     }
 
+    /// Tells whether an operand, or a pending value something reads later, may
+    /// read what the text holds of a variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable; its own pending value does not count.
+    /// * `operands` - The instruction's operands, each with its type.
+    fn read_elsewhere(&self, k: Key, operands: &[(&mut Expr, Ty)]) -> bool {
+        let reads = |e: &Expr| e.may_read(k, &self.env.pointers);
+        operands.iter().any(|(e, _)| reads(e))
+            || (self.env.vals.iter()).any(|(j, v)| *j != k && reads(v) && !self.dead_reg(*j))
+    }
+
     /// Copies a variable's pending load into a temporary of the variable's own
-    /// width; a register nothing reads later is forgotten instead.
+    /// width.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
-    fn hold_load(&mut self, k: Key) {
-        if self.dead_reg(k) {
-            return self.forget_dead(k);
-        }
-        let Some(v) = self.env.vals.get(&k).cloned() else {
-            return;
-        };
+    /// * `v` - Its value.
+    ///
+    /// # Returns
+    ///
+    /// The temporary, which the variable holds from here.
+    fn hold_load(&mut self, k: Key, v: &Expr) -> Expr {
         let stored = match k {
             Key::Slot(o) => self.env.slot_bits.get(&o),
             Key::Reg(_)
@@ -2224,26 +2262,9 @@ impl Exec<'_, '_> {
             || self.ty_of(k),
             |&bits| Ty::from_size(usize::from(bits / 8), v.is_float()),
         );
-        let held = self.tmp_of(&v, ty);
-        self.env.vals.insert(k, held);
-    }
-
-    /// Returns what an operand that loads memory about to change is read by
-    /// instead: a register about to be written out with its value, or a
-    /// temporary.
-    ///
-    /// # Arguments
-    ///
-    /// * `written` - The variables about to be written out.
-    /// * `e` - The operand.
-    /// * `ty` - Its type.
-    fn kept_load(&mut self, written: &[Key], e: &Expr, ty: Ty) -> Expr {
-        let holds =
-            |k: &&Key| is_register(**k) && !self.dead_reg(**k) && self.env.vals.get(*k) == Some(e);
-        match written.iter().find(holds) {
-            Some(&k) => Expr::Var(k),
-            None => self.tmp_of(e, ty),
-        }
+        let held = self.tmp_of(v, ty);
+        self.env.vals.insert(k, held.clone());
+        held
     }
 
     /// Settles the stores of a region of the frame, as

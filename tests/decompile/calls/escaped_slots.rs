@@ -290,6 +290,68 @@ fn a_load_over_a_value_an_escaped_local_was_given_is_copied_first() {
     runs_agree(&program64(&code), ENTRY);
 }
 
+/// Two loads of which the later one's address is in the register the earlier
+/// one replaces are both read before the local is stored.
+#[test]
+fn a_load_of_an_address_another_load_replaces_reads_the_old_one() {
+    let body = [
+        0x4c, 0x89, 0x44, 0x24, 0x10, // ASM: mov [rsp+0x10],r8
+        0x4c, 0x8b, 0x0a, // ASM: mov r9,[rdx]
+        0x48, 0xc7, 0x42, 0x08, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rdx+8],0
+        0x4d, 0x8b, 0x59, 0x08, // ASM: mov r11,[r9+8]
+        0x4d, 0x8b, 0x09, // ASM: mov r9,[r9]
+        0x4c, 0x89, 0x5c, 0x24, 0x08, // ASM: mov [rsp+8],r11
+        0x48, 0x8b, 0x02, // ASM: mov rax,[rdx]
+        0x48, 0x8b, 0x00, // ASM: mov rax,[rax]
+        0x4c, 0x29, 0xc8, // ASM: sub rax,r9
+    ];
+    runs_agree(&program64(&with_a_local(HAND_OUT, &[&body])), ENTRY);
+}
+
+/// So is one whose register the address of the instruction that loads next was
+/// made of.
+#[test]
+fn a_load_over_the_base_of_a_later_address_is_copied_first() {
+    let code: Vec<u8> = [
+        0xd100_83ff_u32, // ASM: sub sp,sp,#0x20
+        0xf900_07e0,     // ASM: str x0,[sp,#8]
+        0xf900_0be2,     // ASM: str x2,[sp,#0x10]
+        0x9100_23e8,     // ASM: add x8,sp,#8
+        0xf900_0028,     // ASM: str x8,[x1]
+        0xf940_002a,     // ASM: ldr x10,[x1]
+        0xf900_043f,     // ASM: str xzr,[x1,#8]
+        0xf940_0029,     // ASM: ldr x9,[x1]
+        0x9100_214c,     // ASM: add x12,x10,#8
+        0xf940_052b,     // ASM: ldr x11,[x9,#8]
+        0xf940_014a,     // ASM: ldr x10,[x10]
+        0xf900_07eb,     // ASM: str x11,[sp,#8]
+        0xd280_000b,     // ASM: mov x11,#0
+        0xf940_018d,     // ASM: ldr x13,[x12]
+        0x8b0d_0140,     // ASM: add x0,x10,x13
+        0x9100_83ff,     // ASM: add sp,sp,#0x20
+        0xd65f_03c0,     // ASM: ret
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let p = raw::image(Arch::Arm64, &code, &[]);
+    replays_clean(&p, &Analysis::compute(&p), &[0x40_1000]);
+}
+
+/// A comparison of what the local held is made before the local is stored.
+#[test]
+fn a_comparison_through_a_loaded_pointer_is_made_before_a_later_store() {
+    let body = [
+        0x4c, 0x8b, 0x12, // ASM: mov r10,[rdx]
+        0x49, 0x39, 0x0a, // ASM: cmp [r10],rcx
+        0x4c, 0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],r8
+        0x4d, 0x8b, 0x1a, // ASM: mov r11,[r10]
+        0xb8, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax,0
+        0x0f, 0x94, 0xc0, // ASM: sete al
+    ];
+    runs_agree(&program64(&with_a_local(HAND_OUT, &[&body])), ENTRY);
+}
+
 /// An instruction the text has no words for writes there as well.
 #[test]
 fn a_store_to_an_escaped_local_is_written_before_an_unmodeled_one() {
