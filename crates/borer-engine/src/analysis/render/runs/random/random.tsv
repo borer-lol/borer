@@ -5,7 +5,7 @@ x64	24	wrong result
 x64	30	wrong upper half
 x64	139	text unchecked
 x64	154	text unchecked
-x64	155	undefined shift
+x64	155	undefined shift, wrong result
 x64	159	overlapping slots read unset
 x64	166	lift unchecked, text unchecked
 x64	177	overlapping slots read unset
@@ -72,7 +72,7 @@ x64	1369	wrong upper half
 x64	1381	text unchecked
 x64	1386	overlapping slots read unset
 x64	1425	wrong upper half
-x64	1441	undefined shift, wrong upper half
+x64	1441	wrong upper half
 x64	1447	text unchecked
 x64	1449	text unchecked
 x64	1459	overlapping slots read unset
@@ -100,7 +100,7 @@ x64	1824	undefined shift
 x64	1825	wrong upper half
 x64	1836	text unchecked
 x64	1844	other unset read
-x64	1845	undefined shift
+x64	1845	undefined shift, wrong result
 x64	1854	lift unchecked, text unchecked
 x64	1863	overlapping slots read unset
 x64	1871	wrong upper half
@@ -201,7 +201,6 @@ x64	3331	lift unchecked, text unchecked
 x64	3333	overlapping slots read unset
 x64	3348	wrong result
 x64	3349	lift disagrees
-x64	3350	undefined shift
 x64	3355	lift disagrees, wrong result
 x64	3374	wrong upper half
 x64	3375	wrong result
@@ -238,7 +237,6 @@ x64	3851	wrong upper half
 x64	3861	lift unchecked, text unchecked
 x64	3882	overlapping slots read unset
 x64	3899	text unchecked
-x64	3938	undefined shift
 x64	3942	lift unchecked, text unchecked
 x64	3986	lift unchecked, text unchecked
 x64	4019	lift disagrees
@@ -246,12 +244,13 @@ x64	4025	wrong result
 x64	4039	overlapping slots read unset
 x64	4043	overlapping slots read unset, wrong result
 x64	4048	lift unchecked, text unchecked
+x64	4055	undefined shift, wrong result
 x64	4081	other unset read
 x64	4083	lift disagrees, wrong result
 x64	4090	lift unchecked, text unchecked
 x64	4130	lift unchecked, text unchecked
 x64	4147	lift disagrees, wrong result
-x64	4178	undefined shift
+x64	4178	undefined shift, wrong memory
 x64	4181	return type too narrow
 x64	4197	wrong upper half
 x64	4212	text unchecked
@@ -300,7 +299,7 @@ x64	4751	text unchecked
 x64	4783	lift disagrees, wrong result
 x64	4788	wrong result
 x64	4789	lift unchecked, text unchecked
-x64	4794	undefined shift, wrong upper half
+x64	4794	wrong upper half
 x64	4854	overlapping slots read unset
 x64	4875	overlapping slots read unset
 x64	4877	overlapping slots read unset, wrong result
@@ -380,7 +379,7 @@ x64	5942	overlapping slots read unset
 x64	5952	lift disagrees, wrong memory
 x64	5973	wrong upper half, wrong result
 x64	5984	wrong upper half
-x64	5993	undefined shift
+x64	5993	undefined shift, wrong result
 x64	5994	text unchecked
 x64	6006	overlapping slots read unset
 x64	6023	return type too narrow
@@ -411,7 +410,6 @@ x64	6369	lift unchecked, text unchecked
 x64	6385	wrong upper half
 x64	6404	overlapping slots read unset
 x64	6416	lift disagrees, wrong result
-x64	6431	undefined shift
 x64	6439	overlapping slots read unset
 x64	6440	lift disagrees, wrong result
 x64	6457	text unchecked
@@ -491,12 +489,11 @@ x64	7399	overlapping slots read unset
 x64	7404	text unchecked
 x64	7436	wrong result
 x64	7452	lift disagrees, wrong result
-x64	7456	undefined shift
 x64	7457	text unchecked
 x64	7475	wrong upper half
 x64	7524	wrong upper half
-x64	7553	undefined shift
-x64	7619	lift disagrees, undefined shift
+x64	7553	undefined shift, wrong upper half, wrong result
+x64	7619	lift disagrees, undefined shift, wrong result
 x64	7625	lift unchecked, text unchecked
 x64	7640	lift unchecked, text unchecked
 x64	7641	wrong upper half
@@ -618,6 +615,7 @@ x64	9334	overlapping slots read unset
 x64	9343	wrong upper half
 x64	9344	wrong upper half
 x64	9364	text unchecked
+x64	9375	undefined shift, wrong result
 x64	9384	lift unchecked, text unchecked
 x64	9422	overlapping slots read unset
 x64	9438	lift unchecked, text unchecked
@@ -645,7 +643,7 @@ x64	9721	overlapping slots read unset
 x64	9728	overlapping slots read unset
 x64	9730	wrong upper half, wrong result
 x64	9742	return type too narrow
-x64	9799	undefined shift
+x64	9799	undefined shift, wrong result
 x64	9825	wrong upper half, wrong result
 x64	9840	return type too narrow
 x64	9854	wrong upper half
