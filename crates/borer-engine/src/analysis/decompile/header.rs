@@ -213,7 +213,8 @@ fn param_list(
 ///
 /// The float each word is declared, or the integer of its width, by the word's
 /// index. A word past the parameters is left out, and so are the two of a
-/// `double` on a 32-bit stack.
+/// `double` on a 32-bit stack and a word whose position System V also gives a
+/// vector register.
 pub(super) fn stack_types(
     ctx: &mut Ctx<'_>,
     f: &Function,
@@ -242,7 +243,8 @@ pub(super) fn stack_types(
         .filter_map(|n| {
             let p = ctx.conv.args.len() + usize::try_from(n).ok()?;
             let split = wide(p) || p.checked_sub(1).is_some_and(wide);
-            (p < shape.count && !split).then(|| (i64::from(n), float(p).unwrap_or(word)))
+            let shared = float_at(shape.header_floats(), p);
+            (p < shape.count && !split && !shared).then(|| (i64::from(n), float(p).unwrap_or(word)))
         })
         .collect()
 }
