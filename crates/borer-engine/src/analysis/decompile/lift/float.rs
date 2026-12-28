@@ -2,6 +2,7 @@
 //! masks.
 
 use super::*;
+use crate::analysis::prototypes::Prototype;
 
 /// Evaluates a four-lane mask as the four bits `movmskps` would gather.
 /// Each lane must be known to be exactly zero or all ones. The latter is a
@@ -524,6 +525,39 @@ impl Exec<'_, '_> {
             val
         } else {
             val.float_load_at(self.declared_ty(key))
+        }
+    }
+
+    /// Spells a word a call passes on the stack from a slot declared a float: its
+    /// bits where the callee's prototype states an integer there, else the slot's
+    /// name.
+    ///
+    /// Only the Microsoft x64 convention gives a parameter the same position in
+    /// the prototype and among the words. Any other word is itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `prototype` - What declares the callee, if anything does.
+    /// * `at` - The argument's position from zero.
+    /// * `e` - The word read.
+    pub(super) fn stack_word(&self, prototype: Option<Prototype>, at: usize, e: Expr) -> Expr {
+        let Expr::Deref(from, ty) = &e else {
+            return e;
+        };
+        let Expr::Sp(o) = **from else {
+            return e;
+        };
+        let key = Key::Slot(o);
+        let integer = self.ctx.conv.lone_params
+            && prototype.is_some_and(|p| {
+                let (count, floats) = p.positions();
+                let float = u32::try_from(at).ok().and_then(|at| floats.checked_shr(at));
+                at < count && float.is_some_and(|bit| bit & 1 == 0)
+            });
+        if integer || !self.declared_float(key) || self.declared_ty(key).bits() != ty.bits() {
+            e
+        } else {
+            Expr::Var(key)
         }
     }
 
