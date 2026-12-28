@@ -512,6 +512,91 @@ fn a_dword_parameter_sum_doubles_in_64_bits() {
     assert!(text.contains("(uint64_t)(a1 + 1) * 2"), "{text}");
 }
 
+/// A sign-extended dword doubles in 64 bits even where the result takes 32:
+/// `a1 * 2` of an `int32_t` is undefined in C from 0x40000000.
+#[test]
+fn a_sign_extended_dword_doubles_in_64_bits_for_a_dword_result() {
+    let code = [
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x8d, 0x04, 0x00, 0xc3, // ASM: lea eax,[rax+rax]; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("return (int64_t)a1 * 2;"), "{text}");
+}
+
+/// A sign-extended dword beside a narrow parameter or a second one is summed
+/// in 64 bits: with both casts gone the sum of two `int` is undefined in C
+/// from 0x7fffffff.
+#[test]
+fn a_sign_extended_dword_beside_a_narrow_operand_keeps_its_cast() {
+    for (code, want) in [
+        (
+            [
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+                0x8d, 0x04, 0x10, 0xc3, // ASM: lea eax,[rax+rdx]; ret
+            ]
+            .as_slice(),
+            "return (int64_t)a1 + a2;",
+        ),
+        (
+            &[
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x0f, 0xb7, 0xd2, // ASM: movzx edx,dx
+                0x8d, 0x04, 0x10, 0xc3, // ASM: lea eax,[rax+rdx]; ret
+            ],
+            "return (int64_t)a1 + a2;",
+        ),
+        (
+            &[
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+                0x29, 0xd0, 0xc3, // ASM: sub eax,edx; ret
+            ],
+            "return (int64_t)a1 - a2;",
+        ),
+        (
+            &[
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+                0x8d, 0x04, 0x10, 0xc3, // ASM: lea eax,[rax+rdx]; ret
+            ],
+            "return a1 + (int64_t)a2;",
+        ),
+        (
+            &[
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+                0x83, 0xea, 0x05, // ASM: sub edx,5
+                0x0f, 0xaf, 0xc2, 0xc3, // ASM: imul eax,edx; ret
+            ],
+            "return (int64_t)a1 * (a2 - 5);",
+        ),
+        (
+            &[
+                0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+                0x0f, 0xb6, 0xd2, // ASM: movzx edx,dl
+                0x45, 0x0f, 0xb6, 0xc0, // ASM: movzx r8d,r8b
+                0x44, 0x29, 0xc2, // ASM: sub edx,r8d
+                0x01, 0xc2, 0x89, 0xd0, 0xc3, // ASM: add edx,eax; mov eax,edx; ret
+            ],
+            "return a2 - a3 + (int64_t)a1;",
+        ),
+        (
+            &[
+                0x4c, 0x63, 0xca, // ASM: movsxd r9,edx
+                0x89, 0xc8, 0x99, // ASM: mov eax,ecx; cdq
+                0x41, 0xf7, 0xf8, // ASM: idiv r8d
+                0x41, 0x0f, 0xaf, 0xc1, 0xc3, // ASM: imul eax,r9d; ret
+            ],
+            "return a1 / a3 * (int64_t)a2;",
+        ),
+    ] {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(want), "{text}");
+    }
+}
+
 /// A dword read both zero-extended and sign-extended is an `int32_t`, whose
 /// mask C computes in `unsigned int`, so the doubled one is cast to 64 bits.
 #[test]

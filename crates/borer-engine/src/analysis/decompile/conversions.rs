@@ -10,8 +10,10 @@
 use super::ctext::{Ast, Base, Bin, CTy, Un};
 use super::expr::mask_bits;
 
+/// The bits of C's `int`.
+pub(super) const INT_BITS: u8 = 32;
 /// C's `int`.
-pub(super) const INT: CTy = CTy::int(32, true);
+pub(super) const INT: CTy = CTy::int(INT_BITS, true);
 /// C's `unsigned int`.
 pub(super) const UINT: CTy = CTy::int(32, false);
 /// The bits two results agree on when every bit is the same.
@@ -169,7 +171,7 @@ pub(super) fn computed_in(op: Bin, l: Typed, r: Typed, word: u8) -> CTy {
 /// * `op` - The operator.
 /// * `l` - The left operand.
 /// * `r` - The right operand.
-fn exact(op: Bin, l: Typed, r: Typed) -> (u8, bool) {
+pub(super) fn exact(op: Bin, l: Typed, r: Typed) -> (u8, bool) {
     let longer = l.bits.max(r.bits);
     let either = l.negative || r.negative;
     let both = l.negative && r.negative;
