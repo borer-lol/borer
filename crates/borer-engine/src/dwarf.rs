@@ -465,7 +465,7 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 /// * `unit` - The unit's entries, by offset.
 /// * `nodes` - The unit's type entries, by section offset, which receive those a
 ///   function needs ([`fetch_type`]).
-/// * `read` - Reads an entry of the unit again.
+/// * `read` - Reads an entry of the unit again ([`fetch_type`]).
 /// * `signed` - Some subprogram of the unit states a type or a prototype.
 /// * `text` - Budget charged for the names and the types' spelling.
 fn resolve_unit(
@@ -781,12 +781,13 @@ impl<'a> Cursor<'a> {
     ///
     /// # Returns
     ///
-    /// Its bytes without the NUL, or `None` when no NUL ends it.
+    /// Its bytes without the NUL, or `None` when no NUL ends it, which leaves
+    /// the cursor at the end: every byte was searched.
     fn cstr(&mut self) -> Option<&'a [u8]> {
         let rest = self.bytes.get(self.at..)?;
-        let len = rest.iter().position(|b| *b == 0)?;
-        self.at += len + 1;
-        rest.get(..len)
+        let len = rest.iter().position(|b| *b == 0);
+        self.at += len.map_or(rest.len(), |len| len + 1);
+        rest.get(..len?)
     }
 }
 
@@ -1344,6 +1345,36 @@ fn fetch_type(
         }
         let around = |n: &&TypeNode| n.name.is_none() || wraps(n.tag);
         next = nodes.get(&at).filter(around).and_then(|n| n.inner);
+    }
+}
+
+/// Spells the types of the parameters a unit's functions list.
+///
+/// # Arguments
+///
+/// * `out` - The functions.
+/// * `unresolved` - The parameters, as (place of the function, place in its
+///   list, type reference).
+/// * `nodes` - The unit's type entries, by section offset, which receive those
+///   read again.
+/// * `read` - Reads an entry of the unit again ([`fetch_type`]).
+/// * `text` - Budget charged for the spelling.
+fn spell_parameters(
+    out: &mut [Walked],
+    unresolved: Vec<(usize, usize, Option<u64>)>,
+    nodes: &mut BTreeMap<u64, TypeNode>,
+    read: &Reread<'_>,
+    text: &mut Text,
+) {
+    for (owner, slot, type_ref) in unresolved {
+        if let Some(p) = out
+            .get_mut(owner)
+            .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
+            && text.has_copy()
+        {
+            fetch_type(nodes, type_ref, read, text);
+            p.type_name = spell(nodes, type_ref, text).filter(|t| text.copy(t.len()));
+        }
     }
 }
 
@@ -1911,22 +1942,16 @@ fn read_in(
         let read = |at: u64, text: &mut Text| {
             let at = usize::try_from(at).ok().filter(|at| *at >= entries)?;
             let mut c = Cursor::new(unit_bytes, at);
-            let shape = table.get(&c.uleb()?)?;
-            let entry = read_entry(&mut c, shape, sizes, unit_base, strings, text)?;
-            Some((shape.tag, entry))
+            let shape = c.uleb().and_then(|code| table.get(&code));
+            let entry =
+                shape.and_then(|shape| read_entry(&mut c, shape, sizes, unit_base, strings, text));
+            let paid = text.works(c.at.saturating_sub(at));
+            shape.map(|shape| shape.tag).zip(entry).filter(|_| paid)
         };
-        resolve_unit(&mut out[first..], &mut nodes, &read, signed, text);
+        let read: &Reread<'_> = &read;
+        resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
-        for (owner, slot, type_ref) in unresolved_params {
-            if let Some(p) = out
-                .get_mut(owner)
-                .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
-                && text.has_copy()
-            {
-                fetch_type(&mut nodes, type_ref, &read, text);
-                p.type_name = spell(&nodes, type_ref, text).filter(|t| text.copy(t.len()));
-            }
-        }
+        spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
         collect_user_types(&nodes, text);
         text.end_unit(drop_undefined(&mut out, first));
