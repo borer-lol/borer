@@ -35,6 +35,8 @@ pub(super) enum Reads {
     Taken,
     /// 64 bits, which a narrower argument does not have.
     Whole,
+    /// A pointer, which is 64 bits too.
+    Pointer,
     /// Nothing says.
     Unknown,
 }
@@ -74,7 +76,8 @@ impl CallReads {
         match self.asked.get(variable) {
             Some(Arg::Int | Arg::Double) => Reads::Taken,
             Some(Arg::CLong) if self.system == BinaryFormat::Pe => Reads::Taken,
-            Some(Arg::CLong | Arg::Word | Arg::Long | Arg::Pointer) => Reads::Whole,
+            Some(Arg::CLong | Arg::Word | Arg::Long) => Reads::Whole,
+            Some(Arg::Pointer) => Reads::Pointer,
             None => Reads::Unknown,
         }
     }
@@ -239,9 +242,10 @@ fn called<'t>(text: &'t str, line: &Line<'_>, open: usize) -> Option<&'t str> {
 /// its callee reads.
 ///
 /// The cast keeps the argument's sign, so it hands over the value the text
-/// gives it. An argument the text gives no type is left as it is, and so is one
-/// whose reading nothing says: the machine moves any 32-bit value with a
-/// zero-extending write, which shows no 64-bit read.
+/// gives it. A zero read as a pointer is spelled `nullptr`, which C passes as one
+/// where `NULL` may be an `int`. An argument the text gives no type is left as it
+/// is, and so is one whose reading nothing says: the machine moves any 32-bit
+/// value with a zero-extending write, which shows no 64-bit read.
 ///
 /// # Arguments
 ///
@@ -269,7 +273,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
     if !line.contains('%') {
         return Cow::Borrowed(line);
     }
-    let mut added: Vec<(usize, String)> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for call in calls(line) {
         let open = callees.open.get(call.name);
         if open.is_none_or(|open| open.format.is_none()) {
@@ -285,38 +289,44 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
             let Some(value) = argument(place) else {
                 continue;
             };
-            if reads.of(place) != Reads::Whole {
-                continue;
-            }
+            let pointer = match reads.of(place) {
+                Reads::Taken | Reads::Unknown => continue,
+                Reads::Whole => false,
+                Reads::Pointer => true,
+            };
             let Some(ty) = declared.narrow_type(value) else {
                 continue;
             };
             let text = line.get(span.clone()).unwrap_or("");
             let start = span.end - text.trim_start().len();
             let end = span.start + text.trim_end().len();
+            if pointer && matches!(value, Ast::Int(0, _)) {
+                edits.push((start..end, "nullptr".to_owned()));
+                continue;
+            }
             let wide = if ty.signed() {
                 Wide::Int64
             } else {
                 Wide::Uint64
             };
             if binds_loosely(value) && !enclosed(text.trim()) {
-                added.push((start, format!("{}(", wide.cast())));
-                added.push((end, ")".to_owned()));
+                edits.push((start..start, format!("{}(", wide.cast())));
+                edits.push((end..end, ")".to_owned()));
             } else {
-                added.push((start, wide.cast().to_owned()));
+                edits.push((start..start, wide.cast().to_owned()));
             }
         }
     }
-    if added.is_empty() {
+    if edits.is_empty() {
         return Cow::Borrowed(line);
     }
-    added.sort_by_key(|(at, _)| *at);
-    let mut out = String::with_capacity(line.len() + added.len() * Wide::Uint64.cast().len());
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut out = String::with_capacity(line.len() + edits.len() * Wide::Uint64.cast().len());
     let mut from = 0;
-    for (at, piece) in &added {
-        out.push_str(line.get(from..*at).unwrap_or(""));
+    for (span, piece) in &edits {
+        out.push_str(line.get(from..span.start).unwrap_or(""));
         out.push_str(piece);
-        from = *at;
+        from = span.end;
     }
     out.push_str(line.get(from..).unwrap_or(""));
     Cow::Owned(out)
@@ -444,6 +454,11 @@ mod tests {
                 r#"printf("%d %x", a1, a2);"#,
             ),
             (pe, r#"printf("%p", a3);"#, r#"printf("%p", a3);"#),
+            (
+                pe,
+                r#"printf("%s %p %llu %d", 0, 0, 0, 0);"#,
+                r#"printf("%s %p %llu %d", nullptr, nullptr, (int64_t)0, 0);"#,
+            ),
             (pe, r#"printf("%lu", a1);"#, r#"printf("%lu", a1);"#),
             (
                 elf,
