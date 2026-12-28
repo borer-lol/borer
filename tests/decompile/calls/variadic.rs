@@ -613,6 +613,49 @@ fn a_negative_constant_no_declaration_converts_is_cast() {
     }
 }
 
+/// A 32-bit negative constant is spelled as a negative number to a function
+/// stated to take an `int`, set directly or copied, and by its bits to one the
+/// text leaves undeclared.
+#[test]
+fn a_negative_constant_handed_to_a_stated_int_is_negative() {
+    let direct = [
+        0xba, 0xff, 0xff, 0xff, 0xff, // ASM: mov edx,-1
+        0x0f, 0x1f, 0x40, 0x00, // ASM: nop
+    ];
+    let copied = [
+        0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // ASM: mov rax,-1
+        0x89, 0xc2, // ASM: mov edx,eax
+    ];
+    for (set, name, argument) in [
+        (&direct, "g", "-1"),
+        (&copied, "g", "-1"),
+        (&direct, "_g", "0xffffffff"),
+        (&copied, "_g", "0xffffffff"),
+    ] {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
+        code.extend(set);
+        code.extend([
+            0xe8, 0x2e, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend([0x8b, 0xc2, 0xc3]); // ASM: mov eax,edx; ret
+        let mut o = Overlay::default();
+        for (entry, proto) in [
+            (ENTRY, "int64_t f(int a1)"),
+            (ENTRY + 0x40, "uint32_t g(int a1, int a2)"),
+        ] {
+            let proto = Proto::parse(proto).expect("a prototype");
+            o.prototypes.insert(entry, proto);
+        }
+        o.names.insert(ENTRY + 0x40, name.to_owned());
+        let text = runs_agree_under(&program64(&code), &o, ENTRY);
+        let call = format!("{name}(a1, {argument})");
+        assert!(text.contains(&call), "{call}: {text}");
+    }
+}
+
 /// A negative constant copied by a 32-bit move is handed over as those 32 bits,
 /// in a stack slot and in a register whose callee reads no more.
 ///

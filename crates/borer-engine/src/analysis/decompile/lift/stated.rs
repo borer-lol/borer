@@ -36,6 +36,7 @@ use std::borrow::Cow;
 
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
+use crate::analysis::decompile::unit::implementation_named;
 use crate::analysis::protos::{CallConv, Proto};
 use crate::analysis::prototypes::{Pops, Prototype};
 use crate::analysis::sdk;
@@ -1226,11 +1227,23 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns what declares a callee: an import's declaration
+    /// ([`callee_declared`]), or the prototype stated for a function of the
+    /// program's own.
+    ///
+    /// # Arguments
+    ///
+    /// * `reached` - The callee's entry or the import slot the call goes
+    ///   through.
+    fn declaration(&self, reached: Option<u64>) -> Option<Declared<'_>> {
+        callee_declared(self.ctx, reached).or_else(|| {
+            let stated = self.ctx.overlay.prototypes.get(&reached?)?;
+            Some(Declared::Stated(stated))
+        })
+    }
+
     /// Returns what a callee's declaration makes of the argument in a
     /// register.
-    ///
-    /// The declaration is an import's ([`callee_declared`]) or the prototype
-    /// stated for a function of the program's own.
     ///
     /// # Arguments
     ///
@@ -1250,8 +1263,7 @@ impl Exec<'_, '_> {
             let (base, stars) = typelib::base_of(ty);
             stars == 0 && matches!(base.as_str(), "bool" | "_Bool")
         };
-        let stated = || self.ctx.overlay.prototypes.get(&t).map(Declared::Stated);
-        let Some(decl) = callee_declared(self.ctx, reached).or_else(stated) else {
+        let Some(decl) = self.declaration(reached) else {
             let sig = self.ctx.analysis.function(t)?.signature.as_ref()?;
             return sig.params.iter().any(|ty| truth(ty)).then_some(Take::Truth);
         };
@@ -1366,7 +1378,7 @@ impl Exec<'_, '_> {
     }
 
     /// Renders a call's constant arguments by what the callee's declaration
-    /// says they are ([`callee_declared`]).
+    /// says they are ([`Exec::declaration`]).
     ///
     /// A parameter that takes a constant group names its value by the group
     /// ([`typelib::render`]), at the width the parameter's type passes; a
@@ -1381,6 +1393,10 @@ impl Exec<'_, '_> {
     /// the call is recorded with is the number, which is what the check
     /// against the binary compares; the name is its spelling.
     ///
+    /// Of a function of the program's own only the negative number is spelled,
+    /// and none where the text leaves it undeclared ([`implementation_named`])
+    /// or a position may be left out of its prototype.
+    ///
     /// # Arguments
     ///
     /// * `reached` - The callee's entry or the import slot the call goes
@@ -1391,9 +1407,17 @@ impl Exec<'_, '_> {
         reached: Option<u64>,
         args: &mut [String],
     ) {
-        let Some(decl) = callee_declared(self.ctx, reached) else {
+        let Some(decl) = self.declaration(reached) else {
             return;
         };
+        let (analysis, overlay) = (self.ctx.analysis, self.ctx.overlay);
+        let own = reached.filter(|&t| import_raw(analysis, import_names(self.ctx), t).is_none());
+        if own.is_some_and(|t| {
+            implementation_named(&name_of(analysis, overlay, t), self.ctx.program.format)
+                || self.may_omit_position(t, &decl)
+        }) {
+            return;
+        }
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
         let format = self.ctx.program.format;
         let passes = decl.passes(self.ctx.overlay, word, format);
@@ -1408,7 +1432,8 @@ impl Exec<'_, '_> {
             };
             let pass = passes.get(i).copied().flatten();
             let guid = types.get(i).is_some_and(|t| sdk::guid_pointer(t));
-            if types.get(i).is_some_and(|ty| ty == "NTSTATUS")
+            if own.is_none()
+                && types.get(i).is_some_and(|ty| ty == "NTSTATUS")
                 && let Some(status) = crate::winconst::name(v).filter(|s| s.starts_with("STATUS_"))
             {
                 *arg = status.to_owned();
@@ -1416,6 +1441,7 @@ impl Exec<'_, '_> {
             }
             let named = match (decl.group(i).and_then(typelib::group), pass) {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
+                (None, Some(Pass::Pointer)) if own.is_some() => None,
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),
                 (None, Some(Pass::Pointer)) if guid => {
                     spelled_guid(self.ctx.program, self.ctx.analysis, v)
