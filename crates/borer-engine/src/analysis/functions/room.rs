@@ -17,12 +17,17 @@ use crate::program::Program;
 /// No code keeps two a byte unless functions share it: a `ret` is a block in
 /// one byte, and the densest instruction, a short conditional jump, a block
 /// with two successors in two. A compiler's block of five instructions is
-/// twenty bytes and keeps about four, so its functions may share all their
-/// code ten times over.
+/// twenty bytes and keeps about four. The densest compilers, for T32 and
+/// compressed RISC-V, keep one for each instruction of two or four bytes. A
+/// function of sixty bytes there counts forty of the 120 it brings.
 const KEPT_PER_CODE_BYTE: u64 = 2;
-/// Fewest records the walks may keep, fifty megabytes at the most, however
-/// little code the sections marked executable hold: the entry's own section
-/// may not be marked.
+/// Records a kept function counts for beside its walk's, for the function
+/// and the rows other tables hold of it: some seven hundred bytes, where a
+/// record is about fifty.
+const KEPT_PER_FUNCTION: usize = 16;
+/// Fewest records the walks may keep, some fifty megabytes, however little
+/// code the sections marked executable hold: the entry's own section may
+/// not be marked.
 const KEPT_MIN: u64 = 1 << 20;
 /// Fewest instructions a batch of walks may hold before they are committed.
 const AHEAD_MIN: u64 = 1 << 16;
@@ -60,13 +65,14 @@ impl Room {
     /// * `entry` - The function's entry.
     /// * `records` - What the walk holds, one for each block, successor,
     ///   call or reference, or for each instruction where those are kept.
+    ///   The function counts for [`KEPT_PER_FUNCTION`] more.
     ///
     /// # Returns
     ///
     /// Whether there was room; where there was not, the walk is to be
     /// dropped and discovery to end.
     pub(in crate::analysis) fn keep(&mut self, entry: u64, records: usize) -> bool {
-        let records = from_usize(records);
+        let records = from_usize(records.saturating_add(KEPT_PER_FUNCTION));
         let before = self.kept.get(&entry).copied().unwrap_or(0);
         let left = self.left.saturating_add(before).checked_sub(records);
         if let Some(left) = left {
