@@ -35,6 +35,7 @@ use budget::{
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Longest string a name is read from, in bytes. A longer one names
@@ -471,7 +472,7 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 fn resolve_unit(
     unit: &mut [Walked],
     nodes: &mut BTreeMap<u64, TypeNode>,
-    read: Option<&Reread<'_>>,
+    read: Option<&Reread<'_, '_>>,
     signed: bool,
     text: &mut Text,
 ) {
@@ -1310,7 +1311,15 @@ fn wraps(tag: u64) -> bool {
 
 /// Reads the entry of a unit at a section offset again, with its tag: `None` when
 /// none reads there or the work budget is spent.
-type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
+type ReadAt<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
+
+/// What reads a unit's entries again.
+struct Reread<'r, 'a> {
+    /// Section offsets the unit's entries stand in.
+    span: Range<u64>,
+    /// Reads one of them.
+    entry: &'r ReadAt<'a>,
+}
 
 /// What a type is read again for ([`fetch_type`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1340,11 +1349,12 @@ enum Need {
 ///
 /// # Returns
 ///
-/// Whether none of them is left out for want of room or unreadable.
+/// Whether none of the unit's own is left out for want of room or unreadable. A
+/// type in another unit is never looked up, so it does not count.
 fn fetch_type(
     nodes: &mut BTreeMap<u64, TypeNode>,
     at: Option<u64>,
-    read: Option<&Reread<'_>>,
+    read: Option<&Reread<'_, '_>>,
     need: Need,
     text: &mut Text,
 ) -> bool {
@@ -1353,7 +1363,7 @@ fn fetch_type(
     };
     let mut next = at;
     for _ in 0..TYPE_DEPTH {
-        let Some(at) = next else {
+        let Some(at) = next.filter(|at| read.span.contains(at)) else {
             return true;
         };
         if !nodes.contains_key(&at) {
@@ -1361,7 +1371,7 @@ fn fetch_type(
                 Need::Signature => text.frees_type(),
                 Need::Member => text.has_type_room(),
             };
-            if let Some((tag, entry)) = room.then(|| read(at, text)).flatten() {
+            if let Some((tag, entry)) = room.then(|| (read.entry)(at, text)).flatten() {
                 record_type_node(nodes, text, at, tag, &entry);
             }
         }
@@ -1391,7 +1401,7 @@ fn spell_parameters(
     out: &mut [Walked],
     unresolved: Vec<(usize, usize, Option<u64>)>,
     nodes: &mut BTreeMap<u64, TypeNode>,
-    read: Option<&Reread<'_>>,
+    read: Option<&Reread<'_, '_>>,
     text: &mut Text,
 ) {
     for (owner, slot, type_ref) in unresolved {
@@ -1838,7 +1848,7 @@ fn read_in(
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
-        let (entries, unit_bytes) = (c.at, c.bytes);
+        let (span, unit_bytes) = (from_usize(c.at)..from_usize(end), c.bytes);
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
         let mut unit_globals: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
@@ -1970,7 +1980,7 @@ fn read_in(
         let partial = text.skipped > skipped || !c.done(end);
         end_scopes(&mut out, &open, &type_scopes, text);
         let read = |at: u64, text: &mut Text| {
-            let at = usize::try_from(at).ok().filter(|at| *at >= entries)?;
+            let at = usize::try_from(at).ok()?;
             let mut c = Cursor::new(unit_bytes, at);
             let shape = c.uleb().and_then(|code| table.get(&code));
             let entry =
@@ -1978,8 +1988,8 @@ fn read_in(
             let paid = text.works(c.at.saturating_sub(at));
             shape.map(|shape| shape.tag).zip(entry).filter(|_| paid)
         };
-        let read: &Reread<'_> = &read;
-        let read = partial.then_some(read);
+        let read = Reread { span, entry: &read };
+        let read = partial.then_some(&read);
         resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
@@ -2236,7 +2246,7 @@ fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor
 ///   kept, which get back what the members gathered took.
 fn collect_user_types(
     nodes: &mut BTreeMap<u64, TypeNode>,
-    read: Option<&Reread<'_>>,
+    read: Option<&Reread<'_, '_>>,
     text: &mut Text,
 ) {
     for s in text.end_types() {

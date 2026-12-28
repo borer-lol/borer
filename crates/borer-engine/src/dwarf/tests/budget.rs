@@ -521,6 +521,44 @@ fn a_member_whose_type_had_no_room_is_read_again_or_its_struct_left_out() {
     }
 }
 
+/// A struct with a member whose type is in another unit is kept without that
+/// member, in a unit that is not read to its end.
+///
+/// `b` names its type by an offset past the unit, `c` by a signature equal to the
+/// offset of `int`. The entry after the struct has no abbreviation.
+/// Abbreviations: 1 a base type, 2 a struct with children, 3 to 5 a member whose
+/// type is a `DW_FORM_ref4`, a `DW_FORM_ref_addr` and a `DW_FORM_ref_sig8`.
+#[test]
+fn a_member_whose_type_is_in_another_unit_does_not_drop_its_struct() {
+    use crate::analysis::utypes::{TypeExpr, UserType};
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x13, 0x01, 0x03,
+        0x08, 0x0b, 0x0b, 0x00, 0x00, 0x03, 0x0d, 0x00, 0x03, 0x08, 0x49, 0x13, 0x38, 0x0b, 0x00,
+        0x00, 0x04, 0x0d, 0x00, 0x03, 0x08, 0x49, 0x10, 0x38, 0x0b, 0x00, 0x00, 0x05, 0x0d, 0x00,
+        0x03, 0x08, 0x49, 0x20, 0x38, 0x0b, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let dies = [
+        &b"\x01int\0\x04\x05\x02s\0\x10"[..],
+        b"\x03a\0\x0c\0\0\0\0",
+        b"\x04b\0\0\x10\0\0\x04",
+        b"\x05c\0\x0c\0\0\0\0\0\0\0\x08\0",
+        b"\x07\0",
+    ]
+    .concat();
+    let debug = read_in(&unit(&dies), &abbrev, &strings);
+    let Some(UserType::Struct(s)) = debug.types.get("s") else {
+        panic!("the struct is kept: {:?}", debug.types);
+    };
+    let fields: Vec<_> = s.fields.values().map(|f| (&*f.name, &f.ty)).collect();
+    assert_eq!(fields, [("a", &TypeExpr::I32)]);
+    assert_eq!(debug.skipped, 0);
+    assert!(debug.unparsed);
+}
+
 /// A type that cannot be read again, as the work is spent, takes no heap of one
 /// kept.
 #[test]
