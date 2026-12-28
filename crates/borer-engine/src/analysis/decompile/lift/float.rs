@@ -587,13 +587,13 @@ impl Exec<'_, '_> {
 
     /// The type a callee takes a stack word at, which C converts the argument to:
     /// what the header of a function of the program prints
-    /// ([`Shape::stack_types`]), else what the import's prototype states, a float
-    /// at the width last stored since the prototype does not tell `float` from
-    /// `double`.
+    /// ([`Shape::stack_types`]), else what the import's prototype states
+    /// ([`Exec::declared_word`]).
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
-    /// the prototype and among the words, after the hidden pointer to the result
-    /// if there is one.
+    /// the prototype and among the words. A structure returned by value moves
+    /// them by one only when it is too large for `rax`, which the prototype does
+    /// not say, so a word then has a type only where both positions agree on it.
     ///
     /// # Arguments
     ///
@@ -614,15 +614,10 @@ impl Exec<'_, '_> {
         let printed = callee.and_then(|shape| shape.stack_types.get(&word).copied());
         printed.or_else(|| {
             let p = prototype.filter(|_| self.ctx.conv.lone_params)?;
-            let (count, floats) = p.positions();
             let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
-            let at = at.checked_sub(usize::from(p.hidden_return))?;
-            let float = floats.checked_shr(u32::try_from(at).ok()?)? & 1 == 1;
-            let stored = self.env.slot_bits.get(&o).copied();
-            match stored.filter(|bits| matches!(bits, 32 | 64)) {
-                Some(bits) if float => Some(Ty::from_size(usize::from(bits / 8), true)),
-                _ => (at < count && !float).then(|| self.word_ty()),
-            }
+            let ty = self.declared_word(p, at, o)?;
+            let moved = || self.declared_word(p, at.checked_sub(1)?, o);
+            (!p.hidden_return || moved() == Some(ty)).then_some(ty)
         })
     }
 
@@ -639,6 +634,34 @@ impl Exec<'_, '_> {
     pub(super) fn printing_shape(&self, target: Option<u64>) -> Option<std::sync::Arc<Shape>> {
         callee_shape(self.ctx, abi::reached(self.ctx.analysis, target?))
             .filter(|shape| !shape.stack_types.is_empty())
+    }
+
+    /// The type a prototype states at a position: the integer word, or a float,
+    /// of the width last stored where the prototype does not tell `float` from
+    /// `double`.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The prototype.
+    /// * `at` - The position, `this` counted.
+    /// * `o` - The offset of the slot passed there.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` past the parameters and where the width is not known.
+    fn declared_word(&self, p: Prototype, at: usize, o: i64) -> Option<Ty> {
+        let (count, floats) = p.positions();
+        let bit = 1u8.checked_shl(u32::try_from(at).ok()?)?;
+        if floats & bit == 0 {
+            return (at < count).then(|| self.word_ty());
+        }
+        let single = p.singles.checked_shl(u32::from(p.this)).unwrap_or(0) & bit != 0;
+        let width = if single {
+            32
+        } else {
+            *self.env.slot_bits.get(&o)?
+        };
+        matches!(width, 32 | 64).then(|| Ty::from_size(usize::from(width / 8), true))
     }
 
     /// Spells a word a call passes on the stack so that C hands on its bits.
