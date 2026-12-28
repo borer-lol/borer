@@ -393,6 +393,28 @@ fn a_stack_parameter_reaches_no_local_until_it_is_written() {
     assert!(text.contains("return local_0;"), "{text}");
 }
 
+/// A write through a computed address may leave a local's address in a
+/// parameter, and a number written there is none.
+#[test]
+fn a_computed_write_may_give_a_stack_parameter_a_local() {
+    let give = |store: &[u8]| {
+        let start = [
+            0xc7, 0x01, 0x00, 0x00, 0x00, 0x00, // ASM: mov dword [ecx],0
+            0x8b, 0x54, 0x24, 0x14, // ASM: mov edx,[esp+0x14]
+        ];
+        let end = [0x89, 0x54, 0x24, 0x04]; // ASM: mov [esp+4],edx
+        let between = [&start[..], store, &end].concat();
+        raw::image(Arch::X86, &with_a_stack_parameter(&between), &[])
+    };
+    let p = give(&[0x89, 0x44, 0x94, 0x0c]); // ASM: mov [esp+edx*4+0xc],eax
+    let text = lifted(&p, 0x40_1000);
+    assert!(text.contains("return local_0;"), "{text}");
+    runs_agree(&p, 0x40_1000);
+    let number = [0xc7, 0x44, 0x94, 0x0c, 0x07, 0x00, 0x00, 0x00]; // ASM: mov dword [esp+edx*4+0xc],7
+    let text = lifted(&give(&number), 0x40_1000);
+    assert!(!text.contains("return local_0;"), "{text}");
+}
+
 /// An atomic hands out the address it stores as a plain store does.
 #[test]
 fn an_atomic_that_stores_a_frame_address_hands_it_out() {

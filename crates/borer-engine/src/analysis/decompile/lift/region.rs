@@ -467,9 +467,7 @@ impl Exec<'_, '_> {
         let empty = matches!(e, Expr::Var(k) if is_register(*k)
             && (self.env.unset.contains(k)
                 || !(self.env.touched.contains(k) || self.written_here.contains(k))));
-        let (escapes, word) = (self.env.escapes, self.ctx.conv.word);
-        let source = e.frame_source(&|o| escapes.passed_still(o, word));
-        self.env.escapes.left |= !empty && source == FrameSource::Frame;
+        self.env.escapes.left |= !empty && self.source_of(e) == FrameSource::Frame;
         if let Some(k) = e.frame_escape(&self.env.pointers, self.env.sp) {
             self.ctx.escape_floor = Some(self.ctx.escape_floor.map_or(k, |f| f.min(k)));
             let conv = self.ctx.conv;
@@ -477,6 +475,17 @@ impl Exec<'_, '_> {
             let reached = Escapes::of(e, k, &self.env.pointers, conv, joined);
             self.env.escapes = self.env.escapes.join(reached);
         }
+    }
+
+    /// Returns where a value may have an address into the frame from here
+    /// ([`Escapes::passed_still`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The value.
+    fn source_of(&self, e: &Expr) -> FrameSource {
+        let (escapes, word) = (self.env.escapes, self.ctx.conv.word);
+        e.frame_source(&|o| escapes.passed_still(o, word))
     }
 
     /// Notes a write to words of the caller's frame, whose slots may hold an
@@ -505,12 +514,10 @@ impl Exec<'_, '_> {
     /// * `bytes` - The store's length.
     /// * `v` - The stored value.
     pub(super) fn note_kept(&mut self, k: i64, bytes: i64, v: &Expr) {
-        let (conv, escapes) = (self.ctx.conv, self.env.escapes);
-        let source = v.frame_source(&|o| escapes.passed_still(o, conv.word));
-        if source != FrameSource::Never {
+        let (conv, left) = (self.ctx.conv, self.env.escapes.left);
+        if self.source_of(v) != FrameSource::Never {
             self.note_given(Region::Span(k, k.saturating_add(bytes)));
         }
-        let left = escapes.left;
         self.note_escape(v);
         let passed = conv.shadow.saturating_add(conv.word);
         if self.env.sp.is_some_and(|sp| k.saturating_sub(sp) >= passed) {
@@ -1495,6 +1502,9 @@ impl Exec<'_, '_> {
     /// and stores the access cannot reach would be written out around
     /// operands already read.
     ///
+    /// A stored value that is no address of the frame leaves none in the
+    /// parameters it may land on ([`Escapes::passed_still`]).
+    ///
     /// # Arguments
     ///
     /// * `addr` - The address.
@@ -1518,6 +1528,9 @@ impl Exec<'_, '_> {
             }
             return addr;
         };
+        let given = self.env.escapes.given;
+        let number =
+            (stored.as_ref()).is_some_and(|(v, _)| self.source_of(v) == FrameSource::Never);
         let settles = self.settles(region, stored.is_some());
         let pending = self.pending(settles);
         let addr = self.hold_index(addr, &pending);
@@ -1527,6 +1540,9 @@ impl Exec<'_, '_> {
             self.join_stored(region, v);
         } else {
             self.settle_region(region, false);
+        }
+        if number {
+            self.env.escapes.given = given;
         }
         addr
     }
@@ -2232,7 +2248,8 @@ impl Exec<'_, '_> {
 
     /// Settles the stores of a region of the frame, as
     /// [`Exec::settle_frame_region`] does for the one an address names. A
-    /// write ends the rooms it may fill ([`Env::rooms`]).
+    /// write ends the rooms it may fill ([`Env::rooms`]) and may leave an address
+    /// in the parameters it reaches ([`Exec::note_given`]).
     ///
     /// A slot a write may touch keeps the frame address it may hold: a loop
     /// that stores through the pointer a slot holds seldom writes that slot. A
@@ -2264,6 +2281,7 @@ impl Exec<'_, '_> {
             return;
         }
         self.fill_rooms(region);
+        self.note_given(region);
         let stores: Vec<i64> = self
             .env
             .slot_bits
