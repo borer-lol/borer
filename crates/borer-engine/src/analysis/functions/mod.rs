@@ -1788,7 +1788,7 @@ fn section_leaders(program: &Program, recs: &[(u64, InstrRec)]) -> Vec<u64> {
 /// * `entry` - The function's entry address.
 /// * `leaders` - What [`section_leaders`] found.
 /// * `recs` - The decoded instructions in address order.
-/// * `tables` - Resolved jump tables.
+/// * `tables` - Resolved jump tables, by site.
 /// * `tail_nops` - The `nop`s that end the function after such a call, sorted.
 /// * `ended` - The calls the walk found never return, sorted: each ends
 ///   its block with no successor, though the instruction after it may
@@ -1874,7 +1874,7 @@ fn build_blocks(
                 match rec.target {
                     Some(t) => block.successors.push(t),
                     None => {
-                        if let Some(t) = tables.iter().find(|t| t.site == addr) {
+                        if let Some(t) = table_at(tables, addr) {
                             block.term = BlockTerm::Indirect;
                             block.successors.extend(t.targets.iter().copied());
                         }
@@ -1883,7 +1883,7 @@ fn build_blocks(
             }
             FlowControl::IndirectBranch => {
                 block.term = BlockTerm::Indirect;
-                if let Some(t) = tables.iter().find(|t| t.site == addr) {
+                if let Some(t) = table_at(tables, addr) {
                     block.successors.extend(t.targets.iter().copied());
                 }
             }
@@ -1909,6 +1909,17 @@ fn build_blocks(
     }
     blocks.shrink_to_fit();
     blocks
+}
+
+/// Finds the jump table a jump dispatches through.
+///
+/// # Arguments
+///
+/// * `tables` - The function's tables, by site.
+/// * `site` - The jump.
+fn table_at(tables: &[ResolvedTable], site: u64) -> Option<&ResolvedTable> {
+    let at = tables.binary_search_by_key(&site, |t| t.site).ok()?;
+    tables.get(at)
 }
 
 /// Fills in callers and names for the discovered functions.
