@@ -104,6 +104,16 @@ fn left_out(p: &Program) -> bool {
     p.headers.lenient.iter().any(|l| l.contains("debug info"))
 }
 
+/// Returns whether the load says debug information costs more than its work.
+///
+/// # Arguments
+///
+/// * `p` - The program loaded.
+fn past_the_work(p: &Program) -> bool {
+    let notes = &p.headers.lenient;
+    notes.iter().any(|l| l.contains("past the work"))
+}
+
 /// An expression whose length runs to the section's end is not read past its
 /// own unit.
 ///
@@ -355,11 +365,14 @@ fn a_type_read_again_for_a_signature_does_not_multiply_the_walk() {
 /// A type read again is charged for every byte searched, whether or not its name
 /// is one that is kept.
 ///
-/// The type has a name of a million bytes, which ends or runs to the end of the
-/// file. An entry without an abbreviation stands before it and ends the walk of
-/// the unit, so each of the function's 35,000 parameters reads the type again,
-/// 35 GB out of this 1.2 MB file. Abbreviations: 1 a base type, 2 a function
-/// with children, 3 a parameter without a name.
+/// The type has a name of a million bytes, too long to take, so the walk passes it
+/// and notes where it starts. An entry without an abbreviation ends the walk after
+/// the function, so each of the function's 35,000 parameters reads the type again.
+/// A name in the entry ends, and each search passes all of it: 35 GB out of this
+/// 1.2 MB file. One in `.debug_str` runs to the end of the section, and each search
+/// stops at 4096 bytes. Abbreviations: 1 a base type with its name in place, 2 a
+/// function with children, 3 a parameter without a name, 4 a base type with its
+/// name in `.debug_str`.
 #[test]
 fn a_name_past_the_longest_is_not_searched_for_each_parameter() {
     let _one = serial();
@@ -369,30 +382,54 @@ fn a_name_past_the_longest_is_not_searched_for_each_parameter() {
     const PARAMETERS: usize = 35_000;
     let abbrev = [
         0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00,
-        0x00, 0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
+        0x00, 0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x04, 0x24, 0x00, 0x03, 0x0e, 0x00, 0x00,
+        0x00,
     ];
-    let function = 12 + 5 * PARAMETERS;
-    let ty = u32::try_from(11 + function + 1).expect("fits");
-    let mut dies = b"\x02f\0\x00\x10\0\0\0\0\0\0".to_vec();
-    dies.extend([&[0x03][..], &ty.to_le_bytes()].concat().repeat(PARAMETERS));
-    dies.push(0x00);
-    assert_eq!(dies.len(), function);
-    dies.extend([0x07, 0x01]);
-    dies.extend(vec![b'n'; NAME]);
-    for end in [&[0][..], &[]] {
-        let info = unit(&[&*dies, end].concat());
-        let p = load_counted(debug_elf(&abbrev, info, &[]));
+    let name = vec![b'n'; NAME];
+    let ended = [&[0x01][..], &name, &[0]].concat();
+    let mut rest = b"\x02f\0\x00\x10\0\0\0\0\0\0".to_vec();
+    rest.extend([0x03, 11, 0, 0, 0].repeat(PARAMETERS));
+    rest.extend([0x00, 0x07, 0x00]);
+    for (ty, strings) in [(ended, Vec::new()), (vec![0x04, 0, 0, 0, 0], name)] {
+        let info = unit(&[ty, rest.clone()].concat());
+        let p = load_counted(debug_elf(&abbrev, info, &strings));
         let read = p.debug_functions.iter().map(|f| f.parameters.len());
         assert_eq!(read.collect::<Vec<_>>(), [PARAMETERS]);
         let mut parameters = p.debug_functions.iter().flat_map(|f| &f.parameters);
         assert!(parameters.all(|parameter| parameter.type_name.is_none()));
-        let said = p
-            .headers
-            .lenient
-            .iter()
-            .any(|l| l.contains("past the work"));
-        assert!(said, "{:?}", p.headers.lenient);
+        assert!(past_the_work(&p), "{:?}", p.headers.lenient);
     }
+}
+
+/// A type past the entry that ends the walk is not read for a parameter, so it
+/// costs no work.
+///
+/// Its name of 5000 bytes, searched for each of 100 parameters, would spend the
+/// work of this 14 KB file four times over. Abbreviations: 1 a base type, 2 a
+/// function with children, 3 a parameter without a name.
+#[test]
+fn a_type_past_the_end_of_the_walk_is_not_read_again() {
+    let _one = serial();
+    /// Parameters of the function.
+    const PARAMETERS: usize = 100;
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x00,
+        0x00, 0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    let mut dies = b"\x02f\0\x00\x10\0\0\0\0\0\0".to_vec();
+    let ty = u32::try_from(11 + dies.len() + 5 * PARAMETERS + 2).expect("fits");
+    let parameter = [&[0x03][..], &ty.to_le_bytes()].concat();
+    dies.extend(parameter.repeat(PARAMETERS));
+    dies.extend([0x00, 0x07, 0x01]);
+    dies.extend([b'n'; 5000]);
+    dies.push(0);
+    let p = load_counted(debug_elf(&abbrev, unit(&dies), &[]));
+    assert_eq!(p.debug_functions.len(), 1);
+    let parameters = &p.debug_functions[0].parameters;
+    assert_eq!(parameters.len(), PARAMETERS);
+    assert!(parameters.iter().all(|p| p.type_name.is_none()));
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
+    assert!(!past_the_work(&p), "{:?}", p.headers.lenient);
 }
 
 /// Entries inside other entries are held to the bar as functions and types
