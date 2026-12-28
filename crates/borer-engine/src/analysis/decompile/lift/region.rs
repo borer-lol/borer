@@ -1722,10 +1722,6 @@ impl Exec<'_, '_> {
     /// Returns the stores an access of the frame may touch
     /// ([`Exec::settle_frame_region`]).
     ///
-    /// A local's address reaches the locals above it and no parameter, as one
-    /// handed to a callee does ([`Escapes`]). One a word below the parameters
-    /// may be stepped into them before it is read through.
-    ///
     /// # Arguments
     ///
     /// * `addr` - The access's address.
@@ -1746,12 +1742,8 @@ impl Exec<'_, '_> {
             Some(Expr::Const(n)) => i64::try_from(*n).ok(),
             _ => None,
         };
-        let conv = self.ctx.conv;
-        let joined = self.ctx.frame.reaches_parameters_from(conv);
-        let local = lo.saturating_add(conv.word) < joined && !addr.names_caller(held, joined);
         Some(match (addr, len) {
             (Expr::Sp(k), Some(n)) => Region::Span(*k, k.saturating_add(n)),
-            _ if local => Region::Span(lo, 0),
             _ => Region::From(lo),
         })
     }

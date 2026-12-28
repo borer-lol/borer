@@ -257,11 +257,11 @@ fn a_pointer_one_path_reads_from_a_slot_may_land_anywhere() {
     }
 }
 
-/// A pointer that starts in the last word below the parameters, or at the save
+/// A pointer that starts one or two words below the parameters, or at the save
 /// below an x64 return address, is stepped into them, so a store there is
 /// written out before the loop that reads it.
 #[test]
-fn a_pointer_a_word_below_the_parameters_reaches_them() {
+fn a_pointer_stepped_from_below_the_parameters_reaches_them() {
     let p = program64(&[
         0x53, // ASM: push rbx
         0x48, 0x89, 0x4c, 0x24, 0x10, // ASM: mov [rsp+0x10],rcx
@@ -292,6 +292,21 @@ fn a_pointer_a_word_below_the_parameters_reaches_them() {
         0xe252_2001, // ASM: subs r2,r2,#1
         0x1aff_fffb, // ASM: bne 0x401018
         0xe49d_4004, // ASM: ldr r4,[sp],#4
+        0xe12f_ff1e, // ASM: bx lr
+    ]));
+    assert!(text.contains(" = 5;"), "{text}");
+    let text = agreed_in(Code::Arm(&[
+        0xe92d_0030, // ASM: push {r4,r5}
+        0xe3a0_c005, // ASM: mov r12,#5
+        0xe58d_c008, // ASM: str r12,[sp,#8]
+        0xe1a0_300d, // ASM: mov r3,sp
+        0xe3a0_2002, // ASM: mov r2,#2
+        0xe3a0_0000, // ASM: mov r0,#0
+        0xe1e3_40d8, // ASM: ldrd r4,r5,[r3,#8]!
+        0xe080_0004, // ASM: add r0,r0,r4
+        0xe252_2001, // ASM: subs r2,r2,#1
+        0x1aff_fffb, // ASM: bne 0x401018
+        0xe8bd_0030, // ASM: pop {r4,r5}
         0xe12f_ff1e, // ASM: bx lr
     ]));
     assert!(text.contains(" = 5;"), "{text}");
@@ -545,42 +560,25 @@ fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
     }
 }
 
-/// Returns an x64 function that keeps its first parameter in its home slot,
-/// stores two through a pointer a slot holds, a local's address or the one at
-/// `[rsp+other]`, and returns the home slot.
-///
-/// # Arguments
-///
-/// * `other` - The displacement: `0x40` is the home slot's own, `0x10`
-///   another local's.
-fn past_a_store_beside_a_home_slot(other: u8) -> Vec<u8> {
-    vec![
+/// A store through an address that is a local's on one path and the parameter's
+/// home slot on the other writes the parameter out first.
+#[test]
+fn a_store_through_a_local_or_a_home_slot_is_seen_by_the_parameter() {
+    let p = program64(&[
         0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
         0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
         0x48, 0x85, 0xd2, // ASM: test rdx,rdx
         0x74, 0x0a, // ASM: je 0x140001022
-        0x48, 0x8d, 0x44, 0x24, other, // ASM: lea rax,[rsp+other]
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
         0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
         0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
         0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
         0x48, 0x8b, 0x44, 0x24, 0x40, // ASM: mov rax,[rsp+0x40]
         0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
         0xc3, // ASM: ret
-    ]
-}
-
-/// A store through a local's address writes no parameter's slot out, and one
-/// through an address that may be the parameter's does.
-#[test]
-fn a_store_through_a_local_pointer_leaves_the_parameters() {
-    let p = program64(&past_a_store_beside_a_home_slot(0x10));
-    let text = lifted(&p, 0x1_4000_1000);
-    assert!(text.contains("return a1;"), "{text}");
-    assert!(!text.contains("home_0 = "), "{text}");
-    runs_agree(&p, 0x1_4000_1000);
-    let p = program64(&past_a_store_beside_a_home_slot(0x40));
+    ]);
     let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "home_0 = a1;", " = 2;");
     assert!(text.contains("return home_0;"), "{text}");
