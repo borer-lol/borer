@@ -177,7 +177,7 @@ fn a_damaged_resource_word_costs_only_its_leaf() {
         (
             "a leaf to the file's end",
             (0x244, 0x1a0),
-            &[named.clone(), by_id(0x1a0)],
+            &[named, by_id(0x1a0)],
         ),
         ("a leaf a byte past it", (0x244, 0x1a1), &both[..1]),
         ("a leaf of all ones", (0x244, u32::MAX), &both[..1]),

@@ -1,7 +1,9 @@
 //! The tables a Mach-O's load commands name, each sound and with one kind
-//! of damage at a time: the chained fixups' starts, imports and pointer
-//! formats, the dyld info opcodes, the function starts and the extent of
-//! the code signature.
+//! of damage at a time.
+//!
+//! They are the chained fixups' starts, imports and pointer formats, the
+//! dyld info opcodes, the function starts and the extent of the code
+//! signature.
 //!
 //! Every answer is written out, so a reader that takes a damaged entry for
 //! a sound one, or drops a sound entry beside a damaged one, fails here.

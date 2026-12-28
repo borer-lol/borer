@@ -1,7 +1,9 @@
 //! The tables an ELF's section headers and dynamic section name, each sound
-//! and with one kind of damage at a time: the build id's note, the symbol
-//! table, the needed libraries, and the dynamic relocations of arm64, of
-//! entries without an addend and of `DT_RELR`.
+//! and with one kind of damage at a time.
+//!
+//! They are the build id's note, the symbol table, the needed libraries, and
+//! the dynamic relocations of arm64, of entries without an addend and of
+//! `DT_RELR`.
 //!
 //! Every answer is written out, so a reader that takes a damaged entry for
 //! a sound one, or drops a sound entry beside a damaged one, fails here.
@@ -181,11 +183,7 @@ fn a_symbol_table_loses_only_what_is_damaged() {
     let (named, functions) = symbols(|b| {
         b[name_at(1)..][..4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
     });
-    assert_eq!(
-        named,
-        [beta.clone(), table.clone()],
-        "a name past the strings"
-    );
+    assert_eq!(named, [beta.clone(), table], "a name past the strings");
     assert!(functions.is_empty(), "{functions:x?}");
 
     let (named, functions) = symbols(|b| put_header(b, HEADERS[0], 32, 24 * 3 + 23));
