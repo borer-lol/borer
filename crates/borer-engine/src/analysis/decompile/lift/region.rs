@@ -1897,7 +1897,7 @@ impl Exec<'_, '_> {
         let readers = self.frame_readers(&|_, v| reads(v));
         if !(readers.is_empty() && stores.is_empty()) {
             let written = self.written_with(&|k, _| {
-                readers.contains(&k)
+                readers.binary_search(&k).is_ok()
                     || matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok())
             });
             self.hold_operands(&written, Some(addr), flight);
