@@ -23,12 +23,14 @@ use crate::program::{Arch, BinaryFormat, Program, SymbolKind};
 mod cast;
 mod cleared;
 mod compare;
+mod symbols;
 mod typed;
 
 use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
 pub(super) use cleared::{kept_bits, register_mask};
 use cleared::{low_clear, operand_mask};
+pub(super) use symbols::{symbol_spelling, told_apart};
 use typed::Place;
 pub(super) use typed::{extended, typed};
 mod reg_shift;
@@ -89,7 +91,7 @@ pub(super) struct Names<'a> {
 ///
 /// * `arch` - What the code runs on.
 /// * `raw` - The symbol's name.
-pub(super) fn data_name(arch: Arch, raw: &str) -> String {
+fn data_name(arch: Arch, raw: &str) -> String {
     c_spelling(arch, &crate::search::demangled_name(raw)).into_owned()
 }
 
@@ -166,7 +168,10 @@ impl Names<'_> {
             .symbol_at(self.program, v)
             .filter(|s| s.kind != SymbolKind::Import)
         {
-            return Some(format!("&{}", data_name(self.program.arch, &s.name)));
+            return Some(format!(
+                "&{}",
+                symbol_spelling(self.program, self.analysis, s)
+            ));
         }
         if let Some(class) = self.analysis.classes.vtables.get(&v) {
             return Some(format!("&{class}::vftable"));
@@ -361,7 +366,7 @@ impl Names<'_> {
             return n;
         }
         if let Some(s) = self.analysis.symbol_at(self.program, addr) {
-            return data_name(self.program.arch, &s.name);
+            return symbol_spelling(self.program, self.analysis, s);
         }
         let homes = self.analysis.derived.get_or_build("id_homes", (), || {
             crate::analysis::messages::id_homes(self.program, self.analysis)
@@ -1964,7 +1969,7 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
                     .symbol_at(n.program, at)
                     .filter(|s| s.kind == SymbolKind::Data)
             {
-                let table = data_name(n.program.arch, &s.name);
+                let table = symbol_spelling(n.program, n.analysis, s);
                 let entry = format!("{table}[{}]", index.render(n));
                 return match name {
                     "int8_t" => (format!("(int8_t){entry}"), UNARY),

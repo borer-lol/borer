@@ -208,6 +208,7 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
                         }
                     }
                 }
+                let told = expr_render::told_apart(program, analysis);
                 for s in &program.symbols {
                     match s.kind {
                         SymbolKind::Import => {
@@ -221,9 +222,8 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
                                 ix.exported.insert(s.addr);
                             }
                             if s.addr != 0 && analysis.function(s.addr).is_none() {
-                                ix.data
-                                    .entry(expr_render::data_name(program.arch, &s.name))
-                                    .or_insert(s.addr);
+                                let name = told.spelling(program.arch, s);
+                                ix.data.entry(name).or_insert(s.addr);
                             }
                         }
                         SymbolKind::Forwarder => {}
@@ -1392,7 +1392,7 @@ pub(super) fn noreturn_declarations(
 ///
 /// Every bearer of a name is keyed by the spelling the text gives it: an
 /// import's [`expr_render::import_spelling`], a function's [`name_of`], a
-/// data symbol's [`expr_render::data_name`], a user's name as it is. A
+/// data symbol's [`expr_render::symbol_spelling`], a user's name as it is. A
 /// name qualifies when it is in the engine's table of such functions
 /// exactly and everything that bears it is an import slot of a C runtime
 /// ([`crate::analysis::prototypes::is_c_runtime`]; an ELF or Mach-O import
@@ -1434,8 +1434,9 @@ fn noreturn_names(program: &Program, analysis: &Analysis, overlay: &Overlay) -> 
         let slot = analysis.function(entry).and_then(|f| f.thunk);
         slot.and_then(|t| slots.get(&t)) == name.as_ref() && name.is_some()
     };
+    let told = expr_render::told_apart(program, analysis);
     for s in others {
-        let name = c(&expr_render::data_name(program.arch, &s.name));
+        let name = c(&told.spelling(program.arch, s));
         let ok = thunk_onto(s.addr, &name);
         bear(name, ok);
     }

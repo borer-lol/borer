@@ -2,7 +2,7 @@
 //! names in force.
 
 use super::*;
-use crate::analysis::decompile::expr_render::{bare, data_name, import_spelling};
+use crate::analysis::decompile::expr_render::{bare, import_spelling, told_apart};
 use crate::analysis::decompile::literal::{iid_homes, iid_identifier};
 
 /// Every name a text may give something of the binary, with everything it
@@ -13,7 +13,7 @@ use crate::analysis::decompile::literal::{iid_homes, iid_identifier};
 /// text names by identifier (`IID_ID3D11Device` at its sole home,
 /// [`IidHomes::sole`](crate::analysis::decompile::literal::IidHomes::sole)), in that
 /// order of precedence; each under the name the text spells it
-/// ([`data_name`]: `f.tab` is `f_tab`), and an import's slot also under its
+/// ([`told_apart`]: `f.tab` is `f_tab`), and an import's slot also under its
 /// linker name `__imp_name`, which a wrapper of the same name calls it by.
 ///
 /// # Arguments
@@ -47,6 +47,7 @@ fn names(
             .or_default()
             .push(Known::Address(*at));
     }
+    let told = told_apart(program, analysis);
     for s in program.symbols.iter().filter(|s| s.addr != 0) {
         if s.kind == SymbolKind::Import {
             let n = import_spelling(program.arch, &s.name);
@@ -56,13 +57,12 @@ fn names(
             out.entry(n).or_default().push(Known::Slot(s.addr));
         } else {
             let code = program.section_at(s.addr).is_some_and(|sec| sec.executable);
-            out.entry(data_name(program.arch, &s.name))
-                .or_default()
-                .push(if code {
-                    Known::Address(s.addr)
-                } else {
-                    Known::Data(s.addr)
-                });
+            let name = told.spelling(program.arch, s);
+            out.entry(name).or_default().push(if code {
+                Known::Address(s.addr)
+            } else {
+                Known::Data(s.addr)
+            });
         }
     }
     for (at, i) in iid_homes(program, analysis).sole_homes() {

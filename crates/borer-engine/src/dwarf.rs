@@ -593,14 +593,23 @@ pub(crate) fn local_name_ok(name: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     is_ident(name)
         && !reserved_word(name)
-        && !name.starts_with("local_")
-        && !name.starts_with("home_")
-        && !name.starts_with("arg_")
-        && !name.starts_with("tmp_")
+        && !opens_as_slot(name)
         && !name.strip_prefix('a').is_some_and(digits)
         && !name
             .strip_prefix('g')
             .is_some_and(|rest| rest.split_once('_').is_some_and(|(bits, _)| digits(bits)))
+}
+
+/// Tells whether a name opens as one the text makes for a slot or a
+/// temporary, which its passes know by that opening alone (`local_8`).
+///
+/// # Arguments
+///
+/// * `name` - The name.
+pub(crate) fn opens_as_slot(name: &str) -> bool {
+    ["local_", "home_", "arg_", "tmp_"]
+        .iter()
+        .any(|p| name.starts_with(p))
 }
 
 /// Converts a debug-stated frame offset to the slot the decompiler's text

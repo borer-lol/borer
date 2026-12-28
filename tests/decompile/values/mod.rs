@@ -18,6 +18,7 @@ mod riprel;
 mod shared_slots;
 mod slot_pointers;
 mod solve;
+mod symbols;
 mod tables;
 mod widths;
 

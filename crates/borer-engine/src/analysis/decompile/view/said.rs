@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::super::expr_render::{bare, data_name};
+use super::super::expr_render::{bare, symbol_spelling};
 use super::super::line::{apart, label_address};
 use super::fields::field_hex_offset;
 use crate::analysis::attributes::global_addr;
@@ -204,7 +204,7 @@ fn global(
     let user = overlay.names.get(&va);
     let symbol = analysis
         .symbol_at(program, va)
-        .map(|s| data_name(program.arch, &s.name));
+        .map(|s| symbol_spelling(program, analysis, s));
     if user.is_some_and(|n| apart(program.arch, n.into()) == spelled) {
         Some(Said::User)
     } else if symbol.as_deref() == Some(spelled) {
