@@ -1,10 +1,11 @@
-use super::Strings;
+use super::{IndexSections, Strings};
 use crate::program::Arch;
 
 /// Bytes an x86-64 call pushes, the target of a test that names none.
 const X64_PUSHED: i64 = 8;
 
 mod budget;
+mod indexed;
 
 /// Runs [`super::read_in`] with a fresh [`super::Text`] budget for a test.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
@@ -12,6 +13,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
         info,
         abbrev,
         strings,
+        IndexSections::default(),
         X64_PUSHED,
         &mut super::Text::new(strings, info.len() + abbrev.len()),
     )
@@ -155,7 +157,14 @@ fn parameters_past_the_name_budget_leave_the_next_function_whole() {
     };
     let mut text = super::Text::new(&strings, 0);
     text.copy_left = 400;
-    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, X64_PUSHED, &mut text);
+    let debug = super::read_in(
+        &unit(&dies),
+        &abbrev(),
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     let listed: Vec<(&str, Vec<&str>)> = debug
         .subprograms
         .iter()
@@ -192,7 +201,14 @@ fn a_local_after_parameters_past_the_name_budget_is_kept() {
     };
     let mut text = super::Text::new(&strings, 0);
     text.copy_left = 400;
-    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let debug = super::read_in(
+        &unit(&dies),
+        &abbrev,
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     let f = &debug.subprograms[0];
     assert!(f.parameters.is_empty(), "{:?}", f.parameters);
     assert_eq!(f.locals, [(-0x10, "a".to_owned())].into());
@@ -597,7 +613,14 @@ fn frame_locals(arch: Arch, base: u8) -> Vec<(i64, String)> {
     };
     let mut text = super::Text::new(&strings, info.len());
     let pushed = i64::from(isa.pushed_by_call());
-    let debug = super::read_in(&info, &locals_abbrev(), &strings, pushed, &mut text);
+    let debug = super::read_in(
+        &info,
+        &locals_abbrev(),
+        &strings,
+        pushed,
+        X64_PUSHED,
+        &mut text,
+    );
     assert_eq!(debug.subprograms.len(), 1);
     debug.subprograms[0].locals.clone().into_iter().collect()
 }
@@ -1046,7 +1069,15 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
         lines: &[],
     };
     let mut text = super::Text::new(&strings, info.len() * 64);
-    let found = super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text).subprograms;
+    let found = super::read_in(
+        &info,
+        &abbrev,
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    )
+    .subprograms;
     assert!(!found.is_empty());
     assert!(
         found.len() <= super::TEXT_MAX / name_len,
@@ -1217,7 +1248,14 @@ fn dense_unit(scale: usize) -> (super::Debug, usize) {
     };
     let mut text = super::Text::new(&strings, info.len() * scale);
     (
-        super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text),
+        super::read_in(
+            &info,
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        ),
         info.len(),
     )
 }
@@ -1347,7 +1385,14 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
         lines: &[],
     };
     let mut text = super::Text::new(&strings, 0);
-    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+    let debug = super::read_in(
+        &unit(&dies),
+        &abbrev,
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     assert_eq!(debug.skipped, 0);
     assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
 }
@@ -1382,7 +1427,14 @@ fn dropped_parameters_leave_their_heap_to_later_units() {
         };
         let info = [unit(&first), unit(&second)].concat();
         let mut text = super::Text::new(&strings, 0);
-        let debug = super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text);
+        let debug = super::read_in(
+            &info,
+            &abbrev,
+            &strings,
+            IndexSections::default(),
+            X64_PUSHED,
+            &mut text,
+        );
         assert_eq!(debug.subprograms.len(), kept);
     }
 }
@@ -1445,7 +1497,14 @@ fn a_function_the_walk_stops_inside_lists_no_parameters() {
     };
     let mut text = super::Text::new(&strings, 0);
     text.work_left = 16;
-    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, X64_PUSHED, &mut text);
+    let debug = super::read_in(
+        &unit(&dies),
+        &abbrev(),
+        &strings,
+        IndexSections::default(),
+        X64_PUSHED,
+        &mut text,
+    );
     let listed: Vec<(&str, super::Extent, usize)> = debug
         .subprograms
         .iter()
