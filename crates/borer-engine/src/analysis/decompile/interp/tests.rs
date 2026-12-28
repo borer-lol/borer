@@ -776,3 +776,43 @@ fn a_load_nothing_maps_stops_at_its_address() {
         assert_eq!(run(&text, &[0x10]).0, End::Fault(0x10), "{ty}");
     }
 }
+
+/// The bytes of a parameter read through its address at another type are its
+/// bits, and a store of a narrower type leaves the bytes above it.
+///
+/// A type wider than the variable reads bytes that are not its own, so the run
+/// stops there.
+///
+/// # Panics
+///
+/// When a read converts the number, a store clears the rest, or the wider read
+/// has an answer.
+#[test]
+fn a_variable_read_at_another_type_is_its_bytes() {
+    let p = Program::raw_x64(&[0xc3; 0x10]); // ASM: ret
+    let a = Analysis::compute(&p);
+    let ends = |params: &str, body: &str| {
+        let source = format!("// signature: uint64_t f({params})\n\n{body}\n");
+        Script::read(&p, &a, &Overlay::default(), 0x1000, &source)
+            .unwrap()
+            .run(&[0x3ff8_0000_1234_5678], &[], 100)
+            .unwrap()
+            .end
+    };
+    let one_and_a_half = 0x3ff8_0000_0000_0000;
+    let number = "uint64_t a1";
+    assert_eq!(
+        ends(number, "*(uint32_t*)&a1 = 0;\nreturn a1;"),
+        End::Returned(Some(one_and_a_half))
+    );
+    assert_eq!(
+        ends(number, "*(uint32_t*)&a1 = 0;\nreturn *(double*)&a1 * 2.0;"),
+        End::Returned(Some(3))
+    );
+    assert_eq!(
+        ends(number, "return *(uint16_t*)&a1;"),
+        End::Returned(Some(0x5678))
+    );
+    let wider = ends("uint32_t a1", "return *(uint64_t*)&a1;");
+    assert!(matches!(wider, End::Unchecked(_)), "{wider:?}");
+}
