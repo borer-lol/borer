@@ -248,10 +248,15 @@ impl Text {
     ///
     /// # Returns
     ///
-    /// Whether one can be read: there is work left, and heap for any name with its
-    /// place in the unit's map.
+    /// Whether one can be read ([`Text::has_type_room`]).
     pub(super) fn frees_type(&mut self) -> bool {
         while !self.spent() && self.heap_left < TYPE_ROOM && self.drops_type() {}
+        self.has_type_room()
+    }
+
+    /// Whether a type can be read again: there is work left, and heap for any
+    /// name with its place in the unit's map.
+    pub(super) fn has_type_room(&self) -> bool {
         !self.spent() && self.heap_left >= TYPE_ROOM
     }
 

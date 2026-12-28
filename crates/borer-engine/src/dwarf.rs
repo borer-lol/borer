@@ -492,7 +492,7 @@ fn resolve_unit(
             }
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             if stated {
-                fetch_type(nodes, ty, read, text);
+                fetch_type(nodes, ty, read, Need::Signature, text);
             }
             let spelled = stated.then(|| spell(nodes, ty, text)).flatten();
             if let Some(spelled) = spelled.filter(|t| t == "void" || text.copy(t.len())) {
@@ -1312,12 +1312,22 @@ fn wraps(tag: u64) -> bool {
 /// none reads there or the work budget is spent.
 type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
 
-/// Adds the types a signature is spelled from to the unit's map, when the walk
-/// had no room for them as it passed or did not reach them.
-///
-/// A struct kept before gives its heap for one ([`Text::frees_type`]), so a
-/// program's own types, which stand after its headers', still name what its
-/// functions take.
+/// What a type is read again for ([`fetch_type`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// A function's signature, spelled by [`type_name`].
+    ///
+    /// A struct kept before gives its heap for one ([`Text::frees_type`]), so a
+    /// program's own types, which stand after its headers', still name what its
+    /// functions take.
+    Signature,
+    /// A struct's member, resolved by [`type_expr`], which looks through a
+    /// typedef. It takes no heap of another struct.
+    Member,
+}
+
+/// Adds the types a signature or a member is made of to the unit's map, when
+/// the walk had no room for them as it passed or did not reach them.
 ///
 /// # Arguments
 ///
@@ -1325,31 +1335,45 @@ type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
 /// * `at` - The type, or `None` for `void`.
 /// * `read` - Reads an entry of the unit again, `None` for a unit whose entries
 ///   were all taken: there a reference to no type is the file's own fault.
+/// * `need` - What the type is for.
 /// * `text` - The walk's budgets.
+///
+/// # Returns
+///
+/// Whether none of them is left out for want of room or unreadable.
 fn fetch_type(
     nodes: &mut BTreeMap<u64, TypeNode>,
     at: Option<u64>,
     read: Option<&Reread<'_>>,
+    need: Need,
     text: &mut Text,
-) {
+) -> bool {
     let Some(read) = read else {
-        return;
+        return true;
     };
     let mut next = at;
     for _ in 0..TYPE_DEPTH {
         let Some(at) = next else {
-            return;
+            return true;
         };
         if !nodes.contains_key(&at) {
-            let read = text.frees_type().then(|| read(at, text)).flatten();
-            let Some((tag, entry)) = read else {
-                return;
+            let room = match need {
+                Need::Signature => text.frees_type(),
+                Need::Member => text.has_type_room(),
             };
-            record_type_node(nodes, text, at, tag, &entry);
+            if let Some((tag, entry)) = room.then(|| read(at, text)).flatten() {
+                record_type_node(nodes, text, at, tag, &entry);
+            }
         }
-        let around = |n: &&TypeNode| n.name.is_none() || wraps(n.tag);
-        next = nodes.get(&at).filter(around).and_then(|n| n.inner);
+        let Some(node) = nodes.get(&at) else {
+            return false;
+        };
+        let through = need == Need::Member && node.tag == TAG_TYPEDEF;
+        next = node
+            .inner
+            .filter(|_| node.name.is_none() || wraps(node.tag) || through);
     }
+    true
 }
 
 /// Spells the types of the parameters a unit's functions list.
@@ -1376,7 +1400,7 @@ fn spell_parameters(
             .and_then(|f| f.children.as_mut()?.parameters.get_mut(slot))
             && text.has_copy()
         {
-            fetch_type(nodes, type_ref, read, text);
+            fetch_type(nodes, type_ref, read, Need::Signature, text);
             p.type_name = spell(nodes, type_ref, text).filter(|t| text.copy(t.len()));
         }
     }
@@ -1960,7 +1984,7 @@ fn read_in(
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
-        collect_user_types(&nodes, text);
+        collect_user_types(&mut nodes, read, text);
         text.end_unit(drop_undefined(&mut out, first));
     }
     for (name, to) in &typedefs {
@@ -2199,12 +2223,20 @@ fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor
 /// Resolves the structs and enums one compilation unit states
 /// ([`Text::stated`]) into [`Text::types`].
 ///
+/// A struct with a member whose type had no room is left out whole.
+///
 /// # Arguments
 ///
-/// * `nodes` - Unit type graph keyed by DIE offset.
+/// * `nodes` - Unit type graph keyed by DIE offset, which receives the types
+///   read again.
+/// * `read` - Reads an entry of the unit again ([`fetch_type`]).
 /// * `text` - The walk's budgets, charged for named field types and the types
 ///   kept, which get back what the members gathered took.
-fn collect_user_types(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text) {
+fn collect_user_types(
+    nodes: &mut BTreeMap<u64, TypeNode>,
+    read: Option<&Reread<'_>>,
+    text: &mut Text,
+) {
     for s in text.end_types() {
         let gathered = STATED_HEAP + s.entries() * CLOSED_MEMBER_HEAP;
         if s.is_enum {
@@ -2219,6 +2251,11 @@ fn collect_user_types(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text) {
         for (name, off, type_ref) in s.members {
             if fields.contains_key(&off) {
                 continue;
+            }
+            if !fetch_type(nodes, type_ref, read, Need::Member, text) {
+                text.skipped = text.skipped.saturating_add(1);
+                fields.clear();
+                break;
             }
             if let Some(ty) = type_expr(nodes, type_ref, TYPE_DEPTH, text) {
                 fields.insert(off, UserField { name, ty });
