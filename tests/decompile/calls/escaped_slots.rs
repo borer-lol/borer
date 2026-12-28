@@ -325,3 +325,21 @@ fn a_stack_parameter_reaches_no_local_until_it_is_written() {
     ordered(&text, "local_0 = a2;", " = 5;");
     assert!(text.contains("return local_0;"), "{text}");
 }
+
+/// An atomic hands out the address it stores as a plain store does.
+#[test]
+fn an_atomic_that_stores_a_frame_address_hands_it_out() {
+    let exchange = [
+        0x49, 0x89, 0xc3, // ASM: mov r11,rax
+        0x48, 0x8b, 0x02, // ASM: mov rax,[rdx]
+        0xf0, 0x4c, 0x0f, 0xb1, 0x1a, // ASM: lock cmpxchg [rdx],r11
+    ];
+    let add = [0xf0, 0x48, 0x01, 0x02]; // ASM: lock add [rdx],rax
+    let exchange_add = [0xf0, 0x48, 0x0f, 0xc1, 0x02]; // ASM: lock xadd [rdx],rax
+    for atomic in [&exchange[..], &add, &exchange_add] {
+        let code = with_a_local(KEEP, &[atomic, &STORE_THROUGH_LOADED, &RETURN_LOCAL]);
+        let text = lifted(&program64(&code), ENTRY);
+        ordered(&text, "local_8 = a1;", " = 5;");
+        assert!(text.contains("return local_8;"), "{text}");
+    }
+}

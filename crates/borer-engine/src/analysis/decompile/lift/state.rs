@@ -1551,6 +1551,7 @@ impl<'a> Exec<'_, 'a> {
         }
         let replaced = replaces_register(bits).then_some(rax_key);
         let mut loc = self.atomic_location(instr, &mut [&mut expected, &mut new], replaced);
+        self.note_escape(&new);
         let old = self.old_value(rax_key, &mut loc, &mut [&mut expected, &mut new], bits);
         self.atomic_line(old, format_args!("cmpxchg{bits}"), &[&loc, &expected, &new]);
         self.flags = if self.flags_needed & !RflagsBits::ZF == 0 {
@@ -1723,6 +1724,7 @@ impl<'a> Exec<'_, 'a> {
         let mut loc = self.atomic_location(instr, &mut flight, replaced);
         let result = self.old_value(key, &mut loc, &mut flight, bits);
         self.atomic_line(result, format_args!("xadd{bits}"), &[&loc, &add]);
+        self.note_escape(&add);
         let loaded = (!replaces_register(bits)).then_some(Expr::Var(result));
         (known.unwrap_or(Expr::Var(result)), add, loaded)
     }
@@ -1754,6 +1756,7 @@ impl<'a> Exec<'_, 'a> {
         };
         let mut v = v.clone();
         let loc = self.atomic_location(instr, &mut [&mut v], None);
+        self.note_escape(&v);
         if self.flags_needed == 0 {
             emit_line!(self, {
                 let n = self.names();
