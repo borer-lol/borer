@@ -48,7 +48,7 @@ struct Scan {
     changed: u32,
     /// Where it jumps on to, on a condition or none, with the stack pointer
     /// where it stood at the entry, which leaves the target the same words, at
-    /// most [`TARGETS_MAX`] of them, the unconditional ones first.
+    /// most [`TARGETS_MAX`] of them, each once, the unconditional ones first.
     tails: BTreeSet<(Jump, u64)>,
 }
 
@@ -333,7 +333,7 @@ fn scan(ctx: &Ctx<'_>, code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: u
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
     let mut found = Scan::default();
-    let mut tails = BTreeSet::new();
+    let (mut always, mut on_condition) = (BTreeSet::new(), BTreeSet::new());
     for (block, at) in code.iter().zip(&depths) {
         let mut sp = *at;
         let mut written: BTreeSet<i64> = BTreeSet::new();
@@ -381,12 +381,17 @@ fn scan(ctx: &Ctx<'_>, code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: u
             let jcc = block.last().filter(|i| i.is_jcc_short_or_near());
             let starts =
                 |t: &u64| !ctx.block_starts.contains(t) && ctx.analysis.function(*t).is_some();
-            let on_condition = jcc.and_then(lift::static_target).filter(starts);
-            tails.extend(on_condition.map(|t| (Jump::OnCondition, t)));
-            tails.extend(tail_target(ctx, block).map(|t| (Jump::Always, t)));
+            on_condition.extend(jcc.and_then(lift::static_target).filter(starts));
+            always.extend(tail_target(ctx, block));
         }
     }
-    found.tails = tails.into_iter().take(TARGETS_MAX).collect();
+    let others = on_condition.difference(&always);
+    found.tails = always
+        .iter()
+        .map(|t| (Jump::Always, *t))
+        .chain(others.map(|t| (Jump::OnCondition, *t)))
+        .take(TARGETS_MAX)
+        .collect();
     found
 }
 

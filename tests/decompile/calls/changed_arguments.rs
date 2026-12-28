@@ -4,7 +4,7 @@
 use borer_engine::analysis::decompile::decompile_named;
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::{Analysis, EnumSource, Overlay};
-use borer_engine::num::{from_usize, lo8};
+use borer_engine::num::{from_usize, lo8, lo32};
 use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
 
 use crate::decompiled::{decompiled, program64, runs_agree};
@@ -250,6 +250,38 @@ fn a_tail_jump_past_conditional_ones_is_followed() {
         let text = runs_agree(&hands_its_arguments_on(&chain), 0x1_4000_1000);
         assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
     }
+}
+
+/// A target both a `jmp` and a conditional jump reach counts once, so eight of
+/// them leave room for a ninth.
+#[test]
+fn a_target_of_two_jumps_leaves_room_for_another() {
+    const PAIR: usize = 15;
+    const FIRST: usize = 0x90;
+    let mut jumps = Vec::new();
+    let distance = |at: usize, target: usize| lo32(from_usize(target - at)).to_le_bytes();
+    for nth in 0..8 {
+        let target = FIRST + 16 * nth;
+        jumps.extend([
+            0xff, 0xca, // ASM: dec edx
+            0x75, 0x0b, // ASM: jnz the next pair
+            0x0f, 0x84, // ASM: jz the target
+        ]);
+        jumps.extend(distance(PAIR * nth + 10, target));
+        jumps.push(0xe9); // ASM: jmp the same target
+        jumps.extend(distance(PAIR * (nth + 1), target));
+    }
+    jumps.extend([
+        0x85, 0xd2, // ASM: test edx,edx
+        0x0f, 0x84, // ASM: jz the ninth
+    ]);
+    jumps.extend(distance(PAIR * 8 + 8, FIRST + 16 * 8));
+    jumps.push(0xc3); // ASM: ret
+    let mut chain: Vec<&[u8]> = vec![&jumps];
+    chain.extend([&[0xc3][..]; 8]); // ASM: ret
+    chain.push(&ADDS);
+    let text = runs_agree(&hands_its_arguments_on(&chain), 0x1_4000_1000);
+    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
 }
 
 /// Every function on the way takes the word the last one reads, so the call
