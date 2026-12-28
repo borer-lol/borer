@@ -1858,8 +1858,9 @@ fn read_in(
             ) && abbreviation.children
                 && !text.spent()
                 && let (Some(name), Some(size)) = (&entry.name, entry.byte_size)
-                && text.types.len() + text.stated.len() < TYPES_MAX
                 && check_type_name(name).is_ok()
+                && (text.types.contains_key(&**name)
+                    || text.lists_type(text.types.len() + text.stated.len()))
                 && text.copy_above(name.len(), reserve)
                 && text.gathers(STATED_HEAP)
             {
@@ -1946,6 +1947,7 @@ fn read_in(
 /// * `text` - The walk's budgets.
 fn end_scopes(out: &mut [Walked], functions: &[usize], types: &[Option<usize>], text: &mut Text) {
     for &owner in functions {
+        text.leave_unit();
         if let Some(f) = out.get_mut(owner) {
             cut_parameters(f.children.get_or_insert_default(), text);
         }
@@ -2017,7 +2019,7 @@ fn collect_typedefs(
         let Some(name) = node.name.as_deref().filter(|n| is_ident(n)) else {
             continue;
         };
-        if typedefs.len() >= TYPES_MAX || typedefs.contains_key(name) || !text.has_copy() {
+        if typedefs.contains_key(name) || !text.has_copy() || !text.lists_type(typedefs.len()) {
             continue;
         }
         let Some(to) = spell(nodes, node.inner, text) else {
@@ -2182,7 +2184,7 @@ pub struct Debug {
     pub skipped: usize,
     /// Whether the walk stopped before the end, as the rest costs more to read
     /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]), states more
-    /// text than a load copies, or has too many units or levels.
+    /// text than a load copies, or has too many units, levels or types.
     pub unread: bool,
     /// Whether a unit was left before its end, as its header, its abbreviations
     /// or an entry's form is not one that is read.

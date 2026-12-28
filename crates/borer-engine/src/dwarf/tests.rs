@@ -1706,7 +1706,7 @@ fn functions_take_the_heap_of_the_structs_before_them() {
 ///
 /// Before the end stands one parameter, then the zero that ends the function's
 /// children, nothing, or half of the next entry's code. The unit after it is
-/// read.
+/// read, and the walk says one was left.
 #[test]
 fn a_function_its_unit_ends_inside_lists_no_parameters() {
     let strings = Strings {
@@ -1727,13 +1727,15 @@ fn a_function_its_unit_ends_inside_lists_no_parameters() {
         (&[0x80][..], super::Extent::NameOnly, 0),
     ] {
         let info = [function("f", 0x1000, end), function("g", 0x2000, &[0])].concat();
-        let functions = read_in(&info, &abbrev(), &strings).subprograms;
-        let read: Vec<_> = functions
+        let debug = read_in(&info, &abbrev(), &strings);
+        let read: Vec<_> = debug
+            .subprograms
             .iter()
             .map(|f| (f.name.as_str(), f.extent, f.parameters.len()))
             .collect();
         let expected = [("f", extent, listed), ("g", super::Extent::Whole, 1)];
         assert_eq!(read, expected, "a unit that ends with {end:x?}");
+        assert_eq!(debug.unparsed, listed == 0);
     }
 }
 
@@ -1893,6 +1895,20 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     let kept = debug.types.len();
     assert!((340..=365).contains(&kept), "{kept} structs");
     assert!(debug.skipped > 0);
+}
+
+/// Structs past the most a file may state are left out, and the walk says so.
+#[test]
+fn structs_past_the_most_of_a_file_are_said_to_be_left_out() {
+    for (count, unread) in [(super::TYPES_MAX, false), (super::TYPES_MAX + 1, true)] {
+        let mut built = Built::default();
+        built.start();
+        built.structs(0..count);
+        let debug = built.read(1 << 24);
+        assert_eq!((debug.types.len(), debug.skipped), (super::TYPES_MAX, 0));
+        assert_eq!(debug.unread, unread);
+        assert_eq!(debug.note().is_some(), unread);
+    }
 }
 
 /// An entry larger than the whole heap takes none of the types kept before it.
