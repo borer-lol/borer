@@ -1051,6 +1051,17 @@ mod tests {
         assert_eq!(a.derived.item_bytes(), 0);
     }
 
+    /// Returns an overlay with a comment none of the test images reads.
+    ///
+    /// The memo moves what it holds under these names over an edit
+    /// ([`Derived::moved`](crate::analysis::Derived::moved)). What it holds
+    /// under the empty overlay stays there, as that is always in force.
+    fn noted_elsewhere() -> Overlay {
+        let mut names = Overlay::default();
+        names.comments.insert(0x1700, "elsewhere".to_owned());
+        names
+    }
+
     /// Reads a function's text as a unit does before its own polish, after it,
     /// and after an edit of a comment the text does not read.
     ///
@@ -1108,7 +1119,8 @@ mod tests {
     fn a_filed_body_is_the_one_a_caller_would_polish() {
         let (p, a, entries) = passing(1, 0);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
-        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, reads_of_the_body);
+        let names = noted_elsewhere();
+        let sweep = || render_all(&p, &a, &names, &entries, reads_of_the_body);
         assert_eq!(one.within(sweep), vec![None, Some((true, false, 0, 1))]);
     }
 
@@ -1126,7 +1138,8 @@ mod tests {
     fn a_filed_body_hands_on_what_its_polish_read() {
         let (p, a, entries) = passing(2, TOO_LARGE);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
-        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, reads_of_the_body);
+        let names = noted_elsewhere();
+        let sweep = || render_all(&p, &a, &names, &entries, reads_of_the_body);
         let read = one.within(sweep);
         assert_eq!(read.get(1), Some(&Some((true, true, 0, 1))));
     }
