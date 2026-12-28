@@ -1863,6 +1863,28 @@ mod tests {
         );
     }
 
+    /// Two states read the same address of memory each from its own seed:
+    /// the four bytes a seed gives there, worked out apart from this code.
+    #[test]
+    fn each_state_reads_memory_from_its_own_seed() {
+        let mut seeds = [0; LANES];
+        (seeds[1], seeds[2], seeds[63]) = (1, 2, 63);
+        let read = Term::Mem(Term::Const(0x2000).into(), 4, [].into());
+        let out = values(
+            &read,
+            &Points {
+                ins: &[],
+                seeds: &seeds,
+                width: 64,
+                lanes: u64::MAX,
+            },
+        );
+        assert_eq!(
+            [0, 1, 2, 63].map(|lane| out.lane(lane)),
+            [0xb7ae_dc93, 0x2484_378c, 0xc094_0599, 0x4649_bded].map(Some)
+        );
+    }
+
     /// A right shift takes the high half of a 64-bit read in 32-bit code, and
     /// drops what a 32-bit register never held.
     #[test]
