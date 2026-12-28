@@ -381,6 +381,25 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns the lane a `movss` or `movsd` stores of a register.
+    ///
+    /// Of a parameter the text declares `double` a `movss` stores the low half,
+    /// where C would round the number to a `float`.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The register's value.
+    /// * `bits` - The width stored, 32 or 64.
+    pub(super) fn stored_lane(&self, v: Expr, bits: u8) -> Expr {
+        let double =
+            matches!(v, Expr::Var(Key::Param(_))) && self.float_width(&v) == Some(Ty::F64.bits());
+        if double && bits == Ty::F32.bits() {
+            low_single(v)
+        } else {
+            self.whole_lane(v, bits)
+        }
+    }
+
     /// Reads a float written to a register the text declares as a whole
     /// vector as its bits, as a store of one does ([`Exec::stored_whole`]).
     ///
