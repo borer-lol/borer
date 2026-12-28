@@ -703,6 +703,32 @@ fn a_callee_finds_the_texts_registers_and_hands_back_its_width() {
     }
 }
 
+/// An integer handed to a `double` parameter is converted, as C converts an
+/// argument to the type its declaration states.
+///
+/// # Panics
+///
+/// When the callee gets the integer's bits.
+#[test]
+fn an_integer_handed_to_a_double_parameter_is_its_number() {
+    let mut code = vec![
+        0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x1020
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend([
+        0xf2, 0x48, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si rax,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let p = Program::raw_x64(&code);
+    let a = Analysis::compute(&p);
+    let source =
+        "// signature: uint64_t f(void)\nuint64_t rax;\n\nrax = sub_1020(5);\nreturn rax;\n";
+    let s = Script::read(&p, &a, &Overlay::default(), 0x1000, source).unwrap();
+    let r = s.run(&[], &[], 1000).unwrap();
+    assert_eq!(r.end, End::Returned(Some(5)));
+}
+
 /// Reinterpreting a signaling NaN never converts it to a quiet NaN.
 ///
 /// # Panics
