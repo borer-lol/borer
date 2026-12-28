@@ -488,7 +488,7 @@ impl Exec<'_, '_> {
                         if instr.op1_kind() == OpKind::Register
                             && instr.op1_register().is_vector_register() =>
                     {
-                        mask(self.param_bits(v), 0xffff_ffff)
+                        self.moved_dword(instr, v)
                     }
                     _ => self.vector_qword(instr, v),
                 };

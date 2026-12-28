@@ -1208,6 +1208,7 @@ impl<'a> Exec<'_, 'a> {
                     other = other.subst(from, to);
                     v = v.subst(from, to);
                 }
+                let ty = self.memory_ty(&v, ty);
                 let other = self.settle_computed(other, Some((&mut v, ty)));
                 match float_store(ty, &v) {
                     Some((fty, fv)) => self.emit_store(other, fty, &fv),

@@ -181,6 +181,22 @@ impl Exec<'_, '_> {
             })
     }
 
+    /// The low 32 bits a `movd` moves out of a vector register: to memory the
+    /// `float` the text knows the value as ([`Exec::memory_ty`]), else the bits,
+    /// those of a float parameter included ([`Exec::param_bits`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The move.
+    /// * `v` - The value of its source.
+    pub(super) fn moved_dword(&self, instr: &Instruction, v: Expr) -> Expr {
+        if instr.op0_kind() == OpKind::Memory && self.text_ty(&v, 32) == Some(Ty::F32) {
+            v
+        } else {
+            mask(self.param_bits(v), 0xffff_ffff)
+        }
+    }
+
     /// Tells whether a value is a parameter the convention passes in a
     /// vector register: a float.
     ///
@@ -479,6 +495,20 @@ impl Exec<'_, '_> {
             _ => return None,
         };
         (ty.bits() == bits).then_some(ty)
+    }
+
+    /// The type a store to memory is spelled at: the float an integer store
+    /// (`movq`, `movlps`) moves the bits of, which C would convert.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The stored value.
+    /// * `ty` - The type of the instruction's store.
+    pub(super) fn memory_ty(&self, v: &Expr, ty: Ty) -> Ty {
+        match self.text_ty(v, ty.bits()) {
+            Some(own) if own.is_float() => own,
+            Some(_) | None => ty,
+        }
     }
 
     /// The type a store to a stack slot is spelled at: the value's
