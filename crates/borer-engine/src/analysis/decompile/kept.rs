@@ -497,6 +497,7 @@ fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Option<Vec<Fate>
         declared,
         bits: 32,
         result: UINT,
+        open: false,
         cast: Vec::new(),
         stays: cast.clone(),
         lost: Vec::new(),
@@ -630,6 +631,8 @@ struct Line<'t> {
     bits: u8,
     /// The type it takes for what an unknown callee returns.
     result: CTy,
+    /// Whether it took either: one that did not is the same as any other.
+    open: bool,
     /// Whether each mask or cast becomes a cast in this reading.
     cast: Vec<bool>,
     /// Whether each mask had to stay in this reading.
@@ -643,7 +646,9 @@ impl Line<'_> {
     ///
     /// A call, a field without a layout line, an undeclared name and a `long`
     /// may have 32 bits or 64, so 64-bit text is read at both. A callee may
-    /// return a signed type of either width too.
+    /// return a signed type of either width too. A line with none of these
+    /// gives the same answer in every reading, so one is enough. Whether it has
+    /// one does not depend on `cast`, so all calls note the same readers.
     ///
     /// # Arguments
     ///
@@ -654,6 +659,7 @@ impl Line<'_> {
         cast.clone_into(&mut self.cast);
         let word = self.declared.word;
         self.stays.fill(false);
+        self.open = false;
         let wide = |signed: bool| (ALL_BITS, CTy::int(ALL_BITS, signed));
         let readings = [(32, UINT), (32, INT), wide(false), wide(true)];
         for (bits, result) in readings.into_iter().filter(|&(bits, _)| bits <= word) {
@@ -664,6 +670,9 @@ impl Line<'_> {
                 if let Some(ty) = reader {
                     self.take(value, *ty);
                 }
+            }
+            if !self.open {
+                break;
             }
         }
         std::mem::take(&mut self.lost)
@@ -679,12 +688,13 @@ impl Line<'_> {
     /// # Arguments
     ///
     /// * `e` - The expression.
-    fn typed(&self, e: &Ast) -> Typed {
+    fn typed(&mut self, e: &Ast) -> Typed {
         let named = |name: &str, field: Option<&str>| match field {
             Some(field) => self.declared.of(&format!("{name}->{field}"), self.bits),
             None => self.declared.of(name, self.bits),
         };
         let ty = type_of(e, self.declared.word, &named);
+        self.open |= ty.is_none() || !self.declared.given().long.is_empty();
         Typed::whole(ty.unwrap_or(CTy::int(self.bits, false)))
     }
 
@@ -863,6 +873,7 @@ impl Line<'_> {
             first = first.or(Some(x));
         }
         let Some(helper) = Helper::parse(name) else {
+            self.open = true;
             return Both::of(Typed::whole(self.result));
         };
         let yields = helper.yields();
