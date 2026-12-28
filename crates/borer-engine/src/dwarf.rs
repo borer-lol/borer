@@ -758,14 +758,12 @@ impl<'a> Cursor<'a> {
     ///
     /// # Returns
     ///
-    /// `None` when no NUL ends it; `Some(None)` when it is longer than
-    /// [`STRING_MAX`] and names nothing.
-    fn cstr(&mut self) -> Option<Option<Arc<str>>> {
+    /// Its bytes without the NUL, or `None` when no NUL ends it.
+    fn cstr(&mut self) -> Option<&'a [u8]> {
         let rest = self.bytes.get(self.at..)?;
         let len = rest.iter().position(|b| *b == 0)?;
-        let s = (len <= STRING_MAX).then(|| Arc::from(String::from_utf8_lossy(&rest[..len])));
         self.at += len + 1;
-        Some(s)
+        rest.get(..len)
     }
 }
 
@@ -944,9 +942,16 @@ fn abbreviations<'a>(c: &mut Cursor<'a>, most: usize) -> Option<Table<'a>> {
 enum Value<'a> {
     /// An integer: an address, a constant or a reference.
     Int(u64),
-    /// A string, resolved out of its section, shared with every entry
-    /// naming the same one.
-    Text(Arc<str>),
+    /// The bytes of a string the entry holds itself.
+    Text(&'a [u8]),
+    /// Where a string is, read ([`Text::at`]) only for a name: the names a
+    /// linker uses and the producer's line are most of a string section.
+    Stored {
+        /// Whether the offset is into `.debug_line_str`.
+        lines: bool,
+        /// The offset.
+        at: usize,
+    },
     /// The bytes of an expression, for the attributes whose opcodes place
     /// a variable.
     Expr(&'a [u8]),
@@ -986,20 +991,11 @@ struct Sizes {
 /// * `form` - `DW_FORM_*`.
 /// * `implicit` - The value for `DW_FORM_implicit_const`.
 /// * `sizes` - How wide the unit's sized forms are.
-/// * `strings` - The string sections.
-/// * `text` - The file's strings read so far, and the budget for more.
 ///
 /// # Returns
 ///
 /// The value, or `None` when the form is unknown or the bytes run out.
-fn value<'a>(
-    c: &mut Cursor<'a>,
-    form: u64,
-    implicit: i64,
-    sizes: Sizes,
-    strings: &Strings<'_>,
-    text: &mut Text,
-) -> Option<Value<'a>> {
+fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Option<Value<'a>> {
     Some(match form {
         0x01 => Value::Int(c.uint(sizes.address)?),
         0x09 | 0x18 => {
@@ -1037,12 +1033,11 @@ fn value<'a>(
         0x17 | 0x1d => Value::Int(c.uint(sizes.offset)?),
         0x0d => Value::Int(c.sleb()?.cast_unsigned()),
         0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => Value::Int(c.uleb()?),
-        0x08 => c.cstr()?.map_or(Value::Skipped, Value::Text),
-        0x0e | 0x1f => {
-            let at = usize::try_from(c.uint(sizes.offset)?).ok()?;
-            text.at(strings, form == 0x1f, at)
-                .map_or(Value::Skipped, Value::Text)
-        }
+        0x08 => Value::Text(c.cstr()?),
+        0x0e | 0x1f => Value::Stored {
+            lines: form == 0x1f,
+            at: usize::try_from(c.uint(sizes.offset)?).ok()?,
+        },
         0x19 => Value::Int(1),
         FORM_IMPLICIT_CONST => Value::Int(implicit.cast_unsigned()),
         _ => return None,
@@ -1081,7 +1076,7 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    /// Takes one attribute's value, when it is one an entry keeps.
+    /// Takes one attribute's value but a name, when it is one an entry keeps.
     ///
     /// # Arguments
     ///
@@ -1090,7 +1085,6 @@ impl<'a> Entry<'a> {
     /// * `unit_base` - The section offset of the unit's header.
     fn take(&mut self, a: &Attribute, v: Value<'a>, unit_base: u64) {
         match (a.at, v) {
-            (AT_NAME, Value::Text(t)) => self.name = Some(t),
             (AT_LOW_PC, Value::Int(v)) => self.low_pc = Some(v),
             (AT_ABSTRACT_ORIGIN | AT_SPECIFICATION, Value::Int(v)) => {
                 self.origin = Some(referred(a.form, v, unit_base));
@@ -1139,8 +1133,13 @@ fn read_entry<'a>(
     let mut entry = Entry::default();
     let mut shape = Cursor::new(abbreviation.attributes, 0);
     while let Some(a) = Attribute::read(&mut shape) {
-        let v = value(c, a.form, a.implicit, sizes, strings, text)?;
-        entry.take(&a, v, unit_base);
+        match (a.at, value(c, a.form, a.implicit, sizes)?) {
+            (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
+                entry.name = Some(Arc::from(String::from_utf8_lossy(name)));
+            }
+            (AT_NAME, Value::Stored { lines, at }) => entry.name = text.at(strings, lines, at),
+            (_, v) => entry.take(&a, v, unit_base),
+        }
     }
     let name = entry.name.as_deref().map_or(0, str::len);
     text.works(name.min(OUTSIDE_MAX)).then_some(entry)
