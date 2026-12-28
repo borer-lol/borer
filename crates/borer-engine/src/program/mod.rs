@@ -903,14 +903,18 @@ impl Program {
     }
 
     /// Whether the debug information describes the function at an entry, not
-    /// only names it, so what its record leaves out is stated absent.
+    /// only names it, so a parameter or local its record leaves out is stated
+    /// absent.
     ///
     /// # Arguments
     ///
     /// * `entry` - The function's entry, as linked.
     pub(crate) fn debug_describes(&self, entry: u64) -> bool {
-        self.debug_function(entry)
-            .is_some_and(|d| d.extent == crate::dwarf::Extent::Whole)
+        use crate::dwarf::Extent;
+        self.debug_function(entry).is_some_and(|d| match d.extent {
+            Extent::Whole | Extent::ReturnUnread => true,
+            Extent::NameOnly => false,
+        })
     }
 
     /// Tells whether the numbers of the program's system calls are read by
