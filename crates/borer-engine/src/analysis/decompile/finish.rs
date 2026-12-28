@@ -700,8 +700,11 @@ pub(super) fn named(
 ///
 /// It builds the memoized named texts, plain and traced, and the sweep's.
 /// The batch and check builders (`decompile_named_afresh`,
-/// `decompile_shown_afresh` and the export's `named`) still finish the
-/// named text even where naming changed nothing, which gives the same text.
+/// `decompile_shown_afresh`) and the export's `named` finish the named text
+/// themselves. Where naming changed nothing, that gives the same text: the
+/// export polishes it from its start, and so do the two others, except a
+/// callee a sweep filed, which goes on from the sweep's text
+/// ([`finished_swept`]).
 ///
 /// # Arguments
 ///
