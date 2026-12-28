@@ -40,8 +40,8 @@ fn a_wide_load_copied_narrow_is_the_bytes_copied() {
     let handed = [&COPIED[..], &call].concat();
     let whole = [&COPIED[..], &[0x0f, 0x11, 0x02]].concat(); // ASM: movups [rdx],xmm0
     let cases: [(&[u8], &str); 7] = [
-        (&shifted, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 0x20;"),
-        (&moved, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 0x20;"),
+        (&shifted, "*(uint64_t*)a2 = a1->field_0x0 >> 32;"),
+        (&moved, "*(uint64_t*)a2 = *(uint64_t*)a1 >> 32;"),
         (&widened, "*(uint128_t*)a2 = *(uint64_t*)a1;"),
         (&direct, "*(double*)a2 = *(double*)a1;"),
         (&COPIED, "return *(double*)a1;"),
@@ -85,8 +85,8 @@ fn a_double_stored_over_sixteen_bytes_is_its_bits() {
     }
 }
 
-/// A double kept in a sixteen byte local is compared as the number, the local's
-/// first lane.
+/// A double kept in a sixteen byte local is compared as the number, the variable
+/// that holds it.
 ///
 /// `comisd` right after the store reads the value the local was just given. The
 /// text named the local alone, which is an integer in C.
@@ -115,8 +115,9 @@ fn a_double_kept_in_a_sixteen_byte_local_is_compared_by_its_lane() {
         0xc3, // ASM: ret
     ]);
     let text = decompiled(&program64(&code), 0x1_4000_1000);
-    let compare = "((f64x2)local_18)[0] > *(double*)a2";
-    assert!(text.contains(compare), "missing `{compare}`\n{text}");
+    for part in ["double var1;", "if (var1 > *(double*)a2) {"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
 }
 
 /// A double stored over a sixteen byte local is stored as its bits too.

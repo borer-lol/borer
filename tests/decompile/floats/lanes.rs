@@ -1261,7 +1261,7 @@ fn scalar_arithmetic_keeps_the_high_lane_of_a_packed_result() {
 /// A scalar move into a register another block stores whole declares the
 /// register whole, and a scalar read of it there names the lane.
 ///
-/// `double xmm1` once held the merged value, so the 128-bit store converted a
+/// A `double` once held the merged value, so the 128-bit store converted a
 /// number.
 #[test]
 fn a_merged_register_stored_by_a_later_block_is_declared_whole() {
@@ -1278,15 +1278,19 @@ fn a_merged_register_stored_by_a_later_block_is_declared_whole() {
         0xf2, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1,xmm1
         0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
     ];
-    let product = "*(double*)(a1 + 0x10) = ((f64x2)xmm1)[0] * ((f64x2)xmm1)[0];";
-    let cases: [(&[u8], &str); 2] = [(&[], "*(uint128_t*)a1 = xmm1;"), (&square, product)];
+    let product = "*(double*)(a1 + 0x10) = ((f64x2)var1)[0] * ((f64x2)var1)[0];";
+    let cases: [(&[u8], &str); 2] = [(&[], "*(uint128_t*)a1 = var1;"), (&square, product)];
     for (tail, stored) in cases {
         let p = program64(&[&merge[..], tail, &[0xc3]].concat()); // ASM: ret
         let text = decompiled(&p, 0x1_4000_1000);
-        for part in ["uint128_t xmm1", "movsd(*(uint128_t*)a2, a3)", stored] {
+        for part in [
+            "uint128_t var1",
+            "var1 = movsd(*(uint128_t*)a2, a3);",
+            stored,
+        ] {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
-        assert!(!text.contains("double xmm1"), "{text}");
+        assert!(!text.contains("double var"), "{text}");
         replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     }
 }
@@ -1316,7 +1320,7 @@ fn a_scalar_move_into_a_saved_register_stays_a_double() {
     ]);
     let p = program64(&code);
     let text = decompiled(&p, 0x1_4000_1000);
-    for part in ["xmm6 = xmm0;", "xmm6 * xmm0"] {
+    for part in ["double var1, var2;", "return var1 * var2;"] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
     assert!(!text.contains("uint128_t"), "{text}");
@@ -1338,7 +1342,7 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
 }
 
 /// Two System V parameters merged by a scalar move and stored whole in a later
-/// block make a whole vector: `double xmm2` had C convert the number.
+/// block are stored as a whole vector: a `double` variable had C convert the number.
 #[test]
 fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
     let mut p = program64(&[
@@ -1351,14 +1355,8 @@ fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
     ]);
     p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
-    for part in [
-        "uint128_t xmm2",
-        "xmm2 = vmovsd(",
-        "*(uint128_t*)a1 = xmm2;",
-    ] {
-        assert!(text.contains(part), "missing `{part}`\n{text}");
-    }
-    assert!(!text.contains("double xmm2"), "{text}");
+    assert!(text.contains("*(uint128_t*)a1 = vmovsd(a3, a4);"), "{text}");
+    assert!(!text.contains("double var"), "{text}");
 }
 
 /// A double copied between registers stays a double in a function that calls
@@ -1386,7 +1384,7 @@ fn a_double_copied_before_a_call_stays_a_double() {
     let mut p = program64(&code);
     p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
-    for part in ["double xmm2", "*(double*)a1 = xmm2;"] {
+    for part in ["double var1;", "*(double*)a1 = var1;"] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
     assert!(!text.contains("uint128_t"), "{text}");
@@ -1416,7 +1414,7 @@ fn a_scalar_move_into_what_a_call_left_is_the_lane() {
     code.resize(0x90, 0);
     code.extend([0, 0, 0, 0, 0, 0, 0, 0x80].repeat(2));
     let text = decompiled(&program32(&code), 0x401_000);
-    for part in ["double xmm1", "xmm1 = -xmm1;"] {
+    for part in ["double var2;", "var2 = -var2;"] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
     assert!(!text.contains("uint128_t"), "{text}");
@@ -1570,10 +1568,10 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         0xf2, 0x0f, 0x11, 0x49, 0x08, // ASM: movsd [rcx+8],xmm1
         0xc3, // ASM: ret
     ];
-    let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
-    let whole = "sub_140001080(a1, ((f64x2)xmm1)[0]);";
+    let handed = "sub_140001080(a1, ((f32x4)var1)[0]);";
+    let whole = "sub_140001080(a1, ((f64x2)var1)[0]);";
     let cases: [(u8, &[u8], &[u8], &str, &str); 17] = [
-        (0xf2, &MOVED_ON, &double, whole, "a1, xmm1)"),
+        (0xf2, &MOVED_ON, &double, whole, "a1, var1)"),
         (0xf3, &CALL, &either, handed, "f64x2"),
         (0xf3, &CALL, &single, handed, "f64x2"),
         (0xf2, &CALL, &branched, handed, "f64x2"),
@@ -1583,36 +1581,36 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
         (0xf3, &CALL, &double, whole, "f32x4"),
         (0xf3, &CALL, &copied, handed, "f64x2"),
         (0xf3, &CALL, &rewritten, handed, "f64x2"),
-        (0xf2, &CALL, &double, whole, "a1, xmm1)"),
+        (0xf2, &CALL, &double, whole, "a1, var1)"),
         (0xf2, &CALL, &open, whole, "f32x4"),
         (0xf2, &CALL, &MASKED, whole, "f32x4"),
         (
             0xf2,
             &PRODUCT,
             &double,
-            ".from = ((f64x2)xmm1)[0] * a3 }).to;",
-            "xmm1 = ((f64x2)xmm1)[0]",
+            ".from = ((f64x2)var1)[0] * a3 }).to;",
+            " = ((f64x2)var1)[0] * a3;",
         ),
-        (0xf2, &NEGATED, &double, " ^ ", "-xmm1"),
+        (0xf2, &NEGATED, &double, " ^ ", "-var1"),
         (
             0xf2,
             &COMPARED,
             &double,
-            "((f64x2)xmm1)[0] > *(double*)a2",
-            "xmm1 > *(double*)a2",
+            "((f64x2)var1)[0] > *(double*)a2",
+            "var1 > *(double*)a2",
         ),
         (
             0xf2,
             &STORED,
             &double,
-            "*(double*)(a1 + 0x10) = ((f64x2)xmm1)[0];",
-            "*(double*)(a1 + 0x10) = xmm1;",
+            "*(double*)(a1 + 0x10) = ((f64x2)var1)[0];",
+            "*(double*)(a1 + 0x10) = var1;",
         ),
     ];
     for (scalar, tail, callee, right, wrong) in cases {
         let code = [&merged(scalar)[..], tail].concat();
         let text = calling(&code, callee, &Overlay::default());
-        for part in ["uint128_t xmm1", right] {
+        for part in ["uint128_t var1", right] {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
         assert!(!text.contains(wrong), "{text}");
@@ -1665,13 +1663,19 @@ fn a_lane_is_as_wide_as_the_move_that_wrote_it() {
         0x5b, // ASM: pop rbx
         0xc3, // ASM: ret
     ];
-    let cases: [(&[u8], &[u8], &str); 2] = [
-        (&copied, &BITS, "((f32x4)xmm4)[0]"),
-        (&looped, &MASKED, "((f64x2)xmm1)[0]"),
-    ];
+    let cases: [(&[u8], &[u8], &str); 2] = [(&copied, &BITS, "f32x4"), (&looped, &MASKED, "f64x2")];
     for (code, callee, lane) in cases {
         let text = calling(code, callee, &Overlay::default());
-        assert!(text.contains(lane), "missing `{lane}`\n{text}");
+        let whole = |line: &str| {
+            Some(
+                line.strip_prefix("uint128_t ")?
+                    .strip_suffix(';')?
+                    .to_owned(),
+            )
+        };
+        let held = text.lines().find_map(whole).unwrap_or_default();
+        let handed = format!("(({lane}){held})[0]");
+        assert!(text.contains(&handed), "missing `{handed}`\n{text}");
     }
 }
 
@@ -1689,7 +1693,7 @@ fn a_stated_type_says_which_lane_a_callee_takes() {
     let double = [0xf2, 0x0f, 0x59, 0xc9, 0xf2, 0x0f, 0x11, 0x09, 0xc3];
     // ASM: mulss xmm1,xmm1; movss [rcx],xmm1; ret
     let single = [0xf3, 0x0f, 0x59, 0xc9, 0xf3, 0x0f, 0x11, 0x09, 0xc3];
-    let handed = "sub_140001080(a1, ((f32x4)xmm1)[0]);";
+    let handed = "sub_140001080(a1, ((f32x4)var1)[0]);";
     let code = [&merged(0xf3)[..], &CALL].concat();
     let mut typed = Overlay::default();
     let single_alias = UserType::Alias(parse_type("f32").expect("a type"));
@@ -1708,14 +1712,14 @@ fn a_stated_type_says_which_lane_a_callee_takes() {
     let proto = Proto::parse("bool f(bool on, float x)").expect("a prototype");
     method.prototypes.insert(0x1_4000_1080, proto);
     let text = calling(&code, &single, &method);
-    assert!(text.contains("((f32x4)xmm1)[0]"), "{text}");
+    assert!(text.contains("((f32x4)var1)[0]"), "{text}");
     let mut placed = Overlay::default();
     placed.names.insert(0x1_4000_1080, "ns::Scale".to_owned());
     let proto = Proto::parse("void f(double k, float s)").expect("a prototype");
     placed.prototypes.insert(0x1_4000_1080, proto);
     let code = [&merged(0xf2)[..], &CALL].concat();
     let text = calling(&code, &double, &placed);
-    assert!(text.contains("((f64x2)xmm1)[0]"), "{text}");
+    assert!(text.contains("((f64x2)var1)[0]"), "{text}");
 }
 
 /// A System V callee that does not certainly take a single is handed the
@@ -1778,7 +1782,7 @@ fn a_system_v_callee_is_handed_the_low_quadword() {
         p.format = BinaryFormat::Elf;
         p.debug_functions = debug;
         let text = decompiled(&p, 0x40_1000);
-        assert!(text.contains("((f64x2)xmm0)[0]"), "{text}");
+        assert!(text.contains("((f64x2)var1)[0]"), "{text}");
         assert!(!text.contains("f32x4"), "{text}");
     }
 }

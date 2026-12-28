@@ -882,7 +882,7 @@ fn an_arm64_dword_second_result_is_cut_to_its_width() {
     let (p, a, _) = decompiled_words(&words);
     let entry = p.entry.expect("entry") + 0x14;
     let text = decompile(&p, &a, &Overlay::default(), entry).expect("decompiles");
-    let set = text.lines().find(|l| l.trim_start().starts_with("x1 = "));
-    let cut = |l: &str| l.contains("& 0xffffffff") || l.contains("(uint32_t)(");
-    assert!(set.is_some_and(cut), "{text}");
+    for line in ["uint32_t x1;", "x1 = a1 + 1;"] {
+        assert!(text.lines().any(|l| l == line), "missing `{line}`\n{text}");
+    }
 }

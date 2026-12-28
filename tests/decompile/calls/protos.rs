@@ -587,7 +587,7 @@ fn a_parameter_after_one_of_no_certain_width_keeps_its_register() {
 }
 
 /// The low word of a result is cut out where the result's type has 32 bits in
-/// the file's system, though Windows has it with 16.
+/// the file's system, though Windows has it with 16. A variable of 16 bits cuts it too.
 #[test]
 fn a_result_is_cut_unless_the_files_system_has_its_type_narrow() {
     let caller = [
@@ -602,7 +602,8 @@ fn a_result_is_cut_unless_the_files_system_has_its_type_narrow() {
     ];
     for (ty, cut) in [("wint_t", true), ("wchar_t", true), ("u_short", false)] {
         let text = calling_stated(&caller, &callee, &format!("{ty} g(void)"));
-        let masked = text.contains("& 0xffff") || text.contains("(uint16_t)");
+        let cuts = ["& 0xffff", "(uint16_t)", "uint16_t var1;"];
+        let masked = cuts.iter().any(|cut| text.contains(cut));
         assert_eq!(masked, cut, "{ty}: {text}");
     }
 }

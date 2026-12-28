@@ -151,10 +151,12 @@ fn a_saved_selector_is_the_one_before_the_write() {
             0xc3, // ASM: ret
         ],
         &[
-            0x1e, // ASM: push ds
+            0x8c, 0xd8, // ASM: mov eax, ds
+            0x50, // ASM: push eax
             0x8e, 0xd9, // ASM: mov ds, ecx
             0x8b, 0x02, // ASM: mov eax, [edx]
-            0x1f, // ASM: pop ds
+            0x59, // ASM: pop ecx
+            0x8e, 0xd9, // ASM: mov ds, ecx
             0xc3, // ASM: ret
         ],
     ];

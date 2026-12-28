@@ -108,7 +108,8 @@ fn a_sign_extended_compare_outlives_the_store_of_its_low_dword() {
     let p = program64(&code);
     replayed(&p);
     let text = runs_agree(&p, 0x1_4000_1000);
-    assert!(text.contains("(int32_t)a1 < a2"), "{text}");
+    assert!(text.contains("(int32_t a1, uint64_t a2)"), "{text}");
+    assert!(text.contains("if ((uint64_t)a1 < a2) {"), "{text}");
 }
 
 /// A value read whole stays itself where a register keeps only its low dword.
@@ -333,8 +334,9 @@ fn a_switch_on_a_dword_reads_the_register_that_keeps_it() {
     let p = program64_with_data(&code, &crate::rel32_entries(0x1_4000_2000, &arms));
     replayed(&p);
     let text = runs_agree(&p, 0x1_4000_1000);
-    let named = |l: &str| l.contains("switch (") && l.contains("r11");
-    assert!(text.lines().any(named), "{text}");
+    for part in ["uint32_t var1;", "var1 = a1 + a2;", "switch (var1) {"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
 }
 
 /// A frame read through an index that may wrap the address space reads

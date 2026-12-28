@@ -1017,15 +1017,10 @@ fn a_cut_stays_where_a_type_of_the_signature_may_have_64_bits() {
         &[0x8d, 0x04, 0x37, 0xc3],             // ASM: lea eax,[rdi+rsi]; ret
     );
     for (code, proto, kept, input) in [
-        (
-            carries,
-            "DWORD f(uint32_t a1)",
-            "(uint64_t)a1",
-            "0xffffffff",
-        ),
+        (carries, "DWORD f(uint32_t)", "(uint64_t)a1", "0xffffffff"),
         (
             wraps,
-            "uint64_t f(ULONG a1, ULONG a2)",
+            "uint64_t f(ULONG, ULONG)",
             "& 0xffffffff",
             "0xffffffff,1",
         ),

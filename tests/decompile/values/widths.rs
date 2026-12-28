@@ -274,7 +274,10 @@ fn a_load_beside_the_name_of_a_low_address_takes_no_cast() {
     let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
     p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1000);
-    assert!(text.contains("*(int32_t*)a1 + &g64_4040"), "{text}");
+    assert!(
+        text.contains("*(int32_t*)a1 + (uintptr_t)&g64_4040"),
+        "{text}"
+    );
     assert!(!text.contains("(int64_t)"), "{text}");
 }
 
@@ -1161,9 +1164,9 @@ fn with_signed_fields(p: &Program, entry: u64, proto: &str) -> String {
     let item = [
         (4, "kind", "Kind"),
         (8, "tag", "char"),
-        (0x10, "hits", "uint32_t"),
+        (0x10, "hits", "u32"),
     ];
-    let slot = [(8, "wide", "uint64_t")];
+    let slot = [(8, "wide", "u64")];
     for (name, fields) in [("Item", &item[..]), ("Slot", &slot[..])] {
         let fields: Vec<_> = fields
             .iter()
@@ -1181,7 +1184,7 @@ fn with_signed_fields(p: &Program, entry: u64, proto: &str) -> String {
 /// keeps the load's type where the line shows the sign, and only there.
 #[test]
 fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
-    let proto = "uint64_t f(Item *a1)";
+    let proto = "uint64_t f(Item *)";
     let cases: [(&[u8], &str); 4] = [
         (
             &[0x8b, 0x41, 0x04, 0xd1, 0xe8, 0xc3], // ASM: mov eax,[rcx+4]; shr eax,1; ret
@@ -1242,7 +1245,7 @@ fn a_field_moved_into_a_test_is_read_as_its_variable() {
     counted[10] = 0x10; // ASM: mov eax,[rcx+0x10]
     let mut equal = tested.clone();
     equal[18] = 0x75; // ASM: jne 0x1b
-    let numbered = "uint32_t f(Item *a1, uint32_t a2)";
+    let numbered = "uint32_t f(Item *, uint32_t)";
     let named = "uint32_t f(Item *item, uint32_t other)";
     for (proto, code, want) in [
         (
@@ -1280,7 +1283,7 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     handed_on.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
     let cases: [(&str, &[u8], &str); 5] = [
         (
-            "void f(Item *a1)",
+            "void f(Item *)",
             &[
                 0x0f, 0xb6, 0x41, 0x08, // ASM: movzx eax,byte [rcx+8]
                 0x89, 0x41, 0x10, 0xc3, // ASM: mov [rcx+0x10],eax; ret
@@ -1288,7 +1291,7 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
             "a1->hits = (uint8_t)a1->tag;",
         ),
         (
-            "void f(Item *a1, Slot *a2)",
+            "void f(Item *, Slot *)",
             &[
                 0x8b, 0x41, 0x04, // ASM: mov eax,[rcx+4]
                 0x48, 0x89, 0x42, 0x08, 0xc3, // ASM: mov [rdx+8],rax; ret
@@ -1296,16 +1299,16 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
             "a2->wide = (uint32_t)a1->kind;",
         ),
         (
-            "void f(Slot *a1, Item *a2)",
+            "void f(Slot *, Item *)",
             &[
                 0x8b, 0x42, 0x04, // ASM: mov eax,[rdx+4]
                 0x48, 0x89, 0x41, 0x08, 0xc3, // ASM: mov [rcx+8],rax; ret
             ],
             "a1->wide = (uint32_t)a2->kind;",
         ),
-        ("uint64_t f(Item *a1)", &handed_on, "((uint8_t)a1->tag)"),
+        ("uint64_t f(Item *)", &handed_on, "((uint8_t)a1->tag)"),
         (
-            "uint32_t f(Item *a1)",
+            "uint32_t f(Item *)",
             &[0x8b, 0x41, 0x04, 0xc3], // ASM: mov eax,[rcx+4]; ret
             "return a1->kind;",
         ),
@@ -1316,7 +1319,7 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     }
     let cases: [(&str, &[u8], &str); 2] = [
         (
-            "uint32_t f(Item *a1, int a2)",
+            "uint32_t f(Item *, int)",
             &[
                 0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
                 0x8b, 0x40, 0x04, // ASM: mov eax,[eax+4]
@@ -1327,7 +1330,7 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
             "(uint32_t)a1->kind & 0xff",
         ),
         (
-            "uint64_t f(Item *a1)",
+            "uint64_t f(Item *)",
             &[
                 0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
                 0x8b, 0x40, 0x04, // ASM: mov eax,[eax+4]

@@ -121,7 +121,7 @@ fn the_last_sum_of_a_reduction_is_a_double() {
     for code in through {
         let text = decompiled(&program64(code), 0x1_4000_1000);
         assert!(text.contains("double"), "{text}");
-        for part in ["movsd(", "uint128_t xmm1"] {
+        for part in ["movsd(", "uint128_t var"] {
             assert!(!text.contains(part), "`{part}`\n{text}");
         }
     }
@@ -142,10 +142,10 @@ fn a_sum_in_a_register_stored_by_a_later_block_is_declared_whole() {
         0xc3, // ASM: ret
     ]);
     let text = decompiled(&p, 0x1_4000_1000);
-    for part in ["uint128_t xmm1", "movsd(", "*(uint128_t*)a1 = xmm1;"] {
+    for part in ["uint128_t var1", "var1 = movsd(", "*(uint128_t*)a1 = var1;"] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
-    assert!(!text.contains("double xmm1"), "{text}");
+    assert!(!text.contains("double var"), "{text}");
     replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
 }
 

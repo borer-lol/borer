@@ -1285,10 +1285,14 @@ fn a_call_through_a_sum_groups_the_sum() {
         (
             raw::image(Arch::Arm64, &words, &[]),
             0x40_1000,
-            "(*(a1 + 16))(",
+            "(void))(a1 + 16))(",
         ),
-        (a32(0x8000, Code::Arm(&on_a32)), 0x8000, "(*(a1 + 8))("),
-        (rv(&assemble(&on_rv64), Arch::RiscV64), AT, "(*(a1 + 8))("),
+        (a32(0x8000, Code::Arm(&on_a32)), 0x8000, "(void))(a1 + 8))("),
+        (
+            rv(&assemble(&on_rv64), Arch::RiscV64),
+            AT,
+            "(void))(a1 + 8))(",
+        ),
     ] {
         let text = decompiled(&p, at);
         assert!(text.contains(want), "{want}: {text}");
