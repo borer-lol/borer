@@ -11,7 +11,7 @@ use borer_engine::analysis::Analysis;
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 
 use super::a32::thumb_image;
-use super::{measured, serial};
+use super::{assert_scales, measured, serial, timed};
 
 /// Where the code maps.
 const CODE: u32 = 0x1000;
@@ -259,4 +259,27 @@ fn switches_on_a_refused_table_are_charged_for_it() {
     refused(&riscv(4), &riscv(200), 9);
     let thumb = |n| thumb_switches(n, |_| 0xffff);
     refused(&thumb(4), &thumb(285), 4);
+}
+
+/// A walk of jumps that each load through a register nothing writes takes
+/// time in proportion to them, up to as many as one walk decodes.
+///
+/// Each once decoded the 4,096 instructions before it for that write: 171
+/// times the jumps then cost over 800 times the decodes.
+#[test]
+fn jumps_through_a_register_nothing_writes_take_linear_time() {
+    let _held = serial();
+    assert_scales("jumps", 511, 171, 380, |jumps| {
+        let unit = [
+            0x74, 0x05, // ASM: je next
+            0x8b, 0x04, 0x83, // ASM: mov eax, [ebx+eax*4]
+            0xff, 0xe0, // ASM: jmp eax
+        ];
+        let mut code = unit.repeat(jumps);
+        code.extend([0xc3; 4]); // ASM: ret
+        let p = image(Arch::X86, code, |_| vec![0; 4]);
+        let (a, took) = timed(|| Analysis::compute(&p));
+        assert!(a.function(CODE.into()).is_some(), "the entry is kept");
+        took
+    });
 }
