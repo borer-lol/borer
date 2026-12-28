@@ -2,7 +2,9 @@
 //! lines and the declarations before the first blank line.
 
 use super::*;
+use crate::analysis::decompile::data_model::DataModel;
 use crate::analysis::decompile::fields::read_layouts;
+use crate::analysis::decompile::signature::{integer_params, printed};
 
 /// The key [`Types`] holds the result type under, which names no variable.
 pub(in crate::analysis::decompile) const RESULT: &str = "return";
@@ -11,22 +13,26 @@ pub(in crate::analysis::decompile) const RESULT: &str = "return";
 /// lines size, and the function's result.
 pub(in crate::analysis::decompile) type Types = BTreeMap<String, CTy>;
 
-/// Reads the types a text's header gives.
+/// Reads the types a text's header gives, an integer parameter's by the
+/// typedefs and the data model of the file where they settle it.
 ///
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
-/// * `word` - The machine word in bits.
+/// * `model` - What the names of the types mean.
 ///
 /// # Errors
 ///
 /// When a declaration does not read.
-pub(in crate::analysis::decompile) fn types(text: &str, word: u8) -> Result<Types, String> {
+pub(in crate::analysis::decompile) fn types(
+    text: &str,
+    model: DataModel<'_>,
+) -> Result<Types, String> {
     let (all, body) = lines(text);
     let head = all.get(..body).unwrap_or_default();
     let mut out = Types::new();
     let mut read = Header::default();
-    read.declare(head, word)?;
+    read.declare(head, model.word)?;
     for (name, ty, _) in read.declared {
         let array = read.arrays.contains(&name);
         out.insert(name, if array { ty.to() } else { ty });
@@ -38,8 +44,9 @@ pub(in crate::analysis::decompile) fn types(text: &str, word: u8) -> Result<Type
             out.insert(field, width.ty);
         }
     }
-    if let Ok(signature) = printed(text, word) {
+    if let Ok(signature) = printed(text, model.word) {
         out.extend(signature.params);
+        out.extend(integer_params(text, model));
         out.extend(signature.ret.map(|ty| (RESULT.to_owned(), ty)));
     }
     Ok(out)

@@ -267,7 +267,7 @@ fn the_library_s_constants_are_defined() {
 /// When a typedef is left undefined or a variable's name is defined.
 #[test]
 fn the_debug_typedefs_a_text_spells_are_defined() {
-    let typedefs: BTreeMap<String, String> = [
+    let typedefs: BTreeMap<String, Option<String>> = [
         ("z_streamp", "z_stream *"),
         ("z_stream", "struct z_stream_s"),
         ("z_stream_s", "int"),
@@ -277,7 +277,7 @@ fn the_debug_typedefs_a_text_spells_are_defined() {
         ("code_t", "enum code_e"),
     ]
     .into_iter()
-    .map(|(n, t)| (n.to_owned(), t.to_owned()))
+    .map(|(n, t)| (n.to_owned(), Some(t.to_owned())))
     .collect();
     let text = "// signature: code_t f(z_streamp strm, char *buffer, size_t n)\n\
                 uLong var1;\n\

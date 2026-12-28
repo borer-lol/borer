@@ -512,7 +512,7 @@ fn library_items(
     text: &str,
     used: &[String],
     format: crate::program::BinaryFormat,
-    typedefs: &BTreeMap<String, String>,
+    typedefs: &crate::dwarf::Typedefs,
     ix: &Index,
     own: &str,
     decls: &mut BTreeMap<String, Declared>,
@@ -563,7 +563,7 @@ fn library_items(
         }
         let ty = if let Some(t) = crate::analysis::typelib::type_definition(&w, format) {
             Some(CTy::parse(t))
-        } else if let Some(t) = typedefs.get(&w).filter(|_| !standard_type(&w)) {
+        } else if let Some(Some(t)) = typedefs.get(&w).filter(|_| !standard_type(&w)) {
             let t = if t.starts_with("enum ") { "int" } else { t };
             pending.extend(untagged(words(t)).into_iter().rev());
             Some(CTy::Named(t.to_owned()))
@@ -848,7 +848,7 @@ fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> 
 fn stated_words(t: &crate::analysis::protos::CType, program: &Program) -> Option<Vec<String>> {
     let known = |w: &str| {
         crate::analysis::typelib::type_definition(w, program.format).is_some()
-            || program.debug_typedefs.contains_key(w)
+            || (program.debug_typedefs.get(w)).is_some_and(Option::is_some)
     };
     let tagged = t
         .base

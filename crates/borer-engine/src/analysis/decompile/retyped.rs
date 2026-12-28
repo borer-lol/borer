@@ -21,8 +21,10 @@ use std::rc::Rc;
 
 use super::Pass;
 use super::ctext::named_type;
+use super::data_model::DataModel;
 use super::interp::header::{self, RESULT, Types};
 use super::line::tokens;
+use crate::dwarf::Typedefs;
 use crate::program::{BinaryFormat, Program};
 
 /// One line a pass retyped.
@@ -56,6 +58,28 @@ struct Recorder {
     body: Vec<String>,
     /// The lines retyped.
     lines: Vec<Retyped>,
+    /// The typedefs of the image's debug information.
+    typedefs: Typedefs,
+}
+
+impl Recorder {
+    /// Reads the types a text's header gives ([`header::types`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - A decompiled function.
+    ///
+    /// # Panics
+    ///
+    /// When a declaration does not read.
+    fn types(&self, text: &str) -> Types {
+        let model = DataModel {
+            word: self.next.word,
+            format: self.next.format,
+            typedefs: Some(&self.typedefs),
+        };
+        header::types(text, model).expect("the header reads")
+    }
 }
 
 thread_local! {
@@ -81,7 +105,12 @@ fn recorded(program: &Program, f: impl FnOnce()) -> Vec<Retyped> {
         new: None,
     };
     let (body, lines) = (Vec::new(), Vec::new());
-    RECORDER.set(Some(Recorder { next, body, lines }));
+    RECORDER.set(Some(Recorder {
+        next,
+        body,
+        lines,
+        typedefs: program.debug_typedefs.clone(),
+    }));
     f();
     let mut lines = RECORDER.take().map_or_default(|r| r.lines);
     if let Some(last) = lines.last().map(|l| Rc::clone(&l.now)) {
@@ -110,7 +139,7 @@ pub(super) fn enter(pass: Pass, text: &str) {
     RECORDER.with_borrow_mut(|r| {
         if let Some(r) = r {
             r.next.pass = pass;
-            r.next.was = Rc::new(types(text, r.next.word));
+            r.next.was = Rc::new(r.types(text));
             let (_, at) = header::lines(text);
             r.body = text.lines().skip(at).map(str::to_owned).collect();
         }
@@ -135,7 +164,7 @@ pub(super) fn note(typed: &[(String, &'static str)], lines: &[String]) {
         };
         let text = lines.join("\n");
         let (word, was) = (r.next.word, Rc::clone(&r.next.was));
-        let mut now = types(&text, word);
+        let mut now = r.types(&text);
         let typed = typed.iter();
         now.extend(typed.filter_map(|(n, ty)| Some((n.clone(), named_type(ty, word)?))));
         let (_, at) = header::lines(&text);
@@ -178,18 +207,4 @@ pub(super) fn split(left: usize, lines: &[String]) {
             r.body.splice(at..=at, lines.iter().cloned());
         }
     });
-}
-
-/// Reads the types a text's header gives ([`header::types`]).
-///
-/// # Arguments
-///
-/// * `text` - A decompiled function.
-/// * `word` - The machine word in bits.
-///
-/// # Panics
-///
-/// When a declaration does not read.
-fn types(text: &str, word: u8) -> Types {
-    header::types(text, word).expect("the header reads")
 }

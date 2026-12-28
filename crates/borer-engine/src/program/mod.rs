@@ -372,8 +372,8 @@ pub struct Program {
     /// to, by stating the same entry as a user type.
     pub debug_types: BTreeMap<String, crate::analysis::utypes::UserType>,
     /// The typedefs the debug information states, by name, with the C
-    /// type each stands for ([`crate::dwarf::Debug::typedefs`]).
-    pub debug_typedefs: BTreeMap<String, String>,
+    /// type each stands for where it has one ([`crate::dwarf::Typedefs`]).
+    pub debug_typedefs: crate::dwarf::Typedefs,
     /// The variables of static storage the debug information states, as
     /// [`crate::dwarf::Debug::globals`] orders them: a fact the file
     /// states, which types the globals a decompiled text reads.

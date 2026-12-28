@@ -706,7 +706,8 @@ fn shifted_parameter(format: BinaryFormat, ty: &str) -> String {
     ]);
     p.format = format;
     for (name, to) in [("uInt", "unsigned int"), ("uLong", "unsigned long")] {
-        p.debug_typedefs.insert(name.to_owned(), to.to_owned());
+        p.debug_typedefs
+            .insert(name.to_owned(), Some(to.to_owned()));
     }
     p.debug_functions.push(Subprogram {
         low_pc: super::ENTRY,

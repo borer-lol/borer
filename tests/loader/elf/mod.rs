@@ -1140,7 +1140,7 @@ fn debug_names_cannot_forge_a_line() {
         (&x.name, x.type_name.as_ref()),
         (&format!("x{ESCAPED}"), Some(&spelled))
     );
-    assert_eq!(p.debug_typedefs.get("T"), Some(&spelled));
+    assert_eq!(p.debug_typedefs.get("T"), Some(&Some(spelled.clone())));
     assert_eq!(
         p.debug_globals.first().and_then(|g| g.type_name.as_ref()),
         Some(&spelled)
@@ -1223,6 +1223,72 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the function decompiles");
     assert!(!text.contains("forged"), "{text}");
+}
+
+/// Returns the text of a function that shifts its `value_type n` in 64 bits.
+///
+/// Abbreviations: 1 a base type, 2 a typedef, 3 a subprogram with children, 4 a
+/// parameter. The function is in the first unit.
+///
+/// # Arguments
+///
+/// * `meanings` - The type each unit gives `value_type`.
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that does not parse has no useful recovery"
+)]
+fn shifted_value(meanings: [&str; 2]) -> String {
+    let abbrev = vec![
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00,
+        0x00, 0x03, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49, 0x13, 0x00, 0x00, 0x04, 0x05, 0x00,
+        0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    let place = |dies: &[u8]| u32::try_from(12 + dies.len()).expect("fits").to_le_bytes();
+    let [mut first, second] = meanings.map(|meaning| {
+        let mut dies = named_die(0x01, meaning.as_bytes(), false);
+        dies.extend(named_die(0x02, b"value_type", false));
+        dies.extend_from_slice(&12u32.to_le_bytes());
+        dies
+    });
+    let typedef = 12 + u32::try_from(meanings[0].len()).expect("fits") + 2;
+    let result = place(&first);
+    first.extend(named_die(0x01, b"uint64_t", false));
+    first.extend(named_die(0x03, b"shifted", false));
+    first.extend_from_slice(&0x1000u64.to_le_bytes());
+    first.extend_from_slice(&result);
+    first.extend(named_die(0x04, b"n", false));
+    first.extend_from_slice(&typedef.to_le_bytes());
+    first.push(0x00);
+    let code = vec![
+        0x89, 0xf8, // ASM: mov eax, edi
+        0x48, 0xc1, 0xe0, 0x08, // ASM: shl rax, 8
+        0xc3, // ASM: ret
+    ];
+    let p = units_elf(code, abbrev, &[&first, &second]);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the function decompiles");
+    assert!(text.contains("(value_type n)"), "{text}");
+    text
+}
+
+/// A parameter of a typedef two units define with two types keeps the mask that
+/// cuts it to 32 bits, in either order, and one both define alike is cast.
+#[test]
+fn a_parameter_of_a_typedef_with_two_types_keeps_its_mask() {
+    for (meanings, line) in [
+        (["unsigned int", "unsigned int"], "return (uint64_t)n << 8;"),
+        (
+            ["unsigned int", "unsigned long"],
+            "return (n & 0xffffffff) << 8;",
+        ),
+        (
+            ["unsigned long", "unsigned int"],
+            "return (n & 0xffffffff) << 8;",
+        ),
+    ] {
+        let text = shifted_value(meanings);
+        assert!(text.contains(line), "{meanings:?}: {text}");
+    }
 }
 
 /// A definition named through its declaration states nothing about its
