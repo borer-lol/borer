@@ -476,7 +476,7 @@ impl Exec<'_, '_> {
                             && self.holds_float(instr.op1_register(), &v) =>
                     {
                         let wide = matches!(mn, Mnemonic::Movq | Mnemonic::Vmovq);
-                        bitcast(v, if wide { Ty::U64 } else { Ty::U32 })
+                        self.float_as_bits(v, if wide { Ty::U64 } else { Ty::U32 })
                     }
                     Mnemonic::Movd | Mnemonic::Vmovd
                         if instr.op0_kind() == OpKind::Register
