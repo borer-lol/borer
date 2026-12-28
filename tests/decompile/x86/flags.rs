@@ -1062,6 +1062,25 @@ fn a_bit_test_leaves_the_overflow_undecided_past_its_branch() {
     assert!(text.contains("flags_o("), "{text}");
 }
 
+/// A range test joined to a bit test reads as the values it lists where the
+/// block after the bit test reads the flags too.
+#[test]
+fn a_bit_test_whose_flags_are_read_again_lists_its_members() {
+    let text = dc64(&[
+        0x83, 0xf9, 0x1c, // ASM: cmp ecx, 28
+        0x77, 0x0a, // ASM: ja out
+        0xb8, 0x04, 0x00, 0x41, 0x01, // ASM: mov eax, 0x1410004
+        0x0f, 0xa3, 0xc8, // ASM: bt eax, ecx
+        0x72, 0x03, // ASM: jb listed
+        0x31, 0xc0, 0xc3, // ASM: out: xor eax, eax; ret
+        0x0f, 0x92, 0xc0, // ASM: listed: setb al
+        0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax, al; ret
+    ]);
+    for member in ["= 2 ", "= 16 ", "= 22 ", "= 24)"] {
+        assert!(text.contains(member), "{member}: {text}");
+    }
+}
+
 /// `cmovo` of all ones after `mul` is the saturating product: a multiply
 /// sets the carry and the overflow alike.
 #[test]

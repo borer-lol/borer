@@ -884,7 +884,9 @@ fn range_test(c: &expr::Cond, inverted: bool) -> Option<(&Expr, u8, u64, bool)> 
 /// whether the condition holds when the bit is set; `None` for any other
 /// condition.
 fn bit_test(c: &expr::Cond, inverted: bool) -> Option<(&Expr, u64, u64, bool)> {
-    let Flags::Carry(Expr::Bin(expr::Op::And, shifted, one)) = &c.flags else {
+    let (Flags::Carry(Expr::Bin(expr::Op::And, shifted, one))
+    | Flags::Truth(Expr::Bin(expr::Op::And, shifted, one), Cc(ConditionCode::b))) = &c.flags
+    else {
         return None;
     };
     let (Expr::Bin(expr::Op::Shr(_), set, index), Expr::Const(1)) =
