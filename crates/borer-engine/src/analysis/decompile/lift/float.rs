@@ -1253,7 +1253,8 @@ impl Exec<'_, '_> {
     /// Where something reads the destination above its low quadword and the
     /// register they come from may hold bits there, the move is a call that names
     /// both ([`Exec::holds_upper`]), and the text declares the register whole.
-    /// Else the lane is the value.
+    /// Else the lane is the value. A move of one register's lane over that
+    /// register's own bits is a copy.
     ///
     /// A register the function returns a float in keeps the float's type, as a
     /// `return` names the register.
@@ -1268,13 +1269,18 @@ impl Exec<'_, '_> {
             _ => Ty::F64,
         };
         let from = instr.op_count() - 2;
+        let (kept, moved) = (instr.op_register(from), instr.op_register(from + 1));
         let upper = self.val(instr, from);
         let src = self.val(instr, from + 1);
         let legacy = from == 0 && keeps_vector(&upper);
         let read = self.ctx.lanes.reads_upper(instr.op0_register()) && !self.callers_own(&upper);
-        if !(legacy || read && self.holds_upper(instr.op_register(from), &upper)) {
+        if !(legacy || read && self.holds_upper(kept, &upper)) {
             let lane = scalar_lane(self.whole_lane(src, ty.bits()), ty);
             self.write_scalar_lane(instr, lane, ty, &upper);
+            return;
+        }
+        if kept == moved {
+            self.write_op0(instr, upper);
             return;
         }
         let returned =

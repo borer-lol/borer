@@ -1287,6 +1287,23 @@ fn a_scalar_move_keeps_the_high_lane_of_a_system_v_parameter() {
     assert!(text.contains("*(uint128_t*)a1 = vmovsd(a2, a3);"), "{text}");
 }
 
+/// A scalar move that takes the lane and the bits above it from one register
+/// is a copy of that register.
+#[test]
+fn a_scalar_move_of_one_register_twice_is_a_copy() {
+    let text = decompiled(
+        &program64(&[
+            0xc5, 0xf8, 0x51, 0x1a, // ASM: vsqrtps xmm3,[rdx]
+            0xc5, 0xe3, 0x10, 0xcb, // ASM: vmovsd xmm1,xmm3,xmm3
+            0x0f, 0x29, 0x09, // ASM: movaps [rcx],xmm1
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains("*(uint128_t*)a1 = vsqrtps("), "{text}");
+    assert!(!text.contains("vmovsd("), "{text}");
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///
