@@ -1,8 +1,9 @@
 //! Accesses through a frame address a stack slot holds: the slots they may
 //! touch are written out before them, and no other.
 
-use borer_engine::analysis::Analysis;
-use borer_engine::program::Arch;
+use borer_engine::analysis::render::run_tsv;
+use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::program::{Arch, Program};
 
 use super::overlaps::{lifted, lifted_words, ordered};
 use crate::decompiled::{program64, replays_clean, runs_agree};
@@ -175,6 +176,79 @@ fn past_a_fill_of_a_pointer(fill: &[u8], callee: &[u8]) -> Vec<u8> {
         0xc3, // ASM: ret
     ];
     [&start[..], fill, &end, callee].concat()
+}
+
+/// Checks that the text prints the store of one before the one through the
+/// pointer, returns the local, and does on one input what the machine does.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `input` - The arguments, as [`run_tsv`] reads them.
+///
+/// # Panics
+///
+/// When it does not.
+#[expect(clippy::expect_used, reason = "a run that does not start is a failure")]
+fn returns_the_local_on(p: &Program, input: &str) {
+    let text = lifted(p, 0x1_4000_1000);
+    ordered(&text, "local_8 = 1;", " = 2;");
+    assert!(text.contains("return local_8;"), "{text}");
+    let spec = format!("0x140001000/{input}");
+    let runs = run_tsv(p, &Analysis::compute(p), &Overlay::default(), &spec).expect("runs");
+    let row = runs.lines().find(|l| !l.starts_with('#'));
+    let verdict = row.and_then(|l| l.split('\t').next_back());
+    assert_eq!(verdict, Some("agrees"), "{text}\n{runs}");
+}
+
+/// A store on one path, or one whose index reaches the slot, may leave a number
+/// there as a call does, copied through a float register as well.
+#[test]
+fn a_store_that_may_reach_a_pointer_may_leave_a_number() {
+    let on_one_path = [
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x05, // ASM: je 0x140001018
+        0x48, 0x89, 0x54, 0x24, 0x28, // ASM: mov [rsp+0x28],rdx
+    ];
+    let indexed = [0x48, 0x89, 0x54, 0xcc, 0x20]; // ASM: mov [rsp+rcx*8+0x20],rdx
+    let float = [
+        0xf2, 0x0f, 0x10, 0x02, // ASM: movsd xmm0,[rdx]
+        0xf2, 0x0f, 0x11, 0x44, 0xcc, 0x20, // ASM: movsd [rsp+rcx*8+0x20],xmm0
+    ];
+    let cases: [(&[u8], &str); 3] = [
+        (&on_one_path, "1,8"),
+        (&indexed, "1,8"),
+        (&float, "1,hex:0800000000000000"),
+    ];
+    for (fill, input) in cases {
+        returns_the_local_on(&program64(&past_a_fill_of_a_pointer(fill, &[])), input);
+    }
+}
+
+/// The distance to a pointer a slot holds, added to a loaded pointer, is an
+/// address too.
+#[test]
+fn a_length_from_a_slot_added_to_a_loaded_pointer_reaches_the_frame() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x74, 0x0a, // ASM: je 0x140001020
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x0a, // ASM: mov rcx,[rdx]
+        0x48, 0xc7, 0x44, 0x24, 0x38, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x38],1
+        0x48, 0x8d, 0x44, 0x24, 0x38, // ASM: lea rax,[rsp+0x38]
+        0x48, 0x2b, 0x44, 0x24, 0x28, // ASM: sub rax,[rsp+0x28]
+        0x48, 0xc7, 0x04, 0x01, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rcx+rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x48, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rdx],0
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    returns_the_local_on(&p, "0,out:8");
 }
 
 /// A wider store or a copy over the slot leaves no address there: what is

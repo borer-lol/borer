@@ -558,8 +558,8 @@ fn literals_compact() {
 /// A variable points where the value assigned to it does.
 ///
 /// The address stepped back by an index may land anywhere, one frame address
-/// less another is a length, even of one that steps down until it may be a
-/// number, and one rounded down is still an address.
+/// less another is a length, even of one that steps down, and one rounded down
+/// is still an address.
 ///
 /// # Panics
 ///
@@ -586,16 +586,14 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
     assert_eq!(p.frame_base(&held), Some(-0x20));
     assert_eq!(p.frame_floor(&held), None);
     assert_eq!(minus(&start, &p).frame_base(&held), None);
-    held.lose_floor(key);
-    assert_eq!(minus(&start, &p).frame_base(&held), Some(-0x20));
 }
 
 /// A slot that holds a frame address points where the address does, read a
 /// word at a time.
 ///
 /// Loaded and handed to a callee it adds nothing to what escaped as it was
-/// stored, moved it does. Taken off another address it leaves a length, until
-/// it may be a number.
+/// stored, moved it does. Taken off another address it may be a number, in a
+/// variable it was copied to as well, and off one from a slot it leaves none.
 ///
 /// # Panics
 ///
@@ -620,12 +618,16 @@ fn a_slot_that_holds_a_frame_address_points_there() {
     assert!(!through.may_read(Key::Slot(-0x28), &held));
     let back = bin(Op::Sub, &loaded, &super::mask(param.clone(), 1));
     let distance = bin(Op::Sub, &Expr::Sp(-8), &loaded);
-    assert_eq!(distance.frame_base(&held), None);
+    assert_eq!(distance.frame_base(&held), Some(-8));
+    let copy = Key::Tmp(1);
+    held.join(copy, held.of(&loaded));
+    let from_copy = bin(Op::Sub, &Expr::Sp(-8), &Expr::Var(copy));
+    assert_eq!(from_copy.frame_base(&held), Some(-8));
+    assert_eq!(bin(Op::Sub, &loaded, &loaded).frame_base(&held), None);
     assert_eq!(loaded.frame_escape(&held, lowest), None);
     assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
     held.lose_floor(slot);
     assert_eq!(loaded.frame_floor(&held), None);
-    assert_eq!(distance.frame_base(&held), Some(-8));
     assert_eq!(distance.frame_floor(&held), None);
     assert_eq!(distance.frame_escape(&held, lowest), lowest);
     let indexed = bin(Op::Add, &loaded, &param);

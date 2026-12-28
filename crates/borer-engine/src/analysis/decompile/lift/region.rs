@@ -1342,7 +1342,7 @@ impl Exec<'_, '_> {
             }
             match place {
                 Some((at, len)) => self.settle_store(at, *len),
-                None => self.overwrite_region(Region::Any(i64::MIN)),
+                None => self.settle_region(Region::Any(i64::MIN), true),
             }
             self.protect_memory();
         }
@@ -1397,7 +1397,7 @@ impl Exec<'_, '_> {
         if let Some((v, ty)) = stored {
             *v = self.hold_pending_reads(v.clone(), ty, &pending);
             self.settle_region(region, true);
-            self.join_stored(region, v, ty);
+            self.join_stored(region, v);
         } else {
             self.settle_region(region, false);
         }
@@ -1406,19 +1406,18 @@ impl Exec<'_, '_> {
 
     /// Adds where a stored value points to each slot that holds a frame
     /// address and that the store may write: `*pp = &b` for a `pp` that may
-    /// be `&p`. A word that may be an address nothing says is one, as a loaded
-    /// one may, points anywhere, where a float is none.
+    /// be `&p`. One that may be an address nothing says is one, as a loaded one
+    /// may, points anywhere, where what float arithmetic leaves is none.
     ///
     /// # Arguments
     ///
     /// * `region` - The bytes the store may write.
     /// * `v` - The value.
-    /// * `ty` - The type it is stored at.
-    fn join_stored(&mut self, region: Region, v: &Expr, ty: Ty) {
+    fn join_stored(&mut self, region: Region, v: &Expr) {
         let word = self.ctx.conv.word;
-        let number = matches!(ty, Ty::F32 | Ty::F64) || bytes_of(ty.bits()) < word;
+        let computed = matches!(v, Expr::Bin(..) | Expr::Un(..) | Expr::Cast(..)) && v.is_float();
+        let hidden = !computed && self.env.pointers.may_hide(v);
         let at = self.env.pointers.of(v);
-        let hidden = !number && self.env.pointers.may_hide(v);
         if self.ctx.symbolic_only || !(hidden || at.is_some()) {
             return;
         }
@@ -1663,10 +1662,10 @@ impl Exec<'_, '_> {
     /// * `len` - Its length in bytes, when known: it reaches every slot
     ///   from its address up otherwise.
     pub(in crate::analysis::decompile) fn settle_store(&mut self, addr: &Expr, len: Option<u32>) {
-        let (&Expr::Sp(k), Some(len)) = (addr, len) else {
+        let Expr::Sp(k) = *addr else {
             return self.settle_frame_region(addr, None, false, true);
         };
-        let bytes = i64::from(len);
+        let bytes = len.map_or(i64::MAX, i64::from);
         let stores = self.stores_over(k, bytes);
         self.settle_overwritten(k, bytes, &[], None);
         for (o, _) in stores {
@@ -1716,7 +1715,7 @@ impl Exec<'_, '_> {
             self.settle_store(addr, len);
         } else {
             self.settle_region(region, false);
-            self.overwrite_region(region);
+            self.settle_region(region, true);
         }
     }
 
@@ -1787,10 +1786,8 @@ impl Exec<'_, '_> {
         backward: bool,
         writes: bool,
     ) {
-        match self.region(addr, len, backward) {
-            Some(region) if writes => self.overwrite_region(region),
-            Some(region) => self.settle_region(region, false),
-            None => {}
+        if let Some(region) = self.region(addr, len, backward) {
+            self.settle_region(region, writes);
         }
     }
 
@@ -1837,7 +1834,7 @@ impl Exec<'_, '_> {
             });
             self.hold_operands(&written, Some(addr), flight);
         }
-        self.overwrite_region(region);
+        self.settle_region(region, true);
         if let (Expr::Sp(_), Region::Span(start, end)) = (&*addr, region)
             && matches!(len, Some(Expr::Const(_)))
         {
@@ -1847,28 +1844,13 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Settles the stores of a region of the frame before a write of bytes
-    /// nothing is known of ([`Exec::settle_region`]): a slot there that holds a
-    /// frame address may hold any other after it, or a number.
-    ///
-    /// # Arguments
-    ///
-    /// * `region` - The region.
-    fn overwrite_region(&mut self, region: Region) {
-        self.settle_region(region, true);
-        let word = self.ctx.conv.word;
-        self.env
-            .pointers
-            .lose_slot_floors(|o| region.covers(o, o.saturating_add(word)));
-    }
-
     /// Settles the stores of a region of the frame, as
     /// [`Exec::settle_frame_region`] does for the one an address names. A
     /// write ends the rooms it may fill ([`Env::rooms`]).
     ///
     /// A slot a write may touch keeps the frame address it may hold: a loop
     /// that stores through the pointer a slot holds seldom writes that slot. A
-    /// store of a known value adds where that points ([`Exec::join_stored`]).
+    /// caller that knows the slot is written forgets the address.
     ///
     /// # Arguments
     ///
