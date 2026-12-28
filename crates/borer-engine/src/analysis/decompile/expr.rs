@@ -11,6 +11,7 @@ use crate::isa::x86::{ConditionCode, Register};
 
 use super::fcmp::FPred;
 use super::helper::Helper;
+use super::lift::bits::extended;
 use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
@@ -2484,7 +2485,8 @@ fn bit_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
 /// The rewrite is exact wherever the original is defined: a bit scan of zero
 /// leaves its destination unspecified, so an expression built on it says
 /// nothing about zero either, and `lzcnt` is the name for what it computes
-/// everywhere else.
+/// everywhere else. `lzcnt` counts at its operand's width, where `bsr` finds
+/// the same bit at any, so a narrower operand is extended to `bits`.
 ///
 /// # Arguments
 ///
@@ -2505,21 +2507,12 @@ fn leading_zeros_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
     }
     let top = Expr::Const(u64::from(bits).saturating_sub(1));
-    let count = |x: &Expr| Expr::Un(UnOp::Lzcnt, Box::new(x.clone()));
-    match op {
-        Op::Xor => {
-            for (a, b) in [(l, r), (r, l)] {
-                if *b == top
-                    && let Some(x) = scan(a)
-                {
-                    return Some(count(x));
-                }
-            }
-            None
-        }
-        Op::Sub if *l == top => scan(r).map(count),
+    let x = match op {
+        Op::Xor if *r == top => scan(l),
+        Op::Xor | Op::Sub if *l == top => scan(r),
         _ => None,
-    }
+    }?;
+    Some(Expr::Un(UnOp::Lzcnt, Box::new(extended(x.clone(), bits))))
 }
 
 /// Rewrites a mixed boolean-arithmetic identity back to what it computes.

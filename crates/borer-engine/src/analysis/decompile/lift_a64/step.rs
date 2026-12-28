@@ -16,7 +16,7 @@ use super::super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
 use super::super::helper::Helper;
-use super::super::lift::bits::{subtrahend, whole};
+use super::super::lift::bits::{extended, subtrahend, whole};
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
 use super::{Lift, low, low64, vector, width8};
@@ -934,8 +934,8 @@ impl Lift<'_, '_> {
     }
 }
 
-/// A value cut to an operation's width for an operation that depends on
-/// its width, as the text reads it: `lzcnt((uint32_t)x)`.
+/// A value cut or extended to an operation's width for an operation that
+/// depends on its width, as the text reads it: `lzcnt((uint32_t)x)`.
 ///
 /// # Arguments
 ///
@@ -943,7 +943,7 @@ impl Lift<'_, '_> {
 /// * `width` - The width, 32 or 64.
 fn cast(e: Expr, width: u16) -> Expr {
     if width >= 64 {
-        e
+        extended(e, 64)
     } else {
         IntCast::Trunc.cast(e, Ty::U32)
     }
