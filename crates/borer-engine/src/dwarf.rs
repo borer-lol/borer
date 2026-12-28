@@ -1595,8 +1595,8 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 /// Nothing in a unit is read past its end, whatever length it states.
 /// The names and type text copied out are held to `text`'s copy budget, and
 /// what is read again to its work budget: the walk stops at the entry that
-/// spends one, and a function whose children it had not finished lists no
-/// parameters.
+/// spends one. A function whose children are not all read, for that or as its
+/// unit ends before them, lists no parameters.
 ///
 /// # Arguments
 ///
@@ -1783,6 +1783,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             };
             if abbreviation.children {
                 if depth.len() >= DIE_DEPTH_MAX {
+                    text.unread = true;
                     break;
                 }
                 depth.push(named_function);
@@ -1790,11 +1791,9 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
-        if text.spent() || !c.done(end) {
-            for owner in open {
-                if let Some(f) = out.get_mut(owner) {
-                    cut_parameters(f.children.get_or_insert_default(), text);
-                }
+        for owner in open {
+            if let Some(f) = out.get_mut(owner) {
+                cut_parameters(f.children.get_or_insert_default(), text);
             }
         }
         resolve_unit(&mut out[first..], &nodes, signed, text);
@@ -1840,7 +1839,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         typedefs,
         globals,
         skipped: text.skipped,
-        unread: text.work_left == 0,
+        unread: text.unread || text.spent() || units == UNITS_MAX,
     }
 }
 
@@ -2063,8 +2062,9 @@ pub struct Debug {
     /// Entries left out because the file stated more than its size allows the
     /// walk to hold ([`budget::HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
-    /// Whether the walk stopped before the end, as reading the rest costs more
-    /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]).
+    /// Whether the walk stopped before the end, as the rest costs more to read
+    /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]), states more
+    /// text than a load copies, or has too many units or levels.
     pub unread: bool,
 }
 
@@ -2078,7 +2078,9 @@ impl Debug {
     pub(crate) fn note(&self) -> Option<String> {
         let what = match (self.skipped, self.unread) {
             (0, false) => return None,
-            (_, true) => "debug info past the work a file of this size may take".to_owned(),
+            (_, true) => {
+                "debug info past the work or the text a file of this size may take".to_owned()
+            }
             (1, false) => {
                 "1 debug info entry past the memory a file of this size may take".to_owned()
             }

@@ -1586,3 +1586,66 @@ fn functions_take_the_heap_of_the_structs_before_them() {
     assert!(!debug.types.is_empty() && debug.types.len() < 1000);
     assert!(debug.skipped > 0);
 }
+
+/// A function its unit ends inside lists no parameters, wherever the end is.
+///
+/// Before the end stands one parameter, then the zero that ends the function's
+/// children, nothing, or half of the next entry's code. The unit after it is
+/// read.
+#[test]
+fn a_function_its_unit_ends_inside_lists_no_parameters() {
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let function = |name: &str, address: u64, end: &[u8]| {
+        let mut dies = vec![0x01];
+        named(&mut dies, name);
+        dies.extend_from_slice(&address.to_le_bytes());
+        dies.extend_from_slice(b"\x02x\0");
+        dies.extend_from_slice(end);
+        unit(&dies)
+    };
+    for (end, extent, listed) in [
+        (&[0x00][..], super::Extent::Whole, 1),
+        (&[][..], super::Extent::NameOnly, 0),
+        (&[0x80][..], super::Extent::NameOnly, 0),
+    ] {
+        let info = [function("f", 0x1000, end), function("g", 0x2000, &[0])].concat();
+        let functions = read_in(&info, &abbrev(), &strings).subprograms;
+        let read: Vec<_> = functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.extent, f.parameters.len()))
+            .collect();
+        let expected = [("f", extent, listed), ("g", super::Extent::Whole, 1)];
+        assert_eq!(read, expected, "a unit that ends with {end:x?}");
+    }
+}
+
+/// A walk that stops for its text, or a unit left for its depth, says so.
+///
+/// The text has room for one of two names of two bytes, or the unit is one level
+/// deeper than is read. Abbreviations: 1 a function, 2 a block with children.
+#[test]
+fn a_walk_that_stops_early_says_so() {
+    let abbrev = [
+        0x01, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x02, 0x0b, 0x01, 0x00, 0x00, 0x00,
+    ];
+    let functions = b"\x01fa\0\0\x10\0\0\0\0\0\0\x01fb\0\0\x20\0\0\0\0\0\0";
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (dies, copy_left, unread) in [
+        (functions.to_vec(), super::TEXT_MAX, false),
+        (functions.to_vec(), 3, true),
+        (vec![0x02; super::DIE_DEPTH_MAX], super::TEXT_MAX, false),
+        (vec![0x02; super::DIE_DEPTH_MAX + 1], super::TEXT_MAX, true),
+    ] {
+        let mut text = super::Text::new(&strings, 0);
+        text.copy_left = copy_left;
+        let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+        assert_eq!(debug.unread, unread, "{} entries", dies.len());
+        assert_eq!(debug.note().is_some(), unread);
+    }
+}
