@@ -1,8 +1,8 @@
 //! What a walk over debug information may read again, copy and hold, by the
 //! size of the file.
 
-use super::{STRING_MAX, Strings, TEXT_MAX, Walked, string_at};
-use crate::analysis::utypes::{TypeExpr, UserType};
+use super::{Children, STRING_MAX, Stated, Strings, TEXT_MAX, Walked, string_at, take_local};
+use crate::analysis::utypes::{TypeExpr, UserField, UserType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 /// Heap bytes the walk may hold per byte of the file, in the functions, types
@@ -43,25 +43,20 @@ pub(super) const COUNT_HEAP: usize = 48;
 /// type it waits on, in a list up to half empty.
 pub(super) const PARAMETER_HEAP: usize = 208;
 
-/// Heap bytes one struct or enum costs its unit while its members are read.
-///
-/// 88 for the [`Stated`](super::Stated), three times over while the list doubles, and the
-/// first allocation of its members past their own [`MEMBER_HEAP`].
-pub(super) const STATED_HEAP: usize = 320;
+/// Heap bytes one struct or enum costs its unit: 88 for the
+/// [`Stated`](super::Stated), 198 while the list grows by a quarter, and its
+/// place in [`Text::closed`].
+pub(super) const STATED_HEAP: usize = 232;
 
-/// Heap bytes one member or enumerator costs its unit: 48 for the most either
-/// takes, three times over while the list doubles.
-pub(super) const MEMBER_HEAP: usize = 144;
+/// Heap bytes one member or enumerator costs its unit while its type is open:
+/// 48 for the most either takes, 108 while the list grows by a quarter.
+pub(super) const MEMBER_HEAP: usize = 108;
+
+/// Heap bytes one member or enumerator costs its unit when its type is closed.
+pub(super) const CLOSED_MEMBER_HEAP: usize = 48;
 
 /// Heap bytes one type costs the answer beside its fields or values.
 const TYPE_HEAP: usize = 144;
-
-/// Heap bytes the fields of a struct cost beside [`FIELD_HEAP`] each: the first
-/// node of their map, which has room for eleven.
-const FIELDS_HEAP: usize = 640;
-
-/// Heap bytes one field costs its struct's map: its 56, in nodes half full.
-const FIELD_HEAP: usize = 128;
 
 /// Heap bytes one value costs its enum.
 const VALUE_HEAP: usize = 32;
@@ -70,20 +65,24 @@ const VALUE_HEAP: usize = 32;
 /// full.
 pub(super) const TYPEDEF_HEAP: usize = 112;
 
-/// Heap bytes one variable of static storage costs its unit: 56, three times
-/// over while the list doubles.
-pub(super) const UNIT_GLOBAL_HEAP: usize = 168;
+/// Heap bytes one variable of static storage costs its unit: 56, 126 while the
+/// list grows by a quarter.
+pub(super) const UNIT_GLOBAL_HEAP: usize = 126;
 
 /// Heap bytes one [`Global`](super::Global) costs the answer: 88, and as much again and a
 /// quarter while the list grows ([`keep`]).
 pub(super) const GLOBAL_HEAP: usize = 200;
 
-/// Heap bytes one local costs its function's map.
-const LOCAL_HEAP: usize = 72;
+/// Entries the first node of a map has room for.
+const NODE_ENTRIES: usize = 11;
 
-/// Heap bytes the first local of a function costs beside [`LOCAL_HEAP`]: the
-/// [`Children`](super::Children), and the map's first node.
-const LOCALS_HEAP: usize = 432;
+/// Fewest entries a map filled in any order holds per node, with the one between
+/// two nodes.
+const NODE_ENTRIES_MIN: usize = 6;
+
+/// Share of the walk's heap kept for the functions still to come, as one part
+/// of so many.
+const KEPT_SHARE: usize = 4;
 
 /// Heap bytes one interned string costs beside its text: 61 for a map filled
 /// in order, and the shared string's two counts.
@@ -126,10 +125,21 @@ pub(super) struct Text {
     /// Heap bytes the kept functions and the unit's maps may still take, from
     /// the file's length ([`HEAP_PER_FILE_BYTE`]).
     pub(super) heap_left: usize,
+    /// Heap bytes the walk may hold in all.
+    heap: usize,
+    /// Heap bytes of `heap_left` only functions, their parameters and the types
+    /// they need may take ([`Text::paces`]).
+    floor: usize,
     /// Heap bytes the current unit's maps took, given back at its end.
     pub(super) unit_heap: usize,
     /// Entries left out because that heap was spent.
     pub(super) skipped: usize,
+    /// The struct layouts and enum constants kept so far, by name.
+    pub(super) types: BTreeMap<String, UserType>,
+    /// The structs and enums the current unit states.
+    pub(super) stated: Vec<Stated>,
+    /// Which of those have members and take no more.
+    closed: Vec<usize>,
 }
 
 impl Text {
@@ -141,6 +151,7 @@ impl Text {
     /// * `file_len` - Bytes in the whole file, which bound the heap the
     ///   walk may hold.
     pub(super) fn new(strings: &Strings<'_>, file_len: usize) -> Self {
+        let heap = file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN);
         Text {
             interned: BTreeMap::new(),
             intern_left: strings
@@ -151,14 +162,41 @@ impl Text {
             copy_left: TEXT_MAX,
             work_left: file_len.saturating_mul(WORK_PER_FILE_BYTE).max(WORK_MIN),
             stopped: false,
-            heap_left: file_len.saturating_mul(HEAP_PER_FILE_BYTE).max(HEAP_MIN),
+            heap_left: heap,
+            heap,
+            floor: 0,
             unit_heap: 0,
             skipped: 0,
+            types: BTreeMap::new(),
+            stated: Vec::new(),
+            closed: Vec::new(),
         }
     }
 
-    /// Takes the heap of an entry the walk is about to keep, counting the
-    /// entry left out when it does not fit.
+    /// Takes heap when it leaves `floor`, counting the entry left out when it
+    /// does not.
+    ///
+    /// # Arguments
+    ///
+    /// * `heap` - Bytes the entry costs.
+    /// * `floor` - Bytes that must stay.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits, as an entry that costs nothing does.
+    fn fits(&mut self, heap: usize, floor: usize) -> bool {
+        let left = self.heap_left.checked_sub(heap);
+        let left = left.filter(|&left| heap == 0 || left >= floor);
+        self.skipped = self.skipped.saturating_add(usize::from(left.is_none()));
+        self.heap_left = left.unwrap_or(self.heap_left);
+        left.is_some()
+    }
+
+    /// Takes the heap of an entry a function needs, from the types kept so far
+    /// when no other is left.
+    ///
+    /// A function whose entry comes after a program's types is named before a
+    /// struct is laid out.
     ///
     /// # Arguments
     ///
@@ -168,10 +206,148 @@ impl Text {
     ///
     /// Whether it fits.
     pub(super) fn holds(&mut self, heap: usize) -> bool {
-        let left = self.heap_left.checked_sub(heap);
-        self.skipped = self.skipped.saturating_add(usize::from(left.is_none()));
-        self.heap_left = left.unwrap_or(self.heap_left);
-        left.is_some()
+        while self.heap_left < heap && self.drops_type() {}
+        self.fits(heap, 0)
+    }
+
+    /// Takes the heap of an entry no function needs, which leaves the part kept
+    /// for the functions still to come.
+    ///
+    /// # Arguments
+    ///
+    /// * `heap` - Bytes the entry costs.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits.
+    pub(super) fn spares(&mut self, heap: usize) -> bool {
+        self.fits(heap, self.floor)
+    }
+
+    /// Takes the heap of a type the current unit states, or of a member, which
+    /// a function that needs it gets back ([`Text::holds`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `heap` - Bytes the entry costs.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits.
+    pub(super) fn gathers(&mut self, heap: usize) -> bool {
+        let fits = self.fits(heap, 0);
+        self.unit_heap += if fits { heap } else { 0 };
+        fits
+    }
+
+    /// Keeps heap for the functions of the entries still to come, less the
+    /// fewer of them there are.
+    ///
+    /// # Arguments
+    ///
+    /// * `left` - Bytes of `.debug_info` not walked.
+    /// * `all` - Bytes in all of it.
+    pub(super) fn paces(&mut self, left: usize, all: usize) {
+        /// Steps the part kept goes down in.
+        const STEPS: usize = 64;
+        let step = left.saturating_mul(STEPS) / all.max(1);
+        self.floor = self.heap / KEPT_SHARE / STEPS * step.min(STEPS);
+    }
+
+    /// Drops a type to give its heap back: the last by name of those kept, or
+    /// the members of the unit's last closed one.
+    ///
+    /// # Returns
+    ///
+    /// Whether there was one.
+    fn drops_type(&mut self) -> bool {
+        let freed = if let Some((_, ty)) = self.types.pop_last() {
+            type_heap(&ty)
+        } else {
+            let Some(at) = self.closed.pop() else {
+                return false;
+            };
+            let Some(s) = self.stated.get_mut(at) else {
+                return false;
+            };
+            let freed = s.entries() * CLOSED_MEMBER_HEAP;
+            s.members = Vec::new();
+            s.values = Vec::new();
+            self.unit_heap = self.unit_heap.saturating_sub(freed);
+            freed
+        };
+        self.heap_left = self.heap_left.saturating_add(freed);
+        self.skipped = self.skipped.saturating_add(1);
+        true
+    }
+
+    /// Ends the members of a type the unit states, whose list is cut to its
+    /// length.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The type's place in [`Text::stated`].
+    pub(super) fn close(&mut self, at: usize) {
+        let Some(s) = self.stated.get_mut(at) else {
+            return;
+        };
+        s.members.shrink_to_fit();
+        s.values.shrink_to_fit();
+        let entries = s.entries();
+        if entries > 0 {
+            self.closed.push(at);
+            self.unmaps(entries * (MEMBER_HEAP - CLOSED_MEMBER_HEAP));
+        }
+    }
+
+    /// Hands over the types the unit states, and lets go of the strings read
+    /// so far when half the heap is spent.
+    ///
+    /// A later unit that names one reads it again, which is work.
+    pub(super) fn end_types(&mut self) -> Vec<Stated> {
+        if self.heap_left < self.heap / 2 {
+            for text in std::mem::take(&mut self.interned).into_values() {
+                self.intern_left = self.intern_left.saturating_add(text.len());
+                self.heap_left = self.heap_left.saturating_add(STRING_HEAP + text.len());
+            }
+        }
+        self.closed.clear();
+        std::mem::take(&mut self.stated)
+    }
+
+    /// Adds a type to the answer when there is room for it, in place of one of
+    /// the same name an earlier unit stated.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The type's name.
+    /// * `ty` - The type.
+    pub(super) fn keep_type(&mut self, name: String, ty: UserType) {
+        if self.fits(type_heap(&ty), 0)
+            && let Some(old) = self.types.insert(name, ty)
+        {
+            self.heap_left = self.heap_left.saturating_add(type_heap(&old));
+        }
+    }
+
+    /// Adds a local to a function when there is room for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The function.
+    /// * `slot` - The local's slot offset.
+    /// * `name` - Its name.
+    pub(super) fn keep_local(&mut self, f: &mut Walked, slot: i64, name: &str) {
+        let locals = &mut f.children.get_or_insert_default().locals;
+        let held = locals.len();
+        take_local(locals, Some(slot), name);
+        let grown = locals_heap(locals.len()) - locals_heap(held);
+        if locals.len() > held && !self.spares(grown) {
+            locals.remove(&slot);
+        }
+        if locals.is_empty() {
+            *locals = BTreeMap::new();
+        }
     }
 
     /// Takes the heap of an entry of the current unit's maps
@@ -198,20 +374,6 @@ impl Text {
     pub(super) fn unmaps(&mut self, heap: usize) {
         self.unit_heap = self.unit_heap.saturating_sub(heap);
         self.heap_left = self.heap_left.saturating_add(heap);
-    }
-
-    /// Takes the heap of a function's next local ([`Text::holds`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - The function.
-    ///
-    /// # Returns
-    ///
-    /// Whether it fits.
-    pub(super) fn holds_local(&mut self, f: &Walked) -> bool {
-        let first = f.children.as_ref().is_none_or(|c| c.locals.is_empty());
-        self.holds(LOCAL_HEAP + if first { LOCALS_HEAP } else { 0 })
     }
 
     /// Gives back the heap of a unit's maps and of the entries dropped with
@@ -354,15 +516,50 @@ impl Text {
 ///
 /// # Arguments
 ///
-/// * `list` - The file's entries so far.
+/// * `list` - The entries so far.
 /// * `entry` - The next one.
-pub(super) fn keep<T>(list: &mut Vec<T>, entry: T) {
-    /// Entries added to a list too short for a quarter to matter.
-    const STEP: usize = 32;
+/// * `step` - Entries added beside the quarter, which matter to a short list.
+pub(super) fn keep<T>(list: &mut Vec<T>, entry: T, step: usize) {
     if list.len() == list.capacity() {
-        list.reserve_exact(list.len() / 4 + STEP);
+        list.reserve_exact(list.len() / 4 + step);
     }
     list.push(entry);
+}
+
+/// Returns the most heap bytes a map takes.
+///
+/// # Arguments
+///
+/// * `leaves` - Nodes at its bottom.
+/// * `entry` - Bytes of a key and its value.
+fn tree_heap(leaves: usize, entry: usize) -> usize {
+    /// Bytes of a node beside its entries.
+    const NODE: usize = 16;
+    /// Bytes of the links a node above the bottom has beside those.
+    const LINKS: usize = (NODE_ENTRIES + 1) * size_of::<usize>();
+    let node = NODE_ENTRIES * entry + NODE;
+    let mut heap = leaves * node;
+    let mut level = leaves;
+    while level > 1 {
+        level = (level / NODE_ENTRIES_MIN).max(1);
+        heap += level * (node + LINKS);
+    }
+    heap
+}
+
+/// Returns the most heap bytes a function's locals take beside their names,
+/// with the [`Children`](super::Children) they are in.
+///
+/// # Arguments
+///
+/// * `locals` - How many there are.
+fn locals_heap(locals: usize) -> usize {
+    let leaves = match locals {
+        0 => return 0,
+        1..=NODE_ENTRIES => 1,
+        _ => (locals + 1) / NODE_ENTRIES_MIN,
+    };
+    size_of::<Children>() + tree_heap(leaves, size_of::<(i64, String)>())
 }
 
 /// Returns the heap bytes a type of the language takes beside itself: a box
@@ -381,20 +578,19 @@ pub(super) fn boxes_heap(mut ty: &TypeExpr) -> usize {
 }
 
 /// Returns the heap bytes a type costs the answer beside its names, which the
-/// copy budget has.
+/// copy budget has. A struct's map is filled from a sorted list, so its nodes
+/// are full.
 ///
 /// # Arguments
 ///
 /// * `ty` - The type.
-pub(super) fn type_heap(ty: &UserType) -> usize {
+fn type_heap(ty: &UserType) -> usize {
     TYPE_HEAP
         + match ty {
             UserType::Struct(s) => {
-                let fields = s.fields.values();
-                FIELDS_HEAP
-                    + fields
-                        .map(|f| FIELD_HEAP + boxes_heap(&f.ty))
-                        .sum::<usize>()
+                let leaves = (s.fields.len() + 1).div_ceil(NODE_ENTRIES + 1);
+                let boxes: usize = s.fields.values().map(|f| boxes_heap(&f.ty)).sum();
+                tree_heap(leaves, size_of::<(u64, UserField)>()) + boxes
             }
             UserType::Enum(e) => e.values.len() * VALUE_HEAP,
             UserType::Alias(to) => boxes_heap(to),
