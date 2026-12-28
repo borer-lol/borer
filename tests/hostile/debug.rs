@@ -159,3 +159,30 @@ fn dwarf_abbreviations_stay_within_the_heap_bar() {
     let p = load_measured(debug_elf(&tables, info, &[]));
     assert!(left_out(&p), "{:?}", p.headers.lenient);
 }
+
+/// Attributes that take no byte of their entry are read again only as often as
+/// the file's size pays for, in one unit or over many.
+///
+/// The abbreviation states 4096 `DW_FORM_flag_present`, and 131,072 entries of
+/// one byte, or 32,768 units of one entry, use it: 537 and 134 million
+/// attributes. The function before them is read, and the one after them is
+/// not, which the load says.
+#[test]
+fn attributes_without_bytes_do_not_multiply_the_walk() {
+    let _one = serial();
+    /// Attributes of the abbreviation.
+    const ATTRIBUTES: usize = 1 << 12;
+    let flags = [0x3a, 0x19].repeat(ATTRIBUTES);
+    let named = [0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00];
+    let abbrev = [&[0x01, 0x0b, 0x00][..], &flags, &[0, 0], &named, &[0]].concat();
+    let before = b"\x02before\0\x00\x10\0\0\0\0\0\0";
+    let after = b"\x02after\0\x08\x10\0\0\0\0\0\0";
+    let one_unit = unit(&[&before[..], &[0x01].repeat(1 << 17), after].concat());
+    let many_units = [unit(before), unit(&[0x01]).repeat(1 << 15), unit(after)].concat();
+    for info in [one_unit, many_units] {
+        let p = load_counted(debug_elf(&abbrev, info, &[]));
+        let names: Vec<&str> = p.debug_functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["before"]);
+        assert!(left_out(&p), "{:?}", p.headers.lenient);
+    }
+}

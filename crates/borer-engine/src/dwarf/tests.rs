@@ -1383,6 +1383,41 @@ fn dropped_parameters_leave_their_heap_to_later_units() {
     }
 }
 
+/// A function the walk stops inside for its work lists no parameters, and the
+/// one read before it stays whole.
+///
+/// Of the 16 bytes of work, 8 read `g` and its parameter, 5 read `f` and 3 its
+/// first parameter.
+#[test]
+fn a_function_the_walk_stops_inside_lists_no_parameters() {
+    let mut dies = b"\x01g\0".to_vec();
+    dies.extend_from_slice(&0x1000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02x\0\0\x01f\0");
+    dies.extend_from_slice(&0x2000u64.to_le_bytes());
+    dies.extend_from_slice(b"\x02p\0\x02q\0\0");
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    text.work_left = 16;
+    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, X64_PUSHED, &mut text);
+    let listed: Vec<(&str, super::Extent, usize)> = debug
+        .subprograms
+        .iter()
+        .map(|f| (f.name.as_str(), f.extent, f.parameters.len()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("g", super::Extent::Whole, 1),
+            ("f", super::Extent::NameOnly, 0)
+        ]
+    );
+    let note = debug.note().expect("the walk stopped");
+    assert!(note.starts_with("debug info past the work"), "{note}");
+}
+
 /// A function whose parameters do not all fit the walk's heap lists none, and
 /// says so, rather than the ones read first.
 ///
