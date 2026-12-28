@@ -1,7 +1,10 @@
 //! What a walk over debug information may read again, copy and hold, by the
 //! size of the file.
 
-use super::{STRING_MAX, Stated, Strings, TEXT_MAX, Walked, lays_out, string_at, take_local};
+use super::{
+    STRING_MAX, Stated, Strings, TAG_ENUMERATOR, TAG_MEMBER, TEXT_MAX, Walked, lays_out, string_at,
+    take_local,
+};
 use crate::analysis::utypes::{TypeExpr, UserType};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -128,7 +131,7 @@ const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 /// The text one file's walk reads and copies, within its budgets.
 ///
 /// A string-section string is read once per offset and shared by every
-/// entry that names it; the distinct strings read cost at most twice the
+/// entry that names it, but for members ([`Text::at`]); the distinct strings read cost at most twice the
 /// string sections' size (an offset into the middle of a string reads
 /// its tail, so offsets alone could read the section over and over), and
 /// what the walk copies into its answer at most [`TEXT_MAX`].
@@ -468,7 +471,11 @@ impl Text {
         self.heap_left = self.heap_left.saturating_add(freed);
     }
 
-    /// Reads the string at an offset of a string section, once.
+    /// Reads the string at an offset of a string section, once unless it names a
+    /// part of a type.
+    ///
+    /// A member's name is copied into its type and seldom another's, so it is
+    /// not kept here, where it would take 80 bytes beside its text.
     ///
     /// # Arguments
     ///
@@ -498,6 +505,9 @@ impl Text {
             return None;
         }
         let found = found?;
+        if matches!(tag, TAG_MEMBER | TAG_ENUMERATOR) {
+            return Some(Arc::from(found));
+        }
         let left = self.intern_left.checked_sub(found.len())?;
         if !self.holds_for(tag, STRING_HEAP.saturating_add(found.len())) {
             return None;

@@ -1880,8 +1880,8 @@ fn a_unit_left_before_its_end_says_so() {
 /// A unit with more structs than the heap holds keeps those that fit, less what
 /// the functions after them take.
 ///
-/// A struct takes 1136 bytes of the 360,000 while its unit is read, 520 of them
-/// for the strings, and 776 when it is kept. The ten functions take 4942.
+/// A struct takes 701 bytes of the 360,000 while its unit is read, 85 of them
+/// for its name, and 776 when it is kept. The ten functions take 4942.
 #[test]
 fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     let mut built = Built::default();
@@ -1891,7 +1891,7 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     let debug = built.read(60_000);
     assert_eq!(counts(&debug), (10, 10, 0));
     let kept = debug.types.len();
-    assert!((280..=316).contains(&kept), "{kept} structs");
+    assert!((340..=365).contains(&kept), "{kept} structs");
     assert!(debug.skipped > 0);
 }
 
