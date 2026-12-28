@@ -318,6 +318,23 @@ impl Text {
         true
     }
 
+    /// Leaves out a type the unit states while its members are read, giving back
+    /// the heap of those it has.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The type's place in [`Text::stated`].
+    pub(super) fn cut_type(&mut self, at: usize) {
+        let Some(s) = self.stated.get_mut(at) else {
+            return;
+        };
+        let freed = s.entries() * MEMBER_HEAP;
+        s.cut = true;
+        s.members = Vec::new();
+        s.values = Vec::new();
+        self.unmaps(freed);
+    }
+
     /// Ends the members of a type the unit states, whose list is cut to its
     /// length.
     ///
