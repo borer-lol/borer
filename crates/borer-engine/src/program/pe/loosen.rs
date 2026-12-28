@@ -656,11 +656,11 @@ pub(crate) fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
 ///
 /// It does when a section with file bytes covers it, when it meets `[PointerToRawData & !0x1FF,
 /// PointerToRawData + SizeOfRawData + 0x1000)`. The parser maps a section's
-/// addresses from its `PointerToRawData` as stated, over a read size it
-/// rounds up to at most [`PAGE`] past `SizeOfRawData`, and borer's
-/// [`Layout::map`] reads no further, so that range holds every byte either
-/// reads through the row; it starts a [`SECTOR`] lower than need be. It
-/// does too when it reaches the section table.
+/// addresses from its `PointerToRawData` as stated, borer from there rounded
+/// down to a [`SECTOR`] ([`past_the_sector`]), over a read size the parser
+/// rounds up to at most [`PAGE`] past `SizeOfRawData` and borer's
+/// [`Layout::map`] reads no further than, so that range holds every byte
+/// either reads through the row. It does too when it reaches the section table.
 ///
 /// # Arguments
 ///
@@ -712,8 +712,35 @@ impl Tangle {
     }
 }
 
-/// Bytes the parser rounds a section's file offset down to.
+/// Bytes the Windows loader rounds a section's file offset down to.
 const SECTOR: u64 = 0x200;
+
+/// Returns the bytes a section row's `PointerToRawData` states past the start of
+/// its [`SECTOR`], which the Windows loader maps the section from.
+///
+/// # Arguments
+///
+/// * `row` - The section row.
+/// * `fields` - The optional header's alignments, `None` without one.
+///
+/// # Returns
+///
+/// 0 also where the section alignment is below a [`PAGE`] or the file alignment
+/// below a sector: Windows maps such a file whole, and a driver or firmware image
+/// states its sections at any offset.
+fn past_the_sector(
+    row: &goblin::pe::section_table::SectionTable,
+    fields: Option<&goblin::pe::optional_header::WindowsFields>,
+) -> u32 {
+    let paged = fields.is_some_and(|w| {
+        u64::from(w.section_alignment) >= PAGE && u64::from(w.file_alignment) >= SECTOR
+    });
+    if paged {
+        crate::num::lo32(u64::from(row.pointer_to_raw_data) % SECTOR)
+    } else {
+        0
+    }
+}
 
 /// Returns an upper bound on what the parser's walk of any TLS table in
 /// `bytes` costs, wherever the table maps, in section-row checks.
@@ -758,6 +785,10 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// own bytes back, and the tables read through those rows are read again
 /// ([`reread`]).
 ///
+/// Each row's `PointerToRawData` is then rounded down as the Windows loader
+/// rounds it ([`past_the_sector`]), so every reader of the rows maps an address
+/// alike.
+///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
@@ -796,6 +827,10 @@ pub(in crate::program) fn give_back<'b>(
     let rows = l.entries.iter().flatten().any(|h| {
         (0..DIRECTORY_ENTRY).any(|k| row_of(h, k).is_some_and(|(r, _)| r < pe.sections.len()))
     });
+    let fields = pe.header.optional_header.map(|o| o.windows_fields);
+    let past =
+        |row: &goblin::pe::section_table::SectionTable| past_the_sector(row, fields.as_ref());
+    let rows = rows || pe.sections.iter().any(|row| past(row) != 0);
     let before = (why.is_some() && rows).then(|| strict_errors(pe, bytes, &strict, tls));
     for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
@@ -819,6 +854,9 @@ pub(in crate::program) fn give_back<'b>(
                 },
             ));
         }
+    }
+    for row in &mut pe.sections {
+        row.pointer_to_raw_data -= past(row);
     }
     if rows || l.copy {
         reread(pe, original, &opts);

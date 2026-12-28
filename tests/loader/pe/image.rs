@@ -461,3 +461,42 @@ fn a_program_past_the_limit_is_refused_in_engine_words() {
         "{said}"
     );
 }
+
+/// A PE section is read from its file offset rounded down to 0x200, as Windows maps
+/// it, by borer's readers and the parser's alike.
+///
+/// Both rows state their bytes 0x10 past where they lie. An image aligned below a
+/// page is mapped whole, so there the offsets stand as stated.
+#[test]
+fn a_pe_section_is_read_from_its_sector() {
+    use crate::pegen::{self, CODE, DATA, IMAGE_BASE, OPTIONAL, PE_AT, Sec, put32};
+    use borer_engine::program::Program;
+    /// Offset of `SecurityCookie` in the load configuration.
+    const COOKIE_AT: usize = 0x58;
+    /// The load configuration's directory slot.
+    const LOAD_CONFIG_DIR: usize = 10;
+    let mut text = vec![0x90u8; 0x200];
+    text[0] = 0xc3;
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, COOKIE_AT, 0x4000_2080);
+    let mut bytes = pegen::pe(
+        &[
+            Sec::sound(".text", 0x1000, text, CODE),
+            Sec::sound(".rdata", 0x2000, rdata, DATA),
+        ],
+        &[(LOAD_CONFIG_DIR, 0x2000, 0x70)],
+    );
+    let optional = PE_AT + 24;
+    for (row, off) in [(0, 0x410), (1, 0x610)] {
+        put32(&mut bytes, optional + OPTIONAL + 40 * row + 20, off);
+    }
+    let load =
+        |bytes: &[u8]| Program::from_bytes("sector.exe".into(), bytes.to_vec()).expect("loads");
+    let offsets = |p: &Program| p.sections.iter().map(|s| s.file_off.0).collect::<Vec<_>>();
+    let p = load(&bytes);
+    assert_eq!(offsets(&p), [0x400, 0x600]);
+    assert_eq!(p.read_va(IMAGE_BASE + 0x1000, 2), Some(&[0xc3, 0x90][..]));
+    assert_eq!(p.headers.security_cookie, Some(0x4000_2080));
+    put32(&mut bytes, optional + 32, 0x200);
+    assert_eq!(offsets(&load(&bytes)), [0x410, 0x610]);
+}
