@@ -11,7 +11,7 @@ use borer_engine::analysis::decompile::replay::{replay, replay_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Program;
 
-use crate::decompiled::{decompiled, program64, replays_clean};
+use crate::decompiled::{decompiled, program64, replays_clean, runs_agree};
 
 /// Decompiles the function at the start of `p` and requires its text to
 /// agree with the machine on every block.
@@ -80,6 +80,35 @@ fn a_signed_index_into_the_frame_may_read_a_slot_below_it() {
         0xc3, // ASM: ret
     ];
     replayed(&program64(&code));
+}
+
+/// A compare of a sign-extended value stays one when a store keeps only the
+/// value's low dword.
+///
+/// `movsxd rax,ecx; mov [rsp+8],eax; cmp rax,rdx` once compared the dword in
+/// the slot, zero-extended: for `ecx` of -1 and `rdx` of `1 << 40` the binary
+/// returns -1 and the text returned 5.
+///
+/// # Panics
+///
+/// When the text compares the slot or disagrees with the binary.
+#[test]
+fn a_sign_extended_compare_outlives_the_store_of_its_low_dword() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x89, 0x44, 0x24, 0x08, // ASM: mov [rsp+8],eax
+        0x48, 0x3b, 0xc2, // ASM: cmp rax,rdx
+        0x73, 0x08, // ASM: jae +8
+        0xc7, 0x44, 0x24, 0x08, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+8],5
+        0x8b, 0x44, 0x24, 0x08, // ASM: mov eax,[rsp+8]
+        0x48, 0x83, 0xc4, 0x18, // ASM: add rsp,0x18
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&code);
+    replayed(&p);
+    let text = runs_agree(&p, 0x1_4000_1000);
+    assert!(text.contains("(int32_t)a1 < a2"), "{text}");
 }
 
 /// A frame read through an index that may wrap the address space reads

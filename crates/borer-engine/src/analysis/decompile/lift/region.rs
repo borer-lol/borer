@@ -10,8 +10,8 @@ use smallvec::SmallVec;
 
 use super::state::{memory_len, operand_bytes};
 use super::*;
-use crate::analysis::decompile::expr::min_opt;
 use crate::analysis::decompile::expr::reach::FrameRead;
+use crate::analysis::decompile::expr::{CastKind, min_opt};
 use crate::analysis::prototypes::Prototype;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
@@ -1945,5 +1945,146 @@ impl Exec<'_, '_> {
             return Some(v);
         }
         self.env.vals.get(&Key::Slot(o)).cloned()
+    }
+    /// Returns what reads a variable's pending value back once it is
+    /// written out: the variable itself, or a stack slot read at the width
+    /// the value was stored at when its name is declared at another.
+    ///
+    /// A slot's name reads as many bits as it is declared with, so a
+    /// `uint32_t local_58` holds only the low half of the qword stored to
+    /// it (`*(uint64_t*)&local_58 = x;`), and a dword stored to a `uint64_t`
+    /// leaves the name's high half what it was. A read at the store's width
+    /// is the value when the value is an integer the store keeps whole, or
+    /// when its reader looks at no bit above the store's; the name itself
+    /// is when its reader looks at exactly the bits it is declared with, all
+    /// of them stored. A slot declared wider than a word is named bare at
+    /// every width ([`Names::slot_at`]), so no read of it is spelled at the
+    /// store's.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `value` - Its pending value.
+    /// * `need` - The low bits of the value its reader looks at, when that
+    ///   is all it looks at: a compare of that width of the value itself.
+    /// * `seen` - The low bits of the value its reader may look at
+    ///   ([`bits_read`]).
+    ///
+    /// # Returns
+    ///
+    /// The read, or `None` when no read of the variable is the value: a
+    /// float, a slot declared wider than a word, or bits the store did not
+    /// keep.
+    pub(super) fn read_back(
+        &self,
+        key: Key,
+        value: &Expr,
+        need: Option<u8>,
+        seen: u8,
+    ) -> Option<Expr> {
+        let (declared, stored) = match key {
+            Key::Slot(o) => {
+                let declared = self.ty_of(key).bits();
+                let stored = self.env.slot_bits.get(&o).copied();
+                (declared, stored.unwrap_or(declared))
+            }
+            Key::Global(_, ty) => (ty.bits(), ty.bits()),
+            Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
+                return Some(Expr::Var(key));
+            }
+        };
+        let whole = known_bits(value) & !mask_bits(stored) == 0;
+        let same = match value {
+            Expr::Cast(x, ty, CastKind::Int(IntCast::Trunc | IntCast::Zext)) => {
+                known_bits(x) & mask_bits(ty.bits()) & !mask_bits(stored) == 0
+            }
+            _ => whole || value.is_float(),
+        };
+        let seen = seen.min(self.word_ty().bits());
+        if need == Some(declared) && declared < stored {
+            return Some(Expr::Var(key));
+        }
+        let read = stored == declared && (same || seen <= stored);
+        let Key::Slot(o) = key else {
+            return read.then_some(Expr::Var(key));
+        };
+        if read {
+            return Some(self.slot_read_back(o, value, stored));
+        }
+        let kept = whole || need.is_some_and(|b| b <= stored);
+        (stored != declared && declared <= 64 && stored <= 64 && !value.is_float() && kept)
+            .then(|| Expr::deref(Expr::Sp(o), Ty::from_bits(stored)))
+    }
+}
+
+/// Returns how many low bits of a value a read of an expression over it may
+/// look at, 0 when the expression does not hold the value.
+///
+/// A 32-bit register read is not masked, so the expression may hold more bits
+/// than its reader looks at. A carry moves up only, so a sum's low bits come
+/// from the low bits of its operands.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+/// * `value` - The value.
+/// * `bits` - The low bits of the expression its reader looks at.
+pub(super) fn bits_read(e: &Expr, value: &Expr, bits: u8) -> u8 {
+    if e == value {
+        return bits;
+    }
+    let of = |x: &Expr, bits: u8| bits_read(x, value, bits);
+    match e {
+        Expr::Const(_) | Expr::Var(_) | Expr::Str(_) | Expr::Sp(_) | Expr::FConst(..) => 0,
+        Expr::Bin(Op::And, x, m) if let Expr::Const(m) = **m => {
+            let top = u8::try_from(u64::BITS - m.leading_zeros()).unwrap_or(WHOLE);
+            of(x, bits.min(top))
+        }
+        Expr::Bin(Op::Shr(_), x, n) if let Expr::Const(n @ ..64) = **n => {
+            let n = u8::try_from(n).unwrap_or(WHOLE);
+            of(x, bits.saturating_add(n).min(WHOLE))
+        }
+        Expr::Bin(Op::Shl, x, n) if matches!(**n, Expr::Const(_)) => of(x, bits),
+        Expr::Bin(Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor, l, r) => {
+            of(l, bits).max(of(r, bits))
+        }
+        Expr::Bin(_, l, r) => of(l, WHOLE).max(of(r, WHOLE)),
+        Expr::Un(UnOp::Neg | UnOp::Not, x) => of(x, bits),
+        Expr::Sext(x, from) => of(x, bits.min(*from)),
+        Expr::Cast(x, ty, CastKind::Int(IntCast::Trunc | IntCast::Zext)) => {
+            of(x, bits.min(ty.bits()))
+        }
+        Expr::Un(_, x) | Expr::Deref(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
+            of(x, WHOLE)
+        }
+        Expr::Cond(c) => flag_bits_read(&c.flags, value),
+        Expr::Ternary(c, a, b) => flag_bits_read(&c.flags, value)
+            .max(of(a, bits))
+            .max(of(b, bits)),
+        Expr::Call(_, args) | Expr::Helper(_, args) => {
+            args.iter().map(|x| of(x, WHOLE)).max().unwrap_or(0)
+        }
+    }
+}
+
+/// Returns how many low bits of a value a condition's flags may look at
+/// ([`bits_read`]).
+///
+/// # Arguments
+///
+/// * `flags` - The flags.
+/// * `value` - The value.
+fn flag_bits_read(flags: &Flags, value: &Expr) -> u8 {
+    let of = |x: &Expr, bits: u8| bits_read(x, value, bits);
+    match flags {
+        Flags::Cmp(l, r, b)
+        | Flags::Float(l, r, b)
+        | Flags::FCmp(_, l, r, b)
+        | Flags::Test(l, r, b)
+        | Flags::Add(l, r, b) => of(l, *b).max(of(r, *b)),
+        Flags::Result(e, b) => of(e, *b),
+        Flags::Shift(e, b, out) => of(e, *b).max(of(out, WHOLE)),
+        Flags::Carry(e) | Flags::Truth(e, _) => of(e, WHOLE),
+        Flags::Unknown => 0,
     }
 }
