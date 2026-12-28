@@ -1163,6 +1163,49 @@ fn a_lane_is_read_only_out_of_vector_code() {
     assert!(!text.contains(")movlps("), "{text}");
 }
 
+/// A scalar move keeps the high lane of whatever instruction wrote the register
+/// whole, where something reads that lane, and is its lane alone elsewhere.
+#[test]
+fn a_scalar_move_keeps_the_high_lane_of_a_packed_result() {
+    let sse = [
+        0x0f, 0x51, 0x0a, // ASM: sqrtps xmm1,[rdx]
+        0xf2, 0x0f, 0x10, 0xca, // ASM: movsd xmm1,xmm2
+    ];
+    let vex = [
+        0xc5, 0xf8, 0x51, 0x0a, // ASM: vsqrtps xmm1,[rdx]
+        0xc5, 0xf3, 0x10, 0xca, // ASM: vmovsd xmm1,xmm1,xmm2
+    ];
+    let add = [
+        0xc5, 0xe0, 0x58, 0x1a, // ASM: vaddps xmm3,xmm3,[rdx]
+        0xc5, 0xe3, 0x10, 0xca, // ASM: vmovsd xmm1,xmm3,xmm2
+    ];
+    let single = [
+        0x0f, 0x51, 0x0a, // ASM: sqrtps xmm1,[rdx]
+        0xf3, 0x0f, 0x10, 0xca, // ASM: movss xmm1,xmm2
+    ];
+    let cases: [(&[u8], &str); 4] = [
+        (&sse, " = movsd(sqrtps("),
+        (&vex, " = vmovsd(vsqrtps("),
+        (&add, " = vmovsd(vaddps("),
+        (&single, " = movss(sqrtps("),
+    ];
+    for (moved, merged) in cases {
+        let ending = |store: &[u8]| {
+            let code = [moved, store, &[0xc3]].concat(); // ASM: ret
+            decompiled(&program64(&code), 0x1_4000_1000)
+        };
+        // ASM: movaps [rcx],xmm1
+        let whole = ending(&[0x0f, 0x29, 0x09]);
+        assert!(whole.contains(merged), "{whole}");
+        // ASM: movss [rcx],xmm1
+        let low = ending(&[0xf3, 0x0f, 0x11, 0x09]);
+        assert!(!low.contains("sqrtps(") && !low.contains("movs"), "{low}");
+        // ASM: movss [rcx],xmm1; movaps [rcx+10h],xmm1
+        let both = ending(&[0xf3, 0x0f, 0x11, 0x09, 0x0f, 0x29, 0x49, 0x10]);
+        assert_eq!(both.matches("movs").count(), 1, "{both}");
+    }
+}
+
 /// A masked register the text never sets is an operand, so the text still
 /// reads as C and a strict run names what is unset.
 ///

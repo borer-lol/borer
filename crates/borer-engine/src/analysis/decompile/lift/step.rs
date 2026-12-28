@@ -334,41 +334,10 @@ impl Exec<'_, '_> {
                 self.string_op(instr, false, bits);
             }
             Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Vmovss | Mnemonic::Vmovsd
-                if instr.op_count() == 2
-                    && instr.op0_kind() == OpKind::Register
-                    && instr.op1_kind() == OpKind::Register =>
+                if instr.op0_kind() == OpKind::Register
+                    && instr.op_kind(instr.op_count() - 1) == OpKind::Register =>
             {
-                let ty = match mn {
-                    Mnemonic::Movss | Mnemonic::Vmovss => Ty::F32,
-                    _ => Ty::F64,
-                };
-                let dst = self.val(instr, 0);
-                let src = self.val(instr, 1);
-                let vex = matches!(mn, Mnemonic::Vmovss | Mnemonic::Vmovsd);
-                if vex || !keeps_vector(&dst) {
-                    let low = scalar_lane(src, ty);
-                    if vex {
-                        self.float_write(instr, low, ty);
-                    } else {
-                        self.write_scalar_lane(instr, low, ty, &dst);
-                    }
-                } else {
-                    self.note_reg_ty(instr, ty);
-                    let name = format!("{mn:?}").to_lowercase();
-                    self.write_op0(instr, Expr::Call(name, vec![dst, float_bits(src, ty)]));
-                }
-            }
-            Mnemonic::Vmovss | Mnemonic::Vmovsd
-                if instr.op_count() == 3 && instr.op0_kind() == OpKind::Register =>
-            {
-                let ty = if mn == Mnemonic::Vmovss {
-                    Ty::F32
-                } else {
-                    Ty::F64
-                };
-                let upper = self.val(instr, 1);
-                let low = scalar_lane(self.val(instr, 2), ty);
-                self.write_scalar_lane(instr, low, ty, &upper);
+                self.scalar_move(instr);
             }
             Mnemonic::Movlps | Mnemonic::Movlpd
                 if instr.op_count() == 2 && instr.op0_kind() == OpKind::Register =>

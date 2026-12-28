@@ -2079,50 +2079,6 @@ fn moved_lane_mask(v: &Expr, bits: u8) -> Option<(Ty, Expr)> {
     None
 }
 
-/// Whether `v` may still hold lanes above the low qword.
-///
-/// A 128-bit load, a vector register this function has not narrowed, or a
-/// packed result, or a copy of one still has bits a scalar write must not
-/// drop. A scalar load, a merged lane, or float arithmetic does not.
-///
-/// # Arguments
-///
-/// * `v` - The register's value.
-fn keeps_vector(v: &Expr) -> bool {
-    match v {
-        Expr::Deref(_, ty) => *ty == Ty::U128,
-        Expr::Var(Key::Reg(r)) => r.is_vector_register(),
-        Expr::Var(Key::Param(_)) => true,
-        Expr::Call(name, _) => {
-            (!name.starts_with("__lane_") && super::vector::packs(name))
-                || matches!(
-                    name.strip_prefix('v').unwrap_or(name),
-                    "movss"
-                        | "movsd"
-                        | "movups"
-                        | "movaps"
-                        | "movupd"
-                        | "movapd"
-                        | "movdqa"
-                        | "movdqu"
-                )
-        }
-        Expr::Const(_)
-        | Expr::FConst(_, _)
-        | Expr::Var(_)
-        | Expr::Str(_)
-        | Expr::Sp(_)
-        | Expr::Bin(..)
-        | Expr::Un(..)
-        | Expr::Cond(_)
-        | Expr::Ternary(..)
-        | Expr::Sext(..)
-        | Expr::Cast(..)
-        | Expr::Bitcast(..)
-        | Expr::Helper(..) => false,
-    }
-}
-
 /// Reads `v` as the scalar lane `ty` names.
 ///
 /// A wider value contributes its low bits. That is not a rounding
@@ -2144,6 +2100,9 @@ fn keeps_vector(v: &Expr) -> bool {
 /// * `v` - The operand.
 /// * `ty` - The lane the instruction reads, [`Ty::F32`] or [`Ty::F64`].
 fn scalar_lane(v: Expr, ty: Ty) -> Expr {
+    if let Some(low) = float::moved_lane(&v, ty.bits()) {
+        return scalar_lane(low.clone(), ty);
+    }
     if let Some(masked) = lane_of_mask(&v, ty) {
         return masked;
     }
@@ -2271,6 +2230,9 @@ fn compare_mask(m: &Expr) -> Option<(Cond, Ty)> {
 /// * `v` - The register's value.
 /// * `bits` - The store's width, 32 or 64.
 fn scalar_moved(v: Expr, bits: u8) -> (Ty, Expr) {
+    if let Some(low) = float::moved_lane(&v, bits) {
+        return scalar_moved(low.clone(), bits);
+    }
     if let Some(masked) = moved_lane_mask(&v, bits) {
         return masked;
     }

@@ -177,6 +177,70 @@ impl Env {
     }
 }
 
+/// Whether `v` may still hold lanes above the low qword.
+///
+/// A 128-bit load, a vector register this function has not narrowed, or a
+/// packed result, or a copy of one still has bits a scalar write must not
+/// drop. A scalar load, a merged lane, or float arithmetic does not.
+///
+/// # Arguments
+///
+/// * `v` - The register's value.
+fn keeps_vector(v: &Expr) -> bool {
+    match v {
+        Expr::Deref(_, ty) => *ty == Ty::U128,
+        Expr::Var(Key::Reg(r)) => r.is_vector_register(),
+        Expr::Var(Key::Param(_)) => true,
+        Expr::Call(name, _) => {
+            (!name.starts_with("__lane_") && crate::analysis::decompile::vector::packs(name))
+                || matches!(
+                    name.strip_prefix('v').unwrap_or(name),
+                    "movss"
+                        | "movsd"
+                        | "movups"
+                        | "movaps"
+                        | "movupd"
+                        | "movapd"
+                        | "movdqa"
+                        | "movdqu"
+                )
+        }
+        Expr::Const(_)
+        | Expr::FConst(_, _)
+        | Expr::Var(_)
+        | Expr::Str(_)
+        | Expr::Sp(_)
+        | Expr::Bin(..)
+        | Expr::Un(..)
+        | Expr::Cond(_)
+        | Expr::Ternary(..)
+        | Expr::Sext(..)
+        | Expr::Cast(..)
+        | Expr::Bitcast(..)
+        | Expr::Helper(..) => false,
+    }
+}
+
+/// Returns the lane a scalar move put into a register, of a value that names
+/// the move for the bits above it: `x` of `movsd(v, x)`, for a read no wider
+/// than the lane.
+///
+/// # Arguments
+///
+/// * `v` - The register's value.
+/// * `bits` - The width read.
+pub(super) fn moved_lane(v: &Expr, bits: u8) -> Option<&Expr> {
+    let Expr::Call(name, args) = v else {
+        return None;
+    };
+    let moved = match name.as_str() {
+        "movss" | "vmovss" => 32,
+        "movsd" | "vmovsd" => 64,
+        _ => return None,
+    };
+    args.last().filter(|_| bits <= moved)
+}
+
 impl Exec<'_, '_> {
     /// Returns what a store of `ty` writes of a value: of a float stored over
     /// 128 bits its bits, which C would convert to an integer.
@@ -1115,6 +1179,58 @@ impl Exec<'_, '_> {
             return;
         }
         self.float_write(instr, low, ty);
+    }
+
+    /// Lifts a scalar move between vector registers, `movsd xmm1, xmm2` or
+    /// `vmovsd xmm1, xmm3, xmm2`.
+    ///
+    /// The bits above the lane are the destination's own for the legacy form and
+    /// the first source's for the VEX one, which clears those above bit 127.
+    /// Where something reads the destination above its low quadword and the
+    /// register they come from may hold bits there, the move is a call that names
+    /// both ([`Exec::holds_upper`]). Else the lane is the value.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The move, its last operand a register.
+    pub(super) fn scalar_move(&mut self, instr: &Instruction) {
+        let mn = instr.mnemonic();
+        let ty = match mn {
+            Mnemonic::Movss | Mnemonic::Vmovss => Ty::F32,
+            _ => Ty::F64,
+        };
+        let from = instr.op_count() - 2;
+        let upper = self.val(instr, from);
+        let src = self.val(instr, from + 1);
+        let legacy = from == 0 && keeps_vector(&upper);
+        let read = self.ctx.lanes.reads_upper(instr.op0_register());
+        if !legacy && !(read && self.holds_upper(instr.op_register(from), &upper)) {
+            self.write_scalar_lane(instr, scalar_lane(src, ty), ty, &upper);
+            return;
+        }
+        if legacy {
+            self.note_reg_ty(instr, ty);
+        }
+        let name = format!("{mn:?}").to_lowercase();
+        self.write_op0(instr, Expr::Call(name, vec![upper, float_bits(src, ty)]));
+    }
+
+    /// Tells whether a vector register's value may have bits above its low
+    /// quadword: a value [`keeps_vector`] finds, a constant wider than that, or
+    /// the result of any vector instruction the text names, which wrote the
+    /// register whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The register.
+    /// * `v` - Its value.
+    fn holds_upper(&self, r: Register, v: &Expr) -> bool {
+        let whole = match v {
+            Expr::Call(name, _) => name != "__hi32",
+            Expr::Var(Key::Global(_, ty)) => ty.bits() > 64,
+            _ => keeps_vector(v),
+        };
+        whole && !self.holds_float(r, v)
     }
 
     /// Lifts an x87 instruction against a modelled register stack.
