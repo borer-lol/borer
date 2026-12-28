@@ -1038,3 +1038,17 @@ fn a_parameter_typed_by_another_name_of_float_is_read_by_its_bits() {
     assert!(text.contains("FLOAT x)"), "{text}");
     assert!(text.contains("*(uint32_t*)&x"), "{text}");
 }
+
+/// A stack parameter typed an integer is read as a `double` by its bits.
+#[test]
+fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
+    let p = program64(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, "uint64_t x", 0x1_4000_1000);
+    assert!(text.contains("*(double*)&x"), "{text}");
+    let text = with_a_typed_fifth(&p, 0x1_4000_1000, "double x", 0x1_4000_1000);
+    assert!(!text.contains("&x"), "{text}");
+}
