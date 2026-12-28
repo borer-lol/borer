@@ -12,6 +12,7 @@ use super::state::{memory_len, operand_bytes};
 use super::*;
 use crate::analysis::decompile::expr::reach::{FrameRead, FrameSource};
 use crate::analysis::decompile::expr::{CastKind, min_opt};
+use crate::analysis::decompile::line::ARG_AFTER_CALL;
 use crate::analysis::prototypes::Prototype;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
@@ -147,6 +148,9 @@ pub(super) struct StackWords {
     /// ([`Exec::callee_stack_args`]). A word shown past them is a guess from
     /// what the caller stored, and may be a local of its own.
     stated: usize,
+    /// A bit per word the callee's body stores to
+    /// ([`Shape::changed`](crate::analysis::decompile::params::Shape::changed)).
+    changed: u32,
 }
 
 /// Where an instruction touches memory: the address, and the length in
@@ -878,9 +882,10 @@ impl Exec<'_, '_> {
         callee_shape(self.ctx, target?)?.passed
     }
 
-    /// Returns the stack words a call shows, with how many of them its callee
-    /// is stated to take: none where it takes more parameters than say where
-    /// each passes ([`Conv::masks`]), so one may be a local.
+    /// Returns the stack words a call shows, with those its body changes and
+    /// how many of them its callee is stated to take: none where it takes more
+    /// parameters than say where each passes ([`Conv::masks`]), so one may be a
+    /// local.
     ///
     /// PERF: what the callee is stated to take only tells the words shown
     /// apart, so a call that shows none, as most 64-bit ones, does not ask.
@@ -900,11 +905,10 @@ impl Exec<'_, '_> {
         if shown == 0 {
             return StackWords::default();
         }
+        let shape = target.and_then(|t| callee_shape(self.ctx, t));
         let positions = match prototype {
             Some(p) => Some(p.positions().0),
-            None => target
-                .and_then(|t| callee_shape(self.ctx, t))
-                .map(|s| s.count),
+            None => shape.as_ref().map(|s| s.count),
         };
         let stated = positions
             .filter(|&n| self.ctx.conv.masks(n))
@@ -913,7 +917,71 @@ impl Exec<'_, '_> {
         StackWords {
             shown,
             stated: stated.unwrap_or(0),
+            changed: shape.map_or(0, |s| s.changed),
         }
+    }
+
+    /// Forgets every slot whose value does not outlive a call
+    /// ([`Exec::ends_at_call`]), and gives each other one the callee stored
+    /// to the value it left there ([`Exec::left_by_callee`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `rendered` - The stack words the call shows as arguments.
+    pub(super) fn end_slots_at_call(&mut self, rendered: StackWords) {
+        let slots: Vec<i64> = self.env.slot_bits.keys().copied().collect();
+        for o in slots {
+            if self.ends_at_call(o, rendered) {
+                self.env.vals.remove(&Key::Slot(o));
+                self.env.slot_bits.remove(&o);
+            } else if let Some(v) = self.left_by_callee(o, rendered) {
+                self.env.narrow.remove(&Key::Slot(o));
+                self.put([(Key::Slot(o), v)]);
+            }
+        }
+    }
+
+    /// Returns what a call left in a stack word its callee's body stores to:
+    /// `arg_after_call(0x401009, 0)`, the first argument word of the call at
+    /// that address.
+    ///
+    /// The word is the callee's own parameter, so in C the caller cannot read
+    /// it back. Like `flags_b(x)`, the name is one nothing defines, and says
+    /// the text does not know the value.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `rendered` - The stack words the call shows as arguments.
+    ///
+    /// # Returns
+    ///
+    /// `None` for a slot the callee is not known to change, and for one that
+    /// holds a float or more than a word.
+    fn left_by_callee(&self, o: i64, rendered: StackWords) -> Option<Expr> {
+        if rendered.changed == 0 || !self.rendered_arg(o, rendered.shown) {
+            return None;
+        }
+        let (first, word) = (self.env.sp? + self.ctx.conv.shadow, self.ctx.conv.word);
+        let nth = |at: i64| u32::try_from((at - first).div_euclid(word)).ok();
+        let (low, high) = (nth(o)?, nth(self.stored_end(o) - 1)?);
+        let stored = |n: u32| rendered.changed.checked_shr(n).unwrap_or(0) & 1 == 1;
+        let ty = self.ty_of(Key::Slot(o));
+        let float = matches!(ty, Ty::F32 | Ty::F64)
+            || self.env.vals.get(&Key::Slot(o)).is_some_and(Expr::is_float);
+        let bits = *self.env.slot_bits.get(&o)?;
+        if float || bits > self.word_ty().bits() || !(low..=high).any(stored) {
+            return None;
+        }
+        let whole = Expr::Call(
+            ARG_AFTER_CALL.to_owned(),
+            vec![Expr::Const(self.at), Expr::Const(u64::from(low))],
+        );
+        Some(if bits < self.word_ty().bits() {
+            mask(whole, mask_bits(bits))
+        } else {
+            whole
+        })
     }
 
     /// Tells whether slot `o` is one of the outgoing stack arguments the

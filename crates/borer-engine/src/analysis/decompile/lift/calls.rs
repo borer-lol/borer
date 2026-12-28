@@ -1262,7 +1262,7 @@ impl Exec<'_, '_> {
 
     /// Forgets what a call destroyed: volatile registers (rax excepted when
     /// the callee hands it back untouched), the flags, and every slot whose
-    /// value does not outlive it ([`Exec::ends_at_call`]). The
+    /// value does not outlive it ([`Exec::end_slots_at_call`]). The
     /// direction flag comes back clear, as the ABI requires of a callee,
     /// nothing written before the call is set for the next one, and the
     /// registers it clobbered are recorded as such ([`Env::clobbered`]).
@@ -1281,12 +1281,7 @@ impl Exec<'_, '_> {
             self.env.narrow.remove(&k);
         }
         self.flags = Flags::Unknown;
-        let slots = self.env.slot_bits.keys().copied();
-        let dead: Vec<i64> = slots.filter(|o| self.ends_at_call(*o, rendered)).collect();
-        for o in dead {
-            self.env.vals.remove(&Key::Slot(o));
-            self.env.slot_bits.remove(&o);
-        }
+        self.end_slots_at_call(rendered);
         self.end_exposed_tails();
     }
 

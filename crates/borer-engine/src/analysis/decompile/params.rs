@@ -11,7 +11,7 @@ use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
 use pushed_ahead::{call_stack_arity, pushed_ahead};
-use stack_params::stack_params_read;
+use stack_params::{StackParams, stack_params};
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -673,6 +673,9 @@ pub(super) struct Shape {
     /// The types its header prints, where they are known
     /// ([`header::passed_types`]).
     pub(super) passed_types: header::PassedTypes,
+    /// A bit per stack word its body stores to
+    /// ([`StackParams::changed`]), on x86 alone.
+    pub(super) changed: u32,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -782,7 +785,7 @@ fn x86_conv(
 /// * `conv` - The convention.
 /// * `params` - The registers read.
 /// * `positions` - One past the last position read, the stack included.
-/// * `stack` - The stack words its own code loads ([`stack_params_read`]).
+/// * `stack` - The stack words its own code loads ([`StackParams::loaded`]).
 fn arg_reads(
     conv: &Conv,
     params: &[Register],
@@ -813,7 +816,7 @@ fn arg_reads(
 /// The registers are those [`detect_params`] finds, cut at the fixed ones
 /// of a variadic function. The stack words are the most the frame scan
 /// found, the body reads through the stack pointer followed from the
-/// entry ([`stack_params_read`]), or a tail jump hands on to a callee that
+/// entry ([`StackParams::loaded`]), or a tail jump hands on to a callee that
 /// takes them ([`forwarded_stack`]); a 32-bit `__thiscall` or `__fastcall`
 /// that reads none and whose `ret` pops nothing hands none on. A
 /// declaration ([`declared_arity`])
@@ -857,7 +860,7 @@ pub(super) fn shape_of(
         .filter_map(|r| ctx.conv.param_pos(*r, &params))
         .max()
         .map_or(0, |p| p + 1);
-    let loaded = stack_params_read(ctx, code, succs, entry);
+    let StackParams { loaded, changed } = stack_params(ctx, code, succs, entry);
     let own = f.stack_args.max(loaded);
     let pops_own = ctx.bitness == 32 && !ctx.conv.args.is_empty();
     let stack = if own == 0 && pops_own && lift::function_pop(ctx.analysis, f) == Some(0) {
@@ -877,9 +880,7 @@ pub(super) fn shape_of(
     if ctx.bitness == 32 && this_param && *ctx.conv == abi::CDECL_X86 {
         ctx.conv = &abi::THISCALL_X86;
     }
-    if *ctx.conv == abi::THISCALL_X86 && stated.is_none() {
-        this_param = true;
-    }
+    this_param |= *ctx.conv == abi::THISCALL_X86 && stated.is_none();
     let placement = abi::placement(ctx, f, reads, elsewhere, this_param);
     let hidden = stated.is_none() && placement.lists_result();
     let result_param = hidden.then_some(u8::from(this_param));
@@ -938,6 +939,7 @@ pub(super) fn shape_of(
         stated_short,
         low_only: 0,
         passed_types: header::PassedTypes::default(),
+        changed,
         float_mask,
     }
 }

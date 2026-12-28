@@ -1284,6 +1284,10 @@ pub(super) fn takes_address(line: &str, var: &str) -> bool {
     })
 }
 
+/// The name the text gives what a call left in a stack word its callee
+/// stored to, `arg_after_call(0x401009, 0)`. It runs nothing.
+pub(super) const ARG_AFTER_CALL: &str = "arg_after_call";
+
 /// Tells whether an expression may do something besides produce a value.
 ///
 /// A call is impure: dropping it would drop what it does. Everything the
@@ -1297,6 +1301,7 @@ pub(super) fn takes_address(line: &str, var: &str) -> bool {
 /// too. A call through a pointer, `(*rax)(rcx)`, opens its arguments after
 /// the parenthesized pointer read, where a cast's parentheses hold a type.
 /// A cast through a volatile pointer can make the read itself observable.
+/// [`ARG_AFTER_CALL`] only names a value.
 ///
 /// # Arguments
 ///
@@ -1309,6 +1314,7 @@ pub(super) fn impure(rhs: &str) -> bool {
     rhs.char_indices().any(|(i, c)| {
         c == '('
             && i > 0
+            && !rhs.get(..i).unwrap_or("").ends_with(ARG_AFTER_CALL)
             && (bytes.get(i - 1).is_some_and(|b| {
                 b.is_ascii_alphanumeric() || *b == b'_' || *b == b']' || *b == b'>'
             }) || ends_in_operator(rhs.get(..i).unwrap_or(""))
@@ -1689,6 +1695,17 @@ mod tests {
         ));
         assert!(!impure("(rax == operand) + 1"));
         assert!(!impure("rax + (rcx)"));
+    }
+
+    /// The word a callee left behind is a value, not a call that runs.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_word_a_callee_left_is_no_call() {
+        assert!(!impure("arg_after_call(0x401009, 0)"));
+        assert!(impure("arg_after_call(0x401009, 0) + f(a1)"));
     }
 
     /// `<<=` and `>>=` assign, though they end in the text of a comparison.
