@@ -12,9 +12,10 @@ use crate::analysis::schema::{result_type, signature_split};
 use crate::num::from_usize;
 use crate::program::{BinaryFormat, Program};
 pub use crate::timing::step_times;
+use crate::timing::{Step, timed};
 
 mod callee;
-pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, agreed_params, fits};
+pub(super) use callee::{CALLEE_INSTRUCTIONS_MAX, TYPES_WEIGHT, agreed_params, fits};
 mod callfmt;
 mod selects;
 pub(super) use selects::{decl_type, declares};
@@ -109,7 +110,7 @@ pub(super) fn polish_at(
 ) -> Traced {
     polish_skipping(
         text,
-        if program.is_64 { 64 } else { 32 },
+        bitness(program),
         &analysis.packs,
         skip,
         Some((program, analysis, overlay, entry)),
@@ -147,9 +148,113 @@ pub(super) fn polish_skipping(
     callers: Option<Subject<'_>>,
     shown: &Shown,
 ) -> Traced {
+    let text = before_types(text, bitness, packs, skip, shown);
+    let text = parameters_typed(text, None, bitness, skip, callers, shown);
+    after_types(text, bitness, skip, callers)
+}
+
+/// A decompile's text taken up to its parameter types, its callee notes
+/// left out: what its callers read of those types, and where its own polish
+/// goes on ([`finished_swept`]).
+#[derive(Debug)]
+pub(super) struct Begun {
+    /// The text before its parameters were typed.
+    untyped: Traced,
+    /// The text with its parameters typed.
+    typed: Traced,
+}
+
+impl Begun {
+    /// Runs the passes up to the parameter types ([`polish_skipping`]).
+    ///
+    /// They read the text, what the code shows, the image, its analysis and
+    /// the passes left out, and no name of the overlay.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The raw decompile, and the origins of its lines.
+    /// * `scope` - The function and what it is decompiled under.
+    /// * `shown` - What the code shows that the text does not say.
+    pub(super) fn new(text: Traced, scope: Subject<'_>, shown: &Shown) -> Self {
+        let (program, analysis, overlay, _) = scope;
+        let (bitness, skip) = (bitness(program), overlay.passes);
+        let untyped = before_types(text, bitness, &analysis.packs, skip, shown);
+        let skip = skip.without(Pass::CalleeTypes);
+        let typed = parameters_typed(untyped.clone(), None, bitness, skip, Some(scope), shown);
+        Self { untyped, typed }
+    }
+
+    /// Returns the pointer to a named type the text gives each parameter
+    /// ([`callee::pointer_types`]).
+    pub(super) fn pointer_types(&self) -> Vec<Option<String>> {
+        callee::pointer_types(&self.typed)
+    }
+
+    /// Runs the rest of the passes, the parameters typed again only when a
+    /// callee's text says something of one.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - The function and what it is decompiled under.
+    /// * `shown` - What the code shows that the text does not say.
+    ///
+    /// # Returns
+    ///
+    /// What [`polish_at`] makes of the raw decompile.
+    fn polished(self, scope: Subject<'_>, shown: &Shown) -> Traced {
+        let (program, _, overlay, _) = scope;
+        let (bitness, skip) = (bitness(program), overlay.passes);
+        let Self { untyped, typed } = self;
+        let text = parameters_typed(untyped, Some(typed), bitness, skip, Some(scope), shown);
+        after_types(text, bitness, skip, Some(scope))
+    }
+}
+
+/// Returns the image's word in bits, 32 or 64.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+const fn bitness(program: &Program) -> u32 {
+    if program.is_64 { 64 } else { 32 }
+}
+
+/// Returns a word's width as the passes take it.
+///
+/// # Arguments
+///
+/// * `bitness` - The image's word in bits.
+fn word_width(bitness: u32) -> u8 {
+    u8::try_from(bitness).unwrap_or(64)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many texts [`before_types`] took up on this thread: a test's
+    /// evidence that a sweep polished one once.
+    pub(super) static POLISHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs the passes of [`polish_skipping`] before the parameter types.
+///
+/// # Arguments
+///
+/// * `text` - The decompiled function, and the origins of its lines.
+/// * `bitness` - The image's word in bits.
+/// * `packs` - The packs in force.
+/// * `skip` - The passes left out.
+/// * `shown` - What the code shows that the text does not say.
+fn before_types(
+    text: Traced,
+    bitness: u32,
+    packs: &crate::pack::Packs,
+    skip: Passes,
+    shown: &Shown,
+) -> Traced {
+    #[cfg(test)]
+    POLISHES.set(POLISHES.get() + 1);
     let streams = packs.list("types", "stream");
-    let word = word_type(bitness);
-    let word_bits = u8::try_from(bitness).unwrap_or(64);
+    let word_bits = word_width(bitness);
     let text = skip.apply(Pass::SplitReturns, text, split_returns);
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
@@ -163,16 +268,55 @@ pub(super) fn polish_skipping(
     });
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
-    let text = skip.apply(Pass::LaneLocals, text, |t| {
+    skip.apply(Pass::LaneLocals, text, |t| {
         lane_locals(t, word_bits, &shown.seen)
-    });
-    let text = if skip.runs(Pass::TypeParameters) {
-        let t = skip.apply(Pass::CalleeTypes, text, |t| callee::noted(t, word, callers));
-        let callers = callers.map(|(program, analysis, _, entry)| (program, analysis, entry));
-        t.map(|t| type_parameters(&callfmt::noted(t, callers), word, &shown.wide))
-    } else {
-        text
-    };
+    })
+}
+
+/// Types the parameters of a text, the notes on its callees written first
+/// ([`callee::noted`]) and read with it.
+///
+/// # Arguments
+///
+/// * `text` - The text [`before_types`] gives, and the origins of its lines.
+/// * `unnoted` - The text typed without the notes, when that ran already:
+///   the answer where no callee has a note.
+/// * `bitness` - The image's word in bits.
+/// * `skip` - The passes left out.
+/// * `callers` - The function and what it is decompiled under.
+/// * `shown` - What the code shows that the text does not say.
+fn parameters_typed(
+    text: Traced,
+    unnoted: Option<Traced>,
+    bitness: u32,
+    skip: Passes,
+    callers: Option<Subject<'_>>,
+    shown: &Shown,
+) -> Traced {
+    if !skip.runs(Pass::TypeParameters) {
+        return text;
+    }
+    let (word, bytes) = (word_type(bitness), text.len());
+    let text = skip.apply(Pass::CalleeTypes, text, |t| callee::noted(t, word, callers));
+    if let Some(typed) = unnoted
+        && text.len() == bytes
+    {
+        return typed;
+    }
+    let callers = callers.map(|(program, analysis, _, entry)| (program, analysis, entry));
+    text.map(|t| type_parameters(&callfmt::noted(t, callers), word, &shown.wide))
+}
+
+/// Runs the passes of [`polish_skipping`] after the parameter types.
+///
+/// # Arguments
+///
+/// * `text` - The text with its parameters typed.
+/// * `bitness` - The image's word in bits.
+/// * `skip` - The passes left out.
+/// * `callers` - The function and what it is decompiled under.
+fn after_types(text: Traced, bitness: u32, skip: Passes, callers: Option<Subject<'_>>) -> Traced {
+    let (word, word_bits) = (word_type(bitness), word_width(bitness));
     let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, word_bits));
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
@@ -371,11 +515,53 @@ pub(super) fn finished_traced(
     entry: u64,
     shown: &Shown,
 ) -> Traced {
-    use crate::timing::{Step, timed};
     let skip = overlay.passes;
     let text = timed(Step::Polish, || {
         polish_at(text, skip, program, analysis, overlay, entry, shown)
     });
+    closed(text, (program, analysis, overlay, entry))
+}
+
+/// [`finished_traced`] of a function a sweep decompiled, whose polish goes on
+/// from where the sweep took it for the function's callers
+/// ([`super::sweep::raw`]).
+///
+/// # Arguments
+///
+/// * `text` - The decompilation, plain or with its fields named, and the
+///   origins of its lines.
+/// * `swept` - The decompilation, and its text as far as the sweep took it.
+///   A text naming the fields changed is polished from its start.
+/// * `scope` - The function and what it is decompiled under.
+///
+/// # Returns
+///
+/// The text the tools show, and its origins.
+pub(super) fn finished_swept(
+    text: Traced,
+    swept: (&Decompiled, Option<Begun>),
+    scope: Subject<'_>,
+) -> Traced {
+    let (program, analysis, overlay, entry) = scope;
+    let (d, begun) = swept;
+    match begun.filter(|_| *text == *d.text) {
+        Some(begun) => closed(
+            timed(Step::Polish, || begun.polished(scope, &d.shown)),
+            scope,
+        ),
+        None => finished_traced(text, program, analysis, overlay, entry, &d.shown),
+    }
+}
+
+/// Runs the steps of [`finished`] after the polish.
+///
+/// # Arguments
+///
+/// * `text` - The polished text, and the origins of its lines.
+/// * `scope` - The function and what it is decompiled under.
+fn closed(text: Traced, scope: Subject<'_>) -> Traced {
+    let (program, analysis, overlay, entry) = scope;
+    let skip = overlay.passes;
     let text = timed(Step::InlineTables, || {
         skip.apply(Pass::InlineTables, text, |t| {
             tables::inline_tables(t, program)

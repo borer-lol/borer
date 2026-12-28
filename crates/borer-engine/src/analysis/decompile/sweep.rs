@@ -7,13 +7,15 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-use super::unit::read_by_callers;
+use super::unit::{BODY_INSTRUCTIONS_MAX, read_by_callers};
 use super::{
-    CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, decompile_with, fits, stack,
+    Begun, CALLEE_INSTRUCTIONS_MAX, Decompiled, Kept, Shown, Subject, TYPES_WEIGHT, decompile_with,
+    fits, stack,
 };
 use crate::analysis::reads;
 use crate::analysis::{Analysis, Function, ItemKind, Overlay, components, decompiled_cached};
 use crate::program::Program;
+use crate::timing::{Step, timed};
 
 /// The memo kind a swept callee's filing is kept under, by entry ([`raw`]).
 const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
@@ -26,10 +28,13 @@ const FILINGS: ItemKind<u64, Filed> = ItemKind::new("swept_text");
 /// which costs its callers a decompile through the memo, never a text.
 #[derive(Debug)]
 struct Filed {
-    /// Its raw decompile's text.
-    text: String,
-    /// What its code shows that the text alone does not say.
-    shown: Shown,
+    /// The pointer to a named type its own text gives each parameter
+    /// ([`Begun::pointer_types`]).
+    types: Vec<Option<String>>,
+    /// Its raw decompile's text and what its code shows that the text alone
+    /// does not say, for a callee small enough for a unit to define
+    /// ([`BODY_INSTRUCTIONS_MAX`]): the only other thing a caller reads.
+    raw: Option<(String, Shown)>,
     /// Sweeps holding it.
     holders: AtomicUsize,
 }
@@ -136,9 +141,9 @@ pub(super) fn render_all<T: Send + Clone>(
 
 /// Returns what `read` makes of a callee's raw text and what its code shows.
 ///
-/// They come from the filing a sweep made for the callee's callers
-/// ([`raw`]), or else from the memoized decompile ([`decompiled_cached`]);
-/// either way they are the same bytes.
+/// They come from the filing a sweep made for the callers of a callee small
+/// enough to define ([`raw`]), or else from the memoized decompile
+/// ([`decompiled_cached`]); either way they are the same bytes.
 ///
 /// # Arguments
 ///
@@ -154,11 +159,29 @@ pub(super) fn read_callee<R>(
 ) -> Option<R> {
     let (program, analysis, overlay, entry) = callee;
     let names = overlay.fingerprint();
-    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry) {
-        return Some(read(&filed.text, &filed.shown));
+    if let Some(filed) = FILINGS.peek(&analysis.derived, names, entry)
+        && let Some((text, shown)) = &filed.raw
+    {
+        return Some(read(text, shown));
     }
     let d = decompiled_cached(program, analysis, overlay, names, entry);
     d.as_ref().as_ref().map(|d| read(&d.text, &d.shown))
+}
+
+/// Returns the parameter types a sweep filed for a callee's callers.
+///
+/// # Arguments
+///
+/// * `callee` - The callee and what it is decompiled under.
+///
+/// # Returns
+///
+/// Per parameter, its type when that is a pointer to a named type; `None`
+/// when no sweep holds a filing of the callee.
+pub(super) fn filed_types(callee: Subject<'_>) -> Option<Vec<Option<String>>> {
+    let (_, analysis, overlay, entry) = callee;
+    let filed = FILINGS.peek(&analysis.derived, overlay.fingerprint(), entry)?;
+    Some(filed.types.clone())
 }
 
 /// Returns the direct calls between the functions of a sweep.
@@ -589,12 +612,13 @@ impl Drop for Turn<'_> {
 ///
 /// A caller's text reads its callees' own texts: their parameter types
 /// and, for a small one, its definition in the caller's unit. What it
-/// reads is built when it reads it, from the decompile filed here
-/// ([`read_callee`]): the same bytes the memoized decompile would
-/// give, since the text does not depend on what `kept` keeps beside it.
-/// Only the text and what the code shows are filed, which is all a
-/// caller reads, under what the decompile read of the overlay, as a build
-/// through the memo would be. A decompile cut by the request's cancel
+/// reads comes from what is filed here ([`filed_types`], [`read_callee`]):
+/// the same bytes the memoized decompile would give, since the text does
+/// not depend on what `kept` keeps beside it. The types are read off the
+/// text polished up to them ([`Begun`]), which the function's own render
+/// goes on from. All is filed under what the decompile read of the overlay,
+/// as a build through the memo would be: the passes up to the types read
+/// nothing more of it. A decompile cut by the request's cancel
 /// flag files nothing, nor one no caller's text reads
 /// ([`read_by_callers`]). A function started before its callees released it
 /// ([`Ready`]) waits for them here, after its decompile and before its
@@ -610,11 +634,13 @@ impl Drop for Turn<'_> {
 ///
 /// # Returns
 ///
-/// The decompilation, or `None` as for [`decompile_with`].
-pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
+/// The decompilation, and its text polished up to the parameter types when
+/// it was filed; `None` as for [`decompile_with`].
+pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Begun>)> {
     let subject = turn.subject();
     let (program, analysis, overlay, entry) = subject;
     let decompile = || decompile_with(program, analysis, overlay, entry, true, &[], kept);
+    let mut begun = None;
     let d = if turn.waited_for() {
         let (d, read) = reads::recording(decompile);
         reads::absorb(&read);
@@ -622,18 +648,24 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
             && !crate::cancel::Cancel::seen()
             && read_by_callers(subject)
         {
+            let own = timed(Step::Polish, || Begun::new(d.traced(), subject, &d.shown));
             let make = || {
                 reads::absorb(&read);
                 Filed {
-                    text: d.text.clone(),
-                    shown: d.shown.clone(),
+                    types: own.pointer_types(),
+                    raw: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
+                        .then(|| (d.text.clone(), d.shown.clone())),
                     holders: AtomicUsize::new(0),
                 }
             };
-            let weigh = |filed: &Filed| filed.text.capacity();
+            let weigh = |filed: &Filed| {
+                let text = filed.raw.as_ref().map_or(0, |(text, _)| text.capacity());
+                text + TYPES_WEIGHT
+            };
             let filing =
                 FILINGS.get_or_build(&analysis.derived, turn.ready.names, entry, make, weigh);
             turn.file(&filing);
+            begun = Some(own);
         }
         d
     } else {
@@ -641,11 +673,14 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<Decompiled> {
     };
     turn.wait();
     turn.release();
-    d
+    d.map(|d| (d, begun))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::finish::POLISHES;
+    use super::super::origin::Traced;
+    use super::super::{finished_swept, finished_traced};
     use super::{Kept, Turn, raw, read_callee, render_all};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::Program;
@@ -807,6 +842,106 @@ mod tests {
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, filings_after_raw);
         assert_eq!(one.within(sweep), vec![Some(1), Some(0), Some(1)]);
+    }
+
+    /// Returns the image of an `f` that passes its `rcx` to a `g` which loads
+    /// through it and runs 40 no-ops, too large for a unit to define, and
+    /// their entries.
+    fn passing() -> (Program, Analysis, [u64; 2]) {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+            0x48, 0x89, 0xc1, // ASM: mov rcx,rax
+            0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x1020
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x20, 0xcc);
+        code.extend_from_slice(&[0x48, 0x8b, 0x01]); // ASM: mov rax,[rcx]
+        code.resize(0x4b, 0x90); // ASM: nop
+        code.push(0xc3); // ASM: ret
+        let p = Program::raw_x64(&code);
+        let a = Analysis::compute(&p);
+        (p, a, [0x1000, 0x1020])
+    }
+
+    /// Finishes a function in its turn, rendering it as how many texts its
+    /// thread polished so far.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - The names in force.
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn polishes(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<usize> {
+        let (d, begun) = raw(turn, Kept::NOTHING)?;
+        let scope = (program, analysis, overlay, entry);
+        drop(finished_swept(d.traced(), (&d, begun), scope));
+        Some(POLISHES.get())
+    }
+
+    /// A callee whose types its caller reads is polished once in a sweep.
+    ///
+    /// The worker takes `g` first and then `f`, which reads `g`'s types.
+    ///
+    /// # Panics
+    ///
+    /// When `f` did not read the types or a text was polished twice.
+    #[test]
+    fn a_callee_is_polished_once_for_itself_and_its_caller() {
+        let (p, a, entries) = passing();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, polishes);
+        assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
+        assert_eq!(a.derived.held("callee_pointers"), 1, "no types were read");
+        assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
+    }
+
+    /// Finishes a function in its turn from another text than its raw one,
+    /// rendering it as whether that is the text finished from its start.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The image.
+    /// * `analysis` - Its analysis.
+    /// * `overlay` - The names in force.
+    /// * `entry` - The function's entry.
+    /// * `turn` - Its turn.
+    fn renamed_is_whole(
+        program: &Program,
+        analysis: &Analysis,
+        overlay: &Overlay,
+        entry: u64,
+        turn: &Turn<'_>,
+    ) -> Option<bool> {
+        let (d, begun) = raw(turn, Kept::NOTHING)?;
+        let named = || Traced::new(format!("{}// named\n", d.text), None);
+        let whole = finished_traced(named(), program, analysis, overlay, entry, &d.shown);
+        let scope = (program, analysis, overlay, entry);
+        let swept = finished_swept(named(), (&d, begun), scope);
+        Some(*swept == *whole && swept.contains("// named"))
+    }
+
+    /// A callee whose fields were named is finished from the text with the
+    /// names, not from the raw one its callers' types come from.
+    ///
+    /// # Panics
+    ///
+    /// When a swept text lost what was named.
+    #[test]
+    fn a_callee_with_named_fields_is_polished_from_its_start() {
+        let (p, a, entries) = passing();
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, renamed_is_whole);
+        assert_eq!(one.within(sweep), vec![Some(true), Some(true)]);
     }
 
     /// Decompiles a function in its turn, rendering it as the count of

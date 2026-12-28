@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use super::replay::TextCheck;
 use super::{
-    Kept, Origins, Turn, checked_header, decompile_named, finished, name_fields, origin,
-    render_all, replay, skeleton, stack, sweep, unless_cut, warn,
+    Kept, Origins, Traced, Turn, checked_header, decompile_named, finished_swept, name_fields,
+    origin, render_all, replay, skeleton, stack, sweep, unless_cut, warn,
 };
 use crate::analysis::{
     Analysis, NameSource, Overlay, decompiled_kept, name_of, referenced_signatures, render,
@@ -437,15 +437,16 @@ fn decompile_shown_afresh(
     entry: u64,
     turn: &Turn<'_>,
 ) -> Option<String> {
-    let d = sweep::raw(turn, Kept::WITNESS)?;
+    let (d, begun) = sweep::raw(turn, Kept::WITNESS)?;
     unless_cut(entry, || {
         let check = d.take_witness().and_then(|w| {
             crate::timing::timed(crate::timing::Step::Replay, || {
                 replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
             })
         });
-        let text = name_fields(program, analysis, overlay, entry, &d.text)
-            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))?;
+        let out = name_fields(program, analysis, overlay, entry, &d.text)?;
+        let scope = (program, analysis, overlay, entry);
+        let text = finished_swept(Traced::new(out, None), (&d, begun), scope).into_text();
         let from = HeaderFrom::Held {
             check: check.as_ref(),
             text: &text,
