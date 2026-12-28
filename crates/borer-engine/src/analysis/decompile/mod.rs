@@ -91,6 +91,7 @@ mod scenario;
 pub(crate) mod signature;
 mod sites;
 mod stack;
+mod stack_params;
 mod stores;
 mod strlen;
 mod structure;
