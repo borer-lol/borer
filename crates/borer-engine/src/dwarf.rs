@@ -31,7 +31,7 @@ use crate::text::OUTSIDE_MAX;
 use budget::{
     ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, GLOBAL_HEAP, MEMBER_HEAP, NODE_HEAP,
     PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
-    UNIT_GLOBAL_HEAP, boxes_heap, keep,
+    UNIT_GLOBAL_HEAP, UNPARSED_HEAP, boxes_heap, keep,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -907,7 +907,9 @@ impl<'a> Abbrevs<'a> {
         });
         let table = table.map(std::rc::Rc::new);
         self.left = self.left.saturating_sub(c.at.saturating_sub(offset).max(1));
-        self.tables.insert(offset, table.clone());
+        if table.is_some() || text.holds(UNPARSED_HEAP) {
+            self.tables.insert(offset, table.clone());
+        }
         table
     }
 }
@@ -1610,7 +1612,8 @@ fn unit_header(c: &mut Cursor<'_>) -> Option<(usize, u64, Sizes)> {
 ///
 /// A unit that does not parse is skipped and the rest of the file still
 /// reads, which matters on a rebuilt image where one section may be damaged.
-/// Nothing in a unit is read past its end, whatever length it states.
+/// Nothing in a unit is read past its end, whatever length it states, and one
+/// without entries is passed over.
 /// The names and type text copied out are held to `text`'s copy budget, and
 /// what is read again to its work budget: the walk stops at the entry that
 /// spends one. A function whose children are not all read, for that or as its
@@ -1652,6 +1655,7 @@ fn read_in(
         c.bytes = info.get(..end).unwrap_or_default();
         let Some(table) = usize::try_from(abbrev_offset)
             .ok()
+            .filter(|_| !c.done(end))
             .and_then(|o| tables.at(o, text))
         else {
             continue;
