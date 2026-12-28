@@ -738,6 +738,24 @@ pub(in crate::analysis::decompile) struct Leading {
     pub(in crate::analysis::decompile) fixed: Option<usize>,
 }
 
+/// Returns the argument registers an import reads, as its prototype states
+/// them: `ecx` and `edx` at most on a 32-bit target.
+///
+/// # Arguments
+///
+/// * `ctx` - The program, for its convention.
+/// * `p` - The import's prototype.
+fn import_reads(ctx: &Ctx<'_>, p: crate::analysis::prototypes::Prototype) -> Vec<Register> {
+    if ctx.bitness == 32 {
+        let read = FASTCALL_X86.args.iter().take(p.register_params());
+        return read.copied().collect();
+    }
+    let (count, floats) = p.positions();
+    (0..count.min(ctx.conv.reg_args()))
+        .filter_map(|i| ctx.conv.arg_reg(i, floats))
+        .collect()
+}
+
 /// Finds the argument registers a call or jump passes on untouched to
 /// its target.
 ///
@@ -782,17 +800,7 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
         };
     };
     if let Some(p) = import_prototype(ctx, Some(t)) {
-        if ctx.bitness == 32 {
-            let read = FASTCALL_X86.args.iter().take(p.register_params());
-            return Forwarded::plain(read.copied().collect());
-        }
-        let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
-        let count = usize::from(p.params) + usize::from(p.this);
-        return Forwarded::plain(
-            (0..count.min(ctx.conv.reg_args()))
-                .filter_map(|i| ctx.conv.arg_reg(i, floats))
-                .collect(),
-        );
+        return Forwarded::plain(import_reads(ctx, p));
     }
     let conv: &Conv = if ctx.bitness == 32 {
         &FASTCALL_X86
@@ -809,13 +817,9 @@ pub(in crate::analysis::decompile) fn forwarded_reads(
             && let Some(p) = import_prototype(ctx, Some(at))
         {
             if !p.variadic {
-                let floats = p.floats.checked_shl(u32::from(p.this)).unwrap_or(0);
-                let count = usize::from(p.params) + usize::from(p.this);
-                for r in (0..count.min(conv.reg_args())).filter_map(|i| conv.arg_reg(i, floats)) {
-                    if !shadow.contains(&r) {
-                        out.insert(r, ReadAs::Operand);
-                    }
-                }
+                let read = import_reads(ctx, p).into_iter();
+                let unwritten = read.filter(|r| !shadow.contains(r));
+                out.extend(unwritten.map(|r| (r, ReadAs::Operand)));
             }
             break;
         }
