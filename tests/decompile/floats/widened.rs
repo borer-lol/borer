@@ -338,3 +338,35 @@ fn a_register_of_singles_stays_a_float() {
     assert!(text.contains("float var1;"), "{text}");
     assert!(!text.contains("(float)"), "{text}");
 }
+
+/// A `movd` after a call to an unknown function says that its result is a
+/// single, in a register another result has declared `double`.
+#[test]
+fn a_result_whose_bits_are_moved_is_a_single() {
+    let p = program64(&framed(&[
+        0xff, 0x13, // ASM: call [rbx]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+        0xff, 0x53, 0x08, // ASM: call [rbx+8]
+        0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax,xmm0
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains(".from = (float)"), "{text}");
+}
+
+/// A `float` instruction after a call that does not read the result is no
+/// proof that the result is a single: the low half of `xmm0` stays that.
+#[test]
+fn a_single_operation_beside_a_result_does_not_type_it() {
+    let p = program64(&framed(&[
+        0xf2, 0x0f, 0x10, 0x43, 0x18, // ASM: movsd xmm0,[rbx+0x18]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+        0xff, 0x13, // ASM: call [rbx]
+        0xf3, 0x0f, 0x51, 0xce, // ASM: sqrtss xmm1,xmm6
+        0xf3, 0x0f, 0x11, 0x4b, 0x20, // ASM: movss [rbx+0x20],xmm1
+        0x66, 0x0f, 0x7e, 0x43, 0x24, // ASM: movd [rbx+0x24],xmm0
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(!text.contains("(float)var1"), "{text}");
+}

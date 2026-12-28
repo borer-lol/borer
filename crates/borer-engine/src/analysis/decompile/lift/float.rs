@@ -510,9 +510,9 @@ impl Exec<'_, '_> {
     /// The text assigns the call to the register, so a type noted for a whole
     /// read gives way: C would convert the result to an integer. So does
     /// `float` to a result known to be a `double` ([`Exec::widen_reg_ty`]). The
-    /// callee or its declaration says so, or the next instruction, reading the
-    /// result as one. A result none of them tells the width of is a `double`
-    /// that widens no `float`.
+    /// callee or its declaration says so, or the next instruction, if it reads
+    /// the result. A result none of them tells the width of is noted as neither
+    /// a single nor a double.
     ///
     /// # Arguments
     ///
@@ -529,22 +529,29 @@ impl Exec<'_, '_> {
     ) -> Ty {
         let known = target
             .and_then(|t| self.ctx.analysis.function(t))
-            .and_then(|f| f.ret_float);
+            .and_then(|f| f.ret_float)
+            .or(match stated {
+                Some(Returns::Float(bits)) => Some(bits),
+                Some(Returns::Nothing | Returns::Int(_)) | None => None,
+            });
+        let read = next.is_some_and(|n| self.reads_register(n, key));
         let (ty, certain) = match (known, next) {
             (Some(32), _) => (Ty::F32, true),
             (Some(_), _) => (Ty::F64, true),
-            (None, Some(n)) if is_float(n.memory_size()) => {
-                (Self::mem_ty(n), self.reads_register(n, key))
+            (None, Some(n)) if is_float(n.memory_size()) => (Self::mem_ty(n), read),
+            (None, Some(n)) if read && moves_single(n) => (Ty::F32, true),
+            (None, Some(n)) if matches!(n.mnemonic(), Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss) => {
+                (Ty::F64, read)
             }
-            (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => (Ty::F32, true),
-            (None, _) => (Ty::F64, matches!(stated, Some(Returns::Float(64)))),
+            (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => (Ty::F32, read),
+            (None, _) => (Ty::F64, false),
         };
         if self.reg_type(key).is_none_or(|noted| noted == Ty::U128) {
             self.ctx.reg_ty.insert(key, ty);
         }
-        if ty == Ty::F32 {
+        if certain && ty == Ty::F32 {
             self.env.singles.insert(key);
-        } else if certain {
+        } else if certain && ty == Ty::F64 {
             self.env.singles.insert_double(key);
             self.widen_reg_ty(key);
         }
