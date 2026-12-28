@@ -465,11 +465,13 @@ fn a_program_past_the_limit_is_refused_in_engine_words() {
 /// A PE section is read from its file offset rounded down to 0x200, as Windows maps
 /// it, by borer's readers and the parser's alike.
 ///
-/// Both rows state their bytes 0x10 past where they lie. An image aligned below a
-/// page is mapped whole, so there the offsets stand as stated.
+/// Both rows state their bytes 0x10 past where they lie, and a note says so. An offset
+/// below 0x200 reads the file from its start, headers included. An image aligned below
+/// a page is mapped whole and firmware reads the offset it is given, so there the
+/// offsets stand as stated.
 #[test]
 fn a_pe_section_is_read_from_its_sector() {
-    use crate::pegen::{self, CODE, DATA, IMAGE_BASE, OPTIONAL, PE_AT, Sec, put32};
+    use crate::pegen::{self, CODE, DATA, IMAGE_BASE, OPTIONAL, PE_AT, Sec, put16, put32};
     use borer_engine::program::Program;
     /// Offset of `SecurityCookie` in the load configuration.
     const COOKIE_AT: usize = 0x58;
@@ -497,6 +499,28 @@ fn a_pe_section_is_read_from_its_sector() {
     assert_eq!(offsets(&p), [0x400, 0x600]);
     assert_eq!(p.read_va(IMAGE_BASE + 0x1000, 2), Some(&[0xc3, 0x90][..]));
     assert_eq!(p.headers.security_cookie, Some(0x4000_2080));
+    let noted = |p: &Program| {
+        let mut notes = p.headers.lenient.iter();
+        notes.any(|n| {
+            n.starts_with("2 section(s) state a file offset")
+                && n.ends_with("the first states 0x410 and is read at 0x400")
+        })
+    };
+    assert!(noted(&p), "{:?}", p.headers.lenient);
+
+    let mut low = bytes.clone();
+    put32(&mut low, optional + OPTIONAL + 20, 0x10);
+    let p = load(&low);
+    assert_eq!(offsets(&p), [0, 0x600]);
+    assert_eq!(p.read_va(IMAGE_BASE + 0x1000, 2), Some(&b"MZ"[..]));
+
+    for subsystem in 10..=13 {
+        let mut firmware = bytes.clone();
+        put16(&mut firmware, optional + 68, subsystem);
+        let p = load(&firmware);
+        assert_eq!(offsets(&p), [0x410, 0x610], "subsystem {subsystem}");
+        assert!(!noted(&p), "subsystem {subsystem}");
+    }
     put32(&mut bytes, optional + 32, 0x200);
     assert_eq!(offsets(&load(&bytes)), [0x410, 0x610]);
 }
