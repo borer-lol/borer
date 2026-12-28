@@ -240,6 +240,17 @@ impl<'p> Declared<'p> {
         let ty = self.stated(name, ALL_BITS);
         ty.is_some_and(|ty| ty.base == UINT.base)
     }
+
+    /// Returns the signed integer type the text states for a name, or `None`
+    /// for any other and for a `long` whose width the system decides.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    pub(super) fn signed(&self, name: &str) -> Option<CTy> {
+        let ty = self.stated(name, ALL_BITS)?;
+        (ty.signed() && self.stated(name, INT_BITS) == Some(ty)).then_some(ty)
+    }
 }
 
 impl Given {
@@ -337,9 +348,13 @@ fn last_name(text: &str) -> &str {
     words.next().unwrap_or("")
 }
 
-/// A type a [`Cut`] is cast back to: C computes on no narrower one.
+/// A type a [`Cut`] is cast back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wide {
+    /// `uint8_t`.
+    Uint8,
+    /// `uint16_t`.
+    Uint16,
     /// `int32_t`.
     Int,
     /// `uint32_t`.
@@ -365,9 +380,24 @@ impl Wide {
         }
     }
 
+    /// Returns the unsigned type of a width.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - 8, 16, 32 or 64.
+    pub(super) fn unsigned(bits: u8) -> Self {
+        match bits {
+            8 => Self::Uint8,
+            16 => Self::Uint16,
+            _ => Self::word(bits),
+        }
+    }
+
     /// Returns the type.
     pub(super) fn ty(self) -> CTy {
         match self {
+            Self::Uint8 => CTy::int(8, false),
+            Self::Uint16 => CTy::int(16, false),
             Self::Int => INT,
             Self::Uint => UINT,
             Self::Int64 => CTy::int(ALL_BITS, true),
@@ -378,6 +408,8 @@ impl Wide {
     /// Returns the cast to it as the text spells it.
     pub(super) fn cast(self) -> &'static str {
         match self {
+            Self::Uint8 => "(uint8_t)",
+            Self::Uint16 => "(uint16_t)",
             Self::Int => "(int32_t)",
             Self::Uint => "(uint32_t)",
             Self::Int64 => "(int64_t)",
@@ -427,6 +459,20 @@ impl Cut<'_> {
             Operand::Settled => Wide::Uint.cast(),
         }
     }
+
+    /// Tells whether C fills a machine word with the sign of a name the text
+    /// reads as a narrower unsigned value.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The machine word in bits.
+    fn widens(&self, word: u8) -> bool {
+        let Operand::Name { ty, was, .. } = self.operand else {
+            return false;
+        };
+        let was = was.ty();
+        ty.signed() && !was.signed() && was.bits(word) < Some(word)
+    }
 }
 
 /// What becomes of a mask or a cast.
@@ -457,7 +503,10 @@ pub(super) struct Fate {
 pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Vec<Fate> {
     let bounded = cuts.len() <= CUTS_MAX && line.len() <= LINE_MAX;
     let callees = declared.model.callees;
-    let handed = || cuts.iter().all(|cut| handed_on(line, cut, callees));
+    let handed = || {
+        cuts.iter()
+            .all(|cut| handed_on(line, cut, declared.word, callees))
+    };
     if bounded && (handed() || plainly_read(line, cuts, declared)) {
         let bare = Fate {
             cast: None,
@@ -465,7 +514,7 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
         };
         return vec![bare; cuts.len()];
     }
-    judged(line, cuts, declared).unwrap_or_else(|| unread(line, cuts, callees))
+    judged(line, cuts, declared).unwrap_or_else(|| unread(line, cuts, declared.word, callees))
 }
 
 /// Tells whether a line only hands a name on whole, which takes no cast
@@ -473,7 +522,7 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
 /// statement's `=`.
 ///
 /// An index and an argument are read as a machine word, and the two values are
-/// the same in one. An assignment may take more of a signed name: a float its
+/// the same in one unless C fills it with a sign ([`Cut::widens`]). An assignment may take more of a signed name: a float its
 /// sign, and in 32-bit text a `uint64_t` the bits past the word. So there the
 /// name must be read with the sign it has. The first argument of a helper may
 /// choose the helper, and the operand of `return` is read at the result's type:
@@ -487,8 +536,9 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
 ///
 /// * `line` - The line.
 /// * `cut` - The mask, the cast or the read.
+/// * `word` - The machine word in bits.
 /// * `callees` - The callees no declaration converts for ([`extended_for`]).
-fn handed_on(line: &str, cut: &Cut<'_>, callees: Option<&Callees>) -> bool {
+fn handed_on(line: &str, cut: &Cut<'_>, word: u8, callees: Option<&Callees>) -> bool {
     let Range { start, end } = cut.span;
     let head = line.get(..start).unwrap_or("");
     let tail = line.get(end..).unwrap_or("");
@@ -499,6 +549,9 @@ fn handed_on(line: &str, cut: &Cut<'_>, callees: Option<&Callees>) -> bool {
         let text = line.get(start..end).unwrap_or("");
         let signs = !ty.signed() || was.ty().signed();
         return signs && head.ends_with(" = ") && whole_value(line, start, text);
+    }
+    if cut.widens(word) {
+        return false;
     }
     if head.ends_with('[') && tail.starts_with(']') {
         return true;
@@ -626,8 +679,9 @@ fn only_tested(line: &str, cuts: &[Cut<'_>]) -> bool {
 /// Tells whether C decides a test of a name as the text did, alone or in a
 /// compare with a literal ([`plainly_read`]).
 ///
-/// The text reads a signed name as a `uint32_t` only where that is the machine
-/// word, so the bits the two differ in are past the word.
+/// A signed name read as a `uint32_t` is one of 32 bits, or 32 are the machine
+/// word, so no literal of an `int` tells the two apart. One read as a
+/// `uint8_t` or a `uint16_t` may be such a literal in one of them alone.
 ///
 /// # Arguments
 ///
@@ -642,7 +696,8 @@ fn alike(cut: &Cut<'_>, compare: &str) -> bool {
         None => compare.is_empty(),
         Some((op, literal)) => {
             let ordered = !matches!(op, "==" | "!=");
-            !ty.signed() || literal == INT && (!ordered || was.ty().signed())
+            let short = matches!(was, Wide::Uint8 | Wide::Uint16);
+            !ty.signed() || literal == INT && !short && (!ordered || was.ty().signed())
         }
     };
     agrees && is_variable(name)
@@ -682,18 +737,20 @@ fn is_variable(word: &str) -> bool {
 /// A group is left as it is, and a name is cast unless it is handed on whole,
 /// to a call, a target or an index, or C promotes it to the type it was read
 /// at. A helper's first argument is always cast: its type may choose the helper.
-/// So is a sign extension no declaration converts for ([`extended_for`]).
+/// So is a sign extension no declaration converts for ([`extended_for`]), and a
+/// name whose sign would fill a word ([`Cut::widens`]).
 ///
 /// # Arguments
 ///
 /// * `line` - The line, of any length: it is scanned once.
 /// * `cuts` - The masks and casts, in the line's order.
+/// * `word` - The machine word in bits.
 /// * `callees` - The callees no declaration converts for.
 ///
 /// # Returns
 ///
 /// One answer for each.
-fn unread(line: &str, cuts: &[Cut<'_>], callees: Option<&Callees>) -> Vec<Fate> {
+fn unread(line: &str, cuts: &[Cut<'_>], word: u8, callees: Option<&Callees>) -> Vec<Fate> {
     let mut levels: Vec<(usize, Option<bool>)> = Vec::new();
     let mut from = 0;
     let fate = |cut: &Cut<'_>| {
@@ -726,7 +783,9 @@ fn unread(line: &str, cuts: &[Cut<'_>], callees: Option<&Callees>) -> Vec<Fate> 
         let callee = head.strip_suffix('(').map(last_name);
         let chooses = callee.and_then(Helper::parse).is_some();
         let cast = match cut.operand {
-            Operand::Name { was, .. } => chooses || extended || was != Wide::Int && !whole(),
+            Operand::Name { was, .. } => {
+                chooses || extended || cut.widens(word) || was != Wide::Int && !whole()
+            }
             Operand::Group | Operand::Settled => false,
         };
         Fate {
@@ -741,7 +800,8 @@ fn unread(line: &str, cuts: &[Cut<'_>], callees: Option<&Callees>) -> Vec<Fate> 
 ///
 /// The fewest that must be cast are, a group before the names in it and the
 /// first of the line before the others. A reader no cast helps asks for none. A
-/// `long` result is read at 64 bits, which misses all that 32 would.
+/// `long` result is read at 64 bits, which misses all that 32 would. A `switch`
+/// promotes its value before it compares it with the labels.
 ///
 /// # Arguments
 ///
@@ -764,16 +824,21 @@ fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Option<Vec<F
     let mut parts = Vec::new();
     for clause in clauses(&toks)? {
         let (test, reader, pieces) = match clause {
-            Clause::Group(_, group) => (true, None, split_top(group, ";")),
+            Clause::Group(keyword, group) => (Some(keyword), None, split_top(group, ";")),
             Clause::Statement([Tok::Name(word), value @ ..]) if word == "return" => {
-                (false, Some(returned), vec![value])
+                (None, Some(returned), vec![value])
             }
-            Clause::Statement(statement) => (false, None, vec![statement]),
+            Clause::Statement(statement) => (None, None, vec![statement]),
         };
         for part in pieces.into_iter().flat_map(|piece| split_top(piece, ",")) {
             if (part.iter()).any(|t| matches!(t, Tok::Name(n) if marked(n).is_some())) {
                 let e = expression(part, &is_value, declared.word).ok()?;
-                let e = if test {
+                let e = if test == Some("switch") {
+                    Ast::Bin(Bin::Or, Box::new(e), Box::new(Ast::Int(0, INT)))
+                } else {
+                    e
+                };
+                let e = if test.is_some() {
                     Ast::Un(Un::LogNot, Box::new(e))
                 } else {
                     e
@@ -909,6 +974,27 @@ impl Both {
         self.was == Wide::Int64.ty() && self.now.ty.promote(ALL_BITS) == INT
     }
 
+    /// Tells whether the text reads any value of a signed type as the unsigned
+    /// one of its width.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - The width.
+    fn unsigned(self, bits: u8) -> bool {
+        self.was == CTy::int(bits, false) && self.now == Typed::whole(CTy::int(bits, true))
+    }
+
+    /// Tells whether this value equals the other exactly where it does in the
+    /// text: the other is below the sign bit this one is read unsigned past.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other operand.
+    fn matches(self, other: Self) -> bool {
+        let below = |bits: u8| self.unsigned(bits) && !other.now.past(bits - 1);
+        other.same == ALL_BITS && [8, 16, 32, ALL_BITS].into_iter().any(below)
+    }
+
     /// Tells whether an `&` with this value takes only bits the other operand
     /// has the same both ways.
     ///
@@ -1027,7 +1113,8 @@ impl Line<'_> {
     }
 
     /// Returns how many low bits an operation in a type reads of its
-    /// operands: on a 32-bit machine 32, unless one of them is wider.
+    /// operands: those of the wider type, on a 32-bit machine 32 unless C
+    /// computes on more, and all where the text extends a sign.
     ///
     /// # Arguments
     ///
@@ -1035,11 +1122,12 @@ impl Line<'_> {
     /// * `now` - The type C computes in.
     fn reads(&self, was: CTy, now: CTy) -> u8 {
         let narrow = now.bits(32).is_some_and(|bits| bits <= 32);
-        if self.declared.word == 32 && narrow && !was.signed() {
-            32
-        } else {
-            ALL_BITS
+        if !narrow || was.signed() {
+            return ALL_BITS;
         }
+        let word = self.declared.word;
+        let wider = was.bits(word).max(now.bits(word)).unwrap_or(ALL_BITS);
+        wider.min(word.max(INT_BITS))
     }
 
     /// Reads an expression at a type, and returns its value.
@@ -1252,12 +1340,13 @@ impl Line<'_> {
         };
         let (was, now, same) = match cut.operand {
             Operand::Name { ty, was, .. } => {
-                let same = if ty.signed() && was == Wide::Uint {
-                    32
+                let was = was.ty();
+                let same = if ty.signed() && !was.signed() {
+                    was.bits(self.declared.word).unwrap_or(ALL_BITS)
                 } else {
                     ALL_BITS
                 };
-                (was.ty(), Typed::whole(ty), same)
+                (was, Typed::whole(ty), same)
             }
             Operand::Group => self.group(k, x),
             Operand::Settled => {
@@ -1266,7 +1355,11 @@ impl Line<'_> {
             }
         };
         let cast = was != now.ty && self.cast.get(k) == Some(&true);
-        let now = if cast { now.convert(was) } else { now };
+        let (now, same) = match cut.operand {
+            Operand::Name { .. } if cast => (now.convert(was), ALL_BITS),
+            Operand::Group if cast => (now.convert(was), same),
+            Operand::Name { .. } | Operand::Group | Operand::Settled => (now, same),
+        };
         Both {
             was,
             now,
@@ -1306,7 +1399,8 @@ impl Line<'_> {
     ///
     /// Signed overflow the text with its masks does not have leaves nothing
     /// known. With an operand that is any `int` the low 32 bits still agree
-    /// where `int` wraps, unless the text sign-extends an operand to compute
+    /// where `int` wraps, as all 64 do with any `int64_t` the text reads
+    /// unsigned, unless the text sign-extends an operand to compute
     /// on more. Then a result C computes in an unsigned type is judged in
     /// `int` too where the other operand's exact range fits one: the masks in
     /// it may go next and leave two of them.
@@ -1332,7 +1426,10 @@ impl Line<'_> {
         let whole = l.same.min(r.same) >= read;
         let agrees = |was: CTy| agreeing(op, was, l.now, r.now, word);
         let extended = l.extended() || (op != Bin::Shl && r.extended());
-        let source = !extended && [l.now, r.now].contains(&Typed::whole(INT));
+        let source = !extended
+            && ([l.now, r.now].contains(&Typed::whole(INT))
+                || l.unsigned(ALL_BITS)
+                || r.unsigned(ALL_BITS));
         let next = extended && !ty.signed() && l.exact.bits.max(r.exact.bits) < INT_BITS;
         let undefined = (ty != was && !source && overflows(op, ty, l.now, r.now))
             || (next && overflows(op, INT, l.exact, r.exact));
@@ -1341,6 +1438,7 @@ impl Line<'_> {
             _ if ty.float().is_some() => when(l.equal() && r.equal(), ALL_BITS),
             Bin::Add | Bin::Sub | Bin::Mul | Bin::Shl if undefined => 0,
             Bin::And if l.covers(r) || r.covers(l) => ALL_BITS,
+            Bin::Eq | Bin::Ne if l.matches(r) || r.matches(l) => ALL_BITS,
             Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => {
                 l.same.min(r.same).min(agrees(was))
             }
@@ -1457,13 +1555,14 @@ mod tests {
                     };
                     let cuts: Vec<Cut<'_>> =
                         word_positions(&line, "a1").into_iter().map(cut).collect();
-                    if cuts.is_empty() || !cuts.iter().all(|cut| handed_on(&line, cut, None)) {
+                    let held = |cut| handed_on(&line, cut, word, None);
+                    if cuts.is_empty() || !cuts.iter().all(held) {
                         continue;
                     }
                     handed += 1;
                     dropped += usize::from(cuts.iter().any(|cut| cut.span.len() > 2));
                     let read = judged(&line, &cuts, &types).unwrap_or_default();
-                    let mut fates = read.into_iter().chain(unread(&line, &cuts, None));
+                    let mut fates = read.into_iter().chain(unread(&line, &cuts, word, None));
                     assert!(fates.all(|f| f.cast.is_none() && !f.stays), "{line}");
                 }
             }

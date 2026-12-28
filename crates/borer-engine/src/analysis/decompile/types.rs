@@ -1694,6 +1694,8 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
 /// masks go, since C promotes the declared type the same way. A local the
 /// text already declares at a narrow width drops that same cast, including
 /// one written `(uint32_t)(name)`, and keeps a cast of a different width.
+/// A name a statement gave a signed type is cast where a line shows the sign
+/// and the machine reads none ([`strips::read_all_unsigned`]).
 /// A mask over arithmetic C already does in `unsigned int` goes too, or
 /// becomes a cast to 64 bits ([`drop_unsigned_masks`]). Only register
 /// names and the variables a register's webs became
@@ -1710,8 +1712,9 @@ fn gap_for(lines: &mut Vec<String>, k: usize) -> bool {
 /// The text with the locals typed.
 pub(super) fn type_locals(text: &str, model: DataModel<'_>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let stated = strips::stated_signed(&lines, model);
     let mut typed = infer::narrowed_words(&mut lines);
-    let signed = sign_signed_reads(&mut lines, model);
+    let signed = sign_signed_reads(&mut lines, model) || !stated.is_empty();
     let declared_narrow = narrow_declarations(&lines);
     let grouped = |l: &String| l.contains(MASKED_GROUP) && !l.starts_with("//");
     if typed.is_empty() && declared_narrow.is_empty() && !signed && !lines.iter().any(grouped) {
@@ -1725,11 +1728,10 @@ pub(super) fn type_locals(text: &str, model: DataModel<'_>) -> String {
     let words = typed.len();
     typed.extend(declared_narrow);
     let types = Declared::read(&lines, model);
-    strip_widths(&mut lines, &typed, words, &types, |l| {
-        !l.starts_with("//") && !is_declaration(l)
-    });
-    let widths: BTreeMap<&str, u8> = typed
-        .iter()
+    strips::read_all_unsigned(&mut lines, &stated, &types);
+    let body = |l: &str| !l.starts_with("//") && !is_declaration(l);
+    strip_widths(&mut lines, &typed, words, &types, body);
+    let widths: BTreeMap<&str, u8> = (typed.iter())
         .filter_map(|(n, ty)| Some((n.as_str(), integer_bits(ty)?)))
         .collect();
     let floats = float_names(&lines);

@@ -64,12 +64,7 @@ pub(super) fn strip_casts<'l>(
     variables: &[Narrow<'_>],
     declared: &Declared<'_>,
 ) -> Cow<'l, str> {
-    let opened = line.find(['"', '\'', '/']);
-    let lexed = LazyCell::new(|| Line::of(line));
-    let in_code = |span: &Range<usize>| {
-        opened.is_none_or(|opened| ends_before(line, span, opened))
-            || lexed.token_at(span.start).is_some()
-    };
+    let in_code = in_code(line);
     let mut found: Vec<Strip<'_>> = (variables.iter())
         .flat_map(|v| strips(line, &in_code, *v, declared.word))
         .collect();
@@ -155,6 +150,143 @@ pub(super) fn widen_reads(
         .filter(|&at| read(at));
     let found: Vec<Strip<'_>> = reads.filter_map(widened).collect();
     written(line, &found, &decided(line, &found, declared)).into_owned()
+}
+
+/// Returns what tells whether a name of a line is outside its literals and
+/// comments, given the name's bytes.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+fn in_code(line: &str) -> impl Fn(&Range<usize>) -> bool {
+    let opened = line.find(['"', '\'', '/']);
+    let lexed = LazyCell::new(move || Line::of(line));
+    move |span| {
+        opened.is_none_or(|opened| ends_before(line, span, opened))
+            || lexed.token_at(span.start).is_some()
+    }
+}
+
+/// Finds the reads and writes of a variable in a line: a field of its name is
+/// none, and neither is a word of a literal or a comment, or an address the line
+/// reads through ([`reads_through`]).
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `in_code` - Tells whether a name of it is outside literals and comments.
+/// * `name` - The variable's name.
+fn places(
+    line: &str,
+    in_code: &impl Fn(&Range<usize>) -> bool,
+    name: &str,
+) -> impl Iterator<Item = Range<usize>> {
+    let spans = word_positions(line, name).into_iter();
+    spans
+        .map(move |at| at..at + name.len())
+        .filter(move |span| {
+            let head = line.get(..span.start).unwrap_or("");
+            let through = line.get(span.end..).is_some_and(reads_through);
+            !(through || head.ends_with("->") || head.ends_with('.')) && in_code(span)
+        })
+}
+
+/// Returns the locals and globals a statement gives a signed integer type,
+/// with that type: the lifter's own types are unsigned.
+///
+/// A register's name or a variable's counts only as wide as the machine word,
+/// and not as the `int32_t` a pass before this one may have declared it.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines included.
+/// * `model` - What the file's type names mean.
+pub(super) fn stated_signed(lines: &[String], model: DataModel<'_>) -> BTreeMap<String, CTy> {
+    let header = lines.iter().take_while(|l| !l.trim().is_empty());
+    let named = header.filter_map(|l| infer::declaration(l));
+    let named: Vec<(&str, &str)> = named
+        .filter(|(ty, _)| !ty.starts_with("uint") && !matches!(*ty, "float" | "double"))
+        .flat_map(|(ty, names)| names.map(move |name| (ty, name)))
+        .collect();
+    if named.is_empty() {
+        return BTreeMap::new();
+    }
+    let declared = Declared::read(lines, model);
+    let stated = named.into_iter().filter_map(|(ty, name)| {
+        let signed = declared.signed(name)?;
+        let lifted = is_register_name(name) || vars::is_var_name(name);
+        let whole = signed.bits(model.word) == Some(model.word) && scalar_width(ty) != Some(ty);
+        (!lifted || whole).then(|| (name.to_owned(), signed))
+    });
+    stated.collect()
+}
+
+/// Casts the bare reads of signed names to the unsigned type of their width
+/// in a function's body, where a line shows the sign ([`read_unsigned`]).
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines included, its body rewritten.
+/// * `signed` - The names, with their types ([`stated_signed`]).
+/// * `declared` - The function's types.
+pub(super) fn read_all_unsigned(
+    lines: &mut [String],
+    signed: &BTreeMap<String, CTy>,
+    declared: &Declared<'_>,
+) {
+    if signed.is_empty() {
+        return;
+    }
+    let body = lines.iter_mut().skip_while(|l| !l.trim().is_empty());
+    for line in body.filter(|l| !l.starts_with("//")) {
+        let named = tokens(line).filter_map(|word| signed.get_key_value(word));
+        let named: BTreeMap<&str, CTy> = named.map(|(name, ty)| (name.as_str(), *ty)).collect();
+        if let Cow::Owned(read) = read_unsigned(line, &named, declared) {
+            *line = read;
+        }
+    }
+}
+
+/// Casts the bare reads of signed names to the unsigned type of their width
+/// where the line shows the sign ([`fates`]).
+///
+/// The text reads a name as the machine does, unsigned unless a cast says
+/// otherwise, whatever type a statement gave it: `count >> 3` of an `int` is
+/// `(uint32_t)count >> 3`, and `count + 1` in 32 bits stays.
+///
+/// # Arguments
+///
+/// * `line` - A line of the body.
+/// * `signed` - The names, with their types.
+/// * `declared` - The function's types.
+pub(super) fn read_unsigned<'l>(
+    line: &'l str,
+    signed: &BTreeMap<&str, CTy>,
+    declared: &Declared<'_>,
+) -> Cow<'l, str> {
+    let in_code = in_code(line);
+    let mut reads: Vec<Strip<'_>> = Vec::new();
+    for (&name, &ty) in signed {
+        let Some(bits) = ty.bits(declared.word) else {
+            continue;
+        };
+        let was = Wide::unsigned(bits);
+        let bare = places(line, &in_code, name).filter(|span| !written_at(line, span));
+        reads.extend(bare.map(|span| Strip {
+            span: span.clone(),
+            text: name,
+            cut: Some(Cut {
+                span,
+                operand: Operand::Name { name, ty, was },
+            }),
+            group: None,
+        }));
+    }
+    if reads.is_empty() {
+        return Cow::Borrowed(line);
+    }
+    reads.sort_by_key(|read| read.span.start);
+    written(line, &reads, &decided(line, &reads, declared))
 }
 
 /// Tells whether a name is a token of its line because it ends before
@@ -466,18 +598,13 @@ fn strips<'t>(
     let Narrow { name, ty, was } = variable;
     let (casts, mask) = narrow_type(ty).unwrap_or((&["(uint64_t)"][..], None));
     let narrow = scalar_width(ty).and_then(|ty| named_type(ty, 64));
-    let read = |at: usize| {
-        let head = line.get(..at).unwrap_or("");
-        !(head.ends_with("->") || head.ends_with('.')) && in_code(&(at..at + name.len()))
-    };
     let mut strips = Vec::new();
     let mut from = 0;
-    for at in word_positions(line, name) {
-        let through = line.get(at + name.len()..).is_some_and(reads_through);
-        if at < from || through || !read(at) {
+    for place in places(line, in_code, name) {
+        if place.start < from {
             continue;
         }
-        let (named, cast) = cast_around(line, at..at + name.len(), casts);
+        let (named, cast) = cast_around(line, place, casts);
         let own = mask_width(line.get(named.end..).unwrap_or(""));
         let dropped = own.filter(|&bits| mask == Some(bits) && masks_the_name(line, &named, bits));
         let masked = named.start..named.end + dropped.map_or(0, |bits| mask_text(bits).len());

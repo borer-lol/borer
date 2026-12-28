@@ -4,7 +4,8 @@
 use super::*;
 use crate::a32::thumb::agreed_in;
 use crate::a32_image::Code;
-use borer_engine::analysis::protos::Proto;
+use crate::decompiled::runs_agree_under;
+use borer_engine::analysis::protos::{Proto, Var, VarKey};
 use borer_engine::analysis::render::run_tsv;
 use borer_engine::analysis::utypes::{build_enum, build_struct, parse_type};
 use borer_engine::program::{Arch, BinaryFormat, Program, Section};
@@ -1341,6 +1342,141 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     ];
     for (proto, code, want) in cases {
         let text = with_signed_fields(&program32(code), 0x40_1000, proto);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// A parameter stated signed and as wide as the machine word is read unsigned
+/// where the machine reads no sign and C would.
+///
+/// A sum, an equality and the sign the machine does read take no cast.
+#[test]
+fn a_parameter_stated_signed_is_read_unsigned_where_its_sign_shows() {
+    let narrow: fn(&[u8]) -> Program = program32;
+    let wide: fn(&[u8]) -> Program = program64;
+    let cases: [(fn(&[u8]) -> Program, u64, &str, &[u8], &str); 9] = [
+        (
+            narrow,
+            0x40_1000,
+            "uint32_t f(int count, int other)",
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+                0x33, 0x44, 0x24, 0x08, // ASM: xor eax,[esp+8]
+                0xc1, 0xe8, 0x03, 0xc3, // ASM: shr eax,3; ret
+            ],
+            "((uint32_t)count ^ other) >> 3",
+        ),
+        (
+            narrow,
+            0x40_1000,
+            "uint32_t f(int count, int other)",
+            &[
+                0x31, 0xc0, 0x8b, 0x4c, 0x24, 0x04, // ASM: xor eax,eax; mov ecx,[esp+4]
+                0x3b, 0x4c, 0x24, 0x08, // ASM: cmp ecx,[esp+8]
+                0x0f, 0x92, 0xc0, 0xc3, // ASM: setb al; ret
+            ],
+            "(uint32_t)count < other",
+        ),
+        (
+            narrow,
+            0x40_1000,
+            "uint32_t f(NTSTATUS count)",
+            &[0x8b, 0x44, 0x24, 0x04, 0xc1, 0xe8, 0x03, 0xc3], // ASM: mov eax,[esp+4]; shr eax,3; ret
+            "(uint32_t)count >> 3",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count)",
+            &[0x48, 0x89, 0xc8, 0x48, 0xc1, 0xe8, 0x03, 0xc3], // ASM: mov rax,rcx; shr rax,3; ret
+            "(uint64_t)count >> 3",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count, int64_t other)",
+            &[0x31, 0xc0, 0x48, 0x39, 0xd1, 0x0f, 0x92, 0xc0, 0xc3], // ASM: xor eax,eax; cmp rcx,rdx; setb al; ret
+            "(uint64_t)count < other",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count, int64_t other, int64_t divisor)",
+            &[0x48, 0x89, 0xc8, 0x31, 0xd2, 0x49, 0xf7, 0xf0, 0xc3], // ASM: mov rax,rcx; xor edx,edx; div r8; ret
+            "(uint64_t)count / divisor",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count)",
+            &[0x48, 0x89, 0xc8, 0x48, 0xc1, 0xf8, 0x03, 0xc3], // ASM: mov rax,rcx; sar rax,3; ret
+            "(int64_t)count >> 3",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count)",
+            &[0x48, 0x8d, 0x41, 0x01, 0xc3], // ASM: lea rax,[rcx+1]; ret
+            "return count + 1;",
+        ),
+        (
+            wide,
+            0x1_4000_1000,
+            "uint64_t f(int64_t count)",
+            &[0x31, 0xc0, 0x48, 0x83, 0xf9, 0x05, 0x0f, 0x94, 0xc0, 0xc3], // ASM: xor eax,eax; cmp rcx,5; sete al; ret
+            "return count == 5;",
+        ),
+    ];
+    for (image, entry, proto, code, want) in cases {
+        let mut o = Overlay::default();
+        let proto = Proto::parse(proto).expect("a prototype");
+        o.prototypes.insert(entry, proto);
+        let text = runs_agree_under(&image(code), &o, entry);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// A stack slot stated signed is read unsigned where the machine reads no
+/// sign, at every width.
+///
+/// A callee writes the slot, so the text reads it by its name.
+#[test]
+fn a_slot_stated_signed_is_read_unsigned_where_its_sign_shows() {
+    let cases: [(&str, &[u8], &[u8], &str); 3] = [
+        (
+            "int count",
+            &[0x8b, 0x44, 0x24, 0x20, 0xc1, 0xe8, 0x03], // ASM: mov eax,[rsp+0x20]; shr eax,3
+            &[0x89, 0x11, 0xc3],                         // ASM: mov [rcx],edx; ret
+            "(uint32_t)count >> 3",
+        ),
+        (
+            "int64_t total",
+            &[0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0xc1, 0xe8, 0x03], // ASM: mov rax,[rsp+0x20]; shr rax,3
+            &[0x48, 0x89, 0x11, 0xc3],                               // ASM: mov [rcx],rdx; ret
+            "(uint64_t)total >> 3",
+        ),
+        (
+            "char code",
+            &[0x0f, 0xb6, 0x44, 0x24, 0x20, 0xc1, 0xe8, 0x03], // ASM: movzx eax,byte [rsp+0x20]; shr eax,3
+            &[0x88, 0x11, 0xc3],                               // ASM: mov [rcx],dl; ret
+            "(uint8_t)code >> 3",
+        ),
+    ];
+    for (stated, read, callee, want) in cases {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+            0xe8, 0x32, 0, 0, 0, // ASM: call +0x40
+        ];
+        code.extend(read);
+        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp,0x28; ret
+        code.resize(0x40, 0xcc);
+        code.extend(callee);
+        let mut o = Overlay::default();
+        let var = Var::parse(stated).expect("a declaration");
+        let vars = o.vars.entry(0x1_4000_1000).or_default();
+        vars.insert(VarKey::Slot(-8), var);
+        let text = runs_agree_under(&program64(&code), &o, 0x1_4000_1000);
         assert!(text.contains(want), "{want}: {text}");
     }
 }

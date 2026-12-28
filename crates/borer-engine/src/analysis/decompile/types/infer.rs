@@ -105,9 +105,13 @@ pub(in crate::analysis::decompile) fn type_parameters(
                 Some(n) => (format!("{} *", ty.trim()), n),
                 None => (ty.trim().to_owned(), name),
             };
-            let narrow = || model.narrow(&ty).or_else(|| model.defined_narrow(&ty));
-            let named_narrow = || is_ident(name) && narrow().is_some_and(|narrow| narrow != word);
-            (is_param_name(name) || named_narrow()).then(|| (ty, name.to_owned(), shown_wide(name)))
+            let named_type = || {
+                let narrow = model.narrow(&ty).or_else(|| model.defined_narrow(&ty));
+                narrow.is_some_and(|narrow| narrow != word)
+                    || signed_word(&types, model, &ty, name).is_some()
+            };
+            let named = is_param_name(name) || is_ident(name) && named_type();
+            named.then(|| (ty, name.to_owned(), shown_wide(name)))
         })
         .collect();
     let originals: Vec<&str> = if params.is_empty() {
@@ -123,7 +127,10 @@ pub(in crate::analysis::decompile) fn type_parameters(
         let found = {
             let casts = Casts::on(IndexedLines::kept(&lines, &words));
             params.by_ref().find_map(|(declared, param, shown_wide)| {
-                let typing = parameter_typing(&casts, model, &declared, &param, shown_wide)?;
+                let typing = parameter_typing(&casts, model, &declared, &param, shown_wide);
+                let signed =
+                    || signed_word(&types, model, &declared, &param).map(Typing::ReadUnsigned);
+                let typing = typing.or_else(signed)?;
                 if let Some(ty) = typing.declares(&declared) {
                     types.retype(&param, model.narrow(ty).unwrap_or(ty));
                 }
@@ -174,6 +181,37 @@ enum Typing {
     /// narrow integer, so a read that needs the whole word is cast to it
     /// ([`widen_reads`]).
     Widened(&'static str),
+    /// The signature keeps this signed type, as wide as the word, and a read
+    /// that shows the sign is cast ([`strips::read_unsigned`]).
+    ReadUnsigned(CTy),
+}
+
+/// Returns the type of a parameter declared a signed integer as wide as the
+/// machine word that is no narrow one ([`DataModel::narrow`]), or `None` for any
+/// other.
+///
+/// PERF: the function's types are read only for a spelling that may be one.
+///
+/// # Arguments
+///
+/// * `types` - The function's types.
+/// * `model` - What the file's type names mean.
+/// * `declared` - The type the signature declares the parameter.
+/// * `param` - The parameter name.
+fn signed_word(
+    types: &Declared<'_>,
+    model: DataModel<'_>,
+    declared: &str,
+    param: &str,
+) -> Option<CTy> {
+    let other = declared.ends_with(['*', '&'])
+        || matches!(declared, "uint64_t" | "float" | "double")
+        || model.narrow(declared).is_some();
+    if other {
+        return None;
+    }
+    let ty = types.signed(param)?;
+    (ty.bits(types.word) == Some(types.word)).then_some(ty)
 }
 
 impl Typing {
@@ -212,6 +250,10 @@ impl Typing {
                 Some(strip_width(line, &[strip(narrow, was)], types))
             }
             Self::Widened(narrow) => Some(widen_reads(line, param, narrow, types)),
+            Self::ReadUnsigned(ty) => {
+                let signed = BTreeMap::from([(param, *ty)]);
+                Some(strips::read_unsigned(line, &signed, types).into_owned())
+            }
         }
     }
 
@@ -225,7 +267,7 @@ impl Typing {
         let ty: &str = match self {
             Self::Retyped(to) | Self::Narrowed { declared: to, .. } => to,
             Self::Dereferenced(ty) => ty,
-            Self::WordCastsDropped | Self::Widened(_) => return None,
+            Self::WordCastsDropped | Self::Widened(_) | Self::ReadUnsigned(_) => return None,
         };
         (ty != declared).then_some(ty)
     }
@@ -833,7 +875,7 @@ fn declared_scalar(lines: &[String], name: &str) -> Option<&'static str> {
 /// # Arguments
 ///
 /// * `line` - A line of the function.
-fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
+pub(super) fn declaration(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
     let code = line
         .split(" //")
         .next()
