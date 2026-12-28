@@ -898,7 +898,9 @@ impl<'a> Abbrevs<'a> {
             text.leave_unit();
         }
         let table = parsed.and_then(|()| {
-            let heap = TABLE_HEAP + count * ABBREVIATION_HEAP;
+            let heap = count
+                .saturating_mul(ABBREVIATION_HEAP)
+                .saturating_add(TABLE_HEAP);
             let free = self.heap_free.min(heap);
             if !text.holds(heap - free) {
                 return None;

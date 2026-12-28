@@ -1790,6 +1790,26 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     assert!(debug.skipped > 0);
 }
 
+/// An entry larger than the whole heap takes none of the types kept before it.
+#[test]
+fn an_entry_past_the_whole_heap_drops_no_type() {
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 0);
+    let whole = text.heap_left;
+    let alias = crate::analysis::utypes::TypeExpr::U8;
+    text.keep_type(
+        "byte".to_owned(),
+        crate::analysis::utypes::UserType::Alias(alias),
+    );
+    assert!(!text.holds(whole + 1));
+    assert_eq!(text.types.len(), 1);
+    assert!(text.holds(whole));
+    assert!(text.types.is_empty());
+}
+
 /// A string refused while the heap is spent is read once it is back.
 ///
 /// The first unit's pointers take the heap of a file of no bytes, so the name
