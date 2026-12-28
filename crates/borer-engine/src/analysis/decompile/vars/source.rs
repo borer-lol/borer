@@ -6,10 +6,14 @@ use super::super::lexer::{Lex, Line};
 use super::super::line::header_len;
 use super::super::traces::blank;
 use super::{Parts, declaration, is_var_name, parts, return_type};
+use crate::fxmap::NameMap;
 
 /// Per variable, the numbers and names it takes: a split register's one per
 /// web, a renumbered variable's one.
 pub(super) type FreshNames = BTreeMap<String, Vec<(usize, String)>>;
+
+/// Each tracked name with its index in [`Source::names`].
+pub(super) type NameIndex = NameMap<String, usize>;
 
 /// Per body line, byte spans and what replaces each.
 type Edits = BTreeMap<usize, Vec<(usize, usize, String)>>;
@@ -54,7 +58,7 @@ pub(super) struct Source<'t> {
     /// and has no reads and no definitions.
     pub(super) names: Vec<String>,
     /// Each of `names` with its index.
-    pub(super) index: BTreeMap<String, usize>,
+    pub(super) index: NameIndex,
     /// The body's lines and their tokens.
     pub(super) lines: Vec<Line<'t>>,
     /// The body's lines as the statement parser reads them ([`blanked`]).
@@ -198,7 +202,7 @@ impl<'t> Source<'t> {
             decls,
             types,
             names: Vec::new(),
-            index: BTreeMap::new(),
+            index: NameIndex::default(),
             lines: body.iter().map(|l| Line::of(l)).collect(),
             blanked: body.iter().map(|l| blanked(l)).collect(),
             left: BTreeSet::new(),

@@ -32,7 +32,7 @@ use super::*;
 pub(super) mod source;
 mod webs;
 
-use source::{FreshNames, Rewrite, Source};
+use source::{FreshNames, NameIndex, Rewrite, Source};
 use webs::Webs;
 
 /// Most nodes times tracked variables one text is analysed for: the
@@ -466,7 +466,7 @@ struct Vars<'t> {
     /// The tracked names, by index.
     names: &'t [String],
     /// Each tracked name's index.
-    index: &'t BTreeMap<String, usize>,
+    index: &'t NameIndex,
     /// Variables this leaves alone: their address is taken, or an
     /// expression assigns them inside itself.
     unsafe_vars: BTreeSet<usize>,
