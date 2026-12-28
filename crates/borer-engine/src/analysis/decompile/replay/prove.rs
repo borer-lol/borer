@@ -46,7 +46,7 @@ use super::super::{Ctx, new_ctx};
 use super::frame::{self, Near};
 use super::subset::float_flags;
 use super::term::{
-    self, EQ, GT, LT, Logic, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
+    self, EQ, GT, LT, Logic, Owned, Pred, Term, UN, float_rel, ite, narrow, not, truth, zero,
 };
 use super::{
     Bench, Code, End, Function, Replay, Rig, Transfer, edge, floating, lose_frame_writes, op_width,
@@ -55,7 +55,7 @@ use super::{
 use crate::analysis::BasicBlock;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::num::from_usize;
-use search::{Owned, search};
+use search::search;
 
 mod search;
 
