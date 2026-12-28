@@ -1343,13 +1343,12 @@ fn or_arms(lines: &[String], k: usize) -> Option<(usize, String, String, String,
 /// * `lines` - The body lines.
 /// * `name` - The assigned name.
 fn unaliased(lines: &[String], name: &str) -> bool {
-    let slot = name.starts_with("local_") || name.starts_with("home_");
     let needle = format!("&{name}");
     let taken = lines.iter().any(|l| {
         let t = l.trim_start();
         !t.starts_with("//") && l.contains(&needle)
     });
-    vars::is_var_name(name) || is_register_name(name) || (slot && !taken)
+    vars::is_var_name(name) || is_register_name(name) || (is_own_slot(name) && !taken)
 }
 
 /// The one assignment at indentation `pad` in `span`, when the span holds
@@ -1788,8 +1787,17 @@ fn any_assignment(line: &str) -> Option<(&str, &str)> {
 /// * `name` - The temporary.
 fn address_taken(lines: &[String], name: &str) -> bool {
     let address = format!("&{name}");
-    (name.starts_with("local_") || name.starts_with("home_"))
-        && lines.iter().any(|l| l.contains(&address))
+    is_own_slot(name) && lines.iter().any(|l| l.contains(&address))
+}
+
+/// Tells whether a name is one the text gives a slot of the function's own,
+/// a local's or a parameter's home, which `local_time` is not.
+///
+/// # Arguments
+///
+/// * `name` - The name.
+fn is_own_slot(name: &str) -> bool {
+    is_scratch_slot(name) && !name.starts_with("arg_")
 }
 
 /// Tells whether line `k` sits in a `while`, `for` or `do`.
@@ -2021,8 +2029,8 @@ pub(in crate::analysis::decompile) fn declares(line: &str) -> bool {
 /// * `lines` - The body lines.
 /// * `name` - The assigned name.
 fn private(lines: &[String], name: &str) -> bool {
-    let slot = name.starts_with("local_") || name.starts_with("home_");
-    vars::is_var_name(name) || is_register_name(name) || (slot && !address_taken(lines, name))
+    let slot = is_own_slot(name) && !address_taken(lines, name);
+    vars::is_var_name(name) || is_register_name(name) || slot
 }
 
 #[cfg(test)]
