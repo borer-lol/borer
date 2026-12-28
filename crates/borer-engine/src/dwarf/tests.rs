@@ -1510,14 +1510,22 @@ impl Built {
     }
 
     /// Reads the units out of a file of `file_len` bytes.
+    ///
+    /// The last unit has a table of its own, where 60 abbreviations no entry
+    /// uses stand before the others.
     fn read(mut self, file_len: usize) -> super::Debug {
-        self.info.extend(unit(&self.dies));
+        let mut last = unit(&self.dies);
+        last[8..12].copy_from_slice(&65u32.to_le_bytes());
+        self.info.extend(last);
+        let mut abbrev = Self::ABBREV.to_vec();
+        abbrev.extend((7..67u8).flat_map(|code| [code, 0x34, 0, 0, 0]));
+        abbrev.extend_from_slice(&Self::ABBREV);
         let strings = Strings {
             text: &self.section,
             lines: &[],
         };
         let mut text = super::Text::new(&strings, file_len);
-        super::read_in(&self.info, &Self::ABBREV, &strings, &mut text)
+        super::read_in(&self.info, &abbrev, &strings, &mut text)
     }
 }
 

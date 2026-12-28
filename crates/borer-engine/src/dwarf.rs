@@ -841,7 +841,7 @@ type Table<'a> = BTreeMap<u64, Abbreviation<'a>>;
 ///
 /// Units of one file commonly share a table, and a hostile file points
 /// every unit at one large one; each offset is parsed once, and all the
-/// parsing together reads at most the section's size plus
+/// parsing together reads at most twice the section's size plus
 /// [`ABBREV_SLACK`] bytes. The tables stay until the walk ends, so their heap
 /// is the walk's ([`Text::holds`]) past the first [`TABLES_HEAP_MIN`].
 struct Abbrevs<'a> {
@@ -886,15 +886,23 @@ impl<'a> Abbrevs<'a> {
             return table.clone();
         }
         let end = offset.saturating_add(self.left).min(self.section.len());
-        let mut c = Cursor::new(self.section.get(..end).unwrap_or_default(), offset);
-        let most = text.heap_left.saturating_add(self.heap_free) / ABBREVIATION_HEAP;
-        let table = abbreviations(&mut c, most).filter(|table| {
-            let heap = TABLE_HEAP + table.len() * ABBREVIATION_HEAP;
+        let section = self.section.get(..end).unwrap_or_default();
+        let mut c = Cursor::new(section, offset);
+        let mut count = 0usize;
+        let parsed = abbreviations(&mut c, |_, _| count += 1);
+        let table = parsed.and_then(|()| {
+            let heap = TABLE_HEAP + count * ABBREVIATION_HEAP;
             let free = self.heap_free.min(heap);
+            if !text.holds(heap - free) {
+                return None;
+            }
             self.heap_free -= free;
-            text.holds(heap - free)
+            let mut table = Table::new();
+            abbreviations(&mut Cursor::new(section, offset), |code, abbreviation| {
+                table.insert(code, abbreviation);
+            })?;
+            Some(std::rc::Rc::new(table))
         });
-        let table = table.map(std::rc::Rc::new);
         self.left = self.left.saturating_sub(c.at.saturating_sub(offset).max(1));
         if table.is_some() || text.holds(UNPARSED_HEAP) {
             self.tables.insert(offset, table.clone());
@@ -908,18 +916,19 @@ impl<'a> Abbrevs<'a> {
 /// # Arguments
 ///
 /// * `c` - A cursor at the table, left where the parse stopped.
-/// * `most` - Abbreviations the caller can hold; the parse stops at the first
-///   past them.
+/// * `each` - Takes every abbreviation with its code.
 ///
 /// # Returns
 ///
-/// The abbreviations by code, or `None` when the table does not parse.
-fn abbreviations<'a>(c: &mut Cursor<'a>, most: usize) -> Option<Table<'a>> {
-    let mut out = BTreeMap::new();
+/// `None` when the table does not parse to its end.
+fn abbreviations<'a>(
+    c: &mut Cursor<'a>,
+    mut each: impl FnMut(u64, Abbreviation<'a>),
+) -> Option<()> {
     loop {
         let code = c.uleb()?;
-        if code == 0 || out.len() > most {
-            return Some(out);
+        if code == 0 {
+            return Some(());
         }
         let tag = c.uleb()?;
         let children = c.u8()? != 0;
@@ -929,7 +938,7 @@ fn abbreviations<'a>(c: &mut Cursor<'a>, most: usize) -> Option<Table<'a>> {
             end = c.at;
         }
         let attributes = c.bytes.get(start..end)?;
-        out.insert(
+        each(
             code,
             Abbreviation {
                 tag,
