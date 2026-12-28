@@ -208,6 +208,7 @@ fn a_syscall_in_shared_code_is_listed_for_each_function() {
         let line = format!("0x102b  syscall  ; {label}\n");
         assert!(listing.contains(&line), "{entry:#x}: {listing}");
     }
+    assert_eq!(a.derived.held("function_syscalls"), 3, "one kept for each");
     assert_eq!(sites(&p, &a).len(), 1);
 }
 
