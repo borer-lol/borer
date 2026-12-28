@@ -48,6 +48,7 @@ use super::ctext::{
     Ast, Base, Bin, CTy, Clause, Tok, Un, expression, float_bits, float_of, pieces, split_top,
     tokens,
 };
+use super::data_model::DataModel;
 use super::expr::{Expr, Op, Sign, Ty, UnOp, abs_bits, fold, unary};
 use super::floats::integer_to_float;
 use super::helper::{Helper, Operands, Yields, defines};
@@ -799,6 +800,7 @@ impl<'p> Script<'p> {
         mode: Mode,
     ) -> Result<Self, String> {
         let word = program.arch.word_bits();
+        let text = &*header::with_longs(text, DataModel::of(program, overlay));
         let (all, base) = header::lines(text);
         let sig = printed_in(text, program, overlay)?;
         let head = header::header(all.get(..base).unwrap_or(&[]), word)?;
@@ -817,17 +819,12 @@ impl<'p> Script<'p> {
             };
             vars.insert(name.clone(), Variable { ty: *ty, slot });
         }
-        let wide_base = if program.is_64 {
-            WIDE_BASE_64
+        let (wide_base, iso_base) = if program.is_64 {
+            (WIDE_BASE_64, ISO_BASE_64)
         } else {
-            WIDE_BASE_32
+            (WIDE_BASE_32, ISO_BASE_32)
         };
         let mut wide: Vec<u64> = Vec::new();
-        let iso_base = if program.is_64 {
-            ISO_BASE_64
-        } else {
-            ISO_BASE_32
-        };
         let mut objects = (iso_base, iso_base);
         for (name, ty, at) in &head.declared {
             let at = at.or_else(|| header::placed(program, analysis, overlay, entry, &head, name));

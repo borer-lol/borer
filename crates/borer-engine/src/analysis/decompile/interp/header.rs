@@ -1,9 +1,12 @@
 //! The header of a decompiled function as a run reads it: the layout
 //! lines and the declarations before the first blank line.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::analysis::decompile::data_model::DataModel;
 use crate::analysis::decompile::fields::read_layouts;
+use crate::analysis::decompile::line::rename_word;
 use crate::analysis::decompile::signature::{integer_params, printed};
 
 /// The key [`Types`] holds the result type under, which names no variable.
@@ -52,6 +55,22 @@ pub(in crate::analysis::decompile) fn types(
         out.extend(ret.map(|ty| (RESULT.to_owned(), ty)));
     }
     Ok(out)
+}
+
+/// Returns a text with each `long` in its code spelled as one of 64 bits where
+/// the file's are, for a reader that takes a lone one for 32.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+/// * `model` - What the names of the types mean.
+pub(super) fn with_longs<'t>(text: &'t str, model: DataModel<'_>) -> Cow<'t, str> {
+    let narrow = CTy::int(32, true);
+    if !text.contains("long") || model.run_type("long", narrow) == narrow {
+        return Cow::Borrowed(text);
+    }
+    let wide = |line| rename_word(line, "long", "long long");
+    Cow::Owned(text.lines().map(wide).collect::<Vec<_>>().join("\n"))
 }
 
 /// Returns a text's lines with each definition the header holds (a

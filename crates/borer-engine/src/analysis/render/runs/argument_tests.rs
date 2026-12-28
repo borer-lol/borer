@@ -83,6 +83,54 @@ fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
     }
 }
 
+/// A `long` the text declares or casts to has the width the file's system gives
+/// it, so `...` gets all of it on Linux and half of it on Windows.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_long_is_handed_over_as_wide_as_the_system_has_it() {
+    let linux = (
+        BinaryFormat::Elf,
+        [0x48, 0x63, 0xf6], // ASM: movsxd rsi,esi
+        [0x48, 0x89, 0xf0], // ASM: mov rax,rsi
+    );
+    let windows = (
+        BinaryFormat::Pe,
+        [0x48, 0x63, 0xd2], // ASM: movsxd rdx,edx
+        [0x48, 0x89, 0xd0], // ASM: mov rax,rdx
+    );
+    let minus_five = u64::from(5_u32.wrapping_neg());
+    for ((format, extend, hand_back), agrees) in [(linux, true), (windows, false)] {
+        let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,28h
+        code.extend(extend);
+        code.extend([0xe8, 0x34, 0x00, 0x00, 0x00]); // ASM: call 0x1040
+        code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]); // ASM: add rsp,28h; ret
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend(hand_back);
+        code.push(0xc3); // ASM: ret
+        let mut p = Program::raw_x64(&code);
+        p.format = format;
+        let mut o = Overlay::default();
+        for (entry, proto) in [
+            (0x1000, "int64_t f(int a1, int a2)"),
+            (0x1040, "int64_t g(int a1, ...)"),
+        ] {
+            o.prototypes.insert(entry, Proto::parse(proto).unwrap());
+        }
+        for (declared, body) in [
+            ("long x;\n", "x = a2;\nreturn sub_1040(a1, x);"),
+            ("", "return sub_1040(a1, (long)a2);"),
+        ] {
+            let text = format!("// signature: int64_t f(int a1, int a2)\n{declared}\n{body}\n");
+            let run = ran(&p, &o, &text, &[Arg::Int(1), Arg::Int(minus_five)]);
+            let same = run.verdict == Verdict::Agrees;
+            assert_eq!(same, agrees, "{format:?}: {text}{:?}", run.verdict);
+        }
+    }
+}
+
 /// A constant handed to an import nothing states agrees, and the outcome says
 /// that its width is open.
 ///
