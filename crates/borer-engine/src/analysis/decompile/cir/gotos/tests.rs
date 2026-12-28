@@ -641,7 +641,8 @@ fn one_pass_drops_the_jumps_removal_dropped() {
 /// Each jump went by a removal that moved every statement after it, so a
 /// list of many such jumps took the square of its length. Eight times the
 /// statements now take about eight times the time, where the removals
-/// took sixty-four. The bound, thirty-two, leaves room for a busy machine.
+/// took sixty-four. The bound, thirty-two, leaves room for a busy machine,
+/// and a pause of it in one run is forgiven, as growth shows in all three.
 #[test]
 fn dropping_many_jumps_takes_linear_time() {
     /// Jumps in the shorter list.
@@ -661,11 +662,11 @@ fn dropping_many_jumps_takes_linear_time() {
         assert_eq!(list.len(), n, "every jump goes, every label stays");
         took
     };
-    let short = timed(JUMPS);
-    let long = timed(8 * JUMPS);
+    let runs = [(); 3].map(|()| (timed(JUMPS), timed(8 * JUMPS)));
     assert!(
-        long <= short * 32 + std::time::Duration::from_millis(100),
-        "{} jumps took {long:?}, {JUMPS} took {short:?}",
+        runs.iter()
+            .any(|(short, long)| *long <= *short * 32 + std::time::Duration::from_millis(100)),
+        "{JUMPS} and {} jumps took {runs:?}",
         8 * JUMPS
     );
 }
