@@ -29,9 +29,9 @@ use crate::num::from_usize;
 use crate::program::{Arch, Section};
 use crate::text::OUTSIDE_MAX;
 use budget::{
-    ABBREVIATION_HEAP, COUNT_HEAP, GLOBAL_HEAP, MEMBER_HEAP, NODE_HEAP, PARAMETER_HEAP,
-    STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
-    UNIT_GLOBAL_HEAP, boxes_heap, keep, type_heap,
+    ABBREVIATION_HEAP, CLOSED_MEMBER_HEAP, COUNT_HEAP, GLOBAL_HEAP, MEMBER_HEAP, NODE_HEAP,
+    PARAMETER_HEAP, STATED_HEAP, SUBPROGRAM_HEAP, TABLE_HEAP, TABLES_HEAP_MIN, TYPEDEF_HEAP, Text,
+    UNIT_GLOBAL_HEAP, boxes_heap, keep,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -44,6 +44,9 @@ const STRING_MAX: usize = 4096;
 
 /// Most units one file's walk reads; past it the rest name nothing.
 const UNITS_MAX: usize = 1 << 20;
+
+/// Entries a list of a unit or of the file grows by beside a quarter.
+const LIST_STEP: usize = 32;
 
 /// Deepest DIE child chain one unit walks before refusing deeper nesting.
 const DIE_DEPTH_MAX: usize = 1024;
@@ -1509,23 +1512,6 @@ fn type_expr(
     }
 }
 
-/// Adds a type to the answer when the walk's heap has room for it, in place of
-/// one of the same name an earlier unit stated.
-///
-/// # Arguments
-///
-/// * `types` - The file's types so far.
-/// * `name` - The type's name.
-/// * `ty` - The type.
-/// * `text` - The walk's budgets.
-fn keep_type(types: &mut BTreeMap<String, UserType>, name: String, ty: UserType, text: &mut Text) {
-    if text.holds(type_heap(&ty))
-        && let Some(old) = types.insert(name, ty)
-    {
-        text.heap_left = text.heap_left.saturating_add(type_heap(&old));
-    }
-}
-
 /// One type the unit states, gathered until its members resolve.
 struct Stated {
     /// The type's name.
@@ -1538,6 +1524,13 @@ struct Stated {
     values: Vec<(u64, String)>,
     /// Whether this is an enumeration rather than a struct.
     is_enum: bool,
+}
+
+impl Stated {
+    /// Returns how many members and values there are.
+    fn entries(&self) -> usize {
+        self.members.len() + self.values.len()
+    }
 }
 
 /// Reads one unit's header, returning what walking its entries needs.
@@ -1624,7 +1617,6 @@ fn read_in(
     text: &mut Text,
 ) -> Debug {
     let mut out: Vec<Walked> = Vec::new();
-    let mut types: BTreeMap<String, UserType> = BTreeMap::new();
     let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
     let mut globals: Vec<Global> = Vec::new();
     let mut tables = Abbrevs::new(abbrev);
@@ -1651,7 +1643,6 @@ fn read_in(
         let mut depth: Vec<bool> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut open_level: Vec<usize> = Vec::new();
-        let mut stated: Vec<Stated> = Vec::new();
         let mut type_scopes: Vec<Option<usize>> = Vec::new();
         let mut nodes: BTreeMap<u64, TypeNode> = BTreeMap::new();
         let mut unresolved_params: Vec<(usize, usize, Option<u64>)> = Vec::new();
@@ -1662,13 +1653,16 @@ fn read_in(
         let reserve = text.copy_left / 4;
         while !text.spent() && !c.done(end) {
             let here = from_usize(c.at);
+            text.paces(info.len() - c.at, info.len());
             let Some(code) = c.uleb() else { break };
             if code == 0 {
                 if depth.pop() == Some(true) {
                     open.pop();
                     open_level.pop();
                 }
-                type_scopes.pop();
+                if let Some(Some(at)) = type_scopes.pop() {
+                    text.close(at);
+                }
                 array_scopes.pop();
                 continue;
             }
@@ -1691,10 +1685,11 @@ fn read_in(
                     Some(_) | None => None,
                 });
                 if (addr.is_some() || (open.is_empty() && entry.location.is_none()))
-                    && text.maps(UNIT_GLOBAL_HEAP)
-                    && text.holds(GLOBAL_HEAP)
+                    && text.gathers(UNIT_GLOBAL_HEAP)
+                    && text.spares(GLOBAL_HEAP)
                 {
-                    unit_globals.push((name.to_string(), addr, entry.type_ref));
+                    let global = (name.to_string(), addr, entry.type_ref);
+                    keep(&mut unit_globals, global, LIST_STEP);
                 }
             }
             if abbreviation.tag == TAG_SUBRANGE
@@ -1729,7 +1724,11 @@ fn read_in(
                     open_level.extend(abbreviation.children.then_some(depth.len()));
                 }
                 if let Some(name) = name {
-                    keep(&mut out, Walked::read(here, name, &entry, pushed));
+                    keep(
+                        &mut out,
+                        Walked::read(here, name, &entry, pushed),
+                        LIST_STEP,
+                    );
                 }
             } else if abbreviation.tag == TAG_FORMAL_PARAMETER
                 && open_level.last().is_some_and(|l| l + 1 == depth.len())
@@ -1756,34 +1755,14 @@ fn read_in(
                     });
                 if local_name_ok(name)
                     && text.copy_above(name.len(), reserve)
-                    && let Some(f) = out.get_mut(owner)
-                    && slot.is_some()
-                    && text.holds_local(f)
+                    && let (Some(f), Some(slot)) = (out.get_mut(owner), slot)
                 {
-                    take_local(&mut f.children.get_or_insert_default().locals, slot, name);
+                    text.keep_local(f, slot, name);
                 }
-            } else if matches!(abbreviation.tag, TAG_MEMBER | TAG_ENUMERATOR)
-                && !text.spent()
-                && let (Some(name), Some(owner)) =
-                    (&entry.name, type_scopes.last().copied().flatten())
-                && let Some(s) = stated.get_mut(owner)
-                && member_name_ok(name, abbreviation.tag)
+            } else if !text.spent()
+                && let Some(owner) = type_scopes.last().copied().flatten()
             {
-                if abbreviation.tag == TAG_MEMBER
-                    && let Some(off) = entry.member_off
-                    && s.members.len() < FIELDS_MAX
-                    && text.copy_above(name.len(), reserve)
-                    && text.maps(MEMBER_HEAP)
-                {
-                    s.members.push((name.to_string(), off, entry.type_ref));
-                } else if abbreviation.tag == TAG_ENUMERATOR
-                    && let Some(value) = entry.const_value
-                    && s.values.len() < ENUM_VALUES_MAX
-                    && text.copy_above(name.len(), reserve)
-                    && text.maps(MEMBER_HEAP)
-                {
-                    s.values.push((value, name.to_string()));
-                }
+                take_member(owner, abbreviation.tag, &entry, text, reserve);
             }
             let opened = if matches!(
                 abbreviation.tag,
@@ -1791,19 +1770,20 @@ fn read_in(
             ) && abbreviation.children
                 && !text.spent()
                 && let (Some(name), Some(size)) = (&entry.name, entry.byte_size)
-                && types.len() + stated.len() < TYPES_MAX
+                && text.types.len() + text.stated.len() < TYPES_MAX
                 && check_type_name(name).is_ok()
                 && text.copy_above(name.len(), reserve)
-                && text.maps(STATED_HEAP)
+                && text.gathers(STATED_HEAP)
             {
-                stated.push(Stated {
+                let stated = Stated {
                     name: name.to_string(),
                     size,
                     members: Vec::new(),
                     values: Vec::new(),
                     is_enum: abbreviation.tag == TAG_ENUMERATION,
-                });
-                Some(stated.len() - 1)
+                };
+                keep(&mut text.stated, stated, LIST_STEP);
+                Some(text.stated.len() - 1)
             } else {
                 None
             };
@@ -1835,19 +1815,19 @@ fn read_in(
             }
         }
         resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
-        collect_user_types(stated, &nodes, text, &mut types);
+        collect_user_types(&nodes, text);
         text.end_unit(drop_undefined(&mut out, first));
     }
     for (name, to) in &typedefs {
         if text.has_copy()
             && let Some(tag) = to.strip_prefix("struct ")
             && tag != name
-            && matches!(types.get(tag), Some(UserType::Struct(_)))
-            && !types.contains_key(name)
+            && matches!(text.types.get(tag), Some(UserType::Struct(_)))
+            && !text.types.contains_key(name)
             && text.copy(name.len().saturating_add(tag.len()))
         {
             let alias = UserType::Alias(TypeExpr::Named(tag.to_owned()));
-            keep_type(&mut types, name.clone(), alias, text);
+            text.keep_type(name.clone(), alias);
         }
     }
     out.sort_unstable_by(|l, r| {
@@ -1862,7 +1842,7 @@ fn read_in(
     globals.dedup_by(|l, r| l.addr == r.addr && l.name == r.name);
     Debug {
         subprograms: out.into_iter().map(Walked::finish).collect(),
-        types,
+        types: std::mem::take(&mut text.types),
         typedefs,
         globals,
         skipped: text.skipped,
@@ -1899,7 +1879,7 @@ fn resolve_globals(
                 }),
             Some(_) | None => type_expr(nodes, type_ref, TYPE_DEPTH, text),
         }
-        .filter(|ty| text.holds(boxes_heap(ty)));
+        .filter(|ty| text.spares(boxes_heap(ty)));
         let type_name = text
             .has_copy()
             .then(|| spell(nodes, type_ref, text))
@@ -1911,7 +1891,7 @@ fn resolve_globals(
             type_name,
             ty,
         };
-        keep(globals, global);
+        keep(globals, global, LIST_STEP);
     }
 }
 
@@ -1951,35 +1931,65 @@ fn collect_typedefs(
             && !to.contains(['(', '[', '&'])
             && to != name
             && text.copy(name.len().saturating_add(to.len()))
-            && text.holds(TYPEDEF_HEAP)
+            && text.spares(TYPEDEF_HEAP)
         {
             typedefs.insert(name.to_owned(), to);
         }
     }
 }
 
-/// Resolves one compilation unit's [`Stated`] structs and enums into `types`.
+/// Adds a member or an enumerator to the type it is in, when both budgets have
+/// room for it.
 ///
 /// # Arguments
 ///
-/// * `stated` - Gathered struct, union, class, and enum definitions.
+/// * `owner` - The type's place in [`Text::stated`].
+/// * `tag` - The entry's tag, which may be neither.
+/// * `entry` - The entry.
+/// * `text` - The walk's budgets.
+/// * `floor` - Bytes of the name budget left for the types.
+fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor: usize) {
+    let value = match tag {
+        TAG_MEMBER => entry.member_off,
+        TAG_ENUMERATOR => entry.const_value,
+        _ => return,
+    };
+    let most = if tag == TAG_MEMBER {
+        FIELDS_MAX
+    } else {
+        ENUM_VALUES_MAX
+    };
+    if let (Some(name), Some(value)) = (&entry.name, value)
+        && member_name_ok(name, tag)
+        && text.stated.get(owner).is_some_and(|s| s.entries() < most)
+        && text.copy_above(name.len(), floor)
+        && text.gathers(MEMBER_HEAP)
+        && let Some(s) = text.stated.get_mut(owner)
+    {
+        if tag == TAG_MEMBER {
+            keep(&mut s.members, (name.to_string(), value, entry.type_ref), 1);
+        } else {
+            keep(&mut s.values, (value, name.to_string()), 1);
+        }
+    }
+}
+
+/// Resolves the structs and enums one compilation unit states
+/// ([`Text::stated`]) into [`Text::types`].
+///
+/// # Arguments
+///
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - Budgets charged for named field types and the types kept, which
-///   get back what the members gathered took.
-/// * `types` - Output map receiving resolved user types.
-fn collect_user_types(
-    stated: Vec<Stated>,
-    nodes: &BTreeMap<u64, TypeNode>,
-    text: &mut Text,
-    types: &mut BTreeMap<String, UserType>,
-) {
-    for s in stated {
-        let gathered = STATED_HEAP + (s.members.len() + s.values.len()) * MEMBER_HEAP;
+/// * `text` - The walk's budgets, charged for named field types and the types
+///   kept, which get back what the members gathered took.
+fn collect_user_types(nodes: &BTreeMap<u64, TypeNode>, text: &mut Text) {
+    for s in text.end_types() {
+        let gathered = STATED_HEAP + s.entries() * CLOSED_MEMBER_HEAP;
         if s.is_enum {
             let built = build_enum(&s.name, s.size, &s.values);
             text.unmaps(gathered);
             if let Ok(ty) = built {
-                keep_type(types, s.name, ty, text);
+                text.keep_type(s.name, ty);
             }
             continue;
         }
@@ -1994,9 +2004,11 @@ fn collect_user_types(
         }
         text.unmaps(gathered);
         if !fields.is_empty() {
-            let size = s.size;
-            let ty = UserType::Struct(UserStruct { size, fields });
-            keep_type(types, s.name, ty, text);
+            let layout = UserStruct {
+                size: s.size,
+                fields: fields.into_iter().collect(),
+            };
+            text.keep_type(s.name, UserType::Struct(layout));
         }
     }
 }

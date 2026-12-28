@@ -1524,3 +1524,170 @@ fn a_string_that_names_no_entry_takes_no_heap() {
     assert_eq!(names, ["kept"]);
     assert_eq!(debug.skipped, 0);
 }
+
+/// The units of a debug build, whose names are all in `.debug_str`.
+#[derive(Default)]
+struct Built {
+    /// `.debug_info` of the units that are whole.
+    info: Vec<u8>,
+    /// The entries of the unit being built, which begin with the `int`
+    /// everything is.
+    dies: Vec<u8>,
+    /// `.debug_str`, each string once.
+    section: Vec<u8>,
+    /// Where each string is.
+    offsets: std::collections::BTreeMap<String, u32>,
+}
+
+impl Built {
+    /// Abbreviations: 1 a base type, 2 a function with children, 3 a parameter,
+    /// 4 a local, 5 a struct with children, 6 a member.
+    const ABBREV: [u8; 65] = [
+        0x01, 0x24, 0x00, 0x03, 0x0e, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03,
+        0x0e, 0x11, 0x01, 0x40, 0x18, 0x49, 0x13, 0x00, 0x00, 0x03, 0x05, 0x00, 0x03, 0x0e, 0x49,
+        0x13, 0x00, 0x00, 0x04, 0x34, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x02, 0x18, 0x00, 0x00, 0x05,
+        0x13, 0x01, 0x03, 0x0e, 0x0b, 0x0b, 0x00, 0x00, 0x06, 0x0d, 0x00, 0x03, 0x0e, 0x49, 0x13,
+        0x38, 0x0b, 0x00, 0x00, 0x00,
+    ];
+
+    /// Starts a unit with `int`, at offset 12, ending the one before.
+    fn start(&mut self) {
+        if !self.dies.is_empty() {
+            self.info.extend(unit(&std::mem::take(&mut self.dies)));
+        }
+        self.entry(1, "int");
+        self.dies.extend_from_slice(&[4, 0x05]);
+    }
+
+    /// Adds an entry's code and its name.
+    fn entry(&mut self, code: u8, name: &str) {
+        let end = u32::try_from(self.section.len()).expect("fits");
+        let at = *self.offsets.entry(name.to_owned()).or_insert(end);
+        if at == end {
+            named(&mut self.section, name);
+        }
+        self.dies.push(code);
+        self.dies.extend_from_slice(&at.to_le_bytes());
+    }
+
+    /// Adds functions that return an `int` and take and keep others.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many functions.
+    /// * `parameters` - How many parameters each has.
+    /// * `locals` - How many locals each has, at most six.
+    fn functions(&mut self, count: u64, parameters: u8, locals: u8) {
+        for k in 0..count {
+            self.entry(2, &format!("fn{k:04}"));
+            let address = 0x1000 + k * 16;
+            self.dies.extend_from_slice(&address.to_le_bytes());
+            self.dies.extend_from_slice(&[1, 0x9c, 12, 0, 0, 0]);
+            for p in 0..parameters {
+                self.entry(3, &format!("p{p}"));
+                self.dies.extend_from_slice(&[12, 0, 0, 0]);
+            }
+            for l in 0..locals {
+                self.entry(4, &format!("l{l}"));
+                let location = [2, 0x91, 0x40 + l * 8];
+                self.dies.extend_from_slice(&[12, 0, 0, 0]);
+                self.dies.extend_from_slice(&location);
+            }
+            self.dies.push(0);
+        }
+    }
+
+    /// Adds structs of five members each, every name its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `numbers` - A number for each struct, in its names.
+    fn structs(&mut self, numbers: std::ops::Range<usize>) {
+        for k in numbers {
+            self.entry(5, &format!("s{k:04}"));
+            self.dies.push(20);
+            for m in 0..5u8 {
+                self.entry(6, &format!("m{k:04}_{m}"));
+                self.dies.extend_from_slice(&[12, 0, 0, 0, m * 4]);
+            }
+            self.dies.push(0);
+        }
+    }
+
+    /// Reads the units out of a file of `file_len` bytes.
+    fn read(mut self, file_len: usize) -> super::Debug {
+        self.info.extend(unit(&self.dies));
+        let strings = Strings {
+            text: &self.section,
+            lines: &[],
+        };
+        let mut text = super::Text::new(&strings, file_len);
+        super::read_in(&self.info, &Self::ABBREV, &strings, X64_PUSHED, &mut text)
+    }
+}
+
+/// Returns how many functions, parameters and locals a file names.
+fn counts(debug: &super::Debug) -> (usize, usize, usize) {
+    let functions = &debug.subprograms;
+    (
+        functions.len(),
+        functions.iter().map(|f| f.parameters.len()).sum(),
+        functions.iter().map(|f| f.locals.len()).sum(),
+    )
+}
+
+/// A file of debug information alone keeps every parameter and local of its
+/// functions.
+///
+/// A function of two parameters and three locals takes 200 bytes of a file
+/// `objcopy --only-keep-debug` wrote from an unoptimized x86-64 build.
+#[test]
+fn a_file_of_functions_keeps_their_parameters_and_locals() {
+    let mut built = Built::default();
+    built.start();
+    built.functions(1000, 2, 3);
+    let debug = built.read(200 * 1000);
+    assert_eq!(counts(&debug), (1000, 2000, 3000));
+    assert_eq!(debug.skipped, 0);
+}
+
+/// A program whose structs are half its file keeps them, and the functions
+/// after them.
+///
+/// A struct of five members takes 126 bytes of entries and strings.
+#[test]
+fn a_file_half_of_structs_keeps_them_and_its_functions() {
+    let mut built = Built::default();
+    built.start();
+    built.structs(0..1000);
+    built.functions(500, 1, 0);
+    let debug = built.read(2 * 126 * 1000);
+    assert_eq!(counts(&debug), (500, 500, 0));
+    let members = debug.types.values().map(|ty| {
+        let crate::analysis::utypes::UserType::Struct(s) = ty else {
+            panic!("{ty:?} is not a struct");
+        };
+        s.fields.len()
+    });
+    assert_eq!((debug.types.len(), members.sum::<usize>()), (1000, 5000));
+    assert_eq!(debug.skipped, 0);
+}
+
+/// Structs that spend the heap give it to the functions of a later unit.
+///
+/// Ten units state 100 structs each, which take 776 KB. The heap is 360 KB, and
+/// the functions take 245 of it.
+#[test]
+fn functions_take_the_heap_of_the_structs_before_them() {
+    let mut built = Built::default();
+    for first in (0..1000).step_by(100) {
+        built.start();
+        built.structs(first..first + 100);
+    }
+    built.start();
+    built.functions(500, 1, 0);
+    let debug = built.read(60_000);
+    assert_eq!(counts(&debug), (500, 500, 0));
+    assert!(!debug.types.is_empty() && debug.types.len() < 1000);
+    assert!(debug.skipped > 0);
+}
