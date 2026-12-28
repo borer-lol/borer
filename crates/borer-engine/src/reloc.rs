@@ -23,7 +23,8 @@
 //! x86-64, i386, ARM32, arm64 and RISC-V, whose GOT holds absolute words. A word
 //! bound to a symbol the image imports keeps what the file holds, and its
 //! slot is handed back to be named after the import. Every other type
-//! (`COPY`, the TLS and `IRELATIVE` types) is left alone. Entries whose slot
+//! (`COPY`, the TLS and `IRELATIVE` types) is left alone, save that the function an
+//! `IRELATIVE` calls for the value is kept ([`Relocs::resolvers`]). Entries whose slot
 //! no file-backed section holds or that land on a word another entry already
 //! wrote are refused and counted, never applied. Tables that lie over each
 //! other are read no further than the entries the file has room for.
@@ -36,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
-use goblin::elf::reloc::RelocSection;
+use goblin::elf::reloc::{Reloc, RelocSection};
 
 use crate::num::{saturating_usize, word_le};
 use crate::program::{Program, Section, SectionRow, section_in};
@@ -104,6 +105,21 @@ fn kind(machine: u16, word: u64, r_type: u32) -> Option<Kind> {
     }
 }
 
+/// Tells whether a relocation type of a machine is its `IRELATIVE`: the loader calls
+/// the function its addend names and writes what that returns.
+///
+/// # Arguments
+///
+/// * `machine` - The ELF `e_machine`.
+/// * `r_type` - The relocation type.
+fn calls_resolver(machine: u16, r_type: u32) -> bool {
+    use goblin::elf::header::{EM_386, EM_AARCH64, EM_RISCV, EM_X86_64};
+    matches!(
+        (machine, r_type),
+        (EM_X86_64, 37) | (EM_386, 42) | (EM_AARCH64, 1032) | (EM_RISCV, 58)
+    )
+}
+
 /// The table a loader's fixups came from, which names them in the summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Table {
@@ -163,6 +179,9 @@ pub struct Relocs {
     /// sorted and unique: where a word the loader leaves alone is no
     /// pointer. Empty for any other image, whose pointers need none.
     pub(crate) sites: Vec<u64>,
+    /// The functions `IRELATIVE` entries call for the value of their slot, sorted
+    /// and unique, as the entries state them.
+    pub(crate) resolvers: Vec<u64>,
     /// Entries applied: a word written, a pointer recorded, or an import's
     /// slot named.
     pub(crate) applied: usize,
@@ -434,6 +453,43 @@ fn plt_inside(elf: &goblin::elf::Elf<'_>) -> bool {
             .is_some_and(|(end, whole)| end <= whole)
 }
 
+/// Lists the functions the `IRELATIVE` entries of a table call.
+///
+/// # Arguments
+///
+/// * `machine` - The ELF `e_machine`.
+/// * `word` - The width of an address in bytes, which an addend is cut to.
+/// * `claims` - Reads the slot of an entry that states no addend.
+/// * `rows` - The entries.
+///
+/// # Returns
+///
+/// Their addresses, sorted and unique.
+fn resolvers(
+    machine: u16,
+    word: u64,
+    claims: &Claims<'_>,
+    rows: impl Iterator<Item = Reloc>,
+) -> Vec<u64> {
+    let cut = if word == 8 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let mut out: Vec<u64> = rows
+        .filter(|r| calls_resolver(machine, r.r_type))
+        .filter_map(|r| {
+            let stated = r.r_addend.map(i64::cast_unsigned);
+            stated.or_else(|| claims.held(r.r_offset))
+        })
+        .map(|va| va & cut)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out.shrink_to_fit();
+    out
+}
+
 /// Applies an ELF's dynamic relocations to its image.
 ///
 /// # Arguments
@@ -459,12 +515,9 @@ pub(crate) fn read_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], sections: &[Sec
         .map(RelocSection::len)
         .fold(0, usize::saturating_add);
     claims.refused += stated.saturating_sub(most);
-    let entries = || {
-        tables()
-            .flat_map(|t| t.iter())
-            .take(most)
-            .filter_map(|r| Some((kind(machine, word, r.r_type)?, r)))
-    };
+    let rows = || tables().flat_map(|t| t.iter()).take(most);
+    out.relocs.resolvers = resolvers(machine, word, &claims, rows());
+    let entries = || rows().filter_map(|r| Some((kind(machine, word, r.r_type)?, r)));
     let (mut sites, mut bound) = (0, 0);
     for (kind, _) in entries() {
         sites += usize::from(kind != Kind::Bind);

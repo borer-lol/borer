@@ -2498,7 +2498,8 @@ pub fn slot_name_of(analysis: &Analysis, overlay: &Overlay, slot: u64) -> String
 /// # Returns
 ///
 /// The entry point, every non-import symbol that marks code, every declared
-/// function range start and every funclet that lies in executable memory,
+/// function range start, every funclet and every function an ELF's `IRELATIVE`
+/// relocation calls ([`crate::reloc::Relocs`]) that lies in executable memory,
 /// sorted and deduplicated. The entry is seeded wherever it is mapped,
 /// including a section the headers do not mark executable: a packer stub
 /// runs there when the loader has no DEP. A data symbol never seeds: what
@@ -2533,6 +2534,7 @@ pub(crate) fn seeds(program: &Program) -> Vec<u64> {
             .function_ranges
             .iter()
             .map(|r| r.0)
+            .chain(program.relocs.resolvers.iter().copied())
             .filter(|va| is_executable_va(program, *va)),
     );
     s.extend(

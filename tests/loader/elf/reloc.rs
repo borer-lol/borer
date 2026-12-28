@@ -667,3 +667,54 @@ fn arm32_relocations_read_alike_plain_and_packed() {
         }
     }
 }
+
+/// A function only an `IRELATIVE` relocation names is found, and the slot it fills
+/// keeps what the file holds: what the function returns is not known.
+#[test]
+fn a_resolver_only_a_relocation_names_is_found() {
+    /// `li a0, 42; ret`.
+    const RISCV: [u32; 2] = [0x02a0_0513, 0x0000_8067];
+    /// `mov eax, 42; ret`.
+    const X86: [u32; 2] = [0x0000_2ab8, 0xcccc_c300];
+    /// `mov w0, #42; ret`.
+    const ARM64: [u32; 2] = [0x5280_0540, 0xd65f_03c0];
+    for (machine, word, kind, code, ret) in [
+        (243, 8, 58, RISCV, RISCV[1]),
+        (243, 4, 58, RISCV, RISCV[1]),
+        (62, 8, 37, X86, 0xcccc_ccc3),
+        (3, 4, 42, X86, 0xcccc_ccc3),
+        (183, 8, 1032, ARM64, ARM64[1]),
+    ] {
+        let words = |values: &[u64]| -> Vec<u8> {
+            let bytes = |v: &u64| v.to_le_bytes().into_iter().take(word);
+            values.iter().flat_map(bytes).collect()
+        };
+        let mut text = vec![0u8; 0x20];
+        text[..4].copy_from_slice(&u32::to_le_bytes(ret));
+        text[0x10..0x18].copy_from_slice(&code.map(u32::to_le_bytes).concat());
+        let addends = machine != 3;
+        let held = if addends { 0 } else { TABLED };
+        let entry = words(&[SLOT, kind, TABLED][..2 + usize::from(addends)]);
+        let size = u64::try_from(entry.len()).expect("fits");
+        let [at, total, each] = if addends { [7, 8, 9] } else { [17, 18, 19] };
+        let dynamic = words(&[at, 0x3000, total, size, each, size, 0, 0]);
+        let secs = [
+            Sec::new(".text", PROGBITS, AX, ENTRY, text),
+            Sec::new(".got", PROGBITS, WA, SLOT, words(&[held])),
+            Sec::new(".rel.dyn", PROGBITS, A, 0x3000, entry),
+            Sec::new(".dynamic", DYNAMIC, WA, 0x3400, dynamic),
+        ];
+        let bytes = elfgen::build_sized(word, ET_DYN, machine, ENTRY, &secs);
+        let p = Program::from_bytes(std::path::PathBuf::from("ifunc.so"), bytes);
+        let p = p.expect("the PIE loads");
+        let a = Analysis::compute(&p);
+        let what = format!("machine {machine}, {word} byte words");
+        assert!(a.function(TABLED).is_some(), "{what}");
+        assert_eq!(
+            p.read_va_upto(SLOT, word),
+            Some(&words(&[held])[..]),
+            "{what}"
+        );
+        assert!(p.relocated_words().is_empty(), "{what}");
+    }
+}
