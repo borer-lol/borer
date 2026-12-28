@@ -47,7 +47,7 @@ use crate::analysis::functions::{
 };
 use crate::analysis::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
-    is_executable_va, read_word, seeds, striped,
+    is_executable_va, read_word, seeds, striped_with,
 };
 use crate::fxmap::FxHashSet;
 use crate::isa::a64::{self, Flow, Insn, Mode, Op, Opnd};
@@ -69,7 +69,13 @@ const WALK_MAX: u64 = 1 << 18;
 const TABLE_ROUNDS_MAX: usize = 32;
 /// Walks committed per batch of a wave; only one batch's results are held
 /// at a time.
-const WAVE_BATCH: usize = 4096;
+const WAVE_BATCH: usize = 256;
+/// Most instructions a batch's walks decode at first, so that a batch holds a
+/// million at most. A longer walk is dropped and made again
+/// ([`WHOLE_WALKS`]); few functions are.
+const FIRST_WALK_MAX: u64 = 1 << 12;
+/// Walks longer than [`FIRST_WALK_MAX`] made at a time.
+const WHOLE_WALKS: usize = 4;
 /// Fewest instructions a guessed function holds: a single word between
 /// gaps is a stray, not a function.
 const GUESS_INSTRS_MIN: usize = 2;
@@ -1134,33 +1140,27 @@ impl Discovery<'_> {
             } else {
                 Vec::new()
             };
-            let program = self.program;
             for batch in wave.chunks(WAVE_BATCH) {
-                let known = Known {
-                    program,
-                    text,
-                    import_slots: self.import_slots,
-                    noreturn_slots: self.noreturn_slots,
-                    status_exits: self.status_exits,
-                    starts: &self.starts,
-                    noreturn: &self.noreturn,
-                    declared: &program.function_ranges,
-                    fragments: &program.headers.chained_chunks,
-                    covered: &covered,
-                    pads: self.pads,
-                };
-                let guessed = &self.guessed;
-                let cap = |e: u64| {
-                    if guessed.contains(&e) {
-                        GUESS_WALK_MAX
+                let first = self.walks(text, &covered, batch, FIRST_WALK_MAX);
+                let long = batch.iter().zip(&first).filter(|&(&e, w)| self.cut(e, w));
+                let long: Vec<u64> = long.map(|(&e, _)| e).collect();
+                let mut groups = long.chunks(WHOLE_WALKS);
+                let mut whole = Vec::new().into_iter();
+                for (&e, w) in batch.iter().zip(first) {
+                    let w = if self.cut(e, &w) {
+                        if whole.len() == 0 {
+                            let group = groups.next().unwrap_or_default();
+                            whole = self.walks(text, &covered, group, WALK_MAX).into_iter();
+                        }
+                        whole.next().unwrap_or(w)
                     } else {
-                        WALK_MAX
-                    }
-                };
-                let walks = striped(batch, |&e| walk(&known, e, cap(e), guessed.contains(&e)));
-                for (&e, w) in batch.iter().zip(walks) {
+                        w
+                    };
                     self.fuel = self.fuel.saturating_sub(w.spent);
                     self.commit(e, w);
+                    if self.fuel == 0 {
+                        break;
+                    }
                 }
                 if self.fuel == 0 || crate::cancel::Cancel::raised() {
                     self.starts.extend(self.queue.iter().copied());
@@ -1170,6 +1170,68 @@ impl Discovery<'_> {
             }
             self.starts.extend(self.queue.iter().copied());
         }
+    }
+
+    /// Walks some entries of a wave across the cores, each as far as it may.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The code.
+    /// * `covered` - What the kept functions cover, where a guess is walked.
+    /// * `entries` - The entries.
+    /// * `most` - Most instructions a walk decodes, below its own cap.
+    ///
+    /// # Returns
+    ///
+    /// One walk per entry, in order.
+    fn walks(
+        &self,
+        text: &Text<'_>,
+        covered: &[(u64, u64)],
+        entries: &[u64],
+        most: u64,
+    ) -> Vec<Walked> {
+        let known = Known {
+            program: self.program,
+            text,
+            import_slots: self.import_slots,
+            noreturn_slots: self.noreturn_slots,
+            status_exits: self.status_exits,
+            starts: &self.starts,
+            noreturn: &self.noreturn,
+            declared: &self.program.function_ranges,
+            fragments: &self.program.headers.chained_chunks,
+            covered,
+            pads: self.pads,
+        };
+        let fewest = if most > FIRST_WALK_MAX { 2 } else { WAVE_BATCH };
+        let one =
+            |(): &(), &e: &u64| walk(&known, e, self.cap(e).min(most), self.guessed.contains(&e));
+        striped_with(entries, fewest, || (), one)
+    }
+
+    /// Returns the most instructions the walk of an entry decodes.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The entry.
+    fn cap(&self, entry: u64) -> u64 {
+        if self.guessed.contains(&entry) {
+            GUESS_WALK_MAX
+        } else {
+            WALK_MAX
+        }
+    }
+
+    /// Tells whether a walk stopped before its entry's own cap, and is to be
+    /// made again.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The entry.
+    /// * `w` - The walk.
+    fn cut(&self, entry: u64, w: &Walked) -> bool {
+        w.overlong && w.spent < self.cap(entry)
     }
 
     /// Records one walk: rejected, or kept with its callees queued for
