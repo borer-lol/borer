@@ -35,7 +35,7 @@ impl WalkState<'_> {
     ///
     /// * `f` - The walked function.
     pub(super) fn ends_every_path(&self, f: &Function) -> bool {
-        if self.split.catching.contains(&f.entry) || self.split.unread.contains(&f.entry) {
+        if self.split.may_catch(f.entry) {
             return false;
         }
         let inside: FxHashSet<u64> = f.blocks.iter().map(|b| b.start).collect();

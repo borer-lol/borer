@@ -392,6 +392,16 @@ impl SplitWatch {
             ..Self::default()
         }
     }
+
+    /// Tells whether a function may catch what it throws and go on: its
+    /// exception table says so, or was not read.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The function's entry.
+    fn may_catch(&self, entry: u64) -> bool {
+        self.catching.contains(&entry) || self.unread.contains(&entry)
+    }
 }
 
 impl WalkState<'_> {
@@ -754,9 +764,9 @@ impl WalkState<'_> {
     /// indirect jump that is not through a no-return import's slot: a
     /// dispatcher (`jmp rax`, a patched slot) returns as whatever it was
     /// handed does. A function whose own `catch` or `__except` may resume it
-    /// returns too, however its walked paths end. Each link may open with an `endbr`, as a procedure
-    /// linkage table built for indirect-branch tracking does (`endbr64;
-    /// bnd jmp [slot]`). What cannot be seen, a callee not walked or one
+    /// ([`SplitWatch::may_catch`]) returns too, however its walked paths end.
+    /// Each link may open with an `endbr`, as a procedure linkage table built
+    /// for indirect-branch tracking does (`endbr64; bnd jmp [slot]`). What cannot be seen, a callee not walked or one
     /// whose every way out is another call, is left to the evidence.
     ///
     /// # Arguments
@@ -769,7 +779,7 @@ impl WalkState<'_> {
         let bitness = self.worker.cursors.bitness;
         let mut va = t;
         for _ in 0..CHAIN_MAX {
-            if self.returning.contains(&va) || self.split.catching.contains(&va) {
+            if self.returning.contains(&va) || self.split.may_catch(va) {
                 return true;
             }
             let Some(i) = past_endbr(program, bitness, va) else {
