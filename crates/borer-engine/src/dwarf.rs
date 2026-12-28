@@ -250,6 +250,9 @@ pub enum Extent {
     /// The entry and its children, so what they do not list, such as a
     /// parameter, the compiler states is not there.
     Whole,
+    /// The same, but for the type it returns: the entry states one that did not
+    /// resolve.
+    ReturnUnread,
     /// Not its parameters: the entry only refers to the one with the name, its
     /// unit states no signatures, or they did not fit the walk's heap.
     /// Nothing listed says nothing about the function.
@@ -267,7 +270,8 @@ pub struct Subprogram {
     pub extent: Extent,
     /// Declared parameters in order; empty when none were recorded.
     pub parameters: Vec<Parameter>,
-    /// The return type as C source, `None` for `void` or when unresolved.
+    /// The return type as C source, `None` for `void` and, where
+    /// [`Subprogram::extent`] says so, for one that is not read.
     pub return_type: Option<String>,
     /// The frame-relative locals the debug information states for the
     /// function, by their slot offset: bytes from the stack pointer at
@@ -287,7 +291,8 @@ enum Naming {
 
 /// Where the walk stands on what a subprogram returns.
 enum Returning {
-    /// The type at this section offset, `None` for an entry that states none.
+    /// The type at this section offset, `None` for an entry that states none,
+    /// not spelled yet or at all.
     At(Option<u64>),
     /// What [`Subprogram::return_type`] says.
     Is(Option<String>),
@@ -479,7 +484,9 @@ fn resolve_unit(
         if let Returning::At(ty) = f.returns {
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             let spelled = stated.then(|| spell(nodes, ty, text)).flatten();
-            f.returns = Returning::Is(spelled.filter(|t| t != "void" && text.copy(t.len())));
+            if let Some(spelled) = spelled.filter(|t| t == "void" || text.copy(t.len())) {
+                f.returns = Returning::Is(Some(spelled).filter(|t| t != "void"));
+            }
         }
     }
     for f in unit {
@@ -489,6 +496,8 @@ fn resolve_unit(
             .map_or(signed, |c| !c.cut && (signed || !c.parameters.is_empty()));
         if !whole {
             f.extent = Extent::NameOnly;
+        } else if f.extent == Extent::Whole && matches!(f.returns, Returning::At(_)) {
+            f.extent = Extent::ReturnUnread;
         }
     }
 }
@@ -1052,6 +1061,8 @@ fn value<'a>(c: &mut Cursor<'a>, form: u64, implicit: i64, sizes: Sizes) -> Opti
 struct Entry<'a> {
     /// `DW_AT_name`.
     name: Option<Arc<str>>,
+    /// Whether it states a name that is not read, so it is not one without.
+    name_unread: bool,
     /// `DW_AT_low_pc`.
     low_pc: Option<u64>,
     /// `DW_AT_abstract_origin` or `DW_AT_specification`: where the name is,
@@ -1134,8 +1145,10 @@ fn read_entry<'a>(
         return None;
     }
     let mut entry = Entry::default();
+    let mut stated = false;
     let mut shape = Cursor::new(abbreviation.attributes, 0);
     while let Some(a) = Attribute::read(&mut shape) {
+        stated |= a.at == AT_NAME;
         match (a.at, value(c, a.form, a.implicit, sizes)?) {
             (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
                 entry.name = Some(Arc::from(String::from_utf8_lossy(name)));
@@ -1144,6 +1157,7 @@ fn read_entry<'a>(
             (_, v) => entry.take(&a, v, unit_base),
         }
     }
+    entry.name_unread = stated && entry.name.is_none();
     let name = entry.name.as_deref().map_or(0, str::len);
     text.works(name.min(OUTSIDE_MAX)).then_some(entry)
 }
@@ -1185,6 +1199,9 @@ struct TypeNode {
 /// Inserts a type-bearing DIE into `nodes` while skipping non-type tags and
 /// holding the unit's type map within [`Text::maps`].
 ///
+/// A type whose name is not read is left out, so what refers to it does not
+/// resolve, rather than naming a type without a name.
+///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
@@ -1219,7 +1236,8 @@ fn record_type_node(
             | TAG_MEMBER
             | TAG_ENUMERATOR
             | TAG_SUBRANGE
-    ) && text.maps(NODE_HEAP)
+    ) && !entry.name_unread
+        && text.maps(NODE_HEAP)
     {
         nodes.insert(
             here,
@@ -1310,7 +1328,7 @@ fn type_name(nodes: &BTreeMap<u64, TypeNode>, at: Option<u64>, depth: u32) -> Op
     let inner = || type_name(nodes, node.inner, depth - 1);
     match node.tag {
         TAG_POINTER => {
-            let to = inner().unwrap_or_else(|| String::from("void"));
+            let to = inner()?;
             Some(if to.ends_with('*') {
                 format!("{to}*")
             } else {
@@ -1329,10 +1347,7 @@ fn type_name(nodes: &BTreeMap<u64, TypeNode>, at: Option<u64>, depth: u32) -> Op
         }
         TAG_VOLATILE => Some(format!("volatile {}", inner()?)),
         TAG_ARRAY => Some(format!("{}[]", inner()?)),
-        TAG_SUBROUTINE => Some(format!(
-            "{} ()",
-            inner().unwrap_or_else(|| String::from("void"))
-        )),
+        TAG_SUBROUTINE => Some(format!("{} ()", inner()?)),
         TAG_STRUCTURE | TAG_CLASS => node
             .name
             .as_ref()
@@ -1348,7 +1363,10 @@ fn type_name(nodes: &BTreeMap<u64, TypeNode>, at: Option<u64>, depth: u32) -> Op
             .as_ref()
             .map(|n| format!("enum {n}"))
             .or_else(|| Some(String::from("enum"))),
-        _ => node.name.as_deref().map(str::to_owned).or_else(inner),
+        _ => match &node.name {
+            Some(name) => Some(name.to_string()),
+            None => node.inner.and_then(|_| inner()),
+        },
     }
 }
 
