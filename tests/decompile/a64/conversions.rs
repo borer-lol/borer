@@ -1370,3 +1370,16 @@ fn a_shift_by_a_register_in_an_address_is_widened() {
     let (_, _, text) = decompiled_words(&words);
     assert!(text.contains("(uint64_t)1 << "), "{text}");
 }
+
+/// A 32-bit load that `add` scales into an address is scaled in 64 bits.
+#[test]
+fn a_load_scaled_in_an_address_is_widened() {
+    let words = [
+        0xb940_0028, // ASM: ldr w8, [x1]
+        0x8b08_0c08, // ASM: add x8, x0, x8, lsl #3
+        0x3940_0100, // ASM: ldrb w0, [x8]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(text.contains("(uint64_t)*(uint32_t*)a2 "), "{text}");
+}
