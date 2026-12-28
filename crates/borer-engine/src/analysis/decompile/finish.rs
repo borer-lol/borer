@@ -182,23 +182,14 @@ pub(super) fn polish_skipping(
         text
     };
     let text = skip.apply(Pass::TypeLocals, text, |t| {
-        drop_sign_casts(type_locals(t, model), &shown.casts, model)
+        drop_sign_casts(type_locals(t, model), &shown.fields.casts, model)
     });
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
     });
     let text = skip.apply(Pass::ByteArithmetic, text, |t| byte_arithmetic(t, word));
     let text = skip.apply(Pass::NameVars, text, |t| {
-        evidence::name_vars(
-            t,
-            word_bits,
-            callers.map(|(program, ..)| program.format).filter(|f| {
-                matches!(
-                    f,
-                    BinaryFormat::Pe | BinaryFormat::Elf | BinaryFormat::MachO
-                )
-            }),
-        )
+        evidence::name_vars(t, word_bits, system_format(callers))
     });
     let text = skip.apply(Pass::NormalizeTemps, text, normalize_temps);
     let text = skip.apply(Pass::QuietZeroTests, text, quiet_zero_tests);
@@ -210,7 +201,12 @@ pub(super) fn polish_skipping(
     );
     let taken = helper_names_taken(callers);
     let text = skip.apply(Pass::SelectStatements, text, |t| {
-        selects::select_statements(t, word, &taken)
+        let known = selects::Known {
+            word,
+            taken: &taken,
+            fields: &shown.fields.own,
+        };
+        selects::select_statements(t, &known)
     });
     let text = text.map(|text| {
         let mut out = String::with_capacity(text.len() + 1);
@@ -245,6 +241,21 @@ pub(super) fn polish_skipping(
     let text = skip.apply(Pass::RefoldJumps, text, refold_jumps);
     let text = text.map_if(open.is_some(), |t| callees::widened(t, model));
     skip.apply(Pass::SpellFloatRelations, text, spell_float_relations)
+}
+
+/// Returns the image's format where it names the system the code runs on.
+///
+/// # Arguments
+///
+/// * `scope` - The image, the analysis, the names in force and the function.
+fn system_format(scope: Option<Subject<'_>>) -> Option<BinaryFormat> {
+    let format = scope.map(|(program, ..)| program.format);
+    format.filter(|f| {
+        matches!(
+            f,
+            BinaryFormat::Pe | BinaryFormat::Elf | BinaryFormat::MachO
+        )
+    })
 }
 
 /// Returns the callees no declaration converts for ([`unit::unconverted`]), or

@@ -3,7 +3,7 @@
 //! one register temp ([`register_choice`]). Beside them, a test that takes a
 //! variable's value in its place ([`with_values`]).
 
-use super::super::super::conversions::{ALL_BITS, type_of};
+use super::super::super::conversions::{ALL_BITS, Typed, agreeing, computed_in, result, type_of};
 use super::super::super::ctext::{Ast, Base, Bin, CTy, Un, expression, named_type, tokens};
 use super::*;
 
@@ -300,9 +300,6 @@ fn spelled(lines: &[String], value: &str, ty: &str) -> String {
     }
 }
 
-/// The largest literal C types `int`.
-const INT_LITERAL_MAX: u64 = 0x7fff_ffff;
-
 /// Puts the value each variable of a test was set to in the variable's place.
 ///
 /// # Arguments
@@ -311,7 +308,7 @@ const INT_LITERAL_MAX: u64 = 0x7fff_ffff;
 /// * `test` - The test.
 /// * `held` - The variables and their values, none of which names another of
 ///   them.
-/// * `word` - The machine word's type.
+/// * `known` - What is known beside the lines.
 ///
 /// # Returns
 ///
@@ -320,18 +317,18 @@ pub(super) fn with_values(
     lines: &[String],
     test: String,
     held: &[(String, String)],
-    word: &str,
+    known: &Known<'_>,
 ) -> Option<String> {
     let declared = Declared::read(
         lines,
-        DataModel::unknown(integer_bits(word).unwrap_or(ALL_BITS)),
+        DataModel::unknown(integer_bits(known.word).unwrap_or(ALL_BITS)),
     );
     held.iter().try_fold(test, |test, (variable, value)| {
         let simple = value
             .replace("->", ".")
             .chars()
             .all(|c| is_ident_char(c) || c == '.');
-        let read = if holds(&declared, &test, variable, value)? {
+        let read = if holds(&declared, known, &test, variable, value)? {
             value.clone()
         } else {
             let value = if simple { value } else { &grouped(value) };
@@ -345,14 +342,15 @@ pub(super) fn with_values(
 
 /// Tells whether a test reads a value as it reads the variable that holds it.
 ///
-/// It does when C gives both one type. A narrower unsigned value does too where
-/// the test only compares it with small literals: it is the same number, and
-/// each compare is of that number. A field the lifter named by its offset is
-/// a machine word where no layout line sizes it.
+/// It does when C gives both one type, or when the variable's type holds every
+/// value it may take and no place the test reads it at tells the two types
+/// apart ([`Held::alike`]). A field the lifter named by its offset is a machine
+/// word where no layout line sizes it.
 ///
 /// # Arguments
 ///
 /// * `declared` - The function's types.
+/// * `known` - What is known beside them.
 /// * `test` - The test.
 /// * `variable` - The variable.
 /// * `value` - Its value.
@@ -360,50 +358,123 @@ pub(super) fn with_values(
 /// # Returns
 ///
 /// The answer, or `None` when the text does not type the variable.
-fn holds(declared: &Declared<'_>, test: &str, variable: &str, value: &str) -> Option<bool> {
+fn holds(
+    declared: &Declared<'_>,
+    known: &Known<'_>,
+    test: &str,
+    variable: &str,
+    value: &str,
+) -> Option<bool> {
     let ty = declared.of(variable, ALL_BITS)?;
     let named = |name: &str, field: Option<&str>| match field {
         None => declared.of(name, ALL_BITS),
-        Some(field) => declared
-            .of(&format!("{name}->{field}"), ALL_BITS)
-            .or_else(|| {
-                let word = CTy::int(declared.word, false);
-                field_offset(field).map(|_| word)
-            }),
+        Some(field) => {
+            let spelled = format!("{name}->{field}");
+            let word = || field_offset(field).map(|_| CTy::int(declared.word, false));
+            let stated = || known.fields.get(&spelled).and_then(|ty| ctype(ty));
+            declared
+                .of(&spelled, ALL_BITS)
+                .or_else(stated)
+                .or_else(word)
+        }
     };
-    let own = read(value).and_then(|e| type_of(&e, declared.word, &named));
-    Some(own.is_some_and(|own| {
-        let sized = ty.is_ptr() || ty.base != Base::Opaque;
-        let narrower = !ty.is_ptr()
-            && !own.is_ptr()
-            && matches!((own.base, ty.base), (Base::Int(a, false), Base::Int(b, _)) if a < b);
-        own == ty && sized || narrower && compared_alone(test, variable)
+    let typed = |e: &Ast| type_of(e, declared.word, &named);
+    let Some((own, e)) = read(value).and_then(|e| Some((typed(&e)?, e))) else {
+        return Some(false);
+    };
+    if own == ty {
+        return Some(ty.is_ptr() || ty.base != Base::Opaque);
+    }
+    let ranges = Ranges {
+        word: declared.word,
+        typed: &typed,
+    };
+    let held = ranges.of(&e).and_then(|value| {
+        let read = value.convert(ty);
+        let whole = (read.bits, read.negative) == (value.bits, value.negative);
+        (integer(ty) && whole).then_some(Held {
+            variable,
+            read,
+            value,
+            ranges,
+        })
+    });
+    Some(held.is_some_and(|held| {
+        let reads = word_positions(test, variable).len();
+        read(test).is_some_and(|test| held.alike(&test) == reads)
     }))
 }
 
-/// Tells whether a test only compares a variable, on the left, with literals of
-/// type `int`.
-///
-/// # Arguments
-///
-/// * `test` - The test, which calls nothing.
-/// * `variable` - The variable.
-fn compared_alone(test: &str, variable: &str) -> bool {
-    word_positions(test, variable).into_iter().all(|at| {
-        let head = test.get(..at).unwrap_or("");
-        let tail = test.get(at + variable.len()..).unwrap_or("");
-        let literal = [" == ", " != ", " < ", " <= ", " > ", " >= "]
-            .into_iter()
-            .find_map(|op| tail.strip_prefix(op));
-        let opens = head.is_empty() || ["(", "&& ", "|| "].iter().any(|o| head.ends_with(o));
-        opens
-            && literal.is_some_and(|rest| {
-                let (k, after) = rest.split_at(rest.find([')', ' ']).unwrap_or(rest.len()));
-                let ends =
-                    after.is_empty() || [")", " &&", " ||"].iter().any(|c| after.starts_with(c));
-                ends && parse_const(k).is_some_and(|k| k <= INT_LITERAL_MAX)
-            })
-    })
+/// The integers of a text, each with the range its expression bounds.
+#[derive(Clone, Copy)]
+struct Ranges<'a> {
+    /// The machine word in bits.
+    word: u8,
+    /// Returns the type C gives an expression, or `None` when the text does not
+    /// say.
+    typed: &'a dyn Fn(&Ast) -> Option<CTy>,
+}
+
+impl Ranges<'_> {
+    /// Returns an integer's type and range, or `None` for any other expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The expression.
+    fn of(self, e: &Ast) -> Option<Typed> {
+        match e {
+            Ast::Int(value, ty) => Some(Typed::literal(*value, *ty)),
+            Ast::Bin(op, l, r) => Some(result(*op, self.of(l)?, self.of(r)?, self.word)),
+            _ => (self.typed)(e).filter(|ty| integer(*ty)).map(Typed::whole),
+        }
+    }
+}
+
+/// A variable a test reads and the value it was set to, one number in two types.
+struct Held<'a> {
+    /// The variable.
+    variable: &'a str,
+    /// The number as the variable has it.
+    read: Typed,
+    /// The number as the value has it.
+    value: Typed,
+    /// The other integers of the test.
+    ranges: Ranges<'a>,
+}
+
+impl Held<'_> {
+    /// Returns how many places of a test read the variable and its value alike.
+    ///
+    /// Such a place takes only its truth, or compares it with an integer that
+    /// both types order the same way ([`agreeing`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `test` - The test, or a part of it that is read for its truth.
+    fn alike(&self, test: &Ast) -> usize {
+        let is = |e: &Ast| matches!(e, Ast::Name(name) if name == self.variable);
+        let word = self.ranges.word;
+        match test {
+            Ast::Logic(_, l, r) => self.alike(l) + self.alike(r),
+            Ast::Un(Un::LogNot, e) => self.alike(e),
+            Ast::Bin(op, l, r) if op.compares() => {
+                let (other, first) = match (is(l), is(r)) {
+                    (true, false) => (r, true),
+                    (false, true) => (l, false),
+                    (true, true) | (false, false) => return 0,
+                };
+                let same = self.ranges.of(other).is_some_and(|other| {
+                    let sides = |own| if first { (own, other) } else { (other, own) };
+                    let (l, r) = sides(self.read);
+                    let was = computed_in(*op, l, r, word);
+                    let (l, r) = sides(self.value);
+                    agreeing(*op, was, l, r, word) == ALL_BITS
+                });
+                usize::from(same)
+            }
+            e => usize::from(is(e)),
+        }
+    }
 }
 
 /// Reads one value of the text as an expression.
@@ -599,7 +670,7 @@ fn integral(lines: &[String], e: &Ast) -> bool {
 mod tests {
     //! The choice on hand-written text, beside the arms that keep an `if`.
 
-    use super::super::select_statements;
+    use super::super::tests::select_statements;
 
     /// Runs the selects over a body, the declarations first.
     ///

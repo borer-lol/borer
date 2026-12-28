@@ -85,7 +85,7 @@ pub(super) fn return_chain(lines: &mut Vec<String>, k: usize) -> bool {
 mod tests {
     //! The chain rewrite on hand-written text, beside the shapes that stay.
 
-    use super::super::selects::select_statements;
+    use super::super::selects::tests::select_statements;
 
     /// Tests that each return `0`, then a return of `1`, return their
     /// conjunction, and with the values swapped their disjunction; one

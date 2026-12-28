@@ -1,7 +1,30 @@
 //! The rewrites on hand-written text, each beside a case that keeps its
 //! form.
 
-use super::{Facts, RULES, Rule, select_statements};
+use std::collections::BTreeMap;
+
+use super::{Facts, Known, RULES, Rule};
+
+/// Runs [`super::select_statements`] on a text that types all its fields.
+///
+/// # Arguments
+///
+/// * `text` - A function.
+/// * `word` - The machine word's type.
+/// * `taken` - The helpers' names the image holds.
+pub(in crate::analysis::decompile::finish) fn select_statements(
+    text: &str,
+    word: &str,
+    taken: &[&str],
+) -> String {
+    let fields = &BTreeMap::new();
+    let known = Known {
+        word,
+        taken,
+        fields,
+    };
+    super::select_statements(text, &known)
+}
 
 /// Tells whether `rule`, run alone with no gate in front, rewrites line
 /// `k` of `text`.
@@ -13,7 +36,13 @@ use super::{Facts, RULES, Rule, select_statements};
 /// * `k` - The line.
 fn fires(rule: &Rule, text: &str, k: usize) -> bool {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    (rule.apply)(&mut lines, k, "uint64_t", &[]).is_some()
+    let fields = &BTreeMap::new();
+    let known = Known {
+        word: "uint64_t",
+        taken: &[],
+        fields,
+    };
+    (rule.apply)(&mut lines, k, &known).is_some()
 }
 
 /// Tells whether line `k` of `text` meets what `rule` needs to start.
@@ -315,13 +344,71 @@ fn a_value_in_a_nested_test_is_read_as_its_variable() {
             "((uint8_t)(*(uint32_t*)a1)) == 5",
         ),
     ] {
-        let text = format!(
-            "{ty} var1;\n\nif (a2 != 0) {{\n  var1 = {value};\n  if ({test}) {{\n    sub_2();\n  }}\n}}\nreturn 0;\n"
-        );
-        assert_eq!(
-            select_statements(&text, "uint64_t", &[]),
-            format!("{ty} var1;\n\nif (a2 != 0 && {want}) {{\n  sub_2();\n}}\nreturn 0;\n")
-        );
+        assert_nested(ty, value, test, want);
+    }
+}
+
+/// Checks the test two nested `if`s become when the second reads a variable.
+///
+/// # Arguments
+///
+/// * `ty` - The variable's type.
+/// * `value` - The value the variable is set to.
+/// * `test` - The second test.
+/// * `want` - The second test in the one that comes out.
+///
+/// # Panics
+///
+/// When another test comes out.
+fn assert_nested(ty: &str, value: &str, test: &str, want: &str) {
+    let text = format!(
+        "{ty} var1;\n\nif (a2 != 0) {{\n  var1 = {value};\n  if ({test}) {{\n    sub_2();\n  }}\n}}\nreturn 0;\n"
+    );
+    assert_eq!(
+        select_statements(&text, "uint64_t", &[]),
+        format!("{ty} var1;\n\nif (a2 != 0 && {want}) {{\n  sub_2();\n}}\nreturn 0;\n")
+    );
+}
+
+/// A value in a range both types hold needs no cast where it is compared, on
+/// either side.
+///
+/// It keeps the cast where one place of the test could tell the types apart.
+#[test]
+fn a_value_both_types_compare_alike_takes_no_cast() {
+    for (ty, value, test, want) in [
+        (
+            "uint32_t",
+            "*(uint8_t*)(a1 + 4) & 3",
+            "var1 == 1",
+            "(*(uint8_t*)(a1 + 4) & 3) == 1",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "g32_20 == var1",
+            "g32_20 == (*(uint8_t*)a1)",
+        ),
+        (
+            "int64_t",
+            "*(uint32_t*)a1",
+            "var1 < (int32_t)a3",
+            "((int64_t)(*(uint32_t*)a1)) < (int32_t)a3",
+        ),
+        (
+            "uint32_t",
+            "*(int8_t*)a1",
+            "var1 > 5",
+            "((uint32_t)(*(int8_t*)a1)) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "var1 > 5 && var1 - 5 < 3",
+            "((uint32_t)(*(uint8_t*)a1)) > 5 && ((uint32_t)(*(uint8_t*)a1)) - 5 < 3",
+        ),
+    ] {
+        assert_nested(ty, value, test, want);
     }
 }
 

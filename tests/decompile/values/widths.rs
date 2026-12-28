@@ -1220,20 +1220,10 @@ fn a_field_that_may_be_signed_is_read_unsigned_where_its_sign_shows() {
     assert!(text.contains("(uint32_t)a1->kind >> 1"), "{text}");
 }
 
-/// What takes a field decides whether its sign shows.
-///
-/// A wider field, whichever pointer comes first, a call, a wider result and a
-/// test the value moved into keep the load's type. A result as narrow does not.
+/// A field a variable held is tested as the variable was, and one whose type is
+/// the variable's needs no cast.
 #[test]
-fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
-    let mut handed_on = vec![
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
-        0x0f, 0xb6, 0x49, 0x08, // ASM: movzx ecx,byte [rcx+8]
-        0xe8, 0x33, 0, 0, 0, // ASM: call +0x40
-        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
-    ];
-    handed_on.resize(0x40, 0xcc);
-    handed_on.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
+fn a_field_moved_into_a_test_is_read_as_its_variable() {
     let mut tested = vec![
         0x48, 0x83, 0xec, 0x38, 0x85, 0xd2, // ASM: sub rsp,0x38; test edx,edx
         0x74, 0x13, 0x8b, 0x41, 0x04, // ASM: je 0x1b; mov eax,[rcx+4]
@@ -1248,17 +1238,34 @@ fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
     tested.extend([0x8b, 0x01, 0x03, 0x41, 0x04, 0xc3]); // ASM: mov eax,[rcx]; add eax,[rcx+4]; ret
     let mut ordered = tested.clone();
     ordered[18] = 0x7e; // ASM: jle 0x1b
-    let cases: [(&str, &[u8], &str); 7] = [
-        (
-            "uint32_t f(Item *a1, uint32_t a2)",
-            &tested,
-            "if (a2 != 0 && ((uint32_t)a1->kind) > 5) {",
-        ),
-        (
-            "uint32_t f(Item *a1, uint32_t a2)",
-            &ordered,
-            "if (a2 != 0 && ((int32_t)a1->kind) > 5) {",
-        ),
+    let mut counted = tested.clone();
+    counted[10] = 0x10; // ASM: mov eax,[rcx+0x10]
+    for (code, want) in [
+        (&tested, "if (a2 != 0 && ((uint32_t)a1->kind) > 5) {"),
+        (&ordered, "if (a2 != 0 && ((int32_t)a1->kind) > 5) {"),
+        (&counted, "if (a2 != 0 && a1->hits > 5) {"),
+    ] {
+        let proto = "uint32_t f(Item *a1, uint32_t a2)";
+        let text = with_signed_fields(&program64(code), 0x1_4000_1000, proto);
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// What takes a field decides whether its sign shows.
+///
+/// A wider field, whichever pointer comes first, a call and a wider result keep
+/// the load's type. A result as narrow does not.
+#[test]
+fn a_field_that_may_be_signed_is_widened_as_the_load_is() {
+    let mut handed_on = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x0f, 0xb6, 0x49, 0x08, // ASM: movzx ecx,byte [rcx+8]
+        0xe8, 0x33, 0, 0, 0, // ASM: call +0x40
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,0x28; ret
+    ];
+    handed_on.resize(0x40, 0xcc);
+    handed_on.extend([0x89, 0xc8, 0xc3]); // ASM: mov eax,ecx; ret
+    let cases: [(&str, &[u8], &str); 5] = [
         (
             "void f(Item *a1)",
             &[

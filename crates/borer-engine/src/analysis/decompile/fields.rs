@@ -9,8 +9,8 @@ mod lower;
 mod signs;
 
 pub(super) use lower::{field_offset, lower_layouts};
+pub(super) use signs::{FieldReads, drop_sign_casts, field_reads};
 use signs::{Naming, naming};
-pub(super) use signs::{drop_sign_casts, sign_casts};
 use std::ops::Range;
 
 /// Names the fields a function's own assertions name.
@@ -260,6 +260,15 @@ fn c_width(ty: &str) -> Option<&'static Width> {
     WIDTHS.iter().find(|w| w.c == ty)
 }
 
+/// Returns the width a letter of a layout header names.
+///
+/// # Arguments
+///
+/// * `letter` - The letter, `u32`.
+fn letter_width(letter: &str) -> Option<&'static Width> {
+    WIDTHS.iter().find(|w| w.letter == letter)
+}
+
 /// Field widths by base and offset, as a text's layout lines give them, a
 /// negative offset below the base.
 pub(super) type Layouts = BTreeMap<String, BTreeMap<i64, &'static Width>>;
@@ -303,7 +312,7 @@ pub(super) fn read_layouts<S: AsRef<str>>(lines: &[S]) -> Layouts {
             let off = crate::analysis::parse_addr(mag)
                 .and_then(|m| i64::try_from(m).ok())
                 .map(|m| if neg { -m } else { m });
-            let Some((off, w)) = off.zip(WIDTHS.iter().find(|w| w.letter == letter)) else {
+            let Some((off, w)) = off.zip(letter_width(letter)) else {
                 continue;
             };
             match out.get_mut(b) {
@@ -821,9 +830,20 @@ pub(super) struct FieldLoad {
     /// The letter of the field's width, which a load must read for the name to
     /// be true.
     letter: &'static str,
-    /// The machine word in bits where the field may be signed though the load
-    /// is not: an enum, a `char` or a signed integer of an SDK structure.
-    signed_in: Option<u8>,
+    /// How the field's type and the load's differ.
+    stated: Stated,
+}
+
+/// How the type a field is stated with differs from its load's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stated {
+    /// It does not: the load's type is the field's.
+    Own,
+    /// The field may be signed though the load is not: an enum, a `char` or a
+    /// signed integer of an SDK structure. The machine word in bits.
+    Signed(u8),
+    /// The field is a pointer, which the load reads as a word.
+    Pointer,
 }
 
 impl FieldLoad {
@@ -835,7 +855,15 @@ impl FieldLoad {
     fn plain(letter: &'static str) -> Self {
         Self {
             letter,
-            signed_in: None,
+            stated: Stated::Own,
+        }
+    }
+
+    /// Returns the machine word in bits where the field may be signed.
+    fn signed_in(self) -> Option<u8> {
+        match self.stated {
+            Stated::Signed(word) => Some(word),
+            Stated::Own | Stated::Pointer => None,
         }
     }
 }
@@ -926,12 +954,22 @@ pub(super) fn struct_fields(
         let Some(letter) = letter else {
             continue;
         };
-        let signed = matches!(f.ty, TypeExpr::Char | TypeExpr::Named(_));
-        let load = FieldLoad {
-            letter,
-            signed_in: signed.then_some(word_bits),
+        let stated = match f.ty {
+            TypeExpr::Char | TypeExpr::Named(_) => Stated::Signed(word_bits),
+            TypeExpr::Ptr(_) => Stated::Pointer,
+            TypeExpr::U8
+            | TypeExpr::U16
+            | TypeExpr::U32
+            | TypeExpr::U64
+            | TypeExpr::I8
+            | TypeExpr::I16
+            | TypeExpr::I32
+            | TypeExpr::I64
+            | TypeExpr::F32
+            | TypeExpr::F64
+            | TypeExpr::Array(..) => Stated::Own,
         };
-        fields.insert(*off, (f.name.clone(), load));
+        fields.insert(*off, (f.name.clone(), FieldLoad { letter, stated }));
     }
     fields
 }
@@ -1123,8 +1161,8 @@ fn field_edits<'n>(
         let named = match (read, stated) {
             (None, _) => Naming::Bare,
             (Some(read), Some(stated)) if stated.letter == read.letter => {
-                let bits = read.signed_in.and_then(|word| stated.ty.bits(word));
-                (read.signed_in.zip(bits))
+                let bits = read.signed_in().and_then(|word| stated.ty.bits(word));
+                (read.signed_in().zip(bits))
                     .map_or(Naming::Bare, |(word, bits)| naming(line, &load, bits, word))
             }
             (Some(_), _) => Naming::Kept,
@@ -1356,10 +1394,13 @@ pub(super) fn api_typed(
                 .into_iter()
                 .filter_map(|(off, f)| {
                     let pass = crate::analysis::typelib::pass_of(f.ty, bits, format)?;
-                    let signed = matches!(pass, Pass::Int { signed: true, .. });
                     let load = FieldLoad {
                         letter: pass_letter(pass, bits)?,
-                        signed_in: signed.then_some(bits),
+                        stated: match pass {
+                            Pass::Int { signed: true, .. } => Stated::Signed(bits),
+                            Pass::Pointer => Stated::Pointer,
+                            Pass::Void | Pass::Int { .. } | Pass::Float(_) => Stated::Own,
+                        },
                     };
                     Some((off, (f.name.to_owned(), load)))
                 })

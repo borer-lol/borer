@@ -22,9 +22,8 @@ pub(crate) struct Shown {
     /// reads or writes, the register a second result comes back in, and what
     /// an instruction left as `/* asm */` reads.
     pub(crate) seen: BTreeSet<String>,
-    /// The body's casts that hide the sign of a named field, each with its field
-    /// ([`sign_casts`]).
-    pub(crate) casts: BTreeSet<String>,
+    /// How the body reads the fields it names.
+    pub(crate) fields: FieldReads,
 }
 
 /// Returns what a reader outside the function sees of its registers and

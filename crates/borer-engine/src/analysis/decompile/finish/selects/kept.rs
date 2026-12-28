@@ -185,7 +185,7 @@ fn width(ty: &str) -> Option<u32> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::super::select_statements;
+    use super::super::tests::select_statements;
 
     /// A clamp spelled as `umax` or `max` reads as the `if` it was.
     ///

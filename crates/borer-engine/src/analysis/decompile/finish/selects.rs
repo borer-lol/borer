@@ -33,15 +33,12 @@ mod kept;
 /// # Arguments
 ///
 /// * `text` - A decompiled function.
-/// * `word` - The machine word's type, which the `min` and `max` helpers
-///   compare at.
-/// * `taken` - The helpers' names a function of the image holds, whose
-///   calls are no helper's.
+/// * `known` - What the passes before know beside the text.
 ///
 /// # Returns
 ///
 /// The text with those assignments rewritten, or unchanged.
-pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> String {
+pub(super) fn select_statements(text: &str, known: &Known<'_>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut changed = false;
     let mut k = 0;
@@ -49,7 +46,7 @@ pub(super) fn select_statements(text: &str, word: &str, taken: &[&str]) -> Strin
         let facts = Facts::at(&lines, k);
         let step = RULES.iter().find_map(|rule| {
             if rule.start.holds(facts) {
-                (rule.apply)(&mut lines, k, word, taken)
+                (rule.apply)(&mut lines, k, known)
             } else {
                 None
             }
@@ -210,6 +207,18 @@ enum Step {
     Next,
 }
 
+/// What the rules of [`select_statements`] are told beside the text.
+pub(super) struct Known<'a> {
+    /// The machine word's type, which the `min` and `max` helpers compare at.
+    pub(super) word: &'a str,
+    /// The helpers' names a function of the image holds, whose calls are no
+    /// helper's.
+    pub(super) taken: &'a [&'a str],
+    /// The C types of the fields no line of the text types
+    /// ([`FieldReads::own`]).
+    pub(super) fields: &'a BTreeMap<String, &'static str>,
+}
+
 /// One rule of [`select_statements`].
 struct Rule {
     /// The rule's name.
@@ -220,9 +229,8 @@ struct Rule {
     name: &'static str,
     /// What the rule needs at line `k`.
     start: Start,
-    /// Rewrites at line `k`, given the word type and the helpers' names
-    /// the image holds, and says where the pass goes on, or `None`.
-    apply: fn(&mut Vec<String>, usize, &str, &[&str]) -> Option<Step>,
+    /// Rewrites at line `k`, and says where the pass goes on, or `None`.
+    apply: fn(&mut Vec<String>, usize, &Known<'_>) -> Option<Step>,
 }
 
 /// The rules of [`select_statements`], in the order they are tried.
@@ -230,12 +238,12 @@ const RULES: [Rule; 15] = [
     Rule {
         name: "unspell",
         start: Start::Helper,
-        apply: |l, k, word, taken| kept::unspell(l, k, word, taken).map(Step::By),
+        apply: |l, k, known| kept::unspell(l, k, known.word, known.taken).map(Step::By),
     },
     Rule {
         name: "kept_select",
         start: Start::Choice,
-        apply: |l, k, _, _| {
+        apply: |l, k, _| {
             let rewritten = l.get(k).and_then(|t| kept_select(t))?;
             let n = rewritten.len();
             l.splice(k..=k, rewritten);
@@ -245,67 +253,67 @@ const RULES: [Rule; 15] = [
     Rule {
         name: "clamp_hoist",
         start: Start::Choice,
-        apply: |l, k, _, _| clamp_hoist(l, k).then_some(Step::By(3)),
+        apply: |l, k, _| clamp_hoist(l, k).then_some(Step::By(3)),
     },
     Rule {
         name: "hoist_break_copy",
         start: Start::Opens,
-        apply: |l, k, _, _| hoist_break_copy(l, k).then_some(Step::Stay),
+        apply: |l, k, _| hoist_break_copy(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "and_chain",
         start: Start::Alone,
-        apply: |l, k, word, _| and_chain(l, k, word).then_some(Step::Stay),
+        apply: |l, k, known| and_chain(l, k, known).then_some(Step::Stay),
     },
     Rule {
         name: "redundant_if_return",
         start: Start::Alone,
-        apply: |l, k, _, _| redundant_if_return(l, k).then_some(Step::Stay),
+        apply: |l, k, _| redundant_if_return(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "merge_shared_return",
         start: Start::Alone,
-        apply: |l, k, _, _| merge_shared_return(l, k).then_some(Step::Stay),
+        apply: |l, k, _| merge_shared_return(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "preassigned_if_else",
         start: Start::OpensNext,
-        apply: |l, k, _, _| preassigned_if_else(l, k).then_some(Step::Stay),
+        apply: |l, k, _| preassigned_if_else(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "or_default",
         start: Start::Forks,
-        apply: |l, k, _, _| or_default(l, k).then_some(Step::Stay),
+        apply: |l, k, _| or_default(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "named_choice",
         start: Start::Forks,
-        apply: |l, k, _, _| choices::named_choice(l, k).then_some(Step::Stay),
+        apply: |l, k, _| choices::named_choice(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "complement_bits",
         start: Start::Choice,
-        apply: |l, k, _, _| complement_bits(l, k).then_some(Step::Stay),
+        apply: |l, k, _| complement_bits(l, k).then_some(Step::Stay),
     },
     Rule {
         name: "dup_merge",
         start: Start::Forks,
-        apply: |l, k, _, _| dup_merge(l, k).then_some(Step::Back),
+        apply: |l, k, _| dup_merge(l, k).then_some(Step::Back),
     },
     Rule {
         name: "truth_diamond",
         start: Start::Forks,
-        apply: |l, k, _, _| truth_diamond(l, k).then_some(Step::Next),
+        apply: |l, k, _| truth_diamond(l, k).then_some(Step::Next),
     },
     Rule {
         name: "return_chain",
         start: Start::Opens,
-        apply: |l, k, _, _| truths::return_chain(l, k).then_some(Step::Next),
+        apply: |l, k, _| truths::return_chain(l, k).then_some(Step::Next),
     },
     Rule {
         name: "register_choice",
         start: Start::Forks,
-        apply: |l, k, _, _| choices::register_choice(l, k).then_some(Step::Next),
+        apply: |l, k, _| choices::register_choice(l, k).then_some(Step::Next),
     },
 ];
 
@@ -732,12 +740,12 @@ fn truth_diamond(lines: &mut Vec<String>, k: usize) -> bool {
 ///
 /// * `lines` - The body lines.
 /// * `k` - The line of the outer `if`.
-/// * `word` - The machine word's type.
+/// * `known` - What is known beside the lines.
 ///
 /// # Returns
 ///
 /// Whether the two tests became one.
-fn and_chain(lines: &mut Vec<String>, k: usize, word: &str) -> bool {
+fn and_chain(lines: &mut Vec<String>, k: usize, known: &Known<'_>) -> bool {
     let Some((pad, a)) = lines
         .get(k)
         .and_then(|l| Some((indent_of(l), if_opener(l.trim())?.to_owned())))
@@ -804,7 +812,7 @@ fn and_chain(lines: &mut Vec<String>, k: usize, word: &str) -> bool {
     if !only_here {
         return false;
     }
-    let Some(b) = choices::with_values(lines, b, &temps, word) else {
+    let Some(b) = choices::with_values(lines, b, &temps, known) else {
         return false;
     };
     let pad_s = " ".repeat(pad);
@@ -2022,4 +2030,4 @@ fn private(lines: &[String], name: &str) -> bool {
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-mod tests;
+pub(super) mod tests;

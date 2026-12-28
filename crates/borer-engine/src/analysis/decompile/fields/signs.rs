@@ -5,16 +5,16 @@
 //! a `LONG` is an `int`, which C shifts, divides, compares and widens by its
 //! sign.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::{TypedFields, Width, c_width};
+use super::{Stated, TypedFields, Width, c_width, letter_width};
 use crate::analysis::decompile::data_model::DataModel;
 use crate::analysis::decompile::helper::Helper;
 use crate::analysis::decompile::interp::header::{RESULT, global_name};
 use crate::analysis::decompile::kept::{Declared, LINE_MAX};
 use crate::analysis::decompile::lexer::{Lex, Line};
-use crate::analysis::decompile::line::{is_ident_char, parse_const};
+use crate::analysis::decompile::line::{is_ident_char, is_param_name, parse_const};
 
 /// The most bits a function returns whole: in 32-bit text two registers' worth.
 const RESULT_BITS_MAX: u8 = 64;
@@ -64,6 +64,72 @@ pub(super) fn naming(line: &str, load: &Range<usize>, bits: u8, word: u8) -> Nam
     }
 }
 
+/// How a body reads the fields its typed pointers name.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FieldReads {
+    /// The casts that hide the sign of a field, each with its field
+    /// ([`sign_casts`]).
+    pub(crate) casts: BTreeSet<String>,
+    /// The C type of each field that has its load's type ([`own_types`]).
+    pub(crate) own: BTreeMap<String, &'static str>,
+}
+
+/// Returns how a body reads the fields of some typed pointers.
+///
+/// # Arguments
+///
+/// * `body` - The body, its fields named.
+/// * `typed` - The typed pointers and their fields.
+pub(in crate::analysis::decompile) fn field_reads(
+    body: &str,
+    typed: &[(String, TypedFields)],
+) -> FieldReads {
+    FieldReads {
+        casts: sign_casts(body, typed),
+        own: own_types(body, typed),
+    }
+}
+
+/// Returns the C type of each field a body names whose type its load has:
+/// `a1->hits` and `uint32_t`.
+///
+/// Only the fields of a parameter or a global are typed: a later pass may give
+/// a variable's name to another. A name two fields of different types share is
+/// left out, as is a pointer.
+///
+/// # Arguments
+///
+/// * `body` - The body, its fields named.
+/// * `typed` - The typed pointers and their fields.
+fn own_types(body: &str, typed: &[(String, TypedFields)]) -> BTreeMap<String, &'static str> {
+    let mut own: BTreeMap<String, Option<&'static str>> = BTreeMap::new();
+    let lasting = |var: &str| is_param_name(var) || global_name(var).is_some();
+    for (var, fields) in typed.iter().filter(|(var, _)| lasting(var)) {
+        let read = format!("{var}->");
+        let named: BTreeSet<&str> = body
+            .match_indices(&read)
+            .filter(|&(at, _)| !body[..at].ends_with(is_ident_char))
+            .map(|(at, _)| {
+                let tail = &body[at + read.len()..];
+                let end = tail.find(|c| !is_ident_char(c)).unwrap_or(tail.len());
+                &tail[..end]
+            })
+            .collect();
+        for (name, load) in fields.values().filter(|(n, _)| named.contains(n.as_str())) {
+            let ty = match load.stated {
+                Stated::Own => letter_width(load.letter).map(|w| w.c),
+                Stated::Signed(_) | Stated::Pointer => None,
+            };
+            own.entry(format!("{read}{name}"))
+                .and_modify(|known| *known = known.filter(|known| Some(*known) == ty))
+                .or_insert(ty);
+        }
+    }
+    own.into_iter()
+        .filter_map(|(field, ty)| Some((field, ty?)))
+        .collect()
+}
+
 /// Returns the casts a body gives fields that may be signed, each spelled with
 /// its field: `(uint32_t)a1->kind`.
 ///
@@ -71,10 +137,7 @@ pub(super) fn naming(line: &str, load: &Range<usize>, bits: u8, word: u8) -> Nam
 ///
 /// * `body` - The body, its fields named.
 /// * `typed` - The typed pointers and their fields.
-pub(in crate::analysis::decompile) fn sign_casts(
-    body: &str,
-    typed: &[(String, TypedFields)],
-) -> BTreeSet<String> {
+fn sign_casts(body: &str, typed: &[(String, TypedFields)]) -> BTreeSet<String> {
     let mut casts = BTreeSet::new();
     for (var, fields) in typed {
         let read = format!("){var}->");
@@ -85,7 +148,7 @@ pub(in crate::analysis::decompile) fn sign_casts(
             let width = head.rsplit_once('(').and_then(|(_, ty)| c_width(ty));
             let signed = |w: &Width| {
                 let mut named = fields.values().filter(|(n, _)| n == name);
-                named.any(|(_, load)| load.signed_in.is_some() && load.letter == w.letter)
+                named.any(|(_, load)| load.signed_in().is_some() && load.letter == w.letter)
             };
             if let Some(width) = width.filter(|w| signed(w)) {
                 casts.insert(format!("({}{read}{name}", width.c));
@@ -353,8 +416,8 @@ fn closes(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::FieldLoad;
-    use super::{DataModel, LINE_MAX, Naming, drop_sign_casts, naming, sign_casts};
+    use super::super::{FieldLoad, Stated};
+    use super::{DataModel, LINE_MAX, Naming, drop_sign_casts, field_reads, naming};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Loads of 32 bits and how each is named in 64-bit text.
@@ -491,24 +554,40 @@ mod tests {
     /// Only the casts the body holds are kept, and only those of a field that may
     /// be signed at the width it is read.
     ///
+    /// A field is typed when the body names it through a parameter and its load
+    /// has its type.
+    ///
     /// # Panics
     ///
-    /// When another cast is kept.
+    /// When another cast is kept, or another field typed.
     #[test]
-    fn only_the_casts_of_the_body_are_kept() {
+    fn only_the_fields_of_the_body_are_kept() {
         let signed = |letter| FieldLoad {
             letter,
-            signed_in: Some(64),
+            stated: Stated::Signed(64),
+        };
+        let next = FieldLoad {
+            letter: "u64",
+            stated: Stated::Pointer,
         };
         let fields = BTreeMap::from([
             (0, ("size".to_owned(), FieldLoad::plain("u32"))),
             (4, ("kind".to_owned(), signed("u32"))),
             (8, ("tag".to_owned(), signed("u8"))),
+            (16, ("next".to_owned(), next)),
+            (24, ("either".to_owned(), FieldLoad::plain("u32"))),
+            (28, ("either".to_owned(), FieldLoad::plain("f32"))),
+            (32, ("unread".to_owned(), FieldLoad::plain("u32"))),
         ]);
         let body = "x = (uint32_t)a1->kind;\ny = (uint32_t)a1->size + (uint16_t)a1->tag;\n\
-                    z = (uint32_t)a1->kinds + (uint32_t)a2->kind + a1->tag;\n";
-        let casts = sign_casts(body, &[("a1".to_owned(), fields)]);
-        assert_eq!(casts, BTreeSet::from(["(uint32_t)a1->kind".to_owned()]));
+                    z = (uint32_t)a1->kinds + (uint32_t)a2->kind + a1->tag;\n\
+                    return a1->next == var1->size && a1->either;\n";
+        let typed = ["a1", "var1"].map(|var| (var.to_owned(), fields.clone()));
+        let reads = field_reads(body, &typed);
+        let casts = BTreeSet::from(["(uint32_t)a1->kind".to_owned()]);
+        assert_eq!(reads.casts, casts);
+        let own = BTreeMap::from([("a1->size".to_owned(), "uint32_t")]);
+        assert_eq!(reads.own, own);
     }
 
     /// The machine word and the load's width decide what widens it, and a line
