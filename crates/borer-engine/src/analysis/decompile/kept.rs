@@ -880,8 +880,9 @@ impl Line<'_> {
     /// Returns any value of the type C gives an expression.
     ///
     /// One the text does not type may be signed: `a1->kind` reads an `enum` or
-    /// a `LONG` that only a declaration elsewhere types. That matters under a
-    /// mask, which has to stay over an `int`. Anywhere else the text read it as
+    /// a `LONG` that only a declaration elsewhere types. So may a name of a type
+    /// this reader does not know, such as `ssize_t`. That matters under a mask,
+    /// which has to stay over an `int`. Anywhere else the text read it as
     /// unsigned, with the masks and without them.
     ///
     /// # Arguments
@@ -892,7 +893,8 @@ impl Line<'_> {
             Some(field) => self.declared.of(&format!("{name}->{field}"), self.bits),
             None => self.declared.of(name, self.bits),
         };
-        let ty = type_of(e, self.declared.word, &named);
+        let known = |ty: &CTy| !self.masked || ty.is_ptr() || ty.base != Base::Opaque;
+        let ty = type_of(e, self.declared.word, &named).filter(known);
         self.open |= ty.is_none() || !self.declared.given().long.is_empty();
         let untyped = if self.masked {
             self.result

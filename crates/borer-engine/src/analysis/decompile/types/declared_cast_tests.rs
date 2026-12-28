@@ -374,6 +374,16 @@ const MASKED_VALUES: &[(&[u8], &str, &str)] = &[
     ),
     (
         &[32, 64],
+        "return ((a1->kind + a4) & 0xffffffff) >> 1;",
+        "return ((a1->kind + a4) & 0xffffffff) >> 1;",
+    ),
+    (
+        &[32],
+        "return ((*(uint32_t*)a1 + a4) & 0xffffffff) >> 1;",
+        "return (*(uint32_t*)a1 + a4) >> 1;",
+    ),
+    (
+        &[32, 64],
         "return ((a2 != 0 ? *(uint32_t*)a1 : *(uint32_t*)a2) & 0xffffffff) >> 3;",
         "return (a2 != 0 ? *(uint32_t*)a1 : *(uint32_t*)a2) >> 3;",
     ),
@@ -423,14 +433,14 @@ const MASKED_VALUES: &[(&[u8], &str, &str)] = &[
 /// is narrow, and no cast takes its place.
 ///
 /// The mask of one with a 64-bit term, of a signed one, of narrow terms C
-/// promotes to `int`, of a pointer difference, and of one with a field of
-/// unknown type stays.
+/// promotes to `int`, of a pointer difference, and of one with a field or
+/// a parameter of unknown type stays.
 #[test]
 fn a_mask_over_32_bit_loads_goes() {
     for (words, line, expected) in MASKED_VALUES {
         for &word in *words {
             let text = format!(
-                "// signature: uint64_t f(uint64_t *a1, uint64_t a2, uint32_t *a3)\n// layout a1: 0x8 u32, 0x10 u64\nint32_t g32_140003000;\n\n{line}\n"
+                "// signature: uint64_t f(uint64_t *a1, uint64_t a2, uint32_t *a3, ssize_t a4)\n// layout a1: 0x8 u32, 0x10 u64\nint32_t g32_140003000;\n\n{line}\n"
             );
             let out = type_locals(&text, word);
             assert!(out.contains(expected), "{line}, {word} bits: {out}");
