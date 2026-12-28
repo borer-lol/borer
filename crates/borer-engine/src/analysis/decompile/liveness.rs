@@ -1252,7 +1252,7 @@ pub(super) fn dataflow<L: Lifter>(
                 clock += 1;
                 stamp[b] = clock;
             }
-            let now = Ran::now(ctx, &ins[b]);
+            let now = Ran::now::<L>(ctx, &ins[b], &code[b]);
             let last = ran[b].filter(|_| !in_changed);
             if last.is_some_and(|last| last.floor == now.floor) {
                 continue;

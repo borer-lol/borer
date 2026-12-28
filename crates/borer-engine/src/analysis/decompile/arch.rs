@@ -104,6 +104,18 @@ pub(super) trait Lifter {
     /// * `instrs` - The block's instructions.
     fn effects(ctx: &Ctx<'_>, instrs: &[Self::Insn]) -> Vec<lift::Effects>;
 
+    /// Returns how many of a block's calls the lift counts later reads by
+    /// the learnt arity of their callee for ([`lift::arities_read`]): none,
+    /// but in x86 code.
+    ///
+    /// # Arguments
+    ///
+    /// * `_ctx` - What the lift learnt so far.
+    /// * `_instrs` - The block's instructions.
+    fn arities_read(_ctx: &Ctx<'_>, _instrs: &[Self::Insn]) -> usize {
+        0
+    }
+
     /// Computes, for every instruction of a block, the registers needed
     /// while it is lifted, each at the widest lane read.
     ///
@@ -390,6 +402,10 @@ impl Lifter for X86 {
 
     fn effects(ctx: &Ctx<'_>, instrs: &[Instruction]) -> Vec<lift::Effects> {
         lift::block_effects(ctx, instrs)
+    }
+
+    fn arities_read(ctx: &Ctx<'_>, instrs: &[Instruction]) -> usize {
+        lift::arities_read(ctx, instrs)
     }
 
     fn need_after(effects: &[lift::Effects], out: FxHashMap<Key, u8>) -> lift::Needs {

@@ -226,10 +226,10 @@ impl<L: Lifter> Start<'_, L> {
             "block {at:#x} kept {ran:?}, its lift gives {:?}",
             fresh.ran
         );
-        let arities = lift::arities_read(ctx);
+        let arities = L::arities_read(ctx, &self.code[self.b]);
         debug_assert!(
             self.now.beside.arities == arities,
-            "block {at:#x} had {:?}, its lift learnt arities up to {arities}",
+            "block {at:#x} had {:?}, its lift leaves {arities} arities known",
             self.now
         );
     }
@@ -296,8 +296,8 @@ struct Beside {
     /// Where an address reaches the stack parameters from
     /// (`Frame::reaches_parameters_from`).
     parameters_from: i64,
-    /// How many callees' arities a block's later reads were counted by
-    /// ([`lift::arities_read`]).
+    /// How many of the block's calls had a callee of known arity, by which
+    /// its later reads were counted ([`Lifter::arities_read`]).
     arities: usize,
 }
 
@@ -309,13 +309,14 @@ impl Ran {
     ///
     /// * `ctx` - Per-function state.
     /// * `at_entry` - The state at the block's entry.
-    pub(super) fn now(ctx: &Ctx<'_>, at_entry: &Env) -> Self {
+    /// * `instrs` - The block's instructions.
+    pub(super) fn now<L: Lifter>(ctx: &Ctx<'_>, at_entry: &Env, instrs: &[L::Insn]) -> Self {
         Self {
             floor: ctx.escape_floor,
             beside: Beside {
                 rounded: (at_entry.rounding.sp, at_entry.rounding.fp),
                 parameters_from: ctx.frame.reaches_parameters_from(ctx.conv),
-                arities: lift::arities_read(ctx),
+                arities: L::arities_read(ctx, instrs),
             },
             asked: Asked::default(),
         }
@@ -783,14 +784,38 @@ mod tests {
         ]);
         let rounds = both_rounds::<X86>(&placed(Arch::X86, &code), |ctx, _, lifts| {
             let ran = lifts.ran[0].expect("the block ran");
+            let call = ctx.decode(AT).expect("the call");
             assert_eq!(
-                (ran.beside.arities, lift::arities_read(ctx)),
+                (ran.beside.arities, lift::arities_read(ctx, &[call])),
                 (0, 1),
                 "block 0 {ran:?}"
             );
             assert!(!ran.asked.past_calls, "block 0 {ran:?}");
         });
         assert_eq!(rounds, [[1, 1], [1, 0]]);
+    }
+
+    /// A 32-bit block without a call is kept when a later one learns its
+    /// callee's arity. The block with the call is lifted again.
+    #[test]
+    fn a_32_bit_block_without_a_call_is_kept_past_an_arity() {
+        let mut code = vec![
+            0x85, 0xc9, // ASM: test ecx, ecx
+            0x74, 0x05, // ASM: je 0x1009
+            0xe8, 0x37, 0x00, 0x00, 0x00, // ASM: call 0x1040
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x40, 0xcc);
+        code.extend([
+            0x31, 0xc0, // ASM: xor eax, eax
+            0xc3, // ASM: ret
+        ]);
+        let [first, second] = both_rounds::<X86>(&placed(Arch::X86, &code), |ctx, _, _| {
+            let call = ctx.decode(AT + 4).expect("the call");
+            assert_eq!(lift::arities_read(ctx, &[call]), 1);
+        });
+        assert_eq!(first[..2], [1, 1], "{first:?}");
+        assert_eq!(second[..2], [0, 1], "{second:?}");
     }
 
     /// An arm32 prologue that saves a register right below the stack

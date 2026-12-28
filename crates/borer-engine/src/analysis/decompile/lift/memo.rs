@@ -19,8 +19,8 @@ pub(in crate::analysis::decompile) struct Memo {
     /// [`Exec::callee_reg_params`]), set once ([`Memo::learn_arity`]).
     callee_arity: BTreeMap<u64, (usize, u8, bool)>,
     /// The [`ReadCounts`] of each straight line lifted so far, by its first
-    /// address and its length, with the number of arities learnt they were
-    /// counted under ([`block_read_counts`]).
+    /// address and its length, with how many of its calls go to a callee of
+    /// known arity they were counted under ([`block_read_counts`]).
     read_counts: FxHashMap<(u64, usize), (usize, ReadCounts)>,
     /// What each direct callee asked about so far may write, as the store
     /// answered (`effects::call_writes`).
@@ -135,12 +135,11 @@ impl Ahead {
 ///
 /// The counts depend only on the instructions and the function's facts,
 /// except that in 32-bit code ([`reads_by_arity`]) a call reads as many
-/// register arguments as [`Memo::arity`] knows its callee takes. A memo
-/// never drops or changes an arity it learnt, so the number it learnt
-/// tells counts taken before a callee's arity was learnt, which are counted
-/// again. The replay's undo puts back a copy with fewer arities, but a
-/// copy starts with no counts, so no count outlives the arities it was
-/// taken under.
+/// register arguments as [`Memo::arity`] knows its callee takes. Counts
+/// taken before a callee of the line's own calls was looked at are counted
+/// again ([`arities_read`]); any other callee's arity changes none of them.
+/// The replay's undo puts back a copy with fewer arities, but a copy starts
+/// with no counts, so no count outlives the arities it was taken under.
 ///
 /// # Arguments
 ///
@@ -154,7 +153,7 @@ pub(super) fn block_read_counts(
     instrs: &[Instruction],
 ) -> ReadCounts {
     let line = (instrs.first().map_or(0, Instruction::ip), instrs.len());
-    let arities = arities_read(ctx);
+    let arities = arities_read(ctx, instrs);
     if let Some((known, counts)) = ctx.memo.read_counts.get(&line)
         && *known == arities
     {
@@ -167,18 +166,27 @@ pub(super) fn block_read_counts(
     counts
 }
 
-/// Returns how many callees' arities the lift learnt, where a block's later
-/// reads depend on them ([`reads_by_arity`]), else 0.
+/// Returns how many direct calls of a straight line go to a callee whose
+/// arity the lift learnt, where the line's later reads depend on that
+/// ([`reads_by_arity`]), else 0.
+///
+/// A learnt arity never changes ([`Memo::learn_arity`]), so while the number
+/// stays the same, the line's calls read the same registers.
 ///
 /// # Arguments
 ///
 /// * `ctx` - The lift's context.
-pub(in crate::analysis::decompile) fn arities_read(ctx: &Ctx<'_>) -> usize {
-    if reads_by_arity(ctx) {
-        ctx.memo.arities()
-    } else {
-        0
+/// * `instrs` - The line.
+pub(in crate::analysis::decompile) fn arities_read(ctx: &Ctx<'_>, instrs: &[Instruction]) -> usize {
+    if !reads_by_arity(ctx) {
+        return 0;
     }
+    instrs
+        .iter()
+        .filter(|i| i.flow_control() == FlowControl::Call)
+        .filter_map(near_target)
+        .filter(|&t| ctx.memo.arity(t).is_some())
+        .count()
 }
 
 /// Tells whether a call in `ctx`'s code reads `ecx` and `edx` only as far
@@ -221,7 +229,7 @@ pub(super) fn arity_registers(ctx: &Ctx<'_>, instr: &Instruction) -> usize {
 mod tests {
     use super::super::effects::{ASKED, COUNTED};
     use super::{
-        Ctx, Instruction, InstructionInfoFactory, Key, Memo, ReadCounts, Register,
+        Ctx, Instruction, InstructionInfoFactory, Key, Memo, ReadCounts, Register, arities_read,
         block_read_counts, preserved_volatiles, read_counts,
     };
     use crate::analysis::decompile::params::callee_shape;
@@ -353,6 +361,23 @@ mod tests {
             let after = block_read_counts(ctx, factory, instrs);
             assert_eq!(after[0].get(&ecx), Some(&0));
             assert_eq!(*after, *read_counts(ctx, factory, instrs));
+        });
+    }
+
+    /// A line that calls nothing keeps its counts when a callee's arity is
+    /// learnt, and the number its counts are taken under stays zero.
+    #[test]
+    fn a_line_without_a_call_is_not_counted_again_for_an_arity() {
+        on_a_call_line(|ctx, factory, instrs| {
+            let line = &instrs[..2];
+            let before = block_read_counts(ctx, factory, line);
+            let counted = COUNTED.with(std::cell::Cell::get);
+            ctx.memo.learn_arity(0x1100, (0, 0, false));
+            assert_eq!((arities_read(ctx, line), arities_read(ctx, instrs)), (0, 1));
+            let after = block_read_counts(ctx, factory, line);
+            assert_eq!(COUNTED.with(std::cell::Cell::get), counted);
+            assert_eq!(*after, *before);
+            assert_eq!(*after, *read_counts(ctx, factory, line));
         });
     }
 
