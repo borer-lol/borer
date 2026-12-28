@@ -3,8 +3,10 @@
 use crate::*;
 
 /// A 128-bit load stored narrower is the load of the bytes stored, through a slot
-/// or not: C shifts no bits the store dropped, and converts no integer where the
-/// machine copies a double. So is one a `movq` copies to a general register.
+/// or not, and so is one a `movq` copies to a general register.
+///
+/// C then shifts no bits the store dropped, and converts no integer where the
+/// machine copies a double.
 #[test]
 fn a_wide_load_copied_narrow_is_the_bytes_copied() {
     const LOADED: [u8; 8] = [
