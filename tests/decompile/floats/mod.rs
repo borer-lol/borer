@@ -7,6 +7,7 @@ mod lanes;
 mod results;
 mod rounding;
 mod spills;
+mod upper;
 
 /// A double handed back in xmm0 is a result, though nothing writes rax.
 ///
