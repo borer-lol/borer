@@ -399,7 +399,7 @@ fn listed_parameters(
     o: &Overlay,
     entry: u64,
 ) -> Option<(usize, String)> {
-    let sig = decompile_named(p, a, o, entry).and_then(|t| printed_in(&t, p).ok())?;
+    let sig = decompile_named(p, a, o, entry).and_then(|t| printed_in(&t, p, o).ok())?;
     (!sig.text.contains("...")).then(|| (sig.parameter_kinds().len(), sig.text))
 }
 

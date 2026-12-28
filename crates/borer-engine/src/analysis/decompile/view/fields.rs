@@ -17,6 +17,7 @@ use super::{At, Declared, Facts, Role, Spanned, Tally, code, code_before};
 use crate::analysis::attributes::global_addr;
 use crate::analysis::utypes::{self, ALIAS_DEPTH_MAX, TypeExpr, UserStruct, UserType};
 use crate::analysis::{Analysis, EnumSource, Overlay, classes, sdk, typelib};
+use crate::dwarf::Meaning;
 use crate::program::{Arch, BinaryFormat, Program};
 use crate::view::{Kind, Ref};
 
@@ -773,12 +774,15 @@ impl FieldCtx<'_, '_> {
             if self.types.unit_structs.contains_key(&spec.base) || !seen.insert(spec.base.clone()) {
                 break;
             }
+            let debug = self.program.debug_typedefs.meaning(&spec.base);
             let next = if let Some(a) = self.types.aliases.get(spec.base.as_str()) {
                 Some(a.clone())
             } else if let Some(UserType::Alias(expr)) = self.overlay.types.get(&spec.base) {
                 Some(spec_from_expr(expr))
-            } else if let Some(spelled) = self.program.debug_typedefs.get(&spec.base) {
-                spelled.as_deref().and_then(spec_from_str)
+            } else if let Meaning::Type(spelled) = debug {
+                spec_from_str(spelled)
+            } else if debug == Meaning::Unsettled {
+                None
             } else if let Some(spelled) = typelib::type_definition(&spec.base, self.program.format)
             {
                 spec_from_str(spelled)

@@ -777,8 +777,8 @@ fn strings(p: &Program, a: &Analysis, m: &Matcher<'_>, found: &mut Found) {
 fn types(p: &Program, a: &Analysis, o: &Overlay, m: &Matcher<'_>, found: &mut Found) {
     let mut best = Best::new(HitKind::Type);
     let user = o.types.keys().map(|t| (t, TypeOrigin::User));
-    let typedefs = p.debug_typedefs.iter().filter(|(_, to)| to.is_some());
-    let debug = p.debug_types.keys().chain(typedefs.map(|(t, _)| t));
+    let typedefs = p.debug_typedefs.settled().map(|(t, _)| t);
+    let debug = p.debug_types.keys().chain(typedefs);
     for (t, origin) in user.chain(debug.map(|t| (t, TypeOrigin::Debug))) {
         if let Some(rank) = m.rank(t) {
             best.offer(rank, None, Cow::Borrowed(t.as_str()), origin);

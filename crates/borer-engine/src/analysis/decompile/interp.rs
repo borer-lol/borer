@@ -779,7 +779,7 @@ impl<'p> Script<'p> {
     ) -> Result<Self, String> {
         let word = program.arch.word_bits();
         let (all, base) = header::lines(text);
-        let sig = printed_in(text, program)?;
+        let sig = printed_in(text, program, overlay)?;
         let head = header::header(all.get(..base).unwrap_or(&[]), word)?;
         let pass = passing(program, analysis, overlay, entry);
         let entry_sp = Emulator::entry_sp(program).ok_or("this architecture is not emulated")?;

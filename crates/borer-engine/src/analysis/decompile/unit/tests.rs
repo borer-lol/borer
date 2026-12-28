@@ -1,10 +1,82 @@
 //! Tests of the translation-unit closure.
 
 use super::{
-    ALIASES_MAX, CTy, Caller, Declared, Index, Item, Table, call_arities, code_of, declarable,
-    declare_globals, implementation_named, library_items, own_prototype, param, parse_proto,
-    plain_type, platform_declarations, undeclared_words, under_header, words,
+    ALIASES_MAX, CTy, Caller, DataModel, Declared, Index, Item, Table, call_arities, code_of,
+    declarable, declare_globals, implementation_named, library_items, own_prototype, param,
+    parse_proto, plain_type, platform_declarations, undeclared_words, under_header, words,
 };
+use crate::analysis::Overlay;
+use crate::analysis::utypes::{TypeExpr, UserType};
+use crate::dwarf::Typedefs;
+
+/// Returns the rules of a 64-bit file without debug information or user types.
+///
+/// # Arguments
+///
+/// * `format` - Its format.
+fn library(format: BinaryFormat) -> DataModel<'static> {
+    DataModel {
+        format,
+        ..DataModel::unknown(64)
+    }
+}
+
+/// A `clock_t` the debug information defines otherwise than the C library is
+/// defined by it, and one it defines twice not at all.
+///
+/// # Panics
+///
+/// When the library's definition is given.
+#[test]
+fn the_file_s_own_type_name_beats_the_library_s() {
+    let text = "// signature: int f(clock_t n)\n\nreturn 0;\n";
+    let cases: [(&[&str], &str); 3] = [
+        (&["int"], "#define clock_t int\n"),
+        (&["int", "long"], ""),
+        (&[], "#define clock_t long\n"),
+    ];
+    for (stated, want) in cases {
+        let mut typedefs = Typedefs::default();
+        for to in stated {
+            typedefs.state("clock_t", Some((*to).to_owned()));
+        }
+        let model = DataModel {
+            typedefs: Some(&typedefs),
+            ..library(BinaryFormat::Elf)
+        };
+        let (ix, mut decls) = (Index::default(), BTreeMap::new());
+        let items = library_items(text, &words(text), model, &ix, "f", &mut decls);
+        let mut out = String::new();
+        cir::print_items(&items, &mut out);
+        assert_eq!(out, want, "{stated:?}");
+    }
+}
+
+/// A name the user gave an integer is defined as that one, before what the debug
+/// information and the C library say.
+///
+/// # Panics
+///
+/// When another definition is given.
+#[test]
+fn the_user_s_own_type_name_is_defined_as_given() {
+    let mut typedefs = Typedefs::default();
+    typedefs.state("clock_t", Some("int".to_owned()));
+    let mut overlay = Overlay::default();
+    let wide = UserType::Alias(TypeExpr::U64);
+    overlay.types.insert("clock_t".to_owned(), wide);
+    let model = DataModel {
+        typedefs: Some(&typedefs),
+        overlay: Some(&overlay),
+        ..library(BinaryFormat::Elf)
+    };
+    let text = "// signature: int f(clock_t n)\n\nreturn 0;\n";
+    let (ix, mut decls) = (Index::default(), BTreeMap::new());
+    let items = library_items(text, &words(text), model, &ix, "f", &mut decls);
+    let mut out = String::new();
+    cir::print_items(&items, &mut out);
+    assert_eq!(out, "#define clock_t uint64_t\n");
+}
 
 /// A parameter whose last character outside a name is wider than a byte
 /// is read without slicing inside that character.
@@ -191,8 +263,7 @@ fn elf_items(text: &str, ix: &Index) -> String {
     let items = library_items(
         text,
         &words(text),
-        BinaryFormat::Elf,
-        &BTreeMap::new(),
+        library(BinaryFormat::Elf),
         ix,
         "f",
         &mut BTreeMap::new(),
@@ -225,8 +296,7 @@ fn the_library_s_data_and_types_are_declared() {
         library_items(
             text,
             &words(text),
-            BinaryFormat::Pe,
-            &BTreeMap::new(),
+            library(BinaryFormat::Pe),
             &ix,
             "f",
             &mut BTreeMap::new()
@@ -267,7 +337,8 @@ fn the_library_s_constants_are_defined() {
 /// When a typedef is left undefined or a variable's name is defined.
 #[test]
 fn the_debug_typedefs_a_text_spells_are_defined() {
-    let typedefs: BTreeMap<String, Option<String>> = [
+    let mut typedefs = Typedefs::default();
+    for (name, to) in [
         ("z_streamp", "z_stream *"),
         ("z_stream", "struct z_stream_s"),
         ("z_stream_s", "int"),
@@ -275,10 +346,9 @@ fn the_debug_typedefs_a_text_spells_are_defined() {
         ("buffer", "int"),
         ("size_t", "long unsigned int"),
         ("code_t", "enum code_e"),
-    ]
-    .into_iter()
-    .map(|(n, t)| (n.to_owned(), Some(t.to_owned())))
-    .collect();
+    ] {
+        typedefs.state(name, Some(to.to_owned()));
+    }
     let text = "// signature: code_t f(z_streamp strm, char *buffer, size_t n)\n\
                 uLong var1;\n\
                 \n\
@@ -287,8 +357,10 @@ fn the_debug_typedefs_a_text_spells_are_defined() {
     let items = library_items(
         text,
         &words(text),
-        BinaryFormat::Elf,
-        &typedefs,
+        DataModel {
+            typedefs: Some(&typedefs),
+            ..library(BinaryFormat::Elf)
+        },
         &Index::default(),
         "f",
         &mut BTreeMap::new(),
@@ -317,8 +389,7 @@ fn the_thread_block_is_declared_on_linux() {
         library_items(
             text,
             &words(text),
-            BinaryFormat::Pe,
-            &BTreeMap::new(),
+            library(BinaryFormat::Pe),
             &Index::default(),
             "f",
             &mut BTreeMap::new()
@@ -352,8 +423,9 @@ fn a_call_counts_its_arguments() {
 #[test]
 fn callees_are_declared_by_their_own_signatures() {
     let text = "x = sub_1(a1, a2);\nsub_1(x, 0);\nreturn dcgettext(NULL, \"a\", 5);\n";
-    let decl =
-        |text: &str, sig: &str| own_prototype(&Caller::of(text), "sub_1", sig, BinaryFormat::Elf);
+    let decl = |text: &str, sig: &str| {
+        own_prototype(&Caller::of(text), "sub_1", sig, library(BinaryFormat::Elf))
+    };
     let plain = |d: &str| Some((format!("{d}\n"), Vec::new()));
     let noted = |d: &str, n: &'static str| Some((format!("{d}\n"), vec![n]));
     assert_eq!(
@@ -390,7 +462,7 @@ fn callees_are_declared_by_their_own_signatures() {
     );
     let declared =
         "extern void sub_2(void);\nextern void *sub_3(uint64_t a1);\nsub_2();\nx = sub_3(a1);\n";
-    let elf = BinaryFormat::Elf;
+    let elf = library(BinaryFormat::Elf);
     let declared = Caller::of(declared);
     assert!(own_prototype(&declared, "sub_2", "void sub_2(void)", elf).is_some());
     assert!(own_prototype(&declared, "sub_3", "void *sub_3(uint64_t a1)", elf).is_some());
@@ -406,7 +478,7 @@ fn callees_are_declared_by_their_own_signatures() {
         &Caller::of(text),
         "sub_1",
         "uint32_t sub_1(FILE *a1, char *a2)",
-        BinaryFormat::Pe,
+        library(BinaryFormat::Pe),
     );
     assert_eq!(pe, None);
     assert_eq!(
@@ -452,7 +524,7 @@ fn callees_are_declared_by_their_own_signatures() {
 #[test]
 fn a_warning_claims_only_what_the_text_shows() {
     let decl = |text: &str, sig: &str| {
-        own_prototype(&Caller::of(text), "sub_1", sig, BinaryFormat::Elf).map(|d| d.1)
+        own_prototype(&Caller::of(text), "sub_1", sig, library(BinaryFormat::Elf)).map(|d| d.1)
     };
     assert_eq!(
         decl(
@@ -503,8 +575,7 @@ fn stated_items(text: &str, stated: &[(&str, Vec<String>)]) -> (String, Vec<Stri
     let items = library_items(
         text,
         &words(text),
-        BinaryFormat::Pe,
-        &BTreeMap::new(),
+        library(BinaryFormat::Pe),
         &Index::default(),
         "f",
         &mut decls,

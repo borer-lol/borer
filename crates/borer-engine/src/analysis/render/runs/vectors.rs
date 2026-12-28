@@ -302,7 +302,7 @@ pub(super) fn generated_in(
     mode: Mode,
 ) -> Result<Vec<(String, Outcome)>, String> {
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let sig = printed_in(&text, p)?;
+    let sig = printed_in(&text, p, o)?;
     let pass = passing(p, a, o, entry);
     let kinds = sig.drawn_kinds()?;
     pass.carries(&kinds)?;
@@ -635,7 +635,7 @@ pub(super) fn draw(
     seed: u64,
 ) -> Result<Drawn, String> {
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let sig = printed_in(&text, p)?;
+    let sig = printed_in(&text, p, o)?;
     let pass = passing(p, a, o, entry);
     let kinds = sig.drawn_kinds()?;
     pass.carries(&kinds)?;
@@ -1064,7 +1064,7 @@ pub fn vectors_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result
     }
     within_total(count, budget)?;
     let text = decompile_named(p, a, o, entry).ok_or("the function does not decompile")?;
-    let sig = printed_in(&text, p)?;
+    let sig = printed_in(&text, p, o)?;
     let constants: Vec<u64> =
         compared_constants(&function_instructions(p, a, entry), Vec::new(), INPUTS_MAX)
             .iter()

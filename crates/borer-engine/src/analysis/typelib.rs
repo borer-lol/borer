@@ -247,11 +247,27 @@ pub fn pass_of(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
         return (format == BinaryFormat::Pe).then_some(Pass::Float(64));
     }
     let long = if format == BinaryFormat::Pe { 32 } else { word };
-    let int = |bits, signed| Some(Pass::Int { bits, signed });
     let known = CTYPES
         .get(base.as_str())
         .copied()
         .or_else(|| super::sdk::typedef(&base)?.pass)?;
+    word_pass(known, word, Some(long))
+}
+
+/// Reads a word of `ctypes.tsv`.
+///
+/// # Arguments
+///
+/// * `known` - The word.
+/// * `word` - The machine word in bits (32 or 64).
+/// * `long` - The bits of a `long`, `None` when they are not certain.
+///
+/// # Returns
+///
+/// The pass, or `None` for a `long` of no certain width and no word of the
+/// table.
+fn word_pass(known: &str, word: u8, long: Option<u8>) -> Option<Pass> {
+    let int = |bits, signed| Some(Pass::Int { bits, signed });
     match known {
         "void" => Some(Pass::Void),
         "char" | "i8" => int(8, true),
@@ -262,8 +278,8 @@ pub fn pass_of(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
         "u32" => int(32, false),
         "i64" => int(64, true),
         "u64" => int(64, false),
-        "long" => int(long, true),
-        "ulong" => int(long, false),
+        "long" => int(long?, true),
+        "ulong" => int(long?, false),
         "word" => int(word, false),
         "sword" => int(word, true),
         "f32" => Some(Pass::Float(32)),
@@ -271,6 +287,42 @@ pub fn pass_of(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
         "ptr" => Some(Pass::Pointer),
         _ => None,
     }
+}
+
+/// Reads what a type name passes as where the file's own system settles it.
+///
+/// [`pass_of`] answers for a name of any system. Here a Windows name means
+/// nothing off Windows and a glibc one the SDK lacks (`pid_t`, which MinGW
+/// makes 64 bits wide) nothing on it. The SDK's typedefs hold for a `long` of
+/// 32 bits only, and an ELF's `u_long` is the C library's.
+///
+/// # Arguments
+///
+/// * `base` - The name, without qualifiers.
+/// * `word` - The machine word in bits (32 or 64).
+/// * `long` - The bits of a `long`, `None` when they are not certain.
+/// * `format` - The binary's format; one that names no system reads as an ELF
+///   without a C library.
+///
+/// # Returns
+///
+/// The pass, or `None` when the name has no certain one.
+pub(crate) fn settled_pass(
+    base: &str,
+    word: u8,
+    long: Option<u8>,
+    format: BinaryFormat,
+) -> Option<Pass> {
+    let table = |name: &str| CTYPES.get(name).copied();
+    let known = if format == BinaryFormat::Pe {
+        let sdk = super::sdk::typedef(base).filter(|_| long == Some(32));
+        let foreign = sdk.is_none() && type_definition(base, BinaryFormat::Elf).is_some();
+        table(base).or_else(|| sdk?.pass).filter(|_| !foreign)
+    } else {
+        let name = type_definition(base, format).unwrap_or(base);
+        table(name).filter(|_| !name.starts_with(|c: char| c.is_ascii_uppercase()))
+    };
+    word_pass(known?, word, long)
 }
 
 /// Tells whether a declared type is a pointer to a tagged struct
@@ -745,7 +797,8 @@ static CTYPES: LazyLock<BTreeMap<&'static str, &'static str>> = LazyLock::new(||
 )]
 mod tests {
     use super::{
-        CTYPES, DECLS, GROUPS, Kind, Os, Pass, base_of, declared, group, pass_of, render, value_of,
+        CTYPES, DECLS, GROUPS, Kind, Os, Pass, base_of, declared, group, pass_of, render,
+        settled_pass, value_of,
     };
     use crate::program::BinaryFormat;
 
@@ -895,6 +948,37 @@ mod tests {
         assert_eq!(pass_of("void", 64, elf), Some(Pass::Void));
         assert_eq!(pass_of("Player", 64, elf), None);
         assert_eq!(pass_of("Player *", 64, elf), Some(Pass::Pointer));
+    }
+
+    /// A name passes as its own system has it, and as nothing where that system
+    /// does not have it.
+    #[test]
+    fn a_name_of_another_system_settles_nothing() {
+        let (pe, elf, macho) = (BinaryFormat::Pe, BinaryFormat::Elf, BinaryFormat::MachO);
+        let read = |name, long, format| match settled_pass(name, 64, long, format)? {
+            Pass::Int { bits, signed } => Some((bits, signed)),
+            Pass::Void | Pass::Float(_) | Pass::Pointer => None,
+        };
+        for (name, on_pe, on_elf, on_macho) in [
+            ("u_long", Some((32, false)), Some((64, false)), None),
+            ("clock_t", Some((32, true)), Some((64, true)), None),
+            ("wint_t", Some((16, false)), None, None),
+            ("ULONG", Some((32, false)), None, None),
+            ("RVA", Some((32, false)), None, None),
+            ("pid_t", None, Some((32, true)), Some((32, true))),
+        ] {
+            assert_eq!(read(name, Some(32), pe), on_pe, "{name} on a PE");
+            assert_eq!(read(name, Some(64), elf), on_elf, "{name} on an ELF");
+            assert_eq!(read(name, Some(64), macho), on_macho, "{name} on a Mach-O");
+        }
+        for (name, on_wide, on_unknown) in [
+            ("unsigned long", Some((64, false)), None),
+            ("u_long", None, None),
+            ("ULONG", Some((32, false)), Some((32, false))),
+        ] {
+            assert_eq!(read(name, Some(64), pe), on_wide, "{name}");
+            assert_eq!(read(name, None, pe), on_unknown, "{name}");
+        }
     }
 
     /// The integer types GCC spells with `int` last, and the character types

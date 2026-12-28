@@ -1357,7 +1357,7 @@ fn shared_for<'s>(
         sig: text
             .as_deref()
             .ok_or_else(|| why.to_owned())
-            .and_then(|t| printed_in(t, p)),
+            .and_then(|t| printed_in(t, p, o)),
         script: text
             .as_deref()
             .ok_or_else(|| why.to_owned())

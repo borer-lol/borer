@@ -1,11 +1,13 @@
-//! What a C type's name means in one file: the typedefs its debug information
-//! states, the width its system gives a `long`, and the names the type library
-//! knows.
+//! What a C type's name means in one file: the types the user stated, the
+//! typedefs and the width of a `long` its debug information states, and the names
+//! the type library knows for its system.
 
 use super::ctext::{Base, CTy};
 use super::expr::{Ty, signed_ty};
-use crate::analysis::typelib::{Pass, base_of, pass_of};
-use crate::dwarf::Typedefs;
+use crate::analysis::Overlay;
+use crate::analysis::typelib::{Pass, base_of, settled_pass, type_definition};
+use crate::analysis::utypes::{TypeExpr, UserType};
+use crate::dwarf::{Meaning, Typedefs};
 use crate::program::{BinaryFormat, Program};
 
 /// The most typedefs followed from one name to the type it stands for.
@@ -18,8 +20,12 @@ pub(super) struct DataModel<'p> {
     pub(super) word: u8,
     /// The file's format, which gives its system.
     pub(super) format: BinaryFormat,
-    /// The typedefs its debug information states.
+    /// The type names its debug information defines.
     pub(super) typedefs: Option<&'p Typedefs>,
+    /// The user's own types. Each name is looked up by its key, which a memoized
+    /// result notes as read whether or not it is there, so an edit of it lets
+    /// the text go.
+    pub(super) overlay: Option<&'p Overlay>,
 }
 
 impl<'p> DataModel<'p> {
@@ -28,11 +34,13 @@ impl<'p> DataModel<'p> {
     /// # Arguments
     ///
     /// * `program` - The file.
-    pub(super) fn of(program: &'p Program) -> Self {
+    /// * `overlay` - The user's types.
+    pub(super) fn of(program: &'p Program, overlay: &'p Overlay) -> Self {
         Self {
             word: if program.is_64 { 64 } else { 32 },
             format: program.format,
             typedefs: Some(&program.debug_typedefs),
+            overlay: Some(overlay),
         }
     }
 
@@ -46,11 +54,15 @@ impl<'p> DataModel<'p> {
             word,
             format: BinaryFormat::Raw,
             typedefs: None,
+            overlay: None,
         }
     }
 
     /// Returns the integer a type is, its qualifiers dropped and its typedefs
     /// followed.
+    ///
+    /// The user's definition of a name comes before the file's and that before
+    /// the library's.
     ///
     /// # Arguments
     ///
@@ -68,11 +80,19 @@ impl<'p> DataModel<'p> {
             if stars > 0 || words.any(|w| matches!(w, "struct" | "union" | "enum")) {
                 return None;
             }
-            let typedefs = self.typedefs.filter(|_| !is_fixed(&base));
-            match typedefs.and_then(|typedefs| typedefs.get(&base)) {
-                Some(to) => spelled = to.as_deref()?,
-                None => return self.library(&base),
+            if is_builtin(&base) {
+                return self.library(&base);
             }
+            let user = self.overlay.and_then(|overlay| overlay.types.get(&base));
+            let meaning = |typedefs: &'p Typedefs| typedefs.meaning(&base);
+            spelled = match (user, self.typedefs.map_or(Meaning::Unstated, meaning)) {
+                (Some(UserType::Alias(TypeExpr::Named(to))), _) => to,
+                (Some(UserType::Alias(ty)), _) => return scalar(ty),
+                (Some(UserType::Struct(_) | UserType::Enum(_)), _) => return None,
+                (None, Meaning::Type(to)) => to,
+                (None, Meaning::Unsettled) => return None,
+                (None, Meaning::Unstated) => return self.library(&base),
+            };
         }
         None
     }
@@ -91,18 +111,57 @@ impl<'p> DataModel<'p> {
         }
     }
 
+    /// Returns the bits and the sign of the integer the user's own alias makes a
+    /// name, or `None` for a name the user gave none.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The type's name.
+    pub(super) fn user_integer(self, name: &str) -> Option<(u8, bool)> {
+        let user = self.overlay?.types.get(name)?;
+        let alias = matches!(user, UserType::Alias(_)) && !is_builtin(name);
+        match self.integer(name).filter(|_| alias)?.base {
+            Base::Int(bits, signed) => Some((bits, signed)),
+            Base::Float(_) | Base::Void | Base::Opaque | Base::Wide => None,
+        }
+    }
+
+    /// Returns what the C library's headers define a name as, or `None` when they
+    /// do not or the name means another integer in this file.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The type's name.
+    pub(super) fn library_definition(self, name: &str) -> Option<&'static str> {
+        let system = Self {
+            typedefs: None,
+            overlay: None,
+            ..self
+        };
+        type_definition(name, self.format).filter(|_| self.integer(name) == system.integer(name))
+    }
+
     /// Returns the integer the type library gives a name.
     ///
-    /// A file of no known system has a `long` only where every system gives it
-    /// one width. The library's `wchar_t` is the one of Windows.
+    /// A file of no known system has a name only where Windows and the others
+    /// give it one width. The library's `wchar_t` is the one of Windows.
     ///
     /// # Arguments
     ///
     /// * `base` - The name, without qualifiers.
     fn library(self, base: &str) -> Option<CTy> {
-        let read = |format| match pass_of(base, self.word, format)? {
-            Pass::Int { bits, signed } => Some(CTy::int(bits, signed)),
-            Pass::Void | Pass::Float(_) | Pass::Pointer => None,
+        let read = |format| {
+            let system = if format == BinaryFormat::Pe {
+                32
+            } else {
+                self.word
+            };
+            let stated = |typedefs: &Typedefs| typedefs.long(system);
+            let long = self.typedefs.map_or(Some(system), stated);
+            match settled_pass(base, self.word, long, format)? {
+                Pass::Int { bits, signed } => Some(CTy::int(bits, signed)),
+                Pass::Void | Pass::Float(_) | Pass::Pointer => None,
+            }
         };
         let systems = match self.format {
             BinaryFormat::Pe | BinaryFormat::Elf | BinaryFormat::MachO => [self.format; 2],
@@ -114,13 +173,47 @@ impl<'p> DataModel<'p> {
     }
 }
 
-/// Tells whether a name is a fixed-width integer's (`uint64_t`), which no
-/// typedef of the file changes: the text's own types are spelled with them.
+/// Returns the integer a type of the user-type language is.
+///
+/// Text of one byte has no certain sign.
 ///
 /// # Arguments
 ///
-/// * `base` - The name, without qualifiers.
-fn is_fixed(base: &str) -> bool {
+/// * `ty` - The type.
+fn scalar(ty: &TypeExpr) -> Option<CTy> {
+    let (bits, signed) = match ty {
+        TypeExpr::U8 => (8, false),
+        TypeExpr::U16 => (16, false),
+        TypeExpr::U32 => (32, false),
+        TypeExpr::U64 => (64, false),
+        TypeExpr::I8 => (8, true),
+        TypeExpr::I16 => (16, true),
+        TypeExpr::I32 => (32, true),
+        TypeExpr::I64 => (64, true),
+        TypeExpr::F32
+        | TypeExpr::F64
+        | TypeExpr::Char
+        | TypeExpr::Ptr(_)
+        | TypeExpr::Array(..)
+        | TypeExpr::Named(_) => return None,
+    };
+    Some(CTy::int(bits, signed))
+}
+
+/// Tells whether a type is one no definition of the file changes: C's own
+/// integer types (`unsigned long`), and the fixed-width ones (`uint64_t`), which
+/// the text's own types are spelled with.
+///
+/// # Arguments
+///
+/// * `base` - The type, without qualifiers.
+fn is_builtin(base: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "unsigned", "signed", "char", "short", "int", "long", "bool", "_Bool",
+    ];
+    if base.split(' ').all(|word| WORDS.contains(&word)) {
+        return true;
+    }
     [8, 16, 32, 64]
         .iter()
         .any(|&bits| base == signed_ty(bits) || base == Ty::from_bits(bits).name())
@@ -142,7 +235,8 @@ mod tests {
     /// a circle of typedefs and a `long` of no known system are none.
     #[test]
     fn a_type_is_read_by_the_typedefs_and_the_system_of_its_file() {
-        let mut typedefs: Typedefs = [
+        let mut typedefs = Typedefs::default();
+        for (name, to) in [
             ("uInt", "unsigned int"),
             ("count_t", "const uInt"),
             ("uLong", "unsigned long"),
@@ -152,14 +246,16 @@ mod tests {
             ("color_t", "enum color"),
             ("left", "right"),
             ("right", "left"),
-        ]
-        .map(|(name, to)| (name.to_owned(), Some(to.to_owned())))
-        .into();
-        typedefs.extend(["INT", "value_type"].map(|clash| (clash.to_owned(), None)));
+            ("INT", "int"),
+            ("INT", "long"),
+        ] {
+            typedefs.state(name, Some(to.to_owned()));
+        }
         let model = |format| DataModel {
             word: 64,
             format,
             typedefs: Some(&typedefs),
+            overlay: None,
         };
         let (pe, elf) = (model(BinaryFormat::Pe), model(BinaryFormat::Elf));
         let raw = model(BinaryFormat::Raw);
@@ -194,7 +290,13 @@ mod tests {
             ("uint64_t", None, None, None),
             ("BYTE", None, None, None),
             ("INT", None, None, None),
-            ("value_type", None, None, None),
+            ("DWORD", Some("uint32_t"), None, None),
+            (
+                "u_int",
+                Some("uint32_t"),
+                Some("uint32_t"),
+                Some("uint32_t"),
+            ),
             ("text_t", None, None, None),
             ("unsigned int *", None, None, None),
             ("color_t", None, None, None),

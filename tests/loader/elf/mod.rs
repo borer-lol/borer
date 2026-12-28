@@ -14,7 +14,7 @@ use crate::elf_image::{
 };
 use borer_engine::analysis::render::{Dir, LINES_MAX, linear, listing_caveat};
 use borer_engine::analysis::{Analysis, Overlay, decompile::decompile};
-use borer_engine::program::{Feature, Program, SymbolKind};
+use borer_engine::program::{BinaryFormat, Feature, Program, SymbolKind};
 
 mod dwarf;
 mod lsda;
@@ -1140,7 +1140,7 @@ fn debug_names_cannot_forge_a_line() {
         (&x.name, x.type_name.as_ref()),
         (&format!("x{ESCAPED}"), Some(&spelled))
     );
-    assert_eq!(p.debug_typedefs.get("T"), Some(&Some(spelled.clone())));
+    assert_eq!(p.debug_typedefs.get("T"), Some(spelled.as_str()));
     assert_eq!(
         p.debug_globals.first().and_then(|g| g.type_name.as_ref()),
         Some(&spelled)
@@ -1207,7 +1207,8 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
     dies.extend(named_die(0x08, b"f", false));
     dies.extend_from_slice(&0x1000u64.to_le_bytes());
     let p = debug_elf(vec![0xc3], abbrev, &dies);
-    assert_eq!(p.debug_typedefs.keys().collect::<Vec<_>>(), ["T"]);
+    let typedefs = p.debug_typedefs.settled().map(|(name, _)| name);
+    assert_eq!(typedefs.collect::<Vec<_>>(), ["T"]);
     let globals: Vec<&str> = p.debug_globals.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(globals, ["g"]);
     assert_eq!(p.debug_types.keys().collect::<Vec<_>>(), ["E", "S"]);
@@ -1232,62 +1233,93 @@ fn a_debug_name_that_is_no_identifier_names_nothing() {
 ///
 /// # Arguments
 ///
-/// * `meanings` - The type each unit gives `value_type`.
+/// * `format` - The file's format, which picks the register `n` is in.
+/// * `meanings` - The unsigned type each unit gives `value_type`, with its bytes.
 #[expect(
     clippy::expect_used,
     reason = "a fixture that does not parse has no useful recovery"
 )]
-fn shifted_value(meanings: [&str; 2]) -> String {
+fn shifted_value(format: BinaryFormat, meanings: [(&str, u8); 2]) -> String {
     let abbrev = vec![
-        0x01, 0x24, 0x00, 0x03, 0x08, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00,
-        0x00, 0x03, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49, 0x13, 0x00, 0x00, 0x04, 0x05, 0x00,
-        0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x00,
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x3e, 0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03,
+        0x08, 0x49, 0x13, 0x00, 0x00, 0x03, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x49, 0x13, 0x00,
+        0x00, 0x04, 0x05, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x00,
     ];
     let place = |dies: &[u8]| u32::try_from(12 + dies.len()).expect("fits").to_le_bytes();
+    let base = |(name, bytes): (&str, u8)| {
+        let mut die = named_die(0x01, name.as_bytes(), false);
+        die.extend_from_slice(&[0x07, bytes]);
+        die
+    };
+    let typedef = place(&base(meanings[0]));
     let [mut first, second] = meanings.map(|meaning| {
-        let mut dies = named_die(0x01, meaning.as_bytes(), false);
+        let mut dies = base(meaning);
         dies.extend(named_die(0x02, b"value_type", false));
         dies.extend_from_slice(&12u32.to_le_bytes());
         dies
     });
-    let typedef = 12 + u32::try_from(meanings[0].len()).expect("fits") + 2;
     let result = place(&first);
-    first.extend(named_die(0x01, b"uint64_t", false));
+    first.extend(base(("uint64_t", 8)));
     first.extend(named_die(0x03, b"shifted", false));
     first.extend_from_slice(&0x1000u64.to_le_bytes());
     first.extend_from_slice(&result);
     first.extend(named_die(0x04, b"n", false));
-    first.extend_from_slice(&typedef.to_le_bytes());
+    first.extend_from_slice(&typedef);
     first.push(0x00);
+    let n = if format == BinaryFormat::Pe {
+        0xc8 // ASM: mov eax, ecx
+    } else {
+        0xf8 // ASM: mov eax, edi
+    };
     let code = vec![
-        0x89, 0xf8, // ASM: mov eax, edi
+        0x89, n, // ASM: mov eax, ecx or mov eax, edi
         0x48, 0xc1, 0xe0, 0x08, // ASM: shl rax, 8
         0xc3, // ASM: ret
     ];
-    let p = units_elf(code, abbrev, &[&first, &second]);
+    let mut p = units_elf(code, abbrev, &[&first, &second]);
+    p.format = format;
     let a = Analysis::compute(&p);
     let text = decompile(&p, &a, &Overlay::default(), 0x1000).expect("the function decompiles");
     assert!(text.contains("(value_type n)"), "{text}");
     text
 }
 
+/// What the text of [`shifted_value`] returns for an `n` of 32 bits.
+const CAST: &str = "return (uint64_t)n << 8;";
+
+/// What it returns for an `n` of 64 bits, and for one of no certain width.
+const MASKED: &str = "return (n & 0xffffffff) << 8;";
+
 /// A parameter of a typedef two units define with two types keeps the mask that
 /// cuts it to 32 bits, in either order, and one both define alike is cast.
 #[test]
 fn a_parameter_of_a_typedef_with_two_types_keeps_its_mask() {
+    const NARROW: (&str, u8) = ("unsigned int", 4);
+    const WIDE: (&str, u8) = ("unsigned long", 8);
     for (meanings, line) in [
-        (["unsigned int", "unsigned int"], "return (uint64_t)n << 8;"),
-        (
-            ["unsigned int", "unsigned long"],
-            "return (n & 0xffffffff) << 8;",
-        ),
-        (
-            ["unsigned long", "unsigned int"],
-            "return (n & 0xffffffff) << 8;",
-        ),
+        ([NARROW, NARROW], CAST),
+        ([NARROW, WIDE], MASKED),
+        ([WIDE, NARROW], MASKED),
     ] {
-        let text = shifted_value(meanings);
+        let text = shifted_value(BinaryFormat::Elf, meanings);
         assert!(text.contains(line), "{meanings:?}: {text}");
+    }
+}
+
+/// A `long` is as wide as the debug information says, not as the file's format
+/// has it: 64 bits in a PE of Cygwin, and of no certain width where two units
+/// disagree.
+#[test]
+fn a_long_is_as_wide_as_the_debug_information_says() {
+    let long = |bytes| ("long unsigned int", bytes);
+    for (sizes, line) in [
+        ([4, 4], CAST),
+        ([8, 8], MASKED),
+        ([4, 8], MASKED),
+        ([8, 4], MASKED),
+    ] {
+        let text = shifted_value(BinaryFormat::Pe, sizes.map(long));
+        assert!(text.contains(line), "{sizes:?}: {text}");
     }
 }
 

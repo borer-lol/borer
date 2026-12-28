@@ -1256,7 +1256,7 @@ mod tests {
             headers,
             debug_functions: Vec::new(),
             debug_types: std::collections::BTreeMap::new(),
-            debug_typedefs: std::collections::BTreeMap::new(),
+            debug_typedefs: crate::dwarf::Typedefs::default(),
             debug_globals: Vec::new(),
             pdb: None,
             pdb_record: None,

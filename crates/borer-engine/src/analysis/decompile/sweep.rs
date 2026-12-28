@@ -616,11 +616,10 @@ impl Drop for Turn<'_> {
 /// the same bytes the memoized decompile would give, since the text does
 /// not depend on what `kept` keeps beside it. The types are read off the
 /// text polished up to them ([`Begun`]), which the function's own render
-/// goes on from. All is filed under what the decompile read of the overlay,
-/// as a build through the memo would be: the passes up to the types read
-/// nothing more of it. A decompile cut by the request's cancel
-/// flag files nothing, nor one no caller's text reads
-/// ([`read_by_callers`]). A function started before its callees released it
+/// goes on from. All is filed under what the decompile and the passes up to
+/// the types read of the overlay, as a build through the memo would be. A
+/// decompile cut by the request's cancel flag files nothing, nor one no
+/// caller's text reads ([`read_by_callers`]). A function started before its callees released it
 /// ([`Ready`]) waits for them here, after its decompile and before its
 /// render reads them; a caller's text reads its callees' callees through
 /// their definitions, so its callers are released only after that wait.
@@ -648,9 +647,12 @@ pub(super) fn raw(turn: &Turn<'_>, kept: Kept) -> Option<(Decompiled, Option<Beg
             && !crate::cancel::Cancel::seen()
             && read_by_callers(subject)
         {
-            let own = timed(Step::Polish, || Begun::new(d.traced(), subject, &d.shown));
+            let polish = || Begun::new(d.traced(), subject, &d.shown);
+            let (own, typed) = reads::recording(|| timed(Step::Polish, polish));
+            reads::absorb(&typed);
             let make = || {
                 reads::absorb(&read);
+                reads::absorb(&typed);
                 Filed {
                     types: own.pointer_types(),
                     raw: fits(analysis, entry, BODY_INSTRUCTIONS_MAX)
@@ -682,8 +684,11 @@ mod tests {
     use super::super::origin::Traced;
     use super::super::{finished_swept, finished_traced};
     use super::{Kept, Turn, raw, read_callee, render_all};
+    use crate::analysis::utypes::{TypeExpr, UserType};
     use crate::analysis::{Analysis, Overlay};
+    use crate::dwarf::{Extent, Parameter, Subprogram};
     use crate::program::Program;
+    use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
@@ -903,6 +908,50 @@ mod tests {
         assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
         assert_eq!(a.derived.held("callee_pointers"), 1, "no types were read");
         assert_eq!(a.derived.held("plain_text"), 0, "decompiled again");
+    }
+
+    /// A callee's types a sweep filed go when the user defines a type its
+    /// signature names, and stay when the user defines another.
+    ///
+    /// The name is one the debug information spells, which the decompile does
+    /// not look up: the passes over its text do.
+    ///
+    /// # Panics
+    ///
+    /// When the types stayed past the edit they read, or went before it.
+    #[test]
+    fn a_filing_goes_with_a_type_its_polish_read() {
+        let (mut p, _, entries) = passing();
+        let parameter = |name: &str, ty: &str| Parameter {
+            name: name.to_owned(),
+            type_name: Some(ty.to_owned()),
+        };
+        p.debug_functions.push(Subprogram {
+            low_pc: 0x1020,
+            name: "load".to_owned(),
+            extent: Extent::Whole,
+            parameters: vec![parameter("from", "void *"), parameter("len", "count_t")],
+            return_type: Some("unsigned long".to_owned()),
+            locals: BTreeMap::new(),
+        });
+        let a = Analysis::compute(&p);
+        let defining = |names: &[&str]| {
+            let mut overlay = Overlay::default();
+            for name in names {
+                let short = UserType::Alias(TypeExpr::U16);
+                overlay.types.insert((*name).to_owned(), short);
+            }
+            overlay
+        };
+        let [first, other, read] =
+            [&["a_t"][..], &["a_t", "b_t"], &["a_t", "b_t", "count_t"]].map(defining);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        one.within(|| render_all(&p, &a, &first, &entries, polishes));
+        assert_eq!(a.derived.held("callee_pointers"), 1, "no types were read");
+        a.derived.moved(&a, &first, &other);
+        assert_eq!(a.derived.held("callee_pointers"), 1, "gone too early");
+        a.derived.moved(&a, &other, &read);
+        assert_eq!(a.derived.held("callee_pointers"), 0, "kept");
     }
 
     /// Finishes a function in its turn from another text than its raw one,

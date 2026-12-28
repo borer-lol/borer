@@ -149,7 +149,9 @@ pub(super) fn polish_skipping(
     shown: &Shown,
 ) -> Traced {
     let unknown = DataModel::unknown(u8::try_from(bitness).unwrap_or(64));
-    let model = callers.map_or(unknown, |(program, ..)| DataModel::of(program));
+    let model = callers.map_or(unknown, |(program, _, overlay, _)| {
+        DataModel::of(program, overlay)
+    });
     let text = before_types(text, model, packs, skip, shown);
     let text = parameters_typed(text, None, model, skip, callers, shown);
     after_types(text, model, skip, callers)
@@ -169,8 +171,9 @@ pub(super) struct Begun {
 impl Begun {
     /// Runs the passes up to the parameter types ([`polish_skipping`]).
     ///
-    /// They read the text, what the code shows, the image, its analysis and
-    /// the passes left out, and no name of the overlay.
+    /// They read the text, what the code shows, the image, its analysis, the
+    /// passes left out and, of the overlay, the user's types alone
+    /// ([`DataModel::of`]).
     ///
     /// # Arguments
     ///
@@ -179,7 +182,7 @@ impl Begun {
     /// * `shown` - What the code shows that the text does not say.
     pub(super) fn new(text: Traced, scope: Subject<'_>, shown: &Shown) -> Self {
         let (program, analysis, overlay, _) = scope;
-        let (model, skip) = (DataModel::of(program), overlay.passes);
+        let (model, skip) = (DataModel::of(program, overlay), overlay.passes);
         let untyped = before_types(text, model, &analysis.packs, skip, shown);
         let skip = skip.without(Pass::CalleeTypes);
         let typed = parameters_typed(untyped.clone(), None, model, skip, Some(scope), shown);
@@ -205,7 +208,7 @@ impl Begun {
     /// What [`polish_at`] makes of the raw decompile.
     fn polished(self, scope: Subject<'_>, shown: &Shown) -> Traced {
         let (program, _, overlay, _) = scope;
-        let (model, skip) = (DataModel::of(program), overlay.passes);
+        let (model, skip) = (DataModel::of(program, overlay), overlay.passes);
         let Self { untyped, typed } = self;
         let text = parameters_typed(untyped, Some(typed), model, skip, Some(scope), shown);
         after_types(text, model, skip, Some(scope))

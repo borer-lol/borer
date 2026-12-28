@@ -375,8 +375,7 @@ pub(super) fn close(
     let mut items = library_items(
         text,
         &used,
-        program.format,
-        &program.debug_typedefs,
+        DataModel::of(program, overlay),
         &ix,
         &own,
         &mut decls,
@@ -496,8 +495,7 @@ fn under_header(text: &str, head: &str, tables: &[Table]) -> String {
 ///
 /// * `text` - The decompilation.
 /// * `used` - Its code words in first-use order, excluding table entries added later.
-/// * `format` - The binary's format, which picks the library.
-/// * `typedefs` - The debug information's typedefs, by name.
+/// * `model` - What the file's type names mean, its format picking the library.
 /// * `ix` - The program's names: an object must be data or an import.
 /// * `own` - The function's own name.
 /// * `decls` - The functions the unit declares, with the type names
@@ -511,12 +509,12 @@ fn under_header(text: &str, head: &str, tables: &[Table]) -> String {
 fn library_items(
     text: &str,
     used: &[String],
-    format: crate::program::BinaryFormat,
-    typedefs: &crate::dwarf::Typedefs,
+    model: DataModel<'_>,
     ix: &Index,
     own: &str,
     decls: &mut BTreeMap<String, Declared>,
 ) -> Vec<Item> {
+    let format = model.format;
     let (types, declared) = typed_words(text);
     let declared: BTreeSet<String> = declared.into_iter().collect();
     if decls.values().any(|d| !d.words.is_empty()) {
@@ -561,9 +559,12 @@ fn library_items(
         if declared.contains(&w) || aliased.len() >= ALIASES_MAX || !seen.insert(w.clone()) {
             continue;
         }
-        let ty = if let Some(t) = crate::analysis::typelib::type_definition(&w, format) {
+        let debug = || model.typedefs?.get(&w).filter(|_| !standard_type(&w));
+        let ty = if let Some((bits, signed)) = model.user_integer(&w) {
+            Some(CTy::Int { bits, signed })
+        } else if let Some(t) = model.library_definition(&w) {
             Some(CTy::parse(t))
-        } else if let Some(Some(t)) = typedefs.get(&w).filter(|_| !standard_type(&w)) {
+        } else if let Some(t) = debug() {
             let t = if t.starts_with("enum ") { "int" } else { t };
             pending.extend(untagged(words(t)).into_iter().rev());
             Some(CTy::Named(t.to_owned()))
@@ -848,7 +849,7 @@ fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> 
 fn stated_words(t: &crate::analysis::protos::CType, program: &Program) -> Option<Vec<String>> {
     let known = |w: &str| {
         crate::analysis::typelib::type_definition(w, program.format).is_some()
-            || (program.debug_typedefs.get(w)).is_some_and(Option::is_some)
+            || program.debug_typedefs.get(w).is_some()
     };
     let tagged = t
         .base
@@ -1176,8 +1177,8 @@ impl<'t> Caller<'t> {
 /// * `caller` - The calling function's text, read ([`Caller::of`]).
 /// * `name` - The callee's name.
 /// * `sig` - The callee's own `// signature:`, without the prefix.
-/// * `format` - The binary's format, which picks the C library whose
-///   type names (`FILE`, `time_t`) the declaration may define.
+/// * `model` - What the file's type names mean, its format picking the C library
+///   whose type names (`FILE`, `time_t`) the declaration may define.
 ///
 /// # Returns
 ///
@@ -1192,13 +1193,14 @@ pub(super) fn own_prototype(
     caller: &Caller<'_>,
     name: &str,
     sig: &str,
-    format: crate::program::BinaryFormat,
+    model: DataModel<'_>,
 ) -> Option<(String, Vec<&'static str>)> {
     let proto = parse_proto(sig, name)?;
     let mut out = String::new();
     let mut aliased: Vec<&str> = Vec::new();
     for w in sig.split(|c: char| !is_ident_char(c)) {
-        if let Some(t) = crate::analysis::typelib::type_definition(w, format)
+        if let Some(t) = model
+            .library_definition(w)
             .filter(|_| !aliased.contains(&w) && !names_word(caller.defines.iter().copied(), w))
         {
             aliased.push(w);

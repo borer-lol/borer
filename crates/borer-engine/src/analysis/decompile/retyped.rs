@@ -77,6 +77,7 @@ impl Recorder {
             word: self.next.word,
             format: self.next.format,
             typedefs: Some(&self.typedefs),
+            overlay: None,
         };
         header::types(text, model).expect("the header reads")
     }
