@@ -277,6 +277,34 @@ fn a_string_without_an_end_does_not_multiply_the_walk() {
     assert!(left_out(&p), "{:?}", p.headers.lenient);
 }
 
+/// An entry that states its name over and over does not read it past the work
+/// the file's size pays for.
+///
+/// Its abbreviation states 100,000 names, all one string of 4096 bytes that are
+/// no UTF-8, which made 4 GB of text out of this 600 KB file. The function
+/// before it is read. Abbreviations: 1 a member, 2 a function.
+#[test]
+fn an_entry_of_many_names_does_not_multiply_the_walk() {
+    let _one = serial();
+    /// Names the member states.
+    const NAMES: usize = 100_000;
+    let abbrev = [
+        &[0x01, 0x0d, 0x00][..],
+        &[0x03, 0x0e].repeat(NAMES),
+        &[
+            0, 0, 0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00, 0x00,
+        ],
+    ]
+    .concat();
+    let mut dies = b"\x02before\0\x00\x10\0\0\0\0\0\0\x01".to_vec();
+    dies.extend([0; 4].repeat(NAMES));
+    let string = [&[0xff; 4096][..], &[0]].concat();
+    let p = load_counted(debug_elf(&abbrev, unit(&dies), &string));
+    let names: Vec<&str> = p.debug_functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["before"]);
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
+}
+
 /// Entries inside other entries are held to the bar as functions and types
 /// are, and the load says some were left out.
 ///
