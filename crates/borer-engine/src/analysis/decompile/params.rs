@@ -11,7 +11,7 @@ use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
 use pushed_ahead::{call_stack_arity, pushed_ahead};
-use stack_params::stack_params;
+use stack_params::{Changes, stack_params};
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -673,9 +673,8 @@ pub(super) struct Shape {
     /// The types its header prints, where they are known
     /// ([`header::passed_types`]).
     pub(super) passed_types: header::PassedTypes,
-    /// A bit per stack word its own body changes, on x86 alone
-    /// ([`StackParams::changed`](stack_params::StackParams::changed)).
-    pub(super) changed: u32,
+    /// The stack words it changes, on x86 alone.
+    pub(super) changes: Changes,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -939,7 +938,7 @@ pub(super) fn shape_of(
         stated_short,
         low_only: 0,
         passed_types: header::PassedTypes::default(),
-        changed: words.changed,
+        changes: words.changes,
         float_mask,
     }
 }

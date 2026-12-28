@@ -229,24 +229,27 @@ fn an_argument_changed_past_a_conditional_jump_is_not_read_as_stored() {
     assert!(text.contains("a5"), "{text}");
 }
 
-/// Sixteen jumps on a condition do not push out the one every path ends in.
+/// Jumps on a condition do not push out the one every path ends in, nor what
+/// that one reaches.
 #[test]
-fn a_tail_jump_past_sixteen_conditional_ones_is_followed() {
-    let mut jumps = vec![
-        0x85, 0xd2, // ASM: test edx,edx
-    ];
-    for nth in 0..16_u8 {
-        // ASM: jz 0x1400010b0 and every sixteen bytes after it
-        jumps.extend([0x0f, 0x84, 0x68 + nth * 10, 0x00, 0x00, 0x00]);
+fn a_tail_jump_past_conditional_ones_is_followed() {
+    for (conditional, last) in [(16_u32, vec![&ADDS[..]]), (15, vec![&WORKS[..], &ADDS])] {
+        let first = (6 * conditional + 7).next_multiple_of(0x10);
+        let mut jumps = vec![
+            0x85, 0xd2, // ASM: test edx,edx
+        ];
+        for nth in 0..conditional {
+            jumps.extend([0x0f, 0x84]); // ASM: jz the target, sixteen bytes after the one before
+            jumps.extend((first + 16 * nth - (6 * nth + 8)).to_le_bytes());
+        }
+        jumps.push(0xe9); // ASM: jmp the function after them
+        jumps.extend((first + 16 * conditional - (6 * conditional + 7)).to_le_bytes());
+        let mut chain: Vec<&[u8]> = vec![&jumps];
+        chain.extend((0..conditional).map(|_| &[0xc3][..])); // ASM: ret
+        chain.extend(last);
+        let text = runs_agree(&hands_its_arguments_on(&chain), 0x1_4000_1000);
+        assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
     }
-    jumps.extend([
-        0xe9, 0x09, 0x01, 0x00, 0x00, // ASM: jmp 0x1400011b0
-    ]);
-    let mut chain: Vec<&[u8]> = vec![&jumps];
-    chain.extend([[0xc3].as_slice(); 16]); // ASM: ret
-    chain.push(&ADDS);
-    let text = runs_agree(&hands_its_arguments_on(&chain), 0x1_4000_1000);
-    assert!(text.contains("arg_after_call(0x140001011, 0)"), "{text}");
 }
 
 /// Every function on the way takes the word the last one reads, so the call

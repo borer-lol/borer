@@ -12,8 +12,27 @@ pub(super) struct StackParams {
     pub(super) loaded: u32,
     /// How many the functions it hands them on to take.
     pub(super) handed: u32,
-    /// A bit per word its own body is known to change.
-    pub(super) changed: u32,
+    /// Which of them it may change.
+    pub(super) changes: Changes,
+}
+
+/// Which stack words a function is known to change.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Changes {
+    /// A bit per word its own body changes.
+    pub(super) own: u32,
+    /// Whether it jumps on to a function with the words where they stand, which
+    /// may then change more of them ([`changed_past`]).
+    pub(super) hands_on: bool,
+}
+
+/// How a function jumps out to another, those that always do first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Jump {
+    /// By a `jmp`.
+    Always,
+    /// By a conditional jump.
+    OnCondition,
 }
 
 /// What a function's own body does to the stack words its caller passes.
@@ -30,7 +49,7 @@ struct Scan {
     /// Where it jumps on to, on a condition or none, with the stack pointer
     /// where it stood at the entry, which leaves the target the same words, at
     /// most [`TARGETS_MAX`] of them, the unconditional ones first.
-    tails: BTreeSet<u64>,
+    tails: BTreeSet<(Jump, u64)>,
 }
 
 /// Most functions the stack words are followed to, over all jumps.
@@ -61,18 +80,22 @@ pub(super) fn stack_params(
     entry: usize,
 ) -> StackParams {
     let own = scan(ctx, code, succs, entry);
-    let mut jumps = own.tails.clone();
+    let tails: BTreeSet<u64> = own.tails.iter().map(|(_, t)| *t).collect();
+    let mut jumps = tails.clone();
     jumps.extend(code.iter().filter_map(|b| tail_target(ctx, b)));
     let mut found = StackParams {
         loaded: own.loaded,
         handed: jumps.iter().map(|t| taken(ctx, *t)).max().unwrap_or(0),
-        changed: own.changed,
+        changes: Changes {
+            own: own.changed,
+            hands_on: !tails.is_empty(),
+        },
     };
     let takes_none = f.stack_args.max(found.loaded).max(found.handed) == 0;
-    if takes_none && !reaches_taker(ctx, &own.tails) {
+    if takes_none && !reaches_taker(ctx, &tails) {
         return found;
     }
-    let past = handed_to(ctx, own.tails);
+    let past = handed_to(ctx, &own);
     let takes = past.difference(&jumps).map(|t| taken(ctx, *t));
     found.handed = found.handed.max(takes.max().unwrap_or(0));
     found
@@ -81,28 +104,38 @@ pub(super) fn stack_params(
 /// Returns the functions and import slots a function hands its stack words on
 /// to, within [`lift::TAIL_DEPTH`] jumps and [`TARGETS_MAX`] of them.
 ///
-/// A target's own scan holds nothing of the targets after it, so a cycle of
-/// jumps ends.
+/// The targets of unconditional jumps, at any distance, come before those of
+/// conditional ones. One reached again over fewer jumps is followed again. A
+/// target's own scan holds nothing of the targets after it, so a cycle of jumps
+/// ends.
 ///
 /// # Arguments
 ///
 /// * `ctx` - The function's context, for the callees.
-/// * `tails` - Where the function itself jumps to ([`Scan::tails`]).
-fn handed_to(ctx: &Ctx<'_>, tails: BTreeSet<u64>) -> BTreeSet<u64> {
-    let (mut targets, mut seen) = (tails, BTreeSet::new());
-    for _ in 0..lift::TAIL_DEPTH {
-        let mut next = BTreeSet::new();
-        for t in targets {
-            if seen.len() >= TARGETS_MAX || !seen.insert(t) {
-                continue;
-            }
-            if let Some(f) = ctx.analysis.function(t) {
-                next.extend(&scanned(ctx, f).tails);
-            }
+/// * `own` - The function's own scan.
+fn handed_to(ctx: &Ctx<'_>, own: &Scan) -> BTreeSet<u64> {
+    let after = |scan: &Scan, jumps: u8| -> Vec<(Jump, u8, u64)> {
+        let tails = scan.tails.iter();
+        tails.map(|&(jump, t)| (jump, jumps, t)).collect()
+    };
+    let mut work: BTreeSet<_> = after(own, 1).into_iter().collect();
+    let mut seen: BTreeMap<u64, u8> = BTreeMap::new();
+    while let Some((_, jumps, t)) = work.pop_first() {
+        let skipped = match seen.get(&t) {
+            Some(&fewest) => fewest <= jumps,
+            None => seen.len() >= TARGETS_MAX,
+        };
+        if skipped {
+            continue;
         }
-        targets = next;
+        seen.insert(t, jumps);
+        if jumps < lift::TAIL_DEPTH
+            && let Some(f) = ctx.analysis.function(t)
+        {
+            work.extend(after(&scanned(ctx, f), jumps + 1));
+        }
     }
-    seen
+    seen.into_keys().collect()
 }
 
 /// Returns a bit per stack word that the functions a function hands its words
@@ -115,24 +148,18 @@ fn handed_to(ctx: &Ctx<'_>, tails: BTreeSet<u64>) -> BTreeSet<u64> {
 /// # Arguments
 ///
 /// * `ctx` - The context of a function that calls it.
-/// * `f` - The function.
-pub(super) fn changed_past(ctx: &Ctx<'_>, f: &Function) -> u32 {
-    if f.leaves_for(&[BlockTerm::Jmp, BlockTerm::Cond]).is_empty() {
-        return 0;
-    }
+/// * `entry` - The function's entry.
+pub(super) fn changed_past(ctx: &Ctx<'_>, entry: u64) -> u32 {
+    let scan_of = |t: u64| Some(scanned(ctx, ctx.analysis.function(t)?));
     let changed = || {
-        handed_to(ctx, scanned(ctx, f).tails.clone())
-            .iter()
-            .filter_map(|t| ctx.analysis.function(*t))
-            .fold(0, |bits, f| bits | scanned(ctx, f).changed)
+        let past = scan_of(entry).map_or_else(BTreeSet::new, |own| handed_to(ctx, &own));
+        past.into_iter()
+            .filter_map(scan_of)
+            .fold(0, |bits, scan| bits | scan.changed)
     };
-    *ctx.analysis.derived.get_or_build_item(
-        "stack_changed",
-        ctx.overlay_key,
-        f.entry,
-        changed,
-        |_| 0,
-    )
+    *ctx.analysis
+        .derived
+        .get_or_build_item("stack_changed", ctx.overlay_key, entry, changed, |_| 0)
 }
 
 /// Tells whether a function past the ones a function jumps to takes a stack
@@ -232,7 +259,7 @@ fn scanned(ctx: &Ctx<'_>, f: &Function) -> std::sync::Arc<Scan> {
             let read = body(ctx.program, ctx.analysis, ctx.overlay, f, ctx.bitness);
             scan(&read.ctx, &read.code, &read.succs, read.entry)
         },
-        |scan| scan.tails.len() * size_of::<u64>(),
+        |scan| scan.tails.len() * size_of::<(Jump, u64)>(),
     )
 }
 
@@ -306,7 +333,7 @@ fn scan(ctx: &Ctx<'_>, code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: u
     let word = ctx.conv.word;
     let first = word + ctx.conv.shadow;
     let mut found = Scan::default();
-    let mut conditional = BTreeSet::new();
+    let mut tails = BTreeSet::new();
     for (block, at) in code.iter().zip(&depths) {
         let mut sp = *at;
         let mut written: BTreeSet<i64> = BTreeSet::new();
@@ -350,21 +377,16 @@ fn scan(ctx: &Ctx<'_>, code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: u
             }
             sp = sp.and_then(|sp| Some(sp + sp_move(ctx, &mut factory, i)?));
         }
-        if sp == Some(0) && found.tails.len() < TARGETS_MAX {
-            found.tails.extend(tail_target(ctx, block));
-        }
         if sp == Some(0) {
             let jcc = block.last().filter(|i| i.is_jcc_short_or_near());
-            conditional.extend(
-                jcc.and_then(lift::static_target).filter(|t| {
-                    !ctx.block_starts.contains(t) && ctx.analysis.function(*t).is_some()
-                }),
-            );
+            let starts =
+                |t: &u64| !ctx.block_starts.contains(t) && ctx.analysis.function(*t).is_some();
+            let on_condition = jcc.and_then(lift::static_target).filter(starts);
+            tails.extend(on_condition.map(|t| (Jump::OnCondition, t)));
+            tails.extend(tail_target(ctx, block).map(|t| (Jump::Always, t)));
         }
     }
-    let room = TARGETS_MAX.saturating_sub(found.tails.len());
-    conditional.retain(|t| !found.tails.contains(t));
-    found.tails.extend(conditional.into_iter().take(room));
+    found.tails = tails.into_iter().take(TARGETS_MAX).collect();
     found
 }
 

@@ -150,8 +150,8 @@ pub(super) struct StackWords {
     /// what the caller stored, and may be a local of its own.
     stated: usize,
     /// A bit per word the callee changes, itself
-    /// ([`Shape::changed`](crate::analysis::decompile::params::Shape::changed))
-    /// or past its jumps out ([`changed_past`]).
+    /// ([`Changes`](crate::analysis::decompile::stack_params::Changes)) or past
+    /// its jumps out ([`changed_past`]).
     changed: u32,
 }
 
@@ -908,8 +908,9 @@ impl Exec<'_, '_> {
             return StackWords::default();
         }
         let shape = target.and_then(|t| callee_shape(self.ctx, t));
-        let callee = target.and_then(|t| self.ctx.analysis.function(t));
-        let past = callee.map(|f| changed_past(self.ctx, f));
+        let changes = shape.as_ref().map(|s| s.changes).unwrap_or_default();
+        let past = target.filter(|_| changes.hands_on);
+        let past = past.map_or(0, |t| changed_past(self.ctx, t));
         let positions = match prototype {
             Some(p) => Some(p.positions().0),
             None => shape.as_ref().map(|s| s.count),
@@ -921,7 +922,7 @@ impl Exec<'_, '_> {
         StackWords {
             shown,
             stated: stated.unwrap_or(0),
-            changed: shape.map_or(0, |s| s.changed) | past.unwrap_or(0),
+            changed: changes.own | past,
         }
     }
 

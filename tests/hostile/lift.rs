@@ -189,8 +189,19 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
     super::assert_scales("ladder", RUNGS, 8, 32, timed);
 }
 
+/// Pops one stack word.
+const POPS: [u8; 3] = [
+    0xc2, 0x04, 0x00, // ASM: ret 4
+];
+
+/// Reads one stack word and pops it.
+const READS: [u8; 7] = [
+    0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+    0xc2, 0x04, 0x00, // ASM: ret 4
+];
+
 /// Builds a 32-bit image of a caller above `levels` functions of tail
-/// jumps, the last one jumping to a lone `ret 4`.
+/// jumps, the last one jumping to `last`.
 ///
 /// The caller is `push 1; call f` `calls` times, then `ret`. With `thunks`
 /// it calls each of that many functions `jmp f` in turn instead. `f` and
@@ -203,12 +214,19 @@ fn a_ladder_of_jumps_to_the_entry_decompiles() {
 /// * `thunks` - The thunks the calls go through, 0 to call `f` itself.
 /// * `jumps` - The tail jumps of each function, at least one.
 /// * `levels` - The functions of tail jumps.
+/// * `last` - The code of the function below them, which pops one word.
 ///
 /// # Returns
 ///
 /// The image and the entry of every function but the thunks, the caller's
-/// first and the `ret`'s last.
-fn tail_tower(calls: u32, thunks: u32, jumps: u32, levels: u32) -> (Program, Vec<u64>) {
+/// first and `last`'s last.
+fn tail_tower(
+    calls: u32,
+    thunks: u32,
+    jumps: u32,
+    levels: u32,
+    last: &[u8],
+) -> (Program, Vec<u64>) {
     /// The caller's entry.
     const CALLER: u32 = 0x40_1000;
     /// The bytes of a `jmp` with a 32-bit displacement.
@@ -245,7 +263,7 @@ fn tail_tower(calls: u32, thunks: u32, jumps: u32, levels: u32) -> (Program, Vec
             }
             to(&mut code, 0xe9, entry + stride); // ASM: jmp the next level
         } else {
-            code.extend([0xc2, 0x04, 0x00]); // ASM: ret 4
+            code.extend_from_slice(last);
         }
         let end = CALLER + u32::try_from(code.len()).expect("the image fits 32 bits");
         ranges.push((u64::from(entry), u64::from(end)));
@@ -274,7 +292,7 @@ fn tail_tower(calls: u32, thunks: u32, jumps: u32, levels: u32) -> (Program, Vec
 #[test]
 fn a_call_above_levels_of_tail_jumps_decompiles() {
     let _serial = super::serial();
-    let (p, entries) = tail_tower(1, 0, 1000, 4);
+    let (p, entries) = tail_tower(1, 0, 1000, 4, &POPS);
     let a = Analysis::compute(&p);
     for pair in entries[1..].windows(2) {
         let f = a.function(pair[0]).unwrap();
@@ -294,15 +312,17 @@ fn a_call_above_levels_of_tail_jumps_decompiles() {
 /// alone left a thunk per call reading them again for each thunk, and so
 /// did asking what the callee does to the x87 stack. Both answers are now
 /// kept for every function on the way, and 32 leaves room for a loaded
-/// machine.
+/// machine. A callee that takes the word it is handed was read once per call
+/// for whether it jumps on.
 #[test]
 fn many_calls_to_one_function_of_tail_jumps_decompile_in_linear_time() {
     /// The tail jumps of the callee for each call to it.
     const JUMPS_PER_CALL: usize = 50;
     let _serial = super::serial();
-    for (what, thunks_per_call) in [
-        ("calls above tail jumps", 0),
-        ("calls through thunks above tail jumps", 1),
+    for (what, thunks_per_call, last) in [
+        ("calls above tail jumps", 0, &POPS[..]),
+        ("calls through thunks above tail jumps", 1, &POPS[..]),
+        ("calls above tail jumps to a reader", 0, &READS[..]),
     ] {
         super::assert_scales(what, 250, 8, 32, |calls| {
             let jumps = JUMPS_PER_CALL * calls;
@@ -312,6 +332,7 @@ fn many_calls_to_one_function_of_tail_jumps_decompile_in_linear_time() {
                 u32::try_from(thunks).unwrap(),
                 u32::try_from(jumps).unwrap(),
                 1,
+                last,
             );
             let a = Analysis::compute(&p);
             let f = a.function(entries[1]).unwrap();
