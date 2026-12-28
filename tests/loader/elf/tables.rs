@@ -280,7 +280,7 @@ fn a_dynamic_table_ends_where_it_says() {
 /// of section type `kind`, lie at [`TABLE`].
 ///
 /// Symbol 1 is the import `puts`, symbol 2 the function `helper` at
-/// `0x1020`.
+/// `0x1020`. The segment is longer in memory than the file, as one with `.bss` is.
 fn relocated(
     machine: u16,
     words: &[(usize, u64)],
@@ -307,33 +307,42 @@ fn relocated(
         Sec::new(".dynsym", DYNSYM, A, 0x3200, symbols.concat()),
         Sec::new(".dynamic", DYNAMIC, WA, 0x3300, elfgen::dynamic(&stated)),
     ];
-    load(elfgen::build(ET_DYN, machine, TEXT, &secs))
+    let mut bytes = elfgen::build(ET_DYN, machine, TEXT, &secs);
+    bytes[0x68..0x70].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    load(bytes)
 }
 
-/// A dynamic table whose address the file maps nowhere gives nothing, says so, and
-/// costs no other table: the header at the start of the file is not read for it.
+/// A dynamic table whose address the file holds no byte of gives nothing, says
+/// so, and costs no other table.
+///
+/// Neither the header at the start of the file is read for it nor, when its
+/// segment is longer in memory, the section headers behind the segment.
 #[test]
 fn an_unmapped_dynamic_table_is_not_read() {
     /// `R_X86_64_64`, `R_X86_64_RELATIVE` and `R_X86_64_JUMP_SLOT`.
     const TYPES: [u32; 3] = [1, 8, 7];
-    /// `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_REL` and `DT_JMPREL`.
-    const PLACES: [u64; 5] = [5, 6, 7, 17, 23];
+    /// `DT_STRTAB`, `DT_SYMTAB`, `DT_RELA`, `DT_REL`, `DT_JMPREL`, `DT_GNU_HASH` and
+    /// `DT_HASH`.
+    const PLACES: [u64; 7] = [5, 6, 7, 17, 23, 0x6fff_fef5, 4];
+    /// An address of the segment past its bytes in the file, at whose offset the file
+    /// holds section headers.
+    const PAST: u64 = 0x3480;
     let table = [
         elfgen::rela(DATA, 0, TYPES[1], 0x1010),
         elfgen::rela(DATA + 8, 2, TYPES[0], 0),
         elfgen::rela(DATA + 0x10, 1, TYPES[2], 0),
     ]
     .concat();
-    let read = |unmapped: Option<u64>| {
+    let read = |unmapped: Option<u64>, nowhere: u64| {
         let mut rows = vec![(1, 1), (7, TABLE), (8, 72), (9, 24)];
         if let Some(tag @ (17 | 23)) = unmapped {
             rows.extend([
-                (tag, NOWHERE),
+                (tag, nowhere),
                 (if tag == 17 { 18 } else { 2 }, 0x40),
                 (20, 7),
             ]);
         } else if let Some(tag) = unmapped {
-            rows.push((tag, NOWHERE));
+            rows.push((tag, nowhere));
         }
         let p = relocated(EM_X86_64, &[], &rows, (RELA, table.clone()));
         let notes = p.headers.lenient.iter();
@@ -358,29 +367,39 @@ fn an_unmapped_dynamic_table_is_not_read() {
     let symbols = vec!["helper".to_owned(), "puts".to_owned()];
     let words = vec![DATA, DATA + 8];
     let whole = (libraries.clone(), symbols.clone(), words.clone(), vec![]);
-    assert_eq!(read(None), whole);
-    let [strings, named, rela, rel, plt] = PLACES.map(|tag| read(Some(tag)));
-    assert_eq!(
-        strings,
-        (vec![], vec![], words.clone(), note("string table"))
-    );
-    assert_eq!(
-        named,
-        (libraries.clone(), vec![], vec![DATA], note("symbol table"))
-    );
-    assert_eq!(rela.0, libraries);
-    assert_eq!(rela.2, Vec::<u64>::new());
-    assert_eq!(rela.3, note("table of relocations with addends"));
-    let kept = |name| {
-        (
-            libraries.clone(),
-            symbols.clone(),
-            words.clone(),
-            note(name),
-        )
-    };
-    assert_eq!(rel, kept("table of relocations without addends"));
-    assert_eq!(plt, kept("table of PLT relocations"));
+    assert_eq!(read(None, 0), whole);
+    for nowhere in [NOWHERE, PAST] {
+        let [strings, named, rela, rel, plt, gnu, hash] =
+            PLACES.map(|tag| read(Some(tag), nowhere));
+        assert_eq!(
+            strings,
+            (vec![], vec![], words.clone(), note("string table"))
+        );
+        assert_eq!(
+            named,
+            (libraries.clone(), vec![], vec![DATA], note("symbol table"))
+        );
+        assert_eq!(rela.0, libraries);
+        assert_eq!(rela.2, Vec::<u64>::new());
+        assert_eq!(rela.3, note("table of relocations with addends"));
+        let kept = |name| {
+            (
+                libraries.clone(),
+                symbols.clone(),
+                words.clone(),
+                note(name),
+            )
+        };
+        assert_eq!(rel, kept("table of relocations without addends"));
+        assert_eq!(plt, kept("table of PLT relocations"));
+        let counts = |name| {
+            let mut read = kept(name);
+            read.3[0].push_str(", and an export that no relocation names may be missing");
+            read
+        };
+        assert_eq!(gnu, counts("GNU hash table"));
+        assert_eq!(hash, counts("hash table"));
+    }
 }
 
 /// Returns the word the image holds at `va`.
