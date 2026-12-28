@@ -2,6 +2,8 @@
 //! masks.
 
 use super::*;
+use crate::analysis::decompile::header::float_at;
+use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
 
 /// Evaluates a four-lane mask as the four bits `movmskps` would gather.
@@ -388,7 +390,8 @@ impl Exec<'_, '_> {
     }
 
     /// Returns operand `k` of a scalar float operation, holding `v`, in
-    /// the lane it reads ([`scalar_lane`]), and records the read
+    /// the lane it reads ([`scalar_lane`]), an integer by its bits
+    /// ([`Exec::float_read`]), and records the read
     /// ([`Exec::note_float_read`]).
     ///
     /// # Arguments
@@ -405,7 +408,7 @@ impl Exec<'_, '_> {
         ty: Ty,
     ) -> Expr {
         self.note_float_read(instr, k, &v);
-        scalar_lane(v, ty)
+        self.float_read(scalar_lane(v, ty), ty)
     }
 
     /// Returns operand `k` of a scalar float operation in the lane it
@@ -592,6 +595,11 @@ impl Exec<'_, '_> {
             Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
             Expr::Var(_) => integer,
             _ if v.is_float() => Ty::from_size(usize::from(self.float_width(v)? / 8), true),
+            Expr::Un(_, x) => return self.text_ty(x, bits),
+            Expr::Ternary(_, a, b) => {
+                let ty = self.text_ty(a, bits)?;
+                return (self.text_ty(b, bits) == Some(ty)).then_some(ty);
+            }
             _ if integer_bits(v) => integer,
             _ => return None,
         };
@@ -599,7 +607,8 @@ impl Exec<'_, '_> {
     }
 
     /// The type a store to memory is spelled at: the float an integer store
-    /// (`movq`, `movlps`) moves the bits of, which C would convert.
+    /// (`movq`, `movlps`) moves the bits of, or the integer a float store does,
+    /// either of which C would convert.
     ///
     /// # Arguments
     ///
@@ -607,7 +616,7 @@ impl Exec<'_, '_> {
     /// * `ty` - The type of the instruction's store.
     pub(super) fn memory_ty(&self, v: &Expr, ty: Ty) -> Ty {
         match self.text_ty(v, ty.bits()) {
-            Some(own) if own.is_float() => own,
+            Some(own) if own.is_float() || self.integer_text(v) => own,
             Some(_) | None => ty,
         }
     }
@@ -648,10 +657,11 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The value written to a variable declared a float, an integer load of its
-    /// width read as that float: the write moves the bits, as `local_30 =
-    /// local_18;` does. A register also takes a narrower load, which fills it
-    /// with zeros above, where a slot may be stored in part.
+    /// The value written to a variable declared a float, an integer read as the
+    /// float its bits are ([`Exec::float_read`]): the write moves the bits, as
+    /// `local_30 = local_18;` does. A slot takes only a load of its width so,
+    /// since it may be stored in part and its store is spelled at the value's
+    /// type ([`Exec::slot_write_ty`]).
     ///
     /// Any other value is itself, and so is one written to a stack parameter,
     /// whose declaration is the signature's.
@@ -667,13 +677,13 @@ impl Exec<'_, '_> {
         } else if matches!(key, Key::Slot(_)) {
             val.float_load_at(self.declared_ty(key))
         } else {
-            val.float_lane_at(self.declared_ty(key))
+            self.float_read(val, self.declared_ty(key))
         }
     }
 
     /// The type a callee takes a stack word at, which C converts the argument to:
     /// what the header of a function of the program prints
-    /// ([`Shape::stack_types`]), else what the import's prototype states
+    /// ([`Shape::passed_types`]), else what the import's prototype states
     /// ([`Exec::declared_word`]).
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
@@ -681,7 +691,7 @@ impl Exec<'_, '_> {
     /// them by one only when it is too large for `rax`, which the prototype does
     /// not say, so a word then has a type only where both positions agree on it.
     ///
-    /// [`Shape::stack_types`]: crate::analysis::decompile::params::Shape::stack_types
+    /// [`Shape::passed_types`]: crate::analysis::decompile::params::Shape::passed_types
     ///
     /// # Arguments
     ///
@@ -699,9 +709,10 @@ impl Exec<'_, '_> {
         prototype: Option<Prototype>,
         (word, o): (i64, i64),
     ) -> Option<Ty> {
-        let callee = target.map(|t| abi::reached(self.ctx.analysis, t));
-        let shape = callee.and_then(|callee| callee_shape(self.ctx, callee));
-        let printed = shape.and_then(|shape| shape.stack_types.get(&word).copied());
+        let printed = self.printed_type(target, |shape| {
+            let at = shape.conv.args.len() + usize::try_from(word).ok()?;
+            (!float_at(shape.header_floats(), at)).then_some(at)
+        });
         printed.or_else(|| {
             let p = prototype.filter(|_| self.ctx.conv.lone_params)?;
             let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
@@ -709,6 +720,53 @@ impl Exec<'_, '_> {
             let moved = || self.declared_word(p, at.checked_sub(1)?, o);
             (!p.hidden_return || moved() == Some(ty)).then_some(ty)
         })
+    }
+
+    /// The type the header of a function of the program prints at a position.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The function's entry, when the call is direct.
+    /// * `at` - Finds the position in what the function takes.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` where nothing tells it.
+    fn printed_type(
+        &self,
+        target: Option<u64>,
+        at: impl FnOnce(&Shape) -> Option<usize>,
+    ) -> Option<Ty> {
+        let shape = callee_shape(self.ctx, abi::reached(self.ctx.analysis, target?))?;
+        shape.passed_types.get(&at(&shape)?).copied()
+    }
+
+    /// The value a call passes in a register: in a vector one, an integer read as
+    /// the float the callee's header prints ([`Exec::float_read`]). A header calls a
+    /// float of unknown width a `float`, so a value that may be wider than the type
+    /// is not cut to it: a load is then the float of its own width
+    /// ([`Expr::float_load`]), as where the type is not known.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when the call is direct.
+    /// * `e` - The register's value.
+    /// * `r` - The register, canonical.
+    pub(super) fn register_argument(&self, target: Option<u64>, e: &Expr, r: Register) -> Expr {
+        let e = strip_own_merge(e, r);
+        if !r.is_vector_register() || e.is_float() {
+            return e;
+        }
+        let taken = self.printed_type(target, |shape| shape.conv.param_pos(r, &shape.params));
+        let held = match &e {
+            Expr::Var(key) if let Some(ty) = self.ctx.declared.get(key) => mask_bits(ty.bits()),
+            e => known_bits(e),
+        };
+        let fits = |ty: &Ty| held <= mask_bits(ty.bits());
+        match taken.filter(|ty| ty.is_float() && fits(ty)) {
+            Some(ty) => self.float_read(e, ty),
+            None => e.float_load(),
+        }
     }
 
     /// The type a prototype states at a position: the integer word, or a float,
@@ -784,17 +842,17 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Reads a stack word that is no slot at the type its callee takes: a float
-    /// as its bits, or an integer as the float they are.
+    /// Reads a value at the type its reader takes: a float as its bits, or an
+    /// integer as the float they are.
     ///
     /// A value whose own type is not certain ([`Exec::text_ty`]) is itself.
     ///
     /// # Arguments
     ///
-    /// * `e` - The word.
+    /// * `e` - The value.
     /// * `ty` - The type taken.
     fn word_as(&self, e: Expr, ty: Ty) -> Expr {
-        let e = e.float_load_at(ty);
+        let e = e.float_lane_at(ty);
         match self.text_ty(&e, ty.bits()) {
             Some(from) if ty.is_float() && !from.is_float() => {
                 bitcast(mask(e, mask_bits(ty.bits())), ty)
@@ -804,8 +862,57 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The value a float `return` hands back, an integer load read as the float
-    /// the function returns ([`Ctx::ret_width`]).
+    /// Reads a value a vector register holds as the float an instruction, a call
+    /// or a `return` takes it for: an integer by its bits ([`Exec::word_as`]),
+    /// where C would convert the number.
+    ///
+    /// A value that may be a float ([`Exec::integer_text`]) is itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `ty` - The type read, an integer one changes nothing.
+    pub(super) fn float_read(&self, v: Expr, ty: Ty) -> Expr {
+        let v = v.float_lane_at(ty);
+        if ty.is_float() && self.integer_text(&v) {
+            self.word_as(v, ty)
+        } else {
+            v
+        }
+    }
+
+    /// Tells whether a value is certainly an integer in the text, with no float
+    /// among the operands of its operations: `movss` merges one into the bits it
+    /// keeps, and a register or a temporary no declaration types may hold one.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    pub(super) fn integer_text(&self, v: &Expr) -> bool {
+        match v {
+            Expr::Var(key @ (Key::Slot(_) | Key::Tmp(_))) => {
+                let own = !matches!(key, Key::Slot(o) if self.names().stack_param(*o).is_some());
+                own && self.ctx.declared.get(key).is_some_and(|ty| !ty.is_float())
+            }
+            Expr::Un(_, x) => !v.is_float() && self.integer_text(x),
+            Expr::Ternary(_, a, b) => self.integer_text(a) && self.integer_text(b),
+            Expr::Bin(op, l, r) => {
+                !op.is_float()
+                    && [l, r].into_iter().all(|x| match x.as_ref() {
+                        Expr::Bin(..)
+                        | Expr::Un(..)
+                        | Expr::Ternary(..)
+                        | Expr::Var(Key::Param(_)) => self.integer_text(x),
+                        x => !self.float_value(x),
+                    })
+            }
+            Expr::Helper(..) => false,
+            _ => self.integral(v),
+        }
+    }
+
+    /// The value a float `return` hands back, an integer read as the float the
+    /// function returns ([`Ctx::ret_width`]).
     ///
     /// [`Ctx::ret_width`]: crate::analysis::decompile::Ctx::ret_width
     ///
@@ -814,7 +921,7 @@ impl Exec<'_, '_> {
     /// * `v` - The value of the result register.
     pub(in crate::analysis::decompile) fn returned_load(&self, v: Expr) -> Expr {
         match self.ctx.ret_width {
-            Some(bits) => v.float_lane_at(Ty::from_size(usize::from(bits / 8), true)),
+            Some(bits) => self.float_read(v, Ty::from_size(usize::from(bits / 8), true)),
             None => v,
         }
     }
@@ -1284,7 +1391,7 @@ impl Exec<'_, '_> {
         }
         match (v, Self::mem_ty(instr)) {
             (Expr::Const(bits), ty @ (Ty::F32 | Ty::F64)) => Expr::FConst(bits, ty),
-            (v, _) => v,
+            (v, ty) => self.float_read(v, ty),
         }
     }
 

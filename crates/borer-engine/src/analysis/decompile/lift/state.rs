@@ -687,7 +687,7 @@ impl<'a> Exec<'_, 'a> {
     /// # Arguments
     ///
     /// * `v` - The value.
-    fn integral(&self, v: &Expr) -> bool {
+    pub(super) fn integral(&self, v: &Expr) -> bool {
         match v {
             Expr::Var(Key::Param(i)) => self.ctx.arg_floats & (1u8 << (*i).min(7)) == 0,
             _ => integer_bits(v),
@@ -1181,7 +1181,8 @@ impl<'a> Exec<'_, 'a> {
     /// stored as a float of its width is taken for an integer or an
     /// address copied through a float register, by the [`subnormal`]
     /// heuristic, and stored as the integer. A single stored as a quadword is
-    /// its bits ([`Exec::stored_quadword`]).
+    /// its bits ([`Exec::stored_quadword`]), and an integer a float register holds is
+    /// stored to memory as the integer ([`Exec::memory_ty`]).
     ///
     /// # Arguments
     ///

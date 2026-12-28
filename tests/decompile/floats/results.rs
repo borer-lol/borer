@@ -1186,22 +1186,12 @@ fn a_zero_extended_load_read_as_a_double_is_its_bits() {
     ];
     let text = runs_agree(&program64(&added), 0x1_4000_1000);
     assert!(text.contains(&format!("{BITS} + {BITS}")), "{text}");
-    let mut passed = vec![
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+    let reloaded = [
         0x8b, 0x01, // ASM: mov eax,[rcx]
         0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
         0xf2, 0x0f, 0x10, 0x4c, 0x24, 0x20, // ASM: movsd xmm1,[rsp+0x20]
-        0xe8, 0x0a, 0x00, 0x00, 0x00, // ASM: call 0x140001020
-        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
-        0xc3, // ASM: ret
     ];
-    passed.resize(0x20, 0xcc);
-    passed.extend([
-        0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1,xmm1
-        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
-        0xc3, // ASM: ret
-    ]);
-    let text = decompiled(&program64(&passed), 0x1_4000_1000);
+    let (text, _) = passed_a_float(&reloaded, &TAKES_A_DOUBLE);
     assert!(
         text.contains(&format!("sub_140001020(a1, {BITS})")),
         "{text}"
@@ -1233,4 +1223,209 @@ fn the_whole_register_of_a_float_is_its_bits_zero_extended() {
         text.contains("union { float from; uint32_t to; }"),
         "{text}"
     );
+}
+
+/// A function that adds the `double` it takes in `xmm1` to itself and stores it
+/// through its pointer.
+const TAKES_A_DOUBLE: [u8; 9] = [
+    0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1,xmm1
+    0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+    0xc3, // ASM: ret
+];
+
+/// Returns the text of a function that calls one at `0x140001020` with a pointer
+/// and a float, and the text of that one.
+///
+/// # Arguments
+///
+/// * `load` - The code that sets `xmm1`, at `0x140001004`.
+/// * `callee` - The code of the function called.
+fn passed_a_float(load: &[u8], callee: &[u8]) -> (String, String) {
+    let call = 0x20 - 4 - 5 - u8::try_from(load.len()).expect("a short load");
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp,0x28
+    code.extend_from_slice(load);
+    code.extend([
+        0xe8, call, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(callee);
+    let p = program64(&code);
+    (decompiled(&p, 0x1_4000_1000), decompiled(&p, 0x1_4000_1020))
+}
+
+/// An integer a register holds is passed to a callee that takes a `double` as
+/// the `double` its bits are: a 32-bit load zero-extended, which is no `float`,
+/// and a parameter.
+#[test]
+fn an_integer_register_is_passed_as_the_double_its_bits_are() {
+    let loaded = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x66, 0x48, 0x0f, 0x6e, 0xc8, // ASM: movq xmm1,rax
+    ];
+    let (load, _) = passed_a_float(&loaded, &TAKES_A_DOUBLE);
+    let bits = "((union { uint64_t from; double to; }){ .from = *(uint32_t*)a1 }).to";
+    assert!(
+        load.contains(&format!("sub_140001020(a1, {bits})")),
+        "{load}"
+    );
+    let moved = [0x66, 0x48, 0x0f, 0x6e, 0xca]; // ASM: movq xmm1,rdx
+    let (parameter, _) = passed_a_float(&moved, &TAKES_A_DOUBLE);
+    assert!(
+        parameter.contains("sub_140001020(a1, *(double*)&a2)"),
+        "{parameter}"
+    );
+}
+
+/// A callee that stores its argument whole tells no width, and its header says
+/// `float`. The 64 bits passed to it are not cut to 32.
+#[test]
+fn an_integer_register_is_not_cut_to_a_float_of_unknown_width() {
+    let moved = [0x66, 0x48, 0x0f, 0x6e, 0xca]; // ASM: movq xmm1,rdx
+    let stores = [0x0f, 0x13, 0x09, 0xc3]; // ASM: movlps [rcx],xmm1; ret
+    let (caller, callee) = passed_a_float(&moved, &stores);
+    assert!(callee.contains("float a2)"), "{callee}");
+    assert!(caller.contains("sub_140001020(a1, a2)"), "{caller}");
+}
+
+/// An integer returned or added as a float is the float its bits are, not the
+/// number converted: a parameter reloaded from the stack, a sum, a negation, a
+/// call's result and the low half `movd` moves.
+#[test]
+fn an_integer_read_as_a_float_is_its_bits() {
+    let mut call = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call 0x140001020
+        0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    call.resize(0x20, 0xcc);
+    call.extend([0x48, 0x8d, 0x41, 0x01, 0xc3]); // ASM: lea rax,[rcx+1]; ret
+    let cases: [(&[u8], &str); 5] = [
+        (
+            &[
+                0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+                0xf2, 0x0f, 0x10, 0x44, 0x24, 0x08, // ASM: movsd xmm0,[rsp+8]
+                0xc3, // ASM: ret
+            ],
+            "return *(double*)&a1;",
+        ),
+        (
+            &[
+                0x48, 0x8d, 0x04, 0x11, // ASM: lea rax,[rcx+rdx]
+                0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+                0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+                0xc3, // ASM: ret
+            ],
+            "double to; }){ .from = a1 + a2 }).to + ",
+        ),
+        (
+            &[
+                0x48, 0xf7, 0xd9, // ASM: neg rcx
+                0x66, 0x48, 0x0f, 0x6e, 0xc1, // ASM: movq xmm0,rcx
+                0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+                0xc3, // ASM: ret
+            ],
+            "double to; }){ .from = -a1 }).to + ",
+        ),
+        (
+            &[
+                0x66, 0x0f, 0x6e, 0xc1, // ASM: movd xmm0,ecx
+                0xf3, 0x0f, 0x58, 0xc0, // ASM: addss xmm0,xmm0
+                0xc3, // ASM: ret
+            ],
+            "float to; }){ .from = a1",
+        ),
+        (&call, "*(double*)&"),
+    ];
+    for (code, want) in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+/// A register declared a `double` takes an integer written out before a join by
+/// its bits.
+#[test]
+fn an_integer_written_to_a_double_register_is_its_bits() {
+    let code = [
+        0x66, 0x48, 0x0f, 0x6e, 0xc1, // ASM: movq xmm0,rcx
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x04, // ASM: je past the sum
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xf2, 0x0f, 0x59, 0xc0, // ASM: mulsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("*(double*)&a1"), "{text}");
+    assert!(
+        !text.contains("= a1;") && !text.contains("return a1;"),
+        "{text}"
+    );
+}
+
+/// `movsd` of an integer to memory stores the integer, where a `double` store
+/// would convert it.
+#[test]
+fn an_integer_stored_by_a_float_move_is_stored_as_the_integer() {
+    let code = [
+        0x66, 0x48, 0x0f, 0x6e, 0xc1, // ASM: movq xmm0,rcx
+        0xf2, 0x0f, 0x11, 0x02, // ASM: movsd [rdx],xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t*)a2 = a1;"), "{text}");
+}
+
+/// `movq` of a register that holds a `double` on one path and an integer's bits
+/// on the other stores the `double` it is declared.
+#[test]
+fn an_integer_store_of_a_double_register_is_the_double() {
+    let code = [
+        0x66, 0x48, 0x0f, 0x6e, 0xc1, // ASM: movq xmm0,rcx
+        0x4d, 0x85, 0xc0, // ASM: test r8,r8
+        0x74, 0x04, // ASM: je past the sum
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x66, 0x0f, 0xd6, 0x02, // ASM: movq [rdx],xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("*(double*)a2 = "), "{text}");
+}
+
+/// A truncated float whose zero-extended 32 bits a `double` reads is not
+/// sign-extended by the union that reads them.
+#[test]
+fn a_truncated_float_read_as_a_double_is_zero_extended() {
+    let text = decompiled(
+        &program64(&[
+            0xf3, 0x0f, 0x2c, 0xc0, // ASM: cvttss2si eax,xmm0
+            0x66, 0x48, 0x0f, 0x6e, 0xc0, // ASM: movq xmm0,rax
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    assert!(text.contains(".from = "), "{text}");
+    assert!(!text.contains(".from = (int32_t)a1 }"), "{text}");
+}
+
+/// `fld` of an integer sum pushed on the stack loads the `float` its bits are.
+#[test]
+fn an_integer_loaded_on_the_x87_stack_is_its_bits() {
+    let text = decompiled(
+        &super::program32(&[
+            0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+            0x03, 0x44, 0x24, 0x08, // ASM: add eax,[esp+8]
+            0x50, // ASM: push eax
+            0xd9, 0x04, 0x24, // ASM: fld dword [esp]
+            0x59, // ASM: pop ecx
+            0xc3, // ASM: ret
+        ]),
+        0x401_000,
+    );
+    assert!(text.contains("float to; }){ .from = "), "{text}");
 }

@@ -570,7 +570,7 @@ pub(in crate::analysis::decompile) fn shape(
         placement,
         stated_short: None,
         low_only: 0,
-        stack_types: BTreeMap::new(),
+        passed_types: BTreeMap::new(),
         float_mask: Some(floats),
     }
 }
