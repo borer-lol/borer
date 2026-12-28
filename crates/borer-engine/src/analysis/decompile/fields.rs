@@ -507,11 +507,10 @@ pub(super) fn offset_text(off: u64) -> String {
 /// was rewritten from: every line keeps its place but the layout lines,
 /// which are new.
 pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut seen: BTreeMap<&str, BTreeMap<i64, BTreeSet<&str>>> = BTreeMap::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut assigned: BTreeMap<&str, usize> = BTreeMap::new();
-    for line in &lines {
+    for line in text.lines() {
         if !line.starts_with("//") {
             for base in named_members(line) {
                 *counts.entry(base).or_default() += 1;
@@ -585,8 +584,10 @@ pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
         renames.push(((*base).to_owned(), format!(" + {base})"), above, below));
     }
     if renames.is_empty() {
-        return (text.to_owned(), LineMap::inserted(lines.len(), 0, 0));
+        let kept = LineMap::inserted(text.lines().count(), 0, 0);
+        return (text.to_owned(), kept);
     }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for line in &mut lines {
         for (base, swapped, names, below) in &renames {
             if !line.contains(base.as_str()) {
