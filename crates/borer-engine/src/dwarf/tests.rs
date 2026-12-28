@@ -501,7 +501,6 @@ fn a_name_past_the_end_of_the_walk_is_unread() {
         let typedefs = read(info, budget);
         assert_eq!(typedefs.meaning("ULONG"), Unread, "{budget:?} {info:?}");
         assert_eq!(typedefs.long(32), None, "{budget:?} {info:?}");
-        assert!(typedefs.long_unread(), "{budget:?} {info:?}");
     }
 }
 

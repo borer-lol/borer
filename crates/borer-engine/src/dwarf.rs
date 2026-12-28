@@ -2563,12 +2563,6 @@ impl Typedefs {
         }
     }
 
-    /// Tells whether the width of a `long` is not certain for want of an entry
-    /// the walk left out.
-    pub(crate) fn long_unread(&self) -> bool {
-        self.cut && self.long == Long::Unstated
-    }
-
     /// Returns each type a name stands for, to be spelled anew.
     pub(crate) fn spellings_mut(&mut self) -> impl Iterator<Item = &mut String> {
         (self.types.values_mut().flatten()).map(|definition| &mut definition.to)
