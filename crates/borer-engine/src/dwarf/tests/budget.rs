@@ -432,6 +432,38 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     assert!(debug.skipped > 0);
 }
 
+/// A reference into the middle of an entry names no type, in a unit whose
+/// entries were all taken.
+///
+/// The bytes from the third of the only type on read as a type named `b`.
+/// Abbreviations: 1 a base type, 2 a function with children, 3 a parameter
+/// without a name.
+#[test]
+fn a_reference_into_an_entry_names_no_type() {
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0x00, 0x00, 0x02, 0x2e, 0x01, 0x03,
+        0x08, 0x11, 0x01, 0x49, 0x13, 0x00, 0x00, 0x03, 0x05, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let dies = [
+        &b"\x01a\x01b\0\x04\x05"[..],
+        b"\x02f\0\x00\x10\0\0\0\0\0\0\x0d\0\0\0",
+        b"\x03\x0d\0\0\0\0",
+    ]
+    .concat();
+    let debug = read_in(&unit(&dies), &abbrev, &strings);
+    let f = &debug.subprograms[0];
+    assert_eq!(
+        (f.extent, f.parameters.len()),
+        (dwarf::Extent::ReturnUnread, 1)
+    );
+    assert_eq!((&f.return_type, &f.parameters[0].type_name), (&None, &None));
+    assert_eq!(debug.note(), None);
+}
+
 /// A type that cannot be read again, as the work is spent, takes no heap of one
 /// kept.
 #[test]

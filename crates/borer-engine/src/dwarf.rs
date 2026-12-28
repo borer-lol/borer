@@ -471,7 +471,7 @@ fn stated_at(unit: &[Walked], at: u64) -> Option<&Walked> {
 fn resolve_unit(
     unit: &mut [Walked],
     nodes: &mut BTreeMap<u64, TypeNode>,
-    read: &Reread<'_>,
+    read: Option<&Reread<'_>>,
     signed: bool,
     text: &mut Text,
 ) {
@@ -1312,8 +1312,8 @@ fn wraps(tag: u64) -> bool {
 /// none reads there or the work budget is spent.
 type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
 
-/// Adds the types a signature is spelled from to the unit's map, when the heap
-/// was spent as the walk passed them.
+/// Adds the types a signature is spelled from to the unit's map, when the walk
+/// had no room for them as it passed or did not reach them.
 ///
 /// A struct kept before gives its heap for one ([`Text::frees_type`]), so a
 /// program's own types, which stand after its headers', still name what its
@@ -1323,14 +1323,18 @@ type Reread<'a> = dyn Fn(u64, &mut Text) -> Option<(u64, Entry<'a>)> + 'a;
 ///
 /// * `nodes` - The unit's type entries, by section offset.
 /// * `at` - The type, or `None` for `void`.
-/// * `read` - Reads an entry of the unit again.
+/// * `read` - Reads an entry of the unit again, `None` for a unit whose entries
+///   were all taken: there a reference to no type is the file's own fault.
 /// * `text` - The walk's budgets.
 fn fetch_type(
     nodes: &mut BTreeMap<u64, TypeNode>,
     at: Option<u64>,
-    read: &Reread<'_>,
+    read: Option<&Reread<'_>>,
     text: &mut Text,
 ) {
+    let Some(read) = read else {
+        return;
+    };
     let mut next = at;
     for _ in 0..TYPE_DEPTH {
         let Some(at) = next else {
@@ -1363,7 +1367,7 @@ fn spell_parameters(
     out: &mut [Walked],
     unresolved: Vec<(usize, usize, Option<u64>)>,
     nodes: &mut BTreeMap<u64, TypeNode>,
-    read: &Reread<'_>,
+    read: Option<&Reread<'_>>,
     text: &mut Text,
 ) {
     for (owner, slot, type_ref) in unresolved {
@@ -1818,6 +1822,7 @@ fn read_in(
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
         let unit_base = u64::try_from(at_start).unwrap_or(0);
         let reserve = text.copy_left / 4;
+        let skipped = text.skipped;
         while !text.spent() && !c.done(end) {
             let here = from_usize(c.at);
             text.paces(info.len() - c.at, info.len());
@@ -1938,6 +1943,7 @@ fn read_in(
                 array_scopes.push((abbreviation.tag == TAG_ARRAY).then_some(here));
             }
         }
+        let partial = text.skipped > skipped || !c.done(end);
         end_scopes(&mut out, &open, &type_scopes, text);
         let read = |at: u64, text: &mut Text| {
             let at = usize::try_from(at).ok().filter(|at| *at >= entries)?;
@@ -1949,6 +1955,7 @@ fn read_in(
             shape.map(|shape| shape.tag).zip(entry).filter(|_| paid)
         };
         let read: &Reread<'_> = &read;
+        let read = partial.then_some(read);
         resolve_unit(&mut out[first..], &mut nodes, read, signed, text);
         collect_typedefs(&nodes, text, &mut typedefs);
         spell_parameters(&mut out, unresolved_params, &mut nodes, read, text);
