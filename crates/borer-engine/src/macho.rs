@@ -899,12 +899,10 @@ fn image<'a>(
         ));
     }
 
-    let mut named_slots: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut named_slots: BTreeMap<u32, usize> = BTreeMap::new();
     for b in &relocs.binds {
-        let (Some(import), slots) = (
-            relocs.imports.get(b.import),
-            named_slots.entry(b.import).or_default(),
-        ) else {
+        let (Some(import), slots) = (relocs.import(b), named_slots.entry(b.import).or_default())
+        else {
             continue;
         };
         let name = plain(&import.name);

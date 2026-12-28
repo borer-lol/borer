@@ -23,20 +23,19 @@
 //! `ARM64E_FIRMWARE`) and the kernel cache ones (`64_KERNEL_CACHE`,
 //! `X86_64_KERNEL_CACHE`); the 32-bit formats, the shared cache's and the
 //! segmented one are refused. A chain that leaves its segment, runs into a
-//! word a chain walked already, or comes past the cap is cut there and
-//! counted as refused, so a hostile table costs a bounded walk, never a
-//! panic or a hang.
+//! word a chain walked already, or comes past as many fixups as the file has
+//! words is cut there and counted as refused, so a hostile table costs a
+//! bounded walk, never a panic or a hang.
 
 use std::collections::BTreeMap;
 
 use goblin::mach::MachO;
 use goblin::mach::load_command::CommandVariant;
 
-use crate::fxmap::FxHashSet;
 use crate::macho::uleb;
 use crate::num::{u16_le, u32_le, u64_le};
 use crate::program::Section;
-use crate::reloc::{Bind, Claims, ENTRIES_MAX, Import, Relocs, Signing, Table};
+use crate::reloc::{Bind, Claims, Import, Relocs, Signing, Table};
 use crate::text::{Names, OUTSIDE_MAX, head};
 
 /// `DYLD_CHAINED_PTR_START_NONE`: a page no chain starts in.
@@ -44,6 +43,8 @@ const START_NONE: u16 = 0xffff;
 /// `DYLD_CHAINED_PTR_START_MULTI`: a page whose chains start in a list,
 /// which only the 32-bit formats use.
 const START_MULTI: u16 = 0x8000;
+/// Most entries read of an imports table.
+const IMPORTS_MAX: usize = 1 << 20;
 /// Longest import name read.
 const NAME_MAX: usize = 4096;
 /// `REBASE_TYPE_POINTER` and `BIND_TYPE_POINTER`: a pointer-sized word.
@@ -335,6 +336,17 @@ fn name_at(data: &[u8], at: usize) -> Option<(String, usize)> {
     Some((cut.to_owned(), len))
 }
 
+/// How many fixups of each kind the tables hold, for the lists the image keeps.
+#[derive(Debug, Clone, Copy, Default)]
+struct Counts {
+    /// Words rebased.
+    rebases: usize,
+    /// Slots bound.
+    binds: usize,
+    /// Words the loader signs.
+    signed: usize,
+}
+
 /// The fixups one image claims, gathered before they settle.
 struct Walk<'a, 'n> {
     /// The whole file.
@@ -353,24 +365,45 @@ struct Walk<'a, 'n> {
     binds: Vec<Bind>,
     /// How the loader signs the words claimed, by slot.
     signed: Vec<(u64, Signing)>,
-    /// Every word a chain walked or an opcode bind named: a chain running
-    /// into one is cut there, and a rebase of a slot a lazy bind names
-    /// (every lazy pointer is both, holding its stub helper until bound)
-    /// leaves the slot to the bind.
-    taken: FxHashSet<u64>,
+    /// The fixups met so far by a pass that only counts them, `None` in the one that
+    /// claims them ([`Walk::twice`]).
+    counts: Option<Counts>,
     /// The imports named so far.
     imports: Vec<Import>,
     /// Each import's index in [`Walk::imports`], keyed by raw name SHA-256,
     /// library ordinal and weak flag so repeated binds share one slot even
     /// after [`Walk::names`] replaces names with placeholders.
-    interned: BTreeMap<([u8; 32], i64, bool), usize>,
+    interned: BTreeMap<([u8; 32], i64, bool), u32>,
     /// Entries refused.
     refused: usize,
-    /// Fixups left to read, claimed or refused, before the cap.
+    /// Fixups left to read, claimed or refused, before as many as the file has words.
     fuel: usize,
 }
 
 impl Walk<'_, '_> {
+    /// Runs a pass over the fixups to count them, then again to claim them, so the
+    /// lists are made at their length and never copied as they grow.
+    ///
+    /// # Arguments
+    ///
+    /// * `pass` - Reads the fixups.
+    ///
+    /// # Returns
+    ///
+    /// What the second pass returns.
+    fn twice<T>(&mut self, pass: impl Fn(&mut Self) -> T) -> T {
+        let before = (self.refused, self.fuel);
+        self.counts = Some(Counts::default());
+        pass(self);
+        (self.refused, self.fuel) = before;
+        let counts = self.counts.take().unwrap_or_default();
+        let most = self.claims.words();
+        self.claims.reserve(counts.rebases);
+        self.binds.reserve_exact(counts.binds.min(most));
+        self.signed.reserve_exact(counts.signed.min(most));
+        pass(self)
+    }
+
     /// Spends one unit of fuel.
     ///
     /// # Returns
@@ -406,13 +439,16 @@ impl Walk<'_, '_> {
     ///
     /// # Returns
     ///
-    /// Its index in [`Walk::imports`].
-    fn intern(&mut self, name: &str, ordinal: i64, weak: bool) -> usize {
+    /// Its index in [`Walk::imports`], zero in a pass that only counts.
+    fn intern(&mut self, name: &str, ordinal: i64, weak: bool) -> u32 {
+        if self.counts.is_some() {
+            return 0;
+        }
         let key = (crate::hashing::sha256(name.as_bytes()), ordinal, weak);
         if let Some(&k) = self.interned.get(&key) {
             return k;
         }
-        let k = self.imports.len();
+        let k = u32::try_from(self.imports.len()).unwrap_or(u32::MAX);
         let before = self.names.cut();
         let kept = self.names.take_c_symbol(name);
         let replaced = self.names.cut() > before;
@@ -426,7 +462,7 @@ impl Walk<'_, '_> {
         k
     }
 
-    /// Claims one word.
+    /// Claims one word, or counts it.
     ///
     /// # Arguments
     ///
@@ -436,13 +472,14 @@ impl Walk<'_, '_> {
     /// * `bind` - The bind naming the slot, `None` for a rebase.
     /// * `auth` - How the loader signs it, `None` when it does not.
     fn claim(&mut self, va: u64, value: Option<u64>, bind: Option<Bind>, auth: Option<Signing>) {
-        let Some(held) = self.claims.held(va) else {
-            self.refused += 1;
-            return;
-        };
-        self.claims.claim(va, value.unwrap_or(held), bind.is_none());
-        self.binds.extend(bind);
-        self.signed.extend(auth.map(|a| (va, a)));
+        if let Some(counts) = &mut self.counts {
+            counts.rebases += usize::from(bind.is_none());
+            counts.binds += usize::from(bind.is_some());
+            counts.signed += usize::from(auth.is_some());
+        } else if self.claims.claim(va, value, bind.is_none()) {
+            self.binds.extend(bind);
+            self.signed.extend(auth.map(|a| (va, a)));
+        }
     }
 
     /// Walks one chain.
@@ -460,7 +497,7 @@ impl Walk<'_, '_> {
         segment: &Segment,
         start: u64,
         format: Format,
-        table: &[Option<(usize, i64)>],
+        table: &[Option<(u32, i64)>],
     ) {
         let mut va = start;
         loop {
@@ -474,7 +511,7 @@ impl Walk<'_, '_> {
                 self.refused += 1;
                 return;
             };
-            if !self.taken.insert(va) {
+            if self.claims.taken(va) {
                 self.refused += 1;
                 return;
             }
@@ -553,6 +590,27 @@ impl Walk<'_, '_> {
             return None;
         };
         let table = self.import_table(data, imports, symbols, count, kind, packed);
+        self.twice(|walk| walk.chains(data, starts, &table))
+    }
+
+    /// Walks the chains the page tables of a chained fixups payload start.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - The payload.
+    /// * `starts` - Where its `dyld_chained_starts_in_image` is.
+    /// * `table` - The imports table ([`Walk::chain`]).
+    ///
+    /// # Returns
+    ///
+    /// The name of the first pointer format read, `None` when no segment
+    /// holds a chain.
+    fn chains(
+        &mut self,
+        data: &[u8],
+        starts: usize,
+        table: &[Option<(u32, i64)>],
+    ) -> Option<&'static str> {
         let mut first = None;
         let Some(segments) = field_at(data, starts) else {
             self.refused += 1;
@@ -575,7 +633,7 @@ impl Walk<'_, '_> {
                 self.refused += 1;
                 continue;
             };
-            if let Some(name) = self.segment_chains(data, at, i, &table) {
+            if let Some(name) = self.segment_chains(data, at, i, table) {
                 first.get_or_insert(name);
             }
         }
@@ -608,7 +666,7 @@ impl Walk<'_, '_> {
         count: usize,
         kind: usize,
         packed: usize,
-    ) -> Vec<Option<(usize, i64)>> {
+    ) -> Vec<Option<(u32, i64)>> {
         let size = match kind {
             1 => 4,
             2 => 8,
@@ -620,7 +678,7 @@ impl Walk<'_, '_> {
         };
         let held = count
             .min(data.len().saturating_sub(at) / size)
-            .min(ENTRIES_MAX);
+            .min(IMPORTS_MAX);
         self.refused += usize::from(held < count);
         let mut out = Vec::with_capacity(held);
         let mut recent = [None; 64];
@@ -693,7 +751,7 @@ impl Walk<'_, '_> {
         data: &[u8],
         at: usize,
         index: usize,
-        table: &[Option<(usize, i64)>],
+        table: &[Option<(u32, i64)>],
     ) -> Option<&'static str> {
         let header = (
             u16_le(data, at.saturating_add(4)),
@@ -775,7 +833,8 @@ impl Walk<'_, '_> {
         Some(name)
     }
 
-    /// Runs an `LC_DYLD_INFO` rebase program.
+    /// Runs an `LC_DYLD_INFO` rebase program, which leaves a slot a bind names to the
+    /// bind: every lazy pointer is both, holding its stub helper until bound.
     ///
     /// # Arguments
     ///
@@ -850,7 +909,7 @@ impl Walk<'_, '_> {
                 let va = segment.map(|s| s.vmaddr.wrapping_add(off));
                 match (segment, va) {
                     (Some(s), Some(va)) if s.file_off(va, word).is_some() => {
-                        if kind == TYPE_POINTER && !self.taken.contains(&va) {
+                        if kind == TYPE_POINTER && !self.claims.taken(va) {
                             self.claim(va, None, None, None);
                         }
                     }
@@ -869,7 +928,7 @@ impl Walk<'_, '_> {
     /// * `import` - Index in [`Walk::imports`].
     /// * `addend` - Signed addend added to the import's address.
     /// * `lazy` - Whether the slot comes from the lazy bind program.
-    fn bind_slot(&mut self, va: u64, import: usize, addend: i64, lazy: bool) {
+    fn bind_slot(&mut self, va: u64, import: u32, addend: i64, lazy: bool) {
         let b = Bind {
             slot: va,
             import,
@@ -990,7 +1049,7 @@ impl Walk<'_, '_> {
                             && self.known(ordinal) =>
                     {
                         let va = s.vmaddr.wrapping_add(off);
-                        if kind == TYPE_POINTER && self.taken.insert(va) {
+                        if kind == TYPE_POINTER && !self.claims.taken(va) {
                             let idx = *import.get_or_insert_with(|| self.intern(n, ordinal, weak));
                             self.bind_slot(va, idx, addend, lazy);
                         }
@@ -1090,20 +1149,22 @@ pub(crate) fn read(
         })
         .collect();
     let word: u64 = if m.is_64 { 8 } else { 4 };
+    let pic = m.header.flags & MH_PIE != 0 || SLID.contains(&m.header.filetype);
+    let claims = Claims::new(file, sections, word, pic);
     let mut walk = Walk {
         file,
         segments: &segments,
         base: image_base,
         libraries: m.libs.len().saturating_sub(1),
         names,
-        claims: Claims::new(file, sections, word),
+        fuel: claims.words(),
+        claims,
         binds: Vec::new(),
         signed: Vec::new(),
-        taken: FxHashSet::default(),
+        counts: None,
         imports: Vec::new(),
         interned: BTreeMap::new(),
         refused: 0,
-        fuel: ENTRIES_MAX,
     };
     let chained = m.load_commands.iter().find_map(|lc| match &lc.command {
         CommandVariant::DyldChainedFixups(c) => Some((c.dataoff, c.datasize)),
@@ -1125,20 +1186,19 @@ pub(crate) fn read(
         };
         Some(Table::Chained(format.unwrap_or(NO_FORMAT)))
     } else if let Some(data) = chain_starts {
-        Some(Table::Chained(
-            walk.section_chains(data).unwrap_or(NO_FORMAT),
-        ))
+        let format = walk.twice(|walk| walk.section_chains(data));
+        Some(Table::Chained(format.unwrap_or(NO_FORMAT)))
     } else if let Some(d) = info {
         for (off, size, lazy) in [
             (d.bind_off, d.bind_size, false),
             (d.lazy_bind_off, d.lazy_bind_size, true),
         ] {
             if let Some(program) = linkedit(file, base, off, size) {
-                walk.binds(program, word, lazy);
+                walk.twice(|walk| walk.binds(program, word, lazy));
             }
         }
         if let Some(program) = linkedit(file, base, d.rebase_off, d.rebase_size) {
-            walk.rebases(program, word);
+            walk.twice(|walk| walk.rebases(program, word));
         }
         Some(Table::Opcodes)
     } else {
@@ -1151,10 +1211,9 @@ pub(crate) fn read(
     relocs.table = table;
     relocs.refused = walk.refused;
     relocs.imports = walk.imports;
-    let pic = m.header.flags & MH_PIE != 0 || SLID.contains(&m.header.filetype);
     relocs.binds = walk.binds;
     relocs.signed = walk.signed;
-    walk.claims.settle(pic, &mut relocs);
+    walk.claims.settle(&mut relocs);
     relocs
 }
 
@@ -1173,14 +1232,14 @@ fn repeated_import_words_keep_their_addends_and_weak_flags() {
         base: 0,
         libraries: 1,
         names: &mut names,
-        claims: Claims::new(&[], &[], 8),
+        claims: Claims::new(&[], &[], 8, false),
         binds: Vec::new(),
         signed: Vec::new(),
-        taken: FxHashSet::default(),
+        counts: None,
         imports: Vec::new(),
         interned: BTreeMap::new(),
         refused: 0,
-        fuel: ENTRIES_MAX,
+        fuel: 0,
     };
     let mut data = Vec::new();
     for (word, addend) in [(1u32, 4i32), (1, -8), (0x101, 2), (2, 0), (2, 1)] {

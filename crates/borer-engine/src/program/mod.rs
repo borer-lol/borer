@@ -1756,7 +1756,7 @@ impl Program {
     ///
     /// The fixed-up words' addresses in address order, each once; empty for
     /// any other file or one with no relocations. An ELF's and a Mach-O's
-    /// are capped where [`crate::reloc`] reads them. A PE's need no cap: each
+    /// share no byte of the file ([`crate::reloc`]). A PE's need no cap: each
     /// takes two bytes of its table and only a word the file's bytes hold
     /// counts, so the file's size bounds them; a PE word whose address would
     /// pass the top of the address space ([`rva_to_va`]) or that no file
