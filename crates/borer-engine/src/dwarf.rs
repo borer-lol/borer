@@ -471,6 +471,10 @@ fn resolve_unit(
     }
     for f in unit.iter_mut() {
         if let Returning::At(ty) = f.returns {
+            if ty.is_none() {
+                f.returns = Returning::Is(None);
+                continue;
+            }
             let stated = f.defined && f.extent == Extent::Whole && text.has_copy();
             let spelled = stated.then(|| spell(nodes, ty, text)).flatten();
             if let Some(spelled) = spelled.filter(|t| t == "void" || text.copy(t.len())) {
