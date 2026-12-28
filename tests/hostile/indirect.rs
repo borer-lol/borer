@@ -731,6 +731,77 @@ fn a_function_whose_table_is_over_its_cap_may_return() {
     assert!(a.unread_tables.is_empty(), "{:x?}", a.unread_tables);
 }
 
+/// Handler thunks of 32-bit code that all name one `FuncInfo` read no more of
+/// it together than the file has room for, and the functions past that are told.
+///
+/// Each of 2,000 functions pushes a thunk of its own. The record states 4,096
+/// states, or 512 try blocks of 63 catches, and each thunk read them again.
+#[test]
+fn thunks_sharing_a_func_info_read_it_within_a_bound() {
+    const THUNKS: u32 = 2_000;
+    const CODE: u32 = 0x1000;
+    const HANDLER: u32 = CODE;
+    const FUNCLET: u32 = CODE + 0x10;
+    const FIRST: u32 = CODE + 0x20;
+    const PARENTS: u32 = FIRST + THUNKS * 0x10;
+    const INFO: u32 = 0x10_0000;
+    let _held = serial();
+    for (states, blocks, whole) in [(4_096u32, 0u32, 16), (0, 512, 2)] {
+        let map = INFO + 0x20;
+        let tries = map + states * 8;
+        let catches = tries + blocks * 20;
+        let mut info = vec![0x1993_0522, states, map, blocks, tries, 0, 0, 0];
+        info.extend([u32::MAX, FUNCLET].repeat(usize::try_from(states).expect("fits")));
+        info.extend([0, 0, 0, 63, catches].repeat(usize::try_from(blocks).expect("fits")));
+        info.extend([0, 0, 0, FUNCLET].repeat(63));
+        let mut bytes = vec![0xc3; 0x20]; // ASM: ret
+        for k in 0..THUNKS {
+            let after = FIRST + k * 0x10 + 10;
+            bytes.push(0xb8); // ASM: mov eax, INFO
+            bytes.extend(INFO.to_le_bytes());
+            bytes.push(0xe9); // ASM: jmp HANDLER
+            bytes.extend(HANDLER.wrapping_sub(after).to_le_bytes());
+            bytes.extend([0xcc; 6]); // ASM: int3
+        }
+        for k in 0..THUNKS {
+            bytes.push(0x68); // ASM: push thunk
+            bytes.extend((FIRST + k * 0x10).to_le_bytes());
+            bytes.extend([0x58, 0xc3, 0xcc]); // ASM: pop eax; ret; int3
+        }
+        let code = u64::try_from(bytes.len()).expect("fits");
+        let size = u64::try_from(info.len() * 4).expect("fits");
+        bytes.extend(info.into_iter().flat_map(u32::to_le_bytes));
+        let sections = vec![
+            Section::mapped(".text", CODE.into(), 0, code, false, true),
+            Section::mapped(".rdata", INFO.into(), code, size, false, false),
+        ];
+        let mut p = Program::raw(bytes, Arch::X86, 0, Some(PARENTS.into()), sections);
+        let named = |name: String, addr: u32| Symbol {
+            name,
+            addr: addr.into(),
+            kind: SymbolKind::Local,
+        };
+        p.symbols = vec![
+            named("__CxxFrameHandler3".to_owned(), HANDLER),
+            named("undo".to_owned(), FUNCLET),
+        ];
+        for k in 0..THUNKS {
+            p.symbols
+                .push(named(format!("thunk_{k}"), FIRST + k * 0x10));
+            p.symbols
+                .push(named(format!("parent_{k}"), PARENTS + k * 8));
+        }
+        let a = Analysis::compute(&p);
+        let first = u64::from(PARENTS);
+        let last = first + u64::from(THUNKS - 1) * 8;
+        assert!(a.incomplete);
+        assert_eq!(a.unread_tables.len(), 2_000 - whole);
+        assert!(!a.unread_tables.contains(&first) && a.unread_tables.contains(&last));
+        let undo = a.function(FUNCLET.into()).and_then(|f| f.funclet);
+        assert_eq!(undo.map(|f| f.parent), Some(first));
+    }
+}
+
 /// A function with a handler the loader kept no record of may still catch, so
 /// its callers go on after the call.
 ///
