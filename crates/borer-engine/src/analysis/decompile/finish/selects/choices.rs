@@ -342,10 +342,10 @@ pub(super) fn with_values(
 
 /// Tells whether a test reads a value as it reads the variable that holds it.
 ///
-/// It does when C gives both one type, or when the variable's type holds every
-/// value it may take and no place the test reads it at tells the two types
-/// apart ([`Held::alike`]). A field the lifter named by its offset is a machine
-/// word where no layout line sizes it.
+/// It does when C gives both one type, or when no place the test reads it at
+/// tells the two types apart ([`Held::alike`]). A field that may be signed must
+/// read so whether it is or not. A field the lifter named by its offset is a
+/// machine word where no layout line sizes it.
 ///
 /// # Arguments
 ///
@@ -366,43 +366,42 @@ fn holds(
     value: &str,
 ) -> Option<bool> {
     let ty = declared.of(variable, ALL_BITS)?;
-    let named = |name: &str, field: Option<&str>| match field {
-        None => declared.of(name, ALL_BITS),
-        Some(field) => {
-            let spelled = format!("{name}->{field}");
-            let word = || field_offset(field).map(|_| CTy::int(declared.word, false));
-            let stated = || known.fields.get(&spelled).and_then(|ty| ctype(ty));
-            declared
-                .of(&spelled, ALL_BITS)
-                .or_else(stated)
-                .or_else(word)
-        }
-    };
-    let typed = |e: &Ast| type_of(e, declared.word, &named);
-    let Some((own, e)) = read(value).and_then(|e| Some((typed(&e)?, e))) else {
+    let Some(e) = read(value) else {
         return Some(false);
     };
-    if own == ty {
-        return Some(ty.is_ptr() || ty.base != Base::Opaque);
-    }
-    let ranges = Ranges {
-        word: declared.word,
-        typed: &typed,
-    };
-    let held = ranges.of(&e).and_then(|value| {
-        let read = value.convert(ty);
-        let whole = (read.bits, read.negative) == (value.bits, value.negative);
-        (integer(ty) && whole).then_some(Held {
+    let reads = word_positions(test, variable).len();
+    let test = read(test);
+    let same = |signed_or_not: usize| {
+        let named = |name: &str, field: Option<&str>| match field {
+            None => declared.of(name, ALL_BITS),
+            Some(field) => {
+                let spelled = format!("{name}->{field}");
+                let word = || field_offset(field).map(|_| CTy::int(declared.word, false));
+                let stated = || ctype(known.fields.get(&spelled)?.get(signed_or_not)?);
+                declared
+                    .of(&spelled, ALL_BITS)
+                    .or_else(stated)
+                    .or_else(word)
+            }
+        };
+        let typed = |e: &Ast| type_of(e, declared.word, &named);
+        if typed(&e) == Some(ty) {
+            return ty.is_ptr() || ty.base != Base::Opaque;
+        }
+        let ranges = Ranges {
+            word: declared.word,
+            typed: &typed,
+        };
+        let held = ranges.of(&e).filter(|_| integer(ty)).map(|value| Held {
             variable,
-            read,
+            read: value.convert(ty),
             value,
             ranges,
-        })
-    });
-    Some(held.is_some_and(|held| {
-        let reads = word_positions(test, variable).len();
-        read(test).is_some_and(|test| held.alike(&test) == reads)
-    }))
+        });
+        held.zip(test.as_ref())
+            .is_some_and(|(held, test)| held.alike(test) == reads)
+    };
+    Some([0, 1].into_iter().all(same))
 }
 
 /// The integers of a text, each with the range its expression bounds.
@@ -430,13 +429,13 @@ impl Ranges<'_> {
     }
 }
 
-/// A variable a test reads and the value it was set to, one number in two types.
+/// A variable a test reads and the value it was set to.
 struct Held<'a> {
     /// The variable.
     variable: &'a str,
-    /// The number as the variable has it.
+    /// The value as the variable has it.
     read: Typed,
-    /// The number as the value has it.
+    /// The value itself.
     value: Typed,
     /// The other integers of the test.
     ranges: Ranges<'a>,
@@ -445,8 +444,10 @@ struct Held<'a> {
 impl Held<'_> {
     /// Returns how many places of a test read the variable and its value alike.
     ///
-    /// Such a place takes only its truth, or compares it with an integer that
-    /// both types order the same way ([`agreeing`]).
+    /// Where the variable's type holds every value it may take, such a place
+    /// takes only its truth, or compares it with an integer both types order the
+    /// same way ([`agreeing`]). Two types of one width have the same bits, so a
+    /// truth is one in both, and so is an `==` that reads no more than these.
     ///
     /// # Arguments
     ///
@@ -454,6 +455,10 @@ impl Held<'_> {
     fn alike(&self, test: &Ast) -> usize {
         let is = |e: &Ast| matches!(e, Ast::Name(name) if name == self.variable);
         let word = self.ranges.word;
+        let whole = (self.read.bits, self.read.negative) == (self.value.bits, self.value.negative);
+        let width = |ty: CTy| ty.bits(word);
+        let bits = width(self.value.ty);
+        let level = width(self.read.ty) == bits;
         match test {
             Ast::Logic(_, l, r) => self.alike(l) + self.alike(r),
             Ast::Un(Un::LogNot, e) => self.alike(e),
@@ -468,11 +473,14 @@ impl Held<'_> {
                     let (l, r) = sides(self.read);
                     let was = computed_in(*op, l, r, word);
                     let (l, r) = sides(self.value);
-                    agreeing(*op, was, l, r, word) == ALL_BITS
+                    let now = computed_in(*op, l, r, word);
+                    let equated = level && matches!(op, Bin::Eq | Bin::Ne);
+                    equated && [was, now].map(width) == [bits; 2]
+                        || whole && agreeing(*op, was, l, r, word) == ALL_BITS
                 });
                 usize::from(same)
             }
-            e => usize::from(is(e)),
+            e => usize::from(is(e) && (whole || level)),
         }
     }
 }

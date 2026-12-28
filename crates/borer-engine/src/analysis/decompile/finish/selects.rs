@@ -214,9 +214,9 @@ pub(super) struct Known<'a> {
     /// The helpers' names a function of the image holds, whose calls are no
     /// helper's.
     pub(super) taken: &'a [&'a str],
-    /// The C types of the fields no line of the text types
-    /// ([`FieldReads::own`]).
-    pub(super) fields: &'a BTreeMap<String, &'static str>,
+    /// The C types the fields no line of the text types may have
+    /// ([`FieldReads::types`]).
+    pub(super) fields: &'a BTreeMap<String, SignedOrNot>,
 }
 
 /// One rule of [`select_statements`].

@@ -407,6 +407,98 @@ fn a_value_both_types_compare_alike_takes_no_cast() {
             "var1 > 5 && var1 - 5 < 3",
             "((uint32_t)(*(uint8_t*)a1)) > 5 && ((uint32_t)(*(uint8_t*)a1)) - 5 < 3",
         ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "(uint8_t)var1 == 5",
+            "(uint8_t)((uint32_t)(*(uint8_t*)a1)) == 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1",
+            "!(var1 > 5)",
+            "!((*(uint8_t*)a1) > 5)",
+        ),
+    ] {
+        assert_nested(ty, value, test, want);
+    }
+}
+
+/// What an expression can come to decides whether its variable's type shows: a
+/// sum that wraps, a difference below zero, a shift by a known count or not.
+#[test]
+fn a_computed_value_is_tested_by_its_range() {
+    for (ty, value, test, want) in [
+        (
+            "uint64_t",
+            "*(uint32_t*)a1 + *(uint32_t*)a2",
+            "var1 > 5",
+            "(*(uint32_t*)a1 + *(uint32_t*)a2) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(int32_t*)a1 + *(int32_t*)a2",
+            "var1 > 5",
+            "((uint32_t)(*(int32_t*)a1 + *(int32_t*)a2)) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1 - *(uint8_t*)a2",
+            "var1 > 5",
+            "((uint32_t)(*(uint8_t*)a1 - *(uint8_t*)a2)) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1 << 4",
+            "var1 > 5",
+            "(*(uint8_t*)a1 << 4) > 5",
+        ),
+        (
+            "uint32_t",
+            "*(uint8_t*)a1 << a3",
+            "var1 > 5",
+            "((uint32_t)(*(uint8_t*)a1 << a3)) > 5",
+        ),
+    ] {
+        assert_nested(ty, value, test, want);
+    }
+}
+
+/// An `==` at the width of a value and its variable takes the bits of both, not
+/// the sign. A wider one, or a narrower value, shows it.
+#[test]
+fn an_equality_at_one_width_takes_no_cast() {
+    for (ty, value, test, want) in [
+        (
+            "uint32_t",
+            "*(int32_t*)a1",
+            "var1 == 5",
+            "(*(int32_t*)a1) == 5",
+        ),
+        (
+            "int32_t",
+            "*(uint32_t*)a1",
+            "0xffffffff != var1",
+            "0xffffffff != (*(uint32_t*)a1)",
+        ),
+        (
+            "uint32_t",
+            "*(int32_t*)a1",
+            "var1 == a3",
+            "((uint32_t)(*(int32_t*)a1)) == a3",
+        ),
+        (
+            "uint64_t",
+            "*(int32_t*)a1",
+            "var1 == 5",
+            "((uint64_t)(*(int32_t*)a1)) == 5",
+        ),
+        (
+            "uint16_t",
+            "*(int16_t*)a1",
+            "var1 == 5",
+            "((uint16_t)(*(int16_t*)a1)) == 5",
+        ),
     ] {
         assert_nested(ty, value, test, want);
     }

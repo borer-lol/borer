@@ -204,7 +204,7 @@ pub(super) fn polish_skipping(
         let known = selects::Known {
             word,
             taken: &taken,
-            fields: &shown.fields.own,
+            fields: &shown.fields.types,
         };
         selects::select_statements(t, &known)
     });

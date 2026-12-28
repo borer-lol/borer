@@ -9,7 +9,7 @@ mod lower;
 mod signs;
 
 pub(super) use lower::{field_offset, lower_layouts};
-pub(super) use signs::{FieldReads, drop_sign_casts, field_reads, name_bytes};
+pub(super) use signs::{FieldReads, SignedOrNot, drop_sign_casts, field_reads, name_bytes};
 use signs::{Naming, naming};
 use std::ops::Range;
 

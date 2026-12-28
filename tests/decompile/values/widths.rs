@@ -1240,6 +1240,8 @@ fn a_field_moved_into_a_test_is_read_as_its_variable() {
     ordered[18] = 0x7e; // ASM: jle 0x1b
     let mut counted = tested.clone();
     counted[10] = 0x10; // ASM: mov eax,[rcx+0x10]
+    let mut equal = tested.clone();
+    equal[18] = 0x75; // ASM: jne 0x1b
     let numbered = "uint32_t f(Item *a1, uint32_t a2)";
     let named = "uint32_t f(Item *item, uint32_t other)";
     for (proto, code, want) in [
@@ -1253,6 +1255,7 @@ fn a_field_moved_into_a_test_is_read_as_its_variable() {
             &ordered,
             "if (a2 != 0 && ((int32_t)a1->kind) > 5) {",
         ),
+        (numbered, &equal, "if (a2 != 0 && a1->kind == 5) {"),
         (numbered, &counted, "if (a2 != 0 && a1->hits > 5) {"),
         (named, &counted, "if (other != 0 && item->hits > 5) {"),
     ] {
