@@ -13,8 +13,8 @@ use super::*;
 ///
 /// The words pushed are followed from the entry of a 32-bit function for as
 /// long as each is known: up to a block that goes on two ways, a call that does
-/// not state what it takes and pops, or an instruction that writes the stack,
-/// takes its address or moves the pointer by an unknown amount. Only an
+/// not state for certain what it takes and pops, or an instruction that writes
+/// the stack, takes its address or moves the pointer by an unknown amount. Only an
 /// import's prototype proves the callee takes the word: a function of the image
 /// may pop a word it never reads, which a caller fills with any register.
 ///
@@ -57,11 +57,13 @@ pub(super) fn pushed_ahead(
             i.flow_control(),
             FlowControl::Call | FlowControl::IndirectCall
         ) {
-            let Some(takes) = call_stack_arity(ctx, &i) else {
+            let import = lift::import_prototype(ctx, lift::static_target(&i));
+            let Some(takes) = call_stack_arity(ctx, &i).filter(|_| import.is_none_or(|p| p.sized))
+            else {
                 break;
             };
             let passed = words.pass(takes);
-            if lift::import_prototype(ctx, lift::static_target(&i)).is_some() {
+            if import.is_some() {
                 taken.extend(passed);
             }
             written.extend(abi::FASTCALL_X86.args);

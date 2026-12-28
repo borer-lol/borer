@@ -54,6 +54,10 @@ pub struct Prototype {
     /// How many of the declared parameters a 32-bit `__fastcall` takes in
     /// `ecx` and `edx`, `this` not counted.
     pub registers: u8,
+    /// Whether the stack words of a 32-bit call are certain: no class passes
+    /// or comes back by value, whose size nothing here states, and no mangled
+    /// name lists a parameter of two words, which it counts as one.
+    pub sized: bool,
     /// Who pops its stack arguments on return.
     pub pops: Pops,
     /// The callee returns a class by value, through a pointer the caller
@@ -186,6 +190,7 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
         this,
         registers,
+        sized: !hidden_return && fixed.iter().all(|t| one_word(t)),
         pops: if matches!(
             conv,
             CallingConv::Thiscall
@@ -289,6 +294,7 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
         params,
         this: false,
         registers: 0,
+        sized: true,
         pops,
         hidden_return: false,
         variadic,
@@ -420,6 +426,7 @@ mod tests {
                 params: p,
                 this: t,
                 registers: 0,
+                sized: !h,
                 pops: if c { Pops::Callee } else { Pops::Caller },
                 hidden_return: h,
                 variadic: false,
@@ -482,6 +489,21 @@ mod tests {
             let p = msvc_prototype(name).expect(name);
             let counted = (p.register_params(), p.stack_params(), p.arguments(32));
             assert_eq!(counted, (registers, stack, arguments), "{name}");
+        }
+    }
+
+    /// The stack words of a class by value, given or returned, and of a
+    /// parameter of two words are not certain.
+    #[test]
+    fn a_mangled_name_tells_whether_its_stack_words_are_certain() {
+        for (name, sized) in [
+            ("?bar@@YGHHH@Z", true),
+            ("?bar@@YGHHPAUtag@@@Z", true),
+            ("?bar@@YGHHUtag@@@Z", false),
+            ("?get@@YG?AUP@@H@Z", false),
+            ("?bar@@YGHN@Z", false),
+        ] {
+            assert_eq!(msvc_prototype(name).map(|p| p.sized), Some(sized), "{name}");
         }
     }
 

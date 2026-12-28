@@ -38,7 +38,7 @@ use super::*;
 use crate::analysis::decompile::lanes::{self, Taken};
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::decompile::unit::implementation_named;
-use crate::analysis::protos::{CallConv, Proto, VarKey};
+use crate::analysis::protos::{CType, CallConv, Proto, VarKey};
 use crate::analysis::prototypes::{Pops, Prototype, fastcall_registers};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
@@ -685,9 +685,11 @@ pub(in crate::analysis::decompile) fn library_prototype(
     } else {
         0
     };
+    let counted = passed(&passes, bitness, pops, decl.variadic);
     Prototype {
         registers,
-        ..passed(&passes, bitness, pops, decl.variadic)
+        sized: counted.sized && typelib::pass_of(decl.ret, word, format).is_some(),
+        ..counted
     }
 }
 
@@ -740,7 +742,12 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         Pops::Callee if passes.contains(&None) => Pops::Unstated,
         Pops::Callee | Pops::Caller | Pops::Unstated => pops,
     };
-    Some(passed(&passes, bitness, pops, stated.variadic))
+    let counted = passed(&passes, bitness, pops, stated.variadic);
+    let result = |ty: &CType| ty.pass(types, word, format).is_some();
+    Some(Prototype {
+        sized: counted.sized && stated.ret.as_ref().is_none_or(result),
+        ..counted
+    })
 }
 
 /// Counts what a call passes for parameters that pass so.
@@ -771,6 +778,7 @@ fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> 
         params: u8::try_from(params).unwrap_or(u8::MAX),
         this: false,
         registers: 0,
+        sized: !passes.contains(&None),
         pops,
         hidden_return: false,
         variadic,

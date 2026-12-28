@@ -127,3 +127,18 @@ fn a_fastcall_import_takes_no_pushed_word() {
     ];
     takes_nothing("?baz@@YIHH@Z", &entry, &[]);
 }
+
+/// How many words a class takes by value, and whether one comes back through a
+/// pointer, is not known, so neither proves that the pushed word is taken.
+#[test]
+fn an_import_with_a_class_by_value_proves_no_pushed_word() {
+    let entry = [
+        0x51, // ASM: push ecx
+        0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0xc3, // ASM: ret
+    ];
+    takes_nothing("?bar@@YGHHUtag@@@Z", &entry, &[]);
+    takes_nothing("?get@@YG?AUP@@H@Z", &entry, &[]);
+}
