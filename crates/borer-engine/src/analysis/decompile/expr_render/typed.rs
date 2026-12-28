@@ -144,6 +144,26 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
     }
 }
 
+/// Returns the operand of a helper C picks by its argument's type, cast to the
+/// operation's width where that type is narrower.
+///
+/// `tzcnt` of a zero `uint8_t` is 8, where the machine that extended the byte
+/// counts 32.
+///
+/// # Arguments
+///
+/// * `e` - The operand.
+/// * `bits` - The operation's width.
+pub(in crate::analysis::decompile) fn extended(e: Expr, bits: u8) -> Expr {
+    let ty = typed(&e, true, None).ty;
+    let narrow = ty.bits(bits).is_some_and(|width| width < bits);
+    if narrow && !e.is_float() && !matches!(e, Expr::Const(_)) {
+        IntCast::Zext.cast(e, Ty::from_bits(bits))
+    } else {
+        e
+    }
+}
+
 /// Returns any unsigned integer of a width.
 ///
 /// # Arguments

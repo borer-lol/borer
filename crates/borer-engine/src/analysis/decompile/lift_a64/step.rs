@@ -15,8 +15,9 @@
 use super::super::expr::{
     Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
+use super::super::expr_render::extended;
 use super::super::helper::Helper;
-use super::super::lift::bits::{extended, subtrahend, whole};
+use super::super::lift::bits::{subtrahend, whole};
 use super::flags::{self, holds, next_reader};
 use super::float::{packed_name, vector_immediate, vreg};
 use super::{Lift, low, low64, vector, width8};
