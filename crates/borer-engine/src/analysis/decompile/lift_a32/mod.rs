@@ -504,6 +504,9 @@ impl Lift<'_, '_> {
     /// resolved, a tail call through a table of functions, else a computed
     /// `goto`.
     ///
+    /// A tail call gives the stack back first, so a jump made with the stack
+    /// pointer anywhere but where the function found it is none.
+    ///
     /// # Arguments
     ///
     /// * `i` - The jump.
@@ -552,7 +555,9 @@ impl Lift<'_, '_> {
             return self.unmodeled(i);
         };
         let entries = self.ex.function_table(&target);
-        if let Some(like) = self.ex.table_callee(&entries, |e| self.arg_keys(e)) {
+        if self.ex.env.sp == Some(0)
+            && let Some(like) = self.ex.table_callee(&entries, |e| self.arg_keys(e))
+        {
             return self.tail_call(Callee::Through(target), like);
         }
         if self.ex.emit {

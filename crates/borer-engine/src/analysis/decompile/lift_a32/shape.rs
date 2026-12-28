@@ -21,7 +21,7 @@ use super::call::named_syscall;
 use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
-    Block, Cond, DpKind, Flow, Index, Insn, Offset, Op as AOp, Operand, PC, Reg, SP,
+    Addr, Block, Cond, DpKind, Flow, Index, Insn, LR, Offset, Op as AOp, Operand, PC, Reg, SP,
 };
 use crate::program::Program;
 
@@ -231,6 +231,157 @@ fn forwarded(ctx: &Ctx<'_>, target: Option<u64>) -> Vec<Reg> {
     walk(&fctx, &code, &succs, entry, false)
         .into_iter()
         .collect()
+}
+
+/// Most functions [`stands_alone`] follows a chain of tail calls through.
+const TAILS_MAX: usize = 4;
+
+/// The flags in the set [`held`] makes, above every register.
+const FLAGS_HELD: u128 = 1 << 64;
+
+/// Returns the bits of a register in a set of them, a double's being those of
+/// its two singles.
+///
+/// # Arguments
+///
+/// * `r` - The register.
+fn held(r: Reg) -> u128 {
+    let (bits, at): (u128, u32) = match r {
+        Reg::R(n) => (1, u32::from(n)),
+        Reg::S(n) => (1, 16 + u32::from(n)),
+        Reg::D(n) if n < 16 => (3, 16 + 2 * u32::from(n)),
+        Reg::D(n) => (1, 32 + u32::from(n)),
+    };
+    bits.checked_shl(at).unwrap_or(0)
+}
+
+/// Reads one instruction of [`stands_alone`]'s walk.
+///
+/// A store on the stack of a register the function preserves saves it, and a
+/// return reads the link register: neither takes a value from the caller.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+/// * `given` - What holds a value a caller passes or the function wrote.
+///
+/// # Returns
+///
+/// The set after it, or `None` when it reads something outside the set.
+fn given_after(i: &Insn, given: u128) -> Option<u128> {
+    let regs = i.registers();
+    let stores = matches!(
+        i.op,
+        AOp::Stm { rn: SP, .. }
+            | AOp::VStm { rn: SP, .. }
+            | AOp::Store {
+                addr: Addr { base: SP, .. },
+                ..
+            }
+            | AOp::StoreDual {
+                addr: Addr { base: SP, .. },
+                ..
+            }
+            | AOp::VStore {
+                addr: Addr { base: SP, .. },
+                ..
+            }
+    );
+    let foreign = |r: Reg| {
+        held(r) & !given != 0
+            && !(stores && a32_abi::callee_saved(r))
+            && !(r == LR && i.flow() == Flow::Return)
+    };
+    if (super::flags_read(i) && given & FLAGS_HELD == 0)
+        || regs.reads.iter().any(|&r| regs.takes(r) && foreign(r))
+    {
+        return None;
+    }
+    let mut after = regs.writes.iter().fold(given, |set, &r| set | held(r));
+    if i.flow() == Flow::Call {
+        after = a32_abi::clobbered().fold(after, |set, r| set | held(r));
+    }
+    if super::flags::sets_flags(i) && !i.predicated() {
+        after |= FLAGS_HELD;
+    }
+    Some(after)
+}
+
+/// Tells whether a function takes nothing from its caller but `r0` to `r3`.
+///
+/// One that reads another register or the flags before it sets them goes on
+/// from the code that jumps to it, as a case of a switch does, so a call of
+/// it would drop that value. A tail call is followed into the function it
+/// goes to; an import keeps to the calling convention.
+///
+/// # Arguments
+///
+/// * `ctx` - Any function's context, for the image and the overlay.
+/// * `entry` - The function's entry.
+///
+/// # Returns
+///
+/// `false` also when a jump goes where no function starts, or the paths or
+/// the tail calls are too many to walk ([`PATHS_MAX`], [`TAILS_MAX`]).
+pub(super) fn stands_alone(ctx: &Ctx<'_>, entry: u64) -> bool {
+    *ctx.analysis.derived.get_or_build_item(
+        "a32 stands alone",
+        ctx.overlay.fingerprint(),
+        entry,
+        || walks_alone(ctx, entry),
+        |_| 0,
+    )
+}
+
+/// Answers [`stands_alone`] afresh.
+///
+/// # Arguments
+///
+/// * `ctx` - Any function's context, for the image.
+/// * `entry` - The function's entry.
+fn walks_alone(ctx: &Ctx<'_>, entry: u64) -> bool {
+    let passed = (0..a32_abi::INT_ARGS)
+        .map(Reg::R)
+        .chain([SP])
+        .fold(0, |set, r| set | held(r));
+    let mut graphs = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![(entry, None, passed)];
+    while let Some((at, block, mut given)) = work.pop() {
+        let Some(f) = ctx.analysis.function(at).filter(|f| f.entry == at) else {
+            return false;
+        };
+        if f.thunk.is_some() {
+            continue;
+        }
+        if !graphs.contains_key(&at) && graphs.len() >= TAILS_MAX {
+            return false;
+        }
+        let (code, succs, first) = graphs.entry(at).or_insert_with(|| graph(ctx, f));
+        let b: usize = block.unwrap_or(*first);
+        if !seen.insert((at, b, given)) {
+            continue;
+        }
+        if seen.len() > PATHS_MAX {
+            return false;
+        }
+        let next = succs.get(b).map_or(&[][..], Vec::as_slice);
+        for i in code.get(b).into_iter().flatten() {
+            let Some(after) = given_after(i, given) else {
+                return false;
+            };
+            given = after;
+            let starts_at = |k: &usize| code.get(*k).and_then(|c| c.first()).map(|i| i.va);
+            if matches!(i.flow(), Flow::Jump | Flow::CondJump)
+                && let Some(to) = i.target()
+                && !next.iter().any(|k| starts_at(k) == Some(to))
+            {
+                work.push((to, None, given));
+            }
+        }
+        work.extend(next.iter().map(|&k| (at, Some(k), given)));
+    }
+    true
 }
 
 /// Orders the argument registers a function reads into its parameter list.

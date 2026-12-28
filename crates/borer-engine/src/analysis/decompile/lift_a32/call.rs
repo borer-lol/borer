@@ -541,7 +541,8 @@ impl Lift<'_, '_> {
     /// four), it takes its integers in registers alone, one a parameter (no
     /// stated 64-bit one, which takes a pair, and no variable list, stated
     /// or declared for its name or its import, whose arguments no parameter
-    /// names), and returns no float: a call through a table prints a
+    /// names), returns no float, and takes nothing else from its caller
+    /// ([`super::shape::stands_alone`]): a call through a table prints a
     /// pointer to a function of words
     /// ([`super::super::lift::Exec::table_callee`]).
     ///
@@ -568,7 +569,8 @@ impl Lift<'_, '_> {
         let returns = self.returns(Some(entry), None);
         let plain = stack == 0
             && regs.iter().all(|r| matches!(r, Reg::R(_)))
-            && !matches!(returns, Returns::Float(_));
+            && !matches!(returns, Returns::Float(_))
+            && super::shape::stands_alone(ctx, entry);
         plain.then(|| (regs.into_iter().map(Key::A32).collect(), returns))
     }
 

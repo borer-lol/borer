@@ -563,6 +563,52 @@ fn a_thumb_load_of_pc_from_a_function_table_is_a_tail_call() {
     assert!(r.wrong().is_empty(), "{}", replay_tsv(&r));
 }
 
+/// A jump through a table is no call when an entry reads what the code before
+/// the jump left it, or when the stack is not given back.
+///
+/// The cases of a switch the analysis could not bound look like functions of
+/// their own: one adds a product `r12` holds, one the carry of a compare. The
+/// `push` and `pop` of a function that only saves registers read nothing of
+/// the caller's.
+#[test]
+fn a_jump_to_code_that_goes_on_from_it_stays_a_goto() {
+    let plain = [0x4408, 0x4770]; // ASM: add r0, r0, r1; bx lr
+    let product = [0x4460, 0x4770]; // ASM: add r0, r12; bx lr
+    let carry = [0x4148, 0x4770]; // ASM: adcs r0, r1; bx lr
+    let saves = [0xb510, 0xbd10]; // ASM: push {r4, lr}; pop {r4, pc}
+    let multiply = [0xfb00, 0xfc01]; // ASM: mul r12, r0, r1
+    let lower = [0xf1ad, 0x0d08]; // ASM: sub.w sp, sp, #8
+    let compare = [0xebb0, 0x0f01]; // ASM: cmp.w r0, r1
+    let load: &[u16] = &[0xf853, 0xf022]; // ASM: ldr.w pc, [r3, r2, lsl #2]
+    let branch: &[u16] = &[
+        0xf853, 0x3022, // ASM: ldr.w r3, [r3, r2, lsl #2]
+        0x4718, // ASM: bx r3
+    ];
+    for jump in [load, branch] {
+        for (before, entry, call) in [
+            (multiply, plain, true),
+            (multiply, product, false),
+            (lower, plain, false),
+            (compare, carry, false),
+            (multiply, saves, true),
+        ] {
+            let mut halves = vec![
+                0xf240, 0x2394, // ASM: movw r3, #0x294
+                0xf2c0, 0x0301, // ASM: movt r3, #0x1
+            ];
+            halves.extend(before);
+            halves.extend(jump);
+            halves.extend([entry; 3].concat());
+            let out = thumb_table(&halves, &Overlay::default());
+            assert_eq!(
+                out.contains("goto *"),
+                !call,
+                "{before:x?} {entry:x?} {out}"
+            );
+        }
+    }
+}
+
 /// A Thumb jump through a table of functions is a tail call through it.
 ///
 /// Clang's `-O2` `return ops[k % 3](a, b);` loads the entry, a pointer with
