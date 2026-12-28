@@ -201,6 +201,42 @@ fn a_lane_hands_back_an_overlong_guess_empty() {
     });
 }
 
+/// A guess of few instructions whose switches hold more cases than a guess may
+/// hold instructions is walked whole.
+///
+/// Twenty 32-bit switches dispatch through one table of 4,096 cases.
+///
+/// # Panics
+///
+/// When the walk is cut, or a table is left out.
+#[test]
+fn a_guess_with_many_cases_is_not_overlong() {
+    let unit = [
+        0x3d, 0xff, 0x0f, 0x00, 0x00, // ASM: cmp eax, 4095
+        0x77, 0x07, // ASM: ja next
+        0xff, 0x24, 0x85, 0x00, 0x20, 0x00, 0x00, // ASM: jmp [eax*4+0x2000]
+    ];
+    let mut bytes = vec![0x55]; // ASM: push ebp
+    bytes.extend(unit.repeat(20));
+    bytes.resize(0x1000, 0xc3); // ASM: ret
+    bytes.extend(0x1200u32.to_le_bytes().repeat(4_096));
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, 0x1000, false, true),
+        Section::mapped(".rodata", 0x2000, 0x1000, 0x4000, false, false),
+    ];
+    let p = Program::raw(bytes, Arch::X86, 0, Some(0x1000), sections);
+    let guessed = [0x1000].into_iter().collect();
+    with_known(&p, |known| {
+        let known = Known {
+            guessed: &guessed,
+            ..*known
+        };
+        let walked = walk_capped(&mut Worker::new(&p, 32, u64::MAX), 0x1000, &known);
+        assert!(!walked.overlong);
+        assert_eq!((walked.recs.len(), walked.tables.len()), (63, 20));
+    });
+}
+
 /// A lane hands back a function known to start where it does whole up to its
 /// cap, marked, and charges it to the budget.
 ///

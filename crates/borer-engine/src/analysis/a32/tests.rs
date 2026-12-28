@@ -1,9 +1,9 @@
 //! Tests of the ARM32 walk's own bookkeeping, on Thumb code laid out in a
 //! raw image.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Walks, walk};
+use super::{GUESS_MAX, Walks, walk};
 use crate::isa::a32::{Mode, Modes};
 use crate::num::from_usize;
 use crate::program::{Arch, Program, Section};
@@ -22,6 +22,45 @@ fn thumb(code: &[u16]) -> Program {
     let mut p = Program::raw(bytes, Arch::Arm, 0, Some(BASE), vec![text]);
     p.modes = Modes(vec![(BASE, Mode::Thumb)]);
     p
+}
+
+/// A guess of few instructions whose switches hold more cases than a guess may
+/// hold instructions is walked whole.
+///
+/// Seventeen switches dispatch through one table of 1,021 cases, whose one
+/// offset takes each to a return of its own.
+///
+/// # Panics
+///
+/// When the walk is cut, or a table is left out.
+#[test]
+fn a_guess_with_many_cases_is_kept() {
+    const TABLE: u16 = 17 * 14 + 2;
+    let mut code = Vec::new();
+    for k in 0..17 {
+        code.extend([
+            0xf5b0,
+            0x7f7f, // ASM: cmp.w r0, #1020
+            0xd803, // ASM: bhi next
+            0xf20f,
+            0x0100 | (TABLE - ((k * 14 + 10) & !3)), // ASM: adr.w r1, table
+            0xe8d1,
+            0xf010, // ASM: tbh [r1, r0, lsl #1]
+        ]);
+    }
+    code.push(0x4770); // ASM: bx lr
+    code.extend([TABLE / 2 + 1_021; 1_021]);
+    code.extend([0x4770; 256]); // ASM: bx lr
+    let none = BTreeMap::new();
+    let w = walk(
+        &thumb(&code),
+        BASE,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        Some(&none),
+    );
+    assert!(!w.bad && w.cost() > GUESS_MAX);
+    assert_eq!(w.tables.len(), 17);
 }
 
 /// A forward chain needs another pass to carry the leaf's return width
@@ -120,16 +159,16 @@ fn a_noreturn_mark_without_evidence_goes() {
         "cut at the call first"
     );
     let ret = walk(&p, callee, &BTreeSet::new(), &BTreeSet::new(), None);
-    let imports = std::collections::BTreeMap::new();
+    let imports = BTreeMap::new();
     let mut walks = Walks {
         starts: BTreeSet::from([BASE, callee]),
         guessed: BTreeSet::new(),
-        labels: std::collections::BTreeMap::new(),
+        labels: BTreeMap::new(),
         noreturn: marked,
         named: BTreeSet::new(),
-        walked: std::collections::BTreeMap::from([(BASE, caller), (callee, ret)]),
-        covered: std::collections::BTreeMap::new(),
-        data: std::collections::BTreeMap::new(),
+        walked: BTreeMap::from([(BASE, caller), (callee, ret)]),
+        covered: BTreeMap::new(),
+        data: BTreeMap::new(),
         fuel: 1 << 20,
         room: crate::analysis::functions::room::Room::of(&p),
         incomplete: false,
