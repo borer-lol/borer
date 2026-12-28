@@ -721,6 +721,19 @@ fn a_special_register_read_keeps_its_test() {
     assert!(!out.contains("apsr"), "{out}");
 }
 
+/// A write of the processor's mode or its interrupt masks stays in the text,
+/// though the same instruction writes the flags or shares its space with `nop`.
+#[test]
+fn a_write_of_the_processor_state_stays_as_asm() {
+    for halves in [
+        [0xf380, 0x8900, 0x4770], // ASM: msr cpsr_fc, r0; bx lr
+        [0xf3af, 0x8640, 0x4770], // ASM: cpsid.w i; bx lr
+    ] {
+        let out = thumb_text(&halves);
+        assert_eq!(out.matches("/* asm: ").count(), 1, "{out}");
+    }
+}
+
 /// A frame pointer an unmodeled move reads still names the frame after it:
 /// a store through it replaces the one through the stack pointer. Two such
 /// moves write the pointer out once.

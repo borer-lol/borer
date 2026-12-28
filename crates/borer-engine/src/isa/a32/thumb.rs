@@ -1,7 +1,7 @@
 //! The T32 decoder: a 16-bit instruction, or a 32-bit one's two
 //! halfwords, into an [`Insn`].
 
-use super::arm::{imm_shift, index, reg_shift};
+use super::arm::{FLAGS_FIELD, imm_shift, index, reg_shift};
 use super::{
     Addr, Cond, DpKind, Index, Insn, Mode, Offset, Op, Operand, PC, Reg, SP, Shift, Width, rel,
     sext, vfp,
@@ -821,9 +821,10 @@ fn branch(h1: u32, h2: u32, va: u64) -> (Op, bool, Cond) {
                 );
             }
             let op = match op {
+                0x3a if (h2 >> 8) & 7 != 0 => Op::Unknown,
                 0x3a | 0x3b => Op::Nop,
                 0x7f if op1 == 2 => Op::Trap,
-                0x38 | 0x39 if (h2 >> 8) & 0xc == 0x8 => Op::Msr {
+                0x38 if (h2 >> 8) & 0xf == FLAGS_FIELD => Op::Msr {
                     rn: reg(h1, 0, 4),
                     sys: special(h2, 3),
                 },
