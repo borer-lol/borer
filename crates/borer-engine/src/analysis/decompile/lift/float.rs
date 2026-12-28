@@ -226,15 +226,23 @@ fn keeps_vector(v: &Expr) -> bool {
 /// instruction, `sqrtps(v)`.
 ///
 /// It is a 128-bit integer in C, where one the text spells as vector code
-/// ([`crate::analysis::decompile::vector::packs`]) is not.
+/// ([`crate::analysis::decompile::vector::packs`]) is not. A merge of a quadword
+/// from memory (`movlps(v, m)`) is left out: it computes no floats.
 ///
 /// # Arguments
 ///
 /// * `v` - The value.
 fn named_floats(v: &Expr) -> bool {
-    matches!(v, Expr::Call(name, _)
-        if (name.ends_with("ps") || name.ends_with("pd"))
-            && !crate::analysis::decompile::vector::packs(name))
+    let Expr::Call(name, _) = v else {
+        return false;
+    };
+    let merges = matches!(
+        name.strip_prefix('v').unwrap_or(name),
+        "movlps" | "movlpd" | "movhps" | "movhpd"
+    );
+    (name.ends_with("ps") || name.ends_with("pd"))
+        && !merges
+        && !crate::analysis::decompile::vector::packs(name)
 }
 
 /// Returns the lane a scalar move put into a register, of a value that names
