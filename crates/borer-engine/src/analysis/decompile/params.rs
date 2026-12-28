@@ -611,6 +611,8 @@ pub(super) fn pointee_type(
 /// untouched); with a float among them, where it falls among the
 /// integers is unknown, and only the positions up to the last integer the
 /// body reads are filled.
+/// The vector registers count on from there, so each float the signature lists
+/// sits in its own: the body may only merge into `xmm0`.
 ///
 /// # Arguments
 ///
@@ -622,19 +624,15 @@ pub(super) fn entry_env(ctx: &Ctx<'_>) -> Env {
     } else {
         ctx.arg_count
     };
-    for (i, r) in ctx.conv.args.iter().enumerate().take(ints) {
-        let float = (!ctx.conv.float_seq)
-            .then(|| ctx.conv.float_args.get(i))
-            .flatten();
-        if ctx.params.contains(r) || float.is_some_and(|f| ctx.params.contains(f)) {
-            continue;
-        }
-        if let Ok(pos) = u8::try_from(i) {
-            env.vals.insert(Key::Reg(*r), Expr::Var(Key::Param(pos)));
-            env.unset.remove(&Key::Reg(*r));
-        }
-    }
-    for (r, i) in vector_params(ctx) {
+    let ints = ctx.conv.args.iter().copied().zip(0usize..).take(ints);
+    let handed_on = ints.filter(|(r, i)| {
+        let float = (!ctx.conv.float_seq).then(|| ctx.conv.float_args.get(*i));
+        !ctx.params.contains(r) && !float.flatten().is_some_and(|f| ctx.params.contains(f))
+    });
+    let floats = (0..8usize)
+        .filter(|i| ctx.conv.float_seq && ctx.arg_floats & (1 << i) != 0)
+        .filter_map(|i| Some((ctx.conv.arg_reg(i, ctx.arg_floats)?, i)));
+    for (r, i) in handed_on.chain(vector_params(ctx)).chain(floats) {
         if let Ok(pos) = u8::try_from(i) {
             env.vals.insert(Key::Reg(r), Expr::Var(Key::Param(pos)));
             env.unset.remove(&Key::Reg(r));
