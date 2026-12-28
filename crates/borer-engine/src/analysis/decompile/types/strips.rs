@@ -224,6 +224,8 @@ pub(super) fn stated_signed(lines: &[String], model: DataModel<'_>) -> BTreeMap<
 /// Casts the bare reads of signed names to the unsigned type of their width
 /// in a function's body, where a line shows the sign ([`read_unsigned`]).
 ///
+/// The line of a `switch` does not tell alone: its labels do ([`switches_low`]).
+///
 /// # Arguments
 ///
 /// * `lines` - The function, header lines included, its body rewritten.
@@ -237,14 +239,58 @@ pub(super) fn read_all_unsigned(
     if signed.is_empty() {
         return;
     }
-    let body = lines.iter_mut().skip_while(|l| !l.trim().is_empty());
-    for line in body.filter(|l| !l.starts_with("//")) {
+    let body = lines.iter().take_while(|l| !l.trim().is_empty()).count();
+    for at in body..lines.len() {
+        let rest = lines.get(at..).unwrap_or_default();
+        let Some(line) = rest.first().filter(|l| !l.starts_with("//")) else {
+            continue;
+        };
         let named = tokens(line).filter_map(|word| signed.get_key_value(word));
-        let named: BTreeMap<&str, CTy> = named.map(|(name, ty)| (name.as_str(), *ty)).collect();
-        if let Cow::Owned(read) = read_unsigned(line, &named, declared) {
+        let named: BTreeMap<&str, CTy> = named
+            .filter(|&(name, &ty)| !switches_low(rest, name, ty, declared.word))
+            .map(|(name, ty)| (name.as_str(), *ty))
+            .collect();
+        let Cow::Owned(read) = read_unsigned(line, &named, declared) else {
+            continue;
+        };
+        if let Some(line) = lines.get_mut(at) {
             *line = read;
         }
     }
+}
+
+/// Tells whether the first line is a `switch` on a signed name alone with
+/// every label below the name's sign bit: a value below zero then matches none
+/// of them, read with its sign or without.
+///
+/// The labels of a `switch` inside it count too, and one that is no constant
+/// may be any value.
+///
+/// # Arguments
+///
+/// * `lines` - The text from the line on.
+/// * `name` - The name.
+/// * `ty` - Its type.
+/// * `word` - The machine word in bits.
+fn switches_low(lines: &[String], name: &str, ty: CTy, word: u8) -> bool {
+    let Some((head, rest)) = lines.split_first() else {
+        return false;
+    };
+    let inside = |l: &&String| !closes_scope(l.trim_start()) || indent_of(l) > indent_of(head);
+    let cases = rest.iter().take_while(inside).map(|l| l.trim_start());
+    let mut labels = cases
+        .filter(|l| is_case(l))
+        .flat_map(|l| l.split("case ").skip(1));
+    let low = |label: &str| {
+        let value = label
+            .split_once(':')
+            .and_then(|(value, _)| parse_const(value));
+        let sign = ty
+            .bits(word)
+            .and_then(|bits| value?.checked_shr(u32::from(bits) - 1));
+        sign == Some(0)
+    };
+    switch_opener(head.trim_start()) == Some(name) && labels.all(low)
 }
 
 /// Casts the bare reads of signed names to the unsigned type of their width

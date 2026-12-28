@@ -71,7 +71,7 @@ fn a_32_bit_pointer_is_not_declared_signed() {
 /// none replaces it.
 #[test]
 fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
-    let cases: [(u8, &str, &str); 33] = [
+    let cases: [(u8, &str, &str); 31] = [
         (
             64,
             "*(uint64_t*)a2 = count >> 3;",
@@ -104,7 +104,6 @@ fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
             "*(double*)a2 = count;",
             "*(double*)a2 = (uint32_t)count;",
         ),
-        (64, "sub_1(count);", "sub_1((uint32_t)count);"),
         (
             64,
             "*(uint32_t*)a2 = count + 1;",
@@ -149,7 +148,6 @@ fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
         (64, "if (code == 5) {", "if (code == 5) {"),
         (64, "if (code == 0xc8) {", "if ((uint8_t)code == 0xc8) {"),
         (64, "if (code) {", "if (code) {"),
-        (64, "switch (code) {", "switch ((uint8_t)code) {"),
         (32, "return var1 >> 0x1f;", "return (uint32_t)var1 >> 0x1f;"),
         (32, "return var2 >> 0x1f;", "return (uint32_t)var2 >> 0x1f;"),
         (32, "return count >> 3;", "return (uint32_t)count >> 3;"),
@@ -163,10 +161,52 @@ fn a_local_stated_signed_is_cast_only_where_its_sign_shows() {
         (32, "return count + 1;", "return count + 1;"),
     ];
     for (word, line, want) in cases {
+        assert_eq!(typed(word, line), want, "{word}: {line}");
+    }
+}
+
+/// Returns a line typed in a function with locals a statement gave signed
+/// types.
+///
+/// # Arguments
+///
+/// * `word` - The machine word in bits.
+/// * `line` - The line.
+fn typed(word: u8, line: &str) -> String {
+    let text = format!(
+        "// signature: uint{word}_t f(uint{word}_t a1, uint{word}_t a2)\nHRESULT var1;\nint32_t var2;\nint count;\nint64_t total;\nchar code;\n\n{line}\n"
+    );
+    let out = type_locals(&text, DataModel::unknown(word));
+    out.lines().last().unwrap_or_default().to_owned()
+}
+
+/// A callee reads an argument of 32 bits as that, so one takes no cast. A
+/// narrower one does, and so does one of a helper, which C may choose by type.
+#[test]
+fn a_signed_local_handed_to_a_callee_is_cast_only_below_32_bits() {
+    for (line, want) in [
+        ("sub_1(count);", "sub_1(count);"),
+        ("sub_1(count, code);", "sub_1(count, (uint8_t)code);"),
+        ("a2 = popcnt(count);", "a2 = popcnt((uint32_t)count);"),
+    ] {
+        assert_eq!(typed(64, line), want, "{line}");
+    }
+}
+
+/// A `switch` on a signed byte is cast where one of its labels is past the
+/// sign bit, and nowhere else: a value below zero matches no other label.
+#[test]
+fn a_switch_on_a_signed_byte_is_cast_only_for_a_label_past_its_sign() {
+    for (labels, want) in [
+        ("case 65: case 127:", "switch (code) {"),
+        ("case 65: case 128:", "switch ((uint8_t)code) {"),
+        ("case 65:\n  case 200:", "switch ((uint8_t)code) {"),
+        ("default:", "switch (code) {"),
+    ] {
         let text = format!(
-            "// signature: uint{word}_t f(uint{word}_t a1, uint{word}_t a2)\nHRESULT var1;\nint32_t var2;\nint count;\nint64_t total;\nchar code;\n\n{line}\n"
+            "// signature: uint64_t f(uint64_t a1)\nchar code;\n\nswitch (code) {{\n  {labels}\n    return 1;\n}}\nswitch (a1) {{\n  case 200:\n    return 2;\n}}\nreturn 0;\n"
         );
-        let out = type_locals(&text, DataModel::unknown(word));
-        assert_eq!(out.lines().last(), Some(want), "{word}: {line}");
+        let out = type_locals(&text, DataModel::unknown(64));
+        assert_eq!(out.lines().nth(3), Some(want), "{labels}: {out}");
     }
 }

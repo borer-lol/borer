@@ -460,18 +460,19 @@ impl Cut<'_> {
         }
     }
 
-    /// Tells whether C fills a machine word with the sign of a name the text
-    /// reads as a narrower unsigned value.
+    /// Tells whether C fills the bits a reader takes with the sign of a name
+    /// the text reads as a narrower unsigned value.
     ///
     /// # Arguments
     ///
-    /// * `word` - The machine word in bits.
-    fn widens(&self, word: u8) -> bool {
+    /// * `taken` - The bits: the machine word, and those of an `int` for an
+    ///   argument of a callee, which reads a parameter of its own width.
+    fn widens(&self, taken: u8) -> bool {
         let Operand::Name { ty, was, .. } = self.operand else {
             return false;
         };
         let was = was.ty();
-        ty.signed() && !was.signed() && was.bits(word) < Some(word)
+        ty.signed() && !was.signed() && was.bits(taken) < Some(taken)
     }
 }
 
@@ -521,12 +522,14 @@ pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared<'_>) -> Ve
 /// whether the line reads or not: an index, an argument, or the value of the
 /// statement's `=`.
 ///
-/// An index and an argument are read as a machine word, and the two values are
-/// the same in one unless C fills it with a sign ([`Cut::widens`]). An assignment may take more of a signed name: a float its
-/// sign, and in 32-bit text a `uint64_t` the bits past the word. So there the
-/// name must be read with the sign it has. The first argument of a helper may
-/// choose the helper, and the operand of `return` is read at the result's type:
-/// neither counts.
+/// An index and a helper's argument are read as a machine word, and the two
+/// values are the same in one unless C fills it with a sign ([`Cut::widens`]).
+/// So is any other argument of less than 32 bits, and one of 32 is read as
+/// that. An assignment may take more of a signed name: a float its sign, and in
+/// 32-bit text a `uint64_t` the bits past the word. So there the name must be
+/// read with the sign it has. The first argument of a helper may choose the
+/// helper, and the operand of `return` is read at the result's type: neither
+/// counts.
 ///
 /// Parentheses open an argument list behind a name, a `]` or a group that is
 /// neither a cast's type nor a name in more parentheses. A quote or a `/`
@@ -550,13 +553,10 @@ fn handed_on(line: &str, cut: &Cut<'_>, word: u8, callees: Option<&Callees>) -> 
         let signs = !ty.signed() || was.ty().signed();
         return signs && head.ends_with(" = ") && whole_value(line, start, text);
     }
-    if cut.widens(word) {
-        return false;
-    }
     if head.ends_with('[') && tail.starts_with(']') {
-        return true;
+        return !cut.widens(word);
     }
-    if !is_argument(head, tail) {
+    if !is_argument(head, tail) || cut.widens(INT_BITS) {
         return false;
     }
     let Some((callee, before)) =
@@ -568,7 +568,8 @@ fn handed_on(line: &str, cut: &Cut<'_>, word: u8, callees: Option<&Callees>) -> 
         return false;
     }
     let name = last_name(callee);
-    if name == "return" || head.ends_with('(') && Helper::parse(name).is_some() {
+    let read = || head.ends_with('(') || cut.widens(word);
+    if name == "return" || read() && Helper::parse(name).is_some() {
         return false;
     }
     if extended_for(cut, name, callees) {
@@ -738,7 +739,7 @@ fn is_variable(word: &str) -> bool {
 /// to a call, a target or an index, or C promotes it to the type it was read
 /// at. A helper's first argument is always cast: its type may choose the helper.
 /// So is a sign extension no declaration converts for ([`extended_for`]), and a
-/// name whose sign would fill a word ([`Cut::widens`]).
+/// name whose sign would fill what reads it ([`Cut::widens`]).
 ///
 /// # Arguments
 ///
@@ -767,8 +768,15 @@ fn unread(line: &str, cuts: &[Cut<'_>], word: u8, callees: Option<&Callees>) -> 
         from = from.max(start);
         let head = line.get(..start).unwrap_or("");
         let tail = line.get(end..).unwrap_or("");
-        let open = levels.last().and_then(|(open, _)| line.get(..*open));
-        let extended = extended_for(cut, open.map_or("", last_name), callees);
+        let callee = levels.last().and_then(|&(open, _)| line.get(..open));
+        let callee = callee.map_or("", last_name);
+        let extended = extended_for(cut, callee, callees);
+        let helper = Helper::parse(callee).is_some();
+        let taken = if is_argument(head, tail) && !helper {
+            INT_BITS
+        } else {
+            word
+        };
         let mut whole = || {
             if head.ends_with('[') && tail.starts_with(']') {
                 return true;
@@ -780,11 +788,10 @@ fn unread(line: &str, cuts: &[Cut<'_>], word: u8, callees: Option<&Callees>) -> 
                 *called.get_or_insert_with(|| line.get(..*open).is_some_and(needs_parens))
             })
         };
-        let callee = head.strip_suffix('(').map(last_name);
-        let chooses = callee.and_then(Helper::parse).is_some();
+        let chooses = helper && head.ends_with('(');
         let cast = match cut.operand {
             Operand::Name { was, .. } => {
-                chooses || extended || cut.widens(word) || was != Wide::Int && !whole()
+                chooses || extended || cut.widens(taken) || was != Wide::Int && !whole()
             }
             Operand::Group | Operand::Settled => false,
         };
@@ -1270,7 +1277,8 @@ impl Line<'_> {
     /// A helper that takes its operand raw, or gives its argument's type, is
     /// chosen by that type, so the argument must keep it, beside its value. One
     /// that counts the same bits of a value at any width needs the value alone.
-    /// An argument handed on whole to any other callee takes no cast, but for a
+    /// An argument of 32 bits to any other callee takes no cast, though a
+    /// variadic one or one without a prototype may read 64 bits of it, but for a
     /// sign extension to one that no declaration converts for ([`Callees`]).
     ///
     /// # Arguments
@@ -1285,6 +1293,7 @@ impl Line<'_> {
             self.read(callee, word);
             ""
         };
+        let helper = Helper::parse(name);
         let mut first = None;
         let open = self.declared.model.callees;
         let reads = LazyCell::new(|| open?.call(name, |at| args.get(at)));
@@ -1293,12 +1302,14 @@ impl Line<'_> {
             reads.is_none_or(|reads| reads.of(place).taken())
         };
         for (place, x) in args.iter().enumerate() {
-            let x = self.read(x, word);
+            let x = self.value(x);
+            let int = helper.is_none() && x.unsigned(INT_BITS);
+            self.take(x, if int { UINT } else { word });
             self.lost
                 .push(x.extended() && x.now.negative && !taken(place));
             first = first.or(Some(x));
         }
-        let Some(helper) = Helper::parse(name) else {
+        let Some(helper) = helper else {
             self.open = true;
             return Both::of(Typed::whole(self.result));
         };
