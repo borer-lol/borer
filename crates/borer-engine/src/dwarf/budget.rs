@@ -2,8 +2,8 @@
 //! size of the file.
 
 use super::{
-    STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TYPES_MAX, Walked, is_type, lays_out,
-    string_at, take_local,
+    STRING_MAX, Stated, Strings, TAG_SUBPROGRAM, TEXT_MAX, TYPES_MAX, Walked, is_type, string_at,
+    take_local,
 };
 use crate::analysis::utypes::{TypeExpr, UserType};
 use std::collections::BTreeMap;
@@ -242,25 +242,17 @@ impl Text {
         self.fits(heap, 0)
     }
 
-    /// Takes heap for an entry by what it is.
-    ///
-    /// A struct or an enum, or a part of one, takes only what is left: past the
-    /// heap's end each would drop one before it, and none would stay.
-    ///
-    /// # Arguments
-    ///
-    /// * `tag` - `DW_TAG_*` of the entry.
-    /// * `heap` - Bytes it costs.
+    /// Drops the types kept so far until the longest name of a type and its place
+    /// in the unit's map fit, or none is left.
     ///
     /// # Returns
     ///
-    /// Whether it fits.
-    fn holds_for(&mut self, tag: u64, heap: usize) -> bool {
-        if lays_out(tag) {
-            self.fits(heap, 0)
-        } else {
-            self.holds(heap)
-        }
+    /// Whether they fit.
+    pub(super) fn frees_type(&mut self) -> bool {
+        /// Heap bytes the two take.
+        const NAMED: usize = NODE_HEAP + STRING_HEAP + STRING_MAX;
+        while self.heap_left < NAMED && self.drops_type() {}
+        self.heap_left >= NAMED
     }
 
     /// Takes the heap of an entry no function needs, which leaves the part kept
@@ -275,22 +267,6 @@ impl Text {
     /// Whether it fits.
     pub(super) fn spares(&mut self, heap: usize) -> bool {
         self.fits(heap, self.floor)
-    }
-
-    /// Takes the heap of a type the current unit states, or of a member, which
-    /// a function that needs it gets back ([`Text::holds`]).
-    ///
-    /// # Arguments
-    ///
-    /// * `heap` - Bytes the entry costs.
-    ///
-    /// # Returns
-    ///
-    /// Whether it fits.
-    pub(super) fn gathers(&mut self, heap: usize) -> bool {
-        let fits = self.fits(heap, 0);
-        self.unit_heap += if fits { heap } else { 0 };
-        fits
     }
 
     /// Takes the heap of a variable of static storage ([`Text::spares`]), in its
@@ -432,19 +408,22 @@ impl Text {
         }
     }
 
-    /// Takes the heap of an entry of the current unit's maps
-    /// ([`Text::holds_for`]), to be given back when the unit ends.
+    /// Takes heap for a type the current unit states or a part of one, to be
+    /// given back when the unit ends.
+    ///
+    /// It takes only what is left: past the heap's end each would drop one before
+    /// it, and none would stay. A type a function needs is read again
+    /// ([`fetch_type`](super::fetch_type)).
     ///
     /// # Arguments
     ///
-    /// * `tag` - `DW_TAG_*` of the entry.
     /// * `heap` - Bytes the entry costs.
     ///
     /// # Returns
     ///
     /// Whether it fits.
-    pub(super) fn maps(&mut self, tag: u64, heap: usize) -> bool {
-        let fits = self.holds_for(tag, heap);
+    pub(super) fn maps(&mut self, heap: usize) -> bool {
+        let fits = self.fits(heap, 0);
         self.unit_heap += if fits { heap } else { 0 };
         fits
     }
@@ -509,11 +488,18 @@ impl Text {
             return None;
         }
         let found = found?;
-        if tag != TAG_SUBPROGRAM && !is_type(tag) {
+        let function = tag == TAG_SUBPROGRAM;
+        if !function && !is_type(tag) {
             return Some(Arc::from(found));
         }
         let left = self.intern_left.checked_sub(found.len())?;
-        if !self.holds_for(tag, STRING_HEAP.saturating_add(found.len())) {
+        let heap = STRING_HEAP.saturating_add(found.len());
+        let held = if function {
+            self.holds(heap)
+        } else {
+            self.fits(heap, 0)
+        };
+        if !held {
             return None;
         }
         self.intern_left = left;
