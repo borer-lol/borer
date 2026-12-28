@@ -523,7 +523,7 @@ fn drop_clobbered(
 /// # Arguments
 ///
 /// * `instr` - The instruction.
-fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
+pub(super) fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
     let to_general = instr.op1_kind() == OpKind::Register
         && instr.op1_register().is_vector_register()
         && instr.op0_kind() == OpKind::Register
