@@ -96,6 +96,87 @@ fn a_short_shift_in_an_address_takes_no_cast() {
     assert!(!text.contains("(uint64_t)1"), "{text}");
 }
 
+/// A product or a shift in an address is computed in 64 bits where its result
+/// may pass the type C gives its operands.
+///
+/// `*(uint32_t*)a2 * 8` wraps at 32 bits, and `1 << 31` is no `int`.
+#[test]
+fn a_term_of_an_address_past_its_type_is_computed_in_64_bits() {
+    let cases: [(&[u8], &str); 4] = [
+        (
+            &[
+                0x8b, 0x02, // ASM: mov eax,[rdx]
+                0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+            ],
+            "(uint64_t)*(uint32_t*)a2 * ",
+        ),
+        (
+            &[
+                0x8b, 0x02, 0x48, 0x6b, 0xc0, 0x18, // ASM: mov eax,[rdx]; imul rax,rax,0x18
+                0x0f, 0xb6, 0x04, 0x01, 0xc3, // ASM: movzx eax,byte [rcx+rax]; ret
+            ],
+            "(uint64_t)*(uint32_t*)a2 * ",
+        ),
+        (
+            &[
+                0x0f, 0xb7, 0x02, // ASM: movzx eax,word [rdx]
+                0x48, 0xc1, 0xe0, 0x10, // ASM: shl rax,0x10
+                0x0f, 0xb6, 0x04, 0x01, 0xc3, // ASM: movzx eax,byte [rcx+rax]; ret
+            ],
+            "(uint64_t)*(uint16_t*)a2 ",
+        ),
+        (
+            &[
+                0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+                0x49, 0x89, 0xc8, 0x89, 0xd1, // ASM: mov r8,rcx; mov ecx,edx
+                0x83, 0xe1, 0x1f, 0x48, 0xd3, 0xe0, // ASM: and ecx,0x1f; shl rax,cl
+                0x41, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [r8+rax]; ret
+            ],
+            "(uint64_t)1 << (",
+        ),
+    ];
+    for (code, expected) in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}
+
+/// A term of an address that cannot pass its type takes no cast: a scaled byte
+/// or word, one a mask or a shift leaves few bits, one extended with its sign,
+/// and an index.
+#[test]
+fn a_term_of_an_address_its_type_holds_takes_no_cast() {
+    let cases: [&[u8]; 6] = [
+        &[
+            0x0f, 0xb6, 0x02, // ASM: movzx eax,byte [rdx]
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x0f, 0xb7, 0x02, // ASM: movzx eax,word [rdx]
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x8b, 0x02, 0x83, 0xe0, 0x0f, // ASM: mov eax,[rdx]; and eax,0xf
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x8b, 0x02, 0xc1, 0xe8, 0x1d, // ASM: mov eax,[rdx]; shr eax,0x1d
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x48, 0x63, 0x02, // ASM: movsxd rax,[rdx]
+            0x0f, 0xb6, 0x04, 0xc1, 0xc3, // ASM: movzx eax,byte [rcx+rax*8]; ret
+        ],
+        &[
+            0x8b, 0x02, 0x8b, 0x04, 0x81, 0xc3, // ASM: mov eax,[rdx]; mov eax,[rcx+rax*4]; ret
+        ],
+    ];
+    for code in cases {
+        let text = runs_agree(&program64(code), 0x1_4000_1000);
+        assert!(!text.contains("(uint64_t)"), "{text}");
+    }
+}
+
 /// A divisor below zero is a large one in the unsigned type C divides in,
 /// so the remainder may be as long as the dividend, and its low half is cut
 /// out for a 32-bit compare.
