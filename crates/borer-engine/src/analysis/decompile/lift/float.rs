@@ -99,6 +99,53 @@ impl Expr {
     }
 }
 
+impl Env {
+    /// Notes the width and the type a slot is stored at.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `ty` - The store's type.
+    pub(super) fn note_store(&mut self, o: i64, ty: Ty) {
+        self.slot_bits.insert(o, ty.bits());
+        if ty.is_float() {
+            self.float_stores.insert(o, Some(ty));
+        } else {
+            self.float_stores.remove(&o);
+        }
+    }
+
+    /// Meets the types last stored to the slots both sides hold: a float stays
+    /// where the other side stored the same one, and is unknown otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other side's [`Env::float_stores`].
+    pub(super) fn meet_float_stores(&mut self, other: &BTreeMap<i64, Option<Ty>>) {
+        for (o, ty) in &mut self.float_stores {
+            if other.get(o) != Some(&*ty) {
+                *ty = None;
+            }
+        }
+        for o in other.keys() {
+            self.float_stores.entry(*o).or_insert(None);
+        }
+        self.float_stores
+            .retain(|o, _| self.slot_bits.contains_key(o));
+    }
+
+    /// The type last stored to a slot, where every path here agrees.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    pub(super) fn stored_ty(&self, o: i64) -> Option<Ty> {
+        let bits = *self.slot_bits.get(&o)?;
+        let float = self.float_stores.get(&o).copied();
+        float.unwrap_or(Some(Ty::from_bits(bits)))
+    }
+}
+
 impl Exec<'_, '_> {
     /// Records the scalar float type a vector register holds after `instr`.
     ///
@@ -537,39 +584,112 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Spells a word a call passes on the stack from a slot declared a float: its
-    /// bits where the callee's prototype states an integer there, else the slot's
-    /// name.
+    /// The type a callee takes a stack word at: what the import's prototype
+    /// states, a float at the width last stored since the prototype does not tell
+    /// `float` from `double`, or what the body of a function of the program reads
+    /// ([`BodyReads::stack`]).
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
     /// the prototype and among the words, after the hidden pointer to the result
-    /// if there is one. Any other word is itself.
+    /// if there is one.
+    ///
+    /// [`BodyReads::stack`]: crate::analysis::decompile::body_reads::BodyReads::stack
     ///
     /// # Arguments
     ///
+    /// * `target` - The callee's entry, when the call is direct.
     /// * `prototype` - What declares the callee, if anything does.
-    /// * `at` - The argument's position from zero.
-    /// * `e` - The word read.
-    pub(super) fn stack_word(&self, prototype: Option<Prototype>, at: usize, e: Expr) -> Expr {
-        let Expr::Deref(from, ty) = &e else {
-            return e;
+    /// * `word` - The word's index past the first one passed on the stack, and the
+    ///   offset of its slot.
+    ///
+    /// # Returns
+    ///
+    /// The type, or `None` where nothing tells it.
+    pub(super) fn word_taken(
+        &self,
+        target: Option<u64>,
+        prototype: Option<Prototype>,
+        (word, o): (i64, i64),
+    ) -> Option<Ty> {
+        if let Some(p) = prototype {
+            if !self.ctx.conv.lone_params {
+                return None;
+            }
+            let (count, floats) = p.positions();
+            let at = self.ctx.conv.reg_args() + usize::try_from(word).ok()?;
+            let at = at.checked_sub(usize::from(p.hidden_return))?;
+            let float = floats.checked_shr(u32::try_from(at).ok()?)? & 1 == 1;
+            let stored = self.env.slot_bits.get(&o).copied();
+            return match stored.filter(|bits| matches!(bits, 32 | 64)) {
+                Some(bits) if float => Some(Ty::from_size(usize::from(bits / 8), true)),
+                _ => (at < count && !float).then(|| self.word_ty()),
+            };
+        }
+        let callee = abi::reached(self.ctx.analysis, target?);
+        let shape = callee_shape(self.ctx, callee)?;
+        shape.body.stack.get(&word).copied()
+    }
+
+    /// Spells a word a call passes on the stack so that C hands on its bits.
+    ///
+    /// A slot is read at the type the callee takes, or where that is not known at
+    /// the one it was last stored at ([`Env::stored_ty`]), and by its name
+    /// where neither is known.
+    ///
+    /// # Arguments
+    ///
+    /// * `taken` - The type the callee takes ([`Exec::word_taken`]).
+    /// * `e` - The word.
+    pub(in crate::analysis::decompile) fn stack_word(&self, taken: Option<Ty>, e: Expr) -> Expr {
+        let slot = match &e {
+            Expr::Var(Key::Slot(o)) => Some((*o, self.declared_ty(Key::Slot(*o)).bits())),
+            Expr::Deref(from, ty) => match **from {
+                Expr::Sp(o) => Some((o, ty.bits())),
+                _ => None,
+            },
+            _ => None,
         };
-        let Expr::Sp(o) = **from else {
-            return e;
+        let Some((o, bits)) = slot else {
+            return match taken {
+                Some(ty) => self.word_as(e, ty),
+                None => e,
+            };
         };
-        let key = Key::Slot(o);
-        let integer = self.ctx.conv.lone_params
-            && prototype.is_some_and(|p| {
-                let (count, floats) = p.positions();
-                let at = at.checked_sub(usize::from(p.hidden_return));
-                at.filter(|at| *at < count)
-                    .and_then(|at| floats.checked_shr(u32::try_from(at).ok()?))
-                    .is_some_and(|bit| bit & 1 == 0)
-            });
-        if integer || !self.declared_float(key) || self.declared_ty(key).bits() != ty.bits() {
-            e
-        } else {
-            Expr::Var(key)
+        let own = self.declared_ty(Key::Slot(o));
+        let stored = self.env.stored_ty(o).filter(|ty| ty.bits() == bits);
+        let taken = taken.map(|ty| {
+            if ty.is_float() || ty.bits() <= bits {
+                ty
+            } else {
+                Ty::from_bits(bits)
+            }
+        });
+        match taken.or(stored) {
+            Some(ty) if ty != own && (ty.is_float() || own.is_float()) && ty.bits() <= bits => {
+                Expr::deref(Expr::Sp(o), ty)
+            }
+            _ if own.is_float() && own.bits() == bits => Expr::Var(Key::Slot(o)),
+            _ => e,
+        }
+    }
+
+    /// Reads a stack word that is no slot at the type its callee takes: a float
+    /// as its bits, or an integer as the float they are.
+    ///
+    /// A value whose own type is not certain ([`Exec::text_ty`]) is itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The word.
+    /// * `ty` - The type taken.
+    fn word_as(&self, e: Expr, ty: Ty) -> Expr {
+        let e = e.float_load_at(ty);
+        match self.text_ty(&e, ty.bits()) {
+            Some(from) if ty.is_float() && !from.is_float() => {
+                bitcast(mask(e, mask_bits(ty.bits())), ty)
+            }
+            Some(from) if from.is_float() && !ty.is_float() => bitcast(e, ty),
+            Some(_) | None => e,
         }
     }
 
@@ -1557,5 +1677,37 @@ impl Exec<'_, '_> {
             OpKind::Memory => self.store(instr, v),
             _ => self.unmodeled(instr),
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Env, Ty};
+
+    /// A slot's stored type survives a join where both sides stored the same one,
+    /// and is unknown where they differ, whichever side the float is on and
+    /// through a second join.
+    #[test]
+    fn a_join_keeps_the_type_both_sides_stored() {
+        let stored = |ty: Ty| {
+            let mut env = Env::entry();
+            env.note_store(-8, ty);
+            env
+        };
+        let met = |a: Ty, b: Ty| stored(a).meet(&stored(b));
+        assert_eq!(met(Ty::U32, Ty::U32).stored_ty(-8), Some(Ty::U32));
+        assert_eq!(met(Ty::F32, Ty::F32).stored_ty(-8), Some(Ty::F32));
+        assert_eq!(met(Ty::F32, Ty::U32).stored_ty(-8), None);
+        assert_eq!(met(Ty::U32, Ty::F32).stored_ty(-8), None);
+        assert_eq!(met(Ty::F32, Ty::F64).stored_ty(-8), None);
+        let mixed = met(Ty::F32, Ty::U32);
+        assert_eq!(mixed.clone().meet(&stored(Ty::U32)).stored_ty(-8), None);
+        assert_eq!(stored(Ty::F32).meet(&mixed).stored_ty(-8), None);
+        assert_eq!(stored(Ty::F32).meet(&Env::entry()).stored_ty(-8), None);
+        assert!(met(Ty::U32, Ty::U32).float_stores.is_empty());
     }
 }

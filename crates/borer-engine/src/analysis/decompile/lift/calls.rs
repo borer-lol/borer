@@ -450,7 +450,7 @@ impl Exec<'_, '_> {
                 }
                 _ => break,
             };
-            out.push(self.stack_word(prototype, self.ctx.conv.reg_args() + out.len(), e));
+            out.push(self.stack_word(self.word_taken(target, prototype, (i, o)), e));
         }
         out
     }
@@ -1422,7 +1422,7 @@ impl Exec<'_, '_> {
             let slots = (0i64..).map_while(|k| sp.checked_add(k.checked_mul(word)?));
             for (at, v) in slots.zip(pushed.into_iter().rev()) {
                 self.env.vals.insert(Key::Slot(at), Expr::Const(v));
-                self.env.slot_bits.insert(at, 32);
+                self.env.note_store(at, Ty::U32);
                 seeded.push(self.rounded(Register::RSP, at));
             }
         }

@@ -164,6 +164,17 @@ pub(in crate::analysis::decompile) enum Touch {
     Update,
 }
 
+/// Keeps the entries of a map of the frame another state holds alike, for facts
+/// that must hold on every path.
+///
+/// # Arguments
+///
+/// * `into` - The map narrowed.
+/// * `from` - The other state's.
+pub(super) fn agree<T: PartialEq>(into: &mut BTreeMap<i64, T>, from: &BTreeMap<i64, T>) {
+    into.retain(|o, v| from.get(o) == Some(v));
+}
+
 /// Raises each entry of a map of the frame to the one another state holds
 /// there, for facts that need only hold on some path.
 ///

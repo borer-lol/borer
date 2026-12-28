@@ -1119,7 +1119,6 @@ impl<'a> Exec<'_, 'a> {
         if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() {
             self.float_def.insert(k);
         }
-        let bits = ty.bits();
         let mut overlapping = self.stores_over(k, bytes);
         overlapping.retain(|&(o, obits)| o != k || bytes < self.stored_bytes(o, obits));
         self.settle_overwritten(k, bytes, &overlapping, Some((&mut v, ty)));
@@ -1131,7 +1130,7 @@ impl<'a> Exec<'_, 'a> {
         if !self.mixes_cookie(&v) {
             self.note_escape(&v);
         }
-        self.env.slot_bits.insert(k, bits);
+        self.env.note_store(k, ty);
         let v = self.bounded(v);
         let written = self.ctx.handler_slots.contains(&k) || v.shows_more_than(MAX_EXPR);
         self.set(Key::Slot(k), v);

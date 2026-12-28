@@ -780,6 +780,9 @@ fn a_library_named_function_reads_its_float_parameters_as_bits() {
 
 /// A function named for a library prototype whose only result is a call's
 /// takes the prototype's types for its header.
+///
+/// The callee loads its one parameter as a `float`, so the first word is passed
+/// as the number. It reads no second word, which is passed as its bits.
 #[test]
 fn a_library_named_function_returning_a_call_takes_its_prototype() {
     let mut code = vec![
@@ -800,7 +803,7 @@ fn a_library_named_function_returning_a_call_takes_its_prototype() {
         "{text}"
     );
     assert!(
-        text.contains("return sub_401104(*(uint32_t*)&a1, *(uint32_t*)&a2);"),
+        text.contains("return sub_401104(a1, *(uint32_t*)&a2);"),
         "{text}"
     );
 }

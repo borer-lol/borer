@@ -668,9 +668,8 @@ pub(super) struct Shape {
     /// the arguments a call following the prototype leaves out, which the
     /// callee reads all the same.
     pub(super) stated_short: Option<usize>,
-    /// A bit per integer argument register whose upper half its body never
-    /// reads ([`low_reads::low_only`]); none where nothing proves it.
-    pub(super) low_only: u8,
+    /// How its body reads the arguments.
+    pub(super) body: body_reads::BodyReads,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -692,7 +691,7 @@ impl Shape {
     /// * `r` - The register.
     pub(super) fn reads_low_only(&self, r: Register) -> bool {
         let at = self.conv.args.iter().take(8).position(|a| *a == r);
-        at.is_some_and(|i| (self.low_only >> i) & 1 != 0)
+        at.is_some_and(|i| (self.body.low_only >> i) & 1 != 0)
     }
 
     /// The first eight floating-point positions for the compact call mask.
@@ -935,7 +934,7 @@ pub(super) fn shape_of(
         stack,
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
-        low_only: 0,
+        body: body_reads::BodyReads::default(),
         float_mask,
     }
 }
@@ -1389,7 +1388,11 @@ pub(super) fn stack_params_read(
 /// # Returns
 ///
 /// The bytes added to the stack pointer, or `None` when nothing says.
-fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<i64> {
+pub(super) fn sp_move(
+    ctx: &Ctx<'_>,
+    factory: &mut InstructionInfoFactory,
+    i: &Instruction,
+) -> Option<i64> {
     /// Largest constant an `add` or `sub` is believed to move it by.
     const ADJUST_MAX: i64 = 0x10_0000;
     match i.flow_control() {
@@ -1507,8 +1510,8 @@ pub(super) fn shape_built(
     let code = decode_blocks(&ctx, f);
     let entry = idx.get(&f.entry).copied().unwrap_or(0);
     let shape = shape_of(&mut ctx, f, &code, &succs, entry);
-    let low_only = low_reads::low_only(&ctx, f, &code, &succs);
-    Shape { low_only, ..shape }
+    let body = body_reads::BodyReads::of(&ctx, f, &code, &succs, entry);
+    Shape { body, ..shape }
 }
 
 /// Decodes every block of a function, in block order.

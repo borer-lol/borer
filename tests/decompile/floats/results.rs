@@ -868,3 +868,143 @@ fn a_spilled_single_is_passed_through_a_general_register_as_a_single() {
     let text = decompiled(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("sub_140001070(local_10)"), "{text}");
 }
+
+/// Builds a function that passes a loaded `double` on the stack to a callee that
+/// takes one, then one of two integers in the same word to another.
+///
+/// # Arguments
+///
+/// * `second` - The second callee's code, at `0x140001060`.
+fn reused_stack_word(second: &[u8]) -> Program {
+    let mut code = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x30, // ASM: sub rsp,0x30
+        0x48, 0x89, 0xd3, // ASM: mov rbx,rdx
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xe8, 0x39, 0x00, 0x00, 0x00, // ASM: call 0x140001050
+        0x85, 0xdb, // ASM: test ebx,ebx
+        0x74, 0x07, // ASM: je 0x140001022
+        0x48, 0x89, 0x5c, 0x24, 0x20, // ASM: mov [rsp+0x20],rbx
+        0xeb, 0x09, // ASM: jmp 0x14000102b
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],5
+        0xe8, 0x30, 0x00, 0x00, 0x00, // ASM: call 0x140001060
+        0x48, 0x83, 0xc4, 0x30, // ASM: add rsp,0x30
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x50, 0xcc);
+    code.extend([
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x60, 0xcc);
+    code.extend_from_slice(second);
+    program64(&code)
+}
+
+/// An integer stored to a `double` slot reaches the callee as its bits, whether
+/// the callee reads the word as an integer only or in both ways.
+#[test]
+fn an_integer_on_the_stack_in_a_double_slot_is_passed_as_its_bits() {
+    let integer = [
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x01, 0xc0, // ASM: add rax,rax
+        0xc3, // ASM: ret
+    ];
+    let both = [
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x74, 0x0b, // ASM: je 0x140001070
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ];
+    for second in [&integer[..], &both] {
+        let text = decompiled(&reused_stack_word(second), 0x1_4000_1000);
+        assert!(text.contains(", *(uint64_t*)&local_10)"), "{text}");
+    }
+}
+
+/// A `double` moved to the stack through a general register reaches a callee that
+/// reads one there as the `double`, and one that reads an integer as its bits.
+#[test]
+fn a_stack_word_takes_the_type_the_callee_reads() {
+    let passed = |callee: &[u8]| {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+            0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+            0xe8, 0x1f, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ];
+        code.resize(0x30, 0xcc);
+        code.extend_from_slice(callee);
+        decompiled(&program64(&code), 0x1_4000_1000)
+    };
+    let double = passed(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0xc3, // ASM: ret
+    ]);
+    assert!(double.contains("*(double*)a1)"), "{double}");
+    let integer = passed(&[
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x01, 0xc0, // ASM: add rax,rax
+        0xc3, // ASM: ret
+    ]);
+    assert!(integer.contains("*(uint64_t*)a1)"), "{integer}");
+}
+
+/// A small integer stays the integer for a callee that also reads its word as a
+/// `double`.
+#[test]
+fn a_constant_on_the_stack_stays_an_integer_for_a_callee_that_reads_both() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],5
+        0xe8, 0x1e, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x45, 0x85, 0xc0, // ASM: test r8d,r8d
+        0x74, 0x0b, // ASM: je 0x140001040
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains(", 5)"), "{text}");
+}
+
+/// A `double` moved to the stack through a general register reaches an import
+/// that declares one there as the `double`.
+#[test]
+fn a_double_moved_to_the_stack_by_its_bits_reaches_an_import_as_one() {
+    let code = [
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0xc7, 0x44, 0x24, 0x20, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],7
+        0xff, 0x15, 0xe6, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, &[0; 8]);
+    p.symbols = vec![Symbol {
+        name: "engine.dll!?f@@YA?AUFoo@@HHHHNH@Z".to_owned(),
+        addr: 0x1_4000_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains(", *(double*)a1"), "{text}");
+}
