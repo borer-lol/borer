@@ -1559,17 +1559,17 @@ impl Program {
             _ => {}
         }
         drop((obj, own));
-        let modes = if arch == Arch::Arm {
+        let mut modes = crate::isa::a32::Modes::default();
+        if arch == Arch::Arm {
             let mut code = arm::Code {
                 entry: &mut entry,
                 symbols: &mut symbols,
                 ranges: &mut function_ranges,
+                resolvers: &mut relocs.resolvers,
                 sections: &sections,
             };
-            arm::settle(&mut code, &arm_marks, arm_default, &bytes)
-        } else {
-            crate::isa::a32::Modes::default()
-        };
+            modes = arm::settle(&mut code, &arm_marks, arm_default, &bytes);
+        }
         phases.mark("load headers+symbols");
         loosened.restore(&mut bytes, &mut headers.checksum);
         let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, arch, &mut names);

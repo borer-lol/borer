@@ -114,10 +114,10 @@ fn kind(machine: u16, word: u64, r_type: u32) -> Option<Kind> {
 /// * `machine` - The ELF `e_machine`.
 /// * `r_type` - The relocation type.
 fn calls_resolver(machine: u16, r_type: u32) -> bool {
-    use goblin::elf::header::{EM_386, EM_AARCH64, EM_RISCV, EM_X86_64};
+    use goblin::elf::header::{EM_386, EM_AARCH64, EM_ARM, EM_RISCV, EM_X86_64};
     matches!(
         (machine, r_type),
-        (EM_X86_64, 37) | (EM_386, 42) | (EM_AARCH64, 1032) | (EM_RISCV, 58)
+        (EM_X86_64, 37) | (EM_386, 42) | (EM_ARM, 160) | (EM_AARCH64, 1032) | (EM_RISCV, 58)
     )
 }
 
@@ -181,7 +181,8 @@ pub struct Relocs {
     /// pointer. Empty for any other image, whose pointers need none.
     pub(crate) sites: Vec<u64>,
     /// The functions `IRELATIVE` entries call for the value of their slot, sorted
-    /// and unique, as the entries state them. A static image has no dynamic
+    /// and unique, as the entries state them but for the bit that says Thumb,
+    /// which the load clears. A static image has no dynamic
     /// section: its startup code applies the loaded relocation sections.
     pub(crate) resolvers: Vec<u64>,
     /// Entries applied: a word written, a pointer recorded, or an import's

@@ -20,6 +20,8 @@ pub(super) struct Code<'a> {
     pub symbols: &'a mut [Symbol],
     /// The function extents the file declares.
     pub ranges: &'a mut [(u64, u64)],
+    /// The functions `IRELATIVE` relocations call.
+    pub resolvers: &'a mut [u64],
     /// The sections, for which addresses hold code.
     pub sections: &'a [Section],
 }
@@ -161,8 +163,8 @@ pub(super) fn mapping_symbols(elf: &goblin::elf::Elf<'_>) -> Vec<(u64, Mode)> {
         .collect()
 }
 
-/// Clears the interworking bit from the entry point, the code symbols and
-/// the declared extents, and returns which instruction set each stretch of
+/// Clears the interworking bit from the entry point, the code symbols, the
+/// functions relocations call and the declared extents, and returns which instruction set each stretch of
 /// code is in.
 ///
 /// An odd address in an executable section names T32 code at the address
@@ -206,6 +208,9 @@ pub(super) fn settle(
         if matches!(s.kind, SymbolKind::Export | SymbolKind::Local) {
             settle_one(&mut s.addr, &mut symbol_marks);
         }
+    }
+    for va in code.resolvers.iter_mut() {
+        settle_one(va, &mut symbol_marks);
     }
     for r in code.ranges.iter_mut() {
         if r.0 & 1 == 1 && executable(r.0 - 1) {

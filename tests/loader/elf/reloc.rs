@@ -670,6 +670,8 @@ fn arm32_relocations_read_alike_plain_and_packed() {
 
 /// A function only an `IRELATIVE` relocation names is found, and the slot it fills
 /// keeps what the file holds: what the function returns is not known.
+///
+/// ARM32 states a Thumb function by the low bit of the word, here beside A32 code.
 #[test]
 fn a_resolver_only_a_relocation_names_is_found() {
     /// `li a0, 42; ret`.
@@ -678,12 +680,15 @@ fn a_resolver_only_a_relocation_names_is_found() {
     const X86: [u32; 2] = [0x0000_2ab8, 0xcccc_c300];
     /// `mov w0, #42; ret`.
     const ARM64: [u32; 2] = [0x5280_0540, 0xd65f_03c0];
+    /// `movs r0, #42; bx lr`, in Thumb code.
+    const THUMB: [u32; 2] = [0x4770_202a, 0];
     for (machine, word, kind, code, ret) in [
         (243, 8, 58, RISCV, RISCV[1]),
         (243, 4, 58, RISCV, RISCV[1]),
         (62, 8, 37, X86, 0xcccc_ccc3),
         (3, 4, 42, X86, 0xcccc_ccc3),
         (183, 8, 1032, ARM64, ARM64[1]),
+        (40, 4, 160, THUMB, 0xe12f_ff1e), // ASM: bx lr
     ] {
         let words = |values: &[u64]| -> Vec<u8> {
             let bytes = |v: &u64| v.to_le_bytes().into_iter().take(word);
@@ -692,8 +697,12 @@ fn a_resolver_only_a_relocation_names_is_found() {
         let mut text = vec![0u8; 0x20];
         text[..4].copy_from_slice(&u32::to_le_bytes(ret));
         text[0x10..0x18].copy_from_slice(&code.map(u32::to_le_bytes).concat());
-        let addends = machine != 3;
-        let held = if addends { 0 } else { TABLED };
+        let addends = !matches!(machine, 3 | 40);
+        let held = match machine {
+            3 => TABLED,
+            40 => TABLED | 1,
+            _ => 0,
+        };
         let entry = words(&[SLOT, kind, TABLED][..2 + usize::from(addends)]);
         let size = u64::try_from(entry.len()).expect("fits");
         let [at, total, each] = if addends { [7, 8, 9] } else { [17, 18, 19] };
@@ -709,7 +718,8 @@ fn a_resolver_only_a_relocation_names_is_found() {
         let p = p.expect("the PIE loads");
         let a = Analysis::compute(&p);
         let what = format!("machine {machine}, {word} byte words");
-        assert!(a.function(TABLED).is_some(), "{what}");
+        let found = a.function(TABLED).map(|f| f.instr_count);
+        assert_eq!(found, Some(2), "{what}");
         assert_eq!(
             p.read_va_upto(SLOT, word),
             Some(&words(&[held])[..]),
