@@ -1354,7 +1354,7 @@ impl Exec<'_, '_> {
             if self.is_data(a) {
                 self.note_global(a, ty);
                 return Some(printed(self.emit, || {
-                    format!("(*{})", n.global_place(a, ty.bits()).0)
+                    format!("(*{})", n.global_place(a, ty).0)
                 }));
             }
         }

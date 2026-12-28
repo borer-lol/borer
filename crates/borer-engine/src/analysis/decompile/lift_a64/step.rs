@@ -814,7 +814,8 @@ impl Lift<'_, '_> {
             Opnd::Reg { reg, bits: from } => {
                 let v = self.reg_at(reg, from);
                 let lane = from.min(bits);
-                let other = super::mem::float_width(&v).is_some_and(|w| u16::from(w) != lane);
+                let other =
+                    super::super::floats::float_lane(&v).is_some_and(|w| u16::from(w) != lane);
                 let general = matches!(dst, Reg::X(_) | Reg::Sp | Reg::Zr);
                 if general && let Some(bits) = self.param_bits(reg, lane) {
                     bits

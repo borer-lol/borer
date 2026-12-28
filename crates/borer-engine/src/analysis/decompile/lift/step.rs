@@ -203,12 +203,8 @@ impl Exec<'_, '_> {
             Some(v) if self.ctx.ret_sse => {
                 let v = self.returned_load(float::float_result(v));
                 let bits = match v {
-                    Expr::Deref(_, Ty::F32)
-                    | Expr::Cast(_, Ty::F32, _)
-                    | Expr::Bitcast(_, Ty::F32)
-                    | Expr::FConst(_, Ty::F32) => 32,
                     Expr::Const(_) => 0,
-                    _ => 64,
+                    _ => v.own_width().unwrap_or(64),
                 };
                 self.ctx.ret_bits = self.ctx.ret_bits.max(bits);
                 (format!("return {};", v.render(&self.names())), Some(v))

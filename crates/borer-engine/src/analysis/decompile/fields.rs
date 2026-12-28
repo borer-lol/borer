@@ -848,7 +848,7 @@ pub(super) fn typed_globals(
         if fields.is_empty() {
             continue;
         }
-        out.entry(names.key(Key::Global(addr, ty.bits())))
+        out.entry(names.key(Key::Global(addr, ty)))
             .or_insert(fields);
     }
     out.into_iter().collect()

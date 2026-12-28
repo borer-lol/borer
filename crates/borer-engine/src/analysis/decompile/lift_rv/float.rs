@@ -27,8 +27,9 @@ use super::super::expr::{
     sign_extend,
 };
 use super::super::fcmp::FPred;
+use super::super::floats::float_lane;
 use super::super::helper::Helper;
-use super::super::lift_a64::mem::{bear_width, float_width};
+use super::super::lift_a64::mem::bear_width;
 use super::super::round_to_int::RoundToInt;
 use super::{Lift, offset};
 use crate::isa::rv::{FArith, FCmp, FOp, Fmt, Fused, IntFmt, Reg, Xlen};
@@ -90,7 +91,7 @@ impl Lift<'_, '_> {
         let t = ty(fmt);
         match self.get(r) {
             Expr::Const(c) => Some(Expr::FConst(c & mask_bits(t.bits()), t)),
-            v if v.is_float() => match float_width(&v) {
+            v if v.is_float() => match float_lane(&v) {
                 Some(w) if w == t.bits() => Some(v),
                 Some(_) => None,
                 None => Some(bear_width(v, t)),
