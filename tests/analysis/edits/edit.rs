@@ -637,6 +637,47 @@ fn an_annotation_no_section_declares_is_refused_by_the_plan() {
     }
 }
 
+/// A type no system of the file gives a width is noted with the way out: on a
+/// prototype, and on a local, whose declaration then keeps its own type.
+#[test]
+fn a_type_of_no_certain_width_is_noted_with_the_way_out() {
+    use borer_engine::program::BinaryFormat;
+    let mut p = fixture();
+    p.format = BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let (entry, mut o) = stating_x(&a);
+    let low = Var::parse("low").expect("a variable");
+    o.vars
+        .entry(entry)
+        .or_default()
+        .insert(VarKey::Slot(-8), low);
+    let typed = |var: &str, ty: &str| Edit::Var {
+        entry,
+        var: var.to_owned(),
+        field: None,
+        name: Some("count".to_owned()),
+        ty: Some(ty.to_owned()),
+    };
+    let stated = |decl: &str| Edit::Proto {
+        entry,
+        proto: Proto::parse(decl).expect("a prototype"),
+    };
+    let note = "borer is not sure how wide DWORD is in this file, so a value of it reads as a word and a local keeps the type its code shows; state a type of a known width such as uint32_t, or define the name with typedef";
+    for (edit, noted) in [
+        (typed("low", "DWORD"), true),
+        (typed("low", "uint32_t"), false),
+        (typed("low", "DWORD *"), false),
+        (typed("x", "DWORD"), false),
+        (stated("int f(DWORD a)"), true),
+        (stated("int f(uint32_t a)"), false),
+    ] {
+        let made = plan(&p, &a, &o, std::slice::from_ref(&edit), Force::Refuse).expect("planned");
+        let notes: Vec<String> = made.lines().iter().filter_map(Line::note).collect();
+        let want: &[&str] = if noted { &[note] } else { &[] };
+        assert_eq!(notes, want, "{edit:?}");
+    }
+}
+
 /// The key of what an edit writes leaves out where the name tables come
 /// from and holds every name, so a plan made over a copy that reads the
 /// binary's tables commits to the overlay it was copied from.
