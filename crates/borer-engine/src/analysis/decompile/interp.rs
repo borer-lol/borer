@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 use crate::analysis::protos::{frame_base, local_offset};
 use crate::isa::x86::Register;
 
-use super::callees::Callees;
+use super::callees::{Callees, first_result};
 use super::ctext::{
     Ast, Base, Bin, CTy, Clause, Tok, Un, expression, float_bits, float_of, pieces, split_top,
     tokens,
@@ -2442,7 +2442,7 @@ impl Running<'_, '_> {
             && !self.s.vars.contains_key(n)
             && !self.s.known.contains_key(n)
         {
-            if let Some(base) = n.strip_suffix("__rdx").filter(|b| !b.is_empty()) {
+            if let Some(base) = first_result(n) {
                 let callee = self.value(&Ast::Name(base.to_owned()))?;
                 let target = callee.bits & mask(self.word());
                 let (values, floats) = self.arg_values(args, target, base)?;

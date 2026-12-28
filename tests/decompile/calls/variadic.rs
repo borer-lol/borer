@@ -574,6 +574,32 @@ fn a_sign_extension_handed_to_an_undeclared_function_stays() {
     assert!(text.contains("_g(a1, (int64_t)a2)"), "{text}");
 }
 
+/// The line of a callee's second result keeps the cast the line of its first
+/// does: both name one call.
+#[test]
+fn a_second_result_is_handed_the_arguments_of_its_call() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+        0xe8, 0x34, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x89, 0xd0, // ASM: mov rax,rdx
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x89, 0xd0, // ASM: mov rax,rdx
+        0x48, 0x99, // ASM: cqo
+        0xc3, // ASM: ret
+    ]);
+    let mut o = Overlay::default();
+    o.names.insert(ENTRY + 0x40, "_g".to_owned());
+    let text = runs_agree_under(&program64(&code), &o, ENTRY);
+    for call in ["_g(a1, (int64_t)a2)", "_g__rdx(a1, (int64_t)a2)"] {
+        assert!(text.contains(call), "{call}: {text}");
+    }
+}
+
 /// A function that sign-extends its second argument for a callee at `0x40` past
 /// it, which returns all 64 bits.
 fn extending() -> Program {

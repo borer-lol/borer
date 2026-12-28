@@ -334,7 +334,8 @@ fn callee_declarations(
 
 /// Returns the callees of a text whose arguments no declaration the unit gives
 /// or the C library's headers have converts: a variadic one past its fixed
-/// parameters, and one that stays undeclared.
+/// parameters, and one that stays undeclared. A call of a second result is one of
+/// the function it names ([`callees::first_result`]).
 ///
 /// A callee is declared as [`callee_declarations`] does it, without the bodies
 /// it defines, which state the same parameters. One the image holds and the unit
@@ -351,16 +352,19 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
     let ix = index(program, analysis, overlay);
     let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
     let imports = lift::LiftImports::default();
+    let known = |name: &str| ix.functions.contains_key(name) || ix.imports.contains_key(name);
     let mut counts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let calls = text.lines().flat_map(callees::calls);
     for call in calls.filter(|call| asked(call.name)) {
-        counts.entry(call.name).or_default().push(call.args.len());
+        crate::analysis::reads::note_name(call.name);
+        let first = callees::first_result(call.name).filter(|_| !known(call.name));
+        let name = first.unwrap_or(call.name);
+        counts.entry(name).or_default().push(call.args.len());
     }
     let mut open = BTreeMap::new();
     for (name, counts) in counts {
         crate::analysis::reads::note_name(name);
-        let known = ix.functions.contains_key(name) || ix.imports.contains_key(name);
-        if !known || name == own || Helper::parse(name).is_some() {
+        if !known(name) || name == own || Helper::parse(name).is_some() {
             continue;
         }
         let declared = declaration(program, analysis, overlay, &ix, &imports, name, false)

@@ -62,8 +62,9 @@ pub(super) enum Reads {
     Unknown,
     /// Nothing says, nor whether the callee declares a parameter for it.
     Unstated,
-    /// What the callee's own code reads of the register, which holds zeros above
-    /// the 32 bits C hands over: a `mov` of them clears the rest.
+    /// What the callee's own code reads of the register or the stack slot. A
+    /// `mov` of 32 bits clears the rest of a register, and leaves the rest of a
+    /// slot (the fifth Win64 argument) as it was, which a run takes for zeros.
     Undeclared,
 }
 
@@ -139,15 +140,27 @@ impl Callees {
         self.open.values().any(|open| open.format().is_some())
     }
 
+    /// Returns the callee a call names, for its second result too
+    /// ([`first_result`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - The callee's name.
+    fn named(&self, callee: &str) -> Option<&Open> {
+        let first = || self.open.get(first_result(callee)?);
+        self.open.get(callee).or_else(first)
+    }
+
     /// Tells whether one of the callees has this last name: `Log` for
-    /// `ns::Log`.
+    /// `ns::Log`, and `Log__rdx` for its second result.
     ///
     /// # Arguments
     ///
     /// * `last` - The last name.
     pub(super) fn lists(&self, last: &str) -> bool {
-        let mut names = self.open.keys();
-        names.any(|name| name.rsplit("::").next() == Some(last))
+        let first = first_result(last).unwrap_or(last);
+        let mut names = self.open.keys().filter_map(|name| name.rsplit("::").next());
+        names.any(|name| name == last || name == first)
     }
 
     /// Reads the format a call passes, or returns `None` where the callee's
@@ -162,7 +175,7 @@ impl Callees {
         callee: &str,
         argument: impl Fn(usize) -> Option<&'e Ast>,
     ) -> Option<CallReads> {
-        let open = self.open.get(callee)?;
+        let open = self.named(callee)?;
         let asked = open.format().and_then(|format| {
             let Some(Ast::Str(bytes)) = argument(format.at) else {
                 return None;
@@ -180,6 +193,17 @@ impl Callees {
             },
         })
     }
+}
+
+/// Returns the name of the function a call of a second result names: `f` for
+/// `f__rdx(a1)`, which reads what `f(a1)` left in `rdx`. `None` for any other
+/// name.
+///
+/// # Arguments
+///
+/// * `callee` - The name called.
+pub(super) fn first_result(callee: &str) -> Option<&str> {
+    callee.strip_suffix("__rdx").filter(|name| !name.is_empty())
 }
 
 /// Tells whether a text may hand a callee something [`Callees`] decides: a string
@@ -320,7 +344,7 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
     }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for call in calls(line) {
-        let open = callees.open.get(call.name);
+        let open = callees.named(call.name);
         if open.is_none_or(|open| open.format().is_none()) {
             continue;
         }
