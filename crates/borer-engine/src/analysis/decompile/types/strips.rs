@@ -298,7 +298,8 @@ fn switches_low(lines: &[String], name: &str, ty: CTy, word: u8) -> bool {
 ///
 /// The text reads a name as the machine does, unsigned unless a cast says
 /// otherwise, whatever type a statement gave it: `count >> 3` of an `int` is
-/// `(uint32_t)count >> 3`, and `count + 1` in 32 bits stays.
+/// `(uint32_t)count >> 3`, and `count + 1` in 32 bits stays. A `count >>= 3` is
+/// written out for the cast ([`steps_written_out`]).
 ///
 /// # Arguments
 ///
@@ -310,29 +311,121 @@ pub(super) fn read_unsigned<'l>(
     signed: &BTreeMap<&str, CTy>,
     declared: &Declared<'_>,
 ) -> Cow<'l, str> {
+    let text = steps_written_out(line, signed, declared);
+    let mut reads = bare_names(&text, signed, declared.word);
+    reads.retain(|read| !written_at(&text, &read.span));
+    if reads.is_empty() {
+        return text;
+    }
+    if let Cow::Owned(read) = written(&text, &reads, &decided(&text, &reads, declared)) {
+        return Cow::Owned(read);
+    }
+    text
+}
+
+/// Finds the names of a line outside its literals and comments, read or
+/// written, as places that would take a cast to the unsigned type of their
+/// width.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `signed` - The names, with their types.
+/// * `word` - The machine word in bits.
+///
+/// # Returns
+///
+/// The places in the line's order.
+fn bare_names<'n>(line: &str, signed: &BTreeMap<&'n str, CTy>, word: u8) -> Vec<Strip<'n>> {
     let in_code = in_code(line);
-    let mut reads: Vec<Strip<'_>> = Vec::new();
+    let mut names: Vec<Strip<'n>> = Vec::new();
     for (&name, &ty) in signed {
-        let Some(bits) = ty.bits(declared.word) else {
+        if let Some(was) = ty.bits(word).map(Wide::unsigned) {
+            let operand = Operand::Name { name, ty, was };
+            let spans = places(line, &in_code, name);
+            names.extend(spans.map(|span| Strip::of_name(name, operand, span)));
+        }
+    }
+    names.sort_by_key(|name| name.span.start);
+    names
+}
+
+/// Writes each `>>=`, `/=` and `%=` of a signed name out as an `=` where the
+/// sign shows: the read `count = count >> 3` has takes the cast that the target
+/// of `count >>= 3` cannot.
+///
+/// What any other operator leaves in the name does not depend on its sign.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `signed` - The names, with their types.
+/// * `declared` - The function's types.
+fn steps_written_out<'l>(
+    line: &'l str,
+    signed: &BTreeMap<&str, CTy>,
+    declared: &Declared<'_>,
+) -> Cow<'l, str> {
+    let mut text = Cow::Borrowed(line);
+    if ![">>=", "/=", "%="].iter().any(|step| line.contains(*step)) {
+        return text;
+    }
+    let names = bare_names(line, signed, declared.word);
+    for Strip {
+        span,
+        text: name,
+        cut,
+        ..
+    } in names.into_iter().rev()
+    {
+        let (Some(cut), Some((assignment, read))) = (cut, as_assignment(&text, &span)) else {
             continue;
         };
-        let was = Wide::unsigned(bits);
-        let bare = places(line, &in_code, name).filter(|span| !written_at(line, span));
-        reads.extend(bare.map(|span| Strip {
-            span: span.clone(),
-            text: name,
-            cut: Some(Cut {
-                span,
-                operand: Operand::Name { name, ty, was },
-            }),
-            group: None,
-        }));
+        let read = Strip::of_name(name, cut.operand, read);
+        let fates = decided(&assignment, &[read], declared);
+        if fates.iter().flatten().any(|fate| fate.cast.is_some()) {
+            text = Cow::Owned(assignment);
+        }
     }
-    if reads.is_empty() {
-        return Cow::Borrowed(line);
-    }
-    reads.sort_by_key(|read| read.span.start);
-    written(line, &reads, &decided(line, &reads, declared))
+    text
+}
+
+/// Returns a line with the `>>=`, the `/=` or the `%=` of a name written as an
+/// `=` of the name shifted or divided, and the bytes of that read.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `target` - The name's bytes.
+///
+/// # Returns
+///
+/// `None` where no such operator follows the name.
+fn as_assignment(line: &str, target: &Range<usize>) -> Option<(String, Range<usize>)> {
+    const ASSIGNS: &str = " = ";
+    let lexed = Line::of(line);
+    let step = lexed.token_at(target.start)? + 1;
+    let operator = match lexed.punct(step) {
+        ">>=" => ">>",
+        "/=" => "/",
+        "%=" => "%",
+        _ => return None,
+    };
+    let mut k = step + 1;
+    let end = loop {
+        let token = lexed.toks.get(k)?;
+        match lexed.punct(k) {
+            ")" | "," | ";" => break token.at,
+            "(" | "[" => k = lexed.closing(k)? + 1,
+            _ => k += 1,
+        }
+    };
+    let value = grouped(line.get(lexed.toks.get(step)?.end..end)?.trim());
+    let (head, tail) = (line.get(..target.end)?, line.get(end..)?);
+    let name = line.get(target.clone())?;
+    let read = target.end + ASSIGNS.len();
+    let assignment = format!("{head}{ASSIGNS}{name} {operator} {value}{tail}");
+    Some((assignment, read..read + name.len()))
 }
 
 /// Tells whether a name is a token of its line because it ends before
@@ -557,7 +650,23 @@ struct Strip<'t> {
     group: Option<Group>,
 }
 
-impl Strip<'_> {
+impl<'t> Strip<'t> {
+    /// Returns the place of a bare name.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    /// * `operand` - What the line must be read for.
+    /// * `span` - The name's bytes.
+    fn of_name(name: &'t str, operand: Operand<'t>, span: Range<usize>) -> Self {
+        Self {
+            span: span.clone(),
+            text: name,
+            cut: Some(Cut { span, operand }),
+            group: None,
+        }
+    }
+
     /// Returns the place of a group's mask.
     ///
     /// # Arguments

@@ -1439,10 +1439,11 @@ fn a_parameter_stated_signed_is_read_unsigned_where_its_sign_shows() {
 /// A stack slot stated signed is read unsigned where the machine reads no
 /// sign, at every width.
 ///
-/// A callee writes the slot, so the text reads it by its name.
+/// A callee writes the slot, so the text reads it by its name. A shift in
+/// place has the same callee hand the slot back.
 #[test]
 fn a_slot_stated_signed_is_read_unsigned_where_its_sign_shows() {
-    let cases: [(&str, &[u8], &[u8], &str); 3] = [
+    let cases: [(&str, &[u8], &[u8], &str); 5] = [
         (
             "int count",
             &[0x8b, 0x44, 0x24, 0x20, 0xc1, 0xe8, 0x03], // ASM: mov eax,[rsp+0x20]; shr eax,3
@@ -1460,6 +1461,26 @@ fn a_slot_stated_signed_is_read_unsigned_where_its_sign_shows() {
             &[0x0f, 0xb6, 0x44, 0x24, 0x20, 0xc1, 0xe8, 0x03], // ASM: movzx eax,byte [rsp+0x20]; shr eax,3
             &[0x88, 0x11, 0xc3],                               // ASM: mov [rcx],dl; ret
             "(uint8_t)code >> 3",
+        ),
+        (
+            "int count",
+            &[
+                0xc1, 0x6c, 0x24, 0x20, 0x03, // ASM: shr dword [rsp+0x20],3
+                0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+                0xe8, 0x23, 0, 0, 0, // ASM: call +0x40
+            ],
+            &[0x8b, 0x01, 0xc7, 0x01, 0, 0, 0, 0x80, 0xc3], // ASM: mov eax,[rcx]; mov dword [rcx],0x80000000; ret
+            "count = (uint32_t)count >> 3;",
+        ),
+        (
+            "int64_t total",
+            &[
+                0x48, 0xc1, 0x6c, 0x24, 0x20, 0x03, // ASM: shr qword [rsp+0x20],3
+                0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+                0xe8, 0x22, 0, 0, 0, // ASM: call +0x40
+            ],
+            &[0x48, 0x8b, 0x01, 0x48, 0xc7, 0x01, 0, 0, 0, 0x80, 0xc3], // ASM: mov rax,[rcx]; mov qword [rcx],-0x80000000; ret
+            "total = (uint64_t)total >> 3;",
         ),
     ];
     for (stated, read, callee, want) in cases {

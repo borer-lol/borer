@@ -193,6 +193,35 @@ fn a_signed_local_handed_to_a_callee_is_cast_only_below_32_bits() {
     }
 }
 
+/// The target of a `>>=`, a `/=` or a `%=` takes no cast, so one that shows the
+/// sign is written out, and any other stays.
+#[test]
+fn a_step_of_a_signed_local_is_written_out_where_its_sign_shows() {
+    let cases: [(u8, &str, &str); 10] = [
+        (64, "count >>= 3;", "count = (uint32_t)count >> 3;"),
+        (
+            64,
+            "count >>= code & 0x1f;",
+            "count = (uint32_t)count >> (code & 0x1f);",
+        ),
+        (64, "count /= 7;", "count = (uint32_t)count / 7;"),
+        (64, "count %= 7;", "count = (uint32_t)count % 7;"),
+        (64, "total >>= 3;", "total = (uint64_t)total >> 3;"),
+        (64, "code >>= 3;", "code = (uint8_t)code >> 3;"),
+        (64, "count <<= 3;", "count <<= 3;"),
+        (
+            64,
+            "for (a2 = 0; count != 0; count >>= 1) {",
+            "for (a2 = 0; count != 0; count = (uint32_t)count >> 1) {",
+        ),
+        (32, "count >>= 3;", "count = (uint32_t)count >> 3;"),
+        (32, "count /= a2;", "count /= a2;"),
+    ];
+    for (word, line, want) in cases {
+        assert_eq!(typed(word, line), want, "{word}: {line}");
+    }
+}
+
 /// A `switch` on a signed byte is cast where one of its labels is past the
 /// sign bit, and nowhere else: a value below zero matches no other label.
 #[test]
