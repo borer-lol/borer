@@ -1809,7 +1809,6 @@ fn read_in(
             record_type_node(&mut nodes, text, here, abbreviation.tag, &entry);
             if abbreviation.tag == TAG_VARIABLE
                 && let Some(name) = entry.name.as_ref().filter(|n| is_ident(n))
-                && globals.len() + unit_globals.len() < GLOBALS_MAX
                 && text.copy_above(name.len(), reserve)
             {
                 let word = sizes.address;
@@ -1818,6 +1817,7 @@ fn read_in(
                     Some(_) | None => None,
                 });
                 if (addr.is_some() || (open.is_empty() && entry.location.is_none()))
+                    && text.lists(globals.len() + unit_globals.len(), GLOBALS_MAX)
                     && text.takes_global()
                 {
                     let global = (name.to_string(), addr, entry.type_ref);
@@ -2047,7 +2047,8 @@ fn collect_typedefs(
         let Some(name) = node.name.as_deref().filter(|n| is_ident(n)) else {
             continue;
         };
-        if typedefs.contains_key(name) || !text.has_copy() || !text.lists_type(typedefs.len()) {
+        if typedefs.contains_key(name) || !text.has_copy() || !text.lists(typedefs.len(), TYPES_MAX)
+        {
             continue;
         }
         let Some(to) = spell(nodes, node.inner, text) else {
@@ -2102,7 +2103,8 @@ fn open_type(
     }
     let (name, size) = (entry.name.as_deref()?, entry.byte_size?);
     let fits = check_type_name(name).is_ok()
-        && (text.types.contains_key(name) || text.lists_type(text.types.len() + text.stated.len()))
+        && (text.types.contains_key(name)
+            || text.lists(text.types.len() + text.stated.len(), TYPES_MAX))
         && text.copy_above(name.len(), floor)
         && text.maps(STATED_HEAP);
     if !fits {
@@ -2143,8 +2145,9 @@ fn take_member(owner: usize, tag: u64, entry: &Entry<'_>, text: &mut Text, floor
     let (Some(name), Some(value)) = (&entry.name, value) else {
         return;
     };
-    let open = |s: &Stated| !s.cut && s.entries() < most;
-    if !member_name_ok(name, tag) || !text.stated.get(owner).is_some_and(open) {
+    let open = text.stated.get(owner).filter(|s| !s.cut);
+    let held = open.map(Stated::entries);
+    if !member_name_ok(name, tag) || !held.is_some_and(|held| text.lists(held, most)) {
         return;
     }
     if !(text.copy_above(name.len(), floor) && text.maps(MEMBER_HEAP)) {
@@ -2256,9 +2259,11 @@ pub struct Debug {
     /// Entries left out because the file stated more than its size allows the
     /// walk to hold ([`budget::HEAP_PER_FILE_BYTE`]).
     pub skipped: usize,
-    /// Whether the walk stopped before the end, as the rest costs more to read
-    /// than the file's size allows ([`budget::WORK_PER_FILE_BYTE`]), states more
-    /// text than a load copies, or has too many units, levels or types.
+    /// Whether the walk stopped before the end, or left out the rest of a list.
+    ///
+    /// The rest costs more to read than the file's size allows
+    /// ([`budget::WORK_PER_FILE_BYTE`]), states more text than a load copies, or
+    /// has more units, levels, types, members or variables than are read.
     pub unread: bool,
     /// Whether a unit was left before its end, as its header, its abbreviations
     /// or an entry's form is not one that is read.

@@ -446,6 +446,36 @@ fn structs_past_the_most_of_a_file_are_said_to_be_left_out() {
     }
 }
 
+/// Members past the most of a struct, and variables past the most of a file, are
+/// left out, and the walk says so.
+///
+/// Abbreviations: 1 a struct with children, 2 a member at offset 0, 3 a variable.
+#[test]
+fn members_and_variables_past_the_most_are_said_to_be_left_out() {
+    use crate::analysis::utypes::FIELDS_MAX;
+    let abbrev = [
+        0x01, 0x13, 0x01, 0x03, 0x08, 0x0b, 0x0b, 0x00, 0x00, 0x02, 0x0d, 0x00, 0x03, 0x08, 0x38,
+        0x0b, 0x00, 0x00, 0x03, 0x34, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00,
+    ];
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    for (members, variables, unread) in [
+        (FIELDS_MAX, dwarf::GLOBALS_MAX, false),
+        (FIELDS_MAX + 1, 0, true),
+        (0, dwarf::GLOBALS_MAX + 1, true),
+    ] {
+        let mut dies = b"\x01s\0\x04".to_vec();
+        dies.extend(b"\x02m\0\0".repeat(members));
+        dies.push(0x00);
+        dies.extend(b"\x03v\0".repeat(variables));
+        let mut text = dwarf::Text::new(&strings, 1 << 24);
+        let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
+        assert_eq!((debug.unread, debug.skipped), (unread, 0));
+    }
+}
+
 /// An entry larger than the whole heap takes none of the types kept before it.
 #[test]
 fn an_entry_past_the_whole_heap_drops_no_type() {
