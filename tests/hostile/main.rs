@@ -39,6 +39,7 @@ mod allowance;
 mod asserts;
 mod certificates;
 mod classes;
+mod debug;
 mod delay;
 mod discover;
 mod emulate;
