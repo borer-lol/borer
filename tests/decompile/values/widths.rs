@@ -177,6 +177,85 @@ fn a_term_of_an_address_its_type_holds_takes_no_cast() {
     }
 }
 
+/// An address whose sum starts with narrow terms is added in 64 bits: a load
+/// and a constant, two loads, and a load with a sign.
+///
+/// `*(uint32_t*)a2 + 1` wraps at 32 bits.
+#[test]
+fn a_sum_of_narrow_terms_as_an_address_is_computed_in_64_bits() {
+    let cases: [(&[u8], &str); 4] = [
+        (
+            &[
+                0x8b, 0x02, // ASM: mov eax,[rdx]
+                0x0f, 0xb6, 0x40, 0x01, 0xc3, // ASM: movzx eax,byte [rax+1]; ret
+            ],
+            "(uint64_t)*(uint32_t*)a2 + 1)",
+        ),
+        (
+            &[
+                0x8b, 0x02, // ASM: mov eax,[rdx]
+                0x0f, 0xb6, 0x40, 0xff, 0xc3, // ASM: movzx eax,byte [rax-1]; ret
+            ],
+            "(uint64_t)*(uint32_t*)a2 - 1)",
+        ),
+        (
+            &[
+                0x8b, 0x01, 0x8b, 0x12, // ASM: mov eax,[rcx]; mov edx,[rdx]
+                0x0f, 0xb6, 0x04, 0x10, 0xc3, // ASM: movzx eax,byte [rax+rdx]; ret
+            ],
+            "(uint64_t)*(uint32_t*)a1 + *(uint32_t*)a2)",
+        ),
+        (
+            &[
+                0x48, 0x63, 0x02, // ASM: movsxd rax,[rdx]
+                0x0f, 0xb6, 0x40, 0x01, 0xc3, // ASM: movzx eax,byte [rax+1]; ret
+            ],
+            "(int64_t)*(int32_t*)a2 + 1)",
+        ),
+    ];
+    for (code, expected) in cases {
+        let text = decompiled(&program64(code), 0x1_4000_1000);
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+}
+
+/// Two loads added before the 64-bit name in an address do not wrap, however
+/// the terms are grouped.
+#[test]
+fn a_sum_of_loads_before_a_name_in_an_address_agrees_with_the_machine() {
+    let code = [
+        0x8b, 0x02, 0x45, 0x8b, 0x00, // ASM: mov eax,[rdx]; mov r8d,[r8]
+        0x4d, 0x8d, 0x04, 0x08, // ASM: lea r8,[r8+rcx]
+        0x42, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [rax+r8]; ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}
+
+/// A sum in an address takes no cast after a 64-bit name, nor where its terms
+/// are too narrow to pass an `int`.
+#[test]
+fn a_sum_in_an_address_that_cannot_wrap_takes_no_cast() {
+    let cases: [&[u8]; 3] = [
+        &[
+            0x8b, 0x02, 0x45, 0x8b, 0x00, // ASM: mov eax,[rdx]; mov r8d,[r8]
+            0x48, 0x8d, 0x04, 0x01, // ASM: lea rax,[rcx+rax]
+            0x42, 0x0f, 0xb6, 0x04, 0x00, 0xc3, // ASM: movzx eax,byte [rax+r8]; ret
+        ],
+        &[
+            0x48, 0x63, 0x02, // ASM: movsxd rax,[rdx]
+            0x0f, 0xb6, 0x44, 0x01, 0x01, 0xc3, // ASM: movzx eax,byte [rcx+rax+1]; ret
+        ],
+        &[
+            0x0f, 0xb6, 0x02, // ASM: movzx eax,byte [rdx]
+            0x0f, 0xb6, 0x40, 0x01, 0xc3, // ASM: movzx eax,byte [rax+1]; ret
+        ],
+    ];
+    for code in cases {
+        let text = decompiled(&program64(code), 0x1_4000_1000);
+        assert!(!text.contains("int64_t)*"), "{text}");
+    }
+}
+
 /// A divisor below zero is a large one in the unsigned type C divides in,
 /// so the remainder may be as long as the dividend, and its low half is cut
 /// out for a 32-bit compare.

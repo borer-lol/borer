@@ -27,6 +27,7 @@ use cast::signed_cast;
 pub(super) use cast::{bits_of, operand};
 pub(super) use cleared::{kept_mask, register_mask};
 use cleared::{low_clear, operand_mask};
+use typed::Place;
 pub(super) use typed::{extended, typed};
 mod reg_shift;
 use compare::compare;
@@ -928,7 +929,7 @@ impl Expr {
     ///
     /// * `n` - Name resolution for variables and globals.
     pub(super) fn render(&self, n: &Names<'_>) -> String {
-        self.render_prec(n, false, false).0
+        self.render_prec(n, false, Place::Value).0
     }
 
     /// Keeps a possible status code numeric until the callee's parameter
@@ -950,14 +951,14 @@ impl Expr {
     }
 
     /// Renders the expression as C text for a reader of its low `bits`
-    /// bits, such as a destination that wide ([`typed::left_cast`]).
+    /// bits, such as a destination that wide ([`typed::terms`]).
     ///
     /// # Arguments
     ///
     /// * `n` - Name resolution for variables and globals.
     /// * `bits` - How many of its low bits are read.
     pub(super) fn render_at(&self, n: &Names<'_>, bits: u8) -> String {
-        self.render_in(n, false, false, bits > 32).0
+        self.render_in(n, false, Place::Value, bits > 32).0
     }
 
     /// Renders the expression with its outermost precedence.
@@ -971,15 +972,14 @@ impl Expr {
     ///
     /// * `n` - Name resolution.
     /// * `hex` - Render constants in hex (inside bitwise operators).
-    /// * `address` - The expression is the address a load or store goes
-    ///   through, or a term of its sum, where a constant may be the string
-    ///   literal read from (`"0123456789abcdef"[i]`).
+    /// * `place` - Where the text stands. In an address a constant may be the
+    ///   string literal read from (`"0123456789abcdef"[i]`).
     ///
     /// # Returns
     ///
     /// `(text, precedence of the outermost operator)`.
-    fn render_prec(&self, n: &Names<'_>, hex: bool, address: bool) -> (String, u8) {
-        self.render_in(n, hex, address, true)
+    fn render_prec(&self, n: &Names<'_>, hex: bool, place: Place) -> (String, u8) {
+        self.render_in(n, hex, place, true)
     }
 
     /// Renders the expression as [`Expr::render_prec`] does, knowing
@@ -990,13 +990,13 @@ impl Expr {
     /// the word out of an `int` where `shl rax, 0x20` keeps it. Where the
     /// upper bits are read and the text's shift, product, sum or difference
     /// would lose them, or another operation reads other bits
-    /// ([`typed::left_cast`]), its left operand is cast to `uint64_t`. Under
+    /// ([`typed::terms`]), its left operand is cast to `uint64_t`. Under
     /// a mask to 32 bits or fewer they are not read, and the text stays as it
     /// is, except that one C computes in `int` is cast to `unsigned int`
     /// there, as a shift into bit 31 of an `int` is undefined:
     /// `(uint32_t)*(uint16_t*)p << 16`. C's `>>`, `/` and `%` on a
     /// signed operand are the signed ones, so a logical shift, quotient or
-    /// remainder whose operand may be below zero ([`typed::left_cast`])
+    /// remainder whose operand may be below zero ([`typed::terms`])
     /// casts it to the unsigned word first:
     /// `(uint64_t)(int64_t)(int32_t)x >> 1`, and a float truncated to a
     /// narrower integer goes through that width's unsigned type:
@@ -1006,14 +1006,13 @@ impl Expr {
     ///
     /// * `n` - Name resolution.
     /// * `hex` - Render constants in hex (inside bitwise operators).
-    /// * `address` - The expression is an address or a term of its sum
-    ///   ([`Expr::render_prec`]).
+    /// * `place` - Where the text stands ([`Expr::render_prec`]).
     /// * `wide` - The bits above the low 32 of the value are read.
     ///
     /// # Returns
     ///
     /// `(text, precedence of the outermost operator)`.
-    fn render_in(&self, n: &Names<'_>, hex: bool, address: bool, wide: bool) -> (String, u8) {
+    fn render_in(&self, n: &Names<'_>, hex: bool, place: Place, wide: bool) -> (String, u8) {
         match self {
             Expr::Const(v) => (
                 n.const_name(*v, true)
@@ -1031,7 +1030,7 @@ impl Expr {
                 }
                 let args: Vec<String> = args
                     .iter()
-                    .map(|a| a.render_prec(n, true, false).0)
+                    .map(|a| a.render_prec(n, true, Place::Value).0)
                     .collect();
                 (format!("{f}({})", args.join(", ")), ATOM)
             }
@@ -1043,7 +1042,7 @@ impl Expr {
                     .enumerate()
                     .map(|(i, a)| match a {
                         Expr::Const(w @ (32 | 64)) if width && i + 1 == args.len() => w.to_string(),
-                        _ => a.render_in(n, true, false, wide).0,
+                        _ => a.render_in(n, true, Place::Value, wide).0,
                     })
                     .collect();
                 (format!("{h}({})", args.join(", ")), ATOM)
@@ -1079,12 +1078,12 @@ impl Expr {
                 }
                 let p = op.prec();
                 let hexo = hex || op.hex_operands();
-                let sum = address && matches!(op, Op::Add | Op::Sub);
+                let sum = place != Place::Value && matches!(op, Op::Add | Op::Sub);
                 let inner = typed::reads_upper(*op, r, wide);
                 let (lb, rb) = (cast::bits_in(*op, l, n), cast::bits_in(*op, r, n));
                 let (l, r) = (lb.as_ref(), rb.as_ref());
-                let left_cast = typed::left_cast(*op, l, r, wide, hexo, address, n);
-                let widen = left_cast.filter(|_| !matches!(op, Op::Shr(_) | Op::Div | Op::Rem));
+                let terms = typed::terms(*op, l, r, wide, hexo, place, n);
+                let widen = terms.widened(*op);
                 let widened = |(s, sp): (String, u8)| match widen {
                     Some(ty) => {
                         let s = if sp < UNARY { format!("({s})") } else { s };
@@ -1093,7 +1092,7 @@ impl Expr {
                     None => (s, sp),
                 };
                 let extended = |e: &Expr, (s, sp): (String, u8)| {
-                    if !sum && typed::extends(*op, e, wide) && !s.starts_with("(int64_t)") {
+                    if terms.extends(*op, e, wide) && !s.starts_with("(int64_t)") {
                         let s = if sp < UNARY { format!("({s})") } else { s };
                         (format!("(int64_t){s}"), UNARY)
                     } else {
@@ -1104,12 +1103,12 @@ impl Expr {
                     && let Expr::Const(c) = *r
                     && let Some(m) = negative_magnitude(c, n.word)
                 {
-                    let (ls, lp) = extended(l, widened(l.render_in(n, hexo, sum, inner)));
+                    let (ls, lp) = extended(l, widened(l.render_in(n, hexo, terms.left, inner)));
                     let ls = if lp < p { format!("({ls})") } else { ls };
                     return (format!("{ls} - {m}"), p);
                 }
                 let indexes = |v: u64| matches!(op, Op::Add | Op::Sub) && n.starts_string(v);
-                let operand = |e: &Expr| match e {
+                let operand = |e: &Expr, at: Place| match e {
                     Expr::Const(v) if op.hex_operands() => {
                         let mask = operand_mask(*v, [l, r], n);
                         (render_const_in(mask, true, n.word), ATOM)
@@ -1117,16 +1116,16 @@ impl Expr {
                     Expr::Const(v) if !sum && !indexes(*v) => number(e, n, hexo),
                     Expr::Const(v) if sum && n.empty_literal(*v) => number(e, n, hexo),
                     Expr::Call(..) if op.is_float() => super::vector::float_lane(e, n)
-                        .map_or_else(|| e.render_in(n, hexo, sum, inner), |t| (t, ATOM)),
-                    _ => e.render_in(n, hexo, sum, inner),
+                        .map_or_else(|| e.render_in(n, hexo, at, inner), |t| (t, ATOM)),
+                    _ => e.render_in(n, hexo, at, inner),
                 };
                 let (ls, lp) = match (op, l) {
                     (Op::Shr(_), Expr::Const(v)) if negative_magnitude(*v, n.word).is_some() => {
                         (render_const_in(*v, true, n.word), ATOM)
                     }
-                    _ => extended(l, widened(operand(l))),
+                    _ => extended(l, widened(operand(l, terms.left))),
                 };
-                let (rs, rp) = extended(r, operand(r));
+                let (rs, rp) = extended(r, operand(r, terms.right));
                 let other_family = |e: &Expr| match e {
                     Expr::Bin(o, ..) => {
                         o.family() != op.family() || (*o != *op && op.family() == 2)
@@ -1173,7 +1172,7 @@ impl Expr {
                             p,
                         )
                     }
-                    Op::Shr(_) | Op::Div | Op::Rem if let Some(to) = left_cast => {
+                    Op::Shr(_) | Op::Div | Op::Rem if let Some(to) = terms.cast => {
                         let rs = match *r {
                             Expr::Const(c) if !matches!(op, Op::Shr(_)) => c.to_string(),
                             _ => rs,
@@ -1234,7 +1233,7 @@ impl Expr {
                     (text, prec)
                 }
             },
-            Expr::Ternary(c, a, b) => ternary(c, a, b, n, (hex, address, wide)),
+            Expr::Ternary(c, a, b) => ternary(c, a, b, n, (hex, place, wide)),
             Expr::Sext(e, bits) => {
                 if let Some((a, ty)) = typed::signed_load(self) {
                     return render_load(a, ty, signed_ty(*bits), n);
@@ -1270,12 +1269,12 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
         Ty::U64 => Ty::F64,
         Ty::F32 => Ty::U32,
         Ty::F64 => Ty::U64,
-        Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, false),
+        Ty::U8 | Ty::U16 | Ty::U128 => return e.render_prec(n, false, Place::Value),
     };
     if let Expr::Deref(a, _) = e {
-        return Expr::Deref(a.clone(), ty).render_prec(n, false, false);
+        return Expr::Deref(a.clone(), ty).render_prec(n, false, Place::Value);
     }
-    let (s, p) = e.render_prec(n, false, false);
+    let (s, p) = e.render_prec(n, false, Place::Value);
     if p == ATOM && s.chars().all(super::line::is_ident_char) {
         return (format!("*({}*)&{s}", ty.name()), UNARY);
     }
@@ -1307,7 +1306,7 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
 ///
 /// The text, at cast precedence or wholly parenthesized.
 fn sext_operand(e: &Expr, bits: u8, n: &Names<'_>, hex: bool) -> String {
-    let (s, p) = bits_of(e, n).render_in(n, hex, false, bits > 32);
+    let (s, p) = bits_of(e, n).render_in(n, hex, Place::Value, bits > 32);
     let s = if p < UNARY { format!("({s})") } else { s };
     match bits {
         8 | 16 | 32 => format!("({}){s}", signed_ty(bits)),
@@ -1614,7 +1613,7 @@ fn truth_value(e: &Expr, n: &Names<'_>, hex: bool) -> (String, u8) {
     if is_truth_chain(e) {
         (render_truth_chain(e, n, false), LOGICAL)
     } else {
-        e.render_prec(n, hex, false)
+        e.render_prec(n, hex, Place::Value)
     }
 }
 
@@ -1713,7 +1712,7 @@ fn paren_if_lower(e: &Expr, n: &Names<'_>, prec: u8) -> String {
 /// * `prec` - Precedence of the operator `e` becomes an operand of.
 /// * `wide` - The bits above the low 32 are read.
 fn paren_read(e: &Expr, n: &Names<'_>, prec: u8, wide: bool) -> String {
-    let (s, p) = e.render_in(n, false, false, wide);
+    let (s, p) = e.render_in(n, false, Place::Value, wide);
     if p < prec { format!("({s})") } else { s }
 }
 
@@ -1774,7 +1773,7 @@ fn number_read(e: &Expr, n: &Names<'_>, hex: bool, wide: bool) -> (String, u8) {
                 .unwrap_or_else(|| render_number(*v, hex, n.word)),
             ATOM,
         ),
-        _ => e.render_in(n, hex, false, wide),
+        _ => e.render_in(n, hex, Place::Value, wide),
     }
 }
 
@@ -1813,7 +1812,7 @@ fn paren_compared(e: &Expr, n: &Names<'_>, prec: u8) -> String {
                 .unwrap_or_else(|| render_const_in(*v, false, n.word)),
             ATOM,
         ),
-        _ => e.render_prec(n, false, false),
+        _ => e.render_prec(n, false, Place::Value),
     };
     if p < prec { format!("({s})") } else { s }
 }
@@ -1926,7 +1925,7 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
         return element;
     }
     if let Some((base, index)) = indexed(a, ty) {
-        let (bs, bp) = base.render_prec(n, true, true);
+        let (bs, bp) = base.render_prec(n, true, Place::Address);
         let bs = if bp < UNARY { format!("({bs})") } else { bs };
         let is = match &index {
             Expr::Ternary(c, x, y) => choice(c, x, y, n, true),
@@ -1934,7 +1933,7 @@ fn render_load(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> (String, u8) {
         };
         return (format!("(({name}*){bs})[{is}]"), ATOM);
     }
-    let (as_, ap) = a.render_prec(n, true, true);
+    let (as_, ap) = a.render_prec(n, true, Place::Address);
     let as_ = if ap < UNARY { format!("({as_})") } else { as_ };
     (format!("*({name}*){as_}"), UNARY)
 }
@@ -2006,12 +2005,12 @@ fn global_element(a: &Expr, ty: Ty, name: &str, n: &Names<'_>) -> Option<(String
 /// * `a` - Value when true.
 /// * `b` - Value when false.
 /// * `n` - The names.
-/// * `how` - The `hex`, `address` and `wide` flags of [`Expr::render_in`].
+/// * `how` - The `hex`, `place` and `wide` of [`Expr::render_in`].
 ///
 /// # Returns
 ///
 /// The text and its precedence.
-fn ternary(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, how: (bool, bool, bool)) -> (String, u8) {
+fn ternary(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, how: (bool, Place, bool)) -> (String, u8) {
     let word = if n.program.is_64 { 64 } else { 32 };
     if let Some(call) =
         super::expr::extremum(c, a, b, word).or_else(|| reg_shift::call(c, a, b, n.program))
@@ -2056,7 +2055,7 @@ fn choice(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, wide: bool) -> String {
     let to = typed::arm_cast(a, b, wide, n);
     let second = matches!(a, Expr::Const(_));
     let arm = |e: &Expr, cast: bool| {
-        let (text, prec) = e.render_in(n, false, false, wide);
+        let (text, prec) = e.render_in(n, false, Place::Value, wide);
         match to.filter(|_| cast) {
             Some(ty) if prec < UNARY => format!("({})({text})", ty.name()),
             Some(ty) => format!("({}){text}", ty.name()),
