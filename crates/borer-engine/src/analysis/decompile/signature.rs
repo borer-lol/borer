@@ -272,6 +272,8 @@ pub(crate) struct Signature {
     pub(super) params: Vec<(String, CTy)>,
     /// The return type, `None` for `void`.
     pub(super) ret: Option<CTy>,
+    /// The return type's words as printed, empty for a pointer.
+    ret_words: String,
     /// The machine word in bits.
     word: u8,
     /// The list ends in `...`: the function reads arguments past these.
@@ -352,6 +354,15 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
     let ret = parameter(&[ret_toks, &[Tok::Name("r".to_owned())]].concat(), word)
         .map(|(_, ty)| ty)
         .filter(|ty| *ty != CTy::of(Base::Void));
+    let pointer = ret_toks.iter().any(|t| matches!(t, Tok::Punct("*" | "&")));
+    let used = leading_type(ret_toks, word).map_or(0, |(_, used)| used);
+    let ret_words: Vec<&str> = (ret_toks.iter().take(if pointer { 0 } else { used }))
+        .filter_map(|t| match t {
+            Tok::Name(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    let ret_words = ret_words.join(" ");
     let mut params = Vec::new();
     let mut variadic = false;
     for p in split_top(toks.get(open + 1..close).unwrap_or(&[]), ",") {
@@ -365,13 +376,14 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
         text: line.to_owned(),
         params,
         ret,
+        ret_words,
         word,
         variadic,
     })
 }
 
 /// Reads the signature a function's text prints ([`printed`]), its integer
-/// parameters by the typedefs and the data model of the file.
+/// parameters and result by the typedefs and the data model of the file.
 ///
 /// # Arguments
 ///
@@ -388,7 +400,11 @@ pub(crate) fn printed_in(
     overlay: &Overlay,
 ) -> Result<Signature, String> {
     let mut signature = printed(text, program.arch.word_bits())?;
-    for (name, known) in integer_params(text, DataModel::of(program, overlay)) {
+    let model = DataModel::of(program, overlay);
+    if let Some(known) = model.integer(&signature.ret_words) {
+        signature.ret = Some(known);
+    }
+    for (name, known) in integer_params(text, model) {
         let mut declared = signature.params.iter_mut();
         if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
             *ty = known;
@@ -553,4 +569,50 @@ pub(super) fn signature_places(text: &str) -> Vec<Option<(String, String)>> {
             is_ident(name).then(|| (name.to_owned(), ty.to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{Kind, printed_in};
+    use crate::analysis::Overlay;
+    use crate::program::{Arch, BinaryFormat, Program};
+
+    /// A result is as wide as the file has its type, so a run compares all of
+    /// an ELF's `long` and the low half of a Windows one.
+    #[test]
+    fn a_result_is_as_wide_as_the_file_has_its_type() {
+        let int = |bits, signed| Some((Kind::Int(bits, signed), bits));
+        for (ty, on_pe, on_elf) in [
+            ("long", int(32, true), int(64, true)),
+            ("const unsigned long", int(32, false), int(64, false)),
+            ("uLong", int(32, false), int(64, false)),
+            ("long long", int(64, true), int(64, true)),
+            ("int", int(32, true), int(32, true)),
+            (
+                "long *",
+                Some((Kind::Pointer, 64)),
+                Some((Kind::Pointer, 64)),
+            ),
+            (
+                "double",
+                Some((Kind::Float(64), 64)),
+                Some((Kind::Float(64), 64)),
+            ),
+            ("void", None, None),
+        ] {
+            for (format, expected) in [(BinaryFormat::Pe, on_pe), (BinaryFormat::Elf, on_elf)] {
+                let mut p = Program::raw(vec![0xc3], Arch::X86_64, 0, None, Vec::new());
+                p.format = format;
+                p.debug_typedefs
+                    .state("uLong", Some("unsigned long".to_owned()));
+                let text = format!("// signature: {ty} f(uint64_t a1)\nreturn a1;\n");
+                let signature = printed_in(&text, &p, &Overlay::default()).expect("it reads");
+                assert_eq!(signature.return_kind(), expected, "{ty} in {format:?}");
+            }
+        }
+    }
 }
