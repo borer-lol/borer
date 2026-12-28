@@ -12,7 +12,11 @@
 //! indexes, or a store of something other than a constant, leaves the
 //! function unread rather than guessed.
 
+mod uses;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) use uses::Reader;
 
 use super::guards::{Clause, ClauseKind, Dialect, Guard, merged};
 use super::{Analysis, Function, read_u32};
@@ -79,6 +83,8 @@ pub(super) struct Level {
     /// The offset `ebp` holds from the prologue to the epilogue, handlers
     /// included; `None` where the function may write it in between.
     frame: Option<i64>,
+    /// The first address of the prologue and the one past it.
+    built: (u64, u64),
     /// Who built the frame.
     pub(super) builder: Builder,
 }
@@ -139,6 +145,7 @@ impl Level {
                     return Some(Level {
                         slot: esp.checked_sub(2 * WORD)?,
                         frame: Some(esp - WORD).filter(|_| keeps_frame(program, f, at)),
+                        built: (f.entry, at),
                         builder: Builder::Unseen {
                             past: at,
                             esp: esp.checked_sub(4 * WORD)?,
@@ -161,6 +168,7 @@ impl Level {
                     return Some(Level {
                         slot,
                         frame: ebp.filter(|_| keeps_frame(program, f, back)),
+                        built: (f.entry, back),
                         builder: Builder::Helper { past: back, esp },
                     });
                 }
@@ -180,6 +188,7 @@ impl Level {
                 return Some(Level {
                     slot,
                     frame: keeps_frame(program, f, at).then_some(ebp),
+                    built: (f.entry, at),
                     builder,
                 });
             }
@@ -187,6 +196,7 @@ impl Level {
         slot.map(|slot| Level {
             slot,
             frame: None,
+            built: (f.entry, at),
             builder,
         })
     }
@@ -195,7 +205,7 @@ impl Level {
     /// a funclet on its frame reads it through `ebp`.
     ///
     /// Where `ebp` holds no frame, the function's own reads are left to a
-    /// caller that follows its stack pointer ([`Level::read_by`]).
+    /// caller that follows its stack pointer ([`Reader::any_read`]).
     ///
     /// # Arguments
     ///
@@ -213,16 +223,32 @@ impl Level {
             }
             by_parent
         });
-        let mut info = InstructionInfoFactory::new();
+        let reads = |g: &Function| {
+            let code: Vec<Vec<Instruction>> = (g.blocks.iter())
+                .map(|b| decode(program, b.start, b.end))
+                .collect();
+            let index: BTreeMap<u64, usize> = (g.blocks.iter().enumerate())
+                .map(|(n, b)| (b.start, n))
+                .collect();
+            let succs: Vec<Vec<usize>> = (g.blocks.iter())
+                .map(|b| {
+                    let next = b.successors.iter();
+                    next.filter_map(|s| index.get(s).copied()).collect()
+                })
+                .collect();
+            let Some(&entry) = index.get(&g.entry) else {
+                return true;
+            };
+            let mut reader = Reader::new(level, &code, &succs, entry);
+            code.iter().any(|block| reader.any_read(block, |_| None))
+        };
         let read = funclets
             .get(&f.entry)
             .into_iter()
             .flatten()
             .filter_map(|&entry| analysis.function(entry))
             .chain(level.frame.map(|_| f))
-            .flat_map(|g| &g.blocks)
-            .flat_map(|b| decode(program, b.start, b.end))
-            .any(|i| level.read_by(&mut info, &i, None));
+            .any(reads);
         (!read).then_some(level)
     }
 
@@ -283,46 +309,6 @@ impl Level {
     /// * `i` - The instruction.
     fn named_by(self, i: &Instruction) -> bool {
         i.memory_index() == Register::None && self.address(i, None) == Some(self.slot)
-    }
-
-    /// Tells whether an instruction loads the index or takes its address.
-    ///
-    /// The forms that store it (`and` with 0, `or` with -1) are no loads. An
-    /// `lea` or an indexed load counts only for the exact address, any index
-    /// left out. Where `ebp` holds no frame, an operand through it or `esp`
-    /// at an unknown offset counts.
-    ///
-    /// # Arguments
-    ///
-    /// * `info` - The decoder's register tables.
-    /// * `i` - The instruction.
-    /// * `esp` - The stack pointer's offset before it, where known.
-    pub(super) fn read_by(
-        self,
-        info: &mut InstructionInfoFactory,
-        i: &Instruction,
-        esp: Option<i64>,
-    ) -> bool {
-        let Some(n) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
-            return false;
-        };
-        let taken = i.mnemonic() == Mnemonic::Lea;
-        let loaded = matches!(
-            info.info(i).op_access(n),
-            OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-        );
-        if !(taken || loaded) || (n == 0 && keeps_index(i)) {
-            return false;
-        }
-        let based = taken || i.memory_index() != Register::None;
-        let bytes = i64::try_from(i.memory_size().size()).unwrap_or(i64::MAX);
-        match self.address(i, esp) {
-            Some(at) if based => at == self.slot,
-            Some(at) => at < self.slot + WORD && self.slot < at.saturating_add(bytes),
-            None => {
-                self.frame.is_none() && matches!(i.memory_base(), Register::EBP | Register::ESP)
-            }
-        }
     }
 
     /// Returns the frame offset a memory operand addresses, any index left
@@ -407,6 +393,9 @@ pub(super) fn is_seh_link(i: &Instruction) -> bool {
 /// Tells whether a store to the index has a form compilers write: a `mov`
 /// of the whole or of its low byte, an `and` with 0 or an `or` with -1.
 ///
+/// An `and` with a register has the form too: it reads the index unless the
+/// register holds 0, which a caller asks of the code before it ([`Reader`]).
+///
 /// # Arguments
 ///
 /// * `i` - The instruction, its destination memory.
@@ -417,7 +406,7 @@ fn keeps_index(i: &Instruction) -> bool {
     matches!(i.memory_size().size(), 1 | 4)
         && match i.mnemonic() {
             Mnemonic::Mov => true,
-            Mnemonic::And => constant == Some(0),
+            Mnemonic::And => i.op1_kind() == OpKind::Register || constant == Some(0),
             Mnemonic::Or => constant == Some(u32::MAX),
             _ => false,
         }
@@ -953,6 +942,7 @@ fn spans(
 const FRAMED: Level = Level {
     slot: -8,
     frame: Some(-4),
+    built: (0x1000, 0x1000),
     builder: Builder::Inline,
 };
 
@@ -963,12 +953,25 @@ const FRAMED: Level = Level {
 /// * `code` - The image, mapped at 0x1000.
 #[cfg(test)]
 fn slot_of(code: Vec<u8>) -> Option<i64> {
+    slot_by(code, Level::of)
+}
+
+/// Finds the index's slot in the function at 0x1000 of a raw image one way.
+///
+/// # Arguments
+///
+/// * `code` - The image, mapped at 0x1000.
+/// * `find` - [`Level::of`] or [`Level::unread`].
+#[cfg(test)]
+fn slot_by(
+    code: Vec<u8>,
+    find: fn(&Program, &Analysis, &Function) -> Option<Level>,
+) -> Option<i64> {
     let len = u64::try_from(code.len()).unwrap_or(0);
     let text = crate::program::Section::mapped(".text", 0x1000, 0, len, false, true);
     let p = Program::raw(code, crate::program::Arch::X86, 0, Some(0x1000), vec![text]);
     let analysis = Analysis::compute(&p);
-    let f = analysis.function(0x1000)?;
-    Level::of(&p, &analysis, f).map(|level| level.slot)
+    find(&p, &analysis, analysis.function(0x1000)?).map(|level| level.slot)
 }
 
 /// Checks that a record a callee builds for itself and takes down again is
@@ -1079,29 +1082,6 @@ fn a_stack_probe_before_the_record_is_stepped_over() {
         0xc3, // ASM: ret
     ]);
     assert_eq!(slot_of(code), Some(-0x1008));
-}
-
-/// Checks which operands count as reads of the index.
-///
-/// # Panics
-///
-/// When a read is missed, or a store or another address is taken for one.
-#[test]
-fn a_load_or_the_address_of_the_index_reads_it() {
-    let mut info = InstructionInfoFactory::new();
-    let mut reads = |code: &[u8]| {
-        let i = Decoder::with_ip(32, code, 0x1000, DecoderOptions::NONE).decode();
-        FRAMED.read_by(&mut info, &i, Some(-0x10))
-    };
-    assert!(reads(&[0x8b, 0x45, 0xfc])); // ASM: mov eax, [ebp-4]
-    assert!(reads(&[0x8a, 0x45, 0xff])); // ASM: mov al, [ebp-1]
-    assert!(reads(&[0x8b, 0x44, 0x24, 0x08])); // ASM: mov eax, [esp+8]
-    assert!(reads(&[0x8b, 0x44, 0x8d, 0xfc])); // ASM: mov eax, [ebp+ecx*4-4]
-    assert!(reads(&[0x8d, 0x45, 0xfc])); // ASM: lea eax, [ebp-4]
-    assert!(!reads(&[0x8d, 0x45, 0xf4])); // ASM: lea eax, [ebp-0xc]
-    assert!(!reads(&[0x8b, 0x45, 0xf8])); // ASM: mov eax, [ebp-8]
-    assert!(!reads(&[0x89, 0x45, 0xfc])); // ASM: mov [ebp-4], eax
-    assert!(!reads(&[0x83, 0x4d, 0xfc, 0xff])); // ASM: or dword [ebp-4], -1
 }
 
 /// Checks that a funclet's read of the index counts as its parent's.
