@@ -48,6 +48,7 @@ mod heap;
 mod indirect;
 mod lift;
 mod names;
+mod notes;
 mod objects;
 mod pdb;
 mod projects;

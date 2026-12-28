@@ -436,27 +436,40 @@ fn stated_system(elf: &Elf<'_>, bytes: &[u8], sections: &[Section]) -> ElfSystem
         })
 }
 
-/// Reads the notes of an ELF's segments or sections, each as far as its own segment
-/// or section goes.
+/// Reads the notes of an ELF's segments, then of its sections, each as far as its own
+/// segment or section goes.
 ///
 /// goblin reads a note's descriptor to the end of the file, so one that states more
-/// than its section holds came back with the bytes after it.
+/// than its section holds came back with the bytes after it. Segments may all name
+/// the same bytes, so the notes are counted over all of them together.
 ///
 /// # Arguments
 ///
-/// * `notes` - What goblin lists, `None` for none.
+/// * `elf` - The parsed file.
+/// * `bytes` - The whole file.
+/// * `section` - The name of the sections to read, `None` for all.
 ///
 /// # Returns
 ///
-/// The notes that read, in file order.
+/// The notes that read among the first few hundred, in file order.
 fn held_notes<'a>(
-    notes: Option<goblin::elf::note::NoteIterator<'a>>,
+    elf: &Elf<'a>,
+    bytes: &'a [u8],
+    section: Option<&str>,
 ) -> impl Iterator<Item = goblin::elf::note::Note<'a>> {
-    let mut iters = notes.map(|n| n.iters).unwrap_or_default();
+    /// Most notes read.
+    const NOTES_MAX: usize = 256;
+    let listed = [
+        elf.iter_note_headers(bytes),
+        elf.iter_note_sections(bytes, section),
+    ];
+    let mut iters: Vec<_> = listed.into_iter().flatten().flat_map(|n| n.iters).collect();
     for i in &mut iters {
         i.data = i.data.get(..i.size).unwrap_or(i.data);
     }
-    goblin::elf::note::NoteIterator { iters, index: 0 }.flatten()
+    goblin::elf::note::NoteIterator { iters, index: 0 }
+        .take(NOTES_MAX)
+        .flatten()
 }
 
 /// Reads the system an ELF's ABI note states, from its segments or, in a
@@ -473,11 +486,7 @@ fn held_notes<'a>(
 /// too short to hold the system's number does not.
 fn noted_system(elf: &Elf<'_>, bytes: &[u8]) -> Option<ElfSystem> {
     use goblin::elf::note::NT_GNU_ABI_TAG;
-    /// Most notes read.
-    const NOTES_MAX: usize = 256;
-    let segments = held_notes(elf.iter_note_headers(bytes));
-    let sections = held_notes(elf.iter_note_sections(bytes, None));
-    segments.chain(sections).take(NOTES_MAX).find_map(|n| {
+    held_notes(elf, bytes, None).find_map(|n| {
         let owner = n.name.trim_end_matches('\0');
         let system = match (owner, n.n_type) {
             ("Android", _) => return Some(ElfSystem::Linux),
@@ -1794,11 +1803,7 @@ pub(crate) fn from_elf(
     let is_build_id = |n: &goblin::elf::note::Note<'_>| {
         n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU" && !n.desc.is_empty()
     };
-    let sections = elf.iter_note_sections(bytes, Some(".note.gnu.build-id"));
-    let build_id = held_notes(elf.iter_note_headers(bytes))
-        .chain(held_notes(sections))
-        .find(is_build_id);
-    if let Some(n) = build_id {
+    if let Some(n) = held_notes(elf, bytes, Some(".note.gnu.build-id")).find(is_build_id) {
         let hex: String = n.desc.iter().map(|b| format!("{b:02x}")).collect();
         h.debug_id = Some(format!("build-id {hex}"));
     }
