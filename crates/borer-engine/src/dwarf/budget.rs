@@ -96,6 +96,10 @@ pub(super) const ABBREVIATION_HEAP: usize = 88;
 /// first node, and the table's own place among the tables.
 pub(super) const TABLE_HEAP: usize = 640;
 
+/// Heap bytes the place of an offset without a table costs among the tables: its
+/// 24, in map nodes half full.
+pub(super) const UNPARSED_HEAP: usize = 64;
+
 /// Heap bytes of abbreviation tables the walk may hold beside
 /// [`HEAP_PER_FILE_BYTE`], however small the file.
 pub(super) const TABLES_HEAP_MIN: usize = 4096;
