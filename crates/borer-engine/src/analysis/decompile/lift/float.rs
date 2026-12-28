@@ -331,7 +331,10 @@ impl Exec<'_, '_> {
     /// Returns what a store of `ty` writes of a value: of a float stored over
     /// 128 bits its bits, which C would convert to an integer.
     ///
-    /// A float whose width nothing says stays as it is.
+    /// A float whose width nothing says stays as it is. The bits above a
+    /// parameter that may be a vector ([`Exec::vector_param`]) are the
+    /// register's, not zero, so the move of its lane into it is stored:
+    /// `movsd(a2, a2)`.
     ///
     /// # Arguments
     ///
@@ -339,6 +342,10 @@ impl Exec<'_, '_> {
     /// * `v` - The stored value.
     pub(super) fn stored_whole(&self, ty: Ty, v: Expr) -> Expr {
         match self.float_width(&v).filter(|_| ty == Ty::U128) {
+            Some(bits) if self.vector_param(&v) => {
+                let name = if bits == 32 { "movss" } else { "movsd" };
+                Expr::Call(name.to_owned(), vec![v.clone(), v])
+            }
             Some(bits) => bitcast(v, Ty::from_bits(bits)),
             None => v,
         }
@@ -510,8 +517,9 @@ impl Exec<'_, '_> {
     /// its low qword for a `movq` between vector registers of an integer
     /// value that may be wider ([`keeps_vector`]), as the move clears the bits
     /// above it. A result only [`Exec::packed`] knows is cut where something
-    /// may read those bits. A `movq` of a 128-bit load to a general register is
-    /// the load of its low qword.
+    /// may read those bits, and so is a parameter that may be a vector
+    /// ([`Exec::vector_param`]). A `movq` of a 128-bit load to a general register
+    /// is the load of its low qword.
     ///
     /// # Arguments
     ///
@@ -528,6 +536,9 @@ impl Exec<'_, '_> {
             && let Expr::Deref(at, Ty::U128) = v
         {
             return Expr::Deref(at, Ty::U64);
+        }
+        if vector(0) && self.vector_param(&v) && self.ctx.lanes.uses_upper(instr.op0_register()) {
+            return bitcast(v, Ty::U64);
         }
         let wider =
             keeps_vector(&v) || self.packed(&v) && self.ctx.lanes.reads_upper(instr.op0_register());
@@ -587,6 +598,17 @@ impl Exec<'_, '_> {
             r.is_vector_register()
                 && self.ctx.conv.param_pos(*r, &self.ctx.params) == Some(usize::from(*i))
         })
+    }
+
+    /// Tells whether a value is a parameter in a vector register that may be a
+    /// whole vector: only a convention that passes none in a register
+    /// ([`Conv::lone_params`]) makes it a scalar.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn vector_param(&self, v: &Expr) -> bool {
+        !self.ctx.conv.lone_params && self.float_param(v)
     }
 
     /// Writes what a sign or magnitude mask from memory leaves in operand 0.

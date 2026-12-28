@@ -232,8 +232,30 @@ fn a_scalar_move_of_one_register_twice_is_a_copy() {
     assert!(!text.contains("vmovsd("), "{text}");
 }
 
+/// A store of all of a System V parameter's register names the register for both
+/// halves, for the caller may have passed a vector in it.
+///
+/// A `movq` clears the bits above the parameter, and the text stores zeros there.
+#[test]
+fn a_system_v_parameter_stored_whole_keeps_the_bits_above_it() {
+    let store = [0x0f, 0x29, 0x07, 0xc3]; // ASM: movaps [rdi],xmm0; ret
+    let cut = [0xf3, 0x0f, 0x7e, 0xc0]; // ASM: movq xmm0,xmm0
+    for (code, line) in [
+        (store.to_vec(), "*(uint128_t*)a1 = movsd(a2, a2);"),
+        ([cut, store].concat(), "*(uint128_t*)a1 = *(uint64_t*)&a2;"),
+    ] {
+        let mut p = program64(&code);
+        p.format = BinaryFormat::Elf;
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(line), "missing `{line}`\n{text}");
+    }
+}
+
 /// Where two paths leave a register the merge or the first parameter alone, the
-/// variable that holds either is declared whole, not `double`.
+/// variables that hold either are declared whole, not `double`.
+///
+/// The bits above the first parameter are stored on both paths, and nothing says
+/// they are zero.
 #[test]
 fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
     let mut p = program64(&[
@@ -248,12 +270,15 @@ fn a_merged_system_v_parameter_stored_by_a_later_block_is_declared_whole() {
     p.format = BinaryFormat::Elf;
     let text = decompiled(&p, 0x1_4000_1000);
     for part in [
-        "uint128_t var1;",
-        "var1 = vmovsd(a3, a4);",
+        "uint128_t var1, var2;",
+        "var1 = movsd(a3, a3);",
         "*(uint128_t*)a1 = var1;",
+        "var2 = vmovsd(a3, a4);",
+        "*(uint128_t*)a1 = var2;",
     ] {
         assert!(text.contains(part), "missing `{part}`\n{text}");
     }
     assert!(!text.contains("double var"), "{text}");
+    assert!(!text.contains("*(uint64_t*)&a3"), "{text}");
     assert!(!text.contains("var1 = a3;"), "{text}");
 }
