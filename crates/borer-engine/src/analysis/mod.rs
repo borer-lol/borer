@@ -1460,6 +1460,8 @@ impl<K: Hash + Eq + Send + 'static, T: Send + Sync + 'static> ItemKind<K, T> {
     /// Charges the result for `key` read under `names` anew, when it is
     /// still `held`: a part of it that held `from` bytes was replaced by one
     /// that holds `to`. The item results are shrunk to the budget after.
+    /// A result an edit moved to other names ([`Derived::moved`]) is not
+    /// found under `names` and keeps the charge it had.
     ///
     /// # Arguments
     ///
