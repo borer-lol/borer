@@ -458,11 +458,7 @@ impl Lift<'_, '_> {
                     Some(r) if r.mentions(second) => Some(self.ex.tmp_of(&r, Ty::U64)),
                     other => other,
                 };
-                self.ex.declare(second, Ty::U64);
-                let names = self.ex.names();
-                let line = format!("{} = {};", names.key(second), v.render(&names));
-                self.ex.lines.push(line);
-                self.ex.record(EffectKind::Assign(second, v, 64));
+                self.ex.set_second(second, &v);
                 value
             }
             Some(_) | None => value,

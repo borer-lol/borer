@@ -2024,6 +2024,34 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Writes the line that sets a function's second result before its
+    /// `return`.
+    ///
+    /// The caller reads all 64 bits, so a value a 32-bit write left is cut to
+    /// them, but where C computes it in `unsigned int`, which wraps as the write
+    /// does and widens with zeros ([`returned_text`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The register it is handed back in.
+    /// * `pending` - Its value as the environment holds it.
+    pub(in crate::analysis::decompile) fn set_second(&mut self, key: Key, pending: &Expr) {
+        self.declare(key, Ty::U64);
+        if !self.emit {
+            return;
+        }
+        let value = self.full_value(key);
+        let names = self.names();
+        let text = if pending.computes_uint32(&names) {
+            returned_text(pending, &names, true, self.env.narrow.get(&key))
+        } else {
+            returned_text(&value, &names, true, None)
+        };
+        let line = format!("{} = {text};", names.key(key));
+        self.lines.push(line);
+        self.record(EffectKind::Assign(key, value, 64));
+    }
+
     /// Returns what stands for a variable's pending value once it is written
     /// out, for a reader that looks only at bits the write keeps
     /// ([`Exec::read_back`]).
