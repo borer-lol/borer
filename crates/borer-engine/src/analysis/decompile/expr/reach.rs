@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::{Expr, Flags, Key, Op, Ty, UnOp, known_bits, min_opt};
+use crate::analysis::decompile::line::ARG_AFTER_CALL;
 use crate::isa::x86::Register;
 
 /// One read of the stack frame ([`Expr::reads_frame`]).
@@ -25,7 +26,8 @@ pub(in crate::analysis::decompile) enum FrameSource {
     /// Nowhere: it is made of parameters, constants, strings, truth values and
     /// the bases of a thread's segments alone.
     Never,
-    /// Memory outside the frame, which holds such an address only once one was
+    /// Memory outside the frame, or an argument word a callee changed
+    /// ([`ARG_AFTER_CALL`]), which holds such an address only once one was
     /// stored there or handed to a callee.
     Memory,
     /// The frame itself: one of its slots, a register, or its own address.
@@ -767,6 +769,7 @@ impl Expr {
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
                 e.frame_source(passed)
             }
+            Expr::Call(name, _) if name == ARG_AFTER_CALL => FrameSource::Memory,
             Expr::Call(_, args) | Expr::Helper(_, args) => args
                 .iter()
                 .map(|e| e.frame_source(passed))
@@ -1004,10 +1007,19 @@ fn negated(e: &Expr) -> bool {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Expr, FramePointer, FramePointers, Key, Op, Ty, UnOp};
+    use super::{ARG_AFTER_CALL, Expr, FramePointer, FramePointers, Key, Op, Ty, UnOp};
     use crate::analysis::decompile::expr::{CastKind, Cc, Cond, Flags, IntCast};
     use crate::analysis::decompile::helper::Helper;
     use crate::isa::x86::ConditionCode;
+
+    /// What a call left in a stack word may be a frame address the callee was
+    /// passed, though the name's own arguments are constants.
+    #[test]
+    fn a_word_a_callee_changed_may_be_a_frame_address() {
+        let call = |name: &str| Expr::Call(name.to_owned(), vec![Expr::Const(0x40_1009)]);
+        assert!(call("f").never_frame());
+        assert!(!call(ARG_AFTER_CALL).never_frame());
+    }
 
     /// A value with no frame address has no floor, whatever its operators:
     /// [`Expr::frame_escape`] asks for none there.
