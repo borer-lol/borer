@@ -22,7 +22,7 @@ use super::{decode_blocks, live};
 use crate::analysis::{Analysis, Function, Overlay};
 use crate::isa::a32::{
     Addr, Block, Cond, DpKind, Flow, Index, Insn, LR, Offset, Op as AOp, Operand, PC, Reg, SP,
-    Shift,
+    Shift, cond_code,
 };
 use crate::program::Program;
 
@@ -279,8 +279,8 @@ struct Given {
 fn paired(cond: Cond) -> Option<(u8, usize)> {
     /// Conditions that can fail: seven pairs, `eq` and `ne` first.
     const FAILING: u8 = 14;
-    let code = (0..FAILING).find(|&code| Cond::from_code(code) == cond)?;
-    Some((code / 2, usize::from(code % 2)))
+    let code = cond_code(cond);
+    (code < FAILING).then_some((code / 2, usize::from(code % 2)))
 }
 
 /// Tells whether an instruction only copies a register the function preserves
