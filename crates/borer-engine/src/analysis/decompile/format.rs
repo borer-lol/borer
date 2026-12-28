@@ -97,7 +97,7 @@ impl Format {
             at,
             wide: wide_string(decl.params.get(at)?.ty)?,
             family,
-            secure: family == Family::Scan && decl.name.contains("_s"),
+            secure: family == Family::Scan && is_secure(decl.name),
         })
     }
 
@@ -109,6 +109,16 @@ impl Format {
     pub(super) fn arguments(self, format: &[char]) -> Option<Vec<Arg>> {
         arguments(format, self.family, self.secure)
     }
+}
+
+/// Tells whether a function is an `_s` form, with a locale (`_l`) or without
+/// one: `sscanf_s`, `_sscanf_s_l`, not `_snscanf`.
+///
+/// # Arguments
+///
+/// * `name` - The function's name.
+fn is_secure(name: &str) -> bool {
+    name.strip_suffix("_l").unwrap_or(name).ends_with("_s")
 }
 
 /// Tells whether a format parameter's type is a wide string.
@@ -294,7 +304,9 @@ fn length_prefix(rest: &[char]) -> Option<(usize, Arg)> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Arg, Family, arguments};
+    use super::{Arg, Family, Format, arguments, is_secure};
+    use crate::analysis::typelib;
+    use crate::program::BinaryFormat;
 
     /// Reads a format's arguments from text.
     ///
@@ -347,6 +359,17 @@ mod tests {
             read("%d %[^,],%c", Family::Scan, true),
             Some(vec![Pointer, Pointer, Int, Pointer, Int])
         );
+        for (name, expected) in [
+            ("_snscanf", &[Pointer][..]),
+            ("_snscanf_s", &[Pointer, Int]),
+            ("sscanf_s", &[Pointer, Int]),
+        ] {
+            let library = typelib::declared(name, BinaryFormat::Pe).expect("the library has it");
+            let format = Format::of(library).expect("it takes a format");
+            let asked = format.arguments(&['%', 's']);
+            assert_eq!(asked.as_deref(), Some(expected), "{name}");
+        }
+        assert!(is_secure("_snscanf_s_l") && !is_secure("_snscanf_l"));
         assert_eq!(Family::of("swscanf_s"), Some(Family::Scan));
         assert_eq!(Family::of("wsprintfW"), Some(Family::Print));
         assert_eq!(Family::of("strtol"), None);
