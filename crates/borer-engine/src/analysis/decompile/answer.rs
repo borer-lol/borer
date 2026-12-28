@@ -441,7 +441,7 @@ fn decompile_shown_afresh(
     unless_cut(entry, || {
         let check = d.take_witness().and_then(|w| {
             crate::timing::timed(crate::timing::Step::Replay, || {
-                replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
+                replay::check_decompiled(program, analysis, overlay, entry, &d, w)
             })
         });
         let out = name_fields(program, analysis, overlay, entry, &d.text)?;

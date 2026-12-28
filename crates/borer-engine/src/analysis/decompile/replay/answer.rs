@@ -5,7 +5,7 @@
 use super::{
     ANSWER_BLOCKS, ANSWER_SEED, Replay, Sampling, TextCheck, Witness, effects_of, replay_effects,
 };
-use crate::analysis::decompile::{Decompiled, Kept, arch, decompile_with};
+use crate::analysis::decompile::{Decompiled, Kept, arch, decompile_with, stack};
 use crate::analysis::{Analysis, Overlay, decompiled_kept};
 use crate::isa::Isa;
 use crate::program::Program;
@@ -43,11 +43,15 @@ pub(crate) fn check_answer(
             (&fresh, w)
         }
     };
-    check_decompiled(program, analysis, overlay, entry, (d, &w))
+    check_decompiled(program, analysis, overlay, entry, d, w)
 }
 
 /// [`check_answer`] of a decompilation the caller already holds, with the
 /// witness its lift kept.
+///
+/// The check runs with a decompile's stack ([`stack::roomy`]): a block that
+/// writes one register over and over gives the proof values as deep as the
+/// block is long, which it walks by recursion.
 ///
 /// # Arguments
 ///
@@ -55,7 +59,8 @@ pub(crate) fn check_answer(
 /// * `analysis` - Its functions.
 /// * `overlay` - The names `d` was decompiled under.
 /// * `entry` - The function's entry.
-/// * `witnessed` - The decompilation and its witness.
+/// * `d` - The decompilation.
+/// * `w` - Its witness.
 ///
 /// # Returns
 ///
@@ -65,14 +70,19 @@ pub(in crate::analysis::decompile) fn check_decompiled(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
-    witnessed: (&Decompiled, &Witness),
+    d: &Decompiled,
+    w: Box<Witness>,
 ) -> Option<TextCheck> {
-    match program.arch.isa()? {
-        Isa::X86 { .. } => check_in::<arch::X86>(program, analysis, overlay, entry, witnessed),
-        Isa::A64 => check_in::<arch::A64>(program, analysis, overlay, entry, witnessed),
-        Isa::A32 => check_in::<arch::A32>(program, analysis, overlay, entry, witnessed),
-        Isa::Rv(_) => None,
-    }
+    let isa = program.arch.isa()?;
+    stack::roomy(move || {
+        let witnessed = (d, &*w);
+        match isa {
+            Isa::X86 { .. } => check_in::<arch::X86>(program, analysis, overlay, entry, witnessed),
+            Isa::A64 => check_in::<arch::A64>(program, analysis, overlay, entry, witnessed),
+            Isa::A32 => check_in::<arch::A32>(program, analysis, overlay, entry, witnessed),
+            Isa::Rv(_) => None,
+        }
+    })
 }
 
 /// [`check_decompiled`] for one instruction set.

@@ -1351,6 +1351,32 @@ fn a_compare_whose_flags_the_text_loses_is_unchecked() {
     assert!(header.contains("6 flags across blocks"), "{header}\n{text}");
 }
 
+/// A long block that keeps rewriting one register is checked on a thread
+/// with a small stack.
+///
+/// Its last value is as deep as the block is long, and the proof reads it
+/// by recursion.
+#[test]
+fn a_long_block_is_checked_on_a_small_stack() {
+    let step = [
+        0x48, 0x0f, 0xc8, // ASM: bswap rax
+        0x48, 0x01, 0xc8, // ASM: add rax, rcx
+    ];
+    let mut code = step.repeat(500);
+    code.push(0xc3); // ASM: ret
+    let p = Program::raw_x64(&code);
+    let a = Analysis::compute(&p);
+    let checked = std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || {
+            let check = crate::analysis::decompile::text_check(&p, &a, &Overlay::default(), 0x1000);
+            check.as_ref().as_ref().map(|c| c.blocks().len())
+        })
+        .expect("a thread")
+        .join();
+    assert_eq!(checked.expect("no panic"), Some(1));
+}
+
 /// A block reading the thread block is counted unchecked as what it is,
 /// not as a float or vector form.
 #[test]

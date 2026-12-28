@@ -19,7 +19,7 @@ use super::{
     BARE_RETURN, CONTRADICTED, DISAGREE_SHOWN, Disagreement, OUTSIDE_FLOAT, OVER_BUDGET, Replay,
     Replayed, SHORT_CALL, TRIALS, edge, effects_of, replay_effects,
 };
-use crate::analysis::decompile::{Kept, arch, decompile_with};
+use crate::analysis::decompile::{Kept, arch, decompile_with, stack};
 use crate::analysis::{Analysis, Overlay};
 use crate::cancel::Cancel;
 use crate::isa::Isa;
@@ -396,12 +396,12 @@ pub fn recheck_block(
         block,
         trials: recheck_states(trials),
     };
-    let mut record = match program.arch.isa()? {
+    let mut record = stack::roomy(|| match program.arch.isa()? {
         Isa::X86 { .. } => recheck_in::<arch::X86>(program, analysis, overlay, entry, seed, asked),
         Isa::A64 => recheck_in::<arch::A64>(program, analysis, overlay, entry, seed, asked),
         Isa::A32 => recheck_in::<arch::A32>(program, analysis, overlay, entry, seed, asked),
         Isa::Rv(_) => None,
-    }?;
+    })?;
     record.asked = Some(trials);
     (!Cancel::raised()).then_some(record)
 }
