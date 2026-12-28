@@ -16,6 +16,7 @@ use crate::isa::x86::{FlowControl, Mnemonic, OpKind, Register};
 
 use super::{Analysis, Funclet, FuncletRole, NameSource, RefKind, bare_name, read_u32};
 use crate::program::Program;
+use crate::unwind::Records;
 
 /// Lowest `FuncInfo` magic number `__CxxFrameHandler` accepts.
 const MAGIC_MIN: u32 = 0x1993_0520;
@@ -60,6 +61,9 @@ const HANDLERS: [&str; 4] = [
 /// A funclet several functions share is marked and named after the first;
 /// the others are kept in [`Analysis::further_parents`].
 ///
+/// A 32-bit function whose `FuncInfo` was not read whole joins
+/// [`Analysis::unread_tables`].
+///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
@@ -80,11 +84,14 @@ pub(super) fn infer(program: &Program, analysis: &mut Analysis) {
             further.insert((funclet.parent, entry));
         }
     };
+    let mut unread = BTreeSet::new();
     match bitness {
-        32 => each_x86(program, analysis, bitness, visit),
+        32 => unread = each_x86(program, analysis, bitness, visit),
         64 => each_x64(program, analysis, visit),
         _ => {}
     }
+    analysis.incomplete |= !unread.is_empty();
+    analysis.unread_tables.append(&mut unread);
     analysis.further_parents = further.into_iter().collect();
     phases.mark("eh found");
     apply(analysis, &found);
@@ -141,12 +148,19 @@ fn each_x64(program: &Program, analysis: &Analysis, mut visit: impl FnMut(u64, F
 /// * `analysis` - The analysis, for which entries are functions.
 /// * `bitness` - Decoder bitness.
 /// * `visit` - Takes a funclet's entry and what it is.
+///
+/// # Returns
+///
+/// The functions whose `FuncInfo` was not read whole: any number of thunks
+/// may name one, so what they read together is bounded ([`Records`]).
 fn each_x86(
     program: &Program,
     analysis: &Analysis,
     bitness: u32,
     mut visit: impl FnMut(u64, Funclet),
-) {
+) -> BTreeSet<u64> {
+    let mut unread = BTreeSet::new();
+    let records = &mut Records::of(program);
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
     for &entry in &entries {
         let Some(info) = handler_thunk(program, analysis, bitness, entry) else {
@@ -163,19 +177,23 @@ fn each_x86(
         };
         let role = FuncletRole::Handler;
         visit(entry, Funclet { parent, role });
-        for (state, action) in unwind_actions(program, info) {
+        for (state, action) in unwind_actions(program, records, info) {
             if action != parent && analysis.function(action).is_some() {
                 let role = FuncletRole::Unwind(state);
                 visit(action, Funclet { parent, role });
             }
         }
-        for (block, clause, handler) in catch_handlers(program, info) {
+        for (block, clause, handler) in catch_handlers(program, records, info) {
             if handler != parent && analysis.function(handler).is_some() {
                 let role = FuncletRole::Catch(block, clause);
                 visit(handler, Funclet { parent, role });
             }
         }
+        if records.refused() {
+            unread.insert(parent);
+        }
     }
+    unread
 }
 
 /// Marks and names the funclets found, each after the name its parent had
@@ -311,15 +329,17 @@ fn import_jump(program: &Program, analysis: &Analysis, bitness: u32, va: u64) ->
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still take.
 /// * `info` - The `FuncInfo` address.
-fn unwind_actions(program: &Program, info: u64) -> Vec<(u32, u64)> {
+fn unwind_actions(program: &Program, records: &mut Records, info: u64) -> Vec<(u32, u64)> {
     let Some(states) = read_u32(program, info.wrapping_add(4)) else {
         return Vec::new();
     };
     let Some(map) = read_u32(program, info.wrapping_add(8)).map(u64::from) else {
         return Vec::new();
     };
-    (0..states.min(STATES_MAX))
+    (0..records.capped(states, STATES_MAX))
+        .take_while(|_| records.take(1).is_some())
         .filter_map(|state| {
             let entry = map.checked_add(u64::from(state) * 8)?;
             let action = read_u32(program, entry.checked_add(4)?)?;
@@ -333,8 +353,9 @@ fn unwind_actions(program: &Program, info: u64) -> Vec<(u32, u64)> {
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `records` - What the reading may still take.
 /// * `info` - The `FuncInfo` address.
-fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
+fn catch_handlers(program: &Program, records: &mut Records, info: u64) -> Vec<(u32, u32, u64)> {
     let Some(blocks) = read_u32(program, info.wrapping_add(12)) else {
         return Vec::new();
     };
@@ -342,7 +363,10 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for block in 0..blocks.min(TRY_BLOCKS_MAX) {
+    for block in 0..records.capped(blocks, TRY_BLOCKS_MAX) {
+        if records.take(1).is_none() {
+            break;
+        }
         let Some(entry) = map.checked_add(u64::from(block) * 20) else {
             break;
         };
@@ -352,9 +376,10 @@ fn catch_handlers(program: &Program, info: u64) -> Vec<(u32, u32, u64)> {
         ) else {
             continue;
         };
-        for clause in 0..catches.min(CATCHES_MAX) {
-            let Some(handler) = handlers
-                .checked_add(u64::from(clause) * 16 + 12)
+        for clause in 0..records.capped(catches, CATCHES_MAX) {
+            let Some(handler) = records
+                .take(1)
+                .and_then(|()| handlers.checked_add(u64::from(clause) * 16 + 12))
                 .and_then(|at| read_u32(program, at))
             else {
                 break;
