@@ -38,7 +38,7 @@ pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr>
         Some((left, x, const_of(n)?))
     };
     if let (Some(a), Some(b)) = (counted(l), counted(r)) {
-        if a.0 == b.0 || !same_low_bits(a.1, b.1, bits) || invokes(a.1) {
+        if a.0 == b.0 {
             return None;
         }
         let (x, left, right) = if a.0 {
@@ -48,6 +48,9 @@ pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr>
         };
         let width = u64::from(bits);
         if left == 0 || right == 0 || left >= width || right >= width || left + right != width {
+            return None;
+        }
+        if !same_low_bits(a.1, b.1, bits) || invokes(a.1) {
             return None;
         }
         let (op, n) = if left <= right {

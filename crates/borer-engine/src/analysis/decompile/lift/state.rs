@@ -1137,7 +1137,7 @@ impl<'a> Exec<'_, 'a> {
         }
         self.env.slot_bits.insert(k, bits);
         let v = self.bounded(v);
-        let written = v.shows_more_than(MAX_EXPR) || self.ctx.handler_slots.contains(&k);
+        let written = self.ctx.handler_slots.contains(&k) || v.shows_more_than(MAX_EXPR);
         self.set(Key::Slot(k), v);
         if written {
             self.materialize(Key::Slot(k), &mut Vec::new(), None);
