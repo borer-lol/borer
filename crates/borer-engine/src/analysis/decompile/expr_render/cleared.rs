@@ -1,7 +1,7 @@
 //! The masks of the bitwise operators, as C spells them at the width of the
 //! value they are applied to.
 
-use super::{Expr, Key, Names, lo32, render_const};
+use super::{Expr, Key, Names, UNARY, lo32, paren_if_lower, render_const};
 use crate::analysis::decompile::vector::packs;
 
 /// The text of an `and` mask that clears only low bits.
@@ -106,6 +106,23 @@ fn wide_lane(e: &Expr, n: &Names<'_>) -> bool {
     }
 }
 
+/// Renders what a byte or word write keeps of a register's value, `(a1 | a2) &
+/// ~0xff`.
+///
+/// # Arguments
+///
+/// * `value` - The register's value before the write.
+/// * `cleared` - The bits the write sets.
+/// * `n` - Name resolution.
+pub(in crate::analysis::decompile) fn kept_bits(
+    value: &Expr,
+    cleared: u64,
+    n: &Names<'_>,
+) -> String {
+    let value = paren_if_lower(value, n, UNARY);
+    format!("{value} & {}", kept_mask(cleared, n.word))
+}
+
 /// Spells the mask of what a byte or word write keeps of a register.
 ///
 /// On a 32-bit target it is an unsigned 32-bit mask, `0xffff0000`:
@@ -116,7 +133,7 @@ fn wide_lane(e: &Expr, n: &Names<'_>) -> bool {
 ///
 /// * `cleared` - The bits the write sets.
 /// * `word` - The machine word in bytes.
-pub(in crate::analysis::decompile) fn kept_mask(cleared: u64, word: i64) -> String {
+fn kept_mask(cleared: u64, word: i64) -> String {
     if word == 4 {
         format!("{:#x}", !lo32(cleared))
     } else {

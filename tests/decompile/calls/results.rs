@@ -1230,3 +1230,21 @@ fn a_dword_sum_shifted_right_by_its_width_is_shifted_in_64_bits() {
     ];
     runs_agree(&program64(&code), 0x1_4000_1000);
 }
+
+/// A callee that writes `al` alone leaves the caller's upper bits, cut out of
+/// the whole value they were: `&` binds tighter than the `|` that made it.
+#[test]
+fn the_bits_a_byte_result_keeps_are_cut_from_the_whole_value() {
+    let mut code = vec![
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0x48, 0x09, 0xf0, // ASM: or rax,rsi
+        0xe8, 0x35, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x89, 0x05, 0xee, 0x1f, 0x00, 0x00, // ASM: mov [rip+0x1fee],rax
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[0xb0, 0x01, 0xc3]); // ASM: mov al,1; ret
+    let p = program64_with_globals(&code, true, &[]);
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("((a1 | a2) & ~0xff) | ("), "{text}");
+}
