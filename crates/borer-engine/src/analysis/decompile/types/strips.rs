@@ -1,6 +1,7 @@
 //! The casts and masks a variable's declared type makes redundant, found in a
 //! line and taken out of it.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use super::super::kept::{Fate, Wide};
@@ -33,8 +34,13 @@ pub(in crate::analysis::decompile) fn strip_width(
     variables: &[Narrow<'_>],
     declared: &Declared,
 ) -> String {
-    let stripped = strip_casts(line, variables, declared);
-    (variables.iter()).fold(stripped, |line, var| unwrap_parens(&line, var.name))
+    let mut stripped = strip_casts(line, variables, declared);
+    for Narrow { name, .. } in variables {
+        if stripped.contains(&format!("({name})")) {
+            stripped = Cow::Owned(unwrap_parens(&stripped, name));
+        }
+    }
+    stripped.into_owned()
 }
 
 /// Removes variables' redundant casts and masks from a line.
@@ -52,7 +58,11 @@ pub(in crate::analysis::decompile) fn strip_width(
 /// * `line` - The line.
 /// * `variables` - The variables.
 /// * `declared` - The function's types.
-pub(super) fn strip_casts(line: &str, variables: &[Narrow<'_>], declared: &Declared) -> String {
+pub(super) fn strip_casts<'l>(
+    line: &'l str,
+    variables: &[Narrow<'_>],
+    declared: &Declared,
+) -> Cow<'l, str> {
     let code = line.contains(['"', '\'', '/']).then(|| Line::of(line));
     let mut found: Vec<Strip<'_>> = (variables.iter())
         .flat_map(|v| strips(line, code.as_ref(), *v, declared.word))
@@ -103,12 +113,14 @@ pub(super) fn strip_casts(line: &str, variables: &[Narrow<'_>], declared: &Decla
 ///
 /// # Arguments
 ///
-/// * `line` - One line of the text.
+/// * `line` - One line of the text, rewritten in place.
 /// * `declared` - The function's types.
-pub(super) fn drop_unsigned_masks(line: &str, declared: &Declared) -> String {
+pub(super) fn drop_unsigned_masks(line: &mut String, declared: &Declared) {
     let groups = masked_groups(line, declared).into_iter();
     let groups: Vec<Strip<'_>> = groups.map(Strip::of_group).collect();
-    written(line, &groups, &decided(line, &groups, declared))
+    if let Cow::Owned(dropped) = written(line, &groups, &decided(line, &groups, declared)) {
+        *line = dropped;
+    }
 }
 
 /// Decides what becomes of each place of a line ([`fates`]).
@@ -129,14 +141,15 @@ fn decided(line: &str, strips: &[Strip<'_>], declared: &Declared) -> Vec<Option<
     strips.iter().map(fate).collect()
 }
 
-/// Returns a line with each of its places rewritten.
+/// Returns a line with each of its places rewritten, the line itself where
+/// every place is the text that replaces it.
 ///
 /// # Arguments
 ///
 /// * `line` - The line.
 /// * `strips` - The places, in the line's order.
 /// * `fates` - What becomes of each ([`decided`]).
-fn written(line: &str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> String {
+fn written<'l>(line: &'l str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> Cow<'l, str> {
     let mut edits: Vec<Edit<'_>> = Vec::new();
     for (strip, fate) in strips.iter().zip(fates) {
         if let (Some(group), Some(fate)) = (&strip.group, fate) {
@@ -145,8 +158,13 @@ fn written(line: &str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> String {
             let Range { start, end } = strip.span;
             let cast = fate.and_then(|fate| fate.cast);
             edits.extend(cast.map(|cast| (start, start, cast)));
-            edits.push((start, end, strip.text));
+            if line.get(start..end) != Some(strip.text) {
+                edits.push((start, end, strip.text));
+            }
         }
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(line);
     }
     edits.sort_unstable();
     edits.dedup();
@@ -158,7 +176,7 @@ fn written(line: &str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> String {
         from = end;
     }
     out.push_str(line.get(from..).unwrap_or(""));
-    out
+    Cow::Owned(out)
 }
 
 /// What follows a parenthesized value cut to 32 bits.
