@@ -1458,9 +1458,8 @@ impl<'a> Exec<'_, 'a> {
         };
         self.record(EffectKind::Assign(key, val.clone(), bits));
         let n = self.names();
-        let ty = Ty::from_size(usize::from(bits / 8), val.is_float());
         let name = match key {
-            Key::Slot(o) => n.slot_at(o, ty).0,
+            Key::Slot(o) => n.slot_at(o, self.slot_write_ty(o, val, bits, &n)).0,
             Key::Reg(_)
             | Key::Tmp(_)
             | Key::Param(_)
@@ -2310,7 +2309,10 @@ impl<'a> Exec<'_, 'a> {
         };
         let declared = self.ty_of(key).bits();
         let stored = self.env.slot_bits.get(&o).copied().unwrap_or(declared);
-        if stored == declared || (need == Some(declared) && declared < stored) {
+        if stored == declared {
+            return Some(self.slot_read_back(o, value, stored));
+        }
+        if need == Some(declared) && declared < stored {
             return Some(Expr::Var(key));
         }
         let kept = known_bits(value) & !mask_bits(stored) == 0 || need.is_some_and(|b| b <= stored);

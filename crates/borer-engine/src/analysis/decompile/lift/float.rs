@@ -406,6 +406,74 @@ impl Exec<'_, '_> {
             .unwrap_or_else(|| self.ty_of(key))
     }
 
+    /// The type of a width the text gives a value: `float` or `double` where C
+    /// reads it as a number, else the unsigned integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `bits` - The width it is stored at.
+    ///
+    /// # Returns
+    ///
+    /// `None` where the store converts nothing whatever the types (zero), or
+    /// where the type is not certain: a float of another width, a global, a
+    /// register that held a float but is declared an integer.
+    pub(super) fn text_ty(&self, v: &Expr, bits: u8) -> Option<Ty> {
+        let integer = Ty::from_bits(bits);
+        let ty = match v {
+            Expr::Const(0) | Expr::Var(Key::Global(..)) => return None,
+            Expr::Var(Key::Param(i)) => self.ctx.float_params.get(i).copied().unwrap_or(integer),
+            Expr::Var(k) if self.declared_float(*k) => self.declared_ty(*k),
+            Expr::Var(k) if self.ctx.reg_ty.get(k).is_some_and(|ty| ty.is_float()) => return None,
+            Expr::Var(_) => integer,
+            _ if v.is_float() => match float_lane(v) {
+                Some(lane) if lane != bits => return None,
+                Some(_) | None => Ty::from_size(usize::from(bits / 8), true),
+            },
+            _ if integer_bits(v) => integer,
+            _ => return None,
+        };
+        (ty.bits() == bits).then_some(ty)
+    }
+
+    /// The type a store to a stack slot is spelled at: the value's
+    /// ([`Exec::text_ty`]), so that C converts nothing, and the slot's own
+    /// where the value's is not certain.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `val` - The stored value.
+    /// * `bits` - The store's width.
+    /// * `n` - Name resolution, which knows the stack parameters.
+    pub(super) fn slot_write_ty(&self, o: i64, val: &Expr, bits: u8, n: &Names<'_>) -> Ty {
+        self.text_ty(val, bits)
+            .or_else(|| {
+                let own = n.slot_types.get(&o).copied();
+                own.filter(|ty| ty.bits() == bits && n.stack_param(o).is_none())
+            })
+            .unwrap_or_else(|| Ty::from_size(usize::from(bits / 8), val.is_float()))
+    }
+
+    /// The read of a stack slot that is the value just stored there: the slot's
+    /// name, or its bits where the slot is declared a float and the value is an
+    /// integer, or the other way round.
+    ///
+    /// # Arguments
+    ///
+    /// * `o` - The slot's offset.
+    /// * `value` - The stored value.
+    /// * `bits` - The width of the store and of the slot's declaration.
+    pub(super) fn slot_read_back(&self, o: i64, value: &Expr, bits: u8) -> Expr {
+        let key = Key::Slot(o);
+        let float = self.declared_float(key);
+        match self.text_ty(value, bits) {
+            Some(ty) if ty.is_float() != float => Expr::deref(Expr::Sp(o), ty),
+            Some(_) | None => Expr::Var(key),
+        }
+    }
+
     /// Sets the scalar type a vector register holds, replacing one already noted.
     ///
     /// A sign or magnitude mask leaves integer bits, not the float the
