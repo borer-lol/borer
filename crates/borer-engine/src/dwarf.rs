@@ -1227,7 +1227,27 @@ fn record_type_node(
     tag: u64,
     entry: &Entry<'_>,
 ) {
-    if !matches!(
+    if is_type(tag) && !entry.name_unread && text.maps(tag, NODE_HEAP) {
+        nodes.insert(
+            here,
+            TypeNode {
+                tag,
+                name: entry.name.clone(),
+                inner: entry.type_ref,
+                scalar: entry.encoding.zip(entry.byte_size),
+            },
+        );
+    }
+}
+
+/// Tells whether an entry is a type, or may be one: any tag but those known to
+/// be none.
+///
+/// # Arguments
+///
+/// * `tag` - `DW_TAG_*` of the entry.
+fn is_type(tag: u64) -> bool {
+    !matches!(
         tag,
         0x0b | 0x11
             | 0x1d
@@ -1247,31 +1267,16 @@ fn record_type_node(
             | TAG_MEMBER
             | TAG_ENUMERATOR
             | TAG_SUBRANGE
-    ) && !entry.name_unread
-        && text.maps(tag, NODE_HEAP)
-    {
-        nodes.insert(
-            here,
-            TypeNode {
-                tag,
-                name: entry.name.clone(),
-                inner: entry.type_ref,
-                scalar: entry.encoding.zip(entry.byte_size),
-            },
-        );
-    }
+    )
 }
 
-/// Tells whether an entry is a struct or an enum, or a part of one.
+/// Tells whether an entry is a struct or an enum.
 ///
 /// # Arguments
 ///
 /// * `tag` - `DW_TAG_*` of the entry.
 fn lays_out(tag: u64) -> bool {
-    matches!(
-        tag,
-        TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION | TAG_MEMBER | TAG_ENUMERATOR
-    )
+    matches!(tag, TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_ENUMERATION)
 }
 
 /// Tells whether [`type_name`] spells a type around the one it is built from,
