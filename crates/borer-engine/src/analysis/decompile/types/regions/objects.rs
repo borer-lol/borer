@@ -79,8 +79,9 @@ impl Objects {
     /// * `group` - The slots, by offset.
     /// * `lines` - How many lines read or write each slot.
     /// * `fills` - The regions constant fills and copies run over
-    ///   ([`regions`]). An array one reaches stays apart, since
-    ///   [`filled_regions`] declares the whole fill.
+    ///   ([`regions`]), the lowest address first and none sharing a byte. An
+    ///   array one reaches stays apart, since [`filled_regions`] declares the
+    ///   whole fill.
     fn hold(&mut self, group: &[Span], lines: &BTreeMap<&str, usize>, fills: &[(i64, i64)]) {
         let Some((first, parts)) = group.split_first() else {
             return;
@@ -98,8 +99,10 @@ impl Objects {
             return;
         }
         let len = end - first.off;
-        let filled = local_depth(owner)
-            .is_some_and(|depth| fills.iter().any(|&(a, b)| a > depth - len && depth > b));
+        let filled = local_depth(owner).is_some_and(|depth| {
+            let past = fills.partition_point(|&(_, end)| end >= depth);
+            fills.get(past).is_some_and(|&(from, _)| from > depth - len)
+        });
         if filled {
             return;
         }
@@ -544,7 +547,8 @@ mod tests {
     /// * `part` - The part's name, offset in `local_8` and type.
     /// * `whole` - How many lines access `local_8` for two that access the
     ///   part.
-    fn held(part: (&str, i64, Ty), whole: usize) -> Objects {
+    /// * `fills` - The regions fills run over.
+    fn held(part: (&str, i64, Ty), whole: usize, fills: &[(i64, i64)]) -> Objects {
         let (name, off, ty) = part;
         let span = |name: &str, off: i64, ty: Ty| Span {
             off,
@@ -555,7 +559,7 @@ mod tests {
         let group = [span("local_8", -16, Ty::U64), span(name, off - 16, ty)];
         let mut objects = Objects::default();
         let lines = BTreeMap::from([("local_8", whole), (name, 2)]);
-        objects.hold(&group, &lines, &[]);
+        objects.hold(&group, &lines, fills);
         objects
     }
 
@@ -564,7 +568,7 @@ mod tests {
     /// field's and no part of a qualified name.
     #[test]
     fn a_part_is_a_place_in_the_variable_that_holds_it() {
-        let objects = held(("count", 4, Ty::U32), 2);
+        let objects = held(("count", 4, Ty::U32), 2, &[]);
         for (line, want) in [
             (
                 "  count = count + a3;",
@@ -598,18 +602,34 @@ mod tests {
     /// array to the last byte.
     #[test]
     fn slots_used_in_parts_are_an_array() {
-        let objects = held(("local_7", 1, Ty::U8), 1);
+        let objects = held(("local_7", 1, Ty::U8), 1, &[]);
         assert_eq!(objects.arrays, BTreeMap::from([("local_8".to_owned(), 8)]));
         assert_eq!(
             objects.respell("local_7 = local_8;"),
             "local_8[1] = *(uint64_t*)&local_8[0];"
         );
-        let objects = held(("local_4", 4, Ty::U64), 9);
+        let objects = held(("local_4", 4, Ty::U64), 9, &[]);
         assert_eq!(objects.arrays, BTreeMap::from([("local_8".to_owned(), 12)]));
         assert_eq!(
             objects.respell("return local_4;"),
             "return *(uint64_t*)&local_8[4];"
         );
+    }
+
+    /// An array stays apart where a fill runs over a byte of it, and not where
+    /// fills only stand before or after it.
+    #[test]
+    fn an_array_a_fill_reaches_stays_apart() {
+        let part = ("local_4", 4, Ty::U64);
+        for (fills, joined) in [
+            ([(0x40, 0x30), (6, 2)], false),
+            ([(0x40, 7), (-4, -8)], false),
+            ([(0x40, 0x30), (0x30, 8)], true),
+            ([(0x40, 8), (-4, -8)], true),
+        ] {
+            let objects = held(part, 9, &fills);
+            assert_eq!(!objects.places.is_empty(), joined, "{fills:?}");
+        }
     }
 
     /// A slot the text reads wider than its type ends where the read does,
