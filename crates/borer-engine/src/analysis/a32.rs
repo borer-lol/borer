@@ -52,7 +52,7 @@ const GAP_ROUNDS: usize = 2;
 /// Rounds of tail-call promotion ([`outline::outlines`]): a promoted block walked as
 /// a function of its own can tail-call on into another.
 const OUTLINE_ROUNDS: usize = 4;
-/// Most instructions one walk decodes.
+/// Most instructions and jump table cases one walk takes.
 const WALK_MAX: usize = 1 << 18;
 /// Most times a walk is made again with the paths that ran into its own
 /// literals ended there ([`walk`]).
@@ -568,6 +568,9 @@ struct Walked {
     followed: BTreeSet<u64>,
     /// The jump tables it resolved, by the address of their dispatch.
     tables: BTreeMap<u64, Table>,
+    /// The cases of every jump table it reached, one its cap left out
+    /// included.
+    cases: usize,
     /// Whether a path ran into bytes that decode to no instruction.
     bad: bool,
     /// Whether a path leaves the function: a return, a jump through a
@@ -577,13 +580,38 @@ struct Walked {
     into: BTreeSet<u64>,
     /// The known starts its jumps reach: tail calls.
     tails: BTreeSet<u64>,
-    /// The instructions decoded for it, over every time it was made
-    /// ([`walk`]): what it costs the fuel.
+    /// The instructions and jump table cases taken for it, over every time it
+    /// was made ([`walk`]): what it costs the fuel.
     spent: usize,
     /// The functions it calls that its bytes show never return: a call
     /// of theirs that the finished walk holds runs into the walk's own
     /// literals ([`into_pool`]).
     ends: BTreeSet<u64>,
+}
+
+impl Walked {
+    /// Counts the instructions the walk holds and the cases of the jump
+    /// tables it reached, which its caps and what it keeps are counted in.
+    fn cost(&self) -> usize {
+        self.seen.len().saturating_add(self.cases)
+    }
+
+    /// Follows the cases of a jump table, unless they take the walk to its
+    /// cap: the table is then left out, and the walk ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table.
+    /// * `limit` - The walk's cap.
+    /// * `pending` - Takes the cases.
+    fn follow_table(&mut self, table: Table, limit: usize, pending: &mut Vec<(u64, ItState)>) {
+        self.cases = self.cases.saturating_add(table.targets.len());
+        if self.cost() < limit {
+            self.followed.extend(&table.targets);
+            pending.extend(table.targets.iter().map(|&t| (t, ItState::default())));
+            self.tables.insert(table.site, table);
+        }
+    }
 }
 
 /// Walks one function from its entry.
@@ -602,7 +630,7 @@ struct Walked {
 /// * `guess` - The bytes already covered ([`Walks::covered`]) when
 ///   nothing says code starts at `entry`: the walk then stops at the first
 ///   word that decodes to no instruction or lies in them, and after
-///   [`GUESS_MAX`] instructions, which rejects the guess: a function cut
+///   [`GUESS_MAX`] of what it costs, which rejects the guess: a function cut
 ///   short would leave reachable code out.
 ///
 /// A call never runs on into the literals the function itself loads: those
@@ -619,7 +647,7 @@ fn walk(
 ) -> Walked {
     let mut stops = BTreeSet::new();
     let mut w = walk_until(program, entry, starts, noreturn, guess, &stops);
-    let mut spent = w.seen.len();
+    let mut spent = w.cost();
     for _ in 0..POOL_ROUNDS {
         let into = into_pool(&w);
         if into.is_empty() {
@@ -627,7 +655,7 @@ fn walk(
         }
         stops.extend(into);
         w = walk_until(program, entry, starts, noreturn, guess, &stops);
-        spent = spent.saturating_add(w.seen.len());
+        spent = spent.saturating_add(w.cost());
     }
     let reached: BTreeSet<u64> = w
         .seen
@@ -638,7 +666,7 @@ fn walk(
     if !stops.is_subset(&reached) {
         stops.retain(|s| reached.contains(s));
         w = walk_until(program, entry, starts, noreturn, guess, &stops);
-        spent = spent.saturating_add(w.seen.len());
+        spent = spent.saturating_add(w.cost());
     }
     w.spent = spent;
     let ends: BTreeSet<u64> = w
@@ -734,7 +762,7 @@ fn walk_until(
     let leaves = |t: u64| t != entry && starts.contains(&t);
     while let Some((va, mut it)) = pending.pop() {
         if w.seen.contains_key(&va)
-            || w.seen.len() >= limit
+            || w.cost() >= limit
             || (guess.is_some() && (w.bad || !w.into.is_empty()))
         {
             continue;
@@ -776,13 +804,7 @@ fn walk_until(
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
                     None => match table(program, &w.seen, &i) {
-                        Some(tab) => {
-                            for &t in &tab.targets {
-                                w.followed.insert(t);
-                                pending.push((t, ItState::default()));
-                            }
-                            w.tables.insert(tab.site, tab);
-                        }
+                        Some(tab) => w.follow_table(tab, limit, &mut pending),
                         None => w.exits = true,
                     },
                 }
@@ -809,7 +831,7 @@ fn walk_until(
             Flow::Invalid => {}
         }
     }
-    w.bad |= guess.is_some() && w.seen.len() >= limit;
+    w.bad |= guess.is_some() && w.cost() >= limit;
     w
 }
 
@@ -844,7 +866,7 @@ fn walk_gap(
     let mut pool: BTreeSet<u64> = BTreeSet::new();
     let mut pending: Vec<(u64, ItState)> = vec![(entry, ItState::default())];
     while let Some((va, mut it)) = pending.pop() {
-        if w.seen.contains_key(&va) || w.seen.len() >= GUESS_MAX || w.bad {
+        if w.seen.contains_key(&va) || w.cost() >= GUESS_MAX || w.bad {
             continue;
         }
         if pool.contains(&va) || guess::covers(covered, va).is_some() {
@@ -883,13 +905,7 @@ fn walk_gap(
                 match i.target() {
                     Some(t) => follow(t, &mut w, &mut pending),
                     None => match table(program, &w.seen, &i) {
-                        Some(tab) => {
-                            for &t in &tab.targets {
-                                w.followed.insert(t);
-                                pending.push((t, ItState::default()));
-                            }
-                            w.tables.insert(tab.site, tab);
-                        }
+                        Some(tab) => w.follow_table(tab, GUESS_MAX, &mut pending),
                         None => w.exits = true,
                     },
                 }
@@ -924,7 +940,7 @@ fn walk_gap(
         w.seen.pop_last();
         w.exits = true;
     }
-    w.bad |= w.seen.len() >= GUESS_MAX;
+    w.bad |= w.cost() >= GUESS_MAX;
     w
 }
 
@@ -1588,7 +1604,8 @@ impl Walks<'_> {
     /// * `queue` - Takes the callees not yet walked.
     fn keep(&mut self, e: u64, w: Walked, queue: &mut Vec<u64>) {
         self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
-        if !self.room.keep(e, w.seen.len()) {
+        self.incomplete |= w.cost() >= WALK_MAX;
+        if !self.room.keep(e, w.cost()) {
             self.fuel = 0;
             self.incomplete = true;
             return;
@@ -1757,7 +1774,7 @@ impl Walks<'_> {
 /// * `noreturn` - The functions known never to return.
 fn never_returns(w: &Walked, noreturn: &BTreeSet<u64>) -> bool {
     !w.bad
-        && w.seen.len() < WALK_MAX
+        && w.cost() < WALK_MAX
         && w.tails.iter().all(|t| noreturn.contains(t))
         && w.seen.values().all(|i| match i.flow() {
             Flow::Return | Flow::Invalid => false,
