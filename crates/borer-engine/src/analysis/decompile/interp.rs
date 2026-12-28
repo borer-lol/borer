@@ -1589,8 +1589,8 @@ struct Running<'s, 'p> {
     /// The arguments C hands over half of.
     half: Halves,
     /// The first argument of the call being made that C hands over half of, by
-    /// position from zero.
-    half_at: Option<usize>,
+    /// position from zero, and what the run puts in the other half.
+    half_at: Option<(usize, argument::Above)>,
     /// Whether any callee has run on the machine, so the emulator's rax and
     /// rdx hold a call's leftovers rather than the entry's own state.
     called: bool,

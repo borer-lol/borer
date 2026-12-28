@@ -7,7 +7,7 @@
 //! callee that reads it does something the binary does not. An import nothing
 //! states may declare the parameter, so its argument is passed whole and noted.
 //! A function of the image the text leaves undeclared gets zeros there, as the
-//! `mov` of 32 bits that hands the argument over leaves them.
+//! `mov` of 32 bits into a register leaves them.
 
 use std::collections::BTreeSet;
 
@@ -20,6 +20,25 @@ use crate::analysis::decompile::unit;
 /// What the upper half of an argument holds where C does not say: no zero, sign
 /// or pointer looks like it.
 const UNSET_HALF: u64 = 0xa5a5_a5a5_0000_0000;
+
+/// What a run puts above the 32 bits C hands over of an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Above {
+    /// [`UNSET_HALF`], where nothing says what is there.
+    Unset,
+    /// Zeros, for a function of the image the text leaves undeclared.
+    Zeros,
+}
+
+impl Above {
+    /// Returns the bits.
+    fn bits(self) -> u64 {
+        match self {
+            Self::Unset => UNSET_HALF,
+            Self::Zeros => 0,
+        }
+    }
+}
 
 /// What a run says of the half of an argument C does not hand over, from least
 /// to most.
@@ -53,8 +72,9 @@ pub(crate) struct HalfArgument {
 pub(crate) struct Halves {
     /// The one the run says most of.
     pub(crate) worst: Option<HalfArgument>,
-    /// The first an import takes that nothing states, whose parameter may be
-    /// declared: the run passes it whole.
+    /// The first whose width an agreement leaves open: one an import takes that
+    /// nothing states, passed whole for its parameter may be declared, or a
+    /// negative one of an undeclared function that reached an import.
     pub(crate) unstated: Option<HalfArgument>,
 }
 
@@ -178,28 +198,22 @@ impl Running<'_, '_> {
                 let above = match reads {
                     Reads::Taken => continue,
                     Reads::Unstated => {
-                        let note = || HalfArgument {
-                            callee: name.to_owned(),
-                            place,
-                            line: self.line,
-                            used: HalfUse::Unseen,
-                        };
-                        self.half.unstated.get_or_insert_with(note);
+                        self.leave_open(name, place);
                         continue;
                     }
-                    Reads::Undeclared => 0,
+                    Reads::Undeclared => Above::Zeros,
                     Reads::Whole | Reads::Pointer => {
-                        self.half_at = self.half_at.or(Some(place));
                         self.note(name, place, HalfUse::Read);
-                        UNSET_HALF
+                        Above::Unset
                     }
-                    Reads::Unknown => {
-                        self.half_at = self.half_at.or(Some(place));
-                        UNSET_HALF
-                    }
+                    Reads::Unknown => Above::Unset,
                 };
-                let low = self.convert(*val, ty.promote(64))?.bits;
-                *val = self.int(low | above, CTy::int(64, false));
+                let ty = ty.promote(64);
+                let low = self.convert(*val, ty)?.bits;
+                if above == Above::Unset || ty.signed() && sext(low, 32) != low {
+                    self.half_at = self.half_at.or(Some((place, above)));
+                }
+                *val = self.int(low | above.bits(), CTy::int(64, false));
             }
         }
         self.passed(target, vals)
@@ -208,19 +222,39 @@ impl Running<'_, '_> {
     /// Notes the argument C hands over half of, if the call that just ran had
     /// one.
     ///
+    /// Zeros above a negative one are no copies of its sign. The comparison sees
+    /// what the callee's own code did with them, and not what an import did.
+    ///
     /// # Arguments
     ///
     /// * `callee` - The callee's name.
     /// * `imported` - Whether it is or reached an import.
     pub(super) fn note_half(&mut self, callee: &str, imported: bool) {
-        if let Some(place) = self.half_at.take() {
-            let used = if imported {
-                HalfUse::Unseen
-            } else {
-                HalfUse::Ran
-            };
-            self.note(callee, place, used);
+        let Some((place, above)) = self.half_at.take() else {
+            return;
+        };
+        match (above, imported) {
+            (Above::Unset, true) => self.note(callee, place, HalfUse::Unseen),
+            (Above::Unset, false) => self.note(callee, place, HalfUse::Ran),
+            (Above::Zeros, true) => self.leave_open(callee, place),
+            (Above::Zeros, false) => {}
         }
+    }
+
+    /// Notes an argument whose width an agreement leaves open, unless the run has
+    /// noted one ([`Halves::unstated`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `callee` - The callee's name.
+    /// * `place` - The argument's position from zero.
+    fn leave_open(&mut self, callee: &str, place: usize) {
+        self.half.unstated.get_or_insert_with(|| HalfArgument {
+            callee: callee.to_owned(),
+            place,
+            line: self.line,
+            used: HalfUse::Unseen,
+        });
     }
 
     /// Keeps an argument C hands over half of, unless the run says as much of

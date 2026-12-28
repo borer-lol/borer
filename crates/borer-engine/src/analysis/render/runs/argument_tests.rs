@@ -183,6 +183,49 @@ fn a_constant_agrees_under_a_name_the_unit_does_not_declare() {
     }
 }
 
+/// A negative constant handed in 32 bits to an undeclared function that reaches an
+/// import agrees with a note, since no run compares what the import is handed.
+///
+/// `_log("%lld", -5)` prints 4294967291 where the binary prints -5.
+///
+/// # Panics
+///
+/// When a verdict or what it leaves open is another.
+#[test]
+fn a_negative_constant_that_reaches_an_import_agrees_with_a_note() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,28h
+        0x48, 0xc7, 0xc2, 0xfb, 0xff, 0xff, 0xff, // ASM: mov rdx,-5
+        0x48, 0x8d, 0x0d, 0xfe, 0x0f, 0x00, 0x00, // ASM: lea rcx,[0x2010]
+        0xe8, 0x29, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,28h; ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x48, 0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+10h],rdx
+        0x4c, 0x89, 0x44, 0x24, 0x18, // ASM: mov [rsp+18h],r8
+        0x4c, 0x89, 0x4c, 0x24, 0x20, // ASM: mov [rsp+20h],r9
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,28h
+        0x48, 0x8d, 0x54, 0x24, 0x38, // ASM: lea rdx,[rsp+38h]
+        0xff, 0x15, 0x9d, 0x0f, 0x00, 0x00, // ASM: call [0x2000]
+        0x48, 0x83, 0xc4, 0x28, 0xc3, // ASM: add rsp,28h; ret
+    ]);
+    let p = importing("msvcrt.dll!vprintf", &code, "%lld");
+    let mut o = Overlay::default();
+    o.names.insert(0x1040, "_log".to_owned());
+    let told = "argument 2 of _log is handed over in 32 bits at line 3, and nothing says whether it reads 64";
+    for (argument, open) in [("-5", Some(told)), ("(int64_t)-5", None), ("5", None)] {
+        let text = format!("// signature: void f(void)\n\n_log(\"%lld\", {argument});\n");
+        let run = ran(&p, &o, &text, &[]);
+        assert_eq!(
+            (run.verdict, run.open.as_deref()),
+            (Verdict::Agrees, open),
+            "{text}"
+        );
+    }
+}
+
 /// A sign extension the text drops is a difference where the unit declares the
 /// callee nowhere and its code reads 64 bits, for its name or for two counts.
 ///
