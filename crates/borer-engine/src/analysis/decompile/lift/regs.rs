@@ -163,13 +163,14 @@ pub(in crate::analysis::decompile) struct Singles {
 }
 
 impl Singles {
-    /// Tells whether a register's low lane is a single.
+    /// Tells whether a register's low lane is a single, and not only the zero
+    /// that is a single and a double alike.
     ///
     /// # Arguments
     ///
     /// * `k` - The register.
     pub(super) fn holds(&self, k: &Key) -> bool {
-        self.held.contains(k)
+        self.held.contains(k) && !self.doubles.contains(k)
     }
 
     /// Tells whether a register's bits 63:32 are the zeros a load of a single
@@ -189,6 +190,7 @@ impl Singles {
     /// * `k` - The register.
     pub(super) fn insert(&mut self, k: Key) {
         self.held.insert(k);
+        self.doubles.remove(&k);
     }
 
     /// Tells whether a register's low lane is a double and cannot be a single.

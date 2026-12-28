@@ -131,7 +131,8 @@ impl<'a> Exec<'_, 'a> {
     /// mask (and shift, for `ah`-style registers) their parent's value, unless
     /// the parent holds a value a call left no wider than the lane read
     /// ([`Env::narrow`]); 32-bit reads are not masked (documented roughness,
-    /// the lifter's invariant).
+    /// the lifter's invariant). A vector register known to hold a single in a
+    /// variable declared `double` reads as `(float)x` ([`Exec::held_single`]).
     ///
     /// # Arguments
     ///
@@ -171,7 +172,7 @@ impl<'a> Exec<'_, 'a> {
             8 if narrow == 32 && self.ctx.bitness == 64 => 32,
             n => u8::try_from(8 * n).unwrap_or(WHOLE),
         };
-        let full = self.assumed(self.env.get(key), read.min(bits));
+        let full = self.held_single(key, self.assumed(self.env.get(key), read.min(bits)));
         match r.size() {
             1 if is_high_byte(r) => mask(fold(Op::Shr(64), full, Expr::Const(8), 64), 0xff),
             1 if narrow <= 8 => full,

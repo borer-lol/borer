@@ -85,8 +85,9 @@ use crate::isa::x86::{
 use super::abi::{self, Conv, FASTCALL_X86, conv};
 use super::expr::reach::FramePointers;
 use super::expr::{
-    Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty, UnOp, bare,
-    bitcast, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary, without_addend,
+    CastKind, Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty,
+    UnOp, bare, bitcast, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary,
+    without_addend,
 };
 use super::fcmp::FPred;
 use super::floats::float_lane;
@@ -537,13 +538,21 @@ impl Env {
     /// A plain copy of a narrow value keeps its width, a value that provably
     /// fits a byte or word is that narrow, and any other value is as wide as
     /// the register. A register or slot written is fresh until the next call
-    /// ([`Env::fresh`]).
+    /// ([`Env::fresh`]). A register takes a single in a `double` as the variable
+    /// and the note that it is one ([`Env::singles`]), which each read of the
+    /// register asks.
     ///
     /// # Arguments
     ///
     /// * `k` - The variable.
     /// * `v` - Its new symbolic value.
     fn set(&mut self, k: Key, v: Expr) {
+        let (v, single) = match v {
+            Expr::Cast(x, _, CastKind::Float(FloatCast::Held)) if matches!(k, Key::Reg(_)) => {
+                (*x, true)
+            }
+            v => (v, false),
+        };
         self.unset.remove(&k);
         self.clobbered.remove(&k);
         self.touched.insert(k);
@@ -557,6 +566,9 @@ impl Env {
                     self.singles.insert_double(k);
                 }
             }
+        }
+        if single {
+            self.singles.insert(k);
         }
         let bits = match &v {
             Expr::Var(src) if self.vals.contains_key(src) => None,

@@ -2,7 +2,6 @@
 //! masks.
 
 use super::*;
-use crate::analysis::decompile::expr::CastKind;
 use crate::analysis::decompile::header::float_at;
 use crate::analysis::decompile::params::Shape;
 use crate::analysis::prototypes::Prototype;
@@ -334,6 +333,42 @@ pub(super) fn first_lane(v: Expr, bits: u8) -> Expr {
 /// * `instr` - The move.
 fn moves_single(instr: &Instruction) -> bool {
     matches!(instr.mnemonic(), Mnemonic::Movd | Mnemonic::Vmovd)
+}
+
+/// Tells whether a value is a single converted back from the `double` that
+/// holds it ([`FloatCast::Held`]).
+///
+/// # Arguments
+///
+/// * `v` - The value.
+fn is_held(v: &Expr) -> bool {
+    matches!(v, Expr::Cast(_, _, CastKind::Float(FloatCast::Held)))
+}
+
+/// Returns the variable of a single converted back from the `double` that
+/// holds it, for a reader of the number, which the variable has too.
+///
+/// # Arguments
+///
+/// * `v` - The value; any other is itself.
+fn unheld(v: Expr) -> Expr {
+    match v {
+        Expr::Cast(x, _, CastKind::Float(FloatCast::Held)) => *x,
+        v => v,
+    }
+}
+
+/// Returns the 32 bits of a single, held as a float or as an integer.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+fn single_bits(v: Expr) -> Expr {
+    if integer_bits(&v) {
+        mask(v, 0xffff_ffff)
+    } else {
+        bitcast(v, Ty::U32)
+    }
 }
 
 impl Exec<'_, '_> {
@@ -803,8 +838,7 @@ impl Exec<'_, '_> {
     /// vector register is copied from ([`Exec::copied`]).
     ///
     /// A copy of a double widens the register it is written to
-    /// ([`Exec::widen_reg_ty`]). A whole register spilled to the stack keeps the
-    /// single it holds ([`Exec::spilled`]).
+    /// ([`Exec::widen_reg_ty`]).
     ///
     /// # Arguments
     ///
@@ -815,8 +849,7 @@ impl Exec<'_, '_> {
             instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_vector_register()
         };
         if !vector(0) {
-            let whole = instr.op0_kind() == OpKind::Memory && Self::mem_ty(instr) == Ty::U128;
-            let v = if whole { self.spilled(instr, v) } else { v };
+            let v = self.stored(instr, v);
             self.write_op0(instr, v);
             return;
         }
@@ -841,8 +874,7 @@ impl Exec<'_, '_> {
         }
         if single {
             self.env.singles.insert(key);
-        }
-        if double {
+        } else if double {
             self.env.singles.insert_double(key);
         }
         if self.env.singles.holds_double(&key) {
@@ -875,26 +907,6 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Reads the bits of a value as an integer, `*(uint32_t*)&x`.
-    ///
-    /// A single in a variable the text declares `double` is converted back
-    /// first ([`Exec::held_single`]), as the low half of the `double` is not its
-    /// bits.
-    ///
-    /// # Arguments
-    ///
-    /// * `from` - The register read.
-    /// * `v` - Its value.
-    /// * `ty` - [`Ty::U32`] or [`Ty::U64`].
-    fn bits_of(&self, from: Key, v: Expr, ty: Ty) -> Expr {
-        let v = if ty == Ty::U32 {
-            self.held_single(from, v)
-        } else {
-            v
-        };
-        bitcast(v, ty)
-    }
-
     /// Tells whether a register's value is a single in a variable the text
     /// declares `double`, which holds the number and not the bits.
     ///
@@ -906,15 +918,17 @@ impl Exec<'_, '_> {
     /// * `from` - The register.
     /// * `v` - Its value.
     fn widened(&self, from: Key, v: &Expr) -> bool {
-        matches!(v, Expr::Var(k) if self.declared_ty(*k) == Ty::F64)
-            && self.env.singles.holds(&from)
+        self.env.singles.holds(&from)
+            && matches!(v, Expr::Var(k) if self.declared_ty(*k) == Ty::F64)
     }
 
     /// Returns a register's value, converted back to the single it is known to
     /// be where the text declares the variable `double` ([`FloatCast::Held`]).
     ///
-    /// A signaling NaN comes back quiet: the conversion to `double` had already
-    /// changed it.
+    /// Every instruction reads a vector register through this
+    /// ([`Exec::reg_low`]), and one that is exact without the conversion takes it
+    /// off ([`unheld`]). A signaling NaN comes back quiet: the conversion to
+    /// `double` had already changed it.
     ///
     /// # Arguments
     ///
@@ -928,27 +942,56 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns the value a store of a vector register leaves in a stack slot.
-    ///
-    /// The slot carries no note of what it holds, so a single in a `double` is
-    /// converted here ([`Exec::held_single`]). A store elsewhere converts by the
-    /// type stored.
+    /// Tells whether an instruction writes a stack slot.
     ///
     /// # Arguments
     ///
-    /// * `instr` - The store, its operand 1 the register.
+    /// * `instr` - The instruction.
+    fn writes_slot(&self, instr: &Instruction) -> bool {
+        instr.op0_kind() == OpKind::Memory && matches!(self.addr(instr, 0), Expr::Sp(_))
+    }
+
+    /// Returns the value a store writes of a vector register.
+    ///
+    /// A slot carries no note of what it holds, and a store of 128 bits takes
+    /// the bits ([`Exec::whole_bits`]), so both keep a single in a `double` as
+    /// the single. A store elsewhere converts by the type stored.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The store.
     /// * `v` - The register's value.
-    fn spilled(&self, instr: &Instruction, v: Expr) -> Expr {
-        if instr.op1_kind() == OpKind::Register && matches!(self.addr(instr, 0), Expr::Sp(_)) {
-            self.held_single(self.canon(instr.op1_register()), v)
-        } else {
+    fn stored(&self, instr: &Instruction, v: Expr) -> Expr {
+        let whole = instr.op0_kind() == OpKind::Memory && Self::mem_ty(instr) == Ty::U128;
+        if whole || self.writes_slot(instr) {
             v
+        } else {
+            unheld(v)
         }
+    }
+
+    /// Tells whether a copy of a register's low quadword is told as the 32 bits
+    /// of the single in it.
+    ///
+    /// The bits above a loaded single are zero. Above a computed one they are not
+    /// known, but a slot may be read back in part, and the number as a `double`
+    /// has other bits in both halves.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The copy, its operand 1 the register.
+    /// * `v` - The register's value.
+    fn copies_single(&self, instr: &Instruction, v: &Expr) -> bool {
+        self.env
+            .singles
+            .cleared_above(&self.canon(instr.op1_register()))
+            || is_held(v) && self.writes_slot(instr)
     }
 
     /// Reads a single out of a variable the text declares `double`, `(float)x`
     /// ([`FloatCast::Held`]): C would compute on the `double` and leave the
-    /// result unrounded. Any other value is itself.
+    /// result unrounded. An operation on doubles reads the variable as it is. Any
+    /// other value is itself.
     ///
     /// An operation that reads a single says that the variable holds one, unless
     /// the register read is known to hold a double.
@@ -959,9 +1002,12 @@ impl Exec<'_, '_> {
     /// * `v` - The value.
     /// * `ty` - The width read, [`Ty::F32`] or [`Ty::F64`].
     fn single_in(&self, from: Option<Key>, v: Expr, ty: Ty) -> Expr {
+        if ty != Ty::F32 {
+            return unheld(v);
+        }
         let widened = matches!(v, Expr::Var(k @ Key::Reg(_)) if self.declared_ty(k) == Ty::F64)
             && from.is_none_or(|r| !self.env.singles.holds_double(&r));
-        if ty == Ty::F32 && widened {
+        if widened {
             FloatCast::Held.cast(v, ty)
         } else {
             v
@@ -973,7 +1019,7 @@ impl Exec<'_, '_> {
     ///
     /// Into a general register it does for any float. Into memory only a single
     /// whose value is known not to be the bits stored is told: one a `double`
-    /// holds, or a loaded one stored with the zeros above it.
+    /// holds, or one stored with the bits above it ([`Exec::copies_single`]).
     ///
     /// # Arguments
     ///
@@ -988,9 +1034,9 @@ impl Exec<'_, '_> {
         if instr.op0_kind() == OpKind::Register {
             !instr.op0_register().is_vector_register()
         } else if moves_single(instr) {
-            self.widened(self.canon(from), v)
+            is_held(v)
         } else {
-            self.env.singles.cleared_above(&self.canon(from))
+            self.copies_single(instr, v)
         }
     }
 
@@ -1008,6 +1054,7 @@ impl Exec<'_, '_> {
             let addr = self.tls_to_global(addr);
             self.store_at(addr, Ty::U64, bits);
         } else {
+            let v = self.stored(instr, v);
             self.write_op0(instr, v);
         }
     }
@@ -1023,27 +1070,12 @@ impl Exec<'_, '_> {
     /// * `instr` - The move, its operand 1 the vector register.
     /// * `v` - Its value.
     pub(super) fn moved_bits(&self, instr: &Instruction, v: Expr) -> Expr {
-        let key = self.canon(instr.op1_register());
         if moves_single(instr) {
-            self.float_as_bits(key, v, Ty::U32)
-        } else if self.env.singles.cleared_above(&key) {
-            self.single_bits(key, v)
+            self.float_as_bits(v, Ty::U32)
+        } else if self.copies_single(instr, &v) {
+            single_bits(v)
         } else {
-            self.float_as_bits(key, v, Ty::U64)
-        }
-    }
-
-    /// Returns the 32 bits of a single, held as a float or as an integer.
-    ///
-    /// # Arguments
-    ///
-    /// * `from` - The register that holds it.
-    /// * `v` - The value.
-    fn single_bits(&self, from: Key, v: Expr) -> Expr {
-        if integer_bits(&v) {
-            mask(v, 0xffff_ffff)
-        } else {
-            self.bits_of(from, v, Ty::U32)
+            self.float_as_bits(unheld(v), Ty::U64)
         }
     }
 
@@ -1051,7 +1083,8 @@ impl Exec<'_, '_> {
     /// is stored as ([`scalar_moved`]).
     ///
     /// A `movsd` of a loaded single stores its 32 bits and the zeros above
-    /// them. The value alone says so only while it is still the load.
+    /// them. The value alone says so only while it is still the load. So does
+    /// one of any single in a `double` to a slot ([`Exec::copies_single`]).
     ///
     /// # Arguments
     ///
@@ -1059,16 +1092,10 @@ impl Exec<'_, '_> {
     /// * `v` - The register's value.
     /// * `bits` - The width stored, 32 or 64.
     pub(super) fn stored_lane(&self, instr: &Instruction, v: Expr, bits: u8) -> (Ty, Expr) {
-        let key = self.canon(instr.op1_register());
-        if bits == 64 && self.env.singles.cleared_above(&key) && !lane_zeros_above(&v) {
-            return (Ty::U64, self.single_bits(key, self.whole_lane(v, 32)));
+        if bits == 64 && self.copies_single(instr, &v) && !lane_zeros_above(&v) {
+            return (Ty::U64, single_bits(self.whole_lane(v, 32)));
         }
-        let v = self.low_half(v, bits);
-        let v = if bits == 32 {
-            self.spilled(instr, v)
-        } else {
-            v
-        };
+        let v = self.stored(instr, self.low_half(v, bits));
         scalar_moved(v, bits)
     }
 
@@ -1270,17 +1297,16 @@ impl Exec<'_, '_> {
     ///
     /// # Arguments
     ///
-    /// * `from` - The register that holds it.
     /// * `v` - The float.
     /// * `ty` - The type the register takes, [`Ty::U32`] or [`Ty::U64`].
-    fn float_as_bits(&self, from: Key, v: Expr, ty: Ty) -> Expr {
+    fn float_as_bits(&self, v: Expr, ty: Ty) -> Expr {
         let computed = !matches!(v, Expr::Var(_)) && v.load_ty().is_none();
         if ty == Ty::U32 && computed && self.float_width(&v) == Some(64) {
             mask(bitcast(v, Ty::U64), 0xffff_ffff)
         } else if ty == Ty::U64 && computed && self.single_alone(&v) {
             self.stored_quadword(v, ty)
         } else {
-            self.bits_of(from, v, ty)
+            bitcast(v, ty)
         }
     }
 
@@ -1816,6 +1842,10 @@ impl Exec<'_, '_> {
         ty: Ty,
         upper: &Expr,
     ) {
+        let upper = match upper {
+            Expr::Cast(x, _, CastKind::Float(FloatCast::Held)) => x.as_ref(),
+            v => v,
+        };
         if self.keeps_upper(instr, upper) {
             self.note_whole(instr, ty);
             let vex = instr.encoding() != EncodingKind::Legacy;
@@ -1872,7 +1902,7 @@ impl Exec<'_, '_> {
         };
         let from = instr.op_count() - 2;
         let (kept, moved) = (instr.op_register(from), instr.op_register(from + 1));
-        let upper = self.val(instr, from);
+        let upper = unheld(self.val(instr, from));
         let src = self.val(instr, from + 1);
         let left = matches!(&upper, Expr::Var(key) if self.env.clobbered.contains(key));
         let read = !left && self.reads_above(instr.op0_register(), kept, &upper);
@@ -2258,8 +2288,6 @@ impl Exec<'_, '_> {
     ///
     /// The destination is a source too when the instruction reads it
     /// (two-operand SSE forms); AVX three-operand forms list their sources only.
-    /// A register known to hold a single is read as one ([`Exec::held_single`]):
-    /// the lanes of the `double` that holds it are other numbers.
     ///
     /// # Arguments
     ///
@@ -2274,14 +2302,7 @@ impl Exec<'_, '_> {
             vec![Expr::Const(0); 2]
         } else {
             (first..instr.op_count())
-                .map(|i| {
-                    let v = self.val(instr, i);
-                    if instr.op_kind(i) == OpKind::Register {
-                        self.held_single(self.canon(instr.op_register(i)), v)
-                    } else {
-                        v
-                    }
-                })
+                .map(|i| self.val(instr, i))
                 .collect()
         };
         if instr.mnemonic() == Mnemonic::Movmskps

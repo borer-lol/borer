@@ -527,6 +527,26 @@ fn a_mask_before_the_double_a_loop_brings_negates_it() {
     }
 }
 
+/// A scalar move that keeps the bits above its lane takes the single out of
+/// the `double` that holds it.
+///
+/// The replay reads the register's 32 bits for either spelling, so the text is
+/// what is checked.
+#[test]
+fn a_single_moved_under_kept_bits_is_read_as_one() {
+    let p = image(&framed(&[
+        0x8b, 0x0b, // ASM: mov ecx,[rbx]
+        0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        0x0f, 0x28, 0x4b, 0x20, // ASM: movaps xmm1,[rbx+0x20]
+        0xf3, 0x0f, 0x10, 0xc8, // ASM: movss xmm1,xmm0
+        0x0f, 0x29, 0x4b, 0x20, // ASM: movaps [rbx+0x20],xmm1
+        0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("(float)var1"), "{text}");
+}
+
 /// A single moved after a call that does not read the result is no reason to
 /// declare the result `float`: a store of all 64 bits would round it.
 #[test]
@@ -557,4 +577,33 @@ fn a_whole_spill_of_a_float_stores_its_bits() {
     let text = decompiled(&p, 0x1_4000_1000);
     let bits = ["*(uint32_t*)&", "uint32_t to;"];
     assert!(bits.iter().any(|b| text.contains(b)), "{text}");
+}
+
+/// A single in a `double` stored wider than it is, to memory whole or to the
+/// stack by `movsd`, is stored as its bits.
+///
+/// The bits above it are not known, so the text is what is checked.
+#[test]
+fn a_single_in_a_double_is_stored_wider_as_its_bits() {
+    let stores: [&[u8]; 2] = [
+        &[
+            0x0f, 0x29, 0x43, 0x20, // ASM: movaps [rbx+0x20],xmm0
+            0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+        ],
+        &[
+            0xf2, 0x0f, 0x11, 0x44, 0x24, 0x10, // ASM: movsd [rsp+0x10],xmm0
+            0xf2, 0x0f, 0x10, 0x43, 0x08, // ASM: movsd xmm0,[rbx+8]
+            0x8b, 0x44, 0x24, 0x10, // ASM: mov eax,[rsp+0x10]
+        ],
+    ];
+    for store in stores {
+        let mut body = vec![
+            0x8b, 0x0b, // ASM: mov ecx,[rbx]
+            0xe8, 0x61, 0x00, 0x00, 0x00, // ASM: call 0x140001070
+        ];
+        body.extend(store);
+        body.extend([0xf2, 0x0f, 0x11, 0x43, 0x10]); // ASM: movsd [rbx+0x10],xmm0
+        let text = decompiled(&image(&framed(&body)), 0x1_4000_1000);
+        assert!(text.contains(".from = (float)"), "{text}");
+    }
 }
