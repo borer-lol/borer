@@ -1738,7 +1738,7 @@ pub(super) fn type_locals(text: &str, word: u8) -> String {
         }
     }
     for line in lines.iter_mut().filter(|l| grouped(l)) {
-        *line = drop_unsigned_masks(line, &types);
+        drop_unsigned_masks(line, &types);
     }
     infer::refine_locals(&mut lines);
     lines.join("\n") + "\n"

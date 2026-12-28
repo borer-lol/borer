@@ -177,7 +177,7 @@ impl Typing {
             Self::Retyped(_) => None,
             Self::Dereferenced(_) => Some(dereferenced(line, param)),
             Self::WordCastsDropped => (word == "uint64_t" && line.contains("(uint64_t)"))
-                .then(|| strip_casts(line, &[strip(word, None)], types)),
+                .then(|| strip_casts(line, &[strip(word, None)], types).into_owned()),
             Self::Narrowed(ty) => {
                 let was = Some(Wide::word(types.word));
                 Some(strip_width(line, &[strip(ty, was)], types))
