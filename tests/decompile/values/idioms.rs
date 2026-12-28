@@ -348,7 +348,7 @@ fn a_shifted_product_of_32_bit_loads_shows_no_mask() {
         0x8b, 0x00, // ASM: mov eax, [eax]
         0xf7, 0x21, // ASM: mul dword [ecx]
     ];
-    let cases: &[(&[u8], &str)] = &[(&halves, ") >> 0x18) | ((mulhi32(*"), (&low, ") >> 0x18;")];
+    let cases: &[(&[u8], &str)] = &[(&halves, ") >> 0x18) | ((mulhi32(*"), (&low, ") >> 24;")];
     for &(shift, want) in cases {
         let wide = program64(&[&whole[..], shift, &[0xc3][..]].concat());
         let narrow = program32(&[&word[..], shift, &[0xc3][..]].concat());
@@ -426,10 +426,11 @@ fn a_32_bit_value_c_computes_in_another_type_keeps_its_bits() {
 /// A field only its structure types may be an `int`, and so may a parameter of
 /// an unknown type, so a masked value of them keeps the mask.
 ///
-/// `kind` 0 less 1 shifts to 0x7fffffff.
+/// `kind` 0 less 1 shifts to 0x7fffffff. An `off64_t` has 64 bits in 32-bit
+/// code too, where 0xffffffff and 1 add to 0.
 #[test]
 fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
-    let cases: &[(&[u8], &str, &str, &str)] = &[
+    let cases: &[(&[u8], &str, &str, &str, &str)] = &[
         (
             &[
                 0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
@@ -437,8 +438,9 @@ fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
                 0x48, 0xd1, 0xe8, 0xc3, // ASM: dec eax; shr eax, 1; ret
             ],
             "hex:0000000000000000",
-            "uint32_t f(Item *a1)",
-            "((a1->kind - 1) & 0xffffffff) >> 1",
+            "0x7fffffff",
+            "uint32_t f(Item *item)",
+            "((item->kind - 1) & 0xffffffff) >> 1",
         ),
         (
             &[
@@ -448,8 +450,21 @@ fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
                 0xd1, 0xe8, 0xc3, // ASM: shr eax, 1; ret
             ],
             "0xffffffff,hex:0000000000000000",
-            "uint32_t f(ssize_t a1, Item *a2)",
-            "((a2->kind + a1) & 0xffffffff) >> 1",
+            "0x7fffffff",
+            "uint32_t f(ssize_t base, Item *item)",
+            "((item->kind + base) & 0xffffffff) >> 1",
+        ),
+        (
+            &[
+                0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+                0x8b, 0x00, // ASM: mov eax, [eax]
+                0x03, 0x44, 0x24, 0x08, // ASM: add eax, [esp+8]
+                0xd1, 0xe8, 0xc3, // ASM: shr eax, 1; ret
+            ],
+            "hex:ffffffff,1",
+            "0",
+            "uint32_t f(uint32_t *words, off64_t extra)",
+            "words + extra) & 0xffffffff) >> 1",
         ),
     ];
     let mut o = Overlay::default();
@@ -459,12 +474,12 @@ fn a_value_that_may_be_signed_keeps_the_mask_over_it() {
     let kind = (4, "kind".to_owned(), parse_type("Kind").unwrap());
     let item = build_struct("Item", None, &[kind], &o.types, 4).unwrap();
     o.types.insert("Item".to_owned(), item);
-    for &(code, input, proto, want) in cases {
+    for &(code, input, returned, proto, want) in cases {
         let p = program32(code);
         let a = Analysis::compute(&p);
         let run = run_tsv(&p, &a, &Overlay::default(), &format!("0x401000/{input}"));
         let run = run.expect("runs");
-        assert!(run.contains("\t0x7fffffff\treturned\t"), "{run}");
+        assert!(run.contains(&format!("\t{returned}\treturned\t")), "{run}");
         assert!(run.contains("\tagrees\n"), "{run}");
         let proto = Proto::parse(proto).expect("a prototype");
         o.prototypes.insert(0x40_1000, proto);

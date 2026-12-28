@@ -378,9 +378,14 @@ const MASKED_VALUES: &[(&[u8], &str, &str)] = &[
         "return ((a1->kind + a4) & 0xffffffff) >> 1;",
     ),
     (
-        &[32],
+        &[32, 64],
         "return ((*(uint32_t*)a1 + a4) & 0xffffffff) >> 1;",
-        "return (*(uint32_t*)a1 + a4) >> 1;",
+        "return ((*(uint32_t*)a1 + a4) & 0xffffffff) >> 1;",
+    ),
+    (
+        &[32, 64],
+        "return ((*(uint32_t*)a1 + (off64_t)*a3) & 0xffffffff) >> 1;",
+        "return ((*(uint32_t*)a1 + (off64_t)*a3) & 0xffffffff) >> 1;",
     ),
     (
         &[32, 64],
@@ -435,6 +440,9 @@ const MASKED_VALUES: &[(&[u8], &str, &str)] = &[
 /// The mask of one with a 64-bit term, of a signed one, of narrow terms C
 /// promotes to `int`, of a pointer difference, and of one with a field or
 /// a parameter of unknown type stays.
+///
+/// `ssize_t` is such a type: only its name is read, which says neither its sign
+/// nor its width, so expecting a sum with one to lose its mask was wrong.
 #[test]
 fn a_mask_over_32_bit_loads_goes() {
     for (words, line, expected) in MASKED_VALUES {
