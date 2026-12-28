@@ -1020,7 +1020,9 @@ struct Lane {
     /// The entries of its stripe of a batch and the budget to walk them on.
     stripe: Sender<(Vec<u64>, u64)>,
     /// Its walks of that stripe, in order, each with the budget it spent;
-    /// `None` from the one that spent the last of it on.
+    /// `None` from the one that spent the last of it on. A guess that ran
+    /// too long holds nothing ([`Walked::overlong`]) and leaves the budget
+    /// as it was.
     walked: Receiver<Vec<Option<(Walked, u64)>>>,
 }
 
@@ -1062,7 +1064,11 @@ impl<'scope> Lanes<'scope> {
                     let walk = |&entry: &u64| {
                         let left = worker.fuel;
                         let walked = (left > 0).then(|| walk_capped(&mut worker, entry, known))?;
-                        (worker.fuel > 0).then_some((walked, left - worker.fuel))
+                        let spent = left - worker.fuel;
+                        if walked.overlong {
+                            worker.fuel = left;
+                        }
+                        (worker.fuel > 0).then_some((walked, spent))
                     };
                     let out: Vec<Option<(Walked, u64)>> = entries.iter().map(walk).collect();
                     if done.send(out).is_err() {

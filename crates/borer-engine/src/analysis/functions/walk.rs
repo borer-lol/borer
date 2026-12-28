@@ -134,6 +134,30 @@ pub(super) struct Walked {
     pub(super) slot_thunk: bool,
 }
 
+impl Walked {
+    /// Returns the walk without what it found, for one that is rejected
+    /// whatever that is.
+    fn emptied(self) -> Self {
+        Walked {
+            func: Function {
+                blocks: Vec::new(),
+                callees: Vec::new(),
+                ..self.func
+            },
+            recs: Vec::new(),
+            data_refs: Vec::new(),
+            tables: Vec::new(),
+            indexed: BTreeSet::new(),
+            calls: Called::default(),
+            followed: BTreeSet::new(),
+            followed_calls: BTreeSet::new(),
+            found_noreturn: BTreeSet::new(),
+            found_noreturn_weak: BTreeSet::new(),
+            ..self
+        }
+    }
+}
+
 /// What one walk read off the direct calls and tail jumps it decoded.
 #[derive(Default)]
 pub(super) struct Called {
@@ -1421,7 +1445,8 @@ pub(super) struct Known<'a> {
 
 /// [`walk_function`] with a guessed entry held to [`GUESS_WALK_MAX`]
 /// instructions: a walk that reaches it is marked [`Walked::overlong`], and
-/// only what it decoded is charged to the worker's budget.
+/// only what it decoded is charged to the worker's budget. Such a guess is
+/// always rejected ([`WalkState::commit`]), so what it found is dropped here.
 ///
 /// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
 /// entries.
@@ -1442,7 +1467,7 @@ pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>
         let left = worker.fuel;
         worker.fuel = budget - (allowed - left);
         w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
-        w
+        if w.overlong { w.emptied() } else { w }
     } else {
         walk_function(worker, entry, known, extra)
     };
