@@ -908,8 +908,13 @@ impl Exec<'_, '_> {
     /// Ends what the wide stores wrote at or above the escape floor, which
     /// a call may have overwritten: a read there names its own slot, whose
     /// address the callee was handed. The callee may have filled the rooms
-    /// there too ([`Env::rooms`]).
+    /// there too ([`Env::rooms`]), and may have left another address in a slot
+    /// it was handed the address of.
     pub(super) fn end_exposed_tails(&mut self) {
+        let (reach, word) = (self.env.callee_reach(self.ctx.conv, 0), self.ctx.conv.word);
+        self.env
+            .pointers
+            .lose_slot_floors(|o| reach.covers(o, o.saturating_add(word)));
         if let Some(floor) = self.escape_floor() {
             self.fill_rooms(Region::From(floor));
             self.env.wide_stores.retain(|&at, tail| {

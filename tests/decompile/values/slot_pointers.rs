@@ -4,7 +4,7 @@
 use borer_engine::analysis::Analysis;
 use borer_engine::program::Arch;
 
-use super::overlaps::{lifted, ordered};
+use super::overlaps::{lifted, lifted_words, ordered};
 use crate::decompiled::{program64, replays_clean, runs_agree};
 use crate::raw;
 
@@ -174,4 +174,60 @@ fn a_wider_store_over_a_pointer_leaves_a_number() {
     );
     ordered(&text, "local_8 = 1;", " = 2;");
     assert!(text.contains("return local_8;"), "{text}");
+}
+
+/// A callee handed the address of the slot may leave another address there,
+/// one below the first as well.
+#[test]
+fn a_callee_may_move_a_pointer_a_slot_holds() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8d, 0x4c, 0x24, 0x28, // ASM: lea rcx,[rsp+0x28]
+        0x48, 0x8d, 0x54, 0x24, 0x20, // ASM: lea rdx,[rsp+0x20]
+        0xe8, 0x1f, 0x00, 0x00, 0x00, // ASM: call 0x14000103c
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x20, // ASM: mov rax,[rsp+0x20]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+        0x48, 0x89, 0x11, // ASM: mov [rcx],rdx
+        0xc3, // ASM: ret
+    ]);
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "local_20 = 1;", " = 2;");
+    assert!(text.contains("return local_20;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
+
+/// So may an arm64 one.
+#[test]
+fn an_arm64_callee_may_move_a_pointer_a_slot_holds() {
+    let text = lifted_words(
+        Arch::Arm64,
+        &[
+            0xd101_03ff, // ASM: sub sp,sp,#0x40
+            0xf900_0bfe, // ASM: str x30,[sp,#0x10]
+            0x9100_c3e8, // ASM: add x8,sp,#0x30
+            0xf900_17e8, // ASM: str x8,[sp,#0x28]
+            0x9100_a3e0, // ASM: add x0,sp,#0x28
+            0x9100_83e1, // ASM: add x1,sp,#0x20
+            0x9400_000a, // ASM: bl 0x401040
+            0xd280_0029, // ASM: mov x9,#1
+            0xf900_13e9, // ASM: str x9,[sp,#0x20]
+            0xf940_17e8, // ASM: ldr x8,[sp,#0x28]
+            0xd280_0049, // ASM: mov x9,#2
+            0xf900_0109, // ASM: str x9,[x8]
+            0xf940_13e0, // ASM: ldr x0,[sp,#0x20]
+            0xf940_0bfe, // ASM: ldr x30,[sp,#0x10]
+            0x9101_03ff, // ASM: add sp,sp,#0x40
+            0xd65f_03c0, // ASM: ret
+            0xf900_0001, // ASM: str x1,[x0]
+            0xd65f_03c0, // ASM: ret
+        ],
+    );
+    ordered(&text, "local_20 = 1;", " = 2;");
+    assert!(text.contains("return local_20;"), "{text}");
 }

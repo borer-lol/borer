@@ -187,6 +187,22 @@ impl FramePointers {
         }
     }
 
+    /// Lets the addresses some slots hold land anywhere in the frame
+    /// ([`FramePointers::lose_floor`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - Tells whether the slot at an offset is one.
+    pub(in crate::analysis::decompile) fn lose_slot_floors(
+        &mut self,
+        written: impl Fn(i64) -> bool,
+    ) {
+        let slots: Vec<i64> = self.slots(i64::MIN).filter(|&o| written(o)).collect();
+        for o in slots {
+            self.lose_floor(Key::Slot(o));
+        }
+    }
+
     /// Forgets where the other slots point that a store of the frame writes
     /// over.
     ///
