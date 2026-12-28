@@ -383,7 +383,8 @@ pub(crate) fn printed(text: &str, word: u8) -> Result<Signature, String> {
 }
 
 /// Reads the signature a function's text prints ([`printed`]), its integer
-/// parameters and result by the typedefs and the data model of the file.
+/// parameters and result by the typedefs and the data model of the file
+/// ([`DataModel::run_type`]).
 ///
 /// # Arguments
 ///
@@ -401,13 +402,12 @@ pub(crate) fn printed_in(
 ) -> Result<Signature, String> {
     let mut signature = printed(text, program.arch.word_bits())?;
     let model = DataModel::of(program, overlay);
-    if let Some(known) = model.integer(&signature.ret_words) {
-        signature.ret = Some(known);
-    }
-    for (name, known) in integer_params(text, model) {
+    let ret = signature.ret;
+    signature.ret = ret.map(|printed| model.run_type(&signature.ret_words, printed));
+    for (name, spelled) in signature_params(text) {
         let mut declared = signature.params.iter_mut();
         if let Some((_, ty)) = declared.find(|(param, _)| *param == name) {
-            *ty = known;
+            *ty = model.run_type(&spelled, *ty);
         }
     }
     Ok(signature)
@@ -613,6 +613,37 @@ mod tests {
                 let signature = printed_in(&text, &p, &Overlay::default()).expect("it reads");
                 assert_eq!(signature.return_kind(), expected, "{ty} in {format:?}");
             }
+        }
+    }
+
+    /// A result and a parameter whose width the file does not settle are read
+    /// at the word, as the lifting reads them, and one it settles stays narrow.
+    #[test]
+    fn a_type_of_no_certain_width_is_read_at_the_word() {
+        let (pe, elf, raw) = (BinaryFormat::Pe, BinaryFormat::Elf, BinaryFormat::Raw);
+        for (ty, format, expected) in [
+            ("long", raw, Kind::Int(64, true)),
+            ("DWORD", raw, Kind::Int(64, false)),
+            ("DWORD", elf, Kind::Int(64, false)),
+            ("const ULONG", elf, Kind::Int(64, false)),
+            ("wchar_t", elf, Kind::Int(64, false)),
+            ("LONG", elf, Kind::Int(64, true)),
+            ("DWORD", pe, Kind::Int(32, false)),
+            ("wchar_t", pe, Kind::Int(16, false)),
+            ("int", raw, Kind::Int(32, true)),
+            ("DWORD *", elf, Kind::Pointer),
+        ] {
+            let mut p = Program::raw(vec![0xc3], Arch::X86_64, 0, None, Vec::new());
+            p.format = format;
+            let text = format!("// signature: {ty} f({ty} a1)\nreturn a1;\n");
+            let signature = printed_in(&text, &p, &Overlay::default()).expect("it reads");
+            let result = signature.return_kind().map(|(kind, _)| kind);
+            assert_eq!(result, Some(expected), "{ty} in {format:?}");
+            assert_eq!(
+                signature.parameter_kinds(),
+                [expected],
+                "{ty} in {format:?}"
+            );
         }
     }
 }

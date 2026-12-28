@@ -5,7 +5,7 @@
 use super::ctext::{Base, CTy};
 use super::expr::{Ty, signed_ty};
 use crate::analysis::Overlay;
-use crate::analysis::typelib::{Pass, base_of, settled_pass, type_definition};
+use crate::analysis::typelib::{Pass, base_of, settled_pass, stated_pass, type_definition};
 use crate::analysis::utypes::{TypeExpr, UserType};
 use crate::dwarf::{Meaning, Typedefs};
 use crate::program::{BinaryFormat, Program};
@@ -95,6 +95,33 @@ impl<'p> DataModel<'p> {
             };
         }
         None
+    }
+
+    /// Returns the type a run reads a printed value of a type at.
+    ///
+    /// An integer narrower than the word that the file does not settle is as
+    /// wide as the lifting takes it ([`stated_pass`]), and the whole word where
+    /// that is not known either. Read at the width of another system, a wrong
+    /// upper half would count as agreeing.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type as a declaration spells it.
+    /// * `printed` - The type the text alone gives it.
+    pub(super) fn run_type(self, ty: &str, printed: CTy) -> CTy {
+        if let Some(known) = self.integer(ty) {
+            return known;
+        }
+        match printed.base {
+            Base::Int(narrow, signed) if !printed.is_ptr() && narrow < self.word => {
+                let bits = match stated_pass(ty, self.word, self.format) {
+                    Some(Pass::Int { bits, .. }) => bits,
+                    Some(Pass::Void | Pass::Float(_) | Pass::Pointer) | None => self.word,
+                };
+                CTy::int(bits, signed)
+            }
+            Base::Int(..) | Base::Float(_) | Base::Void | Base::Opaque | Base::Wide => printed,
+        }
     }
 
     /// Returns the fixed-width name of an integer type of at most 32 bits, or

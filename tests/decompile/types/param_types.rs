@@ -951,3 +951,54 @@ fn a_parameter_of_an_unread_type_name_keeps_its_mask() {
     assert!(text.contains("(u_int n)"), "{text}");
     assert!(text.contains(MASKED), "{text}");
 }
+
+/// A result whose width the file does not settle is compared whole, so a wrong
+/// upper half shows.
+///
+/// `mov eax,<first>; mov ecx,-5; cdq; idiv ecx; ret` clears the upper half, and
+/// the text's `int` quotient is sign-extended to the result. The `long` of raw
+/// code and of an ELF whose typedefs did not read may have 64 bits, and a
+/// Windows name in an ELF has none a run may count on. An `int` has 32
+/// everywhere, whose low half agrees.
+#[test]
+fn a_result_of_no_certain_width_is_compared_whole() {
+    use borer_engine::analysis::render::blame_tsv;
+    let (raw, elf) = (BinaryFormat::Raw, BinaryFormat::Elf);
+    for (format, ty, wide) in [
+        (raw, "long", true),
+        (raw, "DWORD", true),
+        (raw, "int", false),
+        (elf, "long", true),
+        (elf, "DWORD", true),
+        (elf, "ULONG", true),
+        (elf, "wchar_t", true),
+        (elf, "int", false),
+    ] {
+        let first = if format == raw { 0xc8 } else { 0xf8 };
+        let mut p = program64(&[
+            0x89, first, // ASM: mov eax,<first>
+            0xb9, 0xfb, 0xff, 0xff, 0xff, // ASM: mov ecx,-5
+            0x99, // ASM: cdq
+            0xf7, 0xf9, // ASM: idiv ecx
+            0xc3, // ASM: ret
+        ]);
+        p.format = format;
+        if format == elf {
+            p.debug_typedefs = unread_typedefs();
+        }
+        let mut o = Overlay::default();
+        let proto = Proto::parse(&format!("{ty} f(int a)")).expect("a prototype");
+        o.prototypes.insert(super::ENTRY, proto);
+        let spec = format!("{:#x},count=16", super::ENTRY);
+        let out = blame_tsv(&p, &Analysis::compute(&p), &o, &spec).expect("blames");
+        assert_eq!(
+            out.contains("\ndiffers\t"),
+            wide,
+            "{ty} in {format:?}: {out}"
+        );
+        assert!(
+            wide || out.contains("\nagrees\t"),
+            "{ty} in {format:?}: {out}"
+        );
+    }
+}
