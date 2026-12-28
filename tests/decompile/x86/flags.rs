@@ -1,6 +1,7 @@
 //! Conditions read from the flags an instruction leaves.
 
 use super::*;
+use crate::decompiled::program64;
 use borer_engine::emulate::{Emulator, Stop};
 
 /// `dec ecx; jl` jumps when SF != OF, which is the counter before the
@@ -1065,10 +1066,11 @@ fn a_bit_test_leaves_the_overflow_undecided_past_its_branch() {
 }
 
 /// A range test joined to a bit test reads as the values it lists where the
-/// block after the bit test reads the flags too.
+/// block after the bit test reads the flags too: every member once, in
+/// order, in the guard that returns zero for the rest.
 #[test]
 fn a_bit_test_whose_flags_are_read_again_lists_its_members() {
-    let text = dc64(&[
+    let p = program64(&[
         0x83, 0xf9, 0x1c, // ASM: cmp ecx, 28
         0x77, 0x0a, // ASM: ja out
         0xb8, 0x04, 0x00, 0x41, 0x01, // ASM: mov eax, 0x1410004
@@ -1078,9 +1080,11 @@ fn a_bit_test_whose_flags_are_read_again_lists_its_members() {
         0x0f, 0x92, 0xc0, // ASM: listed: setb al
         0x0f, 0xb6, 0xc0, 0xc3, // ASM: movzx eax, al; ret
     ]);
-    for member in ["= 2 ", "= 16 ", "= 22 ", "= 24)"] {
-        assert!(text.contains(member), "{member}: {text}");
-    }
+    let text = runs_agree(&p, 0x1_4000_1000).replace("(uint32_t)a1", "a1");
+    let guard = "if (a1 != 2 && a1 != 16 && a1 != 22 && a1 != 24) {";
+    let mut lines = text.lines().map(str::trim);
+    assert!(lines.any(|line| line == guard), "{text}");
+    assert_eq!(lines.next(), Some("return 0;"), "{text}");
 }
 
 /// `cmovo` of all ones after `mul` is the saturating product: a multiply
