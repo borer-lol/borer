@@ -617,8 +617,8 @@ fn frame_locals(arch: Arch, base: u8) -> Vec<(i64, String)> {
         &info,
         &locals_abbrev(),
         &strings,
+        IndexSections::default(),
         pushed,
-        X64_PUSHED,
         &mut text,
     );
     assert_eq!(debug.subprograms.len(), 1);
