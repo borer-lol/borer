@@ -125,7 +125,7 @@ fn un(op: UnOp, a: u64, w: u8) -> Option<u64> {
         UnOp::Tzcnt => u64::from(v.trailing_zeros().min(u32::from(w))),
         UnOp::Bsf => u64::from((v != 0).then(|| v.trailing_zeros())?),
         UnOp::Lzcnt => u64::from(lz),
-        UnOp::Bsr(_) => u64::from((v != 0).then(|| u32::from(w) - 1 - lz)?),
+        UnOp::Bsr(scan) => u64::from((a & lane(scan)).checked_ilog2()?),
         UnOp::Popcnt => u64::from(v.count_ones()),
         UnOp::Sqrt | UnOp::Fabs => return None,
     };
@@ -257,6 +257,7 @@ fn ev(e: &Expr, w: u8, x: u64, y: u64) -> Option<u64> {
         Expr::Var(Key::Reg(Register::EAX)) => x & 0xffff_ffff,
         Expr::Sp(k) => SP.wrapping_add_signed(*k),
         Expr::Bin(op, l, r) => bin(*op, v(l)?, v(r)?, w)?,
+        Expr::Un(op @ UnOp::Bsr(scan), a) => un(*op, ev(a, *scan, x, y)?, w)?,
         Expr::Un(op, a) => un(*op, v(a)?, w)?,
         Expr::Sext(a, bits) => lo64(signed(v(a)?, *bits).cast_unsigned()),
         Expr::Deref(a, ty) => v(a)?.wrapping_mul(0x9e37_79b9_7f4a_7c15) & lane(ty.bits()),
@@ -794,6 +795,38 @@ fn local(t: &mut Tally, d: &Domain) {
     t.fold("(w - 1) - bsr(x)", (Op::Sub, top, scan), w, xs, one);
 }
 
+/// Bit scans of one width inside operations of another: a scan counts at its
+/// own width, so neither folding nor the leading-zero idiom may take it for a
+/// scan at the operation's.
+///
+/// # Arguments
+///
+/// * `t` - The tally.
+/// * `d` - The values.
+fn mixed_scans(t: &mut Tally, d: &Domain) {
+    let top = k(u64::from(d.w) - 1);
+    for scan in [16u8, 32, 64].map(UnOp::Bsr) {
+        for &c in &d.xs {
+            let before = Expr::Un(scan, Box::new(k(c)));
+            t.same(
+                "unary folding",
+                &before,
+                &unary(scan, k(c), d.w),
+                d.w,
+                &[0],
+                &[0],
+            );
+        }
+        let index = Expr::Un(scan, Box::new(X));
+        for (name, parts) in [
+            ("bsr(x) ^ (w - 1)", (Op::Xor, index.clone(), top.clone())),
+            ("(w - 1) - bsr(x)", (Op::Sub, top.clone(), index)),
+        ] {
+            t.fold(name, parts, d.w, &d.xs, &[0]);
+        }
+    }
+}
+
 /// The general MBA collapse under attack: shapes that smuggle a
 /// non-linear step past the linear gate, sign-extension layers, stack
 /// slots as variables, and constants above the width.
@@ -1177,6 +1210,7 @@ fn every_rewrite_of_the_folder_holds_on_every_byte() {
     };
     let mut t = Tally::default();
     local(&mut t, &d);
+    mixed_scans(&mut t, &d);
     mba_stress(&mut t, &d);
     builders(&mut t, &d);
     nested_selects(&mut t, &d);
@@ -1228,6 +1262,7 @@ fn every_rewrite_of_the_folder_holds_on_sampled_words() {
             ds: pick.iter().copied().step_by(3).collect(),
         };
         local(&mut t, &d);
+        mixed_scans(&mut t, &d);
         mba_stress(&mut t, &d);
         builders(&mut t, &d);
         nested_selects(&mut t, &d);
