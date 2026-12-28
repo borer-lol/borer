@@ -958,28 +958,34 @@ mod tests {
     /// The no-ops that make [`passing`]'s `g` too large for a unit to define.
     const TOO_LARGE: usize = 40;
 
-    /// Returns the image of an `f` that passes its `rcx` to a `g` which loads
-    /// through it and runs `nops` no-ops, and their entries.
+    /// Returns the image of `passers` functions `0x20` bytes apart, each
+    /// passing its `rcx` to the next, the last to a `g` which loads through it
+    /// and runs `nops` no-ops, and all their entries, the first caller first.
     ///
     /// # Arguments
     ///
+    /// * `passers` - How many functions pass `rcx` on.
     /// * `nops` - The no-ops `g` runs.
-    fn passing(nops: usize) -> (Program, Analysis, [u64; 2]) {
-        let mut code = vec![
-            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
-            0x48, 0x89, 0xc8, // ASM: mov rax,rcx
-            0x48, 0x89, 0xc1, // ASM: mov rcx,rax
-            0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x1020
-            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
-            0xc3, // ASM: ret
-        ];
-        code.resize(0x20, 0xcc);
+    fn passing(passers: usize, nops: usize) -> (Program, Analysis, Vec<u64>) {
+        let mut code = Vec::new();
+        for at in 1..=passers {
+            code.extend_from_slice(&[
+                0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+                0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+                0x48, 0x89, 0xc1, // ASM: mov rcx,rax
+                0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call the next function
+                0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+                0xc3, // ASM: ret
+            ]);
+            code.resize(0x20 * at, 0xcc);
+        }
         code.extend_from_slice(&[0x48, 0x8b, 0x01]); // ASM: mov rax,[rcx]
         code.resize(code.len() + nops, 0x90); // ASM: nop
         code.push(0xc3); // ASM: ret
         let p = Program::raw_x64(&code);
         let a = Analysis::compute(&p);
-        (p, a, [0x1000, 0x1020])
+        let entries = (0..=passers).map(|i| 0x1000 + 0x20 * crate::num::from_usize(i));
+        (p, a, entries.collect())
     }
 
     /// Finishes a function in its turn, rendering it as how many texts its
@@ -1014,7 +1020,7 @@ mod tests {
     /// When `f` did not read the types or a text was polished twice.
     #[test]
     fn a_callee_is_polished_once_for_itself_and_its_caller() {
-        let (p, a, entries) = passing(TOO_LARGE);
+        let (p, a, entries) = passing(1, TOO_LARGE);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, polishes);
         assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
@@ -1035,7 +1041,7 @@ mod tests {
     /// bytes stayed charged for nothing held.
     #[test]
     fn a_defined_callee_is_polished_once_for_itself_and_its_caller() {
-        let (p, a, entries) = passing(0);
+        let (p, a, entries) = passing(1, 0);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, polishes);
         assert_eq!(one.within(sweep), vec![Some(2), Some(1)]);
@@ -1045,10 +1051,12 @@ mod tests {
         assert_eq!(a.derived.item_bytes(), 0);
     }
 
-    /// Reads `g`'s text as a unit does before `g`'s own polish, after it, and
-    /// after an edit of a comment `g`'s text does not read, rendering it as
-    /// whether the first two gave the same text with the same reads, and
-    /// how many texts the second and the third polished.
+    /// Reads a function's text as a unit does before its own polish, after it,
+    /// and after an edit of a comment the text does not read.
+    ///
+    /// It renders as whether the first two gave the same text with the same
+    /// reads, whether the polish read more of the overlay than the filed raw
+    /// decompile, and how many texts the second and the third polished.
     ///
     /// # Arguments
     ///
@@ -1063,11 +1071,15 @@ mod tests {
         overlay: &Overlay,
         entry: u64,
         turn: &Turn<'_>,
-    ) -> Option<(bool, usize, usize)> {
+    ) -> Option<(bool, bool, usize, usize)> {
         let (d, begun) = raw(turn, Kept::NOTHING)?;
         let scope = (program, analysis, overlay, entry);
         let read = || crate::analysis::reads::recording(|| polished_callee(scope));
         let early = read();
+        let names = overlay.fingerprint();
+        let peek = || FILINGS.peek(&analysis.derived, names, entry).is_some();
+        let (filed, decompiled) = crate::analysis::reads::recording(peek);
+        let more = filed && early.1 != decompiled;
         drop(finished_swept(d.traced(), (&d, begun), scope));
         let polished = POLISHES.get();
         let late = read();
@@ -1078,7 +1090,7 @@ mod tests {
         FILINGS.peek(&analysis.derived, edited.fingerprint(), entry)?;
         polished_callee((program, analysis, &edited, entry))?;
         let anew = POLISHES.get() - polished - taken;
-        Some((early.0.is_some() && early == late, taken, anew))
+        Some((early.0.is_some() && early == late, more, taken, anew))
     }
 
     /// A caller that defines a callee before the callee's own polish ended
@@ -1094,10 +1106,29 @@ mod tests {
     /// the filing was not carried or its polished text was taken.
     #[test]
     fn a_filed_body_is_the_one_a_caller_would_polish() {
-        let (p, a, entries) = passing(0);
+        let (p, a, entries) = passing(1, 0);
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         let sweep = || render_all(&p, &a, &Overlay::default(), &entries, reads_of_the_body);
-        assert_eq!(one.within(sweep), vec![None, Some((true, 0, 1))]);
+        assert_eq!(one.within(sweep), vec![None, Some((true, false, 0, 1))]);
+    }
+
+    /// A caller that takes a callee's polished body reads what the callee's
+    /// polish read, so a rename the polish read of lets go of the caller too.
+    ///
+    /// The callee passes its `rcx` on, so its polish looks up by name the
+    /// function that takes it, which its raw decompile does not.
+    ///
+    /// # Panics
+    ///
+    /// When the polish read nothing more, or the caller that came later
+    /// missed a read of it.
+    #[test]
+    fn a_filed_body_hands_on_what_its_polish_read() {
+        let (p, a, entries) = passing(2, TOO_LARGE);
+        let one = crate::progress::Workers(NonZeroUsize::MIN);
+        let sweep = || render_all(&p, &a, &Overlay::default(), &entries, reads_of_the_body);
+        let read = one.within(sweep);
+        assert_eq!(read.get(1), Some(&Some((true, true, 0, 1))));
     }
 
     /// Finishes a function in its turn from another text than its raw one,
@@ -1135,7 +1166,7 @@ mod tests {
     fn a_callee_with_named_fields_is_polished_from_its_start() {
         let one = crate::progress::Workers(NonZeroUsize::MIN);
         for nops in [0, TOO_LARGE] {
-            let (p, a, entries) = passing(nops);
+            let (p, a, entries) = passing(1, nops);
             let sweep = || render_all(&p, &a, &Overlay::default(), &entries, renamed_is_whole);
             assert_eq!(one.within(sweep), vec![Some(true), Some(true)], "{nops}");
         }
