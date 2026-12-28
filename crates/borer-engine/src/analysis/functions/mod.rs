@@ -31,6 +31,7 @@ use std::thread::{Scope, ScopedJoinHandle};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, read_u32,
 };
+use crate::analysis::reads::Handle;
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
@@ -1031,12 +1032,14 @@ impl<'scope> Lanes<'scope> {
     ///
     /// * `scope` - The wave's thread scope.
     /// * `threads` - How many lanes.
+    /// * `here` - The pass's cancel flag, for the lanes to stop at.
     /// * `program` - The loaded image.
     /// * `bitness` - Decoder bitness.
     /// * `known` - What the wave's walks read.
     fn start<'env>(
         scope: &'scope Scope<'scope, 'env>,
         threads: usize,
+        here: &Handle,
         program: &'env Program,
         bitness: u32,
         known: &'env Known<'env>,
@@ -1051,7 +1054,8 @@ impl<'scope> Lanes<'scope> {
         for _ in 0..threads {
             let (stripe, stripes) = channel::<(Vec<u64>, u64)>();
             let (done, walked) = channel();
-            lanes.handles.push(scope.spawn(move || {
+            let here = here.clone();
+            let work = move || {
                 let mut worker = Worker::new(program, bitness, 0);
                 for (entries, budget) in stripes {
                     worker.fuel = budget;
@@ -1065,7 +1069,8 @@ impl<'scope> Lanes<'scope> {
                         break;
                     }
                 }
-            }));
+            };
+            lanes.handles.push(scope.spawn(move || here.enter(work)));
             lanes.lanes.push(Lane { stripe, walked });
         }
         lanes
