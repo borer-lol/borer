@@ -73,6 +73,14 @@ pub(super) fn float_result(v: Expr) -> Expr {
 }
 
 impl Expr {
+    /// Reads an integer load as the float of its own width, for a vector register
+    /// an argument is passed in: nothing certain says the parameter's width.
+    ///
+    /// Any other value is itself.
+    pub(in crate::analysis::decompile) fn float_load(self) -> Expr {
+        self.float_load_at(Ty::F32).float_load_at(Ty::F64)
+    }
+
     /// Reads an integer load as the float a reader takes it for: the reader
     /// takes the bits, where C would convert the number.
     ///
@@ -534,7 +542,8 @@ impl Exec<'_, '_> {
     /// name.
     ///
     /// Only the Microsoft x64 convention gives a parameter the same position in
-    /// the prototype and among the words. Any other word is itself.
+    /// the prototype and among the words, after the hidden pointer to the result
+    /// if there is one. Any other word is itself.
     ///
     /// # Arguments
     ///
@@ -552,8 +561,10 @@ impl Exec<'_, '_> {
         let integer = self.ctx.conv.lone_params
             && prototype.is_some_and(|p| {
                 let (count, floats) = p.positions();
-                let float = u32::try_from(at).ok().and_then(|at| floats.checked_shr(at));
-                at < count && float.is_some_and(|bit| bit & 1 == 0)
+                let at = at.checked_sub(usize::from(p.hidden_return));
+                at.filter(|at| *at < count)
+                    .and_then(|at| floats.checked_shr(u32::try_from(at).ok()?))
+                    .is_some_and(|bit| bit & 1 == 0)
             });
         if integer || !self.declared_float(key) || self.declared_ty(key).bits() != ty.bits() {
             e

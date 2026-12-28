@@ -169,7 +169,7 @@ impl Lift<'_, '_> {
         if v == Expr::Var(Key::A64(r)) {
             self.ex.declare(Key::A64(r), ty);
         }
-        v.float_load_at(ty)
+        if ty == Ty::F64 { v.float_load() } else { v }
     }
 
     /// The registers of one sequence the caller set for a call, from `from`

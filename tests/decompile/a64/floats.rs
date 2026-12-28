@@ -773,3 +773,20 @@ fn a_double_loaded_through_an_arm64_general_register_stays_a_double() {
     assert!(text.contains("*(double*)a1 + *(double*)a1"), "{text}");
     agrees(&words);
 }
+
+/// A `float` loaded into a general register and moved to a vector one is passed
+/// as the `float`.
+#[test]
+fn a_single_loaded_through_an_arm64_general_register_is_passed_as_one() {
+    let (_, _, text) = decompiled_words(&[
+        0xa9bf_7bfd, // ASM: stp x29,x30,[sp,#-0x10]!
+        0xb940_0008, // ASM: ldr w8,[x0]
+        0x1e27_0100, // ASM: fmov s0,w8
+        0x9400_0003, // ASM: bl 0x401018
+        0xa8c1_7bfd, // ASM: ldp x29,x30,[sp],#0x10
+        0xd65f_03c0, // ASM: ret
+        0x1e20_2800, // ASM: fadd s0,s0,s0
+        0xd65f_03c0, // ASM: ret
+    ]);
+    assert!(text.contains("(*(float*)a1)"), "{text}");
+}
