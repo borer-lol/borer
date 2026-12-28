@@ -501,6 +501,10 @@ fn special_imm(w: u32) -> Op {
 /// Any other also writes the mode, the interrupt masks or the parallel flags.
 pub(super) const FLAGS_FIELD: u32 = 8;
 
+/// The bit of an `mrs` or `msr` that names a register of another mode, `r8_usr`
+/// or `spsr_fiq`, and not a status register.
+const BANKED: u32 = 9;
+
 /// The miscellaneous register words: `bx`, `blx`, `clz`, `mrs`, `msr` and
 /// `bkpt`.
 ///
@@ -510,11 +514,11 @@ pub(super) const FLAGS_FIELD: u32 = 8;
 fn misc(w: u32) -> Op {
     let op = (w >> 21) & 3;
     match ((w >> 4) & 0xf, op) {
-        (0, 0) if !bit(w, 22) => Op::Mrs {
+        (0, 0) if !bit(w, 22) && !bit(w, BANKED) => Op::Mrs {
             rd: reg(w, 12),
             sys: None,
         },
-        (0, 1) if (w >> 16) & 0xf == FLAGS_FIELD && !bit(w, 22) => Op::Msr {
+        (0, 1) if (w >> 16) & 0xf == FLAGS_FIELD && !bit(w, 22) && !bit(w, BANKED) => Op::Msr {
             rn: reg(w, 0),
             sys: None,
         },

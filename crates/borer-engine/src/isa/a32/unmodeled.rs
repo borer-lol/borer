@@ -275,7 +275,7 @@ fn thumb(w: u32) -> Registers {
         }
         2 if bit(w, 15) => match (w >> 20) & 0x7f {
             0x38 | 0x39 | 0x3c => uses([rn], []),
-            0x3f => uses([], [rd]),
+            0x3e | 0x3f => uses([], [rd]),
             _ => Registers::default(),
         },
         2 if bit(w, 25) => match (w >> 20) & 0x1f {

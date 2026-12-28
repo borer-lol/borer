@@ -7,6 +7,11 @@ use super::{
     sext, vfp,
 };
 
+/// The bit of the second halfword of an `mrs` or `msr` that names a register of
+/// another mode, `r8_usr`. No M-profile special register the engine names has it
+/// in its number.
+const BANKED: u32 = 5;
+
 /// One bit of `v`.
 ///
 /// # Arguments
@@ -824,11 +829,11 @@ fn branch(h1: u32, h2: u32, va: u64) -> (Op, bool, Cond) {
                 0x3a if (h2 >> 8) & 7 != 0 => Op::Unknown,
                 0x3a | 0x3b => Op::Nop,
                 0x7f if op1 == 2 => Op::Trap,
-                0x38 if (h2 >> 8) & 0xf == FLAGS_FIELD => Op::Msr {
+                0x38 if (h2 >> 8) & 0xf == FLAGS_FIELD && !bit(h2, BANKED) => Op::Msr {
                     rn: reg(h1, 0, 4),
                     sys: special(h2, 3),
                 },
-                0x3e | 0x3f if !bit(h1, 4) => Op::Mrs {
+                0x3e | 0x3f if !bit(h1, 4) && !bit(h2, BANKED) => Op::Mrs {
                     rd: reg(h2, 8, 4),
                     sys: special(h2, 0),
                 },
