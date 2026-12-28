@@ -208,7 +208,8 @@ fn a_guess_with_many_cases_is_not_overlong() {
         0x77, 0x07, // ASM: ja next
         0xff, 0x24, 0x85, 0x00, 0x20, 0x00, 0x00, // ASM: jmp [eax*4+0x2000]
     ];
-    let mut bytes = unit.repeat(20);
+    let mut bytes = vec![0x55]; // ASM: push ebp
+    bytes.extend(unit.repeat(20));
     bytes.resize(0x1000, 0xc3); // ASM: ret
     bytes.extend(0x1200u32.to_le_bytes().repeat(4_096));
     let sections = vec![
@@ -224,7 +225,7 @@ fn a_guess_with_many_cases_is_not_overlong() {
         };
         let walked = walk_capped(&mut Worker::new(&p, 32, u64::MAX), 0x1000, &known);
         assert!(!walked.overlong);
-        assert_eq!((walked.recs.len(), walked.tables.len()), (62, 20));
+        assert_eq!((walked.recs.len(), walked.tables.len()), (63, 20));
     });
 }
 
