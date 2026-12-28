@@ -142,3 +142,72 @@ fn an_import_with_a_class_by_value_proves_no_pushed_word() {
     takes_nothing("?bar@@YGHHUtag@@@Z", &entry, &[]);
     takes_nothing("?get@@YG?AUP@@H@Z", &entry, &[]);
 }
+
+/// A word an earlier call was passed is that callee's to change, so the import
+/// that takes it later proves nothing about the register.
+#[test]
+fn a_word_an_earlier_call_takes_is_not_handed_on() {
+    let entry = [
+        0x51, // ASM: push ecx
+        0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0xe8, 0x35, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0xc3, // ASM: ret
+    ];
+    let body = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    takes_nothing(BAR, &entry, &body);
+}
+
+/// A word an earlier call pops unread is gone when the import is called.
+#[test]
+fn a_word_an_earlier_call_pops_is_not_handed_on() {
+    let entry = [
+        0x6a, 0x01, // ASM: push 1
+        0x51, // ASM: push ecx
+        0xe8, 0x58, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0xe8, 0x33, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0xc3, // ASM: ret
+    ];
+    let body = [
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ];
+    takes_nothing(BAR, &entry, &body);
+}
+
+/// An import that takes one word leaves the one below it.
+#[test]
+fn a_word_below_what_the_import_takes_is_no_parameter() {
+    let entry = [
+        0x51, // ASM: push ecx
+        0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x59, // ASM: pop ecx
+        0xc3, // ASM: ret
+    ];
+    takes_nothing("?one@@YGHH@Z", &entry, &[]);
+}
+
+/// A branch between the push and the import ends the search.
+#[test]
+fn a_word_pushed_ahead_of_a_branch_is_not_followed() {
+    let entry = [
+        0x51, // ASM: push ecx
+        0xe8, 0x5a, 0x00, 0x00, 0x00, // ASM: call 0x401060
+        0x85, 0xc0, // ASM: test eax,eax
+        0x74, 0x08, // ASM: jz 0x401012
+        0x50, // ASM: push eax
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0xc3, // ASM: ret
+        0x59, // ASM: pop ecx
+        0xc3, // ASM: ret
+    ];
+    takes_nothing(BAR, &entry, &[]);
+}
