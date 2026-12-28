@@ -593,14 +593,7 @@ fn cast(ty: Ty, kind: CastKind, width: Option<u8>, x: impl FnOnce() -> Evaluated
 ///   side, which reads a temporary as its own variable.
 fn float_bits(e: &Expr, temps: Option<&BTreeMap<u32, Expr>>) -> Option<u8> {
     match e {
-        Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32, _)
-        | Expr::Bitcast(_, Ty::F32)
-        | Expr::FConst(_, Ty::F32) => Some(32),
-        Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64, _)
-        | Expr::Bitcast(_, Ty::F64)
-        | Expr::FConst(_, Ty::F64) => Some(64),
+        _ if e.own_width().is_some() => e.own_width(),
         Expr::Var(Key::Tmp(id)) => float_bits(temps?.get(id)?, temps),
         Expr::Bin(op, l, r) if op.is_float() => {
             Some(float_bits(l, temps)?.max(float_bits(r, temps)?))
@@ -632,10 +625,11 @@ fn float_bits(e: &Expr, temps: Option<&BTreeMap<u32, Expr>>) -> Option<u8> {
 /// * `value` - The stored value.
 /// * `temps` - The temporaries the lifter made.
 fn stored_float(value: &Expr, temps: &BTreeMap<u32, Expr>) -> Option<u8> {
-    if let Expr::Var(Key::Global(at, bits @ (32 | 64))) = value
+    if let Expr::Var(Key::Global(at, ty)) = value
+        && matches!(ty.bits(), 32 | 64)
         && *at < TLS_BASE
     {
-        return Some(*bits);
+        return Some(ty.bits());
     }
     float_bits(value, Some(temps))
 }
@@ -834,11 +828,11 @@ impl Sym<'_> {
                 }
                 self.read(&Term::Const(self.sp0.wrapping_add_signed(o)), n)
             }
-            Key::Global(a, bits) => {
+            Key::Global(a, ty) => {
                 if a >= TLS_BASE {
                     return Ok(Term::Undef);
                 }
-                self.read(&Term::Const(a), u64::from(bits / 8).max(1))
+                self.read(&Term::Const(a), u64::from(ty.bits() / 8).max(1))
             }
             Key::Reg(Register::RSP | Register::ESP) => Ok(Term::Const(self.rsp)),
             Key::A64(_) => Err("an arm64 register"),
@@ -1026,9 +1020,9 @@ impl Sym<'_> {
                     self.names.insert(at.wrapping_add(i) & self.mask(), o);
                 }
             }
-            Key::Global(a, gb) => {
+            Key::Global(a, ty) => {
                 if a < TLS_BASE {
-                    self.write(a, u64::from(gb / 8).max(1), &value);
+                    self.write(a, u64::from(ty.bits() / 8).max(1), &value);
                 }
             }
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
@@ -1274,11 +1268,11 @@ impl Lifted<'_> {
             Expr::Var(Key::Slot(off)) => {
                 self.read(&Term::Const(self.rsp.wrapping_add_signed(*off) & low(w)), 8)?
             }
-            Expr::Var(Key::Global(at, bits)) => {
+            Expr::Var(Key::Global(at, ty)) => {
                 if tls_slot(*at).is_some() {
                     return Err("a thread-local slot");
                 }
-                self.read(&Term::Const(*at), u64::from(*bits / 8))?
+                self.read(&Term::Const(*at), u64::from(ty.bits() / 8))?
             }
             Expr::Var(Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_)) | Expr::Str(_) => {
                 Term::Undef
@@ -1780,7 +1774,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     Some(bits) => (sp0.wrapping_add_signed(*o), u64::from(*bits / 8).max(1)),
                     None => continue,
                 },
-                Key::Global(a, bits) if *a < TLS_BASE => (*a, u64::from(*bits / 8).max(1)),
+                Key::Global(a, ty) if *a < TLS_BASE => (*a, u64::from(ty.bits() / 8).max(1)),
                 Key::Global(..) | Key::Tmp(_) | Key::Param(_) => continue,
                 Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => continue,
             };
@@ -2430,8 +2424,10 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                 .map_or(&BTreeMap::new(), |e| &e.vals)
                 .keys()
             {
-                if let Key::Global(a, bits) = *k {
-                    kept.extend((0..u64::from(bits / 8).max(1)).map(|i| a.wrapping_add(i) & mask));
+                if let Key::Global(a, ty) = *k {
+                    kept.extend(
+                        (0..u64::from(ty.bits() / 8).max(1)).map(|i| a.wrapping_add(i) & mask),
+                    );
                 }
             }
         }

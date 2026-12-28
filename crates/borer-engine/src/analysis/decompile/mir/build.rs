@@ -230,14 +230,7 @@ impl<'a> Builder<'a> {
     fn float_width_in(&self, e: &Expr, depth: u8) -> Option<u8> {
         let d = depth.checked_sub(1)?;
         match e {
-            Expr::Deref(_, Ty::F32)
-            | Expr::Cast(_, Ty::F32, _)
-            | Expr::Bitcast(_, Ty::F32)
-            | Expr::FConst(_, Ty::F32) => Some(32),
-            Expr::Deref(_, Ty::F64)
-            | Expr::Cast(_, Ty::F64, _)
-            | Expr::Bitcast(_, Ty::F64)
-            | Expr::FConst(_, Ty::F64) => Some(64),
+            _ if e.own_width().is_some() => e.own_width(),
             Expr::Var(Key::Tmp(id)) => self.float_width_in(self.temps.get(id)?, d),
             Expr::Bin(op, l, r) if op.is_float() => {
                 Some(self.float_width_in(l, d)?.max(self.float_width_in(r, d)?))
@@ -255,13 +248,13 @@ impl<'a> Builder<'a> {
             | Expr::Str(_)
             | Expr::Sp(_)
             | Expr::Bin(..)
-            | Expr::Deref(..)
             | Expr::Cond(_)
             | Expr::Sext(..)
-            | Expr::Cast(..)
-            | Expr::Bitcast(..)
             | Expr::Call(..)
             | Expr::Helper(..)
+            | Expr::Deref(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
             | Expr::FConst(..) => None,
         }
     }
@@ -319,7 +312,7 @@ impl<'a> Builder<'a> {
                     MTy::I(64),
                 )
             }
-            Expr::Var(Key::Global(at, bits)) => {
+            Expr::Var(Key::Global(at, ty)) => {
                 let addr = match tls_slot(*at) {
                     Some(off) => {
                         let tls = self.input(Inst::Tls, MTy::Ptr);
@@ -337,7 +330,7 @@ impl<'a> Builder<'a> {
                     }
                     None => self.konst(64, *at),
                 };
-                let ty = MTy::I(*bits);
+                let ty = mty(*ty);
                 self.emit(Inst::Load { addr, ty }, ty)
             }
             Expr::Var(Key::Param(_)) => self.undef(Hole::Var),

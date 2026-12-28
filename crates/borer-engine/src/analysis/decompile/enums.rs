@@ -1356,7 +1356,7 @@ pub(super) fn user_enum_globals(
         if let Some(e) = crate::analysis::utypes::named_enum(&overlay.types, expr)
             && u64::from(ty.bits()) == e.size * 8
         {
-            let key = names.key(Key::Global(addr, ty.bits()));
+            let key = names.key(Key::Global(addr, ty));
             out.entry(key).or_insert_with(|| table_of(expr, e));
         }
         let Some(s) = crate::analysis::utypes::pointee_struct(&overlay.types, expr) else {
@@ -1366,7 +1366,7 @@ pub(super) fn user_enum_globals(
             let Some(e) = crate::analysis::utypes::named_enum(&overlay.types, &f.ty) else {
                 continue;
             };
-            let key = format!("{}->{}", names.key(Key::Global(addr, ty.bits())), f.name);
+            let key = format!("{}->{}", names.key(Key::Global(addr, ty)), f.name);
             out.entry(key).or_insert_with(|| table_of(&f.ty, e));
         }
     }

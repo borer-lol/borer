@@ -122,7 +122,7 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
                     bits.copied().unwrap_or(self.width) / 8,
                 )
             }
-            Key::Global(a, bits) => (a, (bits / 8).max(1)),
+            Key::Global(a, ty) => (a, (ty.bits() / 8).max(1)),
             Key::Reg(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => (0, 0),
             Key::Tmp(_) | Key::Param(_) => (0, 0),
         };

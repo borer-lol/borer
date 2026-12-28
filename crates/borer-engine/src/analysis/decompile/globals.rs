@@ -187,8 +187,8 @@ pub(super) fn table_holding(program: &Program, at: u64) -> Option<Table> {
     stated_table(program, at).map(|(t, _)| t)
 }
 
-/// Returns the element of a stated array global an access of `bytes` at
-/// `at` reads.
+/// Returns the element of a stated array global an access of `ty` at `at`
+/// reads.
 ///
 /// The access must be one whole integer or pointer: a scalar element, or
 /// the field of a struct element the remaining offset lands on, at the
@@ -199,13 +199,17 @@ pub(super) fn table_holding(program: &Program, at: u64) -> Option<Table> {
 ///
 /// * `program` - The loaded image, with its debug information.
 /// * `at` - The access's address.
-/// * `bytes` - The access's width in bytes.
+/// * `ty` - The access's type.
 ///
 /// # Returns
 ///
 /// The element, or `None` when no stated array holds `at` or the access is
 /// not one whole scalar of it.
-pub(super) fn table_at(program: &Program, at: u64, bytes: u64) -> Option<Element> {
+pub(super) fn table_at(program: &Program, at: u64, ty: Ty) -> Option<Element> {
+    if ty.is_float() {
+        return None;
+    }
+    let bytes = u64::from(ty.bits()) / 8;
     let (table, elem) = stated_table(program, at)?;
     let word = crate::analysis::pointer_size(program);
     let types = &program.debug_types;
@@ -362,7 +366,7 @@ pub(super) fn debug_typed(
 ) -> Vec<(String, TypedFields)> {
     let mut out: Vec<(String, TypedFields)> = Vec::new();
     for &(addr, ty) in globals {
-        let name = names.key(Key::Global(addr, ty.bits()));
+        let name = names.key(Key::Global(addr, ty));
         let Some(stated) = stated(program, addr, &name).filter(|s| s.fits(ty, word)) else {
             continue;
         };
@@ -407,9 +411,9 @@ pub(super) fn nameable(globals: &BTreeSet<(u64, Ty)>, names: &Names<'_>) -> Vec<
         .filter_map(|&(addr, ty)| {
             let table = table_holding(names.program, addr);
             let key = match &table {
-                Some(t) => Key::Global(t.start, 8),
+                Some(t) => Key::Global(t.start, Ty::U8),
                 None if names.global_types.get(&addr).is_none_or(|t| *t == ty) => {
-                    Key::Global(addr, ty.bits())
+                    Key::Global(addr, ty)
                 }
                 None => return None,
             };
@@ -661,7 +665,7 @@ mod tests {
         ];
         let names = table_holding(&p, 0x4004).expect("the array of pointers");
         assert_eq!((names.size, names.declared.as_str()), (4, "uint32_t"));
-        let name = table_at(&p, 0x5004, 4).expect("the pointer field, read whole");
+        let name = table_at(&p, 0x5004, Ty::U32).expect("the pointer field, read whole");
         assert_eq!(
             (name.field.as_str(), name.reads.as_str()),
             (".name", "uint32_t")

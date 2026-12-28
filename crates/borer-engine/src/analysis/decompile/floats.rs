@@ -6,9 +6,134 @@
 
 use std::collections::BTreeMap;
 
-use super::expr::{Expr, FloatCast, Key, Op, Sign, Ty, UnOp, mask_bits};
+use super::expr::{Expr, FloatCast, Key, Op, Sign, Ty, UnOp, either_width, mask_bits};
+use super::helper::Helper;
+use super::lift_a64::mem::libm_width;
 use super::verify::low;
+use crate::isa::x86::Register;
 use crate::num::lo32;
+
+impl Expr {
+    /// Tells whether the value is floating point by its own shape: a float
+    /// constant, load or conversion, a float operation, a C library call
+    /// returning a float, or a vector or x87 register.
+    ///
+    /// A comparison of such a value is a floating-point one, whose
+    /// unordered outcome (a NaN operand) sets the flags `comiss` and
+    /// `fcomi` leave apart from any ordered one.
+    pub(super) fn is_float(&self) -> bool {
+        match self {
+            Expr::FConst(..) => true,
+            Expr::Deref(_, ty)
+            | Expr::Cast(_, ty, _)
+            | Expr::Bitcast(_, ty)
+            | Expr::Var(Key::Global(_, ty)) => ty.is_float(),
+            Expr::Bin(op, ..) => op.is_float(),
+            Expr::Un(UnOp::Sqrt | UnOp::Fabs, _) => true,
+            Expr::Un(UnOp::Neg, inner) => inner.is_float(),
+            Expr::Var(Key::Reg(r)) => {
+                r.is_vector_register() || (*r >= Register::ST0 && *r <= Register::ST7)
+            }
+            Expr::Call(f, _) => {
+                matches!(f.as_str(), "__lane_f32" | "__lane_f64") || libm_width(f).is_some()
+            }
+            Expr::Helper(h, _) => *h == Helper::Fabs,
+            Expr::Ternary(_, a, b) => a.is_float() || b.is_float(),
+            Expr::Const(_)
+            | Expr::Var(_)
+            | Expr::Str(_)
+            | Expr::Sp(_)
+            | Expr::Un(..)
+            | Expr::Cond(_)
+            | Expr::Sext(..) => false,
+        }
+    }
+
+    /// The width of the float the node itself states: a constant's, a load's or
+    /// a conversion's, `None` for an integer or an operation.
+    pub(super) fn own_width(&self) -> Option<u8> {
+        let (Expr::Deref(_, ty)
+        | Expr::Cast(_, ty, _)
+        | Expr::Bitcast(_, ty)
+        | Expr::FConst(_, ty)
+        | Expr::Var(Key::Global(_, ty))) = self
+        else {
+            return None;
+        };
+        ty.is_float().then(|| ty.bits())
+    }
+
+    /// The type a load reads at: a dereference's or a global's, `None` for any
+    /// other value.
+    pub(super) fn load_ty(&self) -> Option<Ty> {
+        match self {
+            Expr::Deref(_, ty) | Expr::Var(Key::Global(_, ty)) => Some(*ty),
+            Expr::Const(_)
+            | Expr::Var(_)
+            | Expr::Str(_)
+            | Expr::Sp(_)
+            | Expr::Bin(..)
+            | Expr::Un(..)
+            | Expr::Cond(_)
+            | Expr::Ternary(..)
+            | Expr::Sext(..)
+            | Expr::Cast(..)
+            | Expr::Bitcast(..)
+            | Expr::Call(..)
+            | Expr::Helper(..)
+            | Expr::FConst(..) => None,
+        }
+    }
+
+    /// The same load at another type, any other value as it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type to read at.
+    pub(super) fn load_as(self, ty: Ty) -> Expr {
+        match self {
+            Expr::Deref(at, _) => Expr::Deref(at, ty),
+            Expr::Var(Key::Global(at, _)) => Expr::Var(Key::Global(at, ty)),
+            other => other,
+        }
+    }
+}
+
+/// The width a scalar float expression already carries.
+///
+/// A bare register carries none: nothing in this function cleared the
+/// bits above an incoming value. A select carries a width when either
+/// arm does.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+pub(super) fn float_lane(v: &Expr) -> Option<u8> {
+    match v {
+        _ if v.own_width().is_some() => v.own_width(),
+        Expr::Bin(op, l, r) if op.is_float() => Some(float_lane(l)?.max(float_lane(r)?)),
+        Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_lane(inner),
+        Expr::Ternary(_, a, b) => either_width(float_lane(a), float_lane(b)),
+        Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_lane),
+        Expr::Call(name, _) if name == "__lane_f32" => Some(32),
+        Expr::Call(name, _) if name == "__lane_f64" => Some(64),
+        Expr::Call(name, _) if libm_width(name).is_some() => libm_width(name),
+        Expr::Const(_)
+        | Expr::Var(_)
+        | Expr::Str(_)
+        | Expr::Sp(_)
+        | Expr::Bin(..)
+        | Expr::Un(..)
+        | Expr::Cond(_)
+        | Expr::Sext(..)
+        | Expr::Call(..)
+        | Expr::Helper(..)
+        | Expr::Deref(..)
+        | Expr::Cast(..)
+        | Expr::Bitcast(..)
+        | Expr::FConst(..) => None,
+    }
+}
 
 /// The float the low `fb` bits of `v` encode.
 ///
@@ -331,17 +456,17 @@ pub(super) fn operand_width(e: &Expr, width: impl Fn(&Expr) -> Option<u8>) -> Op
 
 /// The float width of a global a float conversion reads.
 ///
-/// The lifter keys a global by its width alone, so the double an x87
-/// `fld qword [g]` loads is `Var(Global(g, 64))`.
+/// An integer read of its width counts too: a `movq` load is converted as the
+/// float its bits are.
 ///
 /// # Arguments
 ///
 /// * `e` - The conversion's operand.
 fn global_width(e: &Expr) -> Option<u8> {
-    let Expr::Var(Key::Global(_, bits @ (32 | 64))) = e else {
+    let Expr::Var(Key::Global(_, ty)) = e else {
         return None;
     };
-    Some(*bits)
+    matches!(ty.bits(), 32 | 64).then(|| ty.bits())
 }
 
 /// Converts a float's bits to the width a store gives it, rounding a

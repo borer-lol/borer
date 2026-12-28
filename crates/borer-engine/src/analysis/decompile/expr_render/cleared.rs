@@ -88,7 +88,7 @@ pub(super) fn operand_mask(mask: u64, operands: [&Expr; 2], n: &Names<'_>) -> u6
 fn wide_lane(e: &Expr, n: &Names<'_>) -> bool {
     match e {
         Expr::Var(Key::Reg(r)) => r.is_vector_register(),
-        Expr::Var(Key::Global(_, bits)) => *bits > 32,
+        Expr::Var(Key::Global(_, ty)) => ty.bits() > 32,
         Expr::Var(Key::Slot(off)) => n.slot_types.get(off).is_some_and(|ty| ty.bits() > 32),
         Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
             ty.bits() > 32
