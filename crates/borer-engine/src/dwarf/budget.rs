@@ -228,7 +228,7 @@ impl Text {
     /// when no other is left.
     ///
     /// A function whose entry comes after a program's types is named before a
-    /// struct is laid out.
+    /// struct is laid out. An entry larger than the whole heap drops none.
     ///
     /// # Arguments
     ///
@@ -238,7 +238,7 @@ impl Text {
     ///
     /// Whether it fits.
     pub(super) fn holds(&mut self, heap: usize) -> bool {
-        while self.heap_left < heap && self.drops_type() {}
+        while self.heap_left < heap && heap <= self.heap && self.drops_type() {}
         self.fits(heap, 0)
     }
 
