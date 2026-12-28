@@ -156,16 +156,25 @@ fn a_double_stored_over_a_sixteen_byte_local_is_its_bits() {
 
 /// Scalar arithmetic on what a 128-bit load left reads the lane it names out of
 /// the load, which alone is an integer in C.
+///
+/// The load is spelled as one of the vector, whose type is declared for any
+/// address, as `movups` takes one.
 #[test]
 fn scalar_arithmetic_on_a_128_bit_load_reads_its_lane() {
-    let cases: [(u8, &str); 2] = [
+    let cases: [(u8, [&str; 2]); 2] = [
         (
             0xf2,
-            "*(double*)a2 = ((f64x2)*(uint128_t*)a1)[0] * *(double*)a3;",
+            [
+                "typedef double f64x2 __attribute__((vector_size(16), aligned(1)));",
+                "*(double*)a2 = (*(f64x2*)a1)[0] * *(double*)a3;",
+            ],
         ),
         (
             0xf3,
-            "*(float*)a2 = ((f32x4)*(uint128_t*)a1)[0] * *(float*)a3;",
+            [
+                "typedef float f32x4 __attribute__((vector_size(16), aligned(1)));",
+                "*(float*)a2 = (*(f32x4*)a1)[0] * *(float*)a3;",
+            ],
         ),
     ];
     for (scalar, expected) in cases {
@@ -176,7 +185,9 @@ fn scalar_arithmetic_on_a_128_bit_load_reads_its_lane() {
             0xc3, // ASM: ret
         ]);
         let text = decompiled(&p, 0x1_4000_1000);
-        assert!(text.contains(expected), "missing `{expected}`\n{text}");
+        for part in expected {
+            assert!(text.contains(part), "missing `{part}`\n{text}");
+        }
         replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     }
 }

@@ -1251,10 +1251,15 @@ fn the_bits_a_byte_result_keeps_are_cut_from_the_whole_value() {
 
 /// A call through a sum calls the sum: `(*a1 + 16)(..)` is C for a call of
 /// what `*a1` holds plus 16.
+///
+/// The last pass casts the sum to a function of the words the call passes: none
+/// where no argument register was set, and `r0` to `r3` where the sum is in
+/// `r3`. Without that pass the text has the call as it was lifted.
 #[test]
 fn a_call_through_a_sum_groups_the_sum() {
     use crate::a32_image::{Code, image as a32};
     use crate::rv_image::{AT, assemble, image as rv};
+    use borer_engine::analysis::decompile::{Pass, Site};
     use borer_engine::program::Arch;
     let on_arm64 = [
         0xa9bf_7bfd, // ASM: stp x29, x30, [sp, #-16]!
@@ -1281,20 +1286,30 @@ fn a_call_through_a_sum_groups_the_sum() {
         .iter()
         .flat_map(|w: &u32| w.to_le_bytes())
         .collect();
-    for (p, at, want) in [
+    for (p, at, want, lifted) in [
         (
             raw::image(Arch::Arm64, &words, &[]),
             0x40_1000,
-            "(void))(a1 + 16))(",
+            "((uint64_t (*)(void))(a1 + 16))()",
+            "(*(a1 + 16))()",
         ),
-        (a32(0x8000, Code::Arm(&on_a32)), 0x8000, "(void))(a1 + 8))("),
+        (
+            a32(0x8000, Code::Arm(&on_a32)),
+            0x8000,
+            "((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(a1 + 8))(a1, ",
+            "(*(a1 + 8))(a1, ",
+        ),
         (
             rv(&assemble(&on_rv64), Arch::RiscV64),
             AT,
-            "(void))(a1 + 8))(",
+            "((uint64_t (*)(void))(a1 + 8))()",
+            "(*(a1 + 8))()",
         ),
     ] {
         let text = decompiled(&p, at);
         assert!(text.contains(want), "{want}: {text}");
+        let o = Site::Pass(Pass::CallablePointers).moved(&Overlay::default());
+        let text = decompile(&p, &Analysis::compute(&p), &o, at).expect("decompiles");
+        assert!(text.contains(lifted), "{lifted}: {text}");
     }
 }

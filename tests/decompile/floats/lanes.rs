@@ -1278,16 +1278,17 @@ fn a_merged_register_stored_by_a_later_block_is_declared_whole() {
         0xf2, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1,xmm1
         0xf2, 0x0f, 0x11, 0x49, 0x10, // ASM: movsd [rcx+0x10],xmm1
     ];
-    let product = "*(double*)(a1 + 0x10) = ((f64x2)var1)[0] * ((f64x2)var1)[0];";
-    let cases: [(&[u8], &str); 2] = [(&[], "*(uint128_t*)a1 = var1;"), (&square, product)];
+    let product = [
+        "// layout a1: 0x0 u128, 0x10 f64",
+        "a1->field_0x0 = var1;",
+        "a1->field_0x10 = ((f64x2)var1)[0] * ((f64x2)var1)[0];",
+    ];
+    let cases: [(&[u8], &[&str]); 2] = [(&[], &["*(uint128_t*)a1 = var1;"]), (&square, &product)];
     for (tail, stored) in cases {
         let p = program64(&[&merge[..], tail, &[0xc3]].concat()); // ASM: ret
         let text = decompiled(&p, 0x1_4000_1000);
-        for part in [
-            "uint128_t var1",
-            "var1 = movsd(*(uint128_t*)a2, a3);",
-            stored,
-        ] {
+        let merged = ["uint128_t var1", "var1 = movsd(*(uint128_t*)a2, a3);"];
+        for part in merged.iter().chain(stored) {
             assert!(text.contains(part), "missing `{part}`\n{text}");
         }
         assert!(!text.contains("double var"), "{text}");
@@ -1603,8 +1604,8 @@ fn a_register_declared_whole_is_read_and_written_by_its_bits() {
             0xf2,
             &STORED,
             &double,
-            "*(double*)(a1 + 0x10) = ((f64x2)var1)[0];",
-            "*(double*)(a1 + 0x10) = var1;",
+            "a1->field_0x10 = ((f64x2)var1)[0];",
+            "a1->field_0x10 = var1;",
         ),
     ];
     for (scalar, tail, callee, right, wrong) in cases {
