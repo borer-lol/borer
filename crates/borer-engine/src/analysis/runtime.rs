@@ -662,6 +662,7 @@ pub fn microsoft(arch: Arch, format: BinaryFormat) -> bool {
 pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
     let mut params = 0u8;
     let mut floats = 0u8;
+    let mut singles = 0u8;
     for a in h.params {
         let (width, float) = match (bitness, a) {
             (32, Arg::I128) => (4, false),
@@ -672,7 +673,9 @@ pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
             (_, Arg::I32 | Arg::I64 | Arg::I128 | Arg::Ptr) => (1, false),
         };
         if float && bitness != 32 {
-            floats |= 1u8.checked_shl(u32::from(params)).unwrap_or(0);
+            let bit = 1u8.checked_shl(u32::from(params)).unwrap_or(0);
+            floats |= bit;
+            singles |= if *a == Arg::F32 { bit } else { 0 };
         }
         params = params.saturating_add(width);
     }
@@ -687,6 +690,7 @@ pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
         hidden_return: false,
         variadic: false,
         floats,
+        singles,
     }
 }
 

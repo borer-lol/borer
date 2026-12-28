@@ -991,7 +991,9 @@ fn a_constant_on_the_stack_is_the_double_its_bits_are_for_a_callee_that_reads_bo
 }
 
 /// A `double` moved to the stack through a general register reaches an import
-/// that declares one there as the `double`.
+/// that declares one there as the `double`. Nothing says whether the structure
+/// it returns is small enough for `rax` or moves the arguments by one, so the
+/// word stays its bits where only one of the two positions is a `double`.
 #[test]
 fn a_double_moved_to_the_stack_by_its_bits_reaches_an_import_as_one() {
     let code = [
@@ -1003,14 +1005,37 @@ fn a_double_moved_to_the_stack_by_its_bits_reaches_an_import_as_one() {
         0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
         0xc3, // ASM: ret
     ];
-    let mut p = program64_with_data(&code, &[0; 8]);
+    for (name, passed) in [
+        ("?f@@YA?AUFoo@@HHHHNN@Z", ", *(double*)a1"),
+        ("?f@@YA?AUFoo@@HHHHNH@Z", ", *(uint64_t*)a1"),
+    ] {
+        let mut p = program64_with_data(&code, &[0; 8]);
+        p.symbols = vec![Symbol {
+            name: format!("engine.dll!{name}"),
+            addr: 0x1_4000_2000,
+            kind: SymbolKind::Import,
+        }];
+        let text = decompiled(&p, 0x1_4000_1000);
+        assert!(text.contains(passed), "{name}: {text}");
+    }
+}
+
+/// A `float` an import's name declares is passed as one, also from a slot whose
+/// eight bytes were copied as a `double`.
+#[test]
+fn a_float_parameter_of_an_import_takes_the_low_half_of_a_double_slot() {
+    let mut p = double_on_the_stack(
+        0x20,
+        &[0xff, 0x15, 0xdb, 0x0f, 0x00, 0x00], // ASM: call [0x140002000]
+        &[],
+    );
     p.symbols = vec![Symbol {
-        name: "engine.dll!?f@@YA?AUFoo@@HHHHNH@Z".to_owned(),
+        name: "engine.dll!?g@@YAXHHHHM@Z".to_owned(),
         addr: 0x1_4000_2000,
         kind: SymbolKind::Import,
     }];
     let text = decompiled(&p, 0x1_4000_1000);
-    assert!(text.contains(", *(double*)a1"), "{text}");
+    assert!(text.contains(", *(float*)&local_10)"), "{text}");
 }
 
 /// Decompiles a function with its callee's fifth parameter typed by an agent.
