@@ -558,25 +558,40 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// The value a store of an integer type writes: the bits of a single and the
-    /// zeros above them, where a `movq` stores one as a quadword.
+    /// Tells whether a value is a single with zeros above it, as far as the value
+    /// shows: a loaded one, or a scalar operation on one.
     ///
-    /// A scalar operation keeps the zeros above its first operand. Any other value
-    /// is itself, and so is a single whose bits above nothing says.
+    /// The bits above a result are those of the register it replaces. That is the
+    /// first operand of a sum or a product, and most often that of a square root.
+    /// A square root taken from another register and a fused multiply-add may keep
+    /// other bits, which the value does not show: its low half is right then, the
+    /// zeros are a guess.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn single_alone(&self, v: &Expr) -> bool {
+        let mut first = v;
+        loop {
+            first = match first {
+                Expr::Bin(op, l, _) if op.is_float() => l,
+                Expr::Un(UnOp::Sqrt, x) => x,
+                _ => break,
+            };
+        }
+        lane_zeros_above(first) && self.float_width(v) == Some(32)
+    }
+
+    /// The value a store of an integer type writes: the bits of a single and the
+    /// zeros above them, where a `movq` stores one as a quadword
+    /// ([`Exec::single_alone`]). Any other value is itself.
     ///
     /// # Arguments
     ///
     /// * `v` - The stored value.
     /// * `ty` - The type of the instruction's store.
     pub(super) fn stored_quadword(&self, v: Expr, ty: Ty) -> Expr {
-        let mut first = &v;
-        while let Expr::Bin(op, l, _) = first
-            && op.is_float()
-        {
-            first = l;
-        }
-        let zeros = lane_zeros_above(first);
-        if ty == Ty::U64 && zeros && self.float_width(&v) == Some(32) {
+        if ty == Ty::U64 && self.single_alone(&v) {
             IntCast::Zext.cast(bitcast(v, Ty::U32), ty)
         } else {
             v
