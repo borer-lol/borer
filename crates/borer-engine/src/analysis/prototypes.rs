@@ -428,7 +428,7 @@ mod tests {
     /// takes `this` first though its convention is `__cdecl`.
     #[test]
     fn mangled_names_state_their_prototype() {
-        let proto = |p, t, c, h| {
+        let proto = |p, t, c, h: bool| {
             Some(Prototype {
                 params: p,
                 this: t,
