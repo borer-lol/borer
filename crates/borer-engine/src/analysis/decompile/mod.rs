@@ -30,7 +30,6 @@ pub(crate) mod abi;
 mod answer;
 mod arch;
 mod asserts;
-mod body_reads;
 mod canary;
 mod checked;
 pub mod choice;
@@ -410,6 +409,22 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// Takes the convention and the parameters a function's shape states.
+    ///
+    /// # Arguments
+    ///
+    /// * `shape` - The function's own shape.
+    fn take_shape(&mut self, shape: &Shape) {
+        self.conv = shape.conv;
+        self.params.clone_from(&shape.params);
+        self.variadic = shape.variadic;
+        self.this_param = shape.this_param;
+        self.result_param = shape.result_param;
+        self.stack_params = shape.stack;
+        self.arg_count = shape.count;
+        self.arg_floats = shape.floats();
+    }
+
     /// Decodes the instruction at `va`.
     ///
     /// # Arguments
@@ -1395,14 +1410,7 @@ fn decompile_in<L: Lifter>(
     ctx.go_check = L::go_check(&ctx, f.entry, &code, &idx);
     let entry_block = ctx.entry_block;
     let shape = L::shape(&mut ctx, f, &code, &succs, entry_block);
-    ctx.conv = shape.conv;
-    ctx.params.clone_from(&shape.params);
-    ctx.variadic = shape.variadic;
-    ctx.this_param = shape.this_param;
-    ctx.result_param = shape.result_param;
-    ctx.stack_params = shape.stack;
-    ctx.arg_count = shape.count;
-    ctx.arg_floats = shape.floats();
+    ctx.take_shape(&shape);
     let (stated_returns, declared_returns) = header::returns(&mut ctx, f, &shape);
     ctx.rax_written = L::writes_result(&ctx, &code)
         || matches!(

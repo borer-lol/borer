@@ -430,9 +430,9 @@ impl Exec<'_, '_> {
             None if self.bitness() == 32 || self.forwarding || short => return Vec::new(),
             None => set,
         };
+        let callee = self.printing_shape(target.filter(|_| count > 0));
         let mut out = Vec::new();
-        for i in 0..count {
-            let o = slot(i);
+        for (i, o) in (0..count).map(|i| (i, slot(i))) {
             let e = match self.slot_arg(o) {
                 _ if self.env.rooms.contains(&o) => Expr::Var(self.fresh_tmp(self.word_ty())),
                 Some(e) if self.is_save(&e) => break,
@@ -450,7 +450,7 @@ impl Exec<'_, '_> {
                 }
                 _ => break,
             };
-            out.push(self.stack_word(self.word_taken(target, prototype, (i, o)), e));
+            out.push(self.stack_word(self.word_taken(callee.as_deref(), prototype, (i, o)), e));
         }
         out
     }

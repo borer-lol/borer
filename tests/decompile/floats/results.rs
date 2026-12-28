@@ -925,8 +925,11 @@ fn an_integer_on_the_stack_in_a_double_slot_is_passed_as_its_bits() {
         0xc3, // ASM: ret
     ];
     for second in [&integer[..], &both] {
-        let text = decompiled(&reused_stack_word(second), 0x1_4000_1000);
+        let p = reused_stack_word(second);
+        let text = decompiled(&p, 0x1_4000_1000);
         assert!(text.contains(", *(uint64_t*)&local_10)"), "{text}");
+        let callee = decompiled(&p, 0x1_4000_1060);
+        assert!(callee.contains("uint64_t a5)"), "{callee}");
     }
 }
 
@@ -961,10 +964,10 @@ fn a_stack_word_takes_the_type_the_callee_reads() {
     assert!(integer.contains("*(uint64_t*)a1)"), "{integer}");
 }
 
-/// A small integer stays the integer for a callee that also reads its word as a
-/// `double`.
+/// A constant is passed as the `double` its bits are to a callee that reads its
+/// word both as a `double` and as an integer, since its header says `double`.
 #[test]
-fn a_constant_on_the_stack_stays_an_integer_for_a_callee_that_reads_both() {
+fn a_constant_on_the_stack_is_the_double_its_bits_are_for_a_callee_that_reads_both() {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
         0x48, 0xc7, 0x44, 0x24, 0x20, 0x05, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],5
@@ -984,7 +987,7 @@ fn a_constant_on_the_stack_stays_an_integer_for_a_callee_that_reads_both() {
         0xc3, // ASM: ret
     ]);
     let text = decompiled(&program64(&code), 0x1_4000_1000);
-    assert!(text.contains(", 5)"), "{text}");
+    assert!(text.contains(", 0x0.0000000000005p-1022)"), "{text}");
 }
 
 /// A `double` moved to the stack through a general register reaches an import
@@ -1051,4 +1054,33 @@ fn an_integer_parameter_on_the_stack_is_read_as_a_double_by_its_bits() {
     assert!(text.contains("*(double*)&x"), "{text}");
     let text = with_a_typed_fifth(&p, 0x1_4000_1000, "double x", 0x1_4000_1000);
     assert!(!text.contains("&x"), "{text}");
+}
+
+/// A stack word is passed at the type the callee's header prints, though its body
+/// reads the word otherwise.
+#[test]
+fn a_stack_word_takes_the_type_an_agent_gave_the_parameter() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movsd [rsp+0x20],xmm0
+        0xe8, 0x1d, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0x89, 0x01, // ASM: mov [rcx],rax
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    for (declaration, passed) in [
+        ("double x", "*(double*)a1)"),
+        ("DOUBLE x", "*(double*)a1)"),
+        ("uint64_t x", "*(uint64_t*)a1)"),
+    ] {
+        let text = with_a_typed_fifth(&p, 0x1_4000_1030, declaration, 0x1_4000_1000);
+        assert!(text.contains(passed), "{declaration}: {text}");
+    }
 }

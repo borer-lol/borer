@@ -27,7 +27,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::abi;
-use super::super::body_reads::BodyReads;
 use super::super::expr::{Expr, Key, Ty};
 use super::super::lift::{self, Env};
 use super::super::{
@@ -570,7 +569,8 @@ pub(in crate::analysis::decompile) fn shape(
         passed: Some(0),
         placement,
         stated_short: None,
-        body: BodyReads::default(),
+        low_only: 0,
+        stack_types: BTreeMap::new(),
         float_mask: Some(floats),
     }
 }

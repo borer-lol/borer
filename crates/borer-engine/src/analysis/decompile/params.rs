@@ -59,7 +59,9 @@ impl Seen {
 /// widths) is that, not a word that merely holds its bits: a 32-bit
 /// function returning `double` in `st0` that does `fld dword [ebp+0xc]`
 /// returns its second argument widened from a `float`. One width read
-/// names the type; reads at both widths name none, and a parameter the
+/// names the type; reads at both widths name none, and so does a whole
+/// integer load of the parameter's stack slot in 64-bit code (32-bit code
+/// loads both halves of a `double` that way to hand it on). A parameter the
 /// function also dereferences stays a pointer. A parameter arriving in a
 /// vector register is typed the same way, by the precision the scalar
 /// instructions reading it name ([`vector_read_bytes`]), through whole
@@ -118,6 +120,7 @@ pub(super) fn param_types(
     let depths = block_depths(ctx, code, succs, entry);
     let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
     let mut floats: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut integers = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
     let mut frame: BTreeMap<Register, i64> = BTreeMap::new();
     for (instrs, depth) in code.iter().zip(&depths) {
@@ -149,6 +152,7 @@ pub(super) fn param_types(
             let direct = instr.memory_index() == Register::None;
             let address =
                 || stack_at(base).map(|a| a + crate::disasm::displacement(instr, ctx.bitness));
+            let named = address().filter(|_| direct).and_then(position_of);
             let (to_frame, loaded) = match (instr.mnemonic(), dst) {
                 (Mnemonic::Mov, Some(_)) if instr.op1_kind() == OpKind::Register => (
                     stack_at(lift::canon(instr.op1_register(), ctx.bitness)),
@@ -156,12 +160,10 @@ pub(super) fn param_types(
                 ),
                 (Mnemonic::Lea, Some(_)) if direct => (address(), None),
                 (Mnemonic::Mov, Some(_))
-                    if direct
-                        && instr.op1_kind() == OpKind::Memory
-                        && usize::try_from(ctx.conv.word)
-                            .is_ok_and(|w| w == instr.memory_size().size()) =>
+                    if instr.op1_kind() == OpKind::Memory
+                        && i64::try_from(instr.memory_size().size()) == Ok(word) =>
                 {
-                    (None, address().and_then(position_of))
+                    (None, named)
                 }
                 _ => (None, None),
             };
@@ -189,6 +191,7 @@ pub(super) fn param_types(
             } else {
                 None
             };
+            integers.extend(loaded.filter(|_| ctx.bitness == 64));
             let info = factory.info(instr);
             if let Some(bytes) = vector_read_bytes(instr) {
                 for ur in info.used_registers() {
@@ -202,12 +205,11 @@ pub(super) fn param_types(
                 }
             }
             if let Some(bytes) = float_width(instr)
-                && direct
+                && let Some(p) = named
                 && info
                     .used_memory()
                     .iter()
                     .any(|m| matches!(m.access(), OpAccess::Read | OpAccess::CondRead))
-                && let Some(p) = address().and_then(position_of)
             {
                 floats.entry(p).or_default().insert(bytes);
             }
@@ -237,24 +239,26 @@ pub(super) fn param_types(
             holds.remove(&r);
         }
     }
-    finish_param_types(ctx, code, entry, seen, floats)
+    finish_param_types(ctx, code, entry, seen, floats, &integers)
 }
 
 /// Assembles the parameter type map from pointer accesses, float lane widths,
-/// and 64-bit 4-byte prologue frame spills.
+/// and 64-bit 4-byte prologue frame spills. A parameter also loaded as an
+/// integer is no float.
 fn finish_param_types(
     ctx: &Ctx<'_>,
     code: &[Vec<Instruction>],
     entry: usize,
     seen: BTreeMap<usize, Seen>,
     floats: BTreeMap<usize, BTreeSet<usize>>,
+    integers: &BTreeSet<usize>,
 ) -> BTreeMap<usize, String> {
     let mut types: BTreeMap<usize, String> = seen
         .into_iter()
         .filter(|(_, s)| s.addressed)
         .map(|(p, s)| (p, pointee_type(&s.widths, &s.offsets, s.walk).to_owned()))
         .collect();
-    for (p, widths) in floats {
+    for (p, widths) in floats.into_iter().filter(|(p, _)| !integers.contains(p)) {
         let ty = match widths.into_iter().collect::<Vec<_>>().as_slice() {
             [4] => "float",
             [8] => "double",
@@ -472,6 +476,18 @@ fn float_width(instr: &Instruction) -> Option<usize> {
     }
 }
 
+/// Tells whether [`param_types`] may type a parameter a float: one comes in a
+/// vector register, or an instruction reads or writes a float in memory.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, its shape applied.
+/// * `code` - The function's instructions, by block.
+pub(super) fn may_type_a_float(ctx: &Ctx<'_>, code: &[Vec<Instruction>]) -> bool {
+    ctx.params.iter().any(|r| r.is_vector_register())
+        || code.iter().flatten().any(|i| float_width(i).is_some())
+}
+
 /// Forgets the parameters a call leaves in no register: the registers
 /// the convention does not preserve across one hold the callee's values
 /// after it, though no operand of the call names them.
@@ -668,8 +684,12 @@ pub(super) struct Shape {
     /// the arguments a call following the prototype leaves out, which the
     /// callee reads all the same.
     pub(super) stated_short: Option<usize>,
-    /// How its body reads the arguments.
-    pub(super) body: body_reads::BodyReads,
+    /// A bit per integer argument register whose upper half its body never
+    /// reads ([`low_reads::low_only`]); none where nothing proves it.
+    pub(super) low_only: u8,
+    /// The type its header prints for each word passed on the stack, by the
+    /// word's index, where one is known ([`header::stack_types`]).
+    pub(super) stack_types: BTreeMap<i64, Ty>,
     /// A bit per position passed in a vector register, when the
     /// instruction set states them outright (arm64, whose registers no x86
     /// [`Conv`] lists); `None` reads them off the parameter registers
@@ -691,7 +711,7 @@ impl Shape {
     /// * `r` - The register.
     pub(super) fn reads_low_only(&self, r: Register) -> bool {
         let at = self.conv.args.iter().take(8).position(|a| *a == r);
-        at.is_some_and(|i| (self.body.low_only >> i) & 1 != 0)
+        at.is_some_and(|i| (self.low_only >> i) & 1 != 0)
     }
 
     /// The first eight floating-point positions for the compact call mask.
@@ -900,13 +920,7 @@ pub(super) fn shape_of(
             (count, ctx.conv.stack_words(count, floats), variadic)
         }
         None if fixed.is_some() => (used.max(lead), 0, true),
-        None => (
-            used.max(lead)
-                .max(positions_of(ctx.conv, stack))
-                .max(ctx.vars.params.len()),
-            stack,
-            false,
-        ),
+        None => (read.max(lead).max(ctx.vars.params.len()), stack, false),
     };
     let sse = if ctx.bitness == 32 && stated.is_none() && f.signature.is_none() {
         lift::sse_callee(ctx, Some(f.entry))
@@ -934,7 +948,8 @@ pub(super) fn shape_of(
         stack,
         passed: lift::stack_passed(ctx, f, code, stack),
         stated_short,
-        body: body_reads::BodyReads::default(),
+        low_only: 0,
+        stack_types: BTreeMap::new(),
         float_mask,
     }
 }
@@ -1388,11 +1403,7 @@ pub(super) fn stack_params_read(
 /// # Returns
 ///
 /// The bytes added to the stack pointer, or `None` when nothing says.
-pub(super) fn sp_move(
-    ctx: &Ctx<'_>,
-    factory: &mut InstructionInfoFactory,
-    i: &Instruction,
-) -> Option<i64> {
+fn sp_move(ctx: &Ctx<'_>, factory: &mut InstructionInfoFactory, i: &Instruction) -> Option<i64> {
     /// Largest constant an `add` or `sub` is believed to move it by.
     const ADJUST_MAX: i64 = 0x10_0000;
     match i.flow_control() {
@@ -1509,9 +1520,10 @@ pub(super) fn shape_built(
     );
     let code = decode_blocks(&ctx, f);
     let entry = idx.get(&f.entry).copied().unwrap_or(0);
-    let shape = shape_of(&mut ctx, f, &code, &succs, entry);
-    let body = body_reads::BodyReads::of(&ctx, f, &code, &succs, entry);
-    Shape { body, ..shape }
+    let mut shape = shape_of(&mut ctx, f, &code, &succs, entry);
+    shape.low_only = low_reads::low_only(&ctx, f, &code, &succs);
+    shape.stack_types = header::stack_types(&mut ctx, f, &shape, &code, &succs);
+    shape
 }
 
 /// Decodes every block of a function, in block order.
