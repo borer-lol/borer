@@ -307,6 +307,9 @@ fn unlink(info: &mut InstructionInfoFactory, level: Level, block: &[Instruction]
             Mnemonic::Lea => base == Register::EBP || frames.contains(&base),
             _ => false,
         };
+        if calls(i) {
+            frames.retain(|r| !VOLATILE.contains(r));
+        }
         for r in written(info, i) {
             if framed || r == Register::ESP {
                 frames.insert(r);

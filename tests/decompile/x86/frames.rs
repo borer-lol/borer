@@ -609,6 +609,8 @@ fn argument_past(unlink: &[u8]) {
         0x03, 0x44, 0x24, 0x04, // ASM: add eax, [esp+4]
         0xc3, // ASM: ret
     ]);
+    code.resize(0x90, 0xcc);
+    code.extend_from_slice(&[0x8b, 0x44, 0x24, 0x04, 0xc3]); // ASM: mov eax, [esp+4]; ret
     let text = dc(&code);
     assert!(text.contains(", 5)"), "{text}");
     assert!(!text.contains("= 7;"), "{text}");
@@ -626,6 +628,12 @@ fn an_argument_stored_where_the_level_was_is_no_level() {
     argument_past(&[
         0x58, // ASM: pop eax
         0xeb, 0x00, // ASM: jmp to the next one
+        0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], eax
+    ]);
+    argument_past(&[
+        0x8d, 0x04, 0x24, // ASM: lea eax, [esp]
+        0xe8, 0x6b, 0x00, 0x00, 0x00, // ASM: call 0x401090
+        0x59, // ASM: pop ecx
         0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], eax
     ]);
 }
