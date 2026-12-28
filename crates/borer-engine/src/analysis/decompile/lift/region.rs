@@ -953,7 +953,9 @@ impl Exec<'_, '_> {
     ///   vector store, and only ends what it covers.
     pub(super) fn note_wide_store(&mut self, k: i64, bytes: i64) {
         let end = k.saturating_add(bytes);
-        self.env.pointers.forget_around(k, end, self.ctx.conv.word);
+        self.env
+            .pointers
+            .forget_span(k, end, self.ctx.conv.word, Some(k));
         let covered: Vec<(i64, WideTail)> = self
             .env
             .wide_stores
@@ -1829,6 +1831,13 @@ impl Exec<'_, '_> {
             self.hold_operands(&written, Some(addr), flight);
         }
         self.settle_region(region, true);
+        if let (Expr::Sp(_), Region::Span(start, end)) = (&*addr, region)
+            && matches!(len, Some(Expr::Const(_)))
+        {
+            self.env
+                .pointers
+                .forget_span(start, end, self.ctx.conv.word, None);
+        }
     }
 
     /// Settles the stores of a region of the frame, as
@@ -1836,7 +1845,8 @@ impl Exec<'_, '_> {
     /// write ends the rooms it may fill ([`Env::rooms`]).
     ///
     /// A slot a write may touch keeps the frame address it may hold: a loop
-    /// that stores through the pointer a slot holds seldom writes that slot.
+    /// that stores through the pointer a slot holds seldom writes that slot. A
+    /// caller that knows the slot is written forgets the address.
     ///
     /// # Arguments
     ///

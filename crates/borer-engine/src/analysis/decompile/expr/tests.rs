@@ -590,7 +590,8 @@ fn a_frame_pointer_stepped_back_has_no_floor() {
 /// word at a time.
 ///
 /// Loaded and handed to a callee it adds nothing to what escaped as it was
-/// stored, moved it does.
+/// stored, moved it does. Taken off another address it leaves a length, until
+/// it may be a number.
 ///
 /// # Panics
 ///
@@ -614,10 +615,15 @@ fn a_slot_that_holds_a_frame_address_points_there() {
     assert!(through.may_read(Key::Slot(-0x18), &held));
     assert!(!through.may_read(Key::Slot(-0x28), &held));
     let back = bin(Op::Sub, &loaded, &super::mask(param.clone(), 1));
+    let distance = bin(Op::Sub, &Expr::Sp(-8), &loaded);
+    assert_eq!(distance.frame_base(&held), None);
     assert_eq!(loaded.frame_escape(&held, lowest), None);
     assert_eq!(back.frame_escape(&held, lowest), Some(-0x21));
     held.lose_floor(slot);
     assert_eq!(loaded.frame_floor(&held), None);
+    assert_eq!(distance.frame_base(&held), Some(-8));
+    assert_eq!(distance.frame_floor(&held), None);
+    assert_eq!(distance.frame_escape(&held, lowest), lowest);
     let indexed = bin(Op::Add, &loaded, &param);
     assert_eq!(indexed.frame_escape(&held, lowest), Some(-0x20));
     let up = bin(Op::Add, &loaded, &Expr::Const(8));

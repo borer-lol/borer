@@ -296,19 +296,26 @@ impl FramePointers {
         }
     }
 
-    /// Forgets where the other slots point that a store of the frame writes
-    /// over.
+    /// Forgets where the slots point that a store of the frame writes over.
     ///
     /// # Arguments
     ///
-    /// * `k` - The offset of the slot stored, which stays as it is.
-    /// * `end` - The offset the store ends before.
+    /// * `start` - The offset the store starts at.
+    /// * `end` - The offset it ends before.
     /// * `word` - The bytes an address takes.
-    pub(in crate::analysis::decompile) fn forget_around(&mut self, k: i64, end: i64, word: i64) {
+    /// * `kept` - The offset of the slot it stores by name, which stays as it
+    ///   is.
+    pub(in crate::analysis::decompile) fn forget_span(
+        &mut self,
+        start: i64,
+        end: i64,
+        word: i64,
+        kept: Option<i64>,
+    ) {
         let written: Vec<Key> = self
-            .slots(k.saturating_sub(word - 1))
+            .slots(start.saturating_sub(word - 1))
             .take_while(|&o| o < end)
-            .filter(|&o| o != k)
+            .filter(|&o| Some(o) != kept)
             .map(Key::Slot)
             .collect();
         for slot in written {
@@ -481,7 +488,8 @@ impl Expr {
     /// one read out of other memory.
     ///
     /// The address may land below it ([`Expr::frame_floor`]). One frame
-    /// address less another is a length (`p - &local_28`), and no address.
+    /// address less another is a length (`p - &local_28`), and no address,
+    /// unless the other may be a number ([`Expr::may_be_number`]).
     ///
     /// # Arguments
     ///
@@ -491,11 +499,24 @@ impl Expr {
             Expr::Sp(k) => Some(*k),
             Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| at.base),
             Expr::Bin(Op::Add | Op::Or, l, r) => min_opt(l.frame_base(held), r.frame_base(held)),
-            Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() => l.frame_base(held),
+            Expr::Bin(Op::Sub, l, r) if r.frame_base(held).is_none() || r.may_be_number(held) => {
+                l.frame_base(held)
+            }
             Expr::Bin(Op::And, l, r) => rounded_down(l, r)?.0.frame_base(held),
             Expr::Ternary(_, a, b) => min_opt(a.frame_base(held), b.frame_base(held)),
             _ => None,
         }
+    }
+
+    /// Tells whether a frame address may be a number instead: it reads a
+    /// variable whose address may land anywhere, where a callee or another path
+    /// may have left one.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The variables that hold a frame address.
+    fn may_be_number(&self, held: &FramePointers) -> bool {
+        self.any_var(&|k| held.get(k).is_some_and(|at| at.floor.is_none()))
     }
 
     /// Returns the lowest frame offset a callee handed the value may reach:
@@ -576,7 +597,9 @@ impl Expr {
         let based = |e: &Expr| e.frame_base(held).is_some();
         match self {
             Expr::Bin(Op::Sub, l, r) => {
-                based(l) && !based(r) && (index(r, held).is_none() || l.steps_down(held))
+                based(l)
+                    && (!based(r) || r.may_be_number(held))
+                    && (index(r, held).is_none() || l.steps_down(held))
             }
             Expr::Bin(Op::Add | Op::Or, l, r) => [(l, r), (r, l)]
                 .into_iter()
@@ -616,7 +639,7 @@ impl Expr {
             Expr::Sp(k) => Some((*k, *k)),
             Expr::Var(_) | Expr::Deref(..) => held.held_in(self).map(|at| (at.base, at.top)),
             Expr::Bin(op, l, r) => match (op, l.frame_ends(held), r.frame_ends(held)) {
-                (Op::Sub, Some(_), Some(_)) => None,
+                (Op::Sub, l, Some(_)) if l.is_some() => l.filter(|_| r.may_be_number(held)),
                 (_, l, r) => either(l, r),
             },
             Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
@@ -838,7 +861,8 @@ fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
 /// wraps, a complement, a difference (`8 - i`), or a sum or product with one
 /// of those.
 ///
-/// What a frame address is taken off is no index but a distance.
+/// What a frame address is taken off is no index but a distance, unless it may
+/// be a number.
 ///
 /// # Arguments
 ///
@@ -847,7 +871,7 @@ fn rounded_down<'e>(l: &'e Expr, r: &'e Expr) -> Option<(&'e Expr, i64)> {
 fn counts_down(e: &Expr, held: &FramePointers) -> bool {
     match e {
         Expr::Const(c) => *c > SMALL,
-        Expr::Bin(Op::Sub, _, r) => r.frame_address(held).is_none(),
+        Expr::Bin(Op::Sub, _, r) => r.frame_address(held).is_none() || r.may_be_number(held),
         Expr::Un(UnOp::Neg | UnOp::Not, _) => true,
         Expr::Bin(Op::Add | Op::Or | Op::Mul | Op::Shl, l, r) | Expr::Ternary(_, l, r) => {
             counts_down(l, held) || counts_down(r, held)

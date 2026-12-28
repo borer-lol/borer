@@ -149,31 +149,75 @@ fn a_store_through_a_parameter_a_slot_holds_writes_no_slot() {
     assert!(!text.contains("local_10"), "{text}");
 }
 
-/// A wider store over the slot leaves no address there: what is taken off
-/// another address is a distance, and the store through the difference may
-/// touch any slot.
+/// Returns an x64 function that keeps a local's address in a slot, runs `fill`
+/// and stores through another address less that slot.
+///
+/// The store lands on the local at `[rsp+0x38]`, which is the result, once the
+/// slot at `[rsp+0x28]` holds eight.
+///
+/// # Arguments
+///
+/// * `fill` - Leaves eight in the slot.
+/// * `callee` - The code past the function, 0x24 bytes past `fill`.
+fn past_a_fill_of_a_pointer(fill: &[u8], callee: &[u8]) -> Vec<u8> {
+    let start = [
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+    ];
+    let end = [
+        0x48, 0xc7, 0x44, 0x24, 0x38, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x38],1
+        0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+        0x48, 0x2b, 0x44, 0x24, 0x28, // ASM: sub rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ];
+    [&start[..], fill, &end, callee].concat()
+}
+
+/// A wider store or a copy over the slot leaves no address there: what is
+/// taken off another address is a distance, and the store through the
+/// difference may touch any slot.
 #[test]
 fn a_wider_store_over_a_pointer_leaves_a_number() {
-    let text = lifted(
-        &program64(&[
-            0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
-            0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
-            0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
-            0x0f, 0x10, 0x02, // ASM: movups xmm0,[rdx]
-            0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
-            0x48, 0xc7, 0x44, 0x24, 0x38, 0x01, 0x00, 0x00,
-            0x00, // ASM: mov qword [rsp+0x38],1
-            0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
-            0x48, 0x2b, 0x44, 0x24, 0x28, // ASM: sub rax,[rsp+0x28]
-            0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
-            0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
-            0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
-            0xc3, // ASM: ret
-        ]),
-        0x1_4000_1000,
-    );
+    let vector = [
+        0x0f, 0x10, 0x02, // ASM: movups xmm0,[rdx]
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+    ];
+    let copy = [
+        0x48, 0x8d, 0x7c, 0x24, 0x20, // ASM: lea rdi,[rsp+0x20]
+        0x48, 0x89, 0xd6, // ASM: mov rsi,rdx
+        0xb9, 0x02, 0x00, 0x00, 0x00, // ASM: mov ecx,2
+        0xf3, 0x48, 0xa5, // ASM: rep movsq
+    ];
+    for fill in [&vector[..], &copy] {
+        let text = lifted(
+            &program64(&past_a_fill_of_a_pointer(fill, &[])),
+            0x1_4000_1000,
+        );
+        ordered(&text, "local_8 = 1;", " = 2;");
+        assert!(text.contains("return local_8;"), "{text}");
+    }
+}
+
+/// So may a callee that fills the slot.
+#[test]
+fn a_callee_may_leave_a_number_over_a_pointer() {
+    let fill = [
+        0x48, 0x8d, 0x4c, 0x24, 0x28, // ASM: lea rcx,[rsp+0x28]
+        0xe8, 0x24, 0x00, 0x00, 0x00, // ASM: call 0x14000103c
+    ];
+    let callee = [
+        0x48, 0xc7, 0x01, 0x08, 0x00, 0x00, 0x00, // ASM: mov qword [rcx],8
+        0xc3, // ASM: ret
+    ];
+    let p = program64(&past_a_fill_of_a_pointer(&fill, &callee));
+    let text = lifted(&p, 0x1_4000_1000);
     ordered(&text, "local_8 = 1;", " = 2;");
     assert!(text.contains("return local_8;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
 }
 
 /// A callee handed the address of the slot may leave another address there,
