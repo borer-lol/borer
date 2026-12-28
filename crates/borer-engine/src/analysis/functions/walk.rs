@@ -26,6 +26,7 @@ use super::{
     mix, near_target, padding_end, section_leaders, seh_scope_roots, tears_frame_down, trace_seeds,
     unwind_nop, widened_args,
 };
+use crate::analysis::reads::Handle;
 use crate::analysis::{BlockTerm, Function, NameSource, RefKind, RefSite, dedup_sorted, is_imm};
 use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::isa::x86::{
@@ -1031,7 +1032,8 @@ impl WalkState<'_> {
     /// Walks every queued entry once, queueing the callees it finds.
     ///
     /// A raised cancel flag ([`crate::cancel::Cancel`]) spends the fuel
-    /// left at the next wave or batch, so the walks after it never start.
+    /// left at the next wave or batch, so the walks after it never start,
+    /// and ends a walk under way ([`spend`]).
     ///
     /// # Returns
     ///
@@ -1066,12 +1068,14 @@ impl WalkState<'_> {
             let program = self.worker.cursors.program;
             let bitness = self.worker.cursors.bitness;
             let threads = if wave.len() < WAVE_MIN { 1 } else { self.lanes };
-            std::thread::scope(|scope| {
-                let lanes = Lanes::start(scope, threads, program, bitness, &known);
-                self.walk_wave(&wave, &known, &lanes);
-                lanes.stop();
+            Handle::scope(|here| {
+                std::thread::scope(|scope| {
+                    let lanes = Lanes::start(scope, threads, here, program, bitness, &known);
+                    self.walk_wave(&wave, &known, &lanes);
+                    lanes.stop();
+                });
             });
-            incomplete |= self.worker.fuel == 0;
+            incomplete |= self.worker.fuel == 0 || crate::cancel::Cancel::raised();
         }
         incomplete
     }
@@ -1420,6 +1424,29 @@ pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>
     walked
 }
 
+/// Instructions between two looks at the cancel flag inside a walk.
+pub(super) const CANCEL_STEPS: u64 = 1 << 12;
+
+/// Takes one instruction from a walk's budget, and the whole budget once the
+/// cancel flag is raised, which it reads every [`CANCEL_STEPS`]
+/// instructions.
+///
+/// # Arguments
+///
+/// * `fuel` - The budget.
+///
+/// # Returns
+///
+/// Whether there was one to take.
+fn spend(fuel: &mut u64) -> bool {
+    if fuel.is_multiple_of(CANCEL_STEPS) && crate::cancel::Cancel::raised() {
+        *fuel = 0;
+    }
+    let left = fuel.checked_sub(1);
+    *fuel = left.unwrap_or(0);
+    left.is_some()
+}
+
 /// How a pending address was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Via {
@@ -1756,10 +1783,9 @@ pub(super) fn walk_function(
     loop {
         while let Some((addr, via)) = pending.pop().or_else(|| recorded.reopen(&mut ended)) {
             recorded.arrive(addr, via);
-            if visited.contains(&addr) || *fuel == 0 {
+            if visited.contains(&addr) || !spend(fuel) {
                 continue;
             }
-            *fuel -= 1;
             let linear = via == Via::Fall;
             let Some(instr) = cursors.decode(addr) else {
                 junk |= linear && !in_handlers;
