@@ -2190,19 +2190,23 @@ fn typedef_target(
     (tagged && !to.contains(['(', '[', '&']) && to != name).then_some(to)
 }
 
-/// Returns the encoding and the size of the base type a chain of typedefs and
-/// qualifiers ends in, or `None` when it ends in anything else or states none.
+/// Returns the base type a chain of typedefs and qualifiers ends in, or `None` when it ends in anything else or states none.
 ///
 /// # Arguments
 ///
 /// * `nodes` - Unit type graph keyed by DIE offset.
 /// * `at` - Where to start, or `None` for `void`.
-fn base_end(nodes: &BTreeMap<u64, TypeNode>, mut at: Option<u64>) -> Option<(u64, u64)> {
+fn base_end(nodes: &BTreeMap<u64, TypeNode>, mut at: Option<u64>) -> Option<BaseEnd> {
     for _ in 0..TYPE_DEPTH {
         let node = nodes.get(&at?)?;
         match node.tag {
             TAG_CONST | TAG_VOLATILE | TAG_TYPEDEF => at = node.inner,
-            TAG_BASE => return node.scalar,
+            TAG_BASE => {
+                return Some(BaseEnd {
+                    scalar: node.scalar?,
+                    plain_char: node.name.as_deref() == Some("char"),
+                });
+            }
             _ => return None,
         }
     }
@@ -2461,7 +2465,17 @@ struct Definition {
     /// The C type the name stands for.
     to: String,
     /// The base type its chain of typedefs ends in ([`base_end`]).
-    base: Option<(u64, u64)>,
+    base: Option<BaseEnd>,
+}
+
+/// What tells one base type from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaseEnd {
+    /// `DW_AT_encoding` with `DW_AT_byte_size`.
+    scalar: (u64, u64),
+    /// Whether it is spelled `char`, which has the encoding of `signed char` or
+    /// `unsigned char` by the target, and is neither.
+    plain_char: bool,
 }
 
 /// The type names a program's debug information defines.

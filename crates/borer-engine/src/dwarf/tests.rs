@@ -273,20 +273,24 @@ fn a_typedef_reads_as_what_it_stands_for() {
     );
 }
 
-/// Reads the typedefs of some units, each a list of names with the base type
-/// each stands for.
-fn typedefs_of(units: &[&[(&str, &str)]]) -> super::Typedefs {
+/// A typedef's name with the base type it stands for: its name, and its
+/// encoding and size.
+type Entry = (&'static str, &'static str, [u8; 2]);
+
+/// Reads the typedefs of some units, each a list of entries.
+fn typedefs_of(units: &[&[Entry]]) -> super::Typedefs {
     let abbrev = [
-        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
-        0x00, 0x00,
+        0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x3e,
+        0x0b, 0x0b, 0x0b, 0x00, 0x00, 0x00,
     ];
     let mut info = Vec::new();
     for entries in units {
         let mut dies = Vec::new();
-        for (name, base) in *entries {
+        for (name, base, scalar) in *entries {
             let base_at = u32::try_from(12 + dies.len()).expect("fits");
             dies.push(0x02);
             named(&mut dies, base);
+            dies.extend_from_slice(scalar);
             dies.push(0x01);
             named(&mut dies, name);
             dies.extend_from_slice(&base_at.to_le_bytes());
@@ -305,10 +309,10 @@ fn typedefs_of(units: &[&[(&str, &str)]]) -> super::Typedefs {
 #[test]
 fn a_typedef_of_two_types_stands_for_none() {
     use super::Meaning::{Unsettled, Unstated};
-    const NARROW: (&str, &str) = ("value_type", "unsigned int");
-    const WIDE: (&str, &str) = ("value_type", "unsigned long");
-    const OTHER: (&str, &str) = ("uInt", "unsigned int");
-    let cases: [&[&[(&str, &str)]]; 5] = [
+    const NARROW: Entry = ("value_type", "unsigned int", [0x07, 4]);
+    const WIDE: Entry = ("value_type", "unsigned long", [0x07, 8]);
+    const OTHER: Entry = ("uInt", "unsigned int", [0x07, 4]);
+    let cases: [&[&[Entry]]; 5] = [
         &[&[NARROW, OTHER, WIDE]],
         &[&[WIDE, OTHER, NARROW]],
         &[&[NARROW, OTHER], &[WIDE]],
@@ -324,26 +328,48 @@ fn a_typedef_of_two_types_stands_for_none() {
 }
 
 /// A typedef two units define with one type keeps it, also where their
-/// compilers order its words differently.
+/// compilers order its words differently or the two are one integer.
+///
+/// A `char` is neither `signed char` nor `unsigned char`, though it has the
+/// encoding of one of them by the target.
 #[test]
 fn a_typedef_of_one_type_twice_keeps_it() {
-    for (first, second) in [
-        ("unsigned int", "unsigned int"),
-        ("long unsigned int", "unsigned long"),
-        ("short int", "short"),
-        ("long long int", "long long"),
+    for (first, a, second, b, same) in [
+        ("unsigned int", [0x07, 4], "unsigned int", [0x07, 4], true),
+        (
+            "long unsigned int",
+            [0x07, 8],
+            "unsigned long",
+            [0x07, 8],
+            true,
+        ),
+        ("short int", [0x05, 2], "short", [0x05, 2], true),
+        ("long long int", [0x05, 8], "long long", [0x05, 8], true),
+        ("long int", [0x05, 8], "long long int", [0x05, 8], true),
+        ("char", [0x06, 1], "char", [0x06, 1], true),
+        ("long int", [0x05, 4], "long long int", [0x05, 8], false),
+        ("long int", [0x05, 8], "long unsigned int", [0x07, 8], false),
+        ("char", [0x06, 1], "signed char", [0x06, 1], false),
+        ("unsigned char", [0x08, 1], "char", [0x08, 1], false),
+        ("int", [0x05, 4], "void", [0x00, 0], false),
     ] {
-        let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
-        assert_eq!(typedefs.get("size"), Some(first));
+        let typedefs = typedefs_of(&[&[("size", first, a)], &[("size", second, b)]]);
+        let expected = same.then_some(first);
+        assert_eq!(typedefs.get("size"), expected, "{first}, {second}");
     }
-    for (first, second) in [
-        ("long int", "long long int"),
-        ("long int", "long unsigned int"),
-        ("char", "signed char"),
-        ("int", "void"),
-    ] {
-        let typedefs = typedefs_of(&[&[("size", first)], &[("size", second)]]);
-        assert_eq!(typedefs.get("size"), None, "{first}, {second}");
+}
+
+/// Two spellings of a type are one where nothing states what it ends in, as
+/// behind a pointer.
+#[test]
+fn a_typedef_of_one_pointer_in_two_word_orders_keeps_it() {
+    for (second, same) in [("unsigned long *", true), ("unsigned int *", false)] {
+        let first = "long unsigned int *";
+        let mut typedefs = super::Typedefs::default();
+        for to in [first, second] {
+            typedefs.state("size", Some(to.to_owned()));
+        }
+        assert_eq!(typedefs.get("size"), same.then_some(first), "{second}");
     }
 }
 
