@@ -647,6 +647,13 @@ fn a_table_function_that_writes_a_saved_register_by_condition_is_called() {
         0x46bb, 0x46b2, // ASM: mov r11, r7; mov r10, r6
         0xbdf0, // ASM: pop {r4, r5, r6, r7, pc}
     ];
+    let through_lr: &[u16] = &[
+        0xb5f0, // ASM: push {r4, r5, r6, r7, lr}
+        0x46ce, 0x4647, // ASM: mov lr, r9; mov r7, r8
+        0xb580, 0xbcc0, // ASM: push {r7, lr}; pop {r6, r7}
+        0x46b9, 0x46b0, // ASM: mov r9, r7; mov r8, r6
+        0xbdf0, // ASM: pop {r4, r5, r6, r7, pc}
+    ];
     let copied: &[u16] = &[
         0xb5f0, // ASM: push {r4, r5, r6, r7, lr}
         0x465f, 0x4638, // ASM: mov r7, r11; mov r0, r7
@@ -658,6 +665,7 @@ fn a_table_function_that_writes_a_saved_register_by_condition_is_called() {
         (compared_between, false),
         (early, true),
         (high, true),
+        (through_lr, true),
         (copied, false),
     ] {
         let mut halves = vec![

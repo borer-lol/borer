@@ -286,6 +286,9 @@ fn paired(cond: Cond) -> Option<(u8, usize)> {
 /// Tells whether an instruction only copies a register the function preserves
 /// into another, as Thumb-1 code does to push `r8` to `r11`.
 ///
+/// GCC copies one through the link register too. A copy of the link register
+/// itself takes the return address, which is no register to preserve.
+///
 /// # Arguments
 ///
 /// * `i` - The instruction.
@@ -308,8 +311,8 @@ fn moves_saved(i: &Insn) -> Option<(Reg, Reg)> {
     else {
         return None;
     };
-    let kept = |r: Reg| a32_abi::callee_saved(r) && r != LR;
-    (!i.predicated() && kept(rm) && kept(rd)).then_some((rm, rd))
+    let kept = rm != LR && [rm, rd].into_iter().all(a32_abi::callee_saved);
+    (!i.predicated() && kept).then_some((rm, rd))
 }
 
 /// Reads one instruction of [`stands_alone`]'s walk.
