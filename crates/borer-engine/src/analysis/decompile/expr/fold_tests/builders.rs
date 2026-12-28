@@ -361,10 +361,11 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         !matches!(foreign, Expr::Helper(Helper::Llabs, _)),
         "a different value at {w} became {foreign:?}"
     );
-    let width = u64::from(w);
+    let (width, top) = (u64::from(w), k(u64::from(w) - 1));
+    let (xl, yl) = (b(Op::And, &X, &k(lane(w))), b(Op::And, &Y, &k(lane(w))));
     let is_rotate = |e: &Expr, n: u64, right: bool| match e {
         Expr::Bin(op, v, c) => {
-            v.as_ref() == &X
+            v.as_ref() == &xl
                 && c.as_ref() == &k(n)
                 && match op {
                     Op::Ror(b) => right && *b == w,
@@ -376,22 +377,22 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     };
     let turned = fold(
         Op::Or,
-        b(Op::Shl, &X, &k(1)),
-        b(Op::Shr, &X, &k(width - 1)),
+        b(Op::Shl, &xl, &k(1)),
+        b(Op::Shr, &xl, &k(width - 1)),
         w,
     );
     let other_way = fold(
         Op::Or,
-        b(Op::Shr, &X, &k(1)),
-        b(Op::Shl, &X, &k(width - 1)),
+        b(Op::Shr, &xl, &k(1)),
+        b(Op::Shl, &xl, &k(width - 1)),
         w,
     );
     t.same(
         "rotate",
         &b(
             Op::Or,
-            &b(Op::Shl, &X, &k(1)),
-            &b(Op::Shr, &X, &k(width - 1)),
+            &b(Op::Shl, &xl, &k(1)),
+            &b(Op::Shr, &xl, &k(width - 1)),
         ),
         &turned,
         w,
@@ -402,8 +403,8 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
         "rotate",
         &b(
             Op::Or,
-            &b(Op::Shr, &X, &k(1)),
-            &b(Op::Shl, &X, &k(width - 1)),
+            &b(Op::Shr, &xl, &k(1)),
+            &b(Op::Shl, &xl, &k(width - 1)),
         ),
         &other_way,
         w,
@@ -414,17 +415,17 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     assert!(is_rotate(&other_way, 1, true), "{other_way:?}");
     let mixed = fold(
         Op::Or,
-        b(Op::Shl, &X, &k(1)),
-        b(Op::Shr, &Y, &k(width - 1)),
+        b(Op::Shl, &xl, &k(1)),
+        b(Op::Shr, &yl, &k(width - 1)),
         w,
     );
     let arithmetic = fold(
         Op::Or,
-        b(Op::Shl, &X, &k(1)),
-        b(Op::Sar, &X, &k(width - 1)),
+        b(Op::Shl, &xl, &k(1)),
+        b(Op::Sar, &xl, &k(width - 1)),
         w,
     );
-    let called = Expr::Call("f".to_owned(), vec![X]);
+    let called = b(Op::And, &Expr::Call("f".to_owned(), vec![X]), &k(lane(w)));
     let calling = fold(
         Op::Or,
         b(Op::Shl, &called, &k(1)),
@@ -437,24 +438,23 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             && !matches!(calling, Expr::Bin(Op::Rol(_) | Op::Ror(_), ..)),
         "width {w}: {mixed:?} {arithmetic:?} {calling:?}"
     );
-    let mask_n = u64::from(w) - 1;
-    let cnt = b(Op::And, &X, &k(mask_n));
-    let rest = b(Op::Sub, &k(mask_n), &cnt);
+    let cnt = b(Op::And, &X, &top);
+    let rest = b(Op::Sub, &top, &cnt);
     let spun = fold(
         Op::Or,
-        b(Op::Shl, &Y, &cnt),
-        b(Op::Shr, &b(Op::Shr, &Y, &k(1)), &rest),
+        b(Op::Shl, &yl, &cnt),
+        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
         w,
     );
     let spun_r = fold(
         Op::Or,
-        b(Op::Shr, &Y, &cnt),
-        b(Op::Shl, &b(Op::Shl, &Y, &k(1)), &rest),
+        b(Op::Shr, &yl, &cnt),
+        b(Op::Shl, &b(Op::Shl, &yl, &k(1)), &rest),
         w,
     );
     let is_var = |e: &Expr, right: bool| match e {
         Expr::Bin(op, v, c) => {
-            v.as_ref() == &Y
+            v.as_ref() == &yl
                 && c.as_ref() == &X
                 && match op {
                     Op::Ror(b) => right && *b == w,
@@ -469,8 +469,8 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             "variable rotate",
             &b(
                 Op::Or,
-                &b(Op::Shl, &Y, &cnt),
-                &b(Op::Shr, &b(Op::Shr, &Y, &k(1)), &rest),
+                &b(Op::Shl, &yl, &cnt),
+                &b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
             ),
             &spun,
             w,
@@ -481,8 +481,8 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
             "variable rotate",
             &b(
                 Op::Or,
-                &b(Op::Shr, &Y, &cnt),
-                &b(Op::Shl, &b(Op::Shl, &Y, &k(1)), &rest),
+                &b(Op::Shr, &yl, &cnt),
+                &b(Op::Shl, &b(Op::Shl, &yl, &k(1)), &rest),
             ),
             &spun_r,
             w,
@@ -502,17 +502,17 @@ pub(super) fn builders(t: &mut Tally, d: &Domain) {
     }
     let unmasked = fold(
         Op::Or,
-        b(Op::Shl, &Y, &X),
-        b(Op::Shr, &b(Op::Shr, &Y, &k(1)), &b(Op::Sub, &k(mask_n), &X)),
+        b(Op::Shl, &yl, &xl),
+        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &b(Op::Sub, &top, &xl)),
         w,
     );
     let other = fold(
         Op::Or,
-        b(Op::Shl, &X, &cnt),
-        b(Op::Shr, &b(Op::Shr, &Y, &k(1)), &rest),
+        b(Op::Shl, &xl, &cnt),
+        b(Op::Shr, &b(Op::Shr, &yl, &k(1)), &rest),
         w,
     );
-    let called_y = Expr::Call("g".to_owned(), vec![Y]);
+    let called_y = b(Op::And, &Expr::Call("g".to_owned(), vec![Y]), &k(lane(w)));
     let calling_y = fold(
         Op::Or,
         b(Op::Shl, &called_y, &cnt),

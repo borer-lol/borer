@@ -11,7 +11,10 @@ use borer_engine::analysis::Analysis;
 use borer_engine::analysis::decompile::verify::{Fact, verify, verify_tsv};
 use borer_engine::program::Arch;
 
-use crate::decompiled::{decompiled, program64};
+use crate::a32::thumb::agreed_in;
+use crate::a32_image::Code;
+use crate::decompiled::{decompiled, program64, runs_agree};
+use crate::rv_image::{AT, assemble, image};
 
 /// Decompiles `code` as a 64-bit function, requires its text to hold
 /// `want`, and requires the verifier to check it clean from eight seeds,
@@ -95,6 +98,42 @@ fn a_complementary_shift_of_one_value_is_a_rotate() {
         "{text}"
     );
     assert!(!text.contains("rotl") && !text.contains("rotr"), "{text}");
+}
+
+/// Two 64-bit shifts joined in 32 bits are no rotate: the right one moves
+/// bits 32 and up of the value into the result.
+#[test]
+fn wide_shifts_joined_in_32_bits_are_no_rotate() {
+    let code = [
+        0x48, 0x89, 0xc8, // ASM: mov rax,rcx
+        0x48, 0xc1, 0xe0, 0x05, // ASM: shl rax,5
+        0x48, 0xc1, 0xe9, 0x1b, // ASM: shr rcx,27
+        0x09, 0xc8, 0xc3, // ASM: or eax,ecx; ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(!text.contains("rotl") && !text.contains("rotr"), "{text}");
+}
+
+/// The 32-bit shifts of a 32-bit machine joined by its or are a rotate.
+#[test]
+fn shifts_of_a_32_bit_machine_are_a_rotate() {
+    let on_rv32 = [
+        (0x0055_1793, 4), // ASM: slli a5, a0, 5
+        (0x01b5_5513, 4), // ASM: srli a0, a0, 27
+        (0x00f5_6533, 4), // ASM: or a0, a0, a5
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let on_a32 = [
+        0xe1a0_1280, // ASM: lsl r1, r0, #5
+        0xe181_0da0, // ASM: orr r0, r1, r0, lsr #27
+        0xe12f_ff1e, // ASM: bx lr
+    ];
+    for text in [
+        decompiled(&image(&assemble(&on_rv32), Arch::RiscV32), AT),
+        agreed_in(Code::Arm(&on_a32)),
+    ] {
+        assert!(text.contains("rotl32(a1, 5)"), "{text}");
+    }
 }
 
 /// `shld` of one register by `cl` is a rotate.
@@ -522,7 +561,7 @@ fn a_value_masked_by_its_complemented_sign_is_clamped_at_zero() {
         ]
         .concat();
         reads_as(&code, "(int32_t)a1 >= 0 ? a1 : 0");
-        let text = crate::decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+        let text = runs_agree(&program64(&code), 0x1_4000_1000);
         assert!(!text.contains(">>"), "{text}");
     }
     let wide = [
@@ -533,7 +572,7 @@ fn a_value_masked_by_its_complemented_sign_is_clamped_at_zero() {
         0xc3, // ASM: ret
     ];
     reads_as(&wide, "return max(a1, 0);");
-    crate::decompiled::runs_agree(&program64(&wide), 0x1_4000_1000);
+    runs_agree(&program64(&wide), 0x1_4000_1000);
     for code in [
         &[0x89, 0xd0, 0xc1, 0xf8, 0x1f, 0xf7, 0xd0, 0x21, 0xc8, 0xc3][..],
         &[0x89, 0xc8, 0xc1, 0xf8, 0x1e, 0xf7, 0xd0, 0x21, 0xc8, 0xc3][..],
@@ -567,7 +606,7 @@ fn a_compare_after_a_positive_test_reads_signed() {
         0x31, 0xc0, // ASM: xor eax,eax
         0xc3, // ASM: ret
     ];
-    let text = crate::decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("if (a1 < 4) {"), "{text}");
     assert!(text.contains("if (a1 < 7) {"), "{text}");
     assert!(!text.contains("(uint32_t)"), "{text}");
@@ -589,7 +628,7 @@ fn a_word_compared_signed_is_declared_signed() {
         0x31, 0xc0, // ASM: xor eax, eax
         0xc3, // ASM: ret
     ];
-    let text = crate::decompiled::runs_agree(&program64(&code), 0x1_4000_1000);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("(int64_t a1)"), "{text}");
     assert!(!text.contains("(int64_t)"), "{text}");
 }
@@ -613,7 +652,7 @@ fn a_compare_mask_blend_agrees_with_the_emulator() {
         0xc3, // ASM: ret
     ];
     let p = program64(&code);
-    let text = crate::decompiled::runs_agree(&p, 0x1_4000_1000);
+    let text = runs_agree(&p, 0x1_4000_1000);
     assert!(text.contains(" ? a1 : a2"), "{text}");
     assert!(!text.contains("x2"), "{text}");
     crate::decompiled::replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
