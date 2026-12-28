@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Level, WORD, at_chain_head, frame_offset, is_seh_link, keeps_index, written};
+use super::{Level, WORD, at_chain_head, frame_offset, keeps_index, writes, written};
 use crate::isa::x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
     immediate_dword,
@@ -277,29 +277,41 @@ fn zeroed(code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: usize) -> BTre
 }
 
 /// Returns the position of the instruction of a block that puts the previous
-/// head of the handler chain back: a `pop` into `fs:[0]`, or a store there of a
-/// register last loaded from memory.
+/// head of the handler chain back: any write to `fs:[0]` but a link.
+///
+/// A link stores the record's address: `esp`, or a register the block set to an
+/// address in the frame. Where such a register was set in an earlier block, the
+/// link counts as an unlink, and the stores after it stay in the text.
 ///
 /// # Arguments
 ///
 /// * `info` - The decoder's register tables.
+/// * `level` - Where the index is, for what `ebp` holds.
 /// * `block` - The block's instructions.
-fn unlink(info: &mut InstructionInfoFactory, block: &[Instruction]) -> Option<usize> {
-    if !block.iter().any(writes_chain_head) {
+fn unlink(info: &mut InstructionInfoFactory, level: Level, block: &[Instruction]) -> Option<usize> {
+    if !block.iter().any(at_chain_head) {
         return None;
     }
-    let mut loaded = BTreeSet::new();
+    let mut frames = BTreeSet::from([Register::ESP]);
+    if level.frame.is_some() {
+        frames.insert(Register::EBP);
+    }
     block.iter().position(|i| {
-        if writes_chain_head(i) {
-            return i.mnemonic() == Mnemonic::Pop
-                || (i.op1_kind() == OpKind::Register && loaded.contains(&i.op1_register()));
+        let copied = i.op1_kind() == OpKind::Register && frames.contains(&i.op1_register());
+        if writes_chain_head(info, i) {
+            return !copied;
         }
-        let loads = i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Memory;
+        let base = i.memory_base();
+        let framed = match i.mnemonic() {
+            Mnemonic::Mov => copied,
+            Mnemonic::Lea => base == Register::EBP || frames.contains(&base),
+            _ => false,
+        };
         for r in written(info, i) {
-            if loads {
-                loaded.insert(r);
+            if framed || r == Register::ESP {
+                frames.insert(r);
             } else {
-                loaded.remove(&r);
+                frames.remove(&r);
             }
         }
         false
@@ -310,10 +322,12 @@ fn unlink(info: &mut InstructionInfoFactory, block: &[Instruction]) -> Option<us
 ///
 /// # Arguments
 ///
+/// * `info` - The decoder's register tables.
 /// * `i` - The instruction.
-fn writes_chain_head(i: &Instruction) -> bool {
-    is_seh_link(i)
-        || (i.mnemonic() == Mnemonic::Pop && i.op0_kind() == OpKind::Memory && at_chain_head(i))
+fn writes_chain_head(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
+    at_chain_head(i)
+        && (0..i.op_count())
+            .any(|n| i.op_kind(n) == OpKind::Memory && writes(info.info(i).op_access(n)))
 }
 
 /// Finds the stores that have the form of one of the index but run after the
@@ -321,6 +335,7 @@ fn writes_chain_head(i: &Instruction) -> bool {
 ///
 /// # Arguments
 ///
+/// * `level` - Where the index is.
 /// * `code` - Each block's instructions.
 /// * `succs` - Successor block indices per block.
 ///
@@ -328,6 +343,7 @@ fn writes_chain_head(i: &Instruction) -> bool {
 ///
 /// Their addresses.
 pub(in crate::analysis) fn kept_past_unlink(
+    level: Level,
     code: &[Vec<Instruction>],
     succs: &[Vec<usize>],
 ) -> BTreeSet<u64> {
@@ -341,7 +357,7 @@ pub(in crate::analysis) fn kept_past_unlink(
     let mut out = BTreeSet::new();
     let mut work: Vec<usize> = Vec::new();
     for (block, next) in code.iter().zip(succs) {
-        if let Some(n) = unlink(&mut info, block) {
+        if let Some(n) = unlink(&mut info, level, block) {
             out.extend(stores(&block[n + 1..]));
             work.extend(next);
         }

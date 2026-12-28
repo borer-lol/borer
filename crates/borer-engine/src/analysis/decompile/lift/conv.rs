@@ -173,7 +173,7 @@ pub(in crate::analysis::decompile) fn seh_frame(
     SehFrame {
         registered,
         level,
-        past: level.map_or_else(BTreeSet::new, |_| kept_past_unlink(code, succs)),
+        past: level.map_or_else(BTreeSet::new, |level| kept_past_unlink(level, code, succs)),
     }
 }
 

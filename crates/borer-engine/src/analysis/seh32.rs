@@ -448,17 +448,21 @@ fn written(info: &mut InstructionInfoFactory, i: &Instruction) -> Vec<Register> 
     info.info(i)
         .used_registers()
         .iter()
-        .filter(|used| {
-            matches!(
-                used.access(),
-                OpAccess::Write
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite
-            )
-        })
+        .filter(|used| writes(used.access()))
         .map(|used| used.register().full_register32())
         .collect()
+}
+
+/// Tells whether an access may write.
+///
+/// # Arguments
+///
+/// * `access` - The access.
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
 }
 
 /// What a prologue is known to keep in a register or a stack word.
