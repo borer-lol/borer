@@ -5,6 +5,7 @@ use super::frame::moves_rsp_by_imm;
 use super::helpers::frame_helper_name;
 use super::sets::RelocSites;
 use super::{Cursors, decode_at, near_target, seh_scope_roots, string_at};
+use crate::analysis::opens_as_data;
 use crate::isa::x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use crate::program::{BinaryFormat, Program};
 
@@ -393,23 +394,19 @@ pub(super) fn odd_instruction(instr: &Instruction, bitness: u32, pe: bool) -> bo
         )
 }
 
-/// Tells whether an instruction no compiler emits shows that a walk opened on data.
+/// Tells whether a walk whose first instruction no compiler emits opened on data.
 ///
 /// Hand-written 32-bit code does open by saving a segment register, `push ds` before
-/// it loads another. So does the number 30 read as code, but the zero bytes after it
-/// then decode as an `add` to memory ([`byte_add`]).
+/// it loads another. So does the number 30 read as code, but the zero bytes of its high
+/// half follow ([`opens_as_data`]).
 ///
 /// # Arguments
 ///
-/// * `instr` - The instruction, one [`odd_instruction`] names.
-/// * `before` - How many instructions the walk read before it.
-/// * `odd_before` - Whether one of those was odd too.
-pub(super) fn opens_on_data(instr: &Instruction, before: usize, odd_before: bool) -> bool {
-    match before {
-        0 => instr.mnemonic() != Mnemonic::Push || !instr.op0_register().is_segment_register(),
-        1 => odd_before && byte_add(instr),
-        _ => false,
-    }
+/// * `program` - The loaded image.
+/// * `first` - The instruction, one [`odd_instruction`] names.
+pub(super) fn opens_on_data(program: &Program, first: &Instruction) -> bool {
+    let saves = first.mnemonic() == Mnemonic::Push && first.op0_register().is_segment_register();
+    !saves || opens_as_data(program, first.ip())
 }
 
 /// Returns where the run of `int3` bytes starting at `va` ends.

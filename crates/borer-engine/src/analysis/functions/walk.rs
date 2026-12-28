@@ -1781,7 +1781,7 @@ pub(super) fn walk_function(
             let flow = walk_flow(&instr, user_mode);
             let target = near_target(&instr).filter(|&t| t != next || flow != FlowControl::Next);
             if odd_instruction(&instr, bitness, pe) && !in_handlers {
-                bad_entry |= opens_on_data(&instr, recs.len(), zero_bytes);
+                bad_entry |= recs.is_empty() && opens_on_data(program, &instr);
                 zero_bytes = true;
                 surely_data |= !byte_add(&instr);
                 if odd.is_none() {

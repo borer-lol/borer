@@ -840,9 +840,11 @@ fn a_call_into_bytes_that_are_not_code_is_not_a_function() {
     );
 }
 
-/// A function that opens by saving a segment register is found where the image states
-/// it or a call names it, and not on a guess from padding. The number 30 a call lands
-/// on opens alike and stays data.
+/// A function that opens by saving a segment register is found where the image
+/// states it or a call names it, and not on a guess from padding.
+///
+/// The number 30 a call lands on opens alike and stays data, and zero bytes
+/// behind a return say nothing.
 #[test]
 fn a_function_that_opens_by_saving_a_segment_is_found_where_it_is_named() {
     // ASM: push ds; mov ds, ecx; mov eax, [edx]; pop ds; ret
@@ -861,6 +863,8 @@ fn a_function_that_opens_by_saving_a_segment_is_found_where_it_is_named() {
     assert_eq!(at(&LEAF, &SAVES), [true, false], "a guess from padding");
     let thirty = [0x1e, 0x00, 0x00, 0x00, 0xc3, 0xc3, 0xc3];
     assert_eq!(at(&call, &thirty), [true, false], "a number");
+    let padded = [0x1e, 0x07, 0xc3, 0x00, 0x00]; // ASM: push ds; pop es; ret
+    assert_eq!(at(&call, &padded), [true, true], "padding behind it");
 }
 
 /// A switch whose table address was loaded before its loop resolves.
