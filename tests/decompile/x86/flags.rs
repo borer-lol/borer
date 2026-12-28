@@ -953,3 +953,95 @@ fn jcxz_reads_only_the_low_word_in_32_bit_code() {
         assert_eq!(emu.register("rax"), Some(expected));
     }
 }
+
+/// `seto` after `adc` and `sbb` reads the signed overflow, not the carry
+/// out.
+///
+/// Each case runs with the carry in set. `0x7fffffff + 0 + 1` overflows and
+/// does not carry, `0xffffffff + 0 + 1` carries and does not overflow.
+#[test]
+fn adc_and_sbb_overflow_agrees_with_the_emulator() {
+    let (adc, sbb) = ([0x11, 0xca], [0x19, 0xca]);
+    let cases: [(u32, u32, [u8; 2], u64); 7] = [
+        (0x7fff_ffff, 0, adc, 1),
+        (0xffff_ffff, 0, adc, 0),
+        (0x7fff_fffe, 0, adc, 0),
+        (0x8000_0000, 0, sbb, 1),
+        (0, 0, sbb, 0),
+        (0x8000_0000, 0x7fff_ffff, sbb, 1),
+        (0, 0x8000_0000, sbb, 0),
+    ];
+    for (l, r, op, want) in cases {
+        let code = [
+            &[0xba][..], // ASM: mov edx, l
+            &l.to_le_bytes(),
+            &[0xb9], // ASM: mov ecx, r
+            &r.to_le_bytes(),
+            &[0x31, 0xc0, 0x83, 0xf8, 0x01], // ASM: xor eax, eax; cmp eax, 1
+            &op,                             // ASM: adc / sbb edx, ecx
+            // ASM: seto al; movzx eax, al; ret
+            &[0x0f, 0x90, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3],
+        ]
+        .concat();
+        assert_eq!(
+            emulated_64(&code),
+            Some((Stop::Returned, want)),
+            "{op:02x?} {l:#x} {r:#x}"
+        );
+        agrees_with_the_emulator_64(&code);
+    }
+    let widths: [&[u8]; 8] = [
+        &[0x10, 0xca],       // ASM: adc dl, cl
+        &[0x66, 0x11, 0xca], // ASM: adc dx, cx
+        &[0x11, 0xca],       // ASM: adc edx, ecx
+        &[0x48, 0x11, 0xca], // ASM: adc rdx, rcx
+        &[0x18, 0xca],       // ASM: sbb dl, cl
+        &[0x66, 0x19, 0xca], // ASM: sbb dx, cx
+        &[0x19, 0xca],       // ASM: sbb edx, ecx
+        &[0x48, 0x19, 0xca], // ASM: sbb rdx, rcx
+    ];
+    for op in widths {
+        // ASM: add eax, r8d, then after the operation seto al; ret
+        let code = [&[0x44, 0x01, 0xc0][..], op, &[0x0f, 0x90, 0xc0, 0xc3]].concat();
+        agrees_with_the_emulator_64(&code);
+    }
+}
+
+/// `seto` and `cmovo` after a bit test stay undecided, where `setb` reads
+/// the bit.
+///
+/// The manual leaves OF undefined after `bt`, `bts`, `btr` and `btc`, and
+/// the text once printed the bit as the overflow.
+#[test]
+fn a_bit_test_leaves_the_overflow_undecided() {
+    // ASM: bt / bts / btr / btc ecx, 3
+    for modrm in [0xe1, 0xe9, 0xf1, 0xf9] {
+        let after = |rest: &[u8]| [&[0x0f, 0xba, modrm, 0x03][..], rest].concat();
+        let readers: [&[u8]; 2] = [
+            &[0x0f, 0x90, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3], // ASM: seto al; movzx eax, al; ret
+            &[0x89, 0xd0, 0x41, 0x0f, 0x40, 0xc0, 0xc3], // ASM: mov eax, edx; cmovo eax, r8d; ret
+        ];
+        for reader in readers {
+            let text = dc64(&after(reader));
+            assert!(text.contains("flags_o("), "{modrm:#x}: {text}");
+        }
+        // ASM: setb al; movzx eax, al; ret
+        let carry = after(&[0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+        assert!(!dc64(&carry).contains("flags_"), "{modrm:#x}");
+        agrees_with_the_emulator_64(&carry);
+    }
+}
+
+/// `cmovo` of all ones after `mul` is the saturating product: a multiply
+/// sets the carry and the overflow alike.
+#[test]
+fn a_multiply_guarded_by_its_overflow_saturates() {
+    let text = dc64(&[
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0x48, 0xf7, 0xe2, // ASM: mul rdx
+        0x48, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff, // ASM: mov rcx, -1
+        0x48, 0x0f, 0x40, 0xc1, // ASM: cmovo rax, rcx
+        0xc3, // ASM: ret
+    ]);
+    assert!(text.contains("mul_sat("), "{text}");
+}
