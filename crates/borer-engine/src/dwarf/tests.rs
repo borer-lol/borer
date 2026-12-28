@@ -1,4 +1,8 @@
 use super::Strings;
+use crate::program::Arch;
+
+/// Bytes an x86-64 call pushes, the target of a test that names none.
+const X64_PUSHED: i64 = 8;
 
 /// Runs [`super::read_in`] with a fresh [`super::Text`] budget for a test.
 fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
@@ -6,6 +10,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
         info,
         abbrev,
         strings,
+        X64_PUSHED,
         &mut super::Text::new(strings, info.len()),
     )
 }
@@ -112,7 +117,7 @@ fn parameters_past_the_name_budget_leave_the_next_function_whole() {
     };
     let mut text = super::Text::new(&strings, 0);
     text.copy_left = 400;
-    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, &mut text);
+    let debug = super::read_in(&unit(&dies), &abbrev(), &strings, X64_PUSHED, &mut text);
     let listed: Vec<(&str, Vec<&str>)> = debug
         .subprograms
         .iter()
@@ -149,7 +154,7 @@ fn a_local_after_parameters_past_the_name_budget_is_kept() {
     };
     let mut text = super::Text::new(&strings, 0);
     text.copy_left = 400;
-    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
     let f = &debug.subprograms[0];
     assert!(f.parameters.is_empty(), "{:?}", f.parameters);
     assert_eq!(f.locals, [(-0x10, "a".to_owned())].into());
@@ -530,41 +535,105 @@ fn a_later_unit_s_locals_count_from_their_own_frame_base() {
     assert_eq!(slots, [("first", vec![-0x08]), ("second", vec![-0x18])]);
 }
 
-/// A 32-bit unit's frame pointer is `ebp`, register 5, and its caller
-/// base crosses by the four-byte word.
-#[test]
-fn a_32_bit_frame_pointer_is_ebp() {
-    let abbrev: Vec<u8> = vec![
-        0x01, 0x2e, 0x01, 0x03, 0x08, 0x11, 0x01, 0x40, 0x09, 0x00, 0x00, 0x02, 0x34, 0x00, 0x03,
-        0x08, 0x02, 0x09, 0x00, 0x00, 0x00,
-    ];
-    let mut body: Vec<u8> = Vec::new();
-    body.extend_from_slice(&5u16.to_le_bytes());
-    body.push(0x01);
-    body.push(4);
-    body.extend_from_slice(&0u32.to_le_bytes());
-    body.push(0x01);
-    body.extend_from_slice(b"fn32\0");
-    body.extend_from_slice(&0x4000u32.to_le_bytes());
-    body.push(1);
-    body.extend_from_slice(&[0x55]);
-    variable(&mut body, 0x02, "d", &[0x91, 0x70]);
-    body.push(0x00);
-    let mut info = u32::try_from(body.len())
-        .expect("fits")
-        .to_le_bytes()
-        .to_vec();
-    info.extend_from_slice(&body);
+/// Returns the locals of a function that states `a` 8 bytes below its frame base
+/// and `b` 16 below, by slot.
+///
+/// # Arguments
+///
+/// * `arch` - The architecture it is for.
+/// * `base` - The `DW_OP_*` of its frame base.
+fn frame_locals(arch: Arch, base: u8) -> Vec<(i64, String)> {
+    let isa = arch.isa().expect("the architecture is known");
+    let address = u8::try_from(isa.bits() / 8).expect("fits");
+    let mut dies = b"\x01f\0".to_vec();
+    dies.resize(dies.len() + usize::from(address), 0x10);
+    dies.extend_from_slice(&[1, base]);
+    variable(&mut dies, 0x02, "a", &[0x91, 0x78]);
+    variable(&mut dies, 0x02, "b", &[0x91, 0x70]);
+    dies.push(0x00);
+    let mut info = unit(&dies);
+    info[7] = address;
     let strings = Strings {
         text: &[],
         lines: &[],
     };
-    let found = read_in(&info, &abbrev, &strings).subprograms;
-    assert_eq!(found.len(), 1, "{found:?}");
+    let mut text = super::Text::new(&strings, info.len());
+    let pushed = i64::from(isa.pushed_by_call());
+    let debug = super::read_in(&info, &locals_abbrev(), &strings, pushed, &mut text);
+    assert_eq!(debug.subprograms.len(), 1);
+    debug.subprograms[0].locals.clone().into_iter().collect()
+}
+
+/// An x86-64 call pushes 8 bytes, so what lies 8 below the caller's frame is
+/// the return address and no local. `rbp` is register 6.
+#[test]
+fn x86_64_locals_count_from_the_pushed_return_address() {
+    let locals = |base| frame_locals(Arch::X86_64, base);
+    assert_eq!(locals(0x9c), [(-0x08, "b".to_owned())]);
     assert_eq!(
-        found[0].locals,
-        [(-0x14i64, "d".to_owned())].into_iter().collect()
+        locals(0x56),
+        [(-0x18, "b".to_owned()), (-0x10, "a".to_owned())]
     );
+    assert!(locals(0x55).is_empty());
+}
+
+/// An x86 call pushes 4 bytes, and `ebp` is register 5.
+#[test]
+fn x86_locals_count_from_the_pushed_return_address() {
+    let locals = |base| frame_locals(Arch::X86, base);
+    assert_eq!(
+        locals(0x9c),
+        [(-0x0c, "b".to_owned()), (-0x04, "a".to_owned())]
+    );
+    assert_eq!(
+        locals(0x55),
+        [(-0x14, "b".to_owned()), (-0x0c, "a".to_owned())]
+    );
+    assert!(locals(0x56).is_empty());
+}
+
+/// An arm64 call pushes nothing, so the caller's frame ends where the stack
+/// pointer is at entry. Registers 5 and 6 are no frame pointer there, and where
+/// `x29` points in the frame is not stated.
+#[test]
+fn arm64_locals_count_from_the_entry_stack_pointer() {
+    let locals = |base| frame_locals(Arch::Arm64, base);
+    assert_eq!(
+        locals(0x9c),
+        [(-0x10, "b".to_owned()), (-0x08, "a".to_owned())]
+    );
+    for register in [0x55, 0x56, 0x6d] {
+        assert!(locals(register).is_empty());
+    }
+}
+
+/// An ARM32 call pushes nothing, and where `r11` points in the frame is not
+/// stated.
+#[test]
+fn arm32_locals_count_from_the_entry_stack_pointer() {
+    let locals = |base| frame_locals(Arch::Arm, base);
+    assert_eq!(
+        locals(0x9c),
+        [(-0x10, "b".to_owned()), (-0x08, "a".to_owned())]
+    );
+    for register in [0x55, 0x56, 0x5b] {
+        assert!(locals(register).is_empty());
+    }
+}
+
+/// A RISC-V call pushes nothing at either width, and where `s0` points in the
+/// frame is not stated.
+#[test]
+fn riscv_locals_count_from_the_entry_stack_pointer() {
+    for arch in [Arch::RiscV64, Arch::RiscV32] {
+        assert_eq!(
+            frame_locals(arch, 0x9c),
+            [(-0x10, "b".to_owned()), (-0x08, "a".to_owned())]
+        );
+        for register in [0x55, 0x56, 0x58] {
+            assert!(frame_locals(arch, register).is_empty());
+        }
+    }
 }
 
 /// Builds an abbreviation table declaring the entries a stated type
@@ -939,7 +1008,7 @@ fn one_long_name_named_everywhere_stops_at_the_budget() {
         lines: &[],
     };
     let mut text = super::Text::new(&strings, info.len() * 64);
-    let found = super::read_in(&info, &abbrev, &strings, &mut text).subprograms;
+    let found = super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text).subprograms;
     assert!(!found.is_empty());
     assert!(
         found.len() <= super::TEXT_MAX / name_len,
@@ -1088,7 +1157,7 @@ fn dense_unit(scale: usize) -> (super::Debug, usize) {
     };
     let mut text = super::Text::new(&strings, info.len() * scale);
     (
-        super::read_in(&info, &abbrev, &strings, &mut text),
+        super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text),
         info.len(),
     )
 }
@@ -1218,7 +1287,7 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
         lines: &[],
     };
     let mut text = super::Text::new(&strings, 0);
-    let debug = super::read_in(&unit(&dies), &abbrev, &strings, &mut text);
+    let debug = super::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
     assert_eq!(debug.skipped, 0);
     assert_eq!(debug.globals[0].type_name.as_deref(), Some("int *"));
 }
@@ -1253,7 +1322,7 @@ fn dropped_parameters_leave_their_heap_to_later_units() {
         };
         let info = [unit(&first), unit(&second)].concat();
         let mut text = super::Text::new(&strings, 0);
-        let debug = super::read_in(&info, &abbrev, &strings, &mut text);
+        let debug = super::read_in(&info, &abbrev, &strings, X64_PUSHED, &mut text);
         assert_eq!(debug.subprograms.len(), kept);
     }
 }

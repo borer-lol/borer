@@ -47,6 +47,17 @@ impl Isa {
             Isa::Rv(xlen) => xlen.bits(),
         }
     }
+
+    /// Returns how many bytes a call pushes, the return address on x86. The others
+    /// keep it in a register, so a function's stack pointer at entry is its
+    /// caller's.
+    #[must_use]
+    pub fn pushed_by_call(self) -> u32 {
+        match self {
+            Isa::X86 { bits } => bits / 8,
+            Isa::A64 | Isa::A32 | Isa::Rv(_) => 0,
+        }
+    }
 }
 
 /// A constant one operand of an instruction states, as its decoder reads

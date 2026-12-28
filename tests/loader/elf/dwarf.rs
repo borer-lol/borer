@@ -23,9 +23,24 @@ use borer_engine::program::Program;
 ///
 /// The image's bytes.
 fn scale(info: &[u8], abbrev: &[u8]) -> Vec<u8> {
+    image(EM_X86_64, info, abbrev)
+}
+
+/// Builds the image [`scale`] does, stating another machine.
+///
+/// # Arguments
+///
+/// * `machine` - `e_machine`.
+/// * `info` - `.debug_info`.
+/// * `abbrev` - `.debug_abbrev`.
+///
+/// # Returns
+///
+/// The image's bytes.
+fn image(machine: u16, info: &[u8], abbrev: &[u8]) -> Vec<u8> {
     elfgen::build(
         ET_EXEC,
-        EM_X86_64,
+        machine,
         0x1000,
         &[
             Sec::new(".text", PROGBITS, AX, 0x1000, TEXT.to_vec()),
@@ -69,4 +84,24 @@ fn a_regx_frame_base_names_the_frame_pointer() {
     let locals: Vec<_> = p.debug_functions.iter().map(|d| &d.locals).collect();
     assert_eq!(locals.len(), 1);
     assert_eq!(locals[0].get(&-0x10).map(String::as_str), Some("doubled"));
+}
+
+/// The architecture a file states decides how its slots are counted: at 8 below
+/// the caller's frame an arm64 function has a local, where x86-64 has the return
+/// address.
+///
+/// The compiled unit's frame base becomes `DW_OP_call_frame_cfa` (0x9c).
+#[test]
+fn a_caller_frame_base_counts_as_the_architecture_does() {
+    /// `EM_AARCH64`.
+    const EM_AARCH64: u16 = 183;
+    let mut info = INFO;
+    info[56] = 0x9c;
+    for (machine, slot) in [(EM_X86_64, None), (EM_AARCH64, Some(-0x08))] {
+        let bytes = image(machine, &info, &ABBREV);
+        let p = Program::from_bytes("cfa.elf".into(), bytes).expect("it loads");
+        assert_eq!(p.debug_functions.len(), 1);
+        let locals = &p.debug_functions[0].locals;
+        assert_eq!(locals.keys().copied().next(), slot, "{locals:?}");
+    }
 }

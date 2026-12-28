@@ -617,10 +617,8 @@ fn slot_at(text: &str, off: i64) -> anyhow::Result<VarKey> {
 /// * `program` - The loaded image.
 #[must_use]
 pub fn frame_base(program: &crate::program::Program) -> i64 {
-    match program.arch.isa() {
-        Some(crate::isa::Isa::X86 { bits }) => i64::from(bits / 8),
-        Some(crate::isa::Isa::A64 | crate::isa::Isa::A32 | crate::isa::Isa::Rv(_)) | None => 0,
-    }
+    let isa = program.arch.isa();
+    i64::from(isa.map_or(0, crate::isa::Isa::pushed_by_call))
 }
 
 /// Returns the stack word, the home space and the frame base's distance
