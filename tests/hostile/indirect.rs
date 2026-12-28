@@ -8,8 +8,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use borer_engine::analysis::decompile::export::{Library, export};
 use borer_engine::analysis::decompile::{answer_header, decompile};
-use borer_engine::analysis::render::{CANDIDATES_MAX, Census, Form, UNREAD_TABLE_NOTE, census};
+use borer_engine::analysis::render::{
+    CANDIDATES_MAX, Census, Form, UNREAD_TABLE_NOTE, census, certify_tsv, function_summary,
+};
 use borer_engine::analysis::vtables::ClassInfo;
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::headers::ExceptionHandler;
@@ -772,6 +775,50 @@ fn a_long_compact_unwind_table_is_read_to_its_end() {
     throwing(&mut p, 0x40);
     goes_on(&p, 0x40, false);
     assert_eq!(Analysis::compute(&p).throw_sites[&0x1040].len(), 1);
+}
+
+/// What is said of a function whose exception table was not read tells so:
+/// no grade vouches for its text, and the summary and the C export name it.
+///
+/// It is `mov eax, 1; ret`, whose text agrees with the binary on every input.
+#[test]
+fn a_function_with_an_unread_table_is_never_graded_as_agreeing() {
+    let _held = serial();
+    let o = Overlay::default();
+    let warned = UNREAD_TABLE_NOTE.trim_start_matches('/');
+    for unread in [false, true] {
+        let mut p = scoped(&4_097u32.to_le_bytes());
+        p.bytes[0x40..0x46].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]); // ASM: mov eax, 1; ret
+        p.entry = Some(0x1040);
+        if unread {
+            p.headers.exception_handlers = vec![ExceptionHandler {
+                function: 0x1040,
+                handler: 0x3000,
+                data: 0x10_0000,
+            }];
+        }
+        let a = Analysis::compute(&p);
+        let grade = if unread { "unchecked" } else { "agrees" };
+        let one = certify_tsv(&p, &a, &o, "0x1040,count=2").expect("an answer");
+        assert!(one.contains(&format!("\ngrade\t{grade}\t")), "{one}");
+        assert_eq!(one.contains(warned), unread, "{one}");
+        let page = certify_tsv(&p, &a, &o, "*,count=2").expect("a page");
+        assert!(page.contains(&format!("\t0x1040\t{grade}\t")), "{page}");
+        assert_eq!(
+            page.contains("\tits exception table was not read"),
+            unread,
+            "{page}"
+        );
+        let summary = function_summary(&p, &a, &o, 0x1040).expect("a function");
+        assert_eq!(summary.contains("throws:   unknown"), unread, "{summary}");
+        let mut text = String::new();
+        export(&p, &a, &o, Library::Include, None, &mut |part| {
+            text.push_str(part);
+            Ok(())
+        })
+        .expect("nothing fails");
+        assert_eq!(text.contains(UNREAD_TABLE_NOTE), unread, "{text}");
+    }
 }
 
 /// A declared start after one call of a function whose scope table was not
