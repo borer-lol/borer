@@ -437,7 +437,7 @@ fn a_repeated_typedef_of_an_unnamed_structure_is_charged_for_its_name() {
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x0e, 0x49, 0x13, 0x00, 0x00, 0x02, 0x13, 0x00, 0x00, 0x00, 0x00,
     ];
-    let name = "n".repeat(4000);
+    let name = "n".repeat(250);
     let text = format!("{name}\0");
     let strings = Strings {
         text: text.as_bytes(),
