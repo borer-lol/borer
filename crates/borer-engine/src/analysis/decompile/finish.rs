@@ -1454,12 +1454,8 @@ pub(super) fn pick_path<'a>(
 ///
 /// * `text` - A decompilation or one line of it.
 pub(super) fn compares_zero(text: &str) -> bool {
-    ["==", "!="].iter().any(|sign| {
-        text.match_indices(*sign).any(|(at, _)| {
-            let (before, after) = (text.get(..at), text.get(at + sign.len()..));
-            before.is_some_and(|b| b.trim_end().ends_with('0'))
-                || after.is_some_and(|a| a.trim_start().starts_with('0'))
-        })
+    compares(text, |left, right| {
+        left.ends_with('0') || right.starts_with('0')
     })
 }
 

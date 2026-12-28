@@ -15,6 +15,8 @@
 //! a parameter, and a variable no evidence names keeps its number. Names
 //! are spelling: no line reads anything else for them.
 
+use std::borrow::Cow;
+
 use super::lexer::{Lex, Line};
 use super::vars::source::written;
 use super::vars::{Parts, declaration, is_var_name, parts};
@@ -399,6 +401,32 @@ pub(super) fn whole_read(l: &Line<'_>, k: usize) -> bool {
     before && after && !negative && !prev_cmp
 }
 
+/// Tells whether a comment may open inside a line, where the tokens beside it
+/// are not beside each other in the text.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+fn holds_comment(line: &str) -> bool {
+    line.split('/').skip(1).any(|rest| rest.starts_with('*'))
+}
+
+/// Tells whether a line may pass a number or a named constant as a whole
+/// argument, as every line [`name_constants`] rewrites does.
+///
+/// # Arguments
+///
+/// * `line` - The line. One with a comment inside may always.
+fn passes_constant(line: &str) -> bool {
+    let whole = |(at, _): (usize, &str)| {
+        let argument = line.get(at + 1..).unwrap_or("").trim_start();
+        let rest = argument.trim_start_matches(is_ident_char).trim_start();
+        argument.starts_with(|c: char| c.is_ascii_digit() || c.is_ascii_uppercase())
+            && rest.starts_with([')', ','])
+    };
+    line.match_indices(['(', ',']).any(whole) || holds_comment(line)
+}
+
 /// Names the constants a declared API takes by the group its parameter
 /// gives them, where the text spells a number or a guess.
 ///
@@ -421,12 +449,12 @@ pub(super) fn whole_read(l: &Line<'_>, k: usize) -> bool {
 /// The text with the constants named, or `None` when none changes.
 fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<String> {
     let mut changed = false;
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut in_body = false;
     for line in text.lines() {
-        if !in_body || !line.contains('(') {
+        if !in_body || !passes_constant(line) {
             in_body |= line.trim().is_empty();
-            out.push(line.to_owned());
+            out.push(Cow::Borrowed(line));
             continue;
         }
         let l = Line::of(line);
@@ -472,10 +500,10 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
                 edits.push((tok.at, tok.end, n));
             }
         }
-        let mut s = line.to_owned();
+        let mut s = Cow::Borrowed(line);
         for (at, end, with) in edits.into_iter().rev() {
             if s.get(at..end).is_some() {
-                s.replace_range(at..end, &with);
+                s.to_mut().replace_range(at..end, &with);
                 changed = true;
             }
         }
@@ -485,6 +513,18 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
         return None;
     }
     Some(rejoin(&out, text))
+}
+
+/// Tells whether a line may compare a call with zero, as every line
+/// [`bool_tests`] rewrites does.
+///
+/// # Arguments
+///
+/// * `line` - The line. One with a comment inside may always.
+fn tests_call(line: &str) -> bool {
+    compares(line, |left, right| {
+        left.ends_with(')') && right.starts_with('0')
+    }) || holds_comment(line)
 }
 
 /// Spells the test of a call that answers yes or no (a declared `BOOL`,
@@ -505,14 +545,14 @@ fn name_constants(text: &str, word: u8, formats: &[BinaryFormat]) -> Option<Stri
 /// The text respelled, or `None` when it holds no such test.
 fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
     let mut changed = false;
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     for line in text.lines() {
         let t = line.trim_start();
         let cond = ["if (", "} else if (", "while (", "} while ("]
             .iter()
             .any(|p| t.starts_with(p));
-        if !cond {
-            out.push(line.to_owned());
+        if !cond || !tests_call(line) {
+            out.push(Cow::Borrowed(line));
             continue;
         }
         let l = Line::of(line);
@@ -545,7 +585,7 @@ fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
             }
         }
         if edits.is_empty() {
-            out.push(line.to_owned());
+            out.push(Cow::Borrowed(line));
             continue;
         }
         changed = true;
@@ -556,7 +596,7 @@ fn bool_tests(text: &str, formats: &[BinaryFormat]) -> Option<String> {
                 s.replace_range(at..end, with);
             }
         }
-        out.push(s);
+        out.push(Cow::Owned(s));
     }
     if !changed {
         return None;
@@ -637,6 +677,9 @@ fn names<'t>(
     };
     offer_names(decls, lines, formats, &mut offer);
     let counters = loop_counters(lines, sole_local);
+    if counters.is_empty() && vars.values().all(Option::is_none) {
+        return BTreeMap::new();
+    }
     let mut taken = taken_names(head, lines);
     let mut order: Vec<(usize, &str)> = vars
         .iter()
@@ -865,7 +908,8 @@ fn loop_counters<'t>(lines: &[Line<'t>], sole_local: Option<&str>) -> Vec<(&'t s
 )]
 mod tests {
     use super::{
-        ANY_FORMAT, Line, loop_counters, name_vars, parts, retype, type_and_name, written,
+        ANY_FORMAT, Lex, Line, argument_of, loop_counters, name_vars, parts, passes_constant,
+        retype, tests_call, type_and_name, written,
     };
     use crate::analysis::decompile::line::word_positions;
     use crate::analysis::decompile::verify::Rng;
@@ -926,6 +970,36 @@ mod tests {
         );
         let unknown = name_vars(&t, WORD, None);
         assert!(unknown.contains("MaxCharCount"), "{unknown}");
+    }
+
+    /// A line the constant and the truth rewrites leave unread holds no
+    /// token either would write: no number or named constant that is a whole
+    /// argument, and no closing parenthesis compared with zero.
+    #[test]
+    fn a_line_left_unread_holds_nothing_to_respell() {
+        const PIECES: [&str; 18] = [
+            "f", "(", ")", "(", ")", ",", " ", "0", "0x10", "-", "E_FAIL", "a1", "==", "!=", "[",
+            "\"s(0)\"", "/* 1 */", "&&",
+        ];
+        let mut rng = Rng(0x756e_7265);
+        let (mut constants, mut calls) = (0, 0);
+        for _ in 0..20_000 {
+            let line: String = (0..1 + rng.below(12)).map(|_| rng.pick(&PIECES)).collect();
+            let l = Line::of(&line);
+            let passed = (0..l.toks.len()).any(|k| {
+                let constant = l.toks[k].lex == Lex::Number || l.word(k) == "E_FAIL";
+                constant && argument_of(&l, k).is_some()
+            });
+            let tested = (0..l.toks.len()).any(|k| {
+                let compared = l.is(k + 1, "==") || l.is(k + 1, "!=");
+                l.is(k, ")") && compared && l.word(k + 2) == "0"
+            });
+            assert!(passes_constant(&line) || !passed, "{line}");
+            assert!(tests_call(&line) || !tested, "{line}");
+            constants += usize::from(passed);
+            calls += usize::from(tested);
+        }
+        assert!(constants > 100 && calls > 100, "{constants} {calls}");
     }
 
     /// The lines the naming reads after the typing are those of the typed

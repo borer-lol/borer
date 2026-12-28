@@ -25,6 +25,25 @@ pub(super) fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Tells whether a text holds an `==` or `!=` with the sides asked for.
+///
+/// # Arguments
+///
+/// * `text` - The text.
+/// * `sides` - Whether the text before a sign, no space at its end, and the
+///   text after it, no space at its start, are what the caller looks for.
+pub(super) fn compares(text: &str, sides: impl Fn(&str, &str) -> bool) -> bool {
+    ["==", "!="].iter().any(|sign| {
+        text.match_indices(*sign).any(|(at, _)| {
+            let (left, right) = (text.get(..at), text.get(at + sign.len()..));
+            sides(
+                left.unwrap_or("").trim_end(),
+                right.unwrap_or("").trim_start(),
+            )
+        })
+    })
+}
+
 /// Tells whether a word is one identifier: non-empty, identifier
 /// characters only.
 ///
