@@ -15,6 +15,7 @@
 
 use std::fmt::Write as _;
 
+use super::decompile::line::ends_in_assignment;
 use super::encode::{Encoding, compact_writes, encoding_through, literal, strip_casts};
 use super::schema::{
     Call, Field, calls_in_order, compact_fields, declared_names, ident_char, is_call_of, reads_in,
@@ -280,11 +281,10 @@ fn opcode_read<'c>(
                 .split(' ')
                 .next()
                 .unwrap_or_default();
-            let compound = op.len() >= 2 && op.ends_with('=') && op != "==";
             lhs.trim_start_matches(['+', '-'])
                 .trim_end_matches(['+', '-'])
                 == var
-                && (compound || op == "=" || lhs != var)
+                && (ends_in_assignment(op) || lhs != var)
         };
         let i = (at.saturating_sub(READ_BACK)..at).rev().find(|&i| {
             changes(lines[i])

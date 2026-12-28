@@ -1153,9 +1153,7 @@ impl<'t> Caller<'t> {
                 |at, w, n| {
                     out.arities.entry(w).or_default().push(n);
                     let before = code[start..at].trim_end();
-                    let assigned = before.ends_with('=')
-                        && !["==", "!=", "<=", ">="].iter().any(|o| before.ends_with(o));
-                    if assigned || before == "return" {
+                    if ends_in_assignment(before) || before == "return" {
                         out.read.insert(w);
                     }
                     let whole = matching_paren(code, at + w.len())

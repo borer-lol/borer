@@ -272,11 +272,8 @@ fn a_wide_product_of_narrow_parameters_stays_wide() {
         .lines()
         .find(|l| l.starts_with("return "))
         .unwrap_or_default();
-    assert!(body.contains("(int64_t)a1"), "{text}");
-    assert!(
-        !body.contains("a2 * a1") && !body.contains("a1 * a2"),
-        "{text}"
-    );
+    assert!(text.contains("(int32_t a1, uint32_t a2, "), "{text}");
+    assert!(body.starts_with("return (uint64_t)a2 * a1 - "), "{text}");
 }
 
 /// `h_dist2` at `-O0` (x86-64 ELF): `float dx = x2 - x1, dy = y2 - y1;

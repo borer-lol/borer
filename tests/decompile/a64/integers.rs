@@ -201,10 +201,8 @@ fn arm64_w_writes_mask_only_where_a_whole_read_needs_it() {
     let wsum = decompile(&p, &a, &o, BASE3).expect("decompiles");
     assert!(!wsum.contains("0xffffffff"), "{wsum}");
     let widx = decompile(&p, &a, &o, BASE3 + 0x1c).expect("decompiles");
-    assert!(
-        widx.contains("0xffffffff") || widx.contains("(uint32_t)"),
-        "{widx}"
-    );
+    assert!(widx.contains("widx(uint32_t a1, "), "{widx}");
+    assert!(widx.contains("[a1 + 1]"), "{widx}");
     for off in [0, 0x1c] {
         let r = replay_function(&p, &a, BASE3 + off, 1);
         assert!(r.checked > 0, "+{off:#x}: {}", replay_tsv(&r));
@@ -536,6 +534,21 @@ fn a_bit_reversal_is_rbit() {
     }
 }
 
+/// `rbit` and `cls` of a whole register a `w` write filled work on 64 bits,
+/// so the 32-bit parameter is cast: its type chooses the helper.
+#[test]
+fn a_dword_reversed_or_counted_in_64_bits_is_cast() {
+    for (word, call) in [
+        (0xdac0_0020, "rbit((uint64_t)a1)"), // ASM: rbit x0,x1
+        (0xdac0_1420, "cls((uint64_t)a1)"),  // ASM: cls x0,x1
+    ] {
+        // ASM: mov w1,w0; the word; ret
+        let (_, _, text) = decompiled_words(&[0x2a00_03e1, word, 0xd65f_03c0]);
+        assert!(text.contains("uint32_t a1"), "{text}");
+        assert!(text.contains(call), "{text}");
+    }
+}
+
 /// `rev32` prints as `rev32`, not `__rev32`. It is the 64-bit instruction:
 /// each word's bytes swap, and the whole register is not one `bswap`.
 #[test]
@@ -680,7 +693,8 @@ fn arm64_lane_operations_are_c_over_vector_types() {
         "typedef uint16_t u16x8 __attribute__((vector_size(16), aligned(1)));",
         "*(u8x16*)a1 == *(u8x16*)(a1 + 16)",
         "__builtin_convertvector(",
-        "(u32x4){0} + (uint32_t)a3",
+        "uint32_t a2, uint32_t a3)",
+        "(u32x4){0} + a3",
         "(u64x2){0} + (uint64_t)0x100000001",
         ")[5]",
         "(uint16_t)(",

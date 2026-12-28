@@ -2,6 +2,47 @@
 //! lines and the declarations before the first blank line.
 
 use super::*;
+use crate::analysis::decompile::fields::read_layouts;
+
+/// The key [`Types`] holds the result type under, which names no variable.
+pub(in crate::analysis::decompile) const RESULT: &str = "return";
+
+/// The type of each name a header declares, each `base->field` its layout
+/// lines size, and the function's result.
+pub(in crate::analysis::decompile) type Types = BTreeMap<String, CTy>;
+
+/// Reads the types a text's header gives.
+///
+/// # Arguments
+///
+/// * `text` - A decompiled function.
+/// * `word` - The machine word in bits.
+///
+/// # Errors
+///
+/// When a declaration does not read.
+pub(in crate::analysis::decompile) fn types(text: &str, word: u8) -> Result<Types, String> {
+    let (all, body) = lines(text);
+    let head = all.get(..body).unwrap_or_default();
+    let mut out = Types::new();
+    let read = header(head, word)?;
+    for (name, ty, _) in &read.declared {
+        let array = read.arrays.contains(name);
+        out.insert(name.clone(), if array { ty.to() } else { *ty });
+    }
+    for (base, fields) in read_layouts(head) {
+        for (off, width) in fields {
+            let below = if off < 0 { "neg" } else { "" };
+            let field = format!("{base}->field_{below}{:#x}", off.unsigned_abs());
+            out.insert(field, width.ty);
+        }
+    }
+    if let Ok(signature) = printed(text, word) {
+        out.extend(signature.params);
+        out.extend(signature.ret.map(|ty| (RESULT.to_owned(), ty)));
+    }
+    Ok(out)
+}
 
 /// Returns a text's lines with each definition the header holds (a
 /// struct, a helper) blanked to a comment, and where the body starts: past
@@ -56,7 +97,7 @@ pub(in crate::analysis::decompile) struct Header {
 /// When a declaration does not tokenize.
 pub(in crate::analysis::decompile) fn header(lines: &[&str], word: u8) -> Result<Header, String> {
     let mut h = Header::default();
-    for (base, fields) in crate::analysis::decompile::fields::read_layouts(lines) {
+    for (base, fields) in read_layouts(lines) {
         let fields: FxHashMap<u64, CTy> = fields
             .into_iter()
             .filter_map(|(off, w)| Some((u64::try_from(off).ok()?, w.ty)))

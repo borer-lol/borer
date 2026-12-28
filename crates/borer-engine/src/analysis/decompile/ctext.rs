@@ -640,7 +640,7 @@ fn number(lit: &str) -> Result<Tok, String> {
 ///
 /// * `toks` - The tokens.
 /// * `open` - The index of the `(`.
-pub(super) fn closing(toks: &[Tok], open: usize) -> Option<usize> {
+fn closing(toks: &[Tok], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (k, t) in toks.iter().enumerate().skip(open) {
         match t {

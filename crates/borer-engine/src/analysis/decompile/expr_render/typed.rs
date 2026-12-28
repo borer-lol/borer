@@ -5,7 +5,7 @@
 //! operand the text casts.
 
 use super::super::conversions::{
-    ALL_BITS, INT, Typed, UINT, agreeing, bit_length, computed_in, fits, result,
+    ALL_BITS, COUNT_BITS, INT, Typed, UINT, agreeing, bit_length, computed_in, fits, result,
 };
 use super::super::ctext::{Base, Bin, CTy, literal_type};
 use super::super::globals;
@@ -115,13 +115,10 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
                 (Some(_), _) => Typed::whole(unsigned_cast(x, x_typed)),
             }
         }
-        Expr::Helper(h, args) => match h.yields() {
-            Yields::Unsigned(bits) => unsigned(bits),
-            Yields::Word { signed } => Typed::whole(CTy::int(word, signed)),
-            Yields::Arg => args
-                .first()
-                .map_or(unsigned(word), |a| Typed::whole(typed(a, true, n).ty)),
-        },
+        Expr::Helper(h, args) => {
+            let first = || args.first().map(|a| typed(a, true, n).ty);
+            Typed::whole(h.yields().ty(word, first))
+        }
         Expr::Bin(op, l, r) => {
             let Some(bin) = spelled(*op) else {
                 return match op.helper().map(Helper::yields) {
@@ -146,9 +143,6 @@ pub(in crate::analysis::decompile) fn typed(e: &Expr, wide: bool, n: Option<&Nam
         }
     }
 }
-
-/// The most bits a count or a position of the bits of a 64-bit value takes.
-const COUNT_BITS: u8 = 7;
 
 /// Returns any unsigned integer of a width.
 ///

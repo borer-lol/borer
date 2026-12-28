@@ -16,6 +16,8 @@ pub(super) const INT: CTy = CTy::int(32, true);
 pub(super) const UINT: CTy = CTy::int(32, false);
 /// The bits two results agree on when every bit is the same.
 pub(super) const ALL_BITS: u8 = 64;
+/// The most bits a count or a position of the bits of a 64-bit value takes.
+pub(super) const COUNT_BITS: u8 = 7;
 
 /// A value of the text: the type C gives it, and the range it may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +253,42 @@ pub(super) fn fits(op: Bin, ty: CTy, l: Typed, r: Typed) -> bool {
     holds(ty, exact(op, l, r))
 }
 
+/// Tells whether `l op r` may leave the range of a signed type, which C
+/// leaves undefined.
+///
+/// # Arguments
+///
+/// * `op` - The operator.
+/// * `ty` - The type it is computed in.
+/// * `l` - The left operand.
+/// * `r` - The right operand.
+pub(super) fn overflows(op: Bin, ty: CTy, l: Typed, r: Typed) -> bool {
+    let (bits, _) = exact(op, l, r);
+    !ty.is_ptr() && matches!(ty.base, Base::Int(width, true) if bits >= width)
+}
+
+/// Returns the type of a sum or a difference with a pointer in it: the
+/// pointer's, or the signed word between two.
+///
+/// # Arguments
+///
+/// * `op` - The operator.
+/// * `l` - The left operand's type, if known.
+/// * `r` - The right operand's.
+/// * `word` - The machine word in bits.
+///
+/// # Returns
+///
+/// The type, or `None` for any other operation.
+pub(super) fn moved(op: Bin, l: Option<CTy>, r: Option<CTy>, word: u8) -> Option<CTy> {
+    let pointer = |ty: Option<CTy>| ty.filter(|ty| ty.is_ptr());
+    match (op, pointer(l), pointer(r)) {
+        (Bin::Sub, Some(_), Some(_)) => Some(CTy::int(word, true)),
+        (Bin::Add | Bin::Sub, Some(ty), None) | (Bin::Add, None, Some(ty)) => Some(ty),
+        _ => None,
+    }
+}
+
 /// Returns on how many low bits `l op r` is what it is in the type `was`.
 ///
 /// That is [`ALL_BITS`] when both are the same value, and 0 when nothing is
@@ -337,12 +375,7 @@ pub(super) fn type_of(
         Ast::Bin(Bin::Shl | Bin::Shr, x, _) => of(x)?.promote(word),
         Ast::Bin(op, l, r) => {
             let (l, r) = (of(l), of(r));
-            let pointer = |ty: Option<CTy>| ty.filter(|ty| ty.is_ptr());
-            match (op, pointer(l), pointer(r)) {
-                (Bin::Sub, Some(_), Some(_)) => CTy::int(word, true),
-                (Bin::Add | Bin::Sub, Some(ty), None) | (Bin::Add, None, Some(ty)) => ty,
-                _ => l?.common(r?, word),
-            }
+            moved(*op, l, r, word).or_else(|| Some(l?.common(r?, word)))?
         }
         Ast::Pick(c, middle, other) => {
             let (l, r) = (of(middle.as_deref().unwrap_or(c))?, of(other)?);

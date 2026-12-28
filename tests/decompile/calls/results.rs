@@ -1168,3 +1168,65 @@ fn a_cut_load_through_a_dword_sum_keeps_its_mask() {
     let (_, after) = load.split_once(')').unwrap_or_default();
     assert!(after.starts_with(" & 0xffffffff"), "{text}");
 }
+
+/// The remainder of a dword sum scales in 64 bits as an index does, though
+/// the sum it is added to is 64 bits wide.
+#[test]
+fn a_dword_sum_s_remainder_scales_in_64_bits() {
+    let code = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x41, 0x89, 0x01, // ASM: mov [r9],eax
+        0xff, 0xc0, // ASM: inc eax
+        0x4c, 0x8b, 0xd2, // ASM: mov r10,rdx
+        0x33, 0xd2, // ASM: xor edx,edx
+        0x41, 0xf7, 0xf0, // ASM: div r8d
+        0x49, 0x8d, 0x04, 0xd2, // ASM: lea rax,[r10+rdx*8]
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(var1 + 1) % (uint64_t)a3 * 8"), "{text}");
+}
+
+/// The remainder of two dword arguments scales in 64 bits as an index does.
+#[test]
+fn a_dword_remainder_scales_in_64_bits() {
+    let code = [
+        0x8b, 0xc2, // ASM: mov eax,edx
+        0x33, 0xd2, // ASM: xor edx,edx
+        0x41, 0xf7, 0xf0, // ASM: div r8d
+        0x48, 0x8d, 0x04, 0xd1, // ASM: lea rax,[rcx+rdx*8]
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("a1 + a2 % (uint64_t)a3 * 8"), "{text}");
+}
+
+/// A constant taken from a small remainder of a dword borrows from the upper
+/// half, where C's difference of a `uint32_t` wraps at 32 bits.
+#[test]
+fn a_dword_remainder_less_a_constant_borrows_in_64_bits() {
+    let code = [
+        0x8b, 0xc1, // ASM: mov eax,ecx
+        0x33, 0xd2, // ASM: xor edx,edx
+        0x41, 0xb8, 0x0a, 0x00, 0x00, 0x00, // ASM: mov r8d,10
+        0x41, 0xf7, 0xf0, // ASM: div r8d
+        0x48, 0x8d, 0x42, 0xfb, // ASM: lea rax,[rdx-5]
+        0xc3, // ASM: ret
+    ];
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("(uint64_t)a1 % 10 - 5"), "{text}");
+}
+
+/// The upper half of a dword sum is zero, where C leaves a `uint32_t` sum
+/// shifted right by 32 undefined.
+#[test]
+fn a_dword_sum_shifted_right_by_its_width_is_shifted_in_64_bits() {
+    let code = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x89, 0x02, // ASM: mov [rdx],eax
+        0xff, 0xc0, // ASM: inc eax
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax,32
+        0xc3, // ASM: ret
+    ];
+    runs_agree(&program64(&code), 0x1_4000_1000);
+}

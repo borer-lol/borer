@@ -290,7 +290,15 @@ fn unwrapping_a_variable_keeps_call_parentheses() {
         "x = sub_1020(rax) + rax;"
     );
     assert_eq!(
-        super::strip_width("return sub_1020(rax & 0xff);", "rax", &[], Some(8)),
+        super::strip_width(
+            "return sub_1020(rax & 0xff);",
+            &[super::Narrow {
+                name: "rax",
+                ty: "uint8_t",
+                was: None,
+            }],
+            &super::Declared::read(&[], 64)
+        ),
         "return sub_1020(rax);"
     );
 }

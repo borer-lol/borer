@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
+use super::ctext::CTy;
 use super::expr::{Expr, Op, UnOp, fold, mask_bits, sext, unary};
 use super::expr::{
     abs_bits, align_up_bits, cls_bits, midpoint_bits, rbit_bits, rev16_bits, rev32_bits, rint_bits,
@@ -182,6 +183,22 @@ pub(super) enum Yields {
     },
     /// The type of the first argument.
     Arg,
+}
+
+impl Yields {
+    /// Returns the type at a machine word.
+    ///
+    /// # Arguments
+    ///
+    /// * `word` - The word in bits.
+    /// * `first` - Returns the type of the first argument, if there is one.
+    pub(super) fn ty(self, word: u8, first: impl FnOnce() -> Option<CTy>) -> CTy {
+        match self {
+            Self::Unsigned(bits) => CTy::int(bits, false),
+            Self::Word { signed } => CTy::int(word, signed),
+            Self::Arg => first().unwrap_or(CTy::int(word, false)),
+        }
+    }
 }
 
 /// The widths a sized helper has, narrowest first.

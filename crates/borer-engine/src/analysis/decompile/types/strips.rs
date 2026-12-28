@@ -1,0 +1,477 @@
+//! The casts and masks a variable's declared type makes redundant, found in a
+//! line and taken out of it.
+
+use std::ops::Range;
+
+use super::super::kept::{Fate, Wide};
+use super::super::lexer::Line;
+use super::*;
+
+/// A variable whose narrow type makes casts and a mask of it redundant
+/// ([`narrow_type`]), or a word whose casts to it are.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::analysis::decompile) struct Narrow<'t> {
+    /// Its name.
+    pub(in crate::analysis::decompile) name: &'t str,
+    /// Its type.
+    pub(in crate::analysis::decompile) ty: &'t str,
+    /// The wider type the text took it for so far, if it is new to its narrow
+    /// one: then every read of it is judged.
+    pub(in crate::analysis::decompile) was: Option<Wide>,
+}
+
+/// Removes variables' redundant casts and masks from a line, and the
+/// parentheses left around a bare name.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `variables` - The variables.
+/// * `declared` - The function's types.
+pub(in crate::analysis::decompile) fn strip_width(
+    line: &str,
+    variables: &[Narrow<'_>],
+    declared: &Declared,
+) -> String {
+    let stripped = strip_casts(line, variables, declared);
+    (variables.iter()).fold(stripped, |line, var| unwrap_parens(&line, var.name))
+}
+
+/// Removes variables' redundant casts and masks from a line.
+///
+/// A narrow type computes in `int` or `unsigned int` where the masked or
+/// extended value computed in the machine's 64 bits: `(a2 & 0xffffffff) <<
+/// 0xa` keeps the bits shifted past 32, `a2 << 0xa` of a `uint32_t` loses
+/// them. Where the line takes such a bit ([`fates`]) the variable is cast to
+/// the machine's word instead, and in a line that does not read too. A cast of
+/// a masked sum the variable is in goes before one of the variable where the
+/// line is shorter for it.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `variables` - The variables.
+/// * `declared` - The function's types.
+pub(super) fn strip_casts(line: &str, variables: &[Narrow<'_>], declared: &Declared) -> String {
+    let code = line.contains(['"', '\'', '/']).then(|| Line::of(line));
+    let mut found: Vec<Strip<'_>> = (variables.iter())
+        .flat_map(|v| strips(line, code.as_ref(), *v, declared.word))
+        .collect();
+    found.sort_by_key(|strip| strip.span.start);
+    let mut end = 0;
+    found.retain(|strip| {
+        let free = strip.span.start >= end;
+        if free {
+            end = strip.span.end;
+        }
+        free
+    });
+    let fates = decided(line, &found, declared);
+    let names = written(line, &found, &fates);
+    let cast: Vec<usize> = (found.iter().zip(&fates))
+        .filter(|(strip, fate)| strip.group.is_none() && fate.is_some_and(|f| f.cast.is_some()))
+        .map(|(strip, _)| strip.span.start)
+        .collect();
+    if cast.is_empty() {
+        return names;
+    }
+    let mut groups = masked_groups(line, declared);
+    groups.retain(|Group { start, mask, .. }| {
+        let apart =
+            |strip: &Strip<'_>| strip.span.end <= mask.start || mask.end <= strip.span.start;
+        cast.iter().any(|at| (*start..mask.start).contains(at)) && found.iter().all(apart)
+    });
+    if groups.is_empty() {
+        return names;
+    }
+    found.extend(groups.into_iter().map(Strip::of_group));
+    found.sort_by_key(|strip| strip.span.start);
+    let grouped = written(line, &found, &decided(line, &found, declared));
+    if grouped.len() < names.len() {
+        grouped
+    } else {
+        names
+    }
+}
+
+/// Drops each 32-bit mask of a value C computes as an `unsigned int`, and the
+/// parentheses that only held it together: a pair around it, an index's, or an
+/// assigned value's.
+///
+/// Where the line takes bits C drops ([`fates`]) the value is cast:
+/// `((v + 1) & 0xffffffff) * 2` is `(uint64_t)(v + 1) * 2`.
+///
+/// # Arguments
+///
+/// * `line` - One line of the text.
+/// * `declared` - The function's types.
+pub(super) fn drop_unsigned_masks(line: &str, declared: &Declared) -> String {
+    let groups = masked_groups(line, declared).into_iter();
+    let groups: Vec<Strip<'_>> = groups.map(Strip::of_group).collect();
+    written(line, &groups, &decided(line, &groups, declared))
+}
+
+/// Decides what becomes of each place of a line ([`fates`]).
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `strips` - The places, in the line's order.
+/// * `declared` - The function's types.
+///
+/// # Returns
+///
+/// One answer for each, `None` where the value stays as it is.
+fn decided(line: &str, strips: &[Strip<'_>], declared: &Declared) -> Vec<Option<Fate>> {
+    let cuts: Vec<Cut<'_>> = strips.iter().filter_map(|s| s.cut.clone()).collect();
+    let mut fates = fates(line, &cuts, declared).into_iter();
+    let fate = |strip: &Strip<'_>| strip.cut.as_ref().and_then(|_| fates.next());
+    strips.iter().map(fate).collect()
+}
+
+/// Returns a line with each of its places rewritten.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `strips` - The places, in the line's order.
+/// * `fates` - What becomes of each ([`decided`]).
+fn written(line: &str, strips: &[Strip<'_>], fates: &[Option<Fate>]) -> String {
+    let mut edits: Vec<Edit<'_>> = Vec::new();
+    for (strip, fate) in strips.iter().zip(fates) {
+        if let (Some(group), Some(fate)) = (&strip.group, fate) {
+            group.rewrite(line, *fate, &mut edits);
+        } else {
+            let Range { start, end } = strip.span;
+            let cast = fate.and_then(|fate| fate.cast);
+            edits.extend(cast.map(|cast| (start, start, cast)));
+            edits.push((start, end, strip.text));
+        }
+    }
+    edits.sort_unstable();
+    edits.dedup();
+    let mut out = String::with_capacity(line.len());
+    let mut from = 0;
+    for (start, end, text) in edits {
+        out.push_str(line.get(from..start).unwrap_or(""));
+        out.push_str(text);
+        from = end;
+    }
+    out.push_str(line.get(from..).unwrap_or(""));
+    out
+}
+
+/// What follows a parenthesized value cut to 32 bits.
+pub(super) const MASKED_GROUP: &str = ") & 0xffffffff";
+
+/// A change of a line: the bytes from the first place to the second, and the
+/// text they become.
+type Edit<'t> = (usize, usize, &'t str);
+
+/// A value of a line under a 32-bit mask.
+#[derive(Debug, Clone)]
+struct Group {
+    /// Where it starts, a `~` or a `-` in front of it included.
+    start: usize,
+    /// Where its own parentheses open and close, if it has any.
+    parens: Option<(usize, usize)>,
+    /// The bytes of the mask.
+    mask: Range<usize>,
+}
+
+impl Group {
+    /// Casts the value or drops its mask, as decided, with the parentheses that
+    /// only held the two together.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line.
+    /// * `fate` - What becomes of the mask.
+    /// * `edits` - Receives the changes.
+    fn rewrite(&self, line: &str, fate: Fate, edits: &mut Vec<Edit<'_>>) {
+        edits.extend(fate.cast.map(|cast| (self.start, self.start, cast)));
+        if fate.stays {
+            return;
+        }
+        edits.push((self.mask.start, self.mask.end, ""));
+        let cast = fate.cast.is_some();
+        let bare = (self.parens).filter(|&(open, _)| !cast && open == self.start);
+        let (mut o, mut c) = (self.start, self.mask.end);
+        while o > 0 {
+            let head = line.get(..o - 1).unwrap_or("");
+            match (line.get(o - 1..o), line.get(c..c + 1), bare) {
+                (Some("("), Some(")"), _) if bare.is_some() || cast && !needs_parens(head) => {
+                    edits.extend([(o - 1, o, ""), (c, c + 1, "")]);
+                    o -= 1;
+                    c += 1;
+                }
+                (Some(before), Some(after), Some((open, close)))
+                    if before == "[" && after == "]"
+                        || before == " "
+                            && ends_in_assignment(head)
+                            && matches!(after, ";" | ")" | ",") =>
+                {
+                    edits.extend([(open, open + 1, ""), (close, close + 1, "")]);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Finds the values of a line that a 32-bit mask cuts and that name something
+/// narrow: any other is as the text computed it from the start.
+///
+/// Parentheses that are a call's, or whose value a cast or a load takes first
+/// (`*(int16_t*)(v + 4) & 0xffffffff`), are not what the mask cuts
+/// ([`starts_operand`]). A line past [`LINE_MAX`] has none.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `declared` - The function's types.
+fn masked_groups(line: &str, declared: &Declared) -> Vec<Group> {
+    let mut groups = Vec::new();
+    if line.len() > LINE_MAX {
+        return groups;
+    }
+    for (at, _) in line.match_indices(MASKED_GROUP) {
+        let end = at + MASKED_GROUP.len();
+        let longer = line.as_bytes().get(end).is_some_and(u8::is_ascii_hexdigit);
+        let Some(open) = opening_paren(line, at).filter(|_| !longer) else {
+            continue;
+        };
+        let head = line.get(..open).unwrap_or("");
+        let head = head.trim_end_matches(['~', '-']);
+        let mut names = tokens(line.get(open..at).unwrap_or(""));
+        if starts_operand(head) && names.any(|name| declared.narrow(name)) {
+            groups.push(Group {
+                start: head.len(),
+                parens: Some((open, at)),
+                mask: at + 1..end,
+            });
+        }
+    }
+    groups
+}
+
+/// A place of a line that loses a variable's cast or mask.
+#[derive(Debug)]
+struct Strip<'t> {
+    /// The bytes replaced.
+    span: Range<usize>,
+    /// What replaces them: the name, or nothing for a mask alone.
+    text: &'t str,
+    /// What the line must be read for, `None` where the value stays as it is.
+    cut: Option<Cut<'t>>,
+    /// The value the mask cuts, where the place is the mask of a group.
+    group: Option<Group>,
+}
+
+impl Strip<'_> {
+    /// Returns the place of a group's mask.
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group.
+    fn of_group(group: Group) -> Self {
+        Self {
+            span: group.mask.clone(),
+            text: "",
+            cut: Some(Cut {
+                span: group.mask.clone(),
+                operand: Operand::Group,
+            }),
+            group: Some(group),
+        }
+    }
+}
+
+/// Extends the place of a value over the casts in front of it, and over the
+/// parentheses between them.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `span` - The value's bytes.
+/// * `casts` - The casts taken.
+///
+/// # Returns
+///
+/// The bytes, and the outermost cast taken, if any.
+fn cast_around<'t>(
+    line: &str,
+    mut span: Range<usize>,
+    casts: &[&'t str],
+) -> (Range<usize>, Option<&'t str>) {
+    let mut outermost = None;
+    loop {
+        let head = line.get(..span.start).unwrap_or("");
+        let closed = line.get(span.end..).is_some_and(|t| t.starts_with(')'));
+        let ends = |head: &str| casts.iter().copied().find(|cast| head.ends_with(cast));
+        let wrapped = head.strip_suffix('(').filter(|_| closed).and_then(ends);
+        let Some(cast) = wrapped.or_else(|| ends(head)) else {
+            return (span, outermost);
+        };
+        let paren = usize::from(wrapped.is_some());
+        span = span.start - cast.len() - paren..span.end + paren;
+        outermost = Some(cast);
+    }
+}
+
+/// Finds one variable's redundant casts and masks in a line, a stack of them
+/// too, and its bare reads where the text took it for a word.
+///
+/// A mask's own grouping parentheses go with it unless the text before
+/// needs them ([`needs_parens`]). `(float)(a1 & 0xffffffff)` becomes
+/// `(float)a1`. `foo(a1 & 0xffffffff)`, `(*var1)(a1 & 0xffffffff)` and
+/// `switch (a1 & 0xffff)` keep their parentheses.
+/// Any other parentheses stay for [`unwrap_parens`]. A mask of something
+/// the line makes of the name stays ([`masks_the_name`]), and so does one its
+/// type does not make redundant: `a1 & 0xffffffff` of an `int32_t`. The mask of
+/// `~a1` is judged beside the name.
+/// A name inside a literal or a comment is no read, and neither is a field of
+/// that name.
+///
+/// Equality with a constant other than zero keeps its width cast: that
+/// cast is the partial register the compare read, and a zero test is the
+/// comparison the declared width already is.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `code` - Its tokens, if it may hold a literal or a comment.
+/// * `variable` - The variable.
+/// * `word` - The machine word in bits.
+fn strips<'t>(
+    line: &str,
+    code: Option<&Line<'_>>,
+    variable: Narrow<'t>,
+    word: u8,
+) -> Vec<Strip<'t>> {
+    const EXTENDED: &str = "(int64_t)(";
+    const PROMOTED: &str = "(int32_t)";
+    let Narrow { name, ty, was } = variable;
+    let (casts, mask) = narrow_type(ty).unwrap_or((&["(uint64_t)"][..], None));
+    let narrow = scalar_width(ty).and_then(|ty| named_type(ty, 64));
+    let read = |at: usize| {
+        let head = line.get(..at).unwrap_or("");
+        !(head.ends_with("->") || head.ends_with('.'))
+            && code.is_none_or(|code| code.token_at(at).is_some())
+    };
+    let mut strips = Vec::new();
+    let mut from = 0;
+    for at in word_positions(line, name) {
+        if at < from || !read(at) {
+            continue;
+        }
+        let (named, cast) = cast_around(line, at..at + name.len(), casts);
+        let own = mask_width(line.get(named.end..).unwrap_or(""));
+        let dropped = own.filter(|&bits| mask == Some(bits) && masks_the_name(line, &named, bits));
+        let masked = named.start..named.end + dropped.map_or(0, |bits| mask_text(bits).len());
+        let wider = |ty: CTy| match was {
+            _ if ty.signed() => Wide::Int64,
+            Some(was) => was,
+            None => Wide::word(if own == Some(32) { 64 } else { word }),
+        };
+        let read_at =
+            |ty: CTy, was: Wide| (was.ty() != ty).then_some(Operand::Name { name, ty, was });
+        let head = line.get(..named.start).unwrap_or("");
+        if dropped.is_some() && head.ends_with(['~', '-']) {
+            from = masked.end;
+            let value = narrow.and_then(|ty| read_at(ty, wider(ty)));
+            let group = Group {
+                start: named.start - 1,
+                parens: None,
+                mask: named.end..masked.end,
+            };
+            strips.push(Strip {
+                span: named.clone(),
+                text: name,
+                cut: value.map(|operand| Cut {
+                    span: named,
+                    operand,
+                }),
+                group: None,
+            });
+            strips.push(Strip::of_group(group));
+            continue;
+        }
+        let (taken, around) = if dropped.is_some() {
+            cast_around(line, masked, casts)
+        } else {
+            (masked, None)
+        };
+        let cast = around.or(cast);
+        let after = line.get(taken.end..).unwrap_or("");
+        let before = (line.get(..taken.start).and_then(|h| h.strip_suffix('(')))
+            .filter(|h| dropped.is_some() && after.starts_with(')') && !needs_parens(h));
+        let span = match before {
+            Some(_) => taken.start - 1..taken.end + 1,
+            None => taken.clone(),
+        };
+        let compared = (after.strip_prefix(" == ")).or_else(|| after.strip_prefix(" != "));
+        let keep_eq = dropped.is_none()
+            && cast.is_some()
+            && compared.is_some_and(|rest| {
+                let token: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                !token.is_empty() && token != "0" && token != "0x0"
+            });
+        from = span.end;
+        if keep_eq {
+            continue;
+        }
+        let operand = |ty: CTy| match cast {
+            None if dropped.is_none() && own != Some(32) => was
+                .filter(|_| !written_at(line, &taken))
+                .and_then(|was| read_at(ty, was)),
+            Some(PROMOTED) if ty.bits(64) < Some(32) => read_at(ty, Wide::Int),
+            Some(cast) if !cast.starts_with(EXTENDED) => None,
+            Some(_) | None => read_at(ty, wider(ty)),
+        };
+        let cut = narrow.and_then(operand).map(|operand| Cut {
+            span: taken,
+            operand,
+        });
+        strips.push(Strip {
+            span,
+            text: name,
+            cut,
+            group: None,
+        });
+    }
+    strips
+}
+
+/// Tells whether a line assigns the name at `span`, steps it or takes its
+/// address.
+///
+/// An `&` takes the address where an operand starts ([`ends_in_cast`]), and is
+/// an operator behind one: `*p & a1`, `*p++ & a1`.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `span` - The name's bytes.
+pub(in crate::analysis::decompile) fn written_at(line: &str, span: &Range<usize>) -> bool {
+    const STEPS: [&str; 12] = [
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "++", "--",
+    ];
+    let head = line.get(..span.start).unwrap_or("").trim_end();
+    let tail = line.get(span.end..).unwrap_or("").trim_start();
+    let assigns = tail.starts_with('=') && !tail.starts_with("==");
+    let address = head.strip_suffix('&').is_some_and(|before| {
+        let before = before.trim_end();
+        let operator = ["&", "++", "--"].iter().any(|end| before.ends_with(end));
+        before.ends_with('>') || !operator && ends_in_cast(before)
+    });
+    assigns
+        || address
+        || STEPS.iter().any(|s| tail.starts_with(s))
+        || head.ends_with("++")
+        || head.ends_with("--")
+}

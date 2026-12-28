@@ -19,7 +19,7 @@ fn a_name_read_only_signed_is_declared_signed() {
         "return limit;",
     ]
     .join("\n");
-    let out = type_locals(&text);
+    let out = type_locals(&text, 64);
     let declared: Vec<&str> = out.lines().skip(1).take_while(|l| !l.is_empty()).collect();
     assert_eq!(
         declared,
@@ -34,7 +34,7 @@ fn a_name_read_only_signed_is_declared_signed() {
     assert!(out.contains("str[local_10] != 0"), "{out}");
     assert!(out.contains("if (local_10 > limit) {"), "{out}");
     let unsigned = text.replace("return local_c >> 1;", "return local_10 >> 1;");
-    let out = type_locals(&unsigned);
+    let out = type_locals(&unsigned, 64);
     assert!(out.contains("uint32_t local_10, local_c;"), "{out}");
     assert!(out.contains("(int64_t)(int32_t)local_10"), "{out}");
 }

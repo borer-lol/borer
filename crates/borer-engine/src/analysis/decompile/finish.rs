@@ -173,7 +173,7 @@ pub(super) fn polish_skipping(
     } else {
         text
     };
-    let text = skip.apply(Pass::TypeLocals, text, type_locals);
+    let text = skip.apply(Pass::TypeLocals, text, |t| type_locals(t, word_bits));
     let text = skip.apply(Pass::SignedWords, text, |t| {
         words::signed_words(t, stated_types(callers), word)
     });

@@ -417,12 +417,9 @@ impl<'v> AssignedValues<'v> {
             }
             let before = code[..start].trim_end();
             let after = code[end..].trim_start();
-            let chained = before.ends_with('=')
-                && !["==", "!=", "<=", ">="]
-                    .iter()
-                    .any(|op| before.ends_with(op));
-            let starts_statement =
-                before.is_empty() || before.ends_with(['{', ';', '(', ',']) || chained;
+            let starts_statement = before.is_empty()
+                || before.ends_with(['{', ';', '(', ','])
+                || ends_in_assignment(before);
             if before.ends_with("++") || before.ends_with("--") {
                 self.others += 1;
                 continue;
