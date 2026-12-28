@@ -557,14 +557,14 @@ fn structs_stated_again_leave_room_for_a_new_one() {
 /// Structs past the most a file may state are left out, and the walk says so.
 #[test]
 fn structs_past_the_most_of_a_file_are_said_to_be_left_out() {
-    for (count, unread) in [(dwarf::TYPES_MAX, false), (dwarf::TYPES_MAX + 1, true)] {
+    for (count, capped) in [(dwarf::TYPES_MAX, false), (dwarf::TYPES_MAX + 1, true)] {
         let mut built = Built::default();
         built.start();
         built.structs(0..count);
         let debug = built.read(1 << 24);
         assert_eq!((debug.types.len(), debug.skipped), (dwarf::TYPES_MAX, 0));
-        assert_eq!(debug.unread, unread);
-        assert_eq!(debug.note().is_some(), unread);
+        assert_eq!((debug.capped, debug.unread), (capped, false));
+        assert_eq!(debug.note().is_some(), capped);
     }
 }
 
@@ -583,7 +583,9 @@ fn members_and_variables_past_the_most_are_said_to_be_left_out() {
         text: &[],
         lines: &[],
     };
-    for (members, variables, unread) in [
+    let said = "a debug info type or list longer than is read left out, so some types, \
+                members and variables read as unknown";
+    for (members, variables, capped) in [
         (FIELDS_MAX, dwarf::GLOBALS_MAX, false),
         (FIELDS_MAX + 1, 0, true),
         (0, dwarf::GLOBALS_MAX + 1, true),
@@ -594,7 +596,8 @@ fn members_and_variables_past_the_most_are_said_to_be_left_out() {
         dies.extend(b"\x03v\0".repeat(variables));
         let mut text = dwarf::Text::new(&strings, 1 << 24);
         let debug = dwarf::read_in(&unit(&dies), &abbrev, &strings, X64_PUSHED, &mut text);
-        assert_eq!((debug.unread, debug.skipped), (unread, 0));
+        assert_eq!((debug.capped, debug.skipped), (capped, 0));
+        assert_eq!(debug.note().as_deref(), capped.then_some(said));
     }
 }
 
