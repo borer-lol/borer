@@ -9,6 +9,7 @@
 //! flags the manual leaves undefined after an instruction are never
 //! claimed for a reader that needs them.
 
+use super::shifts::at_width;
 use super::step::widen64;
 use super::*;
 use crate::analysis::decompile::conversions::UINT;
@@ -187,7 +188,6 @@ impl Exec<'_, '_> {
             bits,
         );
         let (op, l) = match instr.mnemonic() {
-            Mnemonic::Shrx if bits < 64 => (Op::Shr(bits), mask(l, mask_bits(bits))),
             Mnemonic::Shrx => (Op::Shr(bits), l),
             Mnemonic::Sarx if bits < 64 => (Op::Sar, sign_extend(l, bits)),
             Mnemonic::Sarx => (Op::Sar, l),
@@ -199,7 +199,7 @@ impl Exec<'_, '_> {
         } else {
             (l, count)
         };
-        self.write_op0(instr, fold(op, l, count, bits));
+        self.write_op0(instr, at_width(op, l, count, bits));
     }
 
     /// Lifts `andn`, `bzhi` and `bextr`.
@@ -251,12 +251,7 @@ impl Exec<'_, '_> {
                 let field = if start >= u64::from(bits) {
                     Expr::Const(0)
                 } else {
-                    let whole = if bits < 64 {
-                        mask(a, mask_bits(bits))
-                    } else {
-                        a
-                    };
-                    let shifted = fold(Op::Shr(bits), whole, Expr::Const(start), bits);
+                    let shifted = shift_right(a, Expr::Const(start), bits);
                     let len = u8::try_from(len).unwrap_or(u8::MAX);
                     if len >= bits {
                         shifted

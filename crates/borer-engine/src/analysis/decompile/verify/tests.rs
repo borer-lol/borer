@@ -765,14 +765,13 @@ fn a_single_rounds_at_the_operation() {
     }
 }
 
-/// In 32-bit code a left shift's overflow is gone before a right shift
-/// reads it, in the text and in the check.
+/// In 32-bit code the check drops a left shift's overflow before a right
+/// shift reads it.
 ///
-/// `shrd eax, edx, 16` after `shl eax, 8` lifts as
-/// `((x << 8) >> 16) | (edx << 16)` over `uint32_t` variables. Folded at
-/// 64 bits, the top byte of `x` came back down into bits 16 to 23, and
-/// most seeds reported the right lifting as a disagreement, as a byte
-/// swap in a real game client did.
+/// `shrd eax, edx, 16` after `shl eax, 8` is
+/// `((ecx << 8) >> 16) | (edx << 16)` over 32-bit registers. The lifter cuts
+/// the value it shifts right, so the uncut tree is built here: evaluated at
+/// 64 bits, the top byte of `ecx` comes back down into bits 16 to 23.
 #[test]
 fn a_32_bit_shift_chain_is_evaluated_at_32_bits() {
     let mut p = Program::raw_x64(&[
@@ -784,7 +783,24 @@ fn a_32_bit_shift_chain_is_evaluated_at_32_bits() {
     p.arch = Arch::X86;
     p.is_64 = false;
     let a = Analysis::compute(&p);
+    let overlay = Overlay::default();
+    let f = a.function(0x1000).expect("function");
+    let block = f.blocks.iter().find(|b| b.start == 0x1000).expect("block");
+    let shifted = |op, r, by| {
+        let v = Expr::Var(Key::Reg(r));
+        Expr::Bin(op, Box::new(v), Box::new(Expr::Const(by)))
+    };
+    let raised = shifted(Op::Shl, Register::ECX, 8);
+    let low = Expr::Bin(Op::Shr(32), Box::new(raised), Box::new(Expr::Const(16)));
+    let high = shifted(Op::Shl, Register::EDX, 16);
+    let uncut = Expr::Bin(Op::Or, Box::new(low), Box::new(high));
     for seed in 1..=16 {
+        let sweep = Sweep::new(&p, seed, false).expect("sweep");
+        let mut ctx = function_ctx(&p, &a, &overlay, f);
+        let mut out = Verified::default();
+        let ran = sweep.run(&mut ctx, 0x1000, block, &mut out).expect("run");
+        let machine = ran.emu.register("eax").expect("eax");
+        assert_eq!(ran.read(&uncut), Read::Value(machine), "seed {seed}");
         let v = verify(&p, &a, &[0x1000], seed);
         assert_eq!(v.checked, 1, "seed {seed}: {}", verify_tsv(&v));
         assert!(v.compared > 0, "seed {seed}: {}", verify_tsv(&v));

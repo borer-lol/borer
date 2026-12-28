@@ -30,7 +30,8 @@ fn a_bit_scan_against_the_width_is_a_count() {
 }
 
 /// Two shifts are a rotate at the width of the or only where they are of that
-/// width, as a value that fits it shows.
+/// width, as a value that fits it shows. The cut that makes it fit is not
+/// printed where the other shift has none.
 #[test]
 fn a_shift_wider_than_the_or_is_no_rotate() {
     let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RCX));
@@ -41,8 +42,9 @@ fn a_shift_wider_than_the_or_is_no_rotate() {
     };
     let low = super::mask(x.clone(), 0xffff_ffff);
     let by = Expr::Const;
-    let count = super::mask(Expr::Var(Key::Reg(crate::isa::x86::Register::RDX)), 31);
-    let rest = shift(Op::Sub, count.clone(), &by(31));
+    let n = Expr::Var(Key::Reg(crate::isa::x86::Register::RDX));
+    let count = shift(Op::And, by(31), &n);
+    let rest = shift(Op::And, by(31), &Expr::Un(super::UnOp::Not, Box::new(n)));
     for (x, narrow) in [(&x, false), (&low, true)] {
         assert_eq!(
             is_rotate(x, by(5), shift(Op::Shr(64), by(27), x)),
@@ -52,6 +54,13 @@ fn a_shift_wider_than_the_or_is_no_rotate() {
         let far = shift(Op::Shr(64), rest.clone(), &shift(Op::Shr(64), by(1), x));
         assert_eq!(is_rotate(x, count.clone(), far), narrow, "{x:?}");
     }
+    let cut = shift(Op::Shr(32), by(27), &low);
+    assert_eq!(
+        super::fold(Op::Or, shift(Op::Shl, by(5), &x), cut, 32),
+        shift(Op::Rol(32), by(5), &x)
+    );
+    let far = shift(Op::Shr(32), rest, &shift(Op::Shr(32), by(1), &low));
+    assert!(is_rotate(&x, count, far));
 }
 
 /// Every rewritten identity is true for all inputs, checked numerically.
