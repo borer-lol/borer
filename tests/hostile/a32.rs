@@ -217,7 +217,7 @@ fn many_walks_holding_one_tail_stay_bounded() {
 #[test]
 fn many_walks_spanning_many_guesses_stay_linear() {
     let _serial = serial();
-    assert_scales("spanned guesses", 1500, 8, 24, |count| {
+    assert_scales("spanned guesses", 8_000, 8, 24, |count| {
         let mut halves: Vec<u16> = vec![
             0x4770, // ASM: bx lr
             0xb000, // ASM: add sp, #0
