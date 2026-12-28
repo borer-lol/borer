@@ -75,6 +75,35 @@ fn a_format_that_reads_more_than_c_hands_over_is_a_difference() {
     }
 }
 
+/// A constant handed to a function of the image agrees whatever the function is
+/// called: the unit declares no `_id`, and its own code says it reads one word.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_constant_agrees_under_a_name_the_unit_does_not_declare() {
+    let mut code = vec![
+        0xb9, 0x10, 0x00, 0x00, 0x00, // ASM: mov ecx,10h
+        0xe8, 0x36, 0x00, 0x00, 0x00, // ASM: call 0x1040
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc); // ASM: int3
+    code.extend([0x48, 0x89, 0xc8, 0xc3]); // ASM: mov rax,rcx; ret
+    let p = Program::raw_x64(&code);
+    for name in ["_id", "id"] {
+        let mut o = Overlay::default();
+        o.names.insert(0x1040, name.to_owned());
+        let text = format!("// signature: uint64_t f(void)\n\nreturn {name}(0x10);\n");
+        let run = ran(&p, &o, &text, &[]);
+        assert_eq!(
+            (run.value, run.verdict),
+            (Some(0x10), Verdict::Agrees),
+            "{name}"
+        );
+    }
+}
+
 /// A sign extension the text drops is a difference where the callee takes the
 /// argument in `...` and reads 64 bits, and nothing where it reads 32 or its
 /// prototype converts.

@@ -337,7 +337,9 @@ fn callee_declarations(
 /// parameters, and one that stays undeclared.
 ///
 /// A callee is declared as [`callee_declarations`] does it, without the bodies
-/// it defines, which state the same parameters.
+/// it defines, which state the same parameters. One the image holds and the unit
+/// leaves undeclared, for its name (`_id`) or the count of a call, converts by
+/// the prototype its own code gives.
 ///
 /// # Arguments
 ///
@@ -365,10 +367,16 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
             .map(|d| d.proto)
             .filter(|p| counts.iter().all(|n| takes(p, *n)));
         let library = typelib::declared(name, program.format);
+        let own = || {
+            let entry = abi::reached(analysis, *ix.functions.get(name)?);
+            analysis.function(entry).filter(|f| f.thunk.is_none())?;
+            abi::function::prototype(program, analysis, overlay, entry)
+        };
         let (fixed, variadic) = match (declared, library) {
             (Some(p), _) => (p.params.len(), p.variadic),
             (None, Some(d)) => (d.params.len(), d.variadic),
-            (None, None) => (0, !LIBC_NAMES.contains(name)),
+            (None, None) if LIBC_NAMES.contains(name) => (0, false),
+            (None, None) => own().map_or((0, true), |p| (p.params.len(), p.variadic)),
         };
         if variadic {
             let format = library.filter(|d| d.params.len() == fixed);
