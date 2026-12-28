@@ -845,3 +845,23 @@ return rax;
     let whole = half.replace("*(uint32_t*)", "rax = 0;\n*(uint32_t*)");
     assert_eq!(run_iso(&whole, &[7]), End::Returned(Some(7)));
 }
+
+/// A read of a variable's bytes at another type is a read of it, and a store of
+/// them sets it.
+///
+/// # Panics
+///
+/// When a read of what no line sets is not flagged, or another one is.
+#[test]
+fn a_read_at_another_type_of_what_no_line_sets_is_flagged() {
+    let p = Program::raw_x64(&[0xc3]); // ASM: ret
+    let a = Analysis::compute(&p);
+    let text = "// signature: uint64_t f(uint64_t a1)
+uint64_t rax, rcx;
+
+*(double*)&rcx = 1.0;
+return *(uint32_t*)&rax + *(uint32_t*)&rcx + *(uint32_t*)&a1;
+";
+    let s = Script::read(&p, &a, &Overlay::default(), 0x1000, text).unwrap();
+    assert_eq!(s.unset_reads(), [(5, vec!["rax".to_owned()])]);
+}

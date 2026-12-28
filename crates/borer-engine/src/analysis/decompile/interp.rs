@@ -70,7 +70,7 @@ pub(crate) use shift::{UNDEFINED_SHIFT, UndefinedShift};
 
 use header::global_name;
 use names::resolve_names;
-use place::Place;
+use place::{Place, behind_view};
 mod result;
 
 use compile::Compiler;
@@ -1279,7 +1279,8 @@ impl<'p> Script<'p> {
     /// read `a1 - r10 + 1` where the `mov r10d,eax` setting it was dropped.
     /// A forward pass over the compiled body keeps the variables some path
     /// sets; a read outside that set is flagged. Taking a variable's
-    /// address sets it (a callee may write it), and a line this reader does
+    /// address sets it (a callee may write it), but `*(T*)&v` only reads it, or
+    /// sets it where it is stored to. A line this reader does
     /// not read sets them all, so a flag is never a guess. Only variables
     /// held as C values are read so (register names, temporaries), never a
     /// stack slot or a global, which live in memory others may write; a
@@ -1456,7 +1457,7 @@ impl<'p> Script<'p> {
                 *s = true;
             }
         };
-        match e {
+        match behind_view(e) {
             Ast::Name(n) => {
                 if let Some(k) = cell(n)
                     && set.get(k) == Some(&false)
@@ -1498,7 +1499,7 @@ impl<'p> Script<'p> {
                 }
             }
             Ast::Assign(op, lhs, rhs) => {
-                let target = match lhs.as_ref() {
+                let target = match behind_view(lhs) {
                     Ast::Name(n) => cell(n),
                     _ => None,
                 };
