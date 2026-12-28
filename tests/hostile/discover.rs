@@ -25,7 +25,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use borer_engine::analysis::Analysis;
-use borer_engine::program::{Arch, Program, Section};
+use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
 
 use super::{
@@ -711,4 +711,36 @@ fn functions_sharing_a_run_of_blocks_cost_the_heap_of_a_few() {
     assert!(a.incomplete, "the cut is told");
     assert!(a.function(BASE.into()).is_some(), "the entry is kept");
     assert!(heap < 100_000_000, "{heap} bytes for {size} of code");
+}
+
+/// Thousands of arm64 functions that jump into one long run of branches hold
+/// the heap of a few walks at a time.
+///
+/// Each of 4,096 exports is one `b` into 47,000 `b.eq` to the next
+/// instruction. All were walked to the end before the first was kept, some
+/// ten gigabytes for 200 KB of code.
+#[test]
+fn arm64_walks_into_one_run_are_held_a_few_at_a_time() {
+    const LEAVES: u32 = 4_096;
+    let _held = serial();
+    let code: Vec<u8> = (0..LEAVES)
+        .map(|k| 0x1400_0000 | (LEAVES - k)) // ASM: b run
+        .chain(std::iter::repeat_n(0x5400_0020, 47_000)) // ASM: b.eq next
+        .chain([0xd65f_03c0]) // ASM: ret
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let size = u64::try_from(code.len()).expect("fits");
+    let sections = vec![Section::mapped(".text", 0x1000, 0, size, false, true)];
+    let mut p = Program::raw(code, Arch::Arm64, 0, Some(0x1000), sections);
+    p.symbols = (0..u64::from(LEAVES))
+        .map(|k| Symbol {
+            name: format!("leaf_{k}"),
+            addr: 0x1000 + 4 * k,
+            kind: SymbolKind::Export,
+        })
+        .collect();
+    let (a, heap) = measured(|| Analysis::compute(&p));
+    assert!(a.incomplete, "the cut is told");
+    assert!(a.function(0x1000).is_some(), "the entry is kept");
+    assert!(heap < 300_000_000, "{heap} bytes for {size} of code");
 }
