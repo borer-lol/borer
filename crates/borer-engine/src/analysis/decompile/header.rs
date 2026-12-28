@@ -251,7 +251,7 @@ pub(super) fn stack_types(
 }
 
 /// Returns the float a parameter's type is, whatever name spells it: `FLOAT`
-/// is a `float`, and so is an agent's typedef of one.
+/// is a `float`, and so is an agent's typedef of one, which wins over an SDK name.
 ///
 /// # Arguments
 ///
@@ -269,7 +269,7 @@ fn float_named(ctx: &Ctx<'_>, ty: &str) -> Option<Ty> {
             .ok()?
             .pass(&ctx.overlay.types, word, format)
     };
-    match typelib::pass_of(ty, word, format).or_else(stated)? {
+    match stated().or_else(|| typelib::pass_of(ty, word, format))? {
         typelib::Pass::Float(bits) => Some(Ty::from_size(usize::from(bits / 8), true)),
         typelib::Pass::Void | typelib::Pass::Int { .. } | typelib::Pass::Pointer => None,
     }

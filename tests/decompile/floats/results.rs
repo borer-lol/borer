@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::render::check_generated;
+use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::dwarf::{Extent, Subprogram};
 use borer_engine::program::{Program, Symbol, SymbolKind};
@@ -1050,7 +1051,25 @@ fn a_float_parameter_of_an_import_takes_the_low_half_of_a_double_slot() {
 /// * `declaration` - The parameter's type and name.
 /// * `entry` - The entry of the function decompiled.
 fn with_a_typed_fifth(p: &Program, callee: u64, declaration: &str, entry: u64) -> String {
-    let mut overlay = Overlay::default();
+    with_a_typed_fifth_under(Overlay::default(), p, callee, declaration, entry)
+}
+
+/// Decompiles as [`with_a_typed_fifth`] does, under an overlay.
+///
+/// # Arguments
+///
+/// * `overlay` - What the agent stated before.
+/// * `p` - The program.
+/// * `callee` - The entry of the function whose parameter is typed.
+/// * `declaration` - The parameter's type and name.
+/// * `entry` - The entry of the function decompiled.
+fn with_a_typed_fifth_under(
+    mut overlay: Overlay,
+    p: &Program,
+    callee: u64,
+    declaration: &str,
+    entry: u64,
+) -> String {
     let stated = Var::parse(declaration).expect("a declaration");
     let vars = overlay.vars.entry(callee).or_default();
     vars.insert(VarKey::Param(4), stated);
@@ -1068,6 +1087,22 @@ fn a_parameter_typed_by_another_name_of_float_is_read_by_its_bits() {
     let text = with_a_typed_fifth(&p, 0x1_4000_1000, "FLOAT x", 0x1_4000_1000);
     assert!(text.contains("FLOAT x)"), "{text}");
     assert!(text.contains("*(uint32_t*)&x"), "{text}");
+}
+
+/// An agent's typedef wins over the SDK's of the same name: a `FLOAT` stated to
+/// be an integer has no bits to take.
+#[test]
+fn an_agents_typedef_wins_over_an_sdk_name() {
+    let p = program64(&[
+        0x8b, 0x44, 0x24, 0x28, // ASM: mov eax,[rsp+0x28]
+        0xc3, // ASM: ret
+    ]);
+    let mut overlay = Overlay::default();
+    let integer = UserType::Alias(parse_type("u32").expect("a type the language spells"));
+    overlay.types.insert("FLOAT".to_owned(), integer);
+    let text = with_a_typed_fifth_under(overlay, &p, 0x1_4000_1000, "FLOAT x", 0x1_4000_1000);
+    assert!(text.contains("FLOAT x)"), "{text}");
+    assert!(!text.contains("&x"), "{text}");
 }
 
 /// A stack parameter typed an integer is read as a `double` by its bits.
