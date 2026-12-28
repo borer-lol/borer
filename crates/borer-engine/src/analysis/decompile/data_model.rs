@@ -151,7 +151,7 @@ impl<'p> DataModel<'p> {
     /// Returns the integer the type library gives a name.
     ///
     /// A file of no known system has a name only where Windows and the others
-    /// give it one width. The library's `wchar_t` is the one of Windows.
+    /// give it one width.
     ///
     /// # Arguments
     ///
@@ -175,8 +175,7 @@ impl<'p> DataModel<'p> {
             BinaryFormat::Archive | BinaryFormat::Raw => [BinaryFormat::Pe, BinaryFormat::Elf],
         };
         let [ty, other] = systems.map(read);
-        let foreign = base == "wchar_t" && self.format != BinaryFormat::Pe;
-        ty.filter(|_| ty == other && !foreign)
+        ty.filter(|_| ty == other)
     }
 }
 

@@ -94,7 +94,7 @@ impl Line {
                 "'{new}' also reads as the number {n:#x}; an address argument finds the name first, and 0x-prefixed text is always an address"
             )),
             Self::Unknown(types) => Some(format!(
-                "{} names no user type or C type word borer knows, so it passes as a word",
+                "{} names no user type or C type word borer knows for this file, so it passes as a word",
                 types.join(", ")
             )),
             Self::Named { number: None, .. }
