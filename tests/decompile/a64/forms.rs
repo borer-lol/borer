@@ -517,3 +517,66 @@ fn a_halfword_and_a_word_table_are_switches() {
         crate::replays_clean(&p, &a, &[0x40_1000]);
     }
 }
+
+/// A move between the register files keeps the bits, so the text converts
+/// nothing.
+#[test]
+fn a_move_between_register_files_converts_nothing() {
+    let cases: [(&[u32], &str); 4] = [
+        (
+            &[
+                0x9e67_0001, // ASM: fmov d1, x0
+                0x9e66_0020, // ASM: fmov x0, d1
+            ],
+            "return a1;",
+        ),
+        (
+            &[
+                0x1e27_0001, // ASM: fmov s1, w0
+                0x1e26_0020, // ASM: fmov w0, s1
+            ],
+            "return ",
+        ),
+        (
+            &[
+                0x9e66_0008, // ASM: fmov x8, d0
+                0xf900_0008, // ASM: str x8, [x0]
+            ],
+            "*(uint64_t*)a1 = *(uint64_t*)&a2;",
+        ),
+        (
+            &[
+                0x9e67_0020, // ASM: fmov d0, x1
+                0xfd00_0000, // ASM: str d0, [x0]
+            ],
+            "*(uint64_t*)a1 = a2;",
+        ),
+    ];
+    for (body, line) in cases {
+        states(&[(body, &[line])]);
+        let (_, _, text) = decompiled_words(&[body, &[RET]].concat());
+        for conversion in ["(double)", "(float)", "(int64_t)", "(int32_t)"] {
+            assert!(!text.contains(conversion), "{text}");
+        }
+    }
+}
+
+/// Eight integer parameters are the registers `x0` to `x7`, in order.
+#[test]
+fn eight_parameters_are_the_eight_registers() {
+    states(&[(
+        &[
+            0x8b01_0000, // ASM: add x0, x0, x1
+            0x8b02_0000, // ASM: add x0, x0, x2
+            0x8b03_0000, // ASM: add x0, x0, x3
+            0x8b04_0000, // ASM: add x0, x0, x4
+            0x8b05_0000, // ASM: add x0, x0, x5
+            0x8b06_0000, // ASM: add x0, x0, x6
+            0x8b07_0000, // ASM: add x0, x0, x7
+        ],
+        &[
+            "uint64_t a7, uint64_t a8)\n",
+            "return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;",
+        ],
+    )]);
+}
