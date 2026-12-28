@@ -482,6 +482,8 @@ struct Machine {
     addends: bool,
     /// The code at [`ENTRY`], [`TABLED`] and [`HELPER`], two instructions each.
     code: [[u32; 2]; 3],
+    /// What an address of code has set in its low bits: 1 for Thumb.
+    mode: u64,
 }
 
 impl Machine {
@@ -504,7 +506,8 @@ const RISCV: [[u32; 2]; 3] = [
 ];
 
 /// Builds a PIE with a table of three words: [`TABLED`] by a relative relocation,
-/// `helper` by an absolute one, and a slot bound to the import `puts`.
+/// [`HELPER`] by an absolute one as an addend past the symbol `start`, and a slot
+/// bound to the import `puts`.
 ///
 /// # Arguments
 ///
@@ -518,16 +521,22 @@ fn tabled(m: &Machine, packed: bool) -> Program {
     for (at, pair) in (0..).step_by(0x10).zip(m.code) {
         text[at..at + 8].copy_from_slice(&pair.map(u32::to_le_bytes).concat());
     }
-    let table = m.words(&[if packed || !m.addends { TABLED } else { 0 }, 0, 0]);
+    let tabled = TABLED | m.mode;
+    let past = HELPER - ENTRY;
+    let table = if m.addends {
+        [if packed { tabled } else { 0 }, 0, 0]
+    } else {
+        [tabled, past, 0]
+    };
     let [relative, absolute, bound] = m.types;
     let entry = |slot: u64, sym: u64, ty: u32, addend: u64| {
         let info = (sym << if wide { 32 } else { 8 }) | u64::from(ty);
         m.words(&[SLOT + slot * word, info, addend][..2 + usize::from(m.addends)])
     };
-    let mut entries = entry(1, 2, absolute, 0);
+    let mut entries = entry(1, 2, absolute, past);
     entries.extend(entry(2, 1, bound, 0));
     if !packed {
-        entries.extend(entry(0, 0, relative, TABLED));
+        entries.extend(entry(0, 0, relative, tabled));
     }
     let symbol = |name: u32, shndx: u16, value: u64| {
         let mut wide_one = elfgen::sym(name, 0x12, shndx, value);
@@ -538,8 +547,12 @@ fn tabled(m: &Machine, packed: bool) -> Program {
         }
         wide_one
     };
-    let dynstr = b"\0puts\0helper\0".to_vec();
-    let symbols = [symbol(0, 0, 0), symbol(1, 0, 0), symbol(6, 1, HELPER)];
+    let dynstr = b"\0puts\0start\0".to_vec();
+    let symbols = [
+        symbol(0, 0, 0),
+        symbol(1, 0, 0),
+        symbol(6, 1, ENTRY | m.mode),
+    ];
     let [at, size, each] = if m.addends { [7, 8, 9] } else { [17, 18, 19] };
     let mut dynamic = vec![
         [at, 0x3000],
@@ -556,14 +569,14 @@ fn tabled(m: &Machine, packed: bool) -> Program {
     dynamic.push([0, 0]);
     let secs = [
         Sec::new(".text", PROGBITS, AX, ENTRY, text),
-        Sec::new(".data.rel.ro", PROGBITS, WA, SLOT, table),
+        Sec::new(".data.rel.ro", PROGBITS, WA, SLOT, m.words(&table)),
         Sec::new(".rel.dyn", PROGBITS, A, 0x3000, entries),
         Sec::new(".relr.dyn", PROGBITS, A, 0x3100, m.words(&[SLOT])),
         Sec::new(".dynsym", PROGBITS, A, 0x3200, symbols.concat()),
         Sec::new(".dynstr", PROGBITS, A, 0x3300, dynstr),
         Sec::new(".dynamic", DYNAMIC, WA, 0x3400, m.words(&dynamic.concat())),
     ];
-    let bytes = elfgen::build_sized(m.word, ET_DYN, m.machine, ENTRY, &secs);
+    let bytes = elfgen::build_sized(m.word, ET_DYN, m.machine, ENTRY | m.mode, &secs);
     Program::from_bytes(std::path::PathBuf::from("tabled.so"), bytes).expect("the PIE loads")
 }
 
@@ -588,7 +601,8 @@ fn read_alike(m: &Machine) -> Vec<u64> {
         assert_eq!(p.relocated_words(), [slot(0), slot(1)], "packed {packed}");
         for (k, target) in [(0, TABLED), (1, HELPER)] {
             let held = p.read_va_upto(slot(k), m.word);
-            assert_eq!(held, Some(&m.words(&[target])[..]), "packed {packed}, {k}");
+            let want = m.words(&[target | m.mode]);
+            assert_eq!(held, Some(&want[..]), "packed {packed}, {k}");
         }
         let import = p.symbols.iter().find(|s| s.addr == slot(2));
         let import = import.map(|s| (s.name.as_str(), s.kind));
@@ -615,6 +629,7 @@ fn riscv_relocations_read_alike_plain_and_packed() {
             types: [3, absolute, 5],
             addends: true,
             code: RISCV,
+            mode: 0,
         };
         let functions = read_alike(&machine(absolute));
         assert_eq!(functions, [ENTRY, TABLED, HELPER], "{word} byte words");
@@ -624,19 +639,31 @@ fn riscv_relocations_read_alike_plain_and_packed() {
 }
 
 /// An ARM32 PIE's relocations are applied, plain and packed, with the addend of a
-/// relative word read from its slot.
+/// word read from its slot. In Thumb code the word keeps the bit that says so, and
+/// the function starts below it.
 #[test]
 fn arm32_relocations_read_alike_plain_and_packed() {
-    let functions = read_alike(&Machine {
-        machine: 40,
-        word: 4,
-        types: [23, 2, 22],
-        addends: false,
-        code: [
-            [0xe12f_ff1e, 0],           // ASM: bx lr
-            [0xe3a0_002a, 0xe12f_ff1e], // ASM: mov r0, #42; bx lr
-            [0xe3a0_0007, 0xe12f_ff1e], // ASM: mov r0, #7; bx lr
-        ],
-    });
-    assert!(functions.contains(&HELPER), "{functions:#x?}");
+    let a32 = [
+        [0xe12f_ff1e, 0],           // ASM: bx lr
+        [0xe3a0_002a, 0xe12f_ff1e], // ASM: mov r0, #42; bx lr
+        [0xe3a0_0007, 0xe12f_ff1e], // ASM: mov r0, #7; bx lr
+    ];
+    let thumb = [
+        [0x4770, 0],      // ASM: bx lr
+        [0x4770_202a, 0], // ASM: movs r0, #42; bx lr
+        [0x4770_2007, 0], // ASM: movs r0, #7; bx lr
+    ];
+    for (mode, code) in [(0, a32), (1, thumb)] {
+        let functions = read_alike(&Machine {
+            machine: 40,
+            word: 4,
+            types: [23, 2, 22],
+            addends: false,
+            code,
+            mode,
+        });
+        for entry in [TABLED, HELPER] {
+            assert!(functions.contains(&entry), "mode {mode}: {functions:#x?}");
+        }
+    }
 }
