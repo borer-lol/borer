@@ -436,6 +436,29 @@ fn stated_system(elf: &Elf<'_>, bytes: &[u8], sections: &[Section]) -> ElfSystem
         })
 }
 
+/// Reads the notes of an ELF's segments or sections, each as far as its own segment
+/// or section goes.
+///
+/// goblin reads a note's descriptor to the end of the file, so one that states more
+/// than its section holds came back with the bytes after it.
+///
+/// # Arguments
+///
+/// * `notes` - What goblin lists, `None` for none.
+///
+/// # Returns
+///
+/// The notes that read, in file order.
+fn held_notes<'a>(
+    notes: Option<goblin::elf::note::NoteIterator<'a>>,
+) -> impl Iterator<Item = goblin::elf::note::Note<'a>> {
+    let mut iters = notes.map(|n| n.iters).unwrap_or_default();
+    for i in &mut iters {
+        i.data = i.data.get(..i.size).unwrap_or(i.data);
+    }
+    goblin::elf::note::NoteIterator { iters, index: 0 }.flatten()
+}
+
 /// Reads the system an ELF's ABI note states, from its segments or, in a
 /// file whose notes no segment covers, its sections.
 ///
@@ -452,36 +475,32 @@ fn noted_system(elf: &Elf<'_>, bytes: &[u8]) -> Option<ElfSystem> {
     use goblin::elf::note::NT_GNU_ABI_TAG;
     /// Most notes read.
     const NOTES_MAX: usize = 256;
-    let segments = elf.iter_note_headers(bytes).into_iter().flatten();
-    let sections = elf.iter_note_sections(bytes, None).into_iter().flatten();
-    segments
-        .chain(sections)
-        .take(NOTES_MAX)
-        .flatten()
-        .find_map(|n| {
-            let owner = n.name.trim_end_matches('\0');
-            let system = match (owner, n.n_type) {
-                ("Android", _) => return Some(ElfSystem::Linux),
-                ("FreeBSD" | "NetBSD" | "OpenBSD" | "DragonFly", _) => owner,
-                ("GNU", NT_GNU_ABI_TAG) => {
-                    let word: [u8; 4] = n.desc.get(..4)?.try_into().ok()?;
-                    let number = if elf.little_endian {
-                        u32::from_le_bytes(word)
-                    } else {
-                        u32::from_be_bytes(word)
-                    };
-                    match number {
-                        0 => return Some(ElfSystem::Linux),
-                        1 => "GNU Hurd",
-                        2 => "Solaris",
-                        3 => "FreeBSD",
-                        _ => "an unknown system",
-                    }
+    let segments = held_notes(elf.iter_note_headers(bytes));
+    let sections = held_notes(elf.iter_note_sections(bytes, None));
+    segments.chain(sections).take(NOTES_MAX).find_map(|n| {
+        let owner = n.name.trim_end_matches('\0');
+        let system = match (owner, n.n_type) {
+            ("Android", _) => return Some(ElfSystem::Linux),
+            ("FreeBSD" | "NetBSD" | "OpenBSD" | "DragonFly", _) => owner,
+            ("GNU", NT_GNU_ABI_TAG) => {
+                let word: [u8; 4] = n.desc.get(..4)?.try_into().ok()?;
+                let number = if elf.little_endian {
+                    u32::from_le_bytes(word)
+                } else {
+                    u32::from_be_bytes(word)
+                };
+                match number {
+                    0 => return Some(ElfSystem::Linux),
+                    1 => "GNU Hurd",
+                    2 => "Solaris",
+                    3 => "FreeBSD",
+                    _ => "an unknown system",
                 }
-                _ => return None,
-            };
-            Some(ElfSystem::Other(format!("{system} (ABI note)")))
-        })
+            }
+            _ => return None,
+        };
+        Some(ElfSystem::Other(format!("{system} (ABI note)")))
+    })
 }
 
 /// Reads the system whose dynamic linker an ELF asks for.
@@ -1773,21 +1792,12 @@ pub(crate) fn from_elf(
     h.system = stated_system(elf, bytes, sections);
 
     let is_build_id = |n: &goblin::elf::note::Note<'_>| {
-        n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU"
+        n.n_type == NT_GNU_BUILD_ID && n.name.trim_end_matches('\0') == "GNU" && !n.desc.is_empty()
     };
-    let build_id = elf
-        .iter_note_headers(bytes)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(is_build_id)
-        .or_else(|| {
-            elf.iter_note_sections(bytes, Some(".note.gnu.build-id"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .find(is_build_id)
-        });
+    let sections = elf.iter_note_sections(bytes, Some(".note.gnu.build-id"));
+    let build_id = held_notes(elf.iter_note_headers(bytes))
+        .chain(held_notes(sections))
+        .find(is_build_id);
     if let Some(n) = build_id {
         let hex: String = n.desc.iter().map(|b| format!("{b:02x}")).collect();
         h.debug_id = Some(format!("build-id {hex}"));
