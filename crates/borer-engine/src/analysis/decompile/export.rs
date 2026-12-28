@@ -1042,8 +1042,10 @@ fn export_with(
                 Written::Cut
             }
             (None, text) => {
-                if text.is_some() && crate::analysis::guards::cut(program, analysis, entry) {
-                    let _ = writeln!(out, "{}", crate::analysis::render::UNREAD_TABLE_NOTE);
+                if text.is_some() {
+                    for note in crate::analysis::render::text_notes(program, analysis, entry) {
+                        let _ = writeln!(out, "{note}");
+                    }
                 }
                 hoisted.add(&name, entry, text, &mut out);
                 text.map_or(Written::Failed, |_| Written::Body)

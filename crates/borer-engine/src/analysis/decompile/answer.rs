@@ -185,8 +185,9 @@ fn answered<'o>(
 /// They are what the signature strings the function references say of it
 /// ([`signature_notes`]), what of the text was checked against the binary
 /// ([`checked_header`]), the note that the analysis ran out of budget when
-/// it did ([`render::INCOMPLETE_NOTE`]), the note that the function's exception
-/// table was not read ([`render::UNREAD_TABLE_NOTE`]), the `// warn:` line
+/// it did ([`render::INCOMPLETE_NOTE`]), the notes that the function's
+/// exception table was not read or that its walk was cut short
+/// ([`render::text_notes`]), the `// warn:` line
 /// naming what is known wrong in the text ([`warnings`]), then a `// next:` line per
 /// resource the function's facts point at ([`render::next_steps`]). The
 /// index stores another form ([`decompile_shown_all`], which lists how it
@@ -246,7 +247,7 @@ enum HeaderFrom<'a> {
 /// Returns the lines under a function's first line but the signature notes.
 ///
 /// They are the check line, the notes that the analysis ran out of budget and
-/// that the function's exception table was not read, the warning and the next
+/// of what the function's text may lack, the warning and the next
 /// steps, as `from` reads them: for an answer, [`answer_header`]'s lines but
 /// the signature notes; for the index, its own ([`decompile_shown_all`]).
 ///
@@ -291,12 +292,10 @@ fn header_lines(
     let incomplete = analysis
         .incomplete
         .then(|| format!("//{}", render::INCOMPLETE_NOTE.trim_start_matches('#')));
-    let unread = crate::analysis::guards::cut(program, analysis, entry)
-        .then(|| render::UNREAD_TABLE_NOTE.to_owned());
     let lines: Vec<String> = check
         .into_iter()
         .chain(incomplete)
-        .chain(unread)
+        .chain(render::text_notes(program, analysis, entry))
         .chain(warn)
         .chain(steps)
         .collect();

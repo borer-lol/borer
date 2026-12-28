@@ -30,16 +30,15 @@ pub(crate) use returns::infer as infer_returns;
 
 use super::functions::helpers::is_noreturn_name;
 use super::functions::room::Room;
-use super::functions::{build_callers_and_names, fuel_for, mix, push_site};
+use super::functions::{WALK_MAX, build_callers_and_names, fuel_for, mix, push_site};
 use super::{
     Analysis, BasicBlock, BlockTerm, Function, NameSource, RefKind, bare_name, dedup_sorted,
     read_word, seeds,
 };
 use crate::isa::rv::{self, Alu, FOp, Flow, Insn, Op, RA, Reg, T0, Xlen, ZERO};
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
-/// Most instructions and jump table cases one walk takes.
-const WALK_MAX: usize = 1 << 18;
 /// Where every fingerprint starts: the FNV-1a offset basis.
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -349,7 +348,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
         if w.seen.contains_key(&va) {
             continue;
         }
-        if w.cost() >= WALK_MAX {
+        if from_usize(w.cost()) >= WALK_MAX {
             w.capped = true;
             break;
         }
@@ -389,7 +388,7 @@ fn walk_refusing(cx: &Ctx<'_>, entry: u64, refused: &BTreeSet<u64>) -> Walked {
             (Flow::Jump, None) if !refused.contains(&va) => {
                 let table =
                     switch::resolve(cx.program, &w.seen, &w.sources, &i, cx.xlen, &mut w.cases);
-                if w.cost() >= WALK_MAX {
+                if from_usize(w.cost()) >= WALK_MAX {
                     w.capped = true;
                     break;
                 }
@@ -719,10 +718,9 @@ impl Walks {
                 break;
             }
             let w = walk(cx, e);
-            self.incomplete |= w.capped;
-            self.fuel = self.fuel.saturating_sub(crate::num::from_usize(w.spent));
+            self.fuel = self.fuel.saturating_sub(from_usize(w.spent));
             let cases: usize = w.tables.values().map(|t| t.targets.len()).sum();
-            if !self.room.keep(e, w.seen.len() + cases) {
+            if !self.room.keep(e, w.seen.len() + cases, w.capped) {
                 self.fuel = 0;
                 self.incomplete = true;
                 break;
@@ -890,10 +888,7 @@ pub(crate) fn discover(program: &Program, xlen: Xlen) -> Analysis {
     for (e, w) in stale {
         walks.walked.entry(e).or_insert(w);
     }
-    let mut analysis = Analysis {
-        incomplete: walks.incomplete,
-        ..Analysis::default()
-    };
+    let mut analysis = walks.room.analysis(walks.incomplete);
     let kept: Vec<(u64, &Walked)> = walks
         .walked
         .iter()

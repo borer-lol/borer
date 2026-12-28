@@ -6,9 +6,9 @@
 //! the run. Nothing but the file bounds how many do, so the walks stop once
 //! they keep more than its code can say without being shared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::analysis::Function;
+use crate::analysis::{Analysis, Function};
 use crate::num::from_usize;
 use crate::program::Program;
 
@@ -44,8 +44,8 @@ pub(in crate::analysis) struct Room {
     left: u64,
     /// Records each function's last kept walk holds, by entry.
     kept: BTreeMap<u64, u64>,
-    /// Whether a function was kept that its walk's own cap cut short.
-    pub(super) cut: bool,
+    /// Entries of the functions whose last kept walk its own cap cut short.
+    pub(super) cut: BTreeSet<u64>,
 }
 
 impl Room {
@@ -59,7 +59,7 @@ impl Room {
         Self {
             left: left.max(KEPT_MIN),
             kept: BTreeMap::new(),
-            cut: false,
+            cut: BTreeSet::new(),
         }
     }
 
@@ -73,20 +73,39 @@ impl Room {
     ///   call or reference, or for each instruction where those are kept,
     ///   and one for each case of its jump tables. The function counts for
     ///   [`KEPT_PER_FUNCTION`] more.
+    /// * `cut` - Whether [`super::WALK_MAX`] ended the walk.
     ///
     /// # Returns
     ///
     /// Whether there was room; where there was not, the walk is to be
     /// dropped and discovery to end.
-    pub(in crate::analysis) fn keep(&mut self, entry: u64, records: usize) -> bool {
+    pub(in crate::analysis) fn keep(&mut self, entry: u64, records: usize, cut: bool) -> bool {
         let records = from_usize(records.saturating_add(KEPT_PER_FUNCTION));
         let before = self.kept.get(&entry).copied().unwrap_or(0);
         let left = self.left.saturating_add(before).checked_sub(records);
         if let Some(left) = left {
             self.left = left;
             self.kept.insert(entry, records);
+            if cut {
+                self.cut.insert(entry);
+            } else {
+                self.cut.remove(&entry);
+            }
         }
         left.is_some()
+    }
+
+    /// Starts the analysis the walks fill, with the functions they cut short.
+    ///
+    /// # Arguments
+    ///
+    /// * `incomplete` - Whether discovery ended early for another reason.
+    pub(in crate::analysis) fn analysis(self, incomplete: bool) -> Analysis {
+        Analysis {
+            incomplete: incomplete || !self.cut.is_empty(),
+            cut_walks: self.cut,
+            ..Analysis::default()
+        }
     }
 }
 

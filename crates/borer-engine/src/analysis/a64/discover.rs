@@ -1024,8 +1024,7 @@ struct Discovery<'a> {
     fuel: u64,
     /// What the walks may still keep.
     room: Room,
-    /// The fuel or the room ran out, or a walk reached its cap, before
-    /// discovery finished.
+    /// The fuel or the room ran out before discovery finished.
     incomplete: bool,
     /// Function starts: the seeds and every callee found so far. A `b`
     /// into one is a tail call.
@@ -1238,7 +1237,7 @@ impl Discovery<'_> {
         }
         let cases: usize = w.tables.iter().map(|t| t.targets.len()).sum();
         let records = block_records(&w.func) + w.sites.len() + cases;
-        if !self.room.keep(entry, records) {
+        if !self.room.keep(entry, records, w.overlong) {
             self.fuel = 0;
             return;
         }
@@ -1246,7 +1245,6 @@ impl Discovery<'_> {
             self.guessed_blocks
                 .extend(w.func.blocks.iter().map(|b| (b.start, b.end)));
         }
-        self.incomplete |= w.overlong;
         self.done.insert(entry);
         self.claimed.extend(w.found_noreturn);
         self.queue.extend(w.func.callees.iter().copied());
@@ -1506,10 +1504,8 @@ pub(crate) fn discover(program: &Program) -> Analysis {
             break;
         }
     }
-    let mut analysis = Analysis {
-        incomplete: d.incomplete || !tables.unread.is_empty(),
-        ..Analysis::default()
-    };
+    let incomplete = d.incomplete || !tables.unread.is_empty();
+    let mut analysis = d.room.analysis(incomplete);
     for (&entry, k) in &d.walked {
         for &(target, va, kind) in &k.sites {
             push_site(&mut analysis.xrefs, target, va, kind, Some(entry));
