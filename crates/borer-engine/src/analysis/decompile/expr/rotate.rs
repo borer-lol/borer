@@ -1,8 +1,42 @@
 //! The shifts [`super::fold`] reads as a rotate.
 
-use super::{Expr, Op, const_of, invokes};
+use super::{Expr, Op, const_of, fold, invokes, known_bits, mask_bits};
 
-/// `(x << n) | (x >> (width - n))` as a rotate.
+/// Returns `l | r` where a logical shift in either is one of the operation's
+/// own width, which only the lifter that wrote it knows: a rotate, or the or.
+///
+/// # Arguments
+///
+/// * `l` - Left operand.
+/// * `r` - Right operand.
+/// * `bits` - Width of the operation and of the shifts.
+pub(in crate::analysis::decompile) fn joined_shifts(l: Expr, r: Expr, bits: u8) -> Expr {
+    own_rotate(Op::Or, &l, &r, bits).unwrap_or_else(|| fold(Op::Or, l, r, bits))
+}
+
+/// Reads a rotate ([`own_rotate`]) whose shifts may be wider than the
+/// operation.
+///
+/// `x >> 27` of a 64-bit `x` moves bits 32 and up into a 32-bit result, where
+/// `rotl32(x, 5)` has only the low 32. So the value has to fit the width.
+///
+/// # Arguments
+///
+/// * `op` - The operation being folded.
+/// * `l` - Left operand.
+/// * `r` - Right operand.
+/// * `bits` - Width of the operation.
+///
+/// # Returns
+///
+/// The rotate, or `None` when this is not that shape.
+pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
+    own_rotate(op, l, r, bits)
+        .filter(|e| matches!(e, Expr::Bin(_, x, _) if known_bits(x) <= mask_bits(bits)))
+}
+
+/// `(x << n) | (x >> (width - n))` as a rotate, the shifts taken to be of the
+/// operation's width.
 ///
 /// The shifts are logical, of one value, by constants that add to the
 /// operation width. The width is one `rotl` and `rotr` already name (8,
@@ -26,7 +60,7 @@ use super::{Expr, Op, const_of, invokes};
 /// # Returns
 ///
 /// The rotate, or `None` when this is not that shape.
-pub(super) fn rotate_idiom(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
+fn own_rotate(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     if op != Op::Or || !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
     }

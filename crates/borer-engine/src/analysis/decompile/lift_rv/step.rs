@@ -7,6 +7,7 @@
 //! condition holds, and a load sign-extends or zero-extends as its width
 //! says.
 
+use super::super::expr::rotate::joined_shifts;
 use super::super::expr::{
     Cc, Cond, Expr, Flags, Op, Ty, fold, mask, mask_bits, sign_extend, table_index, ternary,
 };
@@ -239,7 +240,7 @@ impl Lift<'_, '_> {
             Alu::Slt => truth(ConditionCode::l, a, b, w),
             Alu::Sltu => truth(ConditionCode::b, a, b, w),
             Alu::Xor => fold(Op::Xor, a, b, w),
-            Alu::Or => fold(Op::Or, a, b, w),
+            Alu::Or => joined_shifts(a, b, w),
             Alu::And => fold(Op::And, a, b, w),
             Alu::Mul => fold(Op::Mul, a, b, w),
             Alu::Mulh => fold(Op::SMulHi(w), a, b, w),

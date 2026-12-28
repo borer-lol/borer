@@ -29,6 +29,31 @@ fn a_bit_scan_against_the_width_is_a_count() {
     }
 }
 
+/// Two shifts are a rotate at the width of the or only where they are of that
+/// width, as a value that fits it shows.
+#[test]
+fn a_shift_wider_than_the_or_is_no_rotate() {
+    let x = Expr::Var(Key::Reg(crate::isa::x86::Register::RCX));
+    let shift = |op, by, x: &Expr| Expr::Bin(op, Box::new(x.clone()), Box::new(by));
+    let is_rotate = |x: &Expr, left: Expr, right: Expr| {
+        let joined = super::fold(Op::Or, shift(Op::Shl, left, x), right, 32);
+        matches!(joined, Expr::Bin(Op::Rol(32) | Op::Ror(32), ..))
+    };
+    let low = super::mask(x.clone(), 0xffff_ffff);
+    let by = Expr::Const;
+    let count = super::mask(Expr::Var(Key::Reg(crate::isa::x86::Register::RDX)), 31);
+    let rest = shift(Op::Sub, count.clone(), &by(31));
+    for (x, narrow) in [(&x, false), (&low, true)] {
+        assert_eq!(
+            is_rotate(x, by(5), shift(Op::Shr, by(27), x)),
+            narrow,
+            "{x:?}"
+        );
+        let far = shift(Op::Shr, rest.clone(), &shift(Op::Shr, by(1), x));
+        assert_eq!(is_rotate(x, count.clone(), far), narrow, "{x:?}");
+    }
+}
+
 /// Every rewritten identity is true for all inputs, checked numerically.
 ///
 /// A rewrite that is merely believed changes what the code does, silently

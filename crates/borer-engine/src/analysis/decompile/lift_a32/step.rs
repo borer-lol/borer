@@ -6,6 +6,7 @@
 //! answers `None` for a form it does not model, which leaves the
 //! instruction unmodeled. Values are folded at 32 bits.
 
+use super::super::expr::rotate::joined_shifts;
 use super::super::expr::{
     Expr, Flags, IntCast, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary,
 };
@@ -479,7 +480,7 @@ impl Lift<'_, '_> {
         let r = match kind {
             DpKind::And | DpKind::Tst => fold(Op::And, a.clone(), b.clone(), 32),
             DpKind::Eor | DpKind::Teq => fold(Op::Xor, a.clone(), b.clone(), 32),
-            DpKind::Orr => fold(Op::Or, a.clone(), b.clone(), 32),
+            DpKind::Orr => joined_shifts(a.clone(), b.clone(), 32),
             DpKind::Orn => fold(Op::Or, a.clone(), not(b.clone()), 32),
             DpKind::Bic => fold(Op::And, a.clone(), not(b.clone()), 32),
             DpKind::Mov => b.clone(),

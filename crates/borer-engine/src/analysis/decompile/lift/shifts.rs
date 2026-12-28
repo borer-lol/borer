@@ -2,6 +2,7 @@
 //! x86 shifts, and the flags of the bit scans and counts.
 
 use super::*;
+use crate::analysis::decompile::expr::rotate::joined_shifts;
 
 /// The bits of its count a shift, a rotate or a double shift takes.
 ///
@@ -151,8 +152,7 @@ pub(super) fn double_shift_value(
     match (bits, cnt) {
         (_, Expr::Const(0)) => dst.clone(),
         (16, Expr::Const(16)) => mask(src, 0xffff),
-        (_, &Expr::Const(n)) => fold(
-            Op::Or,
+        (_, &Expr::Const(n)) => joined_shifts(
             fold(near, dst.clone(), Expr::Const(n), bits),
             fold(
                 far,
@@ -179,8 +179,7 @@ pub(super) fn double_shift_value(
         }
         _ => {
             let rest = fold(Op::Sub, Expr::Const(u64::from(bits) - 1), cnt.clone(), bits);
-            fold(
-                Op::Or,
+            joined_shifts(
                 fold(near, dst.clone(), cnt.clone(), bits),
                 fold(far, fold(far, src, Expr::Const(1), bits), rest, bits),
                 bits,
