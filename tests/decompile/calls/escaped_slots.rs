@@ -1,8 +1,10 @@
 //! Stores through a pointer that may be a local's address handed out before:
 //! what the text reads of the local stays on the right side of them.
 
+use borer_engine::program::Arch;
+
 use crate::decompiled::{program64, runs_agree};
-use crate::values::overlaps::{lifted, ordered};
+use crate::values::overlaps::{lifted, lifted_words, ordered};
 
 /// The entry of the x64 functions here.
 const ENTRY: u64 = 0x1_4000_1000;
@@ -103,4 +105,56 @@ fn a_read_of_a_local_a_store_cannot_reach_is_not_kept() {
         assert!(text.contains("return local_8;"), "{text}");
         assert!(!text.contains("r9 = "), "{text}");
     }
+}
+
+/// `mov rax,[rsp+8]`: the local is the result.
+const RETURN_LOCAL: [u8; 5] = [0x48, 0x8b, 0x44, 0x24, 0x08]; // ASM: mov rax,[rsp+8]
+
+/// A local's own store comes before one that may change it, and what is read
+/// later is the local.
+#[test]
+fn a_store_to_an_escaped_local_is_written_before_one_through_a_loaded_pointer() {
+    let code = with_a_local(HAND_OUT, &[&STORE_THROUGH_LOADED, &RETURN_LOCAL]);
+    let p = program64(&code);
+    let text = lifted(&p, ENTRY);
+    ordered(&text, "local_8 = a1;", " = 5;");
+    assert!(text.contains("return local_8;"), "{text}");
+    runs_agree(&p, ENTRY);
+    let arm64 = [
+        0xd100_83ff, // ASM: sub sp,sp,#0x20
+        0xf900_07e0, // ASM: str x0,[sp,#8]
+        0x9100_23e8, // ASM: add x8,sp,#8
+        0xf900_0028, // ASM: str x8,[x1]
+        0xf940_0029, // ASM: ldr x9,[x1]
+        0xd280_00aa, // ASM: mov x10,#5
+        0xf900_012a, // ASM: str x10,[x9]
+        0xf940_07e0, // ASM: ldr x0,[sp,#8]
+        0x9100_83ff, // ASM: add sp,sp,#0x20
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = lifted_words(Arch::Arm64, &arm64);
+    ordered(&text, "local_18 = a1;", " = 5;");
+    assert!(text.contains("return local_18;"), "{text}");
+}
+
+/// A store that cannot reach the local leaves what it holds known, and so does
+/// any for a local below the one whose address left.
+#[test]
+fn a_store_to_a_local_another_cannot_reach_is_not_written_for_it() {
+    let cases: [([u8; 3], &[u8]); 3] = [
+        (HAND_OUT, &STORE_THROUGH_PARAMETER),
+        (HAND_OUT, &STORE_TO_SEGMENT),
+        (KEEP, &STORE_THROUGH_LOADED),
+    ];
+    for (leave, store) in cases {
+        let code = with_a_local(leave, &[store, &RETURN_LOCAL]);
+        let text = lifted(&program64(&code), ENTRY);
+        assert!(text.contains("return a1;"), "{text}");
+    }
+    let spill = [0x4c, 0x89, 0x04, 0x24]; // ASM: mov [rsp],r8
+    let reload = [0x48, 0x8b, 0x04, 0x24]; // ASM: mov rax,[rsp]
+    let below = with_a_local(HAND_OUT, &[&spill, &STORE_THROUGH_LOADED, &reload]);
+    let text = lifted(&program64(&below), ENTRY);
+    assert!(text.contains("return a3;"), "{text}");
+    assert!(!text.contains("local_10 = "), "{text}");
 }

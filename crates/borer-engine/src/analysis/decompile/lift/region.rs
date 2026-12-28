@@ -1846,15 +1846,17 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Writes out the pending reads of the locals whose address escaped,
-    /// before a store through an address that may be one handed out.
+    /// Writes out the pending stores and reads of the locals whose address
+    /// escaped, before a store through an address that may be one handed out.
     ///
     /// After `rbx = x; *p = 5;` with `&x` stored somewhere earlier, `rbx` is
-    /// what `x` held before the store. An address made of what the caller
-    /// passed is none of this frame ([`Expr::never_frame`]).
+    /// what `x` held before the store, and `x` what it left there. An address
+    /// made of what the caller passed is none of this frame
+    /// ([`Expr::never_frame`]). A register's save and the guard slot's cookie
+    /// stay pending: only the return reads them.
     ///
-    /// PERF: a store costs the pending reads of the frame, as one to a slot
-    /// does ([`Exec::frame_readers`]).
+    /// PERF: a store costs the pending stores and reads of the frame, as one to
+    /// a slot does ([`Exec::frame_readers`]), and leaves none of the stores.
     ///
     /// # Arguments
     ///
@@ -1863,13 +1865,27 @@ impl Exec<'_, '_> {
     /// * `flight` - The other operands, each with the type of a temporary
     ///   that holds it.
     fn settle_escaped(&mut self, addr: &mut Expr, flight: &mut [(&mut Expr, Ty)]) {
-        let local = self.env.escapes.local;
-        if local.is_none() || self.ctx.symbolic_only || addr.never_frame() {
+        let Some(lowest) = self.env.escapes.local else {
+            return;
+        };
+        if self.ctx.symbolic_only || addr.never_frame() {
             return;
         }
+        let locals = Region::Span(lowest, 0);
+        let left = |o: &i64| {
+            let slot = Key::Slot(*o);
+            self.env
+                .vals
+                .get(&slot)
+                .is_some_and(|v| *v != Expr::Var(slot) && !self.is_save(v) && !self.mixes_cookie(v))
+        };
+        let stores: Vec<i64> = self
+            .pending_stores(locals.first(), locals)
+            .filter(left)
+            .collect();
         let reach = CalleeReach {
             escapes: Escapes {
-                local,
+                local: Some(lowest),
                 ..Escapes::default()
             },
             passed: None,
@@ -1879,9 +1895,15 @@ impl Exec<'_, '_> {
         let held = self.env.pointers.clone();
         let reads = |e: &Expr| reach.read_by(e, &held, &wide);
         let readers = self.frame_readers(&|_, v| reads(v));
-        if !readers.is_empty() {
-            let written = self.written_with(&|k, _| readers.contains(&k));
+        if !(readers.is_empty() && stores.is_empty()) {
+            let written = self.written_with(&|k, _| {
+                readers.contains(&k)
+                    || matches!(k, Key::Slot(o) if stores.binary_search(&o).is_ok())
+            });
             self.hold_operands(&written, Some(addr), flight);
+        }
+        for o in stores {
+            self.materialize(Key::Slot(o), &mut Vec::new(), None);
         }
         self.write_out_readers(readers);
         self.protect_flags(&reads);
