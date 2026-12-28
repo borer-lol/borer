@@ -11,8 +11,8 @@ use borer_engine::analysis::decompile::{decompile, decompile_all, decompile_name
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::utypes::{UserType, parse_type};
 use borer_engine::analysis::{Analysis, Overlay};
-use borer_engine::dwarf::{Extent, Parameter, Subprogram};
-use borer_engine::program::{Arch, BinaryFormat, Program, Symbol, SymbolKind};
+use borer_engine::dwarf::{self, Extent, Parameter, Subprogram};
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 use borer_engine::progress::Workers;
 use decompiled::{program64, program64_with_data, replays_clean, runs_agree};
 use std::collections::BTreeMap;
@@ -874,11 +874,9 @@ fn a_named_long_is_as_wide_as_its_system_makes_it() {
     }
 }
 
-/// A library's type name passed by value is declared while the debug
-/// information gives it one meaning, and the call goes undeclared once it
-/// gives it two.
-#[test]
-fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
+/// Returns an ELF file's function that calls the import `Foo`, whose slot is
+/// at `0x1_4000_2000`.
+fn calls_foo() -> Program {
     let mut code = vec![0x48, 0x83, 0xec, 0x28]; // ASM: sub rsp, 0x28
     call_strlen(&mut code);
     code.extend_from_slice(&[
@@ -888,16 +886,70 @@ fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
     let mut p = with_strlen(&code);
     p.format = BinaryFormat::Elf;
     "Foo".clone_into(&mut p.symbols[0].name);
+    p
+}
+
+/// Returns the text of [`calls_foo`] with a prototype stated for `Foo`.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `proto` - The prototype.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: a refusal fails the test"
+)]
+fn text_with_foo(p: &Program, proto: &str) -> String {
     let mut o = Overlay::default();
-    let proto = Proto::parse("int Foo(u_long n)").expect("a prototype");
+    let proto = Proto::parse(proto).expect("a prototype");
     o.prototypes.insert(0x1_4000_2000, proto);
+    let text = decompile(p, &Analysis::compute(p), &o, super::ENTRY).expect("it decompiles");
+    assert!(text.contains("Foo("), "{text}");
+    text
+}
+
+/// A library's type name passed by value is declared while the debug
+/// information gives it one meaning, and the call goes undeclared once it
+/// gives it two.
+#[test]
+fn a_call_that_passes_a_name_of_two_meanings_is_not_declared() {
+    let mut p = calls_foo();
     for (meaning, declared) in [("unsigned long", true), ("unsigned int", false)] {
         p.debug_typedefs.state("u_long", Some(meaning.to_owned()));
-        let text = decompile(&p, &Analysis::compute(&p), &o, super::ENTRY).expect("it decompiles");
-        assert!(text.contains("Foo("), "{text}");
+        let text = text_with_foo(&p, "int Foo(u_long n)");
         let line = "\nextern int Foo(u_long n);\n";
         assert_eq!(text.contains(line), declared, "{text}");
         assert_eq!(text.contains("#define u_long "), declared, "{text}");
         assert!(!text.contains("struct u_long"), "{text}");
+    }
+}
+
+/// A file whose typedefs have names the reader cannot reach keeps the C
+/// library's definition of a name, by value and behind a pointer.
+///
+/// The names are in the form `DW_FORM_strx1`, which clang writes for DWARF 5:
+/// a base type and a typedef of it, after the header of their unit.
+#[test]
+fn a_library_type_name_is_defined_beside_names_left_unread() {
+    let abbrev = [
+        0x01, 0x24, 0x00, 0x03, 0x25, 0x00, 0x00, 0x02, 0x16, 0x00, 0x03, 0x25, 0x49, 0x13, 0x00,
+        0x00, 0x00,
+    ];
+    let info = [
+        0x10, 0, 0, 0, 0x05, 0, 0x01, 0x08, 0, 0, 0, 0, 0x01, 0x00, 0x02, 0x01, 0x0c, 0, 0, 0,
+    ];
+    let sections = [
+        Section::mapped(".debug_info", 0, 0, 20, false, false),
+        Section::mapped(".debug_abbrev", 0, 20, 17, false, false),
+    ];
+    let mut p = calls_foo();
+    p.debug_typedefs = dwarf::read(&sections, &[], &[&info[..], &abbrev].concat()).typedefs;
+    for (proto, definition) in [
+        ("int Foo(pid_t p)", "#define pid_t int\n"),
+        ("int Foo(time_t *t)", "#define time_t long\n"),
+    ] {
+        let text = text_with_foo(&p, proto);
+        assert!(text.contains(&format!("\nextern {proto};\n")), "{text}");
+        assert!(text.contains(definition), "{text}");
     }
 }

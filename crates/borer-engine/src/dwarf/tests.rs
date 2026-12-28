@@ -389,14 +389,14 @@ fn a_typedef_repeated_past_the_budget_stands_for_none() {
     }
 }
 
-/// A name the walk did not get to stands for nothing, where one a whole walk
+/// A name the walk did not get to is told as unread, where one a whole walk
 /// does not find is left to other sources.
 ///
 /// The walk stops at a spent budget, at an entry it cannot read and at a unit
 /// it cannot, while zeros that pad the section are no unit.
 #[test]
-fn a_name_past_the_end_of_the_walk_is_unsettled() {
-    use super::Meaning::{Type, Unsettled, Unstated};
+fn a_name_past_the_end_of_the_walk_is_unread() {
+    use super::Meaning::{Type, Unread, Unstated};
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
         0x00, 0x00,
@@ -432,8 +432,9 @@ fn a_name_past_the_end_of_the_walk_is_unsettled() {
         (&unknown_unit, None),
     ] {
         let typedefs = read(info, budget);
-        assert_eq!(typedefs.meaning("ULONG"), Unsettled, "{budget:?} {info:?}");
+        assert_eq!(typedefs.meaning("ULONG"), Unread, "{budget:?} {info:?}");
         assert_eq!(typedefs.long(32), None, "{budget:?} {info:?}");
+        assert!(typedefs.long_unread(), "{budget:?} {info:?}");
     }
 }
 
