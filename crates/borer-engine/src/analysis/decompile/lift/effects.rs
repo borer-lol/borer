@@ -2,7 +2,10 @@
 //! which values a block needs.
 
 use super::*;
-use crate::analysis::decompile::{liveness::settle_backward, pushed_ahead::pushed_ahead};
+use crate::analysis::decompile::{
+    liveness::settle_backward,
+    pushed_ahead::{call_stack_arity, pushed_ahead},
+};
 use crate::analysis::predecessors;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
@@ -578,8 +581,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                 i.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                let arity =
-                    crate::analysis::decompile::call_stack_arity(ctx, &i).unwrap_or(pushed.len());
+                let arity = call_stack_arity(ctx, &i).unwrap_or(pushed.len());
                 for (r, was_written) in pushed.iter().rev().take(arity).flatten() {
                     if !was_written {
                         read.insert(*r, ReadAs::Operand);

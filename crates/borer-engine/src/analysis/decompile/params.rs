@@ -10,7 +10,7 @@ use crate::cancel::Cancel;
 use abi::{ArgReads, Elsewhere, Placement};
 use lanes::LaneRead;
 use lift::{Forwarded, Homes};
-use pushed_ahead::pushed_ahead;
+use pushed_ahead::{call_stack_arity, pushed_ahead};
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -1583,25 +1583,6 @@ pub(super) fn decode_blocks(ctx: &Ctx<'_>, f: &Function) -> Vec<Vec<Instruction>
             v
         })
         .collect()
-}
-
-/// Counts the stack arguments a call's callee reads, when known.
-///
-/// An import's prototype says; a function in the image says through the
-/// slots its body reads; a callee the call reaches through a register or
-/// an unknown thunk says nothing.
-///
-/// # Arguments
-///
-/// * `ctx` - The program and its analysis.
-/// * `instr` - The call.
-pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usize> {
-    let target = lift::static_target(instr)?;
-    if let Some(p) = lift::import_prototype(ctx, Some(target)) {
-        return Some(usize::from(p.stack_params()));
-    }
-    let f = ctx.analysis.function(target)?;
-    (f.instr_count > 1).then(|| usize::try_from(f.stack_args).unwrap_or(0))
 }
 
 /// Most states, a block with the argument registers written before it, a

@@ -91,6 +91,25 @@ pub(super) fn pushed_ahead(
     taken
 }
 
+/// Counts the stack arguments a call's callee reads, when known.
+///
+/// An import's prototype says; a function in the image says through the
+/// slots its body reads; a callee the call reaches through a register or
+/// an unknown thunk says nothing.
+///
+/// # Arguments
+///
+/// * `ctx` - The program and its analysis.
+/// * `instr` - The call.
+pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usize> {
+    let target = lift::static_target(instr)?;
+    if let Some(p) = lift::import_prototype(ctx, Some(target)) {
+        return Some(usize::from(p.stack_params()));
+    }
+    let f = ctx.analysis.function(target)?;
+    (f.instr_count > 1).then(|| usize::try_from(f.stack_args).unwrap_or(0))
+}
+
 /// The words on the stack since the entry, the last pushed last, each with the
 /// argument register whose entry value it holds.
 #[derive(Default)]
