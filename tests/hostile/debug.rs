@@ -151,13 +151,48 @@ fn dwarf_abbreviations_stay_within_the_heap_bar() {
     let table = [0x01, 0x2e, 0x00, 0x00, 0x00, 0x00];
     let mut info = Vec::new();
     for k in 0..TABLES {
-        let mut one = unit(&[]);
+        let mut one = unit(&[0]);
         one[6..10].copy_from_slice(&(k * 6).to_le_bytes());
         info.extend(one);
     }
     let tables = table.repeat(usize::try_from(TABLES).expect("fits"));
     let p = load_measured(debug_elf(&tables, info, &[]));
     assert!(left_out(&p), "{:?}", p.headers.lenient);
+}
+
+/// Units that name no abbreviation table take no heap past the bar, whether they
+/// have no entry or one.
+///
+/// A unit of nine bytes ends inside its header, whose offset of the table goes on
+/// into the next unit. 60,000 offsets no table is at took 33 bytes each, beside
+/// functions that spend the heap.
+#[test]
+fn units_without_a_table_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Units that name no table.
+    const UNITS: u32 = 60_000;
+    let abbrev = [0x01, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x05, 0x00, 0x00, 0x00];
+    let functions: Vec<u8> = (1..=25_000u16)
+        .flat_map(|k| {
+            let [low, high] = k.to_le_bytes();
+            [0x01, b'f', 0, low, high]
+        })
+        .collect();
+    let empty = (0..UNITS).flat_map(|k| {
+        let [low, middle, high, _] = k.to_le_bytes();
+        [5, 0, 0, 0, 4, 0, low, middle, high]
+    });
+    let single = (0..UNITS).flat_map(|k| {
+        let mut one = unit(&[0x01]);
+        one[6..10].copy_from_slice(&(0x0100_0000 + k).to_le_bytes());
+        one
+    });
+    for units in [empty.collect::<Vec<u8>>(), single.collect()] {
+        let info = [unit(&functions), units].concat();
+        let p = load_measured(debug_elf(&abbrev, info, &[]));
+        assert!(p.debug_functions.len() > 10_000);
+        assert!(left_out(&p), "{:?}", p.headers.lenient);
+    }
 }
 
 /// Attributes that take no byte of their entry are read again only as often as
