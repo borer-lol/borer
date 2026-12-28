@@ -200,6 +200,20 @@ impl<'p> DataModel<'p> {
             .filter(|_| unread || self.integer(name) == system.integer(name))
     }
 
+    /// Returns the fixed-width name of the integer of at most 32 bits the text's
+    /// own definition ([`DataModel::library_definition`]) makes a type the file
+    /// does not settle, or `None` for any other type.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The type as a declaration spells it.
+    pub(super) fn defined_narrow(self, ty: &str) -> Option<&'static str> {
+        let (base, stars) = base_of(ty);
+        let open = stars == 0 && self.integer(ty).is_none();
+        let definition = self.library_definition(&base).filter(|_| open)?;
+        self.narrow(definition)
+    }
+
     /// Returns the integer the type library gives a name.
     ///
     /// A file of no known system has a name only where Windows and the others

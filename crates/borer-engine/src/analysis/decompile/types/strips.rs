@@ -113,6 +113,50 @@ pub(super) fn strip_casts<'l>(
     }
 }
 
+/// Casts the reads of a variable to the machine's word where the narrow type it
+/// may have would drop bits the line takes ([`fates`]).
+///
+/// The mask of one stays, so the line has one value whether the type has 32
+/// bits or 64: `(n & 0xffffffff) << 8` is `((uint64_t)n & 0xffffffff) << 8`.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `name` - The variable.
+/// * `ty` - The narrow type.
+/// * `declared` - The function's types.
+pub(super) fn widen_reads(
+    line: &str,
+    name: &str,
+    ty: &'static str,
+    declared: &Declared<'_>,
+) -> String {
+    let lexed = Line::of(line);
+    let was = Wide::word(declared.word);
+    let read = |at: usize| {
+        let span = at..at + name.len();
+        let field =
+            (line.get(..at)).is_some_and(|head| head.ends_with("->") || head.ends_with('.'));
+        !field && lexed.token_at(at).is_some() && !written_at(line, &span)
+    };
+    let widened = |at: usize| {
+        let ty = named_type(ty, 64)?;
+        let span = at..at + name.len();
+        let operand = Operand::Name { name, ty, was };
+        Some(Strip {
+            span: span.clone(),
+            text: name,
+            cut: Some(Cut { span, operand }),
+            group: None,
+        })
+    };
+    let reads = word_positions(line, name)
+        .into_iter()
+        .filter(|&at| read(at));
+    let found: Vec<Strip<'_>> = reads.filter_map(widened).collect();
+    written(line, &found, &decided(line, &found, declared)).into_owned()
+}
+
 /// Tells whether a name is a token of its line because it ends before
 /// anything that may open a literal or a comment.
 ///

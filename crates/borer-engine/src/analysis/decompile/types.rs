@@ -15,7 +15,7 @@ pub(super) use infer::{Casts, inferred_type_on, scalar_width, signature_result, 
 pub(super) use regions::filled_regions;
 use steps::{BYTE_POINTEES, byte_variables, ends_in_cast, whole};
 pub(super) use steps::{Dialect, iso_arithmetic, steps_bytes};
-use strips::{MASKED_GROUP, drop_unsigned_masks, strip_casts};
+use strips::{MASKED_GROUP, drop_unsigned_masks, strip_casts, widen_reads};
 pub(super) use strips::{Narrow, strip_width, written_at};
 
 /// Most singletons whose fields [`decompile_named`] names in one function.

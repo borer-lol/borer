@@ -774,6 +774,10 @@ const MASKED: &str = "return (n & 0xffffffff) << 8;";
 /// the mask clears the copies as `mov eax` does.
 const CLEARED: &str = "return ((int64_t)n & 0xffffffff) << 8;";
 
+/// What it returns for an `n` the text defines with 32 bits and the file leaves
+/// open: the same value at either width.
+const WIDENED: &str = "return ((uint64_t)n & 0xffffffff) << 8;";
+
 /// A name both Windows and the C library define is as wide as the file's own
 /// system makes it, and one the file's system lacks has no certain width.
 ///
@@ -972,13 +976,17 @@ fn a_type_name_that_leads_to_an_unread_one_is_not_the_library_s() {
 
 /// A parameter of a name left unread has no certain width, though the C library
 /// has one for the name, so the mask that cuts it stays.
+///
+/// The text defines the name as the library does, with 32 bits, where C shifts
+/// the masked value in `unsigned int` and loses its high byte. So it is widened
+/// first.
 #[test]
 fn a_parameter_of_an_unread_type_name_keeps_its_mask() {
     let mut p = shifting(BinaryFormat::Elf, "u_int");
     p.debug_typedefs = unread_typedefs();
     let text = runs_agree(&p, super::ENTRY);
     assert!(text.contains("(u_int n)"), "{text}");
-    assert!(text.contains(MASKED), "{text}");
+    assert!(text.contains(WIDENED), "{text}");
 }
 
 /// A result whose width the file does not settle is compared whole, so a wrong
