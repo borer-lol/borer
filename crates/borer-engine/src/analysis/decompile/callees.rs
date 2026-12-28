@@ -16,7 +16,7 @@ use super::format::{Arg, Format, characters};
 use super::kept::{Declared, LINE_MAX, Wide};
 use super::lexer::{Lex, Line};
 use super::line::opening_paren;
-use crate::program::BinaryFormat;
+use crate::program::{Arch, BinaryFormat};
 
 /// A callee with arguments no declaration converts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +86,9 @@ impl Reads {
 pub(super) struct Callees {
     /// The file's format, which gives the width of a `long`.
     system: BinaryFormat,
+    /// The file's instruction set, which says what setting an `int` leaves above
+    /// it.
+    arch: Arch,
     /// The callees.
     open: BTreeMap<String, Open>,
 }
@@ -130,9 +133,23 @@ impl Callees {
     /// # Arguments
     ///
     /// * `system` - The file's format.
+    /// * `arch` - The file's instruction set.
     /// * `open` - The callees, by name.
-    pub(super) fn new(system: BinaryFormat, open: BTreeMap<String, Open>) -> Self {
-        Self { system, open }
+    pub(super) fn new(system: BinaryFormat, arch: Arch, open: BTreeMap<String, Open>) -> Self {
+        Self { system, arch, open }
+    }
+
+    /// Tells whether a constant with all 64 bits set is no `int`.
+    ///
+    /// A 32-bit write clears the upper half on every 64-bit target but RISC-V,
+    /// which sign-extends an `int` into its register: `li a1, -5` sets either.
+    fn sets_wide(&self) -> bool {
+        match self.arch {
+            Arch::RiscV64 => false,
+            Arch::X86 | Arch::X86_64 | Arch::Arm | Arch::Arm64 | Arch::RiscV32 | Arch::Unknown => {
+                true
+            }
+        }
     }
 
     /// Tells whether one of the callees has this last name: `Log` for
@@ -311,7 +328,8 @@ fn called<'t>(text: &'t str, line: &Line<'_>, open: usize) -> Option<&'t str> {
 ///
 /// Such a constant goes to a callee of the image that reads it by its own code, or
 /// that takes it in `...` with no format. One of a 32-bit write is spelled
-/// `0xfffffffb`, so `-5` is one the machine set all 64 bits of.
+/// `0xfffffffb`, so `-5` is one the machine set all 64 bits of. On RISC-V that
+/// is how an `int` is set too, and it stays as it is.
 ///
 /// The cast keeps the argument's sign, so it hands over the value the text
 /// gives it. A zero read as a pointer is spelled `nullptr`, which C passes as one
@@ -361,7 +379,9 @@ fn widened_line<'t>(line: &'t str, callees: &Callees, declared: &Declared<'_>) -
                 continue;
             };
             let pointer = match reads.of(place) {
-                Reads::Unknown | Reads::Undeclared if is_negative(value) => false,
+                Reads::Unknown | Reads::Undeclared if callees.sets_wide() && is_negative(value) => {
+                    false
+                }
                 Reads::Taken | Reads::Unknown | Reads::Unstated | Reads::Undeclared => continue,
                 Reads::Whole => false,
                 Reads::Pointer => true,
@@ -454,7 +474,7 @@ mod tests {
     use crate::analysis::decompile::data_model::DataModel;
     use crate::analysis::decompile::format::Format;
     use crate::analysis::typelib;
-    use crate::program::BinaryFormat;
+    use crate::program::{Arch, BinaryFormat};
 
     /// A callee's name and the text of its arguments.
     type Read<'t> = (&'t str, &'t [&'t str]);
@@ -533,7 +553,11 @@ mod tests {
             (Rest::Unstated, "g(a1, -5);", "g(a1, -5);"),
         ] {
             let system = BinaryFormat::Pe;
-            let callees = Callees::new(system, [("g".to_owned(), Open { fixed: 1, rest })].into());
+            let callees = Callees::new(
+                system,
+                Arch::X86_64,
+                [("g".to_owned(), Open { fixed: 1, rest })].into(),
+            );
             let model = DataModel {
                 format: system,
                 callees: Some(&callees),
@@ -603,7 +627,7 @@ mod tests {
                 fixed: 1,
                 rest: Rest::Listed(format),
             };
-            let callees = Callees::new(system, [("printf".to_owned(), open)].into());
+            let callees = Callees::new(system, Arch::X86_64, [("printf".to_owned(), open)].into());
             let model = DataModel {
                 format: system,
                 callees: Some(&callees),

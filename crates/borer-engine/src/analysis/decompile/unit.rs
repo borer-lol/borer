@@ -404,7 +404,7 @@ pub(super) fn unconverted(text: &str, scope: Subject<'_>, asked: &dyn Fn(&str) -
             leave(fixed, rest);
         }
     }
-    Callees::new(program.format, open)
+    Callees::new(program.format, program.arch, open)
 }
 
 /// A table of function addresses the text indexes.

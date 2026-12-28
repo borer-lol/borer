@@ -523,6 +523,27 @@ fn decompiled_named(code: &[(u32, usize)], named: &[(&str, u64)]) -> Vec<String>
         .collect()
 }
 
+/// A negative constant handed to a function nothing declares has no cast: the
+/// instruction that sets it sets an `int` the same way.
+#[test]
+fn a_negative_constant_may_be_an_int() {
+    let code = [
+        (0xffb0_0593, 4), // ASM: li a1, -5
+        (0x01c0_00ef, 4), // ASM: jal 0x10020
+        (0x0000_8067, 4), // ASM: ret
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x00b5_0533, 4), // ASM: add a0, a0, a1
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let texts = decompiled_named(&code, &[("f", 0), ("g", 0x20)]);
+    let caller = texts.first().expect("the caller");
+    assert!(caller.contains("g(a1, -5)"), "{caller}");
+}
+
 /// A result an `ecall` may read after the call is not taken as dropped:
 /// a function handing on its own callee's `a0` keeps its result open.
 #[test]
