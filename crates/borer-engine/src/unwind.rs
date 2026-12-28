@@ -29,9 +29,9 @@ use crate::isa::x86::{FlowControl, OpKind, Register};
 
 use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
 use crate::analysis::{FuncletRole, read_u32};
-use crate::fxmap::{FxHashMap, FxHashSet};
+use crate::fxmap::FxHashMap;
 use crate::headers::ExceptionHandler;
-use crate::num::from_usize;
+use crate::num::{from_usize, saturating_usize};
 use crate::program::{Program, SymbolKind};
 
 /// Most `__try` scopes read from one table.
@@ -245,16 +245,18 @@ pub(crate) fn parented(program: &Program) -> Vec<Funclet> {
 /// # Returns
 ///
 /// The entries, with those of the functions whose handler the loader kept no
-/// record of ([`unkept`]) among the unread.
-pub(crate) fn catching(program: &Program) -> Read<FxHashSet<u64>> {
-    let Read { found, mut unread } = named(program);
-    unread.extend(unkept(program));
-    let found = found
+/// record of among the unread, and those that continue an entry the table does
+/// not hold among the found ([`unkept`]).
+pub(crate) fn catching(program: &Program) -> Read<BTreeSet<u64>> {
+    let named = named(program);
+    let mut out = unkept(program);
+    out.unread.extend(named.unread);
+    let resuming = named
+        .found
         .into_iter()
-        .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)))
-        .map(|f| f.parent)
-        .collect();
-    Read { found, unread }
+        .filter(|f| matches!(f.role, FuncletRole::Catch(..) | FuncletRole::Except(_)));
+    out.found.extend(resuming.map(|f| f.parent));
+    out
 }
 
 /// Visits the handlers the x64 exception tables register, in table order.
@@ -399,9 +401,9 @@ fn entry_field(program: &Program, table: u64, k: u64, at: u64) -> Option<u64> {
 /// Lists the functions the x64 exception table registers a handler for that
 /// the loader kept no record of ([`crate::headers::Headers::exception_table`]).
 ///
-/// A chained or indirect entry is left out: it continues another entry, which
-/// is listed itself. Unwind info that cannot be read counts as naming a
-/// handler.
+/// The table is read from its one section, as far as the file holds it. A
+/// chained or indirect entry whose head is listed itself is left out. Unwind
+/// info that cannot be read counts as naming a handler.
 ///
 /// # Arguments
 ///
@@ -409,34 +411,63 @@ fn entry_field(program: &Program, table: u64, k: u64, at: u64) -> Option<u64> {
 ///
 /// # Returns
 ///
-/// The entries in table order, up to one that cannot be read.
-fn unkept(program: &Program) -> Vec<u64> {
+/// The functions as the unread, and as the found those that continue an entry
+/// the table does not hold, whose handler nothing else names.
+fn unkept(program: &Program) -> Read<BTreeSet<u64>> {
+    let (mut found, mut unread) = (BTreeSet::new(), BTreeSet::new());
     let Some((table, len)) = program.headers.exception_table.filter(|_| program.is_64) else {
-        return Vec::new();
+        return Read { found, unread };
     };
     let handlers = &program.headers.exception_handlers;
     let mut kept: Vec<u64> = handlers.iter().map(|h| h.function).collect();
     kept.sort_unstable();
-    let names_handler = |unwind: u64| {
-        let head = program.read_va(unwind, 1).and_then(|b| b.first());
-        head.is_none_or(|h| {
-            let flags = h >> VERSION_BITS;
-            flags & CHAINED == 0 && flags & HANDLER != 0
-        })
-    };
-    (0..len / ENTRY_LEN)
-        .map_while(|k| {
-            let field = |at| entry_field(program, table, k, at);
-            Some((field(0)?, field(4)?, field(8)?))
-        })
-        .filter(|&(begin, end, unwind)| {
-            begin < end
-                && unwind & 1 == 0
-                && names_handler(unwind)
-                && kept.binary_search(&begin).is_err()
-        })
-        .map(|(begin, ..)| begin)
-        .collect()
+    let most = saturating_usize(len).min(program.bytes.len());
+    let bytes = program.read_va_upto(table, most).unwrap_or_default();
+    let mapped = |rva: u32| program.image_base.checked_add(rva.into());
+    for entry in bytes.as_chunks::<4>().0.as_chunks::<3>().0 {
+        let vas = entry.map(|word| mapped(u32::from_le_bytes(word)));
+        let [Some(begin), Some(end), Some(unwind)] = vas else {
+            continue;
+        };
+        if begin >= end || kept.binary_search(&begin).is_ok() {
+            continue;
+        }
+        if let Some(head) = continued(program, unwind) {
+            let start = read_u32(program, head).and_then(mapped);
+            let covering = start.and_then(|va| runtime_function(program, va)?);
+            if start.is_none() || covering.map(|(begin, _)| begin) != start {
+                found.insert(begin);
+            }
+        } else {
+            let first = program.read_va(unwind, 1).and_then(|b| b.first());
+            if first.is_none_or(|h| (h >> VERSION_BITS) & HANDLER != 0) {
+                unread.insert(begin);
+            }
+        }
+    }
+    Read { found, unread }
+}
+
+/// Returns where the entry that a chained or indirect one continues lies.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `unwind` - The entry's unwind info, whose low bit marks an indirect
+///   entry.
+///
+/// # Returns
+///
+/// Its address, or `None` where the entry has unwind info of its own or none
+/// that can be read.
+fn continued(program: &Program, unwind: u64) -> Option<u64> {
+    if unwind & 1 != 0 {
+        return Some(unwind & !1);
+    }
+    let &[first, _, count, _] = program.read_va(unwind, 4)?.first_chunk::<4>()?;
+    let codes = 2 * u64::from(count).next_multiple_of(2);
+    let after = unwind.checked_add(4 + codes)?;
+    ((first >> VERSION_BITS) & CHAINED != 0).then_some(after)
 }
 
 /// How far below its entry stack pointer an x64 function's frame lies.
