@@ -671,10 +671,6 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
             .copied()
             .filter(|&p| st.functions.iter().any(|f| f.entry == p))
             .collect();
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "each parent's labels go to its own entry"
-        )]
         for (parent, labels) in continuations {
             Arc::make_mut(&mut st.extra_roots)
                 .entry(parent)
@@ -1537,9 +1533,11 @@ fn near_target(instr: &Instruction) -> Option<u64> {
 ///
 /// # Returns
 ///
-/// The labels by parent entry, empty without an x64 exception table.
-fn catch_continuations(program: &Program, functions: &[Function]) -> FxHashMap<u64, Vec<u64>> {
-    let mut out: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+/// The labels by parent entry, empty without an x64 exception table. The
+/// parents are walked again in this order, which the sites of code two of
+/// them share are then listed in.
+fn catch_continuations(program: &Program, functions: &[Function]) -> BTreeMap<u64, Vec<u64>> {
+    let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let ranges = &program.function_ranges;
     if !(program.is_64 && program.format == BinaryFormat::Pe) || ranges.is_empty() {
         return out;
@@ -1565,7 +1563,6 @@ fn catch_continuations(program: &Program, functions: &[Function]) -> FxHashMap<u
             }
         }
     }
-    #[expect(clippy::iter_over_hash_type, reason = "each list is sorted on its own")]
     for labels in out.values_mut() {
         dedup_sorted(labels);
     }
