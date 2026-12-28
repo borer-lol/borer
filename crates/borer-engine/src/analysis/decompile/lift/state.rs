@@ -1448,8 +1448,8 @@ impl<'a> Exec<'_, 'a> {
             Key::Slot(_) | Key::Global(..) if bits < 64 && !val.is_float() => {
                 crate::analysis::decompile::expr::low_bits_read(val.clone(), bits)
             }
-            Key::Slot(_)
-            | Key::Global(..)
+            Key::Slot(_) => self.stored_whole(Ty::from_bits(bits), val.clone()),
+            Key::Global(..)
             | Key::Reg(_)
             | Key::Tmp(_)
             | Key::Param(_)

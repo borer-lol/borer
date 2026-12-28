@@ -84,3 +84,31 @@ fn a_double_stored_over_sixteen_bytes_is_its_bits() {
         replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
     }
 }
+
+/// A double stored over a sixteen byte local is stored as its bits too.
+///
+/// `movups [rsp+0x20],xmm0` before a call that takes the local's address once
+/// printed `= *(double*)a1`, and 1.5 was stored as 1.
+#[test]
+fn a_double_stored_over_a_sixteen_byte_local_is_its_bits() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xf2, 0x0f, 0x10, 0x01, // ASM: movsd xmm0,[rcx]
+        0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x29, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let text = decompiled(&p, 0x1_4000_1000);
+    for part in ["uint128_t local_", " = *(uint64_t*)a1;"] {
+        assert!(text.contains(part), "missing `{part}`\n{text}");
+    }
+    replays_clean(&p, &Analysis::compute(&p), &[0x1_4000_1000]);
+}
