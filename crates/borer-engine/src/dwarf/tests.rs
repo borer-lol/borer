@@ -347,29 +347,45 @@ fn a_typedef_of_one_type_twice_keeps_it() {
     }
 }
 
-/// Entries that repeat a typedef of a long name are compared up to a budget of
+/// Entries that repeat a typedef of a long name are spelled up to a budget of
 /// the file's size, and past it the name stands for nothing.
+///
+/// Each `const` before the name spells it once more.
 #[test]
 fn a_typedef_repeated_past_the_budget_stands_for_none() {
     let abbrev = [
         0x01, 0x16, 0x00, 0x03, 0x08, 0x49, 0x13, 0x00, 0x00, 0x02, 0x24, 0x00, 0x03, 0x08, 0x00,
-        0x00, 0x00,
+        0x00, 0x03, 0x26, 0x00, 0x49, 0x13, 0x00, 0x00, 0x00,
     ];
-    let long = "n".repeat(4000);
+    let long = "n".repeat(2000);
     let strings = Strings {
         text: &[],
         lines: &[],
     };
-    for (repeats, known) in [(2, Some(long.as_str())), (100, None)] {
+    for (links, repeats, known) in [
+        (0, 10, true),
+        (0, 100, false),
+        (14, 2, true),
+        (14, 10, false),
+    ] {
         let mut dies = vec![0x02];
         named(&mut dies, &long);
+        let mut to = 12;
+        for _ in 0..links {
+            let at = u32::try_from(12 + dies.len()).expect("fits");
+            dies.push(0x03);
+            dies.extend_from_slice(&u32::to_le_bytes(to));
+            to = at;
+        }
         for _ in 0..repeats {
             dies.push(0x01);
             named(&mut dies, "T");
-            dies.extend_from_slice(&12u32.to_le_bytes());
+            dies.extend_from_slice(&u32::to_le_bytes(to));
         }
         let typedefs = read_in(&unit(&dies), &abbrev, &strings).typedefs;
-        assert_eq!(typedefs.get("T"), known, "{repeats}");
+        let spelled = format!("{}{long}", "const ".repeat(links));
+        let expected = known.then_some(spelled.as_str());
+        assert_eq!(typedefs.get("T"), expected, "{links} {repeats}");
     }
 }
 
