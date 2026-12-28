@@ -13,14 +13,21 @@
     reason = "assertions are the point of a test"
 )]
 
+use std::sync::Arc;
+
+use borer_engine::analysis::attributes::catalog;
 use borer_engine::analysis::encode::{
     compact_writes, encoding_for_class, encoding_of, encodings_tsv,
 };
 use borer_engine::analysis::protos::{Var, VarKey};
 use borer_engine::analysis::schema::{compact_fields, schema_for_class, schemas_tsv};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::pack::{Pack, Packs};
 use borer_engine::program::{Arch, Program};
-use iced_x86::code_asm::{CodeAssembler, eax, qword_ptr, rax, rbx, rcx, rdi, rdx, rsp};
+use iced_x86::code_asm::{
+    CodeAssembler, dword_ptr, eax, qword_ptr, r8, r9, r9d, rax, rbx, rcx, rdi, rdx, rsp, xmm0,
+    xmmword_ptr,
+};
 
 use crate::raw;
 
@@ -436,4 +443,74 @@ fn a_buffer_cleared_whole_and_written_whole_is_its_fields() {
         field("u64", "a2+0x20"),
     ];
     assert_eq!(writes(&code, &Overlay::default()), want);
+}
+
+/// An attribute whose code a merged stack slot holds is in the catalog.
+#[test]
+fn an_attribute_code_in_a_merged_slot_is_read() {
+    let (build, registrar, register) = (START + 0x80, START + 0xa0, START + 0xe0);
+    let (definition, label) = (0x40_2080_u64, 0x40_2000_u64);
+    let mut code = vec![0xccu8; 0x100];
+    let mut put = |at: u64, bytes: &[u8]| {
+        let off = usize::try_from(at - START).expect("an address in the page");
+        code[off..off + bytes.len()].copy_from_slice(bytes);
+    };
+    put(
+        START,
+        &asm(START, |a| {
+            a.sub(rsp, 0x68).expect("sub");
+            a.xorps(xmm0, xmm0).expect("xorps");
+            a.movups(xmmword_ptr(rsp + 0x30), xmm0).expect("movups");
+            a.mov(dword_ptr(rsp + 0x34), 0x4155_4556).expect("mov");
+            a.lea(rdx, qword_ptr(label)).expect("lea");
+            a.lea(rcx, qword_ptr(rsp + 0x50)).expect("lea");
+            a.call(build).expect("call");
+            a.mov(qword_ptr(rsp + 0x20), 0).expect("mov");
+            a.xor(r9d, r9d).expect("xor");
+            a.lea(r8, qword_ptr(rsp + 0x34)).expect("lea");
+            a.lea(rdx, qword_ptr(rsp + 0x50)).expect("lea");
+            a.lea(rcx, qword_ptr(definition)).expect("lea");
+            a.call(registrar).expect("call");
+            a.add(rsp, 0x68).expect("add");
+            a.ret().expect("ret");
+        }),
+    );
+    put(
+        build,
+        &asm(build, |a| {
+            a.mov(qword_ptr(rcx), rdx).expect("mov");
+            a.ret().expect("ret");
+        }),
+    );
+    put(
+        registrar,
+        &asm(registrar, |a| {
+            a.mov(rax, qword_ptr(rsp + 0x28)).expect("mov");
+            a.sub(rsp, 0x28).expect("sub");
+            a.mov(qword_ptr(rcx + 0x20), rax).expect("mov");
+            a.mov(qword_ptr(rcx + 0x8), rdx).expect("mov");
+            a.mov(qword_ptr(rcx + 0x10), r8).expect("mov");
+            a.mov(qword_ptr(rcx + 0x18), r9).expect("mov");
+            a.mov(dword_ptr(rcx + 0x50), 8).expect("mov");
+            a.call(register).expect("call");
+            a.add(rsp, 0x28).expect("add");
+            a.ret().expect("ret");
+        }),
+    );
+    put(
+        register,
+        &asm(register, |a| {
+            a.mov(eax, dword_ptr(rcx + 0x50)).expect("mov");
+            a.ret().expect("ret");
+        }),
+    );
+    let p = raw::image(Arch::X86_64, &code, b"AudioEvent\0");
+    let text = "pack game 1\n[attributes]\nregistrar Attr::Register\n";
+    let pack = Pack::parse(text, "game.borer").expect("reads").0;
+    let a = Analysis::compute_with(&p, Arc::new(Packs { packs: vec![pack] }));
+    let mut named = Overlay::default();
+    named.names.insert(register, "Attr::Register".to_owned());
+    let attrs = catalog(&p, &a, &named).attrs;
+    let found: Vec<(u32, &str)> = attrs.iter().map(|d| (d.code, d.name.as_str())).collect();
+    assert_eq!(found, [(0x4155_4556, "AudioEvent")]);
 }

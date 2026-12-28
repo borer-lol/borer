@@ -21,7 +21,7 @@ use super::decompile::line::ends_in_assignment;
 use super::naming::in_data;
 use super::render::Legend;
 use super::schema::{args_at, ident_char};
-use super::{Analysis, Overlay, RefKind, name_of, plain_text_cached};
+use super::{Analysis, Overlay, RefKind, buffer_text_cached, name_of, plain_text_cached};
 use crate::program::Program;
 use crate::strings::cstr_at;
 use crate::table::Window;
@@ -473,7 +473,7 @@ pub fn catalog(program: &Program, analysis: &Analysis, overlay: &Overlay) -> Att
         PAR_MIN,
         || (),
         |(), &site| {
-            plain_text_cached(program, analysis, overlay, overlay_key, site)
+            buffer_text_cached(program, analysis, overlay, overlay_key, site)
                 .map_or_default(|text| parse_site(&text, &registrars))
         },
     );
