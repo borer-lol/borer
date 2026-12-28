@@ -1204,7 +1204,7 @@ impl Exec<'_, '_> {
         let src = self.val(instr, from + 1);
         let legacy = from == 0 && keeps_vector(&upper);
         let read = self.ctx.lanes.reads_upper(instr.op0_register());
-        if !legacy && !(read && self.holds_upper(instr.op_register(from), &upper)) {
+        if !(legacy || read && self.holds_upper(instr.op_register(from), &upper)) {
             self.write_scalar_lane(instr, scalar_lane(src, ty), ty, &upper);
             return;
         }
@@ -1216,9 +1216,11 @@ impl Exec<'_, '_> {
     }
 
     /// Tells whether a vector register's value may have bits above its low
-    /// quadword: a value [`keeps_vector`] finds, a constant wider than that, or
-    /// the result of any vector instruction the text names, which wrote the
-    /// register whole.
+    /// quadword.
+    ///
+    /// It may when it is a value [`keeps_vector`] finds, a constant wider than
+    /// that, or the result of any vector instruction the text names, which wrote
+    /// the register whole.
     ///
     /// # Arguments
     ///
