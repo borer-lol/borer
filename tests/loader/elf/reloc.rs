@@ -14,7 +14,7 @@
 )]
 
 use crate::elfgen::{
-    self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, PROGBITS, RELA, RELR, STRTAB, Sec, WA,
+    self, A, AX, DYNAMIC, DYNSYM, EM_X86_64, ET_DYN, ET_EXEC, PROGBITS, RELA, RELR, STRTAB, Sec, WA,
 };
 use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::xrefs_tsv;
@@ -717,4 +717,44 @@ fn a_resolver_only_a_relocation_names_is_found() {
         );
         assert!(p.relocated_words().is_empty(), "{what}");
     }
+}
+
+/// A static image has no dynamic section, so the table its startup code applies is
+/// found by its section, and a 32-bit addend in the upper half of the address space
+/// names the address it states.
+#[test]
+fn a_resolver_of_a_static_image_is_found() {
+    /// Where the 32-bit image is loaded.
+    const HIGH: u64 = 0x8000_0000;
+    /// `R_RISCV_IRELATIVE`.
+    const R_IRELATIVE: u64 = 58;
+    let mut text = vec![0u8; 0x20];
+    text[..4].copy_from_slice(&u32::to_le_bytes(RISCV[0][0]));
+    text[0x10..0x18].copy_from_slice(&RISCV[1].map(u32::to_le_bytes).concat());
+    let entry = [HIGH + SLOT, R_IRELATIVE, HIGH + TABLED];
+    let entry = entry
+        .iter()
+        .flat_map(|v| v.to_le_bytes().into_iter().take(4));
+    let image = |flags: u64| {
+        let secs = [
+            Sec::new(".text", PROGBITS, AX, ENTRY, text.clone()),
+            Sec::new(".got", PROGBITS, WA, SLOT, vec![0; 4]),
+            Sec::new(".rela.plt", RELA, flags, 0x3000, entry.clone().collect()),
+        ];
+        let mut bytes = elfgen::build_sized(4, ET_EXEC, 243, ENTRY, &secs);
+        let word = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        };
+        let sections = usize::try_from(word(&bytes, 0x20)).expect("fits");
+        let addresses = (1..=secs.len()).map(|k| sections + 40 * k + 12);
+        for at in [0x18, 0x34 + 8, 0x34 + 12].into_iter().chain(addresses) {
+            let high = u64::from(word(&bytes, at)) + HIGH;
+            bytes[at..at + 4].copy_from_slice(&high.to_le_bytes()[..4]);
+        }
+        let p = Program::from_bytes(std::path::PathBuf::from("static"), bytes);
+        let p = p.expect("the image loads");
+        Analysis::compute(&p).function(HIGH + TABLED).is_some()
+    };
+    assert!(image(A));
+    assert!(!image(0), "a section that is not loaded is not applied");
 }

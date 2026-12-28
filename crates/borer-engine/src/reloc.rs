@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
+use goblin::elf::SectionHeader;
 use goblin::elf::reloc::{Reloc, RelocSection};
 
 use crate::num::{saturating_usize, word_le};
@@ -180,7 +181,8 @@ pub struct Relocs {
     /// pointer. Empty for any other image, whose pointers need none.
     pub(crate) sites: Vec<u64>,
     /// The functions `IRELATIVE` entries call for the value of their slot, sorted
-    /// and unique, as the entries state them.
+    /// and unique, as the entries state them. A static image has no dynamic
+    /// section: its startup code applies the loaded relocation sections.
     pub(crate) resolvers: Vec<u64>,
     /// Entries applied: a word written, a pointer recorded, or an import's
     /// slot named.
@@ -516,7 +518,15 @@ pub(crate) fn read_elf(elf: &goblin::elf::Elf<'_>, bytes: &[u8], sections: &[Sec
         .fold(0, usize::saturating_add);
     claims.refused += stated.saturating_sub(most);
     let rows = || tables().flat_map(|t| t.iter()).take(most);
-    out.relocs.resolvers = resolvers(machine, word, &claims, rows());
+    let loaded = |k: usize| {
+        elf.section_headers
+            .get(k)
+            .is_some_and(SectionHeader::is_alloc)
+    };
+    let by_section = elf.shdr_relocs.iter();
+    let startup = by_section.filter(|(k, _)| elf.dynamic.is_none() && loaded(*k));
+    let called = rows().chain(startup.flat_map(|(_, t)| t.iter())).take(most);
+    out.relocs.resolvers = resolvers(machine, word, &claims, called);
     let entries = || rows().filter_map(|r| Some((kind(machine, word, r.r_type)?, r)));
     let (mut sites, mut bound) = (0, 0);
     for (kind, _) in entries() {
