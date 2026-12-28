@@ -292,17 +292,18 @@ fn word_pass(known: &str, word: u8, long: Option<u8>) -> Option<Pass> {
 /// Reads what a type name passes as where the file's own system settles it.
 ///
 /// [`pass_of`] answers for a name of any system. Here a Windows name means
-/// nothing off Windows and a glibc one the SDK lacks (`pid_t`, which MinGW
-/// makes 64 bits wide) nothing on it. The SDK's typedefs hold for a `long` of
-/// 32 bits only, and an ELF's `u_long` is the C library's.
+/// nothing off Windows, and a glibc one nothing on a Mach-O, whose `mode_t` has
+/// 16 bits, nor on Windows where the SDK lacks it, as MinGW's `pid_t` has 64.
+/// The SDK's typedefs hold for a `long` of 32 bits only, and an ELF's `u_long`
+/// is the C library's.
 ///
 /// # Arguments
 ///
 /// * `base` - The name, without qualifiers.
 /// * `word` - The machine word in bits (32 or 64).
 /// * `long` - The bits of a `long`, `None` when they are not certain.
-/// * `format` - The binary's format; one that names no system reads as an ELF
-///   without a C library.
+/// * `format` - The binary's format; one that names no system has neither the
+///   SDK's names nor the C library's.
 ///
 /// # Returns
 ///
@@ -314,14 +315,20 @@ pub(crate) fn settled_pass(
     format: BinaryFormat,
 ) -> Option<Pass> {
     let table = |name: &str| CTYPES.get(name).copied();
-    let known = if format == BinaryFormat::Pe {
-        let sdk = super::sdk::typedef(base).filter(|_| long == Some(32));
-        let foreign = sdk.is_none() && type_definition(base, BinaryFormat::Elf).is_some();
-        table(base).or_else(|| sdk?.pass).filter(|_| !foreign)
-    } else {
-        let name = type_definition(base, format).unwrap_or(base);
-        table(name).filter(|_| !name.starts_with(|c: char| c.is_ascii_uppercase()))
+    let glibc = type_definition(base, BinaryFormat::Elf);
+    let known = match format {
+        BinaryFormat::Pe => {
+            let sdk = super::sdk::typedef(base).filter(|_| long == Some(32));
+            let foreign = sdk.is_none() && glibc.is_some();
+            table(base).or_else(|| sdk?.pass).filter(|_| !foreign)
+        }
+        BinaryFormat::Elf => table(glibc.unwrap_or(base)),
+        BinaryFormat::MachO | BinaryFormat::Archive | BinaryFormat::Raw => {
+            table(base).filter(|_| glibc.is_none())
+        }
     };
+    let windows = base.starts_with(|c: char| c.is_ascii_uppercase());
+    let known = known.filter(|_| format == BinaryFormat::Pe || !windows);
     word_pass(known?, word, long)
 }
 
@@ -965,7 +972,8 @@ mod tests {
             ("wint_t", Some((16, false)), None, None),
             ("ULONG", Some((32, false)), None, None),
             ("RVA", Some((32, false)), None, None),
-            ("pid_t", None, Some((32, true)), Some((32, true))),
+            ("pid_t", None, Some((32, true)), None),
+            ("mode_t", None, Some((32, false)), None),
         ] {
             assert_eq!(read(name, Some(32), pe), on_pe, "{name} on a PE");
             assert_eq!(read(name, Some(64), elf), on_elf, "{name} on an ELF");
