@@ -762,6 +762,7 @@ fn unchecked_label(reason: &str) -> &'static str {
         "flags set in another block" => "flags across blocks",
         edge::ASSUMED => "entry equality",
         edge::CHANGED => "slot read past a call",
+        "a try level the text leaves out" => "try level left out",
         "the stack pointer unknown at its start" | "a frame alignment" => "stack unknown",
         _ => "other",
     }

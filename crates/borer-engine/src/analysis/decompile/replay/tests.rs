@@ -1543,6 +1543,14 @@ fn the_header_grades_blocks_proved_tested_and_unknown() {
     );
 }
 
+/// A block whose store of a try level the text leaves out is counted as that.
+#[test]
+fn a_try_level_left_out_has_a_label_of_its_own() {
+    let block = TextCheck::new(graded(1, 0, &["a try level the text leaves out"]));
+    let header = block.header();
+    assert!(header.contains("1 try level left out"), "{header}");
+}
+
 /// A text memoized before any answer's check, without the lifter's
 /// witness, is checked all the same, and the check says the same.
 #[test]
