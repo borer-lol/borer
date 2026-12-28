@@ -575,6 +575,40 @@ fn the_state_of_a_frame_an_imported_helper_builds_renders_as_nothing() {
     without_levels(&dc_with(&code, &[(0x402000, "MSVCRT40.dll!_EH_prolog")]));
 }
 
+/// Once the handler is unlinked its record is gone, and an argument stored
+/// where the level was is one.
+#[test]
+fn an_argument_stored_where_the_level_was_is_no_level() {
+    let mut code = vec![
+        0x6a, 0xff, // ASM: push -1
+        0x68, 0x00, 0x11, 0x40, 0x00, // ASM: push 0x401100
+        0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, // ASM: mov eax, fs:[0]
+        0x50, // ASM: push eax
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, // ASM: mov fs:[0], esp
+        0xc7, 0x44, 0x24, 0x08, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [esp+8], 7
+        0x64, 0x8f, 0x05, 0x00, 0x00, 0x00, 0x00, // ASM: pop dword fs:[0]
+        0x83, 0xc4, 0x08, // ASM: add esp, 8
+        0x83, 0xec, 0x10, // ASM: sub esp, 0x10
+        0xc7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [esp], 1
+        0xc7, 0x44, 0x24, 0x04, 0x02, 0x00, 0x00, 0x00, // ASM: mov dword [esp+4], 2
+        0xc7, 0x44, 0x24, 0x08, 0x03, 0x00, 0x00, 0x00, // ASM: mov dword [esp+8], 3
+        0xc7, 0x44, 0x24, 0x0c, 0x05, 0x00, 0x00, 0x00, // ASM: mov dword [esp+0xc], 5
+    ];
+    let past = u32::try_from(code.len() + 5).unwrap_or(0);
+    code.push(0xe8); // ASM: call 0x401080
+    code.extend_from_slice(&(0x80 - past).to_le_bytes());
+    code.extend_from_slice(&[0x83, 0xc4, 0x10, 0xc3]); // ASM: add esp, 0x10; ret
+    code.resize(0x80, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x44, 0x24, 0x10, // ASM: mov eax, [esp+0x10]
+        0x03, 0x44, 0x24, 0x04, // ASM: add eax, [esp+4]
+        0xc3, // ASM: ret
+    ]);
+    let text = dc(&code);
+    assert!(text.contains(", 5)"), "{text}");
+    assert!(!text.contains("= 7;"), "{text}");
+}
+
 /// A `mov` of a word is no compiler's store of the level, and stays in the
 /// text.
 #[test]

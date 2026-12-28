@@ -16,7 +16,7 @@ mod uses;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) use uses::Reader;
+pub(super) use uses::{Reader, kept_past_unlink};
 
 use super::guards::{Clause, ClauseKind, Dialect, Guard, merged};
 use super::{Analysis, Function, read_u32};

@@ -1,9 +1,9 @@
 //! What a function's code does with the slot of its try level besides keeping
-//! the level there: reading it.
+//! the level there: reading it, and using it again once the handler is gone.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Level, WORD, frame_offset, keeps_index, written};
+use super::{Level, WORD, at_chain_head, frame_offset, is_seh_link, keeps_index, written};
 use crate::isa::x86::{
     FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
     immediate_dword,
@@ -271,6 +271,86 @@ fn zeroed(code: &[Vec<Instruction>], succs: &[Vec<usize>], entry: usize) -> BTre
                 at_entry.insert(s, met);
                 work.push(s);
             }
+        }
+    }
+    out
+}
+
+/// Returns the position of the instruction of a block that puts the previous
+/// head of the handler chain back: a `pop` into `fs:[0]`, or a store there of a
+/// register last loaded from memory.
+///
+/// # Arguments
+///
+/// * `info` - The decoder's register tables.
+/// * `block` - The block's instructions.
+fn unlink(info: &mut InstructionInfoFactory, block: &[Instruction]) -> Option<usize> {
+    if !block.iter().any(writes_chain_head) {
+        return None;
+    }
+    let mut loaded = BTreeSet::new();
+    block.iter().position(|i| {
+        if writes_chain_head(i) {
+            return i.mnemonic() == Mnemonic::Pop
+                || (i.op1_kind() == OpKind::Register && loaded.contains(&i.op1_register()));
+        }
+        let loads = i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Memory;
+        for r in written(info, i) {
+            if loads {
+                loaded.insert(r);
+            } else {
+                loaded.remove(&r);
+            }
+        }
+        false
+    })
+}
+
+/// Tells whether an instruction writes the head of the handler chain.
+///
+/// # Arguments
+///
+/// * `i` - The instruction.
+fn writes_chain_head(i: &Instruction) -> bool {
+    is_seh_link(i)
+        || (i.mnemonic() == Mnemonic::Pop && i.op0_kind() == OpKind::Memory && at_chain_head(i))
+}
+
+/// Finds the stores that have the form of one of the index but run after the
+/// handler was unlinked, where the slot is an ordinary word again.
+///
+/// # Arguments
+///
+/// * `code` - Each block's instructions.
+/// * `succs` - Successor block indices per block.
+///
+/// # Returns
+///
+/// Their addresses.
+pub(in crate::analysis) fn kept_past_unlink(
+    code: &[Vec<Instruction>],
+    succs: &[Vec<usize>],
+) -> BTreeSet<u64> {
+    let stores = |block: &[Instruction]| -> Vec<u64> {
+        (block.iter())
+            .filter(|i| i.op_count() > 0 && i.op0_kind() == OpKind::Memory && keeps_index(i))
+            .map(Instruction::ip)
+            .collect()
+    };
+    let mut info = InstructionInfoFactory::new();
+    let mut out = BTreeSet::new();
+    let mut work: Vec<usize> = Vec::new();
+    for (block, next) in code.iter().zip(succs) {
+        if let Some(n) = unlink(&mut info, block) {
+            out.extend(stores(&block[n + 1..]));
+            work.extend(next);
+        }
+    }
+    let mut past = BTreeSet::new();
+    while let Some(b) = work.pop() {
+        if past.insert(b) {
+            out.extend(code.get(b).map_or_else(Vec::new, |block| stores(block)));
+            work.extend(succs.get(b).into_iter().flatten());
         }
     }
     out

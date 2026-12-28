@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::analysis::decompile::{block_depths, sp_after};
-use crate::analysis::seh32::{Builder, Level, Reader, is_seh_link};
+use crate::analysis::seh32::{Builder, Level, Reader, is_seh_link, kept_past_unlink};
 use crate::analysis::{FuncletRole, Function};
 
 /// Returns the canonical register a text variable is named after.
@@ -73,7 +73,7 @@ pub(super) fn cleans_stack(next: Option<&Instruction>) -> bool {
 }
 
 /// The structured exception handler a function registers.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(in crate::analysis::decompile) struct SehFrame {
     /// It writes the head of the handler chain: its prologue is a frame
     /// helper or links a record of its own, or it puts the previous head
@@ -83,6 +83,8 @@ pub(in crate::analysis::decompile) struct SehFrame {
     /// registration a compiler writes is recognized, or the function uses
     /// the slot itself.
     pub(in crate::analysis::decompile) level: Option<Level>,
+    /// The stores past the unlink of the handler, which keep no level.
+    past: BTreeSet<u64>,
 }
 
 impl SehFrame {
@@ -98,7 +100,7 @@ impl SehFrame {
         } else {
             None
         };
-        self.level.is_some_and(|level| level.kept_by(instr, at))
+        self.level.is_some_and(|level| level.kept_by(instr, at)) && !self.past.contains(&instr.ip())
     }
 }
 
@@ -167,9 +169,11 @@ pub(in crate::analysis::decompile) fn seh_frame(
             .iter()
             .flatten()
             .any(|i| is_seh_link(i) && !registers(i)));
+    let level = unread_level(ctx, f, code, succs);
     SehFrame {
         registered,
-        level: unread_level(ctx, f, code, succs),
+        level,
+        past: level.map_or_else(BTreeSet::new, |_| kept_past_unlink(code, succs)),
     }
 }
 
