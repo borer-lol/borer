@@ -7,6 +7,7 @@
 //! the two agree on, the value is cast. That reader is a target, a result, an
 //! argument, an address, a `>>`, a quotient or a compare.
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use super::conversions::{
@@ -27,11 +28,23 @@ pub(super) const LINE_MAX: usize = 4096;
 /// The most masks and casts of a line that are decided.
 const CUTS_MAX: usize = 64;
 
-/// The types a function's text gives its names.
+/// The types a function's text gives its names, its header read when the first
+/// one is asked for: most functions hold no line that asks.
 #[derive(Debug)]
 pub(super) struct Declared {
     /// The machine word in bits.
     pub(super) word: u8,
+    /// The header, a blank line last.
+    head: String,
+    /// The names retyped before the header was read, each with its type.
+    retyped: Vec<(String, String)>,
+    /// What the header gives.
+    given: OnceCell<Given>,
+}
+
+/// The types a header gives, and those its names took since.
+#[derive(Debug)]
+struct Given {
     /// The types, a `long` one of 32 bits; `None` where the header does not
     /// read.
     types: Option<Types>,
@@ -60,8 +73,8 @@ fn with_wide_long(text: &str, word: u8) -> Option<String> {
 }
 
 impl Declared {
-    /// Reads the types off a function's header: the lines before the first
-    /// blank one, or in a text without one its leading notes and declarations.
+    /// Takes a function's header: the lines before the first blank one, or in
+    /// a text without one its leading notes and declarations.
     ///
     /// # Arguments
     ///
@@ -72,15 +85,23 @@ impl Declared {
         let end = lines.iter().position(|l| l.trim().is_empty());
         let end = end.unwrap_or_else(|| lines.iter().take_while(leads).count());
         let head = lines.get(..end).unwrap_or_default();
-        let head = head.join("\n") + "\n\n";
-        let types = header::types(&head, word).ok();
-        let long = types.as_ref().and_then(|types| {
-            let mut long = header::types(&with_wide_long(&head, word)?, word).ok()?;
-            long.retain(|name, ty| types.get(name) != Some(&*ty));
-            Some(long)
-        });
-        let long = long.unwrap_or_default();
-        Self { word, types, long }
+        Self {
+            word,
+            head: head.join("\n") + "\n\n",
+            retyped: Vec::new(),
+            given: OnceCell::new(),
+        }
+    }
+
+    /// Returns the types, reading the header the first time.
+    fn given(&self) -> &Given {
+        self.given.get_or_init(|| {
+            let mut given = Given::read(&self.head, self.word);
+            for (name, ty) in &self.retyped {
+                given.retype(name, ty, self.word);
+            }
+            given
+        })
     }
 
     /// Takes the type the text gives a name from here on.
@@ -90,17 +111,9 @@ impl Declared {
     /// * `name` - The name.
     /// * `ty` - Its type.
     pub(super) fn retype(&mut self, name: &str, ty: &str) {
-        let word = self.word;
-        let read = |text: &str| {
-            let toks = tokens(text).unwrap_or_default();
-            parameter(&toks, word).map(|(_, ty)| (name.to_owned(), ty))
-        };
-        let declaration = format!("{ty} {name}");
-        self.long.remove(name);
-        if let Some(types) = &mut self.types {
-            types.extend(read(&declaration));
-            let wide = with_wide_long(&declaration, word);
-            self.long.extend(wide.and_then(|text| read(&text)));
+        match self.given.get_mut() {
+            Some(given) => given.retype(name, ty, self.word),
+            None => self.retyped.push((name.to_owned(), ty.to_owned())),
         }
     }
 
@@ -112,8 +125,9 @@ impl Declared {
     /// * `name` - The name.
     /// * `long` - The bits a `long` has.
     fn stated(&self, name: &str, long: u8) -> Option<CTy> {
-        let wide = self.long.get(name).filter(|_| long == ALL_BITS);
-        wide.or_else(|| self.types.as_ref()?.get(name)).copied()
+        let given = self.given();
+        let wide = given.long.get(name).filter(|_| long == ALL_BITS);
+        wide.or_else(|| given.types.as_ref()?.get(name)).copied()
     }
 
     /// Returns the type of a name, of a `base->field` or of the result, or
@@ -139,6 +153,46 @@ impl Declared {
     pub(super) fn narrow(&self, name: &str) -> bool {
         let ty = self.stated(name, ALL_BITS);
         ty.is_some_and(|ty| !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= 32))
+    }
+}
+
+impl Given {
+    /// Reads the types off a header.
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - The header, a blank line last.
+    /// * `word` - The machine word in bits.
+    fn read(head: &str, word: u8) -> Self {
+        let types = header::types(head, word).ok();
+        let long = types.as_ref().and_then(|types| {
+            let mut long = header::types(&with_wide_long(head, word)?, word).ok()?;
+            long.retain(|name, ty| types.get(name) != Some(&*ty));
+            Some(long)
+        });
+        let long = long.unwrap_or_default();
+        Self { types, long }
+    }
+
+    /// Takes the type the text gives a name from here on.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name.
+    /// * `ty` - Its type.
+    /// * `word` - The machine word in bits.
+    fn retype(&mut self, name: &str, ty: &str, word: u8) {
+        let read = |text: &str| {
+            let toks = tokens(text).unwrap_or_default();
+            parameter(&toks, word).map(|(_, ty)| (name.to_owned(), ty))
+        };
+        let declaration = format!("{ty} {name}");
+        self.long.remove(name);
+        if let Some(types) = &mut self.types {
+            types.extend(read(&declaration));
+            let wide = with_wide_long(&declaration, word);
+            self.long.extend(wide.and_then(|text| read(&text)));
+        }
     }
 }
 
@@ -338,7 +392,7 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
 /// One answer for each, or `None` when the line or the header does not read.
 fn judged(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Option<Vec<Fate>> {
     let read = (1..=CUTS_MAX).contains(&cuts.len()) && line.len() <= LINE_MAX;
-    if declared.types.is_none() || !read {
+    if !read || declared.given().types.is_none() {
         return None;
     }
     let is_value = |n: &str| declared.of(n, ALL_BITS).is_some();
@@ -864,5 +918,40 @@ impl Line<'_> {
             now,
             same,
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use super::{ALL_BITS, Declared};
+
+    /// A name takes the same type whether it is retyped before the header is
+    /// read or after it.
+    #[test]
+    fn a_name_retyped_before_the_header_is_read_keeps_its_type() {
+        let head = [
+            "// signature: uint64_t f(uint64_t a1, long a2, uint64_t a3)",
+            "uint64_t var1;",
+            "",
+        ]
+        .map(str::to_owned);
+        let mut before = Declared::read(&head, 64);
+        let mut after = Declared::read(&head, 64);
+        assert!(!after.narrow("a1"));
+        for types in [&mut before, &mut after] {
+            types.retype("a1", "uint32_t");
+            types.retype("a3", "long");
+            types.retype("a3", "int32_t");
+        }
+        for name in ["a1", "a2", "a3", "var1", "return"] {
+            for long in [32, ALL_BITS] {
+                assert_eq!(before.of(name, long), after.of(name, long), "{name}");
+            }
+        }
+        assert!(before.narrow("a1") && before.narrow("a3") && !before.narrow("a2"));
     }
 }
