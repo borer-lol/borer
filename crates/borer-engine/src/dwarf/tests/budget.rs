@@ -456,7 +456,7 @@ fn a_reference_into_an_entry_names_no_type() {
     ]
     .concat();
     for (after, left) in [(&[][..], false), (&[0x07, 0, 0, 0][..], true)] {
-        let debug = read_in(&unit(&[&dies[..], after].concat()), &abbrev, &strings);
+        let debug = read_in(&unit(&[&*dies, after].concat()), &abbrev, &strings);
         let f = &debug.subprograms[0];
         assert_eq!(
             (f.extent, f.parameters.len()),
