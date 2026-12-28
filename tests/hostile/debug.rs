@@ -289,7 +289,9 @@ fn dwarf_members_globals_and_locals_stay_within_the_heap_bar() {
     let _one = serial();
     /// Links of the pointer chain, each an entry of two bytes.
     const LINKS: u8 = 15;
-    /// Structs kept. One takes 424 bytes while its unit is read, so 6 bytes of
+    /// Structs kept.
+    ///
+    /// One takes 424 bytes while its unit is read, so 6 bytes of
     /// heap per byte of the file read 1708. Their 144 each in the map of types
     /// still stand when the rest pays for the kept ones, 776 each.
     const STRUCTS: RangeInclusive<usize> = 600..=640;
