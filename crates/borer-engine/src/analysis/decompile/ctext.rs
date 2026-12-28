@@ -1230,7 +1230,9 @@ impl Parser<'_> {
     /// Tells whether a `(` at the next token opens a cast: its first name is
     /// a type keyword or a known type, or a name that holds no value whose
     /// `*` or `&` ends the type at the `)` (`(rcx & 0xff)` masks a register
-    /// the text never declares), or a name that holds none whose `)` an operand follows.
+    /// the text never declares), or a name that holds none whose `)` an operand
+    /// follows. Only of a `*`, `&` or sign behind the `)` it takes a name that
+    /// ends in `_t`, as types do: `(off64_t)*a1` loads and `(rcx)*a1` multiplies.
     fn at_cast(&self) -> bool {
         let Some(Tok::Name(n)) = self.peek2() else {
             return false;
@@ -1251,10 +1253,12 @@ impl Parser<'_> {
                 read_type(self.toks, &mut end, self.word).is_some()
                     && matches!(self.toks.get(end), Some(Tok::Punct(")")))
             }
-            Some(Tok::Punct(")")) => matches!(
-                self.toks.get(self.at + 3),
-                Some(Tok::Name(_) | Tok::Int(..) | Tok::Float(..) | Tok::Str(_) | Tok::Punct("("))
-            ),
+            Some(Tok::Punct(")")) => match self.toks.get(self.at + 3) {
+                Some(Tok::Punct("*" | "&" | "+" | "-")) => n.ends_with("_t"),
+                Some(Tok::Punct(p)) => matches!(*p, "(" | "~" | "!"),
+                Some(Tok::Name(_) | Tok::Int(..) | Tok::Float(..) | Tok::Str(_)) => true,
+                None => false,
+            },
             _ => false,
         }
     }
@@ -1531,7 +1535,7 @@ mod tests {
     #[test]
     fn a_masked_undeclared_register_is_no_cast() {
         let read = |text: &str| {
-            let is_value = |n: &str| !matches!(n, "rcx" | "Foo");
+            let is_value = |n: &str| !matches!(n, "rcx" | "Foo" | "off64_t");
             expression(&tokens(text).unwrap(), &is_value, 64).unwrap()
         };
         for text in [
@@ -1542,7 +1546,19 @@ mod tests {
         ] {
             assert!(matches!(read(text), Ast::Bin(..)), "{text}");
         }
-        for text in ["(Foo *)a1", "(Foo &)a1", "(Foo **)a1", "(Foo * const)a1"] {
+        for text in ["(rcx)*a1", "(rcx)&a1", "(rcx)-a1"] {
+            assert!(matches!(read(text), Ast::Bin(..)), "{text}");
+        }
+        for text in [
+            "(Foo *)a1",
+            "(Foo &)a1",
+            "(Foo **)a1",
+            "(Foo * const)a1",
+            "(off64_t)*a1",
+            "(off64_t)&a1",
+            "(off64_t)-a1",
+            "(off64_t)~a1",
+        ] {
             assert!(matches!(read(text), Ast::Cast(..)), "{text}");
         }
     }
