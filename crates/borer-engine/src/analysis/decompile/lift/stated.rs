@@ -146,7 +146,8 @@ pub(crate) enum Declared<'a> {
 }
 
 impl<'a> Declared<'a> {
-    /// Returns how each fixed parameter passes, in order.
+    /// Returns how each fixed parameter passes, in order, `None` for one of
+    /// no certain width.
     ///
     /// Only a stated prototype reads the overlay's user types, so a
     /// library row's caller is not let go of by an edit of a type.
@@ -170,11 +171,29 @@ impl<'a> Declared<'a> {
                     .map(|q| q.ty.pass(types, word, format))
                     .collect()
             }
-            Self::Library(d) => d
-                .params
-                .iter()
-                .map(|q| typelib::pass_of(q.ty, word, format))
-                .collect(),
+            Self::Library(d) => library_passes(d, word, format),
+        }
+    }
+
+    /// Returns what each fixed parameter takes, in order
+    /// ([`crate::analysis::protos::CType::place`]):
+    /// what [`param_positions`] places them by.
+    ///
+    /// # Arguments
+    ///
+    /// * `overlay` - The overlay, whose user types a stated type may name;
+    ///   read only for a stated prototype.
+    /// * `word` - The machine word in bits.
+    /// * `format` - The calling binary's format.
+    pub(crate) fn places(
+        &self,
+        overlay: &crate::analysis::Overlay,
+        word: u8,
+        format: BinaryFormat,
+    ) -> Vec<Option<Pass>> {
+        match self {
+            Self::Stated(p) => stated_places(p, &overlay.types, word, format),
+            Self::Library(d) => library_passes(d, word, format),
         }
     }
 
@@ -464,6 +483,42 @@ pub(in crate::analysis::decompile) fn stated_import<'a>(
     counts_on(p, overlay, program).then_some(p)
 }
 
+/// Returns how each fixed parameter of a library declaration passes.
+///
+/// # Arguments
+///
+/// * `decl` - The declaration.
+/// * `word` - The machine word in bits.
+/// * `format` - The calling binary's format.
+fn library_passes(decl: &Decl, word: u8, format: BinaryFormat) -> Vec<Option<Pass>> {
+    decl.params
+        .iter()
+        .map(|p| typelib::pass_of(p.ty, word, format))
+        .collect()
+}
+
+/// Returns what each fixed parameter of a stated prototype takes
+/// ([`crate::analysis::protos::CType::place`]).
+///
+/// # Arguments
+///
+/// * `proto` - The prototype.
+/// * `types` - The overlay's user types.
+/// * `word` - The machine word in bits.
+/// * `format` - The calling binary's format.
+fn stated_places(
+    proto: &Proto,
+    types: &BTreeMap<String, UserType>,
+    word: u8,
+    format: BinaryFormat,
+) -> Vec<Option<Pass>> {
+    proto
+        .params
+        .iter()
+        .map(|p| p.ty.place(types, word, format))
+        .collect()
+}
+
 /// Tells whether the call positions a stated prototype's parameters take
 /// on the target are the stack words [`passed`] counts.
 ///
@@ -482,7 +537,7 @@ fn counts_on(p: &Proto, overlay: &crate::analysis::Overlay, program: &Program) -
     match program.arch {
         Arch::Arm | Arch::RiscV32 => p.params.iter().all(|q| {
             matches!(
-                q.ty.pass(&overlay.types, 32, program.format),
+                q.ty.place(&overlay.types, 32, program.format),
                 Some(Pass::Pointer | Pass::Int { bits: ..=32, .. })
             )
         }),
@@ -612,11 +667,7 @@ pub(in crate::analysis::decompile) fn library_prototype(
     format: BinaryFormat,
 ) -> Prototype {
     let word = u8::try_from(bitness).unwrap_or(64);
-    let passes: Vec<Option<Pass>> = decl
-        .params
-        .iter()
-        .map(|p| typelib::pass_of(p.ty, word, format))
-        .collect();
+    let passes = library_passes(decl, word, format);
     let pops = match decl.conv {
         typelib::Conv::Stdcall | typelib::Conv::Fastcall if !decl.variadic => Pops::Callee,
         typelib::Conv::Cdecl | typelib::Conv::Stdcall | typelib::Conv::Fastcall => Pops::Caller,
@@ -667,11 +718,7 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         None => base.map_or(Pops::Unstated, |b| b.pops),
     };
     let word = u8::try_from(bitness).unwrap_or(64);
-    let passes: Vec<Option<Pass>> = stated
-        .params
-        .iter()
-        .map(|p| p.ty.pass(types, word, format))
-        .collect();
+    let passes = stated_places(stated, types, word, format);
     let pops = match pops {
         Pops::Callee if passes.contains(&None) => Pops::Unstated,
         Pops::Callee | Pops::Caller | Pops::Unstated => pops,
@@ -1205,13 +1252,14 @@ impl Exec<'_, '_> {
         };
         let word = u8::try_from(self.ctx.bitness).ok()?;
         let types = decl.param_types();
-        let passes = decl.passes(self.ctx.overlay, word, self.ctx.program.format);
-        let Some(i) = self.declared_parameter(t, &decl, &passes, held) else {
+        let (overlay, format) = (self.ctx.overlay, self.ctx.program.format);
+        let Some(i) = self.declared_parameter(t, &decl, held) else {
             return types.iter().any(|ty| truth(ty)).then_some(Take::Truth);
         };
         if truth(types.get(i)?) {
             return Some(Take::Truth);
         }
+        let passes = decl.passes(overlay, word, format);
         let pass = passes.get(i).copied().flatten()?;
         Some(Take::Bits(pass.bits(word)))
     }
@@ -1225,7 +1273,6 @@ impl Exec<'_, '_> {
     ///
     /// * `t` - The callee's entry or the import slot.
     /// * `decl` - What declares it.
-    /// * `passes` - How each of its parameters passes.
     /// * `held` - The argument register.
     ///
     /// # Returns
@@ -1233,24 +1280,29 @@ impl Exec<'_, '_> {
     /// The index, or `None` where it is not certain: the declaration may
     /// leave out `this` or the address of the result, or the parameter is
     /// past those a float mask covers.
-    fn declared_parameter(
-        &self,
-        t: u64,
-        decl: &Declared<'_>,
-        passes: &[Option<Pass>],
-        held: Register,
-    ) -> Option<usize> {
+    fn declared_parameter(&self, t: u64, decl: &Declared<'_>, held: Register) -> Option<usize> {
         let program = self.ctx.program;
         let word = u8::try_from(self.ctx.bitness).ok()?;
-        decl.ret_pass(self.ctx.overlay, word, program.format)?;
+        let (overlay, format) = (self.ctx.overlay, program.format);
+        let sized = match decl {
+            Declared::Stated(p) => {
+                let ret = p.ret.as_ref();
+                ret.is_none_or(|t| t.place(&overlay.types, word, format).is_some())
+            }
+            Declared::Library(_) => decl.ret_pass(overlay, word, format).is_some(),
+        };
+        if !sized {
+            return None;
+        }
         if self.may_omit_position(t, decl) {
             return None;
         }
-        let masked = passes.iter().zip(0..u8::BITS);
+        let places = decl.places(overlay, word, format);
+        let masked = places.iter().zip(0..u8::BITS);
         let floats = masked
             .filter(|(pass, _)| matches!(pass, Some(Pass::Float(_))))
             .fold(0u8, |mask, (_, i)| mask | (1 << i));
-        param_positions(passes, program.arch, program.format)
+        param_positions(&places, program.arch, format)
             .into_iter()
             .zip(0..u8::BITS)
             .map(|(placed, _)| placed)
@@ -1340,8 +1392,9 @@ impl Exec<'_, '_> {
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
         let format = self.ctx.program.format;
         let passes = decl.passes(self.ctx.overlay, word, format);
+        let places = decl.places(self.ctx.overlay, word, format);
         let types = decl.param_types();
-        for (at, i) in param_positions(&passes, self.ctx.program.arch, format) {
+        for (at, i) in param_positions(&places, self.ctx.program.arch, format) {
             let Some(arg) = args.get_mut(at) else {
                 continue;
             };
@@ -1442,6 +1495,40 @@ mod tests {
         assert_eq!(positions(&types, Arch::RiscV32, BinaryFormat::Elf), [0]);
         let floats = ["int", "double", "int"];
         assert_eq!(positions(&floats, Arch::Arm, BinaryFormat::Pe), [0]);
+    }
+
+    /// A name an ELF's system does not have takes its place as the narrow
+    /// integer it is elsewhere, so the parameters after it keep theirs and a
+    /// callee that pops says how much. Its width stays unknown.
+    #[test]
+    fn a_name_of_another_system_keeps_its_place() {
+        use super::{Declared, Pops, counts_on, stated_prototype};
+        use crate::analysis::Overlay;
+        use crate::analysis::protos::Proto;
+        let (o, elf) = (Overlay::default(), BinaryFormat::Elf);
+        let narrow = |arch| {
+            let mut p = crate::program::Program::raw(vec![0; 4], arch, 0, None, Vec::new());
+            p.format = elf;
+            p
+        };
+        for ty in ["BYTE", "WORD", "wchar_t"] {
+            let stated = format!("int __stdcall Foo({ty} b, char *s)");
+            let proto = Proto::parse(&stated).expect("a prototype");
+            for arch in [Arch::Arm, Arch::RiscV32] {
+                assert!(counts_on(&proto, &o, &narrow(arch)), "{ty} {arch:?}");
+            }
+            let popped = stated_prototype(&proto, &o.types, 32, elf, None).expect("counted");
+            assert_eq!((popped.params, popped.pops), (2, Pops::Callee), "{ty}");
+            let declared = Declared::Stated(&proto);
+            assert_eq!(declared.passes(&o, 32, elf), [None, Some(Pass::Pointer)]);
+            let places = declared.places(&o, 32, elf);
+            assert_eq!(param_positions(&places, Arch::X86, elf), [(0, 0), (1, 1)]);
+        }
+        let wide = Proto::parse("int Foo(uint64_t b)").expect("a prototype");
+        assert!(!counts_on(&wide, &o, &narrow(Arch::Arm)));
+        let unknown = Proto::parse("int __stdcall Foo(Mystery b)").expect("a prototype");
+        let popped = stated_prototype(&unknown, &o.types, 32, elf, None).expect("counted");
+        assert_eq!(popped.pops, Pops::Unstated);
     }
 
     /// Arguments read back as the renderer writes numbers; anything else

@@ -1001,7 +1001,7 @@ pub(super) fn stated_pair(ctx: &Ctx<'_>, entry: u64) -> bool {
     ctx.overlay.prototypes.get(&entry).is_some_and(|p| {
         p.params
             .iter()
-            .any(|q| pair(q.ty.pass(&ctx.overlay.types, 32, ctx.program.format)))
+            .any(|q| pair(q.ty.place(&ctx.overlay.types, 32, ctx.program.format)))
     })
 }
 
@@ -1046,7 +1046,7 @@ pub(super) fn declared_arity(
         let passes: Vec<Option<Pass>> = p
             .params
             .iter()
-            .map(|q| q.ty.pass(&ctx.overlay.types, word, ctx.program.format))
+            .map(|q| q.ty.place(&ctx.overlay.types, word, ctx.program.format))
             .collect();
         if ctx.program.arch == crate::program::Arch::RiscV32 && passes.iter().any(|q| pair(*q)) {
             return None;

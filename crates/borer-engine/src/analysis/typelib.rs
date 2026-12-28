@@ -362,6 +362,26 @@ pub(crate) fn stated_pass(spelled: &str, word: u8, format: BinaryFormat) -> Opti
     }
 }
 
+/// Reads the registers or stack words a stated type takes.
+///
+/// Where [`stated_pass`] is not certain how wide the type is, [`pass_of`] says
+/// what it is in the system that has the name. That settles its place, for an
+/// integer narrower than the word takes one word whatever its width, but not
+/// how many bits of it the callee reads.
+///
+/// # Arguments
+///
+/// * `spelled` - The type as written.
+/// * `word` - The machine word in bits (32 or 64).
+/// * `format` - The binary's format.
+///
+/// # Returns
+///
+/// The pass, or `None` when no system borer knows has the type.
+pub(crate) fn placed_pass(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
+    stated_pass(spelled, word, format).or_else(|| pass_of(spelled, word, format))
+}
+
 /// Tells whether a declared type is a pointer to a tagged struct
 /// (`struct passwd *`), which a variable holding it may be declared as
 /// while the struct's fields stay unknown.
