@@ -117,8 +117,9 @@ impl CType {
     ///
     /// A user type the overlay defines is followed: an enum passes as an
     /// integer of its width, a typedef as what it names. A struct passed
-    /// by value, and a name neither the overlay nor the type library knows,
-    /// pass as nothing known, which reads as a word in its register.
+    /// by value, and a name neither the overlay nor the type library knows for
+    /// the file's system, pass as nothing known, which reads as a word in its
+    /// register.
     ///
     /// # Arguments
     ///
@@ -141,7 +142,7 @@ impl CType {
         }
         match self.as_user(types) {
             Some(ty) => user_pass(types, &ty),
-            None => typelib::pass_of(&self.base, word, format),
+            None => typelib::stated_pass(&self.base, word, format),
         }
     }
 

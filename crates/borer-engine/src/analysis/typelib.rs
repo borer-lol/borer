@@ -292,7 +292,8 @@ fn word_pass(known: &str, word: u8, long: Option<u8>) -> Option<Pass> {
 /// Reads what a type name passes as where the file's own system settles it.
 ///
 /// [`pass_of`] answers for a name of any system. Here a Windows name means
-/// nothing off Windows, and a glibc one nothing on a Mach-O, whose `mode_t` has
+/// nothing off Windows, nor does `wchar_t`, which the library has as the one of
+/// Windows, and a glibc one nothing on a Mach-O, whose `mode_t` has
 /// 16 bits, nor on Windows where the SDK lacks it, as MinGW's `pid_t` has 64.
 /// The SDK's typedefs hold for a `long` of 32 bits only, and an ELF's `u_long`
 /// is the C library's.
@@ -327,9 +328,38 @@ pub(crate) fn settled_pass(
             table(base).filter(|_| glibc.is_none())
         }
     };
-    let windows = base.starts_with(|c: char| c.is_ascii_uppercase());
+    let windows = base == "wchar_t" || base.starts_with(|c: char| c.is_ascii_uppercase());
     let known = known.filter(|_| format == BinaryFormat::Pe || !windows);
     word_pass(known?, word, long)
+}
+
+/// Reads what a type someone states for a binary's function passes as.
+///
+/// An integer is as wide as the file's own system has it ([`settled_pass`]), so
+/// an ELF's `u_long` is not the 32 bits of the Windows SDK. One narrower than
+/// the word that this system does not settle passes as nothing known, for a
+/// width too small would let the text leave out a cut. Any other type is read
+/// as [`pass_of`] does.
+///
+/// # Arguments
+///
+/// * `spelled` - The type as written.
+/// * `word` - The machine word in bits (32 or 64).
+/// * `format` - The binary's format.
+///
+/// # Returns
+///
+/// The pass, or `None` when nothing certain says how the type passes.
+pub(crate) fn stated_pass(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
+    let known = pass_of(spelled, word, format)?;
+    match known {
+        Pass::Int { bits, .. } => {
+            let long = if format == BinaryFormat::Pe { 32 } else { word };
+            settled_pass(&base_of(spelled).0, word, Some(long), format)
+                .or_else(|| (bits >= word).then_some(known))
+        }
+        Pass::Void | Pass::Float(_) | Pass::Pointer => Some(known),
+    }
 }
 
 /// Tells whether a declared type is a pointer to a tagged struct
@@ -805,7 +835,7 @@ static CTYPES: LazyLock<BTreeMap<&'static str, &'static str>> = LazyLock::new(||
 mod tests {
     use super::{
         CTYPES, DECLS, GROUPS, Kind, Os, Pass, base_of, declared, group, pass_of, render,
-        settled_pass, value_of,
+        settled_pass, stated_pass, value_of,
     };
     use crate::program::BinaryFormat;
 
@@ -974,6 +1004,7 @@ mod tests {
             ("RVA", Some((32, false)), None, None),
             ("pid_t", None, Some((32, true)), None),
             ("mode_t", None, Some((32, false)), None),
+            ("wchar_t", Some((16, false)), None, None),
         ] {
             assert_eq!(read(name, Some(32), pe), on_pe, "{name} on a PE");
             assert_eq!(read(name, Some(64), elf), on_elf, "{name} on an ELF");
@@ -987,6 +1018,34 @@ mod tests {
             assert_eq!(read(name, Some(64), pe), on_wide, "{name}");
             assert_eq!(read(name, None, pe), on_unknown, "{name}");
         }
+    }
+
+    /// A stated integer is as wide as the file's system has it, and one narrower
+    /// than the word that this system does not have is not known. A type that is
+    /// no integer is what the library says on every system.
+    #[test]
+    fn a_stated_integer_is_never_read_by_another_systems_width() {
+        let int = |bits, signed| Some(Pass::Int { bits, signed });
+        for (spelled, on_pe, on_elf) in [
+            ("const u_long", int(32, false), int(64, false)),
+            ("wint_t", int(16, false), None),
+            ("wchar_t", int(16, false), None),
+            ("DWORD", int(32, false), None),
+            ("DWORD64", int(64, false), int(64, false)),
+            ("pid_t", None, int(32, true)),
+            ("uint32_t", int(32, false), int(32, false)),
+            ("HANDLE", Some(Pass::Pointer), Some(Pass::Pointer)),
+            ("u_long *", Some(Pass::Pointer), Some(Pass::Pointer)),
+            ("float", Some(Pass::Float(32)), Some(Pass::Float(32))),
+            ("long double", Some(Pass::Float(64)), None),
+            ("void", Some(Pass::Void), Some(Pass::Void)),
+        ] {
+            let read = |format| stated_pass(spelled, 64, format);
+            assert_eq!(read(BinaryFormat::Pe), on_pe, "{spelled} on a PE");
+            assert_eq!(read(BinaryFormat::Elf), on_elf, "{spelled} on an ELF");
+        }
+        assert_eq!(stated_pass("DWORD", 32, BinaryFormat::Elf), int(32, false));
+        assert_eq!(stated_pass("u_long", 32, BinaryFormat::Elf), int(32, false));
     }
 
     /// The integer types GCC spells with `int` last, and the character types

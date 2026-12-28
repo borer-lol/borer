@@ -522,3 +522,66 @@ fn an_applied_layout_whose_prototype_spells_past_the_cap_is_refused() {
         .expect_err("a prototype spelled past the cap was planned");
     assert!(refused.contains("a prototype as spelled is"), "{refused}");
 }
+
+/// Returns the text of the function at 0x401000 of an ELF, with a prototype
+/// stated for the one at 0x401020.
+///
+/// # Arguments
+///
+/// * `caller` - The first function.
+/// * `callee` - The second.
+/// * `decl` - The prototype.
+fn calling_stated(caller: &[u8], callee: &[u8], decl: &str) -> String {
+    let mut code = caller.to_vec();
+    code.resize(0x20, 0xcc); // ASM: int3
+    code.extend_from_slice(callee);
+    let mut p = image(&code);
+    p.format = BinaryFormat::Elf;
+    decompiled(&p, &stating(0x40_1020, decl), 0x40_1000).0
+}
+
+/// A 32-bit difference handed to a parameter of 64 bits is cut, though the
+/// Windows SDK has the type's name with 32.
+///
+/// The callee reads the whole register, so C's 64-bit difference would show.
+#[test]
+fn an_argument_is_cut_unless_the_files_system_has_its_type_narrow() {
+    let caller = [
+        0x48, 0x89, 0x3a, // ASM: mov [rdx],rdi
+        0x48, 0x89, 0x72, 0x08, // ASM: mov [rdx+8],rsi
+        0x29, 0xf7, // ASM: sub edi,esi
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0xc3, // ASM: ret
+    ];
+    let callee = [
+        0x48, 0x89, 0xf8, // ASM: mov rax,rdi
+        0xc3, // ASM: ret
+    ];
+    for (ty, cut) in [("u_long", true), ("ULONG", true), ("u_int", false)] {
+        let text = calling_stated(&caller, &callee, &format!("void g({ty} n)"));
+        assert!(text.contains("a1 - a2"), "{ty}: {text}");
+        assert_eq!(text.contains("& 0xffffffff"), cut, "{ty}: {text}");
+    }
+}
+
+/// The low word of a result is cut out where the result's type has 32 bits in
+/// the file's system, though Windows has it with 16. A variable of 16 bits cuts it too.
+#[test]
+fn a_result_is_cut_unless_the_files_system_has_its_type_narrow() {
+    let caller = [
+        0xe8, 0x1b, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x0f, 0xb7, 0xc0, // ASM: movzx eax,ax
+        0x48, 0xc1, 0xe0, 0x04, // ASM: shl rax,4
+        0xc3, // ASM: ret
+    ];
+    let callee = [
+        0xb8, 0xff, 0xff, 0xff, 0xff, // ASM: mov eax,0xffffffff
+        0xc3, // ASM: ret
+    ];
+    for (ty, cut) in [("wint_t", true), ("wchar_t", true), ("u_short", false)] {
+        let text = calling_stated(&caller, &callee, &format!("{ty} g(void)"));
+        let cuts = ["& 0xffff", "(uint16_t)", "uint16_t var1;"];
+        let masked = cuts.iter().any(|cut| text.contains(cut));
+        assert_eq!(masked, cut, "{ty}: {text}");
+    }
+}
