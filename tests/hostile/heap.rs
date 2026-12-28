@@ -168,6 +168,7 @@ pub(crate) fn assert_scales(
 /// times may come from different runs.
 #[test]
 fn growth_is_judged_by_the_fastest_run_of_each_size() {
+    let _serial = serial();
     let judged = |runs: [[u64; 2]; TRIES]| {
         let left = std::cell::RefCell::new(runs.into_iter().flatten());
         let found = outgrown(1, 8, 10, |_| {
