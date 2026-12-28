@@ -83,6 +83,18 @@ const PARAMETER_HEAP: usize = 208;
 /// in order, and the shared string's two counts.
 const STRING_HEAP: usize = 80;
 
+/// Heap bytes one abbreviation costs its table: its 40 twice over, in map
+/// nodes half full, and the links between them.
+const ABBREVIATION_HEAP: usize = 88;
+
+/// Heap bytes one abbreviation table costs beside its abbreviations: a map's
+/// first node, and the table's own place among the tables.
+const TABLE_HEAP: usize = 640;
+
+/// Heap bytes of abbreviation tables the walk may hold beside
+/// [`HEAP_PER_FILE_BYTE`], however small the file.
+const TABLES_HEAP_MIN: usize = 4096;
+
 /// Heap bytes the walk may hold however small the file.
 const HEAP_MIN: usize = 32 * (SUBPROGRAM_HEAP + PARAMETER_HEAP);
 
@@ -1015,29 +1027,59 @@ struct Attribute {
     implicit: i64,
 }
 
+impl Attribute {
+    /// Reads one attribute of an abbreviation.
+    ///
+    /// # Arguments
+    ///
+    /// * `c` - A cursor at the attribute, left at the next.
+    ///
+    /// # Returns
+    ///
+    /// The attribute, or `None` when the bytes run out.
+    fn read(c: &mut Cursor<'_>) -> Option<Self> {
+        let at = c.uleb()?;
+        let form = c.uleb()?;
+        let implicit = if form == FORM_IMPLICIT_CONST {
+            c.sleb()?
+        } else {
+            0
+        };
+        Some(Attribute { at, form, implicit })
+    }
+}
+
 /// One abbreviation: the shape shared by every entry declaring its code.
-struct Abbreviation {
+struct Abbreviation<'a> {
     /// `DW_TAG_*`.
     tag: u64,
     /// Whether entries of this shape are followed by their children.
     children: bool,
-    /// The attributes, in the order an entry carries them.
-    attributes: Vec<Attribute>,
+    /// The attributes as the section states them, in the order an entry
+    /// carries them ([`Attribute::read`]). A list of them would take 24 bytes
+    /// for each two of the file.
+    attributes: &'a [u8],
 }
+
+/// One abbreviation table, by code.
+type Table<'a> = BTreeMap<u64, Abbreviation<'a>>;
 
 /// The abbreviation tables one file's walk has read, by offset.
 ///
 /// Units of one file commonly share a table, and a hostile file points
 /// every unit at one large one; each offset is parsed once, and all the
 /// parsing together reads at most the section's size plus
-/// [`ABBREV_SLACK`] bytes.
+/// [`ABBREV_SLACK`] bytes. The tables stay until the walk ends, so their heap
+/// is the walk's ([`Text::holds`]) past the first [`TABLES_HEAP_MIN`].
 struct Abbrevs<'a> {
     /// The `.debug_abbrev` section.
     section: &'a [u8],
     /// Tables read, `None` for an offset that did not parse.
-    tables: BTreeMap<usize, Option<std::rc::Rc<BTreeMap<u64, Abbreviation>>>>,
+    tables: BTreeMap<usize, Option<std::rc::Rc<Table<'a>>>>,
     /// Bytes the parsing may still read.
     left: usize,
+    /// Heap bytes the tables may still take before the walk's.
+    heap_free: usize,
 }
 
 impl<'a> Abbrevs<'a> {
@@ -1051,6 +1093,7 @@ impl<'a> Abbrevs<'a> {
             section,
             tables: BTreeMap::new(),
             left: section.len().saturating_add(ABBREV_SLACK),
+            heap_free: TABLES_HEAP_MIN,
         }
     }
 
@@ -1059,18 +1102,26 @@ impl<'a> Abbrevs<'a> {
     /// # Arguments
     ///
     /// * `offset` - The unit's abbreviation offset.
+    /// * `text` - The walk's budgets, which bound the tables' heap.
     ///
     /// # Returns
     ///
-    /// The table, or `None` when it does not parse or does not end within
-    /// the bytes the parse budget has left.
-    fn at(&mut self, offset: usize) -> Option<std::rc::Rc<BTreeMap<u64, Abbreviation>>> {
+    /// The table, or `None` when it does not parse, does not end within the
+    /// bytes the parse budget has left, or takes more heap than is left.
+    fn at(&mut self, offset: usize, text: &mut Text) -> Option<std::rc::Rc<Table<'a>>> {
         if let Some(table) = self.tables.get(&offset) {
             return table.clone();
         }
         let end = offset.saturating_add(self.left).min(self.section.len());
         let mut c = Cursor::new(self.section.get(..end).unwrap_or_default(), offset);
-        let table = abbreviations(&mut c).map(std::rc::Rc::new);
+        let most = text.heap_left.saturating_add(self.heap_free) / ABBREVIATION_HEAP;
+        let table = abbreviations(&mut c, most).filter(|table| {
+            let heap = TABLE_HEAP + table.len() * ABBREVIATION_HEAP;
+            let free = self.heap_free.min(heap);
+            self.heap_free -= free;
+            text.holds(heap - free)
+        });
+        let table = table.map(std::rc::Rc::new);
         self.left = self.left.saturating_sub(c.at.saturating_sub(offset).max(1));
         self.tables.insert(offset, table.clone());
         table
@@ -1082,33 +1133,27 @@ impl<'a> Abbrevs<'a> {
 /// # Arguments
 ///
 /// * `c` - A cursor at the table, left where the parse stopped.
+/// * `most` - Abbreviations the caller can hold; the parse stops at the first
+///   past them.
 ///
 /// # Returns
 ///
 /// The abbreviations by code, or `None` when the table does not parse.
-fn abbreviations(c: &mut Cursor<'_>) -> Option<BTreeMap<u64, Abbreviation>> {
+fn abbreviations<'a>(c: &mut Cursor<'a>, most: usize) -> Option<Table<'a>> {
     let mut out = BTreeMap::new();
     loop {
         let code = c.uleb()?;
-        if code == 0 {
+        if code == 0 || out.len() > most {
             return Some(out);
         }
         let tag = c.uleb()?;
         let children = c.u8()? != 0;
-        let mut attributes = Vec::new();
-        loop {
-            let at = c.uleb()?;
-            let form = c.uleb()?;
-            let implicit = if form == FORM_IMPLICIT_CONST {
-                c.sleb()?
-            } else {
-                0
-            };
-            if at == 0 && form == 0 {
-                break;
-            }
-            attributes.push(Attribute { at, form, implicit });
+        let start = c.at;
+        let mut end = start;
+        while !matches!(Attribute::read(c)?, Attribute { at: 0, form: 0, .. }) {
+            end = c.at;
         }
+        let attributes = c.bytes.get(start..end)?;
         out.insert(
             code,
             Abbreviation {
@@ -1705,7 +1750,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         c.bytes = info.get(..end).unwrap_or_default();
         let Some(table) = usize::try_from(abbrev_offset)
             .ok()
-            .and_then(|o| tables.at(o))
+            .and_then(|o| tables.at(o, text))
         else {
             continue;
         };
@@ -1740,12 +1785,13 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             };
             let mut entry = Entry::default();
             let mut read = true;
-            for a in &abbreviation.attributes {
+            let mut shape = Cursor::new(abbreviation.attributes, 0);
+            while let Some(a) = Attribute::read(&mut shape) {
                 let Some(v) = value(&mut c, a.form, a.implicit, sizes, strings, text) else {
                     read = false;
                     break;
                 };
-                entry.take(a, v, unit_base);
+                entry.take(&a, v, unit_base);
             }
             if !read {
                 break;
