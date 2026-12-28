@@ -991,16 +991,18 @@ fn read_exports(
         .map(field(28))
         .map_or(0, |m| bytes.len().saturating_sub(m.off) / 4);
     let mut named = vec![false; usize::try_from(functions).unwrap_or(0).min(words)];
+    let mut read = 0u32;
     for o in (0usize..).map_while(|k| name(k).and_then(|_| ordinal(k))) {
         if let Some(seen) = usize::try_from(o).ok().and_then(|i| named.get_mut(i)) {
             *seen = true;
+            read += 1;
         }
     }
     let unnamed = named
         .iter()
         .enumerate()
         .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
-    let wanted = u64::from(count) + from_usize(unnamed.count());
+    let wanted = u64::from(read) + from_usize(unnamed.count());
     if wanted > allowance {
         return Some(ExportsUnread::Symbols { wanted, allowance });
     }
@@ -1008,7 +1010,6 @@ fn read_exports(
         return Some(ExportsUnread::Starved { wanted, left });
     }
     symbols.reserve_exact(usize::try_from(wanted).unwrap_or_default());
-    let mut read = 0u32;
     for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
         let index = ordinal(k).and_then(|o| usize::try_from(o).ok());
         let Some(rva) = index.and_then(&address) else {
@@ -1019,7 +1020,6 @@ fn read_exports(
             .map(|m| c_name(bytes, m.off).unwrap_or_default());
         let text = text.map_or_else(|| format!("sub_{rva:x}"), |t| names.take(&t));
         symbols.push(symbol(rva, text));
-        read += 1;
     }
     if read < count {
         notes.push(format!(
