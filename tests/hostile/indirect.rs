@@ -830,8 +830,46 @@ fn a_function_whose_handler_was_not_kept_may_return() {
     assert!(a.noreturn.contains(&0x1040), "{:x?}", a.noreturn);
 }
 
-/// An exception table that states more than the file holds is read from one
-/// section, however many map the same bytes after it.
+/// An exception table is read on where its first section ends, past an entry
+/// no section holds too, and a chained entry whose unwind info is cut off
+/// after its first byte counts as unread.
+#[test]
+fn an_exception_table_is_read_across_sections() {
+    const TABLE: u32 = 0x10_0000;
+    let _held = serial();
+    for (gap, info) in [
+        (0, &[0x0b, 0, 0, 0][..]),
+        (12, &[0x0b, 0, 0, 0]),
+        (0, &[0x21]),
+    ] {
+        let second = TABLE + 12 + gap;
+        let words = |words: [u32; 3]| words.into_iter().flat_map(u32::to_le_bytes);
+        let first: Vec<u8> = words([0x1000, 0x1010, 0x3000]).collect();
+        let mut rest: Vec<u8> = words([0x1040, 0x1050, second + 12]).collect();
+        rest.extend(info);
+        let before = scoped(&first);
+        let (mut bytes, mut sections) = (before.bytes.clone(), before.sections.clone());
+        let at = u64::try_from(bytes.len()).expect("fits");
+        let size = u64::try_from(rest.len()).expect("fits");
+        sections.push(Section::mapped(
+            ".more",
+            second.into(),
+            at,
+            size,
+            false,
+            false,
+        ));
+        bytes.extend(rest);
+        let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+        p.symbols.clone_from(&before.symbols);
+        throwing(&mut p, 0x40);
+        p.headers.exception_table = Some((TABLE.into(), u64::from(24 + gap)));
+        goes_on(&p, 0x40, true);
+    }
+}
+
+/// An exception table that states more than the file holds is read as far as
+/// the file has room, however many sections map the same bytes after it.
 ///
 /// Two thousand sections of 200 KB side by side gave 33 million entries.
 #[test]

@@ -31,7 +31,7 @@ use crate::analysis::guards::{Clause, ClauseKind, Dialect, Guard};
 use crate::analysis::{FuncletRole, read_u32};
 use crate::fxmap::FxHashMap;
 use crate::headers::ExceptionHandler;
-use crate::num::{from_usize, saturating_usize};
+use crate::num::from_usize;
 use crate::program::{Program, SymbolKind};
 
 /// Most `__try` scopes read from one table.
@@ -401,9 +401,10 @@ fn entry_field(program: &Program, table: u64, k: u64, at: u64) -> Option<u64> {
 /// Lists the functions the x64 exception table registers a handler for that
 /// the loader kept no record of ([`crate::headers::Headers::exception_table`]).
 ///
-/// The table is read from its one section, as far as the file holds it. A
-/// chained or indirect entry whose head is listed itself is left out. Unwind
-/// info that cannot be read counts as naming a handler.
+/// At most the entries the file has room for are read, whatever the table
+/// states. One that cannot be read is left out, and so is a chained or
+/// indirect one whose head is listed itself. Unwind info that cannot be read
+/// counts as naming a handler.
 ///
 /// # Arguments
 ///
@@ -421,26 +422,24 @@ fn unkept(program: &Program) -> Read<BTreeSet<u64>> {
     let handlers = &program.headers.exception_handlers;
     let mut kept: Vec<u64> = handlers.iter().map(|h| h.function).collect();
     kept.sort_unstable();
-    let most = saturating_usize(len).min(program.bytes.len());
-    let bytes = program.read_va_upto(table, most).unwrap_or_default();
-    let mapped = |rva: u32| program.image_base.checked_add(rva.into());
-    for entry in bytes.as_chunks::<4>().0.as_chunks::<3>().0 {
-        let vas = entry.map(|word| mapped(u32::from_le_bytes(word)));
-        let [Some(begin), Some(end), Some(unwind)] = vas else {
+    let entries = len.min(from_usize(program.bytes.len())) / ENTRY_LEN;
+    for k in 0..entries {
+        let field = |at| entry_field(program, table, k, at);
+        let (Some(begin), Some(end), Some(unwind)) = (field(0), field(4), field(8)) else {
             continue;
         };
         if begin >= end || kept.binary_search(&begin).is_ok() {
             continue;
         }
         if let Some(head) = continued(program, unwind) {
-            let start = read_u32(program, head).and_then(mapped);
+            let start = entry_field(program, head, 0, 0);
             let covering = start.and_then(|va| runtime_function(program, va)?);
             if start.is_none() || covering.map(|(begin, _)| begin) != start {
                 found.insert(begin);
             }
         } else {
             let first = program.read_va(unwind, 1).and_then(|b| b.first());
-            if first.is_none_or(|h| (h >> VERSION_BITS) & HANDLER != 0) {
+            if first.is_none_or(|h| (h >> VERSION_BITS) & (HANDLER | CHAINED) != 0) {
                 unread.insert(begin);
             }
         }
