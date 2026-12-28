@@ -2025,7 +2025,8 @@ impl<'a> Exec<'_, 'a> {
     /// under them: after `mov ecx, [rax+rcx*4]; mov [rbx+0x24], ecx` the
     /// write-out of `rcx = g[rcx]` makes the stored `g[rcx]` read the new
     /// `rcx`. Where an operand holds the pending value of a variable being
-    /// written, it reads that variable instead (`*(rbx + 0x24) = rcx`); where
+    /// written, it reads that variable instead (`*(rbx + 0x24) = rcx`), as far
+    /// as the write keeps the bits the operand reads ([`Exec::named`]); where
     /// it still needs the old value of one, it is copied into a temporary
     /// before any write. Only the emission pass renders these operands, so
     /// the dataflow pass protects as before.
@@ -2033,7 +2034,7 @@ impl<'a> Exec<'_, 'a> {
     /// # Arguments
     ///
     /// * `flight` - The operands, rewritten in place, each with the type a
-    ///   temporary holding it is declared with.
+    ///   temporary holding it is declared with, as wide as it is read.
     pub(in crate::analysis::decompile) fn protect_memory_around(
         &mut self,
         flight: &mut [(&mut Expr, Ty)],
@@ -2055,11 +2056,14 @@ impl<'a> Exec<'_, 'a> {
             self.protect_memory();
             return;
         }
-        let mut order: Vec<(Key, Expr)> = writes
+        let mut order: Vec<(Key, Expr, Expr)> = writes
             .iter()
-            .filter_map(|k| Some((*k, self.env.vals.get(k)?.clone())))
+            .filter_map(|k| {
+                let v = self.env.vals.get(k)?;
+                Some((*k, v.clone(), self.written_name(*k, v)))
+            })
             .collect();
-        order.sort_by_key(|(_, v)| std::cmp::Reverse(v.size()));
+        order.sort_by_key(|(_, v, _)| std::cmp::Reverse(v.size()));
         let marker = |i: usize| Expr::Var(Key::Tmp(MARK - u32::try_from(i).unwrap_or(0)));
         for (e, ty) in flight.iter_mut() {
             if !hazard(e) {
@@ -2068,7 +2072,9 @@ impl<'a> Exec<'_, 'a> {
             let marked = order
                 .iter()
                 .enumerate()
-                .fold((*e).clone(), |m, (i, (_, v))| m.subst(v, &marker(i)));
+                .fold((*e).clone(), |m, (i, (k, v, _))| {
+                    self.named(&m, (*k, v), ty.bits(), &marker(i))
+                });
             **e = if hazard(&marked) {
                 self.tmp_of(e, *ty)
             } else {
@@ -2076,10 +2082,10 @@ impl<'a> Exec<'_, 'a> {
             };
         }
         self.protect_memory();
-        for (i, (k, _)) in order.iter().enumerate() {
-            let now = self.env.vals.get(k).cloned().unwrap_or(Expr::Var(*k));
+        for (i, (k, _, name)) in order.iter().enumerate() {
+            let now = self.env.vals.get(k).unwrap_or(name);
             for (e, _) in flight.iter_mut() {
-                **e = e.subst(&marker(i), &now);
+                **e = e.subst(&marker(i), now);
             }
         }
     }
@@ -2272,8 +2278,8 @@ impl<'a> Exec<'_, 'a> {
             Flags::Truth(e, cc) => Flags::Truth(self.tmp_if(e, pred), cc),
             Flags::Unknown => Flags::Unknown,
         };
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(self.tmp_if(idx, pred));
+        if let Some((idx, bits)) = self.switch_idx.take() {
+            self.switch_idx = Some((self.tmp_if(idx, pred), bits));
         }
     }
 
@@ -2375,8 +2381,8 @@ impl<'a> Exec<'_, 'a> {
             Flags::Truth(e, cc) => Flags::Truth(rewrite(self, e, None, WHOLE), cc),
             Flags::Unknown => Flags::Unknown,
         };
-        if let Some(idx) = self.switch_idx.take() {
-            self.switch_idx = Some(rewrite(self, idx, None, WHOLE));
+        if let Some((idx, bits)) = self.switch_idx.take() {
+            self.switch_idx = Some((rewrite(self, idx, None, bits), bits));
         }
         let Some(val) = self.env.vals.remove(&key) else {
             return;

@@ -11,6 +11,7 @@ use super::super::expr::{
     Cc, Cond, Expr, Flags, Op, Ty, fold, mask, mask_bits, sign_extend, table_index, ternary,
 };
 use super::super::lift::bits::{subtrahend, whole};
+use super::super::liveness::WHOLE;
 use super::{Lift, offset};
 use crate::isa::rv::{Alu, Insn, Op as ROp, Reg, Width, Xlen};
 use crate::isa::x86::ConditionCode;
@@ -160,7 +161,7 @@ impl Lift<'_, '_> {
             } => {
                 let at = offset(self.get(rs1), off, w);
                 if self.table_load == Some(i.va) {
-                    self.ex.switch_idx = table_index(&at);
+                    self.ex.switch_idx = table_index(&at).map(|idx| (idx, WHOLE));
                 }
                 let ty = access(width);
                 let v = self.ex.read_at(at, ty);

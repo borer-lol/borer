@@ -1949,7 +1949,8 @@ impl Exec<'_, '_> {
     /// is when its reader looks at exactly the bits it is declared with, all
     /// of them stored. A slot declared wider than a word is named bare at
     /// every width ([`Names::slot_at`]), so no read of it is spelled at the
-    /// store's.
+    /// store's. A register's name keeps the bits its last write did
+    /// ([`Exec::kept_bits`]).
     ///
     /// # Arguments
     ///
@@ -1980,10 +1981,15 @@ impl Exec<'_, '_> {
             }
             Key::Global(_, bits) => (bits, bits),
             Key::Reg(_) | Key::Tmp(_) | Key::Param(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {
-                return Some(Expr::Var(key));
+                match self.kept_bits(key) {
+                    WHOLE => return Some(Expr::Var(key)),
+                    kept => (kept, kept),
+                }
             }
         };
-        let whole = known_bits(value) & !mask_bits(stored) == 0;
+        let fits = |k: Key| !self.env.vals.contains_key(&k) && self.kept_bits(k) <= stored;
+        let whole = known_bits(value) & !mask_bits(stored) == 0
+            || matches!(value, Expr::Var(k) if fits(*k));
         let same = match value {
             Expr::Cast(x, ty, CastKind::Int(IntCast::Trunc | IntCast::Zext)) => {
                 known_bits(x) & mask_bits(ty.bits()) & !mask_bits(stored) == 0
@@ -2001,6 +2007,52 @@ impl Exec<'_, '_> {
         let kept = whole || need.is_some_and(|b| b <= stored);
         (stored != declared && declared <= 64 && stored <= 64 && !value.is_float() && kept)
             .then(|| Expr::deref(Expr::Sp(o), Ty::from_bits(stored)))
+    }
+
+    /// Returns how many low bits of a variable's pending value its name holds
+    /// once written out: 32 after a 32-bit write of a 64-bit register, which
+    /// clears the rest ([`Env::narrow`]), else all.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    pub(super) fn kept_bits(&self, key: Key) -> u8 {
+        if self.ctx.bitness == 64 && self.env.narrow.get(&key) == Some(&32) {
+            32
+        } else {
+            WHOLE
+        }
+    }
+
+    /// Returns what stands for a variable's pending value once it is written
+    /// out, for a reader that looks only at bits the write keeps
+    /// ([`Exec::read_back`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `value` - Its pending value.
+    pub(super) fn written_name(&self, key: Key, value: &Expr) -> Expr {
+        self.read_back(key, value, None, 0)
+            .unwrap_or(Expr::Var(key))
+    }
+
+    /// Returns an expression with a marker in place of a pending value, or as
+    /// it is where it reads bits of the value the write does not keep
+    /// ([`Exec::read_back`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The expression.
+    /// * `pending` - The variable and its pending value.
+    /// * `bits` - The low bits of the expression its reader looks at.
+    /// * `marker` - What takes the value's place.
+    pub(super) fn named(&self, e: &Expr, pending: (Key, &Expr), bits: u8, marker: &Expr) -> Expr {
+        let (key, value) = pending;
+        match self.read_back(key, value, None, bits_read(e, value, bits)) {
+            Some(_) => e.subst(value, marker),
+            None => e.clone(),
+        }
     }
 }
 

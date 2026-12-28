@@ -779,3 +779,18 @@ fn arm64_structures_selects_and_tables_are_c_over_vector_types() {
         assert!(out.contains(spelled), "{spelled}: {out}");
     }
 }
+
+/// A compare of a sign-extended value stays one where `w9` keeps only the
+/// value's low word, which reads back zero-extended.
+#[test]
+fn a_sign_extended_compare_outlives_the_copy_of_its_low_word() {
+    agrees(&[
+        0x9340_7c08, // ASM: sxtw x8, w0
+        0x2a08_03e9, // ASM: mov w9, w8
+        0xeb01_011f, // ASM: cmp x8, x1
+        0x5400_0042, // ASM: b.hs +8
+        0x5280_00a9, // ASM: mov w9, #5
+        0x2a09_03e0, // ASM: mov w0, w9
+        0xd65f_03c0, // ASM: ret
+    ]);
+}

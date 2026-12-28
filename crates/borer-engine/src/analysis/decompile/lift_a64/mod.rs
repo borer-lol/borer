@@ -51,6 +51,7 @@ use super::lift::region::Touch;
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
+use super::liveness::WHOLE;
 use crate::isa::a64::{self, Flow, Insn, Mnemonic, Opnd, Reg, Shift};
 use crate::isa::x86::ConditionCode;
 use crate::program::Program;
@@ -659,7 +660,7 @@ impl Lift<'_, '_> {
         self.ex.flags_needed = u32::MAX;
         let tested = match jcc {
             Some((Test::Zero { reg, bits, .. } | Test::Bit { reg, bits, .. }, ..)) => {
-                Some(self.reg_at(reg, bits))
+                Some((self.reg_at(reg, bits), if bits == 32 { 32 } else { WHOLE }))
             }
             Some((Test::Flags(_), ..)) | None => None,
         };
@@ -673,7 +674,7 @@ impl Lift<'_, '_> {
             }
         }
         let tested = if holds {
-            self.ex.switch_idx.take()
+            self.ex.switch_idx.take().map(|(idx, _)| idx)
         } else {
             None
         };
@@ -684,7 +685,7 @@ impl Lift<'_, '_> {
             out.branch = Some(Branch { cond, target, fall });
         }
         let mut ex = self.ex;
-        out.switch_idx = ex.switch_idx.take();
+        out.switch_idx = ex.switch_idx.take().map(|(idx, _)| idx);
         if let Some(idx) = out.switch_idx.as_ref().filter(|_| ex.emit) {
             ex.record(EffectKind::Switch(idx.clone()));
         }

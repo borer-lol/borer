@@ -111,6 +111,64 @@ fn a_sign_extended_compare_outlives_the_store_of_its_low_dword() {
     assert!(text.contains("(int32_t)a1 < a2"), "{text}");
 }
 
+/// A value read whole stays itself where a register keeps only its low dword.
+///
+/// `movsxd rax,ecx; mov r8d,eax; cmp rax,rdx` once compared `r8`, the dword
+/// zero-extended: for `ecx` of -1 and `rdx` of `1 << 40` the binary returns
+/// -1 and the text returned 5. A store and a call's argument took the name
+/// of such a register too, where the write-out of it changes what they read.
+///
+/// # Panics
+///
+/// When a text disagrees with its binary.
+#[test]
+fn a_whole_read_outlives_the_register_that_keeps_its_low_dword() {
+    let compared = [
+        0x48, 0x63, 0xc1, // ASM: movsxd rax,ecx
+        0x41, 0x89, 0xc0, // ASM: mov r8d,eax
+        0x48, 0x3b, 0xc2, // ASM: cmp rax,rdx
+        0x73, 0x06, // ASM: jae +6
+        0x41, 0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov r8d,5
+        0x44, 0x89, 0xc0, // ASM: mov eax,r8d
+        0xc3, // ASM: ret
+    ];
+    let stored = [
+        0x49, 0x63, 0x00, // ASM: movsxd rax,[r8]
+        0x41, 0x89, 0xc0, // ASM: mov r8d,eax
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0x44, 0x89, 0xc0, // ASM: mov eax,r8d
+        0xc3, // ASM: ret
+    ];
+    let mut passed = vec![
+        0x53, // ASM: push rbx
+        0x48, 0x83, 0xec, 0x20, // ASM: sub rsp,0x20
+        0x48, 0x8b, 0xd9, // ASM: mov rbx,rcx
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x03, // ASM: je +3
+        0x48, 0x8b, 0xda, // ASM: mov rbx,rdx
+        0x48, 0x63, 0x0b, // ASM: movsxd rcx,[rbx]
+        0x8b, 0xd9, // ASM: mov ebx,ecx
+        0xe8, 0x26, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x03, 0xc3, // ASM: add rax,rbx
+        0x48, 0x83, 0xc4, 0x20, // ASM: add rsp,0x20
+        0x5b, // ASM: pop rbx
+        0xc3, // ASM: ret
+    ];
+    passed.resize(0x40, 0xcc);
+    passed.extend([
+        0x48, 0x8b, 0xc1, // ASM: mov rax,rcx
+        0x48, 0x85, 0xc9, // ASM: test rcx,rcx
+        0x79, 0x03, // ASM: jns +3
+        0x48, 0xd1, 0xf8, // ASM: sar rax,1
+        0xc3, // ASM: ret
+    ]);
+    for code in [&compared[..], &stored[..], &passed[..]] {
+        let p = program64(code);
+        replayed(&p);
+        runs_agree(&p, 0x1_4000_1000);
+    }
+}
+
 /// A frame read through an index that may wrap the address space reads
 /// whatever slot it lands on, so the store pending in a slot below the
 /// array is written before it.
