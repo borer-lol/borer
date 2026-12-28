@@ -18,8 +18,8 @@ use super::ctext::{Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, sp
 use super::expr::mask_bits;
 use super::helper::{Helper, Operands, Yields};
 use super::interp::header::{self, RESULT, Types};
-use super::line::{is_ident_char, is_param_name, word_positions};
-use super::masks::whole_value;
+use super::line::{is_ident_char, is_param_name, opening_paren, word_positions};
+use super::masks::{is_argument, level_open, whole_value};
 use super::signature::parameter;
 use super::types::{is_declaration, needs_parens};
 
@@ -306,6 +306,9 @@ pub(super) struct Fate {
 /// Decides what becomes of the masks and casts of a line: [`judged`], or
 /// [`unread`] where the line does not read.
 ///
+/// Both leave every name that is [`handed_on`] without a cast, so a line of
+/// such names is not read.
+///
 /// # Arguments
 ///
 /// * `line` - The line.
@@ -316,7 +319,75 @@ pub(super) struct Fate {
 ///
 /// One answer for each.
 pub(super) fn fates(line: &str, cuts: &[Cut<'_>], declared: &Declared) -> Vec<Fate> {
+    let bounded = cuts.len() <= CUTS_MAX && line.len() <= LINE_MAX;
+    if bounded && cuts.iter().all(|cut| handed_on(line, cut)) {
+        let bare = Fate {
+            cast: None,
+            stays: false,
+        };
+        return vec![bare; cuts.len()];
+    }
     judged(line, cuts, declared).unwrap_or_else(|| unread(line, cuts))
+}
+
+/// Tells whether a line only hands a name on whole, which takes no cast
+/// whether the line reads or not: an index, an argument, or the value of the
+/// statement's `=`.
+///
+/// An index and an argument are read as a machine word, and the two values are
+/// the same in one. An assignment may take more of a signed name: a float its
+/// sign, and in 32-bit text a `uint64_t` the bits past the word. So there the
+/// name must be read with the sign it has. The first argument of a helper may
+/// choose the helper, and the operand of `return` is read at the result's type:
+/// neither counts.
+///
+/// Parentheses open an argument list behind a name, a `]` or a group that is
+/// neither a cast's type nor a name in more parentheses. A quote or a `/`
+/// inside them may hide a bracket.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+/// * `cut` - The mask, the cast or the read.
+fn handed_on(line: &str, cut: &Cut<'_>) -> bool {
+    let Range { start, end } = cut.span;
+    let head = line.get(..start).unwrap_or("");
+    let tail = line.get(end..).unwrap_or("");
+    let Operand::Name { ty, was, .. } = cut.operand else {
+        return false;
+    };
+    if tail == ";" {
+        let text = line.get(start..end).unwrap_or("");
+        let signs = !ty.signed() || was.ty().signed();
+        return signs && head.ends_with(" = ") && whole_value(line, start, text);
+    }
+    if head.ends_with('[') && tail.starts_with(']') {
+        return true;
+    }
+    if !is_argument(head, tail) {
+        return false;
+    }
+    let Some((callee, before)) =
+        level_open(line, start).and_then(|open| head.split_at_checked(open))
+    else {
+        return false;
+    };
+    if !before.starts_with('(') || before.contains(['"', '\'', '/']) {
+        return false;
+    }
+    let name = last_name(callee);
+    if name == "return" || head.ends_with('(') && Helper::parse(name).is_some() {
+        return false;
+    }
+    let computed = |group: &str| {
+        group.starts_with('*') || group.starts_with('(') && !group.trim_end().ends_with(')')
+    };
+    let called = |lead: &str| {
+        let open = opening_paren(callee, lead.len());
+        let group = open.and_then(|open| lead.get(open + 1..));
+        group.is_some_and(computed) && needs_parens(callee)
+    };
+    !name.is_empty() || callee.ends_with(']') || callee.strip_suffix(')').is_some_and(called)
 }
 
 /// Decides what becomes of the masks and casts of a line that does not read.
@@ -354,7 +425,7 @@ fn unread(line: &str, cuts: &[Cut<'_>]) -> Vec<Fate> {
             if head.ends_with('[') && tail.starts_with(']') {
                 return true;
             }
-            if !tail.starts_with([')', ',']) || !head.ends_with('(') && !head.ends_with(", ") {
+            if !is_argument(head, tail) {
                 return tail == ";" && whole_value(line, start, line.get(start..end).unwrap_or(""));
             }
             levels.last_mut().is_some_and(|(open, called)| {
@@ -927,7 +998,103 @@ impl Line<'_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{ALL_BITS, Declared};
+    use super::{ALL_BITS, CTy, Cut, Declared, Operand, Wide, handed_on, judged, unread};
+    use crate::analysis::decompile::line::word_positions;
+    use crate::analysis::decompile::verify::Rng;
+
+    /// A line that only hands its names on takes no cast by either full
+    /// answer, on drawn lines of bare names and of casts that go.
+    #[test]
+    fn a_name_handed_on_whole_takes_no_cast() {
+        const FRAGMENTS: [&str; 27] = [
+            "a1",
+            "a1",
+            "a1",
+            "f(",
+            "popcnt(",
+            "(*a2)(",
+            "((popcnt))(",
+            "(int32_t)(",
+            "((uint64_t (*)(uint64_t))a2)(",
+            "a2[",
+            "(",
+            ")",
+            ")",
+            "]",
+            ", ",
+            " = ",
+            " += ",
+            " + ",
+            " << 4",
+            " * ",
+            "a3",
+            "d1",
+            "\"(\"",
+            "return ",
+            "return(",
+            "if (",
+            ";",
+        ];
+        let mut draw = Rng(0xda94_2042_e4dd_58b5);
+        let (mut handed, mut dropped) = (0, 0);
+        for word in [32, 64] {
+            for (ty, narrow, cast, cast_was) in [
+                ("uint32_t", CTy::int(32, false), "", Wide::word(word)),
+                (
+                    "int32_t",
+                    CTy::int(32, true),
+                    "(int64_t)(int32_t)",
+                    Wide::Int64,
+                ),
+                ("uint8_t", CTy::int(8, false), "(int32_t)", Wide::Int),
+            ] {
+                let head = [
+                    format!("// signature: double f({ty} a1, uint64_t a2, uint64_t a3)"),
+                    "double d1;".to_owned(),
+                    String::new(),
+                ];
+                let types = Declared::read(&head, word);
+                for _ in 0..20_000 {
+                    let mut line = String::new();
+                    for _ in 0..1 + draw.below(8) {
+                        let fragment = draw.pick(&FRAGMENTS);
+                        if fragment == "a1" && draw.below(2) == 0 {
+                            line.push_str(cast);
+                        }
+                        line.push_str(fragment);
+                    }
+                    line.push(';');
+                    let cut = |at: usize| {
+                        let (start, was) = if line[..at].ends_with(cast) {
+                            (at - cast.len(), cast_was)
+                        } else {
+                            (at, Wide::word(word))
+                        };
+                        let name = "a1";
+                        Cut {
+                            span: start..at + name.len(),
+                            operand: Operand::Name {
+                                name,
+                                ty: narrow,
+                                was,
+                            },
+                        }
+                    };
+                    let cuts: Vec<Cut<'_>> =
+                        word_positions(&line, "a1").into_iter().map(cut).collect();
+                    if cuts.is_empty() || !cuts.iter().all(|cut| handed_on(&line, cut)) {
+                        continue;
+                    }
+                    handed += 1;
+                    dropped += usize::from(cuts.iter().any(|cut| cut.span.len() > 2));
+                    let read = judged(&line, &cuts, &types).unwrap_or_default();
+                    let mut fates = read.into_iter().chain(unread(&line, &cuts));
+                    assert!(fates.all(|f| f.cast.is_none() && !f.stays), "{line}");
+                }
+            }
+        }
+        assert!(handed > 100 && dropped > 10, "{handed} {dropped}");
+    }
 
     /// A name takes the same type whether it is retyped before the header is
     /// read or after it.
