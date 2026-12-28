@@ -1903,17 +1903,20 @@ fn a_restated_name_is_no_other_parameters() {
         ..VarNames::default()
     };
     for (line, want) in [
-        ("void (int *result, int result_)", ["result", "result_"]),
-        ("void (int *first, int result_)", ["first", "result"]),
-        ("void (int result_, int *second)", ["result_", "second"]),
-        ("void (int a2_, int x1_)", ["a2_", "x1"]),
-        ("void (int x2_, int x1_)", ["x2_", "x1"]),
-        ("void (int n_, int n__)", ["n", "n_"]),
-        ("void (int n_, int n__, int n)", ["n_", "n__", "n"]),
+        (
+            "void (int *result, int result_)",
+            &["result", "result_"][..],
+        ),
+        ("void (int *first, int result_)", &["first", "result"]),
+        ("void (int result_, int *second)", &["result_", "second"]),
+        ("void (int a2_, int x1_)", &["a2_", "x1"]),
+        ("void (int x2_, int x1_)", &["x2_", "x1"]),
+        ("void (int n_, int n__)", &["n", "n_"]),
+        ("void (int n_, int n__, int n)", &["n_", "n__", "n"]),
     ] {
         let mut proto = Proto::parse(line).expect("a prototype");
         names.restate(&mut proto.params);
         let named = proto.params.iter().map(|q| q.name.as_str());
-        assert!(named.eq(want), "{line}: {:?}", proto.params);
+        assert!(named.eq(want.iter().copied()), "{line}: {:?}", proto.params);
     }
 }
