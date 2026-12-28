@@ -2530,12 +2530,12 @@ const MBA_NODES_MAX: usize = 32;
 fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     /// Collects the distinct non-constant leaves, bailing on memory,
     /// conditions, calls and floats, which no plain form names.
-    fn leaves(e: &Expr, out: &mut Vec<Expr>) -> bool {
+    fn leaves<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
         let ok = match e {
             Expr::Const(_) => true,
             Expr::Var(_) | Expr::Sp(_) => {
-                if !out.contains(e) {
-                    out.push(e.clone());
+                if !out.contains(&e) {
+                    out.push(e);
                 }
                 out.len() <= 2
             }
@@ -2563,17 +2563,6 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                 bitwise(a)
             }
             _ => false,
-        }
-    }
-    /// Counts the nodes, so only small shapes pay the walk.
-    fn nodes(e: &Expr) -> usize {
-        match e {
-            Expr::Bin(_, a, b) => 1 + nodes(a) + nodes(b),
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
-                1 + nodes(a)
-            }
-            Expr::Ternary(_, a, b) => 1 + nodes(a) + nodes(b),
-            _ => 1,
         }
     }
     /// Evaluates an arithmetic expression with the leaves substituted,
@@ -2678,15 +2667,17 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
             _ => true,
         }
     }
+    let mixes = matches!(op, Op::And | Op::Or | Op::Xor)
+        || matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Shl) && (bitwise(l) || bitwise(r));
+    let mut vars: Vec<&Expr> = Vec::new();
+    if !mixes || !leaves(l, &mut vars) || !leaves(r, &mut vars) || vars.is_empty() {
+        return None;
+    }
+    if 1 + l.size() + r.size() > MBA_NODES_MAX {
+        return None;
+    }
+    let (x, y) = (vars[0].clone(), vars.get(1).copied().cloned());
     let whole = Expr::Bin(op, Box::new(l.clone()), Box::new(r.clone()));
-    if nodes(&whole) > MBA_NODES_MAX || !bitwise(&whole) {
-        return None;
-    }
-    let mut vars: Vec<Expr> = Vec::new();
-    if !leaves(&whole, &mut vars) || vars.is_empty() {
-        return None;
-    }
-    let (x, y) = (vars[0].clone(), vars.get(1).cloned());
     if !linear(&whole, &x, y.as_ref()) {
         return None;
     }
@@ -2776,7 +2767,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         )),
         _ => None,
     }?;
-    if nodes(&plain) >= nodes(&whole) {
+    if plain.size() >= whole.size() {
         return None;
     }
     probes
