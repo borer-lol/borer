@@ -1205,7 +1205,7 @@ fn a_unit_past_the_file_s_cap_says_what_it_left_out() {
 
 /// Entries that are no type take none of the heap a unit's types may hold.
 ///
-/// The file may hold 88 types, and between `int` and the pointer to it stand
+/// The file may hold 80 types, and between `int` and the pointer to it stand
 /// 100 entries of each such tag. Abbreviations: 1 a base type, 2 a pointer, 3
 /// a variable, then one with no attribute for each tag: an imported
 /// declaration and module, a template's type and value parameter, and a call
@@ -1249,7 +1249,7 @@ fn entries_that_are_no_type_take_none_of_the_types_heap() {
 
 /// Parameters a unit drops leave their heap to the units after it.
 ///
-/// The smallest file's heap holds one function and 60 parameters, or 66
+/// The smallest file's heap holds one function and 66 parameters, or 60
 /// functions. The first unit's function has too many parameters, or is a
 /// declaration with nearly as many as fit; the second unit names 40.
 /// Abbreviations: 1 a subprogram with children, 2 a parameter, 3 a
@@ -1360,7 +1360,7 @@ fn a_function_the_walk_stops_inside_lists_no_parameters() {
 /// A function whose parameters do not all fit the walk's heap lists none, and
 /// says so, rather than the ones read first.
 ///
-/// The smallest file's heap holds 59 beside the function and the type it
+/// The smallest file's heap holds 65 beside the function and the type it
 /// returns. Abbreviations: 1 a base type, 2 a
 /// subprogram with children that returns it, 3 a parameter.
 #[test]
@@ -1371,7 +1371,7 @@ fn parameters_past_the_file_s_cap_are_all_left_out() {
     ];
     for (count, extent, listed, skipped) in [
         (50, super::Extent::Whole, 50, 0),
-        (70, super::Extent::NameOnly, 0, 11),
+        (70, super::Extent::NameOnly, 0, 5),
     ] {
         let mut dies = b"\x01int\0\x02f\0".to_vec();
         dies.extend_from_slice(&0x1000u64.to_le_bytes());

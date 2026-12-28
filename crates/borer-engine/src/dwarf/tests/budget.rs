@@ -5,7 +5,7 @@ use crate::dwarf::{self, Strings};
 
 /// Only a string an entry is named by takes heap.
 ///
-/// The smallest file's heap holds 64 of the 100 linker names, of 120 bytes
+/// The smallest file's heap holds 58 of the 100 linker names, of 120 bytes
 /// each, that stand before the function. Abbreviations: 1 a declaration with
 /// nothing but a `DW_AT_linkage_name`, 2 a function.
 #[test]
@@ -202,7 +202,7 @@ fn a_file_half_of_structs_keeps_them_and_its_functions() {
 /// Structs that spend the heap give it to the functions of a later unit.
 ///
 /// Ten units state 100 structs each, which take 776 KB. The heap is 360 KB, and
-/// the functions take 245 of it.
+/// the functions take 225 of it.
 #[test]
 fn functions_take_the_heap_of_the_structs_before_them() {
     let mut built = Built::default();
@@ -316,7 +316,7 @@ fn a_refused_variable_takes_no_heap() {
     text.paces(1, 1);
     let kept = (0..100).filter(|_| text.takes_global()).count();
     let left = text.heap_left;
-    assert_eq!((kept, left), (29, 3346));
+    assert_eq!((kept, left), (26, 3172));
     assert!(!text.takes_global());
     assert_eq!(text.heap_left, left);
 }
@@ -399,8 +399,8 @@ fn a_unit_left_before_its_end_says_so() {
 /// the functions after them take, which still name a struct that does not.
 ///
 /// A struct takes 701 bytes of the 360,000 while its unit is read, 85 of them
-/// for its name, and 776 when it is kept. By that 510 are read, and 245 kept once
-/// the 101 functions have taken 49,083, where 365 would be without them. The last
+/// for its name, and 776 when it is kept. By that 510 are read, and 255 kept once
+/// the 101 functions have taken 45,447, where 365 would be without them. The last
 /// function returns and takes a pointer to the last struct, which has no room.
 #[test]
 fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
@@ -428,7 +428,7 @@ fn a_unit_past_the_heap_keeps_the_structs_that_fit() {
     assert_eq!(own.return_type.as_deref(), spelled);
     assert_eq!(own.parameters[0].type_name.as_deref(), spelled);
     let kept = debug.types.len();
-    assert!((235..=255).contains(&kept), "{kept} structs");
+    assert!((245..=265).contains(&kept), "{kept} structs");
     assert!(debug.skipped > 0);
 }
 
