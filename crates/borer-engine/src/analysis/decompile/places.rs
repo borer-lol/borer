@@ -147,17 +147,32 @@ fn slot_inside(name: &str, off: u64) -> Option<String> {
     Some(format!("{prefix}{at:x}"))
 }
 
-/// Returns the array of bytes a declaration line declares.
+/// Reads the declaration of an array of bytes, `uint8_t local_18[13];`.
 ///
 /// # Arguments
 ///
 /// * `line` - One line of the text.
-fn byte_array(line: &str) -> Option<&str> {
+///
+/// # Returns
+///
+/// The name and the extent ([`extent_bytes`]), or `None` for any other line.
+pub(super) fn byte_array(line: &str) -> Option<(&str, &str)> {
     let names = ["uint8_t ", "char "]
         .iter()
         .find_map(|ty| line.strip_prefix(ty))?;
     let (name, rest) = leading_name(names)?;
-    rest.starts_with('[').then_some(name)
+    let extent = rest.trim_end().strip_suffix(';')?;
+    extent_bytes(extent).map(|_| (name, extent))
+}
+
+/// Returns the bytes an array of them declared with an extent holds.
+///
+/// # Arguments
+///
+/// * `extent` - The extent, `[13]`.
+pub(super) fn extent_bytes(extent: &str) -> Option<i64> {
+    let len = extent.strip_prefix('[')?.strip_suffix(']')?;
+    i64::try_from(parse_const(len)?).ok()
 }
 
 /// Names each place inside an unnamed stack slot as the slot it is: the
@@ -176,7 +191,11 @@ fn byte_array(line: &str) -> Option<&str> {
 ///
 /// The text, borrowed where it spells no such place.
 pub(crate) fn slots_by_name(text: &str) -> Cow<'_, str> {
-    let arrays: BTreeSet<&str> = text.lines().filter_map(byte_array).collect();
+    let arrays: BTreeSet<&str> = text
+        .lines()
+        .filter_map(byte_array)
+        .map(|(name, _)| name)
+        .collect();
     if arrays.is_empty() && !text.contains("*)&") {
         return Cow::Borrowed(text);
     }

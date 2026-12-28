@@ -343,3 +343,33 @@ fn an_index_added_to_the_address_of_a_part_counts_bytes() {
     let address = "(uintptr_t)((uint8_t*)&local_8 + 4)";
     assert!(text.contains(address), "{text}");
 }
+
+/// A string built from two stores that overlap is a `strcpy` into one array,
+/// which the call after it is handed.
+#[test]
+fn a_string_built_from_stores_that_overlap_is_a_strcpy() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xb8, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x2c, 0x20, 0x77, // ASM: mov rax,"hello, w"
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        0x48, 0xb8, 0x2c, 0x20, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x00, // ASM: mov rax,", world"
+        0x48, 0x89, 0x44, 0x24, 0x25, // ASM: mov [rsp+0x25],rax
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x14, 0x00, 0x00, 0x00, // ASM: call 0x140001040
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let p = program64(&code);
+    let a = Analysis::compute(&p);
+    let text = decompile(&p, &a, &Overlay::default(), 0x1_4000_1000).expect("decompiles");
+    holds_lines(
+        &text,
+        &["char local_18[13];", "strcpy(local_18, \"hello, world\");"],
+    );
+    assert!(!text.contains("&local_18"), "{text}");
+}

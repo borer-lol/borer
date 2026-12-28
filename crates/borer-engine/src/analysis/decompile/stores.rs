@@ -13,6 +13,7 @@
 //! is what the source declared.
 
 use super::ctext::{self, Tok};
+use super::places::{Place, Within, byte_array, extent_bytes, leading_address, leading_element};
 use super::vars::{declaration, parts};
 use super::*;
 use crate::analysis::protos::local_offset;
@@ -128,7 +129,8 @@ pub(super) fn copy_runs(text: &str) -> String {
 ///
 /// * `text` - A decompiled function, header lines included.
 /// * `rule` - Reads the run starting at a body line, given the body and
-///   the declared names with their types.
+///   the declared names with their types, an array of bytes with its extent
+///   (`[13]`).
 ///
 /// # Returns
 ///
@@ -140,10 +142,8 @@ fn rewrite_runs(
     let Some(p) = parts(text) else {
         return text.to_owned();
     };
-    let mut decls: BTreeMap<&str, &str> = p
-        .head
-        .get(p.decls..)
-        .unwrap_or_default()
+    let declared = p.head.get(p.decls..).unwrap_or_default();
+    let mut decls: BTreeMap<&str, &str> = declared
         .iter()
         .filter_map(|d| declaration(d))
         .flat_map(|(ty, items)| {
@@ -151,6 +151,7 @@ fn rewrite_runs(
                 .into_iter()
                 .map(move |(stars, n)| (n, pointee(ty, stars)))
         })
+        .chain(declared.iter().filter_map(|d| byte_array(d)))
         .collect();
     let params = p
         .head
@@ -361,15 +362,16 @@ fn frame_slots<'t>(
         let Some(off) = local_offset(name, 0) else {
             continue;
         };
+        let bytes = extent_bytes(ty).or_else(|| type_bytes(ty).map(i64::from));
         let size = match *ty {
             "void *" | "char *" | "*" => 8,
-            other => i64::from(type_bytes(other).unwrap_or(1)),
+            _ => bytes.unwrap_or(1),
         };
-        if off + size <= lo || off >= hi {
+        if off.saturating_add(size) <= lo || off >= hi {
             continue;
         }
-        type_bytes(ty)?;
-        if off < lo || off + size > hi {
+        bytes?;
+        if off < lo || off.saturating_add(size) > hi {
             return None;
         }
         if off == lo {
@@ -381,7 +383,8 @@ fn frame_slots<'t>(
 }
 
 /// Declares each frame array a rewrite made, in place of the slots it
-/// covers, and spells the first slot's address as the array's name.
+/// covers, and spells the first slot's address as the array's name. An array
+/// of bytes the text already had there, its first element's.
 ///
 /// # Arguments
 ///
@@ -391,6 +394,9 @@ fn frame_slots<'t>(
 ///   and its length; one with no name only drops its slots.
 fn declare_arrays(head: &mut Vec<String>, body: &mut [String], arrays: &[Array]) {
     for (elem, name, slots, len) in arrays {
+        let before = head.len();
+        head.retain(|l| byte_array(l).is_none_or(|(had, _)| had != name));
+        let was_array = head.len() < before;
         let mut last = None;
         for (k, line) in head.iter_mut().enumerate() {
             let Some((ty, items)) = declaration(line) else {
@@ -419,8 +425,11 @@ fn declare_arrays(head: &mut Vec<String>, body: &mut [String], arrays: &[Array])
             continue;
         }
         let address = format!("&{name}");
+        let first = format!("{address}[0]");
         for line in body.iter_mut() {
-            if line.contains(&address) {
+            if was_array {
+                *line = line.replace(&first, name);
+            } else if line.contains(&address) {
                 *line = rename_word(line, &address, name);
             }
         }
@@ -704,9 +713,25 @@ fn signed_const(t: &str) -> Option<u64> {
     }
 }
 
-/// Reads the place a store writes or a load reads: a declared frame slot,
-/// a typed access to a slot's address, or a typed access through a
-/// pointer variable at a constant offset.
+/// Returns the frame offset of a place in a declared slot; an element counts
+/// only in an array of bytes.
+///
+/// # Arguments
+///
+/// * `place` - The place.
+/// * `decls` - The declared names and their types.
+fn frame_offset(place: Place<'_>, decls: &BTreeMap<&str, &str>) -> Option<i64> {
+    let ty = decls.get(place.name)?;
+    let into = match place.within {
+        Within::Bytes(into) => into,
+        Within::Element(into) => extent_bytes(ty).map(|_| into)?,
+    };
+    local_offset(place.name, 0)?.checked_add_unsigned(into)
+}
+
+/// Reads the place a store writes or a load reads: a declared frame slot, a
+/// byte of an array in the frame, a typed access to an address in either, or
+/// a typed access through a pointer variable at a constant offset.
 ///
 /// # Arguments
 ///
@@ -722,16 +747,21 @@ fn store_at<'t>(target: &'t str, decls: &BTreeMap<&str, &str>) -> Option<Store<'
             width,
         });
     }
+    let in_frame = |place: Place<'_>, width: u8| {
+        Some(Store {
+            base: Base::Frame,
+            off: frame_offset(place, decls)?,
+            width,
+        })
+    };
+    if let Some((place, "")) = leading_element(target) {
+        return in_frame(place, 1).filter(|_| matches!(place.within, Within::Element(_)));
+    }
     let rest = target.strip_prefix("*(")?;
     let (ty, addr) = rest.split_once("*)")?;
     let width = type_bytes(ty)?;
-    if let Some(slot) = addr.strip_prefix('&') {
-        let off = local_offset(slot, 0).filter(|_| decls.contains_key(slot))?;
-        return Some(Store {
-            base: Base::Frame,
-            off,
-            width,
-        });
+    if let Some((place, "")) = leading_address(addr) {
+        return in_frame(place, width);
     }
     let (p, off) = match addr.strip_prefix('(').and_then(|a| a.strip_suffix(')')) {
         Some(sum) => {
