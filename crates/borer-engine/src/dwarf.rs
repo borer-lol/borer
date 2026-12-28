@@ -1179,7 +1179,7 @@ fn read_entry<'a>(
         stated |= a.at == AT_NAME;
         match (a.at, value(c, a.form, a.implicit, sizes)?) {
             (AT_NAME, Value::Text(name)) if name.len() <= STRING_MAX => {
-                entry.name = Some(Arc::from(String::from_utf8_lossy(name)));
+                entry.name = text.own(name);
             }
             (AT_NAME, Value::Stored { lines, at }) => {
                 entry.name = text.at(strings, lines, at, abbreviation.tag);
