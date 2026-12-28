@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use borer_engine::num::from_usize;
 use borer_engine::program::Program;
 
-use super::{counting::counted, elfgen, serial};
+use super::{LOAD_HEAP_PER_BYTE, counting::counted, elfgen, measured, serial};
 
 /// Bytes a load may allocate in all, freed ones too, per byte of the file.
 const LOAD_ALLOCATED_PER_BYTE: usize = 64;
@@ -75,6 +75,34 @@ fn load_counted(bytes: Vec<u8>) -> Program {
     loaded.expect("the ELF loads")
 }
 
+/// Loads a file and checks the most heap the load held against its size.
+///
+/// # Arguments
+///
+/// * `bytes` - The file.
+///
+/// # Panics
+///
+/// When it does not load, or holds more than [`LOAD_HEAP_PER_BYTE`].
+fn load_measured(bytes: Vec<u8>) -> Program {
+    let size = bytes.len();
+    let (loaded, extra) = measured(|| Program::from_bytes(PathBuf::from("dwarf.elf"), bytes));
+    assert!(
+        extra <= LOAD_HEAP_PER_BYTE * size,
+        "a {size} byte file took {extra} bytes of heap"
+    );
+    loaded.expect("the ELF loads")
+}
+
+/// Returns whether the load says debug information was left out.
+///
+/// # Arguments
+///
+/// * `p` - The program loaded.
+fn left_out(p: &Program) -> bool {
+    p.headers.lenient.iter().any(|l| l.contains("debug info"))
+}
+
 /// An expression whose length runs to the section's end is not read past its
 /// own unit.
 ///
@@ -92,10 +120,42 @@ fn an_expression_past_its_unit_is_not_copied() {
     for k in 1..=UNITS {
         let rest = u32::try_from((UNITS - k) * UNIT).expect("fits");
         let [low, middle, high, _] =
-            (rest & 0x7f | (rest & 0x3f80) << 1 | (rest >> 14) << 16).to_le_bytes();
+            ((rest & 0x7f) | (rest & 0x3f80) << 1 | (rest >> 14) << 16).to_le_bytes();
         info.extend(unit(&[0x01, low | 0x80, middle | 0x80, high]));
     }
     assert_eq!(info.len(), UNITS * UNIT);
     let p = load_counted(debug_elf(&abbrev, info, &[]));
     assert!(p.debug_functions.is_empty());
+}
+
+/// Abbreviations are held in no more heap than the bar allows, whether one
+/// states a quarter of a million attributes or each unit has a table to itself.
+///
+/// An attribute takes two bytes of the file and took 24 of a list, and a table
+/// of one abbreviation takes six and more than 500 of a map.
+#[test]
+fn dwarf_abbreviations_stay_within_the_heap_bar() {
+    let _one = serial();
+    /// Attributes of the one abbreviation.
+    const ATTRIBUTES: usize = 1 << 18;
+    /// Units, each with a table.
+    const TABLES: u32 = 20_000;
+    let function = b"\x02f\0\x00\x10\0\0\0\0\0\0";
+    let named = [0x02, 0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00];
+    let flags = [0x3f, 0x19].repeat(ATTRIBUTES);
+    let long = [&[0x01, 0x2e, 0x00][..], &flags, &[0, 0], &named, &[0]].concat();
+    let p = load_measured(debug_elf(&long, unit(function), &[]));
+    assert_eq!(p.debug_functions.len(), 1);
+    assert!(!left_out(&p), "{:?}", p.headers.lenient);
+
+    let table = [0x01, 0x2e, 0x00, 0x00, 0x00, 0x00];
+    let mut info = Vec::new();
+    for k in 0..TABLES {
+        let mut one = unit(&[]);
+        one[6..10].copy_from_slice(&(k * 6).to_le_bytes());
+        info.extend(one);
+    }
+    let tables = table.repeat(usize::try_from(TABLES).expect("fits"));
+    let p = load_measured(debug_elf(&tables, info, &[]));
+    assert!(left_out(&p), "{:?}", p.headers.lenient);
 }
