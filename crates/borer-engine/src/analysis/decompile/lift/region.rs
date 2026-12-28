@@ -938,7 +938,8 @@ impl Exec<'_, '_> {
 
     /// Notes which bytes a store to a slot wrote past what its variable
     /// says ([`Env::wide_stores`]), and that the bytes it wrote are no
-    /// longer an earlier store's.
+    /// longer an earlier store's, nor part of a frame address another slot
+    /// held ([`Env::pointers`]).
     ///
     /// # Arguments
     ///
@@ -947,6 +948,7 @@ impl Exec<'_, '_> {
     ///   vector store, and only ends what it covers.
     pub(super) fn note_wide_store(&mut self, k: i64, bytes: i64) {
         let end = k.saturating_add(bytes);
+        self.env.pointers.forget_around(k, end, self.ctx.conv.word);
         let covered: Vec<(i64, WideTail)> = self
             .env
             .wide_stores

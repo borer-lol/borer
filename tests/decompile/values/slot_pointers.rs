@@ -148,3 +148,30 @@ fn a_store_through_a_parameter_a_slot_holds_writes_no_slot() {
     assert!(text.contains("return 1;"), "{text}");
     assert!(!text.contains("local_10"), "{text}");
 }
+
+/// A wider store over the slot leaves no address there: what is taken off
+/// another address is a distance, and the store through the difference may
+/// touch any slot.
+#[test]
+fn a_wider_store_over_a_pointer_leaves_a_number() {
+    let text = lifted(
+        &program64(&[
+            0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+            0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+            0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+            0x0f, 0x10, 0x02, // ASM: movups xmm0,[rdx]
+            0x0f, 0x11, 0x44, 0x24, 0x20, // ASM: movups [rsp+0x20],xmm0
+            0x48, 0xc7, 0x44, 0x24, 0x38, 0x01, 0x00, 0x00,
+            0x00, // ASM: mov qword [rsp+0x38],1
+            0x48, 0x8d, 0x44, 0x24, 0x40, // ASM: lea rax,[rsp+0x40]
+            0x48, 0x2b, 0x44, 0x24, 0x28, // ASM: sub rax,[rsp+0x28]
+            0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+            0x48, 0x8b, 0x44, 0x24, 0x38, // ASM: mov rax,[rsp+0x38]
+            0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+            0xc3, // ASM: ret
+        ]),
+        0x1_4000_1000,
+    );
+    ordered(&text, "local_8 = 1;", " = 2;");
+    assert!(text.contains("return local_8;"), "{text}");
+}

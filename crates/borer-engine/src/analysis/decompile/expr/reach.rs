@@ -46,6 +46,26 @@ impl FramePointers {
         self.0.iter().map(|(&k, &at)| (k, at))
     }
 
+    /// Returns the slots that hold one, lowest first.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The offset to look from.
+    pub(in crate::analysis::decompile) fn slots(&self, from: i64) -> impl Iterator<Item = i64> {
+        self.0
+            .range(Key::Slot(from)..)
+            .map_while(|(&k, _)| match k {
+                Key::Slot(o) => Some(o),
+                Key::Reg(_)
+                | Key::Global(..)
+                | Key::Tmp(_)
+                | Key::Param(_)
+                | Key::A64(_)
+                | Key::A32(_)
+                | Key::Rv(_) => None,
+            })
+    }
+
     /// Returns where a value points, `None` when it is no address into the
     /// frame.
     ///
@@ -164,6 +184,26 @@ impl FramePointers {
     pub(in crate::analysis::decompile) fn forget(&mut self, k: Key) {
         if self.holds(k) {
             Arc::make_mut(&mut self.0).remove(&k);
+        }
+    }
+
+    /// Forgets where the other slots point that a store of the frame writes
+    /// over.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The offset of the slot stored, which stays as it is.
+    /// * `end` - The offset the store ends before.
+    /// * `word` - The bytes an address takes.
+    pub(in crate::analysis::decompile) fn forget_around(&mut self, k: i64, end: i64, word: i64) {
+        let written: Vec<Key> = self
+            .slots(k.saturating_sub(word - 1))
+            .take_while(|&o| o < end)
+            .filter(|&o| o != k)
+            .map(Key::Slot)
+            .collect();
+        for slot in written {
+            self.forget(slot);
         }
     }
 }
