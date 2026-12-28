@@ -12,7 +12,9 @@ use borer_engine::analysis::decompile::decompile;
 use borer_engine::analysis::render::{CANDIDATES_MAX, Census, Form, census};
 use borer_engine::analysis::vtables::ClassInfo;
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::headers::ExceptionHandler;
 use borer_engine::program::{Arch, Program, Section, Symbol, SymbolKind};
+use borer_engine::unwind::funclets;
 
 use super::{assert_scales, measured, serial};
 
@@ -389,44 +391,65 @@ fn uleb(out: &mut Vec<u8>, mut v: usize) {
     out.push(u8::try_from(v).expect("seven bits"));
 }
 
+/// Where [`sharing`] maps its `.eh_frame`.
+const EH: u32 = 0x10_0000;
+
+/// Builds an image of `functions` functions of sixteen bytes from 0x1000,
+/// all naming one exception table.
+///
+/// The `.eh_frame` at [`EH`] holds a `zRL` CIE, an FDE of 21 bytes for each
+/// function and, on the next 64-byte boundary, the table.
+///
+/// # Arguments
+///
+/// * `functions` - The functions.
+/// * `table` - The table's bytes.
+fn sharing(functions: u32, table: &[u8]) -> Program {
+    let mut eh = Vec::new();
+    eh.extend(16u32.to_le_bytes());
+    eh.extend(0u32.to_le_bytes());
+    eh.extend(b"\x01zRL\0\x01\x78\x10\x02\x0b\x0b\0");
+    let at = (24 + functions * 21).next_multiple_of(0x40);
+    for k in 0..functions {
+        for word in [17, 24 + k * 21, 0x1000 + k * 0x10, 0x10] {
+            eh.extend(word.to_le_bytes());
+        }
+        eh.push(4);
+        eh.extend((EH + at).to_le_bytes());
+    }
+    eh.resize(usize::try_from(at).expect("fits"), 0);
+    eh.extend(table);
+    let code = u64::from(functions) * 0x10;
+    let mut bytes = vec![0xc3; usize::try_from(code).expect("fits")]; // ASM: ret
+    let size = u64::try_from(eh.len()).expect("fits");
+    bytes.extend(eh);
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, code, false, true),
+        Section::mapped(".eh_frame", u64::from(EH), code, size, false, false),
+    ];
+    Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections)
+}
+
 /// Builds an image of one function whose exception table holds `sites` call
 /// sites, each catching the type imported at `slot`.
 ///
-/// The `.eh_frame` at 0x2000 holds a `zRL` CIE, the function's FDE and, at
-/// 0x2040, the table the FDE names: no landing-pad base, an indirect
-/// `sdata4` type table, `uleb` call sites, one action and one type entry.
+/// The table has no landing-pad base, an indirect `sdata4` type table,
+/// `uleb` call sites, one action and one type entry.
 ///
 /// # Arguments
 ///
 /// * `sites` - The call sites.
 /// * `slot` - The import's slot.
 fn catching(sites: usize, slot: u32) -> Program {
-    let mut eh = Vec::new();
-    eh.extend(16u32.to_le_bytes());
-    eh.extend(0u32.to_le_bytes());
-    eh.extend(b"\x01zRL\0\x01\x78\x10\x02\x0b\x0b\0");
-    for word in [17u32, 24, 0x1000, 0x10] {
-        eh.extend(word.to_le_bytes());
-    }
-    eh.push(4);
-    eh.extend(0x2040u32.to_le_bytes());
-    eh.resize(0x40, 0);
-    let mut table = vec![0x01];
-    uleb(&mut table, sites * 4);
-    table.extend([0, 1, 0, 1].repeat(sites));
-    table.extend([1, 0]);
-    table.extend(slot.to_le_bytes());
-    eh.extend([0xff, 0x8b]);
-    uleb(&mut eh, table.len());
-    eh.extend(table);
-    let mut bytes = vec![0xc3; 0x10]; // ASM: ret
-    let size = u64::try_from(eh.len()).expect("fits");
-    bytes.extend(eh);
-    let sections = vec![
-        Section::mapped(".text", 0x1000, 0, 0x10, false, true),
-        Section::mapped(".eh_frame", 0x2000, 0x10, size, false, false),
-    ];
-    Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections)
+    let mut rows = vec![0x01];
+    uleb(&mut rows, sites * 4);
+    rows.extend([0, 1, 0, 1].repeat(sites));
+    rows.extend([1, 0]);
+    rows.extend(slot.to_le_bytes());
+    let mut table = vec![0xff, 0x8b];
+    uleb(&mut table, rows.len());
+    table.extend(rows);
+    sharing(1, &table)
 }
 
 /// Call sites that catch an imported type are read in a time the file's
@@ -452,4 +475,62 @@ fn many_sites_catching_an_imported_type_take_bounded_time() {
         assert!(found.iter().all(|s| s.catches == ["Error"]));
         took
     });
+}
+
+/// Functions that all name one exception table keep no more call sites of it
+/// than the file has room for.
+///
+/// Each keeps its own, and six thousand of 21 bytes naming a table of 64 KB
+/// kept nine gigabytes.
+#[test]
+fn functions_sharing_an_exception_table_stay_within_a_bound() {
+    const SITES: usize = 16_384;
+    let _held = serial();
+    let mut table = vec![0xff, 0xff, 0x01];
+    uleb(&mut table, SITES * 4);
+    table.extend([0, 1, 0, 0].repeat(SITES));
+    let p = sharing(6_000, &table);
+    let (a, heap) = measured(|| Analysis::compute(&p));
+    let kept: Vec<usize> = a.throw_sites.values().map(Vec::len).collect();
+    assert_eq!(kept, [SITES; 4]);
+    assert!(heap < 64 << 20, "{heap} bytes");
+}
+
+/// Functions that all name one scope table keep no more funclets of it than
+/// the file has room for.
+///
+/// Ten thousand handlers of one table of 4,096 scopes named forty million.
+#[test]
+fn functions_sharing_a_scope_table_stay_within_a_bound() {
+    const SCOPES: usize = 4_096;
+    let _held = serial();
+    let mut bytes = vec![0xc3; 0x3000]; // ASM: ret
+    bytes.extend(4_096u32.to_le_bytes());
+    for _ in 0..SCOPES {
+        for word in [0x1000u32, 0x1010, 0x2000, 0] {
+            bytes.extend(word.to_le_bytes());
+        }
+    }
+    let size = u64::try_from(bytes.len() - 0x3000).expect("fits");
+    let sections = vec![
+        Section::mapped(".text", 0x1000, 0, 0x3000, false, true),
+        Section::mapped(".xdata", 0x10_0000, 0x3000, size, false, false),
+    ];
+    let mut p = Program::raw(bytes, Arch::X86_64, 0, Some(0x1000), sections);
+    p.symbols.push(Symbol {
+        name: "__C_specific_handler".to_owned(),
+        addr: 0x3000,
+        kind: SymbolKind::Local,
+    });
+    p.headers.exception_handlers = (0..10_000)
+        .map(|k| ExceptionHandler {
+            function: 0x1000 + k,
+            handler: 0x3000,
+            data: 0x10_0000,
+        })
+        .collect();
+    let (found, heap) = measured(|| funclets(&p));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].parent, 0x1000);
+    assert!(heap < 64 << 20, "{heap} bytes");
 }
