@@ -11,8 +11,8 @@ use std::cell::OnceCell;
 use std::ops::Range;
 
 use super::conversions::{
-    ALL_BITS, COUNT_BITS, INT, Typed, UINT, agreeing, computed_in, moved, overflows, result,
-    type_of,
+    ALL_BITS, COUNT_BITS, INT, INT_BITS, Typed, UINT, agreeing, computed_in, exact, moved,
+    overflows, result, type_of,
 };
 use super::ctext::{Ast, Base, Bin, CTy, Clause, Tok, Un, clauses, expression, split_top, tokens};
 use super::expr::mask_bits;
@@ -751,6 +751,8 @@ struct Both {
     /// On how many low bits the two are the same: [`ALL_BITS`] when they
     /// extend to the same 64 bits, 0 when nothing is known.
     same: u8,
+    /// The second in the range it has before any type wraps it.
+    exact: Typed,
 }
 
 impl Both {
@@ -764,12 +766,19 @@ impl Both {
             was: value.ty,
             now: value,
             same: ALL_BITS,
+            exact: value,
         }
     }
 
     /// Tells whether both are the same number, as a float takes them.
     fn equal(self) -> bool {
         self.same == ALL_BITS && (!self.now.negative || self.was.signed())
+    }
+
+    /// Tells whether the text sign-extends the value to 64 bits where C now
+    /// takes an `int`.
+    fn extended(self) -> bool {
+        self.was == Wide::Int64.ty() && self.now.ty.promote(ALL_BITS) == INT
     }
 
     /// Tells whether an `&` with this value takes only bits the other operand
@@ -926,10 +935,12 @@ impl Line<'_> {
             None if value.same < bits => value.same,
             Some(_) | None => ALL_BITS,
         };
+        let now = value.now.convert(ty);
         Both {
             was: ty,
-            now: value.now.convert(ty),
+            now,
             same,
+            exact: if bits == ALL_BITS { value.exact } else { now },
         }
     }
 
@@ -1053,8 +1064,7 @@ impl Line<'_> {
             self.lost.push(was != x.now.ty && x.now.negative);
             return Both {
                 was,
-                now: Typed::ranged(x.now.ty, COUNT_BITS, false),
-                same: ALL_BITS,
+                ..Both::of(Typed::ranged(x.now.ty, COUNT_BITS, false))
             };
         }
         self.lost.push(was != x.now.ty);
@@ -1089,7 +1099,12 @@ impl Line<'_> {
         };
         let cast = was != now.ty && self.cast.get(k) == Some(&true);
         let now = if cast { now.convert(was) } else { now };
-        Both { was, now, same }
+        Both {
+            was,
+            now,
+            same,
+            exact: now,
+        }
     }
 
     /// Returns the type the text gives a group under its 32-bit mask, the value
@@ -1121,7 +1136,10 @@ impl Line<'_> {
     ///
     /// Signed overflow the text with its masks does not have leaves nothing
     /// known. With an operand that is any `int` the low 32 bits still agree
-    /// where `int` wraps, though the source may have computed on more.
+    /// where `int` wraps, unless the text sign-extends an operand to compute
+    /// on more. Then a result C computes in an unsigned type is judged in
+    /// `int` too where the other operand's exact range fits one: the masks in
+    /// it may go next and leave two of them.
     ///
     /// # Arguments
     ///
@@ -1143,8 +1161,11 @@ impl Line<'_> {
         let read = self.reads(was, ty);
         let whole = l.same.min(r.same) >= read;
         let agrees = |was: CTy| agreeing(op, was, l.now, r.now, word);
-        let source = [l.now, r.now].contains(&Typed::whole(INT));
-        let undefined = ty != was && !source && overflows(op, ty, l.now, r.now);
+        let extended = l.extended() || (op != Bin::Shl && r.extended());
+        let source = !extended && [l.now, r.now].contains(&Typed::whole(INT));
+        let next = extended && !ty.signed() && l.exact.bits.max(r.exact.bits) < INT_BITS;
+        let undefined = (ty != was && !source && overflows(op, ty, l.now, r.now))
+            || (next && overflows(op, INT, l.exact, r.exact));
         let when = |known: bool, same: u8| if known { same } else { 0 };
         let same = match op {
             _ if ty.float().is_some() => when(l.equal() && r.equal(), ALL_BITS),
@@ -1159,10 +1180,16 @@ impl Line<'_> {
                 when(whole, agrees(if read == 32 { UINT } else { was }))
             }
         };
+        let (bits, negative) = exact(op, l.exact, r.exact);
         Both {
             was: if op.compares() { INT } else { was },
             now,
             same,
+            exact: Typed {
+                bits: bits.min(ALL_BITS),
+                negative,
+                ..now
+            },
         }
     }
 }
