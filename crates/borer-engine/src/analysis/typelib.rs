@@ -1021,8 +1021,9 @@ mod tests {
     }
 
     /// A stated integer is as wide as the file's system has it, and one narrower
-    /// than the word that this system does not have is not known. A type that is
-    /// no integer is what the library says on every system.
+    /// than the word that this system does not have is not known.
+    ///
+    /// A type that is no integer is what the library says on every system.
     #[test]
     fn a_stated_integer_is_never_read_by_another_systems_width() {
         let int = |bits, signed| Some(Pass::Int { bits, signed });
