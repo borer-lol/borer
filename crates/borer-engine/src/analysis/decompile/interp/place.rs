@@ -23,6 +23,38 @@ pub(super) enum Place {
     Mem(u64, CTy),
 }
 
+/// Splits a read of a variable at another type, `*(T*)&v`, into the variable's
+/// name and `T`.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+///
+/// # Returns
+///
+/// The name expression and the type, or `None` for any other expression.
+fn viewed(e: &Ast) -> Option<(&Ast, CTy)> {
+    let Ast::Un(Un::Deref, pointer) = e else {
+        return None;
+    };
+    let Ast::Cast(to, address) = &**pointer else {
+        return None;
+    };
+    match &**address {
+        Ast::Un(Un::Addr, name) if matches!(**name, Ast::Name(_)) => Some((name, to.pointee()?)),
+        _ => None,
+    }
+}
+
+/// Returns the variable `*(T*)&v` reads or writes, any other expression as it is.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+pub(super) fn behind_view(e: &Ast) -> &Ast {
+    viewed(e).map_or(e, |(name, _)| name)
+}
+
 impl Running<'_, '_> {
     /// The place a variable's value is.
     ///
@@ -176,7 +208,7 @@ impl Running<'_, '_> {
                 },
             },
             Ast::Un(Un::Deref, a) => {
-                if let Some(view) = self.variable_view(a) {
+                if let Some(view) = self.variable_view(e) {
                     return Ok(view);
                 }
                 let p = self.value(a)?;
@@ -261,29 +293,22 @@ impl Running<'_, '_> {
         mask(ty.bits(self.word()).unwrap_or(64))
     }
 
-    /// The place a pointer to a C variable names, read at another type:
-    /// `*(double*)&a1` is the bytes of `a1`, the first of them its low ones.
+    /// The place of a C variable named at another type: `*(double*)&a1` is the
+    /// bytes of `a1`, the first of them its low ones.
     ///
     /// # Arguments
     ///
-    /// * `pointer` - The operand of the dereference.
+    /// * `e` - The lvalue.
     ///
     /// # Returns
     ///
-    /// The place, or `None` for a pointer to anything else and for a type wider
-    /// than the variable, which reads bytes that are none of it.
-    fn variable_view(&self, pointer: &Ast) -> Option<Place> {
-        let Ast::Cast(to, address) = pointer else {
-            return None;
-        };
-        let Ast::Un(Un::Addr, named) = &**address else {
-            return None;
-        };
-        let Ast::Name(name) = &**named else {
+    /// The place, or `None` for any other lvalue and for a type wider than the
+    /// variable, which reads bytes that are none of it.
+    fn variable_view(&self, e: &Ast) -> Option<Place> {
+        let (Ast::Name(name), ty) = viewed(e)? else {
             return None;
         };
         let Variable { ty: own, slot } = self.s.vars.get(name)?;
-        let ty = to.pointee()?;
         match slot {
             Slot::Var(k) if ty.bits(self.word())? <= own.bits(self.word())? => {
                 Some(Place::Var(*k, ty))
