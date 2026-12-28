@@ -55,8 +55,8 @@ const ABBREV_SLACK: usize = 1 << 16;
 /// entries times length.
 const TEXT_MAX: usize = 1 << 28;
 
-/// Heap bytes the walk may hold per byte of the file, in the functions it
-/// keeps and the current unit's maps together.
+/// Heap bytes the walk may hold per byte of the file, in the functions, types
+/// and variables it keeps and the current unit's maps together.
 ///
 /// A load takes at most 8. The rest is left for the names, which have a
 /// budget of their own, and for the list of [`Subprogram`]s made while the
@@ -92,6 +92,48 @@ const COUNT_HEAP: usize = 48;
 /// [`Parameter`], three times over while the list doubles, and 32 for the
 /// type it waits on, in a list up to half empty.
 const PARAMETER_HEAP: usize = 208;
+
+/// Heap bytes one struct or enum costs its unit while its members are read.
+///
+/// 88 for the [`Stated`], three times over while the list doubles, and the
+/// first allocation of its members past their own [`MEMBER_HEAP`].
+const STATED_HEAP: usize = 320;
+
+/// Heap bytes one member or enumerator costs its unit: 48 for the most either
+/// takes, three times over while the list doubles.
+const MEMBER_HEAP: usize = 144;
+
+/// Heap bytes one type costs the answer beside its fields or values.
+const TYPE_HEAP: usize = 144;
+
+/// Heap bytes the fields of a struct cost beside [`FIELD_HEAP`] each: the first
+/// node of their map, which has room for eleven.
+const FIELDS_HEAP: usize = 640;
+
+/// Heap bytes one field costs its struct's map: its 56, in nodes half full.
+const FIELD_HEAP: usize = 128;
+
+/// Heap bytes one value costs its enum.
+const VALUE_HEAP: usize = 32;
+
+/// Heap bytes one typedef costs the answer: its two strings, in map nodes half
+/// full.
+const TYPEDEF_HEAP: usize = 112;
+
+/// Heap bytes one variable of static storage costs its unit: 56, three times
+/// over while the list doubles.
+const UNIT_GLOBAL_HEAP: usize = 168;
+
+/// Heap bytes one [`Global`] costs the answer: 88, and as much again and a
+/// quarter while the list grows ([`keep`]).
+const GLOBAL_HEAP: usize = 200;
+
+/// Heap bytes one local costs its function's map.
+const LOCAL_HEAP: usize = 72;
+
+/// Heap bytes the first local of a function costs beside [`LOCAL_HEAP`]: the
+/// [`Children`], and the map's first node.
+const LOCALS_HEAP: usize = 432;
 
 /// Heap bytes one interned string costs beside its text: 61 for a map filled
 /// in order, and the shared string's two counts.
@@ -418,14 +460,14 @@ impl Walked {
     }
 }
 
-/// Adds an entry to the walk's list, growing it by a quarter: doubling would
-/// hold three times the list at once.
+/// Adds an entry to one of the walk's lists, growing it by a quarter: doubling
+/// would hold three times the list at once.
 ///
 /// # Arguments
 ///
 /// * `list` - The file's entries so far.
 /// * `entry` - The next one.
-fn keep(list: &mut Vec<Walked>, entry: Walked) {
+fn keep<T>(list: &mut Vec<T>, entry: T) {
     /// Entries added to a list too short for a quarter to matter.
     const STEP: usize = 32;
     if list.len() == list.capacity() {
@@ -929,6 +971,30 @@ impl Text {
         let fits = self.holds(heap);
         self.unit_heap += if fits { heap } else { 0 };
         fits
+    }
+
+    /// Gives back part of what [`Text::maps`] took, before the unit ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `heap` - Bytes the entries no longer held cost.
+    fn unmaps(&mut self, heap: usize) {
+        self.unit_heap = self.unit_heap.saturating_sub(heap);
+        self.heap_left = self.heap_left.saturating_add(heap);
+    }
+
+    /// Takes the heap of a function's next local ([`Text::holds`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The function.
+    ///
+    /// # Returns
+    ///
+    /// Whether it fits.
+    fn holds_local(&mut self, f: &Walked) -> bool {
+        let first = f.children.as_ref().is_none_or(|c| c.locals.is_empty());
+        self.holds(LOCAL_HEAP + if first { LOCALS_HEAP } else { 0 })
     }
 
     /// Gives back the heap of a unit's maps and of the entries dropped with
@@ -1786,6 +1852,59 @@ fn type_expr(
     }
 }
 
+/// Returns the heap bytes a type of the language takes beside itself: a box
+/// for each pointer and array.
+///
+/// # Arguments
+///
+/// * `ty` - The type.
+fn boxes_heap(mut ty: &TypeExpr) -> usize {
+    let mut heap = 0;
+    while let TypeExpr::Ptr(inner) | TypeExpr::Array(inner, _) = ty {
+        heap += size_of::<TypeExpr>();
+        ty = inner;
+    }
+    heap
+}
+
+/// Returns the heap bytes a type costs the answer beside its names, which the
+/// copy budget has.
+///
+/// # Arguments
+///
+/// * `ty` - The type.
+fn type_heap(ty: &UserType) -> usize {
+    TYPE_HEAP
+        + match ty {
+            UserType::Struct(s) => {
+                let fields = s.fields.values();
+                FIELDS_HEAP
+                    + fields
+                        .map(|f| FIELD_HEAP + boxes_heap(&f.ty))
+                        .sum::<usize>()
+            }
+            UserType::Enum(e) => e.values.len() * VALUE_HEAP,
+            UserType::Alias(to) => boxes_heap(to),
+        }
+}
+
+/// Adds a type to the answer when the walk's heap has room for it, in place of
+/// one of the same name an earlier unit stated.
+///
+/// # Arguments
+///
+/// * `types` - The file's types so far.
+/// * `name` - The type's name.
+/// * `ty` - The type.
+/// * `text` - The walk's budgets.
+fn keep_type(types: &mut BTreeMap<String, UserType>, name: String, ty: UserType, text: &mut Text) {
+    if text.holds(type_heap(&ty))
+        && let Some(old) = types.insert(name, ty)
+    {
+        text.heap_left = text.heap_left.saturating_add(type_heap(&old));
+    }
+}
+
 /// One type the unit states, gathered until its members resolve.
 struct Stated {
     /// The type's name.
@@ -1936,7 +2055,10 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     Some((&OP_ADDR, rest)) if rest.len() == word => Cursor::new(rest, 0).uint(word),
                     Some(_) | None => None,
                 });
-                if addr.is_some() || (open.is_empty() && entry.location.is_none()) {
+                if (addr.is_some() || (open.is_empty() && entry.location.is_none()))
+                    && text.maps(UNIT_GLOBAL_HEAP)
+                    && text.holds(GLOBAL_HEAP)
+                {
                     unit_globals.push((name.to_string(), addr, entry.type_ref));
                 }
             }
@@ -2001,6 +2123,8 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 if local_name_ok(name)
                     && text.copy_above(name.len(), reserve)
                     && let Some(f) = out.get_mut(owner)
+                    && slot.is_some()
+                    && text.holds_local(f)
                 {
                     take_local(&mut f.children.get_or_insert_default().locals, slot, name);
                 }
@@ -2015,12 +2139,14 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                     && let Some(off) = entry.member_off
                     && s.members.len() < FIELDS_MAX
                     && text.copy_above(name.len(), reserve)
+                    && text.maps(MEMBER_HEAP)
                 {
                     s.members.push((name.to_string(), off, entry.type_ref));
                 } else if abbreviation.tag == TAG_ENUMERATOR
                     && let Some(value) = entry.const_value
                     && s.values.len() < ENUM_VALUES_MAX
                     && text.copy_above(name.len(), reserve)
+                    && text.maps(MEMBER_HEAP)
                 {
                     s.values.push((value, name.to_string()));
                 }
@@ -2034,6 +2160,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 && types.len() + stated.len() < TYPES_MAX
                 && check_type_name(name).is_ok()
                 && text.copy_above(name.len(), reserve)
+                && text.maps(STATED_HEAP)
             {
                 stated.push(Stated {
                     name: name.to_string(),
@@ -2073,32 +2200,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
                 p.type_name = spell(&nodes, type_ref, text).filter(|t| text.copy(t.len()));
             }
         }
-        for (name, addr, type_ref) in unit_globals {
-            let ty = match type_ref.and_then(|at| nodes.get(&at)) {
-                Some(node) if node.tag == TAG_ARRAY => {
-                    type_expr(&nodes, node.inner, TYPE_DEPTH, text).map(|elem| {
-                        let len = type_ref
-                            .and_then(|at| counts.get(&at))
-                            .copied()
-                            .filter(|n| (1..=ARRAY_LEN_MAX).contains(n))
-                            .unwrap_or(1);
-                        TypeExpr::Array(Box::new(elem), len)
-                    })
-                }
-                Some(_) | None => type_expr(&nodes, type_ref, TYPE_DEPTH, text),
-            };
-            let type_name = text
-                .has_copy()
-                .then(|| spell(&nodes, type_ref, text))
-                .flatten()
-                .filter(|t| text.copy(t.len()));
-            globals.push(Global {
-                name,
-                addr,
-                type_name,
-                ty,
-            });
-        }
+        resolve_globals(unit_globals, &nodes, &counts, text, &mut globals);
         collect_user_types(stated, &nodes, text, &mut types);
         text.end_unit(drop_undefined(&mut out, first));
     }
@@ -2110,10 +2212,8 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
             && !types.contains_key(name)
             && text.copy(name.len().saturating_add(tag.len()))
         {
-            types.insert(
-                name.clone(),
-                UserType::Alias(TypeExpr::Named(tag.to_owned())),
-            );
+            let alias = UserType::Alias(TypeExpr::Named(tag.to_owned()));
+            keep_type(&mut types, name.clone(), alias, text);
         }
     }
     out.sort_unstable_by(|l, r| {
@@ -2133,6 +2233,51 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>, text: &mut Text) -
         globals,
         skipped: text.skipped,
         unread: text.work_left == 0,
+    }
+}
+
+/// Resolves the types of one compilation unit's variables of static storage.
+///
+/// # Arguments
+///
+/// * `unit` - The variables, as (name, address, type reference).
+/// * `nodes` - Unit type graph keyed by DIE offset.
+/// * `counts` - The lengths of the unit's arrays, by DIE offset.
+/// * `text` - The walk's budgets, charged for the types.
+/// * `globals` - The file's variables so far, which receive them.
+fn resolve_globals(
+    unit: Vec<(String, Option<u64>, Option<u64>)>,
+    nodes: &BTreeMap<u64, TypeNode>,
+    counts: &BTreeMap<u64, u64>,
+    text: &mut Text,
+    globals: &mut Vec<Global>,
+) {
+    for (name, addr, type_ref) in unit {
+        let ty = match type_ref.and_then(|at| nodes.get(&at)) {
+            Some(node) if node.tag == TAG_ARRAY => type_expr(nodes, node.inner, TYPE_DEPTH, text)
+                .map(|elem| {
+                    let len = type_ref
+                        .and_then(|at| counts.get(&at))
+                        .copied()
+                        .filter(|n| (1..=ARRAY_LEN_MAX).contains(n))
+                        .unwrap_or(1);
+                    TypeExpr::Array(Box::new(elem), len)
+                }),
+            Some(_) | None => type_expr(nodes, type_ref, TYPE_DEPTH, text),
+        }
+        .filter(|ty| text.holds(boxes_heap(ty)));
+        let type_name = text
+            .has_copy()
+            .then(|| spell(nodes, type_ref, text))
+            .flatten()
+            .filter(|t| text.copy(t.len()));
+        let global = Global {
+            name,
+            addr,
+            type_name,
+            ty,
+        };
+        keep(globals, global);
     }
 }
 
@@ -2172,6 +2317,7 @@ fn collect_typedefs(
             && !to.contains(['(', '[', '&'])
             && to != name
             && text.copy(name.len().saturating_add(to.len()))
+            && text.holds(TYPEDEF_HEAP)
         {
             typedefs.insert(name.to_owned(), to);
         }
@@ -2184,7 +2330,8 @@ fn collect_typedefs(
 ///
 /// * `stated` - Gathered struct, union, class, and enum definitions.
 /// * `nodes` - Unit type graph keyed by DIE offset.
-/// * `text` - Budget charged for named field types.
+/// * `text` - Budgets charged for named field types and the types kept, which
+///   get back what the members gathered took.
 /// * `types` - Output map receiving resolved user types.
 fn collect_user_types(
     stated: Vec<Stated>,
@@ -2193,9 +2340,12 @@ fn collect_user_types(
     types: &mut BTreeMap<String, UserType>,
 ) {
     for s in stated {
+        let gathered = STATED_HEAP + (s.members.len() + s.values.len()) * MEMBER_HEAP;
         if s.is_enum {
-            if let Ok(ty) = build_enum(&s.name, s.size, &s.values) {
-                types.insert(s.name, ty);
+            let built = build_enum(&s.name, s.size, &s.values);
+            text.unmaps(gathered);
+            if let Ok(ty) = built {
+                keep_type(types, s.name, ty, text);
             }
             continue;
         }
@@ -2208,14 +2358,11 @@ fn collect_user_types(
                 fields.insert(off, UserField { name, ty });
             }
         }
+        text.unmaps(gathered);
         if !fields.is_empty() {
-            types.insert(
-                s.name,
-                UserType::Struct(UserStruct {
-                    size: s.size,
-                    fields,
-                }),
-            );
+            let size = s.size;
+            let ty = UserType::Struct(UserStruct { size, fields });
+            keep_type(types, s.name, ty, text);
         }
     }
 }
