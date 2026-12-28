@@ -163,6 +163,9 @@ pub(super) fn computed_in(op: Bin, l: Typed, r: Typed, word: u8) -> CTy {
 /// Returns the range of `l op r` before any type cuts it, as
 /// [`Typed::bits`] and [`Typed::negative`] state one.
 ///
+/// A product by a literal `2^k` is the shift by `k`, one bit shorter than a
+/// product by the other values of its length.
+///
 /// A remainder by a value below zero is bounded by the left operand alone:
 /// an unsigned type reads such a divisor as a large one.
 ///
@@ -178,7 +181,11 @@ pub(super) fn exact(op: Bin, l: Typed, r: Typed) -> (u8, bool) {
     match op {
         Bin::Add => (longer + 1, either),
         Bin::Sub => (longer + 1, true),
-        Bin::Mul => (l.bits + r.bits + u8::from(both), either),
+        Bin::Mul => {
+            let power = |side: Typed| side.constant.is_some_and(u64::is_power_of_two);
+            let spare = u8::from(power(l) || power(r));
+            (l.bits + r.bits + u8::from(both) - spare, either)
+        }
         Bin::And => match (l.negative, r.negative) {
             (false, false) => (l.bits.min(r.bits), false),
             (false, true) => (l.bits, false),
@@ -392,7 +399,7 @@ pub(super) fn type_of(
 #[cfg(test)]
 mod tests {
     use super::super::ctext::{expression, tokens};
-    use super::{Base, Bin, CTy, INT, Typed, UINT, agreeing, result, type_of};
+    use super::{Base, Bin, CTy, INT, Typed, UINT, agreeing, exact, result, type_of};
 
     /// The eight integer types, the signed one of each width first.
     const TYPES: [CTy; 8] = [
@@ -418,6 +425,31 @@ mod tests {
     /// * `signed` - Whether it is signed.
     fn any(bits: u8, signed: bool) -> Typed {
         Typed::whole(CTy::int(bits, signed))
+    }
+
+    /// A product by a power of two takes as many bits as the shift, and one by
+    /// another literal of its length one more.
+    ///
+    /// # Panics
+    ///
+    /// When a range is wrong.
+    #[test]
+    fn a_product_by_a_power_of_two_has_the_range_of_a_shift() {
+        let value = Typed::ranged(UINT, 29, false);
+        let signed = Typed::ranged(INT, 28, true);
+        let by = |factor| Typed::literal(factor, INT);
+        for (l, r, expected) in [
+            (value, by(8), (32, false)),
+            (by(8), value, (32, false)),
+            (value, by(9), (33, false)),
+            (value, by(7), (32, false)),
+            (value, by(1), (29, false)),
+            (value, by(0), (29, false)),
+            (signed, by(8), (31, true)),
+            (by(4), by(8), (6, false)),
+        ] {
+            assert_eq!(exact(Bin::Mul, l, r), expected, "{l:?} * {r:?}");
+        }
     }
 
     /// Every pair of integer types meets in the type the C standard gives.
