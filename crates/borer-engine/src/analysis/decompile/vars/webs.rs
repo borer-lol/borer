@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{EXIT, Form, Node, Occs, Source, Text};
+use super::{EXIT, Form, Node, Occs, Source, Text, WORK_MAX};
 use crate::sets::Sets;
 
 /// Finds the stack slots a text may read after a store to a slot that
@@ -20,28 +20,93 @@ use crate::sets::Sets;
 ///
 /// # Returns
 ///
-/// The slots, or `None` when the text holds a shape this does not read, so
-/// any slot may be one.
+/// The slots, or `None` when the text holds a shape this does not read or
+/// the walks visit more than [`WORK_MAX`] nodes, so any slot may be one.
 pub(in crate::analysis::decompile) fn mixed_slots<'n>(
     text: &str,
     shares: &BTreeMap<&'n str, Vec<&'n str>>,
     roots: &[u64],
 ) -> Option<BTreeSet<&'n str>> {
+    mixed_within(text, shares, roots, WORK_MAX)
+}
+
+/// [`mixed_slots`] within a number of visited nodes.
+///
+/// # Arguments
+///
+/// * `text` - The slots' declarations, a blank line and the body.
+/// * `shares` - Each slot, with the slots it shares bytes with.
+/// * `roots` - The labels only the exception runtime enters.
+/// * `work` - Most nodes visited, over all the slots.
+fn mixed_within<'n>(
+    text: &str,
+    shares: &BTreeMap<&'n str, Vec<&'n str>>,
+    roots: &[u64],
+    work: usize,
+) -> Option<BTreeSet<&'n str>> {
     let source = Source::read(text, |_| true)?;
-    let read = Text::of(&source)?;
-    let entered: Vec<usize> = roots
-        .iter()
-        .filter_map(|at| read.graph.labels.get(at).copied())
-        .collect();
-    let mixed = shares
-        .iter()
-        .filter(|(name, others)| read.reads_another(name, others, &entered))
-        .map(|(name, _)| *name)
-        .collect();
+    let read = Text::read(&source, usize::MAX)?;
+    let mut stores: Vec<Vec<usize>> = vec![Vec::new(); read.vars.names.len()];
+    for (i, occs) in read.occs.iter().enumerate() {
+        for (v, _) in occs.defs.iter().chain(&occs.rmw) {
+            if let Some(at) = stores.get_mut(*v) {
+                at.push(i);
+            }
+        }
+    }
+    let mut walks = Walks {
+        entered: roots
+            .iter()
+            .filter_map(|at| read.graph.labels.get(at).copied())
+            .collect(),
+        stores,
+        reached: vec![0; read.graph.nodes.len()],
+        walk: 0,
+        left: work,
+    };
+    let mut mixed = BTreeSet::new();
+    for (name, others) in shares {
+        if read.reads_another(name, others, &mut walks)? {
+            mixed.insert(*name);
+        }
+    }
     Some(mixed)
 }
 
-impl Text<'_> {
+/// The walks over one text's graph from the stores to some slots, one for
+/// each slot they may reach a read of.
+#[derive(Debug)]
+struct Walks {
+    /// The nodes handlers start at.
+    entered: Vec<usize>,
+    /// Per variable, the nodes that store to it.
+    stores: Vec<Vec<usize>>,
+    /// Per node, the last walk that reached it.
+    reached: Vec<usize>,
+    /// The walk under way, counted from 1.
+    walk: usize,
+    /// The nodes that may still be visited.
+    left: usize,
+}
+
+impl<'t> Text<'t> {
+    /// Reads a text no larger than [`WORK_MAX`], and at which nodes each of
+    /// its variables is touched.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - The text's lines and variables.
+    ///
+    /// # Returns
+    ///
+    /// The reading, or `None` when the text holds a shape this does not
+    /// read, or is past that.
+    pub(super) fn of(source: &'t Source<'t>) -> Option<Self> {
+        let mut read = Self::read(source, WORK_MAX)?;
+        read.touch = Self::touching(&read.occs, read.vars.names.len());
+        Some(read)
+    }
+
     /// Tells whether a slot may be read before a store to it, from a store
     /// to one of the slots it shares bytes with or from a handler.
     ///
@@ -52,44 +117,46 @@ impl Text<'_> {
     ///
     /// * `name` - The slot.
     /// * `others` - The slots it shares bytes with.
-    /// * `entered` - The nodes handlers start at.
-    fn reads_another(&self, name: &str, others: &[&str], entered: &[usize]) -> bool {
+    /// * `walks` - The walks so far, this one added.
+    ///
+    /// # Returns
+    ///
+    /// The answer, or `None` when no node may be visited any more.
+    fn reads_another(&self, name: &str, others: &[&str], walks: &mut Walks) -> Option<bool> {
         let index = |name: &str| self.vars.index.get(name).copied();
         let Some(slot) = index(name) else {
-            return false;
+            return Some(false);
         };
         if self.vars.unsafe_vars.contains(&slot) {
-            return true;
+            return Some(true);
         }
         let nodes = &self.graph.nodes;
-        let mut work = entered.to_vec();
+        walks.walk += 1;
+        let mut work = walks.entered.clone();
         for other in others.iter().filter_map(|other| index(other)) {
-            for &i in self.nodes_of(other) {
-                if let (Some(node), Some(occs)) = (nodes.get(i), self.occs.get(i))
-                    && occs.defs.iter().chain(&occs.rmw).any(|(v, _)| *v == other)
-                {
-                    work.extend(&node.succ);
-                }
-            }
+            let stores = walks.stores.get(other).map_or(&[][..], Vec::as_slice);
+            walks.left = walks.left.checked_sub(stores.len())?;
+            let after = stores.iter().filter_map(|i| nodes.get(*i));
+            work.extend(after.flat_map(|node| &node.succ));
         }
-        let mut reached = vec![false; nodes.len()];
         while let Some(i) = work.pop() {
+            walks.left = walks.left.checked_sub(1)?;
             let (Some(node), Some(occs)) = (nodes.get(i), self.occs.get(i)) else {
                 continue;
             };
-            if std::mem::replace(&mut reached[i], true) {
+            if std::mem::replace(&mut walks.reached[i], walks.walk) == walks.walk {
                 continue;
             }
             if node.form == Form::Leave
                 || occs.uses.iter().chain(&occs.rmw).any(|(v, _)| *v == slot)
             {
-                return true;
+                return Some(true);
             }
             if !occs.defs.iter().any(|(v, _)| *v == slot) {
                 work.extend(&node.succ);
             }
         }
-        false
+        Some(false)
     }
 }
 
@@ -285,7 +352,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::super::{EXIT, Form, Node, Occs, Text};
-    use super::{Sets, Webs, mixed_slots};
+    use super::{Sets, Webs, mixed_slots, mixed_within};
     use crate::analysis::decompile::verify::Rng;
 
     /// Returns which of `local_8` and `local_4`, whose bytes meet, a body
@@ -325,6 +392,42 @@ mod tests {
         let leaves = "local_8 = a1;\ngoto *rax;\n";
         assert_eq!(mixed(leaves, &[]), Some(vec!["local_4"]));
         assert_eq!(mixed("local_8 = a1;\ngoto L_10;\n", &[]), None);
+    }
+
+    /// Slots mix as far as is known once the walks visited all the nodes they
+    /// may, and those nodes alone count: many slots over many nodes are told
+    /// apart where each walk is short.
+    #[test]
+    fn the_nodes_visited_bound_the_walks() {
+        let shares = BTreeMap::from([("local_8", vec!["local_4"]), ("local_4", vec!["local_8"])]);
+        let text = "uint64_t local_4, local_8;\n\nlocal_8 = a1;\nlocal_4 += a2;\nreturn local_8;\n";
+        assert_eq!(mixed_within(text, &shares, &[], 1), None);
+        let both = BTreeSet::from(["local_4", "local_8"]);
+        assert_eq!(mixed_within(text, &shares, &[], 100), Some(both));
+        let pairs: Vec<[String; 2]> = (0..800)
+            .map(|k| [8, 4].map(|at| format!("local_{:x}", 16 * k + at)))
+            .collect();
+        let arms: String = pairs
+            .iter()
+            .enumerate()
+            .map(|(k, [a, b])| {
+                format!(
+                    "if (a1 == {k}) {{\n  {a} = g();\n  f({a});\n  {b} = h();\n  return {b};\n}}\n"
+                )
+            })
+            .collect();
+        let shares: BTreeMap<&str, Vec<&str>> = pairs
+            .iter()
+            .flat_map(|[a, b]| {
+                [
+                    (a.as_str(), vec![b.as_str()]),
+                    (b.as_str(), vec![a.as_str()]),
+                ]
+            })
+            .collect();
+        let names = shares.keys().copied().collect::<Vec<_>>().join(", ");
+        let text = format!("uint64_t {names};\n\n{arms}return 0;\n");
+        assert_eq!(mixed_slots(&text, &shares, &[]), Some(BTreeSet::new()));
     }
 
     /// What a variable's webs answer: the root of every element, the roots

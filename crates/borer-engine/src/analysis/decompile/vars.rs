@@ -1113,12 +1113,14 @@ impl<'t> Text<'t> {
     /// # Arguments
     ///
     /// * `source` - The text's lines and variables.
+    /// * `work` - Most nodes times variables read.
     ///
     /// # Returns
     ///
-    /// The reading, or `None` when no name is tracked, the text holds a
-    /// shape this does not read, or it is past [`WORK_MAX`].
-    fn of(source: &'t Source<'t>) -> Option<Self> {
+    /// The reading, which lists no node a variable is touched at yet, or
+    /// `None` when no name is tracked, the text holds a shape this does not
+    /// read, or it is past `work`.
+    fn read(source: &'t Source<'t>, work: usize) -> Option<Self> {
         let Source {
             head,
             types,
@@ -1141,7 +1143,7 @@ impl<'t> Text<'t> {
             let to = *graph.labels.get(&addr)?;
             graph.link(&[from], to);
         }
-        if graph.nodes.len().saturating_mul(names.len()) > WORK_MAX {
+        if graph.nodes.len().saturating_mul(names.len()) > work {
             return None;
         }
         let mut vars = Vars {
@@ -1198,7 +1200,6 @@ impl<'t> Text<'t> {
         let tracked: Vec<usize> = (0..vars.names.len())
             .filter(|v| !vars.unsafe_vars.contains(v))
             .collect();
-        let touch = Self::touching(&occs_of, vars.names.len());
         Some(Self {
             head,
             lines,
@@ -1212,7 +1213,7 @@ impl<'t> Text<'t> {
             types,
             dropped: BTreeSet::new(),
             gone: BTreeSet::new(),
-            touch,
+            touch: Vec::new(),
         })
     }
 
