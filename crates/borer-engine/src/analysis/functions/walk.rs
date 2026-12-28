@@ -2034,7 +2034,7 @@ pub(super) fn walk_function(
                     None => {
                         let within = entry..known.starts.next_after(addr).unwrap_or(u64::MAX);
                         if let Some(TableRead { targets, picker }) =
-                            resolve_jump_table(program, bitness, addr, &recorded, &within, fuel)
+                            resolve_jump_table(program, bitness, addr, &mut recorded, &within, fuel)
                         {
                             pending.extend(targets.iter().map(|&t| (t, Via::Branch)));
                             indexed.extend(picker.map(|_| addr));
