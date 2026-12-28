@@ -1148,6 +1148,17 @@ fn a_vector_move_is_compared_and_a_wrong_one_flagged() {
     ]);
 }
 
+/// The square roots of four singles, stored whole, are checked against the
+/// machine lane by lane.
+#[test]
+fn packed_square_roots_are_compared_and_a_wrong_one_flagged() {
+    packed_agrees(&[
+        0x0f, 0x51, 0x01, // ASM: sqrtps xmm0,[rcx]
+        0xf3, 0x0f, 0x7f, 0x41, 0x10, // ASM: movdqu [rcx+0x10],xmm0
+        0xc3, // ASM: ret
+    ]);
+}
+
 /// A register's upper half a later block stores is still compared at the
 /// end of the block that writes it, and one the text cleared is flagged.
 #[test]

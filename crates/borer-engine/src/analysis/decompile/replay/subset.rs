@@ -254,7 +254,8 @@ pub(super) fn flag_setters(code: &[Instruction]) -> (Vec<(u64, bool)>, Vec<u64>)
 /// Tells whether the replay can check a packed-integer instruction.
 ///
 /// That is a 128-bit vector move to or from memory, a bitwise operation,
-/// lane-wise addition and subtraction, a pack, an unpack or a shuffle:
+/// lane-wise addition and subtraction, a pack, an unpack, a shuffle or the
+/// square roots of four singles:
 /// each an instruction the emulator runs lane by lane and the lifter
 /// writes a statement for, as the operation's own call.
 ///
@@ -320,7 +321,8 @@ fn packed_integer(i: &Instruction, info: &mut InstructionInfoFactory) -> bool {
         | M::Punpckhbw
         | M::Punpckhwd
         | M::Punpckhdq
-        | M::Punpckhqdq => i.op_count() == 2 && dst && src,
+        | M::Punpckhqdq
+        | M::Sqrtps => i.op_count() == 2 && dst && src,
         M::Pshufd => {
             i.op_count() == 3
                 && dst

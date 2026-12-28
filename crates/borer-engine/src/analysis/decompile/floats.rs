@@ -115,9 +115,7 @@ pub(super) fn float_lane(v: &Expr) -> Option<u8> {
         Expr::Un(UnOp::Sqrt | UnOp::Fabs | UnOp::Neg, inner) => float_lane(inner),
         Expr::Ternary(_, a, b) => either_width(float_lane(a), float_lane(b)),
         Expr::Helper(Helper::Fabs, args) => args.first().and_then(float_lane),
-        Expr::Call(name, _) if name == "__lane_f32" => Some(32),
-        Expr::Call(name, _) if name == "__lane_f64" => Some(64),
-        Expr::Call(name, _) if libm_width(name).is_some() => libm_width(name),
+        Expr::Call(name, _) => super::vector::lane_bits(name).or_else(|| libm_width(name)),
         Expr::Const(_)
         | Expr::Var(_)
         | Expr::Str(_)
@@ -126,7 +124,6 @@ pub(super) fn float_lane(v: &Expr) -> Option<u8> {
         | Expr::Un(..)
         | Expr::Cond(_)
         | Expr::Sext(..)
-        | Expr::Call(..)
         | Expr::Helper(..)
         | Expr::Deref(..)
         | Expr::Cast(..)

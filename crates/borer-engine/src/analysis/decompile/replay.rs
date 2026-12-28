@@ -1925,6 +1925,7 @@ impl<M: Bench> Text<'_, M> {
             Expr::Ternary(_, a, b) => either_width(self.float_bits(a), self.float_bits(b)),
             Expr::Un(_, inner) => self.float_bits(inner),
             Expr::Helper(Helper::Rint, args) => args.first().and_then(|a| self.float_bits(a)),
+            Expr::Call(name, _) => super::vector::lane_bits(name),
             _ => None,
         }
     }
@@ -1980,7 +1981,7 @@ impl<M: Bench> Text<'_, M> {
                 }
                 eval_call(*h, args, w, |e| self.eval_at(e, d), |e| self.float_bits(e))
             }
-            Expr::Call(..) => None,
+            Expr::Call(name, x) => super::vector::lane_value(name, self.vec_at(x.first()?, d)?),
             Expr::Sp(o) => Some(self.sp0.wrapping_add_signed(*o) & low(w)),
             Expr::Bin(op, l, r) if op.is_float() => {
                 let fb = self.float_bits(l)?.max(self.float_bits(r)?);
@@ -2032,9 +2033,8 @@ impl<M: Bench> Text<'_, M> {
                 }
             }
             Expr::Sext(x, bits) => sext(self.eval_at(x, d)?, *bits),
-            Expr::Bitcast(_, Ty::U128) => None,
+            Expr::Bitcast(_, Ty::U128) | Expr::Cast(_, Ty::U128, _) => None,
             Expr::Bitcast(x, ty) => Some(self.eval_at(x, d)? & low(ty.bits())),
-            Expr::Cast(_, Ty::U128, _) => None,
             Expr::Cast(x, ty, CastKind::Float(conv)) => {
                 let width = |e: &Expr| self.un_width(e);
                 cast_float(x, *ty, *conv, width, |e| self.eval_at(e, d))
@@ -2258,7 +2258,7 @@ impl<M: Bench> Text<'_, M> {
                     (self.vec_at(lane, d)).or_else(|| self.eval_at(lane, d).map(u128::from))?;
                 (self.vec_at(upper, d)? & kept) | (moved & !kept)
             }
-            _ => return None,
+            _ => super::verify_lanes::square_roots(name, self.vec_at(args.first()?, d)?)?,
         })
     }
 

@@ -48,6 +48,27 @@ fn ones(bits: u32) -> u128 {
     u128::MAX >> (128 - bits.min(128))
 }
 
+/// Returns the square root of each single of a vector, `sqrtps`.
+///
+/// # Arguments
+///
+/// * `name` - The call's name, the mnemonic lowercased.
+/// * `v` - Its argument.
+///
+/// # Returns
+///
+/// The four roots, or `None` for any other call.
+pub(super) fn square_roots(name: &str, v: u128) -> Option<u128> {
+    if name != "sqrtps" {
+        return None;
+    }
+    (0..4u32).try_fold(0, |roots, k| {
+        let lane = u32::try_from((v >> (32 * k)) & ones(32)).ok()?;
+        let root = f32::from_bits(lane).sqrt().to_bits();
+        Some(roots | (u128::from(root) << (32 * k)))
+    })
+}
+
 /// Evaluates an operand of a packed call at its whole width: a 128-bit
 /// load or global, a temporary, a packed call, or a narrower value
 /// zero-extended.

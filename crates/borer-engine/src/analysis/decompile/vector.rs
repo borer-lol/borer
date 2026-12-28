@@ -318,6 +318,39 @@ pub(super) fn packs(name: &str) -> bool {
     name.starts_with("__") || SSE.contains(&name)
 }
 
+/// Returns the width in bits of the float a lane read takes from a vector, 32
+/// for `__lane_f32(x)` and 64 for `__lane_f64(x)`.
+///
+/// # Arguments
+///
+/// * `name` - The call's name.
+///
+/// # Returns
+///
+/// The width, or `None` for a call that is no lane read.
+pub(super) fn lane_bits(name: &str) -> Option<u8> {
+    match name {
+        "__lane_f32" => Some(32),
+        "__lane_f64" => Some(64),
+        _ => None,
+    }
+}
+
+/// Returns the bits of the lane a lane read takes ([`lane_bits`]).
+///
+/// # Arguments
+///
+/// * `name` - The call's name.
+/// * `v` - The vector it reads.
+///
+/// # Returns
+///
+/// The bits, or `None` for a call that is no lane read.
+pub(super) fn lane_value(name: &str, v: u128) -> Option<u64> {
+    let above = 128 - u32::from(lane_bits(name)?);
+    u64::try_from(v & (u128::MAX >> above)).ok()
+}
+
 /// Renders a call as the vector expression it names, cast back to the
 /// integer the text holds a register in.
 ///
