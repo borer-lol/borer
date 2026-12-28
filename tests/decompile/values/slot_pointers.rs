@@ -259,3 +259,45 @@ fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
     assert!(text.contains("return local_30;"), "{text}");
     runs_agree(&p, 0x1_4000_1000);
 }
+
+/// Returns an x64 function that keeps its first parameter in its home slot,
+/// stores two through a pointer a slot holds, a local's address or the one at
+/// `[rsp+other]`, and returns the home slot.
+///
+/// # Arguments
+///
+/// * `other` - The displacement: `0x40` is the home slot's own, `0x10`
+///   another local's.
+fn past_a_store_beside_a_home_slot(other: u8) -> Vec<u8> {
+    vec![
+        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x85, 0xd2, // ASM: test rdx,rdx
+        0x74, 0x0a, // ASM: je 0x140001022
+        0x48, 0x8d, 0x44, 0x24, other, // ASM: lea rax,[rsp+other]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0x8b, 0x44, 0x24, 0x40, // ASM: mov rax,[rsp+0x40]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]
+}
+
+/// A store through a local's address writes no parameter's slot out, and one
+/// through an address that may be the parameter's does.
+#[test]
+fn a_store_through_a_local_pointer_leaves_the_parameters() {
+    let p = program64(&past_a_store_beside_a_home_slot(0x10));
+    let text = lifted(&p, 0x1_4000_1000);
+    assert!(text.contains("return a1;"), "{text}");
+    assert!(!text.contains("home_0 = "), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+    let p = program64(&past_a_store_beside_a_home_slot(0x40));
+    let text = lifted(&p, 0x1_4000_1000);
+    ordered(&text, "home_0 = a1;", " = 2;");
+    assert!(text.contains("return home_0;"), "{text}");
+    runs_agree(&p, 0x1_4000_1000);
+}
