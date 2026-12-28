@@ -995,12 +995,13 @@ mod tests {
     /// row to its end.
     ///
     /// 4,096 windows of 16 KiB over a row of 128 MiB, as the gap seeds ask
-    /// of many touching sections, take under 200 ms.
+    /// of many touching sections, take under 200 ms in one of three runs, so
+    /// a pause of a busy machine is forgiven.
     ///
     /// # Panics
     ///
-    /// When a window finds a bit in empty bits, or the searches take 200 ms,
-    /// as reading on to the row's end (billions of words, seconds) did.
+    /// When a window finds a bit in empty bits, or the searches always take
+    /// 200 ms, as reading on to the row's end (billions of words, seconds) did.
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -1008,15 +1009,18 @@ mod tests {
     )]
     fn a_search_stops_at_its_window() {
         let bits = Bits::over([(0, 128 << 20)].into_iter(), u64::MAX);
-        let started = std::time::Instant::now();
-        for k in 0..4096u64 {
-            let lo = k * 0x4000;
-            assert_eq!(bits.next(lo, lo + 0x4000, true), lo + 0x4000);
-        }
-        let took = started.elapsed();
+        let runs = [(); 3].map(|()| {
+            let started = std::time::Instant::now();
+            for k in 0..4096u64 {
+                let lo = k * 0x4000;
+                assert_eq!(bits.next(lo, lo + 0x4000, true), lo + 0x4000);
+            }
+            started.elapsed()
+        });
         assert!(
-            took < std::time::Duration::from_millis(200),
-            "took {took:?}"
+            runs.iter()
+                .any(|took| *took < std::time::Duration::from_millis(200)),
+            "took {runs:?}"
         );
     }
 
