@@ -428,6 +428,21 @@ fn a_dynamic_table_past_the_bytes_of_its_segment_is_not_read() {
     assert_eq!(read(Some(8)), (2, vec![], relocations));
 }
 
+/// A hash table the file does not hold costs no export while the other one, which
+/// counts the symbols too, is there.
+#[test]
+fn a_lost_hash_table_beside_a_sound_one_loses_no_export() {
+    /// One bucket and three symbols.
+    const COUNTS: [u32; 6] = [1, 3, 0, 0, 0, 0];
+    let table = COUNTS.map(u32::to_le_bytes).concat();
+    let rows = [(0x6fff_fef5, NOWHERE), (4, TABLE)];
+    let p = relocated(EM_X86_64, &[], &rows, (PROGBITS, table));
+    assert!(p.symbols.iter().any(|s| s.name == "helper"));
+    let note =
+        "the dynamic section's GNU hash table lies at no address the file maps: it is not read";
+    assert_eq!(table_notes(&p), [note]);
+}
+
 /// Returns the word the image holds at `va`.
 fn word(p: &Program, va: u64) -> u64 {
     let held = p.read_va(va, 8).expect("the word is mapped");

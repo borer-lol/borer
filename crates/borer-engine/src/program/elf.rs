@@ -127,6 +127,7 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
             during: [0; 4],
         });
     }
+    let counted = whole(DT_GNU_HASH, gnu) || whole(DT_HASH, hash);
     for (name, at, len) in [
         ("GNU hash table", DT_GNU_HASH, gnu),
         ("hash table", DT_HASH, hash),
@@ -141,7 +142,11 @@ fn unmapped(bytes: &[u8]) -> Option<Vec<Unmapped>> {
             found.push(Unmapped {
                 name,
                 begins: whole(at, 1),
-                lost: ", and an export that no relocation names may be missing",
+                lost: if counted {
+                    ""
+                } else {
+                    ", and an export that no relocation names may be missing"
+                },
                 parts: tags,
                 during: [0xff; 4],
             });
