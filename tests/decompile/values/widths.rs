@@ -2,6 +2,7 @@
 //! text reads in 64 bits is computed in 64, and one read in 32 takes no cast.
 
 use super::*;
+use borer_engine::analysis::render::run_tsv;
 use borer_engine::program::Arch;
 
 /// A global of 32 bits is read as the `uint32_t` it is declared, so a sum
@@ -420,4 +421,76 @@ fn a_32_bit_sum_of_a_signed_byte_is_tested_for_zero_at_32_bits() {
     ];
     let text = runs_agree(&program32(&code), 0x40_1000);
     assert!(text.contains("(uint32_t)("), "{text}");
+}
+
+/// The zeros of a zero-extended byte are counted in 32 bits on a 32-bit
+/// machine, where the helper C picks for a `uint8_t` counts 8.
+#[test]
+fn a_byte_argument_counts_its_zeros_in_32_bits() {
+    let code = [
+        0x0f, 0xb6, 0x4c, 0x24, 0x04, // ASM: movzx ecx,byte [esp+4]
+        0xf3, 0x0f, 0xbc, 0xc1, 0xc3, // ASM: tzcnt eax,ecx; ret
+    ];
+    let text = runs_agree(&program32(&code), 0x40_1000);
+    assert!(text.contains("tzcnt((uint32_t)a1)"), "{text}");
+}
+
+/// So are those of a loaded byte or dword the machine extended: a zero one has
+/// as many as the register.
+///
+/// A `bsr` leaves its result undefined for zero, so the count made of one is
+/// run on a loaded 1 alone.
+#[test]
+fn a_loaded_value_counts_its_zeros_at_the_width_of_the_register() {
+    let in_32 = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x0f, 0xb6, 0x01, // ASM: movzx eax,byte [ecx]
+        0xf3, 0x0f, 0xbc, 0xc0, 0xc3, // ASM: tzcnt eax,eax; ret
+    ];
+    let text = runs_agree(&program32(&in_32), 0x40_1000);
+    assert!(text.contains("tzcnt((uint32_t)*(uint8_t*)"), "{text}");
+    let in_64 = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0xf3, 0x48, 0x0f, 0xbc, 0xc0, 0xc3, // ASM: tzcnt rax,rax; ret
+    ];
+    let text = runs_agree(&program64(&in_64), 0x1_4000_1000);
+    assert!(text.contains("tzcnt((uint64_t)*(uint32_t*)"), "{text}");
+    let on_arm64 = [
+        0x3940_0000, // ASM: ldrb w0,[x0]
+        0xdac0_1000, // ASM: clz x0,x0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let text = overlaps::lifted_words(Arch::Arm64, &on_arm64);
+    assert!(text.contains("lzcnt((uint64_t)*(uint8_t*)"), "{text}");
+    let scan_in_64 = [
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0x48, 0x0f, 0xbd, 0xc0, // ASM: bsr rax,rax
+        0x48, 0x83, 0xf0, 0x3f, 0xc3, // ASM: xor rax,63; ret
+    ];
+    let scan_in_32 = [
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x0f, 0xb6, 0x01, // ASM: movzx eax,byte [ecx]
+        0x0f, 0xbd, 0xc0, 0x83, 0xf0, 0x1f, 0xc3, // ASM: bsr eax,eax; xor eax,31; ret
+    ];
+    for (p, entry, count, of_one) in [
+        (
+            program64(&scan_in_64),
+            0x1_4000_1000,
+            "lzcnt((uint64_t)*(uint32_t*)",
+            "0x3f",
+        ),
+        (
+            program32(&scan_in_32),
+            0x40_1000,
+            "lzcnt((uint32_t)*(uint8_t*)",
+            "0x1f",
+        ),
+    ] {
+        let text = decompiled(&p, entry);
+        assert!(text.contains(count), "{text}");
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        let out = run_tsv(&p, &a, &o, &format!("{entry:#x}/hex:01000000")).expect("runs");
+        assert!(out.contains(&format!("\t{of_one}\treturned\t")), "{out}");
+        assert!(out.contains("\tagrees\n"), "{out}");
+    }
 }

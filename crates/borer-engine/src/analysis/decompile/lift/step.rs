@@ -921,7 +921,7 @@ impl Exec<'_, '_> {
                 self.write_op0(instr, v);
             }
             Mnemonic::Bswap if instr.op_count() == 1 => {
-                let v = unary(UnOp::Bswap, self.lane_operand(instr, 0, bits), bits);
+                let v = bits::counted(UnOp::Bswap, self.lane_operand(instr, 0, bits), bits);
                 self.write_op0(instr, v);
             }
             Mnemonic::Tzcnt
@@ -939,7 +939,7 @@ impl Exec<'_, '_> {
                     _ => UnOp::Bsr,
                 };
                 let src = self.lane_operand(instr, 1, bits);
-                let v = unary(op, src.clone(), bits);
+                let v = bits::counted(op, src.clone(), bits);
                 self.flags = count_flags(mn, src, &v, bits, self.flags_needed);
                 self.write_op0(instr, v);
             }
