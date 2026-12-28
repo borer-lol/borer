@@ -30,7 +30,7 @@ impl Edge<'_> {
     fn may_hide_pointer(&self, k: Key) -> bool {
         let held = &self.out.pointers;
         match self.assigned.get(&k) {
-            Some(v) => held.of(v).is_none() && !v.never_frame(),
+            Some(v) => held.may_hide(v),
             None => !held.holds(k),
         }
     }

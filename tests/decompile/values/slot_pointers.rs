@@ -276,11 +276,17 @@ fn an_arm64_callee_may_move_a_pointer_a_slot_holds() {
     assert!(text.contains("return local_20;"), "{text}");
 }
 
-/// A store of an address through a pointer that may name the slot adds that
-/// address to what the slot may hold.
-#[test]
-fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
-    let p = program64(&[
+/// Returns an x64 function that keeps one local's address in two slots and
+/// stores another's through a pointer that names either slot.
+///
+/// The other local, at `[rsp+0x10]`, is the result, which a store through the
+/// first slot may change.
+///
+/// # Arguments
+///
+/// * `reload` - Run between, with the address in `rdx`, which it keeps.
+fn past_a_store_of_a_pointer(reload: &[u8]) -> Vec<u8> {
+    let start = [
         0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
         0x48, 0x8d, 0x44, 0x24, 0x20, // ASM: lea rax,[rsp+0x20]
         0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
@@ -290,6 +296,8 @@ fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
         0x74, 0x05, // ASM: je 0x140001022
         0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
         0x48, 0x8d, 0x54, 0x24, 0x10, // ASM: lea rdx,[rsp+0x10]
+    ];
+    let end = [
         0x48, 0x89, 0x10, // ASM: mov [rax],rdx
         0x48, 0xc7, 0x44, 0x24, 0x10, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x10],1
         0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
@@ -297,11 +305,25 @@ fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
         0x48, 0x8b, 0x44, 0x24, 0x10, // ASM: mov rax,[rsp+0x10]
         0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
         0xc3, // ASM: ret
-    ]);
-    let text = lifted(&p, 0x1_4000_1000);
-    ordered(&text, "local_30 = 1;", " = 2;");
-    assert!(text.contains("return local_30;"), "{text}");
-    runs_agree(&p, 0x1_4000_1000);
+    ];
+    [&start[..], reload, &end].concat()
+}
+
+/// A store of an address through a pointer that may name the slot adds that
+/// address to what the slot may hold, one loaded back from memory as well.
+#[test]
+fn a_store_through_a_pointer_may_move_a_pointer_a_slot_holds() {
+    let loaded = [
+        0x49, 0x89, 0x10, // ASM: mov [r8],rdx
+        0x49, 0x8b, 0x10, // ASM: mov rdx,[r8]
+    ];
+    for reload in [&[][..], &loaded] {
+        let p = program64(&past_a_store_of_a_pointer(reload));
+        let text = lifted(&p, 0x1_4000_1000);
+        ordered(&text, "local_30 = 1;", " = 2;");
+        assert!(text.contains("return local_30;"), "{text}");
+        runs_agree(&p, 0x1_4000_1000);
+    }
 }
 
 /// Returns an x64 function that keeps its first parameter in its home slot,

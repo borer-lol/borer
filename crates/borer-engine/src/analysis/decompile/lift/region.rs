@@ -1397,7 +1397,7 @@ impl Exec<'_, '_> {
         if let Some((v, ty)) = stored {
             *v = self.hold_pending_reads(v.clone(), ty, &pending);
             self.settle_region(region, true);
-            self.join_stored(region, v);
+            self.join_stored(region, v, ty);
         } else {
             self.settle_region(region, false);
         }
@@ -1406,20 +1406,21 @@ impl Exec<'_, '_> {
 
     /// Adds where a stored value points to each slot that holds a frame
     /// address and that the store may write: `*pp = &b` for a `pp` that may
-    /// be `&p`.
+    /// be `&p`. A word that may be an address nothing says is one, as a loaded
+    /// one may, points anywhere.
     ///
     /// # Arguments
     ///
     /// * `region` - The bytes the store may write.
     /// * `v` - The value.
-    fn join_stored(&mut self, region: Region, v: &Expr) {
-        if self.ctx.symbolic_only {
+    /// * `ty` - The type it is stored at.
+    fn join_stored(&mut self, region: Region, v: &Expr, ty: Ty) {
+        let word = self.ctx.conv.word;
+        let hidden = bytes_of(ty.bits()) >= word && self.env.pointers.may_hide(v);
+        let at = self.env.pointers.of(v);
+        if self.ctx.symbolic_only || !(hidden || at.is_some()) {
             return;
         }
-        let Some(at) = self.env.pointers.of(v) else {
-            return;
-        };
-        let word = self.ctx.conv.word;
         let written: Vec<i64> = self
             .env
             .pointers
@@ -1427,7 +1428,10 @@ impl Exec<'_, '_> {
             .filter(|&o| region.covers(o, o.saturating_add(word)))
             .collect();
         for o in written {
-            self.env.pointers.join(Key::Slot(o), Some(at));
+            self.env.pointers.join(Key::Slot(o), at);
+            if hidden {
+                self.env.pointers.lose_floor(Key::Slot(o));
+            }
         }
     }
 

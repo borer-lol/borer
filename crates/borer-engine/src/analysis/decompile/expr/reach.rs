@@ -106,6 +106,16 @@ impl FramePointers {
         Some(FramePointer { base, floor, top })
     }
 
+    /// Tells whether a value may be an address into the frame that nothing
+    /// says is one, as one read back from memory may.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    pub(in crate::analysis::decompile) fn may_hide(&self, v: &Expr) -> bool {
+        self.of(v).is_none() && !v.never_frame()
+    }
+
     /// Tells whether a variable holds one.
     ///
     /// # Arguments
