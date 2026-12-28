@@ -564,6 +564,28 @@ fn an_argument_is_cut_unless_the_files_system_has_its_type_narrow() {
     }
 }
 
+/// A parameter after one of no certain width keeps its register: `esi` holds
+/// the second, cut by what its own type says.
+#[test]
+fn a_parameter_after_one_of_no_certain_width_keeps_its_register() {
+    let caller = [
+        0x48, 0x89, 0x3a, // ASM: mov [rdx],rdi
+        0x48, 0x89, 0x72, 0x08, // ASM: mov [rdx+8],rsi
+        0x29, 0xfe, // ASM: sub esi,edi
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0xc3, // ASM: ret
+    ];
+    let callee = [
+        0x48, 0x8d, 0x04, 0x37, // ASM: lea rax,[rdi+rsi]
+        0xc3, // ASM: ret
+    ];
+    for (ty, cut) in [("u_int", false), ("ULONG", true)] {
+        let text = calling_stated(&caller, &callee, &format!("void g(WORD a, {ty} n)"));
+        assert!(text.contains("a2 - a1"), "{ty}: {text}");
+        assert_eq!(text.contains("& 0xffffffff"), cut, "{ty}: {text}");
+    }
+}
+
 /// The low word of a result is cut out where the result's type has 32 bits in
 /// the file's system, though Windows has it with 16.
 #[test]

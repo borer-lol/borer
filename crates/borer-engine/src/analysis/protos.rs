@@ -137,12 +137,50 @@ impl CType {
         word: u8,
         format: BinaryFormat,
     ) -> Option<Pass> {
+        self.read(types, |base| typelib::stated_pass(base, word, format))
+    }
+
+    /// Reads which registers or stack words the type takes.
+    ///
+    /// It answers for each type [`CType::pass`] does, and for one whose width
+    /// the file's system does not settle ([`typelib::placed_pass`]): how many
+    /// bits of that one the callee reads stays unknown.
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The overlay's user types.
+    /// * `word` - The machine word in bits (32 or 64).
+    /// * `format` - The binary's format.
+    ///
+    /// # Returns
+    ///
+    /// The pass, or `None` when nothing says how the type passes.
+    pub(crate) fn place(
+        &self,
+        types: &BTreeMap<String, UserType>,
+        word: u8,
+        format: BinaryFormat,
+    ) -> Option<Pass> {
+        self.read(types, |base| typelib::placed_pass(base, word, format))
+    }
+
+    /// Reads a pointer and a user type, and any other type with `library`.
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The overlay's user types.
+    /// * `library` - Reads the base words no user type names.
+    fn read(
+        &self,
+        types: &BTreeMap<String, UserType>,
+        library: impl FnOnce(&str) -> Option<Pass>,
+    ) -> Option<Pass> {
         if self.stars > 0 {
             return Some(Pass::Pointer);
         }
         match self.as_user(types) {
             Some(ty) => user_pass(types, &ty),
-            None => typelib::stated_pass(&self.base, word, format),
+            None => library(&self.base),
         }
     }
 
