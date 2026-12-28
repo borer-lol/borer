@@ -34,11 +34,23 @@ impl Span {
             self.ty
         }
     }
+
+    /// Returns the slot as a place in the variable that holds it.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - Its address there.
+    fn at(&self, at: String) -> Place {
+        let (off, ty) = (self.off, self.ty);
+        Place { off, ty, at }
+    }
 }
 
 /// Where the text finds a slot that is no variable of its own.
 #[derive(Debug)]
 struct Place {
+    /// Where the slot starts, from the entry stack pointer.
+    off: i64,
     /// The slot's type.
     ty: Ty,
     /// Its address, `((uint8_t*)&local_8 + 4)` or `&local_8[4]`, which steps
@@ -81,7 +93,7 @@ impl Objects {
             self.owners.insert(owner.clone());
             self.places.extend(parts.iter().map(|s| {
                 let at = format!("((uint8_t*)&{owner} + {})", s.off - first.off);
-                (s.name.clone(), Place { ty: s.ty, at })
+                (s.name.clone(), s.at(at))
             }));
             return;
         }
@@ -95,7 +107,7 @@ impl Objects {
         self.arrays.insert(owner.clone(), len);
         self.places.extend(group.iter().map(|s| {
             let at = format!("&{owner}[{}]", offset_text(s.off.abs_diff(first.off)));
-            (s.name.clone(), Place { ty: s.ty, at })
+            (s.name.clone(), s.at(at))
         }));
     }
 
@@ -152,6 +164,31 @@ impl Objects {
             .get(name)
             .map_or_else(|| format!("&{name}"), |place| place.at.clone());
         format!("// note: {at} escapes; locals from there up are reloaded after calls\n")
+    }
+
+    /// Returns a header line for each slot whose name or type was stated and
+    /// that no declaration names: what it is a part of, read as its type.
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The names stated, by slot offset.
+    /// * `types` - The types stated, by slot offset.
+    pub(in crate::analysis::decompile) fn stated(
+        &self,
+        names: &BTreeMap<i64, String>,
+        types: &BTreeMap<i64, String>,
+    ) -> Vec<String> {
+        self.places
+            .iter()
+            .filter_map(|(name, Place { off, ty, at })| {
+                let stated = types.get(off);
+                let gone = !self.owners.contains(name) && names.contains_key(off);
+                (stated.is_some() || gone).then(|| {
+                    let pointer = format!("{}*", stated.map_or(ty.name(), String::as_str));
+                    format!("// {name} is {}", typed_value(&pointer, at, ""))
+                })
+            })
+            .collect()
     }
 
     /// Declares the variables that are arrays of bytes as that, after the

@@ -1953,6 +1953,7 @@ fn decompile_in<L: Lifter>(
             .or_default()
             .push(name);
     }
+    notes.extend(objects.stated(&names.vars.locals, &slot_stated));
     let declared_names: BTreeSet<&str> = by_type
         .values()
         .flatten()

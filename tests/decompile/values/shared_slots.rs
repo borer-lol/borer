@@ -12,6 +12,18 @@ use super::overlaps::holds_lines;
 use crate::decompiled::{program64, runs_agree};
 use crate::program32;
 
+/// Spills its first argument into its home slot and adds the third to the
+/// upper half three times.
+const ADDS_TO_HOME: [u8; 25] = [
+    0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
+    0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
+    0x44, 0x01, 0x44, 0x24, 0x0c, // ASM: add [rsp+0xc],r8d
+    0xff, 0xc8, // ASM: dec eax
+    0x75, 0xf7, // ASM: jne 0x14000100a
+    0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
+    0xc3, // ASM: ret
+];
+
 /// Requires a function's final text to agree with the binary as the machine
 /// runs it and as ISO C, where two variables share no bytes.
 ///
@@ -276,16 +288,7 @@ fn a_slot_named_only_by_its_address_is_a_place_in_the_one_over_it() {
 /// nothing outside the function.
 #[test]
 fn a_store_to_part_of_a_home_or_named_slot_is_no_effect() {
-    let code = [
-        0x48, 0x89, 0x4c, 0x24, 0x08, // ASM: mov [rsp+8],rcx
-        0xb8, 0x03, 0x00, 0x00, 0x00, // ASM: mov eax,3
-        0x44, 0x01, 0x44, 0x24, 0x0c, // ASM: add [rsp+0xc],r8d
-        0xff, 0xc8, // ASM: dec eax
-        0x75, 0xf7, // ASM: jne 0x14000100a
-        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
-        0xc3, // ASM: ret
-    ];
-    let p = program64(&code);
+    let p = program64(&ADDS_TO_HOME);
     let a = Analysis::compute(&p);
     let mut named = Overlay::default();
     let var = Var::parse("total").expect("a name");
@@ -398,4 +401,21 @@ fn slots_a_wider_read_spans_are_one_array() {
             "return *(uint64_t*)&local_8[0];",
         ],
     );
+}
+
+/// A name and a type stated for part of a slot are said in the header, where
+/// no declaration can say them.
+#[test]
+fn a_name_stated_for_part_of_a_slot_is_said() {
+    let p = program64(&ADDS_TO_HOME);
+    let a = Analysis::compute(&p);
+    for (stated, ty) in [("count", "uint32_t"), ("int32_t count", "int32_t")] {
+        let mut named = Overlay::default();
+        let vars = named.vars.entry(0x1_4000_1000).or_default();
+        let part = Var::parse(stated).expect("a variable");
+        vars.insert(VarKey::Slot(12), part);
+        let text = decompile(&p, &a, &named, 0x1_4000_1000).expect("decompiles");
+        let note = format!("// count is *({ty}*)((uint8_t*)&home_0 + 4)");
+        holds_lines(&text, &[&note]);
+    }
 }
