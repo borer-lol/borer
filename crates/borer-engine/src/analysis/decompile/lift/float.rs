@@ -527,8 +527,8 @@ impl Exec<'_, '_> {
     /// read gives way: C would convert the result to an integer. So does
     /// `float` to a result known to be a `double` ([`Exec::widen_reg_ty`]). The
     /// callee or its declaration says so, or the next instruction, if it reads
-    /// the result. A result none of them tells the width of is noted as neither
-    /// a single nor a double.
+    /// the result. A result none of them tells the width of is declared `double`,
+    /// which holds either, and noted as neither a single nor a double.
     ///
     /// # Arguments
     ///
@@ -550,16 +550,16 @@ impl Exec<'_, '_> {
                 Some(Returns::Float(bits)) => Some(bits),
                 Some(Returns::Nothing | Returns::Int(_)) | None => None,
             });
-        let read = next.is_some_and(|n| self.reads_register(n, key));
-        let (ty, certain) = match (known, next) {
+        let reader = next.filter(|n| self.reads_register(n, key));
+        let (ty, certain) = match (known, reader) {
             (Some(32), _) => (Ty::F32, true),
             (Some(_), _) => (Ty::F64, true),
-            (None, Some(n)) if is_float(n.memory_size()) => (Self::mem_ty(n), read),
-            (None, Some(n)) if read && moves_single(n) => (Ty::F32, true),
+            (None, Some(n)) if is_float(n.memory_size()) => (Self::mem_ty(n), true),
+            (None, Some(n)) if moves_single(n) => (Ty::F32, true),
             (None, Some(n)) if matches!(n.mnemonic(), Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss) => {
-                (Ty::F64, read)
+                (Ty::F64, true)
             }
-            (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => (Ty::F32, read),
+            (None, Some(n)) if format!("{:?}", n.mnemonic()).ends_with("ss") => (Ty::F32, true),
             (None, _) => (Ty::F64, false),
         };
         if self.reg_type(key).is_none_or(|noted| noted == Ty::U128) {

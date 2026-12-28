@@ -526,3 +526,17 @@ fn a_mask_before_the_double_a_loop_brings_negates_it() {
         assert!(!text.contains("0x8000000000000000"), "{text}");
     }
 }
+
+/// A single moved after a call that does not read the result is no reason to
+/// declare the result `float`: a store of all 64 bits would round it.
+#[test]
+fn a_single_moved_beside_a_result_does_not_round_it() {
+    let p = program64(&framed(&[
+        0xff, 0x13, // ASM: call [rbx]
+        0xf3, 0x0f, 0x10, 0x4b, 0x20, // ASM: movss xmm1,[rbx+0x20]
+        0xf3, 0x0f, 0x11, 0x4b, 0x24, // ASM: movss [rbx+0x24],xmm1
+        0xf2, 0x0f, 0x11, 0x43, 0x10, // ASM: movsd [rbx+0x10],xmm0
+    ]));
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("double var1;"), "{text}");
+}
