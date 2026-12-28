@@ -1190,6 +1190,23 @@ fn packed_logic_is_compared_and_a_wrong_one_flagged() {
     ]);
 }
 
+/// The scalar moves between registers, legacy and VEX, are checked against the
+/// machine over the bits they keep as well as the lane they move.
+#[test]
+fn scalar_moves_are_compared_whole_and_a_wrong_one_flagged() {
+    packed_agrees(&[
+        0xf3, 0x0f, 0x6f, 0x01, // ASM: movdqu xmm0,[rcx]
+        0xf3, 0x0f, 0x6f, 0x49, 0x10, // ASM: movdqu xmm1,[rcx+0x10]
+        0xf3, 0x0f, 0x6f, 0x51, 0x20, // ASM: movdqu xmm2,[rcx+0x20]
+        0xf2, 0x0f, 0x10, 0xc1, // ASM: movsd xmm0,xmm1
+        0xf3, 0x0f, 0x10, 0xc2, // ASM: movss xmm0,xmm2
+        0xc5, 0xeb, 0x10, 0xd8, // ASM: vmovsd xmm3,xmm2,xmm0
+        0xc5, 0xe2, 0x10, 0xd9, // ASM: vmovss xmm3,xmm3,xmm1
+        0xf3, 0x0f, 0x7f, 0x59, 0x30, // ASM: movdqu [rcx+0x30],xmm3
+        0xc3, // ASM: ret
+    ]);
+}
+
 /// Lane-wise packed addition and subtraction, at every lane width, are
 /// checked against the machine.
 #[test]

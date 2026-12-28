@@ -2118,7 +2118,8 @@ impl<M: Bench> Text<'_, M> {
 
     /// The value of a packed operation's call, the name the lifter gives
     /// the instruction, over whole-lane arguments; the shifts take their
-    /// count from a constant argument. Any other name, or an argument the
+    /// count from a constant argument, and a scalar move puts the lane of its
+    /// last one into the first. Any other name, or an argument the
     /// text cannot evaluate whole, is `None`.
     ///
     /// # Arguments
@@ -2250,15 +2251,13 @@ impl<M: Bench> Text<'_, M> {
                     v >> (*n * 8)
                 }
             }
-            (
-                "pshufd" | "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw"
-                | "psrad" | "pslldq" | "psrldq" | "pxor" | "xorps" | "xorpd" | "pand" | "andps"
-                | "andpd" | "por" | "orps" | "orpd" | "pandn" | "andnps" | "andnpd" | "paddb"
-                | "paddw" | "paddd" | "paddq" | "psubb" | "psubw" | "psubd" | "psubq" | "packssdw"
-                | "packsswb" | "packuswb" | "punpcklbw" | "punpcklwd" | "punpckldq" | "punpcklqdq"
-                | "punpckhbw" | "punpckhwd" | "punpckhdq" | "punpckhqdq",
-                _,
-            ) => return None,
+            ("movss" | "movsd" | "vmovss" | "vmovsd", [upper, lane]) => {
+                let bits: u32 = if name.ends_with("ss") { 32 } else { 64 };
+                let kept = u128::MAX << bits;
+                let moved =
+                    (self.vec_at(lane, d)).or_else(|| self.eval_at(lane, d).map(u128::from))?;
+                (self.vec_at(upper, d)? & kept) | (moved & !kept)
+            }
             _ => return None,
         })
     }
