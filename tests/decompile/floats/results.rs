@@ -905,8 +905,9 @@ fn reused_stack_word(second: &[u8]) -> Program {
     program64(&code)
 }
 
-/// An integer stored to a `double` slot reaches the callee as its bits, whether
-/// the callee reads the word as an integer only or in both ways.
+/// An integer stored to a `double` slot reaches the callee as its bits: read as
+/// an integer where the callee takes one, and as the `double` the slot is where
+/// the callee reads the word in both ways, as a `double` whose bits it takes.
 #[test]
 fn an_integer_on_the_stack_in_a_double_slot_is_passed_as_its_bits() {
     let integer = [
@@ -924,12 +925,14 @@ fn an_integer_on_the_stack_in_a_double_slot_is_passed_as_its_bits() {
         0x48, 0x89, 0x01, // ASM: mov [rcx],rax
         0xc3, // ASM: ret
     ];
-    for second in [&integer[..], &both] {
+    for (second, taken) in [(&integer[..], "uint64_t a5)"), (&both, "double a5)")] {
+        let double = taken.starts_with("double");
         let p = reused_stack_word(second);
         let text = decompiled(&p, 0x1_4000_1000);
-        assert!(text.contains(", *(uint64_t*)&local_10)"), "{text}");
+        assert_eq!(text.contains(", *(uint64_t*)&local_10)"), !double, "{text}");
         let callee = decompiled(&p, 0x1_4000_1060);
-        assert!(callee.contains("uint64_t a5)"), "{callee}");
+        assert!(callee.contains(taken), "{callee}");
+        assert_eq!(callee.contains("*(uint64_t*)&a5"), double, "{callee}");
     }
 }
 

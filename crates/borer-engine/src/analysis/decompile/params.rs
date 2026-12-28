@@ -59,9 +59,7 @@ impl Seen {
 /// widths) is that, not a word that merely holds its bits: a 32-bit
 /// function returning `double` in `st0` that does `fld dword [ebp+0xc]`
 /// returns its second argument widened from a `float`. One width read
-/// names the type; reads at both widths name none, and so does a whole
-/// integer load of the parameter's stack slot in 64-bit code (32-bit code
-/// loads both halves of a `double` that way to hand it on). A parameter the
+/// names the type; reads at both widths name none, and a parameter the
 /// function also dereferences stays a pointer. A parameter arriving in a
 /// vector register is typed the same way, by the precision the scalar
 /// instructions reading it name ([`vector_read_bytes`]), through whole
@@ -120,7 +118,6 @@ pub(super) fn param_types(
     let depths = block_depths(ctx, code, succs, entry);
     let mut seen: BTreeMap<usize, Seen> = BTreeMap::new();
     let mut floats: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let mut integers = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
     let mut frame: BTreeMap<Register, i64> = BTreeMap::new();
     for (instrs, depth) in code.iter().zip(&depths) {
@@ -152,7 +149,6 @@ pub(super) fn param_types(
             let direct = instr.memory_index() == Register::None;
             let address =
                 || stack_at(base).map(|a| a + crate::disasm::displacement(instr, ctx.bitness));
-            let named = address().filter(|_| direct).and_then(position_of);
             let (to_frame, loaded) = match (instr.mnemonic(), dst) {
                 (Mnemonic::Mov, Some(_)) if instr.op1_kind() == OpKind::Register => (
                     stack_at(lift::canon(instr.op1_register(), ctx.bitness)),
@@ -160,10 +156,12 @@ pub(super) fn param_types(
                 ),
                 (Mnemonic::Lea, Some(_)) if direct => (address(), None),
                 (Mnemonic::Mov, Some(_))
-                    if instr.op1_kind() == OpKind::Memory
-                        && i64::try_from(instr.memory_size().size()) == Ok(word) =>
+                    if direct
+                        && instr.op1_kind() == OpKind::Memory
+                        && usize::try_from(ctx.conv.word)
+                            .is_ok_and(|w| w == instr.memory_size().size()) =>
                 {
-                    (None, named)
+                    (None, address().and_then(position_of))
                 }
                 _ => (None, None),
             };
@@ -191,7 +189,6 @@ pub(super) fn param_types(
             } else {
                 None
             };
-            integers.extend(loaded.filter(|_| ctx.bitness == 64));
             let info = factory.info(instr);
             if let Some(bytes) = vector_read_bytes(instr) {
                 for ur in info.used_registers() {
@@ -205,11 +202,12 @@ pub(super) fn param_types(
                 }
             }
             if let Some(bytes) = float_width(instr)
-                && let Some(p) = named
+                && direct
                 && info
                     .used_memory()
                     .iter()
                     .any(|m| matches!(m.access(), OpAccess::Read | OpAccess::CondRead))
+                && let Some(p) = address().and_then(position_of)
             {
                 floats.entry(p).or_default().insert(bytes);
             }
@@ -239,26 +237,24 @@ pub(super) fn param_types(
             holds.remove(&r);
         }
     }
-    finish_param_types(ctx, code, entry, seen, floats, &integers)
+    finish_param_types(ctx, code, entry, seen, floats)
 }
 
 /// Assembles the parameter type map from pointer accesses, float lane widths,
-/// and 64-bit 4-byte prologue frame spills. A parameter also loaded as an
-/// integer is no float.
+/// and 64-bit 4-byte prologue frame spills.
 fn finish_param_types(
     ctx: &Ctx<'_>,
     code: &[Vec<Instruction>],
     entry: usize,
     seen: BTreeMap<usize, Seen>,
     floats: BTreeMap<usize, BTreeSet<usize>>,
-    integers: &BTreeSet<usize>,
 ) -> BTreeMap<usize, String> {
     let mut types: BTreeMap<usize, String> = seen
         .into_iter()
         .filter(|(_, s)| s.addressed)
         .map(|(p, s)| (p, pointee_type(&s.widths, &s.offsets, s.walk).to_owned()))
         .collect();
-    for (p, widths) in floats.into_iter().filter(|(p, _)| !integers.contains(p)) {
+    for (p, widths) in floats {
         let ty = match widths.into_iter().collect::<Vec<_>>().as_slice() {
             [4] => "float",
             [8] => "double",
