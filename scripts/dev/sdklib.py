@@ -293,6 +293,7 @@ WORD_TYPEDEFS = {
     "UINT_PTR": "word",
     "DWORD_PTR": "word",
     "SIZE_T": "word",
+    "KSPIN_LOCK_QUEUE_NUMBER": "word",
     "size_t": "word",
     "uintptr_t": "word",
     "LONG_PTR": "sword",

@@ -50,6 +50,22 @@ fn a_fastcall_import_takes_its_parameters_in_registers() {
     }
 }
 
+/// The queue number of a spin lock is an `enum` of four bytes on a 32-bit
+/// target, so it passes in `ecx`.
+#[test]
+fn a_queued_spin_lock_takes_its_number_in_a_register() {
+    let code = [
+        0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx,7
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let p = imports("ntoskrnl.exe!KeAcquireQueuedSpinLock", &code);
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("KeAcquireQueuedSpinLock(7)"), "{text}");
+    assert!(text.contains("return a1;"), "{text}");
+}
+
 /// A 64-bit parameter takes two stack words, which the callee pops, so the word
 /// read after the call is the function's own argument.
 #[test]
