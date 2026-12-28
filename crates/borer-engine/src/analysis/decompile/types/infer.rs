@@ -574,16 +574,17 @@ pub(super) fn narrowed_words(lines: &mut [String]) -> Vec<(String, &'static str)
 ///
 /// Addition and subtraction by a constant propagate carries only from low
 /// bits to high bits, so the masked sum depends only on the low `mask`
-/// bits of `name`.
+/// bits of `name`. The mask is over the sum only where nothing but an integer
+/// cast binds the parentheses first ([`starts_operand`]): `f(name + k) & mask`
+/// cuts what the call returns.
 ///
 /// # Arguments
 ///
 /// * `head` - The line up to `name`.
 /// * `tail` - The line after `name`.
 fn offset_mask_width(head: &str, tail: &str) -> Option<u8> {
-    if !head.ends_with('(') {
-        return None;
-    }
+    head.strip_suffix('(')
+        .filter(|before| starts_operand(before) || cast_before(before).is_some())?;
     let rest = tail
         .strip_prefix(" + ")
         .or_else(|| tail.strip_prefix(" - "))?;

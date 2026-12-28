@@ -763,6 +763,8 @@ fn a_mask_over_a_load_does_not_type_its_address() {
         ("v = *(uint8_t*)a1 & 0xff;", None),
         ("v = (uint8_t)a1->field_0x8;", None),
         ("v = (a1 + 4) & 0xffff;", Some("uint16_t")),
+        ("v = (uint32_t)(a1 + 4) & 0xffff;", Some("uint16_t")),
+        ("v = f(a1 + 4) & 0xffff;", None),
     ] {
         let text = lines(line);
         assert_eq!(
