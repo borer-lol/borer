@@ -4,7 +4,7 @@
 use borer_engine::analysis::Analysis;
 use borer_engine::program::Arch;
 
-use crate::decompiled::{program64, replays_clean, runs_agree};
+use crate::decompiled::{program64, program64_with_data, replays_clean, runs_agree};
 use crate::raw;
 use crate::values::overlaps::{lifted, lifted_words, ordered};
 
@@ -493,4 +493,33 @@ fn an_atomic_that_stores_a_frame_address_hands_it_out() {
         ordered(&text, "local_8 = a1;", " = 5;");
         assert!(text.contains("return local_8;"), "{text}");
     }
+}
+
+/// A string compare reads its pointer from what the local held before the
+/// local's own store is written out, though no later instruction reads the
+/// register.
+#[test]
+fn a_string_compare_keeps_the_pointer_it_read_through_a_handed_out_address() {
+    let code = [
+        0x56, // ASM: push rsi
+        0x57, // ASM: push rdi
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x38, // ASM: mov [rsp+0x38],rax
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0x48, 0x8b, 0x30, // ASM: mov rsi,[rax]
+        0x48, 0x89, 0x54, 0x24, 0x30, // ASM: mov [rsp+0x30],rdx
+        0x48, 0x8d, 0x3d, 0xde, 0x0f, 0x00, 0x00, // ASM: lea rdi,[0x140002000]
+        0xb9, 0x06, 0x00, 0x00, 0x00, // ASM: mov ecx,6
+        0xf3, 0xa6, // ASM: repe cmpsb
+        0x0f, 0x94, 0xc0, // ASM: sete al
+        0x0f, 0xb6, 0xc0, // ASM: movzx eax,al
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0x5f, // ASM: pop rdi
+        0x5e, // ASM: pop rsi
+        0xc3, // ASM: ret
+    ];
+    let text = lifted(&program64_with_data(&code, b"hello\0"), ENTRY);
+    ordered(&text, "rsi = ", "local_20 = a2;");
+    ordered(&text, "local_20 = a2;", "strcmp(rsi, \"hello\")");
 }

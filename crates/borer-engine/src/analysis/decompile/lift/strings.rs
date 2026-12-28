@@ -24,8 +24,11 @@ impl Exec<'_, '_> {
     /// * `instr` - The `repe cmpsb`.
     /// * `count` - The constant count ([`Exec::string_count`]).
     pub(super) fn compare_strings(&mut self, instr: &Instruction, count: u64) {
-        self.settle_reads(instr);
         let (rsi, rdi, rcx) = self.string_registers();
+        let read = [rsi, rdi, rcx].map(|r| self.canon(r));
+        let kept = self.keep_reads(read);
+        self.settle_reads(instr);
+        self.release_reads(&kept);
         let (a, b) = (self.reg_read(rsi), self.reg_read(rdi));
         let t = self.fresh_tmp(Ty::U32);
         emit_line!(self, {
@@ -54,8 +57,7 @@ impl Exec<'_, '_> {
             }
         });
         self.record(EffectKind::Unmodeled);
-        for r in [rsi, rdi, rcx] {
-            let k = self.canon(r);
+        for k in read {
             self.clobber(k);
         }
         self.flags = Flags::Truth(Expr::Var(t), Cc(ConditionCode::ne));
