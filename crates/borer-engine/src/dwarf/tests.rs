@@ -11,7 +11,7 @@ fn read_in(info: &[u8], abbrev: &[u8], strings: &Strings<'_>) -> super::Debug {
         abbrev,
         strings,
         X64_PUSHED,
-        &mut super::Text::new(strings, info.len()),
+        &mut super::Text::new(strings, info.len() + abbrev.len()),
     )
 }
 
@@ -1089,17 +1089,22 @@ fn a_shared_abbreviation_table_is_parsed_once() {
         abbrev.extend_from_slice(&[0x2e, 0x00, 0x03, 0x08, 0x11, 0x01, 0x00, 0x00]);
     }
     abbrev.push(0);
+    let strings = Strings {
+        text: &[],
+        lines: &[],
+    };
+    let mut text = super::Text::new(&strings, 16 * abbrev.len());
     let mut tables = super::Abbrevs::new(&abbrev);
-    let first = tables.at(0).expect("the table parses");
+    let first = tables.at(0, &mut text).expect("the table parses");
     assert_eq!(first.len(), entries);
     let left = tables.left;
     for _ in 0..1000 {
-        assert!(tables.at(0).is_some());
+        assert!(tables.at(0, &mut text).is_some());
     }
     assert_eq!(tables.left, left, "a second unit parses nothing again");
     let mut parsed = 0usize;
     for offset in (1..abbrev.len()).step_by(3) {
-        parsed += tables.at(offset).map_or(0, |t| t.len());
+        parsed += tables.at(offset, &mut text).map_or(0, |t| t.len());
     }
     assert!(
         parsed <= 2 * entries,
@@ -1115,10 +1120,6 @@ fn a_shared_abbreviation_table_is_parsed_once() {
     for _ in 0..4000 {
         info.extend_from_slice(&unit(&die));
     }
-    let strings = Strings {
-        text: &[],
-        lines: &[],
-    };
     let found = read_in(&info, &abbrev, &strings).subprograms;
     assert_eq!(found.len(), 1, "every unit names f at one address");
 }
