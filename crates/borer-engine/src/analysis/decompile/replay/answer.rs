@@ -49,7 +49,7 @@ pub(crate) fn check_answer(
 /// [`check_answer`] of a decompilation the caller already holds, with the
 /// witness its lift kept.
 ///
-/// The check runs with a decompile's stack ([`stack::roomy`]): a block that
+/// The check runs with a decompile's stack ([`stack::roomy_check`]): a block that
 /// writes one register over and over gives the proof values as deep as the
 /// block is long, which it walks by recursion.
 ///
@@ -65,6 +65,10 @@ pub(crate) fn check_answer(
 /// # Returns
 ///
 /// As [`check_answer`].
+///
+/// # Panics
+///
+/// When the check does, so a check that failed never reads as `None`.
 pub(in crate::analysis::decompile) fn check_decompiled(
     program: &Program,
     analysis: &Analysis,
@@ -74,7 +78,7 @@ pub(in crate::analysis::decompile) fn check_decompiled(
     w: Box<Witness>,
 ) -> Option<TextCheck> {
     let isa = program.arch.isa()?;
-    stack::roomy(move || {
+    stack::roomy_check(move || {
         let witnessed = (d, &*w);
         match isa {
             Isa::X86 { .. } => check_in::<arch::X86>(program, analysis, overlay, entry, witnessed),

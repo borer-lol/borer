@@ -396,7 +396,7 @@ pub fn recheck_block(
         block,
         trials: recheck_states(trials),
     };
-    let mut record = stack::roomy(|| match program.arch.isa()? {
+    let mut record = stack::roomy_check(|| match program.arch.isa()? {
         Isa::X86 { .. } => recheck_in::<arch::X86>(program, analysis, overlay, entry, seed, asked),
         Isa::A64 => recheck_in::<arch::A64>(program, analysis, overlay, entry, seed, asked),
         Isa::A32 => recheck_in::<arch::A32>(program, analysis, overlay, entry, seed, asked),

@@ -17,22 +17,52 @@ thread_local! {
 ///
 /// # Arguments
 ///
-/// * `f` - The decompile.
+/// * `_stack` - The stack bytes asked for.
+/// * `f` - The work.
 ///
 /// # Returns
 ///
 /// What `f` returned.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn roomy<T: Send>(f: impl FnOnce() -> Option<T> + Send) -> Option<T> {
-    f()
+fn attempt<T: Send>(_stack: usize, f: impl FnOnce() -> T + Send) -> Option<std::thread::Result<T>> {
+    Some(Ok(f()))
 }
 
-/// Runs a decompile with [`DECOMPILE_STACK`] bytes of stack: in place on a
-/// thread that has that room and runs no decompile, else on a thread of its
-/// own, which notes its reads into the caller's build.
+/// Runs `f` in place on a thread that has [`DECOMPILE_STACK`] bytes of stack
+/// and runs no decompile, else on a thread of its own, which notes its reads
+/// into the caller's build.
 ///
 /// PERF: a thread of its own for each function of a sweep cost a tenth of
 /// a millisecond to make and join, so a sweep's workers lend theirs.
+///
+/// # Arguments
+///
+/// * `stack` - The stack bytes of a thread made for `f`.
+/// * `f` - The work.
+///
+/// # Returns
+///
+/// What `f` returned or panicked with; `None` when no thread could be made,
+/// so `f` did not run.
+#[cfg(not(target_arch = "wasm32"))]
+fn attempt<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> Option<std::thread::Result<T>> {
+    if ROOMY.replace(false) {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        ROOMY.set(true);
+        return Some(out);
+    }
+    crate::analysis::reads::Handle::scope(|here| {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new()
+                .stack_size(stack)
+                .spawn_scoped(scope, || here.clone().enter(f))
+                .ok()?;
+            Some(thread.join())
+        })
+    })
+}
+
+/// Runs a decompile with [`DECOMPILE_STACK`] bytes of stack.
 ///
 /// # Arguments
 ///
@@ -42,24 +72,51 @@ pub(super) fn roomy<T: Send>(f: impl FnOnce() -> Option<T> + Send) -> Option<T> 
 ///
 /// What `f` returned; `None` when it panicked, as a thread of its own
 /// would have ended, or when no thread could be made.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn roomy<T: Send>(f: impl FnOnce() -> Option<T> + Send) -> Option<T> {
-    if ROOMY.replace(false) {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        ROOMY.set(true);
-        return out.ok().flatten();
+    attempt(DECOMPILE_STACK, f)?.ok().flatten()
+}
+
+/// Runs a check of a text with [`DECOMPILE_STACK`] bytes of stack, and never
+/// gives `None` for a check that failed: its callers read `None` as nothing
+/// to check.
+///
+/// # Arguments
+///
+/// * `check` - The check.
+///
+/// # Returns
+///
+/// What `check` returned.
+///
+/// # Panics
+///
+/// When `check` does, with its own payload.
+pub(super) fn roomy_check<T: Send>(check: impl FnOnce() -> Option<T> + Send) -> Option<T> {
+    check_on(DECOMPILE_STACK, check)
+}
+
+/// [`roomy_check`] with `stack` bytes asked for: where no thread can have
+/// them, the check runs on the caller's stack.
+///
+/// # Arguments
+///
+/// * `stack` - The stack bytes of a thread made for the check.
+/// * `check` - The check.
+///
+/// # Returns
+///
+/// What `check` returned.
+///
+/// # Panics
+///
+/// When `check` does, with its own payload.
+fn check_on<T: Send>(stack: usize, check: impl FnOnce() -> Option<T> + Send) -> Option<T> {
+    let mut unrun = Some(check);
+    match attempt(stack, || unrun.take().and_then(|check| check())) {
+        Some(Ok(found)) => found,
+        Some(Err(panic)) => std::panic::resume_unwind(panic),
+        None => unrun.take().and_then(|check| check()),
     }
-    crate::analysis::reads::Handle::scope(|here| {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(DECOMPILE_STACK)
-                .spawn_scoped(scope, || here.clone().enter(f))
-                .ok()?
-                .join()
-                .ok()
-                .flatten()
-        })
-    })
 }
 
 /// Spawns a worker of a sweep on `scope` with [`DECOMPILE_STACK`] bytes of
@@ -132,6 +189,40 @@ mod tests {
             let got = super::super::render_all(&p, &a, &o, &batch, render);
             assert_eq!(got, want, "a batch of {}", batch.len());
         }
+    }
+
+    /// A check that panics ends its caller with its own message, on a thread
+    /// made for it and on a worker, which still has its stack to lend after.
+    ///
+    /// # Panics
+    ///
+    /// When the panic is lost, or the worker keeps no stack to lend.
+    #[test]
+    fn a_check_that_panics_is_no_check_without_a_finding() {
+        for worker in [false, true] {
+            let ended = std::thread::spawn(move || {
+                super::ROOMY.set(worker);
+                let failed = std::panic::catch_unwind(|| {
+                    super::roomy_check(|| -> Option<u64> { panic!("the check failed") })
+                });
+                let said = failed.map_err(|p| p.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+                (said, super::ROOMY.get())
+            });
+            let said = Err(Some("the check failed".to_owned()));
+            assert_eq!(ended.join().expect("caught"), (said, worker));
+        }
+    }
+
+    /// A check no thread can be made for runs on the caller's.
+    ///
+    /// # Panics
+    ///
+    /// When it does not run, or runs on another thread.
+    #[test]
+    fn a_check_without_a_thread_runs_on_the_callers() {
+        let here = || Some(std::thread::current().id());
+        assert_eq!(super::check_on(usize::MAX / 2, here), here());
+        assert_ne!(super::roomy_check(here), here());
     }
 
     /// Renders an entry as whether it ran on a thread with a decompile's
