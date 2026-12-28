@@ -8,8 +8,7 @@ use super::super::blame::BLAME_STEPS;
 use super::super::held::{with_half, with_shift};
 use super::super::vectors::{Drawn, cut};
 use super::super::{
-    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, lay_out,
-    run_machine,
+    Arg, End, Kind, Shared, Signature, Verdict, args_shown, buffer_base, judge, run_machine,
 };
 use super::generate::{ENTRY, Function, INPUTS, Target, draw_inputs};
 use crate::analysis::decompile::interp::{Mode, Undefined};
@@ -283,7 +282,7 @@ fn judged(
     input: &[Arg],
 ) -> (Verdict, BTreeSet<Family>) {
     let silent = |why: &str| (Verdict::Unchecked(None, why.to_owned()), BTreeSet::new());
-    let layout = lay_out(buffer_base(p, input.len()), input);
+    let layout = shared.lay_out(buffer_base(p, input.len()), input);
     let ret = shared.sig.as_ref().ok().and_then(Signature::return_kind);
     let machine = run_machine(p, a, ENTRY, shared, ret, input, &layout, BLAME_STEPS, false);
     let run = match &shared.script {
@@ -358,7 +357,7 @@ fn narrows(
         return false;
     }
     inputs.iter().any(|input| {
-        let layout = lay_out(buffer_base(p, input.len()), input);
+        let layout = shared.lay_out(buffer_base(p, input.len()), input);
         let run = run_machine(
             p,
             a,

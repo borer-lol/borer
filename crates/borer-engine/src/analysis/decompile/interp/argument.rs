@@ -130,6 +130,46 @@ impl Script<'_> {
         self
     }
 
+    /// Clears the copies of the sign above the 32 bits of an input, where the
+    /// text hands the bare parameter to a function it leaves undeclared.
+    ///
+    /// A signed input is given widened to 64 bits, and no instruction did that. A
+    /// callee the binary hands the register on to would see bits C hands to none.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The argument values, in order.
+    pub(crate) fn clear_copied_signs(&self, args: &mut [u64]) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let mut clear = |name: &str| {
+            let mut params = self.sig.params.iter();
+            let at = params.position(|(param, ty)| param == name && is_narrow(*ty));
+            if let Some(value) = at.and_then(|at| args.get_mut(at))
+                && sext(*value, 32) == *value
+            {
+                *value &= mask(32);
+            }
+        };
+        for e in self.ops.iter().filter_map(|op| op.step.expression()) {
+            visit(e, &mut |e| {
+                if let Ast::Call(callee, handed) = e
+                    && let Ast::Name(name) = &**callee
+                    && let Some(call) = open.call(name, |at| handed.get(at))
+                {
+                    for (place, argument) in handed.iter().enumerate() {
+                        if let Ast::Name(name) = argument
+                            && call.of(place) == Reads::Undeclared
+                        {
+                            clear(name);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// The type C gives an expression, read off the text without running
     /// it: what a conditional's arms convert to before one is picked.
     ///

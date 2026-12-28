@@ -226,6 +226,33 @@ fn a_negative_constant_that_reaches_an_import_agrees_with_a_note() {
     }
 }
 
+/// A parameter handed on as it came agrees for a negative input, given widened to
+/// 64 bits, and still differs where the binary extends its sign.
+///
+/// # Panics
+///
+/// When a verdict is another.
+#[test]
+fn a_parameter_handed_on_as_it_came_is_not_held_to_the_input_s_sign() {
+    let whole = 5_u64.wrapping_neg();
+    let bare = vec![0xe9, 0x3b, 0x00, 0x00, 0x00]; // ASM: jmp 0x1040
+    let extended = vec![
+        0x48, 0x63, 0xd2, // ASM: movsxd rdx,edx
+        0xe9, 0x38, 0x00, 0x00, 0x00, // ASM: jmp 0x1040
+    ];
+    let mut o = Overlay::default();
+    o.names.insert(0x1040, "_g".to_owned());
+    for (mut code, agrees) in [(bare, true), (extended, false)] {
+        code.resize(0x40, 0xcc); // ASM: int3
+        code.extend([0x48, 0x89, 0xd0, 0xc3]); // ASM: mov rax,rdx; ret
+        let text = "// signature: int64_t f(int a1, int a2)\n\nreturn _g(a1, a2);\n";
+        let input = [Arg::Int(1), Arg::Int(whole)];
+        let verdict = ran(&Program::raw_x64(&code), &o, text, &input).verdict;
+        assert_eq!(verdict == Verdict::Agrees, agrees, "{verdict:?}");
+        assert_eq!(matches!(verdict, Verdict::Differs(..)), !agrees);
+    }
+}
+
 /// A sign extension the text drops is a difference where the unit declares the
 /// callee nowhere and its code reads 64 bits, for its name or for two counts.
 ///
