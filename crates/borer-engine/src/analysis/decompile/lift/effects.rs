@@ -301,7 +301,7 @@ pub(super) fn prototype_source<'a>(
     let format = program.format;
     let raw = import_raw(analysis, names, reached);
     let base = raw.map(crate::analysis::bare_name).and_then(|name| {
-        msvc_prototype(name)
+        msvc_prototype(name, bitness)
             .or_else(|| declared(name, bitness))
             .or_else(|| {
                 crate::analysis::typelib::declared(name, format)

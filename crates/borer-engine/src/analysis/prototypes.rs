@@ -45,8 +45,8 @@ pub enum Pops {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prototype {
     /// Declared parameters, `this` excluded; a variadic tail is not counted.
-    /// From the table on a 32-bit target, the stack words they take: a
-    /// `double` or a `LARGE_INTEGER` passed by value takes two.
+    /// On a 32-bit target, the words they take: a `double` or a
+    /// `LARGE_INTEGER` passed by value takes two.
     pub params: u8,
     /// The callee takes `this` first: in `ecx` on a 32-bit `__thiscall`, in
     /// the first argument register of a 64-bit method.
@@ -55,8 +55,7 @@ pub struct Prototype {
     /// `ecx` and `edx`, `this` not counted.
     pub registers: u8,
     /// Whether the stack words of a 32-bit call are certain: no class passes
-    /// or comes back by value, whose size nothing here states, and no mangled
-    /// name lists a parameter of two words, which it counts as one.
+    /// or comes back by value, whose size nothing here states.
     pub sized: bool,
     /// Who pops its stack arguments on return.
     pub pops: Pops,
@@ -129,14 +128,18 @@ pub(crate) fn fastcall_registers(fits: impl Iterator<Item = bool>, this: bool) -
 
 /// Reads an import's prototype from its MSVC-mangled name.
 ///
+/// A callee that pops a class passed by value pops [`Pops::Unstated`] words,
+/// since the name does not say how many the class takes.
+///
 /// # Arguments
 ///
 /// * `name` - The bare import name, without its `dll!` prefix.
+/// * `bitness` - 32 or 64: what [`Prototype::params`] counts.
 ///
 /// # Returns
 ///
 /// The prototype, or `None` when the name is not an MSVC-mangled function.
-pub fn msvc_prototype(name: &str) -> Option<Prototype> {
+pub fn msvc_prototype(name: &str, bitness: u32) -> Option<Prototype> {
     if !name.starts_with('?') {
         return None;
     }
@@ -157,23 +160,21 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
         .iter()
         .filter(|t| !matches!(t, Type::Void(_) | Type::VarArgs | Type::EmptyParameterPack))
         .collect();
-    let one_word = |t: &Type<'_>| {
-        !matches!(
+    let by_value = |t: &Type<'_>| {
+        matches!(
             t,
-            Type::Class(..)
-                | Type::Struct(..)
-                | Type::Union(..)
-                | Type::Alias(..)
-                | Type::Int64(_)
-                | Type::Uint64(_)
-                | Type::Int128(_)
-                | Type::Uint128(_)
-                | Type::Double(_)
-                | Type::Ldouble(_)
+            Type::Class(..) | Type::Struct(..) | Type::Union(..) | Type::Alias(..)
         )
     };
+    let two_words = |t: &Type<'_>| {
+        matches!(
+            t,
+            Type::Int64(_) | Type::Uint64(_) | Type::Double(_) | Type::Ldouble(_)
+        )
+    };
+    let unsized_class = fixed.iter().any(|t| by_value(t));
     let registers = if conv == CallingConv::Fastcall {
-        let fits = |t: &&Type<'_>| one_word(t) && !matches!(t, Type::Float(_));
+        let fits = |t: &&Type<'_>| !by_value(t) && !two_words(t) && !matches!(t, Type::Float(_));
         fastcall_registers(fixed.iter().map(fits), this)
     } else {
         0
@@ -186,11 +187,13 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
     };
     let singles = mask(|t| matches!(t, Type::Float(_)));
     let floats = singles | mask(|t| matches!(t, Type::Double(_) | Type::Ldouble(_)));
+    let second_words = fixed.iter().filter(|t| bitness == 32 && two_words(t));
+    let words = fixed.len() + second_words.count();
     Some(Prototype {
-        params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
+        params: u8::try_from(words).unwrap_or(u8::MAX),
         this,
         registers,
-        sized: !hidden_return && fixed.iter().all(|t| one_word(t)),
+        sized: !hidden_return && !unsized_class,
         pops: if matches!(
             conv,
             CallingConv::Thiscall
@@ -198,7 +201,11 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
                 | CallingConv::Fastcall
                 | CallingConv::Pascal
         ) {
-            Pops::Callee
+            if unsized_class {
+                Pops::Unstated
+            } else {
+                Pops::Callee
+            }
         } else {
             Pops::Caller
         },
@@ -435,44 +442,47 @@ mod tests {
             })
         };
         assert_eq!(
-            msvc_prototype("?m@C@@QEAAXN@Z").map(|p| (p.params, p.this, p.floats)),
+            msvc_prototype("?m@C@@QEAAXN@Z", 64).map(|p| (p.params, p.this, p.floats)),
             Some((1, true, 1))
         );
         assert_eq!(
-            msvc_prototype("?m@C@@QEAAXNM@Z").map(|p| (p.floats, p.singles)),
+            msvc_prototype("?m@C@@QEAAXNM@Z", 64).map(|p| (p.floats, p.singles)),
             Some((0b11, 0b10))
         );
         assert_eq!(
-            msvc_prototype("?f@@YAXHZZ").map(|p| (p.params, p.variadic)),
+            msvc_prototype("?f@@YAXHZZ", 32).map(|p| (p.params, p.variadic)),
             Some((1, true))
         );
         assert_eq!(
-            msvc_prototype("?bar@@YGXHH@Z"),
+            msvc_prototype("?bar@@YGXHH@Z", 32),
             proto(2, false, true, false)
         );
         assert_eq!(
-            msvc_prototype("?bar@@YAXHH@Z"),
+            msvc_prototype("?bar@@YAXHH@Z", 32),
             proto(2, false, false, false)
         );
-        assert_eq!(msvc_prototype("?m@C@@QAEXH@Z"), proto(1, true, true, false));
         assert_eq!(
-            msvc_prototype("??0QString@@QAE@XZ"),
+            msvc_prototype("?m@C@@QAEXH@Z", 32),
+            proto(1, true, true, false)
+        );
+        assert_eq!(
+            msvc_prototype("??0QString@@QAE@XZ", 32),
             proto(0, true, true, false)
         );
         assert_eq!(
-            msvc_prototype("?toString@QVariant@@QBE?AVQString@@XZ"),
+            msvc_prototype("?toString@QVariant@@QBE?AVQString@@XZ", 32),
             proto(0, true, true, true)
         );
         assert_eq!(
-            msvc_prototype("?data@QString@@QAEPAVQChar@@XZ"),
+            msvc_prototype("?data@QString@@QAEPAVQChar@@XZ", 32),
             proto(0, true, true, false)
         );
         assert_eq!(
-            msvc_prototype("?toString@QVariant@@QBE?AVQString@@XZ").map(|p| p.stack_params()),
+            msvc_prototype("?toString@QVariant@@QBE?AVQString@@XZ", 32).map(|p| p.stack_params()),
             Some(1)
         );
-        assert_eq!(msvc_prototype("?x@@3HA"), None);
-        assert_eq!(msvc_prototype("CreateFileW"), None);
+        assert_eq!(msvc_prototype("?x@@3HA", 32), None);
+        assert_eq!(msvc_prototype("CreateFileW", 32), None);
     }
 
     /// A 32-bit `__fastcall` takes its first two parameters of one word in
@@ -483,27 +493,45 @@ mod tests {
             ("?baz@@YIHH@Z", 1, 0, 1),
             ("?baz@@YIHHHH@Z", 2, 1, 3),
             ("?baz@@YIHMHH@Z", 2, 1, 3),
+            ("?baz@@YIH_JH@Z", 1, 2, 3),
             ("?m@C@@QAIHHH@Z", 2, 1, 3),
             ("?bar@@YGHHH@Z", 0, 2, 2),
         ] {
-            let p = msvc_prototype(name).expect(name);
+            let p = msvc_prototype(name, 32).expect(name);
             let counted = (p.register_params(), p.stack_params(), p.arguments(32));
             assert_eq!(counted, (registers, stack, arguments), "{name}");
         }
     }
 
-    /// The stack words of a class by value, given or returned, and of a
-    /// parameter of two words are not certain.
+    /// The stack words of a class by value, given or returned, are not certain,
+    /// and what a callee pops of one it is given is not stated.
     #[test]
     fn a_mangled_name_tells_whether_its_stack_words_are_certain() {
-        for (name, sized) in [
-            ("?bar@@YGHHH@Z", true),
-            ("?bar@@YGHHPAUtag@@@Z", true),
-            ("?bar@@YGHHUtag@@@Z", false),
-            ("?get@@YG?AUP@@H@Z", false),
-            ("?bar@@YGHN@Z", false),
+        for (name, sized, pops) in [
+            ("?bar@@YGHHH@Z", true, Pops::Callee),
+            ("?bar@@YGHHPAUtag@@@Z", true, Pops::Callee),
+            ("?bar@@YGHHUtag@@@Z", false, Pops::Unstated),
+            ("?bar@@YAHHUtag@@@Z", false, Pops::Caller),
+            ("?get@@YG?AUP@@H@Z", false, Pops::Callee),
+            ("?bar@@YGHN@Z", true, Pops::Callee),
         ] {
-            assert_eq!(msvc_prototype(name).map(|p| p.sized), Some(sized), "{name}");
+            let p = msvc_prototype(name, 32).expect(name);
+            assert_eq!((p.sized, p.pops), (sized, pops), "{name}");
+        }
+    }
+
+    /// A 64-bit integer and a `double` take two stack words on a 32-bit target
+    /// and one position on a 64-bit one.
+    #[test]
+    fn a_mangled_name_counts_two_words_for_eight_bytes() {
+        for name in [
+            "?bar@@YGHN@Z",
+            "?bar@@YGHO@Z",
+            "?bar@@YGH_J@Z",
+            "?bar@@YGH_K@Z",
+        ] {
+            let params = |bitness| msvc_prototype(name, bitness).map(|p| p.params);
+            assert_eq!((params(32), params(64)), (Some(2), Some(1)), "{name}");
         }
     }
 
