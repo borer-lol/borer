@@ -204,6 +204,41 @@ fn a_compare_of_a_frame_load_is_taken_before_the_slot_it_reads_is_written() {
     runs_agree(&p, 0x1_4000_1000);
 }
 
+/// A second branch on a compare of a frame load does not read the frame after
+/// the slot it may read was written.
+///
+/// `cmp rax,r9; je; jl` tests one compare in two blocks, and
+/// `mov [rsp+0x14],r8d` is written out at the end of the first. For `ecx` of 1,
+/// `edx` of 6, `r8d` of 100 and `r9` of 10 the binary returns 9, and the text
+/// whose second test loaded `[rsp+0x14]` again returned 7.
+///
+/// # Panics
+///
+/// When the text disagrees with its binary.
+#[test]
+fn a_second_branch_on_a_frame_load_reads_what_the_compare_read() {
+    let p = program64(&[
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xd1, 0xea, // ASM: shr edx,1
+        0x89, 0x54, 0x24, 0x10, // ASM: mov [rsp+0x10],edx
+        0x89, 0x54, 0x24, 0x14, // ASM: mov [rsp+0x14],edx
+        0x83, 0xe1, 0x01, // ASM: and ecx,1
+        0x48, 0x63, 0x44, 0x8c, 0x10, // ASM: movsxd rax,[rsp+rcx*4+0x10]
+        0x44, 0x89, 0x44, 0x24, 0x14, // ASM: mov [rsp+0x14],r8d
+        0x4c, 0x39, 0xc8, // ASM: cmp rax,r9
+        0x74, 0x0a, // ASM: je +0xa
+        0x7c, 0x11, // ASM: jl +0x11
+        0xc7, 0x44, 0x24, 0x14, 0x07, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x14],7
+        0x8b, 0x44, 0x24, 0x14, // ASM: mov eax,[rsp+0x14]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+        0xb8, 0x09, 0x00, 0x00, 0x00, // ASM: mov eax,9
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    runs_agree(&p, 0x1_4000_1000);
+}
+
 /// A switch on a register compared at 32 bits reads the name of the
 /// register that keeps its low dword.
 ///

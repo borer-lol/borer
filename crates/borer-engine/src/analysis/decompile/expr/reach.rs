@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{Expr, Key, Op, Ty, UnOp, known_bits, min_opt};
+use super::{Expr, Flags, Key, Op, Ty, UnOp, known_bits, min_opt};
 
 /// One read of the stack frame ([`Expr::reads_frame`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +155,19 @@ impl FramePointers {
         if self.holds(k) {
             Arc::make_mut(&mut self.0).remove(&k);
         }
+    }
+}
+
+impl Flags {
+    /// Tells whether any operand may read text variable `k`
+    /// ([`Expr::may_read`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The variable.
+    /// * `held` - The variables that hold a frame address.
+    pub(in crate::analysis::decompile) fn may_read(&self, k: Key, held: &FramePointers) -> bool {
+        self.any_operand(&|e| e.may_read(k, held))
     }
 }
 

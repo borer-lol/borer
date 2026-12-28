@@ -703,7 +703,7 @@ fn exits<'e>(
         .collect()
 }
 
-/// Forgets variable `k` in an environment, including flags that read it.
+/// Forgets variable `k` in an environment, including flags that may read it.
 ///
 /// # Arguments
 ///
@@ -714,7 +714,7 @@ pub(super) fn drop_key(env: &mut Env, k: Key) {
     if let Key::Slot(o) = k {
         env.slot_bits.remove(&o);
     }
-    if env.flags.mentions(k) {
+    if env.flags.may_read(k, &env.pointers) {
         env.flags = Flags::Unknown;
     }
 }
@@ -741,7 +741,7 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 ///
 /// A variable the predecessor writes out as a phi holds its own text value
 /// in the block from then on, unless the value written is a stable constant
-/// the block carries as well. Flags that read it hold its text value before
+/// the block carries as well. Flags that may read it hold its text value before
 /// that write, constant or not, so they are unknown in the block. The
 /// predecessor writes out before such a variable every value of its own
 /// that reads it, and before those every value that reads one of them;
@@ -766,7 +766,7 @@ fn drop_values(env: &mut Env, gone: impl Fn(Key, &Expr) -> bool) {
 /// Every variable the predecessor assigns at its end: the phis and the
 /// values of its own it writes out before them.
 fn forget_assigned(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
-    if phis.iter().any(|&k| m.flags.mentions(k)) {
+    if phis.iter().any(|&k| m.flags.may_read(k, &m.pointers)) {
         m.flags = Flags::Unknown;
     }
     for &k in &phis {
@@ -1924,7 +1924,7 @@ mod tests {
     /// * `out` - The predecessor's OUT environment.
     /// * `phis` - The variables the predecessor writes out.
     fn forget_assigned_plain(m: &mut Env, out: &Env, phis: Vec<Key>) -> BTreeSet<Key> {
-        if phis.iter().any(|&k| m.flags.mentions(k)) {
+        if phis.iter().any(|&k| m.flags.may_read(k, &m.pointers)) {
             m.flags = Flags::Unknown;
         }
         let changed: Vec<Key> = phis
