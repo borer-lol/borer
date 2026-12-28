@@ -179,6 +179,18 @@ impl Env {
     }
 }
 
+/// Tells whether a value is a packed operation the text spells as vector code
+/// ([`crate::analysis::decompile::vector::packs`]), a lane read of one left
+/// out.
+///
+/// # Arguments
+///
+/// * `v` - The value.
+pub(super) fn spelled_vector(v: &Expr) -> bool {
+    matches!(v, Expr::Call(name, _)
+        if !name.starts_with("__lane_") && crate::analysis::decompile::vector::packs(name))
+}
+
 /// Whether `v` may still hold lanes above the low qword.
 ///
 /// A 128-bit load, a vector register this function has not narrowed, or a
@@ -194,7 +206,7 @@ fn keeps_vector(v: &Expr) -> bool {
         Expr::Var(Key::Reg(r)) => r.is_vector_register(),
         Expr::Var(Key::Param(_)) => true,
         Expr::Call(name, _) => {
-            (!name.starts_with("__lane_") && crate::analysis::decompile::vector::packs(name))
+            spelled_vector(v)
                 || matches!(
                     name.strip_prefix('v').unwrap_or(name),
                     "movss"
@@ -721,7 +733,9 @@ impl Exec<'_, '_> {
     ) -> Expr {
         self.note_float_read(instr, k, &v);
         let v = match v {
-            Expr::Cast(whole, Ty::U64, CastKind::Int(IntCast::Trunc)) if named_floats(&whole) => {
+            Expr::Cast(whole, Ty::U64, CastKind::Int(IntCast::Trunc))
+                if named_floats(&whole) || spelled_vector(&whole) =>
+            {
                 *whole
             }
             v => v,

@@ -2106,10 +2106,7 @@ fn scalar_lane(v: Expr, ty: Ty) -> Expr {
     if let Some(masked) = lane_of_mask(&v, ty) {
         return masked;
     }
-    if let Expr::Call(name, _) = &v
-        && !name.starts_with("__lane_")
-        && super::vector::packs(name)
-    {
+    if float::spelled_vector(&v) {
         return float::first_lane(v, ty.bits());
     }
     let want = ty.bits();

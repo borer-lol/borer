@@ -24,6 +24,16 @@ fn a_movq_of_a_named_vector_is_its_low_quadword() {
     let sum = ending(&[0xf2, 0x0f, 0x58, 0xca, 0x0f, 0x29, 0x09]);
     assert!(sum.contains(")[0] + a3"), "{sum}");
     assert!(!sum.contains("(uint64_t)sqrtps("), "{sum}");
+    let code = [
+        0x66, 0x0f, 0x58, 0x0a, // ASM: addpd xmm1,[rdx]
+        0xf3, 0x0f, 0x7e, 0xc9, // ASM: movq xmm1,xmm1
+        0xf2, 0x0f, 0x58, 0xca, // ASM: addsd xmm1,xmm2
+        0xf2, 0x0f, 0x11, 0x09, // ASM: movsd [rcx],xmm1
+        0xc3, // ASM: ret
+    ];
+    let spelled = decompiled(&program64(&code), 0x1_4000_1000);
+    assert!(spelled.contains(")[0] + a3"), "{spelled}");
+    assert!(!spelled.contains("(uint64_t)("), "{spelled}");
 }
 
 /// A shuffle by an immediate reads the upper lane it moves down, and a blend
