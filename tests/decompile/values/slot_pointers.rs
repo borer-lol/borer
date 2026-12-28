@@ -189,16 +189,70 @@ fn past_a_fill_of_a_pointer(fill: &[u8], callee: &[u8]) -> Vec<u8> {
 /// # Panics
 ///
 /// When it does not.
-#[expect(clippy::expect_used, reason = "a run that does not start is a failure")]
 fn returns_the_local_on(p: &Program, input: &str) {
     let text = lifted(p, 0x1_4000_1000);
     ordered(&text, "local_8 = 1;", " = 2;");
     assert!(text.contains("return local_8;"), "{text}");
+    agrees_on(p, input);
+}
+
+/// Checks that the text does on one input what the machine does.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `input` - The arguments, as [`run_tsv`] reads them.
+///
+/// # Panics
+///
+/// When it does not.
+#[expect(clippy::expect_used, reason = "a run that does not start is a failure")]
+fn agrees_on(p: &Program, input: &str) {
     let spec = format!("0x140001000/{input}");
     let runs = run_tsv(p, &Analysis::compute(p), &Overlay::default(), &spec).expect("runs");
     let row = runs.lines().find(|l| !l.starts_with('#'));
     let verdict = row.and_then(|l| l.split('\t').next_back());
-    assert_eq!(verdict, Some("agrees"), "{text}\n{runs}");
+    assert_eq!(verdict, Some("agrees"), "{runs}");
+}
+
+/// A pointer that is a local's address on one path and read from a slot on
+/// another may be what a copy left in the slot, chosen without a branch or
+/// with one.
+#[test]
+fn a_pointer_one_path_reads_from_a_slot_may_land_anywhere() {
+    let start = [
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x48, 0x89, 0x44, 0x24, 0x28, // ASM: mov [rsp+0x28],rax
+        0x48, 0x8d, 0x44, 0x24, 0x10, // ASM: lea rax,[rsp+0x10]
+        0x48, 0x89, 0x02, // ASM: mov [rdx],rax
+        0x48, 0x8d, 0x7c, 0x24, 0x28, // ASM: lea rdi,[rsp+0x28]
+        0x48, 0x89, 0xd6, // ASM: mov rsi,rdx
+        0x4c, 0x89, 0xc1, // ASM: mov rcx,r8
+        0xf3, 0xa4, // ASM: rep movsb
+        0x48, 0xc7, 0x44, 0x24, 0x10, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x10],1
+        0x48, 0x8d, 0x44, 0x24, 0x30, // ASM: lea rax,[rsp+0x30]
+        0x4d, 0x85, 0xc9, // ASM: test r9,r9
+    ];
+    let chosen = [0x48, 0x0f, 0x45, 0x44, 0x24, 0x28]; // ASM: cmovne rax,[rsp+0x28]
+    let branched = [
+        0x74, 0x05, // ASM: je 0x14000103b
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax,[rsp+0x28]
+    ];
+    let end = [
+        0x48, 0xc7, 0x00, 0x02, 0x00, 0x00, 0x00, // ASM: mov qword [rax],2
+        0x48, 0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, // ASM: mov qword [rdx],0
+        0x48, 0x8b, 0x44, 0x24, 0x10, // ASM: mov rax,[rsp+0x10]
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ];
+    for read in [&chosen[..], &branched] {
+        let p = program64(&[&start[..], read, &end].concat());
+        let text = lifted(&p, 0x1_4000_1000);
+        ordered(&text, "local_30 = 1;", " = 2;");
+        assert!(text.contains("return local_30;"), "{text}");
+        agrees_on(&p, "0,out:8,8,1");
+    }
 }
 
 /// A store on one path, or one whose index reaches the slot, may leave a number

@@ -249,6 +249,10 @@ impl FramePointers {
     /// Adds where a variable may point: on one more path, or at all once
     /// nothing is known of it ([`FramePointers::forget`]).
     ///
+    /// A register or a temporary one path read from a slot, and another gave an
+    /// address itself, may land anywhere: the slot may hold another address by
+    /// then.
+    ///
     /// # Arguments
     ///
     /// * `k` - The variable.
@@ -263,9 +267,13 @@ impl FramePointers {
             Key::Reg(_) | Key::Tmp(_) | Key::Slot(_) | Key::A64(_) | Key::A32(_) | Key::Rv(_) => {}
         }
         let held = self.get(k);
+        let alike =
+            |held: FramePointer| held.from_slot == at.from_slot || matches!(k, Key::Slot(_));
         let joined = held.map_or(at, |held| FramePointer {
             base: held.base.min(at.base),
-            floor: held.floor.zip(at.floor).map(|(a, b)| a.min(b)),
+            floor: (held.floor.zip(at.floor))
+                .filter(|_| alike(held))
+                .map(|(a, b)| a.min(b)),
             top: held.top.max(at.top),
             from_slot: held.from_slot || at.from_slot,
         });
@@ -775,7 +783,8 @@ impl Expr {
     /// and no further down than its bound from one it is subtracted from
     /// (`&local_8 - (a3 & 1) * 4`), and rounding takes at most the bits it
     /// clears off (`&local_8 & ~15`). A choice lands no lower than its
-    /// arms do, less one that is no frame address (`a2 ?: &local_58`).
+    /// arms do, less one that is no frame address (`a2 ?: &local_58`), unless
+    /// one arm alone was read from a slot ([`FramePointers::join`]).
     ///
     /// # Arguments
     ///
@@ -802,6 +811,11 @@ impl Expr {
                 at.frame_floor(held)?.checked_sub(cleared)
             }
             Expr::Ternary(_, a, b) => {
+                let read =
+                    [a, b].map(|arm| arm.frame_address(held).map(|_| arm.may_be_number(held)));
+                if matches!(read, [Some(a), Some(b)] if a != b) {
+                    return None;
+                }
                 let low = |arm: &Expr| {
                     if arm.never_frame() {
                         Some(None)

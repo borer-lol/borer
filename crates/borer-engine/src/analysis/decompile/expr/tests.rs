@@ -640,6 +640,40 @@ fn a_slot_that_holds_a_frame_address_points_there() {
     assert_eq!(loaded.frame_base(&held), None);
 }
 
+/// An address one path read from a slot, and another gave itself, has no
+/// floor, in a choice and in a variable, whichever comes first.
+///
+/// # Panics
+///
+/// When a floor is another.
+#[test]
+fn an_address_from_a_slot_and_a_direct_one_have_no_floor() {
+    let read = |at| Expr::deref(Expr::Sp(at), super::Ty::U64);
+    let mut held = super::reach::FramePointers::default();
+    for (slot, at) in [(-0x10, -0x20), (-0x18, -0x30)] {
+        held.join(Key::Slot(slot), held.of(&Expr::Sp(at)));
+    }
+    let direct = Expr::Sp(-0x28);
+    for (a, b, floor) in [
+        (&read(-0x10), &direct, None),
+        (&direct, &read(-0x10), None),
+        (&read(-0x10), &read(-0x18), Some(-0x30)),
+        (&direct, &Expr::Sp(-0x20), Some(-0x28)),
+    ] {
+        let cond = super::Cond {
+            cc: super::Cc(crate::isa::x86::ConditionCode::e),
+            flags: super::Flags::Unknown,
+        };
+        let choice = Expr::Ternary(Box::new(cond), Box::new(a.clone()), Box::new(b.clone()));
+        assert_eq!(choice.frame_floor(&held), floor, "{choice:?}");
+        let mut met = held.clone();
+        let copy = Key::Tmp(1);
+        met.join(copy, held.of(a));
+        met.join(copy, held.of(b));
+        assert_eq!(Expr::Var(copy).frame_floor(&met), floor, "{a:?} {b:?}");
+    }
+}
+
 /// An index of no known bound has no floor, yet starts at the array it is
 /// added to.
 ///
