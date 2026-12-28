@@ -301,3 +301,81 @@ fn a_word_bitfield_move_agrees_with_the_machine() {
         agrees(&[word, RET]);
     }
 }
+
+/// `cmp x0, x1`.
+const CMP: u32 = 0xeb01_001f;
+
+/// A select prints the condition its flags state for each code.
+///
+/// A signed and an unsigned order print the same condition, so the
+/// header's types are what tells them apart.
+#[test]
+fn a_select_states_its_condition() {
+    for (word, ty, condition) in [
+        (0x9a83_0040, "uint64_t", "a1 == a2"), // ASM: csel x0, x2, x3, eq
+        (0x9a83_1040, "uint64_t", "a1 != a2"), // ASM: csel x0, x2, x3, ne
+        (0x9a83_2040, "uint64_t", "a1 >= a2"), // ASM: csel x0, x2, x3, hs
+        (0x9a83_3040, "uint64_t", "a1 < a2"),  // ASM: csel x0, x2, x3, lo
+        (0x9a83_4040, "uint64_t", "(int64_t)(a1 - a2) < 0"), // ASM: csel x0, x2, x3, mi
+        (0x9a83_5040, "uint64_t", "(int64_t)(a1 - a2) >= 0"), // ASM: csel x0, x2, x3, pl
+        (0x9a83_8040, "uint64_t", "a1 > a2"),  // ASM: csel x0, x2, x3, hi
+        (0x9a83_9040, "uint64_t", "a1 <= a2"), // ASM: csel x0, x2, x3, ls
+        (0x9a83_a040, "int64_t", "a1 >= a2"),  // ASM: csel x0, x2, x3, ge
+        (0x9a83_b040, "int64_t", "a1 < a2"),   // ASM: csel x0, x2, x3, lt
+        (0x9a83_c040, "int64_t", "a1 > a2"),   // ASM: csel x0, x2, x3, gt
+        (0x9a83_d040, "int64_t", "a1 <= a2"),  // ASM: csel x0, x2, x3, le
+    ] {
+        states(&[(
+            &[CMP, word],
+            &[
+                format!("({ty} a1, {ty} a2, uint64_t a3, uint64_t a4)\n").as_str(),
+                format!("return ({condition} ? a3 : a4);").as_str(),
+            ],
+        )]);
+    }
+    for word in [
+        0x9a83_6040, // ASM: csel x0, x2, x3, vs
+        0x9a83_7040, // ASM: csel x0, x2, x3, vc
+    ] {
+        agrees(&[CMP, word, RET]);
+    }
+}
+
+/// The other selects change their second register, and a select of one and
+/// zero is the condition alone.
+#[test]
+fn a_select_states_what_it_does_to_its_second_register() {
+    states(&[
+        (
+            &[CMP, 0x9a83_0440], // ASM: csinc x0, x2, x3, eq
+            &["return (a1 == a2 ? a3 : a4 + 1);"],
+        ),
+        (
+            &[CMP, 0xda83_0040], // ASM: csinv x0, x2, x3, eq
+            &["return (a1 == a2 ? a3 : ~a4);"],
+        ),
+        (
+            &[CMP, 0xda83_0440], // ASM: csneg x0, x2, x3, eq
+            &["return (a1 == a2 ? a3 : -a4);"],
+        ),
+        (
+            &[CMP, 0x9a82_0440], // ASM: cinc x0, x2, ne
+            &["return (a1 == a2 ? a3 : a3 + 1);"],
+        ),
+        (
+            &[CMP, 0x9a9f_1040], // ASM: csel x0, x2, xzr, ne
+            &["return (a1 != a2 ? a3 : 0);"],
+        ),
+        // ASM: cset x0, eq
+        (&[CMP, 0x9a9f_17e0], &["return a1 == a2;"]),
+        // ASM: cset x0, hi
+        (&[CMP, 0x9a9f_97e0], &["return a1 > a2;"]),
+        (
+            &[
+                0xf27e_001f, // ASM: tst x0, #0x4
+                0x9a82_1020, // ASM: csel x0, x1, x2, ne
+            ],
+            &["return ((a1 & 4) != 0 ? a2 : a3);"],
+        ),
+    ]);
+}
