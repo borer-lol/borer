@@ -38,9 +38,12 @@
 use super::*;
 use crate::analysis::naming::split_name;
 use crate::analysis::schema::{result_type, signature_split};
+use crate::analysis::typelib;
 use crate::fxmap::FxHashSet;
 use crate::program::SymbolKind;
+use callees::{Callees, Open};
 use cir::{CTy, Item, Name, Proto};
+use format::Format;
 use helper::Helper;
 use lift::{Declared::Stated, declared_at, import_tables};
 use std::sync::{Arc, LazyLock};
@@ -327,6 +330,51 @@ fn callee_declarations(
         }
     }
     decls
+}
+
+/// Returns the callees of a text whose arguments no declaration the unit gives
+/// or the C library's headers have converts: a variadic one past its fixed
+/// parameters, and one that stays undeclared.
+///
+/// A callee is declared as [`callee_declarations`] does it, without the bodies
+/// it defines, which state the same parameters.
+///
+/// # Arguments
+///
+/// * `text` - The function, before its declarations.
+/// * `scope` - The image, the analysis, the names in force and the function.
+pub(super) fn unconverted(text: &str, scope: Subject<'_>) -> Callees {
+    let (program, analysis, overlay, entry) = scope;
+    let ix = index(program, analysis, overlay);
+    let own = expr::bare(&name_of(analysis, overlay, entry)).into_owned();
+    let imports = lift::LiftImports::default();
+    let mut counts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for call in text.lines().flat_map(callees::calls) {
+        counts.entry(call.name).or_default().push(call.args.len());
+    }
+    let mut open = BTreeMap::new();
+    for (name, counts) in counts {
+        crate::analysis::reads::note_name(name);
+        let known = ix.functions.contains_key(name) || ix.imports.contains_key(name);
+        if !known || name == own || Helper::parse(name).is_some() {
+            continue;
+        }
+        let declared = declaration(program, analysis, overlay, &ix, &imports, name, false)
+            .map(|d| d.proto)
+            .filter(|p| counts.iter().all(|n| takes(p, *n)));
+        let library = typelib::declared(name, program.format);
+        let (fixed, variadic) = match (declared, library) {
+            (Some(p), _) => (p.params.len(), p.variadic),
+            (None, Some(d)) => (d.params.len(), d.variadic),
+            (None, None) => (0, !LIBC_NAMES.contains(name)),
+        };
+        if variadic {
+            let format = library.filter(|d| d.params.len() == fixed);
+            let format = format.and_then(Format::of);
+            open.insert(name.to_owned(), Open { fixed, format });
+        }
+    }
+    Callees::new(program.format, open)
 }
 
 /// A table of function addresses the text indexes.
@@ -1866,6 +1914,17 @@ fn call_arities(text: &str, name: &str) -> Vec<usize> {
     out
 }
 
+/// Tells whether a prototype takes a count of arguments: as many as its
+/// parameters, or more for a variadic one.
+///
+/// # Arguments
+///
+/// * `p` - The prototype.
+/// * `n` - The count.
+fn takes(p: &Proto, n: usize) -> bool {
+    n == p.params.len() || p.variadic && n > p.params.len()
+}
+
 /// Tells whether every call of `name` in a text passes the arguments its
 /// prototype takes: as many, or more for a variadic one.
 ///
@@ -1883,7 +1942,7 @@ fn called_as_declared(
     name: &str,
     p: &Proto,
 ) -> bool {
-    let fits = |n: &usize| *n == p.params.len() || p.variadic && *n > p.params.len();
+    let fits = |n: &usize| takes(p, *n);
     if is_ident(name) {
         calls.get(name).is_none_or(|ns| ns.iter().all(fits))
     } else {

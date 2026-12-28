@@ -1,4 +1,5 @@
-//! Variadic functions: the System V register save area of a `va_list`.
+//! Variadic functions: the System V register save area of a `va_list`, and the
+//! width of what a caller passes to `...`.
 
 use crate::*;
 use borer_engine::analysis::decompile::checked_header;
@@ -507,4 +508,35 @@ fn an_entry_entered_again_keeps_the_branch() {
         loops_back: true,
         ..Shape::default()
     });
+}
+
+/// A 32-bit parameter handed to `printf` is cast to 64 bits where the format
+/// reads 64, and stays as it is where the format reads an `int`.
+///
+/// `mov edx,ecx` clears the upper half `%llu` reads. C hands over the 32 bits of
+/// a `uint32_t` and says nothing of the others.
+#[test]
+fn a_dword_a_format_reads_whole_is_zero_extended() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x89, 0xca, // ASM: mov edx,ecx
+        0x48, 0x8d, 0x0d, 0x03, 0x10, 0x00, 0x00, // ASM: lea rcx,[0x140002010]
+        0xff, 0x15, 0xed, 0x0f, 0x00, 0x00, // ASM: call [0x140002000]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    for (format, argument) in [
+        ("(%llu)", "(uint64_t)a1"),
+        ("%Iu", "(uint64_t)a1"),
+        ("%u", "a1"),
+        ("%lu", "a1"),
+    ] {
+        let mut data = vec![0; 0x10];
+        data.extend(format.bytes());
+        data.extend(b"\n\0");
+        let p = program64_with_imports(&code, &data, &[(0x1_4000_2000, "msvcrt.dll!printf")]);
+        let text = decompiled(&p, ENTRY);
+        let call = format!(r#"printf("{format}\n", {argument});"#);
+        assert!(text.contains(&call), "{call}: {text}");
+    }
 }

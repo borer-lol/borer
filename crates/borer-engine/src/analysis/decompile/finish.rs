@@ -154,6 +154,11 @@ pub(super) fn polish_skipping(
     let model = callers.map_or(unknown, |(program, _, overlay, _)| {
         DataModel::of(program, overlay)
     });
+    let open = unconverted(&text, word_bits, callers);
+    let model = DataModel {
+        callees: open.as_ref(),
+        ..model
+    };
     let text = skip.apply(Pass::SplitReturns, text, split_returns);
     let text = skip.apply(Pass::NameOwnFields, text, name_own_fields);
     let text = skip.apply(Pass::SourceFile, text, source_file);
@@ -237,7 +242,25 @@ pub(super) fn polish_skipping(
     let text = skip.apply(Pass::CallablePointers, text, |t| callable_pointers(t, word));
     let text = skip.apply(Pass::FloatBitCopies, text, float_bit_copies);
     let text = skip.apply(Pass::RefoldJumps, text, refold_jumps);
+    let formats = open.as_ref().is_some_and(callees::Callees::has_format);
+    let text = text.map_if(formats, |t| callees::widened(t, model));
     skip.apply(Pass::SpellFloatRelations, text, spell_float_relations)
+}
+
+/// Returns the callees no declaration converts for ([`unit::unconverted`]), or
+/// `None` where no pass asks for them.
+///
+/// 32-bit code passes words, and a text with no format has nothing to cast.
+///
+/// # Arguments
+///
+/// * `text` - The text as decompiled.
+/// * `word` - The machine word in bits.
+/// * `scope` - The image, the analysis, the names in force and the function.
+fn unconverted(text: &str, word: u8, scope: Option<Subject<'_>>) -> Option<callees::Callees> {
+    let asks = word == 64 && text.contains('%');
+    let scope = scope.filter(|_| asks)?;
+    Some(unit::unconverted(text, scope))
 }
 
 /// The `min` and `max` helpers' names the image already gives a function or

@@ -24,6 +24,7 @@ use super::masks::{is_argument, level_open, whole_value};
 use super::signature::{integer_params, parameter};
 use super::types::{is_declaration, needs_parens};
 use super::vars::is_var_name;
+use crate::program::BinaryFormat;
 
 /// The longest line read, in bytes: each mask of one values it again.
 pub(super) const LINE_MAX: usize = 4096;
@@ -170,6 +171,46 @@ impl<'p> Declared<'p> {
         self.stated(name, long).or_else(global).or_else(word)
     }
 
+    /// Returns the type C gives an expression of the text ([`type_of`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The expression.
+    /// * `long` - The bits a `long` has.
+    fn typed(&self, e: &Ast, long: u8) -> Option<CTy> {
+        let named = |name: &str, field: Option<&str>| match field {
+            Some(field) => self.of(&format!("{name}->{field}"), long),
+            None => self.of(name, long),
+        };
+        type_of(e, self.word, &named)
+    }
+
+    /// Returns the integer type of at most 32 bits C gives an expression on the
+    /// file's system, or `None` for any other type and one the text does not
+    /// say.
+    ///
+    /// # Arguments
+    ///
+    /// * `e` - The expression.
+    pub(super) fn narrow_type(&self, e: &Ast) -> Option<CTy> {
+        let long = if self.model.format == BinaryFormat::Pe {
+            32
+        } else {
+            ALL_BITS
+        };
+        self.typed(e, long).filter(|ty| is_narrow(*ty))
+    }
+
+    /// Reads an expression, or returns `None` when it does not read.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The expression.
+    pub(super) fn expression(&self, text: &str) -> Option<Ast> {
+        let is_value = |n: &str| self.of(n, ALL_BITS).is_some();
+        expression(&tokens(text).ok()?, &is_value, self.word).ok()
+    }
+
     /// Tells whether the text declares a name an integer of at most 32 bits on
     /// every system: a `long` of 64-bit text is none.
     ///
@@ -177,8 +218,7 @@ impl<'p> Declared<'p> {
     ///
     /// * `name` - The name.
     pub(super) fn narrow(&self, name: &str) -> bool {
-        let ty = self.stated(name, ALL_BITS);
-        ty.is_some_and(|ty| !ty.is_ptr() && matches!(ty.base, Base::Int(bits, _) if bits <= 32))
+        self.stated(name, ALL_BITS).is_some_and(is_narrow)
     }
 
     /// Tells whether the text declares a name a `uint32_t`, a pointer to one or
@@ -235,6 +275,15 @@ impl Given {
             self.long.extend(wide.and_then(|text| read(&text)));
         }
     }
+}
+
+/// Tells whether a type is an integer of at most 32 bits.
+///
+/// # Arguments
+///
+/// * `ty` - The type.
+fn is_narrow(ty: CTy) -> bool {
+    !ty.is_ptr() && matches!(ty.base, Base::Int(..=32, _))
 }
 
 /// Tells whether a word is a decimal number that fits 64 bits whatever its
@@ -298,7 +347,7 @@ impl Wide {
     }
 
     /// Returns the cast to it as the text spells it.
-    fn cast(self) -> &'static str {
+    pub(super) fn cast(self) -> &'static str {
         match self {
             Self::Int => "(int32_t)",
             Self::Uint => "(uint32_t)",
@@ -896,11 +945,7 @@ impl Line<'_> {
     ///
     /// * `e` - The expression.
     fn typed(&mut self, e: &Ast) -> Typed {
-        let named = |name: &str, field: Option<&str>| match field {
-            Some(field) => self.declared.of(&format!("{name}->{field}"), self.bits),
-            None => self.declared.of(name, self.bits),
-        };
-        let ty = type_of(e, self.declared.word, &named).map(|ty| self.known(ty));
+        let ty = self.declared.typed(e, self.bits).map(|ty| self.known(ty));
         self.open |= ty.is_none() || !self.declared.given().long.is_empty();
         let untyped = if self.masked {
             self.result

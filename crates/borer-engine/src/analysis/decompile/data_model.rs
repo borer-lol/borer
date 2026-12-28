@@ -2,6 +2,7 @@
 //! typedefs and the width of a `long` its debug information states, and the names
 //! the type library knows for its system.
 
+use super::callees::Callees;
 use super::ctext::{Base, CTy};
 use super::expr::{Ty, signed_ty};
 use crate::analysis::Overlay;
@@ -26,6 +27,9 @@ pub(super) struct DataModel<'p> {
     /// result notes as read whether or not it is there, so an edit of it lets
     /// the text go.
     pub(super) overlay: Option<&'p Overlay>,
+    /// The callees of the text whose arguments no declaration converts, once
+    /// they are read.
+    pub(super) callees: Option<&'p Callees>,
 }
 
 impl<'p> DataModel<'p> {
@@ -41,6 +45,7 @@ impl<'p> DataModel<'p> {
             format: program.format,
             typedefs: Some(&program.debug_typedefs),
             overlay: Some(overlay),
+            callees: None,
         }
     }
 
@@ -55,6 +60,7 @@ impl<'p> DataModel<'p> {
             format: BinaryFormat::Raw,
             typedefs: None,
             overlay: None,
+            callees: None,
         }
     }
 
@@ -289,6 +295,7 @@ mod tests {
             format,
             typedefs: Some(&typedefs),
             overlay: None,
+            callees: None,
         };
         let (pe, elf) = (model(BinaryFormat::Pe), model(BinaryFormat::Elf));
         let raw = model(BinaryFormat::Raw);
