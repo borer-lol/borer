@@ -193,7 +193,7 @@ impl<'a> Exec<'_, 'a> {
     /// * `key` - The register.
     pub(super) fn full_value(&self, key: Key) -> Expr {
         let v = self.env.get(key);
-        if self.ctx.bitness == 64 && self.env.narrow.get(&key) == Some(&32) {
+        if self.kept_bits(key) == 32 {
             mask(v, 0xffff_ffff)
         } else {
             v
@@ -1467,7 +1467,7 @@ impl<'a> Exec<'_, 'a> {
             | Key::A32(_)
             | Key::Rv(_) => n.key(key),
         };
-        let shown = if self.ctx.bitness == 64 && self.env.narrow.get(&key) == Some(&32) {
+        let shown = if self.kept_bits(key) == 32 {
             mask(val.clone(), 0xffff_ffff)
         } else {
             val.clone()
@@ -2287,8 +2287,8 @@ impl<'a> Exec<'_, 'a> {
     /// condition and switch-index operands that computed exactly `value`
     /// read it back from `key` ([`Exec::read_back`]; a copy or constant is
     /// not worth naming, so only real computations are rewritten);
-    /// operands reading the old `key` any other way are copied to
-    /// temporaries. The readers go first because
+    /// operands that may read the old `key` any other way
+    /// ([`Expr::may_read`]) are copied to temporaries. The readers go first because
     /// writing one out copies the operands that read it into temporaries,
     /// which would otherwise copy a rewritten operand before `key` holds
     /// what it reads (`tmp_1 = r11 | r8;` ahead of `r8 <<= 12` for `r11 |
@@ -2333,7 +2333,7 @@ impl<'a> Exec<'_, 'a> {
                 None => e.clone(),
             };
             match &back {
-                _ if marked.mentions(key) => ex.tmp_if(e, &|_| true),
+                _ if marked.may_read(key, &ex.env.pointers) => ex.tmp_if(e, &|_| true),
                 Some(b) => marked.subst(&marker, b),
                 None => marked,
             }

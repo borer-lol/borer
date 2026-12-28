@@ -1182,7 +1182,7 @@ impl Exec<'_, '_> {
         };
         let low = self.emit
             && register.is_gpr()
-            && self.env.narrow.get(&held) == Some(&32)
+            && self.kept_bits(held) == 32
             && known_bits(e) > 0xffff_ffff;
         if !low {
             return Passed::Whole;
