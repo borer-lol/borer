@@ -9,9 +9,9 @@
 use crate::isa::a64;
 use crate::isa::x86::{ConditionCode, Register};
 
+use super::expr_render::extended;
 use super::fcmp::FPred;
 use super::helper::Helper;
-use super::lift::bits::extended;
 use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 

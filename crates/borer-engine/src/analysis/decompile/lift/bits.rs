@@ -13,7 +13,7 @@ use super::step::widen64;
 use super::*;
 use crate::analysis::decompile::conversions::UINT;
 use crate::analysis::decompile::expr::{CastKind, ternary};
-use crate::analysis::decompile::expr_render::typed;
+use crate::analysis::decompile::expr_render::{extended, typed};
 
 /// Returns the operand of a `~` or a `-` at the operation's width: a value
 /// of at most 32 bits a 64-bit one reads is widened, and so is one C
@@ -72,26 +72,6 @@ pub(super) fn counted(op: UnOp, e: Expr, bits: u8) -> Expr {
         extended(e, bits)
     };
     unary(op, e, bits)
-}
-
-/// Returns the operand of a helper C picks by its argument's type, cast to the
-/// operation's width where that type is narrower.
-///
-/// `tzcnt` of a zero `uint8_t` is 8, where the machine that extended the byte
-/// counts 32.
-///
-/// # Arguments
-///
-/// * `e` - The operand.
-/// * `bits` - The operation's width.
-pub(in crate::analysis::decompile) fn extended(e: Expr, bits: u8) -> Expr {
-    let ty = typed(&e, true, None).ty;
-    let narrow = ty.bits(bits).is_some_and(|width| width < bits);
-    if narrow && !e.is_float() && !matches!(e, Expr::Const(_)) {
-        IntCast::Zext.cast(e, Ty::from_bits(bits))
-    } else {
-        e
-    }
 }
 
 /// Returns the right operand of `l op r`, widened ([`whole`]) where the
