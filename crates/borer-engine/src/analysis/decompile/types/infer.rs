@@ -105,8 +105,8 @@ pub(in crate::analysis::decompile) fn type_parameters(
                 Some(n) => (format!("{} *", ty.trim()), n),
                 None => (ty.trim().to_owned(), name),
             };
-            let named_narrow =
-                || is_ident(name) && model.narrow(&ty).is_some_and(|narrow| narrow != word);
+            let narrow = || model.narrow(&ty).or_else(|| model.defined_narrow(&ty));
+            let named_narrow = || is_ident(name) && narrow().is_some_and(|narrow| narrow != word);
             (is_param_name(name) || named_narrow()).then(|| (ty, name.to_owned(), shown_wide(name)))
         })
         .collect();
@@ -170,6 +170,10 @@ enum Typing {
         /// The fixed-width type it is.
         narrow: &'static str,
     },
+    /// The file leaves the parameter's type open and the text defines it as this
+    /// narrow integer, so a read that needs the whole word is cast to it
+    /// ([`widen_reads`]).
+    Widened(&'static str),
 }
 
 impl Typing {
@@ -207,6 +211,7 @@ impl Typing {
                 let was = Some(Wide::word(types.word));
                 Some(strip_width(line, &[strip(narrow, was)], types))
             }
+            Self::Widened(narrow) => Some(widen_reads(line, param, narrow, types)),
         }
     }
 
@@ -220,7 +225,7 @@ impl Typing {
         let ty: &str = match self {
             Self::Retyped(to) | Self::Narrowed { declared: to, .. } => to,
             Self::Dereferenced(ty) => ty,
-            Self::WordCastsDropped => return None,
+            Self::WordCastsDropped | Self::Widened(_) => return None,
         };
         (ty != declared).then_some(ty)
     }
@@ -257,6 +262,9 @@ fn parameter_typing(
             narrow,
         })
     };
+    if let Some(narrow) = model.defined_narrow(declared) {
+        return Some(Typing::Widened(narrow));
+    }
     if !is_param_name(param) {
         return narrowed(declared);
     }
