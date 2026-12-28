@@ -13,6 +13,7 @@ use super::*;
 use crate::analysis::decompile::expr::reach::{FrameRead, FrameSource};
 use crate::analysis::decompile::expr::{CastKind, min_opt};
 use crate::analysis::decompile::line::ARG_AFTER_CALL;
+use crate::analysis::decompile::stack_params::changed_past;
 use crate::analysis::prototypes::Prototype;
 
 /// The longest store in bytes a slot takes: a `zmm` register's.
@@ -148,8 +149,9 @@ pub(super) struct StackWords {
     /// ([`Exec::callee_stack_args`]). A word shown past them is a guess from
     /// what the caller stored, and may be a local of its own.
     stated: usize,
-    /// A bit per word the callee changes
-    /// ([`Shape::changed`](crate::analysis::decompile::params::Shape::changed)).
+    /// A bit per word the callee changes, itself
+    /// ([`Shape::changed`](crate::analysis::decompile::params::Shape::changed))
+    /// or past its jumps out ([`changed_past`]).
     changed: u32,
 }
 
@@ -906,6 +908,8 @@ impl Exec<'_, '_> {
             return StackWords::default();
         }
         let shape = target.and_then(|t| callee_shape(self.ctx, t));
+        let callee = target.and_then(|t| self.ctx.analysis.function(t));
+        let past = callee.map(|f| changed_past(self.ctx, f));
         let positions = match prototype {
             Some(p) => Some(p.positions().0),
             None => shape.as_ref().map(|s| s.count),
@@ -917,7 +921,7 @@ impl Exec<'_, '_> {
         StackWords {
             shown,
             stated: stated.unwrap_or(0),
-            changed: shape.map_or(0, |s| s.changed),
+            changed: shape.map_or(0, |s| s.changed) | past.unwrap_or(0),
         }
     }
 

@@ -673,7 +673,7 @@ pub(super) struct Shape {
     /// The types its header prints, where they are known
     /// ([`header::passed_types`]).
     pub(super) passed_types: header::PassedTypes,
-    /// A bit per stack word it changes, on x86 alone
+    /// A bit per stack word its own body changes, on x86 alone
     /// ([`StackParams::changed`](stack_params::StackParams::changed)).
     pub(super) changed: u32,
     /// A bit per position passed in a vector register, when the

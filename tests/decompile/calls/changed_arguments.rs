@@ -223,6 +223,37 @@ fn an_argument_changed_two_jumps_on_is_not_read_as_stored() {
     }
 }
 
+/// A store behind a call that pops its own argument changes the word, though
+/// the function that stores is not known to take one.
+#[test]
+fn an_argument_changed_behind_a_popping_call_past_a_jump_is_not_read_as_stored() {
+    let mut code = pops_its_argument(&[
+        0x33, 0xc0, // ASM: xor eax,eax
+        0xe9, 0x09, 0x00, 0x00, 0x00, // ASM: jmp 0x401030
+    ]);
+    code.resize(0x30, 0xcc);
+    code.extend([
+        0x6a, 0x00, // ASM: push 0
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x401040
+        0x89, 0x44, 0x24, 0x04, // ASM: mov [esp+4],eax
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend([
+        0xb8, 0x05, 0x00, 0x00, 0x00, // ASM: mov eax,5
+        0xc2, 0x04, 0x00, // ASM: ret 4
+    ]);
+    let mut p = raw::image(Arch::X86, &code, &[]);
+    p.function_ranges = vec![
+        (0x40_1000, 0x40_1013),
+        (0x40_1020, 0x40_1027),
+        (0x40_1030, 0x40_103c),
+        (0x40_1040, 0x40_1048),
+    ];
+    let text = runs_agree(&p, 0x40_1000);
+    assert!(text.contains("arg_after_call(0x401009, 0)"), "{text}");
+}
+
 /// The words an import takes through its slot count two jumps on, though no
 /// block says where the jump through a slot goes.
 #[test]

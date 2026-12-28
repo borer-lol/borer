@@ -12,7 +12,7 @@ pub(super) struct StackParams {
     pub(super) loaded: u32,
     /// How many the functions it hands them on to take.
     pub(super) handed: u32,
-    /// A bit per word it or one of them is known to change.
+    /// A bit per word its own body is known to change.
     pub(super) changed: u32,
 }
 
@@ -36,13 +36,12 @@ struct Scan {
 /// Most functions the stack words are followed to, over all jumps.
 const TARGETS_MAX: usize = 16;
 
-/// Reads what a function does with the stack words its caller passes, in its
-/// own body and past its jumps out, within [`lift::TAIL_DEPTH`] of them.
+/// Reads what a function does with the stack words its caller passes, and how
+/// many the functions it hands them on to take ([`handed_to`]).
 ///
 /// Its own jumps count what the target takes wherever the stack pointer
 /// stands. Every one after that is followed only from where it stood at the
-/// entry ([`Scan::tails`]). A target's own scan holds nothing of the targets
-/// after it, so a cycle of jumps ends.
+/// entry ([`Scan::tails`]).
 ///
 /// PERF: a scan decodes the target, so no target is scanned where neither the
 /// function nor anything it reaches takes a stack word ([`reaches_taker`]).
@@ -68,29 +67,71 @@ pub(super) fn stack_params(
         handed: jumps.iter().map(|t| taken(ctx, *t)).max().unwrap_or(0),
         changed: own.changed,
     };
-    let takes = f.stack_args.max(found.loaded).max(found.handed) > 0;
-    if !takes && !reaches_taker(ctx, &own.tails) {
+    let takes_none = f.stack_args.max(found.loaded).max(found.handed) == 0;
+    if takes_none && !reaches_taker(ctx, &own.tails) {
         return found;
     }
-    let (mut targets, mut seen) = (own.tails, BTreeSet::new());
+    let past = handed_to(ctx, own.tails);
+    let takes = past.difference(&jumps).map(|t| taken(ctx, *t));
+    found.handed = found.handed.max(takes.max().unwrap_or(0));
+    found
+}
+
+/// Returns the functions and import slots a function hands its stack words on
+/// to, within [`lift::TAIL_DEPTH`] jumps and [`TARGETS_MAX`] of them.
+///
+/// A target's own scan holds nothing of the targets after it, so a cycle of
+/// jumps ends.
+///
+/// # Arguments
+///
+/// * `ctx` - The function's context, for the callees.
+/// * `tails` - Where the function itself jumps to ([`Scan::tails`]).
+fn handed_to(ctx: &Ctx<'_>, tails: BTreeSet<u64>) -> BTreeSet<u64> {
+    let (mut targets, mut seen) = (tails, BTreeSet::new());
     for _ in 0..lift::TAIL_DEPTH {
         let mut next = BTreeSet::new();
         for t in targets {
             if seen.len() >= TARGETS_MAX || !seen.insert(t) {
                 continue;
             }
-            if !jumps.contains(&t) {
-                found.handed = found.handed.max(taken(ctx, t));
-            }
             if let Some(f) = ctx.analysis.function(t) {
-                let target = scanned(ctx, f);
-                found.changed |= target.changed;
-                next.extend(&target.tails);
+                next.extend(&scanned(ctx, f).tails);
             }
         }
         targets = next;
     }
-    found
+    seen
+}
+
+/// Returns a bit per stack word that the functions a function hands its words
+/// on to are known to change, read once per function and overlay through
+/// [`Analysis::derived`].
+///
+/// It scans them whether or not one is known to take a word: a store behind a
+/// call that pops its own arguments shows in the scan alone.
+///
+/// # Arguments
+///
+/// * `ctx` - The context of a function that calls it.
+/// * `f` - The function.
+pub(super) fn changed_past(ctx: &Ctx<'_>, f: &Function) -> u32 {
+    if f.tail_jumps().is_empty() {
+        return 0;
+    }
+    let changed = || {
+        handed_to(ctx, scanned(ctx, f).tails.clone())
+            .iter()
+            .filter_map(|t| ctx.analysis.function(*t))
+            .fold(0, |bits, f| bits | scanned(ctx, f).changed)
+    };
+    *ctx.analysis.derived.get_or_build_item(
+        "stack_changed",
+        ctx.overlay_key,
+        f.entry,
+        changed,
+        |_| 0,
+    )
 }
 
 /// Tells whether a function past the ones a function jumps to takes a stack
@@ -174,13 +215,13 @@ fn taken(ctx: &Ctx<'_>, target: u64) -> u32 {
     }
 }
 
-/// Returns the [`Scan`] of a function jumped on to, read once per function and
+/// Returns the [`Scan`] of a function, read once per function and
 /// overlay through [`Analysis::derived`].
 ///
 /// # Arguments
 ///
-/// * `ctx` - The context of the function that hands its words on.
-/// * `f` - The function jumped on to.
+/// * `ctx` - The context of a function that reaches it.
+/// * `f` - The function.
 fn scanned(ctx: &Ctx<'_>, f: &Function) -> std::sync::Arc<Scan> {
     ctx.analysis.derived.get_or_build_item(
         "stack_scan",
