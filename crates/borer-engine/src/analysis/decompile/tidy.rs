@@ -13,19 +13,11 @@ use super::*;
 /// # Arguments
 ///
 /// * `lhs` - The text left of the assignment.
-fn into_local(lhs: &str) -> bool {
-    let Some(slot) = lhs
-        .strip_prefix("*(")
-        .and_then(|l| l.split_once(')'))
-        .and_then(|(_, target)| target.strip_prefix('&'))
-    else {
-        return false;
-    };
-    let name = match slot.strip_suffix(']').and_then(|s| s.split_once('[')) {
-        Some((name, at)) if parse_const(at).is_some() => name,
-        _ => slot,
-    };
-    crate::analysis::protos::local_depth(name).is_some()
+/// * `owners` - The locals that hold others, whatever their names.
+fn into_local(lhs: &str, owners: &BTreeSet<String>) -> bool {
+    part_access(lhs).is_some_and(|(_, _, name)| {
+        crate::analysis::protos::local_depth(name).is_some() || owners.contains(name)
+    })
 }
 
 /// Summarizes what a body mutates, from its cleaned text.
@@ -42,12 +34,14 @@ fn into_local(lhs: &str) -> bool {
 /// # Arguments
 ///
 /// * `body` - The cleaned body text.
+/// * `owners` - The locals that hold slots sharing their bytes, whatever
+///   their names.
 ///
 /// # Returns
 ///
 /// The `effects:` line's content, or `None` when the body stores nothing
 /// and reads no global.
-pub fn effects_line(body: &str) -> Option<String> {
+pub fn effects_line(body: &str, owners: &BTreeSet<String>) -> Option<String> {
     /// Most items named per list before `+N more`.
     const SHOWN: usize = 8;
     let mut writes: Vec<String> = Vec::new();
@@ -111,7 +105,7 @@ pub fn effects_line(body: &str) -> Option<String> {
             if seen.insert(f.clone()) {
                 writes.push(f);
             }
-        } else if lhs.starts_with("*(") && !into_local(lhs) {
+        } else if lhs.starts_with("*(") && !into_local(lhs, owners) {
             other += 1;
         }
     }

@@ -269,6 +269,19 @@ impl Line<'_> {
             .unwrap_or("")
     }
 
+    /// Tells whether token `k` is a name a variable may have: no field's
+    /// after `->` or `.`, and no part of a qualified name.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The token's index.
+    pub(super) fn may_be_variable(&self, k: usize) -> bool {
+        self.toks.get(k).is_some_and(|t| t.lex == Lex::Name)
+            && k.checked_sub(1)
+                .is_none_or(|before| !matches!(self.punct(before), "->" | "." | "::"))
+            && !self.is(k + 1, "::")
+    }
+
     /// Tells whether token `k` is the punctuation `p`.
     ///
     /// # Arguments

@@ -30,7 +30,7 @@ use super::traces::{Handler, Stmt, statements};
 use super::*;
 
 pub(super) mod source;
-mod webs;
+pub(super) mod webs;
 
 use source::{FreshNames, Rewrite, Source};
 use webs::Webs;
@@ -473,26 +473,18 @@ struct Vars<'t> {
 }
 
 impl Vars<'_> {
-    /// The tracked variable token `k` of a line names, if it names one.
-    ///
-    /// A field after `->` or `.` and a part of a qualified name are not
-    /// variables.
+    /// The tracked variable token `k` of a line names, if it names one
+    /// ([`Line::may_be_variable`]).
     ///
     /// # Arguments
     ///
     /// * `l` - The line.
     /// * `k` - The token's index.
     fn at(&self, l: &Line<'_>, k: usize) -> Option<usize> {
-        let t = l.toks.get(k)?;
-        if t.lex != Lex::Name {
+        if !l.may_be_variable(k) {
             return None;
         }
-        let v = *self.index.get(l.word(k))?;
-        let qualified = k
-            .checked_sub(1)
-            .is_some_and(|p| l.is(p, "->") || l.is(p, ".") || l.is(p, "::"))
-            || l.is(k + 1, "::");
-        (!qualified).then_some(v)
+        self.index.get(l.word(k)).copied()
     }
 
     /// Reads the variables a span of tokens reads, and marks unsafe any it

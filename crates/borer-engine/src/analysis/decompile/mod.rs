@@ -1617,6 +1617,11 @@ fn decompile_in<L: Lifter>(
     let skip = overlay.passes;
     let ends = st.ends(&ctx, cleanup, skip);
     let body = Traced::seeded(body, ctx.spelled.as_ref());
+    let (body, objects) = if cleanup {
+        body.map_with(|b| share(b, &ctx, f))
+    } else {
+        (body, Objects::default())
+    };
     let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
     let (live_out, seen) = declared::outside(&ctx, f, bitness, &second_reg);
@@ -1785,7 +1790,7 @@ fn decompile_in<L: Lifter>(
             shown.join(", ")
         );
     }
-    if let Some(effects) = effects_line(&body) {
+    if let Some(effects) = effects_line(&body, &objects.owners) {
         let _ = writeln!(out, "// effects: {effects}");
     }
     let sent = crate::analysis::objc::sent_by(analysis, overlay, f);
@@ -1867,13 +1872,7 @@ fn decompile_in<L: Lifter>(
             name_of(analysis, overlay, funclet.parent)
         );
     }
-    if let Some(f) = ctx.escape_floor {
-        let _ = writeln!(
-            out,
-            "// note: &{} escapes; locals from there up are reloaded after calls",
-            names.slot(f)
-        );
-    }
+    out.extend((ctx.escape_floor).map(|at| objects.escape_note(&names.slot(at))));
     if unreachable > 0 {
         let _ = writeln!(out, "// note: {unreachable} unreachable blocks omitted");
     }
@@ -1916,7 +1915,7 @@ fn decompile_in<L: Lifter>(
             name_of(analysis, overlay, e)
         );
     }
-    let mut slots = declared::collect_slots(&ctx.declared, &names);
+    let slots = declared::named_slots(&body, &ctx.declared, &names);
     let nameable = globals::nameable(&ctx.globals, &names);
     let keyed: Vec<(Key, Ty, String)> = ctx
         .declared
@@ -1929,7 +1928,6 @@ fn decompile_in<L: Lifter>(
         .chain(nameable.iter().map(|g| &g.name))
         .chain(names.vars.locals.values());
     let used = words_among(&body, asked.map(String::as_str), is_scratch_slot);
-    slots.retain(|(_, _, name)| used.contains(name.as_str()));
     let mut by_type: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
     let result_typed = typed_results(&body, &ctx.result_types);
@@ -1983,7 +1981,7 @@ fn decompile_in<L: Lifter>(
             note: None,
         })
         .collect();
-    cir::print_decls(&locals, &mut out);
+    cir::print_decls(&objects.declare(locals), &mut out);
     for n in &notes {
         out.push_str(n);
         out.push('\n');

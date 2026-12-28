@@ -7,6 +7,10 @@ use super::super::line::parse_const;
 use super::*;
 use crate::analysis::attributes::call_args;
 
+mod objects;
+
+pub(in crate::analysis::decompile) use objects::{Objects, share};
+
 /// A frame slot a declaration names.
 struct Slot {
     /// The name, `local_N`.

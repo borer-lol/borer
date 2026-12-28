@@ -15,6 +15,7 @@ pub(crate) mod overlaps;
 mod partial_writes;
 mod rdtsc;
 mod riprel;
+mod shared_slots;
 mod slot_pointers;
 mod solve;
 mod tables;

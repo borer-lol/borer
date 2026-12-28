@@ -406,7 +406,7 @@ impl Frame {
     ///
     /// * `k` - The slot's offset.
     /// * `ty` - The type it is declared with.
-    fn length(&self, k: i64, ty: Ty) -> i64 {
+    pub(super) fn length(&self, k: i64, ty: Ty) -> i64 {
         let named = bytes_of(ty.bits());
         self.long.get(&k).copied().unwrap_or(named).max(named)
     }

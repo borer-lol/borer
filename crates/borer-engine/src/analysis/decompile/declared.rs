@@ -8,7 +8,7 @@
 //! where it does the header says how ([`contradictions`]).
 
 use super::*;
-use crate::analysis::protos::{CType, Proto, Var, VarKey, slot_words, unnamed_param};
+use crate::analysis::protos::{CType, Proto, Var, VarKey, frame_base, slot_words, unnamed_param};
 use crate::dwarf::Parameter;
 use crate::program::Arch;
 
@@ -256,10 +256,7 @@ pub(super) fn slot_types(
 ///
 /// * `declared` - The variables the lifting declares, with their types.
 /// * `names` - The name resolver.
-pub(super) fn collect_slots(
-    declared: &BTreeMap<Key, Ty>,
-    names: &Names<'_>,
-) -> Vec<(i64, Ty, String)> {
+fn collect_slots(declared: &BTreeMap<Key, Ty>, names: &Names<'_>) -> Vec<(i64, Ty, String)> {
     declared
         .iter()
         .filter_map(|(k, t)| match k {
@@ -273,6 +270,51 @@ pub(super) fn collect_slots(
             | Key::Rv(_) => None,
         })
         .collect()
+}
+
+/// Returns the stack slots a body names, by frame offset, with their types
+/// and names.
+///
+/// No access declares a slot the body only takes the address of, so nothing
+/// says how long it is: it is the byte there.
+///
+/// # Arguments
+///
+/// * `body` - The body.
+/// * `declared` - The variables the lifting declares, with their types.
+/// * `names` - The name resolver.
+pub(super) fn named_slots(
+    body: &str,
+    declared: &BTreeMap<Key, Ty>,
+    names: &Names<'_>,
+) -> Vec<(i64, Ty, String)> {
+    let mut slots = collect_slots(declared, names);
+    let addressed = |off: i64| {
+        (!declared.contains_key(&Key::Slot(off)) && names.stack_param(off).is_none())
+            .then(|| (off, Ty::U8, names.slot(off)))
+    };
+    slots.extend(names.vars.locals.keys().filter_map(|off| addressed(*off)));
+    let used = words_among(
+        body,
+        slots.iter().map(|(.., name)| name.as_str()),
+        is_scratch_slot,
+    );
+    slots.retain(|(.., name)| used.contains(name.as_str()));
+    let known: BTreeSet<i64> = slots.iter().map(|(off, ..)| *off).collect();
+    let word = if names.first_stack == 0 {
+        0
+    } else {
+        names.word
+    };
+    let frame = frame_base(names.program);
+    slots.extend(used.into_iter().filter_map(|spelled| {
+        let Ok(VarKey::Slot(off)) = VarKey::parse(spelled, word, frame) else {
+            return None;
+        };
+        addressed(off).filter(|(.., name)| name == spelled && !known.contains(&off))
+    }));
+    slots.sort_unstable_by_key(|(off, ..)| *off);
+    slots
 }
 
 /// The typed pointers among a function's parameters and locals, with the

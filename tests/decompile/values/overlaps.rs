@@ -455,8 +455,10 @@ fn a_vector_store_over_an_escaped_address_is_written_before_the_call() {
         0x68,
         &[0x48, 0x8b, 0x44, 0x24, 0x68], // ASM: mov rax,[rsp+0x68]
     );
-    ordered(&text, "local_20 = 0;", "(&local_18)");
-    ordered(&text, "(&local_18)", "return local_18;");
+    let call = "sub_140001040((uint64_t*)((uint8_t*)&local_20 + 8));";
+    ordered(&text, "local_20 = 0;", call);
+    let read = "return *(uint64_t*)((uint8_t*)&local_20 + 8);";
+    ordered(&text, call, read);
 }
 
 /// So is an 8-byte store whose high dword the callee is handed.
@@ -467,8 +469,10 @@ fn a_store_over_an_escaped_dword_is_written_before_the_call() {
         0x64,
         &[0x8b, 0x44, 0x24, 0x64], // ASM: mov eax,[rsp+0x64]
     );
-    ordered(&text, "local_20 = 0;", "(&local_1c)");
-    ordered(&text, "(&local_1c)", "return local_1c;");
+    let call = "sub_140001040((uint32_t*)((uint8_t*)&local_20 + 4));";
+    ordered(&text, "local_20 = 0;", call);
+    let read = "return *(uint32_t*)((uint8_t*)&local_20 + 4);";
+    ordered(&text, call, read);
 }
 
 /// So is a 32-byte store whose upper half alone holds the address, and the

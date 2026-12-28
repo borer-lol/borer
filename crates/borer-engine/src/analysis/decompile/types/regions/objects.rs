@@ -1,0 +1,472 @@
+//! Stack slots that share bytes as one variable of the text ([`share`]).
+
+use super::super::super::cir;
+use super::super::super::lexer::Line;
+use super::super::super::lift::region::bytes_of;
+use super::super::super::vars::webs::mixed_slots;
+use super::*;
+use crate::analysis::Function;
+
+/// The bytes of the frame a slot takes, and its name.
+#[derive(Debug, Clone)]
+struct Span {
+    /// Where it starts, from the entry stack pointer.
+    off: i64,
+    /// Past its last byte: its longest store's where that is past its type's.
+    end: i64,
+    /// The type it is declared with.
+    ty: Ty,
+    /// The name the text gives it.
+    name: String,
+}
+
+/// Where the text finds a slot that is no variable of its own.
+#[derive(Debug)]
+struct Place {
+    /// The slot's type.
+    ty: Ty,
+    /// Its address, `((uint8_t*)&local_8 + 4)` or `&local_8[4]`, which steps
+    /// by bytes.
+    at: String,
+}
+
+/// The slots of a function that other variables of the text hold.
+#[derive(Debug, Default)]
+pub(in crate::analysis::decompile) struct Objects {
+    /// Each slot that is no variable of its own, by name.
+    places: BTreeMap<String, Place>,
+    /// The variables that hold them.
+    pub(in crate::analysis::decompile) owners: BTreeSet<String>,
+    /// Those declared as bytes, with how many.
+    arrays: BTreeMap<String, i64>,
+}
+
+impl Objects {
+    /// Makes one variable of slots that share bytes: the first where it
+    /// holds the others and the text reads and writes it whole at least as
+    /// often as in parts, else an array of their bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The slots, by offset.
+    /// * `lines` - How many lines read or write each slot.
+    /// * `fills` - The regions constant fills and copies run over
+    ///   ([`regions`]). An array one reaches stays apart, since
+    ///   [`filled_regions`] declares the whole fill.
+    fn hold(&mut self, group: &[Span], lines: &BTreeMap<&str, usize>, fills: &[(i64, i64)]) {
+        let Some((first, parts)) = group.split_first() else {
+            return;
+        };
+        let end = group.iter().fold(first.end, |end, s| end.max(s.end));
+        let on = |s: &Span| lines.get(s.name.as_str()).copied().unwrap_or(0);
+        let owner = &first.name;
+        if first.end == end && on(first) >= parts.iter().map(on).sum::<usize>() {
+            self.owners.insert(owner.clone());
+            self.places.extend(parts.iter().map(|s| {
+                let at = format!("((uint8_t*)&{owner} + {})", s.off - first.off);
+                (s.name.clone(), Place { ty: s.ty, at })
+            }));
+            return;
+        }
+        let len = end - first.off;
+        let filled = local_depth(owner)
+            .is_some_and(|depth| fills.iter().any(|&(a, b)| a > depth - len && depth > b));
+        if filled {
+            return;
+        }
+        self.owners.insert(owner.clone());
+        self.arrays.insert(owner.clone(), len);
+        self.places.extend(group.iter().map(|s| {
+            let at = format!("&{owner}[{}]", offset_text(s.off.abs_diff(first.off)));
+            (s.name.clone(), Place { ty: s.ty, at })
+        }));
+    }
+
+    /// Spells each use of a slot in one line as its place.
+    ///
+    /// An address keeps the slot's type, except under a cast and where the
+    /// text counts bytes from it.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - One line of the body.
+    fn respell(&self, line: &str) -> String {
+        let found = uses(line, &self.places);
+        let Some((first, ..)) = found.last() else {
+            return line.to_owned();
+        };
+        let assigned = *first == line.len() - line.trim_start().len();
+        let compound = compound_assign(line);
+        if assigned && compound != line {
+            return self.respell(&compound);
+        }
+        let mut out = line.to_owned();
+        for (at, name, place) in found {
+            let end = at + name.len();
+            let (head, tail) = (&line[..at], line[end..].trim_start());
+            let ty = place.ty.name();
+            if head.ends_with('&') && !head.ends_with("&&") {
+                let bytes = head.ends_with(")&") || tail.starts_with(['+', '-']);
+                let address = if bytes || place.ty == Ty::U8 {
+                    place.at.clone()
+                } else {
+                    format!("({ty}*){}", place.at)
+                };
+                out.replace_range(at - 1..end, &address);
+                continue;
+            }
+            let tight = ["[", ".", "->", "++", "--", "("];
+            let value = match place.at.strip_prefix('&') {
+                Some(element) if place.ty == Ty::U8 => element.to_owned(),
+                _ if tight.iter().any(|op| tail.starts_with(op)) => {
+                    format!("(*({ty}*){})", place.at)
+                }
+                _ => format!("*({ty}*){}", place.at),
+            };
+            out.replace_range(at..end, &value);
+        }
+        out
+    }
+
+    /// Returns the header note on the lowest local whose address escapes.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The local.
+    pub(in crate::analysis::decompile) fn escape_note(&self, name: &str) -> String {
+        let at = self
+            .places
+            .get(name)
+            .map_or_else(|| format!("&{name}"), |place| place.at.clone());
+        format!("// note: {at} escapes; locals from there up are reloaded after calls\n")
+    }
+
+    /// Declares the variables that are arrays of bytes as that, after the
+    /// others.
+    ///
+    /// # Arguments
+    ///
+    /// * `locals` - The declarations, each array among them by its name.
+    pub(in crate::analysis::decompile) fn declare(
+        &self,
+        mut locals: Vec<cir::Decl>,
+    ) -> Vec<cir::Decl> {
+        for decl in &mut locals {
+            decl.names
+                .retain(|name| !self.arrays.contains_key(name.as_str()));
+        }
+        locals.retain(|decl| !decl.names.is_empty());
+        locals.extend(self.arrays.iter().map(|(name, len)| cir::Decl {
+            ty: cir::CTy::parse("uint8_t"),
+            names: vec![cir::Name::of(&format!("{name}[{len}]"))],
+            note: None,
+        }));
+        locals
+    }
+}
+
+/// Makes one variable of the stack slots that share bytes where the text
+/// reads one after a store to another ([`mixed_slots`]).
+///
+/// Two variables of C share no bytes, so apart a store through one never
+/// reaches the other. This runs before every pass that moves, joins or drops
+/// a line by the names on it: one name then stands for all the bytes, and
+/// slots left apart are apart in what the text means too. Slots whose uses
+/// do not mix, with each other or with a third's, stay variables of their
+/// own, as the compiler only reused the space.
+///
+/// Slots beside one the text indexes by a computed offset, or stores more
+/// bytes to than its type says, stay apart, and the header says they
+/// overlap.
+///
+/// # Arguments
+///
+/// * `body` - The body as the emitter writes it.
+/// * `ctx` - The decompilation, for its slots and their names.
+/// * `f` - The function, for the blocks its handlers start at.
+///
+/// # Returns
+///
+/// The body with those slots spelled as places, a line for each of its own,
+/// and what became of them.
+pub(in crate::analysis::decompile) fn share(
+    body: &str,
+    ctx: &Ctx<'_>,
+    f: &Function,
+) -> (String, Objects) {
+    let mut objects = Objects::default();
+    let names = ctx.names();
+    let spans: Vec<Span> = declared::named_slots(body, &ctx.declared, &names)
+        .into_iter()
+        .filter(|(off, ..)| names.stack_param(*off).is_none())
+        .map(|(off, ty, name)| Span {
+            off,
+            end: off.saturating_add(ctx.frame.length(off, ty)),
+            ty,
+            name,
+        })
+        .collect();
+    let mut sharing = groups(&spans);
+    if sharing.is_empty() {
+        return (body.to_owned(), objects);
+    }
+    let lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let indexed = indexed_through(&lines);
+    sharing.retain(|group| {
+        group.iter().all(|s| {
+            s.end == s.off.saturating_add(bytes_of(s.ty.bits()))
+                && !indexed.contains(s.name.as_str())
+        })
+    });
+    if sharing.is_empty() {
+        return (body.to_owned(), objects);
+    }
+    let types: BTreeMap<String, Ty> = sharing
+        .iter()
+        .flat_map(|group| group.iter().map(|s| (s.name.clone(), s.ty)))
+        .collect();
+    let roots: Vec<u64> = ctx
+        .eh_roots
+        .iter()
+        .filter_map(|root| Some(f.blocks.get(root.block)?.start))
+        .collect();
+    let mut text = format!(
+        "uint64_t {};\n\n",
+        types
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut on: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in &lines {
+        let accessed: BTreeSet<&str> = uses(line, &types)
+            .into_iter()
+            .filter(|(at, ..)| !line[..*at].ends_with('&') || line[..*at].ends_with("*)&"))
+            .map(|(_, name, _)| name)
+            .collect();
+        for name in accessed {
+            *on.entry(name).or_default() += 1;
+        }
+        text.push_str(&whole_accesses(line, &types));
+        text.push('\n');
+    }
+    let shares = sharers(&sharing);
+    let mixed = mixed_slots(&text, &shares, &roots);
+    let mixes = |name: &str| mixed.as_ref().is_none_or(|mixed| mixed.contains(name));
+    let joined: Vec<Span> = sharing
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            let others = shares.get(s.name.as_str());
+            mixes(&s.name) || others.is_some_and(|others| others.iter().any(|other| mixes(other)))
+        })
+        .cloned()
+        .collect();
+    let fills = regions(&lines);
+    for group in groups(&joined) {
+        objects.hold(group, &on, &fills);
+    }
+    if objects.places.is_empty() {
+        return (body.to_owned(), objects);
+    }
+    let mut out = String::with_capacity(body.len());
+    for line in &lines {
+        out.push_str(&objects.respell(line));
+        out.push('\n');
+    }
+    (out, objects)
+}
+
+/// Returns the runs of slots of which each shares bytes with one before it.
+///
+/// # Arguments
+///
+/// * `spans` - The slots, by offset.
+fn groups(spans: &[Span]) -> Vec<&[Span]> {
+    let mut end = i64::MIN;
+    spans
+        .chunk_by(|before, next| {
+            end = end.max(before.end);
+            next.off < end
+        })
+        .filter(|group| group.len() > 1)
+        .collect()
+}
+
+/// Returns each slot with the slots it shares bytes with.
+///
+/// # Arguments
+///
+/// * `groups` - The slots, by offset ([`groups`]).
+fn sharers<'s>(groups: &[&'s [Span]]) -> BTreeMap<&'s str, Vec<&'s str>> {
+    let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for group in groups {
+        for (k, a) in group.iter().enumerate() {
+            for b in group.iter().skip(k + 1).take_while(|b| b.off < a.end) {
+                out.entry(&a.name).or_default().push(&b.name);
+                out.entry(&b.name).or_default().push(&a.name);
+            }
+        }
+    }
+    out
+}
+
+/// Finds the uses of some slots in a line's code, the last first.
+///
+/// # Arguments
+///
+/// * `line` - One line of the body.
+/// * `slots` - What is known of each slot, by name.
+///
+/// # Returns
+///
+/// Where each use starts, the slot's name and what is known of it. A name in
+/// a string or a comment is no use, nor is one that is no variable's
+/// ([`Line::may_be_variable`]).
+fn uses<'s, V>(line: &str, slots: &'s BTreeMap<String, V>) -> Vec<(usize, &'s str, &'s V)> {
+    let read = Line::of(line);
+    (0..read.toks.len())
+        .rev()
+        .filter(|&k| read.may_be_variable(k))
+        .filter_map(|k| {
+            let (name, known) = slots.get_key_value(read.word(k))?;
+            Some((read.toks.get(k)?.at, name.as_str(), known))
+        })
+        .collect()
+}
+
+/// Spells a line's accesses of another width than their slot's as accesses
+/// of the slot, so none reads as an address taken.
+///
+/// A store to fewer bytes than the slot has keeps the others, which `|=`
+/// says.
+///
+/// # Arguments
+///
+/// * `line` - One line of the body.
+/// * `types` - Each slot's type, by name.
+fn whole_accesses(line: &str, types: &BTreeMap<String, Ty>) -> String {
+    let mut out = line.to_owned();
+    for (at, name, ty) in uses(line, types) {
+        let Some((before, read)) = line[..at]
+            .strip_suffix("*)&")
+            .and_then(|head| head.rsplit_once("*("))
+        else {
+            continue;
+        };
+        let Some(bits) = [
+            Ty::U8,
+            Ty::U16,
+            Ty::U32,
+            Ty::F32,
+            Ty::U64,
+            Ty::F64,
+            Ty::U128,
+        ]
+        .into_iter()
+        .find_map(|t| (t.name() == read).then_some(t.bits())) else {
+            continue;
+        };
+        let end = at + name.len();
+        if bits >= ty.bits() || !line[end..].starts_with(" = ") {
+            out.replace_range(before.len()..end, name);
+        } else if before.trim().is_empty() {
+            out.replace_range(before.len()..=end, &format!("{name} |"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{Objects, Span, Ty, whole_accesses};
+
+    /// Returns what becomes of an 8-byte `local_8` and a part of it.
+    ///
+    /// # Arguments
+    ///
+    /// * `part` - The part's name, offset in `local_8` and type.
+    /// * `whole` - How many lines access `local_8` for two that access the
+    ///   part.
+    fn held(part: (&str, i64, Ty), whole: usize) -> Objects {
+        let (name, off, ty) = part;
+        let span = |name: &str, off: i64, ty: Ty| Span {
+            off,
+            end: off + i64::from(ty.bits() / 8),
+            ty,
+            name: name.to_owned(),
+        };
+        let group = [span("local_8", -16, Ty::U64), span(name, off - 16, ty)];
+        let mut objects = Objects::default();
+        let lines = BTreeMap::from([("local_8", whole), (name, 2)]);
+        objects.hold(&group, &lines, &[]);
+        objects
+    }
+
+    /// A part of a slot is its bytes in the variable, an address of its own
+    /// type but where bytes are counted, and a user's name for it is no
+    /// field's and no part of a qualified name.
+    #[test]
+    fn a_part_is_a_place_in_the_variable_that_holds_it() {
+        let objects = held(("count", 4, Ty::U32), 2);
+        for (line, want) in [
+            (
+                "  count = count + a3;",
+                "  *(uint32_t*)((uint8_t*)&local_8 + 4) += a3;",
+            ),
+            ("f(&count);", "f((uint32_t*)((uint8_t*)&local_8 + 4));"),
+            (
+                "*(uint16_t*)&count = 1;",
+                "*(uint16_t*)((uint8_t*)&local_8 + 4) = 1;",
+            ),
+            ("rax = &count + 8;", "rax = ((uint8_t*)&local_8 + 4) + 8;"),
+            ("a1->count = local_8;", "a1->count = local_8;"),
+            ("std::string::count(a1);", "std::string::count(a1);"),
+            ("count::of(a1);", "count::of(a1);"),
+            ("f(\"count\"); // count", "f(\"count\"); // count"),
+        ] {
+            assert_eq!(objects.respell(line), want);
+        }
+    }
+
+    /// A slot used in parts more than whole is an array of its bytes, a byte
+    /// of it an element, and slots none of which holds the others are one
+    /// array to the last byte.
+    #[test]
+    fn slots_used_in_parts_are_an_array() {
+        let objects = held(("local_7", 1, Ty::U8), 1);
+        assert_eq!(objects.arrays, BTreeMap::from([("local_8".to_owned(), 8)]));
+        assert_eq!(
+            objects.respell("local_7 = local_8;"),
+            "local_8[1] = *(uint64_t*)&local_8[0];"
+        );
+        let objects = held(("local_4", 4, Ty::U64), 9);
+        assert_eq!(objects.arrays, BTreeMap::from([("local_8".to_owned(), 12)]));
+        assert_eq!(
+            objects.respell("return local_4;"),
+            "return *(uint64_t*)&local_8[4];"
+        );
+    }
+
+    /// An access of another width is one of the slot, a narrower store one
+    /// that keeps the rest, and an address stays one.
+    #[test]
+    fn an_access_of_another_width_takes_no_address() {
+        let types = BTreeMap::from([("local_8".to_owned(), Ty::U64)]);
+        for (line, want) in [
+            ("rax = *(uint32_t*)&local_8;", "rax = local_8;"),
+            ("  *(uint32_t*)&local_8 = 1;", "  local_8 |= 1;"),
+            ("*(uint128_t*)&local_8 = 0;", "local_8 = 0;"),
+            ("f(&local_8);", "f(&local_8);"),
+        ] {
+            assert_eq!(whole_accesses(line, &types), want);
+        }
+    }
+}

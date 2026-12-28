@@ -1317,7 +1317,7 @@ fn a_store_over_a_room_is_the_argument() {
     ];
     for (body, passed) in [
         (&words[..], "sub_401040(5, 9)"),
-        (&both_at_once[..], ", local_0)"),
+        (&both_at_once[..], ", *(uint32_t*)((uint8_t*)&local_4 + 4))"),
         (&string_store[..], "sub_401040(local_4, local_0)"),
     ] {
         let (text, unset) = unset_names(body).expect("the body reads back");

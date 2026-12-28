@@ -1346,7 +1346,9 @@ fn a_dword_difference_handed_to_a_call_agrees_with_the_emulator() {
         &callees,
     );
     assert!(
-        text.contains("sub_140001080(local_18 - *(uint32_t*)&local_20)"),
+        text.contains(
+            "sub_140001080(*(uint32_t*)((uint8_t*)&local_20 + 8) - *(uint32_t*)&local_20)"
+        ),
         "{text}"
     );
 }
@@ -1613,7 +1615,7 @@ fn a_16_byte_store_over_a_qword_slot_agrees_with_the_emulator() {
             0xc3, // ASM: ret
         ],
     );
-    assert!(text.contains("*(uint128_t*)&local_10 = 0;"), "{text}");
+    assert!(text.contains("*(uint128_t*)&local_10[0] = 0;"), "{text}");
 }
 
 /// Sixteen bytes read from the stack arguments are the fifth and the sixth.

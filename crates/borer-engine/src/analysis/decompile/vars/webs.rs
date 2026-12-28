@@ -1,9 +1,97 @@
 //! One variable's webs: which definitions and reads share a value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{EXIT, Form, Node, Occs};
+use super::{EXIT, Form, Node, Occs, Source, Text};
 use crate::sets::Sets;
+
+/// Finds the stack slots a text may read after a store to a slot that
+/// shares their bytes, with no store to themselves in between.
+///
+/// Slots that share bytes only because the compiler reused the space are
+/// each stored whole before they are read, and none of them is found.
+///
+/// # Arguments
+///
+/// * `text` - The slots' declarations, a blank line and the body.
+/// * `shares` - Each slot, with the slots it shares bytes with.
+/// * `roots` - The labels only the exception runtime enters, which any
+///   store may come before.
+///
+/// # Returns
+///
+/// The slots, or `None` when the text holds a shape this does not read, so
+/// any slot may be one.
+pub(in crate::analysis::decompile) fn mixed_slots<'n>(
+    text: &str,
+    shares: &BTreeMap<&'n str, Vec<&'n str>>,
+    roots: &[u64],
+) -> Option<BTreeSet<&'n str>> {
+    let source = Source::read(text, |_| true)?;
+    let read = Text::of(&source)?;
+    let entered: Vec<usize> = roots
+        .iter()
+        .filter_map(|at| read.graph.labels.get(at).copied())
+        .collect();
+    let mixed = shares
+        .iter()
+        .filter(|(name, others)| read.reads_another(name, others, &entered))
+        .map(|(name, _)| *name)
+        .collect();
+    Some(mixed)
+}
+
+impl Text<'_> {
+    /// Tells whether a slot may be read before a store to it, from a store
+    /// to one of the slots it shares bytes with or from a handler.
+    ///
+    /// A slot whose address the text takes may be read anywhere, as any may
+    /// where a jump leaves the text.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The slot.
+    /// * `others` - The slots it shares bytes with.
+    /// * `entered` - The nodes handlers start at.
+    fn reads_another(&self, name: &str, others: &[&str], entered: &[usize]) -> bool {
+        let index = |name: &str| self.vars.index.get(name).copied();
+        let Some(slot) = index(name) else {
+            return false;
+        };
+        if self.vars.unsafe_vars.contains(&slot) {
+            return true;
+        }
+        let nodes = &self.graph.nodes;
+        let mut work = entered.to_vec();
+        for other in others.iter().filter_map(|other| index(other)) {
+            for &i in self.nodes_of(other) {
+                if let (Some(node), Some(occs)) = (nodes.get(i), self.occs.get(i))
+                    && occs.defs.iter().chain(&occs.rmw).any(|(v, _)| *v == other)
+                {
+                    work.extend(&node.succ);
+                }
+            }
+        }
+        let mut reached = vec![false; nodes.len()];
+        while let Some(i) = work.pop() {
+            let (Some(node), Some(occs)) = (nodes.get(i), self.occs.get(i)) else {
+                continue;
+            };
+            if std::mem::replace(&mut reached[i], true) {
+                continue;
+            }
+            if node.form == Form::Leave
+                || occs.uses.iter().chain(&occs.rmw).any(|(v, _)| *v == slot)
+            {
+                return true;
+            }
+            if !occs.defs.iter().any(|(v, _)| *v == slot) {
+                work.extend(&node.succ);
+            }
+        }
+        false
+    }
+}
 
 /// One variable's webs: the web of each definition and read.
 ///
@@ -189,12 +277,55 @@ impl Webs {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::super::{EXIT, Form, Node, Occs, Text};
-    use super::{Sets, Webs};
+    use super::{Sets, Webs, mixed_slots};
     use crate::analysis::decompile::verify::Rng;
+
+    /// Returns which of `local_8` and `local_4`, whose bytes meet, a body
+    /// reads after a store to the other.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body.
+    /// * `roots` - The labels handlers start at.
+    fn mixed(body: &str, roots: &[u64]) -> Option<Vec<&'static str>> {
+        let shares = BTreeMap::from([("local_8", vec!["local_4"]), ("local_4", vec!["local_8"])]);
+        let text = format!("uint64_t local_4, local_8;\n\n{body}");
+        Some(mixed_slots(&text, &shares, roots)?.into_iter().collect())
+    }
+
+    /// Slots each stored before they are read do not mix, in a loop either,
+    /// and one read after a store to the other does.
+    #[test]
+    fn slots_that_reuse_the_space_do_not_mix() {
+        let reuse = "while (a1 != 0) {\n  local_8 = g();\n  f(local_8);\n  \
+                     local_4 = h();\n  a1 = local_4;\n}\nreturn 0;\n";
+        assert_eq!(mixed(reuse, &[]), Some(vec![]));
+        let partial = "local_8 = a1;\nlocal_4 += a2;\nreturn local_8;\n";
+        assert_eq!(mixed(partial, &[]), Some(vec!["local_4", "local_8"]));
+    }
+
+    /// A slot whose address is taken, one a handler reads and one a jump out
+    /// of the text leaves behind mix, and a text this does not read says
+    /// nothing.
+    #[test]
+    fn a_slot_read_out_of_sight_mixes() {
+        let escaped = "local_4 = a1;\nf(&local_8);\nreturn local_4;\n";
+        assert_eq!(mixed(escaped, &[]), Some(vec!["local_8"]));
+        let handled = "local_4 = a1;\ng(local_4);\nreturn 0;\nL_10:\nreturn local_8;\n";
+        assert_eq!(mixed(handled, &[0x10]), Some(vec!["local_8"]));
+        assert_eq!(mixed(handled, &[]), Some(vec![]));
+        let leaves = "local_8 = a1;\ngoto *rax;\n";
+        assert_eq!(mixed(leaves, &[]), Some(vec!["local_4"]));
+        assert_eq!(mixed("local_8 = a1;\ngoto L_10;\n", &[]), None);
+    }
 
     /// What a variable's webs answer: the root of every element, the roots
     /// read, and where the variable is live.

@@ -1631,6 +1631,21 @@ fn a_quoted_parenthesis_keeps_the_float_result() {
     );
 }
 
+/// Part of a variable copied to or from a float is its bits too, a constant
+/// place in it or an element.
+#[test]
+fn a_part_of_a_variable_takes_a_floats_bits() {
+    let head = "// f @ 0x1000: 9 instructions, 1 blocks\n\
+                // signature: float f(float a1)\nuint64_t local_8;\n\n";
+    for part in ["((uint8_t*)&local_8 + 4)", "&local_8[4]"] {
+        let text = format!("{head}*(uint32_t*){part} = a1;\nreturn *(uint32_t*){part};\n");
+        assert_eq!(
+            super::finish::float_bit_copies(&text),
+            format!("{head}*(uint32_t*){part} = *(uint32_t*)&a1;\nreturn *(float*){part};\n")
+        );
+    }
+}
+
 /// A name of an anonymous namespace and an operator's read as one token, so
 /// a call of either is a call with its arguments.
 #[test]

@@ -1065,7 +1065,8 @@ pub(super) fn float_params(text: &str) -> Vec<(String, (&'static str, u8))> {
 /// a `uint32_t` or `uint64_t` local reads its bits, `*(uint32_t*)&a1`, a
 /// `double` one into a `uint64_t` local `*(uint64_t*)&a1`, and a `return`
 /// of a local at least as wide as the function's `float` or `double`
-/// result reads the local's low bytes as that result, `*(float*)&var1`.
+/// result reads the local's low bytes as that result, `*(float*)&var1`. An
+/// integer access to part of a variable ([`part_access`]) is such a local.
 ///
 /// # Arguments
 ///
@@ -1100,9 +1101,14 @@ pub(super) fn float_bit_copies(text: &str) -> String {
             }
         }
     }
-    if locals.is_empty() {
-        return text.to_owned();
-    }
+    let bits_at = |place: &str| -> Option<(u8, String)> {
+        if let Some(bits) = locals.get(place) {
+            return Some((*bits, format!("&{place}")));
+        }
+        let (ty, address, _) = part_access(place)?;
+        let bits = integer_bits(ty).or_else(|| (ty == "uint64_t").then_some(64))?;
+        Some((bits, address.to_owned()))
+    };
     let mut changed = false;
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
@@ -1112,12 +1118,13 @@ pub(super) fn float_bit_copies(text: &str) -> String {
         };
         let rewritten = if let Some(local) = body.strip_prefix("return ") {
             result
-                .filter(|(_, bits)| locals.get(local).is_some_and(|w| w >= bits))
-                .map(|(ty, _)| format!("{indent}return *({ty}*)&{local};"))
+                .zip(bits_at(local))
+                .filter(|((_, bits), (held, _))| held >= bits)
+                .map(|((ty, _), (_, at))| format!("{indent}return *({ty}*){at};"))
         } else if let Some((lhs, rhs)) = body.split_once(" = ") {
             floats
                 .get(rhs)
-                .filter(|(_, bits)| locals.get(lhs).is_some_and(|w| w >= bits))
+                .filter(|(_, bits)| bits_at(lhs).is_some_and(|(held, _)| held >= *bits))
                 .map(|(ty, _)| format!("{indent}{lhs} = *({ty}*)&{rhs};"))
         } else {
             None
