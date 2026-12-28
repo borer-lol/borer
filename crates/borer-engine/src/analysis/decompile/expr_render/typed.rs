@@ -672,7 +672,11 @@ fn first_term(mut e: &Expr) -> &Expr {
 }
 
 /// Tells whether the text of a term of an address has a 64-bit type: an integer
-/// of that width, or a pointer, as a string literal is.
+/// of that width, or a pointer, as a string literal and the name of an address
+/// are.
+///
+/// `&g64_4040` is one however small the address, while a Windows constant's name
+/// (`STATUS_ACCESS_VIOLATION`) is the number it stands for.
 ///
 /// # Arguments
 ///
@@ -680,7 +684,8 @@ fn first_term(mut e: &Expr) -> &Expr {
 /// * `n` - Name resolution.
 fn is_word(e: &Expr, n: &Names<'_>) -> bool {
     if let Expr::Const(v) = e
-        && n.starts_string(*v)
+        && let Some(name) = n.const_name(*v, !n.empty_literal(*v))
+        && crate::winconst::name(*v) != Some(name.as_str())
     {
         return true;
     }
